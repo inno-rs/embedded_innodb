@@ -29,7 +29,8 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    ptr::NonNull,
+    sync::{Arc, Condvar, Mutex},
     task::{Context, Poll, Wake, Waker},
     thread::{self, Thread},
 };
@@ -61,6 +62,31 @@ pub trait IoFile: Send + Sync + fmt::Debug {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>>;
+
+    /// Read exactly `buf.len()` bytes at `offset` directly into the memory
+    /// described by `buf`. See the module docs (*Raw I/O*).
+    ///
+    /// # Safety
+    ///
+    /// `buf` must be valid for writes of `buf.len()` bytes, and no other
+    /// code may read or write that memory until the returned future has
+    /// completed or been dropped (its `Drop` waits for the operation).
+    unsafe fn read_exact_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture;
+
+    /// Write `buf.len()` bytes from the memory described by `buf` at
+    /// `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `buf` must be valid for reads of `buf.len()` bytes, and no other code
+    /// may write that memory until the returned future has completed or
+    /// been dropped (its `Drop` waits for the operation).
+    unsafe fn write_all_at_raw(&self, buf: RawBuf, offset: u64)
+    -> RawIoFuture;
 
     /// Size of the file in bytes.
     fn size(&self) -> IoFuture<'static, u64>;
@@ -107,6 +133,168 @@ where
     }
 }
 
+/// A caller-owned memory range for raw I/O (address + length).
+#[derive(Debug, Clone, Copy)]
+pub struct RawBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: a `RawBuf` is only an address and a length; dereferencing it is
+// confined to the `unsafe` raw I/O methods, whose callers guarantee the
+// memory is valid and exclusively available for the operation, from any
+// thread.
+unsafe impl Send for RawBuf {}
+// SAFETY: as above; `&RawBuf` gives no access to the memory.
+unsafe impl Sync for RawBuf {}
+
+impl RawBuf {
+    /// Describe `len` bytes at `ptr`. Creating a `RawBuf` is safe; using it
+    /// for I/O is not (see [`IoFile::read_exact_at_raw`]).
+    pub fn new(ptr: NonNull<u8>, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    /// Describe a slice. The borrow ends here; the raw I/O contract is
+    /// what keeps the memory valid afterwards.
+    pub fn from_slice(s: &mut [u8]) -> Self {
+        let len = s.len();
+        Self::new(NonNull::from(s).cast(), len)
+    }
+
+    /// The address.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// The length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True if the length is zero.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Default)]
+struct Completion {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Completion {
+    fn signal(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Signals completion when dropped, so a panicking operation still
+/// releases a waiting `RawIoFuture::drop`.
+struct SignalOnDrop(Arc<Completion>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+/// The future of a raw I/O operation. Unlike [`IoFuture`] it is *not*
+/// detached on drop: dropping it blocks the current thread until the
+/// in-flight operation has finished touching the caller's memory (at most
+/// one positional read/write).
+pub struct RawIoFuture {
+    inner: IoFuture<'static, ()>,
+    completion: Option<Arc<Completion>>,
+}
+
+impl RawIoFuture {
+    /// Wrap a backend future. `completion` must be signalled by the
+    /// operation when it no longer accesses the memory; `None` means the
+    /// operation only runs while `inner` is polled.
+    fn new(
+        inner: IoFuture<'static, ()>,
+        completion: Option<Arc<Completion>>,
+    ) -> Self {
+        Self { inner, completion }
+    }
+}
+
+impl Future for RawIoFuture {
+    type Output = OsResult<()>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Self::Output> {
+        let r = self.inner.as_mut().poll(cx);
+        if r.is_ready() {
+            // The operation has finished; nothing to wait for on drop.
+            self.completion = None;
+        }
+        r
+    }
+}
+
+impl Drop for RawIoFuture {
+    fn drop(&mut self) {
+        if let Some(c) = self.completion.take() {
+            c.wait();
+        }
+    }
+}
+
+impl fmt::Debug for RawIoFuture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawIoFuture").finish_non_exhaustive()
+    }
+}
+
+/// Run a raw operation like [`run_blocking`], but with a completion signal
+/// that [`RawIoFuture`]'s `Drop` waits on.
+fn run_blocking_raw<F>(f: F) -> RawIoFuture
+where
+    F: FnOnce() -> OsResult<()> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let completion = Arc::new(Completion::default());
+            let signal = SignalOnDrop(completion.clone());
+            let join = handle.spawn_blocking(move || {
+                let _signal = signal;
+                f()
+            });
+            RawIoFuture::new(
+                Box::pin(async move {
+                    join.await.unwrap_or_else(|join| {
+                        Err(OsError {
+                            kind: OsErrorKind::Other,
+                            op: "spawn_blocking",
+                            path: PathBuf::new(),
+                            source: std::io::Error::other(join.to_string()),
+                        })
+                    })
+                }),
+                Some(completion),
+            )
+        }
+        // No runtime: run inline, now. The memory is not touched afterwards.
+        Err(_) => {
+            let r = f();
+            RawIoFuture::new(Box::pin(std::future::ready(r)), None)
+        }
+    }
+}
+
 /// [`IoFile`] over a blocking [`OsFile`].
 #[derive(Debug)]
 pub struct StdIoFile {
@@ -141,6 +329,40 @@ impl IoFile for StdIoFile {
             f.write_all_at(&buf, offset)?;
             Ok(buf)
         }))
+    }
+
+    unsafe fn read_exact_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        let f = self.file.clone();
+        run_blocking_raw(move || {
+            // SAFETY: the caller of `read_exact_at_raw` guarantees `buf` is
+            // valid for writes and unaliased until the `RawIoFuture`
+            // completes or is dropped, and the future's `Drop` waits for
+            // this closure to finish.
+            let s = unsafe {
+                std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len())
+            };
+            f.read_exact_at(s, offset)
+        })
+    }
+
+    unsafe fn write_all_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        let f = self.file.clone();
+        run_blocking_raw(move || {
+            // SAFETY: the caller of `write_all_at_raw` guarantees `buf` is
+            // valid for reads and not written until the `RawIoFuture`
+            // completes or is dropped; `Drop` waits for this closure.
+            let s =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
+            f.write_all_at(s, offset)
+        })
     }
 
     fn size(&self) -> IoFuture<'static, u64> {
