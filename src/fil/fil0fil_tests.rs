@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        ops::{Deref, DerefMut},
+        sync::{Arc, Mutex},
+    };
 
     use rstest::{fixture, rstest};
     use uuid::Uuid;
@@ -20,7 +23,29 @@ mod tests {
             os0runtime::create_runtime,
         },
         some_or_panic,
+        tests::test0utils::temp_data_home,
     };
+
+    /// A `Fil` whose data_home is a per-test temporary directory, which is
+    /// removed (after the `Fil` is dropped) at the end of the test.
+    struct TestFil {
+        fil: Fil,
+        _data_home: tempfile::TempDir,
+    }
+
+    impl Deref for TestFil {
+        type Target = Fil;
+
+        fn deref(&self) -> &Fil {
+            &self.fil
+        }
+    }
+
+    impl DerefMut for TestFil {
+        fn deref_mut(&mut self) -> &mut Fil {
+            &mut self.fil
+        }
+    }
 
     #[fixture]
     fn runtime() -> Arc<tokio::runtime::Runtime> {
@@ -36,12 +61,16 @@ mod tests {
     fn fil(
         runtime: Arc<tokio::runtime::Runtime>,
         os_io: Arc<Mutex<OsIo>>,
-    ) -> Fil {
-        Fil::new(10, os_io, runtime)
+    ) -> TestFil {
+        let (data_home, config) = temp_data_home();
+        TestFil {
+            fil: Fil::new_with_config(10, os_io, runtime, config),
+            _data_home: data_home,
+        }
     }
 
     #[rstest]
-    fn test_create_fil_space(mut fil: Fil) {
+    fn test_create_fil_space(mut fil: TestFil) {
         let result = fil.space_create(
             &"test".to_string(),
             10,
@@ -91,7 +120,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_get_space_by_name(mut fil: Fil) {
+    fn test_get_space_by_name(mut fil: TestFil) {
         // No space is present, the result should be None.
         let file_name = "test";
         let result = fil.space_get_by_name(file_name);
@@ -112,7 +141,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_space_get_by_id(mut fil: Fil) {
+    fn test_space_get_by_id(mut fil: TestFil) {
         // No space is present, the result should be None.
         let space_id = 20;
         let result = fil.space_get_by_id(space_id);
@@ -134,7 +163,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_node_create(mut fil: Fil) {
+    fn test_node_create(mut fil: TestFil) {
         // No space is present, the result should be false.
         let file_name = "test";
         let result = fil.node_create(file_name, 100, 20, false);
@@ -154,7 +183,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_space_get_version(mut fil: Fil) {
+    fn test_space_get_version(mut fil: TestFil) {
         // No space is present, the result should be None.
         let file_name = "test";
         let space_id = 20;
@@ -177,7 +206,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_tablespace_version_increments(mut fil: Fil) {
+    fn test_tablespace_version_increments(mut fil: TestFil) {
         // Check initial version
         let initial_version = fil.space_get_version(0);
         assert!(initial_version.is_none());
@@ -203,7 +232,7 @@ mod tests {
     #[case(FilType::FilTablespace, "test", 20)]
     #[case(FilType::FilLog, "log_space", 21)]
     fn test_space_get_type(
-        mut fil: Fil,
+        mut fil: TestFil,
         #[case] fil_type: FilType,
         #[case] file_name: &str,
         #[case] space_id: u32,
@@ -224,7 +253,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_space_free(mut fil: Fil) {
+    fn test_space_free(mut fil: TestFil) {
         // No space is present, the result should be false.
         let file_name = "test";
 
@@ -248,7 +277,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_io_read_with_no_filespace(mut fil: Fil) {
+    fn test_io_read_with_no_filespace(mut fil: TestFil) {
         let mut data = b"Hello, world!".to_vec();
         data.resize(UNIV_PAGE_SIZE, 0);
         let page_frame =
@@ -269,7 +298,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_io_read_with_filespace(mut fil: Fil) {
+    fn test_io_read_with_filespace(mut fil: TestFil) {
         let file_name = format!("{}_{}", "test", Uuid::new_v4());
         let space_id = 20;
         fil.create_new_single_table_space(
@@ -302,21 +331,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case("test_file", "/tmp/test_file.ibd")]
-    #[case("another_test", "/tmp/another_test.ibd")]
-    #[case("data_file", "/tmp/data_file.ibd")]
+    #[case("test_file", "test_file.ibd")]
+    #[case("another_test", "another_test.ibd")]
+    #[case("data_file", "data_file.ibd")]
     fn test_make_fil_name(
-        fil: Fil,
+        fil: TestFil,
         #[case] file_name: &str,
         #[case] expected: &str,
     ) {
         // Test with a valid file name
         let result = fil.make_ibd_filename(file_name);
-        assert_eq!(result, expected);
+        let data_home = format!("{}/", fil._data_home.path().display());
+        assert_eq!(result, format!("{data_home}{expected}"));
     }
 
     #[rstest]
-    fn test_extend_space_to_desired_size(mut fil: Fil) {
+    fn test_extend_space_to_desired_size(mut fil: TestFil) {
         // prep
         let file_name = format!("{}_{}", "test", Uuid::new_v4());
         let space_id = 20;

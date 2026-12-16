@@ -32,6 +32,7 @@ use crate::{
         page0page::{Page, PageDebug},
     },
     rem::rem0rec::Record,
+    srv::srv0srv::Config,
     sync::sync0rw::ReadWriteLatch,
     ut::{
         ut0dbg::{ut_a, ut_ad},
@@ -734,4 +735,22 @@ pub fn make_block_fragmented(
             break;
         }
     }
+}
+
+/// Creates a fresh, per-test temporary directory and a server `Config`
+/// whose `data_home` and `log_dir` point into it, so tests that create
+/// files never collide with each other (or with other `cargo test` runs).
+///
+/// The directory is removed when the returned `TempDir` is dropped, so
+/// keep it alive for as long as files in it are used.
+pub fn temp_data_home() -> (tempfile::TempDir, Arc<Config>) {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    // `Fil::make_ibd_filename` concatenates data_home and the file name.
+    let home = format!("{}/", dir.path().display());
+    let config = Config {
+        data_home: home.clone(),
+        log_dir: home,
+        ..Default::default()
+    };
+    (dir, Arc::new(config))
 }
