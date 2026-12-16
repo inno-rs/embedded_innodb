@@ -555,17 +555,18 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn raw_io_works_without_a_runtime() {
-        use crate::os::os0io::{RawBuf, legacy_block_on};
+        use crate::os::os0io::RawBuf;
         let (data_home, config) = temp_data_home();
         let fil = Fil::new_with_config(10, config);
-        let id = legacy_block_on(
+        let id = crate::os::os0io::legacy_block_on(
             fil.create_new_single_table_space(8, "rawlb", 0, 4),
         )
         .unwrap();
         let mut p = page_of(0);
         // SAFETY: `p` is valid and unused until the call returns.
-        legacy_block_on(unsafe {
+        crate::os::os0io::legacy_block_on(unsafe {
             fil.read_raw(id, 0, 0, RawBuf::from_slice(&mut p[..]))
         })
         .unwrap();
@@ -578,15 +579,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn async_api_works_without_a_runtime_via_legacy_block_on() {
-        use crate::os::os0io::legacy_block_on;
         let (data_home, config) = temp_data_home();
         let fil = Fil::new_with_config(10, config);
-        let id =
-            legacy_block_on(fil.create_new_single_table_space(7, "lb", 0, 4))
-                .unwrap();
+        let id = crate::os::os0io::legacy_block_on(
+            fil.create_new_single_table_space(7, "lb", 0, 4),
+        )
+        .unwrap();
         let mut p = page_of(0);
-        legacy_block_on(
+        crate::os::os0io::legacy_block_on(
             fil.read_page(PageId { space_id: id, page_no: 0 }, &mut p),
         )
         .unwrap();

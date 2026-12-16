@@ -11,7 +11,6 @@ mod tests {
         fil::{fil0fil::Fil, fil0types::FilType},
         innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
         os::os0file::{CreateMode, IORequest, OsFile},
-        os::os0io::legacy_block_on,
     };
 
     struct DblWrBufferFixture {
@@ -56,6 +55,7 @@ mod tests {
     }
 
     #[rstest]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn test_double_write_buffer_flush(dblwr_buf_fix: DblWrBufferFixture) {
         let mut dblwr_buf = dblwr_buf_fix.dblwr_buf;
         let fil = dblwr_buf_fix.fil;
@@ -81,7 +81,7 @@ mod tests {
         {
             let mut resp_data = Box::new([0u8; UNIV_PAGE_SIZE]);
             let space_id = 0;
-            let result = legacy_block_on(fil.io(
+            let result = crate::os::os0io::legacy_block_on(fil.io(
                 IORequest::SyncRead,
                 false,
                 0,
@@ -99,6 +99,7 @@ mod tests {
     }
 
     #[rstest]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn test_double_write_buffer_multiple_flush(
         dblwr_buf_fix: DblWrBufferFixture,
     ) {
@@ -132,7 +133,7 @@ mod tests {
             {
                 let mut resp_data = Box::new([0u8; UNIV_PAGE_SIZE]);
                 let space_id = 0;
-                let result = legacy_block_on(fil.io(
+                let result = crate::os::os0io::legacy_block_on(fil.io(
                     IORequest::SyncRead,
                     false,
                     0,

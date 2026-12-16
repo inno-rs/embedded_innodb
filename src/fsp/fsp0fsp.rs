@@ -80,7 +80,6 @@ use crate::{
         mtr0mtr::Mtr,
         mtr0types::{FixMode, MemoSlot, MlogType},
     },
-    os::os0io::legacy_block_on,
     page::page0types::{Page, checked_range},
     some_or_panic,
     sync::sync0rw::ReadWriteLatch,
@@ -413,6 +412,7 @@ impl Fsp {
     ///
     /// The number of bytes by which the data file was extended.
     ///
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn try_extend_data_file(
         &self,
         space_id: SpaceId,
@@ -452,11 +452,13 @@ impl Fsp {
             return 0;
         }
 
-        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
-            fsp_size as usize,
-            space_id,
-            (fsp_size + size_increase) as usize,
-        ));
+        let ret = crate::os::os0io::legacy_block_on(
+            self.fil.extend_space_to_desired_size(
+                fsp_size as usize,
+                space_id,
+                (fsp_size + size_increase) as usize,
+            ),
+        );
 
         if ret {
             // Update the file space header with the new size
@@ -483,6 +485,7 @@ impl Fsp {
     ///
     /// A boolean indicating whether the extension was successful.
     ///
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn try_extend_data_file_with_pages(
         &self,
         space_id: SpaceId,
@@ -495,11 +498,13 @@ impl Fsp {
         let size = fsp_header.fsp_get_fsp_size();
         ut_a!(page_no >= size);
 
-        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
-            page_no as usize,
-            space_id,
-            page_no as usize + 1,
-        ));
+        let ret = crate::os::os0io::legacy_block_on(
+            self.fil.extend_space_to_desired_size(
+                page_no as usize,
+                space_id,
+                page_no as usize + 1,
+            ),
+        );
 
         if ret {
             true

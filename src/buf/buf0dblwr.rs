@@ -6,7 +6,6 @@ use crate::{
     innodb::innodb0types::{PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0mtr::Mtr,
     os::os0file::IORequest,
-    os::os0io::legacy_block_on,
     some_or_panic,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::{ut_a, ut_ad},
@@ -253,6 +252,7 @@ impl DoubleWriteBuffer {
 
     /// Write the contents of the write buffer up to first_free in a single shot.
     /// Upon receipt of success from i/o, free up the double write buffer (we are using sync_write).
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn flush(&mut self) -> Result<(), String> {
         // Go through all the pages, and write them to disk to free up the double write buffer.
         ut_ad!(self.first_free != 0);
@@ -264,7 +264,7 @@ impl DoubleWriteBuffer {
             let length = UNIV_PAGE_SIZE * self.first_free;
             let buf = &mut (self.write_buffer.0.as_mut_slice()[..length]);
 
-            legacy_block_on(fil.io(
+            crate::os::os0io::legacy_block_on(fil.io(
                 IORequest::SyncWrite,
                 false,
                 TRX_SYS_SPACE as SpaceId,

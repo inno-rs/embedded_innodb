@@ -21,7 +21,6 @@ mod tests {
         fil::fil0fil::Fil,
         innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
         log::log0log::Log,
-        os::os0io::legacy_block_on,
         tests::test0utils,
     };
 
@@ -257,6 +256,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn batch_lru_flushes_neighbors_until_min_n() {
         // --- 1) Fixture + pool sizing ---
         let mut fixture = BufFluFixture::new();
@@ -279,7 +279,7 @@ mod tests {
 
         {
             let fil = &fixture.fil;
-            legacy_block_on(
+            crate::os::os0io::legacy_block_on(
                 fil.create_new_single_table_space(space_id, &table, 0, 10),
             )
             .expect("failed to create test tablespace");
@@ -369,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn batch_lru_clamps_neighborhood_to_space_size() {
         use crate::innodb::innodb0types::{PageNo, SpaceId};
         let mut fixture = BufFluFixture::new();
@@ -379,12 +380,14 @@ mod tests {
         let mut lru = BufLRU::new();
 
         let space_id: SpaceId = 999;
-        legacy_block_on(fixture.fil.create_new_single_table_space(
-            space_id,
-            &format!("t_{}", rand::random::<u64>()),
-            0,
-            100,
-        ))
+        crate::os::os0io::legacy_block_on(
+            fixture.fil.create_new_single_table_space(
+                space_id,
+                &format!("t_{}", rand::random::<u64>()),
+                0,
+                100,
+            ),
+        )
         .expect("create ts"); // only 100 pages
 
         // Put anchor at page 98 (near end); mark it old & dirty
@@ -416,6 +419,7 @@ mod tests {
 
     #[ignore]
     #[test]
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn batch_lru_skips_pages_missing_from_hash() {
         use crate::innodb::innodb0types::{PageNo, SpaceId};
         let mut fixture = BufFluFixture::new();
@@ -426,12 +430,14 @@ mod tests {
         let mut lru = BufLRU::new();
 
         let space_id: SpaceId = 321;
-        legacy_block_on(fixture.fil.create_new_single_table_space(
-            space_id,
-            &format!("t_{}", rand::random::<u64>()),
-            0,
-            10_000,
-        ))
+        crate::os::os0io::legacy_block_on(
+            fixture.fil.create_new_single_table_space(
+                space_id,
+                &format!("t_{}", rand::random::<u64>()),
+                0,
+                10_000,
+            ),
+        )
         .expect("create ts");
 
         // Three pages; don't index the middle one in page-hash

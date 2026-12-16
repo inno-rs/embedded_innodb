@@ -7,7 +7,6 @@ use crate::{
     fil::fil0fil::Fil,
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     os::os0file::IORequest,
-    os::os0io::legacy_block_on,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::ut_a,
 };
@@ -80,6 +79,7 @@ impl BufRea {
     /// # Returns
     /// * `DbErr::DbSuccess` - If the read operation was successful
     /// * `DbErr::DbFail` - If the read operation failed
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn buf_read_page_low(
         &self,
         io_request: IORequest,
@@ -109,7 +109,9 @@ impl BufRea {
 
         let mut buf_block = buf_block.write().unwrap();
         let frame = buf_block.bytes_mut();
-        legacy_block_on(self.fil.read_into(space_id, page_no, 0, frame))?;
+        crate::os::os0io::legacy_block_on(
+            self.fil.read_into(space_id, page_no, 0, frame),
+        )?;
 
         // ref: buf/buf0buf.c buf_page_io_complete -> buf_page_is_corrupted.
         let frame: &[u8; UNIV_PAGE_SIZE] =
