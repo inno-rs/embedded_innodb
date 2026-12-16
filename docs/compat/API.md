@@ -9,6 +9,8 @@ The files used are `include/api0api.h` (2280 lines), `include/db0err.h`, `api/ap
 
 **Rust tree surveyed:** `src/` of this worktree (about 38.8k lines). Modules: `api/api0kv.rs`, `srv/srv0srv.rs`, `innodb/innodb0types.rs`, `trx/*`, `dict/*`, `row/row0ins.rs`, `btr/*`, `lock/*`, `que/*`, `data/*`, and the others.
 
+**Rust API:** the public module `innodb::api` (`src/api/`) now declares a Rust counterpart for each of the 111 functions; its module documentation maps every function to its Rust item and says whether it is implemented or still returns `DB_UNSUPPORTED`. The status columns below describe the engine as surveyed for this inventory and are not updated per call.
+
 ## How to read the tables
 
 * **Rust**: status of the *API-level* entry point. "Building blocks" are noted separately in the Layers column, not counted as status.
@@ -163,7 +165,7 @@ The cursor wraps `row_prebuilt_t`. When it is created with a trx, `trx_assign_re
 
 ## 5. Tuple / column access (35)
 
-A tuple is `{type: TPL_ROW|TPL_KEY, index, dtuple, heap}`. Integers are stored in InnoDB big-endian, sign-flipped format: `mach_write_int_type` / `mach_read_int_type` convert from and to host order. `IB_SQL_NULL` (0xFFFFFFFF) is the NULL length.
+A tuple is `{type: TPL_ROW|TPL_KEY, index, dtuple, heap}`. Integers are stored big-endian by `mach_write_int_type` / `mach_read_int_type`, which flip the top bit **only for UNSIGNED columns** (their `usign` argument); signed values are stored as plain two's complement. Since keys compare as bytes, 1.0.6 orders a signed `-1` after `1` (confirmed against the C library by the differential harness, CONFORMANCE.md §6). `IB_SQL_NULL` (0xFFFFFFFF) is the NULL length.
 
 | # | C signature | Semantics | Layers | Rust |
 |---|---|---|---|---|

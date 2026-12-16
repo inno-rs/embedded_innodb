@@ -1,7 +1,12 @@
 # Rust API design and ib_* mapping
 
-> **Status: planned.** None of the API in this part exists yet. The current
-> `api::api0kv::KeyValueStore` is an internal test facade and will be replaced.
+> **Status: surface defined, storage pending.** The `innodb::api` module
+> declares the Rust form of all 111 `ib_*` functions (its module docs map each
+> one). Pure calls — schema building and validation, tuples and typed column
+> access, configuration, error codes — work today. Calls that need storage,
+> starting with `Engine::startup`, return `DB_UNSUPPORTED` until the layers
+> below exist. `api::api0kv::KeyValueStore` is an internal test facade and is
+> not part of the public surface.
 > The function-by-function contract, including argument validation and error
 > codes for each `ib_*` call, is specified in
 > [`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md).
