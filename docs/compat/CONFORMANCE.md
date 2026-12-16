@@ -1,0 +1,289 @@
+# Conformance test plan: Embedded InnoDB 1.0.6 test-suite parity
+
+**Reference sources (read-only, untrusted data; never built or executed here):**
+
+| Source | Location | Upstream |
+|---|---|---|
+| Embedded InnoDB 1.0.6 `tests/` | `embedded_innodb_ref/embedded_innodb-1.0.6/tests` | https://github.com/nextgres/oss-embedded-innodb @ `20f627d05773b6fdc7eb25059882e10e96dc6525` |
+| HailDB `tests/` (comparison only) | `embedded_innodb_ref/haildb/tests` | https://github.com/nextgres/oss-haildb @ `eb63370` |
+
+**Licence note.** The reference test programs are GPLv2 (Oracle/Innobase 2008-2009). This document only *summarises*
+what they do. The Rust tests are written from scratch from these summaries and the public API contract
+(`api0api.h` semantics). Do not copy C source, comments or data tables into this repo. Phase 5 compiles the
+*original* C files unchanged, but fetches them at CI time and never vendors them (see §5).
+
+Layer key used below (the planned build order):
+`L1` os/fil · `L2` buf pool · `L3` mtr+redo · `L4` fsp · `L5` btr+pcur · `L6` dict persistence · `L7` row ·
+`L8` trx/undo/MVCC · `L9` lock · `L10` recovery · `L11` ib_* Rust API · `L12` C ABI.
+
+**"Boot" = minimum stack for `ib_startup()` on an empty dir:** L1-L6 plus the L8 trx-sys header page and the doublewrite
+area. That means creating `ibdata1` (32M autoextend), the `log/ib_logfile0..1` pair (2 x 32 MiB), the FSP header,
+the SYS_* dictionary bootstrap, and the trx-sys/rseg header. L9 can be a stub that always grants, and L10 can be "clean
+start only", until the tests that need them. Every test that calls `ib_startup` needs Boot. The "Deepest layer"
+column names the highest layer whose *real* semantics the test asserts on.
+
+ib_* groups: **CFG** (`ib_cfg_*`), **LIFE** (`ib_init/startup/shutdown`, `ib_logger_set`, `ib_api_version`,
+`ib_strerror`, `ib_status_get_i64`), **DB** (`ib_database_create/drop`), **SCH** (`ib_table_schema_*`,
+`ib_index_schema_*`, `ib_tbl_sch_add_*`, `ib_table_create/drop/truncate`, `ib_index_create`,
+`ib_schema_lock_exclusive`, `ib_table_schema_visit`, `ib_schema_tables_iterate`), **TRX** (`ib_trx_begin/commit/
+rollback/release/state`), **CUR** (`ib_cursor_*`), **TPL** (`ib_*_tuple_create`, `ib_tuple_*`), **COL** (`ib_col_*`).
+
+---
+
+## 1. Reference test inventory (Embedded InnoDB 1.0.6)
+
+The suite has 24 executables (22 in `noinst_PROGRAMS`, plus `ib_deadlock` and `ib_perf1`, which are only built when
+`pthread_barrier` is available), built from 27 `.c` files plus `test0aux.c/.h`. `ib_mt_drv` links
+`ib_mt_base.c` + `ib_mt_t1.c` + `ib_mt_t2.c`. None of them call `ib_exec_sql`/`ib_exec_ddl_sql`. The reference
+does run internal InnoDB-SQL (`que_eval_sql`) inside `ddl/ddl0ddl.c`, `dict/dict0crea.c` and `row/row0merge.c` for
+create/drop/truncate/index build, so our DDL must reproduce those effects natively. A public SQL parser is **not**
+needed.
+
+Common to almost all: `ib_init` → `test_configure()` → `ib_startup("barracuda")` → `ib_database_create("test")`
+(asserts `IB_TRUE`) → work → `ib_shutdown(IB_SHUTDOWN_NORMAL)`. All use `IB_TRX_REPEATABLE_READ` unless noted. The
+tests check results with `assert()`. Output is `printf` only and is not compared against golden files. Files are
+created relative to the cwd (`./`, `./log/`).
+
+### 1a. Single-threaded API/DML tests
+
+| Test | LOC | Exercises | Key assertions / expected output | Preconditions | Deepest layer · groups |
+|---|---|---|---|---|---|
+| `ib_cfg` | 180 | `ib_cfg_get_all`, `ib_cfg_get` on 31 named vars, `ib_cfg_set`, `ib_cfg_var_get_type`; test0aux config-file parser on `test.conf` (missing file → `perror`, OK). **No `ib_startup`.** | `data_home_dir` without trailing `/` → `DB_INVALID_INPUT`, with `/` → OK and reads back; `buffer_pool_size=0xFFFFFFFA` OK; `flush_method="fdatasync"` → `DB_INVALID_INPUT`; `lru_old_blocks_pct` valid only in 5..=95; `lru_block_access_recency=123`, `open_files=123` round-trip | none | L11 only · CFG, LIFE |
+| `ib_logger` | 69 | `ib_logger_set(null_logger)` then startup/shutdown | nothing printed to stderr by engine | empty dir | Boot · LIFE |
+| `ib_status` | 119 | `ib_status_get_i64` for 41 counters (IO, buf pool, dblwr, log, lock, row ops, `page_size`, `have_atomic_builtins`) | every name → `DB_SUCCESS`; prints values | empty dir | Boot (+counters in L1-L9) · LIFE |
+| `ib_shutdown` | 114 | 10 × (`ib_init`, `test_configure`, `ib_cfg_set_bool_on/off("use_sys_malloc")`, sleep 2s, `ib_shutdown`). **No startup.** `--use-sys-malloc` option | every call OK; checks re-init after shutdown in one process, and that vars reset to defaults (checked externally) | none | L11 · CFG, LIFE |
+| `ib_tablename` | 93 | `ib_table_schema_create` name validation | `""`,`a`,`ab`,`.`,`./`,`../`,`/`,`/aaaaa`,`/a/a`,`abcdef/` → `DB_DATA_MISMATCH`; `a/b` → OK | empty dir | Boot · SCH |
+| `ib_test1` | 511 | T(c1 VARCHAR, c2 VARCHAR, c3 INT, PK(c1,c2)), COMPACT; insert 5+ rows, full scan, `update_row` c3+=100 where c1='x' via `moveto`+`sec/clust_search_tuple`, `delete_row`, rescan; `ib_tuple_copy`, `ib_col_get_meta/value`, `ib_tuple_read/write_u32`; prints API version | all `DB_SUCCESS`; printed scans reflect update/delete | empty dir | L7 (L8 commit) · LIFE DB SCH TRX CUR TPL COL |
+| `ib_types` | 337 | T(c1 VARCHAR(10), c2 INT NOT NULL, c3 FLOAT, c4 DOUBLE, c5 BLOB, c6 DECIMAL, PK c1); `ib_tuple_write_float/double`, `ib_col_set_value` for blob/decimal("1.23") | insert with c2 unset (NULL) → `DB_DATA_MISMATCH`; after setting c2 → OK; scan prints all types | empty dir | L7 · SCH CUR TPL COL |
+| `ib_test3` | 501 | Tables T8/T16/T32/T64 (signed + `IB_COL_UNSIGNED` ints); `ib_tuple_write/read_{i,u}{8,16,32,64}`; insert (1,-1),(100,-100); scan; drop each | values round-trip exactly (sign handling, byte order on disk) | empty dir | L7 · TPL COL |
+| `ib_cursor` | 398 | T(c1 INT PK); `ib_cursor_first/next`, `ib_clust_search_tuple_create`, `ib_cursor_moveto` with `IB_CUR_GE`/`IB_CUR_G` | `=5` GE → `ret==0`; `>5` G → `ret<0`; range scans print expected subsets | empty dir | L5 (pcur) · CUR TPL |
+| `ib_search` | 643 | T(c1 VARCHAR, c2 VARCHAR, c3 INT, PK(c1,c2)); 6 rows; `ib_cursor_set_match_mode` `IB_EXACT_MATCH` / `IB_CLOSEST_MATCH` / `IB_EXACT_PREFIX`; partial-key search tuples | 5 queries return exact expected row sets; last returns nothing (`DB_RECORD_NOT_FOUND`/`END_OF_INDEX`) | empty dir | L5 (+rem0cmp collation) · CUR |
+| `ib_update` | 374 | T(c1 INT PK, c2 VARCHAR(10)); insert odd 1..9; `UPDATE c1=c1/2` (**PK update**, i.e. delete-mark+insert) with `ib_cursor_set_lock_mode(IB_LOCK_X)` | scan after update shows new keys | empty dir | L7 (clust key update) + L9 X-lock · CUR |
+| `ib_index` | 296 | Prefix-index rules: PK(c1(4)) on VARCHAR OK; prefix on INT/FLOAT/DOUBLE/DECIMAL → `DB_SCHEMA_ERROR`; insert 'xxxxaaaa' then 'xxxxbbbb' | 2nd insert → `DB_DUPLICATE_KEY` (prefix uniqueness) | empty dir; optional page_size arg (0 = COMPACT) | L7 · SCH CUR |
+| `ib_test2` | 472 | 100 × {create T(c1 VARCHAR(128) PK, c2 BLOB, c3 INT); 10 × trx{100 random inserts; random PK updates}; drop}; `ib_strerror`, `ib_trx_rollback`, `ib_index_schema_set_unique`; `--page-size N` → COMPRESSED | inserts/updates may return `DB_DUPLICATE_KEY`; else OK. Uses `srandom(time)`, so not deterministic | empty dir | L7 + BLOB extern pages (L4) + drop space · all DML |
+| `ib_test5` | 508 | Despite its header comment, it is **single-threaded**. 1000 × {create T(c1 VARCHAR(128) PK, c2 BLOB, c3 INT, INDEX c3); random inserts; update via secondary-index cursor (`ib_cursor_open_index_using_name("c3")` + `ib_cursor_set_cluster_access`); drop} | dup-key tolerated | empty dir; `--page-size` | L7 sec-index maint. · CUR SCH |
+
+### 1b. DDL / dictionary / restart
+
+| Test | LOC | Exercises | Key assertions | Preconditions | Deepest layer · groups |
+|---|---|---|---|---|---|
+| `ib_drop` | 191 | DB `drop_test`; create t0..t9 (INT, **no explicit PK** → implicit DB_ROW_ID clustered index); open/close cursor on each; `ib_database_drop` | all OK; directory `drop_test/` and all `.ibd` removed | empty dir | L6 + fil delete · DB SCH |
+| `ib_ddl` | 415 | T(c1 INT, c2 VARCHAR(10), c3 BLOB) via `ib_tbl_sch_add_varchar_col/blob_col`; random inserts; **online secondary index build** `ib_index_schema_create`+`ib_index_create` on c1, c2, c3(prefix 10) on a populated table; `ib_cursor_open_index_using_name`; rollback on failure | each index create commits OK | empty dir | L7 (row0merge equivalent) + L6 · SCH CUR |
+| `ib_dict` | 584 | `ib_table_schema_visit` on `SYS_TABLES`/`SYS_COLUMNS`/`SYS_INDEXES` (SERIALIZABLE trx); 10 tables (c1 INT, c2 UNSIGNED INT, c3 VARCHAR(10) NOT NULL, PK(c1,c2)); `ib_schema_tables_iterate` + visitor callbacks (table/col/index/index-col) | visit without schema lock → `DB_SCHEMA_NOT_LOCKED`; with lock → OK; prints the full schema | empty dir | L6 (SYS_* readback) · SCH |
+| `ib_compressed` | 117 | `ib_cfg_set("file_per_table", TRUE)` **after startup**; for page sizes {0,1,2,4,8,16}: create+drop `IB_TBL_COMPRESSED`; for {3,5,6,14,17,32,128,301}: schema_create must fail; `ib_database_drop` | as listed | empty dir; zip | L6 (flags only, no page I/O) · SCH CFG |
+| `ib_zip` | 245 | idempotent "create if not exists" COMPRESSED 4K table T(c1 VARCHAR(10) PK, c2 INT); insert ('x',1); **no drop** | create → OK or `DB_TABLE_IS_BEING_USED`; insert → OK or `DB_DUPLICATE_KEY`; `DB_UNSUPPORTED` from schema_create is treated as skip | meant to be **re-run on existing files** (2nd run exercises reopen) ; zip | L4/L5 zip pages (page0zip + zlib) · SCH CUR |
+| `ib_recover` | 350 | Phase I: T(c1 INT PK, c2 VARCHAR(256), c3 BLOB(8K)); 10 trx × 100 rows, commit each; then **`execvp(argv[0])` without shutdown** (simulated crash) → 2nd run startup does crash recovery, re-runs phase I | 1st run: 0 dups → restart; 2nd run: **all 10 trx hit `DB_DUPLICATE_KEY`** (assert dups==0 or ==N_TRX) → drop, clean shutdown | empty dir on 1st run; relies on `flush_log_at_trx_commit=1`; test0aux long options | L10 (redo replay + dict reload + BLOB) · all |
+
+### 1c. Concurrency / stress / perf
+
+| Test | LOC | Exercises | Key assertions | Preconditions | Deepest layer · groups |
+|---|---|---|---|---|---|
+| `ib_deadlock` | 541 | `lock_wait_timeout=3`, `open_files=8192`; T1,T2 (c1 INT PK, c2 INT); N=2 pthreads sync on `pthread_barrier`; even threads lock T1 then T2, odd threads lock T2 then T1, both in IX; 100 inserts each with `sleep(3)`; `ib_cursor_attach_trx`, `ib_cursor_reset`, `ib_trx_state`, `ib_trx_release` | inserts → OK / `DB_DEADLOCK` / `DB_LOCK_WAIT_TIMEOUT`; on success `ib_trx_state==IB_TRX_ACTIVE` then commit; on failure state != ACTIVE (engine already rolled back) then `ib_trx_release` | empty dir; pthread barrier; `--page_size` | L9 deadlock detect + timeout + L8 rollback · TRX CUR |
+| `ib_mt_drv` (+`ib_mt_base`, `ib_mt_t1`, `ib_mt_t2`, `.h`) | 686+308+499+493+82 | Driver: 4 DDL + 16 DML threads for 100 s (default). Tables: base class (SELECT/DROP/TRUNCATE via `ib_table_truncate`), t1(first VARCHAR(128), last VARCHAR(128), score, ins_run, upd_run, PK(first,last)), t2(c1 INT PK, score, ins_run, upd_run). DML random select/insert/update/delete with `IB_LOCK_X` and `IB_LOCK_IS`; DDL random create/drop/truncate/alter (alter is a no-op); 10% rollbacks; per-error histograms | No hard correctness oracle. It must not crash or hang, every op returns an error code the stats table can count, and the final `SELECT *` + drop succeed | empty dir; long runtime | L9 + L6 concurrent DDL/DML (dict mutex, table drop while in use) · all |
+| `ib_mt_stress` | 1212 | 64 threads, 1800 s default; `blobt3(A INT, D INT, B BLOB, C TEXT, PK(B(10),A,D), INDEX(D), INDEX(A), INDEX(C(255),B(255)), INDEX(B(5),C(10),A))`; 2000 seed rows; insert/update(B where A=?)/delete via sec index + cluster access; batches of 10, 10% rollback; `ib_tbl_sch_add_u32/blob/text_col`, `ib_index_schema_set_unique`, `ib_trx_state==IB_TRX_NOT_STARTED` → `ib_trx_release` | no crash; drop table+db OK at end | empty dir; long; `--page-size` | L9 + BLOB prefix sec indexes + purge · all |
+| `ib_perf1` | 901 | N threads (default 1), each with its own Tn1/Tn2 (c1 INT PK, c2 INT); insert 1M rows in batches of 10k; copy Tn1→Tn2; nested-loop join count; times each phase (`ib_op_*`/`ib_stats_collect` are local helpers, not API) | timing only; `--page-size` → COMPRESSED | pthread barrier; large disk/time | L5-L8 perf · CUR TRX |
+
+### 1d. `test0aux.c/.h` helpers (893 + 145 LOC)
+
+| Helper | Behaviour to reproduce in a Rust test-support module |
+|---|---|
+| `OK(expr)` macro | on non-`DB_SUCCESS` print `#expr: ib_strerror(err)` and `exit(EXIT_FAILURE)` |
+| `test_configure()` | mkdir `log`; `flush_method=O_DIRECT` (Win: `async_unbuffered`); `log_files_in_group=2`; `log_file_size=32M`; `log_buffer_size=384K`; `buffer_pool_size=5M`; `additional_mem_pool_size=4M`; `flush_log_at_trx_commit=1`; `file_io_threads=4`; `lock_wait_timeout=60`; `open_files=300`; `doublewrite`, `checksums`, `rollback_on_timeout`, `print_verbose_log`, `file_per_table` on; `data_home_dir="./"`; `log_group_home_dir="log"`; `data_file_path="ibdata1:32M:autoextend"` |
+| `ib_longopts[]` + `set_global_option()` | `--ib-buffer-pool-size`, `-log-file-size`, `-disable-ahi`, `-io-capacity`, `-use-sys-malloc`, `-lru-old-ratio`, `-lru-access-threshold`, `-force-recovery`, `-log-dir`, `-data-dir`, `-data-file-path`, `-disble-dblwr`, `-disble-checksum`, `-disble-file-per-table` (typos are upstream's), `-flush-log-at-trx-commit`, `-flush-method`, `-read-threads`, `-write-threads`, `-max-open-files`, `-lock-wait-timeout` → `ib_cfg_set_*`. Note: it sets `"checksum"` (not `"checksums"`), `io_capacity`, `read_io_threads`/`write_io_threads`, and `flush_method` through `_int`. Our cfg must return the same errors for these. `print_usage`, `print_version` |
+| `print_tuple`, `print_int_col`, `print_char_array`, `read_int_from_tuple` | walk `ib_tuple_get_n_cols`, use `ib_col_get_meta` type/len/attr to pick `ib_tuple_read_{i,u}{8..64}`/`float`/`double`, print SQL NULL, print chars via `ib_col_get_value`/`ib_col_copy_value` |
+| `gen_rand_text` | random A-Z/a-z/0-9 text using `random()` (non-deterministic) |
+| `config_parse_file/print/free` | tiny `name = value` parser, `#` comments; used only by `ib_cfg` |
+| `drop_table(db, name)` | trx + `ib_schema_lock_exclusive` + `ib_table_drop` + commit |
+
+### 1e. HailDB extras (eb63370), for reference only
+
+HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed lines, `ib_mt_stress` 31, `ib_cfg` 13,
+`ib_deadlock` 0). It adds:
+
+| Test | LOC | What | In 1.0.6 API? |
+|---|---|---|---|
+| `bug579934_open_index_by_name_segv` | 238 | `ib_cursor_open_index_using_name(crsr,"foobar")` → `DB_TABLE_NOT_FOUND`, no segfault | **Yes**: port as a regression in Phase 1 |
+| `ib_client_compare` | 542 | `ib_set_client_compare` custom collation + `ib_cursor_prev` + full CRUD | **Yes** (both exist in 1.0.6): Phase 1 |
+| `ib_duplicate_key_name` | 300 | `ib_get_duplicate_key` reports offending index | No (HailDB-only) |
+| `ib_panic` | 77 | `ib_set_panic_handler`, `ib_error_inject` | No |
+| `ib_table_statistics` | 363 | `ib_get_table_statistics`, `ib_update_table_statistics`, `ib_get_index_stat_n_diff_key_vals` | No |
+| `ib_trx_is_interrupted` | 557 | `ib_set_trx_is_interrupted_handler`, `ib_trx_set_client_data` during index build | No |
+| `run.sh` | 54 | libtool/valgrind prefix wrapper (BSD, from libdrizzle) | n/a |
+
+---
+
+## 2. Current Rust test structure (this repo)
+
+| Aspect | Finding |
+|---|---|
+| Location | Unit tests only: `src/<mod>/<file>_tests.rs` / `_test.rs` (24 files) as `#[cfg(test)]` modules. 31 files contain `cfg(test)`. **No `tests/` integration dir**, no C tests. |
+| Volume | about 406 `#[test]`/`#[rstest]` annotations, 11 `#[ignore]`. Heaviest: `lock0lock` (71), `rem0rec` (39), `buf0buf` (29), `fsp0fsp` (33), `dict0dict` (23). |
+| Harness | `rstest` fixtures; `src/tests/test0fixture.rs::CommonFixture` wires Runtime→OsIo→Fil→DoubleWrite→Log→BufFlush→BufRea/LRU→BufPool→Fsp→Dict; `src/tests/test0utils.rs` (`cfg(debug_assertions)`) builds in-memory pages/dtuples/B-trees. `pretty_assertions`, `criterion` (bench `fold_buffer`). |
+| Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
+| Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
+| Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
+| API layer | `src/api/api0kv.rs` is a KV facade over BTree that imports `tests::test0utils`. There are no `ib_*` functions yet. `pub mod tests` is exported from `lib.rs`. |
+
+---
+
+## 3. Conventions for all new conformance tests
+
+1. **Instance-scoped engine.** The Rust API (L11) exposes an `Engine`/`Config` value, not a process singleton. Each
+   integration test creates `tempfile::TempDir` and points `data_home_dir` and `log_group_home_dir` into it, so
+   `cargo test` runs in parallel. The C ABI (L12) wraps exactly one global `Engine` behind `ib_init`/`ib_shutdown`,
+   and that global must support full re-init after shutdown (required by `ib_shutdown`).
+2. **No cwd reliance in Rust.** The originals use `./` and `log/`. Rust ports pass absolute temp paths. The C harness
+   (Phase 5) runs each binary as its own process with `cwd = fresh temp dir`.
+3. **Deterministic randomness.** Every port replaces `srandom(time)` with `rand_chacha::ChaCha8Rng::seed_from_u64(seed)`.
+   The seed defaults to a constant and can be overridden by `INNODB_TEST_SEED`. Failures print the seed. MT tests
+   derive per-thread seeds as `seed ^ thread_idx`.
+4. **Bounded runtime.** Long programs (`ib_test5` 1000 loops, `ib_mt_drv` 100 s, `ib_mt_stress` 1800 s,
+   `ib_perf1` 1M rows) get a scaled-down default plus an `#[ignore]`d "full" variant, controlled by
+   `INNODB_TEST_SCALE` / `INNODB_TEST_DURATION_SECS`.
+5. **Stronger oracles than the originals.** Where the C test only prints, the Rust port also compares against an
+   in-memory `BTreeMap` model (scan results, row counts after rollback, recovery contents).
+6. **Error-code fidelity.** Assert the exact `DbErr` variant the C test accepts (e.g. `DataMismatch`,
+   `SchemaError`, `SchemaNotLocked`, `TableIsBeingUsed`, `Deadlock`, `LockWaitTimeout`). Numeric values must match
+   `db_err.h` for the C ABI.
+7. Location: `tests/conformance/<ib_name>.rs` (one file per original) + `tests/common/mod.rs` (Rust equivalent of
+   test0aux: configure, `print_tuple` → `Display`, `drop_table`, model checker). Name tests `ib_<orig>__<case>`.
+8. **No copying of GPL text.** Each Rust test starts with a comment `// Behavioural port of ib_<x>.c (EI 1.0.6),
+   re-implemented from docs/compat/CONFORMANCE.md`.
+
+---
+
+## 4. Phased porting plan
+
+### Phase 0: layer unit and golden-format tests (L1-L10, before any ib_* exists)
+
+We cannot run the reference here. Golden files must be (a) **hand-built from the format spec** inside the test,
+byte by byte with `mach_write_*`, or (b) **generated elsewhere** by the Phase 6 sandbox job and stored as small,
+licence-clean binary fixtures (data produced by running GPL code is not GPL source, but keep them minimal and
+document their provenance in `tests/golden/README`).
+
+| Area | Golden / unit checks |
+|---|---|
+| L1 fil | FIL header/trailer layout, page LSN + checksum (old InnoDB fold + new checksum), `.ibd` naming `db/table.ibd`, space flags (COMPACT vs zip ssize) |
+| L2 buf | doublewrite block placement in ibdata1, checksum validation on read, LRU old-pct bounds 5..95 |
+| L3 mtr/redo | log file header (LOG_GROUP_ID, start LSN, checkpoint 1/2 blocks at 512/1536), 512-byte log block header/trailer + checksum, every MLOG_* record type encoding (compressed ints `mach_*_compressed`) |
+| L4 fsp | FSP header on page 0, XDES entries, inode pages, segment allocation, autoextend increment |
+| L5 btr/page | COMPACT record header bits, infimum/supremum, page directory slots, `rem0cmp` ordering for every `IB_*` type incl. signed-int sign-bit flip, VARCHAR padding/collation used by `ib_search` |
+| L6 dict | SYS_TABLES/SYS_COLUMNS/SYS_INDEXES/SYS_FIELDS record contents and root page numbers on DICT_HDR page, table id/index id allocation, `N_COLS` high bit for COMPACT |
+| L7 row | clustered + secondary record build, externally stored BLOB (BTR_EXTERN_FIELD_REF 20 bytes), prefix index columns |
+| L8 trx/undo | trx-sys header, rseg header, undo log header/records (insert/update), purge of delete-marked records |
+| L9 lock | lock compatibility matrix, deadlock detector on synthetic wait-for graphs, timeout |
+| L10 recovery | replay of a hand-built redo log over a hand-built page image (byte-equal result), checkpoint selection |
+
+**Acceptance:** all layer tests pass in parallel (`cargo test` with no `--test-threads=1`), each in its own `TempDir`.
+Every on-disk structure has at least one byte-exact golden test against the 1.0.6 layout spec. CI drops
+`--test-threads=1`, `tempfile` moves to dev-deps, and fixed `/tmp` paths are removed.
+
+### Phase 1: single-threaded API tests (Rust, needs L11 + Boot, L5-L8)
+
+| Order | Port | Gate layer |
+|---|---|---|
+| 1 | `ib_cfg` | L11 cfg only (no Boot) |
+| 2 | `ib_shutdown` (repeat init/shutdown; vars reset to defaults) | L11 lifecycle |
+| 3 | `ib_logger`, `ib_status` | Boot |
+| 4 | `ib_tablename` | Boot + SCH validation |
+| 5 | `ib_cursor`, `ib_search`, HailDB `ib_client_compare` | L5 pcur + match modes |
+| 6 | `ib_test1`, `ib_types`, `ib_test3` | L7 + L8 commit |
+| 7 | `ib_update`, `ib_index`, HailDB `bug579934` | L7 PK update, prefix uniqueness, L9 X-lock stub OK |
+| 8 | `ib_test2`, `ib_test5` (scaled) | BLOB extern, sec-index cluster access, table drop |
+
+**Acceptance:** every assertion from §1a is reproduced with the same error code. Scan outputs match the in-memory model.
+Running all of them concurrently in one `cargo test` passes, and 50 consecutive runs with random seeds are clean. No
+leaked files remain outside the TempDir.
+
+### Phase 2: DDL, dictionary and restart (L6, L10)
+
+| Port | Notes |
+|---|---|
+| `ib_drop` | implicit DB_ROW_ID PK, `ib_database_drop` removes dir + all `.ibd` |
+| `ib_ddl` | online `ib_index_create` on populated table (merge-sort build), prefix on BLOB |
+| `ib_dict` | `SYS_*` visit, `DB_SCHEMA_NOT_LOCKED` without lock, iterate all tables |
+| `ib_tablename` (re-run after restart) | names persist and validate identically |
+| `ib_recover` | In Rust, the "crash" is: drop the `Engine` **without** clean shutdown (`Engine::crash_for_test()`, which aborts flushers and discards dirty pages) and then reopen the same dir. This is a separate process in the C harness. Expect all re-inserts → `DuplicateKey`, and BLOBs read back byte-equal |
+| `ib_shutdown` + reopen | clean shutdown → reopen → data intact, no recovery needed (checkpoint LSN == flushed LSN) |
+| Extra | kill-points at every mtr commit boundary for a small workload (fault-injection feature flag) with a model check after recovery |
+
+**Acceptance:** all §1b assertions hold. Recovery reproduces exactly the committed set (model check) for 100 random
+crash points. Dictionary contents survive restart.
+
+### Phase 3: concurrency (L8 MVCC, L9 locks)
+
+| Port | Notes |
+|---|---|
+| `ib_deadlock` | Use `std::sync::Barrier`. `lock_wait_timeout=3` is configurable and should be lowered for CI. Assert at least one of the two threads gets `Deadlock` or `LockWaitTimeout`, the loser's `trx_state != Active`, and the winner commits |
+| `ib_mt_drv` (t1, t2, base) | 4 DDL + 16 DML threads. Default 10 s, full 100 s `#[ignore]`. DDL includes `ib_table_truncate` and drop-while-open (`TableIsBeingUsed`). Final consistency check: every surviving row's `ins_run/upd_run` ≤ current run number |
+| `ib_mt_stress` | 64 threads, multi-column BLOB/TEXT prefix secondary indexes. Default 30 s, full 1800 s `#[ignore]`. After the run, run a CHECK TABLE equivalent: every secondary index entry has a matching clustered row, and the reverse |
+| Isolation | Add Rust-only RR/RC/RU/SERIALIZABLE visibility tests, since the reference suite uses only RR (+ SERIALIZABLE for dict reads) |
+
+**Acceptance:** no panics or hangs (watchdog timeout), the error histogram contains only codes the originals tolerate,
+and post-run consistency checks pass. Each run logs its deterministic seed, and failing seeds are replayable.
+`loom`/`shuttle` model tests cover the lock-table and trx-sys critical sections.
+
+### Phase 4: compressed/zip and performance (optional scope)
+
+| Port | Blocker / note |
+|---|---|
+| `ib_compressed` | Needs only schema flag validation ({0,1,2,4,8,16} OK, others error). It can land early as long as COMPRESSED creation is accepted. |
+| `ib_zip`, `--page-size N` variants of `ib_test2/5`, `ib_deadlock`, `ib_mt_*`, `ib_perf1` | **Blocker: page0zip (zlib-deflated page format, modification log, BLOB zip pages).** This is a large subsystem. Until it exists, return `DB_UNSUPPORTED` from `ib_table_schema_create` for page_size>0. `ib_zip` explicitly tolerates that. The others assert and would fail, so run them with page_size 0 only. |
+| `ib_perf1` | Criterion/bench target, not a pass/fail test. Track insert/copy/join throughput vs a baseline and alert on regressions above 20% |
+
+**Acceptance:** if zip is in scope, the zip page round-trips against hand-built golden pages and `ib_zip` passes
+twice on the same dir. Perf has a published baseline.
+
+### Phase 5: original C tests unchanged against our C ABI
+
+| Item | Design |
+|---|---|
+| Artifacts | `crate-type = ["rlib", "staticlib", "cdylib"]` (or a separate `innodb-capi` crate); generated header `include/innodb.h` (cbindgen + hand-checked) that is **source-compatible with 1.0.6 `innodb.h`/`api0api.h`**: same type names, enum values, `DB_*` numbers, and macros `ib_cfg_set_int/text/bool_on/bool_off` |
+| **Blocker: variadic `ib_cfg_set(const char*, ...)`** | Stable Rust cannot *define* C-variadic functions (`c_variadic` is unstable). Ship a ~30-line C shim (built with the `cc` crate) that looks up the var type and calls non-variadic Rust exports (`ib_cfg_set_ptr/_u64/_bool`). Calling the variadic `ib_msg_log_t` logger from Rust is fine. `ib_exec_sql`/`ib_exec_ddl_sql` (also variadic) are not used by any test: export stubs returning `DB_UNSUPPORTED` |
+| Harness location | `tests-c/` dir containing **only** our own build glue (CMake `CMakeLists.txt` or a Rust `build.rs` using `cc`) + a pinned manifest `tests-c/UPSTREAM` (repo URL, commit `20f627d…`, SHA-256 of each `.c`). No GPL files are committed (`tests-c/.gitignore` excludes `upstream/`) |
+| Fetch | CI step: `git clone` the pinned commit (or download the tarball), verify the hashes, copy `tests/*.c *.h` into `tests-c/upstream/` |
+| Build | each of the 24 programs = `test0aux.c + <test>.c` (`ib_mt_drv` adds base/t1/t2), `-I include/`, link `libinnodb.a` (staticlib) + `-lpthread -lm -lz`. `ib_deadlock`/`ib_perf1` only where `pthread_barrier` exists (Linux; macOS lacks it, so skip there) |
+| Run | a runner (Rust `xtask` or ctest) gives each binary a fresh temp cwd, a timeout, and extra args (`ib_mt_*`: shortened via a `-D` override only if upstream allows it, otherwise the full run in nightly only). `ib_recover` re-execs itself, so the runner just waits for it. `ib_zip` runs twice in the same dir. Also run under ASan/valgrind nightly |
+| Licence hygiene | The resulting binaries are GPL-linked test artifacts. They are never distributed and only run in CI |
+
+**Acceptance:** all 24 programs exit 0 on Linux CI (ignoring zip-dependent paths if Phase 4 is deferred). Nightly runs
+the full `ib_mt_drv`/`ib_mt_stress` durations. An ABI check confirms `sizeof`/enum values in the generated header
+match a list of expected numbers derived from the 1.0.6 header.
+
+### Phase 6: cross-compatibility (C reference ⇄ Rust), sandbox/CI only
+
+Build and run the reference **only inside an isolated CI container** (no network after fetch, throwaway
+filesystem). It must never be run on developer machines, because the reference is untrusted data per project policy.
+
+| Direction | Procedure | Oracle |
+|---|---|---|
+| C → Rust | Reference `libinnodb` runs a scripted workload (the reference tests with "no drop" patches applied *in the container*, or our own small C driver): tables of every type, BLOBs, sec indexes, multiple `.ibd`. Clean shutdown → tar the data dir → Rust opens it read/write | Rust scans equal a JSON dump emitted by the C driver; Rust-side page checksums validate |
+| C crash → Rust recover | C driver `kill -9` mid-workload; Rust performs recovery | committed set equals the C driver's commit log |
+| Rust → C | Rust creates the same workload → clean shutdown → reference opens it, runs its own CHECK, and dumps | dumps equal. Reference startup emits no "corruption" or "page checksum" errors |
+| Rust crash → C recover | Rust `crash_for_test()` → reference recovery | same as above |
+| Golden export | The job also writes minimal golden pages/log blocks back as artifacts for Phase 0 (byte fixtures plus a provenance note) |
+
+**Acceptance:** all four directions pass for COMPACT format (plus zip if in scope) on every release candidate, with
+hashes of compared dumps recorded in CI artifacts.
+
+---
+
+## 5. Summary mapping
+
+| Gate (deepest layer) | Tests |
+|---|---|
+| L11 only (no Boot) | `ib_cfg`, `ib_shutdown` |
+| Boot | `ib_logger`, `ib_status`, `ib_tablename` |
+| L5 cursor | `ib_cursor`, `ib_search` |
+| L7 row (+L8 commit) | `ib_test1`, `ib_types`, `ib_test3`, `ib_update`, `ib_index`, `ib_test2`, `ib_test5` |
+| L6 dict / DDL | `ib_drop`, `ib_ddl`, `ib_dict`, `ib_compressed` (flags only) |
+| L10 recovery | `ib_recover` |
+| L9 lock | `ib_deadlock`, `ib_mt_drv`, `ib_mt_stress` |
+| zip (page0zip) | `ib_zip`, `--page-size` variants |
+| perf | `ib_perf1` |
+| L12 C ABI | all 24 compiled unchanged (Phase 5) |
+
+**Blockers:** (1) page0zip/zlib for `ib_zip` and all `--page-size` runs; (2) variadic `ib_cfg_set` needs a C shim for the C
+ABI; (3) internal InnoDB-SQL used by reference DDL must be replaced natively; no public SQL parser is required by any
+test; (4) `pthread_barrier` absent on macOS (`ib_deadlock`, `ib_perf1` are Linux-only in Phase 5); (5) the engine must be
+instance-scoped and re-initialisable for parallel Rust tests and `ib_shutdown`.
