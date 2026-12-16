@@ -53,7 +53,7 @@ use crate::{
     mach::mach0data::mach_write_to_4,
     os::{
         os0file::{CreateMode, IORequest},
-        os0io::{IoBackend, IoFile, default_backend},
+        os0io::{IoBackend, IoFile, RawBuf, default_backend},
     },
     srv::srv0srv::Config,
     ut::ut0dbg::ut_a,
@@ -492,6 +492,67 @@ impl Fil {
         // runs leaves the node marked unflushed.
         self.mark_modified(&space, idx);
         file.write_all_at(buf.to_vec(), offset).await.map_err(|e| {
+            error!("{e}");
+            DbErr::from(e)
+        })?;
+        self.mark_modified(&space, idx);
+        Ok(())
+    }
+
+    /// Read `buf.len()` bytes of page `page_no` of `space_id` (starting
+    /// `byte_offset` into the page) directly into caller memory, e.g. a
+    /// frame in a buffer pool's reserved virtual-memory region.
+    ///
+    /// Cancellation: dropping the future waits for an in-flight read to
+    /// finish (see [`crate::os::os0io::RawIoFuture`]); the buffer contents are then undefined.
+    ///
+    /// # Safety
+    ///
+    /// `buf` must be valid for writes of `buf.len()` bytes and must not be
+    /// accessed by other code until the returned future has completed or
+    /// been dropped.
+    pub async unsafe fn read_raw(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        buf: RawBuf,
+    ) -> Result<(), DbErr> {
+        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        let (_space, _idx, file, offset) =
+            self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
+        // SAFETY: forwarded from this function's contract.
+        let fut = unsafe { file.read_exact_at_raw(buf, offset) };
+        fut.await.map_err(|e| {
+            error!("{e}");
+            DbErr::from(e)
+        })
+    }
+
+    /// Write `buf.len()` bytes from caller memory to page `page_no` of
+    /// `space_id`, starting `byte_offset` bytes into the page. Not fsynced.
+    ///
+    /// # Safety
+    ///
+    /// `buf` must be valid for reads of `buf.len()` bytes and must not be
+    /// written by other code until the returned future has completed or
+    /// been dropped.
+    pub async unsafe fn write_raw(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        buf: RawBuf,
+    ) -> Result<(), DbErr> {
+        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        let (space, idx, file, offset) =
+            self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
+        self.mark_modified(&space, idx);
+        // SAFETY: forwarded from this function's contract.
+        let fut = unsafe { file.write_all_at_raw(buf, offset) };
+        fut.await.map_err(|e| {
             error!("{e}");
             DbErr::from(e)
         })?;
