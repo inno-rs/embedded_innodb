@@ -15,10 +15,11 @@ publish = false
 # The oracle crates build the GPLv2 Embedded InnoDB 1.0.6 C library from a git
 # submodule. They are workspace members (so `cargo test -p innodb-oracle`
 # works) but not default members: a plain `cargo build`/`cargo test` at the
-# root only builds `embedded_innodb` and needs neither the submodule nor
-# the C build.
-members = [".", "oracle/innodb-oracle-sys", "oracle/innodb-oracle"]
-default-members = ["."]
+# root only builds `embedded_innodb` and `harness` (the differential test
+# harness) and needs neither the submodule nor the C build. The harness
+# uses the oracle only with `--features c-oracle`.
+members = [".", "harness", "oracle/innodb-oracle-sys", "oracle/innodb-oracle"]
+default-members = [".", "harness"]
 resolver = "3"
 
 [dev-dependencies]

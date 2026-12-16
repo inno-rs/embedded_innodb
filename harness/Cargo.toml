@@ -1,0 +1,21 @@
+[package]
+name = "harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Differential testing harness: runs the same operation sequences against innodb::api, an in-memory reference model and (optionally) the original C library"
+publish = false
+
+[features]
+# Builds `COracleEngine` over the original Embedded InnoDB 1.0.6 C library
+# (oracle/innodb-oracle). Needs the git submodule and a C compiler. With
+# this feature the test binaries link GPLv2 code; they are never
+# distributed.
+c-oracle = ["dep:innodb-oracle"]
+
+[dependencies]
+embedded_innodb = { path = ".." }
+innodb-oracle = { path = "../oracle/innodb-oracle", optional = true }
+proptest = { version = "1.7.0" }
+tempfile = { version = "3.20.0" }
+tokio = { version = "1", features = ["rt"] }
