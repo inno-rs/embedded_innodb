@@ -1,0 +1,73 @@
+# The buffer pool and LRU
+
+The **buffer pool** is a fixed-size cache of page frames in memory. Every access
+to a database page goes through it.
+
+## Blocks, frames and the page hash
+
+Each slot in the pool is a **block**: a page-sized, page-aligned **frame** plus
+control information — the page id it currently holds, its state, a *buffer-fix*
+count, an *io-fix* state, a read/write latch, the oldest and newest modification
+LSNs, and list links. A hash table maps `(space, page_no)` to the block holding
+that page.
+
+## Fixing and latching
+
+Two different things keep a page safe:
+
+- A **buffer fix** (pin) prevents the block from being evicted or reused for
+  another page. It says nothing about the page contents.
+- A **page latch** (an S or X read/write lock on the block) protects the page
+  *contents*. Readers take S, modifiers take X.
+
+`buf_page_get` does both: it finds (or reads) the page, increments the fix count,
+and acquires the requested latch. Both are released when the mini-transaction
+that requested them commits. A missing release is a leak that eventually wedges
+the pool; a double release corrupts it — one of the motivations for RAII
+guards in this port (see [buf](../architecture/buf.md)).
+
+## Lists
+
+- **Free list** — blocks holding no page.
+- **LRU list** — blocks holding pages, in approximate recency order.
+- **Flush list** — dirty blocks, ordered by *oldest modification LSN*. The tail of
+  this list determines how far a checkpoint can advance.
+
+## Midpoint insertion LRU
+
+A naive LRU is wrecked by a single table scan. InnoDB splits the LRU list into a
+*young* sublist and an *old* sublist (by default the old part is about 3/8 of the
+list). Newly read pages are inserted at the **midpoint** (the head of the old
+sublist). A page is moved to the young head only if it is accessed again after
+spending some time in the old sublist. Pages are evicted from the tail.
+
+To avoid moving blocks on every access, a page in the young sublist is only moved
+to the head if it has drifted far enough from it ("too old" check using a
+freed-page clock).
+
+## Flushing
+
+Dirty pages are written back by:
+
+- **LRU flushes** — to produce clean, evictable blocks at the LRU tail,
+- **flush-list flushes** — to advance the oldest modification LSN so that a
+  checkpoint can be taken and redo log space reused,
+- **single page flushes** when a user thread cannot find a free block.
+
+Before writing a page the flusher must make sure the redo log is flushed up to
+the page's newest modification LSN (WAL). Then it stamps the LSN and checksums
+into the FIL header/trailer.
+
+## The doublewrite buffer
+
+A 16 KiB page write is not atomic on most storage; a crash can leave a *torn*
+page that redo cannot fix (redo records are physical *deltas*). InnoDB therefore
+first writes batches of pages sequentially to the **doublewrite buffer** — two
+extents reserved in the system tablespace — fsyncs that, and only then writes
+pages to their real locations. On recovery, a torn page is restored from its
+doublewrite copy.
+
+## Read-ahead
+
+Linear read-ahead fetches a whole extent when accesses within it are sequential;
+random read-ahead fetches the rest of an extent when many of its pages are hot.

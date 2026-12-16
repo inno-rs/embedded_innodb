@@ -7,6 +7,8 @@ A Rust implementation of the InnoDB storage engine, designed to be embedded in o
 This project aims to provide a reliable, high-performance storage engine with ACID compliance,
 similar to the original InnoDB but with the safety and concurrency benefits of Rust.
 
+**Guide:** read the [Embedded InnoDB in Rust book](https://inno-rs.github.io/embedded_innodb/) (source in [`book/`](book/)).
+
 ## Project Status
 
 This project is currently in early development. The following components are being actively

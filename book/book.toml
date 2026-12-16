@@ -1,0 +1,23 @@
+[book]
+title = "Embedded InnoDB in Rust"
+description = "A guide to the Rust port of Embedded InnoDB 1.0.6: concepts, architecture, on-disk format, API and contributing."
+authors = ["The embedded_innodb contributors"]
+language = "en"
+multilingual = false
+src = "src"
+
+[rust]
+edition = "2024"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/inno-rs/embedded_innodb"
+edit-url-template = "https://github.com/inno-rs/embedded_innodb/edit/main/book/{path}"
+site-url = "/embedded_innodb/"
+
+[output.html.fold]
+enable = true
+level = 1
