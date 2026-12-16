@@ -1,0 +1,67 @@
+# Undo logs, MVCC and read views
+
+## Transactions and ids
+
+Each read-write transaction gets a monotonically increasing **transaction id**
+(`trx_id`) from the transaction system. The next id to hand out is kept in memory
+and periodically persisted to the transaction system header page in the system
+tablespace (with a safety margin, so ids are never reused after a crash).
+
+## Undo logs
+
+Before a transaction changes a clustered-index record, it writes an **undo
+record** describing how to reverse the change:
+
+- for an **insert**: the primary key of the inserted row (undo = delete it);
+- for an **update** or **delete-mark**: the primary key and the *old values* of
+  the changed columns, plus the old `DB_TRX_ID` and `DB_ROLL_PTR`.
+
+The modified clustered record then points to that undo record via its
+`DB_ROLL_PTR` (7 bytes: an *is-insert* bit, rollback segment id, undo page
+number, offset). Following roll pointers from a record gives its chain of older
+versions.
+
+Undo records live in **undo log segments**, which are allocated from a **rollback
+segment** whose header has slots for active undo logs. Embedded InnoDB 1.0.6 uses
+a single rollback segment in the system tablespace. Insert undo and update undo
+are kept in separate logs because insert undo can be discarded immediately at
+commit (no one can need an older version of a row that did not exist), while
+update undo must be kept until no read view needs it.
+
+Undo pages are ordinary pages modified under mtrs, so the undo log is itself
+protected by redo. That is what makes rollback after a crash possible.
+
+## Rollback
+
+Rolling back (to the start or to a savepoint) walks the transaction's undo
+records newest-first and applies each one in reverse: delete inserted rows,
+restore old column values, clear delete marks.
+
+## MVCC and read views
+
+InnoDB provides **consistent non-locking reads**: a `SELECT` sees a snapshot of
+the database without taking row locks. The snapshot is a **read view**, created
+at the first consistent read of a transaction (repeatable read) or of each
+statement (read committed). A read view records:
+
+- `low_limit_id` — the next transaction id at creation time; anything with id
+  `>=` this is invisible,
+- `up_limit_id` — the smallest id among transactions active at creation time;
+  anything below it is visible,
+- the list of transaction ids that were active (and so invisible) in between,
+- the creator's own id (its own changes are always visible).
+
+To read a clustered record, InnoDB checks its `DB_TRX_ID` against the view. If it
+is not visible, it builds the previous version from the undo record pointed to by
+`DB_ROLL_PTR` and repeats until it finds a visible version or reaches a version
+that did not exist (the row is then skipped).
+
+For secondary indexes, if the page's `PAGE_MAX_TRX_ID` is older than the view's
+`up_limit_id` all records on the page are visible; otherwise the reader must
+consult the clustered index.
+
+## Isolation levels
+
+Embedded InnoDB supports `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`
+(the default) and `SERIALIZABLE` through `ib_trx_begin`. The difference lies in
+when read views are created and in which locks reads take.

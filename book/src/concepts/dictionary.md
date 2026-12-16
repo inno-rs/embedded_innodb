@@ -1,0 +1,44 @@
+# The data dictionary
+
+The **data dictionary** is InnoDB's catalog of tables, columns and indexes. It is
+stored in InnoDB itself, in ordinary clustered indexes in the system tablespace,
+and cached in memory.
+
+## System tables
+
+Embedded InnoDB 1.0.6 has four persistent system tables (plus foreign key tables
+not used by the embedded API):
+
+| Table | Key | Contents |
+|---|---|---|
+| `SYS_TABLES` | `NAME` | table name, id, number of columns (with the compact flag in its high bit), type/flags, space id |
+| `SYS_COLUMNS` | `(TABLE_ID, POS)` | column name, main type, precise type, length, precision |
+| `SYS_INDEXES` | `(TABLE_ID, ID)` | index name, number of fields, type (clustered/unique), space, root page number |
+| `SYS_FIELDS` | `(INDEX_ID, POS)` | column name for each index field (and prefix length) |
+
+There is also a secondary index `ID_IND` on `SYS_TABLES(ID)` so tables can be found
+by id. The root page numbers of these system indexes are fixed and recorded in the
+**dictionary header** page in the system tablespace, along with the counters for
+the next row id, table id, index id and space id.
+
+## Bootstrapping
+
+On first start the engine creates the dictionary header and the system table
+B+trees ("dict create"). On every subsequent start it reads the header, builds the
+in-memory definitions of the system tables from hard-coded knowledge, and then
+loads user tables lazily on first use by reading `SYS_TABLES`, `SYS_COLUMNS`,
+`SYS_INDEXES` and `SYS_FIELDS`.
+
+## DDL is transactional data
+
+Creating a table is a sequence of row inserts into the system tables plus the
+creation of index trees, all done inside a transaction. That is why Embedded
+InnoDB requires a *schema lock* (`ib_schema_lock_exclusive`) and a transaction for
+`ib_table_create`, and why a crash mid-DDL is cleaned up by normal rollback.
+
+## The in-memory cache
+
+The in-memory cache (`dict_sys`) maps table names and ids to table objects, which
+hold column definitions and index objects (with field lists, `n_uniq`, root page
+and so on). Row operations, the B+tree layer and the record layer all consume
+these objects to interpret records.
