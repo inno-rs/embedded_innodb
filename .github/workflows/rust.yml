@@ -55,12 +55,12 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@1.89.0
+    # Prebuilt binary: building tarpaulin from source (latest) fails on the
+    # pinned toolchain, and a binary does not depend on our toolchain.
     - name: Install cargo-tarpaulin
-      uses: actions-rs/install@v0.1
+      uses: taiki-e/install-action@v2
       with:
-        crate: cargo-tarpaulin
-        version: latest
-        use-tool-cache: true
+        tool: cargo-tarpaulin
     - name: Generate code coverage
       run: cargo tarpaulin --verbose --workspace --timeout 120 --out Xml
     - name: Upload coverage to Codecov
@@ -68,5 +68,5 @@ jobs:
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         slug: RahulKushwaha/embedded_innodb
-        file: ./cobertura.xml
+        files: ./cobertura.xml
         fail_ci_if_error: true
