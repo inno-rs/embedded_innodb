@@ -8,8 +8,8 @@ name: C oracle
 on:
   push:
     branches: [ "main" ]
+  # Every PR, including PRs stacked on another feature branch.
   pull_request:
-    branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,3 +35,11 @@ jobs:
       run: cargo build -p innodb-oracle --all-targets
     - name: Test the C oracle
       run: cargo test -p innodb-oracle -p innodb-oracle-sys
+    # Differential test: the reference model (harness::ModelEngine) against
+    # the C library, on random schemas and operation sequences, plus the
+    # scenarios ported from the 1.0.6 test programs. This validates the
+    # model that the Rust engine is compared with.
+    - name: Differential test (model vs C oracle)
+      env:
+        PROPTEST_CASES: "512"
+      run: cargo test -p harness --features c-oracle --test c_oracle
