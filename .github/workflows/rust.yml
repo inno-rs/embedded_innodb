@@ -8,31 +8,53 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
+# The toolchain version must match rust-toolchain.toml.
 jobs:
-  build:
+  fmt:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
+    - uses: dtolnay/rust-toolchain@1.89.0
       with:
-        toolchain: 1.88
-        override: true
+        components: rustfmt
+    - name: Check formatting
+      run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Clippy
+      run: cargo clippy --all-targets
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
     - name: Build
       run: cargo build
+    # Tests run in parallel (the default) on purpose, to catch
+    # memory-safety and shared-state bugs that only show up concurrently.
     - name: Run tests
-      run: RUST_BACKTRACE=1 cargo test -- --test-threads=1
+      run: cargo test
 
   coverage:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: 1.88
-        override: true
+    - uses: dtolnay/rust-toolchain@1.89.0
     - name: Install cargo-tarpaulin
       uses: actions-rs/install@v0.1
       with:
