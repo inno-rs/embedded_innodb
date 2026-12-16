@@ -120,4 +120,34 @@ mod tests {
         flst.decr_length();
         assert_eq!(flst.len(), 1);
     }
+
+    /// ON_DISK.md section 10 row 4: list addresses and lengths are
+    /// big-endian (include/fut0lst.ic), the same encoding fsp uses.
+    #[test]
+    fn test_fil_addr_and_len_are_big_endian() {
+        let mut base = [0u8; 16];
+        FilAddr { page_no: 0x0102_0304, byte_off: 0x0506 }
+            .write_first(&mut base);
+        FilAddr::NULL.write_last(&mut base);
+        FilAddr::NULL.write_len(&mut base, 0x0A0B_0C0D);
+        assert_eq!(
+            base,
+            [
+                0x0A, 0x0B, 0x0C, 0x0D, // LEN
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // FIRST
+                0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, // LAST = FIL_NULL
+            ]
+        );
+        assert_eq!(FilAddr::len(&base), 0x0A0B_0C0D);
+        assert_eq!(
+            FilAddr::first(&base),
+            FilAddr { page_no: 0x0102_0304, byte_off: 0x0506 }
+        );
+        assert_eq!(FilAddr::last(&base), FilAddr::NULL);
+        // The fsp parser reads the same bytes.
+        assert_eq!(
+            crate::fsp::fsp0fsp::parse_fil_addr(&base[FLST_FIRST..]),
+            FilAddr::first(&base)
+        );
+    }
 }

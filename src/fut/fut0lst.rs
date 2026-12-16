@@ -29,8 +29,14 @@ Traverse forward or backward through the chain.
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    buf::buf0buf::BufPool, innodb::innodb0types::SpaceId, mtr::mtr0mtr::Mtr,
-    some_or_panic, ut::ut0dbg::ut_ad,
+    buf::buf0buf::BufPool,
+    innodb::innodb0types::SpaceId,
+    mach::mach0data::{
+        mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
+    },
+    mtr::mtr0mtr::Mtr,
+    some_or_panic,
+    ut::ut0dbg::ut_ad,
 };
 
 // On-disk list-node constants specific to this module
@@ -78,35 +84,26 @@ impl FilAddr {
             "buffer too small for FilAddr::write"
         );
 
-        // 1) write the 4-byte little-endian page_no
-        buf[offset + FIL_ADDR_PAGE..offset + FIL_ADDR_PAGE + 4]
-            .copy_from_slice(&self.page_no.to_le_bytes());
-
-        // 2) write the 2-byte little-endian byte_off
-        buf[offset + FIL_ADDR_BYTE..offset + FIL_ADDR_BYTE + 2]
-            .copy_from_slice(&self.byte_off.to_le_bytes());
+        // 4-byte big-endian page_no, then 2-byte big-endian byte offset
+        // (include/fut0lst.ic, ON_DISK.md section 3).
+        mach_write_to_4(&mut buf[offset + FIL_ADDR_PAGE..], self.page_no);
+        mach_write_to_2(&mut buf[offset + FIL_ADDR_BYTE..], self.byte_off);
     }
 
-    /// Write the 4-byte length in a base-node. Below is the base node diagram
-    /// First and Last are the pointers to first list node and  last list node
-    /// ┌─────────────────────────────────────┐
     // │ bytes 0..4 │ bytes 4..10 │ bytes 10..16 │
     // │   LEN      │   FIRST     │    LAST      │
     // └─────────────────────────────────────┘
-    /// Write the 4‐byte list‐length (LE u32) into a base‐node at offset FLST_LEN.
+    /// Write the 4-byte list length (big-endian u32) into a base node.
     pub fn write_len(self, base: &mut [u8], len: usize) {
         // In debug builds, ensure we have room for 4 bytes at FLST_LEN
         debug_assert!(
             base.len() >= FLST_LEN + 4,
             "buffer too small for write_len"
         );
-        // Convert the usize (we assume it fits in u32) into 4 little‐endian bytes
-        let bytes = (len as u32).to_le_bytes();
-        // Copy those bytes into base[FLST_LEN..FLST_LEN+4]
-        base[FLST_LEN..FLST_LEN + 4].copy_from_slice(&bytes);
+        // 4-byte big-endian length.
+        mach_write_to_4(&mut base[FLST_LEN..], len as u32);
     }
 
-    /// Write the 6-byte “first” pointer in a base-node
     pub fn write_first(self, base: &mut [u8]) {
         self.write(base, FLST_FIRST)
     }
@@ -128,26 +125,15 @@ impl FilAddr {
 
     /// Read a FilAddr from `buf[offset..offset+6]`.
     pub fn read(buf: &[u8], offset: usize) -> FilAddr {
-        let page_no = u32::from_le_bytes(
-            buf[offset + FIL_ADDR_PAGE..offset + FIL_ADDR_PAGE + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let byte_off = u16::from_le_bytes(
-            buf[offset + FIL_ADDR_BYTE..offset + FIL_ADDR_BYTE + 2]
-                .try_into()
-                .unwrap(),
-        );
+        let page_no = mach_read_from_4(&buf[offset + FIL_ADDR_PAGE..]);
+        let byte_off = mach_read_from_2(&buf[offset + FIL_ADDR_BYTE..]);
         FilAddr { page_no, byte_off }
     }
 
-    /// In a **base-node** (the list head), read the 4-byte length.
     pub fn len(base: &[u8]) -> usize {
-        u32::from_le_bytes(base[FLST_LEN..FLST_LEN + 4].try_into().unwrap())
-            as usize
+        mach_read_from_4(&base[FLST_LEN..]) as usize
     }
 
-    /// In a **base-node**, read the 6-byte “first” pointer.
     pub fn first(base: &[u8]) -> FilAddr {
         FilAddr::read(base, FLST_FIRST)
     }
