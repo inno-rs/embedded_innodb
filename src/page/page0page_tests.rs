@@ -77,12 +77,12 @@ mod tests {
 
         let infimum_rec = page.page_get_infimum_rec();
         let extract_data = |rec: Record| -> String {
-            return match rec.rec_get_data(0).unwrap() {
+            match rec.rec_get_data(0).unwrap() {
                 RecordFieldData::Data(d) => d,
                 RecordFieldData::SqlNullData() => {
                     panic!("SQL NULL DATA");
                 }
-            };
+            }
         };
 
         assert_eq!(extract_data(infimum_rec), "infimumr");
@@ -195,7 +195,7 @@ mod tests {
             let field_offset: usize = PAGE_N_DIR_SLOTS;
             let value = 42;
 
-            page.page_header_set_field(field_offset, value as usize);
+            page.page_header_set_field(field_offset, value);
 
             let retrieved_value = page.page_header_get_field(field_offset);
             assert_eq!(retrieved_value, value);
@@ -582,10 +582,10 @@ mod tests {
             }
 
             assert_eq!(total_recs_from_slot_map, total_records);
-            recs.sort_by(|x, y| x.get_ptr().cmp(&y.get_ptr()));
+            recs.sort_by_key(|x| x.get_ptr());
 
             let mut user_recs = owning_page.page.page_get_user_records();
-            user_recs.sort_by(|x, y| x.get_ptr().cmp(&y.get_ptr()));
+            user_recs.sort_by_key(|x| x.get_ptr());
 
             assert_eq!(recs, user_recs);
         }

@@ -45,6 +45,9 @@ pub(super) mod tests {
     }
 
     impl BufPoolFixture {
+        // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+        // Send/Sync; revisit when the buf layer is rewritten.
+        #[allow(clippy::arc_with_non_send_sync)]
         pub fn new() -> Self {
             let runtime = create_runtime(1);
             let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
@@ -224,10 +227,7 @@ pub(super) mod tests {
                 mtr: &mut mtr,
             });
             assert!(page.is_some());
-            assert_eq!(
-                page.unwrap().read().unwrap().is_frame_s_latched(),
-                true
-            );
+            assert!(page.unwrap().read().unwrap().is_frame_s_latched());
         }
 
         // Get a page from the pool with X latch
@@ -242,10 +242,7 @@ pub(super) mod tests {
                 mtr: &mut mtr,
             });
             assert!(page.is_some());
-            assert_eq!(
-                page.unwrap().read().unwrap().is_frame_x_latched(),
-                true
-            );
+            assert!(page.unwrap().read().unwrap().is_frame_x_latched());
         }
     }
 
@@ -275,7 +272,7 @@ pub(super) mod tests {
             mtr: &mut mtr,
         });
         assert!(page.is_some());
-        assert_eq!(page.unwrap().read().unwrap().is_frame_s_latched(), true);
+        assert!(page.unwrap().read().unwrap().is_frame_s_latched());
 
         // calling a second time should not fail.
         let page = buf_pool.get(Request {
@@ -286,7 +283,7 @@ pub(super) mod tests {
         });
 
         assert!(page.is_some());
-        assert_eq!(page.unwrap().read().unwrap().is_frame_s_latched(), true);
+        assert!(page.unwrap().read().unwrap().is_frame_s_latched());
     }
 
     #[rstest]
@@ -716,7 +713,7 @@ pub(super) mod tests {
                 .insert(page_id, block.clone());
             // push into LRU
             buf_pool.add_block(
-                &mut block.write().unwrap().buf_block_get_page_mut(),
+                block.write().unwrap().buf_block_get_page_mut(),
                 false,
             );
         }
@@ -762,7 +759,7 @@ pub(super) mod tests {
                 .page_hash_mut()
                 .insert(page_id, block.clone());
             buf_pool.add_block(
-                &mut block.write().unwrap().buf_block_get_page_mut(),
+                block.write().unwrap().buf_block_get_page_mut(),
                 false,
             );
         }
@@ -885,7 +882,7 @@ pub(super) mod tests {
         pool.open(2 * UNIV_PAGE_SIZE);
         let page = make_page(false, 0, 0);
 
-        assert_eq!(pool.peek_if_too_old(&page), false);
+        assert!(!pool.peek_if_too_old(&page));
     }
 
     #[rstest]
@@ -896,7 +893,7 @@ pub(super) mod tests {
 
         let mut page = make_page(true, 0, ut_time_ms());
         page.set_accessed(ut_time_ms()); // just now
-        assert_eq!(pool.peek_if_too_old(&page), false);
+        assert!(!pool.peek_if_too_old(&page));
     }
 
     #[rstest]
@@ -909,7 +906,7 @@ pub(super) mod tests {
         let mut page = make_page(true, 0, ut_time_ms() - 2000);
         page.set_accessed(ut_time_ms() - 2000);
 
-        assert_eq!(pool.peek_if_too_old(&page), true);
+        assert!(pool.peek_if_too_old(&page));
     }
 
     #[rstest]
@@ -923,7 +920,7 @@ pub(super) mod tests {
         }
 
         let page = make_page(false, 49, 0);
-        assert_eq!(pool.peek_if_too_old(&page), false);
+        assert!(!pool.peek_if_too_old(&page));
     }
 
     #[rstest]
@@ -937,7 +934,7 @@ pub(super) mod tests {
         }
 
         let page = make_page(false, 1, 0);
-        assert_eq!(pool.peek_if_too_old(&page), true);
+        assert!(pool.peek_if_too_old(&page));
     }
 
     #[rstest]

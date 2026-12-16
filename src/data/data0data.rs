@@ -74,10 +74,10 @@ impl fmt::Display for DField {
 
         match self.dfield_get_type().m_type as usize {
             n if n == DATA_CHAR || n == DATA_VARCHAR => {
-                write!(f, "{:?}", std::str::from_utf8(&data).unwrap())?;
+                write!(f, "{:?}", std::str::from_utf8(data).unwrap())?;
 
                 if self.dfield_is_ext() {
-                    write!(f, "{}", "external")?;
+                    write!(f, "external")?;
                 }
             }
             n if n == DATA_INT => {
@@ -121,7 +121,7 @@ impl DTuple {
     ///
     /// * `None` if the operation was successful, or an error if it failed.
     pub fn dtuple_set_info_bits(&mut self, info_bits: usize) {
-        self.info_bits = self.info_bits;
+        self.info_bits = info_bits;
     }
 
     /// Sets the info n_fields_cmp of the tuple.
@@ -298,10 +298,7 @@ impl DTuple {
 
         DTupleBuilder::default()
             .fields(
-                std::iter::once(dfield)
-                    .into_iter()
-                    .chain(fields)
-                    .collect::<Vec<DField>>(),
+                std::iter::once(dfield).chain(fields).collect::<Vec<DField>>(),
             )
             .n_fields(fields_len)
             .info_bits(REC_INFO_MIN_REC_FLAG)
@@ -348,7 +345,7 @@ impl DField {
     /// * `len` - length of the data.
     ///
     pub fn dfield_set_data(&mut self, data: Vec<u8>, len: usize) {
-        ut_ad!((data.len() == 0 && len == UNIV_SQL_NULL) || data.len() == len);
+        ut_ad!((data.is_empty() && len == UNIV_SQL_NULL) || data.len() == len);
 
         self.data = data;
         self.len = len;

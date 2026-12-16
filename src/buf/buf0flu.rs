@@ -77,8 +77,6 @@ impl BufFlush {
     ///
     /// # Returns
     /// A new BufFlush instance with an empty flush list
-    ///
-
     #[inline]
     fn idx(t: BufFlushType) -> usize {
         match t {
@@ -604,10 +602,11 @@ impl BufFlush {
             ut_ad!(page.in_file());
 
             // In LRU batches, prefer “old” neighbors (except the anchor page itself)
-            if matches!(flush_type, BufFlushLru) {
-                if i != page_no && !page.is_old() {
-                    continue;
-                }
+            if matches!(flush_type, BufFlushLru)
+                && i != page_no
+                && !page.is_old()
+            {
+                continue;
             }
 
             // Only flush neighbors (≠ anchor) when buf-fix count is zero
@@ -713,5 +712,24 @@ impl BufFlush {
 
     pub fn flush_list(&mut self) -> &mut LinkedList<FlushListAdapter> {
         &mut self.flush_list
+    }
+}
+
+impl BufFlush {
+    /// Forgets every page on the flush list without touching the pages.
+    ///
+    /// The list holds `UnsafeRef<BufPage>` pointers into memory owned by the
+    /// buffer pool; see `BufLRU::detach_all_pages` for why `fast_clear()` is
+    /// used instead of `clear()`.
+    pub(crate) fn detach_all_pages(&mut self) {
+        self.flush_list.fast_clear();
+    }
+}
+
+/// See `impl Drop for BufLRU`: the flush list does not own its nodes, which
+/// may already be freed when the flusher is dropped, so it must not be walked.
+impl Drop for BufFlush {
+    fn drop(&mut self) {
+        self.detach_all_pages();
     }
 }

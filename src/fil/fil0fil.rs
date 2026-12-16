@@ -91,6 +91,16 @@ pub struct Fil {
     runtime: Arc<Runtime>,
 }
 
+/// `unflushed_space_list` holds `UnsafeRef<FilSpaceContainer>` pointers into
+/// containers owned by the `space_by_id`/`space_by_name` maps. Those maps are
+/// declared (and therefore dropped) first, so letting the list's own `Drop`
+/// walk its nodes would read freed memory. Forget the nodes instead.
+impl Drop for Fil {
+    fn drop(&mut self) {
+        self.unflushed_space_list.fast_clear();
+    }
+}
+
 impl Fil {
     /// Creates a new Fil instance with the specified maximum number of open files.
     ///
@@ -109,6 +119,22 @@ impl Fil {
         os_io: Arc<Mutex<OsIo>>,
         runtime: Arc<Runtime>,
     ) -> Self {
+        Self::new_with_config(
+            max_n_open,
+            os_io,
+            runtime,
+            Arc::new(Config::default()),
+        )
+    }
+
+    /// Creates a new Fil instance that uses `srv_config` (e.g. for
+    /// `data_home`) instead of the default server configuration.
+    pub fn new_with_config(
+        max_n_open: usize,
+        os_io: Arc<Mutex<OsIo>>,
+        runtime: Arc<Runtime>,
+        srv_config: Arc<Config>,
+    ) -> Self {
         Fil {
             space_by_id: HashMap::new(),
             space_by_name: HashMap::new(),
@@ -120,7 +146,7 @@ impl Fil {
             unflushed_space_list: Default::default(),
             space_list: Default::default(),
             os_io,
-            srv_config: Arc::new(Config::default()),
+            srv_config,
             runtime,
         }
     }
@@ -401,6 +427,7 @@ impl Fil {
     ///
     /// * `Ok(IOResult)` if the operation was successful, `Err(DbErr)` otherwise.
     ///
+    #[allow(clippy::too_many_arguments)]
     pub fn io(
         &mut self,
         io_request: IORequest,

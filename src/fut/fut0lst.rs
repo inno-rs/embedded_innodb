@@ -490,10 +490,8 @@ impl FLst {
         // Increment the length of the list
         self.base.set_len(len + 1);
 
-        let mut ret = FLstOperation {
-            flst_base_node: self.base.clone(),
-            nodes: vec![node.clone()],
-        };
+        let mut ret =
+            FLstOperation { flst_base_node: self.base, nodes: vec![*node] };
 
         if let Some(last) = last {
             ret.nodes.push(last);
@@ -554,10 +552,8 @@ impl FLst {
         // 4) decrement the stored length
         self.base.set_len(len - 1);
 
-        let mut ret = FLstOperation {
-            flst_base_node: self.base.clone(),
-            nodes: vec![node],
-        };
+        let mut ret =
+            FLstOperation { flst_base_node: self.base, nodes: vec![node] };
 
         if let Some(prev_node) = prev_node {
             ret.nodes.push(prev_node);

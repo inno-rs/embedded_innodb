@@ -83,8 +83,13 @@ mod tests {
     #[rstest]
     #[case(vec![s("hello"), s("world")], vec![s("hello"), s("world")], Ordering::Equal)]
     #[case(vec![s("a"), s("z")],vec![s("b"), s("z")],Ordering::Less)]
-    // #[case(vec![s("a"), s("z")],vec![s("a"), s("zz")],Ordering::Less)]
-    // #[case(vec![s("abc"), s("def")],vec![s("abc"), s("defg")],Ordering::Less)]
+    #[case(vec![s("a"), s("z")],vec![s("a"), s("zz")],Ordering::Less)]
+    #[case(vec![s("abc"), s("def")],vec![s("abc"), s("defg")],Ordering::Less)]
+    #[case(vec![s("abc"), s("defg")],vec![s("abc"), s("def")],Ordering::Greater)]
+    // Only the common first fields are compared.
+    #[case(vec![s("a")],vec![s("a"), s("b")],Ordering::Equal)]
+    #[case(vec![s("a"), s("b")],vec![s("a")],Ordering::Equal)]
+    #[case(vec![s("a")],vec![s("b"), s("a")],Ordering::Less)]
     #[case(vec![s("abc"), s("def")],vec![s("abc"), s("abc")],Ordering::Greater
     )]
     #[case(vec![s("abc"), s("abc")],vec![s("abc"), s("abc")],Ordering::Equal)]
@@ -98,8 +103,8 @@ mod tests {
     #[case(vec![s("a"), s("c")],vec![s("a"), s("b")],Ordering::Greater)]
     #[case(vec![FieldType::StringNullable, s("a")],vec![s("a"), s("a")],Ordering::Less)]
     #[case(vec![s("a"), FieldType::StringNullable],vec![s("a"), s("a")],Ordering::Less)]
-    // #[case(vec![FieldType::StringNullable, FieldType::StringNullable],vec![FieldType::StringNullable, FieldType::StringNullable],Ordering::Equal
-    // )]
+    #[case(vec![FieldType::StringNullable, FieldType::StringNullable],vec![FieldType::StringNullable, FieldType::StringNullable],Ordering::Equal
+    )]
     #[case(vec![s("a"), s("a")],vec![FieldType::StringNullable, s("a")],Ordering::Greater)]
     #[case(vec![s(""), s("a")],vec![s(""), s("a")],Ordering::Equal)]
     fn test_rec_rec_match_with_multiple_string_fields(

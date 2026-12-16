@@ -8,6 +8,8 @@ pub const SYS_TABLESPACE: usize = 0;
 /// Flags for inserting records in order.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum Direction {
     /// Alphabetically Up.
     FspUp = 111,

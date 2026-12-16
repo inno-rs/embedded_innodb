@@ -45,7 +45,7 @@ pub const DATA_SYS_CHILD: usize = 7;
 /// System Column.
 pub const DATA_SYS: usize = 8;
 
-//// Data types >= DATA_FLOAT must be compared using the whole field, not as binary string.
+/// Data types >= DATA_FLOAT must be compared using the whole field, not as binary string.
 pub const DATA_FLOAT: usize = 9;
 pub const DATA_DOUBLE: usize = 10;
 
@@ -58,7 +58,7 @@ pub const DATA_CLIENT: usize = 13;
 
 pub const DATA_MTYPE_MAX: usize = 63;
 
-/// Precise data types
+// Precise data types
 
 /// Row id.
 pub const DATA_ROW_ID: usize = 0;
@@ -75,7 +75,7 @@ pub const DATA_ROLL_PTR_LEN: usize = 7;
 /// Number of sys columns
 pub const DATA_SYS_COLS: usize = 3;
 
-/** Flags ORed to the precise data type */
+/* Flags ORed to the precise data type */
 
 /** This is ORed to the precise type when the column is declared as NOT nullptr. */
 pub const DATA_NOT_NULL: usize = 256;

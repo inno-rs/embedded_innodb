@@ -96,6 +96,8 @@ impl BufPoolStats {
 /// I/O state of pages in the buffer pool and prevent operations on pages
 /// that are currently involved in I/O.
 #[derive(Clone, Eq, PartialEq, Debug)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum BufIoFix {
     /// No pending I/O operations on this page.
     /// The page is not being read from or written to disk.
@@ -756,6 +758,8 @@ pub struct Request<'a> {
 /// This enum defines the lifecycle states of a buffer page as it moves
 /// through the buffer pool management system.
 #[derive(Clone, Eq, PartialEq, Debug, Display)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum BufPageState {
     /// The buffer block is not currently in use and is in the free list.
     BufBlockNotUsed,

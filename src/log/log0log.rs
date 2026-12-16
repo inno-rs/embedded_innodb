@@ -760,19 +760,19 @@ impl Log {
     /// written and can be reused.
     ///
     pub fn sys_check_flush_completion(&mut self) {
-        if self.n_pending_writes == 0 {
-            if self.write_end_offset > (self.max_buf_free / 2) as u64 {
-                // Move the log content to the beginning of the buffer.
-                let move_start = (self.write_end_offset as usize
-                    / IB_FILE_BLOCK_SIZE)
-                    * IB_FILE_BLOCK_SIZE;
-                let move_end = (self.buf_free / IB_FILE_BLOCK_SIZE)
-                    * (IB_FILE_BLOCK_SIZE + 1);
+        if self.n_pending_writes == 0
+            && self.write_end_offset > (self.max_buf_free / 2) as u64
+        {
+            // Move the log content to the beginning of the buffer.
+            let move_start = (self.write_end_offset as usize
+                / IB_FILE_BLOCK_SIZE)
+                * IB_FILE_BLOCK_SIZE;
+            let move_end = (self.buf_free / IB_FILE_BLOCK_SIZE)
+                * (IB_FILE_BLOCK_SIZE + 1);
 
-                self.buf.copy_within(move_start..move_end, 0);
-                self.buf_free -= move_start;
-                self.buf_next_to_write -= move_start;
-            }
+            self.buf.copy_within(move_start..move_end, 0);
+            self.buf_free -= move_start;
+            self.buf_next_to_write -= move_start;
         }
     }
 

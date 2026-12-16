@@ -19,6 +19,8 @@ pub enum IbInsertMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum IbInsertState {
     /// Set IX lock on the table.
     InsNodeSetIXLock,
@@ -76,6 +78,6 @@ impl RowInsert {
     pub fn alloc_row_id_step(&self, insert_node: &mut InsertNode) {
         ut_ad!(insert_node.ins_state == IbInsertState::InsNodeAllocRowId);
 
-        if insert_node.index.is_unique() == false {}
+        if !insert_node.index.is_unique() {}
     }
 }

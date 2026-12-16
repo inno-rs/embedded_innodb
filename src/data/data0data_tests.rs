@@ -72,6 +72,18 @@ mod tests {
     #[ignore]
     fn test_dtuple_get_data_size_nullable_string() {}
 
+    /// Regression: dtuple_set_info_bits used to self-assign and drop the arg.
+    #[test]
+    fn test_dtuple_set_info_bits() {
+        let mut dtuple =
+            create_dtuples(1, vec![FieldType::String(Some("x".to_string()))])
+                .remove(0);
+        assert_eq!(dtuple.dtuple_get_info_bits(), 0);
+
+        dtuple.dtuple_set_info_bits(0x20);
+        assert_eq!(dtuple.dtuple_get_info_bits(), 0x20);
+    }
+
     #[test]
     fn test_dtuple_get_data_size_null_string() {
         let dtuples = create_dtuples(1, vec![FieldType::StringNullable]);

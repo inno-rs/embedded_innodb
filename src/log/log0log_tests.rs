@@ -66,14 +66,14 @@ mod tests {
             log.block_set_flush_bit(block_offset, true);
 
             // Check if the flush bit is set correctly
-            assert_eq!(log.block_get_flush_bit(block_offset), true);
+            assert!(log.block_get_flush_bit(block_offset));
         }
 
         {
             log.block_set_flush_bit(block_offset, false);
 
             // Check if the flush bit is set correctly
-            assert_eq!(log.block_get_flush_bit(block_offset), false);
+            assert!(!log.block_get_flush_bit(block_offset));
         }
     }
 
@@ -150,19 +150,19 @@ mod tests {
         let input1 = b"hello world!";
         let input2 = b"bye bye world!";
         {
-            let ret = log.reserve_and_write_fast(&mut input1.to_vec());
+            let ret = log.reserve_and_write_fast(input1.as_ref());
             assert!(ret.is_ok());
 
             let log_write_result = ret.unwrap();
-            assert_eq!(log_write_result.start_lsn, LOG_START_LSN as u64);
+            assert_eq!(log_write_result.start_lsn, LOG_START_LSN);
             assert_eq!(
                 log_write_result.end_lsn,
-                LOG_START_LSN as u64 + input1.to_vec().len() as u64
+                LOG_START_LSN + input1.to_vec().len() as u64
             );
         }
 
         {
-            let ret = log.reserve_and_write_fast(&mut input2.to_vec());
+            let ret = log.reserve_and_write_fast(input2.as_ref());
             assert!(ret.is_ok());
 
             let log_write_result = ret.unwrap();
@@ -182,16 +182,16 @@ mod tests {
     #[rstest]
     fn test_write_log(mut log: Log) {
         let mut input1 = b"hello world!".to_vec();
-        input1.resize(IB_FILE_BLOCK_SIZE, 'a' as u8);
+        input1.resize(IB_FILE_BLOCK_SIZE, b'a');
         let mut input2 = b"bye bye world!".to_vec();
-        input2.resize(IB_FILE_BLOCK_SIZE, 'a' as u8);
+        input2.resize(IB_FILE_BLOCK_SIZE, b'a');
 
         {
-            let ret = log.write_low(&mut input1);
+            let ret = log.write_low(&input1);
             assert!(ret.is_ok());
 
             let log_write_result = ret.unwrap();
-            assert_eq!(log_write_result.start_lsn, LOG_START_LSN as u64);
+            assert_eq!(log_write_result.start_lsn, LOG_START_LSN);
             assert_eq!(
                 log_write_result.end_lsn,
                 LOG_START_LSN as Lsn
@@ -202,7 +202,7 @@ mod tests {
         }
 
         {
-            let ret = log.write_low(&mut input2.to_vec());
+            let ret = log.write_low(input2.as_ref());
             assert!(ret.is_ok());
 
             let log_write_result = ret.unwrap();
@@ -227,7 +227,7 @@ mod tests {
     fn test_reserve_and_write_fast_big_data(mut log: Log) {
         let mut data = b"hello world!".to_vec();
         data.resize(IB_FILE_BLOCK_SIZE, 0u8);
-        let ret = log.reserve_and_write_fast(&mut data);
+        let ret = log.reserve_and_write_fast(&data);
         assert!(ret.is_err());
     }
 

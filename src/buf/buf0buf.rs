@@ -88,6 +88,12 @@ pub struct BufPoolInner {
     n_flush: [usize; BufFlush::N_TYPES],
 }
 
+impl Default for BufPoolInner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BufPoolInner {
     /// Construct an empty `BufPoolInner` for tests or benches.
     pub fn new() -> Self {
@@ -185,6 +191,15 @@ impl BufPoolInner {
     pub fn get_read_ahead_area(&self) -> usize {
         let buckets = (self.curr_size() / 32).max(1); // Atleast 1 bucket
         (ut_2_power_up!(buckets) as usize).min(64) // Cap at 64
+    }
+}
+
+/// `flush_list` holds `UnsafeRef<BufPage>` into blocks owned by `chunks`
+/// (and possibly by other `Arc` holders). Its default `Drop` would walk the
+/// nodes, which may already be freed; forget them instead.
+impl Drop for BufPoolInner {
+    fn drop(&mut self) {
+        self.flush_list.fast_clear();
     }
 }
 
@@ -866,10 +881,7 @@ impl BufPool {
         let pid = PageId { space_id, page_no };
 
         // 1) grab a free block
-        let block = match self.get_free_block() {
-            Some(b) => b,
-            None => return None,
-        };
+        let block = self.get_free_block()?;
 
         // 2) if already cached, return that and free the temp frame
         if let Some(found) = {
@@ -1047,6 +1059,9 @@ impl BufPool {
     ///
     /// # Panic
     /// Panics in debug mode if the memory size is not a multiple of the page size
+    // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+    // Send/Sync; revisit when the buf layer is rewritten.
+    #[allow(clippy::arc_with_non_send_sync)]
     fn chunk_init(&self, mem_size: usize) -> Arc<RwLock<BufChunk>> {
         ut_ad!(mem_size % UNIV_PAGE_SIZE == 0);
 
@@ -1108,6 +1123,12 @@ impl BufPool {
     ///   After this call returns, `current_size()` will return `pool_size`
     pub fn open(&self, pool_size: usize) {
         ut_ad!(pool_size >= UNIV_PAGE_SIZE);
+        // Forget the pages of the previous chunks (free/LRU/flush lists)
+        // *before* those chunks are freed below: the lists hold raw
+        // pointers into them and must not outlive (or walk) that memory.
+        self.detach_page_lists();
+        ut_ad!(self.buf_lru.lock().unwrap().lru_old_len() == 0);
+
         // reset global state
         self.clear_page_hash();
         self.set_freed_page_clock(0);
@@ -1115,15 +1136,6 @@ impl BufPool {
         self.set_lru_flush_ended(0);
         self.set_init_flush([false; BufFlush::N_TYPES]);
         self.set_n_flush([0; BufFlush::N_TYPES]);
-
-        // reset LRU “old” markers and CLEAR the free list ONCE here
-        {
-            let mut lru = self.buf_lru.lock().unwrap();
-            lru.set_lru_old_head(None);
-            lru.set_lru_old_len(0);
-            lru.clear_free_list(); // <-- clear BEFORE chunk_init
-            ut_ad!(lru.lru_old_len() == 0);
-        }
 
         // build new chunk; chunk_init must add all frames to free list
         let pool_bytes = (pool_size / UNIV_PAGE_SIZE) * UNIV_PAGE_SIZE;
@@ -1215,7 +1227,7 @@ impl BufPool {
         // 2) Lock the LRU manager
         let mut lru = self.buf_lru.lock().unwrap();
         // 3) Call the LRU’s private helper, passing the locked‐pool reference
-        lru.search_and_free_block(&mut *inner, &self.stat, n_iterations)
+        lru.search_and_free_block(&mut inner, &self.stat, n_iterations)
     }
 
     pub fn peek_if_too_old(&self, buf_page: &BufPage) -> bool {
@@ -1536,5 +1548,48 @@ impl BufPool {
     fn add_chunk_to_memory(&self, chunk: Arc<RwLock<BufChunk>>) {
         let mut inner = self.inner.lock().unwrap();
         inner.chunks.push(chunk);
+    }
+
+    /// Empties every intrusive list that links `BufPage`s of this pool's
+    /// chunks (the pool's flush list, the LRU and free lists in `buf_lru`
+    /// and the flusher's flush list) without touching the pages.
+    ///
+    /// Must be called before the chunks are freed. Never panics on a
+    /// poisoned mutex so that it can be used from `Drop`.
+    fn detach_page_lists(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_list
+            .fast_clear();
+        self.buf_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detach_all_pages();
+        self.flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detach_all_pages();
+    }
+}
+
+/// Tear down the intrusive lists before the pages they point into are freed.
+///
+/// The `BufPage`s live inside the `BufBlock`s owned by `inner.chunks` (and
+/// `inner.page_hash`), but they are linked into intrusive lists held as
+/// `UnsafeRef<BufPage>` by `inner.flush_list`, `buf_lru` (LRU + free lists)
+/// and `flusher` (flush list). Fields are dropped in declaration order, so
+/// without this impl `inner` (and with it the chunk memory) would be freed
+/// first and the `LinkedList` destructors of `buf_lru`/`flusher` would then
+/// walk freed memory. This was the cause of intermittent SIGSEGVs when the
+/// test suite ran in parallel.
+///
+/// `buf_lru` and `flusher` are shared `Arc`s and may outlive the pool, so we
+/// also detach them here: otherwise they would keep dangling page pointers.
+/// The list owners additionally implement `Drop` with `fast_clear()` as a
+/// second line of defence for standalone use (e.g. in unit tests).
+impl Drop for BufPool {
+    fn drop(&mut self) {
+        self.detach_page_lists();
     }
 }

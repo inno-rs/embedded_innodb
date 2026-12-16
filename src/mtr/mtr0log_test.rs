@@ -198,8 +198,8 @@ mod tests {
         assert_eq!(payload.len(), size);
 
         // fill it
-        for i in 0..size {
-            payload[i] = (i as u8) + 1;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8) + 1;
         }
 
         // now inspect the log buffer

@@ -26,7 +26,6 @@ use crate::{
 /// * `Ordering::Less` if the first field is less than the second field.
 /// * `Ordering::Greater` if the first field is greater than the second field.
 /// * `Ordering::Equal` if the fields are equal.
-///3
 fn cmp_whole_field(
     m_type: usize,
     pr_type: usize,
@@ -160,21 +159,10 @@ pub fn cmp_rec_rec_with_match(
             }
 
             if rec2_f_len <= cur_bytes || rec1_f_len <= cur_bytes {
-                cur_field += 1;
-                cur_bytes = 0;
-
-                // We have matched everything till now, but rec1 has more fields.
-                if cur_field < rec1_n_fields && cur_field > rec2_n_fields {
-                    return Ordering::Greater;
-                } else if cur_field > rec1_n_fields
-                    && cur_field < rec2_n_fields
-                {
-                    return Ordering::Greater;
-                } else if cur_field == rec1_n_fields
-                    && cur_field == rec2_n_fields
-                {
-                    return Ordering::Equal;
-                }
+                // Both fields are exhausted and equal: move on to the next
+                // field (`goto next_field` in the original). The outer loop
+                // reloads the field lengths/type and re-checks the bounds.
+                break;
             }
 
             let rec1_byte =
@@ -190,9 +178,16 @@ pub fn cmp_rec_rec_with_match(
                 cur_bytes += 1;
             }
         }
+
+        cur_field += 1;
+        cur_bytes = 0;
     }
 
-    Ordering::Less
+    // We ran out of fields in at least one record: the records are equal up
+    // to the common fields. As in the original cmp_rec_rec_with_match, only
+    // the common first fields are compared, so a record having more fields
+    // does not by itself make it greater.
+    Ordering::Equal
 }
 
 /// Compare two physical records.

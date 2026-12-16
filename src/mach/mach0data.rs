@@ -10,7 +10,7 @@ use crate::ut::ut0dbg::ut_ad;
 ///
 /// Store 1 byte (no endianness issue).
 pub fn mach_write_to_1(buf: &mut [u8], val: u8) {
-    ut_ad!(buf.len() >= 1);
+    ut_ad!(!buf.is_empty());
     buf[0] = val;
 }
 
@@ -49,7 +49,7 @@ pub fn mach_write_to_8(buf: &mut [u8], val: u64) {
 
 /// Read 1 byte (no endianness issue).
 pub fn mach_read_from_1(buf: &[u8]) -> u8 {
-    ut_ad!(buf.len() >= 1);
+    ut_ad!(!buf.is_empty());
     buf[0]
 }
 
@@ -113,7 +113,7 @@ pub fn mach_write_compressed(buf: &mut [u8], v: u32) -> usize {
     }
     // 4-byte (28-bit)
     if v < 0x10000000 {
-        mach_write_to_4(&mut buf[0..4], (v | 0xE0000000) as u32);
+        mach_write_to_4(&mut buf[0..4], v | 0xE0000000);
         return 4;
     }
     // extended 2-byte
@@ -129,7 +129,7 @@ pub fn mach_write_compressed(buf: &mut [u8], v: u32) -> usize {
     }
     // extended 4-byte
     if v >= 0xFF00_0000 {
-        mach_write_to_4(&mut buf[0..4], ((v & 0xFFFFFF) | 0xFE000000) as u32);
+        mach_write_to_4(&mut buf[0..4], (v & 0xFFFFFF) | 0xFE000000);
         return 4;
     }
     // 5-byte fully expanded
@@ -162,7 +162,7 @@ pub fn mach_uint64_write_compressed(buf: &mut [u8], v: u64) -> usize {
 /// Returns `Some((value, new_ptr_index))` on success, or `None` if incomplete.
 /// Parse exactly the same format, returning the decoded value + #bytes consumed.
 pub fn mach_parse_compressed(buf: &[u8]) -> Option<(u32, usize)> {
-    let first = *buf.get(0)?;
+    let first = *buf.first()?;
     // 1-byte
     if first < 0x80 {
         return Some((first as u32, 1));

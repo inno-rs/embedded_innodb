@@ -935,7 +935,7 @@ mod tests {
             let trx = Arc::new(Trx::new(TrxId(1)));
             // Not waiting for lock.
             let lock = lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -957,7 +957,7 @@ mod tests {
             let trx = Arc::new(Trx::new(TrxId(1)));
             // Waiting lock.
             let lock = lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC | LOCK_WAIT,
@@ -993,7 +993,7 @@ mod tests {
 
         // trx_a has lock for rec_x, but waiting for rec_y
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockIS, lock_type: LOCK_REC },
             rec_x_heap_no,
             n_bits,
@@ -1002,7 +1002,7 @@ mod tests {
         );
 
         let wait_for = lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockIS,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1015,7 +1015,7 @@ mod tests {
 
         // trx_b has rec_y, but waiting for rec_x
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockIS, lock_type: LOCK_REC },
             rec_y_heap_no,
             n_bits,
@@ -1024,7 +1024,7 @@ mod tests {
         );
 
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockIS,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1058,7 +1058,7 @@ mod tests {
 
         // trx_a has lock for rec_x, but waiting for rec_y
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_x_heap_no,
             n_bits,
@@ -1067,7 +1067,7 @@ mod tests {
         );
 
         let wait_for = lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockX,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1080,7 +1080,7 @@ mod tests {
 
         // trx_b has rec_y, but waiting for rec_x
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_y_heap_no,
             n_bits,
@@ -1089,7 +1089,7 @@ mod tests {
         );
 
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockX,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1119,7 +1119,7 @@ mod tests {
         // Add 100 rec_locks
         for i in 0..limit {
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1157,7 +1157,7 @@ mod tests {
         // Add 100 rec_locks
         for i in 0..limit {
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1195,7 +1195,7 @@ mod tests {
         // Add 100 rec_locks
         for i in 0..limit {
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1233,7 +1233,7 @@ mod tests {
         // Add 50 rec_locks
         for _ in 0..limit / 2 {
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1318,7 +1318,7 @@ mod tests {
 
         // Add an S lock from trx1
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
             rec_heap_no,
             n_bits,
@@ -1362,7 +1362,7 @@ mod tests {
 
         // Add an X lock from trx1
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_heap_no,
             n_bits,
@@ -1405,7 +1405,7 @@ mod tests {
 
         // Add an X lock from trx
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_heap_no,
             n_bits,
@@ -1450,7 +1450,7 @@ mod tests {
 
         // Add an X lock from trx1 on a different heap number
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             different_heap_no,
             n_bits,
@@ -1515,7 +1515,7 @@ mod tests {
 
         // Add an S lock from trx1 on a different heap number
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
             different_heap_no,
             n_bits,
@@ -1551,7 +1551,7 @@ mod tests {
 
         // Add an X lock from trx1
         let lock = lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_heap_no,
             n_bits,
@@ -1586,7 +1586,7 @@ mod tests {
 
         // Add an X lock from trx
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             rec_heap_no,
             n_bits,
@@ -1655,7 +1655,7 @@ mod tests {
 
             // Create a lock for this record
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1667,8 +1667,7 @@ mod tests {
             );
 
             // Verify that the lock was created
-            let (lock, _) =
-                lock_sys.get_next_rec_lock(page_id.clone(), i, heap_no);
+            let (lock, _) = lock_sys.get_next_rec_lock(page_id, i, heap_no);
             assert!(lock.is_some());
             assert!(lock.unwrap().borrow().rec_is_nth_bit_set(heap_no));
         }
@@ -1676,7 +1675,7 @@ mod tests {
         // Create a waiting lock for one of the records
         let waiting_heap_no = user_records[2].rec_get_heap_no();
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockS,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1699,7 +1698,7 @@ mod tests {
 
         // Check that the waiting lock was reset
         let (locks, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, waiting_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, waiting_heap_no);
         assert!(locks.is_some());
         let lock = locks.unwrap();
         assert!(!lock.borrow().is_waiting());
@@ -1740,7 +1739,7 @@ mod tests {
         );
 
         // Verify that there are still no locks for the page
-        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id.clone(), 0, 0);
+        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id, 0, 0);
         assert!(no_locks.is_none());
     }
 
@@ -1774,7 +1773,7 @@ mod tests {
         let different_heap_no = 99; // Assuming this is different from any record's heap_no
 
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             different_heap_no,
             n_bits,
@@ -1784,7 +1783,7 @@ mod tests {
 
         // Verify that the lock was created
         let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, different_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
         assert!(lock.is_some());
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
 
@@ -1813,7 +1812,7 @@ mod tests {
 
         // Verify that the lock still exists and its bit is still set
         let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, different_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
         assert!(lock.is_some());
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
     }
@@ -1855,7 +1854,7 @@ mod tests {
 
             // Create a lock for this record
             lock_sys.rec_create_low(
-                page_id.clone(),
+                page_id,
                 LockModeType {
                     lock_mode: LockMode::LockX,
                     lock_type: LOCK_REC,
@@ -1867,8 +1866,7 @@ mod tests {
             );
 
             // Verify that the lock was created
-            let (lock, _) =
-                lock_sys.get_next_rec_lock(page_id.clone(), i, heap_no);
+            let (lock, _) = lock_sys.get_next_rec_lock(page_id, i, heap_no);
             assert!(lock.is_some());
             assert!(lock.unwrap().borrow().rec_is_nth_bit_set(heap_no));
         }
@@ -1876,7 +1874,7 @@ mod tests {
         // Create a waiting lock for one of the records
         let waiting_heap_no = user_records[2].rec_get_heap_no();
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockS,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -1899,7 +1897,7 @@ mod tests {
 
         // Check that the waiting lock was reset
         let (locks, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, waiting_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, waiting_heap_no);
         assert!(locks.is_some());
         let lock = locks.unwrap();
         assert!(!lock.borrow().is_waiting());
@@ -1940,7 +1938,7 @@ mod tests {
         );
 
         // Verify that there are still no locks for the page
-        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id.clone(), 0, 0);
+        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id, 0, 0);
         assert!(no_locks.is_none());
     }
 
@@ -1974,7 +1972,7 @@ mod tests {
         let different_heap_no = 99; // Assuming this is different from any record's heap_no
 
         lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             different_heap_no,
             n_bits,
@@ -1984,7 +1982,7 @@ mod tests {
 
         // Verify that the lock was created
         let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, different_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
         assert!(lock.is_some());
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
 
@@ -2002,7 +2000,7 @@ mod tests {
 
         // Verify that the lock still exists and its bit is still set
         let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id.clone(), 0, different_heap_no);
+            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
         assert!(lock.is_some());
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
     }
@@ -2048,7 +2046,7 @@ mod tests {
         // Add a lock to the source record
         let n_bits = 100;
         lock_sys.rec_create_low(
-            donor_page_id.clone(),
+            donor_page_id,
             LockModeType {
                 lock_mode: LockMode::LockX,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -2060,11 +2058,8 @@ mod tests {
         );
 
         // Verify that the waiting lock was created
-        let (waiting_lock, _) = lock_sys.get_next_rec_lock(
-            donor_page_id.clone(),
-            0,
-            donor_heap_no,
-        );
+        let (waiting_lock, _) =
+            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
 
         assert!(waiting_lock.is_some());
         assert!(waiting_lock.unwrap().borrow().is_waiting());
@@ -2078,11 +2073,8 @@ mod tests {
         );
 
         // Verify that the locks on the donor record do not exist
-        let (lock, _) = lock_sys.get_next_rec_lock(
-            donor_page_id.clone(),
-            0,
-            donor_heap_no,
-        );
+        let (lock, _) =
+            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
         assert!(lock.is_none());
 
         // todo: Uncomment this
@@ -2131,11 +2123,8 @@ mod tests {
         let receiver_heap_no = receiver_user_records[1].rec_get_heap_no(); // Use the second record
 
         // Verify that there are no locks for the donor record
-        let (lock, _) = lock_sys.get_next_rec_lock(
-            donor_page_id.clone(),
-            0,
-            donor_heap_no,
-        );
+        let (lock, _) =
+            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
         assert!(lock.is_none());
 
         // This should not cause any errors even though there are no locks
@@ -2143,11 +2132,8 @@ mod tests {
         // Instead, we're just verifying that there are no locks before and after
 
         // Verify again that there are no locks for the donor record
-        let (lock, _) = lock_sys.get_next_rec_lock(
-            donor_page_id.clone(),
-            0,
-            donor_heap_no,
-        );
+        let (lock, _) =
+            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
         assert!(lock.is_none());
     }
 
@@ -2163,7 +2149,7 @@ mod tests {
 
         // Create a waiting lock
         let lock = lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockX,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -2208,7 +2194,7 @@ mod tests {
 
         // Create a waiting record lock
         let lock = lock_sys.rec_create_low(
-            page_id.clone(),
+            page_id,
             LockModeType {
                 lock_mode: LockMode::LockX,
                 lock_type: LOCK_REC | LOCK_WAIT,
@@ -2660,7 +2646,7 @@ mod tests {
         for rec in user_records.iter().skip(2) {
             let ret = lock_sys.rec_insert_check_and_lock(
                 0,
-                rec.clone(),
+                *rec,
                 buf_block.clone(),
                 index.clone(),
                 trx1.clone(),
@@ -2684,7 +2670,7 @@ mod tests {
         for rec in user_records.iter().skip(2) {
             let ret = lock_sys.rec_insert_check_and_lock(
                 0,
-                rec.clone(),
+                *rec,
                 buf_block.clone(),
                 index.clone(),
                 trx2.clone(),
@@ -2695,7 +2681,7 @@ mod tests {
         }
 
         // Get a X lock on the first rec and then try again
-        let rec = user_records[0].clone();
+        let rec = user_records[0];
         let heap_no = user_records[1].rec_get_heap_no();
         let ret = lock_sys.rec_enqueue_waiting(
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
@@ -2709,7 +2695,7 @@ mod tests {
         // Not trx2 should fail to insert
         let ret = lock_sys.rec_insert_check_and_lock(
             0,
-            rec.clone(),
+            rec,
             buf_block.clone(),
             index.clone(),
             trx2.clone(),

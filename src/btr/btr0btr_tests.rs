@@ -61,6 +61,9 @@ mod tests {
     }
 
     #[fixture]
+    // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+    // Send/Sync; revisit when the buf layer is rewritten.
+    #[allow(clippy::arc_with_non_send_sync)]
     fn fixture(btree_fill_factor: usize) -> BTreeFixture {
         let runtime = create_runtime(1);
         let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));

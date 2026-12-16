@@ -17,6 +17,8 @@ mod tests {
     struct DblWrBufferFixture {
         fil: Arc<Mutex<Fil>>,
         dblwr_buf: DoubleWriteBuffer,
+        /// Per-test directory holding the system tablespace file.
+        data_dir: tempfile::TempDir,
     }
 
     #[fixture]
@@ -38,6 +40,7 @@ mod tests {
     fn dblwr_buf_fix(fil: Arc<Mutex<Fil>>) -> DblWrBufferFixture {
         let block = Box::new(WriteBuffer([0u8; DOUBLE_WRITE_BUFFER_SIZE]));
         DblWrBufferFixture {
+            data_dir: tempfile::tempdir().expect("failed to create temp dir"),
             fil: fil.clone(),
             dblwr_buf: DoubleWriteBuffer::new(
                 block,
@@ -77,7 +80,8 @@ mod tests {
         assert!(result.is_ok());
 
         // create the SystemTableSpace file.
-        let system_table_space = fil_space_create(&fil);
+        let system_table_space =
+            fil_space_create(&fil, &dblwr_buf_fix.data_dir);
         assert!(system_table_space);
 
         let flush_result = dblwr_buf.flush();
@@ -126,7 +130,8 @@ mod tests {
             pages.push(data);
         }
 
-        let system_table_space = fil_space_create(&fil);
+        let system_table_space =
+            fil_space_create(&fil, &dblwr_buf_fix.data_dir);
         assert!(system_table_space);
 
         let flush_result = dblwr_buf.flush();
@@ -155,12 +160,17 @@ mod tests {
         }
     }
 
-    fn fil_space_create(fil: &Arc<Mutex<Fil>>) -> bool {
-        // create the SystemTableSpace file.
+    fn fil_space_create(
+        fil: &Arc<Mutex<Fil>>,
+        data_dir: &tempfile::TempDir,
+    ) -> bool {
+        // create the SystemTableSpace file in the per-test directory.
         let space_id = 0;
+        let path = data_dir.path().join("test");
+        let path = path.to_str().unwrap();
         let mut fil = fil.lock().unwrap();
         if !fil.space_create(
-            &"test".to_string(),
+            &path.to_string(),
             space_id,
             0,
             FilType::FilTablespace,
@@ -168,7 +178,7 @@ mod tests {
             return false;
         }
 
-        if !fil.node_create("test", 10, space_id, false) {
+        if !fil.node_create(path, 10, space_id, false) {
             return false;
         }
 

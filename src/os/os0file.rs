@@ -133,6 +133,8 @@ pub enum IOResult {
 }
 
 /// Specifies the mode for creating or opening a file.
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum CreateMode {
     /// Open an existing file. If the file doesn't exist, create it.
     OsFileOpen,
@@ -176,10 +178,7 @@ pub fn os_file_create(name: &str, create_mode: CreateMode) -> Option<OsFile> {
                 .read(true)
                 .custom_flags(libc::O_DSYNC)
                 .open(name);
-            match Runtime::new().unwrap().block_on(fil_fut) {
-                Ok(file) => Some(file),
-                Err(_) => None,
-            }
+            Runtime::new().unwrap().block_on(fil_fut).ok()
         }
         _ => None,
     }
@@ -341,7 +340,7 @@ pub async fn os_file_set_size_async(
         .await
         .map_err(|e| format!("Failed to get metadata: {}", e))?
         .len();
-    let new_len = size as u64;
+    let new_len = size;
 
     if new_len > current_len {
         // Seek to the current end of the file.

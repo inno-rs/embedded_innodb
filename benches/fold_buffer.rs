@@ -27,7 +27,7 @@ fn fold_buffer(c: &mut Criterion) {
         b.iter(|| {
             for input in input_strings.iter() {
                 let fold = ut_fold_string(input.as_bytes());
-                black_box(input);
+                black_box(fold);
             }
         })
     });

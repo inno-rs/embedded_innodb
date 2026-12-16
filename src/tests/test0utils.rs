@@ -32,6 +32,7 @@ use crate::{
         page0page::{Page, PageDebug},
     },
     rem::rem0rec::Record,
+    srv::srv0srv::Config,
     sync::sync0rw::ReadWriteLatch,
     ut::{
         ut0dbg::{ut_a, ut_ad},
@@ -153,6 +154,9 @@ pub fn create_records_in_page(
 /// # Returns
 ///
 /// An `OwningPage` instance containing the newly created page and its memory.
+// TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+// Send/Sync; revisit when the buf layer is rewritten.
+#[allow(clippy::arc_with_non_send_sync)]
 pub fn create_raw_page() -> OwningPage {
     // 1) allocate frame
     let layout =
@@ -213,7 +217,7 @@ pub fn create_dtuples(n: usize, fields: Vec<FieldType>) -> Vec<DTuple> {
     (0..n)
         .map(|_| -> DTuple {
             let dfields: Vec<DField> =
-                fields.iter().map(|f| create_dfield(f)).collect();
+                fields.iter().map(create_dfield).collect();
 
             DTupleBuilder::default()
                 .info_bits(0)
@@ -257,7 +261,7 @@ pub fn create_dtuples_from_input_data_chunk<const N: usize>(
         }
     }
 
-    input_data.iter().map(|input| create_dtuple(input)).collect()
+    input_data.iter().map(create_dtuple).collect()
 }
 
 /// Creates a data tuple from an array of field types for testing purposes.
@@ -272,8 +276,7 @@ pub fn create_dtuples_from_input_data_chunk<const N: usize>(
 /// # Returns
 /// * A new DTuple containing the specified fields
 pub fn create_dtuple<const N: usize>(fields: &[FieldType; N]) -> DTuple {
-    let dfields: Vec<DField> =
-        fields.iter().map(|f| create_dfield(f)).collect();
+    let dfields: Vec<DField> = fields.iter().map(create_dfield).collect();
 
     DTupleBuilder::default()
         .info_bits(0)
@@ -331,7 +334,7 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
                 })
                 .unwrap_or(vec![]);
 
-            let len = if data.len() == 0 { UNIV_SQL_NULL } else { data.len() };
+            let len = if data.is_empty() { UNIV_SQL_NULL } else { data.len() };
             let mut typ = DTYPE_INT.clone();
             if len != UNIV_SQL_NULL {
                 typ.pr_type |= DATA_NOT_NULL;
@@ -345,8 +348,7 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
                 .unwrap()
         }
         FieldType::UnsignedInt(ui) => {
-            let data = ui
-                .clone()
+            let data = (*ui)
                 .map(|a| a.to_le_bytes().to_vec())
                 .unwrap_or(vec![1, 0, 0, 0, 0, 0, 0, 0]);
             let len = data.len();
@@ -389,8 +391,7 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
         FieldType::String(s) => {
             let data = s
                 .clone()
-                .or(Some("hello varchar".to_string()))
-                .unwrap()
+                .unwrap_or("hello varchar".to_string())
                 .as_bytes()
                 .to_vec();
             let len = data.len();
@@ -441,7 +442,7 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
         FieldType::FloatNullable(f) => {
             let data = f.map(|a| a.to_le_bytes().to_vec()).unwrap_or(vec![]);
 
-            let len = if data.len() == 0 { UNIV_SQL_NULL } else { data.len() };
+            let len = if data.is_empty() { UNIV_SQL_NULL } else { data.len() };
             let mut typ = DTYPE_FLOAT.clone();
             if len != UNIV_SQL_NULL {
                 typ.pr_type |= DATA_NOT_NULL;
@@ -474,9 +475,9 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
         FieldType::DoubleNullable(d) => {
             let data = d.map(|a| a.to_le_bytes().to_vec()).unwrap_or(vec![]);
 
-            let len = if data.len() == 0 { UNIV_SQL_NULL } else { data.len() };
+            let len = if data.is_empty() { UNIV_SQL_NULL } else { data.len() };
             let mut typ = DTYPE_DOUBLE.clone();
-            if data.len() != 0 {
+            if !data.is_empty() {
                 typ.pr_type |= DATA_NOT_NULL;
             }
 
@@ -734,4 +735,22 @@ pub fn make_block_fragmented(
             break;
         }
     }
+}
+
+/// Creates a fresh, per-test temporary directory and a server `Config`
+/// whose `data_home` and `log_dir` point into it, so tests that create
+/// files never collide with each other (or with other `cargo test` runs).
+///
+/// The directory is removed when the returned `TempDir` is dropped, so
+/// keep it alive for as long as files in it are used.
+pub fn temp_data_home() -> (tempfile::TempDir, Arc<Config>) {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    // `Fil::make_ibd_filename` concatenates data_home and the file name.
+    let home = format!("{}/", dir.path().display());
+    let config = Config {
+        data_home: home.clone(),
+        log_dir: home,
+        ..Default::default()
+    };
+    (dir, Arc::new(config))
 }

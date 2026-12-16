@@ -28,11 +28,11 @@ use crate::{
     ut_panic,
 };
 
-/// Search modes for positioning a page cursor.
-///
-/// These constants define how the cursor should be positioned when the exact search key
-/// is not found on a page. They are used in various search operations to determine
-/// the cursor position relative to the search key.
+// Search modes for positioning a page cursor.
+//
+// These constants define how the cursor should be positioned when the exact search key
+// is not found on a page. They are used in various search operations to determine
+// the cursor position relative to the search key.
 
 /// Unsupported search mode.
 pub const PAGE_CUR_UNSUPP: usize = IbCurrUnSupp as usize;
@@ -60,6 +60,7 @@ pub const PAGE_CUR_LE: usize = IbCurLe as usize;
 /// A struct
 /// specifying the number of fields and bytes
 /// already currently matched to help avoid redundant comparisons.
+#[derive(Default)]
 pub struct MatchCache {
     /// Already matched fields in the upper limit record.
     pub iup_matched_fields: usize,
@@ -69,17 +70,6 @@ pub struct MatchCache {
     pub ilow_matched_fields: usize,
     /// Already matched bytes in the field not yet completely matched.
     pub ilow_matched_bytes: usize,
-}
-
-impl Default for MatchCache {
-    fn default() -> Self {
-        MatchCache {
-            iup_matched_fields: 0,
-            iup_matched_bytes: 0,
-            ilow_matched_fields: 0,
-            ilow_matched_bytes: 0,
-        }
-    }
 }
 
 /// A cursor structure for navigating through records in a page.
@@ -119,7 +109,7 @@ impl PageCur {
     ///
     /// * Page
     pub fn page_cur_get_page(&self) -> Page {
-        self.page.clone()
+        self.page
     }
 
     /// Gets the record to which the cursor points.
@@ -128,7 +118,7 @@ impl PageCur {
     ///
     /// * The record to which the cursor points.
     pub fn page_cur_get_rec(&self) -> Record {
-        self.rec.clone()
+        self.rec
     }
 
     /// Gets the buffer block associated with the cursor.
@@ -343,7 +333,7 @@ impl PageCur {
     /// # Returns
     ///
     /// * `Option<Record>`: The newly created record if enough space is available on the page.
-    /// None, otherwise.
+    ///   None, otherwise.
     ///
     /// # Note
     ///
@@ -367,8 +357,7 @@ impl PageCur {
         /* 2. Find a suitable space from page memory management. */
         let mut insert_rec_opt: Option<Record> = None;
 
-        let free_list =
-            self.page.page_header_get_page_free().and_then(|_| return None);
+        let free_list = self.page.page_header_get_page_free().and(None);
 
         match free_list {
             Some(head) => {

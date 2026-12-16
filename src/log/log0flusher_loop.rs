@@ -145,7 +145,7 @@ impl LogFlusherLoop {
                             .unwrap()
                             .notify(PoisonPillReceived);
                         self.loop_stop.store(true, Ordering::Relaxed);
-                        return Lsn::MIN;
+                        Lsn::MIN
                     }
                 })
                 .max();
@@ -247,14 +247,14 @@ mod tests {
             flusher_loop.start_loop().await
         });
 
-        assert_eq!(log_sys.lock().unwrap().get_lsn(), LOG_START_LSN as u64);
+        assert_eq!(log_sys.lock().unwrap().get_lsn(), LOG_START_LSN);
         let data = b"hello world!".to_vec();
         let result = {
             log_sys.lock().unwrap().reserve_and_write_fast(data.as_slice())
         };
         assert!(result.is_ok());
         let write_result = result.unwrap();
-        assert_eq!(write_result.start_lsn, LOG_START_LSN as u64);
+        assert_eq!(write_result.start_lsn, LOG_START_LSN);
         assert_eq!(write_result.end_lsn, data.len() as Lsn + LOG_START_LSN);
 
         // Send the message to flush
@@ -273,6 +273,6 @@ mod tests {
             notifier.lock().unwrap().last_written_lsn,
             data.len() as Lsn
         );
-        assert_eq!(notifier.lock().unwrap().poison_pill, true);
+        assert!(notifier.lock().unwrap().poison_pill);
     }
 }

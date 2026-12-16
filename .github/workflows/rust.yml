@@ -8,37 +8,59 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
+# The toolchain version must match rust-toolchain.toml.
 jobs:
-  build:
+  fmt:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
+    - uses: dtolnay/rust-toolchain@1.89.0
       with:
-        toolchain: 1.88
-        override: true
+        components: rustfmt
+    - name: Check formatting
+      run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Clippy
+      run: cargo clippy --all-targets
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
     - name: Build
       run: cargo build
+    # Tests run in parallel (the default) on purpose, to catch
+    # memory-safety and shared-state bugs that only show up concurrently.
     - name: Run tests
-      run: RUST_BACKTRACE=1 cargo test -- --test-threads=1
+      run: cargo test
 
   coverage:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: 1.88
-        override: true
+    - uses: dtolnay/rust-toolchain@1.89.0
+    # Prebuilt binary: building tarpaulin from source (latest) fails on the
+    # pinned toolchain, and a binary does not depend on our toolchain.
     - name: Install cargo-tarpaulin
-      uses: actions-rs/install@v0.1
+      uses: taiki-e/install-action@v2
       with:
-        crate: cargo-tarpaulin
-        version: latest
-        use-tool-cache: true
+        tool: cargo-tarpaulin
     - name: Generate code coverage
       run: cargo tarpaulin --verbose --workspace --timeout 120 --out Xml
     - name: Upload coverage to Codecov
@@ -46,5 +68,5 @@ jobs:
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         slug: RahulKushwaha/embedded_innodb
-        file: ./cobertura.xml
+        files: ./cobertura.xml
         fail_ci_if_error: true

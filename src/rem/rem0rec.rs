@@ -11,7 +11,10 @@ use crate::{
     },
     page::page0page::Page,
     rem::rem0types::REC_MAX_N_FIELDS,
-    ut::{ut0dbg::ut_ad, ut0math::ut_align_down},
+    ut::{
+        ut0dbg::{ut_a, ut_ad},
+        ut0math::ut_align_down,
+    },
     ut_panic,
 };
 
@@ -67,7 +70,6 @@ pub const REC_1BYTE_OFFS_LIMIT: usize = 0x7F;
 /// Read the table upwards.
 ///
 /// [ info_bits (4) | n_owned (4) | heap_no (13) | n_fields (10) | short_flag (1) | next_rec_ptr (16) ]
-
 pub const REC_NEXT: usize = 2;
 pub const REC_NEXT_MASK: usize = 0xFFFF;
 pub const REC_NEXT_SHIFT: usize = 0;
@@ -99,8 +101,14 @@ pub const REC_2BYTE_SQL_NULL_MASK: usize = 0x8000;
 /// Bit to specify that the column is stored externally.
 /// 1 byte format (aka REC_SHORT) does not support external fields.
 /// We have to use 2 byte format if we want to store fields externally.
+/// This is a flag bit in the 2-byte field end info (REC_2BYTE_EXTERN_MASK in
+/// the original InnoDB); it must be tested with `& REC_OFFS_EXTERNAL != 0`.
 pub const REC_OFFS_EXTERNAL: u16 = 0x4000;
 pub const REC_OFFS_EXTERNAL_MASK: u16 = 0x3FFF;
+
+/// Both flag bits that can be ORed into a 2-byte field end info.
+const REC_2BYTE_FLAGS_MASK: usize =
+    REC_2BYTE_SQL_NULL_MASK | REC_OFFS_EXTERNAL as usize;
 
 /// Record data enum.
 #[derive(Debug)]
@@ -172,11 +180,13 @@ impl OrphanRecord {
     ///
     /// A Record instance pointing to the record data within the backing memory.
     pub fn get_record(&mut self) -> Record {
-        unsafe {
-            Record::new(
-                self.data.as_mut_ptr().add(REC_N_EXTRA_BYTES + self.n_fields),
-            )
-        }
+        // Reserve room for the 2-byte offset format (2 bytes per field): the
+        // format is only chosen later, in rec_convert_dtuple_to_rec, and
+        // reserving only `n_fields` bytes made 2-byte records write their
+        // field offsets before the start of `data`.
+        let origin = REC_N_EXTRA_BYTES + 2 * self.n_fields;
+        ut_a!(origin <= self.data.len());
+        unsafe { Record::new(self.data.as_mut_ptr().add(origin)) }
     }
 }
 
@@ -428,9 +438,7 @@ impl Record {
 
             for i in 0..n_fields {
                 let field = dtuple.dtuple_get_nth_field(i);
-                let ored_offset: usize;
-
-                match field.dfield_is_null() {
+                let ored_offset = match field.dfield_is_null() {
                     true => {
                         let dtype = field.dfield_get_type();
                         let length = dtype.dtype_get_sql_null_size();
@@ -445,7 +453,7 @@ impl Record {
 
                         end_offset += length;
 
-                        ored_offset = end_offset | REC_1BYTE_SQL_NULL_MASK;
+                        end_offset | REC_1BYTE_SQL_NULL_MASK
                     }
                     false => {
                         /* If the data is not an SQL nullptr, store it. */
@@ -457,9 +465,9 @@ impl Record {
                         }
 
                         end_offset += length;
-                        ored_offset = end_offset;
+                        end_offset
                     }
-                }
+                };
 
                 self.rec_1_set_field_end_info(i, ored_offset);
                 ut_ad!(ret.rec_1_get_field_end_info(i) == ored_offset)
@@ -469,9 +477,7 @@ impl Record {
 
             for i in 0..n_fields {
                 let field = dtuple.dtuple_get_nth_field(i);
-                let ored_offset: usize;
-
-                match field.dfield_is_null() {
+                let ored_offset = match field.dfield_is_null() {
                     true => {
                         let dtype = field.dfield_get_type();
                         let length = dtype.dtype_get_sql_null_size();
@@ -486,7 +492,7 @@ impl Record {
 
                         end_offset += length;
 
-                        ored_offset = end_offset | REC_2BYTE_SQL_NULL_MASK;
+                        end_offset | REC_2BYTE_SQL_NULL_MASK
                     }
                     false => {
                         /* If the data is not an SQL nullptr, store it. */
@@ -498,9 +504,13 @@ impl Record {
                         }
 
                         end_offset += length;
-                        ored_offset = end_offset;
+                        if field.dfield_is_ext() {
+                            end_offset | REC_OFFS_EXTERNAL as usize
+                        } else {
+                            end_offset
+                        }
                     }
-                }
+                };
 
                 self.rec_2_set_field_end_info(i, ored_offset);
                 ut_ad!(ret.rec_2_get_field_end_info(i) == ored_offset)
@@ -794,7 +804,7 @@ impl Record {
             return 0;
         }
 
-        self.rec_2_get_prev_field_end_info(field_no) & !REC_2BYTE_SQL_NULL_MASK
+        self.rec_2_get_prev_field_end_info(field_no) & !REC_2BYTE_FLAGS_MASK
     }
 
     /// Returns the offset of the nth field end if the record is stored in a 1-byte format.
@@ -851,6 +861,7 @@ impl Record {
             return (offset, UNIV_SQL_NULL);
         }
 
+        let next_offset = next_offset & !REC_2BYTE_FLAGS_MASK;
         (offset, next_offset - offset)
     }
 
@@ -977,14 +988,9 @@ impl Record {
                     (end_offset_n_field, n_fields)
                 }
                 false => {
-                    let mut end_offset_n_field =
-                        self.rec_2_get_field_end_info(n_fields - 1);
-
-                    if end_offset_n_field & REC_2BYTE_SQL_NULL_MASK
-                        == REC_2BYTE_SQL_NULL_MASK
-                    {
-                        end_offset_n_field &= !REC_2BYTE_SQL_NULL_MASK;
-                    }
+                    let end_offset_n_field = self
+                        .rec_2_get_field_end_info(n_fields - 1)
+                        & !REC_2BYTE_FLAGS_MASK;
 
                     (end_offset_n_field, n_fields * 2)
                 }
@@ -1035,12 +1041,15 @@ impl Record {
     /// True if the nth field is external.
     /// False, otherwise.
     pub fn rec_nth_external(&self, n_field: usize) -> bool {
-        let (offset, _size) = self.rec_get_nth_field_offs(n_field);
+        ut_ad!(n_field < self.rec_get_n_fields());
 
+        // As in rec_2_is_field_extern(): the flag lives in the field *end*
+        // info, and the 1-byte format cannot store external fields.
         if self.rec_get_1byte_offs_flag() {
             false
         } else {
-            offset as u16 & REC_OFFS_EXTERNAL_MASK == REC_OFFS_EXTERNAL
+            self.rec_2_get_field_end_info(n_field) & REC_OFFS_EXTERNAL as usize
+                != 0
         }
     }
 

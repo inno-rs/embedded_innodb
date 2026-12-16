@@ -28,6 +28,8 @@ mod tests {
     struct BufFluFixture {
         buf_flu: BufFlush,
         fil: Arc<Mutex<Fil>>,
+        /// Per-test data_home for tablespaces created by the tests.
+        _data_home: tempfile::TempDir,
     }
 
     impl BufFluFixture {
@@ -39,8 +41,13 @@ mod tests {
 
             let runtime = create_runtime(1);
             let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
-            let fil =
-                Arc::new(Mutex::new(Fil::new(100, os_io.clone(), runtime)));
+            let (data_home, config) = test0utils::temp_data_home();
+            let fil = Arc::new(Mutex::new(Fil::new_with_config(
+                100,
+                os_io.clone(),
+                runtime,
+                config,
+            )));
 
             let block = Box::new(WriteBuffer([0u8; DOUBLE_WRITE_BUFFER_SIZE]));
             let dblwr_buf = Arc::new(Mutex::new(DoubleWriteBuffer::new(
@@ -55,7 +62,7 @@ mod tests {
                 Default::default(),
             )));
             let buf_flu = BufFlush::new(dblwr_buf, fil.clone(), redo_log);
-            Self { buf_flu, fil }
+            Self { buf_flu, fil, _data_home: data_home }
         }
     }
 

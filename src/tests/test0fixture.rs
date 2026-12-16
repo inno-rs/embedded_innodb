@@ -34,6 +34,9 @@ pub struct CommonFixture {
 }
 
 impl CommonFixture {
+    // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+    // Send/Sync; revisit when the buf layer is rewritten.
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new() -> Self {
         let runtime = create_runtime(1);
         let os_io =

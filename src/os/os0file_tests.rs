@@ -9,10 +9,19 @@ mod tests {
         },
     };
 
+    /// Returns a path for `name` inside a fresh per-test temp directory.
+    /// Keep the returned `TempDir` alive while the file is in use.
+    fn temp_file(name: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let path = dir.path().join(name).to_str().unwrap().to_string();
+        (dir, path)
+    }
+
     #[test]
     fn test_os_file_write() {
         // Create a test file
-        let file_name = "test_file.txt";
+        let (_dir, file_name) = temp_file("test_file.txt");
+        let file_name = file_name.as_str();
         let file_creation_result =
             os_file_create(file_name, CreateMode::OsFileOpen);
         assert!(file_creation_result.is_some());
@@ -45,13 +54,14 @@ mod tests {
 
         assert_eq!(read_buffer, data);
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 
     #[test]
     fn test_os_file_get_size() {
         // Create a test file
-        let file_name = "test.txt";
+        let (_dir, file_name) = temp_file("test.txt");
+        let file_name = file_name.as_str();
         let file_creation_result =
             os_file_create(file_name, CreateMode::OsFileOpen);
         assert!(file_creation_result.is_some());
@@ -80,12 +90,12 @@ mod tests {
             "File size should match written data length"
         );
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 
     #[test]
     fn test_os_file_set_size() {
-        let file_name = format!("test_{}", uuid::Uuid::new_v4()).to_string();
+        let (_dir, file_name) = temp_file("test_set_size");
         let file_creation_result =
             os_file_create(&file_name, CreateMode::OsFileOpen);
         assert!(file_creation_result.is_some());
@@ -109,7 +119,8 @@ mod tests {
 
     #[test]
     fn test_os_file_fsync() {
-        let file_name = "test_file_fsync.txt";
+        let (_dir, file_name) = temp_file("test_file_fsync.txt");
+        let file_name = file_name.as_str();
         let file_creation_result =
             os_file_create(file_name, CreateMode::OsFileOpen);
 
@@ -126,6 +137,6 @@ mod tests {
         let result = os_file_fsync(&os_file);
         assert!(result.is_ok());
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 }
