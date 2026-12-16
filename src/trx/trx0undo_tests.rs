@@ -1,18 +1,14 @@
 #[cfg(test)]
 mod tests {
-    use std::alloc::{Layout, alloc_zeroed};
-
     use pretty_assertions::assert_eq;
     use rstest::{fixture, rstest};
 
     use crate::{
-        buf::buf0types::{BufBlock, BufPage, Frame},
-        dict::dict0types::Index,
         fil::fil0types::{FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilPageType},
-        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+        innodb::innodb0types::UNIV_PAGE_SIZE,
         mach::mach0data::{mach_read_from_2, mach_write_to_2},
         mtr::mtr0mtr::Mtr,
-        page::page0page::Page,
+        page::page0types::Page,
         trx::trx0undo::{
             TRX_UNDO_LOG_START, TRX_UNDO_PAGE_FREE, TRX_UNDO_PAGE_HDR_SIZE,
             TRX_UNDO_PAGE_START, TRX_UNDO_PAGE_TYPE, TrxUndo, TrxUndoType,
@@ -24,41 +20,19 @@ mod tests {
     const TRX_UNDO_PAGE_HDR: usize = FSEG_PAGE_DATA;
 
     struct UndoPageFixture {
-        undo_page: UndoPage,
-        frame: Frame,
+        undo_page: UndoPage<Vec<u8>>,
         page_no: u32,
     }
 
     impl UndoPageFixture {
         fn new(page_no: u32) -> Self {
-            let frame = get_raw_block();
-            let buf_page = BufPage::dummy();
-            let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
-            let index = Index::new(PageId { space_id: 0, page_no });
-            let mut page = Page::page_create(&index, &buf_block, None);
-            page.page_set_fil_offset(page_no as usize);
+            let mut page = Page::new_checked(vec![0u8; UNIV_PAGE_SIZE])
+                .expect("page-sized buffer");
+            page.set_page_no(page_no);
             let undo_page = UndoPage::new(page);
 
-            UndoPageFixture { undo_page, frame, page_no }
+            UndoPageFixture { undo_page, page_no }
         }
-    }
-
-    impl Drop for UndoPageFixture {
-        fn drop(&mut self) {
-            free_raw_block(self.frame);
-        }
-    }
-
-    fn get_raw_block() -> Frame {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { alloc_zeroed(layout) }
-    }
-
-    fn free_raw_block(frame: Frame) {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(frame, layout) }
     }
 
     #[fixture]
@@ -73,17 +47,17 @@ mod tests {
 
     #[rstest]
     fn test_trx_undo_page_get_start_same_page(
-        undo_page_fixture: UndoPageFixture,
+        mut undo_page_fixture: UndoPageFixture,
         trx_undo: TrxUndo,
     ) {
         // Setup: Set a start offset in the undo page header
         let expected_start = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE + 10; // Some arbitrary offset after the header
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
         let offset = TRX_UNDO_PAGE_HDR; // Offset to the undo log header
 
         // Write the start offset to the undo log header
         mach_write_to_2(
-            &mut page_frame.0[offset + TRX_UNDO_LOG_START..],
+            &mut undo_page_fixture.undo_page.page_bytes_mut()
+                [offset + TRX_UNDO_LOG_START..],
             expected_start as u16,
         );
 
@@ -120,16 +94,18 @@ mod tests {
 
     #[rstest]
     fn test_trx_undo_page_get_end_same_page_non_zero(
-        undo_page_fixture: UndoPageFixture,
+        mut undo_page_fixture: UndoPageFixture,
         trx_undo: TrxUndo,
     ) {
         // Setup: Set a non-zero end offset in the undo page
         let expected_end = 500; // Some arbitrary offset
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
         let offset = 100; // Offset to check
 
         // Write the end offset to the page at the specified offset
-        mach_write_to_2(&mut page_frame.0[offset..], expected_end as u16);
+        mach_write_to_2(
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[offset..],
+            expected_end as u16,
+        );
 
         // Action: Call the function with the same page number
         let result = trx_undo.trx_undo_page_get_end(
@@ -144,20 +120,25 @@ mod tests {
 
     #[rstest]
     fn test_trx_undo_page_get_end_same_page_zero(
-        undo_page_fixture: UndoPageFixture,
+        mut undo_page_fixture: UndoPageFixture,
         trx_undo: TrxUndo,
     ) {
         // Setup: Set a zero end offset in the undo page
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
         let offset = 100; // Offset to check
         let free_space = 800; // Some arbitrary free space offset
 
         // Write zero to the end offset
-        mach_write_to_2(&mut page_frame.0[offset..], 0);
+        mach_write_to_2(
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[offset..],
+            0,
+        );
 
         // Mock the free space pointer
         let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
-        mach_write_to_2(&mut page_frame.0[free_offset..], free_space as u16);
+        mach_write_to_2(
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
+            free_space as u16,
+        );
 
         // Action: Call the function with the same page number
         let result = trx_undo.trx_undo_page_get_end(
@@ -172,7 +153,7 @@ mod tests {
 
     #[rstest]
     fn test_trx_undo_page_get_end_different_page(
-        undo_page_fixture: UndoPageFixture,
+        mut undo_page_fixture: UndoPageFixture,
         trx_undo: TrxUndo,
     ) {
         // Setup: Use a different page number than the fixture's page number
@@ -182,8 +163,10 @@ mod tests {
 
         // Mock the free space pointer
         let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
-        mach_write_to_2(&mut page_frame.0[free_offset..], free_space as u16);
+        mach_write_to_2(
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
+            free_space as u16,
+        );
 
         // Action: Call the function with a different page number
         let result = trx_undo.trx_undo_page_get_end(
@@ -197,15 +180,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_undo_page_get_first_free(undo_page_fixture: UndoPageFixture) {
+    fn test_undo_page_get_first_free(mut undo_page_fixture: UndoPageFixture) {
         // Setup: Set a specific free space offset in the undo page header
         let expected_free_offset = 500; // Some arbitrary offset
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
         let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
 
         // Write the free space offset to the header
         mach_write_to_2(
-            &mut page_frame.0[free_offset..],
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
             expected_free_offset as u16,
         );
 
@@ -232,14 +214,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_undo_page_get_undo_type(undo_page_fixture: UndoPageFixture) {
+    fn test_undo_page_get_undo_type(mut undo_page_fixture: UndoPageFixture) {
         // Setup: Set the undo type in the page header
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
         let type_offset = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE;
 
         // Test for UndoInsert type
         mach_write_to_2(
-            &mut page_frame.0[type_offset..],
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
             TrxUndoType::UndoInsert as u16,
         );
 
@@ -251,7 +232,7 @@ mod tests {
 
         // Test for UndoUpdate type
         mach_write_to_2(
-            &mut page_frame.0[type_offset..],
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
             TrxUndoType::UndoUpdate as u16,
         );
 
@@ -262,7 +243,10 @@ mod tests {
         assert_eq!(result, TrxUndoType::UndoUpdate);
 
         // Test for unknown type
-        mach_write_to_2(&mut page_frame.0[type_offset..], 999); // Some invalid value
+        mach_write_to_2(
+            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
+            999,
+        ); // Some invalid value
 
         // Action: Get the undo type again
         let result = undo_page_fixture.undo_page.page_get_undo_type();
@@ -282,17 +266,18 @@ mod tests {
             .trx_undo_page_init(TrxUndoType::UndoInsert, &mut mtr);
 
         // Verify: Check that the page was initialized correctly
-        let page_frame = undo_page_fixture.undo_page.page_to_frame();
 
         // 1. Check the undo page type
         let type_val = mach_read_from_2(
-            &page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
+            &undo_page_fixture.undo_page.page_bytes_mut()
+                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
         );
         assert_eq!(type_val, TrxUndoType::UndoInsert as u16);
 
         // 2. Check the start pointer
         let start_val = mach_read_from_2(
-            &page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START..],
+            &undo_page_fixture.undo_page.page_bytes_mut()
+                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START..],
         );
         assert_eq!(
             start_val as usize,
@@ -301,7 +286,8 @@ mod tests {
 
         // 3. Check the free pointer
         let free_val = mach_read_from_2(
-            &page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
+            &undo_page_fixture.undo_page.page_bytes_mut()
+                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
         );
         assert_eq!(
             free_val as usize,
@@ -309,7 +295,9 @@ mod tests {
         );
 
         // 4. Check the page type
-        let page_type = mach_read_from_2(&page_frame.0[FIL_PAGE_TYPE..]);
+        let page_type = mach_read_from_2(
+            &undo_page_fixture.undo_page.page_bytes_mut()[FIL_PAGE_TYPE..],
+        );
         assert_eq!(page_type, FilPageType::UndoLog as u16);
 
         // 5. Repeat with UndoUpdate type
@@ -319,10 +307,9 @@ mod tests {
         undo_page_fixture2
             .undo_page
             .trx_undo_page_init(TrxUndoType::UndoUpdate, &mut mtr2);
-
-        let page_frame2 = undo_page_fixture2.undo_page.page_to_frame();
         let type_val2 = mach_read_from_2(
-            &page_frame2.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
+            &undo_page_fixture2.undo_page.page_bytes_mut()
+                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
         );
         assert_eq!(type_val2, TrxUndoType::UndoUpdate as u16);
     }

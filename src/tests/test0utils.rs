@@ -17,7 +17,6 @@ use crate::{
         DTupleBuilder, DType,
     },
     dict::dict0types::{Column, Field, Index},
-    fil::fil0types::FIL_PAGE_DATA,
     innodb::innodb0types::{
         PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -183,19 +182,9 @@ pub fn create_raw_page() -> OwningPage {
     OwningPage { page_mem: mem, page, buf_block }
 }
 
-/// Create an fseg inode page.
-/// todo: Don't use OwningPage as it has index, and other data.
-///
-/// # Returns
-///
-/// `OwningPage` page object.
-pub fn create_fseg_inode_page() -> OwningPage {
-    let owning_page = create_raw_page();
-    let page_frame = owning_page.page.to_page_frame();
-
-    page_frame.0[FIL_PAGE_DATA..].fill(0);
-
-    owning_page
+/// Create a zeroed page buffer for an fseg inode page.
+pub fn create_fseg_inode_page() -> Vec<u8> {
+    vec![0u8; UNIV_PAGE_SIZE]
 }
 
 /// Creates a specified number of data tuples for testing purposes.

@@ -1,11 +1,8 @@
 use crate::{
-    innodb::innodb0types::{PageFrame, UNIV_PAGE_SIZE},
-    mach::mach0data::{
-        mach_uint64_write_compressed, mach_write_compressed, mach_write_to_1,
-        mach_write_to_2, mach_write_to_4, mach_write_to_8,
-    },
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+    mach::mach0data::{mach_uint64_write_compressed, mach_write_compressed},
     mtr::mtr0types::{MlogType, MtrLogMode, MtrLogMode::MtrLogNone},
-    page::page0page::Page,
+    page::page0types::Page,
     ut::ut0dbg::ut_ad,
     ut_panic,
 };
@@ -59,26 +56,20 @@ impl MLog {
     /// redo-log record with the format: [header][offset][value].
     pub(in crate::mtr) fn mlog_write_u32(
         &mut self,
-        page: &Page,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
         offset: usize,
         val: u32,
         mlog_type: MlogType,
         log_mode: MtrLogMode,
     ) {
         // 1) In-memory update
-        let frame = page.to_page_frame();
-        match mlog_type {
-            MlogType::MLog1Byte => {
-                mach_write_to_1(&mut frame.0[offset..offset + 1], val as u8);
-            }
-            MlogType::MLog2Bytes => {
-                mach_write_to_2(&mut frame.0[offset..offset + 2], val as u16);
-            }
-            MlogType::MLog4Bytes => {
-                mach_write_to_4(&mut frame.0[offset..offset + 4], val);
-            }
+        let written = match mlog_type {
+            MlogType::MLog1Byte => page.write_u8(offset, val as u8),
+            MlogType::MLog2Bytes => page.write_u16(offset, val as u16),
+            MlogType::MLog4Bytes => page.write_u32(offset, val),
             _ => ut_panic!("Invalid mlog type for u32 write: {:?}", mlog_type),
-        }
+        };
+        written.expect("mlog write offset inside the page");
 
         // 2) Bail if logging disabled
         if log_mode == MtrLogNone {
@@ -120,16 +111,14 @@ impl MLog {
     /// This method writes an 8-byte value to the page and creates a corresponding log record.
     pub(in crate::mtr) fn mlog_write_uint64(
         &mut self,
-        page: &Page,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
         offset: usize,
         val: u64,
         log_mode: MtrLogMode,
     ) {
-        // 1) Get a safe mutable view of the page bytes
-        let frame: PageFrame = page.to_page_frame();
-
-        // 2) Apply the 8‐byte LE change into the frame
-        mach_write_to_8(&mut frame.0[offset..offset + 8], val);
+        // 1-2) Apply the 8-byte big-endian change to the page
+        page.write_u64(offset, val)
+            .expect("mlog write offset inside the page");
 
         // 3) If logging is off, bail out
         if log_mode == MtrLogNone {
@@ -175,14 +164,14 @@ impl MLog {
     /// and creates a corresponding log record with the format: [header][offset][length][data].
     pub(in crate::mtr) fn mlog_write_string(
         &mut self,
-        page: &Page,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
         offset: usize,
         data: &[u8],
         log_mode: MtrLogMode,
     ) {
-        // 1) In‐memory update
-        let frame = page.to_page_frame();
-        frame.0[offset..offset + data.len()].copy_from_slice(data);
+        // 1) In-memory update
+        page.write_bytes(offset, data)
+            .expect("mlog write range inside the page");
 
         // 2) Bail if logging is disabled
         if log_mode == MtrLogNone {
@@ -297,7 +286,7 @@ impl MLog {
     /// The header identifies the type of operation and the page being modified.
     pub(in crate::mtr) fn mlog_write_initial_log_record_fast(
         &mut self,
-        page: &Page,
+        page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
         mut log_pos: usize,
     ) -> usize {
@@ -317,13 +306,15 @@ impl MLog {
 
         // --- 2) COMPRESS & WRITE space_id ---
 
-        let space = page.page_get_space_id();
+        let space = page.space_id();
         let n_space = mach_write_compressed(&mut self.buf[log_pos..], space);
         log_pos += n_space;
 
         // --- 3) COMPRESS & WRITE page_no ---
 
-        let page_no = page.page_get_space_id();
+        // Writes the space id again (ON_DISK.md section 10 row 13); the
+        // redo format is fixed in the log rewrite, not here.
+        let page_no = page.space_id();
         let n_page = mach_write_compressed(&mut self.buf[log_pos..], page_no);
         log_pos += n_page;
 
@@ -344,7 +335,7 @@ impl MLog {
     /// or if double-write buffer creation is in progress, the behavior is modified accordingly.
     pub(in crate::mtr) fn mlog_write_initial_log_record(
         &mut self,
-        page: &Page,
+        page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
         log_mode: MtrLogMode,
         dblwr_create_in_progress: bool,
@@ -455,7 +446,7 @@ impl MLog {
     ///
     pub(in crate::mtr) fn mlog_open_and_write_index(
         &mut self,
-        page: &Page,
+        page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
         size: usize,
         mtr_log_mode: MtrLogMode,

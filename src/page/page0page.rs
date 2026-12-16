@@ -272,6 +272,17 @@ impl Page {
         }
     }
 
+    /// The page as a typed byte view.
+    ///
+    /// TODO(page-views): legacy bridge, deleted together with `Page { ptr }`
+    /// later in this series.
+    pub fn as_view(&self) -> crate::page::page0types::Page<&mut [u8]> {
+        crate::page::page0types::Page::new_checked(
+            &mut self.to_page_frame().0[..],
+        )
+        .expect("frames are page sized")
+    }
+
     /// Converts the page to a PageFrame reference.
     ///
     /// This method creates a PageFrame reference from the page's raw pointer,
