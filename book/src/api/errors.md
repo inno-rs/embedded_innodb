@@ -1,6 +1,9 @@
 # Error codes
 
-> **Status: planned.** Today the crate uses an internal `DbErr` enum
+> **Status: public type implemented.** `innodb::api::DbErr` has all 45
+> `ib_err_t` codes with their exact values, `innodb::api::Error` wraps a code
+> plus context, and `innodb::api::Result<T>` is the API result type. Inside
+> the engine the crate still uses an internal `DbErr` enum
 > (`src/innodb/innodb0types.rs`) with a handful of variants (`Error`, `IoError`,
 > `TablespaceDeleted`, `TooBigRecord`, `OutOfFileSpace`, `Deadlock`, `LockWait`,
 > `Fail(String)`, ...) and many functions still return `Option` or

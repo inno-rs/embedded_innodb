@@ -50,6 +50,7 @@
 
 - [Development workflow](contributing/overview.md)
   - [Testing](contributing/testing.md)
+  - [Differential testing and oracles](contributing/differential.md)
   - [Conformance suite](contributing/conformance.md)
   - [Coding guidelines](contributing/guidelines.md)
   - [Roadmap](contributing/roadmap.md)

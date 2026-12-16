@@ -122,7 +122,8 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 | Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
 | Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
 | Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
-| API layer | `src/api/api0kv.rs` is a KV facade over BTree that imports `tests::test0utils`. There are no `ib_*` functions yet. `pub mod tests` is exported from `lib.rs`. |
+| API layer | `innodb::api` (`src/api/api0*.rs`) declares the Rust form of all 111 `ib_*` functions; pure calls work, storage-backed calls return `DB_UNSUPPORTED` (see API.md). `src/api/api0kv.rs` remains an internal KV facade, not the public surface. |
+| Differential harness | Workspace crate `harness/` (not published): `Engine` trait, `ModelEngine` reference model, `InnodbEngine` (over `innodb::api`), `COracleEngine` (feature `c-oracle`, over `oracle/innodb-oracle`), proptest generators, lock-step runner, ported scenarios. See §6. |
 
 ---
 
@@ -287,3 +288,53 @@ hashes of compared dumps recorded in CI artifacts.
 ABI; (3) internal InnoDB-SQL used by reference DDL must be replaced natively; no public SQL parser is required by any
 test; (4) `pthread_barrier` absent on macOS (`ib_deadlock`, `ib_perf1` are Linux-only in Phase 5); (5) the engine must be
 instance-scoped and re-initialisable for parallel Rust tests and `ib_shutdown`.
+
+---
+
+## 6. Differential testing (oracles)
+
+Besides ported programs, conformance is checked by **differential testing**:
+the `harness` crate runs the same generated operation sequence on two engines
+and compares every result (rows and `ib_err_t` codes), shrinking failures to a
+minimal sequence. Book chapter: *Contributing → Differential testing and
+oracles*.
+
+| Oracle | What | Runs |
+|---|---|---|
+| `ModelEngine` | in-memory reference model of the `harness::Engine` contract (ordered maps per index, unique checks, undo log, savepoints; single connection) | `cargo test` (every PR) |
+| `COracleEngine` | the original 1.0.6 C library via `oracle/innodb-oracle` | `oracle.yml`: `cargo test -p harness --features c-oracle --test c_oracle` (512 cases) |
+| `InnodbEngine` | our `innodb::api` | `#[ignore]`d until the vertical slice |
+
+| Test (`harness/tests/`) | Pair | Status |
+|---|---|---|
+| `differential::model_vs_model` | model vs model (+ invariant checks) | runs |
+| `differential::harness_catches_*` | model vs deliberately buggy model; asserts detection and a shrunk case of at most 2-3 operations | runs |
+| `differential::scenarios_on_model` | ported scenarios on the model | runs |
+| `c_oracle::model_vs_c_oracle`, `c_oracle::scenarios_on_c_oracle` | model vs C library; scenarios on C | runs in `oracle.yml` |
+| `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
+
+**Ported scenarios** (`harness/src/scenarios.rs`, behavioural re-implementations
+of §1a, no C copied): `ib_test1` (all its flows: create, insert, ordered scan,
+`c3 += 100` for `c1 = 'a'` via a partial-key `GE` walk, delete of the first row
+at `'b'`, rescan; plus a duplicate-key re-insert), `ib_cursor` (G/GE/L/LE in
+both directions), `ib_index` (prefix uniqueness on the clustered key),
+integer ordering, rollback and savepoints.
+
+**1.0.6 behaviours established by model vs C** (now in the model and, where
+they affect encoding, in `innodb::api`):
+
+1. Integers are stored big-endian with the top bit flipped for UNSIGNED
+   columns only (`mach_write_int_type`), and keys compare as bytes: a signed
+   `-1` sorts after `1`; an unsigned value with the top bit set sorts before
+   `0`. `ib_test3` round-trips such values but never checks their order.
+2. `ib_cursor_moveto` with a partial key compares all user-defined fields of
+   the index; unset fields are SQL NULL (smallest), so `G` behaves like `GE`
+   and `L` like `LE` for a prefix.
+3. Search values are truncated to the column length but not to an index
+   prefix length.
+
+**Scope limits of the model** (not compared yet): concurrency, locks and lock
+waits, MVCC across connections, non-binary collation cases (generator uses
+`[a-z]` only), CHAR padding, FLOAT/DOUBLE/DECIMAL/BLOB columns, implicit
+`GEN_CLUST_INDEX`, DDL other than create table. Extending the model and the
+generator is the way to bring each of these under differential test.
