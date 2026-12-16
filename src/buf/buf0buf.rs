@@ -52,7 +52,7 @@ pub struct BufPool {
     /// Protects *exactly* the `inner` data above
     inner: Mutex<BufPoolInner>,
     /// File system interface for I/O operations
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
     /// reference to BufLru.
     buf_lru: Arc<Mutex<BufLRU>>,
     /// Statistics about the buffer pool
@@ -212,7 +212,7 @@ impl BufPool {
     /// # Returns
     /// A new BufPool instance with initialized data structures
     pub fn new(
-        fil: Arc<Mutex<Fil>>,
+        fil: Arc<Fil>,
         buf_lru: Arc<Mutex<BufLRU>>,
         buf_rea: Arc<Mutex<BufRea>>,
         flusher: Arc<Mutex<BufFlush>>,
@@ -427,12 +427,15 @@ impl BufPool {
                     some_or_panic!(b, "failed to initialize page for read");
 
                 let buf_rea = self.buf_rea.lock().unwrap();
-                if buf_rea.buf_read_page(
+                if let Err(err) = buf_rea.buf_read_page(
                     IORequest::SyncRead,
                     request.page_id.space_id,
                     request.page_id.page_no,
                     buf_block.clone(),
                 ) {
+                    error!("failed to read {}: {}", request.page_id, err);
+                    return None;
+                } else {
                     // Successfully read the page.
                     let mut buf_block = buf_block.write().unwrap();
                     let buf_page_ref = buf_block.buf_block_get_page_mut();
@@ -714,7 +717,7 @@ impl BufPool {
 
         /* 2. Check if the tablespace is being deleted or already deleted. */
         {
-            let fil = self.fil.lock().unwrap();
+            let fil = &self.fil;
             if fil.tablespace_deleted_or_being_deleted(
                 space_id,
                 table_space_version,

@@ -1,57 +1,170 @@
-use std::{cmp::min, io::SeekFrom};
+//! Blocking, positional file primitives and the `os` error type.
+//!
+//! ref: os/os0file.c (`os_file_create`, `os_file_read`, `os_file_write`,
+//! `os_file_set_size`, `os_file_flush`, `os_file_delete`).
+//!
+//! [`OsFile`] is the *blocking* building block that the default async
+//! backend ([`crate::os::os0io::StdIoBackend`]) runs on Tokio's blocking pool.
+//! Engine code does not call it directly; it goes through the async
+//! [`crate::os::os0io::IoBackend`] / [`crate::os::os0io::IoFile`] traits.
+//!
+//! Reads and writes are *positional* (`pread`/`pwrite` on Unix), so an
+//! [`OsFile`] has no shared seek cursor and can be used from many threads at
+//! once through `&self`.
+//!
+//! Every fallible operation returns [`OsResult`]. No function in this module
+//! panics on an I/O error; short reads (EOF before the buffer is filled) and
+//! short writes are reported as errors, never as silent partial transfers.
 
-use strum_macros::Display;
-use tokio::{
+use std::{
+    fmt,
     fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    runtime::Runtime,
+    io,
+    path::{Path, PathBuf},
 };
 
-/// This module provides file I/O operations for the embedded InnoDB storage engine.
-/// It includes functionality for file creation, opening, reading, writing, and size retrieval.
-use crate::innodb::innodb0types::IB_FILE_BLOCK_SIZE;
-use crate::ut::{ut0dbg::ut_ad, ut0ut::GLOBAL_RUNTIME};
+use strum_macros::Display;
 
-/// Represents a file handle in the operating system.
-///
-/// On Linux systems, this is a direct alias to tokio's File type.
-#[cfg(target_os = "linux")]
-pub type OsFile = File;
+use crate::innodb::innodb0types::DbErr;
 
-/// Represents a file handle in the operating system.
+/// Classification of an operating-system file error.
 ///
-/// On non-Linux systems, this is also an alias to tokio's File type.
-#[cfg(not(target_os = "linux"))]
-pub type OsFile = File;
+/// ref: os/os0file.c `os_file_get_last_error` (`OS_FILE_NOT_FOUND`,
+/// `OS_FILE_DISK_FULL`, `OS_FILE_ALREADY_EXISTS`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+pub enum OsErrorKind {
+    /// The file does not exist (`OS_FILE_NOT_FOUND`).
+    NotFound,
+    /// The file already exists (`OS_FILE_ALREADY_EXISTS`).
+    AlreadyExists,
+    /// The device is full (`OS_FILE_DISK_FULL`).
+    DiskFull,
+    /// Permission denied.
+    AccessDenied,
+    /// The file ended before the whole buffer could be read.
+    ShortRead,
+    /// The kernel accepted fewer bytes than requested and then refused more.
+    ShortWrite,
+    /// Any other I/O error (`OS_FILE_ERROR_NOT_SPECIFIED`).
+    Other,
+}
 
-/// Represents the type of I/O operation to be performed.
+/// An error returned by the `os` layer.
+#[derive(Debug)]
+pub struct OsError {
+    /// What went wrong, independent of the platform error code.
+    pub kind: OsErrorKind,
+    /// The operation that failed, e.g. `"read"`.
+    pub op: &'static str,
+    /// The file the operation was applied to.
+    pub path: PathBuf,
+    /// The underlying OS error.
+    pub source: io::Error,
+}
+
+impl OsError {
+    pub(crate) fn new(
+        op: &'static str,
+        path: &Path,
+        source: io::Error,
+    ) -> Self {
+        let kind = match source.kind() {
+            io::ErrorKind::NotFound => OsErrorKind::NotFound,
+            io::ErrorKind::AlreadyExists => OsErrorKind::AlreadyExists,
+            io::ErrorKind::PermissionDenied => OsErrorKind::AccessDenied,
+            io::ErrorKind::UnexpectedEof => OsErrorKind::ShortRead,
+            io::ErrorKind::WriteZero => OsErrorKind::ShortWrite,
+            io::ErrorKind::StorageFull => OsErrorKind::DiskFull,
+            _ => OsErrorKind::Other,
+        };
+        Self { kind, op, path: path.to_path_buf(), source }
+    }
+}
+
+impl fmt::Display for OsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} failed on '{}': {} ({})",
+            self.op,
+            self.path.display(),
+            self.kind,
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for OsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Map an OS error onto the engine error code space (`db_err` / `ib_err_t`).
 ///
-/// This enum is used to specify whether an I/O operation should be
-/// synchronous or asynchronous, and whether it's a read or write operation.
-#[derive(Display, PartialEq, Clone, Debug)]
+/// ref: fil/fil0fil.c, which turns a full disk into `DB_OUT_OF_FILE_SPACE`
+/// and every other I/O failure into `DB_ERROR`-class codes.
+impl From<OsError> for DbErr {
+    fn from(e: OsError) -> Self {
+        match e.kind {
+            OsErrorKind::DiskFull => DbErr::OutOfFileSpace,
+            OsErrorKind::NotFound => DbErr::TablespaceDeleted,
+            _ => DbErr::IoError,
+        }
+    }
+}
+
+/// Result type of the `os` layer.
+pub type OsResult<T> = Result<T, OsError>;
+
+/// How to open or create a file.
+///
+/// ref: include/os0file.h `OS_FILE_OPEN`, `OS_FILE_CREATE`,
+/// `OS_FILE_OVERWRITE`, `OS_FILE_OPEN_RAW`, `OS_FILE_CREATE_PATH`.
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    /// Open an existing file; fail with [`OsErrorKind::NotFound`] if absent.
+    OsFileOpen,
+    /// Create a new file; fail with [`OsErrorKind::AlreadyExists`] if present.
+    OsFileCreate,
+    /// Create a new file, truncating an existing one.
+    OsFileOverwrite,
+    /// Open an existing raw device (treated like `OsFileOpen`).
+    OsFileRaw,
+    /// Like `OsFileCreate`, but first create missing parent directories.
+    OsFileCreatePath,
+}
+
+/// The kind of I/O request (kept for the `fil` layer's bookkeeping).
+///
+/// The `Async*` variants are accepted for source compatibility with the
+/// reference API, but are executed synchronously.
+#[derive(Display, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum IORequest {
     /// No I/O operation.
     None,
-    /// Asynchronous read operation.
+    /// Asynchronous read (executed synchronously).
     AsyncRead,
-    /// Asynchronous write operation.
+    /// Asynchronous write (executed synchronously).
     AsyncWrite,
-    /// Asynchronous log read operation.
+    /// Asynchronous log read (executed synchronously).
     AsyncLogRead,
-    /// Asynchronous log write operation.
+    /// Asynchronous log write (executed synchronously).
     AsyncLogWrite,
-    /// Synchronous read operation.
+    /// Synchronous read.
     SyncRead,
-    /// Synchronous write operation.
+    /// Synchronous write.
     SyncWrite,
-    /// Synchronous log read operation.
+    /// Synchronous log read.
     SyncLogRead,
-    /// Synchronous log write operation.
+    /// Synchronous log write.
     SyncLogWrite,
 }
 
 impl IORequest {
-    /// Checks if the I/O request is a read operation.
+    /// True for every read variant.
     pub fn is_read(&self) -> bool {
         matches!(
             self,
@@ -62,7 +175,7 @@ impl IORequest {
         )
     }
 
-    /// Checks if the I/O request is a write operation.
+    /// True for every write variant.
     pub fn is_write(&self) -> bool {
         matches!(
             self,
@@ -73,27 +186,17 @@ impl IORequest {
         )
     }
 
-    /// Checks if the I/O request is a log read operation.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the request is either AsyncLogRead or SyncLogRead.
-    /// * `false` otherwise.
+    /// True for log reads.
     pub fn is_log_read(&self) -> bool {
         matches!(self, IORequest::AsyncLogRead | IORequest::SyncLogRead)
     }
 
-    /// Checks if the I/O request is a log write operation.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the request is either AsyncLogWrite or SyncLogWrite.
-    /// * `false` otherwise.
+    /// True for log writes.
     pub fn is_log_write(&self) -> bool {
         matches!(self, IORequest::AsyncLogWrite | IORequest::SyncLogWrite)
     }
 
-    /// Checks if the I/O request is synchronous.
+    /// True for the `Sync*` variants.
     pub fn is_sync(&self) -> bool {
         matches!(
             self,
@@ -105,343 +208,190 @@ impl IORequest {
     }
 }
 
-/// Contains the result of a read operation.
-///
-/// This struct is returned when a read operation completes successfully.
-/// It can be extended in the future to include additional information about the read operation,
-/// such as the number of bytes read or performance metrics.
-pub struct ReadResult();
-
-/// Contains the result of a write operation.
-///
-/// This struct is returned when a write operation completes successfully.
-/// It can be extended in the future to include additional information about the write operation,
-/// such as the number of bytes written or performance metrics.
-/// The struct implements Eq, PartialEq, and Debug traits for comparison and debugging purposes.
-#[derive(Eq, PartialEq, Debug)]
-pub struct WriteResult();
-
-/// Represents the result of an I/O operation.
-///
-/// This enum can contain either a read result or a write result,
-/// depending on the type of operation that was performed.
-pub enum IOResult {
-    /// Result of a read operation.
-    Read(ReadResult),
-    /// Result of a write operation.
-    Write(WriteResult),
+/// An open file with blocking, positional I/O. `&self` is enough and an
+/// `OsFile` may be shared between threads (it is `Send + Sync`).
+#[derive(Debug)]
+pub struct OsFile {
+    file: File,
+    path: PathBuf,
 }
 
-/// Specifies the mode for creating or opening a file.
-// Variant names mirror the original InnoDB constants.
-#[allow(clippy::enum_variant_names)]
-pub enum CreateMode {
-    /// Open an existing file. If the file doesn't exist, create it.
-    OsFileOpen,
-    /// Create a new file. If the file already exists, the operation fails.
-    OsFileCreate,
-    /// Create a new file or overwrite an existing one.
-    OsFileOverwrite,
-    /// Open a file in raw mode, bypassing the operating system's cache.
-    OsFileRaw,
-    /// Create a file and any necessary parent directories.
-    OsFileCreatePath,
-}
-
-/// Opens an existing file or creates a new one.
-///
-/// # Arguments
-///
-/// * `name` - The path to the file to open or create
-/// * `create_mode` - The mode to use when opening or creating the file
-///
-/// # Returns
-///
-/// * `Some(OsFile)` - If the file was successfully opened or created
-/// * `None` - If the operation failed or the create_mode is not supported
-pub fn os_file_create(name: &str, create_mode: CreateMode) -> Option<OsFile> {
-    let mut open_options = OpenOptions::new();
-    match create_mode {
-        CreateMode::OsFileOpen => {
-            let fil_fut = open_options
-                .create(true)
-                .write(true)
-                .read(true)
-                .custom_flags(libc::O_DSYNC)
-                .open(name);
-            Some(Runtime::new().unwrap().block_on(fil_fut).unwrap())
+impl OsFile {
+    /// Open or create `path` according to `mode`.
+    ///
+    /// ref: os/os0file.c `os_file_create`.
+    pub fn create(path: impl AsRef<Path>, mode: CreateMode) -> OsResult<Self> {
+        let path = path.as_ref();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        match mode {
+            CreateMode::OsFileOpen | CreateMode::OsFileRaw => {}
+            CreateMode::OsFileCreate => {
+                opts.create_new(true);
+            }
+            CreateMode::OsFileOverwrite => {
+                opts.create(true).truncate(true);
+            }
+            CreateMode::OsFileCreatePath => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| OsError::new("create_dir", parent, e))?;
+                }
+                opts.create_new(true);
+            }
         }
-        CreateMode::OsFileCreate => {
-            let fil_fut = open_options
-                .create_new(true)
-                .write(true)
-                .read(true)
-                .custom_flags(libc::O_DSYNC)
-                .open(name);
-            Runtime::new().unwrap().block_on(fil_fut).ok()
+        let file =
+            opts.open(path).map_err(|e| OsError::new("open", path, e))?;
+        Ok(Self { file, path: path.to_path_buf() })
+    }
+
+    /// The path this file was opened with.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read exactly `buf.len()` bytes starting at byte `offset`.
+    ///
+    /// A file that ends before the buffer is filled yields
+    /// [`OsErrorKind::ShortRead`]; the contents of `buf` are then unspecified.
+    ///
+    /// ref: os/os0file.c `os_file_read` / `os_file_pread`.
+    pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
+        sys::read_exact_at(&self.file, buf, offset)
+            .map_err(|e| OsError::new("read", &self.path, e))
+    }
+
+    /// Write all of `buf` starting at byte `offset`, extending the file if
+    /// needed.
+    ///
+    /// ref: os/os0file.c `os_file_write` / `os_file_pwrite`.
+    pub fn write_all_at(&self, buf: &[u8], offset: u64) -> OsResult<()> {
+        sys::write_all_at(&self.file, buf, offset)
+            .map_err(|e| OsError::new("write", &self.path, e))
+    }
+
+    /// Current size of the file in bytes.
+    ///
+    /// ref: os/os0file.c `os_file_get_size`.
+    pub fn size(&self) -> OsResult<u64> {
+        self.file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| OsError::new("stat", &self.path, e))
+    }
+
+    /// Set the file size to `size` bytes. Growing the file fills the new
+    /// area with zeros; shrinking truncates.
+    ///
+    /// ref: os/os0file.c `os_file_set_size` (which writes zero blocks; the
+    /// result is the same as far as readers are concerned).
+    pub fn set_size(&self, size: u64) -> OsResult<()> {
+        self.file
+            .set_len(size)
+            .map_err(|e| OsError::new("set_len", &self.path, e))
+    }
+
+    /// Flush file data and metadata to stable storage (`fsync`).
+    ///
+    /// ref: os/os0file.c `os_file_flush`.
+    pub fn fsync(&self) -> OsResult<()> {
+        self.file.sync_all().map_err(|e| OsError::new("fsync", &self.path, e))
+    }
+
+    /// Flush file data (not necessarily metadata) to stable storage
+    /// (`fdatasync`).
+    pub fn sync_data(&self) -> OsResult<()> {
+        self.file
+            .sync_data()
+            .map_err(|e| OsError::new("fdatasync", &self.path, e))
+    }
+}
+
+/// Delete the file at `path`.
+///
+/// ref: os/os0file.c `os_file_delete`.
+pub fn os_file_delete(path: impl AsRef<Path>) -> OsResult<()> {
+    let path = path.as_ref();
+    std::fs::remove_file(path).map_err(|e| OsError::new("delete", path, e))
+}
+
+/// Returns true if `path` exists.
+pub fn os_file_exists(path: impl AsRef<Path>) -> bool {
+    path.as_ref().exists()
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::{fs::File, io, os::unix::fs::FileExt};
+
+    pub(super) fn read_exact_at(
+        f: &File,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> io::Result<()> {
+        f.read_exact_at(buf, offset)
+    }
+
+    pub(super) fn write_all_at(
+        f: &File,
+        buf: &[u8],
+        offset: u64,
+    ) -> io::Result<()> {
+        f.write_all_at(buf, offset)
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::{fs::File, io, os::windows::fs::FileExt};
+
+    pub(super) fn read_exact_at(
+        f: &File,
+        mut buf: &mut [u8],
+        mut offset: u64,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            match f.seek_read(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
-        _ => None,
-    }
-}
-
-/// Gets the size of a file in bytes.
-///
-/// # Arguments
-///
-/// * `os_file` - A reference to the file whose size is to be determined
-///
-/// # Returns
-///
-/// * The size of the file in bytes if successful
-/// * -1 if an error occurred while getting the file size
-pub fn os_file_get_size(os_file: &OsFile) -> i64 {
-    let rt = Runtime::new().unwrap();
-    let metadata = os_file.metadata();
-    match rt.block_on(metadata) {
-        Ok(meta) => meta.len() as i64,
-        Err(_) => -1,
-    }
-}
-
-/// Writes data to a file at the specified offset.
-///
-/// # Arguments
-///
-/// * `os_file` - A mutable reference to the file to write to
-/// * `data` - The data to write to the file
-/// * `offset` - The offset in the file where writing should begin
-/// * `len` - The number of bytes to write
-///
-/// # Returns
-///
-/// * `Ok(WriteResult)` - If the write operation was successful
-/// * `Err(String)` - If an error occurred during the write operation, with an error message
-pub async fn os_file_write_async(
-    os_file: &mut OsFile,
-    data: &[u8],
-    offset: usize,
-    len: usize,
-) -> Result<WriteResult, String> {
-    ut_ad!(offset % IB_FILE_BLOCK_SIZE == 0);
-    ut_ad!(len % IB_FILE_BLOCK_SIZE == 0);
-
-    if let Err(err) = os_file.seek(SeekFrom::Start(offset as u64)).await {
-        return Err(format!("Failed to seek in file: {}", err));
+        Ok(())
     }
 
-    if let Err(err) = os_file.write(data).await {
-        return Err(format!("Failed to write to file: {}", err));
-    }
-
-    Ok(WriteResult {})
-}
-
-/// Writes data to a file at the specified offset.
-///
-/// This is a synchronous wrapper around the asynchronous `os_file_write_async` function.
-///
-/// # Arguments
-///
-/// * `os_file` - The file to write to
-/// * `data` - The data to write
-/// * `offset` - The offset in the file to start writing at
-/// * `len` - The number of bytes to write
-///
-/// # Returns
-///
-/// * `Ok(WriteResult)` - If the write operation was successful
-/// * `Err(String)` - If an error occurred during the write operation, with an error message
-pub fn os_file_write(
-    os_file: &mut OsFile,
-    data: &[u8],
-    offset: usize,
-    len: usize,
-) -> Result<WriteResult, String> {
-    GLOBAL_RUNTIME.block_on(os_file_write_async(os_file, data, offset, len))
-}
-
-/// Reads data from a file at the specified offset.
-///
-/// # Arguments
-///
-/// * `os_file` - A mutable reference to the file to read from
-/// * `offset` - The offset in the file where reading should begin
-/// * `len` - The number of bytes to read
-/// * `buffer` - A mutable slice where the read data will be stored
-///
-/// # Returns
-///
-/// * `Ok(ReadResult)` - If the read operation was successful, containing the read data
-/// * `Err(String)` - If an error occurred during the read operation, with an error message
-pub async fn os_file_read_async(
-    os_file: &mut OsFile,
-    offset: usize,
-    len: usize,
-    buffer: &mut [u8],
-) -> Result<ReadResult, String> {
-    ut_ad!(offset % IB_FILE_BLOCK_SIZE == 0);
-    ut_ad!(len % IB_FILE_BLOCK_SIZE == 0);
-
-    if let Err(err) = os_file.seek(SeekFrom::Start(offset as u64)).await {
-        return Err(format!("Failed to seek in file: {}", err));
-    };
-
-    if let Err(err) = os_file.read(buffer).await {
-        return Err(format!("Failed to read from file: {}", err));
-    }
-
-    Ok(ReadResult())
-}
-
-/// Reads data from a file at the specified offset.
-///
-/// This is a synchronous wrapper around the asynchronous `os_file_read_async` function.
-///
-/// # Arguments
-///
-/// * `os_file` - The file to read from
-/// * `offset` - The offset in the file to start reading from
-/// * `len` - The number of bytes to read
-/// * `buffer` - The buffer to read the data into
-///
-/// # Returns
-///
-/// * `Ok(ReadResult)` - If the read operation was successful
-/// * `Err(String)` - If an error occurred during the read operation, with an error message
-pub fn os_file_read(
-    os_file: &mut OsFile,
-    offset: usize,
-    len: usize,
-    buffer: &mut [u8],
-) -> Result<ReadResult, String> {
-    GLOBAL_RUNTIME.block_on(os_file_read_async(os_file, offset, len, buffer))
-}
-
-/// Asynchronously sets the size of a file.
-///
-/// This function will either extend or truncate the file to the specified size.
-/// If the file needs to be extended, it will be filled with zeros.
-///
-/// # Arguments
-///
-/// * `os_file` - A mutable reference to the file whose size is to be set
-/// * `size` - The new size of the file in bytes
-///
-/// # Returns
-///
-/// * `Ok(())` - If the operation was successful
-/// * `Err(String)` - If an error occurred during the operation, with an error message
-pub async fn os_file_set_size_async(
-    os_file: &mut OsFile,
-    size: u64,
-) -> Result<(), String> {
-    let current_len = os_file
-        .metadata()
-        .await
-        .map_err(|e| format!("Failed to get metadata: {}", e))?
-        .len();
-    let new_len = size;
-
-    if new_len > current_len {
-        // Seek to the current end of the file.
-        os_file
-            .seek(SeekFrom::Start(current_len))
-            .await
-            .map_err(|e| format!("Failed to seek: {}", e))?;
-
-        // Write zeroes to the new area
-        const CHUNK_SIZE: usize = IB_FILE_BLOCK_SIZE;
-        let zeros = [0u8; CHUNK_SIZE];
-        let mut remaining = new_len - current_len;
-
-        while remaining > 0 {
-            let write_size = min(CHUNK_SIZE as u64, remaining) as usize;
-            os_file
-                .write_all(&zeros[..write_size])
-                .await
-                .map_err(|e| format!("Failed to write zeros: {}", e))?;
-            remaining -= write_size as u64;
+    pub(super) fn write_all_at(
+        f: &File,
+        mut buf: &[u8],
+        mut offset: u64,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            match f.seek_write(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
-    }
-
-    // Finalize with set_len to ensure the correct size (in case of race).
-    os_file
-        .set_len(new_len)
-        .await
-        .map_err(|e| format!("Failed to set length: {}", e))?;
-
-    Ok(())
-}
-
-/// Sets the size of a file synchronously.
-///
-/// This is a synchronous wrapper around `os_file_set_size_async` that blocks the current thread
-/// until the operation completes.
-///
-/// # Arguments
-///
-/// * `os_file` - A mutable reference to the file whose size is to be set
-/// * `size` - The new size of the file in bytes
-///
-/// # Returns
-///
-/// * `Ok(())` - If the operation was successful
-/// * `Err(String)` - If an error occurred during the operation, with an error message
-pub fn os_file_set_size(
-    os_file: &mut OsFile,
-    size: u64,
-) -> Result<(), String> {
-    GLOBAL_RUNTIME.block_on(os_file_set_size_async(os_file, size))
-}
-
-/// Asynchronously removes a file from the file system.
-///
-/// # Arguments
-///
-/// * `name` - The path to the file to be removed
-///
-/// # Returns
-///
-/// * `Ok(())` - If the file was successfully removed
-/// * `Err(String)` - If an error occurred during the operation, with an error message
-pub async fn os_file_delete_async(name: &str) -> Result<(), String> {
-    tokio::fs::remove_file(name)
-        .await
-        .map_err(|e| format!("Failed to remove file '{}': {}", name, e))
-}
-
-/// Synchronously removes a file from the file system.
-///
-/// This is a synchronous wrapper around `os_remove_file_async` that uses the global runtime
-/// to block the current thread until the operation completes.
-///
-/// # Arguments
-///
-/// * `name` - The path to the file to be removed
-///
-/// # Returns
-///
-/// * `Ok(())` - If the file was successfully removed
-/// * `Err(String)` - If an error occurred during the operation, with an error message
-pub fn os_file_delete(name: &str) -> Result<(), String> {
-    GLOBAL_RUNTIME.block_on(os_file_delete_async(name))
-}
-
-/// Sync file contents to the device.
-///
-/// # Arguments
-///
-/// * `os_file` - A mutable reference to the file to read from
-///
-/// # Returns
-///
-/// * `Ok()` - If the sync operation was successful
-/// * `Err(String)` - If an error occurred during the fsync operation, with an error message
-pub fn os_file_fsync(os_file: &OsFile) -> Result<(), String> {
-    let rt = Runtime::new().unwrap();
-    let result_fut = os_file.sync_all();
-    match rt.block_on(result_fut) {
-        Ok(value) => Ok(value),
-        Err(err) => Err(format!("Failed to fsync: {}", err)),
+        Ok(())
     }
 }

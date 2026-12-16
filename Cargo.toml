@@ -17,7 +17,6 @@ criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
 
 [dependencies]
-crc32fast = { version = "1.4.2" }
 ctor = { version = "0.4.2" }
 derive_builder = { version = "0.20.2" }
 fixedbitset = { version = "0.5.7" }
@@ -34,9 +33,6 @@ tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3", "const_xxh3"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-tokio-uring = { version = "0.5.0" }
 
 
 [lib]

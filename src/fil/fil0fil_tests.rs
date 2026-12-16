@@ -1,35 +1,29 @@
 #[cfg(test)]
 mod tests {
-    use std::{
-        ops::{Deref, DerefMut},
-        sync::{Arc, Mutex},
-    };
+    use std::{ops::Deref, sync::Arc};
 
     use rstest::{fixture, rstest};
-    use uuid::Uuid;
 
     use crate::{
+        buf::buf0checksum::buf_page_check,
         fil::{
             fil0fil::Fil,
-            fil0types::{FIL_IBD_FILE_INITIAL_SIZE, FilType},
+            fil0types::{
+                FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_SPACE_ID, FilType,
+            },
         },
+        fsp::fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_FLAGS, FSP_SPACE_ID},
         innodb::innodb0types::{
-            DbErr::TablespaceDeleted, IB_FILE_BLOCK_SIZE, PageFrame,
-            UNIV_PAGE_SIZE,
+            DbErr, IB_FILE_BLOCK_SIZE, PageId, UNIV_PAGE_SIZE,
         },
-        os::{
-            os0file::{IORequest, os_file_get_size},
-            os0io::OsIo,
-            os0runtime::create_runtime,
-        },
-        some_or_panic,
+        os::os0file::{CreateMode, IORequest, OsFile},
         tests::test0utils::temp_data_home,
     };
 
     /// A `Fil` whose data_home is a per-test temporary directory, which is
     /// removed (after the `Fil` is dropped) at the end of the test.
     struct TestFil {
-        fil: Fil,
+        fil: Arc<Fil>,
         _data_home: tempfile::TempDir,
     }
 
@@ -41,336 +35,461 @@ mod tests {
         }
     }
 
-    impl DerefMut for TestFil {
-        fn deref_mut(&mut self) -> &mut Fil {
-            &mut self.fil
+    impl TestFil {
+        fn path(&self, name: &str) -> String {
+            self._data_home.path().join(name).to_str().unwrap().to_string()
+        }
+
+        /// Create a file of `pages` zero pages and return its path.
+        fn make_file(&self, name: &str, pages: usize) -> String {
+            let path = self.path(name);
+            let f = OsFile::create(&path, CreateMode::OsFileCreate).unwrap();
+            f.set_size((pages * UNIV_PAGE_SIZE) as u64).unwrap();
+            path
         }
     }
 
     #[fixture]
-    fn runtime() -> Arc<tokio::runtime::Runtime> {
-        create_runtime(1)
-    }
-
-    #[fixture]
-    fn os_io(runtime: Arc<tokio::runtime::Runtime>) -> Arc<Mutex<OsIo>> {
-        Arc::new(Mutex::new(OsIo::new(runtime)))
-    }
-
-    #[fixture]
-    fn fil(
-        runtime: Arc<tokio::runtime::Runtime>,
-        os_io: Arc<Mutex<OsIo>>,
-    ) -> TestFil {
+    fn fil() -> TestFil {
         let (data_home, config) = temp_data_home();
         TestFil {
-            fil: Fil::new_with_config(10, os_io, runtime, config),
+            fil: Arc::new(Fil::new_with_config(10, config)),
             _data_home: data_home,
         }
     }
 
-    #[rstest]
-    fn test_create_fil_space(mut fil: TestFil) {
-        let result = fil.space_create(
-            &"test".to_string(),
-            10,
-            0,
-            FilType::FilTablespace,
-        );
-
-        // FilSpace is empty. Creating a new one should return true.
-        assert!(result);
-
-        // Adding the same name again should fail.
-        {
-            let result = fil.space_create(
-                &"test".to_string(),
-                10,
-                0,
-                FilType::FilTablespace,
-            );
-
-            assert!(!result);
-        }
-
-        // Adding a different name but the same space_id should fail as well
-        {
-            let result = fil.space_create(
-                &"test_2".to_string(),
-                10,
-                0,
-                FilType::FilTablespace,
-            );
-
-            assert!(!result);
-        }
-
-        // Adding a totally different name and space_id should succeed.
-
-        {
-            let result = fil.space_create(
-                &"test_2".to_string(),
-                11,
-                0,
-                FilType::FilTablespace,
-            );
-
-            assert!(result);
-        }
+    fn page_of(byte: u8) -> Box<[u8; UNIV_PAGE_SIZE]> {
+        Box::new([byte; UNIV_PAGE_SIZE])
     }
 
     #[rstest]
-    fn test_get_space_by_name(mut fil: TestFil) {
-        // No space is present, the result should be None.
-        let file_name = "test";
-        let result = fil.space_get_by_name(file_name);
-        assert!(result.is_none());
-
-        // Create a space
-        let fil_space_result = fil.space_create(
-            &file_name.to_string(),
-            20,
-            20,
-            FilType::FilTablespace,
-        );
-        assert!(fil_space_result);
-
-        // Now we should be able to retrieve it
-        let result = fil.space_get_by_name(file_name);
-        assert!(result.is_some());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_create_rejects_duplicate_name_or_id(fil: TestFil) {
+        assert!(fil.space_create("test", 10, 0, FilType::FilTablespace));
+        assert!(!fil.space_create("test", 10, 0, FilType::FilTablespace));
+        assert!(!fil.space_create("test_2", 10, 0, FilType::FilTablespace));
+        assert!(fil.space_create("test_2", 11, 0, FilType::FilTablespace));
     }
 
     #[rstest]
-    fn test_space_get_by_id(mut fil: TestFil) {
-        // No space is present, the result should be None.
-        let space_id = 20;
-        let result = fil.space_get_by_id(space_id);
-        assert!(result.is_none());
-
-        // Create a space
-        let file_name = "test";
-        let fil_space_result = fil.space_create(
-            &file_name.to_string(),
-            space_id,
-            20,
-            FilType::FilTablespace,
-        );
-        assert!(fil_space_result);
-
-        // Now we should be able to retrieve it
-        let result = fil.space_get_by_id(space_id);
-        assert!(result.is_some());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_lookup_by_name_and_id(fil: TestFil) {
+        assert!(fil.space_get_by_name("test").is_none());
+        assert!(fil.space_get_by_id(20).is_none());
+        assert!(fil.space_create("test", 20, 20, FilType::FilTablespace));
+        let by_name = fil.space_get_by_name("test").unwrap();
+        let by_id = fil.space_get_by_id(20).unwrap();
+        assert!(Arc::ptr_eq(&by_name, &by_id));
+        assert_eq!(by_id.id, 20);
+        assert_eq!(by_id.flags, 20);
     }
 
     #[rstest]
-    fn test_node_create(mut fil: TestFil) {
-        // No space is present, the result should be false.
-        let file_name = "test";
-        let result = fil.node_create(file_name, 100, 20, false);
-        assert!(!result);
-
-        let fil_space_result = fil.space_create(
-            &file_name.to_string(),
-            20,
-            20,
-            FilType::FilTablespace,
-        );
-        assert!(fil_space_result);
-
-        // Retry creating fil_node
-        let result = fil.node_create(file_name, 100, 20, false);
-        assert!(result);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_create_requires_space(fil: TestFil) {
+        assert!(!fil.node_create("test", 100, 20, false));
+        assert!(fil.space_create("test", 20, 20, FilType::FilTablespace));
+        assert!(fil.node_create("test", 100, 20, false));
+        assert_eq!(fil.space_get_file_node_count(20), 1);
+        assert_eq!(fil.space_get_size(20).await, 100);
     }
 
     #[rstest]
-    fn test_space_get_version(mut fil: TestFil) {
-        // No space is present, the result should be None.
-        let file_name = "test";
-        let space_id = 20;
-        let result = fil.space_get_version(space_id);
-        assert!(result.is_none());
-
-        // Create a space
-        let fil_space_result = fil.space_create(
-            &file_name.to_string(),
-            space_id,
-            20,
-            FilType::FilTablespace,
-        );
-        assert!(fil_space_result);
-
-        // Now we should be able to retrieve the version
-        let result = fil.space_get_version(space_id);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    #[rstest]
-    fn test_tablespace_version_increments(mut fil: TestFil) {
-        // Check initial version
-        let initial_version = fil.space_get_version(0);
-        assert!(initial_version.is_none());
-
-        let mut version_id = 1;
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tablespace_version_increments(fil: TestFil) {
+        assert!(fil.space_get_version(0).is_none());
         for space_id in 0..10 {
-            let fil_space_result = fil.space_create(
-                &format!("test_{}", space_id).to_string(),
+            assert!(fil.space_create(
+                &format!("test_{space_id}"),
                 space_id,
                 20,
                 FilType::FilTablespace,
+            ));
+            assert_eq!(
+                fil.space_get_version(space_id).unwrap(),
+                space_id as i64 + 1
             );
-            assert!(fil_space_result);
-
-            // Check the new version
-            let new_version = fil.space_get_version(space_id).unwrap();
-            assert_eq!(new_version, version_id);
-            version_id += 1;
         }
+        assert!(!fil.tablespace_deleted_or_being_deleted(3, 4));
+        assert!(!fil.tablespace_deleted_or_being_deleted(3, -1));
+        assert!(fil.tablespace_deleted_or_being_deleted(3, 5));
+        assert!(fil.tablespace_deleted_or_being_deleted(99, -1));
     }
 
     #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
     #[case(FilType::FilTablespace, "test", 20)]
     #[case(FilType::FilLog, "log_space", 21)]
-    fn test_space_get_type(
-        mut fil: TestFil,
+    async fn space_get_type(
+        fil: TestFil,
         #[case] fil_type: FilType,
         #[case] file_name: &str,
         #[case] space_id: u32,
     ) {
-        // No space is present, the result should be None.
-        let result = fil.space_get_type(space_id);
-        assert!(result.is_none());
-
-        // Create a space
-        let fil_space_result =
-            fil.space_create(&file_name.to_string(), space_id, 20, fil_type);
-        assert!(fil_space_result);
-
-        // Now we should be able to retrieve the type
-        let result = fil.space_get_type(space_id);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), fil_type);
+        assert!(fil.space_get_type(space_id).is_none());
+        assert!(fil.space_create(file_name, space_id, 20, fil_type));
+        assert_eq!(fil.space_get_type(space_id), Some(fil_type));
     }
 
     #[rstest]
-    fn test_space_free(mut fil: TestFil) {
-        // No space is present, the result should be false.
-        let file_name = "test";
+    #[tokio::test(flavor = "multi_thread")]
+    async fn io_to_missing_space_is_tablespace_deleted(fil: TestFil) {
+        let mut buf = page_of(0);
+        let err =
+            fil.read_page(PageId { space_id: 0, page_no: 0 }, &mut buf).await;
+        assert_eq!(err, Err(DbErr::TablespaceDeleted));
+        let err =
+            fil.write_page(PageId { space_id: 0, page_no: 0 }, &buf).await;
+        assert_eq!(err, Err(DbErr::TablespaceDeleted));
+    }
 
-        let fil_space_result = fil.space_create(
-            &file_name.to_string(),
-            20,
-            20,
-            FilType::FilTablespace,
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn io_outside_space_bounds_is_an_error(fil: TestFil) {
+        let path = fil.make_file("s", 4);
+        assert!(fil.space_create(&path, 5, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 4, 5, false));
+        let mut buf = page_of(0);
+        assert_eq!(
+            fil.read_page(PageId { space_id: 5, page_no: 4 }, &mut buf).await,
+            Err(DbErr::Error)
         );
-        assert!(fil_space_result);
+    }
 
-        // Retry creating fil_node
-        let result = fil.node_create(file_name, 100, 20, false);
-        assert!(result);
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn io_on_missing_file_is_an_error_not_a_panic(fil: TestFil) {
+        let path = fil.path("never_created");
+        assert!(fil.space_create(&path, 5, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 4, 5, false));
+        let mut buf = page_of(0);
+        assert_eq!(
+            fil.read_page(PageId { space_id: 5, page_no: 0 }, &mut buf).await,
+            Err(DbErr::TablespaceDeleted)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn short_file_read_is_an_io_error(fil: TestFil) {
+        // The node claims 4 pages but the file only holds 1.
+        let path = fil.make_file("short", 1);
+        assert!(fil.space_create(&path, 5, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 4, 5, false));
+        let mut buf = page_of(0);
+        assert_eq!(
+            fil.read_page(PageId { space_id: 5, page_no: 2 }, &mut buf).await,
+            Err(DbErr::IoError)
+        );
+        assert!(
+            fil.read_page(PageId { space_id: 5, page_no: 0 }, &mut buf)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_map_across_multiple_nodes(fil: TestFil) {
+        let a = fil.make_file("ibdata1", 3);
+        let b = fil.make_file("ibdata2", 2);
+        assert!(fil.space_create(&a, 0, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&a, 3, 0, false));
+        assert!(fil.node_create(&b, 2, 0, false));
+        assert_eq!(fil.space_get_size(0).await, 5);
+
+        for page_no in 0..5u32 {
+            let p = page_of(page_no as u8 + 1);
+            fil.write_page(PageId { space_id: 0, page_no }, &p).await.unwrap();
+        }
+        // Page 3 is page 0 of the second file.
+        let f2 = OsFile::create(&b, CreateMode::OsFileOpen).unwrap();
+        let mut raw = vec![0u8; UNIV_PAGE_SIZE];
+        f2.read_exact_at(&mut raw, 0).unwrap();
+        assert!(raw.iter().all(|&x| x == 4));
+        f2.read_exact_at(&mut raw, UNIV_PAGE_SIZE as u64).unwrap();
+        assert!(raw.iter().all(|&x| x == 5));
+
+        for page_no in 0..5u32 {
+            let mut p = page_of(0);
+            fil.read_page(PageId { space_id: 0, page_no }, &mut p)
+                .await
+                .unwrap();
+            assert!(p.iter().all(|&x| x == page_no as u8 + 1));
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sub_page_io_with_byte_offset(fil: TestFil) {
+        let path = fil.make_file("log", 2);
+        assert!(fil.space_create(&path, 9, 0, FilType::FilLog));
+        assert!(fil.node_create(&path, 2, 9, false));
+        let mut block = [7u8; IB_FILE_BLOCK_SIZE];
+        fil.io(
+            IORequest::AsyncLogWrite,
+            false,
+            9,
+            1,
+            1024,
+            &mut block,
+            IB_FILE_BLOCK_SIZE,
+        )
+        .await
+        .unwrap();
+        let mut page = page_of(0);
+        fil.read_page(PageId { space_id: 9, page_no: 1 }, &mut page)
+            .await
+            .unwrap();
+        assert!(page[..1024].iter().all(|&x| x == 0));
+        assert!(page[1024..1536].iter().all(|&x| x == 7));
+        assert!(page[1536..].iter().all(|&x| x == 0));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_tracks_unflushed_spaces(fil: TestFil) {
+        let path = fil.make_file("f", 2);
+        assert!(fil.space_create(&path, 20, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 2, 20, false));
+        assert_eq!(fil.unflushed_space_list_len(), 0);
+
+        fil.write_page(PageId { space_id: 20, page_no: 1 }, &page_of(1))
+            .await
+            .unwrap();
         assert_eq!(fil.unflushed_space_list_len(), 1);
 
-        let result = fil.space_free(20);
-        assert!(result);
-
+        fil.flush(20).await.unwrap();
         assert_eq!(fil.unflushed_space_list_len(), 0);
+
+        fil.write_page(PageId { space_id: 20, page_no: 0 }, &page_of(1))
+            .await
+            .unwrap();
+        fil.flush_file_spaces(FilType::FilTablespace).await.unwrap();
+        assert_eq!(fil.unflushed_space_list_len(), 0);
+
+        // Flushing a space that does not exist is not an error.
+        fil.flush(12345).await.unwrap();
     }
 
     #[rstest]
-    fn test_io_read_with_no_filespace(mut fil: TestFil) {
-        let mut data = b"Hello, world!".to_vec();
-        data.resize(UNIV_PAGE_SIZE, 0);
-        let page_frame =
-            PageFrame::new(data.as_mut_slice().try_into().unwrap());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_free_unregisters(fil: TestFil) {
+        let path = fil.make_file("f", 2);
+        assert!(fil.space_create(&path, 20, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 2, 20, false));
+        fil.write_page(PageId { space_id: 20, page_no: 0 }, &page_of(1))
+            .await
+            .unwrap();
+        assert!(fil.space_free(20));
+        assert!(!fil.space_free(20));
+        assert!(fil.space_get_by_name(&path).is_none());
+        assert_eq!(fil.unflushed_space_list_len(), 0);
+        let mut buf = page_of(0);
+        assert_eq!(
+            fil.read_page(PageId { space_id: 20, page_no: 0 }, &mut buf).await,
+            Err(DbErr::TablespaceDeleted)
+        );
+    }
 
-        let result = fil.io(
-            IORequest::SyncRead,
-            false,
-            0,
-            0,
-            100,
-            page_frame.0,
-            IB_FILE_BLOCK_SIZE,
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_table_space_page0_matches_reference_layout(fil: TestFil) {
+        let id = fil
+            .create_new_single_table_space(
+                20,
+                "t1",
+                0,
+                FIL_IBD_FILE_INITIAL_SIZE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(id, 20);
+        assert!(fil.space_get_file_node_count(id) > 0);
+        assert_eq!(fil.space_get_size(id).await, FIL_IBD_FILE_INITIAL_SIZE);
+
+        let path = fil.make_ibd_filename("t1");
+        let f = OsFile::create(&path, CreateMode::OsFileOpen).unwrap();
+        assert_eq!(
+            f.size().unwrap(),
+            (FIL_IBD_FILE_INITIAL_SIZE * UNIV_PAGE_SIZE) as u64
         );
 
-        assert!(result.is_err());
-        assert_eq!(result.err().unwrap(), TablespaceDeleted);
-    }
-
-    #[rstest]
-    fn test_io_read_with_filespace(mut fil: TestFil) {
-        let file_name = format!("{}_{}", "test", Uuid::new_v4());
-        let space_id = 20;
-        fil.create_new_single_table_space(
-            space_id,
-            &file_name,
-            0,
-            FIL_IBD_FILE_INITIAL_SIZE,
-        )
-        .expect("Failed to create new single table space");
-
-        assert!(fil.space_get_file_node_count(space_id) > 0);
-
-        let mut data = b"Hello, world!".to_vec();
-        data.resize(UNIV_PAGE_SIZE, 0);
-        let page_frame =
-            PageFrame::new(data.as_mut_slice().try_into().unwrap());
-
-        // Perform a read operation
-        let read_result = fil.io(
-            IORequest::SyncRead,
-            false,
-            space_id,
-            0,
-            0,
-            page_frame.0,
-            IB_FILE_BLOCK_SIZE,
+        let mut page = page_of(0xAA);
+        fil.read_page(PageId { space_id: id, page_no: 0 }, &mut page)
+            .await
+            .unwrap();
+        // Space id big-endian at FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID (34).
+        assert_eq!(
+            &page[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4],
+            &[0, 0, 0, 20]
         );
+        // FSP_SPACE_ID and FSP_SPACE_FLAGS in the space header.
+        let sid = FSP_HEADER_OFFSET + FSP_SPACE_ID;
+        assert_eq!(&page[sid..sid + 4], &[0, 0, 0, 20]);
+        let flg = FSP_HEADER_OFFSET + FSP_SPACE_FLAGS;
+        assert_eq!(&page[flg..flg + 4], &[0, 0, 0, 0]);
+        // LSN 0 and a valid 1.0.6 checksum pair.
+        assert!(page[16..24].iter().all(|&b| b == 0));
+        assert_eq!(buf_page_check(&page, true), Ok(()));
+        assert_ne!(&page[0..4], &[0, 0, 0, 0]);
 
-        assert!(read_result.is_ok());
+        // Creating the same table again fails cleanly.
+        assert!(
+            fil.create_new_single_table_space(21, "t1", 0, 4).await.is_err()
+        );
     }
 
     #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_table_space_with_id_zero_gets_assigned_id(fil: TestFil) {
+        assert!(fil.space_create("sys", 0, 0, FilType::FilTablespace));
+        let id =
+            fil.create_new_single_table_space(0, "t2", 0, 4).await.unwrap();
+        assert_ne!(id, 0);
+        assert_eq!(fil.space_get_type(id), Some(FilType::FilTablespace));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
     #[case("test_file", "test_file.ibd")]
     #[case("another_test", "another_test.ibd")]
-    #[case("data_file", "data_file.ibd")]
-    fn test_make_fil_name(
+    async fn make_ibd_filename(
         fil: TestFil,
         #[case] file_name: &str,
         #[case] expected: &str,
     ) {
-        // Test with a valid file name
-        let result = fil.make_ibd_filename(file_name);
         let data_home = format!("{}/", fil._data_home.path().display());
-        assert_eq!(result, format!("{data_home}{expected}"));
+        assert_eq!(
+            fil.make_ibd_filename(file_name),
+            format!("{data_home}{expected}")
+        );
     }
 
     #[rstest]
-    fn test_extend_space_to_desired_size(mut fil: TestFil) {
-        // prep
-        let file_name = format!("{}_{}", "test", Uuid::new_v4());
-        let space_id = 20;
-        fil.create_new_single_table_space(
-            space_id,
-            &file_name,
-            0,
-            FIL_IBD_FILE_INITIAL_SIZE,
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extend_space_grows_last_file(fil: TestFil) {
+        let id = fil
+            .create_new_single_table_space(
+                20,
+                "ext",
+                0,
+                FIL_IBD_FILE_INITIAL_SIZE,
+            )
+            .await
+            .unwrap();
+        assert!(fil.extend_space_to_desired_size(0, id, 10).await);
+        assert_eq!(fil.space_get_size(id).await, 10);
+        let f = OsFile::create(
+            fil.make_ibd_filename("ext"),
+            CreateMode::OsFileOpen,
         )
-        .expect("Failed to create new single table space");
+        .unwrap();
+        assert_eq!(f.size().unwrap(), (UNIV_PAGE_SIZE * 10) as u64);
+        // The new pages are addressable.
+        fil.write_page(PageId { space_id: id, page_no: 9 }, &page_of(3))
+            .await
+            .unwrap();
+        // Shrinking is a no-op.
+        assert!(fil.extend_space_to_desired_size(0, id, 5).await);
+        assert_eq!(fil.space_get_size(id).await, 10);
+        assert!(!fil.extend_space_to_desired_size(0, 999, 5).await);
+    }
 
-        // call and assert
-        assert!(fil.extend_space_to_desired_size(0, space_id, 10));
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_io_on_one_space(fil: TestFil) {
+        let path = fil.make_file("conc", 32);
+        assert!(fil.space_create(&path, 3, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 32, 3, false));
+        let handles: Vec<_> = (0..8u32)
+            .map(|t| {
+                let fil = fil.fil.clone();
+                tokio::spawn(async move {
+                    for round in 0..20u32 {
+                        let page_no = t * 4 + round % 4;
+                        let id = PageId { space_id: 3, page_no };
+                        let p = page_of(page_no as u8);
+                        fil.write_page(id, &p).await.unwrap();
+                        let mut r = page_of(0xFF);
+                        fil.read_page(id, &mut r).await.unwrap();
+                        assert!(r.iter().all(|&b| b == page_no as u8));
+                    }
+                    fil.flush(3).await.unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(fil.unflushed_space_list_len(), 0);
+    }
 
-        let result = some_or_panic!(fil.space_get_by_id(space_id));
-        let fil_space = result.read().unwrap().fil_space.clone();
-        let fil_space_borrow = fil_space.borrow();
-        let last_fil_node_container =
-            some_or_panic!(fil_space_borrow.chain.back().get());
-        let fil_node = last_fil_node_container.fil_node.clone();
-        let fil_node_borrow = fil_node.borrow();
-        let os_file = some_or_panic!(&fil_node_borrow.f_handle);
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_read_leaves_buffer_untouched(fil: TestFil) {
+        let path = fil.make_file("cancel", 4);
+        assert!(fil.space_create(&path, 3, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 4, 3, false));
+        fil.write_page(PageId { space_id: 3, page_no: 1 }, &page_of(9))
+            .await
+            .unwrap();
 
-        let new_size = (UNIV_PAGE_SIZE * 10) as i64;
-        assert_eq!(new_size, os_file_get_size(os_file))
+        // Poll once, then drop the future at its await point. Either the
+        // read finished within that poll (buffer fully updated) or it was
+        // cancelled (buffer untouched); a partial update is never visible.
+        for _ in 0..50 {
+            let mut buf = page_of(0x55);
+            let done = {
+                let fut = fil
+                    .read_page(PageId { space_id: 3, page_no: 1 }, &mut buf);
+                tokio::time::timeout(std::time::Duration::ZERO, fut).await
+            };
+            match done {
+                Ok(r) => {
+                    r.unwrap();
+                    assert!(buf.iter().all(|&b| b == 9));
+                }
+                Err(_) => assert!(buf.iter().all(|&b| b == 0x55)),
+            }
+        }
+        let mut buf = page_of(0);
+
+        // A cancelled write may or may not land, but the space is usable
+        // and a later flush leaves nothing unflushed.
+        {
+            let p = page_of(7);
+            let fut = fil.write_page(PageId { space_id: 3, page_no: 2 }, &p);
+            let _ = tokio::time::timeout(std::time::Duration::ZERO, fut).await;
+        }
+        fil.flush(3).await.unwrap();
+        // Let a detached blocking write finish, then flush again.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        fil.flush(3).await.unwrap();
+        assert_eq!(fil.unflushed_space_list_len(), 0);
+        fil.read_page(PageId { space_id: 3, page_no: 1 }, &mut buf)
+            .await
+            .unwrap();
+        assert!(buf.iter().all(|&b| b == 9));
+    }
+
+    #[test]
+    fn async_api_works_without_a_runtime_via_legacy_block_on() {
+        use crate::os::os0io::legacy_block_on;
+        let (data_home, config) = temp_data_home();
+        let fil = Fil::new_with_config(10, config);
+        let id =
+            legacy_block_on(fil.create_new_single_table_space(7, "lb", 0, 4))
+                .unwrap();
+        let mut p = page_of(0);
+        legacy_block_on(
+            fil.read_page(PageId { space_id: id, page_no: 0 }, &mut p),
+        )
+        .unwrap();
+        assert_eq!(
+            &p[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4],
+            &[0, 0, 0, 7]
+        );
+        drop(data_home);
     }
 }

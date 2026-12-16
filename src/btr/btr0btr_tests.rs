@@ -30,7 +30,6 @@ mod tests {
             mtr0mtr::Mtr,
             mtr0types::{FixMode, MemoSlot, MtrState::MtrActive},
         },
-        os::{os0io::OsIo, os0runtime::create_runtime},
         page::{
             page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
             page0page::{Page, PageDebug},
@@ -65,9 +64,7 @@ mod tests {
     // Send/Sync; revisit when the buf layer is rewritten.
     #[allow(clippy::arc_with_non_send_sync)]
     fn fixture(btree_fill_factor: usize) -> BTreeFixture {
-        let runtime = create_runtime(1);
-        let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
-        let fil = Arc::new(Mutex::new(Fil::new(1, os_io, runtime)));
+        let fil = Arc::new(Fil::new(1));
         let buf_rea = Arc::new(Mutex::new(BufRea::new(fil.clone())));
         let buf_lru = Arc::new(Mutex::new(BufLRU::new()));
         let block = Box::new(WriteBuffer([0u8; DOUBLE_WRITE_BUFFER_SIZE]));

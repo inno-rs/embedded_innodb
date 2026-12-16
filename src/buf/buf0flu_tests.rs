@@ -21,13 +21,13 @@ mod tests {
         fil::fil0fil::Fil,
         innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
         log::log0log::Log,
-        os::{os0io::OsIo, os0runtime::create_runtime},
+        os::os0io::legacy_block_on,
         tests::test0utils,
     };
 
     struct BufFluFixture {
         buf_flu: BufFlush,
-        fil: Arc<Mutex<Fil>>,
+        fil: Arc<Fil>,
         /// Per-test data_home for tablespaces created by the tests.
         _data_home: tempfile::TempDir,
     }
@@ -38,16 +38,8 @@ mod tests {
                 "Setting up BufFlush fixture, total double write buffer size: {}",
                 DOUBLE_WRITE_BUFFER_SIZE
             );
-
-            let runtime = create_runtime(1);
-            let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
             let (data_home, config) = test0utils::temp_data_home();
-            let fil = Arc::new(Mutex::new(Fil::new_with_config(
-                100,
-                os_io.clone(),
-                runtime,
-                config,
-            )));
+            let fil = Arc::new(Fil::new_with_config(100, config));
 
             let block = Box::new(WriteBuffer([0u8; DOUBLE_WRITE_BUFFER_SIZE]));
             let dblwr_buf = Arc::new(Mutex::new(DoubleWriteBuffer::new(
@@ -116,9 +108,15 @@ mod tests {
         let mut lru = BufLRU::new();
 
         // Create three blocks and push to flush-list in order A, B, C (C will be the tail)
-        let a = test0utils::create_raw_page().buf_block.clone();
-        let b = test0utils::create_raw_page().buf_block.clone();
-        let c = test0utils::create_raw_page().buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let a_owner = test0utils::create_raw_page();
+        let a = a_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let b_owner = test0utils::create_raw_page();
+        let b = b_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let c_owner = test0utils::create_raw_page();
+        let c = c_owner.buf_block.clone();
 
         push_dirty_ready(flusher, &a);
         push_dirty_ready(flusher, &b);
@@ -153,9 +151,15 @@ mod tests {
         let mut lru = BufLRU::new();
 
         // Tail order after pushes: A, B(unready), C (C is last pushed → tail)
-        let a = test0utils::create_raw_page().buf_block.clone();
-        let b = test0utils::create_raw_page().buf_block.clone();
-        let c = test0utils::create_raw_page().buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let a_owner = test0utils::create_raw_page();
+        let a = a_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let b_owner = test0utils::create_raw_page();
+        let b = b_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let c_owner = test0utils::create_raw_page();
+        let c = c_owner.buf_block.clone();
 
         push_dirty_ready(flusher, &a);
         push_unready(flusher, &b);
@@ -193,9 +197,15 @@ mod tests {
         let mut lru = BufLRU::new();
 
         // Only one ready page out of three
-        let a = test0utils::create_raw_page().buf_block.clone();
-        let b = test0utils::create_raw_page().buf_block.clone();
-        let c = test0utils::create_raw_page().buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let a_owner = test0utils::create_raw_page();
+        let a = a_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let b_owner = test0utils::create_raw_page();
+        let b = b_owner.buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let c_owner = test0utils::create_raw_page();
+        let c = c_owner.buf_block.clone();
 
         push_unready(flusher, &a);
         push_unready(flusher, &b);
@@ -235,9 +245,11 @@ mod tests {
         let n_pages = 40;
         let mut blocks = Vec::new();
         for _ in 0..n_pages {
-            let blk = test0utils::create_raw_page().buf_block.clone();
+            // Keep the owner alive: it frees the frame on drop.
+            let blk_owner = test0utils::create_raw_page();
+            let blk = blk_owner.buf_block.clone();
             push_dirty_ready(flusher, &blk);
-            blocks.push(blk);
+            blocks.push((blk_owner, blk));
         }
 
         let n = flusher.batch(&mut pool, &mut lru, BufFlushList, 5, 0, 0);
@@ -266,9 +278,11 @@ mod tests {
         );
 
         {
-            let mut fil = fixture.fil.lock().unwrap();
-            fil.create_new_single_table_space(space_id, &table, 0, 10)
-                .expect("failed to create test tablespace");
+            let fil = &fixture.fil;
+            legacy_block_on(
+                fil.create_new_single_table_space(space_id, &table, 0, 10),
+            )
+            .expect("failed to create test tablespace");
         }
 
         // --- 3) Seed LRU tail with dirty, relocatable pages; index in page-hash ---
@@ -276,8 +290,11 @@ mod tests {
         let want = 3usize; // we expect to flush at least this many
         let total = 12usize; // number of pages we seed at the cold end
 
+        // Owners free their frames on drop; keep them for the whole test.
+        let mut owners = Vec::new();
         for i in 0..total {
-            let owning = test0utils::create_raw_page();
+            owners.push(test0utils::create_raw_page());
+            let owning = owners.last().unwrap();
             let blk: Arc<RwLock<crate::buf::buf0types::BufBlock>> =
                 owning.buf_block.clone();
 
@@ -329,7 +346,9 @@ mod tests {
         let mut lru = BufLRU::new();
 
         // Clean page (oldest_modification == 0) but in flush-list
-        let blk = test0utils::create_raw_page().buf_block.clone();
+        // Keep the owner alive: it frees the frame on drop.
+        let blk_owner = test0utils::create_raw_page();
+        let blk = blk_owner.buf_block.clone();
         {
             let mut g = blk.write().unwrap();
             g.buf_block_set_state(BufPageState::BufBlockFilePage);
@@ -360,17 +379,13 @@ mod tests {
         let mut lru = BufLRU::new();
 
         let space_id: SpaceId = 999;
-        fixture
-            .fil
-            .lock()
-            .unwrap()
-            .create_new_single_table_space(
-                space_id,
-                &format!("t_{}", rand::random::<u64>()),
-                0,
-                100,
-            )
-            .expect("create ts"); // only 100 pages
+        legacy_block_on(fixture.fil.create_new_single_table_space(
+            space_id,
+            &format!("t_{}", rand::random::<u64>()),
+            0,
+            100,
+        ))
+        .expect("create ts"); // only 100 pages
 
         // Put anchor at page 98 (near end); mark it old & dirty
         let owning = test0utils::create_raw_page();
@@ -411,22 +426,21 @@ mod tests {
         let mut lru = BufLRU::new();
 
         let space_id: SpaceId = 321;
-        fixture
-            .fil
-            .lock()
-            .unwrap()
-            .create_new_single_table_space(
-                space_id,
-                &format!("t_{}", rand::random::<u64>()),
-                0,
-                10_000,
-            )
-            .expect("create ts");
+        legacy_block_on(fixture.fil.create_new_single_table_space(
+            space_id,
+            &format!("t_{}", rand::random::<u64>()),
+            0,
+            10_000,
+        ))
+        .expect("create ts");
 
         // Three pages; don't index the middle one in page-hash
         let mut blks = Vec::new();
+        // Owners free their frames on drop; keep them for the whole test.
+        let mut owners = Vec::new();
         for i in 0..3 {
-            let owning = test0utils::create_raw_page();
+            owners.push(test0utils::create_raw_page());
+            let owning = owners.last().unwrap();
             let blk = owning.buf_block.clone();
             {
                 let mut g = blk.write().unwrap();
