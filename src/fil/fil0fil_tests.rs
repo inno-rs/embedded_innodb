@@ -473,6 +473,110 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 9));
     }
 
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raw_io_reads_and_writes_caller_memory(fil: TestFil) {
+        use crate::os::os0io::RawBuf;
+        let path = fil.make_file("raw", 4);
+        assert!(fil.space_create(&path, 4, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 4, 4, false));
+
+        // A contiguous "region" of frames, as a vmcache-style pool has.
+        let mut region = vec![0u8; 4 * UNIV_PAGE_SIZE];
+        for (i, frame) in region.chunks_mut(UNIV_PAGE_SIZE).enumerate() {
+            frame.fill(i as u8 + 1);
+        }
+        for page_no in 0..4u32 {
+            let frame = &mut region[page_no as usize * UNIV_PAGE_SIZE..]
+                [..UNIV_PAGE_SIZE];
+            // SAFETY: `frame` is valid and not otherwise used until the
+            // future completes.
+            unsafe { fil.write_raw(4, page_no, 0, RawBuf::from_slice(frame)) }
+                .await
+                .unwrap();
+        }
+        region.fill(0);
+        // Read pages 3..0 back into frames 0..3 of the region.
+        for i in 0..4usize {
+            let frame = &mut region[i * UNIV_PAGE_SIZE..][..UNIV_PAGE_SIZE];
+            // SAFETY: as above.
+            unsafe {
+                fil.read_raw(4, 3 - i as u32, 0, RawBuf::from_slice(frame))
+            }
+            .await
+            .unwrap();
+        }
+        for (i, frame) in region.chunks(UNIV_PAGE_SIZE).enumerate() {
+            assert!(frame.iter().all(|&b| b == 4 - i as u8), "frame {i}");
+        }
+
+        // Sub-page raw I/O and errors are reported like the owned API.
+        let mut small = [0u8; IB_FILE_BLOCK_SIZE];
+        // SAFETY: as above.
+        unsafe { fil.read_raw(4, 2, 512, RawBuf::from_slice(&mut small)) }
+            .await
+            .unwrap();
+        assert!(small.iter().all(|&b| b == 3));
+        let mut frame = page_of(0);
+        // SAFETY: as above.
+        let r = unsafe {
+            fil.read_raw(4, 9, 0, RawBuf::from_slice(&mut frame[..]))
+        }
+        .await;
+        assert_eq!(r, Err(DbErr::Error));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_raw_read_never_touches_memory_afterwards(fil: TestFil) {
+        use crate::os::os0io::RawBuf;
+        let path = fil.make_file("rawcancel", 2);
+        assert!(fil.space_create(&path, 5, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 2, 5, false));
+        fil.write_page(PageId { space_id: 5, page_no: 1 }, &page_of(9))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            let mut frame = page_of(0x55);
+            {
+                // SAFETY: `frame` is not used until the future is gone, and
+                // dropping the future waits for the in-flight read.
+                let fut = unsafe {
+                    fil.read_raw(5, 1, 0, RawBuf::from_slice(&mut frame[..]))
+                };
+                let _ =
+                    tokio::time::timeout(std::time::Duration::ZERO, fut).await;
+            }
+            // The future is gone: the backend must no longer write here.
+            frame.fill(0xAA);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert!(frame.iter().all(|&b| b == 0xAA));
+        }
+    }
+
+    #[test]
+    fn raw_io_works_without_a_runtime() {
+        use crate::os::os0io::{RawBuf, legacy_block_on};
+        let (data_home, config) = temp_data_home();
+        let fil = Fil::new_with_config(10, config);
+        let id = legacy_block_on(
+            fil.create_new_single_table_space(8, "rawlb", 0, 4),
+        )
+        .unwrap();
+        let mut p = page_of(0);
+        // SAFETY: `p` is valid and unused until the call returns.
+        legacy_block_on(unsafe {
+            fil.read_raw(id, 0, 0, RawBuf::from_slice(&mut p[..]))
+        })
+        .unwrap();
+        assert_eq!(
+            &p[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4],
+            &[0, 0, 0, 8]
+        );
+        assert!(buf_page_check(&p, true).is_ok());
+        drop(data_home);
+    }
+
     #[test]
     fn async_api_works_without_a_runtime_via_legacy_block_on() {
         use crate::os::os0io::legacy_block_on;
