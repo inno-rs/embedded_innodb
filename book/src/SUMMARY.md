@@ -24,6 +24,7 @@
   - [Leaf layers: mach, ut, fut, data, rem](architecture/leaf.md)
   - [os and fil: file I/O](architecture/os-fil.md)
   - [buf: the buffer pool and page guards](architecture/buf.md)
+  - [buf redesign: hash table and vmcache](architecture/buf-design.md)
   - [mtr and log: mini-transactions and redo](architecture/mtr-log.md)
   - [fsp: space management](architecture/fsp.md)
   - [page and btr: index pages and B+trees](architecture/btr.md)
