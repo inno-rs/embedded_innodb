@@ -1,290 +1,142 @@
-use std::{ops::DerefMut, sync::Arc};
+//! Doublewrite buffer.
+//!
+//! ref: trx/trx0sys.c (`trx_sys_doublewrite_init_or_restore_pages`) and
+//! buf/buf0flu.c (`buf_flush_buffered_writes`).
+//!
+//! Layout (1.0.6): two blocks of `FSP_EXTENT_SIZE` = 64 pages in the system
+//! tablespace, `TRX_SYS_DOUBLEWRITE_BLOCK1` = 64 and `..._BLOCK2` = 128, so
+//! the area is pages 64..=191 of space 0. A flush batch is first written to
+//! that area and fsynced, then each page is written to its home position and
+//! the data files are fsynced. If the server crashes during the second step,
+//! [`DoubleWrite::restore`] repairs torn home pages from the area at
+//! startup.
+//!
+//! **Not yet done (L4/trx-sys):** creating the area (allocating its
+//! segment with `fsp` and writing the header with
+//! `TRX_SYS_DOUBLEWRITE_MAGIC` at offset 16184 of the trx-sys page 5). Until
+//! then the doublewrite buffer is off by default and must only be enabled
+//! for a system tablespace whose pages 64..=191 are reserved for it.
+
+use tracing::{info, warn};
 
 use crate::{
-    buf::buf0types::BufBlock,
-    fil::fil0fil::Fil,
-    innodb::innodb0types::{PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mtr::mtr0mtr::Mtr,
-    os::os0file::IORequest,
-    os::os0io::legacy_block_on,
-    some_or_panic,
-    trx::trx0sys::TRX_SYS_SPACE,
-    ut::ut0dbg::{ut_a, ut_ad},
-    ut_panic,
+    buf::{buf0checksum::buf_page_check, buf0rea::read_page_verified},
+    fil::{
+        fil0fil::Fil,
+        fil0types::{FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_OFFSET},
+    },
+    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    mach::mach0data::mach_read_from_4,
 };
 
-/// Size of the double write buffer.
-/// The formula is 1 + 2 * 128 * UNIV_PAGE_SIZE, which allocates enough space
-/// for the buffer header and two segments of 128 pages each.
-pub const DOUBLE_WRITE_BUFFER_SIZE: usize = 10 * UNIV_PAGE_SIZE;
+/// Pages per doublewrite block. ref: `TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`.
+pub const TRX_SYS_DOUBLEWRITE_BLOCK_SIZE: u32 = 64;
+/// First page of block 1. ref: `TRX_SYS_DOUBLEWRITE_BLOCK1` (value set at
+/// creation; 64 on a fresh 1.0.6 system tablespace).
+pub const TRX_SYS_DOUBLEWRITE_BLOCK1: PageNo = 64;
+/// First page of block 2.
+pub const TRX_SYS_DOUBLEWRITE_BLOCK2: PageNo = 128;
+/// Total pages in the area.
+pub const TRX_SYS_DOUBLEWRITE_N_PAGES: usize = 2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize;
+/// Offset of the doublewrite header in the trx-sys page.
+/// ref: include/trx0sys.h `TRX_SYS_DOUBLEWRITE` (`UNIV_PAGE_SIZE - 200`).
+pub const TRX_SYS_DOUBLEWRITE: usize = UNIV_PAGE_SIZE - 200;
+/// ref: include/trx0sys.h `TRX_SYS_DOUBLEWRITE_MAGIC_N`.
+pub const TRX_SYS_DOUBLEWRITE_MAGIC_N: u32 = 536_853_855;
+/// The system tablespace.
+const SYS_SPACE: SpaceId = 0;
 
-/// A wrapper around a raw byte array that holds the double write buffer data.
-/// This is used to ensure proper memory alignment for database pages.
-#[repr(C, align(16384/* UNIV_PAGE_SIZE*/))]
-pub struct WriteBuffer(pub [u8; DOUBLE_WRITE_BUFFER_SIZE]);
-
-/// The main double write buffer implementation.
-///
-/// The double write buffer is a critical part in InnoDB for crash recovery.
-/// It writes pages twice: first to the double write buffer and then to the actual
-/// data files. This ensures that even if a page write is interrupted (e.g., due to
-/// a power failure), the database can recover using the copy in the double write buffer.
-pub struct DoubleWriteBuffer {
-    /// The actual buffer storage
-    write_buffer: Box<WriteBuffer>,
-    /// Index of the first free slot in the buffer
-    first_free: usize,
-    /// Collection of pages currently in the buffer
-    pages: Vec<DoubleWriteBufferPage>,
-    /// Page no corresponding to the location in the SysTableSpace file.
-    page_no: usize,
-    /// Fil
-    fil: Arc<Fil>,
-}
-
-/// Represents a page in the double write buffer.
-///
-/// This struct tracks the space ID and page number of a database page
-/// that has been written to the double write buffer, along with its
-/// position (slot) within the buffer.
-#[derive(Clone)]
-pub struct DoubleWriteBufferPage {
-    /// The space ID of the page
-    pub space_id: SpaceId,
-    /// The page number within its space
-    pub page_no: PageNo,
-    /// The slot ID in the double write buffer where this page is stored
-    slot_id: usize,
-}
-
-impl DoubleWriteBufferPage {
-    /// Creates a new DoubleWriteBufferPage with the specified space ID and page number.
-    ///
-    /// # Arguments
-    /// * `space_id` - The space ID of the page
-    /// * `page_no` - The page number within its space
-    ///
-    /// # Returns
-    /// A new DoubleWriteBufferPage with the slot_id initialized to usize::MAX
-    pub fn new(space_id: SpaceId, page_no: PageNo) -> Self {
-        Self { space_id, page_no, slot_id: usize::MAX }
-    }
-
-    /// Creates a dummy DoubleWriteBufferPage with maximum values for space_id and page_no.
-    ///
-    /// This is typically used for initializing the buffer with placeholder pages
-    /// that will be replaced with actual pages later.
-    ///
-    /// # Returns
-    /// A DoubleWriteBufferPage with maximum values for space_id, page_no, and slot_id
-    pub fn dummy() -> Self {
-        Self {
-            space_id: SpaceId::MAX,
-            page_no: PageNo::MAX,
-            slot_id: usize::MAX,
-        }
+/// Page number in space 0 of doublewrite slot `i` (0..128).
+pub fn slot_page_no(i: usize) -> PageNo {
+    debug_assert!(i < TRX_SYS_DOUBLEWRITE_N_PAGES);
+    if i < TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize {
+        TRX_SYS_DOUBLEWRITE_BLOCK1 + i as PageNo
+    } else {
+        TRX_SYS_DOUBLEWRITE_BLOCK2 + (i - TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize) as PageNo
     }
 }
 
-impl DoubleWriteBuffer {
-    /// Creates a new DoubleWriteBuffer with the specified file space, block, and size.
-    ///
-    /// This constructor ensures that the provided block is properly aligned to page boundaries,
-    /// which is critical for database page operations.
-    ///
-    /// # Arguments
-    /// * `block` - The pre-allocated memory block for the double write buffer
-    /// * `size` - The number of pages the buffer can hold
-    ///
-    /// # Returns
-    /// A new DoubleWriteBuffer instance
-    ///
-    /// # Panic
-    /// Panics if the provided block is not properly aligned to page boundaries
-    pub fn new(
-        writer_buffer: Box<WriteBuffer>,
-        fil: Arc<Fil>,
-        size: usize,
-    ) -> Self {
-        let ptr = writer_buffer.as_ref() as *const WriteBuffer as *const u8;
-        // Ensure the block is properly aligned
-        ut_a!(
-            ptr as usize % UNIV_PAGE_SIZE == 0,
-            "DoubleWriteBuffer block is not properly aligned"
-        );
+/// The doublewrite buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct DoubleWrite {
+    enabled: bool,
+}
 
-        Self {
-            write_buffer: writer_buffer,
-            first_free: 0,
-            pages: vec![DoubleWriteBufferPage::dummy(); size],
-            fil,
-            page_no: 0, /*todo: figure out how to get this block*/
+impl DoubleWrite {
+    /// A doublewrite buffer; `enabled` is the configuration switch.
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+
+    /// True if writes go through the doublewrite area.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Write `pages` (already checksummed) to the doublewrite area in
+    /// chunks of at most 128 and fsync the system tablespace after each
+    /// chunk. The caller then writes the pages to their home positions.
+    ///
+    /// Callers serialize batches (the pool holds its doublewrite mutex), as
+    /// the reference does with `trx_doublewrite->mutex`.
+    pub async fn write_to_area(
+        &self,
+        fil: &Fil,
+        pages: &[(PageId, &[u8])],
+    ) -> Result<(), DbErr> {
+        if !self.enabled {
+            return Ok(());
         }
-    }
-
-    /// Retrieves a raw byte slice for a specific page in the double write buffer.
-    ///
-    /// # Arguments
-    /// * `dblwr_buffer_page` - The page descriptor for which to retrieve the raw block
-    ///
-    /// # Returns
-    /// * `Some(&mut [u8])` - A mutable slice of bytes representing the page if it exists in the buffer
-    /// * `None` - If the page is not in the buffer or the slot_id is invalid
-    pub fn get_raw_block(
-        &mut self,
-        dblwr_buffer_page: &DoubleWriteBufferPage,
-    ) -> Option<&mut [u8]> {
-        if dblwr_buffer_page.slot_id >= self.first_free {
-            return None;
+        for chunk in pages.chunks(TRX_SYS_DOUBLEWRITE_N_PAGES) {
+            for (i, (_, data)) in chunk.iter().enumerate() {
+                fil.write(SYS_SPACE, slot_page_no(i), 0, data).await?;
+            }
+            fil.flush(SYS_SPACE).await?;
         }
-
-        Some(
-            &mut self.write_buffer.0[dblwr_buffer_page.slot_id * UNIV_PAGE_SIZE
-                ..(dblwr_buffer_page.slot_id + 1) * UNIV_PAGE_SIZE],
-        )
-    }
-
-    /// Checks if the double write buffer is empty.
-    ///
-    /// # Returns
-    /// `true` if the buffer is empty, `false` otherwise
-    pub fn is_empty(&self) -> bool {
-        self.first_free == 0
-    }
-
-    /// Resets the double write buffer to empty state.
-    ///
-    /// This method marks the buffer as empty by resetting the first_free index,
-    /// but does not actually clear the data in the buffer.
-    pub fn set_empty(&mut self) {
-        self.first_free = 0;
-    }
-
-    /// Retrieves a list of all modified pages in the double write buffer.
-    ///
-    /// This method collects all pages that have been added to the buffer
-    /// and returns them as a vector.
-    ///
-    /// # Returns
-    /// A vector of DoubleWriteBufferPage objects representing the modified pages
-    ///
-    /// # Panic
-    /// Panics if:
-    /// - A page cannot be retrieved from the buffer
-    /// - A page's slot_id is not set to usize::MAX
-    pub fn get_modified_blocks(&self) -> Vec<DoubleWriteBufferPage> {
-        (0..self.first_free)
-            .map(|i| {
-                let page = some_or_panic!(
-                    self.pages.get(i),
-                    "failed to get page from DoubleWriteBuffer"
-                );
-
-                ut_a!(
-                    page.slot_id == usize::MAX,
-                    "DoubleWriteBufferPage slot_id is not set"
-                );
-
-                page.clone()
-            })
-            .collect::<Vec<DoubleWriteBufferPage>>()
-    }
-
-    /// Appends a buffer block to the double write buffer.
-    ///
-    /// This method copies the content of the provided buffer block to the next
-    /// available slot in the double write buffer and updates the metadata
-    /// (space_id and page_no) accordingly.
-    ///
-    /// # Arguments
-    /// * `buf_block` - The buffer block to append to the double write buffer
-    ///
-    /// # Panic
-    /// Panics if:
-    /// - There is no space left in the double write buffer
-    /// - The page cannot be retrieved from the buffer
-    pub fn append(&mut self, buf_block: &mut BufBlock) -> Result<(), String> {
-        let page_frame = buf_block.get_page_frame();
-        let page_id = buf_block.buf_block_get_page().get_page_id();
-        self.append_low(page_id, page_frame.0)
-    }
-
-    /// (Low Level) Appends a buffer block to the double write buffer.
-    ///
-    /// This method copies the content of the provided buffer block to the next
-    /// available slot in the double write buffer and updates the metadata
-    /// (space_id and page_no) accordingly.
-    ///
-    /// # Arguments
-    /// `page_id`: Page id for the block.
-    /// `buf`: buffer of memory for the I/O.
-    ///
-    /// # Panic
-    /// Panics if:
-    /// - There is no space left in the double write buffer
-    /// - The page cannot be retrieved from the buffer
-    pub fn append_low(
-        &mut self,
-        page_id: PageId,
-        buf: &mut [u8],
-    ) -> Result<(), String> {
-        let chunk = self
-            .write_buffer
-            .deref_mut()
-            .0
-            .chunks_mut(UNIV_PAGE_SIZE)
-            .nth(self.first_free);
-
-        ut_ad!(chunk.is_some(), "No space left in DoubleWriteBuffer");
-        let chunk = chunk.unwrap();
-
-        chunk.copy_from_slice(buf);
-        let dblwr_buffer = some_or_panic!(
-            self.pages.get_mut(self.first_free),
-            "failed to get page from DoubleWriteBuffer"
-        );
-
-        dblwr_buffer.page_no = page_id.page_no;
-        dblwr_buffer.space_id = page_id.space_id;
-
-        self.first_free += 1;
-
         Ok(())
     }
 
-    /// Write the contents of the write buffer up to first_free in a single shot.
-    /// Upon receipt of success from i/o, free up the double write buffer (we are using sync_write).
-    pub fn flush(&mut self) -> Result<(), String> {
-        // Go through all the pages, and write them to disk to free up the double write buffer.
-        ut_ad!(self.first_free != 0);
-
-        let mtr = Mtr::new();
-        let result = {
-            let fil = &self.fil;
-
-            let length = UNIV_PAGE_SIZE * self.first_free;
-            let buf = &mut (self.write_buffer.0.as_mut_slice()[..length]);
-
-            legacy_block_on(fil.io(
-                IORequest::SyncWrite,
-                false,
-                TRX_SYS_SPACE as SpaceId,
-                self.page_no as PageNo,
-                0,
-                buf,
-                length,
-            ))
-        };
-
-        match result {
-            Ok(_) => {
-                self.set_empty();
+    /// Repair torn data pages from the doublewrite area. For every slot
+    /// that holds a valid page copy (non-zero, passes the checksum, belongs
+    /// to an existing space), the home page is read; if it is corrupt it is
+    /// overwritten with the copy. Returns the number of pages restored.
+    ///
+    /// ref: trx/trx0sys.c `trx_sys_doublewrite_init_or_restore_pages`.
+    pub async fn restore(&self, fil: &Fil, use_checksums: bool) -> Result<usize, DbErr> {
+        if !self.enabled {
+            return Ok(0);
+        }
+        let mut restored = 0;
+        for i in 0..TRX_SYS_DOUBLEWRITE_N_PAGES {
+            let copy = fil.read(SYS_SPACE, slot_page_no(i), 0, UNIV_PAGE_SIZE).await?;
+            if copy.iter().all(|&b| b == 0) {
+                continue;
             }
-            Err(err) => {
-                ut_panic!("{}", err);
+            let frame: &[u8; UNIV_PAGE_SIZE] = copy.as_slice().try_into().expect("page sized");
+            if buf_page_check(frame, use_checksums).is_err() {
+                warn!("doublewrite slot {i} holds a corrupt copy; ignored");
+                continue;
+            }
+            let home = PageId {
+                space_id: mach_read_from_4(&copy[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]),
+                page_no: mach_read_from_4(&copy[FIL_PAGE_OFFSET..]),
+            };
+            if fil.space_get_by_id(home.space_id).is_none() {
+                continue;
+            }
+            match read_page_verified(fil, home, use_checksums).await {
+                Ok(_) => {}
+                Err(DbErr::Corruption) => {
+                    info!("restoring {home} from the doublewrite buffer");
+                    fil.write(home.space_id, home.page_no, 0, &copy).await?;
+                    restored += 1;
+                }
+                Err(e) => return Err(e),
             }
         }
-
-        Ok(())
+        if restored > 0 {
+            fil.flush_file_spaces(crate::fil::fil0types::FilType::FilTablespace).await?;
+        }
+        Ok(restored)
     }
 }
