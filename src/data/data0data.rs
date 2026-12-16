@@ -121,7 +121,7 @@ impl DTuple {
     ///
     /// * `None` if the operation was successful, or an error if it failed.
     pub fn dtuple_set_info_bits(&mut self, info_bits: usize) {
-        self.info_bits = self.info_bits;
+        self.info_bits = info_bits;
     }
 
     /// Sets the info n_fields_cmp of the tuple.

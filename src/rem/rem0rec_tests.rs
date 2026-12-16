@@ -6,11 +6,12 @@ mod tests {
     use tracing::info;
 
     use crate::{
-        innodb::innodb0types::UNIV_PAGE_SIZE,
+        dict::dict0types::Index,
+        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
         page::page0page::{Page, PageDebug},
         rem::rem0rec::*,
         some_or_panic,
-        tests::test0utils::{FieldType, create_records},
+        tests::test0utils::{FieldType, create_dtuples, create_records},
         ut::ut0ut::random_string_with_seed,
     };
 
@@ -234,7 +235,6 @@ mod tests {
         }
     }
 
-    #[ignore]
     #[test]
     fn test_rec_field_external_2byte_format() {
         let owning_page = create_records(
@@ -328,7 +328,10 @@ mod tests {
         }
     }
 
-    #[ignore]
+    #[ignore = "wrong premise: 127/1246-byte columns are only stored \
+                externally once the btr layer converts an oversized record \
+                to a big_rec (dtuple_convert_big_rec), which create_records \
+                does not do; see test_rec_nth_external_flag for the flag"]
     #[test]
     fn test_rec_field_external_many_fields_external() {
         let owning_page = create_records(
@@ -706,7 +709,6 @@ mod tests {
         );
     }
 
-    #[ignore]
     #[test]
     fn test_rec_set_2byte_offs_flag() {
         let owning_page = create_records(
@@ -751,7 +753,6 @@ mod tests {
         assert_eq!(rec.rec_offs_size(), 49);
     }
 
-    #[ignore]
     #[test]
     fn test_rec_offs_size_with_2byte_flag() {
         let owning_page = create_records(
@@ -798,5 +799,52 @@ mod tests {
         // Mark the record as not deleted
         rec.rec_set_deleted_flag(false);
         assert_eq!(rec.rec_get_deleted_flag(), false);
+    }
+
+    /// Regression: rec_nth_external used to compare
+    /// `offs & REC_OFFS_EXTERNAL_MASK == REC_OFFS_EXTERNAL`, which can never
+    /// be true, and the extern bit was neither written nor masked out.
+    #[test]
+    fn test_rec_nth_external_flag() {
+        let mut dtuple = create_dtuples(
+            1,
+            vec![
+                FieldType::String(Some("abc".to_string())),
+                FieldType::String(Some("hello world".to_string())),
+            ],
+        )
+        .remove(0);
+        dtuple.fields[1].ext = true;
+
+        let mut orphan = OrphanRecord::new(vec![0; UNIV_PAGE_SIZE], 2);
+        let rec = orphan.get_record();
+        let index = Index::new(PageId::dummy());
+        rec.rec_convert_dtuple_to_rec(&index, &dtuple, 1);
+
+        // n_ext > 0 forces the 2-byte offsets format.
+        assert!(!rec.rec_get_1byte_offs_flag());
+        assert!(!rec.rec_nth_external(0));
+        assert!(rec.rec_nth_external(1));
+
+        // The extern flag must not leak into offsets/lengths.
+        assert_eq!(rec.rec_get_nth_field_offs(0), (0, 3));
+        assert_eq!(rec.rec_get_nth_field_offs(1), (3, 11));
+        assert_eq!(rec.rec_get_data_size(), 14);
+        assert_eq!(rec.rec_offs_size(), REC_N_EXTRA_BYTES + 2 * 2 + 14);
+    }
+
+    /// Regression: OrphanRecord reserved only `n_fields` bytes for the field
+    /// offsets, so 2-byte-format records wrote before the start of the Vec.
+    #[test]
+    fn test_orphan_record_reserves_2byte_offsets() {
+        let n_fields = 3;
+        let data = vec![0u8; 64];
+        let base = data.as_ptr() as usize;
+        let mut orphan = OrphanRecord::new(data, n_fields);
+        let rec = orphan.get_record();
+
+        assert!(
+            rec.get_ptr() as usize - base >= REC_N_EXTRA_BYTES + 2 * n_fields
+        );
     }
 }
