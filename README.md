@@ -20,11 +20,13 @@ Embedded InnoDB gave C programs a transactional B+tree storage engine as a libra
 with a small `ib_*` API and no SQL layer. This project aims to provide the same
 engine in Rust, keeping compatibility with the original where it matters:
 
-1. **Rust API.** An idiomatic Rust API with the same semantics as the 111 `ib_*`
-   functions in Embedded InnoDB 1.0.6's `api0api.h`: RAII handles for transactions,
-   cursors and tuples, and errors that map 1:1 onto `ib_err_t`.
-2. **C ABI.** An `extern "C"` layer and a generated header, so existing C programs
-   compile and link against this crate unchanged.
+1. **Async Rust API.** An idiomatic, async-first (Tokio) Rust API with the same
+   semantics as the 111 `ib_*` functions in Embedded InnoDB 1.0.6's `api0api.h`:
+   RAII handles for transactions, cursors and tuples, and errors that map 1:1 onto
+   `ib_err_t`.
+2. **C ABI.** A synchronous `extern "C"` layer and a generated header, so existing C
+   programs compile and link against this crate unchanged. It drives the async
+   engine on an internal runtime.
 3. **On-disk format.** Byte-compatible pages, records, checksums, redo log and
    system tablespace, in both directions.
 4. **Conformance.** Progress is measured by porting the original Embedded InnoDB
@@ -56,7 +58,8 @@ the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function st
 ## Architecture
 
 ```text
-  api       ib_* Rust API  +  extern "C" ABI  +  innodb.h        (planned)
+  capi      extern "C" ib_* ABI + innodb.h (sync, internal runtime) (planned)
+  api       async Rust API (Tokio)                                  (planned)
   ------------------------------------------------------------------
   row       insert / update / delete / select on tuples
   trx       transactions, undo, read views  |  lock  |  dict
@@ -67,19 +70,28 @@ the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function st
   ------------------------------------------------------------------
   mtr/log   mini-transactions (WAL), redo log
   buf       buffer pool: page guards, LRU, flush list, doublewrite
-  fil/os    tablespaces, file nodes, file I/O
+  fil/os    tablespaces, file nodes, async IoBackend (thread pool; io_uring planned)
   ------------------------------------------------------------------
   mach  big-endian codec | ut  utilities | data  typed tuples | sync  latches
 ```
 
-Two design points differ from the C code:
+The main design points that differ from the C code (most are planned and land
+with the layer rewrites):
 
+- **Async-first.** The engine is built on Tokio. Engine futures are
+  cancellation-safe: dropping one leaves no page latched and no mtr half-applied.
+- **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
+  default is positional I/O on a thread pool; an `io_uring` backend on Linux is
+  planned.
 - **RAII page guards.** Pinning (buffer-fix) and latching a page returns a guard;
   dropping the guard releases both. There are no manual fix/unfix or latch/unlatch
-  pairs.
+  pairs. Page latches are async-aware, so a B-tree descent can await a page read
+  instead of blocking a thread.
 - **WAL through mini-transactions.** Every page modification goes through an `Mtr`,
   which holds the page guards, writes the redo records and releases the guards at
-  commit, as in InnoDB.
+  commit, as in InnoDB. Commit awaits the log write, with group commit.
+- **No blocked threads.** Lock waits are async, and the background work (page
+  flusher, checkpoints, purge) runs as tasks rather than dedicated OS threads.
 
 ### Module naming
 
@@ -136,21 +148,22 @@ see output.
 > Neither snippet below works today. They show the intended shape, following
 > `api0api.h` from Embedded InnoDB 1.0.6.
 
-Rust (names are provisional):
+Rust, async (names are provisional):
 
 ```rust,ignore
-let engine = innodb::Engine::startup(Config::default(), "barracuda")?; // ib_init + ib_startup
-let trx = engine.trx_begin(TrxLevel::RepeatableRead)?;                 // ib_trx_begin
-let mut cur = trx.open_table("test/t1")?;                              // ib_cursor_open_table
-let mut tpl = cur.clust_read_tuple()?;                                 // ib_clust_read_tuple_create
-tpl.set(0, b"a")?;                                                     // ib_col_set_value
-tpl.write_u32(1, 42)?;                                                 // ib_tuple_write_u32
-cur.insert_row(&tpl)?;                                                 // ib_cursor_insert_row
-drop(cur);                                                             // ib_cursor_close
-trx.commit()?;                                                         // ib_trx_commit
+let db = Innodb::open(cfg).await?;                             // ib_init + ib_startup
+let mut trx = db.begin(IsolationLevel::RepeatableRead).await?; // ib_trx_begin
+let mut cursor = trx.open_table("test/t1").await?;             // ib_cursor_open_table
+let mut tuple = cursor.clust_read_tuple();                     // ib_clust_read_tuple_create
+tuple.set(0, b"a")?;                                           // ib_col_set_value
+tuple.write_u32(1, 42)?;                                       // ib_tuple_write_u32
+cursor.insert_row(&tuple).await?;                              // ib_cursor_insert_row
+drop(cursor);                                                  // ib_cursor_close
+trx.commit().await?;                                           // ib_trx_commit
 ```
 
-C, unchanged from Embedded InnoDB 1.0.6, linked against this crate's C ABI:
+C, unchanged from Embedded InnoDB 1.0.6, linked against this crate's C ABI. The C
+API stays synchronous; each call blocks on the async engine's internal runtime:
 
 ```c
 #include <innodb.h>
@@ -198,12 +211,12 @@ In order, each layer finishing before the next starts (details in
 
 0. Stabilise: tests pass in parallel, clippy clean, CI, specs and book. *(done)*
 1. Foundations audit: fix byte order and format bugs in `mach`, `ut`, `fut`, `rem`, `page`.
-2. `os`/`fil`, then `buf` with RAII page guards and 1.0.6 checksums.
+2. `os`/`fil` behind the async `IoBackend`, then `buf` with async-aware RAII page guards and 1.0.6 checksums.
 3. `mtr`/`log`: mini-transactions and a byte-compatible redo log.
 4. `fsp`, then `btr` (split/merge, persistent cursor, external fields).
 5. `dict` (`SYS_*` tables), `row`, then `trx`/undo/MVCC and `lock`.
 6. Crash recovery and server startup/shutdown.
-7. The `ib_*` Rust API, then the C ABI; conformance tests ported and passing.
+7. The async `ib_*` Rust API, then the synchronous C ABI; conformance tests ported and passing.
 
 Compressed tables, the internal SQL parser (`ib_exec_sql`), the adaptive hash index
 and insert-buffer merge are deferred.
