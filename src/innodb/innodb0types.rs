@@ -213,6 +213,8 @@ pub enum DbErr {
     Fail(String),
     /// The operating system returned a out of file space error.
     OutOfFileSpace,
+    /// A page failed its checksum or consistency check (`DB_CORRUPTION`).
+    Corruption,
     /// A lock request by a transaction resulted in a deadlock. The transaction was rolled back.
     Deadlock,
     /// A lock request by a transaction resulted in a lock wait.

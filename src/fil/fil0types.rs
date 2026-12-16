@@ -45,6 +45,14 @@ pub const FIL_PAGE_SPACE_ID: usize = 34;
 /// Number of bytes reserved at end of page for end-LSN/checksum
 pub const FIL_PAGE_END_LSN_CHKSUM: usize = 8;
 
+/// The trailer starts this many bytes before the end of the page: the first
+/// 4 bytes hold the old-formula checksum, the last 4 the low 32 bits of the
+/// page LSN. ref: include/fil0fil.h `FIL_PAGE_END_LSN_OLD_CHKSUM`.
+pub const FIL_PAGE_END_LSN_OLD_CHKSUM: usize = 8;
+
+/// Alias of [`FIL_PAGE_SPACE_ID`] under its reference name.
+pub const FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID: usize = FIL_PAGE_SPACE_ID;
+
 pub const FIL_SPACE_MAGIC_N: usize = 89472;
 
 pub const FIL_NODE_MAGIC_N: usize = 89389;

@@ -11,9 +11,8 @@ use crate::{
     data::data0types::{DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DTuple},
     dict::dict0types::Index,
     fil::fil0types::{
-        FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_END_LSN_CHKSUM_RANGE,
-        FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID,
-        FSEG_PAGE_DATA,
+        FIL_PAGE_DATA_END, FIL_PAGE_END_LSN_CHKSUM_RANGE, FIL_PAGE_NEXT,
+        FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID, FSEG_PAGE_DATA,
     },
     innodb::innodb0types::{
         PageFrame, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
@@ -1229,24 +1228,12 @@ impl Page {
         rec_size > Self::page_get_free_space_of_empty() / 2
     }
 
-    /// Calculates a checksum for the page data.
+    /// New-formula page checksum (`buf_calc_page_new_checksum`).
     ///
-    /// This method computes a checksum value for the page data, which can be used
-    /// to verify the integrity of the page. The checksum is calculated based on the
-    /// contents of the page and can be used to detect corruption or tampering.
-    ///
-    /// # Arguments
-    /// * `page_frame` - A reference to the page frame containing the data to checksum
-    ///
-    /// # Returns
-    /// * A 32-bit checksum value for the page data
-    ///
-    /// # Note
-    /// This method is currently a placeholder and needs to be implemented.
+    /// ref: buf/buf0buf.c `buf_calc_page_new_checksum`. Kept here as a
+    /// convenience; the implementation lives in `buf::buf0checksum`.
     pub fn page_data_calc_checksum(page_frame: &PageFrame) -> u32 {
-        crc32fast::hash(
-            &page_frame.0[FIL_PAGE_OFFSET..UNIV_PAGE_SIZE - FIL_PAGE_DATA],
-        )
+        crate::buf::buf0checksum::buf_calc_page_new_checksum(page_frame.0)
     }
 
     /// Copies records from the source page to the destination page.

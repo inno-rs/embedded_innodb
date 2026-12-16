@@ -329,7 +329,8 @@ mod tests {
     fn test_page_data_calc_checksum() {
         let mut my_byte_array: [u8; UNIV_PAGE_SIZE] = [0; UNIV_PAGE_SIZE];
         let page_frame = PageFrame::new(&mut my_byte_array);
-        assert_eq!(2194025712, Page::page_data_calc_checksum(&page_frame));
+        // 1.0.6 new-formula checksum of an all-zero page (0x5DEFCC00).
+        assert_eq!(1_575_996_416, Page::page_data_calc_checksum(&page_frame));
     }
 
     #[rstest]
