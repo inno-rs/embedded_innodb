@@ -1071,3 +1071,32 @@ impl BufLRU {
         5 + 2 * (read_ahead as usize)
     }
 }
+
+impl BufLRU {
+    /// Forgets every page referenced by the LRU and free lists without
+    /// touching the pages themselves.
+    ///
+    /// Both lists hold `UnsafeRef<BufPage>` pointers into `BufBlock`s owned
+    /// by the buffer pool chunks, not by `BufLRU`. Once those blocks may be
+    /// freed, the lists must be emptied with `fast_clear()` (which only resets
+    /// the list head) rather than `clear()`/`Drop` (which walk every node to
+    /// unlink it and would therefore read freed memory).
+    pub(crate) fn detach_all_pages(&mut self) {
+        self.lru_list.fast_clear();
+        self.free_list.fast_clear();
+        self.lru_old_head = None;
+        self.lru_old_len = 0;
+        self.lru_size = 0;
+        self.free_list_size = 0;
+    }
+}
+
+/// `LinkedList`'s own `Drop` walks the list to unlink each node. The nodes
+/// here are not owned by `BufLRU` and are usually freed (together with the
+/// buffer pool chunks) before the last `Arc<Mutex<BufLRU>>` goes away, so the
+/// walk would be a use-after-free. Forget the nodes instead.
+impl Drop for BufLRU {
+    fn drop(&mut self) {
+        self.detach_all_pages();
+    }
+}

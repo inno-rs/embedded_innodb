@@ -91,6 +91,16 @@ pub struct Fil {
     runtime: Arc<Runtime>,
 }
 
+/// `unflushed_space_list` holds `UnsafeRef<FilSpaceContainer>` pointers into
+/// containers owned by the `space_by_id`/`space_by_name` maps. Those maps are
+/// declared (and therefore dropped) first, so letting the list's own `Drop`
+/// walk its nodes would read freed memory. Forget the nodes instead.
+impl Drop for Fil {
+    fn drop(&mut self) {
+        self.unflushed_space_list.fast_clear();
+    }
+}
+
 impl Fil {
     /// Creates a new Fil instance with the specified maximum number of open files.
     ///

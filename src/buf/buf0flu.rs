@@ -715,3 +715,22 @@ impl BufFlush {
         &mut self.flush_list
     }
 }
+
+impl BufFlush {
+    /// Forgets every page on the flush list without touching the pages.
+    ///
+    /// The list holds `UnsafeRef<BufPage>` pointers into memory owned by the
+    /// buffer pool; see `BufLRU::detach_all_pages` for why `fast_clear()` is
+    /// used instead of `clear()`.
+    pub(crate) fn detach_all_pages(&mut self) {
+        self.flush_list.fast_clear();
+    }
+}
+
+/// See `impl Drop for BufLRU`: the flush list does not own its nodes, which
+/// may already be freed when the flusher is dropped, so it must not be walked.
+impl Drop for BufFlush {
+    fn drop(&mut self) {
+        self.detach_all_pages();
+    }
+}
