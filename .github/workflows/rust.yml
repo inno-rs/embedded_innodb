@@ -62,7 +62,9 @@ jobs:
       with:
         tool: cargo-tarpaulin
     - name: Generate code coverage
-      run: cargo tarpaulin --verbose --workspace --timeout 120 --out Xml
+      # The C oracle crates need the git submodule; they are tested by
+      # oracle.yml instead.
+      run: cargo tarpaulin --verbose --workspace --exclude innodb-oracle --exclude innodb-oracle-sys --timeout 120 --out Xml
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
       with:

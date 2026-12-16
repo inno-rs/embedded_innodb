@@ -1,0 +1,3 @@
+[submodule "oracle/innodb-c/embedded_innodb"]
+	path = oracle/innodb-c/embedded_innodb
+	url = https://github.com/nextgres/oss-embedded-innodb.git

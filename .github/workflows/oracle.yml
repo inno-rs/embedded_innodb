@@ -1,0 +1,37 @@
+name: C oracle
+
+# Builds the original Embedded InnoDB 1.0.6 C library (git submodule
+# oracle/innodb-c/embedded_innodb) and runs the oracle wrapper's tests.
+# Kept separate from rust.yml so the main jobs never need the submodule or
+# the C build.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# The toolchain version must match rust-toolchain.toml.
+jobs:
+  oracle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: oracle
+    - name: Build the C oracle
+      run: cargo build -p innodb-oracle --all-targets
+    - name: Test the C oracle
+      run: cargo test -p innodb-oracle -p innodb-oracle-sys
