@@ -1,0 +1,23 @@
+[package]
+name = "innodb-oracle-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Raw FFI bindings to the original Embedded InnoDB 1.0.6 C library (test oracle only)"
+# The C library is GPLv2; this crate only builds it from a git submodule and is
+# never published.
+license = "GPL-2.0-only"
+publish = false
+links = "innodb_c106"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+# The bindings are generated; doctests in their doc comments are C snippets.
+doctest = false
+
+[dependencies]
+libz-sys = { version = "1" }
+
+[build-dependencies]
+cc = { version = "1" }
