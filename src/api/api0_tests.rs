@@ -1,0 +1,439 @@
+//! Unit tests of the API layer that need no storage.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use super::{
+    api0eng::{EngineInner, TableMeta, default_compare},
+    api0trx::{SchemaLatch, TrxInner},
+    *,
+};
+
+#[test]
+fn db_err_values_match_db0err_h() {
+    let expected: [(DbErr, i32); 45] = [
+        (DbErr::Success, 10),
+        (DbErr::Error, 11),
+        (DbErr::Interrupted, 12),
+        (DbErr::OutOfMemory, 13),
+        (DbErr::OutOfFileSpace, 14),
+        (DbErr::LockWait, 15),
+        (DbErr::Deadlock, 16),
+        (DbErr::Rollback, 17),
+        (DbErr::DuplicateKey, 18),
+        (DbErr::QueThrSuspended, 19),
+        (DbErr::MissingHistory, 20),
+        (DbErr::ClusterNotFound, 30),
+        (DbErr::TableNotFound, 31),
+        (DbErr::MustGetMoreFileSpace, 32),
+        (DbErr::TableIsBeingUsed, 33),
+        (DbErr::TooBigRecord, 34),
+        (DbErr::LockWaitTimeout, 35),
+        (DbErr::NoReferencedRow, 36),
+        (DbErr::RowIsReferenced, 37),
+        (DbErr::CannotAddConstraint, 38),
+        (DbErr::Corruption, 39),
+        (DbErr::ColAppearsTwiceInIndex, 40),
+        (DbErr::CannotDropConstraint, 41),
+        (DbErr::NoSavepoint, 42),
+        (DbErr::TablespaceAlreadyExists, 43),
+        (DbErr::TablespaceDeleted, 44),
+        (DbErr::LockTableFull, 45),
+        (DbErr::ForeignDuplicateKey, 46),
+        (DbErr::TooManyConcurrentTrxs, 47),
+        (DbErr::Unsupported, 48),
+        (DbErr::PrimaryKeyIsNull, 49),
+        (DbErr::Fatal, 50),
+        (DbErr::Fail, 1000),
+        (DbErr::Overflow, 1001),
+        (DbErr::Underflow, 1002),
+        (DbErr::StrongFail, 1003),
+        (DbErr::ZipOverflow, 1004),
+        (DbErr::RecordNotFound, 1500),
+        (DbErr::EndOfIndex, 1501),
+        (DbErr::SchemaError, 2000),
+        (DbErr::DataMismatch, 2001),
+        (DbErr::SchemaNotLocked, 2002),
+        (DbErr::NotFound, 2003),
+        (DbErr::Readonly, 2004),
+        (DbErr::InvalidInput, 2005),
+    ];
+    assert_eq!(DbErr::ALL.len(), 45);
+    for (i, (e, v)) in expected.iter().enumerate() {
+        assert_eq!(e.as_i32(), *v, "{e:?}");
+        assert_eq!(DbErr::ALL[i], *e);
+        assert_eq!(DbErr::try_from(*v), Ok(*e));
+        assert_eq!(i32::from(*e), *v);
+        assert!(e.name().starts_with("DB_"));
+    }
+    assert_eq!(DbErr::try_from(21), Err(21));
+    assert_eq!(DbErr::from_i32(0), None);
+}
+
+#[test]
+fn strerror_messages() {
+    assert_eq!(strerror(18), "Duplicate key");
+    assert_eq!(strerror(1501), "End of index");
+    assert_eq!(strerror(2001), "Type mismatch");
+    assert_eq!(strerror(10), "Success");
+    assert_eq!(strerror(-1), "Unknown error");
+    assert_eq!(strerror(999), "Unknown error");
+}
+
+#[test]
+fn error_compares_by_code() {
+    let a = Error::with_context(DbErr::DuplicateKey, "pk");
+    assert_eq!(a, Error::new(DbErr::DuplicateKey));
+    assert_eq!(a, DbErr::DuplicateKey);
+    assert_eq!(a.context(), Some("pk"));
+    assert_eq!(to_ib_err(&Ok::<(), Error>(())), 10);
+    assert_eq!(to_ib_err::<()>(&Err(a)), 18);
+}
+
+#[test]
+fn enum_values_match_api0api_h() {
+    assert_eq!(api_version(), 0x0000_0003_0000_0000);
+    let col: Vec<u32> = ColType::ALL.iter().map(|c| c.as_u32()).collect();
+    assert_eq!(col, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13]);
+    assert!(ColType::try_from(7).is_err());
+    assert_eq!(TblFmt::Compressed.as_u32(), 3);
+    assert_eq!(LckMode::NotUsed.as_u32(), 4);
+    assert_eq!(LckMode::None.as_u32(), 5);
+    assert_eq!(LckMode::NUM, LckMode::None);
+    assert_eq!(SrchMode::try_from(2).unwrap(), SrchMode::Ge);
+    assert_eq!(SrchMode::Le.as_u32(), 4);
+    assert_eq!(MatchMode::ExactPrefix.as_u32(), 2);
+    assert_eq!(TrxState::Prepared.as_u32(), 3);
+    assert_eq!(TrxLevel::Serializable.as_u32(), 3);
+    assert_eq!(ShutdownMode::NoBufpoolFlush.as_u32(), 2);
+    assert_eq!(CfgType::Cb.as_u32(), 4);
+    assert_eq!(SchemaVisitorVersion::TableAndIndexCol.as_u32(), 4);
+    assert_eq!(RecoveryLevel::NoLogRedo.as_u32(), 6);
+    let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+    assert_eq!(attr.bits(), 3);
+    assert_eq!(ColAttr::CUSTOM3.bits(), 32);
+    assert_eq!(format!("{attr:?}"), "NOT_NULL|UNSIGNED");
+    assert_eq!(IB_SQL_NULL, 0xFFFF_FFFF);
+    let id = IndexId::pack(7, 3);
+    assert_eq!((id.0, id.table_id(), id.index_id()), (7 << 32 | 3, 7, 3));
+}
+
+#[test]
+fn table_name_rules_match_ib_tablename() {
+    for bad in
+        ["", "a", "ab", ".", "./", "../", "/", "/aaaaa", "/a/a", "abcdef/"]
+    {
+        let r = TableSchema::new(bad, TblFmt::Compact, 0);
+        assert_eq!(r.unwrap_err(), DbErr::DataMismatch, "{bad:?}");
+    }
+    assert!(TableSchema::new("a/b", TblFmt::Compact, 0).is_ok());
+    let s = TableSchema::new("db/t", TblFmt::Compact, 4).unwrap();
+    assert_eq!(s.page_size(), 0, "page size ignored unless compressed");
+    let r = TableSchema::new("db/t", TblFmt::Compressed, 4);
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+}
+
+#[test]
+fn add_col_validation() {
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_varchar_col("c1", 10).unwrap();
+    let dup = s.add_col("C1", ColType::Int, ColAttr::NONE, 0, 4);
+    assert_eq!(dup.unwrap_err(), DbErr::DuplicateKey);
+    for (t, len) in [
+        (ColType::Varchar, 0),
+        (ColType::Char, 0),
+        (ColType::Binary, 0),
+        (ColType::Int, 3),
+        (ColType::Float, 8),
+        (ColType::Double, 4),
+    ] {
+        let r = s.add_col("x", t, ColAttr::NONE, 0, len);
+        assert_eq!(r.unwrap_err(), DbErr::Error, "{t:?} {len}");
+    }
+    let long = "x".repeat(IB_MAX_COL_NAME_LEN + 1);
+    assert_eq!(s.add_varchar_col(&long, 1).unwrap_err(), DbErr::Error);
+    s.add_blob_col("b").unwrap();
+    s.add_u64_notnull_col("u").unwrap();
+    assert!(s.columns()[2].is_not_null() && s.columns()[2].is_unsigned());
+    assert_eq!(s.columns().len(), 3);
+}
+
+#[test]
+fn index_schema_validation() {
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_varchar_col("c1", 10).unwrap();
+    s.add_col("c2", ColType::Int, ColAttr::NONE, 0, 4).unwrap();
+    s.add_col("c3", ColType::Decimal, ColAttr::NONE, 0, 10).unwrap();
+    assert_eq!(
+        s.add_index("gen_clust_index").err().unwrap(),
+        DbErr::InvalidInput
+    );
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("c1", 4).unwrap();
+        assert_eq!(
+            pk.add_col("C1", 0).unwrap_err(),
+            DbErr::ColAppearsTwiceInIndex
+        );
+        assert_eq!(pk.add_col("nope", 0).unwrap_err(), DbErr::NotFound);
+        assert_eq!(pk.add_col("c2", 4).unwrap_err(), DbErr::SchemaError);
+        assert_eq!(pk.add_col("c3", 4).unwrap_err(), DbErr::SchemaError);
+        pk.set_clustered();
+    }
+    assert_eq!(s.add_index("primary").err().unwrap(), DbErr::DuplicateKey);
+    {
+        let mut sec = s.add_index("sec").unwrap();
+        sec.add_col("c2", 0).unwrap();
+        sec.set_clustered();
+    }
+    assert!(!s.indexes()[0].is_clustered(), "set_clustered clears others");
+    assert!(s.indexes()[1].is_clustered() && s.indexes()[1].is_unique());
+    assert_eq!(s.clustered_index().unwrap().name(), "sec");
+}
+
+#[test]
+fn config_defaults_and_validation() {
+    let mut c = Config::new();
+    assert_eq!(Config::get_all().len(), 36);
+    assert_eq!(
+        Config::var_get_type("BUFFER_POOL_SIZE").unwrap(),
+        CfgType::Ulint
+    );
+    assert_eq!(Config::var_get_type("nope").unwrap_err(), DbErr::NotFound);
+    assert_eq!(c.get("data_home_dir").unwrap(), CfgValue::Text("./".into()));
+    assert_eq!(c.get("version").unwrap(), CfgValue::Text("1.0.6.6750".into()));
+    assert_eq!(c.get("lru_old_blocks_pct").unwrap(), CfgValue::Ulint(37));
+    assert_eq!(
+        c.set_text("data_home_dir", "/tmp").unwrap_err(),
+        DbErr::InvalidInput
+    );
+    c.set_text("data_home_dir", "/tmp/").unwrap();
+    c.set_int("buffer_pool_size", 0xFFFF_FFFA).unwrap();
+    assert_eq!(
+        c.set_text("flush_method", "fdatasync").unwrap_err(),
+        DbErr::InvalidInput
+    );
+    c.set_text("flush_method", "O_DIRECT").unwrap();
+    assert_eq!(
+        c.set_int("lru_old_blocks_pct", 4).unwrap_err(),
+        DbErr::InvalidInput
+    );
+    assert_eq!(
+        c.set_int("lru_old_blocks_pct", 96).unwrap_err(),
+        DbErr::InvalidInput
+    );
+    c.set_int("lru_old_blocks_pct", 95).unwrap();
+    c.set_int("open_files", 123).unwrap();
+    assert_eq!(c.get("open_files").unwrap(), CfgValue::Ulint(123));
+    assert_eq!(c.set_text("version", "x").unwrap_err(), DbErr::Readonly);
+    assert_eq!(c.set_bool_on("checksum").unwrap_err(), DbErr::NotFound);
+    assert_eq!(c.set_int("checksums", 1).unwrap_err(), DbErr::InvalidInput);
+    c.set_text("data_file_path", "ibdata1:10M;ibdata2:20M:autoextend")
+        .unwrap();
+    assert_eq!(
+        c.set_text("data_file_path", "ibdata1").unwrap_err(),
+        DbErr::InvalidInput
+    );
+    c.set_text("file_format", "barracuda").unwrap();
+    c.set_callback("pre_rollback_hook", Some(|| {})).unwrap();
+    c.mark_started();
+    assert_eq!(
+        c.set_int("buffer_pool_size", 6 << 20).unwrap_err(),
+        DbErr::Readonly
+    );
+    c.set_int("lock_wait_timeout", 3).unwrap();
+}
+
+fn int_tuple(attr: ColAttr, len: u32) -> Tuple {
+    let meta = ColMeta {
+        col_type: ColType::Int,
+        attr,
+        type_len: len,
+        client_type: 0,
+    };
+    Tuple::new(TupleKind::Row, IndexId(0), true, Arc::from([meta]), 1)
+}
+
+#[test]
+fn tuple_int_encoding_and_roundtrip() {
+    let mut t = int_tuple(ColAttr::NONE, 4);
+    t.write_i32(0, -1).unwrap();
+    // Signed: plain big-endian two's complement (no sign-bit flip).
+    assert_eq!(
+        t.col_get_value(0).unwrap(),
+        Some(&[0xFF, 0xFF, 0xFF, 0xFF][..])
+    );
+    assert_eq!(t.read_i32(0).unwrap(), Some(-1));
+    // Signed column read as unsigned is allowed (C behaviour).
+    assert_eq!(t.read_u32(0).unwrap(), Some(u32::MAX));
+    assert_eq!(t.write_i64(0, 1).unwrap_err(), DbErr::DataMismatch);
+    assert_eq!(t.read_i16(0).unwrap_err(), DbErr::DataMismatch);
+    let mut host = [0u8; 4];
+    assert_eq!(t.col_copy_value(0, &mut host).unwrap(), Some(4));
+    assert_eq!(i32::from_ne_bytes(host), -1);
+
+    let mut u = int_tuple(ColAttr::UNSIGNED, 4);
+    u.write_u32(0, 1).unwrap();
+    // Unsigned: big-endian with the top bit flipped.
+    assert_eq!(u.col_get_value(0).unwrap(), Some(&[0x80, 0, 0, 1][..]));
+    assert_eq!(u.read_i32(0).unwrap_err(), DbErr::DataMismatch);
+    u.col_set_value(0, None).unwrap();
+    assert_eq!(u.read_u32(0).unwrap(), None);
+    assert_eq!(u.col_get_len(0).unwrap(), None);
+
+    for (v, attr) in [(i8::MIN, ColAttr::NONE), (i8::MAX, ColAttr::NONE)] {
+        let mut t = int_tuple(attr, 1);
+        t.write_i8(0, v).unwrap();
+        assert_eq!(t.read_i8(0).unwrap(), Some(v));
+    }
+    let mut t = int_tuple(ColAttr::UNSIGNED, 8);
+    t.write_u64(0, u64::MAX - 1).unwrap();
+    assert_eq!(t.read_u64(0).unwrap(), Some(u64::MAX - 1));
+    let mut t = int_tuple(ColAttr::NONE, 2);
+    t.write_i16(0, -300).unwrap();
+    assert_eq!(t.read_i16(0).unwrap(), Some(-300));
+    assert_eq!(t.col_set_value(5, None).unwrap_err(), DbErr::InvalidInput);
+}
+
+#[test]
+fn tuple_strings_floats_and_copy() {
+    let meta = |col_type, type_len| ColMeta {
+        col_type,
+        attr: ColAttr::NONE,
+        type_len,
+        client_type: 0,
+    };
+    let cols: Arc<[ColMeta]> = Arc::from([
+        meta(ColType::Char, 4),
+        meta(ColType::Varchar, 3),
+        meta(ColType::Float, 4),
+        meta(ColType::Double, 8),
+        meta(ColType::Blob, 0),
+        meta(ColType::Sys, 6),
+    ]);
+    let mut t = Tuple::new(TupleKind::Row, IndexId(1), true, cols, 5);
+    t.col_set_value(0, Some(b"ab")).unwrap();
+    assert_eq!(t.col_get_value(0).unwrap(), Some(&b"ab  "[..]));
+    t.col_set_value(1, Some(b"abcdef")).unwrap();
+    assert_eq!(t.col_get_value(1).unwrap(), Some(&b"abc"[..]));
+    t.write_float(2, 1.5).unwrap();
+    assert_eq!(t.col_get_value(2).unwrap(), Some(&1.5f32.to_le_bytes()[..]));
+    assert_eq!(t.read_float(2).unwrap(), Some(1.5));
+    assert_eq!(t.write_double(2, 1.0).unwrap_err(), DbErr::DataMismatch);
+    t.write_double(3, -2.25).unwrap();
+    assert_eq!(t.read_double(3).unwrap(), Some(-2.25));
+    assert_eq!(
+        t.col_set_value(2, Some(&[0; 8])).unwrap_err(),
+        DbErr::DataMismatch
+    );
+    t.col_set_value(4, Some(&[7; 10_000])).unwrap();
+    assert_eq!(t.col_get_len(4).unwrap(), Some(10_000));
+    assert_eq!(
+        t.col_set_value(5, Some(&[0; 6])).unwrap_err(),
+        DbErr::DataMismatch
+    );
+    let mut dst = [0u8; 2];
+    assert_eq!(t.col_copy_value(0, &mut dst).unwrap(), Some(2));
+    assert_eq!(t.n_cols(), 6);
+    assert_eq!(t.n_user_cols(), 5);
+
+    let mut c = t.clone();
+    c.clear();
+    assert_eq!(c.col_get_value(0).unwrap(), None);
+    c.copy_from(&t).unwrap();
+    assert_eq!(c, t);
+    let other = int_tuple(ColAttr::NONE, 4);
+    assert_eq!(c.copy_from(&other).unwrap_err(), DbErr::DataMismatch);
+}
+
+fn test_engine() -> Arc<EngineInner> {
+    Arc::new(EngineInner {
+        config: Mutex::new(Config::new()),
+        client_compare: Mutex::new(default_compare),
+    })
+}
+
+fn test_table() -> Arc<TableMeta> {
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_varchar_col("c1", 10).unwrap();
+    s.add_varchar_col("c2", 10).unwrap();
+    s.add_u32_col("c3").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("c1", 0).unwrap();
+        pk.add_col("c2", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_c3").unwrap().add_col("c3", 0).unwrap();
+    Arc::new(TableMeta::new(TableId(5), s))
+}
+
+#[tokio::test]
+async fn cursor_tuple_constructors() {
+    let engine = test_engine();
+    let trx = Trx {
+        engine: engine.clone(),
+        inner: Mutex::new(TrxInner {
+            state: TrxState::Active,
+            level: TrxLevel::RepeatableRead,
+            schema_latch: SchemaLatch::None,
+        }),
+    };
+    let mut cur = Cursor::new(engine, None, test_table(), 0);
+    let row = cur.clust_read_tuple_create();
+    assert_eq!((row.n_cols(), row.n_user_cols()), (6, 3));
+    assert_eq!(row.col_get_meta(3).unwrap().col_type, ColType::Sys);
+    let key = cur.clust_search_tuple_create();
+    assert_eq!((key.kind(), key.n_cols()), (TupleKind::Key, 2));
+
+    let err = cur.open_index_using_name("foobar").await.err().unwrap();
+    assert_eq!(err, DbErr::TableNotFound);
+    let sec = cur.open_index_using_name("BY_C3").await.unwrap();
+    assert!(!sec.is_clustered());
+    let mut skey = sec.sec_search_tuple_create();
+    // Non-unique secondary: c3 + the primary key fields.
+    assert_eq!((skey.n_cols(), skey.n_user_cols()), (3, 1));
+    skey.write_u32(0, 9).unwrap();
+    skey.col_set_value(1, Some(b"a")).unwrap();
+    skey.col_set_value(2, Some(b"b")).unwrap();
+    let ck = cur.tuple_get_cluster_key(&skey).unwrap();
+    assert_eq!(ck.col_get_value(0).unwrap(), Some(&b"a"[..]));
+    assert_eq!(ck.col_get_value(1).unwrap(), Some(&b"b"[..]));
+    assert_eq!(cur.tuple_get_cluster_key(&key).unwrap_err(), DbErr::Error);
+    assert_eq!(sec.sec_read_tuple_create().n_cols(), 3);
+
+    // Row operations without a trx are rejected; with one they are not
+    // implemented yet.
+    assert_eq!(cur.next().await.unwrap_err(), DbErr::Unsupported);
+    assert_eq!(cur.insert_row(&row).await.unwrap_err(), DbErr::Error);
+    cur.attach_trx(&trx).unwrap();
+    assert_eq!(cur.attach_trx(&trx).unwrap_err(), DbErr::Error);
+    assert_eq!(cur.insert_row(&row).await.unwrap_err(), DbErr::Unsupported);
+    assert_eq!(
+        cur.moveto(&row, SrchMode::Ge).await.unwrap_err(),
+        DbErr::DataMismatch
+    );
+    let mut sec = sec;
+    sec.attach_trx(&trx).unwrap();
+    assert_eq!(sec.delete_row().await.unwrap_err(), DbErr::Error);
+    assert_eq!(
+        trx.table_lock(TableId(5), LckMode::X).await.unwrap_err(),
+        DbErr::InvalidInput
+    );
+    assert_eq!(
+        trx.table_create(&test_table().schema).await.unwrap_err(),
+        DbErr::SchemaNotLocked
+    );
+}
+
+#[tokio::test]
+async fn startup_is_not_implemented_yet() {
+    let err =
+        Engine::startup(Config::new(), Some("Barracuda")).await.err().unwrap();
+    assert_eq!(err, DbErr::Unsupported);
+    let err =
+        Engine::startup(Config::new(), Some("Cheetah")).await.err().unwrap();
+    assert_eq!(err, DbErr::Unsupported);
+    assert!(err.context().unwrap().contains("unknown file format"));
+}

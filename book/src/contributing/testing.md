@@ -14,6 +14,10 @@
    present, uncommitted data absent, all pages valid).
 4. **Conformance tests** — the ported 1.0.6 test programs. See
    [Conformance suite](conformance.md).
+5. **Differential tests** — random operation sequences run against
+   `innodb::api`, an in-memory reference model and the original C library,
+   with every result compared. See
+   [Differential testing and oracles](differential.md).
 
 ## Rules
 

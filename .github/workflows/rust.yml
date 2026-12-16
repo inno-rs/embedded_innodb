@@ -3,8 +3,8 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+  # Every PR, including PRs stacked on another feature branch.
   pull_request:
-    branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always

@@ -41,6 +41,15 @@ They share helpers in `test0aux.c`.
 Ported tests keep the original structure, names and expected outputs so
 results can be compared line by line with a run of the original library.
 
+## Differential tests
+
+Ported programs check the cases their authors thought of. The `harness` crate
+adds randomised checking: the same operation sequence runs on a reference
+model, on the original C library and on `innodb::api`, and every row and
+error code is compared. Ported scenarios (`ib_test1`, `ib_cursor`, `ib_index`)
+live there too, so they run against all three. See
+[Differential testing and oracles](differential.md).
+
 ## Cross-compatibility tests
 
 Beyond API behaviour, the suite includes data-file round trips:
