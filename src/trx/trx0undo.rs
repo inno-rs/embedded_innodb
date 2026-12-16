@@ -20,17 +20,14 @@ use strum_macros::Display;
 /// - Update undo logs: Used for rolling back updates and deletes
 ///
 /// The undo log pages are managed within rollback segments, which are allocated from tablespaces.
-use crate::fil::fil0types::{FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilPageType};
+use crate::fil::fil0types::{FSEG_PAGE_DATA, FilPageType};
 use crate::{
     data::data0types::DTuple,
     dict::dict0types::Index,
     fsp::fsp0fsp::FLST_NODE_SIZE,
-    innodb::innodb0types::{
-        PageFrame, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE},
     mach::mach0data::{
-        mach_read_from_2, mach_uint64_write_compressed, mach_write_compressed,
-        mach_write_to_1, mach_write_to_2,
+        mach_uint64_write_compressed, mach_write_compressed, mach_write_to_2,
     },
     mtr::{
         mtr0mtr::Mtr,
@@ -39,7 +36,7 @@ use crate::{
             MtrLogMode::{MtrLogModeAll, MtrLogShortInserts},
         },
     },
-    page::page0page::Page,
+    page::page0types::{Page, be},
     trx::{trx0rec::TRX_UNDO_INSERT_REC, trx0trx::Trx, trx0types::UndoRecord},
     ut::ut0dbg::ut_ad,
 };
@@ -114,60 +111,36 @@ pub const TRX_UNDO_PREV_LOG: usize = 32;
 /// If the log is put to the history list, the file list node is here.
 pub const TRX_UNDO_HISTORY_NODE: usize = 34;
 
-/// Represents a page in the undo log.
+/// A typed view of an undo log page (`FIL_PAGE_UNDO_LOG`).
 ///
-/// An undo page contains undo records that describe how to undo changes made by transactions.
-/// The page has a specific structure with headers and data areas for storing undo records.
-pub struct UndoPage {
-    /// The underlying page in the buffer pool
-    page: Page,
+/// `B` is the whole page; reads work on any `B: AsRef<[u8]>`, writes need
+/// `B: AsMut<[u8]>`.
+pub struct UndoPage<B> {
+    page: Page<B>,
 }
 
-impl UndoPage {
-    /// Creates a new UndoPage instance from a Page.
-    ///
-    /// # Arguments
-    ///
-    /// * `page` - The underlying page to wrap as an undo page
-    ///
-    /// # Returns
-    ///
-    /// A new UndoPage instance
-    pub fn new(page: Page) -> Self {
+impl<B: AsRef<[u8]>> UndoPage<B> {
+    /// Wraps a page view.
+    pub fn new(page: Page<B>) -> Self {
         Self { page }
     }
 
-    /// Gets the page number of this undo page.
-    ///
-    /// # Returns
-    ///
-    /// The page number in the tablespace
+    /// The page number in the FIL header.
     pub fn page_get_page_no(&self) -> PageNo {
-        self.page.page_get_fil_offset()
+        self.page.page_no()
     }
 
-    /// Converts the undo page to a page frame for direct memory access.
-    ///
-    /// # Returns
-    ///
-    /// A PageFrame representing the raw memory of the page
-    pub fn page_to_frame(&self) -> PageFrame<'_> {
-        self.page.to_page_frame()
+    /// The page bytes.
+    pub fn page_bytes(&self) -> &[u8] {
+        self.page.as_bytes()
     }
 
-    /// Gets the undo type of the page.
-    ///
-    /// Each undo page is designated for either insert or update operations.
-    /// This method reads the type from the undo page header.
-    ///
-    /// # Returns
-    ///
-    /// `TrxUndoType` specifying the type of undo (insert, update, or unknown).
+    /// `TRX_UNDO_PAGE_TYPE`.
     pub fn page_get_undo_type(&self) -> TrxUndoType {
-        let page_frame = self.page.to_page_frame();
-        let val = mach_read_from_2(
-            &page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
-        );
+        let val = self
+            .page
+            .u16_at(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE)
+            .expect("constant offset inside the page");
         match val as usize {
             TRX_UNDO_INSERT => TrxUndoType::UndoInsert,
             TRX_UNDO_UPDATE => TrxUndoType::UndoUpdate,
@@ -175,86 +148,47 @@ impl UndoPage {
         }
     }
 
-    /// Gets the offset of the first free byte on the undo page.
-    ///
-    /// This is used to determine where new undo records can be written.
-    /// The free location is stored in the undo page header.
-    ///
-    /// # Returns
-    ///
-    /// The offset of the first free byte on the page
+    /// `TRX_UNDO_PAGE_FREE`.
     pub fn page_get_first_free(&self) -> usize {
-        let page_frame = self.page.to_page_frame();
-        mach_read_from_2(
-            &page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
-        ) as usize
+        self.page
+            .u16_at(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)
+            .expect("constant offset inside the page") as usize
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> UndoPage<B> {
+    /// The page bytes, mutably. INTERIM(P4): raw access.
+    pub(crate) fn page_bytes_mut(&mut self) -> &mut [u8] {
+        self.page.as_bytes_mut()
     }
 
-    /// Sets the first free location in the undo page header.
-    ///
-    /// This is called after writing a new undo record to update the free space pointer.
-    ///
-    /// # Arguments
-    ///
-    /// * `val` - The new offset value to set as the first free location
-    ///
-    /// # Effects
-    ///
-    /// Updates the undo page header to reflect the new free space position
+    /// Sets `TRX_UNDO_PAGE_FREE`. INTERIM(P4): unlogged.
     pub fn page_set_first_free(&mut self, val: usize) {
-        let page_frame = self.page.to_page_frame();
-        mach_write_to_2(
-            &mut page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
-            val as u16,
-        );
+        self.page
+            .write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, val as u16)
+            .expect("constant offset inside the page");
     }
 
-    /// Initialize the fields in an undo log segment.
-    ///
-    /// This method sets up a new undo page with the appropriate headers and
-    /// initializes it for use as either an insert or update undo log.
-    ///
-    /// # Arguments
-    ///
-    /// * `undo_type` - The type of undo log (insert or update)
-    /// * `mtr` - The mini-transaction that will log this operation
-    ///
-    /// # Effects
-    ///
-    /// - Sets the undo page type (insert or update)
-    /// - Initializes the start and free pointers to point after the header
-    /// - Sets the page type to UndoLog
-    /// - Logs the initialization in the mini-transaction log
     pub fn trx_undo_page_init(
         &mut self,
         undo_type: TrxUndoType,
         mtr: &mut Mtr,
     ) {
-        let page_frame = self.page.to_page_frame();
-
+        let hdr_end = (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) as u16;
+        let page = &mut self.page;
+        // Constant offsets inside the page: these writes cannot fail.
         // Set the undo page type (insert or update)
-        mach_write_to_2(
-            &mut page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
+        let _ = page.write_u16(
+            TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE,
             undo_type.clone() as u16,
         );
-
-        // Initialize the start pointer to point after the header
-        mach_write_to_2(
-            &mut page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START..],
-            (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) as u16,
-        );
-
-        // Initialize the free pointer to point after the header
-        mach_write_to_2(
-            &mut page_frame.0[TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
-            (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) as u16,
-        );
-
+        // Initialize the start and free pointers to point after the header
+        let _ =
+            page.write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START, hdr_end);
+        let _ =
+            page.write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, hdr_end);
         // Set the page type to UndoLog
-        mach_write_to_2(
-            &mut page_frame.0[FIL_PAGE_TYPE..],
-            FilPageType::UndoLog as u16,
-        );
+        page.set_page_type(FilPageType::UndoLog as u16);
 
         // Log the initialization in the mini-transaction log
         mtr.write_initial_log_record(&self.page, MLogUndoInit, MtrLogModeAll);
@@ -263,25 +197,6 @@ impl UndoPage {
         mtr.catenate_u64_compressed(undo_type as u64);
     }
 
-    /// Reports a record insert operation in the undo log.
-    ///
-    /// This method creates an undo record for an insert operation, which can be used
-    /// to roll back the insert if needed.
-    /// The undo record contains information about
-    /// the inserted record's key fields.
-    ///
-    /// # Arguments
-    ///
-    /// * `trx` - The transaction performing the insert
-    /// * `index` - The clustered index where the record is being inserted
-    /// * `dtuple` - The data tuple containing the record data being inserted
-    /// * `mtr` - The mini-transaction that will log this operation
-    ///
-    /// # Effects
-    ///
-    /// - Writes an undo record to the undo page
-    /// - Updates the free space pointer on the page
-    /// - Logs the undo record creation in the mini-transaction log
     pub fn trx_undo_page_report_insert(
         &mut self,
         trx: Arc<Trx>,
@@ -295,71 +210,23 @@ impl UndoPage {
         let free_location = self.page_get_first_free();
         ut_ad!(free_location < UNIV_PAGE_SIZE);
 
-        let page_frame = self.page.to_page_frame();
-
-        const TRX_UNDO_LOG_REC_NEXT: usize = 0;
-        const TRX_UNDO_LOG_REC_TYPE: usize = 2;
-
-        let mut offset = 0usize;
-        // 0. Leave 2 bytes for storing the offset to the next log record.
-        // It can only be calculated if we know the size of the current record.
-        offset += 2;
-
-        // 1. Write general parameters of the undo record.
-        mach_write_to_1(
-            &mut page_frame.0[free_location + offset..],
-            TRX_UNDO_INSERT_REC as u8,
-        );
-        offset += 1;
-
-        // 2. Write undo no
-        offset += mach_uint64_write_compressed(
-            &mut page_frame.0[free_location + offset..],
-            trx.get_undo_no(),
-        );
-
-        // 3. Write table id.
-        let table_id = index.get_table().get_id();
-        offset += mach_uint64_write_compressed(
-            &mut page_frame.0[free_location + offset..],
-            table_id.0,
-        );
-
-        // 4. Store the fields required to uniquely determine the record to be inserted in the clustered index.
-        for i in 0..index.get_n_unique_in_tree() {
-            let dfield = dtuple.dtuple_get_nth_field(i);
-            let field_length = dfield.dfield_get_len();
-
-            let field_length_val = match dfield.dfield_is_null() {
-                true => u32::MAX,
-                false => field_length as u32,
-            };
-
-            offset += mach_write_compressed(
-                &mut page_frame.0[free_location + offset..],
-                field_length_val,
+        // The record is written into rec[..]; a free pointer read from a
+        // corrupt page that leaves no room is reported, not a panic.
+        let Some(rec) = self.page.as_bytes_mut().get_mut(free_location..)
+        else {
+            tracing::error!(
+                "undo page free pointer {free_location} is corrupt"
             );
-
-            // Write the data.
-            if !dfield.dfield_is_null() {
-                let data = dfield.dfield_get_data();
-                page_frame.0[free_location + offset..][..field_length]
-                    .copy_from_slice(data);
-                offset += data.len();
-            }
-        }
-
-        let next_free_location = offset;
-
-        // 5. Set the previous ptr for the next log record.
-        mach_write_to_2(
-            &mut page_frame.0[free_location..],
-            next_free_location as u16,
-        );
+            return;
+        };
+        let written = write_insert_undo_rec(rec, &trx, &index, dtuple);
+        let Some(next_free_location) = written else {
+            tracing::error!("undo record does not fit on the page");
+            return;
+        };
 
         // 6. Update the value of the free location.
         self.page_set_first_free(next_free_location);
-        ut_ad!(free_location + offset == next_free_location);
 
         // 7. Write the log entry to the log.
         self.trx_undo_page_add_undo_rec_log(
@@ -369,20 +236,6 @@ impl UndoPage {
         );
     }
 
-    /// Writes the mini-transaction log entry for an inserted undo log record.
-    ///
-    /// This method logs the changes made to the undo page when a new undo record is inserted.
-    /// The log entry can be used during recovery to replay the undo record creation.
-    ///
-    /// # Arguments
-    ///
-    /// * `old_free` - The previous free space offset before the undo record was inserted
-    /// * `new_free` - The new free space offset after the undo record was inserted
-    /// * `mtr` - The mini-transaction that will log this operation
-    ///
-    /// # Effects
-    /// - Writes a log record of type MLOG_UNDO_INSERT to the mini-transaction log
-    /// - Appends the content of the newly created undo record to the log
     pub fn trx_undo_page_add_undo_rec_log(
         &mut self,
         old_free: usize,
@@ -400,11 +253,67 @@ impl UndoPage {
     }
 }
 
-/// Represents the type of an undo log.
-///
-/// There are two types of undo logs in InnoDB:
-/// - Insert undo logs: Used for rolling back inserts
-/// - Update undo logs: Used for rolling back updates and deletes
+/// Writes an insert undo record at the start of `rec` and returns the
+/// value the port stores as the next free offset (the record length; see
+/// ON_DISK.md section 10 row 31), or `None` if it does not fit.
+fn write_insert_undo_rec(
+    rec: &mut [u8],
+    trx: &Trx,
+    index: &Index,
+    dtuple: &DTuple,
+) -> Option<usize> {
+    // Worst-case encodings: compressed u32 5 bytes, compressed u64 9 bytes.
+    let mut offset = 0usize;
+    // 0. Leave 2 bytes for storing the offset to the next log record.
+    // It can only be calculated if we know the size of the current record.
+    offset += 2;
+
+    // 1. Write general parameters of the undo record.
+    *rec.get_mut(offset)? = TRX_UNDO_INSERT_REC as u8;
+    offset += 1;
+
+    // 2. Write undo no
+    offset += mach_uint64_write_compressed(
+        rec.get_mut(offset..offset + 9)?,
+        trx.get_undo_no(),
+    );
+
+    // 3. Write table id.
+    let table_id = index.get_table().get_id();
+    offset += mach_uint64_write_compressed(
+        rec.get_mut(offset..offset + 9)?,
+        table_id.0,
+    );
+
+    // 4. Store the fields required to uniquely determine the record to be
+    // inserted in the clustered index.
+    for i in 0..index.get_n_unique_in_tree() {
+        let dfield = dtuple.dtuple_get_nth_field(i);
+        let field_length = dfield.dfield_get_len();
+
+        let field_length_val = match dfield.dfield_is_null() {
+            true => u32::MAX,
+            false => field_length as u32,
+        };
+
+        offset += mach_write_compressed(
+            rec.get_mut(offset..offset + 5)?,
+            field_length_val,
+        );
+
+        // Write the data.
+        if !dfield.dfield_is_null() {
+            let data = dfield.dfield_get_data();
+            rec.get_mut(offset..offset + data.len())?.copy_from_slice(data);
+            offset += data.len();
+        }
+    }
+
+    // 5. Set the previous ptr for the next log record.
+    mach_write_to_2(rec.get_mut(..2)?, offset as u16);
+    Some(offset)
+}
+
 #[repr(u16)]
 #[derive(Display, Clone, Debug, Eq, PartialEq)]
 pub enum TrxUndoType {
@@ -523,13 +432,15 @@ impl TrxUndo {
     /// The end offset of the undo record on the page
     pub fn trx_undo_page_get_end(
         &self,
-        undo_page: &UndoPage,
+        undo_page: &UndoPage<impl AsRef<[u8]>>,
         page_no: PageNo,
         offset: usize,
     ) -> usize {
         if page_no == undo_page.page_get_page_no() {
-            let page_frame = undo_page.page_to_frame();
-            let end = mach_read_from_2(&page_frame.0[offset..]);
+            let end = match be::u16_at(undo_page.page_bytes(), offset) {
+                Ok(end) => end,
+                Err(_) => return undo_page.page_get_first_free(),
+            };
             if end == 0 {
                 // If the end offset is 0, use the free space pointer
                 undo_page.page_get_first_free()
@@ -558,15 +469,18 @@ impl TrxUndo {
     /// The start offset of the undo records on the page
     pub fn trx_undo_page_get_start(
         &self,
-        undo_page: &UndoPage,
+        undo_page: &UndoPage<impl AsRef<[u8]>>,
         page_no: PageNo,
         offset: usize,
     ) -> usize {
         if page_no == undo_page.page_get_page_no() {
             // If we're checking the same page, read the start offset from the header
-            let page_frame = undo_page.page_to_frame();
-            mach_read_from_2(&page_frame.0[offset + TRX_UNDO_LOG_START..])
-                as usize
+            offset
+                .checked_add(TRX_UNDO_LOG_START)
+                .and_then(|o| be::u16_at(undo_page.page_bytes(), o).ok())
+                .map_or(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE, |v| {
+                    v as usize
+                })
         } else {
             // If we're checking a different page, use the default start position
             TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE

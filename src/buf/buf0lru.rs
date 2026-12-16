@@ -410,7 +410,7 @@ impl BufLRU {
                 }
 
                 block_ref.buf_block_set_state(BufBlockReadyForUse);
-                block_ref.get_page().page_reset();
+                block_ref.page_mut().zero();
 
                 return Some(block.clone());
             }
@@ -574,9 +574,9 @@ impl BufLRU {
 
         // 4) Zap on-disk header and move to free list; final state = NOT_USED
         {
-            let mut frame = block.get_page();
-            frame.page_set_space_id(0xFF);
-            frame.page_set_fil_offset(0xFF);
+            let mut frame = block.page_mut();
+            frame.set_space_id(0xFF);
+            frame.set_page_no(0xFF);
 
             block.buf_block_set_state(BufBlockNotUsed);
 
@@ -616,9 +616,9 @@ impl BufLRU {
             p.set_is_in_hash_map(false);
             p.set_is_in_flush_list(false); // BufFlush should also unlink from its list
             // mark “not in file” by zapping header fields
-            let mut frame = guard.get_page();
-            frame.page_set_space_id(0xFF);
-            frame.page_set_fil_offset(0xFF);
+            let mut frame = guard.page_mut();
+            frame.set_space_id(0xFF);
+            frame.set_page_no(0xFF);
         }
 
         // 3) accounting
@@ -666,14 +666,14 @@ impl BufLRU {
         buf_block.buf_block_set_state(BufBlockNotUsed);
 
         // 2) Wipe memory
-        let mut page = buf_block.get_page();
+        let mut page = buf_block.page_mut();
         if cfg!(debug_assertions) {
             // wipe *entire* page if debugging
-            page.page_set_fil_offset(0xFF);
+            page.set_page_no(0xFF);
         } else {
             // otherwise just zap the header fields
-            page.page_set_fil_offset(0xFF);
-            page.page_set_space_id(0xFF);
+            page.set_page_no(0xFF);
+            page.set_space_id(0xFF);
         }
 
         {

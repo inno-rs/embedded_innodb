@@ -22,7 +22,6 @@ use crate::{
     innodb::innodb0types::{Lsn, PageFrame, PageId, SpaceId, UNIV_PAGE_SIZE},
     log::log0log::{Log, LogWaitMode},
     os::os0file::IORequest,
-    os::os0io::legacy_block_on,
     some_or_panic,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::{ut_a, ut_ad},
@@ -350,10 +349,7 @@ impl BufFlush {
         match buf_page_ref.get_state() {
             BufPageState::BufBlockFilePage => {
                 let newest = buf_page_ref.get_newest_modification();
-                BufFlush::init_for_writing(
-                    &mut buf_block.get_page_frame(),
-                    newest,
-                );
+                BufFlush::init_for_writing(buf_block.bytes_mut(), newest);
             }
             _rest_of_the_types => {
                 ut_panic!(
@@ -377,8 +373,10 @@ impl BufFlush {
     /// * `buf_block` - The buffer block to initialize
     /// * `new_lsn` - The newest log sequence number (LSN) for this block
     ///
-    pub fn init_for_writing(page_frame: &mut PageFrame, new_lsn: Lsn) {
-        buf_flush_init_for_writing(page_frame.0, new_lsn, true);
+    pub fn init_for_writing(page_frame: &mut [u8], new_lsn: Lsn) {
+        let page_frame: &mut [u8; UNIV_PAGE_SIZE] =
+            page_frame.try_into().expect("frames are UNIV_PAGE_SIZE");
+        buf_flush_init_for_writing(page_frame, new_lsn, true);
     }
 
     /// Posts a buffer block to the double write buffer.
@@ -430,6 +428,7 @@ impl BufFlush {
     /// Panics if:
     /// - Failed to get a raw block from the double write buffer
     /// - Failed to write to the file
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn buffered_writes(&mut self) {
         let mut dblwr = self.dblwr.lock().unwrap();
 
@@ -448,7 +447,7 @@ impl BufFlush {
                 "Failed to get raw block from double write buffer"
             );
 
-            legacy_block_on(
+            crate::os::os0io::legacy_block_on(
                 fil.io(
                     IORequest::AsyncWrite,
                     false,
@@ -469,8 +468,9 @@ impl BufFlush {
         });
 
         // Flush the double write buffer to the file system.
-        if let Err(err) = legacy_block_on(fil.flush(SYS_TABLESPACE as SpaceId))
-        {
+        if let Err(err) = crate::os::os0io::legacy_block_on(
+            fil.flush(SYS_TABLESPACE as SpaceId),
+        ) {
             tracing::error!("failed to fsync the system tablespace: {err}");
         }
         dblwr.set_empty();
@@ -538,6 +538,7 @@ impl BufFlush {
     ///       * lookup in page-hash
     ///       * if LRU-flush: skip non-old neighbors except the anchor page
     ///       * lock block; if ready_for_flush (and neighbor buf-fix==0), flush
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn try_neighbors(
         &mut self,
         pool: &mut BufPoolInner,
@@ -562,7 +563,9 @@ impl BufFlush {
         };
 
         // Clamp to the actual space size
-        let space_pages = { legacy_block_on(self.fil.space_get_size(space)) };
+        let space_pages = {
+            crate::os::os0io::legacy_block_on(self.fil.space_get_size(space))
+        };
         if (high as usize) > space_pages {
             high = space_pages as u32;
         }

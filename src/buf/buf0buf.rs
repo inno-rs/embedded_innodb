@@ -19,15 +19,8 @@ use crate::{
             BufPoolStats, FlushListAdapter, Request,
         },
     },
-    fil::{
-        fil0fil::Fil,
-        fil0types::{
-            FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_NEXT, FIL_PAGE_PREV,
-            FIL_PAGE_TYPE, FilPageType,
-        },
-    },
+    fil::{fil0fil::Fil, fil0types::FilPageType},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mach::mach0data::{mach_write_to_2, mach_write_to_4, mach_write_to_8},
     mtr::{
         mtr0mtr::Mtr,
         mtr0types::{FixMode, MemoSlot, MtrState},
@@ -643,9 +636,9 @@ impl BufPool {
         // 5) Mark it out of the hash map
         buf_page.set_is_in_hash_map(false);
 
-        let mut page = block_guard.get_page();
-        page.page_set_space_id(0xFF);
-        page.page_set_fil_offset(0xFF);
+        let mut page = block_guard.page_mut();
+        page.set_space_id(0xFF);
+        page.set_page_no(0xFF);
 
         block_guard.buf_block_set_state(BufPageState::BufBlockRemoveHash);
         ut_ad!(
@@ -932,26 +925,12 @@ impl BufPool {
 
         // 9) initialize FIL header
         {
-            let g = block.write().unwrap();
-            let page = g.get_page();
-            let frame = page.to_page_frame();
-            mach_write_to_4(
-                &mut frame.0[FIL_PAGE_PREV..FIL_PAGE_PREV + 4],
-                u32::MAX,
-            );
-            mach_write_to_4(
-                &mut frame.0[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4],
-                u32::MAX,
-            );
-            mach_write_to_2(
-                &mut frame.0[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2],
-                FilPageType::Allocated as u16,
-            );
-            mach_write_to_8(
-                &mut frame.0
-                    [FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8],
-                0,
-            );
+            let mut g = block.write().unwrap();
+            let mut page = g.page_mut();
+            page.set_prev(u32::MAX);
+            page.set_next(u32::MAX);
+            page.set_page_type(FilPageType::Allocated as u16);
+            page.set_flush_lsn(0);
         }
 
         // 10) sanity
@@ -1082,8 +1061,13 @@ impl BufPool {
         let mut buf_frame_ptr = mem_ptr;
         for index in 0..no_of_pages {
             let buf_page = BufPage::new(0, index as PageNo);
-            let buf_block =
-                Arc::new(RwLock::new(BufBlock::new(buf_page, buf_frame_ptr)));
+            // SAFETY: `buf_frame_ptr` is the `index`-th UNIV_PAGE_SIZE-aligned
+            // frame of the chunk allocated above, which the pool owns and
+            // frees only in `BufChunk::drop`; it is handed to exactly one
+            // block (invariant B1, see `buf0types::FrameMem`).
+            let buf_block = Arc::new(RwLock::new(unsafe {
+                BufBlock::new(buf_page, buf_frame_ptr)
+            }));
 
             let mut buf_block_guard = buf_block.write().unwrap();
             let buf_page_ref = buf_block_guard.buf_block_get_page_mut();

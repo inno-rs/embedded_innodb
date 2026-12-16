@@ -50,8 +50,9 @@ mod tests {
         fn new() -> PageCurFixture {
             let frame = get_raw_block();
             let buf_page = BufPage::dummy();
-            let buf_block =
-                Arc::new(RwLock::new(BufBlock::new(buf_page, frame)));
+            let buf_block = Arc::new(RwLock::new(
+                unsafe { BufBlock::new(buf_page, frame) }, /* SAFETY: test frame allocated above, freed after the block */
+            ));
             let index = Index::new(PageId::dummy());
             let page = Page::page_create(
                 &index,

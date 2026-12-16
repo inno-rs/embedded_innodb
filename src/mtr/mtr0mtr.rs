@@ -13,7 +13,7 @@ use crate::{
             OtherResource, Savepoint,
         },
     },
-    page::page0page::Page,
+    page::page0types::Page,
     ut::ut0dbg::ut_ad,
     ut_panic,
 };
@@ -614,7 +614,7 @@ impl Mtr {
     /// * `mlog_type` - The type of log record to create
     pub fn write_u32(
         &mut self,
-        page: &Page,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
         offset: usize,
         val: u32,
         mlog_type: MlogType,
@@ -635,7 +635,12 @@ impl Mtr {
     /// * `page` - The page being modified
     /// * `offset` - The offset within the page
     /// * `val` - The 64-bit value to write
-    pub fn write_uint64(&mut self, page: &Page, offset: usize, val: u64) {
+    pub fn write_uint64(
+        &mut self,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
+        offset: usize,
+        val: u64,
+    ) {
         self.log_buffer.mlog_write_uint64(page, offset, val, self.log_mode());
         self.inc_n_log_records();
     }
@@ -662,7 +667,12 @@ impl Mtr {
     /// * `page` - The page being modified
     /// * `offset` - The offset within the page
     /// * `data` - The byte slice to write
-    pub fn write_string(&mut self, page: &Page, offset: usize, data: &[u8]) {
+    pub fn write_string(
+        &mut self,
+        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
+        offset: usize,
+        data: &[u8],
+    ) {
         self.log_buffer.mlog_write_string(page, offset, data, self.log_mode());
         self.inc_n_log_records();
     }
@@ -675,10 +685,14 @@ impl Mtr {
     /// * `offset` - Offset in the page to copy from.
     /// * `len` - Length of bytes to copy.
     ///
-    pub fn catenate_string(&mut self, page: &Page, offset: usize, len: usize) {
-        let page_frame = page.to_page_frame();
+    pub fn catenate_string(
+        &mut self,
+        page: &Page<impl AsRef<[u8]>>,
+        offset: usize,
+        len: usize,
+    ) {
         self.log_buffer.mlog_catenate_string(
-            &page_frame.0[offset..],
+            &page.as_bytes()[offset..],
             offset,
             len,
             self.log_mode,
@@ -699,7 +713,7 @@ impl Mtr {
     /// An optional mutable slice to the reserved payload area, or None if logging is disabled
     pub fn open_and_write_index(
         &mut self,
-        page: &Page,
+        page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
         size: usize,
     ) -> Option<&mut [u8]> {
@@ -733,7 +747,7 @@ impl Mtr {
     /// passing the page, log type, log mode, and a flag indicating this is not a multi-record operation.
     pub fn write_initial_log_record(
         &mut self,
-        page: &Page,
+        page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
         log_mode: MtrLogMode,
     ) {

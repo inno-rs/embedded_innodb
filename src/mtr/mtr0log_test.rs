@@ -9,10 +9,10 @@ mod tests {
             mtr0mtr::Mtr,
             mtr0types::{MlogType, MtrLogMode},
         },
-        page::page0page::Page,
+        page::page0types::Page,
     };
 
-    fn make_page() -> (Vec<u8>, Page) {
+    fn make_page() -> (Vec<u8>, Page<Vec<u8>>) {
         // allocate a fresh backing Vec
         let mut backing = vec![0u8; UNIV_PAGE_SIZE];
         // wrap its buffer pointer in our Page type
@@ -20,11 +20,11 @@ mod tests {
         let page_offset = FIL_PAGE_OFFSET;
         mach_write_to_4(&mut backing[space_offset..], 0);
         mach_write_to_4(&mut backing[page_offset..], 0);
-        let page = Page::new(backing.as_mut_ptr());
+        let page = Page::new_checked(backing.clone()).unwrap();
         (backing, page)
     }
 
-    fn setup() -> (MLog, Vec<u8>, Page) {
+    fn setup() -> (MLog, Vec<u8>, Page<Vec<u8>>) {
         let (backing, page) = make_page();
         let mlog = MLog::new();
         (mlog, backing, page)
@@ -32,12 +32,12 @@ mod tests {
 
     #[test]
     fn test_mlog_write_u32_1byte() {
-        let (mut mlog, backing, page) = setup();
+        let (mut mlog, backing, mut page) = setup();
         let offset = 128;
         let val = 0xAB;
 
         mlog.mlog_write_u32(
-            &page,
+            &mut page,
             offset,
             val,
             MlogType::MLog1Byte,
@@ -45,8 +45,8 @@ mod tests {
         );
 
         // in-page byte (always little-endian at page)
-        let frame = page.to_page_frame();
-        assert_eq!(frame.0[offset], val as u8);
+        let frame = page.as_bytes();
+        assert_eq!(frame[offset], val as u8);
 
         // parse the log: [type][space varint][page_no varint][offset(2B BE)][value(4B BE)]
         let buf = &mlog.buf;
@@ -74,9 +74,9 @@ mod tests {
             (10, 0xBEEF_u32, MlogType::MLog2Bytes),
             (20, 0xDEAD_BEEF_u32, MlogType::MLog4Bytes),
         ] {
-            let (mut mlog, backing, page) = setup();
+            let (mut mlog, backing, mut page) = setup();
             mlog.mlog_write_u32(
-                &page,
+                &mut page,
                 offset,
                 val,
                 mlog_type,
@@ -92,8 +92,8 @@ mod tests {
             };
 
             // in-page update (little-endian)
-            let frame = page.to_page_frame();
-            let slice = &frame.0[offset..offset + width];
+            let frame = page.as_bytes();
+            let slice = &frame[offset..offset + width];
             let live = match mlog_type {
                 MlogType::MLog2Bytes => {
                     u16::from_be_bytes(slice.try_into().unwrap()) as u32
@@ -124,13 +124,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn test_mlog_write_uint64() {
-        let (mut mlog, _, page) = setup();
+        let (mut mlog, _, mut page) = setup();
         let offset = 16;
         let val: u64 = 0x1122_3344_5566_7788;
 
-        mlog.mlog_write_uint64(&page, offset, val, MtrLogMode::MtrLogModeAll);
+        mlog.mlog_write_uint64(
+            &mut page,
+            offset,
+            val,
+            MtrLogMode::MtrLogModeAll,
+        );
 
         // parse header
         let buf = &mlog.buf;
@@ -160,12 +164,17 @@ mod tests {
 
     #[test]
     fn test_mlog_write_and_parse_string_roundtrip() {
-        let (mut mlog, backing, page) = setup();
+        let (mut mlog, backing, mut page) = setup();
         let offset = 13;
         let data = b"InnoDB";
 
         // write + log
-        mlog.mlog_write_string(&page, offset, data, MtrLogMode::MtrLogModeAll);
+        mlog.mlog_write_string(
+            &mut page,
+            offset,
+            data,
+            MtrLogMode::MtrLogModeAll,
+        );
 
         // grab a copy of the bytes we need
         let full = mlog.buf.clone();
@@ -220,7 +229,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn test_initial_fast_header() {
         let (mut mlog, _, page) = setup();
         let start = 0;

@@ -254,7 +254,11 @@ impl BTree {
         index_id: IndexId,
         mtr: &mut Mtr,
     ) {
-        mtr.write_uint64(page, PAGE_HEADER + PAGE_INDEX_ID, index_id.0);
+        mtr.write_uint64(
+            &mut page.as_view(),
+            PAGE_HEADER + PAGE_INDEX_ID,
+            index_id.0,
+        );
     }
 
     /// Get the node level field in an index page.
@@ -287,7 +291,7 @@ impl BTree {
         ut_ad!(level < 16);
 
         mtr.write_u32(
-            page,
+            &mut page.as_view(),
             PAGE_HEADER + PAGE_LEVEL,
             level as u32,
             MlogType::MLog2Bytes,
@@ -398,7 +402,12 @@ impl BTree {
     /// * `next` - The page number to set as the next page
     /// * `mtr` - The mini-transaction that logs this operation
     pub fn page_set_next(page: &Page, next: PageNo, mtr: &mut Mtr) {
-        mtr.write_u32(page, FIL_PAGE_NEXT, next, MlogType::MLog4Bytes);
+        mtr.write_u32(
+            &mut page.as_view(),
+            FIL_PAGE_NEXT,
+            next,
+            MlogType::MLog4Bytes,
+        );
     }
 
     /// Gets the next page pointer from the given page.
@@ -443,7 +452,12 @@ impl BTree {
     /// * `prev` - The page number to set as the previous page
     /// * `mtr` - The mini-transaction that logs this operation
     pub fn page_set_prev(page: &Page, prev: PageNo, mtr: &mut Mtr) {
-        mtr.write_u32(page, FIL_PAGE_PREV, prev, MlogType::MLog4Bytes);
+        mtr.write_u32(
+            &mut page.as_view(),
+            FIL_PAGE_PREV,
+            prev,
+            MlogType::MLog4Bytes,
+        );
     }
 
     /// Creates and initializes a B-tree page.
@@ -609,7 +623,7 @@ impl BTree {
         let old_page_size = page.page_get_max_insert_size(1);
 
         // 1. Write the log record.
-        mtr.open_and_write_index(&page, MLogPageReorganize, 0);
+        mtr.open_and_write_index(&page.as_view(), MLogPageReorganize, 0);
 
         // Turn logging off
         let mtr_log_mode = mtr.set_log_mode(MtrLogMode::MtrLogNone);

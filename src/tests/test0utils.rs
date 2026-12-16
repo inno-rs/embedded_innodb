@@ -17,7 +17,6 @@ use crate::{
         DTupleBuilder, DType,
     },
     dict::dict0types::{Column, Field, Index},
-    fil::fil0types::FIL_PAGE_DATA,
     innodb::innodb0types::{
         PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -164,8 +163,9 @@ pub fn create_raw_page() -> OwningPage {
     let mem = unsafe { alloc_zeroed(layout) };
 
     // 2) BufBlock inside Arc
-    let buf_block =
-        Arc::new(RwLock::new(BufBlock::new(BufPage::dummy(), mem)));
+    let buf_block = Arc::new(RwLock::new(
+        unsafe { BufBlock::new(BufPage::dummy(), mem) }, /* SAFETY: test frame allocated above, freed after the block */
+    ));
 
     // 3) set back-pointer on the *BufBlock’s* BufPage
     {
@@ -182,19 +182,9 @@ pub fn create_raw_page() -> OwningPage {
     OwningPage { page_mem: mem, page, buf_block }
 }
 
-/// Create an fseg inode page.
-/// todo: Don't use OwningPage as it has index, and other data.
-///
-/// # Returns
-///
-/// `OwningPage` page object.
-pub fn create_fseg_inode_page() -> OwningPage {
-    let owning_page = create_raw_page();
-    let page_frame = owning_page.page.to_page_frame();
-
-    page_frame.0[FIL_PAGE_DATA..].fill(0);
-
-    owning_page
+/// Create a zeroed page buffer for an fseg inode page.
+pub fn create_fseg_inode_page() -> Vec<u8> {
+    vec![0u8; UNIV_PAGE_SIZE]
 }
 
 /// Creates a specified number of data tuples for testing purposes.
@@ -571,14 +561,12 @@ pub fn create_blocks_in_buf_pool(
 
         if let Some(frame_address) = prev_frame_address {
             let current_address =
-                buf_block.as_ref().unwrap().read().unwrap().get_frame()
-                    as usize;
+                buf_block.as_ref().unwrap().read().unwrap().frame_addr();
             ut_ad!(current_address == frame_address + UNIV_PAGE_SIZE);
         }
 
         prev_frame_address
-            .replace(buf_block.as_ref().unwrap().read().unwrap().get_frame()
-                as usize);
+            .replace(buf_block.as_ref().unwrap().read().unwrap().frame_addr());
 
         ut_ad!(
             buf_block.is_some(),

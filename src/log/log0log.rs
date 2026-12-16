@@ -18,7 +18,6 @@ use crate::{
     },
     mach::mach0data::{mach_write_to_4, mach_write_to_8},
     os::os0file::IORequest,
-    os::os0io::legacy_block_on,
     srv::srv0srv::Config,
     ut::{ut0dbg::ut_ad, ut0math::ut_align_down, ut0rnd::ut_fold_string},
 };
@@ -624,6 +623,7 @@ impl Log {
     /// * `len` - The length of data to write, must be a multiple of the block size.
     /// * `start_lsn` - The LSN corresponding to the start of the write.
     ///
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn group_write_buf(
         &mut self,
         block_offset: usize,
@@ -640,7 +640,7 @@ impl Log {
         self.n_log_ios += 1;
 
         let fil = &self.fil;
-        let io_result = legacy_block_on(fil.io(
+        let io_result = crate::os::os0io::legacy_block_on(fil.io(
             IORequest::AsyncLogWrite,
             false,
             LOG_SPACE_FIRST_ID as SpaceId,
@@ -832,6 +832,7 @@ impl Log {
     /// # Arguments
     ///
     /// * `log_group` - The log group whose checkpoint buffer will be updated
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn group_checkpoint(&mut self, log_group: &mut LogGroup) {
         // 1. Write the checkpoint number.
         mach_write_to_8(
@@ -882,7 +883,7 @@ impl Log {
         // Checkpoint information is written to the first log file only.
         let write_result = {
             let fil_guard = &self.fil;
-            legacy_block_on(fil_guard.io(
+            crate::os::os0io::legacy_block_on(fil_guard.io(
                 IORequest::AsyncLogWrite,
                 false,
                 self.group.space_id,

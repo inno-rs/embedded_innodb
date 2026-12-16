@@ -66,11 +66,11 @@ use crate::{
     fsp::fsp0types::{Direction, ExtentNo, FSegId, SYS_TABLESPACE},
     fut::fut0lst::{
         FIL_ADDR_BYTE, FLST_FIRST, FLST_LAST, FLST_NEXT, FLST_PREV, FLst,
-        FLstBaseNode, FLstNode, FLstOperation, FilAddr, PersistFLstOperation,
+        FLstBaseNode, FLstNode, FLstOperation, FilAddr, FlstBase, FlstNode,
+        PersistFLstOperation,
     },
     innodb::innodb0types::{
-        Frame, PageFrame as InnoPageFrame, PageId, PageNo, ReadOnlyFrame,
-        SpaceId, UNIV_PAGE_SIZE,
+        DbErr, PageId, PageNo, ReadOnlyFrame, SpaceId, UNIV_PAGE_SIZE,
     },
     mach::mach0data::{
         mach_read_from_2, mach_read_from_4, mach_read_from_8, mach_write_to_2,
@@ -80,8 +80,7 @@ use crate::{
         mtr0mtr::Mtr,
         mtr0types::{FixMode, MemoSlot, MlogType},
     },
-    os::os0io::legacy_block_on,
-    page::page0page::Page,
+    page::page0types::{Page, checked_range},
     some_or_panic,
     sync::sync0rw::ReadWriteLatch,
     ut::{
@@ -92,16 +91,9 @@ use crate::{
 };
 
 /// Offset of the segment-inode page data inside a raw page
+pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
+
 pub const FSEG_PAGE_DATA: usize = FIL_PAGE_DATA;
-
-/// Size of an address in FIL_ADDR (bytes)
-pub const FIL_ADDR_SIZE: usize = 6;
-
-/// Base size of a list node (bytes) from fut0lst.h: 4 + 2 * FIL_ADDR_SIZE
-pub const FLST_BASE_NODE_SIZE: usize = 4 + 2 * FIL_ADDR_SIZE;
-
-/// Size of the list node linking multiple pages (bytes)
-pub const FLST_NODE_SIZE: usize = 2 * FIL_ADDR_SIZE;
 
 /// Number of pages per extent in InnoDB
 pub const FSP_EXTENT_SIZE: usize = 64;
@@ -242,9 +234,6 @@ impl Fsp {
         });
 
         if let Some(buf_block) = buf_block {
-            let block_read = buf_block.read().unwrap();
-            let frame = block_read.get_page_frame();
-
             // ut_ad!(
             //     some_or_panic!(Self::get_space_header_from_page(frame))
             //         == space_id
@@ -266,10 +255,8 @@ impl Fsp {
     ///
     /// An `Option<SpaceId>` containing the space ID if it can be read, or `None` if the page frame is invalid.
     ///
-    pub fn get_space_header_from_page(
-        page_frame: InnoPageFrame,
-    ) -> Option<SpaceId> {
-        Some(mach_read_from_4(&page_frame.0[FSP_SPACE_ID_RANGE]))
+    pub fn get_space_header_from_page(page_frame: &[u8]) -> Option<SpaceId> {
+        FspHeader::new_checked(page_frame).ok().map(|h| h.space_id())
     }
 
     /// Retrieves the header page for a given tablespace.
@@ -281,26 +268,14 @@ impl Fsp {
     ///
     /// # Returns
     ///
-    /// A `Page` representing the header page of the specified tablespace.
+    /// The block holding the header page of the specified tablespace.
     ///
-    fn get_header_page(
+    fn get_header_block(
         &self,
         space_id: SpaceId,
         mtr: &mut Mtr,
-    ) -> Option<Page> {
-        let header_block = self.get_space_header_block(
-            space_id,
-            mtr,
-            ReadWriteLatch::NoLatch,
-        );
-
-        if let Some(header_block) = header_block {
-            let read_guard = header_block.read().unwrap();
-
-            return Some(read_guard.get_page());
-        }
-
-        None
+    ) -> Option<Arc<RwLock<BufBlock>>> {
+        self.get_space_header_block(space_id, mtr, ReadWriteLatch::NoLatch)
     }
 
     /// Initializes the header of a file space.
@@ -317,12 +292,11 @@ impl Fsp {
         space_size: u32,
         mtr: &mut Mtr,
     ) {
-        let header_page = self.get_header_page(space_id, mtr);
-        let header_page = some_or_panic!(header_page);
-
-        let mut fsp_header_page =
-            FspHeaderPage::new(header_page.to_page_frame().0);
-        fsp_header_page.header_init(space_id, space_size);
+        let header_block =
+            some_or_panic!(self.get_header_block(space_id, mtr));
+        with_fsp_header(&header_block, |h| {
+            h.header_init(space_id, space_size)
+        });
 
         self.fill_free_list(true, space_id, mtr);
     }
@@ -353,21 +327,26 @@ impl Fsp {
         );
 
         let header_block = some_or_panic!(header_block);
-        let page = header_block.read().unwrap().get_page();
-        let mut fsp_header_page = FspHeaderPage::new(page.to_page_frame().0);
-        let mut size = fsp_header_page.fsp_get_fsp_size();
-        let limit = fsp_header_page.fsp_get_fsp_free_limit();
-        let extend_file = (size as usize)
-            < (limit as usize + FSP_EXTENT_SIZE * FSP_FREE_ADD);
+        // The header page is latched only for each step below, never while
+        // another page (or this one) is fetched or persisted.
+        let (size, limit, mut fsp_free_list) =
+            with_fsp_header(&header_block, |fsp_header_page| {
+                let mut size = fsp_header_page.fsp_get_fsp_size();
+                let limit = fsp_header_page.fsp_get_fsp_free_limit();
+                let extend_file = (size as usize)
+                    < (limit as usize + FSP_EXTENT_SIZE * FSP_FREE_ADD);
 
-        if extend_file {
-            self.try_extend_data_file(space_id, &mut fsp_header_page, mtr);
+                if extend_file {
+                    self.try_extend_data_file(space_id, fsp_header_page, mtr);
 
-            size = fsp_header_page.fsp_get_fsp_size();
-        }
+                    size = fsp_header_page.fsp_get_fsp_size();
+                }
 
-        let mut fsp_free_list =
-            fsp_header_page.fsp_get_flst(&FspHeaderLstType::Free);
+                let list =
+                    fsp_header_page.fsp_get_flst(&FspHeaderLstType::Free);
+                (size, limit, list)
+            });
+
         let free_list_base_node = *fsp_free_list.get_base();
         let mut iteration = 0;
         let mut new_limit = limit;
@@ -384,26 +363,28 @@ impl Fsp {
             };
 
             let current_node =
-                self.get_xdes_flst_node(&mut fsp_header_page, new_limit, mtr);
+                self.get_xdes_flst_node(&header_block, new_limit, mtr);
 
             let mut node = some_or_panic!(current_node);
 
             if node.get_fil_addr().page_no == 0 {
-                let mut xdes =
-                    fsp_header_page.get_extent_descriptor(ExtentNo(0));
-                xdes.xdes_init();
+                with_fsp_header(&header_block, |fsp_header_page| {
+                    let mut xdes =
+                        fsp_header_page.get_extent_descriptor(ExtentNo(0));
+                    xdes.xdes_init();
 
-                ut_ad!(xdes.free_count() == 64);
-                ut_ad!(xdes.used_count() == 0);
+                    ut_ad!(xdes.free_count() == 64);
+                    ut_ad!(xdes.used_count() == 0);
 
-                // When a file is created for the first time.
-                // 1. The first page is the fsp header page.
-                // 2. The second is the xdes page.
-                // 3. The third and fourth are the segment inode pages.
-                xdes.set_bit(0, XDES_FREE_BIT, false);
-                xdes.set_bit(1, XDES_FREE_BIT, false);
-                xdes.set_bit(2, XDES_FREE_BIT, false);
-                xdes.set_bit(3, XDES_FREE_BIT, false);
+                    // When a file is created for the first time.
+                    // 1. The first page is the fsp header page.
+                    // 2. The second is the xdes page.
+                    // 3. The third and fourth are the segment inode pages.
+                    xdes.set_bit(0, XDES_FREE_BIT, false);
+                    xdes.set_bit(1, XDES_FREE_BIT, false);
+                    xdes.set_bit(2, XDES_FREE_BIT, false);
+                    xdes.set_bit(3, XDES_FREE_BIT, false);
+                });
             }
 
             let flst_operation = fsp_free_list.add_last(&mut node, last_node);
@@ -431,6 +412,7 @@ impl Fsp {
     ///
     /// The number of bytes by which the data file was extended.
     ///
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn try_extend_data_file(
         &self,
         space_id: SpaceId,
@@ -470,11 +452,13 @@ impl Fsp {
             return 0;
         }
 
-        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
-            fsp_size as usize,
-            space_id,
-            (fsp_size + size_increase) as usize,
-        ));
+        let ret = crate::os::os0io::legacy_block_on(
+            self.fil.extend_space_to_desired_size(
+                fsp_size as usize,
+                space_id,
+                (fsp_size + size_increase) as usize,
+            ),
+        );
 
         if ret {
             // Update the file space header with the new size
@@ -501,6 +485,7 @@ impl Fsp {
     ///
     /// A boolean indicating whether the extension was successful.
     ///
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     pub fn try_extend_data_file_with_pages(
         &self,
         space_id: SpaceId,
@@ -513,11 +498,13 @@ impl Fsp {
         let size = fsp_header.fsp_get_fsp_size();
         ut_a!(page_no >= size);
 
-        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
-            page_no as usize,
-            space_id,
-            page_no as usize + 1,
-        ));
+        let ret = crate::os::os0io::legacy_block_on(
+            self.fil.extend_space_to_desired_size(
+                page_no as usize,
+                space_id,
+                page_no as usize + 1,
+            ),
+        );
 
         if ret {
             true
@@ -541,27 +528,23 @@ impl Fsp {
     ///
     fn get_xdes_flst_node(
         &self,
-        fsp_header_page: &mut FspHeaderPage,
+        header_block: &Arc<RwLock<BufBlock>>,
         page_no: PageNo,
         mtr: &mut Mtr,
     ) -> Option<FLstNode> {
-        let fsp_header_page_no = fsp_header_page.get_page_no();
-        let space_id = fsp_header_page.fsp_get_space_id();
-        let extent_page_no =
-            ExtentDescriptor::xdes_calc_descriptor_page(page_no);
-        let extent_no = ExtentDescriptor::xdes_calc_descriptor_index(page_no);
+        let (fsp_header_page_no, space_id) = {
+            let g = header_block.read().unwrap();
+            let h = FspHeader::new_checked(g.bytes()).ok()?;
+            (h.page_no(), h.space_id())
+        };
+        let extent_no = Xdes::<&mut [u8]>::xdes_calc_descriptor_index(page_no);
+        let offset = XDES_ARR_OFFSET + XDES_SIZE * extent_no.0 as usize;
+        let addr = FilAddr { page_no, byte_off: offset as u16 };
 
         let node = if page_no == fsp_header_page_no {
-            let xdes = fsp_header_page.get_extent_descriptor(extent_no);
-
-            let offset = XDES_ARR_OFFSET + XDES_SIZE * extent_no.0 as usize;
-
-            let flst_node = xdes.xdes_get_flst_node(&FilAddr {
-                page_no,
-                byte_off: offset as u16,
-            });
-
-            Some(flst_node)
+            let g = header_block.read().unwrap();
+            let h = FspHeader::new_checked(g.bytes()).ok()?;
+            h.xdes(extent_no).ok()?.xdes_get_flst_node(&addr)
         } else {
             let mut mtr = Mtr::new();
             mtr.start();
@@ -572,26 +555,12 @@ impl Fsp {
                 mtr: &mut mtr,
             });
             let buf_block = some_or_panic!(block);
-            let page = buf_block.read().unwrap().get_page();
-            let page_frame = page.to_page_frame();
-            let offset = XDES_ARR_OFFSET + XDES_SIZE * extent_no.0 as usize;
-            let xdes = ExtentDescriptor::new(&mut page_frame.0[offset..]);
-
-            let flst_node = xdes.xdes_get_flst_node(&FilAddr {
-                page_no,
-                byte_off: offset as u16,
-            });
-
-            Some(flst_node)
+            let g = buf_block.read().unwrap();
+            let r = checked_range(UNIV_PAGE_SIZE, offset, XDES_SIZE).ok()?;
+            Xdes::new_checked(&g.bytes()[r]).ok()?.xdes_get_flst_node(&addr)
         };
 
-        if let Some(node) = node
-            && node.get_prev().page_no != FILL_NULL
-        {
-            Some(node)
-        } else {
-            None
-        }
+        if node.get_prev().page_no != FILL_NULL { Some(node) } else { None }
     }
 
     /// Allocates a single free page from the segment, attempting to minimize page fragmentation.
@@ -630,9 +599,10 @@ impl Fsp {
             mode: BUF_GET_ALWAYS,
             mtr,
         }) {
-            let mut page = buf_block.write().unwrap().get_page();
-            page.page_set_space_id(space_id);
-            page.page_set_fil_offset(page_no as usize);
+            let mut g = buf_block.write().unwrap();
+            let mut page = g.page_mut();
+            page.set_space_id(space_id);
+            page.set_page_no(page_no);
         }
 
         page_no
@@ -652,7 +622,7 @@ impl Fsp {
     ///
     pub fn get_flst_node_from_fill_addr(
         &self,
-        fsp_header_page: &mut FspHeaderPage,
+        header_block: &Arc<RwLock<BufBlock>>,
         space_id: SpaceId,
         fil_addr: &FilAddr,
     ) -> Option<FLstNode> {
@@ -660,12 +630,10 @@ impl Fsp {
             return None;
         }
 
-        if fil_addr.page_no == fsp_header_page.get_page_no() {
-            let xdes = fsp_header_page.get_extent_descriptor_using_offset(
-                fil_addr.byte_off as usize,
-            );
-
-            Some(xdes.xdes_get_flst_node(fil_addr))
+        let header_page_no = header_block.read().unwrap().page().page_no();
+        if fil_addr.page_no == header_page_no {
+            let g = header_block.read().unwrap();
+            read_xdes_flst_node(g.bytes(), fil_addr)
         } else {
             let mut mtr = Mtr::new();
             mtr.start();
@@ -677,13 +645,8 @@ impl Fsp {
             });
 
             let buf_block = some_or_panic!(block);
-            let page = buf_block.read().unwrap().get_page();
-            let page_frame = page.to_page_frame();
-            let xdes = ExtentDescriptor::new(
-                &mut page_frame.0[fil_addr.byte_off as usize..],
-            );
-
-            Some(xdes.xdes_get_flst_node(fil_addr))
+            let g = buf_block.read().unwrap();
+            read_xdes_flst_node(g.bytes(), fil_addr)
         }
     }
 
@@ -710,10 +673,9 @@ impl Fsp {
         );
 
         let header_block = some_or_panic!(header_block);
-        let page = header_block.read().unwrap().get_page();
-        let mut fsp_header_page = FspHeaderPage::new(page.to_page_frame().0);
-        let fseg_free_list =
-            fsp_header_page.fsp_get_flst(&FspHeaderLstType::Free);
+        let fseg_free_list = read_fsp_header(&header_block, |h| {
+            h.fsp_get_flst(&FspHeaderLstType::Free)
+        });
 
         let extent_addr = fseg_free_list.get_first();
         if extent_addr.page_no == FILL_NULL {
@@ -721,17 +683,17 @@ impl Fsp {
         }
 
         let current_node = some_or_panic!(self.get_flst_node_from_fill_addr(
-            &mut fsp_header_page,
+            &header_block,
             space_id,
             extent_addr,
         ));
         let next_node = self.get_flst_node_from_fill_addr(
-            &mut fsp_header_page,
+            &header_block,
             space_id,
             current_node.get_next(),
         );
         let prev_node = self.get_flst_node_from_fill_addr(
-            &mut fsp_header_page,
+            &header_block,
             space_id,
             current_node.get_prev(),
         );
@@ -765,12 +727,12 @@ impl Fsp {
     ///
     pub fn alloc_seg_inode_page(
         &self,
-        fsp_header_page: &mut FspHeaderPage,
+        header_block: &Arc<RwLock<BufBlock>>,
         space_id: SpaceId,
         hint: PageNo,
         mtr: &mut Mtr,
     ) -> bool {
-        let space_id = fsp_header_page.fsp_get_space_id();
+        let space_id = read_fsp_header(header_block, |h| h.fsp_get_space_id());
         let page_no = self.alloc_free_page(space_id, hint, mtr);
 
         if page_no.is_none() {
@@ -792,29 +754,28 @@ impl Fsp {
         });
 
         let buf_block = some_or_panic!(block);
-        let page = buf_block.read().unwrap().get_page();
+        {
+            let mut g = buf_block.write().unwrap();
+            let mut page = g.page_mut();
 
-        mtr.write_u32(
-            &page,
-            FIL_PAGE_TYPE,
-            FilPageType::Inode as u32,
-            MlogType::MLog2Bytes,
-        );
+            mtr.write_u32(
+                &mut page,
+                FIL_PAGE_TYPE,
+                FilPageType::Inode as u32,
+                MlogType::MLog2Bytes,
+            );
 
-        let mut fseg_inode_page = FSegInodePage::new(page);
-        for i in 0..FSP_SEG_INODES_PER_PAGE {
-            let mut fseg_inode =
-                fseg_inode_page.fsp_seg_inode_page_get_nth_inode(i, mtr);
-            // todo: mtr log
-            // mtr.write_uint64()
-            fseg_inode.fseg_inode_set_fseg_id(FSegId(0));
+            let mut fseg_inode_page = InodePage::new(page);
+            for i in 0..FSP_SEG_INODES_PER_PAGE {
+                let mut fseg_inode =
+                    fseg_inode_page.fsp_seg_inode_page_get_nth_inode(i, mtr);
+                // todo: mtr log
+                // mtr.write_uint64()
+                fseg_inode.fseg_inode_set_fseg_id(FSegId(0));
+            }
         }
 
-        self.add_to_fseg_inode_free_list_last(
-            fsp_header_page,
-            &mut fseg_inode_page,
-            mtr,
-        );
+        self.add_to_fseg_inode_free_list_last(header_block, &buf_block, mtr);
 
         true
     }
@@ -837,35 +798,35 @@ impl Fsp {
         hint_page_no: PageNo,
         mtr: &mut Mtr,
     ) -> Option<PageNo> {
-        let fsp_header_page = self.get_header_page(space_id, mtr);
-        let fsp_header_page = some_or_panic!(fsp_header_page);
-        let mut fsp_header =
-            FspHeaderPage::new(fsp_header_page.to_page_frame().0);
+        let header_block =
+            some_or_panic!(self.get_header_block(space_id, mtr));
 
         // 1. Check if we can use the hinted page.
         // 2. If not, check if there is a free page frag list.
-        let mut fseg_frag_list =
-            fsp_header.fsp_get_flst(&FspHeaderLstType::FreeFrag);
+        let mut fseg_frag_list = read_fsp_header(&header_block, |h| {
+            h.fsp_get_flst(&FspHeaderLstType::FreeFrag)
+        });
         let page_no = if !fseg_frag_list.is_empty() {
-            let extent_addr = fseg_frag_list.get_first();
+            let extent_addr = *fseg_frag_list.get_first();
 
             let _ret = self.remove_from_lst(
                 space_id,
-                &mut fsp_header,
+                &header_block,
                 &fseg_frag_list,
-                extent_addr,
+                &extent_addr,
                 mtr,
             );
 
-            let mut fseg_frag_list =
-                fsp_header.fsp_get_flst(&FspHeaderLstType::FreeFrag);
+            let mut fseg_frag_list = read_fsp_header(&header_block, |h| {
+                h.fsp_get_flst(&FspHeaderLstType::FreeFrag)
+            });
             let len = fseg_frag_list.len();
 
             let _ret = self.add_to_lst(
                 space_id,
-                &mut fsp_header,
+                &header_block,
                 &mut fseg_frag_list,
-                extent_addr,
+                &extent_addr,
                 mtr,
             );
 
@@ -878,7 +839,7 @@ impl Fsp {
             if let Some(fil_addr) = fil_addr {
                 let _ret = self.add_to_lst(
                     space_id,
-                    &mut fsp_header,
+                    &header_block,
                     &mut fseg_frag_list,
                     &fil_addr,
                     mtr,
@@ -911,14 +872,14 @@ impl Fsp {
     fn add_to_lst(
         &self,
         space_id: SpaceId,
-        fsp_header_page: &mut FspHeaderPage,
+        header_block: &Arc<RwLock<BufBlock>>,
         lst: &mut FLst,
         fil_addr: &FilAddr,
         mtr: &mut Mtr,
     ) -> Result<(), String> {
         let mut current_node =
             some_or_panic!(self.get_flst_node_from_fill_addr(
-                fsp_header_page,
+                header_block,
                 space_id,
                 fil_addr,
             ));
@@ -935,13 +896,9 @@ impl Fsp {
             });
 
             let buf_block = some_or_panic!(block);
-            let page = buf_block.read().unwrap().get_page();
-            let page_frame = page.to_page_frame();
-            let xdes = ExtentDescriptor::new(
-                &mut page_frame.0[last_node_fil_addr.byte_off as usize..],
-            );
-
-            Some(xdes.xdes_get_flst_node(last_node_fil_addr))
+            let g = buf_block.read().unwrap();
+            let node = read_xdes_flst_node(g.bytes(), last_node_fil_addr);
+            Some(node.ok_or("list node address outside the page")?)
         } else {
             None
         };
@@ -968,23 +925,23 @@ impl Fsp {
     fn remove_from_lst(
         &self,
         space_id: SpaceId,
-        fsp_header_page: &mut FspHeaderPage,
+        header_block: &Arc<RwLock<BufBlock>>,
         lst: &FLst,
         fil_addr: &FilAddr,
         mtr: &mut Mtr,
     ) -> Result<(), String> {
         let current_node = some_or_panic!(self.get_flst_node_from_fill_addr(
-            fsp_header_page,
+            header_block,
             space_id,
             fil_addr,
         ));
         let next_node = self.get_flst_node_from_fill_addr(
-            fsp_header_page,
+            header_block,
             space_id,
             current_node.get_next(),
         );
         let prev_node = self.get_flst_node_from_fill_addr(
-            fsp_header_page,
+            header_block,
             space_id,
             current_node.get_prev(),
         );
@@ -1004,55 +961,63 @@ impl Fsp {
     ///
     pub fn add_to_fseg_inode_free_list_last(
         &self,
-        fsp_header_page: &mut FspHeaderPage,
-        fseg_inode_page: &mut FSegInodePage,
+        header_block: &Arc<RwLock<BufBlock>>,
+        inode_block: &Arc<RwLock<BufBlock>>,
         mtr: &mut Mtr,
     ) {
-        let space_id = fsp_header_page.fsp_get_space_id();
-        let mut fseg_inode_free_list =
-            fsp_header_page.fsp_get_flst(&FspHeaderLstType::FSegInodesFree);
-        let last = fseg_inode_free_list.get_last();
-        if *last == FilAddr::NULL {
-            let fil_addr = FilAddr {
-                page_no: fseg_inode_page.get_page_no(),
-                byte_off: FSEG_INODE_PAGE_NODE as u16,
-            };
+        // Each page is latched only for its own step, so no step waits on
+        // a latch this thread already holds.
+        let (space_id, mut fseg_inode_free_list) =
+            read_fsp_header(header_block, |h| {
+                (
+                    h.fsp_get_space_id(),
+                    h.fsp_get_flst(&FspHeaderLstType::FSegInodesFree),
+                )
+            });
+        let inode_page_no = inode_block.read().unwrap().page().page_no();
+        let this_addr = FilAddr {
+            page_no: inode_page_no,
+            byte_off: FSEG_INODE_PAGE_NODE as u16,
+        };
 
-            fseg_inode_free_list.set_last(fil_addr);
-            fseg_inode_free_list.set_first(fil_addr);
-
-            fseg_inode_page.set_prev_page(FILL_NULL);
-            fseg_inode_page.set_next_page(FILL_NULL);
+        let last = *fseg_inode_free_list.get_last();
+        let prev_page = if last == FilAddr::NULL {
+            fseg_inode_free_list.set_last(this_addr);
+            fseg_inode_free_list.set_first(this_addr);
+            FILL_NULL
         } else {
-            let last_page_no = last.page_no;
-            let last_byte_off = last.byte_off;
             let last_block = self.buf_pool.get(Request {
                 rw_latch: ReadWriteLatch::NoLatch,
-                page_id: PageId { space_id, page_no: last_page_no },
+                page_id: PageId { space_id, page_no: last.page_no },
                 mode: BUF_GET_ALWAYS,
                 mtr,
             });
 
             let last_buf_page = some_or_panic!(last_block);
-            let last_page = last_buf_page.read().unwrap().get_page();
+            last_buf_page.write().unwrap().page_mut().set_next(inode_page_no);
 
-            fseg_inode_page.set_prev_page(last_page_no);
-            last_page.set_next_page(fseg_inode_page.get_page_no());
+            fseg_inode_free_list.set_last(this_addr);
+            last.page_no
+        };
 
-            fseg_inode_free_list.set_last(FilAddr {
-                page_no: fseg_inode_page.get_page_no(),
-                byte_off: FSEG_INODE_PAGE_NODE as u16,
-            });
+        {
+            let mut g = inode_block.write().unwrap();
+            let mut inode_page = InodePage::new(g.page_mut());
+            inode_page.set_prev_page(prev_page);
+            if prev_page == FILL_NULL {
+                inode_page.set_next_page(FILL_NULL);
+            }
         }
 
         fseg_inode_free_list.incr_length();
 
-        let base_node = fseg_inode_free_list.get_base();
-        write_flst_base_node(
-            base_node,
-            &mut fsp_header_page.buf
-                [FSP_HEADER_OFFSET + FSP_SEG_INODES_FREE..],
-        );
+        let base_node = *fseg_inode_free_list.get_base();
+        with_fsp_header(header_block, |h| {
+            write_flst_base_node(
+                &base_node,
+                &mut h.bm()[FSP_HEADER_OFFSET + FSP_SEG_INODES_FREE..],
+            )
+        });
     }
 
     /// Initializes a freshly allocated page’s universal header fields.
@@ -1068,11 +1033,11 @@ impl Fsp {
     /// * `mtr` - Mini-transaction context (currently unused here)
     ///
     pub fn fsp_init_file_page(&self, block: &mut BufBlock, mtr: &mut Mtr) {
-        let mut page = block.get_page();
         let page_id = block.get_page_id();
-        page.page_set_space_id(page_id.space_id);
-        page.page_set_fil_offset(page_id.page_no as usize);
-        page.page_reset_checksum();
+        let mut page = block.page_mut();
+        page.set_space_id(page_id.space_id);
+        page.set_page_no(page_id.page_no);
+        page.set_old_checksum(0);
     }
 }
 
@@ -1102,42 +1067,87 @@ pub const ALL_FSP_HEADER_LST_TYPES: &[FspHeaderLstType] = &[
 ///
 /// The struct wraps a mutable byte slice and provides methods to read and write
 /// various fields on the page according to InnoDB's on-disk format.
-pub struct FspHeaderPage<'a> {
-    /// The raw byte buffer representing the page
-    buf: &'a mut [u8; UNIV_PAGE_SIZE],
-    page: Page,
+///
+/// `B` is the whole page. Like every page view, it has read accessors for
+/// any `B: AsRef<[u8]>` and writers only for `B: AsMut<[u8]>`. The page type
+/// is not checked: pages created by this port do not yet set
+/// `FIL_PAGE_TYPE_FSP_HDR` (ON_DISK.md section 10 row 21).
+pub struct FspHeader<B> {
+    /// The page bytes.
+    buf: B,
 }
 
-#[cfg(test)]
-impl<'a> FspHeaderPage<'a> {
-    pub fn get_buf_mut(&mut self) -> &mut [u8; UNIV_PAGE_SIZE] {
-        ut_ad!(self.buf.as_ptr() as usize % UNIV_PAGE_SIZE == 0);
+/// The FSP header view over a mutably borrowed page.
+pub type FspHeaderPage<'a> = FspHeader<&'a mut [u8]>;
 
-        self.buf
+#[cfg(test)]
+impl<B: AsRef<[u8]> + AsMut<[u8]>> FspHeader<B> {
+    pub fn get_buf_mut(&mut self) -> &mut [u8] {
+        self.bm()
     }
 }
 
-impl<'a> FspHeaderPage<'a> {
-    /// Creates a new `PageFrame` by wrapping a raw 16 KiB buffer.
-    ///
-    /// This method takes ownership of a mutable byte slice and provides
-    /// a structured interface for manipulating it as an InnoDB page.
-    ///
-    /// # Arguments
-    ///
-    /// * `buf` - A mutable byte slice of at least UNIV_PAGE_SIZE (16 KiB) in length
-    ///
-    /// # Panic
-    ///
-    /// Panics if the provided buffer is smaller than UNIV_PAGE_SIZE
-    ///
-    pub fn new(buf: &'a mut [u8; UNIV_PAGE_SIZE]) -> Self {
-        ut_ad!(
-            buf.len() >= UNIV_PAGE_SIZE,
-            "PageFrame needs a full UNIV_PAGE_SIZE buffer"
-        );
-        let page = Page::new(buf.as_mut_ptr());
-        FspHeaderPage { buf, page }
+impl<B: AsRef<[u8]>> FspHeader<B> {
+    /// Wraps a full page. Fails with [`DbErr::Corruption`] unless `buf` is
+    /// exactly `UNIV_PAGE_SIZE` bytes.
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        if buf.as_ref().len() != UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(FspHeader { buf })
+    }
+
+    #[inline]
+    fn b(&self) -> &[u8] {
+        self.buf.as_ref()
+    }
+
+    /// The page number in the FIL header.
+    pub fn page_no(&self) -> PageNo {
+        Page::new_checked(self.b()).expect("checked in new_checked").page_no()
+    }
+
+    /// `FSP_SPACE_ID`.
+    pub fn space_id(&self) -> SpaceId {
+        mach_read_from_4(&self.b()[FSP_SPACE_ID_RANGE])
+    }
+
+    /// `FSP_SIZE`.
+    pub fn size(&self) -> u32 {
+        mach_read_from_4(&self.b()[FSP_HEADER_OFFSET + FSP_SIZE..])
+    }
+
+    /// `FSP_FREE_LIMIT`.
+    pub fn free_limit(&self) -> u32 {
+        mach_read_from_4(&self.b()[FSP_HEADER_OFFSET + FSP_FREE_LIMIT..])
+    }
+
+    /// `FSP_FRAG_N_USED`.
+    pub fn frag_n_used(&self) -> u32 {
+        mach_read_from_4(&self.b()[FSP_HEADER_OFFSET + FSP_FRAG_N_USED..])
+    }
+
+    /// `FSP_SPACE_FLAGS`.
+    pub fn space_flags(&self) -> u32 {
+        mach_read_from_4(&self.b()[FSP_SPACE_FLAGS_RANGE])
+    }
+
+    /// The base node of one of the five FSP lists.
+    pub fn flst(&self, flst_type: &FspHeaderLstType) -> FlstBase<&[u8]> {
+        let off = FSP_HEADER_OFFSET + fsp_flst_offset(flst_type);
+        FlstBase::new_checked(&self.b()[off..off + FLST_BASE_NODE_SIZE])
+            .expect("constant offset inside the page")
+    }
+
+    /// Read-only view of the descriptor of extent `extent_no` of this page.
+    /// Out-of-page descriptors are [`DbErr::Corruption`].
+    pub fn xdes(&self, extent_no: ExtentNo) -> Result<Xdes<&[u8]>, DbErr> {
+        let off = (extent_no.0 as usize)
+            .checked_mul(XDES_SIZE)
+            .and_then(|o| o.checked_add(XDES_ARR_OFFSET))
+            .ok_or(DbErr::Corruption)?;
+        let r = checked_range(UNIV_PAGE_SIZE, off, XDES_SIZE)?;
+        Xdes::new_checked(&self.b()[r])
     }
 
     /// Gets the page number of this FSP header page.
@@ -1147,7 +1157,7 @@ impl<'a> FspHeaderPage<'a> {
     /// `PageNo` - The page number
     ///
     pub fn get_page_no(&self) -> PageNo {
-        self.page.page_get_fil_offset()
+        self.page_no()
     }
 
     /// Get space ID from the FSP header.
@@ -1157,18 +1167,7 @@ impl<'a> FspHeaderPage<'a> {
     /// `SpaceId` - FSP space ID
     /// .
     pub fn fsp_get_space_id(&self) -> SpaceId {
-        mach_read_from_4(&self.buf[FSP_SPACE_ID_RANGE])
-    }
-
-    /// Sets the space ID in the FSP header.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_id` - SpaceId to write.
-    ///
-    pub fn fsp_set_space_id(&mut self, space_id: SpaceId) {
-        // Byte 38 to Byte 41
-        mach_write_to_4(&mut self.buf[FSP_SPACE_ID_RANGE], space_id);
+        mach_read_from_4(&self.b()[FSP_SPACE_ID_RANGE])
     }
 
     /// Gets the total size of the tablespace in pages from the FSP header.
@@ -1179,24 +1178,9 @@ impl<'a> FspHeaderPage<'a> {
     ///
     pub fn fsp_get_fsp_size(&self) -> u32 {
         mach_read_from_4(
-            &self.buf[FSP_HEADER_OFFSET + FSP_SIZE
+            &self.b()[FSP_HEADER_OFFSET + FSP_SIZE
                 ..FSP_HEADER_OFFSET + FSP_SIZE + 4],
         )
-    }
-
-    /// Sets the total size of the tablespace in pages in the FSP header.
-    ///
-    /// # Arguments
-    ///
-    /// * `fsp_size` - The total number of pages in the tablespace
-    ///
-    pub fn fsp_set_fsp_size(&mut self, fsp_size: u32) {
-        // Byte 46 to 49
-        mach_write_to_4(
-            &mut self.buf[FSP_HEADER_OFFSET + FSP_SIZE
-                ..FSP_HEADER_OFFSET + FSP_SIZE + 4],
-            fsp_size,
-        );
     }
 
     /// Gets the free limit of the tablespace from the FSP header.
@@ -1209,58 +1193,8 @@ impl<'a> FspHeaderPage<'a> {
     ///
     pub fn fsp_get_fsp_free_limit(&self) -> u32 {
         mach_read_from_4(
-            &self.buf[FSP_HEADER_OFFSET + FSP_FREE_LIMIT
+            &self.b()[FSP_HEADER_OFFSET + FSP_FREE_LIMIT
                 ..FSP_HEADER_OFFSET + FSP_FREE_LIMIT + 4],
-        )
-    }
-
-    /// Sets the free limit of the tablespace in the FSP header.
-    ///
-    /// The free limit is the page number limit up to which pages have been allocated.
-    ///
-    /// # Arguments
-    ///
-    /// * `limit` - The new free limit page number
-    ///
-    pub fn fsp_set_fsp_free_limit(&mut self, limit: u32) {
-        // Byte 50 to 53
-        mach_write_to_4(
-            &mut self.buf[FSP_HEADER_OFFSET + FSP_FREE_LIMIT
-                ..FSP_HEADER_OFFSET + FSP_FREE_LIMIT + 4],
-            limit,
-        );
-    }
-
-    /// Retrieves the "not used" field value from the file space system (FSP) header.
-    ///
-    /// # Returns
-    ///
-    /// * `u32` - The 4-byte value representing the "not used" field from the FSP header buffer.
-    ///
-    pub fn fsp_get_not_used(&mut self) -> u32 {
-        mach_read_from_4(
-            &self.buf[FSP_HEADER_OFFSET + FSP_NOT_USED
-                ..FSP_HEADER_OFFSET + FSP_NOT_USED + 4],
-        )
-    }
-
-    /// Sets the "not used" field in the FSP (File Space Prefix) header.
-    ///
-    /// This method writes a 4-byte unsigned integer (`val`) into the designated
-    /// "not used" field within the FSP header buffer.
-    /// The specific field is
-    /// located at an offset defined by the constants `FSP_HEADER_OFFSET` and
-    /// `FSP_NOT_USED`.
-    ///
-    /// # Parameters
-    ///
-    /// - `val`: The 32-bit unsigned integer value to write into the "not used" field.
-    ///
-    pub fn fsp_set_not_used(&mut self, val: u32) {
-        mach_write_to_4(
-            &mut self.buf[FSP_HEADER_OFFSET + FSP_NOT_USED
-                ..FSP_HEADER_OFFSET + FSP_NOT_USED + 4],
-            val,
         )
     }
 
@@ -1272,23 +1206,9 @@ impl<'a> FspHeaderPage<'a> {
     ///
     pub fn fsp_get_fsp_frag_n_used(&self) -> u32 {
         mach_read_from_4(
-            &self.buf[FSP_HEADER_OFFSET + FSP_FRAG_N_USED
+            &self.b()[FSP_HEADER_OFFSET + FSP_FRAG_N_USED
                 ..FSP_HEADER_OFFSET + FSP_FRAG_N_USED + 4],
         )
-    }
-
-    /// Sets the number of used pages in partially filled fragments.
-    ///
-    /// # Arguments
-    ///
-    /// * `frag_n_used` - The number of used pages in partially filled fragments
-    ///
-    pub fn set_fsp_frag_n_used(&mut self, frag_n_used: u32) {
-        mach_write_to_4(
-            &mut self.buf[FSP_HEADER_OFFSET + FSP_FRAG_N_USED
-                ..FSP_HEADER_OFFSET + FSP_FRAG_N_USED + 4],
-            frag_n_used,
-        );
     }
 
     /// Gets the space flags from the FSP header.
@@ -1301,24 +1221,8 @@ impl<'a> FspHeaderPage<'a> {
     ///
     pub fn fsp_get_space_flags(&self) -> u32 {
         mach_read_from_4(
-            &self.buf[FSP_HEADER_OFFSET + FSP_SPACE_FLAGS
+            &self.b()[FSP_HEADER_OFFSET + FSP_SPACE_FLAGS
                 ..FSP_HEADER_OFFSET + FSP_SPACE_FLAGS + 4],
-        )
-    }
-
-    /// Sets the space flags in the FSP header.
-    ///
-    /// Space flags define various properties of the tablespace.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_flags` - The space flags to set
-    ///
-    pub fn fsp_set_space_flags(&mut self, space_flags: u32) {
-        mach_write_to_4(
-            &mut self.buf[FSP_HEADER_OFFSET + FSP_SPACE_FLAGS
-                ..FSP_HEADER_OFFSET + FSP_SPACE_FLAGS + 4],
-            space_flags,
         )
     }
 
@@ -1349,13 +1253,203 @@ impl<'a> FspHeaderPage<'a> {
             FilAddr { page_no: 0, byte_off: offset as u16 },
             FLstBaseNodeFrame::new(ReadOnlyFrame(
                 <&[u8; FLST_BASE_NODE_SIZE]>::try_from(
-                    &self.buf[offset..(offset + FLST_BASE_NODE_SIZE)],
+                    &self.b()[offset..(offset + FLST_BASE_NODE_SIZE)],
                 )
                 .unwrap(),
             )),
         );
 
         FLst::new(base_node)
+    }
+}
+
+/// Runs `f` on the FSP header view of `block`, under its write latch.
+///
+/// The latch is held only for `f`; `f` must not fetch `block` again.
+pub(crate) fn with_fsp_header<R>(
+    block: &Arc<RwLock<BufBlock>>,
+    f: impl FnOnce(&mut FspHeaderPage<'_>) -> R,
+) -> R {
+    let mut g = block.write().unwrap();
+    let mut h = FspHeader::new_checked(g.bytes_mut())
+        .expect("buffer pool frames are page sized");
+    f(&mut h)
+}
+
+/// Runs `f` on the FSP header view of `block`, under its read latch.
+pub(crate) fn read_fsp_header<R>(
+    block: &Arc<RwLock<BufBlock>>,
+    f: impl FnOnce(&FspHeader<&[u8]>) -> R,
+) -> R {
+    let g = block.read().unwrap();
+    let h = FspHeader::new_checked(g.bytes())
+        .expect("buffer pool frames are page sized");
+    f(&h)
+}
+
+/// Parses the list node of the extent descriptor at `fil_addr.byte_off` of
+/// `page`, or `None` if the descriptor would leave the page.
+fn read_xdes_flst_node(page: &[u8], fil_addr: &FilAddr) -> Option<FLstNode> {
+    let r = checked_range(page.len(), fil_addr.byte_off as usize, XDES_SIZE)
+        .ok()?;
+    Some(Xdes::new_checked(&page[r]).ok()?.xdes_get_flst_node(fil_addr))
+}
+
+/// Offset of an extent descriptor's list node inside the descriptor.
+///
+/// The port has always stored it at the start of the descriptor (over
+/// `XDES_ID`); 1.0.6 stores it at `XDES_FLST_NODE`.
+const XDES_NODE_OFFSET: usize = 0;
+
+/// The list node at byte `off` of a page.
+fn local_node(page: &[u8], off: usize) -> Result<FlstNode<&[u8]>, DbErr> {
+    let r = checked_range(page.len(), off, FLST_NODE_SIZE)?;
+    FlstNode::new_checked(&page[r])
+}
+
+/// The list node at byte `off` of a page, mutably.
+fn local_node_mut(
+    page: &mut [u8],
+    off: usize,
+) -> Result<FlstNode<&mut [u8]>, DbErr> {
+    let r = checked_range(page.len(), off, FLST_NODE_SIZE)?;
+    FlstNode::new_checked(&mut page[r])
+}
+
+/// The FSP-header base node at `FSP_HEADER_OFFSET + base`, mutably.
+fn local_base_mut(
+    page: &mut [u8],
+    base: usize,
+) -> Result<FlstBase<&mut [u8]>, DbErr> {
+    let r = checked_range(
+        page.len(),
+        FSP_HEADER_OFFSET + base,
+        FLST_BASE_NODE_SIZE,
+    )?;
+    FlstBase::new_checked(&mut page[r])
+}
+
+/// Offset of the base node of `flst_type` inside the FSP header.
+fn fsp_flst_offset(flst_type: &FspHeaderLstType) -> usize {
+    match flst_type {
+        FspHeaderLstType::Free => FSP_FREE,
+        FspHeaderLstType::FreeFrag => FSP_FREE_FRAG,
+        FspHeaderLstType::FullFrag => FSP_FULL_FRAG,
+        FspHeaderLstType::FSegInodesFull => FSP_SEG_INODES_FULL,
+        FspHeaderLstType::FSegInodesFree => FSP_SEG_INODES_FREE,
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> FspHeader<B> {
+    #[inline]
+    fn bm(&mut self) -> &mut [u8] {
+        self.buf.as_mut()
+    }
+
+    /// Sets the space ID in the FSP header.
+    ///
+    /// # Arguments
+    ///
+    /// * `space_id` - SpaceId to write.
+    ///
+    pub fn fsp_set_space_id(&mut self, space_id: SpaceId) {
+        // Byte 38 to Byte 41
+        mach_write_to_4(&mut self.bm()[FSP_SPACE_ID_RANGE], space_id);
+    }
+
+    /// Sets the total size of the tablespace in pages in the FSP header.
+    ///
+    /// # Arguments
+    ///
+    /// * `fsp_size` - The total number of pages in the tablespace
+    ///
+    pub fn fsp_set_fsp_size(&mut self, fsp_size: u32) {
+        // Byte 46 to 49
+        mach_write_to_4(
+            &mut self.bm()[FSP_HEADER_OFFSET + FSP_SIZE
+                ..FSP_HEADER_OFFSET + FSP_SIZE + 4],
+            fsp_size,
+        );
+    }
+
+    /// Sets the free limit of the tablespace in the FSP header.
+    ///
+    /// The free limit is the page number limit up to which pages have been allocated.
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The new free limit page number
+    ///
+    pub fn fsp_set_fsp_free_limit(&mut self, limit: u32) {
+        // Byte 50 to 53
+        mach_write_to_4(
+            &mut self.bm()[FSP_HEADER_OFFSET + FSP_FREE_LIMIT
+                ..FSP_HEADER_OFFSET + FSP_FREE_LIMIT + 4],
+            limit,
+        );
+    }
+
+    /// Retrieves the "not used" field value from the file space system (FSP) header.
+    ///
+    /// # Returns
+    ///
+    /// * `u32` - The 4-byte value representing the "not used" field from the FSP header buffer.
+    ///
+    pub fn fsp_get_not_used(&mut self) -> u32 {
+        mach_read_from_4(
+            &self.b()[FSP_HEADER_OFFSET + FSP_NOT_USED
+                ..FSP_HEADER_OFFSET + FSP_NOT_USED + 4],
+        )
+    }
+
+    /// Sets the "not used" field in the FSP (File Space Prefix) header.
+    ///
+    /// This method writes a 4-byte unsigned integer (`val`) into the designated
+    /// "not used" field within the FSP header buffer.
+    /// The specific field is
+    /// located at an offset defined by the constants `FSP_HEADER_OFFSET` and
+    /// `FSP_NOT_USED`.
+    ///
+    /// # Parameters
+    ///
+    /// - `val`: The 32-bit unsigned integer value to write into the "not used" field.
+    ///
+    pub fn fsp_set_not_used(&mut self, val: u32) {
+        mach_write_to_4(
+            &mut self.bm()[FSP_HEADER_OFFSET + FSP_NOT_USED
+                ..FSP_HEADER_OFFSET + FSP_NOT_USED + 4],
+            val,
+        )
+    }
+
+    /// Sets the number of used pages in partially filled fragments.
+    ///
+    /// # Arguments
+    ///
+    /// * `frag_n_used` - The number of used pages in partially filled fragments
+    ///
+    pub fn set_fsp_frag_n_used(&mut self, frag_n_used: u32) {
+        mach_write_to_4(
+            &mut self.bm()[FSP_HEADER_OFFSET + FSP_FRAG_N_USED
+                ..FSP_HEADER_OFFSET + FSP_FRAG_N_USED + 4],
+            frag_n_used,
+        );
+    }
+
+    /// Sets the space flags in the FSP header.
+    ///
+    /// Space flags define various properties of the tablespace.
+    ///
+    /// # Arguments
+    ///
+    /// * `space_flags` - The space flags to set
+    ///
+    pub fn fsp_set_space_flags(&mut self, space_flags: u32) {
+        mach_write_to_4(
+            &mut self.bm()[FSP_HEADER_OFFSET + FSP_SPACE_FLAGS
+                ..FSP_HEADER_OFFSET + FSP_SPACE_FLAGS + 4],
+            space_flags,
+        )
     }
 
     /// Initializes the FSP (File Space) header in this page.
@@ -1372,7 +1466,7 @@ impl<'a> FspHeaderPage<'a> {
     pub fn header_init(&mut self, space_id: u32, space_size: u32) {
         let start = FSP_HEADER_OFFSET; // Byte 38
         let end = start + FSP_HEADER_SIZE; // Byte 150 (Total 112 Bytes)
-        self.buf[start..end].fill(0);
+        self.bm()[start..end].fill(0);
 
         self.fsp_set_space_id(space_id);
         self.fsp_set_not_used(0);
@@ -1401,11 +1495,11 @@ impl<'a> FspHeaderPage<'a> {
                 FilAddr::NULL,
             );
 
-            write_flst_base_node(&base_node, &mut self.buf[abs..]);
+            write_flst_base_node(&base_node, &mut self.bm()[abs..]);
         }
 
         mach_write_to_4(
-            &mut self.buf[start + FSP_SEG_ID..start + FSP_SEG_ID + 4],
+            &mut self.bm()[start + FSP_SEG_ID..start + FSP_SEG_ID + 4],
             0,
         );
     }
@@ -1420,46 +1514,101 @@ impl<'a> FspHeaderPage<'a> {
     /// • Return its index
     ///
     pub fn alloc_free_extent(&mut self) -> Option<u32> {
-        let buf = &mut self.buf;
+        // Step 1: Read the first node in the FSP_FREE list.
+        let first = self.flst(&FspHeaderLstType::Free).first();
+        if first.is_null() {
+            return None;
+        }
+        let extent_off = first.byte_off as usize;
+        let rel_off = extent_off.checked_sub(XDES_ARR_OFFSET)?;
 
-        // Step 1: Read the first node in the FSP_FREE list (scope-limited to avoid borrow conflict)
-        let (first, extent_off) = {
-            let free_head = &mut buf[FSP_HEADER_OFFSET + FSP_FREE..];
-            let first = FilAddr::first(free_head);
-            if first == FilAddr::NULL {
-                return None;
-            }
-            (first, first.byte_off as usize)
+        // Step 2: Initialize the extent descriptor and mark as partially used
+        {
+            let mut xdes = self.xdes_at_mut(extent_off).ok()?;
+            xdes.xdes_init();
+            xdes.set_state(XDES_FREE_FRAG);
+        }
+
+        // Step 3: Move it from FSP_FREE to FSP_FREE_FRAG.
+        self.local_list_remove(FSP_FREE, extent_off).ok()?;
+        self.local_list_add_last(FSP_FREE_FRAG, extent_off, first).ok()?;
+
+        // Step 4: Return extent index
+        Some((rel_off / XDES_SIZE) as u32)
+    }
+
+    /// Mutable view of the descriptor that starts at byte `extent_off`.
+    fn xdes_at_mut(
+        &mut self,
+        extent_off: usize,
+    ) -> Result<Xdes<&mut [u8]>, DbErr> {
+        if extent_off < XDES_ARR_OFFSET {
+            return Err(DbErr::Corruption);
+        }
+        let r = checked_range(UNIV_PAGE_SIZE, extent_off, XDES_SIZE)?;
+        Xdes::new_checked(&mut self.bm()[r])
+    }
+
+    /// `flst_remove` for an extent descriptor whose list (base node at
+    /// `FSP_HEADER_OFFSET + base`) and neighbours all live on this page; the
+    /// neighbours are found through the byte offsets of their addresses.
+    fn local_list_remove(
+        &mut self,
+        base: usize,
+        extent_off: usize,
+    ) -> Result<(), DbErr> {
+        let (prev, next) = {
+            let node = local_node(self.b(), extent_off + XDES_NODE_OFFSET)?;
+            (node.prev(), node.next())
         };
-
-        // Step 2: Split the buffer into FSP header + extent descriptor area
-        let (header_area, xdes_area) = buf.split_at_mut(XDES_ARR_OFFSET);
-
-        // Step 3: Get a mutable slice for the 40-byte extent descriptor
-        let rel_off = extent_off - XDES_ARR_OFFSET;
-        let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
-
-        // Step 4: Initialize the extent descriptor and mark as partially used
-        let mut xdes = ExtentDescriptor::new(xdes_buf);
-        xdes.xdes_init();
-        xdes.set_state(XDES_FREE_FRAG);
-
-        // Step 5: Remove from FSP_FREE list (use header_part safely now)
-        {
-            let free_head = &mut header_area[FSP_HEADER_OFFSET + FSP_FREE..];
-            first.remove(free_head, xdes_buf, None, None);
+        let buf = self.bm();
+        if prev.is_null() {
+            local_base_mut(buf, base)?.set_first(next);
+        } else {
+            local_node_mut(buf, prev.byte_off as usize + XDES_NODE_OFFSET)?
+                .set_next(next);
         }
-
-        // Step 6: Add to FSP_FREE_FRAG list
-        {
-            let free_frag_head =
-                &mut header_area[FSP_HEADER_OFFSET + FSP_FREE_FRAG..];
-            first.add_last(free_frag_head, xdes_buf, None);
+        if next.is_null() {
+            local_base_mut(buf, base)?.set_last(prev);
+        } else {
+            local_node_mut(buf, next.byte_off as usize + XDES_NODE_OFFSET)?
+                .set_prev(prev);
         }
+        let mut base_node = local_base_mut(buf, base)?;
+        let len = base_node.len().checked_sub(1).ok_or(DbErr::Corruption)?;
+        base_node.set_len(len);
+        Ok(())
+    }
 
-        // Step 7: Return extent index
-        let index = (extent_off - XDES_ARR_OFFSET) / XDES_SIZE;
-        Some(index as u32)
+    /// `flst_add_last` for an extent descriptor of this page; see
+    /// [`FspHeader::local_list_remove`].
+    fn local_list_add_last(
+        &mut self,
+        base: usize,
+        extent_off: usize,
+        addr: FilAddr,
+    ) -> Result<(), DbErr> {
+        let buf = self.bm();
+        let (len, last) = {
+            let b = local_base_mut(buf, base)?;
+            (b.len(), b.last())
+        };
+        {
+            let mut node = local_node_mut(buf, extent_off + XDES_NODE_OFFSET)?;
+            node.set_prev(if len == 0 { FilAddr::NULL } else { last });
+            node.set_next(FilAddr::NULL);
+        }
+        if len != 0 {
+            local_node_mut(buf, last.byte_off as usize + XDES_NODE_OFFSET)?
+                .set_next(addr);
+        }
+        let mut b = local_base_mut(buf, base)?;
+        if len == 0 {
+            b.set_first(addr);
+        }
+        b.set_last(addr);
+        b.set_len(len.checked_add(1).ok_or(DbErr::Corruption)?);
+        Ok(())
     }
 
     /// Frees a single page and moves the extent between lists based on usage.
@@ -1473,17 +1622,13 @@ impl<'a> FspHeaderPage<'a> {
     /// * `page_no` - The page number to free
     ///
     pub fn free_page(&mut self, page_no: u32) {
-        let buf = &mut self.buf;
-
         let extent_no = page_no / FSP_EXTENT_SIZE as u32;
         let page_idx = (page_no % FSP_EXTENT_SIZE as u32) as usize;
         let extent_off = XDES_ARR_OFFSET + extent_no as usize * XDES_SIZE;
 
-        let (head_part, xdes_area) = buf.split_at_mut(XDES_ARR_OFFSET);
-        let rel_off = extent_off - XDES_ARR_OFFSET;
-        let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
-        let mut xdes = ExtentDescriptor::new(xdes_buf);
-
+        let Ok(mut xdes) = self.xdes_at_mut(extent_off) else {
+            return;
+        };
         xdes.set_bit(page_idx, XDES_FREE_BIT, true);
 
         if xdes.used_count() == 0 {
@@ -1494,16 +1639,13 @@ impl<'a> FspHeaderPage<'a> {
                 byte_off: extent_off as u16,
             };
 
-            {
-                let free_frag_head =
-                    &mut head_part[FSP_HEADER_OFFSET + FSP_FREE_FRAG..];
-                this_addr.remove(free_frag_head, xdes_buf, None, None);
-            }
-
-            {
-                let free_head = &mut head_part[FSP_HEADER_OFFSET + FSP_FREE..];
-                this_addr.add_last(free_head, xdes_buf, None);
-            }
+            // A corrupt list is reported by the list helpers; the extent
+            // then stays where it is.
+            let _ = self
+                .local_list_remove(FSP_FREE_FRAG, extent_off)
+                .and_then(|()| {
+                    self.local_list_add_last(FSP_FREE, extent_off, this_addr)
+                });
         } else {
             xdes.set_state(XDES_FREE_FRAG);
         }
@@ -1524,40 +1666,23 @@ impl<'a> FspHeaderPage<'a> {
     ///
     pub fn alloc_page(&mut self) -> Option<u32> {
         // Get the FSP FREE_FRAG_LIST
-        let head = &mut self.buf[FSP_HEADER_OFFSET + FSP_FREE_FRAG..];
-        let first = FilAddr::first(head);
-        if first == FilAddr::NULL {
+        let first = self.flst(&FspHeaderLstType::FreeFrag).first();
+        if first.is_null() {
             return None;
         }
         let extent_off = first.byte_off as usize;
-        let (header_part, xdes_area) = self.buf.split_at_mut(XDES_ARR_OFFSET);
-        let rel_off = extent_off - XDES_ARR_OFFSET;
-        let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
+        let extent_no = extent_off.checked_sub(XDES_ARR_OFFSET)? / XDES_SIZE;
 
-        let mut xdes = ExtentDescriptor::new(xdes_buf);
-
-        let extent_no = rel_off / XDES_SIZE;
+        let mut xdes = self.xdes_at_mut(extent_off).ok()?;
         let page_no = xdes.alloc_page(extent_no as u32)?;
 
         if xdes.is_full() {
             // If extent is now full, move it to FSP_FULL_FRAG
             let this_addr =
                 FilAddr { page_no: 0, byte_off: extent_off as u16 };
-
-            // remove from FSP_FREE_FRAG
-            this_addr.remove(
-                &mut header_part[FSP_HEADER_OFFSET + FSP_FREE_FRAG..],
-                xdes_buf,
-                None,
-                None,
-            );
-
-            // add to FSP_FULL_FRAG
-            this_addr.add_last(
-                &mut header_part[FSP_HEADER_OFFSET + FSP_FULL_FRAG..],
-                xdes_buf,
-                None,
-            );
+            self.local_list_remove(FSP_FREE_FRAG, extent_off).ok()?;
+            self.local_list_add_last(FSP_FULL_FRAG, extent_off, this_addr)
+                .ok()?;
         }
         Some(page_no)
     }
@@ -1579,14 +1704,8 @@ impl<'a> FspHeaderPage<'a> {
         let extent_no = self.alloc_free_extent()?; // None means space exhausted
         let extent_off = XDES_ARR_OFFSET + extent_no as usize * XDES_SIZE;
 
-        // Step 3: Get mutable view into descriptor
-        let (_, xdes_area) = self.buf.split_at_mut(XDES_ARR_OFFSET);
-        let rel_off = extent_off - XDES_ARR_OFFSET;
-        let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
-        let mut xdes = ExtentDescriptor::new(xdes_buf);
-
-        // Step 4: Allocate one page from the fresh extent
-        xdes.alloc_page(extent_no)
+        // Step 3: Allocate one page from the fresh extent
+        self.xdes_at_mut(extent_off).ok()?.alloc_page(extent_no)
     }
 
     /*
@@ -1625,27 +1744,22 @@ impl<'a> FspHeaderPage<'a> {
         // 2. Determine a new extent number and its byte offset
         let new_extent_no = current_pages / FSP_EXTENT_SIZE as u32;
         let extent_off = XDES_ARR_OFFSET + new_extent_no as usize * XDES_SIZE;
-        let rel_off = extent_off - XDES_ARR_OFFSET;
 
-        // 3. SAFELY split buffer once into header and xdes area
-        let (header_part, xdes_area) = self.buf.split_at_mut(XDES_ARR_OFFSET);
+        // 3. Initialize the new extent descriptor: all pages free
+        {
+            let mut xdes = self.xdes_at_mut(extent_off).ok()?;
+            xdes.xdes_init();
+            xdes.set_state(XDES_FREE);
+        }
 
-        // 4. Get a mutable slice of the new extent descriptor
-        let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
-        let mut xdes = ExtentDescriptor::new(xdes_buf);
-        xdes.xdes_init(); // All pages free
-        xdes.set_state(XDES_FREE);
-
-        // 5. Add this extent to the FSP_FREE list
-        let free_head = &mut header_part[FSP_HEADER_OFFSET + FSP_FREE
-            ..FSP_HEADER_OFFSET + FSP_FREE + FLST_BASE_NODE_SIZE];
+        // 4. Add this extent to the FSP_FREE list
         let this_addr = FilAddr {
             page_no: 0, // Can be 0 because we're not using it here
             byte_off: extent_off as u16,
         };
-        this_addr.add_last(free_head, xdes_buf, None);
+        self.local_list_add_last(FSP_FREE, extent_off, this_addr).ok()?;
 
-        // 6. Update space size
+        // 5. Update space size
         let new_size = current_pages + FSP_EXTENT_SIZE as u32;
         self.fsp_set_fsp_size(new_size);
 
@@ -1696,7 +1810,7 @@ impl<'a> FspHeaderPage<'a> {
         extent_no: ExtentNo,
     ) -> ExtentDescriptor<'_> {
         let extent_off = XDES_ARR_OFFSET + extent_no.0 as usize * XDES_SIZE;
-        let (_, xdes_area) = self.buf.split_at_mut(XDES_ARR_OFFSET);
+        let (_, xdes_area) = self.bm().split_at_mut(XDES_ARR_OFFSET);
         let rel_off = extent_off - XDES_ARR_OFFSET;
         let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
         ExtentDescriptor::new(xdes_buf)
@@ -1706,7 +1820,7 @@ impl<'a> FspHeaderPage<'a> {
         &mut self,
         extent_off: usize,
     ) -> ExtentDescriptor<'_> {
-        let (_, xdes_area) = self.buf.split_at_mut(XDES_ARR_OFFSET);
+        let (_, xdes_area) = self.bm().split_at_mut(XDES_ARR_OFFSET);
         let rel_off = extent_off - XDES_ARR_OFFSET;
         let xdes_buf = &mut xdes_area[rel_off..rel_off + XDES_SIZE];
         ExtentDescriptor::new(xdes_buf)
@@ -1732,134 +1846,32 @@ pub enum XDesState {
 /// which pages are free or used. It also maintains the state of the extent
 /// (free, partially free, or full) and provides methods to allocate and
 /// deallocate pages within the extent.
-pub struct ExtentDescriptor<'a> {
-    /// The raw byte buffer containing the extent descriptor data
-    buf: &'a mut [u8],
+/// `B` starts at the descriptor and holds at least [`XDES_SIZE`] bytes.
+pub struct Xdes<B> {
+    /// The descriptor bytes.
+    buf: B,
 }
 
-impl<'a> ExtentDescriptor<'a> {
-    /// Creates a new `ExtentDescriptor` by wrapping a raw buffer.
-    ///
-    /// This method takes ownership of a mutable byte slice and provides
-    /// a structured interface for manipulating it as an extent descriptor.
-    ///
-    /// # Arguments
-    /// * `buf` - A mutable byte slice of at least XDES_SIZE bytes in length
-    ///
-    /// # Panic
-    /// Panics if the provided buffer is smaller than XDES_SIZE
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        ut_ad!(
-            buf.len() >= XDES_SIZE,
-            "extent-descriptor buffer must be at least {} bytes",
-            XDES_SIZE
-        );
-        ExtentDescriptor { buf }
+/// The descriptor view over a mutably borrowed slice.
+pub type ExtentDescriptor<'a> = Xdes<&'a mut [u8]>;
+
+impl<B: AsRef<[u8]>> Xdes<B> {
+    /// Wraps a descriptor. Fails with [`DbErr::Corruption`] if `buf` is
+    /// shorter than [`XDES_SIZE`].
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        if buf.as_ref().len() < XDES_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(Xdes { buf })
     }
 
-    /// In debug builds, mark the memory as invalid (for sanitizer/debug hooks).
-    #[cfg(debug_assertions)]
-    fn univ_mem_invalid(&mut self) {
-        // Fill with a recognizable pattern (0xCC) to catch uninitialized reads
-        self.buf.fill(0xCC);
-    }
-
-    /// No-op in non-debug builds
-    #[cfg(not(debug_assertions))]
-    fn univ_mem_invalid(&mut self) {}
-
-    /// Initializes a file page with basic header information.
-    ///
-    /// This method performs the low-level initialization of a page buffer:
-    /// - Zeros out the entire page
-    /// - Sets the page number
-    /// - Clears the LSN field
-    /// - Sets the space ID
-    /// - Clears the trailer (checksum) area
-    ///
-    /// # Arguments
-    ///
-    /// * `page_no` - The page number to assign to this page
-    /// * `space_id` - The space ID to assign to this page
-    ///
-    pub fn init_file_page_low(&mut self, page_no: PageNo, space_id: SpaceId) {
-        // debug‐only memory invalidation
-        self.univ_mem_invalid();
-
-        // zero the entire 16 KiB page
-        self.buf.fill(0);
-
-        // write the 4-byte page number (big-endian)
-        self.buf[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]
-            .copy_from_slice(&page_no.to_be_bytes());
-
-        // clear the 8-byte LSN
-        self.buf[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
-
-        // write the 4-byte space-ID
-        self.buf[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4]
-            .copy_from_slice(&space_id.to_be_bytes());
-
-        // clear the 8-byte trailer (checksum, etc.)
-        let trailer_off = UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_CHKSUM;
-        self.buf[trailer_off..trailer_off + FIL_PAGE_END_LSN_CHKSUM].fill(0);
-
-        // duplicate space‐ID if you want C++ fidelity
-        self.buf[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4]
-            .copy_from_slice(&space_id.to_be_bytes());
-    }
-
-    /// Calculate the descriptor page for a given page number.
-    ///
-    pub fn xdes_calc_descriptor_page(page_no: PageNo) -> PageNo {
-        ut_align_down(page_no, UNIV_PAGE_SIZE as PageNo)
-    }
-
-    /// Calculate the descriptor index with the descriptor page.
-    pub fn xdes_calc_descriptor_index(page_no: PageNo) -> ExtentNo {
-        ExtentNo(
-            (ut_2pow_remainder(page_no as usize, UNIV_PAGE_SIZE)
-                / FSP_EXTENT_SIZE) as u32,
-        )
-    }
-
-    /// Initializes a file page with transaction logging.
-    ///
-    /// This method wraps the low-level page initialization in a mini-transaction
-    /// and would emit a redo log record in a full implementation. It provides a
-    /// higher-level interface for page initialization that ensures proper recovery.
-    ///
-    /// # Arguments
-    ///
-    /// * `page_no` - The page number to assign to this page
-    /// * `space_id` - The space ID to assign to this page
-    /// * `mtr` - The mini-transaction context (commented out in the current implementation)
-    ///
-    pub fn init_file_page(
-        &mut self,
-        page_no: u32,
-        space_id: u32,
-        /* mtr: &mut Mtr */
-    ) {
-        self.init_file_page_low(page_no, space_id);
-        // TODO: mlog_write_initial_log_record(&mut self.buf, MlogType::InitFilePage, mtr);
-    }
-
-    /// Initialize this extent descriptor:
-    /// - set every page’s two-bit entry to `11` (free & clean)
-    /// - write the 4-byte state = XDES_FREE
-    pub fn xdes_init(&mut self) {
-        // 1) Fill the 16-byte bitmap (bytes 24..40) with 0xFF
-        self.buf[XDES_BITMAP..XDES_SIZE].fill(0xFF);
-
-        // 2) Write the 4-byte state = XDES_FREE at bytes 20..24
-        self.set_state(XDES_FREE);
-
-        // TODO: emit corresponding MTR log record here
+    #[inline]
+    fn b(&self) -> &[u8] {
+        self.buf.as_ref()
     }
 
     pub fn xdes_get_flst_node(&self, fil_addr: &FilAddr) -> FLstNode {
-        parse_flst_node(fil_addr, self.buf)
+        parse_flst_node(fil_addr, self.b())
     }
 
     /// Read one of the two bits (free or clean) for page `page_idx`.
@@ -1874,28 +1886,7 @@ impl<'a> ExtentDescriptor<'a> {
         // And which bit position (0-7) inside that byte
         let bit_in_byte = bit % 8;
         // Mask it out and test if it's non-zero
-        (self.buf[byte_off] & (1 << bit_in_byte)) != 0
-    }
-
-    /// Set or clear one of the two bits (free or clean) for page `page_idx`.
-    ///
-    /// * `page_idx` - is 0..63
-    /// * `which` - is `XDES_FREE_BIT` or `XDES_CLEAN_BIT`
-    /// * `val` - means set the bit to 1; `false` clears it to 0
-    ///
-    pub fn set_bit(&mut self, page_idx: usize, which: usize, val: bool) {
-        let bit = page_idx * XDES_BITS_PER_PAGE + which;
-        let byte_off = XDES_BITMAP + (bit / 8);
-        let bit_in_byte = bit % 8;
-        let mask = 1 << bit_in_byte;
-        if val {
-            // Turn that bit on, leave others alone
-            self.buf[byte_off] |= mask;
-        } else {
-            // Turn that bit off, leave others alone
-            self.buf[byte_off] &= !mask;
-        }
-        // TODO: emit MTR log record for this bit change
+        (self.b()[byte_off] & (1 << bit_in_byte)) != 0
     }
 
     /// Returns the count of pages in this extent that are currently in use.
@@ -1968,7 +1959,152 @@ impl<'a> ExtentDescriptor<'a> {
     /// The current state of the extent descriptor as an usize value
     ///
     pub fn state(&self) -> usize {
-        mach_read_from_4(&self.buf[XDES_STATE..XDES_STATE + 4]) as usize
+        mach_read_from_4(&self.b()[XDES_STATE..XDES_STATE + 4]) as usize
+    }
+
+    /// Returns true if **all** 64 pages are still free.
+    pub fn is_free(&self) -> bool {
+        self.state() == XDES_FREE
+    }
+
+    /// Returns true if **no** pages are free (i.e. all are used).
+    pub fn is_full(&self) -> bool {
+        self.state() == XDES_FULL_FRAG
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Xdes<B> {
+    /// Wraps a descriptor; panics if `buf` is shorter than [`XDES_SIZE`].
+    /// Prefer [`Xdes::new_checked`] for bytes read from disk.
+    pub fn new(buf: B) -> Self {
+        Xdes::new_checked(buf).expect("extent descriptor buffer too short")
+    }
+
+    #[inline]
+    fn bm(&mut self) -> &mut [u8] {
+        self.buf.as_mut()
+    }
+
+    /// In debug builds, mark the memory as invalid (for sanitizer/debug hooks).
+    #[cfg(debug_assertions)]
+    fn univ_mem_invalid(&mut self) {
+        // Fill with a recognizable pattern (0xCC) to catch uninitialized reads
+        self.bm().fill(0xCC);
+    }
+
+    /// No-op in non-debug builds
+    #[cfg(not(debug_assertions))]
+    fn univ_mem_invalid(&mut self) {}
+
+    /// Initializes a file page with basic header information.
+    ///
+    /// This method performs the low-level initialization of a page buffer:
+    /// - Zeros out the entire page
+    /// - Sets the page number
+    /// - Clears the LSN field
+    /// - Sets the space ID
+    /// - Clears the trailer (checksum) area
+    ///
+    /// # Arguments
+    ///
+    /// * `page_no` - The page number to assign to this page
+    /// * `space_id` - The space ID to assign to this page
+    ///
+    pub fn init_file_page_low(&mut self, page_no: PageNo, space_id: SpaceId) {
+        // debug‐only memory invalidation
+        self.univ_mem_invalid();
+
+        // zero the entire 16 KiB page
+        self.bm().fill(0);
+
+        // write the 4-byte page number (big-endian)
+        self.bm()[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]
+            .copy_from_slice(&page_no.to_be_bytes());
+
+        // clear the 8-byte LSN
+        self.bm()[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
+
+        // write the 4-byte space-ID
+        self.bm()[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4]
+            .copy_from_slice(&space_id.to_be_bytes());
+
+        // clear the 8-byte trailer (checksum, etc.)
+        let trailer_off = UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_CHKSUM;
+        self.bm()[trailer_off..trailer_off + FIL_PAGE_END_LSN_CHKSUM].fill(0);
+
+        // duplicate space‐ID if you want C++ fidelity
+        self.bm()[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4]
+            .copy_from_slice(&space_id.to_be_bytes());
+    }
+
+    /// Calculate the descriptor page for a given page number.
+    ///
+    pub fn xdes_calc_descriptor_page(page_no: PageNo) -> PageNo {
+        ut_align_down(page_no, UNIV_PAGE_SIZE as PageNo)
+    }
+
+    /// Calculate the descriptor index with the descriptor page.
+    pub fn xdes_calc_descriptor_index(page_no: PageNo) -> ExtentNo {
+        ExtentNo(
+            (ut_2pow_remainder(page_no as usize, UNIV_PAGE_SIZE)
+                / FSP_EXTENT_SIZE) as u32,
+        )
+    }
+
+    /// Initializes a file page with transaction logging.
+    ///
+    /// This method wraps the low-level page initialization in a mini-transaction
+    /// and would emit a redo log record in a full implementation. It provides a
+    /// higher-level interface for page initialization that ensures proper recovery.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_no` - The page number to assign to this page
+    /// * `space_id` - The space ID to assign to this page
+    /// * `mtr` - The mini-transaction context (commented out in the current implementation)
+    ///
+    pub fn init_file_page(
+        &mut self,
+        page_no: u32,
+        space_id: u32,
+        /* mtr: &mut Mtr */
+    ) {
+        self.init_file_page_low(page_no, space_id);
+        // TODO: mlog_write_initial_log_record(&mut self.buf, MlogType::InitFilePage, mtr);
+    }
+
+    /// Initialize this extent descriptor:
+    /// - set every page’s two-bit entry to `11` (free & clean)
+    /// - write the 4-byte state = XDES_FREE
+    pub fn xdes_init(&mut self) {
+        // 1) Fill the 16-byte bitmap (bytes 24..40) with 0xFF
+        self.bm()[XDES_BITMAP..XDES_SIZE].fill(0xFF);
+
+        // 2) Write the 4-byte state = XDES_FREE at bytes 20..24
+        self.set_state(XDES_FREE);
+
+        // TODO: emit corresponding MTR log record here
+    }
+
+    /// Set or clear one of the two bits (free or clean) for page `page_idx`.
+    ///
+    /// * `page_idx` - is 0..63
+    /// * `which` - is `XDES_FREE_BIT` or `XDES_CLEAN_BIT`
+    /// * `val` - means set the bit to 1; `false` clears it to 0
+    ///
+    pub fn set_bit(&mut self, page_idx: usize, which: usize, val: bool) {
+        let bit = page_idx * XDES_BITS_PER_PAGE + which;
+        let byte_off = XDES_BITMAP + (bit / 8);
+        let bit_in_byte = bit % 8;
+        let mask = 1 << bit_in_byte;
+        if val {
+            // Turn that bit on, leave others alone
+            self.bm()[byte_off] |= mask;
+        } else {
+            // Turn that bit off, leave others alone
+            self.bm()[byte_off] &= !mask;
+        }
+        // TODO: emit MTR log record for this bit change
     }
 
     /// Writes the 4-byte descriptor state.
@@ -1982,20 +2118,10 @@ impl<'a> ExtentDescriptor<'a> {
     ///
     pub fn set_state(&mut self, state: usize) {
         mach_write_to_4(
-            &mut self.buf[XDES_STATE..XDES_STATE + 4],
+            &mut self.bm()[XDES_STATE..XDES_STATE + 4],
             state as u32,
         );
         // TODO: emit MTR log record for state change
-    }
-
-    /// Returns true if **all** 64 pages are still free.
-    pub fn is_free(&self) -> bool {
-        self.state() == XDES_FREE
-    }
-
-    /// Returns true if **no** pages are free (i.e. all are used).
-    pub fn is_full(&self) -> bool {
-        self.state() == XDES_FULL_FRAG
     }
 
     /// Allocate one free page from this extent.
@@ -2053,24 +2179,27 @@ impl<'a> ExtentDescriptor<'a> {
 ///
 /// Total size = 192 bytes = [`FSEG_INODE_SIZE`].
 ///
-pub struct FSegInode<'a> {
-    buf: Frame<'a, FSEG_INODE_SIZE>,
+/// `B` starts at the inode and holds at least [`FSEG_INODE_SIZE`] bytes.
+pub struct Inode<B> {
+    buf: B,
 }
 
-impl<'a> FSegInode<'a> {
-    pub fn new(buf: Frame<'a, FSEG_INODE_SIZE>) -> Self {
-        FSegInode { buf }
+/// The inode view over a mutably borrowed slice.
+pub type FSegInode<'a> = Inode<&'a mut [u8]>;
+
+impl<B: AsRef<[u8]>> Inode<B> {
+    /// Wraps an inode. Fails with [`DbErr::Corruption`] if `buf` is shorter
+    /// than [`FSEG_INODE_SIZE`].
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        if buf.as_ref().len() < FSEG_INODE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(Inode { buf })
     }
 
-    /// Initialize the inode entry.
-    ///
-    /// * `mtr` - Mini-transaction for logging the operation
-    ///
-    pub fn init(&mut self, mtr: &mut Mtr) {
-        // Go through all the slots and set the fragment slot to FILL_NULL.
-        for i in 0..FSEG_FRAG_ARR_N_SLOTS {
-            self.fseg_set_nth_frag_page_no(i, FILL_NULL, mtr);
-        }
+    #[inline]
+    fn b(&self) -> &[u8] {
+        self.buf.as_ref()
     }
 
     /// Get the segment inode ID from the inode buffer.
@@ -2083,17 +2212,7 @@ impl<'a> FSegInode<'a> {
     /// The segment ID as a 64-bit unsigned integer.
     ///
     pub fn fseg_inode_get_fseg_id(&self) -> u64 {
-        mach_read_from_8(self.buf.0)
-    }
-
-    /// Set the segment inode ID in the inode buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `fseg_id` - The segment ID to set, represented as a `FSegId`.
-    ///
-    pub fn fseg_inode_set_fseg_id(&mut self, fseg_id: FSegId) {
-        mach_write_to_8(self.buf.0, fseg_id.0);
+        mach_read_from_8(self.b())
     }
 
     /// Get the page number from the nth fragment page slot.
@@ -2110,30 +2229,7 @@ impl<'a> FSegInode<'a> {
 
         let start = FSEG_ARR_OFFSET + n * FSEG_FRAG_SLOT_SIZE;
         let end = start + FSEG_FRAG_SLOT_SIZE;
-        mach_read_from_4(&self.buf.0[start..end])
-    }
-
-    /// Set the page number for the nth fragment page slot.
-    ///
-    /// # Arguments
-    ///
-    /// * `n`: The index of the fragment page slot (0-based).
-    /// * `page_no`: The page no to write to the slot.
-    /// * `mtr` - Mini-transaction for logging the operation.
-    ///
-    pub fn fseg_set_nth_frag_page_no(
-        &mut self,
-        n: usize,
-        page_no: PageNo,
-        mtr: &mut Mtr,
-    ) {
-        ut_ad!(n < FSEG_FRAG_ARR_N_SLOTS);
-
-        let start = FSEG_ARR_OFFSET + n * FSEG_FRAG_SLOT_SIZE;
-        let end = start + FSEG_FRAG_SLOT_SIZE;
-        mach_write_to_4(&mut self.buf.0[start..end], page_no);
-
-        // mtr.write_u32()
+        mach_read_from_4(&self.b()[start..end])
     }
 
     /// Find a free fragment page slot.
@@ -2181,6 +2277,57 @@ impl<'a> FSegInode<'a> {
     }
 }
 
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Inode<B> {
+    #[inline]
+    fn bm(&mut self) -> &mut [u8] {
+        self.buf.as_mut()
+    }
+
+    /// Initialize the inode entry.
+    ///
+    /// * `mtr` - Mini-transaction for logging the operation
+    ///
+    pub fn init(&mut self, mtr: &mut Mtr) {
+        // Go through all the slots and set the fragment slot to FILL_NULL.
+        for i in 0..FSEG_FRAG_ARR_N_SLOTS {
+            self.fseg_set_nth_frag_page_no(i, FILL_NULL, mtr);
+        }
+    }
+
+    /// Set the segment inode ID in the inode buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `fseg_id` - The segment ID to set, represented as a `FSegId`.
+    ///
+    pub fn fseg_inode_set_fseg_id(&mut self, fseg_id: FSegId) {
+        mach_write_to_8(self.bm(), fseg_id.0);
+    }
+
+    /// Set the page number for the nth fragment page slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `n`: The index of the fragment page slot (0-based).
+    /// * `page_no`: The page no to write to the slot.
+    /// * `mtr` - Mini-transaction for logging the operation.
+    ///
+    pub fn fseg_set_nth_frag_page_no(
+        &mut self,
+        n: usize,
+        page_no: PageNo,
+        mtr: &mut Mtr,
+    ) {
+        ut_ad!(n < FSEG_FRAG_ARR_N_SLOTS);
+
+        let start = FSEG_ARR_OFFSET + n * FSEG_FRAG_SLOT_SIZE;
+        let end = start + FSEG_FRAG_SLOT_SIZE;
+        mach_write_to_4(&mut self.bm()[start..end], page_no);
+
+        // mtr.write_u32()
+    }
+}
+
 /// Represents a ** InnoDB inode page ** (`FIL_PAGE_TYPE_INODE`).
 ///
 /// An inode page stores multiple [`fseg_inode_t`] entries (each 192 bytes),
@@ -2193,18 +2340,21 @@ impl<'a> FSegInode<'a> {
 /// - The standard page header (`FIL_PAGE_HEADER`)
 /// - An array of [`fseg_inode_t`] entries (≈85 entries per page)
 ///
-pub struct FSegInodePage {
-    page: Page,
+pub struct InodePage<B> {
+    page: Page<B>,
 }
 
-impl FSegInodePage {
+/// The inode page view over a mutably borrowed page.
+pub type FSegInodePage<'a> = InodePage<&'a mut [u8]>;
+
+impl<B: AsRef<[u8]>> InodePage<B> {
     /// Creates a new segment inode page from a Page.
     ///
     /// # Arguments
     ///
     /// * `page` - The page to wrap
     ///
-    pub fn new(page: Page) -> Self {
+    pub fn new(page: Page<B>) -> Self {
         Self { page }
     }
 
@@ -2215,27 +2365,7 @@ impl FSegInodePage {
     /// `PageNo` - The previous page number
     ///
     pub fn get_prev_page(&self) -> PageNo {
-        self.page.get_prev_page()
-    }
-
-    /// Sets the previous page number in the linked list of segment inode pages.
-    ///
-    /// # Arguments
-    ///
-    /// * `prev_page` - The previous page number to set
-    ///
-    pub fn set_prev_page(&mut self, prev_page: PageNo) {
-        self.page.set_prev_page(prev_page);
-    }
-
-    /// Sets the next page number in the linked list of segment inode pages.
-    ///
-    /// # Arguments
-    ///
-    /// * `next_page` - The next page number to set
-    ///
-    pub fn set_next_page(&mut self, next_page: PageNo) {
-        self.page.set_next_page(next_page);
+        self.page.prev()
     }
 
     /// Gets the next page number in the linked list of segment inode pages.
@@ -2245,7 +2375,7 @@ impl FSegInodePage {
     /// `PageNo` - The next page number
     ///
     pub fn get_next_page(&self) -> PageNo {
-        self.page.get_next_page()
+        self.page.next()
     }
 
     /// Gets the page number of this segment inode page.
@@ -2255,43 +2385,16 @@ impl FSegInodePage {
     /// `PageNo` - The page number
     ///
     pub fn get_page_no(&self) -> PageNo {
-        self.page.page_get_fil_offset()
+        self.page.page_no()
     }
 
-    /// Retrieves the nth inode from the segment inode page.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - The index of the inode to retrieve (0-based)
-    /// * `mtr` - Mini-transaction for logging the operation
-    ///
-    /// # Returns
-    ///
-    /// A `FsegInode` representing the nth inode in the segment inode page.
-    ///
-    pub fn fsp_seg_inode_page_get_nth_inode(
-        &self,
-        n: usize,
-        mtr: &mut Mtr,
-    ) -> FSegInode<'_> {
-        ut_ad!(n < FSP_SEG_INODES_PER_PAGE);
-        ut_ad!(
-            mtr.memo_contains(&MemoSlot::PageFix(
-                self.page.page_get_page_id(),
-                FixMode::Exclusive
-            )),
-            "page {} not fixed",
-            self.page.page_get_page_id()
-        );
-
-        let page_frame = self.page.to_page_frame();
+    /// Read-only view of the `n`-th inode of the page.
+    pub fn nth_inode(&self, n: usize) -> Result<Inode<&[u8]>, DbErr> {
+        if n >= FSP_SEG_INODES_PER_PAGE {
+            return Err(DbErr::Corruption);
+        }
         let start = FSEG_ARR_OFFSET + n * FSEG_INODE_SIZE;
-        let end = start + FSEG_INODE_SIZE;
-        let frame = Frame(
-            <&mut [u8; 192]>::try_from(&mut page_frame.0[start..end]).unwrap(),
-        );
-
-        FSegInode { buf: frame }
+        Inode::new_checked(self.page.slice(start, FSEG_INODE_SIZE)?)
     }
 
     /// Find an unused segment inode on a segment inode page.
@@ -2309,7 +2412,8 @@ impl FSegInodePage {
         mtr: &mut Mtr,
     ) -> Option<usize> {
         for n in 0..FSP_SEG_INODES_PER_PAGE {
-            let inode = self.fsp_seg_inode_page_get_nth_inode(n, mtr);
+            let inode =
+                self.nth_inode(n).expect("n < FSP_SEG_INODES_PER_PAGE");
             if inode.fseg_inode_get_fseg_id() == 0 {
                 return Some(n);
             }
@@ -2333,7 +2437,8 @@ impl FSegInodePage {
         mtr: &mut Mtr,
     ) -> Option<usize> {
         for n in 0..FSP_SEG_INODES_PER_PAGE {
-            let inode = self.fsp_seg_inode_page_get_nth_inode(n, mtr);
+            let inode =
+                self.nth_inode(n).expect("n < FSP_SEG_INODES_PER_PAGE");
             if inode.fseg_inode_get_fseg_id() != 0 {
                 return Some(n);
             }
@@ -2355,10 +2460,67 @@ impl FSegInodePage {
     ) -> Vec<FSegId> {
         let mut seg_ids = Vec::new();
         for n in 0..FSP_SEG_INODES_PER_PAGE {
-            let inode = self.fsp_seg_inode_page_get_nth_inode(n, mtr);
+            let inode =
+                self.nth_inode(n).expect("n < FSP_SEG_INODES_PER_PAGE");
             seg_ids.push(FSegId(inode.fseg_inode_get_fseg_id()));
         }
         seg_ids
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> InodePage<B> {
+    /// Sets the previous page number in the linked list of segment inode pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `prev_page` - The previous page number to set
+    ///
+    pub fn set_prev_page(&mut self, prev_page: PageNo) {
+        self.page.set_prev(prev_page);
+    }
+
+    /// Sets the next page number in the linked list of segment inode pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `next_page` - The next page number to set
+    ///
+    pub fn set_next_page(&mut self, next_page: PageNo) {
+        self.page.set_next(next_page);
+    }
+
+    /// Retrieves the nth inode from the segment inode page.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The index of the inode to retrieve (0-based)
+    /// * `mtr` - Mini-transaction for logging the operation
+    ///
+    /// # Returns
+    ///
+    /// A `FsegInode` representing the nth inode in the segment inode page.
+    ///
+    pub fn fsp_seg_inode_page_get_nth_inode(
+        &mut self,
+        n: usize,
+        mtr: &mut Mtr,
+    ) -> Inode<&mut [u8]> {
+        ut_ad!(n < FSP_SEG_INODES_PER_PAGE);
+        ut_ad!(
+            mtr.memo_contains(&MemoSlot::PageFix(
+                self.page.page_id(),
+                FixMode::Exclusive
+            )),
+            "page {} not fixed",
+            self.page.page_id()
+        );
+
+        let start = FSEG_ARR_OFFSET + n * FSEG_INODE_SIZE;
+        let buf = self
+            .page
+            .slice_mut(start, FSEG_INODE_SIZE)
+            .expect("inode index inside the page");
+        Inode::new_checked(buf).expect("slice has FSEG_INODE_SIZE bytes")
     }
 }
 
@@ -2502,42 +2664,39 @@ impl PersistFLstOperation for FLstOperation {
             });
 
             let block = some_or_panic!(block);
-            let buf_block = block.read().unwrap();
-            // ut_ad!(buf_block.is_frame_x_latched());
-            let page = buf_block.get_page();
-            let page_frame = page.to_page_frame();
-
-            let fsp_header = FspHeaderPage::new(page_frame.0);
-
+            let mut buf_block = block.write().unwrap();
+            // The base address is relative to FSP_HEADER_OFFSET here.
+            let r = checked_range(
+                UNIV_PAGE_SIZE,
+                FSP_HEADER_OFFSET + base_fill_addr.byte_off as usize,
+                FLST_BASE_NODE_SIZE,
+            )
+            .map_err(|e| format!("list base node outside the page: {e:?}"))?;
             write_flst_base_node(
                 &self.flst_base_node,
-                &mut page_frame.0
-                    [FSP_HEADER_OFFSET + base_fill_addr.byte_off as usize..],
+                &mut buf_block.bytes_mut()[r],
             );
         }
 
         // 2. Go through all the remaining nodes and update the corresponding page.
         for node in &self.nodes {
             let fil_addr = node.get_fil_addr();
-            {
-                let block = buf_pool.get(Request {
-                    rw_latch: ReadWriteLatch::NoLatch,
-                    page_id: PageId { space_id, page_no: fil_addr.page_no },
-                    mode: BUF_GET_ALWAYS,
-                    mtr,
-                });
+            let block = buf_pool.get(Request {
+                rw_latch: ReadWriteLatch::NoLatch,
+                page_id: PageId { space_id, page_no: fil_addr.page_no },
+                mode: BUF_GET_ALWAYS,
+                mtr,
+            });
 
-                let block = some_or_panic!(block);
-                let buf_block = block.read().unwrap();
-
-                // ut_ad!(buf_block.is_frame_x_latched());
-                let page = buf_block.get_page();
-                let page_frame = page.to_page_frame();
-
-                let node_buf = &mut page_frame.0[fil_addr.byte_off as usize..];
-
-                write_flst_node(node, node_buf);
-            }
+            let block = some_or_panic!(block);
+            let mut buf_block = block.write().unwrap();
+            let r = checked_range(
+                UNIV_PAGE_SIZE,
+                fil_addr.byte_off as usize,
+                FLST_NODE_SIZE,
+            )
+            .map_err(|e| format!("list node outside the page: {e:?}"))?;
+            write_flst_node(node, &mut buf_block.bytes_mut()[r]);
         }
 
         Ok(())

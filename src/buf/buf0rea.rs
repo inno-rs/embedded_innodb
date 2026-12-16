@@ -5,9 +5,8 @@ use tracing::error;
 use crate::{
     buf::{buf0checksum::buf_page_check, buf0types::BufBlock},
     fil::fil0fil::Fil,
-    innodb::innodb0types::{DbErr, PageNo, SpaceId},
+    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     os::os0file::IORequest,
-    os::os0io::legacy_block_on,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::ut_a,
 };
@@ -80,6 +79,7 @@ impl BufRea {
     /// # Returns
     /// * `DbErr::DbSuccess` - If the read operation was successful
     /// * `DbErr::DbFail` - If the read operation failed
+    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
     fn buf_read_page_low(
         &self,
         io_request: IORequest,
@@ -107,21 +107,16 @@ impl BufRea {
             )));
         }
 
-        let page = {
-            let buf_block = buf_block.read().unwrap();
-            buf_block.get_page()
-        };
-
-        let frame = page.to_page_frame();
-        legacy_block_on(self.fil.read_into(
-            space_id,
-            page_no,
-            0,
-            &mut frame.0[..],
-        ))?;
+        let mut buf_block = buf_block.write().unwrap();
+        let frame = buf_block.bytes_mut();
+        crate::os::os0io::legacy_block_on(
+            self.fil.read_into(space_id, page_no, 0, frame),
+        )?;
 
         // ref: buf/buf0buf.c buf_page_io_complete -> buf_page_is_corrupted.
-        if let Err(reason) = buf_page_check(frame.0, true) {
+        let frame: &[u8; UNIV_PAGE_SIZE] =
+            (&*frame).try_into().expect("frames are UNIV_PAGE_SIZE");
+        if let Err(reason) = buf_page_check(frame, true) {
             error!(space_id, page_no, "database page corruption: {reason}");
             return Err(DbErr::Corruption);
         }
