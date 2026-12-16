@@ -2,6 +2,14 @@
 name = "embedded_innodb"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "A Rust port of Embedded InnoDB 1.0.6, the embeddable InnoDB storage engine (early development)"
+repository = "https://github.com/inno-rs/embedded_innodb"
+documentation = "https://inno-rs.github.io/embedded_innodb/"
+readme = "README.md"
+keywords = ["innodb", "database", "storage-engine", "btree", "embedded"]
+categories = ["database-implementations"]
+publish = false
 
 [dev-dependencies]
 rstest = { version = "0.26.1" }
