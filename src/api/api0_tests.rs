@@ -259,9 +259,10 @@ fn int_tuple(attr: ColAttr, len: u32) -> Tuple {
 fn tuple_int_encoding_and_roundtrip() {
     let mut t = int_tuple(ColAttr::NONE, 4);
     t.write_i32(0, -1).unwrap();
+    // Signed: plain big-endian two's complement (no sign-bit flip).
     assert_eq!(
         t.col_get_value(0).unwrap(),
-        Some(&[0x7F, 0xFF, 0xFF, 0xFF][..])
+        Some(&[0xFF, 0xFF, 0xFF, 0xFF][..])
     );
     assert_eq!(t.read_i32(0).unwrap(), Some(-1));
     // Signed column read as unsigned is allowed (C behaviour).
@@ -274,7 +275,8 @@ fn tuple_int_encoding_and_roundtrip() {
 
     let mut u = int_tuple(ColAttr::UNSIGNED, 4);
     u.write_u32(0, 1).unwrap();
-    assert_eq!(u.col_get_value(0).unwrap(), Some(&[0, 0, 0, 1][..]));
+    // Unsigned: big-endian with the top bit flipped.
+    assert_eq!(u.col_get_value(0).unwrap(), Some(&[0x80, 0, 0, 1][..]));
     assert_eq!(u.read_i32(0).unwrap_err(), DbErr::DataMismatch);
     u.col_set_value(0, None).unwrap();
     assert_eq!(u.read_u32(0).unwrap(), None);

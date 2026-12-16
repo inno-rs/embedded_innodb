@@ -7,8 +7,13 @@
 //!
 //! Values are stored in the InnoDB column format, so that
 //! [`Tuple::col_get_value`] returns the same bytes as 1.0.6:
-//! integers are big-endian with the sign bit flipped for signed columns
-//! (`mach_write_int_type`), FLOAT and DOUBLE are little-endian
+//! integers are big-endian, and the top bit is flipped for **UNSIGNED**
+//! columns, not signed ones (`mach_write_int_type` flips when its `usign`
+//! argument is true). Because index comparison is a byte comparison, 1.0.6
+//! therefore orders a signed `-1` after `1`, and an unsigned value with
+//! the top bit set before `0`. This was confirmed against the C library
+//! by the differential harness and is reproduced for on-disk and
+//! behavioural compatibility. FLOAT and DOUBLE are little-endian
 //! (`mach_float_write` / `mach_double_write`), CHAR is padded with spaces
 //! to the column length, and the other string types are truncated to the
 //! declared length when it is non-zero (`ib_col_is_capped`).
@@ -59,7 +64,7 @@ macro_rules! int_accessors {
                 Ok(self.fields[col].as_ref().map(|v| {
                     let mut be = [0u8; N];
                     be.copy_from_slice(&v[..N]);
-                    if !self.cols[col].attr.contains(ColAttr::UNSIGNED) {
+                    if self.cols[col].attr.contains(ColAttr::UNSIGNED) {
                         be[0] ^= 0x80;
                     }
                     <$t>::from_be_bytes(be)
@@ -164,13 +169,15 @@ impl Tuple {
                 if len != type_len {
                     return Err(Error::new(DbErr::DataMismatch));
                 }
-                // Host order to big-endian, sign bit flipped if signed.
+                // Host order to big-endian; the top bit is flipped for
+                // UNSIGNED columns only (`mach_write_int_type`, see the
+                // module docs).
                 let mut v: Vec<u8> = if cfg!(target_endian = "little") {
                     src.iter().rev().copied().collect()
                 } else {
                     src.to_vec()
                 };
-                if !m.attr.contains(ColAttr::UNSIGNED) {
+                if m.attr.contains(ColAttr::UNSIGNED) {
                     v[0] ^= 0x80;
                 }
                 v
@@ -232,7 +239,7 @@ impl Tuple {
                     return Err(Error::new(DbErr::DataMismatch));
                 }
                 let mut be = v.clone();
-                if !m.attr.contains(ColAttr::UNSIGNED) {
+                if m.attr.contains(ColAttr::UNSIGNED) {
                     be[0] ^= 0x80;
                 }
                 if cfg!(target_endian = "little") {
