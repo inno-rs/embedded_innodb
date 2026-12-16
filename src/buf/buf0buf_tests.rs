@@ -34,7 +34,6 @@ pub(super) mod tests {
             mtr0mtr::Mtr,
             mtr0types::{FixMode, MemoSlot, MtrState, MtrState::MtrActive},
         },
-        os::{os0io::OsIo, os0runtime::create_runtime},
         sync::sync0rw::ReadWriteLatch,
         tests::test0utils,
         ut::ut0ut::ut_time_ms,
@@ -49,9 +48,7 @@ pub(super) mod tests {
         // Send/Sync; revisit when the buf layer is rewritten.
         #[allow(clippy::arc_with_non_send_sync)]
         pub fn new() -> Self {
-            let runtime = create_runtime(1);
-            let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
-            let fil = Arc::new(Mutex::new(Fil::new(1, os_io, runtime)));
+            let fil = Arc::new(Fil::new(1));
             let block = Box::new(WriteBuffer([0u8; DOUBLE_WRITE_BUFFER_SIZE]));
             let dblwr_buf = Arc::new(Mutex::new(DoubleWriteBuffer::new(
                 block,

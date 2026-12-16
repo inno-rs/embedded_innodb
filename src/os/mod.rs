@@ -1,10 +1,10 @@
-/// Operating system abstraction layer for the embedded InnoDB storage engine.
-///
-/// This module provides interfaces for file I/O operations, including file creation,
-/// opening, reading, writing, and other OS-level functionality required by the database.
-/// It abstracts away platform-specific details to provide a consistent interface
-/// across different operating systems.
+//! Operating system abstraction layer.
+//!
+//! The engine is async-first: [`os0io::IoBackend`] / [`os0io::IoFile`] are the
+//! async I/O interface, with [`os0io::StdIoBackend`] (positional std I/O on
+//! Tokio's blocking pool) as the default implementation. [`os0file`] holds
+//! the blocking primitives it is built on and the [`os0file::OsError`] type.
+//! Nothing in this layer creates a runtime or panics on an I/O error.
 pub(crate) mod os0file;
 mod os0file_tests;
 pub(crate) mod os0io;
-pub(crate) mod os0runtime;

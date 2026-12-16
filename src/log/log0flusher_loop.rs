@@ -193,7 +193,6 @@ mod tests {
             log0log::Log,
             log0types::LOG_START_LSN,
         },
-        os::{os0io::OsIo, os0runtime::create_runtime},
         ut::ut0ut::GLOBAL_RUNTIME,
     };
 
@@ -227,9 +226,7 @@ mod tests {
 
     #[test]
     fn test_log_flusher_loop() {
-        let runtime = create_runtime(1);
-        let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
-        let fil = Arc::new(Mutex::new(Fil::new(100, os_io, runtime.clone())));
+        let fil = Arc::new(Fil::new(100));
         // Total log size of 16 MB.
         let log_sys = Arc::new(Mutex::new(Log::new(
             UNIV_PAGE_SIZE * 100,
@@ -267,7 +264,7 @@ mod tests {
         // send the poison pill.
         tx.blocking_send(LogFlushTrigger::PoisonPill).unwrap();
 
-        runtime.block_on(join_handle).unwrap();
+        GLOBAL_RUNTIME.block_on(join_handle).unwrap();
 
         assert_eq!(
             notifier.lock().unwrap().last_written_lsn,

@@ -1,15 +1,15 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use tracing::error;
 
 use crate::{
-    buf::buf0types::BufBlock,
+    buf::{buf0checksum::buf_page_check, buf0types::BufBlock},
     fil::fil0fil::Fil,
-    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    os::os0file::{IORequest, IOResult},
+    innodb::innodb0types::{DbErr, PageNo, SpaceId},
+    os::os0file::IORequest,
+    os::os0io::legacy_block_on,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::ut_a,
-    ut_panic,
 };
 
 /// Manages read operations for the buffer pool.
@@ -19,7 +19,7 @@ use crate::{
 /// to optimize I/O performance.
 pub struct BufRea {
     /// Reference to the file system interface for I/O operations
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
 }
 
 impl BufRea {
@@ -31,7 +31,7 @@ impl BufRea {
     ///
     /// # Returns
     /// A new BufRea instance
-    pub fn new(fil: Arc<Mutex<Fil>>) -> Self {
+    pub fn new(fil: Arc<Fil>) -> Self {
         BufRea { fil }
     }
 
@@ -45,27 +45,24 @@ impl BufRea {
     /// * `page_no` - The page number within the tablespace
     ///
     /// # Returns
-    /// * `true` - If the read operation was initiated successfully
-    /// * `false` - If the read operation failed
+    /// * `Ok(())` - The page was read and passed the corruption check
+    /// * `Err(DbErr::Corruption)` - The page failed the checksum check
+    /// * `Err(_)` - The read itself failed
     pub fn buf_read_page(
         &self,
         io_request: IORequest,
         space_id: SpaceId,
         page_no: PageNo,
         buf_block: Arc<RwLock<BufBlock>>,
-    ) -> bool {
-        // TODO(rahul) Check if the page is from double write buffer.
+    ) -> Result<(), DbErr> {
+        let table_space_version = self.fil.space_get_version(space_id);
 
-        let fil = self.fil.lock().unwrap();
-        let table_space_version = fil.space_get_version(space_id);
-
-        let _ret = self.buf_read_page_low(
+        self.buf_read_page_low(
             io_request,
             false,
             buf_block,
             table_space_version.unwrap_or(-1),
-        );
-        true
+        )
     }
 
     /// Low-level implementation of page read operations.
@@ -115,27 +112,18 @@ impl BufRea {
             buf_block.get_page()
         };
 
-        let io_result = {
-            let mut fil_guard = self.fil.lock().unwrap();
-            fil_guard.io(
-                io_request.clone(),
-                batch,
-                space_id,
-                page_no,
-                0,
-                page.to_page_frame().0,
-                UNIV_PAGE_SIZE,
-            )
-        };
+        let frame = page.to_page_frame();
+        legacy_block_on(self.fil.read_into(
+            space_id,
+            page_no,
+            0,
+            &mut frame.0[..],
+        ))?;
 
-        match io_result {
-            Ok(result) => match result {
-                IOResult::Read(read_result) => {}
-                IOResult::Write(_) => {
-                    ut_panic!("only write result expected here");
-                }
-            },
-            Err(err) => return Err(err),
+        // ref: buf/buf0buf.c buf_page_io_complete -> buf_page_is_corrupted.
+        if let Err(reason) = buf_page_check(frame.0, true) {
+            error!(space_id, page_no, "database page corruption: {reason}");
+            return Err(DbErr::Corruption);
         }
 
         Ok(())

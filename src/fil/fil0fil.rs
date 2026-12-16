@@ -1,961 +1,796 @@
-/************************************************************************
- *                       InnoDB FIL Page Header                         *
- *                       Found at offset 0 of each page                 *
- *                       Total Size: 38 bytes                           *
- ************************************************************************
- * Offset | Size | Field Name         | Description                     *
- *--------+------+--------------------+---------------------------------*
- * 0x00   | 4    | FIL_PAGE_SPACE_ID  | Tablespace ID                   *
- * 0x04   | 4    | FIL_PAGE_OFFSET    | Page number within space        *
- * 0x08   | 4    | FIL_PAGE_PREV      | Prev page in list (or FIL_NULL) *
- * 0x0C   | 4    | FIL_PAGE_NEXT      | Next page in list (or FIL_NULL) *
- * 0x10   | 8    | FIL_PAGE_LSN       | Last modification log sequence   *
- * 0x18   | 2    | FIL_PAGE_TYPE      | Page type (index, undo, etc.)   *
- * 0x1A   | 2    | FIL_PAGE_FILE_FLUSH_LSN | Flush LSN for redo logs    *
- * 0x1C   | 8    | FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID | Varies by version *
- ************************************************************************/
+//! The tablespace and file-node registry.
+//!
+//! ref: fil/fil0fil.c.
+//!
+//! `Fil` maps the logical page address space `(space_id, page_no)` onto
+//! files. A tablespace ([`FilSpace`]) is a chain of one or more file nodes
+//! ([`FilNode`]); page `n` of the space lives in the first node whose
+//! cumulative size exceeds `n`.
+//!
+//! # Concurrency
+//!
+//! `Fil` is `Send + Sync` and is shared as `Arc<Fil>`. It uses two levels of
+//! short-lived locks, always taken in this order:
+//!
+//! 1. `Fil::state` — the space maps and global counters;
+//! 2. `FilSpace::nodes` — the node chain and sizes of one space.
+//!
+//! Both are synchronous `std::sync::Mutex`es and are **never held across an
+//! `.await`**: every async method resolves what it needs (node index, an
+//! `Arc<dyn IoFile>`) inside a short scope, drops the guard, and only then
+//! awaits the I/O. Opening a file is awaited without a lock; if two tasks
+//! race to open the same node, the first one to re-lock installs its handle
+//! and the other one's handle is dropped.
+//!
+//! # Cancellation
+//!
+//! All async methods are cancellation safe: I/O uses owned buffers (see
+//! [`crate::os::os0io`]), the caller's buffer is only touched after the read
+//! completed, and the per-node modification counter is bumped both before
+//! and after a write so that a dropped write can only make `flush` do an
+//! extra fsync, never skip a needed one.
+
 use std::{
-    cell::RefCell,
-    cmp,
     collections::HashMap,
-    ops::DerefMut,
-    rc::Rc,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use intrusive_collections::{
-    LinkedList, LinkedListLink, UnsafeRef, intrusive_adapter,
-};
-use tokio::runtime::Runtime;
 use tracing::{error, warn};
 
 use crate::{
-    buf::buf0flu::BufFlush,
+    buf::buf0checksum::buf_flush_init_for_writing,
     fil::fil0types::{
-        FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_SPACE_ID_RANGE, FIL_SPACE_MAGIC_N,
-        FilNode, FilNodeContainer, FilSpace, FilSpaceContainer, FilType,
+        FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
+        FIL_SPACE_MAGIC_N, FilType,
     },
     fsp::{fsp0fsp::Fsp, fsp0types::SYS_TABLESPACE},
     innodb::innodb0types::{
-        DbErr, IB_FILE_BLOCK_SIZE, PageNo, RawPage, SpaceId, UNIV_PAGE_SIZE,
+        DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
+    mach::mach0data::mach_write_to_4,
     os::{
-        os0file::{
-            CreateMode::{OsFileCreate, OsFileOpen},
-            IORequest, IOResult, ReadResult, WriteResult, os_file_create,
-            os_file_set_size, os_file_write,
-        },
-        os0io::{IoContext, OsIo},
+        os0file::{CreateMode, IORequest},
+        os0io::{IoBackend, IoFile, default_backend},
     },
-    some_or_panic,
     srv::srv0srv::Config,
-    ut::ut0dbg::{ut_a, ut_ad},
+    ut::ut0dbg::ut_a,
 };
 
-// Adapter for the unflushed spaces list. This allows FilSpaceContainer to be stored in a linked list
-// using the unflushed_spaces field as the link. UnsafeRef is used because the containers are stored
-// in Arc<RwLock<>> and we need to be able to remove them from the list.
-intrusive_adapter!(UnflushedSpaceListAdapter = UnsafeRef<FilSpaceContainer>: FilSpaceContainer { unflushed_spaces: LinkedListLink });
-
-// Adapter for the file space list. This allows FilSpaceContainer to be stored in a linked list
-// using the space_list field as the link.
-intrusive_adapter!(FileSpaceListAdapter = Box<FilSpaceContainer>: FilSpaceContainer { space_list: LinkedListLink });
-
-/// The main file system manager for InnoDB.
-/// This struct manages tablespaces, file nodes, and handles I/O operations.
-pub struct Fil {
-    /// Map of space IDs to FilSpaceContainers. Used for quick lookup of spaces by ID.
-    space_by_id: HashMap<SpaceId, Arc<RwLock<FilSpaceContainer>>>,
-    /// Map of space names to FilSpaceContainers. Used for quick lookup of spaces by name.
-    space_by_name: HashMap<String, Arc<RwLock<FilSpaceContainer>>>,
-    /// Current version counter for tablespaces. Incremented each time a new space is created.
-    tablespace_version: i64,
-    /// Number of files currently open.
-    n_open_files: usize,
-    /// n_open_files is not allowed to exceed this value.
-    max_n_open: usize,
-    /// Increment this counter whenever we write to file.
-    modification_counter: usize,
-    /// Maximum assigned id in the existing tables or assigned during the time the server was up.
-    /// We scan the data dictionary during startup and the maximum accordingly.
-    max_assigned_id: usize,
-    /// List of spaces with at least one unflushed file we have written to.
-    unflushed_space_list: LinkedList<UnflushedSpaceListAdapter>,
-    /// List of all spaces managed by this Fil instance.
-    space_list: LinkedList<FileSpaceListAdapter>,
-    /// The OS I/O manager used for performing I/O operations.
-    os_io: Arc<Mutex<OsIo>>,
-    /// Server configuration, used for various settings related to the file system.
-    srv_config: Arc<Config>,
-    /// Tokio runtime for asynchronous operations.
-    runtime: Arc<Runtime>,
+/// A file belonging to a tablespace.
+///
+/// ref: include/fil0fil.h / fil/fil0fil.c `fil_node_struct`.
+#[derive(Debug)]
+pub struct FilNode {
+    /// Path of the file.
+    pub name: String,
+    /// Size of the file in pages (0 if not yet known).
+    pub size_in_pages: usize,
+    /// The open file handle, `None` while closed.
+    file: Option<Arc<dyn IoFile>>,
+    /// Value of the global modification counter at the last write.
+    modification_counter: u64,
+    /// Value of `modification_counter` covered by the last fsync.
+    flush_counter: u64,
 }
 
-/// `unflushed_space_list` holds `UnsafeRef<FilSpaceContainer>` pointers into
-/// containers owned by the `space_by_id`/`space_by_name` maps. Those maps are
-/// declared (and therefore dropped) first, so letting the list's own `Drop`
-/// walk its nodes would read freed memory. Forget the nodes instead.
-impl Drop for Fil {
-    fn drop(&mut self) {
-        self.unflushed_space_list.fast_clear();
+impl FilNode {
+    fn new(name: &str, size_in_pages: usize) -> Self {
+        Self {
+            name: name.to_string(),
+            size_in_pages,
+            file: None,
+            modification_counter: 0,
+            flush_counter: 0,
+        }
     }
+
+    /// True if the file is currently open.
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// True if the node has been written since its last fsync.
+    pub fn has_unflushed_writes(&self) -> bool {
+        self.modification_counter > self.flush_counter
+    }
+}
+
+/// Mutable part of a tablespace, protected by `FilSpace::nodes`.
+#[derive(Debug, Default)]
+pub struct SpaceNodes {
+    /// The file chain, in page order.
+    pub nodes: Vec<FilNode>,
+    /// Total size in pages (sum of node sizes, 0 if unknown).
+    pub size_in_pages: usize,
+}
+
+impl SpaceNodes {
+    /// Find the node holding `page_no` and the page number within it.
+    ///
+    /// ref: fil/fil0fil.c `fil_io` (the `node->size > block_offset` loop).
+    fn locate(&self, page_no: PageNo) -> Option<(usize, usize)> {
+        let mut rel = page_no as usize;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.size_in_pages > rel {
+                return Some((i, rel));
+            }
+            rel -= node.size_in_pages;
+        }
+        None
+    }
+}
+
+/// A tablespace (or redo log space).
+///
+/// ref: include/fil0fil.h `fil_space_struct`.
+#[derive(Debug)]
+pub struct FilSpace {
+    /// Space name (the path of the first file).
+    pub name: String,
+    /// Space id.
+    pub id: SpaceId,
+    /// Tablespace or log.
+    pub fil_type: FilType,
+    /// Space flags (`FSP_SPACE_FLAGS`).
+    pub flags: usize,
+    /// Version, bumped on every create; used to detect a dropped and
+    /// re-created space between a read request and its completion.
+    pub tablespace_version: i64,
+    /// `FIL_SPACE_MAGIC_N`.
+    pub magic_n: usize,
+    /// The node chain.
+    nodes: Mutex<SpaceNodes>,
+}
+
+impl FilSpace {
+    /// Lock and return the node chain.
+    pub fn nodes(&self) -> MutexGuard<'_, SpaceNodes> {
+        lock(&self.nodes)
+    }
+
+    /// Total size of the space in pages, as currently known.
+    pub fn size_in_pages(&self) -> usize {
+        self.nodes().size_in_pages
+    }
+}
+
+#[derive(Debug, Default)]
+struct FilState {
+    spaces: HashMap<SpaceId, Arc<FilSpace>>,
+    by_name: HashMap<String, SpaceId>,
+    tablespace_version: i64,
+    max_assigned_id: SpaceId,
+}
+
+/// The file-space registry.
+///
+/// ref: fil/fil0fil.c `fil_system_struct`.
+pub struct Fil {
+    state: Mutex<FilState>,
+    backend: Arc<dyn IoBackend>,
+    /// Incremented on every write; nodes remember the value of their last
+    /// write so `flush` knows which files need an fsync.
+    modification_counter: AtomicU64,
+    /// Soft limit on simultaneously open files (not yet enforced by closing
+    /// files; a warning is logged when exceeded).
+    max_n_open: usize,
+    n_open: AtomicU64,
+    srv_config: Arc<Config>,
+}
+
+/// Lock a std mutex, recovering the data if a previous holder panicked.
+/// Every critical section in this module leaves the protected data
+/// consistent before any operation that can panic, so the data is valid.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Fil {
-    /// Creates a new Fil instance with the specified maximum number of open files.
-    ///
-    /// # Arguments
-    ///
-    /// * `max_n_open` - The maximum number of files that can be open simultaneously.
-    /// * `os_io` - The OS I/O manager used for performing I/O operations.
-    /// * `runtime` - The Tokio runtime for asynchronous operations.
-    ///
-    /// # Returns
-    ///
-    /// * A new Fil instance.
-    ///
-    pub fn new(
-        max_n_open: usize,
-        os_io: Arc<Mutex<OsIo>>,
-        runtime: Arc<Runtime>,
-    ) -> Self {
-        Self::new_with_config(
-            max_n_open,
-            os_io,
-            runtime,
-            Arc::new(Config::default()),
-        )
+    /// Create an empty registry with the default server configuration.
+    pub fn new(max_n_open: usize) -> Self {
+        Self::new_with_config(max_n_open, Arc::new(Config::default()))
     }
 
-    /// Creates a new Fil instance that uses `srv_config` (e.g. for
-    /// `data_home`) instead of the default server configuration.
+    /// Create an empty registry using `srv_config` (e.g. for `data_home`).
     pub fn new_with_config(
         max_n_open: usize,
-        os_io: Arc<Mutex<OsIo>>,
-        runtime: Arc<Runtime>,
         srv_config: Arc<Config>,
     ) -> Self {
+        Self::with_backend(max_n_open, srv_config, default_backend())
+    }
+
+    /// Create an empty registry doing its I/O through `backend`.
+    pub fn with_backend(
+        max_n_open: usize,
+        srv_config: Arc<Config>,
+        backend: Arc<dyn IoBackend>,
+    ) -> Self {
         Fil {
-            space_by_id: HashMap::new(),
-            space_by_name: HashMap::new(),
-            tablespace_version: 0,
-            n_open_files: 0,
+            state: Mutex::new(FilState::default()),
+            backend,
+            modification_counter: AtomicU64::new(0),
             max_n_open,
-            modification_counter: 0,
-            max_assigned_id: 0,
-            unflushed_space_list: Default::default(),
-            space_list: Default::default(),
-            os_io,
+            n_open: AtomicU64::new(0),
             srv_config,
-            runtime,
         }
     }
 
-    /// Appends a new file to the chain of file space. The File must be closed.
+    /// Create a space memory object. Returns false if a space with the same
+    /// name or id already exists.
     ///
-    /// This method creates a new file node and adds it to the specified tablespace.
-    /// It first checks if the space exists, and if it does, creates a new FilNodeContainer
-    /// with the specified name and size.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the file to create.
-    /// * `size` - The size of the file in database pages.
-    /// * `space_id` - The ID of the space to add the file to.
-    /// * `is_raw` - Whether the file is a raw device.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the file node was created successfully, `false` if the space does not exist.
-    ///
-    pub fn node_create(
-        &mut self,
-        name: &str,
-        size: usize,
-        space_id: SpaceId,
-        is_raw: bool,
-    ) -> bool {
-        let space = self.space_get_by_id(space_id);
-        match space {
-            None => false,
-            Some(sp) => {
-                let fil_space_container = sp.write().unwrap();
-                let file_node = Rc::new(RefCell::new(FilNodeContainer {
-                    id: 42,
-                    chain: Default::default(),
-                    lru: Default::default(),
-                    fil_node: Rc::new(RefCell::new(FilNode::new(name, size))),
-                }));
-
-                let mut fil_space = fil_space_container.fil_space.borrow_mut();
-                fil_space
-                    .nodes
-                    .insert(file_node.borrow().id, file_node.clone());
-
-                unsafe {
-                    fil_space
-                        .chain
-                        .push_back(UnsafeRef::from_raw(file_node.as_ptr()));
-                }
-
-                ut_ad!(fil_space.chain.iter().count() == 1);
-
-                self.max_assigned_id =
-                    if self.max_assigned_id < space_id as usize {
-                        space_id as usize
-                    } else {
-                        self.max_assigned_id
-                    };
-
-                true
-            }
-        }
-    }
-
-    /// Creates a space memory object and puts it in the fil_system hash table. If there is an error, prints an error message and returns false.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the space.
-    /// * `space_id` - The ID of the space.
-    /// * `flags` - The flags for the space.
-    /// * `fil_type` - The type of the space (FIL_TABLESPACE or FIL_LOG).
-    ///     
-    /// # Returns
-    ///
-    /// * `true` if the space was created successfully, `false` if the space already exists.
-    ///
+    /// ref: fil/fil0fil.c `fil_space_create`.
     pub fn space_create(
-        &mut self,
-        name: &String,
+        &self,
+        name: &str,
         space_id: SpaceId,
         flags: usize,
         fil_type: FilType,
     ) -> bool {
-        // Check if the space already exists by name
-        if self.space_by_name.contains_key(name) {
+        let mut st = lock(&self.state);
+        if st.by_name.contains_key(name) || st.spaces.contains_key(&space_id) {
+            warn!(name, space_id, "space_create: space already exists");
             return false;
         }
-
-        // Check if the space already exists by ID
-        if self.space_by_id.contains_key(&space_id) {
-            return false;
-        }
-
-        self.tablespace_version += 1;
-
-        // Create a new FilSpace instance
-        let new_space = Arc::new(RwLock::new(FilSpaceContainer {
-            unflushed_spaces: Default::default(),
-            is_in_unflushed_spaces: true,
-            space_list: Default::default(),
-            fil_space: Rc::new(RefCell::new(FilSpace {
-                name: name.to_string(),
-                space_id,
-                tablespace_version: self.tablespace_version,
-                fil_type: fil_type.clone(),
-                flags,
-                size_in_pages: 0,
-                chain: Default::default(),
-                magic_n: FIL_SPACE_MAGIC_N,
-                nodes: Default::default(),
-            })),
-        }));
-
-        // Insert the new space into both maps
-        self.space_by_name.insert(name.clone(), new_space.clone());
-        self.space_by_id.insert(space_id, new_space.clone());
-
+        st.tablespace_version += 1;
+        let space = Arc::new(FilSpace {
+            name: name.to_string(),
+            id: space_id,
+            fil_type,
+            flags,
+            tablespace_version: st.tablespace_version,
+            magic_n: FIL_SPACE_MAGIC_N,
+            nodes: Mutex::new(SpaceNodes::default()),
+        });
+        st.by_name.insert(name.to_string(), space_id);
+        st.spaces.insert(space_id, space);
+        if fil_type == FilType::FilTablespace
+            && space_id > st.max_assigned_id
+            && space_id < SRV_LOG_SPACE_FIRST_ID
         {
-            let prev_count = self.unflushed_space_list.iter().count();
-
-            let mut b = new_space.write().unwrap();
-            let d = b.deref_mut();
-            self.unflushed_space_list
-                .push_back(unsafe { UnsafeRef::from_raw(d) });
-
-            ut_ad!(self.unflushed_space_list.iter().count() == prev_count + 1);
+            st.max_assigned_id = space_id;
         }
-
         true
     }
 
-    /// Retrieves a space by its ID.
+    /// Append a file of `size` pages to the chain of space `space_id`.
+    /// The file is not opened. Returns false if the space does not exist.
     ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to retrieve.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(Arc<RwLock<FilSpace>>)` if the space exists, `None` otherwise.
-    ///
-    pub fn space_get_by_id(
-        &self,
-        space_id: SpaceId,
-    ) -> Option<Arc<RwLock<FilSpaceContainer>>> {
-        self.space_by_id.get(&space_id).cloned()
-    }
-
-    /// Retrieves the number of file nodes in a space.
-    ///
-    /// Arguments:
-    /// * `space_id` - The ID of the space to retrieve the file node count for.
-    ///
-    /// # Returns:
-    /// * The number of file nodes in the specified space.
-    pub fn space_get_file_node_count(&self, space_id: SpaceId) -> usize {
-        if let Some(space) = self.space_get_by_id(space_id) {
-            let space = space.read().unwrap();
-            let len = space.fil_space.borrow().nodes.len();
-
-            ut_ad!(len == space.fil_space.borrow().chain.iter().count());
-
-            len
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves a space by its name.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the space to retrieve.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(Arc<RwLock<FilSpace>>)` if the space exists, `None` otherwise.
-    ///
-    pub fn space_get_by_name(
+    /// ref: fil/fil0fil.c `fil_node_create`.
+    pub fn node_create(
         &self,
         name: &str,
-    ) -> Option<Arc<RwLock<FilSpaceContainer>>> {
-        self.space_by_name.get(name).cloned()
+        size: usize,
+        space_id: SpaceId,
+        _is_raw: bool,
+    ) -> bool {
+        let Some(space) = self.space_get_by_id(space_id) else {
+            return false;
+        };
+        let mut nodes = space.nodes();
+        nodes.nodes.push(FilNode::new(name, size));
+        nodes.size_in_pages += size;
+        true
     }
 
-    /// Retrieves the version of a space by its ID.
+    /// Look up a space by id.
+    pub fn space_get_by_id(&self, space_id: SpaceId) -> Option<Arc<FilSpace>> {
+        lock(&self.state).spaces.get(&space_id).cloned()
+    }
+
+    /// Look up a space by name.
+    pub fn space_get_by_name(&self, name: &str) -> Option<Arc<FilSpace>> {
+        let st = lock(&self.state);
+        st.by_name.get(name).and_then(|id| st.spaces.get(id)).cloned()
+    }
+
+    /// Number of file nodes in a space (0 if the space does not exist).
+    pub fn space_get_file_node_count(&self, space_id: SpaceId) -> usize {
+        self.space_get_by_id(space_id).map_or(0, |s| s.nodes().nodes.len())
+    }
+
+    /// Version of a space, `None` if it does not exist.
     ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to retrieve the version for.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(i64)` with the tablespace version if the space exists, `None` otherwise.
-    ///
+    /// ref: fil/fil0fil.c `fil_space_get_version`.
     pub fn space_get_version(&self, space_id: SpaceId) -> Option<i64> {
-        self.space_get_by_id(space_id).map(|space| {
-            let space = space.read().unwrap();
-            Some(space.fil_space.borrow().tablespace_version)
-        })?
+        self.space_get_by_id(space_id).map(|s| s.tablespace_version)
     }
 
-    /// Retrieves the type of space by its ID.
+    /// Type of a space, `None` if it does not exist.
     ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to retrieve the type for.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(FilType)` with the space type if the space exists, `None` otherwise.
-    ///
+    /// ref: fil/fil0fil.c `fil_space_get_type`.
     pub fn space_get_type(&self, space_id: SpaceId) -> Option<FilType> {
-        self.space_get_by_id(space_id).map(|space| {
-            let space = space.read().unwrap();
-            Some(space.fil_space.borrow().fil_type.clone())
-        })?
+        self.space_get_by_id(space_id).map(|s| s.fil_type)
     }
 
-    /// Opens a file for a node and updates the file handle in the node.
+    /// True if the space does not exist, or exists with a different version
+    /// than `version` (a version of `-1` matches any version).
     ///
-    /// This method opens the file associated with the given file node and sets
-    /// the file handle in the node. It also updates the open file count in the
-    /// file system.
-    ///
-    /// # Arguments
-    ///
-    /// * `file_node` - The file node to open.
-    /// * `fil_type` - The type of the file (tablespace or log).
-    /// * `startup` - Whether this is being called during system startup.
-    ///
-    pub fn node_open_file(
-        &mut self,
-        file_node: &mut FilNode,
-        fil_type: FilType,
-        startup: bool,
-    ) {
-        ut_ad!(!file_node.is_open());
-        ut_ad!(file_node.n_pending() == 0);
-
-        if file_node.get_size_in_pages() == 0 {
-            // Don't know what to do.
+    /// ref: fil/fil0fil.c `fil_tablespace_deleted_or_being_deleted_in_mem`.
+    pub fn tablespace_deleted_or_being_deleted(
+        &self,
+        space_id: SpaceId,
+        version: i64,
+    ) -> bool {
+        match self.space_get_by_id(space_id) {
+            None => true,
+            Some(s) => version != -1 && s.tablespace_version != version,
         }
-
-        match fil_type {
-            FilType::FilLog => {
-                let file_handle =
-                    os_file_create(file_node.get_name(), OsFileOpen).unwrap();
-                file_node.set_file_handle(file_handle);
-            }
-            FilType::FilTablespace => {
-                let file_handle =
-                    os_file_create(file_node.get_name(), OsFileOpen).unwrap();
-                file_node.set_file_handle(file_handle);
-            }
-        }
-
-        file_node.set_is_open();
-
-        // Open the file and increase the open file count.
-        self.n_open_files += 1;
     }
 
-    /// Performs I/O operations on a tablespace.
+    /// Size of the space in pages. For a single-table space whose size is
+    /// not yet known, the file is opened to find out.
     ///
-    /// # Arguments
+    /// ref: fil/fil0fil.c `fil_space_get_size`.
+    pub async fn space_get_size(&self, space_id: SpaceId) -> usize {
+        let Some(space) = self.space_get_by_id(space_id) else {
+            return 0;
+        };
+        let needs_open = {
+            let nodes = space.nodes();
+            nodes.size_in_pages == 0
+                && space.fil_type == FilType::FilTablespace
+                && nodes.nodes.len() == 1
+        };
+        if needs_open && let Err(e) = self.node_file(&space, 0).await {
+            error!("space_get_size: cannot open space {space_id}: {e}");
+        }
+        space.size_in_pages()
+    }
+
+    /// Return the open handle of node `idx` of `space`, opening the file if
+    /// needed. A node of unknown size (0) gets its size from the file.
     ///
-    /// * `io_request` - The type of I/O operation to perform (read or write).
-    /// * `batched` - Whether this is a batched I/O operation.
-    /// * `space_id` - The ID of the space to perform I/O on.
-    /// * `page_no` - The page number within the space.
-    /// * `byte_offset` - The byte offset within the page.
-    /// * `len` - The length of the data to read or write.
+    /// ref: fil/fil0fil.c `fil_node_open_file`.
+    async fn node_file(
+        &self,
+        space: &FilSpace,
+        idx: usize,
+    ) -> Result<Arc<dyn IoFile>, DbErr> {
+        let name = {
+            let nodes = space.nodes();
+            let node = &nodes.nodes[idx];
+            if let Some(f) = &node.file {
+                return Ok(f.clone());
+            }
+            node.name.clone()
+        };
+        let file = self
+            .backend
+            .open(name.into(), CreateMode::OsFileOpen)
+            .await
+            .map_err(|e| {
+                error!("{e}");
+                DbErr::from(e)
+            })?;
+        let bytes = file.size().await.map_err(DbErr::from)?;
+
+        let mut nodes = space.nodes();
+        if let Some(existing) = &nodes.nodes[idx].file {
+            // Another task opened it while we were waiting; use theirs.
+            return Ok(existing.clone());
+        }
+        if nodes.nodes[idx].size_in_pages == 0 {
+            let pages = (bytes / UNIV_PAGE_SIZE as u64) as usize;
+            nodes.nodes[idx].size_in_pages = pages;
+            nodes.size_in_pages += pages;
+        }
+        nodes.nodes[idx].file = Some(file.clone());
+        drop(nodes);
+        let n = self.n_open.fetch_add(1, Ordering::Relaxed) + 1;
+        if n as usize > self.max_n_open + 5 {
+            warn!("open files {} exceed the limit {}", n, self.max_n_open);
+        }
+        Ok(file)
+    }
+
+    /// Resolve `(space_id, page_no, byte_offset, len)` to a node index, an
+    /// open file and an absolute byte offset within it.
+    async fn resolve(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        len: usize,
+    ) -> Result<(Arc<FilSpace>, usize, Arc<dyn IoFile>, u64), DbErr> {
+        let Some(space) = self.space_get_by_id(space_id) else {
+            error!(
+                space_id,
+                page_no,
+                "trying to do i/o to a tablespace which does not exist"
+            );
+            return Err(DbErr::TablespaceDeleted);
+        };
+        let (idx, rel_page) = {
+            let nodes = space.nodes();
+            let Some((idx, rel_page)) = nodes.locate(page_no) else {
+                error!(
+                    space_id,
+                    page_no,
+                    size = nodes.size_in_pages,
+                    "trying to access a page outside the tablespace bounds"
+                );
+                return Err(DbErr::Error);
+            };
+            // A request may span several pages (the doublewrite buffer
+            // writes a whole block at once) but must stay within one file.
+            let node_bytes = nodes.nodes[idx].size_in_pages * UNIV_PAGE_SIZE;
+            if rel_page * UNIV_PAGE_SIZE + byte_offset + len > node_bytes {
+                error!(
+                    space_id,
+                    page_no,
+                    byte_offset,
+                    len,
+                    "i/o extends past the end of the file"
+                );
+                return Err(DbErr::Error);
+            }
+            (idx, rel_page)
+        };
+        let file = self.node_file(&space, idx).await?;
+        let offset = (rel_page * UNIV_PAGE_SIZE + byte_offset) as u64;
+        Ok((space, idx, file, offset))
+    }
+
+    /// Read `len` bytes from page `page_no` of `space_id`, starting
+    /// `byte_offset` bytes into the page, into a new buffer.
     ///
-    /// # Returns
+    /// ref: fil/fil0fil.c `fil_io` with `OS_FILE_READ`.
+    pub async fn read(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, DbErr> {
+        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(len % IB_FILE_BLOCK_SIZE == 0);
+        let (_space, _idx, file, offset) =
+            self.resolve(space_id, page_no, byte_offset, len).await?;
+        file.read_exact_at(vec![0u8; len], offset).await.map_err(|e| {
+            error!("{e}");
+            DbErr::from(e)
+        })
+    }
+
+    /// Like [`Fil::read`], copying into `buf`. `buf` is only written after
+    /// the read completed, so dropping the future leaves it untouched.
+    pub async fn read_into(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        buf: &mut [u8],
+    ) -> Result<(), DbErr> {
+        let data =
+            self.read(space_id, page_no, byte_offset, buf.len()).await?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    /// Write `buf` to page `page_no` of `space_id`, starting `byte_offset`
+    /// bytes into the page. The write is not fsynced; see [`Fil::flush`].
     ///
-    /// * `Ok(IOResult)` if the operation was successful, `Err(DbErr)` otherwise.
-    ///
+    /// ref: fil/fil0fil.c `fil_io` with `OS_FILE_WRITE` and
+    /// `fil_node_complete_io`.
+    pub async fn write(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        buf: &[u8],
+    ) -> Result<(), DbErr> {
+        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        let (space, idx, file, offset) =
+            self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
+        // Mark the node modified before the write is issued (and again after
+        // it completes): a write that is cancelled mid-way can then only
+        // cause a redundant fsync, and a write still in flight while `flush`
+        // runs leaves the node marked unflushed.
+        self.mark_modified(&space, idx);
+        file.write_all_at(buf.to_vec(), offset).await.map_err(|e| {
+            error!("{e}");
+            DbErr::from(e)
+        })?;
+        self.mark_modified(&space, idx);
+        Ok(())
+    }
+
+    fn mark_modified(&self, space: &FilSpace, idx: usize) {
+        let counter =
+            self.modification_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut nodes = space.nodes();
+        if let Some(node) = nodes.nodes.get_mut(idx) {
+            node.modification_counter = node.modification_counter.max(counter);
+        }
+    }
+
+    /// Read a whole page into `frame`.
+    pub async fn read_page(
+        &self,
+        page_id: PageId,
+        frame: &mut [u8; UNIV_PAGE_SIZE],
+    ) -> Result<(), DbErr> {
+        self.read_into(page_id.space_id, page_id.page_no, 0, frame).await
+    }
+
+    /// Write a whole page.
+    pub async fn write_page(
+        &self,
+        page_id: PageId,
+        frame: &[u8; UNIV_PAGE_SIZE],
+    ) -> Result<(), DbErr> {
+        self.write(page_id.space_id, page_id.page_no, 0, frame).await
+    }
+
+    /// Compatibility wrapper taking the reference's `fil_io` argument list.
+    /// `Async*` and `Sync*` requests behave the same (the call is async).
     #[allow(clippy::too_many_arguments)]
-    pub fn io(
-        &mut self,
+    pub async fn io(
+        &self,
         io_request: IORequest,
-        batched: bool,
+        _batched: bool,
         space_id: SpaceId,
         page_no: PageNo,
         byte_offset: usize,
         buf: &mut [u8],
         len: usize,
-    ) -> Result<IOResult, DbErr> {
-        ut_ad!(len > 0);
-
-        let mut fil_space: Option<Arc<RwLock<FilSpaceContainer>>> = None;
-        let space = self.space_get_by_id(space_id);
-        match space {
-            None => {
-                error!(
-                    "Trying to do i/o to a tablespace which does not exist. i/o type: {}, space_id: {}, page_no: {}, i/o length {} bytes. ",
-                    io_request, space_id, page_no, len
-                );
-                return Err(DbErr::TablespaceDeleted);
-            }
-            Some(sp) => {
-                fil_space.replace(sp.clone());
-            }
+    ) -> Result<(), DbErr> {
+        ut_a!(len > 0 && len <= buf.len());
+        if io_request.is_read() {
+            self.read_into(space_id, page_no, byte_offset, &mut buf[..len])
+                .await
+        } else if io_request.is_write() {
+            self.write(space_id, page_no, byte_offset, &buf[..len]).await
+        } else {
+            Err(DbErr::Error)
         }
+    }
 
-        let fil_space_container =
-            some_or_panic!(fil_space, "failed to get space by id");
-
-        let space_ref = fil_space_container.write().unwrap();
-        let mut space = space_ref.fil_space.borrow_mut();
-        let mut new_page_no = page_no as usize;
-        let node = {
-            let mut fil_node = Option::<Rc<RefCell<FilNode>>>::None;
-            let mut cursor = space.chain.front_mut();
-            let mut has_next = cursor.get().is_some();
-            while has_next {
-                {
-                    let file_node_container = cursor.get().unwrap();
-                    let curr_fil_node = file_node_container.fil_node.borrow();
-                    if curr_fil_node.get_size_in_pages() > page_no as usize {
-                        fil_node.replace(file_node_container.fil_node.clone());
-                        break;
-                    }
-
-                    new_page_no -= curr_fil_node.get_size_in_pages();
-                }
-
-                cursor.move_next();
-                has_next = cursor.get().is_some();
-            }
-
-            some_or_panic!(
-                fil_node,
-                "failed to get fil node from file node container"
-            )
+    /// fsync every file of `space_id` that has been written since its last
+    /// fsync. A missing space is not an error (it may have been dropped).
+    ///
+    /// ref: fil/fil0fil.c `fil_flush`.
+    pub async fn flush(&self, space_id: SpaceId) -> Result<(), DbErr> {
+        let Some(space) = self.space_get_by_id(space_id) else {
+            return Ok(());
         };
-
-        self.node_prepare_for_io(
-            node.borrow_mut().deref_mut(),
-            space.deref_mut(),
-        );
-
-        let offset = page_no as usize * UNIV_PAGE_SIZE + byte_offset;
-
-        // Check that at least the start offset is within the bounds of a single-table tablespace.
-
-        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
-        ut_a!(offset % IB_FILE_BLOCK_SIZE == 0);
-
-        let result = {
-            let os_io = self.os_io.lock().unwrap();
-            let mut node = node.borrow_mut();
-            os_io.submit(
-                IoContext {
-                    batch: false,
-                    request: io_request.clone(),
-                    fil_node: node.deref_mut(),
-                    buf,
-                },
-                len,
-                offset,
-            )
+        // Snapshot the files to sync, then fsync without holding the lock.
+        let todo: Vec<(usize, u64, Arc<dyn IoFile>)> = {
+            let nodes = space.nodes();
+            nodes
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.has_unflushed_writes())
+                .filter_map(|(i, n)| {
+                    n.file.clone().map(|f| (i, n.modification_counter, f))
+                })
+                .collect()
         };
-
-        match result {
-            Ok(io_result) => {
-                if io_request.is_sync() {
-                    // Do something with the modification counter
-                }
-
-                let is_read = io_request.is_read();
-                match is_read {
-                    true => Ok(IOResult::Read(ReadResult {})),
-                    false => Ok(IOResult::Write(WriteResult {})),
-                }
-            }
-            Err(err) => {
-                error!(
-                    "Failed to perform I/O operation: {}. Error: {}",
-                    io_request, err
-                );
-                Err(DbErr::IoError)
+        for (idx, counter, file) in todo {
+            file.fsync().await.map_err(|e| {
+                error!("{e}");
+                DbErr::from(e)
+            })?;
+            let mut nodes = space.nodes();
+            if let Some(n) = nodes.nodes.get_mut(idx) {
+                n.flush_counter = n.flush_counter.max(counter);
             }
         }
+        Ok(())
     }
 
-    /// Prepares a file node for I/O. Opens a file if it is closed.
-    /// Updates the pending I/O field in the node and the system appropriately.
-    /// Take the node off the LRU list if present.
+    /// Flush every space of type `fil_type`.
     ///
-    /// # Arguments
-    ///
-    /// * `node` - The file node to prepare for I/O.
-    /// * `space` - The space that the file node belongs to.
-    ///
-    pub fn node_prepare_for_io(
-        &mut self,
-        node: &mut FilNode,
-        space: &mut FilSpace,
-    ) {
-        if self.n_open_files >= self.max_n_open + 5 {
-            warn!(
-                "Open files {} exceed the limit {}",
-                self.n_open_files, self.max_n_open
-            );
-        }
-
-        if !node.is_open() {
-            ut_ad!(node.n_pending() == 0);
-
-            self.node_open_file(node, space.fil_type.clone(), false);
-        }
-
-        node.n_pending_incr();
-    }
-
-    /// Frees a tablespace from memory.
-    ///
-    /// This function removes the space from the unflushed spaces list if it's present there.
-    /// It does not actually delete the tablespace files from disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to free.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the space was found and freed, `false` if the space was not found.
-    ///
-    pub fn space_free(&mut self, space_id: SpaceId) -> bool {
-        let space = self.space_get_by_id(space_id);
-        if space.is_none() {
-            return false;
-        }
-
-        let binding = space.unwrap();
-        let sp = binding.write().unwrap();
-
-        if sp.is_in_unflushed_spaces {
-            unsafe {
-                let ptr = &*sp;
-                let mut cursor =
-                    self.unflushed_space_list.cursor_mut_from_ptr(ptr);
-                cursor.remove();
-            }
-        }
-
-        true
-    }
-
-    /// Returns the number of spaces in the unflushed spaces list.
-    ///
-    /// This method counts the number of tablespaces that have at least one unflushed file.
-    /// It can be used to monitor the state of the file system and ensure that all
-    /// modifications are properly flushed to disk.
-    ///
-    /// # Returns
-    ///
-    /// * The number of spaces in the unflushed spaces list.
-    ///
-    pub fn unflushed_space_list_len(&self) -> usize {
-        self.unflushed_space_list.iter().count()
-    }
-
-    /// Checks if a tablespace has been deleted or is in the process of being deleted.
-    ///
-    /// This method compares the provided tablespace version with the current version
-    /// to determine if the tablespace has been deleted or is being deleted.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to check.
-    /// * `table_space_version` - The version of the tablespace to compare against.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the tablespace has been deleted or is being deleted, `false` otherwise.
-    ///
-    pub fn tablespace_deleted_or_being_deleted(
+    /// ref: fil/fil0fil.c `fil_flush_file_spaces`.
+    pub async fn flush_file_spaces(
         &self,
-        space_id: SpaceId,
-        table_space_version: i64,
-    ) -> bool {
-        true
+        fil_type: FilType,
+    ) -> Result<(), DbErr> {
+        let ids: Vec<SpaceId> = lock(&self.state)
+            .spaces
+            .values()
+            .filter(|s| s.fil_type == fil_type)
+            .map(|s| s.id)
+            .collect();
+        for id in ids {
+            self.flush(id).await?;
+        }
+        Ok(())
     }
 
-    /// Flushes to disk possible cached pages by the OS.
-    ///
-    /// This method ensures that any cached data for the specified tablespace is
-    /// written to disk. If the space is not found, it returns immediately without
-    /// performing any operation.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_id` - The ID of the space to flush.
-    ///
-    pub fn flush(&mut self, space_id: SpaceId) {}
+    /// Number of spaces with at least one written-but-not-fsynced file.
+    pub fn unflushed_space_list_len(&self) -> usize {
+        let spaces: Vec<Arc<FilSpace>> =
+            lock(&self.state).spaces.values().cloned().collect();
+        spaces
+            .iter()
+            .filter(|s| {
+                s.nodes().nodes.iter().any(|n| n.has_unflushed_writes())
+            })
+            .count()
+    }
 
-    /// Flushes all tablespaces of a specific type.
+    /// Remove a space from the registry. Open files are closed once the
+    /// last in-flight I/O drops its handle. Files are not deleted.
     ///
-    /// This method ensures that any cached data for all tablespaces of the specified
-    /// type is written to disk. This is useful for ensuring data durability across
-    /// all tablespaces of a particular type (e.g., all log files or all data files).
-    ///
-    /// # Arguments
-    ///
-    /// * `fil_type` - The type of tablespaces to flush (e.g., FIL_TABLESPACE or FIL_LOG).
-    ///
-    pub fn flush_file_space(&mut self, fil_type: FilType) {}
+    /// ref: fil/fil0fil.c `fil_space_free`.
+    pub fn space_free(&self, space_id: SpaceId) -> bool {
+        let mut st = lock(&self.state);
+        match st.spaces.remove(&space_id) {
+            None => false,
+            Some(space) => {
+                st.by_name.remove(&space.name);
+                drop(st);
+                let mut nodes = space.nodes();
+                for n in nodes.nodes.iter_mut() {
+                    if n.file.take().is_some() {
+                        self.n_open.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                true
+            }
+        }
+    }
 
-    /// Creates a new single-table space with the specified name, ID, flags, and size.
+    /// Create a new single-table tablespace file `<data_home><table>.ibd`
+    /// of `size` pages, write its page 0 and register it. A `space_id` of 0
+    /// asks for a newly assigned id. Returns the id of the new space.
     ///
-    /// # Arguments
-    /// * `name` - The name of the new single-table space.
-    /// * `space_id` - The ID of the new single-table space.
-    /// * `flags` - The flags for the new single-table space.
-    /// * `size` - The size of the new single-table space in pages.
-    ///
-    pub fn create_new_single_table_space(
-        &mut self,
+    /// ref: fil/fil0fil.c `fil_create_new_single_table_tablespace`.
+    pub async fn create_new_single_table_space(
+        &self,
         space_id: SpaceId,
         table_name: &str,
         flags: usize,
         size: usize,
-    ) -> Result<(), DbErr> {
+    ) -> Result<SpaceId, DbErr> {
         ut_a!(flags == 0);
         ut_a!(size >= FIL_IBD_FILE_INITIAL_SIZE);
 
         let path = self.make_ibd_filename(table_name);
-        let os_file = os_file_create(&path, OsFileCreate);
+        let file = self
+            .backend
+            .open(path.clone().into(), CreateMode::OsFileCreate)
+            .await
+            .map_err(|e| {
+                error!("cannot create single-table space: {e}");
+                DbErr::from(e)
+            })?;
 
-        // TODO(Rahul): Handle the other errors.
-        if os_file.is_none() {
-            error!("Failed to create file for single-table space: {}", path);
-            return Err(DbErr::Fail(format!(
-                "Failed to create file for single-table space: {}",
-                path
-            )));
-        }
-
-        let mut os_file = some_or_panic!(
-            os_file,
-            "Failed to create file for single-table space"
-        );
-
-        // Set the size of the file to the specified size in pages.
-        // This expands the file to the required size, and fills it with zeros in the new space.
-        let result =
-            os_file_set_size(&mut os_file, (size * UNIV_PAGE_SIZE) as u64);
-        match result {
-            Ok(_) => {}
-            Err(_) => {
-                error!(
-                    "Failed to set size for single-table space file: {}",
-                    path
-                );
-                return Err(DbErr::OutOfFileSpace);
-            }
-        }
-
-        let file_space_id = if space_id == SYS_TABLESPACE as u32 {
+        let space_id = if space_id == SYS_TABLESPACE as SpaceId {
             self.assign_new_space_id()
         } else {
             space_id
         };
 
-        let mut raw_page = RawPage::new();
-        let mut page_frame = raw_page.as_page_frame();
-        Fsp::init_fields(page_frame.0, file_space_id, flags);
-        page_frame.0[FIL_PAGE_SPACE_ID_RANGE]
-            .copy_from_slice(file_space_id.to_le_bytes().as_slice());
-
-        BufFlush::init_for_writing(&mut page_frame, 0);
-
-        if let Err(e) =
-            os_file_write(&mut os_file, page_frame.0, 0, UNIV_PAGE_SIZE)
+        // Write the space id immediately so that crash recovery can map the
+        // file to its space before the buffer pool writes anything.
+        let mut page = vec![0u8; UNIV_PAGE_SIZE];
         {
-            let error_message = format!(
-                "Failed to write initial page for single-table space: {}. Error: {}",
-                path, e
+            let frame: &mut [u8; UNIV_PAGE_SIZE] =
+                page.as_mut_slice().try_into().expect("page sized");
+            Fsp::init_fields(frame, space_id, flags);
+            mach_write_to_4(
+                &mut frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
+                space_id,
             );
-            error!(error_message);
-            return Err(DbErr::Fail(error_message));
+            buf_flush_init_for_writing(frame, 0, true);
         }
+        let result = async {
+            file.set_len((size * UNIV_PAGE_SIZE) as u64).await?;
+            file.write_all_at(page, 0).await?;
+            file.fsync().await
+        }
+        .await;
 
-        // Create a new single-table space with the specified name, ID, and flags.
-        // This is a simplified version of space_create for single-table spaces.
-        self.space_create(&path, file_space_id, flags, FilType::FilTablespace);
+        if let Err(e) = result {
+            error!("cannot initialize single-table space: {e}");
+            drop(file);
+            if let Err(e2) = self.backend.delete(path.clone().into()).await {
+                warn!("cannot remove {path}: {e2}");
+            }
+            return Err(DbErr::from(e));
+        }
+        drop(file);
 
-        // Create a new file node for the single-table space.
-        self.node_create(&path, size, file_space_id, false);
-
-        Ok(())
+        if !self.space_create(&path, space_id, flags, FilType::FilTablespace) {
+            return Err(DbErr::Error);
+        }
+        let created = self.node_create(&path, size, space_id, false);
+        ut_a!(created);
+        Ok(space_id)
     }
 
-    /// Assigns a new unique space ID for a tablespace.
+    /// Assign a new, unused space id.
     ///
-    /// This method generates a new unique space ID by incrementing the maximum
-    /// assigned ID tracked by the file system. This ensures that each tablespace
-    /// has a unique identifier within the database.
-    ///
-    /// # Returns
-    ///
-    /// * `SpaceId` - A new unique space ID for a tablespace.
-    ///
-    pub fn assign_new_space_id(&mut self) -> SpaceId {
-        // Assign a new space ID by incrementing the maximum assigned ID.
-        // This is used to ensure that each tablespace has a unique ID.
-        self.max_assigned_id += 1;
-        self.max_assigned_id as SpaceId
+    /// ref: fil/fil0fil.c `fil_assign_new_space_id`.
+    pub fn assign_new_space_id(&self) -> SpaceId {
+        let mut st = lock(&self.state);
+        loop {
+            st.max_assigned_id += 1;
+            if !st.spaces.contains_key(&st.max_assigned_id) {
+                return st.max_assigned_id;
+            }
+        }
     }
 
-    /// Generates a filename for an IBD (InnoDB Data) file.
-    ///
-    /// This method creates a full path for an IBD file by combining the data home
-    /// directory from the server configuration with the provided file name and
-    /// adding the .ibd extension. IBD files are used for single-table tablespaces.
-    ///
-    /// # Arguments
-    ///
-    /// * `file_name` - The base name of the file (typically the table name).
-    ///
-    /// # Returns
-    ///
-    /// * `String` - The full path to the IBD file.
-    ///
+    /// `<data_home><file_name>.ibd`.
     pub fn make_ibd_filename(&self, file_name: &str) -> String {
-        // Generate a filename for an IBD file based on the space ID and file number.
-        // This is typically used for single-table spaces.
         format!("{}{}.ibd", self.srv_config.data_home, file_name)
     }
 
-    /// Look up the space size in pages, lazily opening the single-table
-    /// file to populate `size_in_pages` if needed.
-    /// Look up the space size in pages, lazily opening the single-table
-    /// file to populate `size_in_pages` if needed
-    pub fn space_get_size(&mut self, space_id: SpaceId) -> usize {
-        // 1) find the space container
-        let Some(space_arc) = self.space_get_by_id(space_id) else {
-            return 0;
-        };
-
-        // Take a write guard because we may update size_in_pages.
-        let mut space_guard = space_arc.write().unwrap();
-        let space_container: &mut FilSpaceContainer = &mut space_guard;
-
-        // Borrow the FilSpace payload
-        let mut space = space_container.fil_space.borrow_mut();
-
-        // 2) Lazy open for single-table tablespaces if size not known yet
-        if space.size_in_pages == 0
-            && matches!(space.fil_type, FilType::FilTablespace)
-        {
-            // Not SYS and exactly one file node
-            ut_ad!(space_id != SYS_TABLESPACE as u32);
-            ut_ad!(space.chain.iter().count() == 1);
-
-            // --- Get an Rc<RefCell<FilNode>> without keeping the cursor alive ---
-            let fil_node_rc = {
-                let cur = space.chain.front(); // Cursor<...>
-                let Some(node_container) = cur.get() else {
-                    return 0; // no node in chain (shouldn't happen for single-table)
-                };
-                node_container.fil_node.clone() // clone the Rc
-            }; // cursor dropped here → borrow on chain ends
-
-            // Prepare for I/O (opens if closed; bumps pending)
-            {
-                let mut node = fil_node_rc.borrow_mut();
-                self.node_prepare_for_io(&mut node, &mut space);
-            }
-
-            // Recompute total size from the chain
-            let total_pages: usize = space
-                .chain
-                .iter()
-                .map(|nc| nc.fil_node.borrow().get_size_in_pages())
-                .sum();
-            space.size_in_pages = total_pages;
-
-            // Complete the synthetic SyncRead I/O (just decrement pending)
-            {
-                let mut node = fil_node_rc.borrow_mut();
-                self.node_complete_io_read(&mut node);
-            }
-        }
-
-        space.size_in_pages
-    }
-    /// (We split this because `space_get_size()` uses a read path.)
-    fn node_complete_io_read(&mut self, node: &mut FilNode) {
-        node.n_pending_decr();
-    }
-
-    /// Complete one I/O on a node.
-    /// - Always decrements the node's pending IO.
-    /// - If it's a **sync write**, bump modification counters and
-    ///   add the owning space to `unflushed_space_list` (once).
-    pub fn node_complete_io(
-        &mut self,
-        node: &mut FilNode,
-        space_container: &Arc<RwLock<FilSpaceContainer>>,
-        io_request: IORequest,
-    ) {
-        // mirror C++: ut_a(node->m_n_pending > 0)
-        ut_ad!(node.n_pending() > 0);
-        node.n_pending_decr();
-
-        // Only SyncWrite triggers unflushed-space bookkeeping.
-        let is_sync_write = io_request.is_sync() && !io_request.is_read();
-        if is_sync_write {
-            // global + per-node modification counters
-            self.modification_counter =
-                self.modification_counter.wrapping_add(1);
-
-            node.set_modification_counter(self.modification_counter);
-
-            // add space to the unflushed list if not present
-            // (we must take a write lock to flip the flag and to get a stable &mut for UnsafeRef)
-            let mut guard = space_container.write().unwrap();
-            if !guard.is_in_unflushed_spaces {
-                guard.is_in_unflushed_spaces = true;
-
-                // SAFETY: FilSpaceContainer is owned by an Arc and lives long-term;
-                // intrusive list stores a raw pointer. Convert the &mut to UnsafeRef.
-                let ptr: *mut FilSpaceContainer = &mut *guard;
-                unsafe {
-                    self.unflushed_space_list
-                        .push_front(UnsafeRef::from_raw(ptr));
-                }
-            }
-            // `guard` drops here
-        }
-    }
-
-    /// Extend the file space to the desired size in pages.
+    /// Extend the last file of `space_id` so that the space has
+    /// `size_after_extend` pages. Returns false on error.
     ///
-    /// # Arguments
-    ///
-    /// * `actual_size` - The actual size of the file space in pages
-    /// * `space_id` - Tablespace for which the size has to be extended
-    /// * `size_after_extend` - The expected new page size
-    ///
-    /// # Returns
-    ///
-    /// * `Boolean` - If the size was extended successfully
-    ///
-    pub fn extend_space_to_desired_size(
-        &mut self,
-        actual_size: usize,
+    /// ref: fil/fil0fil.c `fil_extend_space_to_desired_size`.
+    pub async fn extend_space_to_desired_size(
+        &self,
+        _actual_size: usize,
         space_id: SpaceId,
         size_after_extend: usize,
     ) -> bool {
-        let space = self.space_get_by_id(space_id);
-        // Extend at most 64 pages at a time
-        if let Some(space) = space {
-            let fil_space = space.write().unwrap().fil_space.clone();
-
-            if fil_space.borrow().size_in_pages >= size_after_extend {
+        let Some(space) = self.space_get_by_id(space_id) else {
+            return false;
+        };
+        let last = {
+            let nodes = space.nodes();
+            if nodes.size_in_pages >= size_after_extend {
                 return true;
             }
-
-            let page_size = UNIV_PAGE_SIZE;
-            let mut fil_space_mut = fil_space.borrow_mut();
-            let mut start_page = fil_space_mut.size_in_pages;
-            let buf_size =
-                cmp::min(64, size_after_extend - start_page) * page_size;
-            let last_fil_node_container =
-                some_or_panic!(fil_space_mut.chain.back().get());
-            let fil_node = last_fil_node_container.fil_node.clone();
-            let mut fil_node_mut = fil_node.borrow_mut();
-            self.node_prepare_for_io(
-                fil_node_mut.deref_mut(),
-                fil_space_mut.deref_mut(),
-            );
-
-            while start_page < size_after_extend {
-                let n_pages = cmp::min(
-                    buf_size / page_size,
-                    size_after_extend - start_page,
-                );
-                fil_node_mut.size_in_pages += n_pages;
-                fil_space_mut.size_in_pages += n_pages;
-
-                let os_file = some_or_panic!(&mut fil_node_mut.f_handle);
-
-                // Set the size of the file to the specified size in pages.
-                // This expands the file to the required size, and fills it with zeros in the new space.
-                let result = os_file_set_size(
-                    os_file,
-                    (size_after_extend * UNIV_PAGE_SIZE) as u64,
-                );
-                match result {
-                    Ok(_) => {}
-                    Err(e) => {
-                        error!(
-                            "Failed to set size for file: {}. Error: {}",
-                            fil_node_mut.name, e
-                        );
-                        return false;
-                    }
-                }
-                start_page += n_pages;
+            match nodes.nodes.len().checked_sub(1) {
+                Some(last) => last,
+                None => return false,
             }
-            return true;
+        };
+        let file = match self.node_file(&space, last).await {
+            Ok(f) => f,
+            Err(e) => {
+                error!("extend: {e}");
+                return false;
+            }
+        };
+        // Compute the new node size under the lock, extend without it, then
+        // publish the size. Concurrent extenders of one space are serialized
+        // by the caller (fsp holds the space header X-latched).
+        let node_pages = {
+            let nodes = space.nodes();
+            if nodes.size_in_pages >= size_after_extend {
+                return true;
+            }
+            nodes.nodes[last].size_in_pages
+                + (size_after_extend - nodes.size_in_pages)
+        };
+        if let Err(e) =
+            file.set_len((node_pages * UNIV_PAGE_SIZE) as u64).await
+        {
+            error!("extend: {e}");
+            return false;
         }
-        false
+        let mut nodes = space.nodes();
+        if nodes.size_in_pages < size_after_extend {
+            nodes.nodes[last].size_in_pages = node_pages;
+            nodes.size_in_pages = size_after_extend;
+        }
+        true
+    }
+}
+
+/// First id reserved for redo log spaces; data space ids stay below it.
+/// ref: include/fil0fil.h `SRV_LOG_SPACE_FIRST_ID`.
+pub const SRV_LOG_SPACE_FIRST_ID: SpaceId = 0xFFFF_FFF0;
+
+#[cfg(test)]
+mod send_sync {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn fil_is_send_and_sync() {
+        assert_send_sync::<super::Fil>();
+        assert_send_sync::<super::FilSpace>();
     }
 }

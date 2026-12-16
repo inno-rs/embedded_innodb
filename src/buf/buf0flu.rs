@@ -9,28 +9,20 @@ use tracing::error;
 use crate::{
     buf::{
         buf0buf::BufPoolInner,
+        buf0checksum::buf_flush_init_for_writing,
         buf0dblwr::DoubleWriteBuffer,
         buf0flu::BufFlushType::{BufFlushList, BufFlushLru, BufFlushNTypes},
         buf0lru::BufLRU,
         buf0types::{
-            BUF_NO_CHECKSUM_MAGIC, BufBlock, BufIoFix, BufPage, BufPageState,
-            FlushListAdapter,
+            BufBlock, BufIoFix, BufPage, BufPageState, FlushListAdapter,
         },
     },
-    fil::{
-        fil0fil::Fil,
-        fil0types::{
-            FIL_PAGE_END_LSN_CHKSUM_RANGE, FIL_PAGE_LSN_RANGE,
-            FIL_PAGE_SPACE_OR_CHKSUM_RANGE,
-        },
-    },
+    fil::fil0fil::Fil,
     fsp::fsp0types::SYS_TABLESPACE,
-    innodb::innodb0types::{
-        Lsn, PageFrame, PageId, RawPage, SpaceId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{Lsn, PageFrame, PageId, SpaceId, UNIV_PAGE_SIZE},
     log::log0log::{Log, LogWaitMode},
     os::os0file::IORequest,
-    page::page0page::Page,
+    os::os0io::legacy_block_on,
     some_or_panic,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::{ut_a, ut_ad},
@@ -56,7 +48,7 @@ pub struct BufFlush {
     /// List of buffer blocks to flush.
     flush_list: LinkedList<FlushListAdapter>,
     /// File interface for I/O operations.
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
     /// Redo Log
     redo_log: Arc<Mutex<Log>>,
 
@@ -97,7 +89,7 @@ impl BufFlush {
     /// A BufFlush with an empty flush list and no in-flight batches
     pub fn new(
         dblwr: Arc<Mutex<DoubleWriteBuffer>>,
-        fil: Arc<Mutex<Fil>>,
+        fil: Arc<Fil>,
         redo_log: Arc<Mutex<Log>>,
     ) -> Self {
         Self {
@@ -357,10 +349,10 @@ impl BufFlush {
 
         match buf_page_ref.get_state() {
             BufPageState::BufBlockFilePage => {
-                let mut page_frame = RawPage::new();
+                let newest = buf_page_ref.get_newest_modification();
                 BufFlush::init_for_writing(
-                    &mut page_frame.as_page_frame(),
-                    buf_page_ref.get_newest_modification(),
+                    &mut buf_block.get_page_frame(),
+                    newest,
                 );
             }
             _rest_of_the_types => {
@@ -386,22 +378,7 @@ impl BufFlush {
     /// * `new_lsn` - The newest log sequence number (LSN) for this block
     ///
     pub fn init_for_writing(page_frame: &mut PageFrame, new_lsn: Lsn) {
-        // Write the newest modification LSN to the page header and trailer.
-        page_frame.0[FIL_PAGE_LSN_RANGE]
-            .copy_from_slice(&new_lsn.to_le_bytes());
-        page_frame.0[FIL_PAGE_END_LSN_CHKSUM_RANGE]
-            .copy_from_slice(&new_lsn.to_le_bytes());
-
-        // Store the new formula checksum.
-        let checksum = Page::page_data_calc_checksum(page_frame);
-        page_frame.0[FIL_PAGE_SPACE_OR_CHKSUM_RANGE]
-            .copy_from_slice(&checksum.to_le_bytes());
-
-        // We overwrite the first 4 bytes of the end lsn field to store the old formula checksum.
-        // Since it depends also on the field FIL_PAGE_SPACE_OR_CHKSUM,
-        // we need to write it after the checksum.
-        page_frame.0[FIL_PAGE_END_LSN_CHKSUM_RANGE]
-            .copy_from_slice(&BUF_NO_CHECKSUM_MAGIC.to_le_bytes());
+        buf_flush_init_for_writing(page_frame.0, new_lsn, true);
     }
 
     /// Posts a buffer block to the double write buffer.
@@ -460,7 +437,7 @@ impl BufFlush {
             return;
         }
 
-        let mut fil = self.fil.lock().unwrap();
+        let fil = &self.fil;
 
         dblwr.get_modified_blocks().iter().for_each(|block| {
             let space_id = block.space_id;
@@ -471,26 +448,31 @@ impl BufFlush {
                 "Failed to get raw block from double write buffer"
             );
 
-            fil.io(
-                IORequest::AsyncWrite,
-                false,
-                TRX_SYS_SPACE as SpaceId,
-                page_no,
-                0,
-                PageFrame::new(
-                    raw_page
-                        .as_mut()
-                        .try_into()
-                        .expect("should be able to convert to PageFrame"),
-                )
-                .0,
-                UNIV_PAGE_SIZE,
+            legacy_block_on(
+                fil.io(
+                    IORequest::AsyncWrite,
+                    false,
+                    TRX_SYS_SPACE as SpaceId,
+                    page_no,
+                    0,
+                    PageFrame::new(
+                        raw_page
+                            .as_mut()
+                            .try_into()
+                            .expect("should be able to convert to PageFrame"),
+                    )
+                    .0,
+                    UNIV_PAGE_SIZE,
+                ),
             )
             .expect("should not fail to write to file");
         });
 
         // Flush the double write buffer to the file system.
-        fil.flush(SYS_TABLESPACE as SpaceId);
+        if let Err(err) = legacy_block_on(fil.flush(SYS_TABLESPACE as SpaceId))
+        {
+            tracing::error!("failed to fsync the system tablespace: {err}");
+        }
         dblwr.set_empty();
 
         // Now we can start writing the pages to their corresponding data files.
@@ -580,7 +562,7 @@ impl BufFlush {
         };
 
         // Clamp to the actual space size
-        let space_pages = { self.fil.lock().unwrap().space_get_size(space) };
+        let space_pages = { legacy_block_on(self.fil.space_get_size(space)) };
         if (high as usize) > space_pages {
             high = space_pages as u32;
         }
@@ -637,7 +619,7 @@ impl BufFlush {
 
         // Ask FIL if this space is gone (or being deleted)
         let truncated = {
-            let fil = self.fil.lock().unwrap();
+            let fil = &self.fil;
             fil.tablespace_deleted_or_being_deleted(pid.space_id, -1)
         };
         if !truncated {

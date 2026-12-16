@@ -1,4 +1,4 @@
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 
 use tracing::error;
 
@@ -18,6 +18,7 @@ use crate::{
     },
     mach::mach0data::{mach_write_to_4, mach_write_to_8},
     os::os0file::IORequest,
+    os::os0io::legacy_block_on,
     srv::srv0srv::Config,
     ut::{ut0dbg::ut_ad, ut0math::ut_align_down, ut0rnd::ut_fold_string},
 };
@@ -38,7 +39,7 @@ pub enum LogWaitMode {
 pub struct Log {
     config: Arc<Config>,
     /// Reference to fil.
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
     /// True when the log is flushed.
     flushed: bool,
     /// Condition variable to signal when the log is flushed.
@@ -88,7 +89,7 @@ pub struct LogWriteResult {
 impl Log {
     pub fn new(
         buffer_size: usize,
-        fil: Arc<Mutex<Fil>>,
+        fil: Arc<Fil>,
         config: Arc<Config>,
     ) -> Self {
         ut_ad!(buffer_size != 0 && buffer_size % IB_FILE_BLOCK_SIZE == 0);
@@ -638,8 +639,8 @@ impl Log {
 
         self.n_log_ios += 1;
 
-        let mut fil = self.fil.lock().unwrap();
-        let io_result = fil.io(
+        let fil = &self.fil;
+        let io_result = legacy_block_on(fil.io(
             IORequest::AsyncLogWrite,
             false,
             LOG_SPACE_FIRST_ID as SpaceId,
@@ -647,7 +648,7 @@ impl Log {
             0,
             self.buf.as_mut_slice(),
             len,
-        );
+        ));
 
         match io_result {
             Ok(r) => {}
@@ -880,8 +881,8 @@ impl Log {
 
         // Checkpoint information is written to the first log file only.
         let write_result = {
-            let mut fil_guard = self.fil.lock().unwrap();
-            fil_guard.io(
+            let fil_guard = &self.fil;
+            legacy_block_on(fil_guard.io(
                 IORequest::AsyncLogWrite,
                 false,
                 self.group.space_id,
@@ -889,7 +890,7 @@ impl Log {
                 write_offset % UNIV_PAGE_SIZE,
                 &mut self.group.checkpoint_buf.0,
                 IB_FILE_BLOCK_SIZE,
-            )
+            ))
         };
 
         ut_ad!(write_result.is_ok());

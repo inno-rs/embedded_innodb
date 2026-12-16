@@ -1,7 +1,4 @@
-use std::{
-    ops::DerefMut,
-    sync::{Arc, Mutex},
-};
+use std::{ops::DerefMut, sync::Arc};
 
 use crate::{
     buf::buf0types::BufBlock,
@@ -9,6 +6,7 @@ use crate::{
     innodb::innodb0types::{PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0mtr::Mtr,
     os::os0file::IORequest,
+    os::os0io::legacy_block_on,
     some_or_panic,
     trx::trx0sys::TRX_SYS_SPACE,
     ut::ut0dbg::{ut_a, ut_ad},
@@ -41,7 +39,7 @@ pub struct DoubleWriteBuffer {
     /// Page no corresponding to the location in the SysTableSpace file.
     page_no: usize,
     /// Fil
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
 }
 
 /// Represents a page in the double write buffer.
@@ -105,7 +103,7 @@ impl DoubleWriteBuffer {
     /// Panics if the provided block is not properly aligned to page boundaries
     pub fn new(
         writer_buffer: Box<WriteBuffer>,
-        fil: Arc<Mutex<Fil>>,
+        fil: Arc<Fil>,
         size: usize,
     ) -> Self {
         let ptr = writer_buffer.as_ref() as *const WriteBuffer as *const u8;
@@ -262,12 +260,12 @@ impl DoubleWriteBuffer {
 
         let mtr = Mtr::new();
         let result = {
-            let mut fil = self.fil.lock().unwrap();
+            let fil = &self.fil;
 
             let length = UNIV_PAGE_SIZE * self.first_free;
             let buf = &mut (self.write_buffer.0.as_mut_slice()[..length]);
 
-            fil.io(
+            legacy_block_on(fil.io(
                 IORequest::SyncWrite,
                 false,
                 TRX_SYS_SPACE as SpaceId,
@@ -275,7 +273,7 @@ impl DoubleWriteBuffer {
                 0,
                 buf,
                 length,
-            )
+            ))
         };
 
         match result {

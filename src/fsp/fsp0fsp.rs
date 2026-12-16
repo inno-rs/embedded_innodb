@@ -42,7 +42,7 @@
 use std::{
     ops::Range,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -80,6 +80,7 @@ use crate::{
         mtr0mtr::Mtr,
         mtr0types::{FixMode, MemoSlot, MlogType},
     },
+    os::os0io::legacy_block_on,
     page::page0page::Page,
     some_or_panic,
     sync::sync0rw::ReadWriteLatch,
@@ -185,7 +186,7 @@ pub struct Fsp {
     /// The buffer pool used for managing page buffers.
     buf_pool: Arc<BufPool>,
     /// Reference to fil.
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
     /// The page number of the next page to allocate.
     page_no: AtomicU32,
 }
@@ -194,7 +195,7 @@ impl Fsp {
     /// Creates a new file space manager instance.
     ///
     /// Returns an empty `Fsp` struct that can be used to manage tablespace operations.
-    pub fn new(buf_pool: Arc<BufPool>, fil: Arc<Mutex<Fil>>) -> Fsp {
+    pub fn new(buf_pool: Arc<BufPool>, fil: Arc<Fil>) -> Fsp {
         Fsp { buf_pool, fil, page_no: AtomicU32::new(1) }
     }
 
@@ -469,11 +470,11 @@ impl Fsp {
             return 0;
         }
 
-        let ret = self.fil.lock().unwrap().extend_space_to_desired_size(
+        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
             fsp_size as usize,
             space_id,
             (fsp_size + size_increase) as usize,
-        );
+        ));
 
         if ret {
             // Update the file space header with the new size
@@ -512,11 +513,11 @@ impl Fsp {
         let size = fsp_header.fsp_get_fsp_size();
         ut_a!(page_no >= size);
 
-        let ret = self.fil.lock().unwrap().extend_space_to_desired_size(
+        let ret = legacy_block_on(self.fil.extend_space_to_desired_size(
             page_no as usize,
             space_id,
             page_no as usize + 1,
-        );
+        ));
 
         if ret {
             true
@@ -616,7 +617,7 @@ impl Fsp {
         mtr: &mut Mtr,
     ) -> PageNo {
         // let fil_space = {
-        //     let fil = self.fil.lock().unwrap();
+        //     let fil = &self.fil;
         //     some_or_panic!(fil.space_get_by_id(space_id))
         // };
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use rstest::{fixture, rstest};
 
@@ -13,14 +13,11 @@ mod tests {
                 LOG_BLOCK_HDR_SIZE, LOG_BLOCK_TRL_SIZE, LOG_START_LSN,
             },
         },
-        os::{os0io::OsIo, os0runtime::create_runtime},
     };
 
     #[fixture]
     fn log() -> Log {
-        let runtime = create_runtime(1);
-        let os_io = Arc::new(Mutex::new(OsIo::new(runtime.clone())));
-        let fil = Arc::new(Mutex::new(Fil::new(100, os_io.clone(), runtime)));
+        let fil = Arc::new(Fil::new(100));
 
         Log::new(UNIV_PAGE_SIZE * 10, fil, Default::default())
     }

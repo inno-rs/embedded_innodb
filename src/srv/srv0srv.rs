@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use derive_builder::Builder;
 
@@ -42,7 +42,7 @@ pub struct Innodb {
     /// Immutable reference to config.
     config: Arc<Config>,
     /// Reference to fil.
-    fil: Arc<Mutex<Fil>>,
+    fil: Arc<Fil>,
 }
 
 impl Innodb {
@@ -55,7 +55,7 @@ impl Innodb {
 
             let log_file_name = "ib_logfile0".to_string();
 
-            let mut fil = self.fil.lock().unwrap();
+            let fil = &self.fil;
             let ret = fil.space_create(
                 &log_file_name,
                 LOG_SPACE_FIRST_ID as SpaceId,

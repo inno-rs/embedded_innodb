@@ -1,5 +1,6 @@
 pub(crate) mod buf0buf;
 mod buf0buf_tests;
+pub(crate) mod buf0checksum;
 pub(crate) mod buf0dblwr;
 mod buf0dblwr_tests;
 pub(crate) mod buf0flu;

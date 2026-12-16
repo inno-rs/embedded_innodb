@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]
 #![deny(warnings)]
+#![deny(clippy::await_holding_lock, clippy::await_holding_refcell_ref)]
 
 pub mod api;
 pub mod btr;

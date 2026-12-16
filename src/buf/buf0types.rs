@@ -23,9 +23,6 @@ use crate::{
     ut::{ut0dbg::ut_ad, ut0math::ut_align_down},
 };
 
-/// Magic number used to identify buffer pool pages that do not have a checksum.
-pub const BUF_NO_CHECKSUM_MAGIC: usize = 0xDEADBEEF;
-
 /// The frame is a pointer to a memory location where the block's data is stored.
 /// It points to the actual page content in memory.
 pub type Frame = *mut u8;
