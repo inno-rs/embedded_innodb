@@ -164,8 +164,9 @@ pub fn create_raw_page() -> OwningPage {
     let mem = unsafe { alloc_zeroed(layout) };
 
     // 2) BufBlock inside Arc
-    let buf_block =
-        Arc::new(RwLock::new(BufBlock::new(BufPage::dummy(), mem)));
+    let buf_block = Arc::new(RwLock::new(
+        unsafe { BufBlock::new(BufPage::dummy(), mem) }, /* SAFETY: test frame allocated above, freed after the block */
+    ));
 
     // 3) set back-pointer on the *BufBlock’s* BufPage
     {
@@ -571,14 +572,12 @@ pub fn create_blocks_in_buf_pool(
 
         if let Some(frame_address) = prev_frame_address {
             let current_address =
-                buf_block.as_ref().unwrap().read().unwrap().get_frame()
-                    as usize;
+                buf_block.as_ref().unwrap().read().unwrap().frame_addr();
             ut_ad!(current_address == frame_address + UNIV_PAGE_SIZE);
         }
 
         prev_frame_address
-            .replace(buf_block.as_ref().unwrap().read().unwrap().get_frame()
-                as usize);
+            .replace(buf_block.as_ref().unwrap().read().unwrap().frame_addr());
 
         ut_ad!(
             buf_block.is_some(),

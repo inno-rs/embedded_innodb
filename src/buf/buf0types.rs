@@ -14,11 +14,9 @@ use tracing::info;
 
 use crate::{
     buf::{buf0flu::BufFlushType, buf0types::BufIoFix::BufIoNone},
-    innodb::innodb0types::{
-        Lsn, PageFrame, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0mtr::Mtr,
-    page::page0page::Page,
+    page::page0types::Page,
     sync::sync0rw::ReadWriteLatch,
     ut::{ut0dbg::ut_ad, ut0math::ut_align_down},
 };
@@ -26,6 +24,28 @@ use crate::{
 /// The frame is a pointer to a memory location where the block's data is stored.
 /// It points to the actual page content in memory.
 pub type Frame = *mut u8;
+
+/// A 16 KiB page frame aligned like the pool's frames.
+#[repr(C, align(16384))]
+pub struct AlignedFrame(pub [u8; UNIV_PAGE_SIZE]);
+
+/// Where a block's page bytes live.
+enum FrameMem {
+    /// A frame inside a pool chunk.
+    ///
+    /// Bridge invariant B1 (TODO(bufpool-pr2..5)): the pointer addresses
+    /// `UNIV_PAGE_SIZE` bytes of the `BufChunk` allocation; the chunk is
+    /// owned by the pool and freed when the pool is dropped, so a block must
+    /// not be used after its pool is gone (pre-existing rule of the old
+    /// pool; P5 replaces `BufBlock` with guards that borrow the pool). The
+    /// frame is never accessed except through
+    /// [`BufBlock::bytes`] / [`BufBlock::bytes_mut`], so Rust's borrow rules
+    /// on the block (enforced by the `RwLock<BufBlock>` around it) are the
+    /// aliasing rules of the frame.
+    Pool(Frame),
+    /// A frame owned by the block itself.
+    Owned(Box<AlignedFrame>),
+}
 
 /// Modes for buffer pool page retrieval operations.
 /// These constants define different strategies for retrieving pages from the buffer pool.
@@ -561,8 +581,8 @@ pub struct BufBlock {
     modify_clock: AtomicUsize,
     /// Metadata about the page stored in this buffer block
     buf_page: BufPage,
-    /// Pointer to the actual page data in memory
-    frame: Frame,
+    /// The page data in memory.
+    frame: FrameMem,
     /// Lock for concurrency control when accessing this buffer block
     rw_lock: Arc<ParkingLotRwLock<()>>,
 }
@@ -576,7 +596,15 @@ impl BufBlock {
     ///
     /// # Returns
     /// A new BufBlock instance
-    pub fn new(buf_page: BufPage, frame: Frame) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `frame` must address `UNIV_PAGE_SIZE` bytes, aligned to
+    /// `UNIV_PAGE_SIZE`, that stay allocated for as long as the block is
+    /// used and are accessed only through this block (invariant B1 on
+    /// `FrameMem::Pool`). Use [`BufBlock::new_owned`] when no pool memory is
+    /// involved.
+    pub unsafe fn new(buf_page: BufPage, frame: Frame) -> Self {
         ut_ad!(
             ut_align_down(frame as usize, UNIV_PAGE_SIZE) == frame as usize
         );
@@ -584,7 +612,20 @@ impl BufBlock {
         BufBlock {
             modify_clock: AtomicUsize::new(0),
             buf_page,
-            frame,
+            frame: FrameMem::Pool(frame),
+            rw_lock: Arc::new(Default::default()),
+        }
+    }
+
+    /// Creates a block that owns its own zeroed, `UNIV_PAGE_SIZE`-aligned
+    /// frame. Used by tests and scratch pages; no raw memory is involved.
+    pub fn new_owned(buf_page: BufPage) -> Self {
+        BufBlock {
+            modify_clock: AtomicUsize::new(0),
+            buf_page,
+            frame: FrameMem::Owned(Box::new(AlignedFrame(
+                [0; UNIV_PAGE_SIZE],
+            ))),
             rw_lock: Arc::new(Default::default()),
         }
     }
@@ -619,16 +660,68 @@ impl BufBlock {
         unsafe { self.rw_lock.raw().lock_shared() };
     }
 
-    /// Gets the frame pointer for this buffer block.
-    ///
-    /// # Returns
-    /// A pointer to the memory location where the page data is stored
-    pub fn get_frame(&self) -> Frame {
-        self.frame
+    /// Address of the frame, for identity and layout checks only (never
+    /// dereferenced).
+    pub fn frame_addr(&self) -> usize {
+        match &self.frame {
+            FrameMem::Pool(p) => *p as usize,
+            FrameMem::Owned(b) => b.0.as_ptr() as usize,
+        }
     }
 
-    pub fn get_frame_mut(&mut self) -> &mut Frame {
-        &mut self.frame
+    /// The page bytes, read-only.
+    ///
+    /// TODO(bufpool-pr2..5): temporary bridge between the old pool and the
+    /// `Page<B>` views; removed with `BufBlock` in P5.
+    pub fn bytes(&self) -> &[u8] {
+        match &self.frame {
+            FrameMem::Owned(b) => &b.0[..],
+            // SAFETY: bridge invariant B1 (see `FrameMem::Pool`): the frame
+            // is `UNIV_PAGE_SIZE` live bytes owned by the pool's chunk, and
+            // it is only reached through this `BufBlock`, so a `&self`
+            // borrow of the block excludes every `&mut` to the frame.
+            FrameMem::Pool(p) => unsafe {
+                std::slice::from_raw_parts(*p, UNIV_PAGE_SIZE)
+            },
+        }
+    }
+
+    /// The page bytes, mutable. Requires `&mut self`, i.e. the
+    /// `RwLock<BufBlock>` write guard, so it can never alias.
+    ///
+    /// TODO(bufpool-pr2..5): temporary bridge, see [`BufBlock::bytes`].
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        match &mut self.frame {
+            FrameMem::Owned(b) => &mut b.0[..],
+            // SAFETY: bridge invariant B1; `&mut self` is unique, so this
+            // is the only reference to the frame while it lives.
+            FrameMem::Pool(p) => unsafe {
+                std::slice::from_raw_parts_mut(*p, UNIV_PAGE_SIZE)
+            },
+        }
+    }
+
+    /// Legacy raw-pointer page handle for the index-page code that has not
+    /// been migrated to the views yet.
+    ///
+    /// TODO(page-views 1b): removed together with `page0page::Page { ptr }`.
+    pub fn get_page(&self) -> crate::page::page0page::Page {
+        match &self.frame {
+            FrameMem::Pool(p) => crate::page::page0page::Page::new(*p),
+            FrameMem::Owned(_) => {
+                panic!("legacy Page handles need a pool frame")
+            }
+        }
+    }
+
+    /// A read-only `Page` view of the frame.
+    pub fn page(&self) -> Page<&[u8]> {
+        Page::new_checked(self.bytes()).expect("frames are UNIV_PAGE_SIZE")
+    }
+
+    /// A mutable `Page` view of the frame.
+    pub fn page_mut(&mut self) -> Page<&mut [u8]> {
+        Page::new_checked(self.bytes_mut()).expect("frames are UNIV_PAGE_SIZE")
     }
 
     /// Gets the current state of the buffer page.
@@ -696,31 +789,6 @@ impl BufBlock {
         self.modify_clock.load(Ordering::Relaxed)
     }
 
-    /// Gets a Page object that provides methods for accessing the page data.
-    ///
-    /// # Returns
-    /// A Page object initialized with this buffer block's frame
-    pub fn get_page(&self) -> Page {
-        Page::new(self.frame)
-    }
-
-    /// Gets a PageFrame object that provides low-level access to the page data.
-    ///
-    /// This method creates a PageFrame wrapper around the raw memory buffer of the page.
-    /// It allows for direct manipulation of the page's memory layout.
-    ///
-    /// # Returns
-    /// A PageFrame object that provides access to the raw page data
-    ///
-    /// # Safety
-    /// This method uses unsafe code to create a mutable reference to the page's memory.
-    /// The caller must ensure that no other references to this memory exist while the
-    /// PageFrame is in use.
-    pub fn get_page_frame(&self) -> PageFrame<'_> {
-        unsafe {
-            PageFrame::new(&mut *(self.frame as *mut [u8; UNIV_PAGE_SIZE]))
-        }
-    }
     /// Grab the block’s write‐lock, then decrement its buf_fix_count.
     pub fn fix_dec(&mut self) {
         // Mutate the inner BufPage’s fix count

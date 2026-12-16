@@ -839,8 +839,8 @@ impl Page {
         buf: &BufBlock,
         mtr: Option<&mut Mtr>,
     ) -> Page {
-        let ptr = buf.get_frame();
-        let page = Page::new(ptr);
+        let page = buf.get_page();
+        let ptr = page.ptr;
 
         ut_ad!(
             page.ptr as usize % UNIV_PAGE_SIZE == 0,

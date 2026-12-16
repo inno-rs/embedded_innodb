@@ -350,10 +350,7 @@ impl BufFlush {
         match buf_page_ref.get_state() {
             BufPageState::BufBlockFilePage => {
                 let newest = buf_page_ref.get_newest_modification();
-                BufFlush::init_for_writing(
-                    &mut buf_block.get_page_frame(),
-                    newest,
-                );
+                BufFlush::init_for_writing(buf_block.bytes_mut(), newest);
             }
             _rest_of_the_types => {
                 ut_panic!(
@@ -377,8 +374,10 @@ impl BufFlush {
     /// * `buf_block` - The buffer block to initialize
     /// * `new_lsn` - The newest log sequence number (LSN) for this block
     ///
-    pub fn init_for_writing(page_frame: &mut PageFrame, new_lsn: Lsn) {
-        buf_flush_init_for_writing(page_frame.0, new_lsn, true);
+    pub fn init_for_writing(page_frame: &mut [u8], new_lsn: Lsn) {
+        let page_frame: &mut [u8; UNIV_PAGE_SIZE] =
+            page_frame.try_into().expect("frames are UNIV_PAGE_SIZE");
+        buf_flush_init_for_writing(page_frame, new_lsn, true);
     }
 
     /// Posts a buffer block to the double write buffer.

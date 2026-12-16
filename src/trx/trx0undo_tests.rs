@@ -33,7 +33,7 @@ mod tests {
         fn new(page_no: u32) -> Self {
             let frame = get_raw_block();
             let buf_page = BufPage::dummy();
-            let buf_block = BufBlock::new(buf_page, frame);
+            let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
             let index = Index::new(PageId { space_id: 0, page_no });
             let mut page = Page::page_create(&index, &buf_block, None);
             page.page_set_fil_offset(page_no as usize);

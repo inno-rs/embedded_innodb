@@ -1,0 +1,374 @@
+//! Typed, bounds-checked views over page bytes.
+//!
+//! [`Page<B>`] replaces the old raw-pointer `Page { ptr }`. It wraps any byte
+//! buffer `B` (a `&[u8]`/`&mut [u8]` borrowed from a buffer-pool block, a
+//! `Vec<u8>` in tests, later a page guard) in the style of smoltcp packets:
+//!
+//! - read accessors live in `impl<B: AsRef<[u8]>>`;
+//! - writers live in `impl<B: AsRef<[u8]> + AsMut<[u8]>>`, so a view over a
+//!   shared borrow cannot write;
+//! - the constructor checks the length once and returns an error instead of
+//!   panicking.
+//!
+//! All multi-byte integers are big-endian (`mach_*`), as in 1.0.6
+//! (docs/compat/ON_DISK.md section 2). The FIL header and trailer accessors
+//! are here; higher layers (index pages, FSP, lists, records) build their own
+//! views on top. See docs/design/buffer-pool.md section 2.4.
+//!
+//! Raw setters are `pub(crate)`: until the logged-write PR (P4, `MtrPage`)
+//! they are the interim way to modify a page (`INTERIM(P4)`, design Q14).
+
+use std::ops::Range;
+
+use crate::{
+    fil::fil0types::{
+        FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_LSN,
+        FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID,
+        FIL_PAGE_SPACE_OR_CHKSUM, FIL_PAGE_TYPE,
+    },
+    innodb::innodb0types::{
+        DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
+    },
+    mach::mach0data::{
+        mach_read_from_1, mach_read_from_2, mach_read_from_4,
+        mach_read_from_8, mach_write_to_1, mach_write_to_2, mach_write_to_4,
+        mach_write_to_8,
+    },
+};
+
+/// Returns `off..off + len` if it lies inside a buffer of `buf_len` bytes,
+/// otherwise [`DbErr::Corruption`]. Never overflows.
+#[inline]
+pub fn checked_range(
+    buf_len: usize,
+    off: usize,
+    len: usize,
+) -> Result<Range<usize>, DbErr> {
+    match off.checked_add(len) {
+        Some(end) if end <= buf_len => Ok(off..end),
+        _ => Err(DbErr::Corruption),
+    }
+}
+
+/// Bounds-checked big-endian reads and writes on a byte slice. These are the
+/// building blocks of every view; an offset that does not fit is reported as
+/// [`DbErr::Corruption`] instead of panicking.
+pub mod be {
+    use super::checked_range;
+    use crate::{
+        innodb::innodb0types::DbErr,
+        mach::mach0data::{
+            mach_read_from_1, mach_read_from_2, mach_read_from_4,
+            mach_read_from_8, mach_write_to_1, mach_write_to_2,
+            mach_write_to_4, mach_write_to_8,
+        },
+    };
+
+    #[inline]
+    pub fn u8_at(b: &[u8], off: usize) -> Result<u8, DbErr> {
+        Ok(mach_read_from_1(&b[checked_range(b.len(), off, 1)?]))
+    }
+    #[inline]
+    pub fn u16_at(b: &[u8], off: usize) -> Result<u16, DbErr> {
+        Ok(mach_read_from_2(&b[checked_range(b.len(), off, 2)?]))
+    }
+    #[inline]
+    pub fn u32_at(b: &[u8], off: usize) -> Result<u32, DbErr> {
+        Ok(mach_read_from_4(&b[checked_range(b.len(), off, 4)?]))
+    }
+    #[inline]
+    pub fn u64_at(b: &[u8], off: usize) -> Result<u64, DbErr> {
+        Ok(mach_read_from_8(&b[checked_range(b.len(), off, 8)?]))
+    }
+    #[inline]
+    pub fn set_u8(b: &mut [u8], off: usize, v: u8) -> Result<(), DbErr> {
+        let r = checked_range(b.len(), off, 1)?;
+        mach_write_to_1(&mut b[r], v);
+        Ok(())
+    }
+    #[inline]
+    pub fn set_u16(b: &mut [u8], off: usize, v: u16) -> Result<(), DbErr> {
+        let r = checked_range(b.len(), off, 2)?;
+        mach_write_to_2(&mut b[r], v);
+        Ok(())
+    }
+    #[inline]
+    pub fn set_u32(b: &mut [u8], off: usize, v: u32) -> Result<(), DbErr> {
+        let r = checked_range(b.len(), off, 4)?;
+        mach_write_to_4(&mut b[r], v);
+        Ok(())
+    }
+    #[inline]
+    pub fn set_u64(b: &mut [u8], off: usize, v: u64) -> Result<(), DbErr> {
+        let r = checked_range(b.len(), off, 8)?;
+        mach_write_to_8(&mut b[r], v);
+        Ok(())
+    }
+}
+
+/// Offset of the trailer's low 32 bits of the page LSN.
+pub const FIL_PAGE_END_LSN_LOW: usize = UNIV_PAGE_SIZE - 4;
+
+/// Offset of the trailer's old-formula checksum.
+pub const FIL_PAGE_OLD_CHKSUM: usize =
+    UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM;
+
+/// A typed view over one `UNIV_PAGE_SIZE` page.
+///
+/// The length is checked once in [`Page::new_checked`]; after that every FIL
+/// header/trailer accessor reads a fixed, in-bounds offset.
+#[derive(Clone, Copy, Debug)]
+pub struct Page<B> {
+    buf: B,
+}
+
+impl<B: AsRef<[u8]>> Page<B> {
+    /// Wraps `buf`. Fails with [`DbErr::Corruption`] unless it is exactly
+    /// `UNIV_PAGE_SIZE` bytes.
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        if buf.as_ref().len() != UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(Page { buf })
+    }
+
+    /// Returns the wrapped buffer.
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+
+    /// The whole page.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buf.as_ref()
+    }
+
+    /// A shorter-lived read-only view of the same page.
+    #[inline]
+    pub fn as_ref_page(&self) -> Page<&[u8]> {
+        Page { buf: self.buf.as_ref() }
+    }
+
+    /// Bounds-checked big-endian read of 1 byte at `off`.
+    pub fn u8_at(&self, off: usize) -> Result<u8, DbErr> {
+        be::u8_at(self.as_bytes(), off)
+    }
+    /// Bounds-checked big-endian read of 2 bytes at `off`.
+    pub fn u16_at(&self, off: usize) -> Result<u16, DbErr> {
+        be::u16_at(self.as_bytes(), off)
+    }
+    /// Bounds-checked big-endian read of 4 bytes at `off`.
+    pub fn u32_at(&self, off: usize) -> Result<u32, DbErr> {
+        be::u32_at(self.as_bytes(), off)
+    }
+    /// Bounds-checked big-endian read of 8 bytes at `off`.
+    pub fn u64_at(&self, off: usize) -> Result<u64, DbErr> {
+        be::u64_at(self.as_bytes(), off)
+    }
+
+    /// Bounds-checked sub-slice `off..off + len`.
+    pub fn slice(&self, off: usize, len: usize) -> Result<&[u8], DbErr> {
+        let r = checked_range(UNIV_PAGE_SIZE, off, len)?;
+        Ok(&self.as_bytes()[r])
+    }
+
+    // ---- FIL header (ON_DISK.md section 2); offsets are constants, so
+    // these cannot fail once the length was checked.
+
+    #[inline]
+    fn fixed_u16(&self, off: usize) -> u16 {
+        mach_read_from_2(&self.as_bytes()[off..off + 2])
+    }
+    #[inline]
+    fn fixed_u32(&self, off: usize) -> u32 {
+        mach_read_from_4(&self.as_bytes()[off..off + 4])
+    }
+    #[inline]
+    fn fixed_u64(&self, off: usize) -> u64 {
+        mach_read_from_8(&self.as_bytes()[off..off + 8])
+    }
+
+    /// `FIL_PAGE_SPACE_OR_CHKSUM`: the new-formula checksum (bytes 0..4).
+    pub fn checksum(&self) -> u32 {
+        self.fixed_u32(FIL_PAGE_SPACE_OR_CHKSUM)
+    }
+    /// `FIL_PAGE_OFFSET`: the page number.
+    pub fn page_no(&self) -> PageNo {
+        self.fixed_u32(FIL_PAGE_OFFSET)
+    }
+    /// `FIL_PAGE_PREV`.
+    pub fn prev(&self) -> PageNo {
+        self.fixed_u32(FIL_PAGE_PREV)
+    }
+    /// `FIL_PAGE_NEXT`.
+    pub fn next(&self) -> PageNo {
+        self.fixed_u32(FIL_PAGE_NEXT)
+    }
+    /// `FIL_PAGE_LSN`: the 8-byte LSN of the newest modification.
+    pub fn lsn(&self) -> Lsn {
+        self.fixed_u64(FIL_PAGE_LSN)
+    }
+    /// `FIL_PAGE_TYPE`.
+    pub fn page_type(&self) -> u16 {
+        self.fixed_u16(FIL_PAGE_TYPE)
+    }
+    /// `FIL_PAGE_FILE_FLUSH_LSN` (only meaningful on page 0 of space 0).
+    pub fn flush_lsn(&self) -> Lsn {
+        self.fixed_u64(FIL_PAGE_FILE_FLUSH_LSN)
+    }
+    /// `FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`: the space id.
+    pub fn space_id(&self) -> SpaceId {
+        self.fixed_u32(FIL_PAGE_SPACE_ID)
+    }
+    /// The page id stored in the FIL header.
+    pub fn page_id(&self) -> PageId {
+        PageId { space_id: self.space_id(), page_no: self.page_no() }
+    }
+    /// Trailer: the old-formula checksum (`UNIV_PAGE_SIZE - 8`).
+    pub fn old_checksum(&self) -> u32 {
+        self.fixed_u32(FIL_PAGE_OLD_CHKSUM)
+    }
+    /// Trailer: the low 32 bits of the page LSN (`UNIV_PAGE_SIZE - 4`).
+    pub fn end_lsn_low(&self) -> u32 {
+        self.fixed_u32(FIL_PAGE_END_LSN_LOW)
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Page<B> {
+    /// The whole page, mutably.
+    // INTERIM(P4): raw page access; becomes MtrPage-only after P5.
+    #[inline]
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.buf.as_mut()
+    }
+
+    /// A shorter-lived mutable view of the same page.
+    #[inline]
+    pub(crate) fn as_mut_page(&mut self) -> Page<&mut [u8]> {
+        Page { buf: self.buf.as_mut() }
+    }
+
+    /// Bounds-checked mutable sub-slice `off..off + len`.
+    pub(crate) fn slice_mut(
+        &mut self,
+        off: usize,
+        len: usize,
+    ) -> Result<&mut [u8], DbErr> {
+        let r = checked_range(UNIV_PAGE_SIZE, off, len)?;
+        Ok(&mut self.as_bytes_mut()[r])
+    }
+
+    // ---- Raw (unlogged) setters. INTERIM(P4): these become the
+    // implementation of MtrPage::write_u8/16/32/64 (MLOG_1..8BYTES) and are
+    // then reachable only from page create/init, redo apply and tests.
+
+    /// Raw 1-byte write (`MLOG_1BYTE` once logged).
+    pub(crate) fn write_u8(&mut self, off: usize, v: u8) -> Result<(), DbErr> {
+        be::set_u8(self.as_bytes_mut(), off, v)
+    }
+    /// Raw 2-byte big-endian write (`MLOG_2BYTES` once logged).
+    pub(crate) fn write_u16(
+        &mut self,
+        off: usize,
+        v: u16,
+    ) -> Result<(), DbErr> {
+        be::set_u16(self.as_bytes_mut(), off, v)
+    }
+    /// Raw 4-byte big-endian write (`MLOG_4BYTES` once logged).
+    pub(crate) fn write_u32(
+        &mut self,
+        off: usize,
+        v: u32,
+    ) -> Result<(), DbErr> {
+        be::set_u32(self.as_bytes_mut(), off, v)
+    }
+    /// Raw 8-byte big-endian write (`MLOG_8BYTES` once logged).
+    pub(crate) fn write_u64(
+        &mut self,
+        off: usize,
+        v: u64,
+    ) -> Result<(), DbErr> {
+        be::set_u64(self.as_bytes_mut(), off, v)
+    }
+    /// Raw byte-string write (`MLOG_WRITE_STRING` once logged).
+    pub(crate) fn write_bytes(
+        &mut self,
+        off: usize,
+        src: &[u8],
+    ) -> Result<(), DbErr> {
+        self.slice_mut(off, src.len())?.copy_from_slice(src);
+        Ok(())
+    }
+
+    #[inline]
+    fn fixed_set_u16(&mut self, off: usize, v: u16) {
+        mach_write_to_2(&mut self.as_bytes_mut()[off..off + 2], v)
+    }
+    #[inline]
+    fn fixed_set_u32(&mut self, off: usize, v: u32) {
+        mach_write_to_4(&mut self.as_bytes_mut()[off..off + 4], v)
+    }
+    #[inline]
+    fn fixed_set_u64(&mut self, off: usize, v: u64) {
+        mach_write_to_8(&mut self.as_bytes_mut()[off..off + 8], v)
+    }
+
+    /// Sets `FIL_PAGE_SPACE_OR_CHKSUM`.
+    pub(crate) fn set_checksum(&mut self, v: u32) {
+        self.fixed_set_u32(FIL_PAGE_SPACE_OR_CHKSUM, v)
+    }
+    /// Sets `FIL_PAGE_OFFSET`.
+    pub(crate) fn set_page_no(&mut self, v: PageNo) {
+        self.fixed_set_u32(FIL_PAGE_OFFSET, v)
+    }
+    /// Sets `FIL_PAGE_PREV`.
+    pub(crate) fn set_prev(&mut self, v: PageNo) {
+        self.fixed_set_u32(FIL_PAGE_PREV, v)
+    }
+    /// Sets `FIL_PAGE_NEXT`.
+    pub(crate) fn set_next(&mut self, v: PageNo) {
+        self.fixed_set_u32(FIL_PAGE_NEXT, v)
+    }
+    /// Sets `FIL_PAGE_LSN`.
+    pub(crate) fn set_lsn(&mut self, v: Lsn) {
+        self.fixed_set_u64(FIL_PAGE_LSN, v)
+    }
+    /// Sets `FIL_PAGE_TYPE`.
+    pub(crate) fn set_page_type(&mut self, v: u16) {
+        self.fixed_set_u16(FIL_PAGE_TYPE, v)
+    }
+    /// Sets `FIL_PAGE_FILE_FLUSH_LSN`.
+    pub(crate) fn set_flush_lsn(&mut self, v: Lsn) {
+        self.fixed_set_u64(FIL_PAGE_FILE_FLUSH_LSN, v)
+    }
+    /// Sets the space id (`FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`).
+    pub(crate) fn set_space_id(&mut self, v: SpaceId) {
+        self.fixed_set_u32(FIL_PAGE_SPACE_ID, v)
+    }
+    /// Sets the trailer's old-formula checksum.
+    pub(crate) fn set_old_checksum(&mut self, v: u32) {
+        self.fixed_set_u32(FIL_PAGE_OLD_CHKSUM, v)
+    }
+    /// Sets the trailer's low 32 bits of the page LSN.
+    pub(crate) fn set_end_lsn_low(&mut self, v: u32) {
+        self.fixed_set_u32(FIL_PAGE_END_LSN_LOW, v)
+    }
+    /// Zeroes the whole page.
+    pub(crate) fn zero(&mut self) {
+        self.as_bytes_mut().fill(0)
+    }
+}
+
+/// Reads a 1-byte value at a constant offset of a slice that is known to be
+/// long enough; used by sub-slice views after their constructor checked the
+/// length.
+#[inline]
+pub(crate) fn fixed_u8(b: &[u8], off: usize) -> u8 {
+    mach_read_from_1(&b[off..off + 1])
+}
+
+/// See [`fixed_u8`].
+#[inline]
+pub(crate) fn fixed_set_u8(b: &mut [u8], off: usize, v: u8) {
+    mach_write_to_1(&mut b[off..off + 1], v)
+}

@@ -40,7 +40,7 @@ mod tests {
             let index = Index::new(PageId { space_id: 0, page_no: 0 });
             let frame = get_raw_block();
             let buf_page = BufPage::dummy();
-            let buf_block = BufBlock::new(buf_page, frame);
+            let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
             let mtr = None;
             let page = Page::page_create(&index, &buf_block, mtr);
 
@@ -818,7 +818,7 @@ mod tests {
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let frame = get_raw_block();
         let buf_page = BufPage::dummy();
-        let buf_block = BufBlock::new(buf_page, frame);
+        let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
         let mut page = Page::page_create(&index, &buf_block, None);
 
         // Set a space ID directly using the page method

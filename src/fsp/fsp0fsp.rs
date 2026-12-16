@@ -242,9 +242,6 @@ impl Fsp {
         });
 
         if let Some(buf_block) = buf_block {
-            let block_read = buf_block.read().unwrap();
-            let frame = block_read.get_page_frame();
-
             // ut_ad!(
             //     some_or_panic!(Self::get_space_header_from_page(frame))
             //         == space_id

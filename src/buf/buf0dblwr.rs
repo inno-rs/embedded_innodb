@@ -204,9 +204,8 @@ impl DoubleWriteBuffer {
     /// - There is no space left in the double write buffer
     /// - The page cannot be retrieved from the buffer
     pub fn append(&mut self, buf_block: &mut BufBlock) -> Result<(), String> {
-        let page_frame = buf_block.get_page_frame();
         let page_id = buf_block.buf_block_get_page().get_page_id();
-        self.append_low(page_id, page_frame.0)
+        self.append_low(page_id, buf_block.bytes())
     }
 
     /// (Low Level) Appends a buffer block to the double write buffer.
@@ -226,7 +225,7 @@ impl DoubleWriteBuffer {
     pub fn append_low(
         &mut self,
         page_id: PageId,
-        buf: &mut [u8],
+        buf: &[u8],
     ) -> Result<(), String> {
         let chunk = self
             .write_buffer
