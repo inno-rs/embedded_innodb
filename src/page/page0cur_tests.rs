@@ -44,6 +44,9 @@ mod tests {
     }
 
     impl PageCurFixture {
+        // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+        // Send/Sync; revisit when the buf layer is rewritten.
+        #[allow(clippy::arc_with_non_send_sync)]
         fn new() -> PageCurFixture {
             let frame = get_raw_block();
             let buf_page = BufPage::dummy();
@@ -99,7 +102,7 @@ mod tests {
         let rec: Record = orphan_record.get_record();
 
         let index = Index::new(PageId::dummy());
-        rec.rec_convert_dtuple_to_rec(&index, &dtuple, 0);
+        rec.rec_convert_dtuple_to_rec(&index, dtuple, 0);
 
         assert_eq!(page_cur_fixture.page.page_n_get_recs(), 0);
         let new_rec =

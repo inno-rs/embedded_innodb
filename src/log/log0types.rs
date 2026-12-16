@@ -78,9 +78,15 @@ pub const LOG_FILE_HEADER_SIZE: u64 = 4 * IB_FILE_BLOCK_SIZE as u64;
 #[repr(align(512))]
 pub struct CheckpointBuf<const SIZE: usize>(pub [u8; SIZE]);
 
+impl<const SIZE: usize> Default for CheckpointBuf<SIZE> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const SIZE: usize> CheckpointBuf<SIZE> {
     pub fn new() -> Self {
-        Self { 0: [0; SIZE] }
+        Self([0; SIZE])
     }
 }
 

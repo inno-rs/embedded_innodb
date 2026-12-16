@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn test_compress_4_byte_standard() {
-        let v = 0x0F_FFFF_FFu32;
+        let v = 0x0FFF_FFFF_u32;
         let mut buf = [0u8; 5];
         let n = mach_write_compressed(&mut buf, v);
         assert_eq!(n, 4);
@@ -107,7 +107,6 @@ mod tests {
     }
 
     /// Helper: build a compressed-64 buffer for `v`, then parse it.
-
     fn round_trip_64(v: u64) {
         let high = (v >> 32) as u32;
         let low = v as u32;
@@ -123,7 +122,7 @@ mod tests {
 
         // 3) parse it back
         let (decoded, consumed) = mach_uint64_parse_compressed(&buf)
-            .expect(&format!("parse failed for 0x{:X}", v));
+            .unwrap_or_else(|| panic!("parse failed for 0x{:X}", v));
 
         assert_eq!(decoded, v, "decoded value mismatch for 0x{:X}", v);
         assert_eq!(consumed, n_hi + 4, "consumed length for 0x{:X}", v);

@@ -1,4 +1,6 @@
 pub type UndoNo = u64;
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum TrxStatus {
     TrxNotStarted,
     TrxActive,
@@ -7,6 +9,8 @@ pub enum TrxStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum TrxQueState {
     /// The Transaction is running.
     TrxQueRunning,

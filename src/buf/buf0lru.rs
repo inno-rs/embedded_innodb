@@ -81,6 +81,12 @@ pub struct BufLRU {
     old_threshold_ms: u64,
 }
 
+impl Default for BufLRU {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BufLRU {
     /// Creates a new LRU manager for the given buffer pool.
     ///

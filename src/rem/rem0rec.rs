@@ -70,7 +70,6 @@ pub const REC_1BYTE_OFFS_LIMIT: usize = 0x7F;
 /// Read the table upwards.
 ///
 /// [ info_bits (4) | n_owned (4) | heap_no (13) | n_fields (10) | short_flag (1) | next_rec_ptr (16) ]
-
 pub const REC_NEXT: usize = 2;
 pub const REC_NEXT_MASK: usize = 0xFFFF;
 pub const REC_NEXT_SHIFT: usize = 0;
@@ -439,9 +438,7 @@ impl Record {
 
             for i in 0..n_fields {
                 let field = dtuple.dtuple_get_nth_field(i);
-                let ored_offset: usize;
-
-                match field.dfield_is_null() {
+                let ored_offset = match field.dfield_is_null() {
                     true => {
                         let dtype = field.dfield_get_type();
                         let length = dtype.dtype_get_sql_null_size();
@@ -456,7 +453,7 @@ impl Record {
 
                         end_offset += length;
 
-                        ored_offset = end_offset | REC_1BYTE_SQL_NULL_MASK;
+                        end_offset | REC_1BYTE_SQL_NULL_MASK
                     }
                     false => {
                         /* If the data is not an SQL nullptr, store it. */
@@ -468,9 +465,9 @@ impl Record {
                         }
 
                         end_offset += length;
-                        ored_offset = end_offset;
+                        end_offset
                     }
-                }
+                };
 
                 self.rec_1_set_field_end_info(i, ored_offset);
                 ut_ad!(ret.rec_1_get_field_end_info(i) == ored_offset)
@@ -480,9 +477,7 @@ impl Record {
 
             for i in 0..n_fields {
                 let field = dtuple.dtuple_get_nth_field(i);
-                let ored_offset: usize;
-
-                match field.dfield_is_null() {
+                let ored_offset = match field.dfield_is_null() {
                     true => {
                         let dtype = field.dfield_get_type();
                         let length = dtype.dtype_get_sql_null_size();
@@ -497,7 +492,7 @@ impl Record {
 
                         end_offset += length;
 
-                        ored_offset = end_offset | REC_2BYTE_SQL_NULL_MASK;
+                        end_offset | REC_2BYTE_SQL_NULL_MASK
                     }
                     false => {
                         /* If the data is not an SQL nullptr, store it. */
@@ -509,13 +504,13 @@ impl Record {
                         }
 
                         end_offset += length;
-                        ored_offset = if field.dfield_is_ext() {
+                        if field.dfield_is_ext() {
                             end_offset | REC_OFFS_EXTERNAL as usize
                         } else {
                             end_offset
-                        };
+                        }
                     }
-                }
+                };
 
                 self.rec_2_set_field_end_info(i, ored_offset);
                 ut_ad!(ret.rec_2_get_field_end_info(i) == ored_offset)

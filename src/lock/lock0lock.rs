@@ -226,7 +226,7 @@ impl Lock {
     pub fn rec_is_gap(&self) -> bool {
         ut_ad!(self.lock_type() == LOCK_REC);
 
-        self.lock_type as u16 & LOCK_GAP != 0
+        self.lock_type & LOCK_GAP != 0
     }
 
     /// Check if the lock is not LOCK_REC_NOT_GAP.
@@ -237,7 +237,7 @@ impl Lock {
     pub fn rec_is_not_gap(&self) -> bool {
         ut_ad!(self.lock_type() == LOCK_REC);
 
-        self.lock_type as u16 & LOCK_REC_NOT_GAP != 0
+        self.lock_type & LOCK_REC_NOT_GAP != 0
     }
 
     /// Check if the lock is a record lock that does not block inserts into the gap before the record.
@@ -249,7 +249,7 @@ impl Lock {
     pub fn rec_is_insert_intention(&self) -> bool {
         ut_ad!(self.lock_type() == LOCK_REC);
 
-        self.lock_type as u16 & LOCK_INSERT_INTENTION != 0
+        self.lock_type & LOCK_INSERT_INTENTION != 0
     }
 
     /// Sets the nth bit in the lock bitmap to true.
@@ -284,13 +284,7 @@ impl Lock {
     ///
     pub fn rec_find_set_bit(&self) -> Option<usize> {
         ut_ad!(self.lock_type() == LOCK_REC);
-        for i in 0..self.n_bits.len() {
-            if self.n_bits[i] {
-                return Some(i);
-            }
-        }
-
-        None
+        (0..self.n_bits.len()).find(|&i| self.n_bits[i])
     }
 
     /// Checks if the nth bit in the lock bitmap is set.
@@ -671,8 +665,8 @@ impl LockSys {
         let page_id = buf_block.read().unwrap().get_page_id();
         let page = buf_block.read().unwrap().get_page();
 
-        if self.rec_locks.contains_key(&page_id) == false {
-            if index.is_clustered() == false {
+        if !self.rec_locks.contains_key(&page_id) {
+            if !index.is_clustered() {
                 page.page_update_max_trx_id(trx.trx_get_id(), mtr);
             }
 
@@ -702,7 +696,7 @@ impl LockSys {
         };
 
         match &ret {
-            Ok(_) if index.is_clustered() == false => {
+            Ok(_) if !index.is_clustered() => {
                 page.page_update_max_trx_id(trx.trx_get_id(), mtr);
             }
             _ => {}
@@ -789,7 +783,6 @@ impl LockSys {
         trx: Arc<Trx>,
     ) -> Rc<RefCell<Lock>> {
         // If rec is the supremum record, then we reset the gap and LOCK_REC_NOT_GAP bits, as all locks on the supremum record are gap locks.
-        let lock_mode_type = lock_mode_type;
         let (lock_mode, mut lock_type) =
             (lock_mode_type.lock_mode, lock_mode_type.lock_type);
 
@@ -852,14 +845,10 @@ impl LockSys {
         let locks = self.rec_locks.get_mut(&page_id);
         let locks = some_or_panic!(locks);
         let (index, _) = {
-            let element_to_delete =
-                locks.iter().enumerate().find(|(_index, lock)| {
-                    if lock.borrow().rec_page_id() == page_id {
-                        true
-                    } else {
-                        false
-                    }
-                });
+            let element_to_delete = locks
+                .iter()
+                .enumerate()
+                .find(|(_index, lock)| lock.borrow().rec_page_id() == page_id);
 
             some_or_panic!(element_to_delete)
         };
@@ -1236,7 +1225,7 @@ impl LockSys {
 
                 // copy lock requests on user records to the new page, and reset the lock bits on the old.
 
-                while old_block_page_cur.page_cur_is_after_last() == false {
+                while !old_block_page_cur.page_cur_is_after_last() {
                     let heap_no = old_block_page_cur
                         .page_cur_get_rec()
                         .rec_get_heap_no();
@@ -1761,7 +1750,7 @@ impl LockSys {
             }
         };
 
-        let locks = self.table_locks.entry(table_id).or_insert(vec![]);
+        let locks = self.table_locks.entry(table_id).or_default();
 
         for lock in locks {
             if lock.borrow().id == wait_lock.id {
@@ -1810,7 +1799,7 @@ impl LockSys {
                 {
                     // The given transaction has already locked the table in equal or higher mode.
 
-                    ut_ad!(lock_ref.is_waiting() == false);
+                    ut_ad!(!lock_ref.is_waiting());
                     return Some(lock.clone());
                 }
             }

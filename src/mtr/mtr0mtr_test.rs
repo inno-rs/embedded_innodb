@@ -58,7 +58,7 @@ mod tests {
         let mut mtr = Mtr::new();
         mtr.start();
         let slot = MemoSlot::Other(OtherResource { id: 42, flags: 7 });
-        mtr.memo_push(slot.clone());
+        mtr.memo_push(slot);
         // release should succeed
         mtr.memo_release(&slot);
     }

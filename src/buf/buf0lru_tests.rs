@@ -49,7 +49,7 @@ mod tests {
         let space_id = 0;
         let page_no = 42;
         let owning_page = test0utils::create_raw_page();
-        let buf_page = owning_page.page.clone();
+        let buf_page = owning_page.page;
         let block = owning_page.buf_block.clone();
 
         // PHASE A: setup
@@ -102,7 +102,7 @@ mod tests {
         let page_no = 2;
         let owning_page = test0utils::create_raw_page();
 
-        let buf_page = owning_page.page.clone();
+        let buf_page = owning_page.page;
         let block = owning_page.buf_block.clone();
 
         // precondition: free_list empty
@@ -151,7 +151,7 @@ mod tests {
 
         // recompute margins & scan_len
         let read_ahead = min((total / 32).next_power_of_two(), 64);
-        let free_block_margin = 5 + read_ahead as usize;
+        let free_block_margin = 5 + read_ahead;
         let extra_margin = free_block_margin / 4 + 100;
         let target = free_block_margin + extra_margin;
         let scan_len = lru.get_free_search_len(total);

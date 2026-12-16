@@ -88,6 +88,12 @@ pub struct BufPoolInner {
     n_flush: [usize; BufFlush::N_TYPES],
 }
 
+impl Default for BufPoolInner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BufPoolInner {
     /// Construct an empty `BufPoolInner` for tests or benches.
     pub fn new() -> Self {
@@ -875,10 +881,7 @@ impl BufPool {
         let pid = PageId { space_id, page_no };
 
         // 1) grab a free block
-        let block = match self.get_free_block() {
-            Some(b) => b,
-            None => return None,
-        };
+        let block = self.get_free_block()?;
 
         // 2) if already cached, return that and free the temp frame
         if let Some(found) = {
@@ -1056,6 +1059,9 @@ impl BufPool {
     ///
     /// # Panic
     /// Panics in debug mode if the memory size is not a multiple of the page size
+    // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
+    // Send/Sync; revisit when the buf layer is rewritten.
+    #[allow(clippy::arc_with_non_send_sync)]
     fn chunk_init(&self, mem_size: usize) -> Arc<RwLock<BufChunk>> {
         ut_ad!(mem_size % UNIV_PAGE_SIZE == 0);
 
@@ -1221,7 +1227,7 @@ impl BufPool {
         // 2) Lock the LRU manager
         let mut lru = self.buf_lru.lock().unwrap();
         // 3) Call the LRU’s private helper, passing the locked‐pool reference
-        lru.search_and_free_block(&mut *inner, &self.stat, n_iterations)
+        lru.search_and_free_block(&mut inner, &self.stat, n_iterations)
     }
 
     pub fn peek_if_too_old(&self, buf_page: &BufPage) -> bool {

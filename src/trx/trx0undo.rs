@@ -341,7 +341,7 @@ impl UndoPage {
             );
 
             // Write the data.
-            if dfield.dfield_is_null() == false {
+            if !dfield.dfield_is_null() {
                 let data = dfield.dfield_get_data();
                 page_frame.0[free_location + offset..][..field_length]
                     .copy_from_slice(data);
@@ -422,6 +422,8 @@ pub enum TrxUndoType {
 /// progress and the system's management of undo logs.
 #[repr(u16)]
 #[derive(Display)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum TrxUndoState {
     /// The undo log is being used by an active transaction
     UndoActive = TRX_UNDO_ACTIVE as u16,

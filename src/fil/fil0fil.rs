@@ -411,6 +411,7 @@ impl Fil {
     ///
     /// * `Ok(IOResult)` if the operation was successful, `Err(DbErr)` otherwise.
     ///
+    #[allow(clippy::too_many_arguments)]
     pub fn io(
         &mut self,
         io_request: IORequest,

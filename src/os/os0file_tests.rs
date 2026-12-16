@@ -45,7 +45,7 @@ mod tests {
 
         assert_eq!(read_buffer, data);
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 
     #[test]
@@ -80,7 +80,7 @@ mod tests {
             "File size should match written data length"
         );
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 
     #[test]
@@ -126,6 +126,6 @@ mod tests {
         let result = os_file_fsync(&os_file);
         assert!(result.is_ok());
 
-        os_file_delete(&file_name).expect("should remove file");
+        os_file_delete(file_name).expect("should remove file");
     }
 }

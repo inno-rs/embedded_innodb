@@ -77,8 +77,6 @@ impl BufFlush {
     ///
     /// # Returns
     /// A new BufFlush instance with an empty flush list
-    ///
-
     #[inline]
     fn idx(t: BufFlushType) -> usize {
         match t {
@@ -604,10 +602,11 @@ impl BufFlush {
             ut_ad!(page.in_file());
 
             // In LRU batches, prefer “old” neighbors (except the anchor page itself)
-            if matches!(flush_type, BufFlushLru) {
-                if i != page_no && !page.is_old() {
-                    continue;
-                }
+            if matches!(flush_type, BufFlushLru)
+                && i != page_no
+                && !page.is_old()
+            {
+                continue;
             }
 
             // Only flush neighbors (≠ anchor) when buf-fix count is zero

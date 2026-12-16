@@ -118,7 +118,7 @@ impl Trx {
     /// # Arguments
     ///
     /// * `deadlock_mark` - `true` to mark the transaction as part of a deadlock,
-    ///                     `false` to clear the mark
+    ///   `false` to clear the mark
     pub fn trx_set_deadlock_mark(&self, deadlock_mark: bool) {
         self.inner.lock().unwrap().deadlock_mark = deadlock_mark;
     }

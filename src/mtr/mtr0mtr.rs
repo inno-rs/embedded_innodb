@@ -39,6 +39,12 @@ pub struct Mtr {
     magic_n: u32,
 }
 
+impl Default for Mtr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Mtr {
     /// Creates a new mini-transaction (MTR) instance.
     ///
@@ -357,13 +363,12 @@ impl Mtr {
         ut_ad!([1, 2, 4].contains(&ty), "type must be 1,2, or 4");
         ut_ad!(buf.len() >= ty, "buffer too small for read_ulint");
 
-        let val = match ty {
+        match ty {
             1 => mach_read_from_1(&buf[0..1]) as u64,
             2 => mach_read_from_2(&buf[0..2]) as u64,
             4 => mach_read_from_4(&buf[0..4]) as u64,
             _ => unreachable!(),
-        };
-        val
+        }
     }
 
     /// Read an 8-byte ULINT from `buf` (big-endian).

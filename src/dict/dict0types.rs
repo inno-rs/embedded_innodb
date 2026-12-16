@@ -31,6 +31,8 @@ pub struct Field {
 
 /// Type of index.
 #[derive(Copy, Clone)]
+// Variant names mirror the original InnoDB constants.
+#[allow(clippy::enum_variant_names)]
 pub enum IndexType {
     /// Clustered Index.
     DictClusteredUnique,
@@ -195,7 +197,7 @@ impl Index {
     /// # Returns
     /// The type of this index as an IndexType enum
     pub fn index_type(&self) -> IndexType {
-        self.inner.lock().unwrap().index_type.clone()
+        self.inner.lock().unwrap().index_type
     }
 
     /// Returns the number of user-defined columns in this index.
@@ -286,11 +288,10 @@ impl Index {
     /// # Returns
     /// `true` if this is a clustered index, `false` otherwise
     pub fn is_clustered(&self) -> bool {
-        match self.inner.lock().unwrap().index_type {
-            IndexType::DictClusteredUnique
-            | IndexType::DictClusteredNonUnique => true,
-            _ => false,
-        }
+        matches!(
+            self.inner.lock().unwrap().index_type,
+            IndexType::DictClusteredUnique | IndexType::DictClusteredNonUnique
+        )
     }
 
     /// Determines if this index is a unique index.
@@ -298,11 +299,10 @@ impl Index {
     /// # Returns
     /// `true` if this is a clustered index, `false` otherwise
     pub fn is_unique(&self) -> bool {
-        match self.inner.lock().unwrap().index_type {
-            IndexType::DictClusteredNonUnique
-            | IndexType::DictUniversalUnique => true,
-            _ => false,
-        }
+        matches!(
+            self.inner.lock().unwrap().index_type,
+            IndexType::DictClusteredNonUnique | IndexType::DictUniversalUnique
+        )
     }
 
     /// Get the number of columns that uniquely identify the record.

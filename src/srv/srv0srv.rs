@@ -50,7 +50,7 @@ impl Innodb {
         {
             // Step # 10
             // Configure the redo log.
-            ut_ad!(self.config.log_dir.is_empty() == false);
+            ut_ad!(!self.config.log_dir.is_empty());
             ut_ad!(self.config.log_file_size > 0);
 
             let log_file_name = "ib_logfile0".to_string();

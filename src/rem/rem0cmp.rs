@@ -26,7 +26,6 @@ use crate::{
 /// * `Ordering::Less` if the first field is less than the second field.
 /// * `Ordering::Greater` if the first field is greater than the second field.
 /// * `Ordering::Equal` if the fields are equal.
-///3
 fn cmp_whole_field(
     m_type: usize,
     pr_type: usize,

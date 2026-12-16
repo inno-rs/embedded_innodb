@@ -176,7 +176,6 @@ impl DoubleWriteBuffer {
     /// - A page's slot_id is not set to usize::MAX
     pub fn get_modified_blocks(&self) -> Vec<DoubleWriteBufferPage> {
         (0..self.first_free)
-            .into_iter()
             .map(|i| {
                 let page = some_or_panic!(
                     self.pages.get(i),
@@ -236,8 +235,7 @@ impl DoubleWriteBuffer {
             .deref_mut()
             .0
             .chunks_mut(UNIV_PAGE_SIZE)
-            .skip(self.first_free)
-            .next();
+            .nth(self.first_free);
 
         ut_ad!(chunk.is_some(), "No space left in DoubleWriteBuffer");
         let chunk = chunk.unwrap();

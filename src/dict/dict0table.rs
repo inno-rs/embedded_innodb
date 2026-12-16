@@ -253,7 +253,7 @@ impl Table {
         pr_type: usize,
         len: usize,
     ) {
-        ut_ad!(name.len() != 0);
+        ut_ad!(!name.is_empty());
 
         let mut inner = self.inner.lock().unwrap();
         let col_index = inner.n_cols;
