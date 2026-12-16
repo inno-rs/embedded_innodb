@@ -21,7 +21,7 @@ configuration:
 ## What both share
 
 - **A 64-bit state word per page.** It packs a 16-bit lock field (EVICTED,
-  UNLOCKED, SHARED(n), MARKED, EXCLUSIVE), a waiter bit and a 47-bit version.
+  UNLOCKED, SHARED(n), MARKED, EXCLUSIVE), waiter bits (`W`, plus `XW` for writer priority) and a 46-bit version.
   The word is the latch, the residency state and the version for optimistic
   reads. Latches give writers priority, as in InnoDB.
 - **An async parking lot.** Waiting tasks park on a `Waker` keyed by the word's
