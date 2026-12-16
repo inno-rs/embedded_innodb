@@ -1,0 +1,1034 @@
+# Buffer pool design: one interface, two implementations
+
+Status: **proposal** (design only; no implementation in this PR). Scope: layer L2 of
+[ROADMAP.md](../compat/ROADMAP.md) (`src/buf`) and its contract with `fil` (L1), `mtr`/`log` (L3)
+and every page-accessing layer above.
+
+This document fixes the `BufferPool` interface and the machinery behind it. It covers two
+implementations:
+
+- **`HashPool`**: the classic design, with a frame array and a page hash. It is portable and it is
+  the default everywhere at first.
+- **`VmPool`**: the vmcache design of Leis et al., *Virtual-Memory Assisted Buffer Management*,
+  SIGMOD'23 (cited below as **[VMC]**). It is the fast path on Linux (and macOS), chosen with a
+  config option.
+
+Both implementations satisfy the same trait. They return the same guard types and share the latch,
+waiter, flush, doublewrite and I/O code. They differ only in four things: how a page id becomes a
+frame address, where frames live, the replacement policy, and how memory goes back to the OS.
+
+## 0. Summary of decisions
+
+| # | Decision | Section |
+|---|---|---|
+| D1 | `trait BufferPool` uses static dispatch (RPITIT `-> impl Future + Send`). It is not object-safe. Upper layers use the concrete enum `BufPool { Hash(HashPool), Vm(VmPool) }`, which implements the trait. | 2.1 |
+| D2 | One set of **concrete guard types** (`PageReadGuard<'p>`, `PageWriteGuard<'p>`, later `OptimisticRead<'p>`) is shared by both implementations. The guard does not depend on the implementation; releasing it is an atomic op on the page's state word. | 2.3 |
+| D3 | Guards are **`Send`** and can be held across `.await` on the multi-thread runtime. Their type is `PageReadGuard<'p>`. The default `get` borrows the pool (`'p`), so no per-access `Arc` refcount traffic. `get_owned` returns `PageReadGuard<'static>`, which holds an `Arc` and can be moved into spawned tasks or stored. | 2.3 |
+| D4 | Every page has one **64-bit state word**: 16-bit lock field, waiter bit, 47-bit version. The word is the latch, the residency state and the optimistic-read version, in both implementations. An all-zero word means `EVICTED`. | 3.1 |
+| D5 | **Async parking lot** keyed by state-word address. Waiters store `Waker`s, and one bit in the word says "someone is parked". The latch is independent of the runtime and has no thread affinity, so it can be released from any thread. | 3.2 |
+| D6 | **Misses are read by a detached completion task that owns the X latch.** A cancelled requester never leaves a page half-read or locked. Frame memory is never released while I/O is in flight. | 3.3 |
+| D7 | **No `NO_LATCH` mode.** Reference callers that use `RW_NO_LATCH` under the index lock take S latches from P5 and optimistic reads from P8. | 2.2 |
+| D8 | Flush list ordered by `oldest_modification`, kept under one mutex taken inside the log mutex at mtr commit (the 1.0.6 protocol). WAL rule: one `log.flush_up_to(max newest)` per write batch. | 3.4 |
+| D9 | Pages are **stamped (LSN and both 1.0.6 checksums) on a copy**, the doublewrite staging buffer, never in the shared frame. Batches are at most 64 pages, one doublewrite block, matching the vmcache 64-page eviction batch. | 3.5 |
+| D10 | Replacement policy: `HashPool` uses InnoDB **midpoint LRU** (reusing `buf0lru` logic). `VmPool` uses **clock with marking** in the state word, plus "insert as marked" for scans and read-ahead. | 3.7, 4.4, 5.5 |
+| D11 | `VmPool` uses a few huge `MAP_NORESERVE` **arenas**, each tablespace owning power-of-two **segments** with doubling growth. `page_no → address` is arithmetic. A dense **descriptor table** replaces the paper's residency hash table and holds per-resident metadata. | 5.2–5.4 |
+| D12 | OS memory release goes behind a `VmOps` trait: Linux `MADV_DONTNEED`, Darwin `MADV_FREE_REUSABLE` (or `mmap MAP_FIXED` remap), exmap later. VM pages larger than 16 KiB mean `VmPool` cannot be used, and the pool falls back to `HashPool`. | 5.6 |
+| D13 | Optimistic reads use **raw pointers and relaxed atomic loads, never references**. Once a page kind is read optimistically, all writes to it go through atomic-store helpers (seqlock rules, see Boehm 2012). | 6 |
+| D14 | `auto` selects `VmPool` on Linux only after the gates in 7.4 pass. Until then the default is `hash` everywhere. | 7.4 |
+| D15 | **User decision.** `Page<B>` is a typed view over bytes, in smoltcp-packet style. Reads are in `impl<B: AsRef<[u8]>>` and writes in `impl<B: AsMut<[u8]>>`. `PageReadGuard: AsRef` only and `PageWriteGuard: AsRef + AsMut`, so writing under S is a compile error. It replaces the unsound `Page { ptr }`. The page, rem, fut and fsp layers have zero `unsafe`. | 2.4 |
+| D16 | Normal modifications go through the mtr. `mtr.page_mut(slot)` returns a `MtrPage` whose setters write *and* log. Raw setters are `pub(crate)`, for page create/init and redo apply only. Compound operations use `MtrPage::logged(rec, \|raw\| …)`. | 2.5 |
+| D17 | The **first implementation PR is `Page<B>` plus caller migration**, done against the *current* pool through a temporary `&mut [u8]` bridge. The new pool comes after it. | 8 |
+
+---
+
+## 1. Context
+
+### 1.1 Current code (main @ `e34224d`)
+
+`BufPool::get(Request) -> Option<Arc<RwLock<BufBlock>>>` (`src/buf/buf0buf.rs:358`). Callers take a
+short `std` read guard, pull out a raw `Page` pointer, and then read and write through it with no
+latch. The rewrite has to remove these defects:
+
+| Defect | Where | Designed out by |
+|---|---|---|
+| `get()` panics on miss (falls through to `some_or_panic!` with the stale `None`) | `buf0buf.rs:463`, `:419` | `Result`-returning async get; miss path in 3.3 |
+| No pin count (`buf_page_io_fix_count()` getter where an increment was meant) | `buf0buf.rs:494` | state word S count (D4); `HashPool` fix count only while waiting (4.2) |
+| Latches never released (`Mtr` release paths are TODO stubs) | `mtr0mtr.rs:162-165,234-237,312-318` | RAII guards owned by the mtr memo (D2) |
+| Lock-order inversion (`block` → `inner` → `lru` vs `inner` → `lru` → `block`) | `buf0buf.rs:479,1182`; `buf0lru.rs:402,794` | single documented order (4.3); structural paths only *try* page latches |
+| Double-load race (hash check and insert in separate critical sections; io_fix never set) | `buf0buf.rs:385,707,805` | publish-locked-then-read (3.3) |
+| No dirty tracking (`add_to_flush_list` has no callers; two flush lists) | `buf0buf.rs:756`; `buf0flu.rs:45` | `note_modification` from mtr commit (3.4) |
+| `&mut` from `&self` (`get_page_frame`, read-in under `read()`, stamping under S) | `buf0types.rs:719`; `buf0rea.rs:111`; `buf0flu.rs:354` | frame access only through guards (6); stamp on a copy (D9) |
+| Locks across I/O (`buf_rea` mutex around reads; `inner`+`lru`+`flusher` around flushes; dblwr mutex across fsync) | `buf0buf.rs:429,284`; `buf0flu.rs:434,565` | rule L-IO (4.3): no pool-structure lock across `.await`/I/O |
+
+Others: reads of space 0 are refused (`buf0rea.rs:102`); `init_for_read` leaks a block for a deleted
+space; doublewrite writes over page 0 (ON_DISK.md section 10 row 5). There are about 41 `NoLatch`, 7
+`SLatch` and 6 `XLatch` call sites across `btr`, `fsp`, `page`, `lock` and `fut`.
+
+### 1.2 Inputs reused
+
+- **I/O** (PR #175): `os0io.rs` `IoBackend`/`IoFile` (async, owned `Vec<u8>` buffers,
+  `spawn_blocking` positional I/O, inline when no runtime, `IO_URING SLOT`); typed `OsError →
+  DbErr`; `Arc<Fil>` is Send+Sync, and clippy `await_holding_lock` is denied crate-wide. PR #177
+  adds `RawBuf`, `IoFile::read_exact_at_raw`/`write_all_at_raw` and `Fil::read_raw`/`write_raw`,
+  which do I/O directly into frame memory with no bounce copy. When such a future is cancelled,
+  dropping it **blocks until the operation finishes** and the buffer contents are undefined, so the
+  page must stay non-resident (3.3). `legacy_block_on` is transitional; see 1.3 (8).
+- **Checksums**: `buf0checksum.rs` (`buf_flush_init_for_writing`, `buf_page_check`,
+  `PageCorruption`), all from PR #175.
+- **WIP `wip/buf-guards-hashtable`** (`24e645c`, which does not compile). We reuse names: `GetMode`,
+  `LatchMode`, `PageReadGuard`, `PageWriteGuard`, `WalFlush`, `BufPoolConfig`, `BlockId`, the
+  index-based `Lru` (`OLD_RATIO=3/8`), `read_page_verified`, and `DoubleWrite` with
+  `TRX_SYS_DOUBLEWRITE_BLOCK1=64`/`BLOCK2=128`. We do **not** reuse its
+  `Arc<tokio::sync::RwLock<FrameBuf>>` per block or its `'static` `Owned*` guards (see D3 and D4 for
+  why).
+- **Target mtr** (`book/src/architecture/mtr-log.md`): `Mtr<'p>` owns its guards in `memo:
+  Vec<MemoEntry<'p>>` and its commit protocol sets LSNs while holding the log mutex. This design
+  keeps that shape.
+
+### 1.3 Lessons from the WIP hash-table branch, and how they are addressed
+
+| # | Lesson | Answer here |
+|---|---|---|
+| 1 | One global mutex for the hash lookup *and* an LRU touch on every `get` is the bottleneck | Sharded page hash (read lock only); LRU touched only when "too old" (4.2, L-HIT); `VmPool` has no lookup structure at all |
+| 2 | A heap `Arc<tokio::RwLock<Frame>>` per frame, plus 16 KiB copies on read and flush | 8-byte `PageWord` latch per page (3.1); raw I/O into frames (#177) removes the read copy; the flush copy is the doublewrite staging copy we need anyway (3.5) |
+| 3 | Callers use unlatched raw-pointer `Page { ptr }` views. A bridge can pin but cannot enforce latching | `Page<B>` (2.4) is the first PR (D17). After it, the only way to reach bytes is through a guard or a slice |
+| 4 | Without a working mtr and redo, dirty marking needed a fake LSN | **Interim LSN story** (3.4): until L3 writes redo, an `LsnSource` hands out monotonically increasing in-memory LSNs and the `WalFlush` impl is `NoRedo` (`flushed = current`). Flush order and WAL assertions are exercised for real; crash safety is explicitly not claimed until L3 |
+| 5 | The flusher must never wait on a latch: it deadlocks with tasks that hold latches while waiting for a free block | Flusher, eviction and `ensure_free` only *try* latches (L-TRY, 3.5); a busy page is skipped |
+| 6 | All frames pinned or latched with no free block needs timeout and error semantics (`VmPool` has the same issue) | `ensure_free` waits up to `alloc_wait`, then returns `DbErr::OutOfMemory` (3.9); this is the same for both implementations |
+| 7 | Creating the doublewrite header needs fsp (L4) | Sequenced in 3.5 and P4 of 8: write/restore ships first; doublewrite is used only if the trx-sys magic is present (1.0.6-created dirs); creation lands with fsp |
+| 8 | Who removes `legacy_block_on`, and when | The buf users go in P5 (old pool deleted); log users go in the L3 rewrite. A clippy `disallowed_methods` entry blocks new uses from P1 on |
+| 9 | CI (`rust.yml`) runs only on PRs into `main` | Stacked PRs need the trigger widened (`pull_request: branches: [main, "stack/**"]`) or must be rebased onto main before review. This is noted in 8 |
+
+---
+
+## 2. The `BufferPool` API
+
+### 2.1 Trait and dispatch
+
+```rust,ignore
+pub trait BufferPool: Send + Sync + 'static {
+    // ---- page access (2.2) ----
+    fn get<'p>(&'p self, id: PageId, latch: LatchMode, mode: GetMode)
+        -> impl Future<Output = Result<Option<PageGuard<'p>>, DbErr>> + Send + 'p;
+    fn create<'p>(&'p self, id: PageId)                 // buf_page_create: no read
+        -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p;
+    fn try_get<'p>(&'p self, id: PageId, latch: LatchMode)  // never waits, never reads
+        -> Option<PageGuard<'p>>;
+    fn peek(&self, id: PageId) -> bool;                 // buf_page_peek: residency hint only
+    fn prefetch(&self, ids: &[PageId]);                 // read-ahead, fire-and-forget
+
+    // ---- mtr hooks (3.4) ----
+    fn note_modification(&self, g: &PageWriteGuard<'_>, start: Lsn, end: Lsn);
+    fn modify_clock_inc(&self, g: &PageWriteGuard<'_>);  // buf_block_modify_clock_inc
+
+    // ---- flushing / checkpoint (3.4–3.6) ----
+    fn oldest_modification(&self) -> Option<Lsn>;       // min over flush list
+    fn flush_list_up_to(&self, lsn: Lsn, max_pages: usize)
+        -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_;
+    fn ensure_free(&self, n: usize)                     // evict (and flush) until n free
+        -> impl Future<Output = Result<usize, DbErr>> + Send + '_;
+    fn flush_all(&self) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
+    // ---- tablespaces (3.8) ----
+    fn space_added(&self, space: SpaceId, size_pages: u32) -> Result<(), DbErr>;
+    fn space_extended(&self, space: SpaceId, new_size_pages: u32) -> Result<(), DbErr>;
+    fn drop_space(&self, space: SpaceId)                // discard, no write-back
+        -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
+    // ---- lifecycle / stats ----
+    fn stats(&self) -> BufPoolStats;                    // snapshot (3.10)
+    fn shutdown(&self, mode: ShutdownFlush) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+}
+
+pub enum BufPool { Hash(HashPool), Vm(VmPool) }         // impl BufferPool via match
+```
+
+**Static vs dynamic dispatch.** `dyn BufferPool` is not possible: methods return `impl Future`
+(RPITIT) and the futures must be `Send`, which `async fn` in traits cannot promise without
+return-type notation (unstable). Boxing every `get` future would cost an allocation per page access.
+The options were:
+
+| Option | Per-access cost | Runtime selectable | Code impact |
+|---|---|---|---|
+| A. `Box<dyn …>` with boxed futures | alloc + indirect call | yes | small |
+| B. Generic `Engine<P: BufferPool>` all the way up | zero | only via enum at the API edge, engine compiled twice | `P` threads through btr/fsp/row/trx/dict |
+| **C. Enum `BufPool` implementing the trait** | one predictable branch | yes | none above `buf` |
+
+We choose **C**. The guard types are shared (D2), so the hit path through the enum is one
+well-predicted branch plus the implementation's inlined lookup. The benchmark in 7.3 measures the
+enum's overhead against direct `VmPool` calls. If the overhead is above 2% on the hit-latency
+benchmark, we move to B. That move is mechanical, because all code already goes through the trait.
+Tests and benchmarks use the concrete types directly through the trait.
+
+### 2.2 Modes
+
+```rust,ignore
+pub enum LatchMode { Shared, Exclusive }                // RW_S_LATCH / RW_X_LATCH
+pub enum GetMode {
+    Always,          // BUF_GET: read on miss
+    IfInPool,        // BUF_GET_IF_IN_POOL: Ok(None) on miss, waits if page is being read
+    // BUF_GET_NO_LATCH: intentionally absent (D7)
+}
+pub enum PageGuard<'p> { Read(PageReadGuard<'p>), Write(PageWriteGuard<'p>) }
+```
+
+- `try_get` replaces `buf_page_try_get` and `buf_page_get_known_nowait`. It only tries to latch with
+  a CAS. It never parks and never does I/O. It also serves latch-coupling fallbacks (try X on the
+  right sibling, otherwise release and restart).
+- `create` corresponds to `buf_page_create`. If the page is absent, it takes the state to X without
+  a read, zeroes the frame, writes FIL `PREV`/`NEXT=FIL_NULL` and `TYPE=ALLOCATED`, and zeroes
+  FLUSH_LSN (ON_DISK.md section 2). If the page is resident, it X-latches and re-initializes. The
+  fsp layer guarantees that the page is free on disk.
+- **No `NO_LATCH` (D7).** In 1.0.6, `RW_NO_LATCH` is used mostly for non-leaf levels during
+  `btr_cur_search_to_nth_level`, which is safe only because `index->lock` serializes structure
+  changes. A latch-free `&[u8]` cannot be made sound by the type system, and in `VmPool` a "pin
+  without latch" does not exist: the S count *is* the pin. P5 maps those calls to `Shared`,
+  which costs one uncontended RMW per level. P8 replaces them with optimistic reads, which
+  scale better than the C code (no shared-cache-line writes on the root). Open question Q1 covers
+  any remaining caller that needs a pure pin.
+- **Optimistic hint (`HashPool` only).** Guards expose `hint() -> FrameHint`. `get_with_hint(id,
+  hint, …)` latches the hinted frame directly and checks `meta.page_id == id`. If the check fails,
+  it falls back to the hash lookup. This is the 1.0.6 `guess` argument. `VmPool` ignores hints,
+  because its translation is already arithmetic.
+- **`modify_clock`** is kept as per-frame metadata for `btr_pcur` restore
+  (`buf_page_optimistic_get`). We do not reuse the state-word version for this, because the version
+  bumps on every X release and would make cursor restore fail far more often than in 1.0.6.
+
+### 2.3 Guards
+
+```rust,ignore
+pub struct PageReadGuard<'p>  { raw: RawGuard<'p> }     // S held
+pub struct PageWriteGuard<'p> { raw: RawGuard<'p>, dirty: bool } // X held
+
+struct RawGuard<'p> {
+    pool:  PoolRef<'p>,           // Borrowed(&'p PoolCore) | Owned(Arc<PoolCore>) ('static)
+    word:  NonNull<PageWord>,     // state word (3.1); kept alive by `pool`
+    frame: NonNull<Frame>,        // 16 KiB, 16 KiB-aligned
+    meta:  DescId,                // per-resident metadata slot (u32)
+    id:    PageId,
+}
+
+impl AsRef<[u8]> for PageReadGuard<'_>  { /* frame bytes; S excludes writers (U2) */ }
+impl AsRef<[u8]> for PageWriteGuard<'_> { .. }
+impl AsMut<[u8]> for PageWriteGuard<'_> { /* sets dirty; X => unique (U3) */ }
+// PageReadGuard has NO AsMut: Page<PageReadGuard>::set_* does not type-check.
+impl Drop for RawGuard<'_> { fn drop(&mut self) { /* unlock word; if WAITERS, unpark */ } }
+
+impl BufPool { pub fn get_owned(self: &Arc<Self>, ..) -> .. PageGuard<'static> .. }
+```
+
+- **One type for both implementations.** Releasing a guard is a state-word transition plus an
+  optional unpark (3.2), and both are shared code. Nothing else has to happen at unlatch: in
+  `HashPool` the fix count is dropped as soon as the latch is acquired (4.2), so no
+  per-implementation `Drop` logic is needed and no enum match runs on release.
+- **`Send`: yes.** The latch has no thread affinity (it is not a `parking_lot`/`std` guard), so a
+  task can migrate between worker threads while it holds the guard. **`Sync`: yes** for both guard
+  types. Shared access to a `PageWriteGuard` yields only `&[u8]`; mutation needs `&mut`.
+- **Borrowed by default, owned on request (D3).** The user decision makes `Page<PageReadGuard>` an
+  owning view that can be held across `.await`. Both guard flavours satisfy that:
+  - **Borrowed** (`get`, `PoolRef::Borrowed`). The guard is `Send` and can be held across `.await`
+    inside a task that owns the engine `Arc`: `async move { let e = engine; let g =
+    e.pool.get(..).await?; io().await; }` is a `'static` future that owns the `Arc` and borrows from
+    it (ordinary self-referential async). No refcount is touched per access.
+  - **Owned** (`get_owned`, `PoolRef::Owned`). The guard is `'static` and can be sent to another
+    task or stored. It costs one `Arc` increment and decrement on a pool-wide cache line per access,
+    which is the kind of shared-write hot spot vmcache removes ([VMC] section 3.3). So it is not
+    used on the B-tree hot path.
+
+  The detached miss task (3.3) and the flusher hold an `Arc`. The C ABI is not affected: 1.0.6
+  commits the mtr before every `ib_*` call returns, so no latch outlives a call.
+- **Mtr integration.** `Mtr<'p>` owns `MemoEntry::S(PageReadGuard<'p>)` / `X(PageWriteGuard<'p>)`
+  and drops them in LIFO order at commit, or at `release_s_at` for latch coupling. The way to mutate
+  a frame is `mtr.page_mut(slot)` (2.5). Writes set `dirty`, and commit calls `note_modification`
+  (3.4) *before* releasing the guard, so a page is never unlatched dirty without an LSN.
+- **Latch-order checks** (debug builds) live in the `Mtr`, not in a thread-local, because a task can
+  change threads at any `.await`.
+
+### 2.4 `Page<B>`: typed views over bytes (user decision, D15)
+
+Today `Page` is `#[derive(Copy, Clone)] struct Page { ptr: *mut u8 }` (`page0page.rs:163`), with 58
+constructor or `get_page()` sites across btr/buf/fsp/lock/mtr/page/rem/trx. It is `Copy`, it
+outlives every latch, and it mutates through `&self`, so it is unsound by construction. It is
+replaced with smoltcp-style views:
+
+```rust,ignore
+pub struct Page<B> { buf: B }
+
+impl<B: AsRef<[u8]>> Page<B> {
+    pub fn new_checked(buf: B) -> Result<Self, DbErr>;       // len == UNIV_PAGE_SIZE
+    pub fn into_inner(self) -> B;
+    // FIL header/trailer (ON_DISK.md section 2), big-endian via mach on slices:
+    pub fn space_id(&self) -> SpaceId;  pub fn page_no(&self) -> u32;
+    pub fn prev(&self) -> u32; pub fn next(&self) -> u32; pub fn page_type(&self) -> u16;
+    pub fn lsn(&self) -> Lsn; pub fn as_bytes(&self) -> &[u8];
+}
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Page<B> {
+    pub(crate) fn set_prev(&mut self, v: u32); /* … raw setters, see 2.5 */
+}
+
+// Layered typed views, each validating type/bounds once in its constructor:
+pub struct IndexPage<B>(Page<B>);   // page0page: header, directory, records (FIL_PAGE_INDEX)
+pub struct FspHeader<B>(..);  pub struct Xdes<B>(..);  pub struct Inode<B>(..);   // fsp
+pub struct FlstBase<B>(..);   pub struct FlstNode<B>(..);                         // fut, sub-slices
+pub struct Record<B>(..);                                                         // rem, sub-slice
+impl<B: AsRef<[u8]>> IndexPage<B> { pub fn new_checked(p: Page<B>) -> Result<Self, DbErr>; .. }
+```
+
+- **Buffer types.** `B` can be `&[u8]` (a short borrow from any guard), `&mut [u8]`,
+  `PageReadGuard<'p>` or `PageWriteGuard<'p>` (an owning view, `Send`, holdable across `.await`), or
+  `Vec<u8>` / `Box<[u8; 16384]>` in tests, the C-oracle file comparisons (PR #176) and redo-apply
+  scratch.
+- **Same views for both pool implementations.** Guards are just `AsRef`/`AsMut` providers.
+- **Writing under S does not compile.** `PageReadGuard` has no `AsMut`, so
+  `Page<PageReadGuard>::set_*` does not exist. Writes under X are dirty-tracked by
+  `PageWriteGuard::as_mut`.
+- **Zero `unsafe` in the page, rem, fut and fsp layers.** All parsing goes through slice `mach`
+  helpers with bounds checks. Invariants checked once in `new_checked` (length, page type,
+  `PAGE_N_DIR_SLOTS` in range, record offsets inside the page) allow `get_unchecked` only where a
+  benchmark asks for it. Even then it is safe code with documented panics.
+- **Sub-slice views.** `FlstNode<&[u8]>` and `Record<&[u8]>` borrow from the page view, so they
+  cannot outlive the latch (U1 in 6.1 becomes a type-system fact).
+- **Optimistic reads (deferred to P8).** `AsRef<[u8]>` must **never** be applied to memory that may
+  be written concurrently, because that is a data race and UB. The plan is to copy the needed byte
+  ranges (a node pointer, a slot, a key prefix) out with relaxed atomic loads into a stack buffer,
+  `validate()`, then build `Page<&[u8]>` over the copy. If copying proves too slow, introduce
+  `ReadBytes`/`WriteBytes` traits, blanket-implemented for `AsRef`/`AsMut` and implemented with
+  atomic loads and stores by `OptimisticRead` and the OLC writer, and make the view impls generic
+  over them. This is decided at P8 (6.2, U6).
+
+### 2.5 Logged modification through the mtr (D16)
+
+```rust,ignore
+impl<'p> Mtr<'p> {
+    pub async fn get_x(&mut self, id: PageId) -> Result<Slot, DbErr>;
+    pub fn page(&self, s: Slot) -> Page<&[u8]>;                  // S or X
+    pub fn page_mut(&mut self, s: Slot) -> MtrPage<'_, 'p>;      // X only (panics on S slot)
+}
+pub struct MtrPage<'m, 'p> { page: Page<&'m mut [u8]>, log: &'m mut MtrLog, id: PageId }
+impl MtrPage<'_, '_> {
+    pub fn write_u8 (&mut self, off: usize, v: u8);   // MLOG_1BYTE    (mlog_write_ulint)
+    pub fn write_u16(&mut self, off: usize, v: u16);  // MLOG_2BYTES
+    pub fn write_u32(&mut self, off: usize, v: u32);  // MLOG_4BYTES
+    pub fn write_u64(&mut self, off: usize, v: u64);  // MLOG_8BYTES   (mlog_write_dulint)
+    pub fn write_bytes(&mut self, off: usize, b: &[u8]); // MLOG_WRITE_STRING
+    pub fn view(&self) -> Page<&[u8]>;
+    /// Compound ops (rec insert/delete, page reorganize, fsp list ops): the closure
+    /// performs the physical change that `rec` describes; `rec` is appended to the log.
+    pub fn logged<R>(&mut self, rec: MlogRecord, f: impl FnOnce(&mut Page<&mut [u8]>) -> R) -> R;
+}
+// usage
+let s = mtr.get_x(id).await?;
+let mut p = mtr.page_mut(s);
+p.write_u32(FIL_PAGE_NEXT, next);
+IndexPage::new_checked(p.view())?.n_recs();
+```
+
+- **Why a `Slot` and not `&mut guard`.** The decision text sketched `mtr.page_mut(&mut guard)`. The
+  latch must be held until `note_modification` has stamped the LSN at commit, and a guard owned by
+  the caller could be dropped before that. Keeping X guards in the memo makes "released dirty
+  without an LSN" impossible, so the slot API is the primary one. `mtr.adopt(guard) -> Slot` brings
+  in a guard acquired elsewhere.
+- **Raw setters** on `Page<B: AsMut>` are `pub(crate)`. Outside `MtrPage::logged` they are allowed
+  only in three places: page create/init (`fsp_init_file_page`, `page_create`, which log their own
+  `MLOG_INIT_FILE_PAGE` / `MLOG_COMP_PAGE_CREATE`), redo apply in recovery, and tests. Clippy
+  `disallowed_methods` (in `clippy.toml`) denies them crate-wide, with `#[allow]` only in those
+  modules. Redo for pages 64..191 of space 0 is suppressed while doublewrite is being created
+  (ON_DISK.md section 6), through the mtr's log mode.
+- **Ergonomics.** Typed mutators (for example `IndexPage::set_n_recs`) are built on the `MtrPage`
+  methods, so a call writes and logs in one place, and fsp code reads like the C
+  `mlog_write_ulint(..., mtr)` calls it ports.
+
+---
+
+## 3. Shared machinery
+
+```
+            +-----------------------------------------------------+
+ upper      |  Mtr<'p> memo: PageReadGuard / PageWriteGuard (RAII) |
+ layers     +---------------------------+-------------------------+
+                                        | BufferPool (enum BufPool)
+            +---------------+-----------+-----------+-------------+
+            |   HashPool    |                       |   VmPool    |
+            | page hash     |  shared (src/buf/...) | VM arenas   |
+            | frame array   |  PageWord latch       | segments    |
+            | midpoint LRU  |  ParkingLot           | clock       |
+            +-------+-------+  DescTable (meta)     +------+------+
+                    |          FlushList + Flusher         |
+                    |          DoubleWrite + stamping      | VmOps
+                    |          ReadIn (detached I/O)       | (madvise/...)
+                    +----------+-----------+---------------+
+                               | Fil (async)  ->  IoBackend (spawn_blocking | io_uring)
+```
+
+### 3.1 The state word (`PageWord`)
+
+```
+ 63              48 47 46                                             0
++------------------+--+------------------------------------------------+
+|   lock field L   |W |                 version (47 bits)               |
++------------------+--+------------------------------------------------+
+L = 0x0000          EVICTED   (not resident / frame free)  <- all-zero word
+L = 0x0001          UNLOCKED
+L = 0x0002..0xFFFB  SHARED(n), n = L-1  (1 ..= 65_530 holders)
+L = 0xFFFC          MARKED    (unlocked, clock eviction candidate)
+L = 0xFFFD          EXCLUSIVE
+L = 0xFFFE..0xFFFF  reserved (debug poison)
+W                   WAITERS: parking lot may hold waiters for this word
+```
+
+Changes from [VMC] section 3.3 ("64-bit state entry": 8-bit state, 56-bit version):
+
+1. **`EVICTED = 0`** instead of 255. `VmPool` state arrays are anonymous memory faulted in on first
+   touch (5.3), so zero-filled must mean "not resident" and the arrays need no initialization.
+2. **16-bit lock field** instead of 8. Async tasks hold S latches across `.await`. A B-tree descent
+   can hold the root's S latch while a child read is in flight, so thousands of tasks can share a
+   page, and the paper's limit of 252 readers would become a scalability cliff. With 16 bits,
+   saturation (which parks the reader) is unreachable in practice.
+3. **Waiter bit stolen from the version** ([VMC] section 3.3, "Parking lot"). That leaves 47 bits of
+   version, 1.4·10^14 X releases per page. The only risk from wrap-around is ABA on an optimistic
+   reader that stalls through exactly 2^47 releases, which we accept.
+
+Transitions (all are CAS on the whole word):
+
+| Op | From | To | Version |
+|---|---|---|---|
+| S acquire | UNLOCKED, MARKED, SHARED(n<max) | SHARED(n+1) | = |
+| S release | SHARED(n) | SHARED(n-1) or UNLOCKED | = |
+| X acquire | UNLOCKED, MARKED | EXCLUSIVE | = |
+| X release | EXCLUSIVE | UNLOCKED | +1 |
+| S→X upgrade (eviction only) | SHARED(1) | EXCLUSIVE | = |
+| Miss claim | EVICTED | EXCLUSIVE | = |
+| Evict | EXCLUSIVE | EVICTED | +1 |
+| Mark (clock) | UNLOCKED | MARKED | = |
+| Optimistic validate | any non-EXCLUSIVE, non-EVICTED with equal version | — | — |
+
+The version bumps on eviction as well as on modification ([VMC] section 3.3, "Note that the version
+counter is incremented … when it is evicted"). An optimistic read of a page that is evicted before
+validation therefore fails. Memory orderings: acquire CAS uses `Acquire`, release CAS uses
+`Release`. The optimistic protocol is in section 6.2.
+
+### 3.2 Async parking lot
+
+[VMC] section 3.3 parks *threads* on condition variables. We park *tasks*:
+
+```rust,ignore
+struct ParkingLot { buckets: Box<[CachePadded<Mutex<Bucket>>]> }   // 4×ncpu, power of 2
+struct Bucket { waiters: SmallVec<[Waiter; 4]> }                   // keyed by &PageWord addr
+struct Waiter { key: usize, mode: WaitMode, waker: Waker, id: u64, notified: bool }
+```
+
+- **Acquire slow path** (the `LatchFuture::poll` method):
+  1. Spin briefly, with a few CAS retries.
+  2. Lock the bucket for the word's address.
+  3. CAS the `W` bit on. If the word became acquirable in the meantime, take the latch instead and
+     return `Ready`.
+  4. Otherwise push a `Waiter` (or update its waker), unlock the bucket, and return `Pending`.
+- **Release:** do the state CAS first. If the old word had `W`, lock the bucket. Wake all S waiters
+  for the key, or the first X waiter if it heads the queue. If no waiters for the key remain, clear
+  `W` with a CAS while still holding the bucket lock, so no wakeup is lost. Woken tasks re-run the
+  CAS and may lose the race to a barging acquirer; that is accepted in v1.
+- **Cancellation:** `Drop for LatchFuture` removes its waiter. If it had already been `notified` but
+  never acquired, it passes the notification on to the next waiter, so the wakeup is not lost.
+  `loom` checks this (7.2).
+- **Runtime coupling:** only `core::task::Waker`. The same lot serves Tokio, Monoio and the C ABI's
+  `block_on`.
+- **Fairness:** no writer preference in v1. A waiting X does not block new S, unlike InnoDB's
+  `rw_lock_t`, because writer preference with recursive S acquisition by one task can deadlock. Open
+  question Q3.
+
+### 3.3 Miss path, I/O-fix and cancellation safety
+
+```
+requester task                     pool                       detached ReadIn task
+--------------                     ----                       --------------------
+get(id, S) ─► lookup: EVICTED/absent
+              claim: CAS EVICTED→X   (HashPool: alloc frame, publish in hash as X)
+              spawn ReadIn{Arc<pool>, id, frame} ───────────► fil.read_raw(id, frame)
+              await latch(S) on word  (parks)                 buf_page_check(frame)
+                                                              ok:  X release (v+1), wake
+                                                              err: mark meta.io_error,
+                                                                   evict (v+1), wake
+◄── woken, CAS S ok → guard
+    (or: io_error → Err(DbErr::Corruption) / retry once)
+```
+
+- **No double load.** The page is published, either in the hash or in the state word, in X state
+  *before* the read starts. Any concurrent requester finds it and parks on the latch ([VMC] Listing
+  1: "This serializes page misses and prevents the same page from being read multiple times").
+- **Cancellation safety.** The requester's future does no I/O itself. If it is dropped (by
+  `select!`, a timeout, or a dropped `JoinHandle`), the `ReadIn` task still completes, verifies the
+  page and releases X. Nobody observes a half-read frame, and the X latch cannot leak. The waiter
+  registration is removed by `Drop` (3.2).
+- **Memory lifetime.** `ReadIn` holds an `Arc` to the pool internals and the X latch on the frame,
+  and it writes into frame memory through `RawBuf`/`read_exact_at_raw`. Eviction requires an X CAS,
+  so it can never select a frame with I/O in flight. Pool shutdown first waits for `in_flight == 0`
+  (counter plus `Notify`). Frame memory is unmapped only when the last `Arc` drops.
+- **If `ReadIn` itself is dropped** (runtime shutdown), the `Fil::read_raw` future from #177 blocks
+  in `Drop` until the operation finishes, and the frame contents are then undefined. `ReadIn`'s own
+  drop guard therefore sets the word to `EVICTED` (v+1) and, in `HashPool`, unpublishes the hash
+  entry. The page never becomes resident with undefined bytes. This is the WIP's "cancelled read-in
+  unpublishes" rule.
+- **Errors.** I/O errors and `PageCorruption` never panic. `meta.io_error` is set, the page is
+  evicted, and the woken requester gets `Err(DbErr::Corruption | DbErr::Io)`. Other waiters retry
+  the miss once themselves and so get their own error.
+- **Batch misses.** `prefetch(ids)` claims every absent page, issues one `ReadIn` per contiguous run
+  (vectored once io_uring lands), and inserts the pages as *old* (`HashPool`) or `MARKED`
+  (`VmPool`), the midpoint-insertion analogue (D10).
+
+### 3.4 Dirty tracking, flush list, WAL
+
+Each resident page has metadata in a **descriptor table** `DescTable`, an array of `FrameMeta`.
+`HashPool` has one descriptor per frame. `VmPool` has one per resident page (5.4).
+
+```rust,ignore
+struct FrameMeta {
+    page_id: AtomicU64,           // (space<<32)|page_no; valid while resident
+    oldest_modification: AtomicU64,   // 0 = clean
+    newest_modification: AtomicU64,
+    modify_clock: AtomicU64,
+    flush_prev: u32, flush_next: u32, // intrusive, guarded by FlushList mutex
+    io_error: AtomicBool, flags: AtomicU8,  // in_flush_list, being_written, ...
+}
+```
+
+**`note_modification(guard, start, end)`** is called by `Mtr::commit` while it holds the log mutex,
+following the commit protocol in `book/.../mtr-log.md`: `newest = end`, and if `oldest == 0`, then
+`oldest = start` and the page is pushed to the head of the flush list. Commits append under the log
+mutex in LSN order, so the list stays sorted by `oldest_modification` with no sorting. This is the
+1.0.6 design; the MySQL 8 lock-free "recent closed" scheme is listed as a later optimization.
+
+**Checkpoint:** `oldest_modification()` returns the tail of the flush list, under the flush-list
+mutex.
+
+**WAL rule:** before any page in a batch is written, the flusher calls
+`wal.flush_up_to(max(newest_modification in batch))` once (trait `WalFlush`, taken from the WIP
+branch). The rule is also asserted in debug builds: `newest <= wal.flushed_lsn()` for every page at
+write time.
+
+**Interim, before L3 redo exists.** `Mtr::commit` takes `(start, end)` from an `LsnSource`, an
+in-memory monotonic counter that will be the log's LSN later, and `WalFlush` is `NoRedo`
+(`flushed_lsn() == current`). Flush-list order, checkpoint queries and the WAL assertion are all
+exercised for real, unlike the WIP's constant `LEGACY_UNLOGGED_LSN = 1`. Page LSNs on disk grow
+monotonically. Crash safety is **not** claimed until L3 swaps in the real log. The swap is a change
+of trait impl only.
+
+### 3.5 Write path: stamping, doublewrite, batches
+
+```
+select ≤64 dirty pages (flush list tail / LRU tail / clock marked)
+  │  for each: try S latch (never wait); skip if X-held
+  ▼
+WAL: wal.flush_up_to(max newest)                        (3.4)
+  ▼
+copy frame → staging slot i, then release nothing yet   (S keeps writers out)
+stamp staging copy: buf_flush_init_for_writing(copy, newest, use_checksums)
+  ▼
+doublewrite on:  write staging → space 0 pages 64.. (block1) or 128.. (block2),
+                 fsync space 0
+  ▼
+write each staging page to its home (space, page_no) via write_all_at_raw
+fsync touched data files   (before this dblwr block can be reused)
+  ▼
+for each page: if newest unchanged → oldest=0, remove from flush list
+release S latches; (eviction path: upgrade S→X, release memory, EVICTED)
+```
+
+- **Stamping on a copy (D9).** In 1.0.6, `buf_flush_init_for_writing` mutates the frame under S
+  while other S holders read it. In Rust that is a data race, and it is the source of the current
+  `&mut`-from-`&self` UB. The doublewrite path copies every page into its write buffer anyway, so
+  stamping the copy is free. With doublewrite off, the flusher uses a pool of staging buffers.
+  Stamping writes BE `FIL_PAGE_LSN` at 16 and the low 32 bits at 16380, then the new checksum at 0,
+  then the old checksum at 16376, in that order (ON_DISK.md section 2). The in-memory frame's
+  `FIL_PAGE_LSN` is written by `note_modification` under X, so readers see the current LSN.
+- **Latch during write.** The S latch is held until the home write completes, which keeps writers
+  out, matching 1.0.6 (`io_fix = BUF_IO_WRITE` plus S). Pool-structure locks are never held across
+  I/O; page latches may be. Open question Q4 asks about a later optimization: release S right after
+  the copy and handle re-dirtying with a `being_written` flag.
+- **Doublewrite (D9).** The area is fixed: `TRX_SYS_DOUBLEWRITE_BLOCK1 = 64`, `BLOCK2 = 128`, 64
+  pages each, so pages 64..191 of space 0. The header sits at offset 16184 of page 5 with magic
+  536853855 (ON_DISK.md section 7). A batch of 64 pages fills exactly one block. That is both the
+  [VMC] section 3.4 eviction batch size and `FSP_EXTENT_SIZE`. The `DoubleWrite` component has an
+  async mutex, so at most two blocks are in flight, one per area half. The mutex is held across the
+  dblwr write and fsync, which is the one deliberate lock-across-I/O. It is an async mutex, so it
+  only queues other batches and never blocks a worker thread. At startup, `DoubleWrite::restore`
+  runs before redo recovery.
+- **Sequencing doublewrite creation.** Creating the area (`trx_sys_create_doublewrite_buf`)
+  allocates two extents through an fseg, which needs fsp (L4). So P4 ships write and `restore` only.
+  Doublewrite is used when the trx-sys header magic is present, which is true for data dirs created
+  by 1.0.6. Otherwise the pool runs with doublewrite off, exactly like 1.0.6 before the area exists.
+  Creation lands with L4.
+- **The flusher never waits on a page latch.** Every latch it takes is a *try*. Waiting would
+  deadlock: user tasks hold latches while they await `ensure_free`, which waits for the flusher.
+- **No page-at-a-time synchronous flushing** from user tasks. A task that needs a free frame awaits
+  `ensure_free`, which runs or joins a batch.
+
+### 3.6 Background flusher
+
+One task per pool, started through a minimal runtime shim:
+
+```rust,ignore
+pub trait Spawner: Send + Sync { fn spawn(&self, f: BoxFuture<'static, ()>); }
+pub trait Sleeper: Send + Sync { fn sleep(&self, d: Duration) -> BoxFuture<'static, ()>; }
+```
+
+The shim is implemented for Tokio now and Monoio later. It is the pool's only coupling to a runtime.
+
+The flusher loop runs every second or when notified: (1) keep `free ≥ low_watermark` (1% of the
+pool, at least 2×64) by evicting batches; (2) flush from the flush-list tail while dirty% >
+`max_dirty_pages_pct` (default 90, API.md); (3) on the log's `request_flush_up_to(lsn)` (checkpoint
+age past the async/sync margin) run `flush_list_up_to(lsn)`, foreground mtrs waiting in the sync
+case; (4) at shutdown, `flush_all()` for `IB_SHUTDOWN_NORMAL`, nothing for `NO_BUFPOOL_FLUSH`.
+
+### 3.7 Replacement policy
+
+Chosen per implementation (D10):
+
+| | `HashPool` | `VmPool` |
+|---|---|---|
+| Policy | InnoDB midpoint LRU: young/old sublists, `old_ratio` 3/8, "too old" make-young check | Clock with marking, all in the state word ([VMC] section 3.4) |
+| Hit cost | none unless "too old" → LRU mutex | a `MARKED` page is cleared by its next access CAS |
+| Scan resistance | insert at midpoint | insert `MARKED` for read-ahead and scans; a first access unmarks |
+| Iteration | LRU list from tail | descriptor table (dense) |
+
+Midpoint LRU needs list links per frame, which fit `HashPool`. In `VmPool` they would add a list
+mutex to every "too old" hit, which is the cost vmcache avoids.
+
+### 3.8 Tablespaces
+
+`fil` owns files. The pool only learns about sizes and drops:
+
+- `space_added` / `space_extended`: a no-op in `HashPool`. In `VmPool` they reserve address space
+  (5.2).
+- `drop_space` corresponds to `buf_LRU_invalidate_tablespace`. For every resident page of the space
+  it X-latches the page, waiting if necessary (callers guarantee no new users). It removes the page
+  from the flush list **without writing it**, then frees the frame or VM memory and evicts with a
+  version bump. Before returning, it waits for in-flight I/O on the space. `VmPool` then recycles
+  the segments (5.7).
+
+### 3.9 Memory limits
+
+`buffer_pool_size` (bytes, with a minimum of 5 MiB per API.md) is the cap on resident 16 KiB pages
+for both implementations. Overheads are counted separately in stats.
+
+- `HashPool`: frames are allocated once at startup.
+- `VmPool`: an atomic `resident` count and a hard cap. A miss that would exceed the cap first evicts
+  a batch inline. [VMC] evicts inline as well; our background flusher usually keeps headroom so that
+  this does not happen.
+- **Exhaustion** works the same way in both implementations. If every frame is latched (tasks
+  holding guards across awaits can cause this), nothing can be evicted. `ensure_free` waits on a
+  `Notify` for up to `alloc_wait` (config, default 10 s). The flusher signals it after each batch,
+  and guard drops signal it only while `free_waiters > 0`. It then returns `DbErr::OutOfMemory` and
+  counts `buffer_pool_waited_for_free`. The caller's mtr is rolled back (dropped), so its latches
+  are released. This replaces the 1.0.6 "buffer pool too small" diagnostics.
+
+### 3.10 Stats
+
+Per-core sharded `AtomicU64` counters, summed on read, map 1:1 onto the `buffer_pool_*`,
+`double_write_*` and `*_req_*` status variables of API.md section 9, plus implementation stats
+(madvise calls, VM reservation, overhead bytes).
+
+---
+
+## 4. `HashPool`
+
+### 4.1 Layout
+
+```
+frames:  [Frame; N]   one 16 KiB-aligned allocation (mmap anon / aligned alloc)
+words:   [PageWord; N] CachePadded? no: packed, 8 B each (false sharing measured in 7.3)
+meta:    DescTable[N]  (3.4) + fix: AtomicU32 + lru links
+hash:    [CachePadded<RwLock<HashMap<PageId, BlockId>>>; S]   S = 2^k ≥ 4×ncpu
+lists:   Mutex<Lists { free: Vec<BlockId>, lru: Lru }>         (index-based Lru from WIP)
+```
+
+`BlockId = u32` indexes all three arrays. Guards hold `&words[b]`, `frames[b]` and `DescId(b)`.
+
+### 4.2 Lookup
+
+```
+get(id, mode):
+  1. shard = hash[h(id) & (S-1)].read()
+     b = shard.get(id)?           // miss -> 4.5
+     meta[b].fix += 1             // pin: blocks eviction while we may wait
+     drop(shard)
+  2. latch(words[b], mode).await  // async, may park (3.2)
+  3. meta[b].fix -= 1             // latch now protects residency
+  4. if meta[b].page_id != id || words[b] was EVICTED: release, retry (defensive)
+  5. if lru.too_old(b): lists.lock().make_young(b)   // rare
+```
+
+The pin is held only while waiting, so guards carry no pin. Eviction requires `fix == 0`, checked
+under the shard write lock (4.4), and an X CAS.
+
+### 4.3 Lock order (single, documented, debug-checked)
+
+```
+ L0  page latches (PageWord)   — B-tree order: top-down, left-to-right;
+                                  fsp header before inode/xdes; may span .await
+ L1  log mutex                  — (mtr commit only)
+ L2  Lists mutex (free + LRU)
+ L3  page-hash shard RwLock     — at most one shard at a time
+ L4  FlushList mutex
+ L5  ParkingLot bucket mutex    — leaf
+```
+
+Rules:
+
+- **L-ORD.** Locks are acquired in increasing level order only.
+- **L-TRY.** When a thread holds any lock from L1 to L5, it may only *try* a page latch (CAS, no
+  parking).
+- **L-IO.** No lock from L1 to L5 is held across `.await`, I/O or allocation of a frame. These are
+  `parking_lot` mutexes held for a few hundred nanoseconds.
+- **L-HIT.** The lookup path holds only L3 (read) and never takes L2 while holding L3. `make_young`
+  runs after L3 is released.
+
+The current inversion (`block` → `inner` → `lru` vs `lru` → `block`) cannot happen, because
+structural paths never block on a page latch (L-TRY).
+
+### 4.4 Eviction
+
+The flusher or `ensure_free` scans the LRU tail under L2 and collects up to 64 candidates with `fix
+== 0` and an unlocked word. It then releases L2.
+
+- **Clean candidates:** try X, take the L3 write lock, re-check `fix == 0`, remove the page from the
+  hash, set `EVICTED` (v+1), release L3, and push the frame to the free list under L2.
+- **Dirty candidates:** go through the 3.5 batch first, then the same steps.
+
+### 4.5 Miss
+
+1. Pop a free frame under L2. If none is free, run `ensure_free(1).await` with no locks held.
+2. Set `meta.page_id = id`, then CAS the word EVICTED→X.
+3. Take the L3 write lock. If `id` is now present, another task won the race: release L3, return the
+   frame to the free list (word back to EVICTED), and wait on the winner's frame. Otherwise insert
+   `id → b`.
+4. Release L3, spawn `ReadIn` (3.3), and insert `b` into the LRU at the midpoint under L2.
+
+---
+
+## 5. `VmPool` (vmcache)
+
+### 5.1 Why
+
+On a hit, the page address is `base + page_no·16 KiB`. The state word's address is known up front,
+so the two loads run in parallel with no hash probe ([VMC] section 3.6, "State access"). [VMC] Table
+2 measures this: a full optimistic read costs 10 instructions and 236 ns at 128 GB versus 219 ns for
+a raw read (line 2.3 vs 1), while even an unsynchronized hash table costs 336 ns (line 3). An
+uncontended exclusive fix and unfix costs 238 ns. Hits are the common case for an embedded engine,
+and the B-tree root and inner nodes are always hits.
+
+### 5.2 Address space: arenas, segments, tablespaces
+
+The paper maps one dense PID space ([VMC] section 3.1, "Setting up virtual memory"). InnoDB has
+`(space_id, page_no)` with many small `.ibd` files that grow at runtime, plus a multi-file system
+tablespace. Options considered:
+
+| Option | Translation | Growth | VMA count | Address use |
+|---|---|---|---|---|
+| A. One `MAP_NORESERVE` region per space, sized to a configured max | 1 load + arithmetic | up to max only (2^32 pages = 64 TiB/space cannot be reserved per space) | 1/space (hits `vm.max_map_count` = 65 530 with many tables) | max × spaces |
+| B. Fixed 1 GiB chunks, per-space chunk table | page_no >> 16 → chunk table → base (2 dependent loads) | unbounded | 1/chunk unless sub-allocated | ≤ size + 1 GiB/space |
+| **C. Doubling segments from shared arenas** | `seg = ilog2(page_no/B + 1)` → `space.seg_base[seg]` (1 load, arithmetic) | unbounded, ≤ 2× actual | **few** (arenas, not segments) | ≤ 2 × size |
+
+**Choice: C.** A space owns segments `0..k`. Segment `s` covers pages `[B·(2^s − 1), B·(2^(s+1) −
+1))`, where `B` = 64 pages = one extent = 1 MiB, so a small `.ibd` costs 1 MiB of address space.
+Segment base addresses come from a power-of-two **buddy allocator over a few huge arenas**. An arena
+is a single `mmap(MAP_ANONYMOUS|MAP_PRIVATE|MAP_NORESERVE)` region of `vm_arena_size` (default 1
+TiB). Arenas are added on demand up to `vm_address_reserve`. `madvise` on sub-ranges does not split
+VMAs, so the VMA count stays at a handful.
+
+```
+space_dir: two-level radix  space_id → &SpaceRegion   (lock-free reads, 2^16 × 2^16)
+SpaceRegion { seg_base: [AtomicPtr<Frame>; 32], seg_state: [AtomicPtr<PageWord>; 32],
+              seg_desc: [AtomicPtr<AtomicU32>; 32], size_pages: AtomicU32 }
+
+addr(space, p):  r = space_dir[space]            // hot, cached
+                 s = 63 - lzcnt(p / B + 1);  off = p - B·(2^s - 1)
+                 frame = r.seg_base[s] + off;  word = r.seg_state[s] + off
+```
+
+- **Growth.** `space_extended` allocates any missing segments before `fil` extends the file.
+  Segments are never moved, so pointers held by optimistic readers stay valid.
+- **System tablespace.** It is one logical page space, `ibdata1 ++ ibdata2 ++ …`. The file split
+  exists only inside `fil` (page_no → node, offset) at I/O time, so it does not affect the mapping.
+- **Hot path.** Upper layers may cache an `Arc<SpaceRegion>` (`SpaceRef`) in `dict_index`, which
+  skips the directory load. That is an optimization, not a requirement.
+- **Limits.** Reservation fails when user VA is exhausted (Linux has 2^47 = 128 TiB, or 2^56 with
+  5-level paging; [VMC] section 3.6, "Address space"), under `RLIMIT_AS`, or under
+  `vm.overcommit_memory=2`, where `MAP_NORESERVE` is ignored. At startup the pool probes by
+  reserving the first arena. If that fails, `auto` falls back to `HashPool` and `vmcache` returns an
+  error. At runtime, if no arena can be added, `space_added`/`space_extended` return
+  `DbErr::OutOfFileSpace`.
+
+### 5.3 State arrays
+
+There is one `PageWord` per page in each segment, in a parallel arena range (8 B per 16 KiB, 0.05%).
+The arrays are lazily faulted and zero means `EVICTED` (3.1), so they need no initialization. This
+is the analogue of the paper's state array ([VMC] section 3.2, "Buffer pool state"). It differs in
+being per segment rather than one dense array, so state for address space that is never used is
+never touched.
+
+### 5.4 Descriptor table (residency set)
+
+[VMC] section 3.4 keeps an open-addressing hash table of resident PIDs so that clock can iterate
+over cached pages only. We also need per-resident metadata: `oldest`/`newest_modification`,
+`modify_clock` and flush-list links (3.4). We therefore use one **dense descriptor table** sized to
+the pool capacity, with a free list:
+
+- `seg_desc[s][off]: AtomicU32` maps a page to its descriptor index. It is written under X at load
+  time and is valid while the page is not `EVICTED`. The cost is 4 B per page, also lazily faulted.
+- Load: pop a free descriptor, write `meta.page_id`, and set `seg_desc[…] = d`. Evict: clear both
+  and push `d` back.
+- **Clock iterates over the descriptor table** (dense, sized to DRAM rather than storage), which
+  gives the same robustness argument as the paper's hash table. The hit path never touches it.
+  Guards load `seg_desc` lazily, only when the mtr marks the page dirty.
+
+### 5.5 Clock and batch eviction
+
+The clock hand sweeps the descriptor table, CASing `UNLOCKED → MARKED`. Any access, including an
+optimistic read, clears `MARKED` ([VMC] section 3.4, "Clock implementation"). Eviction follows [VMC]
+section 3.4, "Batch eviction", with five steps, each mapped to ours:
+
+1. Collect up to 64 `MARKED` candidates and S-latch the dirty ones.
+2. Write the dirty pages with the 3.5 pipeline: WAL force, then copy and stamp, then dblwr block,
+   then home writes.
+3. Upgrade dirty pages S→X (`SHARED(1)→EXCLUSIVE`) and try X on clean ones. A failure means the page
+   was accessed, so it is skipped.
+4. Release the memory of the X-locked pages through `VmOps::release(batch)` in one call.
+5. Free their descriptors, set `EVICTED` (v+1), decrement `resident`, and wake waiters.
+
+### 5.6 `VmOps`: per-OS memory behaviour
+
+```rust,ignore
+pub trait VmOps: Send + Sync + 'static {
+    fn reserve(&self, bytes: usize) -> Result<NonNull<u8>, VmError>;   // MAP_NORESERVE arena
+    unsafe fn release(&self, ranges: &[(NonNull<u8>, usize)]);         // drop physical pages
+    unsafe fn prepare_reuse(&self, _r: NonNull<u8>, _len: usize) {}    // e.g. MADV_FREE_REUSE
+    fn vm_page_size(&self) -> usize;
+    fn zeroes_on_release(&self) -> bool;     // can create() skip memset?
+}
+```
+
+| Impl | `release` | Notes |
+|---|---|---|
+| `LinuxMadvise` (default) | `madvise(MADV_DONTNEED)` per range; `process_madvise` vector when probed available | Immediately zero-fills. Arena gets `MADV_NOHUGEPAGE` (THP would fault 2 MiB per 16 KiB miss and split on release). Scalability limit: TLB shootdowns and the page allocator, about 1.5 M ops/s at 128 threads ([VMC] section 4.1, Figures 3–4). |
+| `DarwinFreeReusable` (default on macOS) | `madvise(MADV_FREE_REUSABLE)`; `prepare_reuse` = `MADV_FREE_REUSE` | Lazy reclaim. Contents may survive, which is harmless because a miss always overwrites the whole page. Leaves the footprint accounting. |
+| `DarwinRemap` | `mmap(addr, len, …, MAP_FIXED|MAP_ANON|MAP_PRIVATE)` | Eager and always zeroed. Costs a VM map operation per call. Benchmarked against the above. |
+| `Exmap` (future, Linux) | `EXMAP_FREE` batched, per-thread interfaces | [VMC] section 4. A kernel module, so it must be opt-in. **Risk:** freed PTEs are read-protected ([VMC] section 4.2), so an optimistic reader faults instead of reading the zero page (see Q8). |
+| `HeapMock` (tests/Miri) | `ptr::write_bytes(0)` | Lets Miri run `VmPool` logic. |
+
+**VM page size.** Release works at VM-page granularity. On Apple Silicon and 16 KiB-page Linux/arm64
+kernels the VM page equals the InnoDB page, a 1:1 fit. On 4 KiB kernels, one InnoDB page is four VM
+pages, which is still fine ([VMC] section 3.5, Figure 2). On 64 KiB-page kernels, such as some arm64
+distributions, one VM page would hold four InnoDB pages and per-page release becomes impossible, so
+`auto` selects `HashPool` and `vmcache` refuses to start. The startup check is `PAGE_SIZE %
+vm_page_size == 0`.
+
+### 5.7 Dropping a tablespace
+
+`drop_space` (3.8) evicts every resident page. The space's segments then go back to the buddy
+allocator.
+
+- Data ranges are released with `VmOps::release`.
+- State arrays are **not** released or zeroed. Their words stay `EVICTED`, with versions that only
+  increase. When the address range is reused, the new space's pages start from those versions, so an
+  optimistic reader still holding a stale pointer cannot hit an ABA match on version 0.
+- No epoch-based reclamation is needed, matching [VMC] section 3.3 ("Memory reclamation and
+  optimistic reads").
+- Arenas are unmapped only at pool drop, after all tasks have quiesced.
+
+### 5.8 Memory overhead
+
+Per touched 16 KiB of address space: page-table entries ([VMC] section 3.6 measures ~8 B per 4 KiB
+VM page), 8 B of `PageWord`, 4 B of `seg_desc`; per resident page ~64 B of `FrameMeta`. For 1 TiB of
+data: ~2 GiB page tables at 4 KiB VM pages (~0.5 GiB at 16 KiB) plus ~0.75 GiB state. Reported in
+stats.
+
+---
+
+## 6. Rust soundness
+
+### 6.1 Invariants (normative; each `unsafe` block cites one)
+
+- **U1 (reference lifetime).** `&Frame` and `&[u8]` into a frame exist only inside a guard borrow
+  (`&'g PageReadGuard` / `&'g PageWriteGuard`). No API returns a reference that outlives its guard.
+- **U2 (shared access).** S guards give `&Frame`. While any S holder exists, no X holder exists, so
+  no writer exists. With this, U1 means `&Frame` aliases only reads.
+- **U3 (exclusive access).** Only `PageWriteGuard::as_mut` produces `&mut [u8]`. It requires `&mut`
+  on the X guard, which is unique because X is unique. That borrow is normally reached through
+  `MtrPage`. Writes are plain stores until optimistic reads are enabled (U6).
+- **U4 (residency).** A frame's memory is released or reused only by a party holding X on its word
+  with no I/O in flight. The word is set to `EVICTED` (with version+1) in the same step, before any
+  other task can CAS it.
+- **U5 (I/O).** Raw I/O into or out of a frame happens only while the issuer holds X (reads) or S
+  (writes, which go from a staging copy, so they need only S for the copy). The memory outlives the
+  I/O because the issuing task holds an `Arc`.
+- **U6 (optimistic).** Optimistic readers never create references. They read through `*const
+  AtomicU64`/`AtomicU8` with `Relaxed` loads. Once a page kind is read optimistically, its writers
+  use relaxed atomic stores (`MtrPage` in OLC mode), including bulk copies done as `AtomicU64`
+  chunks. This conflicts with `AsMut<[u8]>`: a plain `&mut [u8]` write that races an atomic
+  optimistic load is still UB. So for OLC page kinds, `PageWriteGuard::as_mut` is replaced by the
+  `WriteBytes` path (2.4, P8). This is Q11.
+- **U7 (words).** `PageWord`s are never freed while the pool lives. In `VmPool` their memory is zero
+  (= `EVICTED`) or a valid word. `VmOps::release` is never applied to state arrays.
+
+**`Send`/`Sync`.** `HashPool`, `VmPool` and `BufPool` are `Sync` because all shared mutable state is
+atomic, mutex-protected, or frame memory governed by U1–U6. The raw pointers inside them (arena
+bases, the frame array) are why the types need an explicit `unsafe impl`, and each impl comment
+points to U1–U7. Guards: see 2.3.
+
+### 6.2 Optimistic reads (P8)
+
+```rust,ignore
+pub struct OptimisticRead<'p> { word: &'p PageWord, frame: *const Frame, v: u64 }
+impl OptimisticRead<'_> {
+    pub fn load_u32_be(&self, off: usize) -> u32;   // bounds-checked offset, relaxed atomic loads
+    pub fn copy_to(&self, off: usize, dst: &mut [u8]);
+    pub fn validate(&self) -> Result<(), Restart>;  // fence(Acquire); word.load(Relaxed) same v, not X/EVICTED
+}
+// usage: loop { let r = pool.read_optimistic(id)?; let child = r.load_u32_be(..); r.validate()?; ... }
+```
+
+This follows the seqlock rules (Boehm, *Can Seqlocks Get Along with Programming Language Memory
+Models?*, MSPC 2012):
+
+- **Reader:** `word.load(Acquire)` returns v, which must not be X or `EVICTED`. The reader then does
+  relaxed data loads, `fence(Acquire)`, and `word.load(Relaxed)`, which must equal v up to the lock
+  field: S counts may differ and `MARKED` is tolerated.
+- **Writer:** X CAS (`Acquire`), then `fence(Release)`, then data stores (relaxed atomics), then X
+  release CAS (`Release`, version+1).
+- **Values read before validation are untrusted.** They are used only for bounds-checked offsets
+  into the same page, or to choose the next page id. No pointer is formed from them and no
+  allocation is sized by them.
+- **Reading released memory is fine.** A `VmPool` page released during the read becomes zero (Linux)
+  or holds stale bytes (Darwin), and validation fails because eviction bumps the version. A
+  `HashPool` frame is always mapped. This is the paper's argument against needing epoch-based
+  reclamation ([VMC] section 3.3).
+- **Fallback.** After N restarts the reader takes S ([VMC] section 3.3, "fall back to pessimistic").
+
+**Cost of U6:** relaxed atomic stores compile to plain stores on x86 and arm64, but they block
+memcpy vectorization. A 16 KiB reorganization copy becomes about 2048 `u64` stores, so 7.3
+benchmarks `page_reorganize`. If `AtomicPerByte` (RFC 3301) stabilizes, it replaces the helpers.
+
+### 6.3 Verification
+
+- **Miri** covers the latch and parking-lot unit tests, the guard deref paths on a heap-backed
+  `HashPool` (8 frames), `VmPool` over `HeapMock` `VmOps`, and the `OptimisticRead` helpers racing
+  an atomic-store writer. Miri flags any mixed atomic/non-atomic race, which is exactly the class of
+  bug U6 rules out.
+- **loom** model-checks `PageWord` together with the `ParkingLot` for small configurations (2–3
+  tasks, 1–2 words). The properties checked are: no lost wakeup, no double X, waiter-bit clear only
+  when the queue is empty, and cancellation handoff. A `loom` build swaps `std::sync` for
+  `loom::sync` behind `cfg(loom)`.
+- **`#![deny(unsafe_op_in_unsafe_fn)]`** is on in `src/buf`, and every `unsafe` block has a `//
+  SAFETY: U<n>` comment.
+
+---
+
+## 7. Testing and benchmarks
+
+### 7.1 Conformance suite (both implementations, same tests)
+
+`src/buf/tests/conformance.rs` defines the tests generically over `P: BufferPool`. A macro
+instantiates them for `HashPool`, for `VmPool` (`cfg(unix)`), and for `VmPool<HeapMock>` (all
+platforms). The I/O backend is a `MockIo` that counts operations and can inject delays, errors and
+torn writes, and the WAL is a `MockWal`.
+
+| Area | Cases |
+|---|---|
+| Access | hit, miss, `IfInPool` hit/miss, `try_get` on S-held/X-held, `peek`, `create` on absent and resident page (header bytes per ON_DISK.md section 2) |
+| Single load | N concurrent `get` on one absent page → `MockIo.reads == 1` |
+| Errors | I/O error, checksum mismatch (all 3 `PageCorruption` variants), deleted space → `Err`, never panic, pool still usable |
+| Dirty/flush | modify via mtr → flush list order by `oldest`; `oldest_modification()`; `flush_list_up_to`; WAL assertion (`MockWal.flushed ≥ newest` at every write); stamped bytes = `buf_flush_init_for_writing` golden |
+| Doublewrite | batch writes land at space 0 pages 64..127/128..191 then home; torn home write + `restore` recovers page |
+| Eviction | pool of 8–128 pages, working set 10×; no evict of latched pages; dirty pages written before release |
+| Spaces | `drop_space` with dirty and latched pages (waits), I/O in flight; `space_extended`; reuse of dropped range (5.7) |
+| Stats | counters match operations performed |
+| Quiescence | after every test: `pool.debug_check_quiescent()` = all words UNLOCKED/MARKED/EVICTED, no W bits, no waiters, fix counts 0, `in_flight == 0` |
+
+### 7.2 Differential, concurrency, cancellation, crash
+
+- **Differential** (`proptest`): one random op sequence (get S/X, write via mtr, create, flush,
+  evict pressure, drop/extend space) is run against `HashPool`, `VmPool` and a model
+  (`HashMap<PageId, Box<[u8; 16384]>>`). Compared after every op: page contents and results.
+  Compared after `flush_all`: the data files, byte for byte, across the two implementations. These
+  tests plug into the C-oracle harness from PR #176: pages flushed by either implementation must
+  pass 1.0.6 `buf_page_is_corrupted` and be readable by the oracle.
+- **Concurrency:** `#[tokio::test(flavor = "multi_thread", worker_threads = 8)]` stress runs with
+  S/X mixes on hot pages and latch coupling in B-tree order. A watchdog timeout turns a deadlock
+  into a test failure that dumps the parking-lot state.
+- **Cancellation:** every `get`/`create`/`flush` is wrapped in a random `select!` against
+  `yield_now`/`timeout(0)`, then the test asserts quiescence, including drops while parked, while
+  the miss is in flight, and right after a notify.
+- **Crash/reopen:** a fault-injecting `IoBackend` drops all writes after the k-th, or tears one
+  write at 4 KiB. The test reopens, runs `DoubleWrite::restore` (and redo once L3 exists), and
+  compares against the model. Runs both implementations.
+- **Miri / loom:** run in CI, as in 6.3.
+
+### 7.3 Benchmarks (`benches/buf_*.rs`, criterion; reproduce [VMC] section 5.4 Table 2 shape)
+
+| Bench | Variants | Reports |
+|---|---|---|
+| `hit_latency` | baseline raw array read; `VmPool` optimistic; `VmPool` S fix+unfix; `VmPool` X; `HashPool` S; `BufPool` enum vs direct | ns/op and instructions (perf counters on Linux) at working sets 32 KiB-equivalent and ≥16 GiB |
+| `hot_root_scaling` | 1..N threads S-latching one page; optimistic | ops/s; shows shared-counter bounce vs OLC |
+| `miss_throughput` | tmpfs and NVMe, `spawn_blocking` pread; later io_uring | pages/s vs concurrency |
+| `evict_throughput` | `MADV_DONTNEED` vs `process_madvise` vs Darwin variants vs `HashPool` | pages/s vs threads ([VMC] Figure 3 shape) |
+| `flush_throughput` | dblwr on/off, batch 16/64 | pages/s, fsyncs/page |
+| `page_reorganize` | plain memcpy vs atomic-chunk copy (U6) | ns/page |
+| `btree_lookup` (after L5) | in-memory and 10× out-of-memory, both pools | ops/s ([VMC] Figures 6–7 shape) |
+
+### 7.4 Gate for `buf_pool_impl = auto` → `vmcache` on Linux
+
+`VmPool` becomes the `auto` choice on Linux when all of the following hold:
+
+1. The full conformance, differential, cancellation and crash suites have been green on Linux and
+   macOS CI for 4 consecutive weeks, and the C-oracle round-trip passes.
+2. `hit_latency` (S fix+unfix, ≥16 GiB working set) is at least 25% lower than `HashPool`, **and**
+   in-memory `btree_lookup` at ≥16 threads has at least 1.3× the throughput.
+3. Out-of-memory `btree_lookup` and `evict_throughput` are no worse than `HashPool` by more than
+   10%, using plain `madvise` with no exmap ([VMC] section 5.3 shows this is the weak spot).
+4. RSS stays at or below `buffer_pool_size` + 5% + the reported overhead under a steady eviction
+   workload.
+5. Fallback works: with `overcommit_memory=2`, `RLIMIT_AS`, or a 64 KiB VM page size, `auto`
+   silently picks `HashPool` and logs why.
+
+---
+
+## 8. Phased implementation plan
+
+Each phase is one PR, occasionally two. Every PR keeps `cargo test`, clippy and `mdbook test` green.
+
+**CI note.** `rust.yml` triggers only on PRs into `main`. Before stacking PRs, widen the trigger,
+for example `pull_request: branches: [main, "stack/**"]`. Otherwise each PR must be rebased onto
+main before review.
+
+| Phase | Content | Acceptance criteria |
+|---|---|---|
+| **P1 `Page<B>` views** (first, D17) | `Page<B>`, `IndexPage`, `FspHeader`/`Xdes`/`Inode`, `FlstBase`/`FlstNode`, `Record` (2.4); migrate page, rem, fut, fsp, btr, lock and trx off `Page { ptr }`. This runs against the **current** pool through one temporary bridge, `BufBlock::bytes_mut(&mut self) -> &mut [u8]` in `src/buf`, so the remaining `unsafe` sits there. Interim raw setters stand in for logged writes until P4. Add the `legacy_block_on` `disallowed_methods` entry. | `Page { ptr }` deleted; zero `unsafe` in page/rem/fut/fsp; golden-byte tests (ON_DISK.md sections 2–5) pass on `Vec<u8>` views and on C-oracle files; all existing tests pass. |
+| **P2 Shared core** | `PageWord`, `ParkingLot`, `LatchFuture`, `RawGuard`/`PoolRef`/`PageReadGuard`/`PageWriteGuard` (AsRef/AsMut), `FrameMeta`/`DescTable`, `BufferPool` trait, `LatchMode`/`GetMode`, `BufPoolConfig`, `Spawner`. No callers. | loom model passes (no lost wakeup, cancellation handoff); Miri clean; every transition in 3.1 unit-tested; a `compile_fail` doctest proves that writing through `Page<PageReadGuard>` is rejected. |
+| **P3 `HashPool` read path** | Frame array, sharded page hash, `ReadIn` over `Fil::read_raw` (#177), `get`/`get_owned`/`try_get`/`create`/`peek`/`prefetch`, clean eviction, index-based `Lru` from the WIP. Conformance suite (access, single-load, errors, eviction-clean, quiescence, cancellation). | Suite green on Linux and macOS; no `unwrap()` on lock results; `deny(unsafe_op_in_unsafe_fn)`. |
+| **P4 Dirty + flush + dblwr + `MtrPage`** | `note_modification`, flush list, `WalFlush` + interim `LsnSource`/`NoRedo` (3.4), staging copy and stamping, `DoubleWrite` write/`restore` at pages 64..191 (used only if the trx-sys magic is present; creation follows fsp L4), flusher task, `flush_list_up_to`/`ensure_free`/`flush_all`, `Mtr<'p>` memo owning guards, `MtrPage` (2.5). | WAL assertion holds in every test; dblwr bytes match ON_DISK.md section 7; torn-write test recovers; C oracle reads Rust-flushed pages; ON_DISK.md section 10 rows 2 and 5 closed. |
+| **P5 Switch callers, delete old pool** | Callers move from the P1 bridge to guards through the mtr; NO_LATCH → S (D7); interim raw setters → `MtrPage`. Delete `BufBlock`, `Request`, old `BufFlush`/`BufRea`/`DoubleWriteBuffer` and the bridge, along with buf's `legacy_block_on` uses. | No `Arc<RwLock<BufBlock>>`, no bridge; raw setters reachable only from the allowed modules (2.5); all tests pass; Miri on page/btr unit tests clean. |
+| **P6 Spaces, stats, policy** | `space_added`/`space_extended`/`drop_space`, status counters (API.md section 9), `max_dirty_pages_pct`, log-margin flushing, shutdown modes. | Spaces and stats rows of the conformance suite; `ib_status_get_i64` buffer-pool names return live values. |
+| **P7 `VmPool`** | `VmOps` (Linux, Darwin ×2, HeapMock), arenas + buddy, segments, space directory, state arrays, descriptor table, clock, batch eviction; `buf_pool_impl = hash \| vmcache \| auto` (auto = hash until 7.4). | Same conformance suite green for `VmPool` and `HeapMock`; differential hash-vs-vmcache-vs-model green; benches from 7.3 in CI as non-gating reports; fallback probes tested. |
+| **P8 Optimistic reads** | `OptimisticRead`, copy-out views (2.4), atomic-store `MtrPage` mode for OLC page kinds, B-tree OLC descent replacing S on non-leaf levels. | Miri race tests; `hot_root_scaling` shows ≥3× over S at 16 threads; `page_reorganize` regression ≤ 15%. |
+| **P9 Fast paths** | io_uring `IoBackend` (vectored reads into frames), `process_madvise` batching, optional exmap, decide `auto`. | Gate in 7.4. |
+
+---
+
+## 9. Open questions
+
+| # | Question | Default if no answer |
+|---|---|---|
+| Q1 | Does any 1.0.6 `RW_NO_LATCH` use need a pure pin with no latch (for example ibuf or AHI paths), or can all of them become S (P5) and then optimistic (P8)? | All become S/optimistic; no `Fix` mode. |
+| Q2 | Are enum dispatch (`BufPool`) and one compiled engine acceptable, or should we commit now to a generic `Engine<P>` compiled twice? | Enum; switch if more than 2% overhead (2.1). |
+| Q3 | Writer preference for page latches (InnoDB `rw_lock` blocks new S while X waits)? It needs a reserved bit and a rule against recursive S. | No preference in v1; measure X starvation. |
+| Q4 | May the flusher release the S latch right after the staging copy, with re-dirty tracking? This shortens latch hold time and deviates from 1.0.6 timing; it is not a format change. | Hold S until the home write completes (1.0.6 behaviour). |
+| Q5 | Is `VmPool` officially supported on macOS (dev machines), or Linux-only with macOS as a test target? Which Darwin release method should be default? | Supported on both; `MADV_FREE_REUSABLE` default pending 7.3 numbers. |
+| Q6 | Default `vm_address_reserve` (for example 16 TiB), and should exceeding it fail space creation or fall back? | 16 TiB; exceeding it fails with `DB_OUT_OF_FILE_SPACE`. |
+| Q7 | Is one dblwr batch per area half (two in flight) enough, or do we want parallel flushing with `doublewrite=false` as a documented performance mode? | Two in flight; dblwr can be disabled through config as in 1.0.6. |
+| Q8 | exmap read-protects freed pages, so optimistic readers would SIGSEGV. Do we support exmap only without OLC, or add a fault handler? | exmap is out of scope until P9, and then only without OLC. |
+| Q9 | Are compressed pages (`page_zip`, `buf0buddy`) and the adaptive hash index out of scope for both pools? | Out of scope; AHI off (`adaptive_hash_index=false`). |
+| Q10 | Should any `ib_*` handle (for example a cursor) ever hold a page latch across API calls? D3 assumes no, because 1.0.6 commits the mtr per call. | No. |
+| Q11 | Is the U6 rule (atomic-store page writes for OLC page kinds) acceptable, given its cost to bulk page operations? The alternative is OLC on inner nodes only. | Accept, gated by the P8 bench. |
+| Q12 | Is it acceptable that the `'static` guards required by `Page<PageReadGuard>` come from `get_owned` (one `Arc` refcount per access) while the hot path uses borrowed `'p` guards? | Yes, as in D3. |
+| Q13 | The primary write API is `mtr.page_mut(slot)` (the guard lives in the memo) rather than `mtr.page_mut(&mut guard)`, so a dirty page can never be unlatched without an LSN. Is that acceptable? | Yes. `mtr.adopt(guard)` covers externally acquired guards. |
+| Q14 | During P1, may raw (unlogged) setters stay reachable from btr and fsp until `MtrPage` lands in P4? Redo does not exist yet either. | Yes, marked `// INTERIM(P4)` and denied after P5. |

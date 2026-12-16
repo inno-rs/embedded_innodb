@@ -143,3 +143,6 @@ order different from acquisition at savepoints (B+tree latch coupling), and (d)
 the ability to evict a block whose `Arc` might still be referenced. Guards backed
 by raw latches and explicit fix counts give all four while keeping release
 automatic.
+
+> The redesign that supersedes this target is described in
+> [Buffer pool redesign: hash table and vmcache](buf-design.md).
