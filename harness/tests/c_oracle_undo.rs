@@ -26,6 +26,15 @@ use innodb::{
         },
     },
 };
+use innodb::{
+    lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    read::read0read::ReadView,
+    trx::{
+        trx0purge::{PurgeRec, RowPurge, TrxPurge},
+        trx0sys::{TrxSys, shared_io},
+        trx0types::DbErr,
+    },
+};
 use innodb_oracle::{
     ColAttr, ColType, LockMode, SearchMode, Shutdown, TableFormat, TrxLevel,
     with_database_files,
@@ -296,4 +305,75 @@ fn c_undo_logs_parse_and_reencode() {
     let rp = RollPtr::from_u64(r0.roll_ptr);
     assert!(rp.is_insert);
     assert_eq!(rp.rseg_id, 0);
+
+    // Purge the C history with the Rust purge system: records arrive in
+    // (trx no, undo no) order, the update/delete records of t among them,
+    // and the space stays consistent.
+    purge_c_history(&image, table_id);
+}
+
+/// Records what purge hands over.
+#[derive(Default)]
+struct SeenPurge(Vec<(u64, u64, u8, u64, Vec<u8>)>);
+
+impl RowPurge for SeenPurge {
+    async fn purge(
+        &mut self,
+        rec: &PurgeRec,
+        view: &ReadView,
+    ) -> Result<(), DbErr> {
+        assert!(rec.trx_no < view.low_limit_no);
+        let key = trx_undo_rec_parse(&rec.rec, 1)
+            .map(|r| r.row_ref[0].data.unwrap_or_default().to_vec())
+            .unwrap_or_default();
+        self.0.push((
+            rec.trx_no,
+            rec.pars.undo_no,
+            rec.pars.rec_type,
+            rec.pars.table_id,
+            key,
+        ));
+        Ok(())
+    }
+}
+
+fn purge_c_history(image: &[u8], table_id: u64) {
+    let mut io = MemSpaces::new();
+    io.load_space(0, image);
+    let (sys, recovered) =
+        TrxSys::open(shared_io(io), LockSys::new()).unwrap();
+    assert!(recovered.is_empty());
+    let hist_len = sys.history_len();
+    assert!(hist_len > 0);
+    let purge = TrxPurge::new(&sys);
+    let mut row = SeenPurge::default();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(purge.run_until_idle(&mut row))
+        .unwrap();
+    assert!(
+        row.0.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)),
+        "{:?}",
+        row.0
+    );
+    let ours: Vec<(u64, u8, Vec<u8>)> = row
+        .0
+        .iter()
+        .filter(|r| r.3 == table_id)
+        .map(|r| (r.1, r.2, r.4.clone()))
+        .collect();
+    assert_eq!(
+        ours,
+        vec![
+            (0, TRX_UNDO_UPD_EXIST_REC, b"k1".to_vec()),
+            (1, TRX_UNDO_DEL_MARK_REC, b"k2".to_vec()),
+        ]
+    );
+    assert!(sys.history_len() <= hist_len);
+    fsp_validate(&mut *sys.io().lock(), 0).unwrap();
+    // New Rust transactions on the C file get ids past the C ones.
+    let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+    assert!(t.id() > row.0.last().unwrap().0);
+    t.commit().unwrap();
 }

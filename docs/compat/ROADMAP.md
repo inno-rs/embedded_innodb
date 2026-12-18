@@ -247,6 +247,15 @@ Depends on: L7.
 DoD: undo pages byte-compatible. Rollback restores the exact prior bytes. Consistent reads
 are correct under concurrent writers, checked by a property test. Purge reclaims
 delete-marked records. DDL from L6 is atomic.
+Status: the transaction side is in `src/trx` and `src/read`: undo pages, segments,
+logs and records (byte-checked against the C oracle), `trx_sys` and rollback segments
+in memory, the transaction lifecycle (commit, prepare, rollback, savepoints, recovery
+of transactions from undo logs), read views and version building, and purge (also run
+over C-written history in the oracle test). The row side plugs in through hook traits:
+`trx0roll::RowUndo` (`row_undo_ins` / `row_undo_mod`), `trx0purge::RowPurge`
+(`row_purge`), `read::row0vers::VersionBuilder` (record versions for consistent reads)
+and `trx0rec::ExtPrefix` (BLOB prefixes in undo records). Page writes are raw
+(INTERIM(P4)) until mini-transactions land.
 
 ### L9: Locking
 
