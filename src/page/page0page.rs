@@ -1,1028 +1,1391 @@
-use tracing::info;
+//! Index pages (`page/page0page.c`, `include/page0page.ic`).
+//!
+//! An index page holds, after the FIL header:
+//!
+//! - the index page header (`PAGE_HEADER`, 56 bytes; see the field
+//!   constants below), followed on a root page by the two file segment
+//!   headers of the tree;
+//! - from `PAGE_DATA` on, the record heap: the infimum and supremum
+//!   records, then the user records in insertion order, each linked to its
+//!   successor in key order (`REC_NEXT`);
+//! - at the end of the page, growing downwards before the FIL trailer,
+//!   the page directory: 2-byte slots pointing to every 4th to 8th record
+//!   in key order. A slot's record *owns* (`n_owned`) the records after
+//!   the previous slot's record up to and including itself.
+//!
+//! The functions work on a page frame (`&[u8]` / `&mut [u8]` of
+//! `UNIV_PAGE_SIZE` bytes) and on record offsets inside it, like their
+//! 1.0.6 counterparts work on `page_t*` and `rec_t*`. They support both
+//! the REDUNDANT and the COMPACT page format (`PAGE_N_HEAP & 0x8000`).
+//! Lock-table and modify-clock maintenance is the caller's (the B-tree
+//! layer's) business: the copy and move functions return the heap numbers
+//! of the records they moved.
+//!
+//! INTERIM(P4): modifications are raw, unlogged writes to the frame.
+
+use std::fmt::Write as _;
 
 use crate::{
-    const_assert,
-    data::data0types::{DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DTuple},
+    data::data0types::{
+        DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DFieldBuilder, DTuple,
+        DType,
+    },
     dict::dict0types::Index,
     fil::fil0types::{
         FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
         FilPageType,
     },
-    innodb::innodb0types::{
-        DbErr, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE},
     page::page0types::Page,
-    rem::rem0rec::{
-        REC_N_EXTRA_BYTES, REC_STATUS_INFIMUM, REC_STATUS_SUPREMUM, Record,
+    rem::{
+        rem0cmp::cmp_rec_rec,
+        rem0rec::{
+            REC_N_NEW_EXTRA_BYTES, REC_N_OLD_EXTRA_BYTES, REC_STATUS_INFIMUM,
+            REC_STATUS_SUPREMUM, RecOffsets, rec_convert_dtuple_to_rec,
+            rec_copy, rec_get_heap_no, rec_get_n_owned, rec_get_next_offs,
+            rec_get_node_ptr_flag, rec_get_offsets, rec_get_start, rec_print,
+            rec_set_heap_no, rec_set_n_owned, rec_set_next_offs, rec_validate,
+        },
+        rem0types::IndexDef,
     },
-    ut::ut0dbg::ut_ad,
 };
 
 pub type SlotId = usize;
 
-/* PAGE HEADER
-Index page header starts at the first offset left free by the fil-module.
- */
-
-/*
-/***********************************************************************
- *                     InnoDB Page Header (56 bytes)                   *
- *                     Offset: 38 (0x26) from page start               *
- ***********************************************************************
- * Offset | Size | Name              | Description                     *
- *--------+------+-------------------+---------------------------------*
- * 0x26   |  2   | PAGE_N_DIR_SLOTS  | Number of directory slots       *
- * 0x28   |  2   | PAGE_HEAP_TOP     | Offset to start of free space   *
- * 0x2A   |  2   | PAGE_N_HEAP       | Heap records + deleted count    *
- * 0x2C   |  2   | PAGE_FREE         | Start of record free list       *
- * 0x2E   |  2   | PAGE_GARBAGE      | Fragmented space in bytes       *
- * 0x30   |  2   | PAGE_LAST_INSERT  | Offset of last insert           *
- * 0x32   |  2   | PAGE_DIRECTION    | Insert direction (0–2)          *
- * 0x34   |  2   | PAGE_N_DIRECTION  | Count of inserts in direction   *
- * 0x36   |  2   | PAGE_N_RECS       | Number of user records          *
- * 0x38   |  8   | PAGE_MAX_TRX_ID   | Purge-related trx ID (since 5.1)*
- * 0x40   |  8   | PAGE_HEADER_EXTRA | Additional metadata (if used)   *
- ***********************************************************************/
-
-*/
-
-/** Index page header starts at this offset. */
+/// `PAGE_HEADER`: the index page header starts after the FIL header.
 pub const PAGE_HEADER: usize = FSEG_PAGE_DATA;
-
-/** Number of slots in the page-directory. */
+/// `PAGE_N_DIR_SLOTS`: number of directory slots.
 pub const PAGE_N_DIR_SLOTS: usize = 0;
-
-/** Pointer to the record heap top. Points to the first unused space (more like never used before).  */
+/// `PAGE_HEAP_TOP`: offset of the first byte past the record heap.
 pub const PAGE_HEAP_TOP: usize = 2;
-
-/** Number of records in the heap. */
+/// `PAGE_N_HEAP`: records in the heap; bit 15 = COMPACT format.
 pub const PAGE_N_HEAP: usize = 4;
-
-/** Pointer to the start of the free record list. This points to the single linked list of free-ed up records. */
+/// `PAGE_FREE`: head of the free record list.
 pub const PAGE_FREE: usize = 6;
-
-/** Number of bytes in deleted records. */
+/// `PAGE_GARBAGE`: bytes in deleted records.
 pub const PAGE_GARBAGE: usize = 8;
-
-/** Pointer to the last inserted record,
-or NULL if this information has been reset by a delete operation */
+/// `PAGE_LAST_INSERT`: the last inserted record, or 0.
 pub const PAGE_LAST_INSERT: usize = 10;
-
-/** Last insert direction. Values: [PAGE_LEFT, PAGE_RIGHT, PAGE_SAME_REC, ..] */
+/// `PAGE_DIRECTION`: the direction of the last inserts.
 pub const PAGE_DIRECTION: usize = 12;
-
-/** Number of consecutive inserts to the same direction */
+/// `PAGE_N_DIRECTION`: consecutive inserts in that direction.
 pub const PAGE_N_DIRECTION: usize = 14;
-
-/** Number of user records on the page */
+/// `PAGE_N_RECS`: user records on the page.
 pub const PAGE_N_RECS: usize = 16;
-
-/** Highest id of the transaction that may have modified a record on the page; a i64;
-defined only in the secondary indexes; NOTE:
-this may be modified only when the thread has an x-latch to the page. */
+/// `PAGE_MAX_TRX_ID`: highest id of a trx that may have modified a
+/// record (secondary index leaves only).
 pub const PAGE_MAX_TRX_ID: usize = 18;
-
-/** Level of the node in an index tree.
-The leaf is at level 0.
-This field should not be written to the page after creation. */
+/// `PAGE_HEADER_PRIV_END`.
+pub const PAGE_HEADER_PRIV_END: usize = 26;
+/// `PAGE_LEVEL`: 0 for leaves.
 pub const PAGE_LEVEL: usize = 26;
-
-/** IndexId of the page. This field should not be written to the page after creation. */
+/// `PAGE_INDEX_ID`.
 pub const PAGE_INDEX_ID: usize = 28;
-
-/** File-segment-header of the leaf pages in the btree.
-It is defined only on the root page of the BTree. */
+/// `PAGE_BTR_SEG_LEAF`: the leaf segment header (root only).
 pub const PAGE_BTR_SEG_LEAF: usize = 36;
-
-/** Start of data on the page: the 36-byte header plus the two file
-segment headers of the root (`include/page0page.h:100`): 38 + 36 + 20 = 94. */
+/// `PAGE_BTR_IBUF_FREE_LIST`.
+pub const PAGE_BTR_IBUF_FREE_LIST: usize = PAGE_BTR_SEG_LEAF;
+/// `PAGE_BTR_IBUF_FREE_LIST_NODE`.
+pub const PAGE_BTR_IBUF_FREE_LIST_NODE: usize = PAGE_BTR_SEG_LEAF;
+/// `PAGE_BTR_SEG_TOP`: the non-leaf segment header (root only).
+pub const PAGE_BTR_SEG_TOP: usize = 36 + FSEG_HEADER_SIZE;
+/// `PAGE_DATA`: start of the record heap.
 pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_HEADER_SIZE;
 
-/** Offset of the page Infimum record on a page */
-pub const PAGE_INFIMUM: usize = PAGE_DATA + 1 + REC_N_EXTRA_BYTES;
+/// `PAGE_OLD_INFIMUM`.
+pub const PAGE_OLD_INFIMUM: usize = PAGE_DATA + 1 + REC_N_OLD_EXTRA_BYTES;
+/// `PAGE_OLD_SUPREMUM`.
+pub const PAGE_OLD_SUPREMUM: usize =
+    PAGE_DATA + 2 + 2 * REC_N_OLD_EXTRA_BYTES + 8;
+/// `PAGE_OLD_SUPREMUM_END`.
+pub const PAGE_OLD_SUPREMUM_END: usize = PAGE_OLD_SUPREMUM + 9;
+/// `PAGE_NEW_INFIMUM`.
+pub const PAGE_NEW_INFIMUM: usize = PAGE_DATA + REC_N_NEW_EXTRA_BYTES;
+/// `PAGE_NEW_SUPREMUM`.
+pub const PAGE_NEW_SUPREMUM: usize = PAGE_DATA + 2 * REC_N_NEW_EXTRA_BYTES + 8;
+/// `PAGE_NEW_SUPREMUM_END`.
+pub const PAGE_NEW_SUPREMUM_END: usize = PAGE_NEW_SUPREMUM + 8;
 
-/** Offset of the page Supremum record on a page */
-pub const PAGE_SUPREMUM: usize =
-    PAGE_DATA + 1 + REC_N_EXTRA_BYTES + 8 + 1 + REC_N_EXTRA_BYTES;
+/// The REDUNDANT infimum (kept for code written before COMPACT support).
+pub const PAGE_INFIMUM: usize = PAGE_OLD_INFIMUM;
+/// The REDUNDANT supremum.
+pub const PAGE_SUPREMUM: usize = PAGE_OLD_SUPREMUM;
+/// The end of the REDUNDANT supremum.
+pub const PAGE_SUPREMUM_END: usize = PAGE_OLD_SUPREMUM_END;
 
-/** Offset of the page Supremum record end on the page */
-pub const PAGE_SUPREMUM_END: usize = PAGE_SUPREMUM + 9;
-
-/*---------------------------------------------------------*/
-
-/* Heap numbers */
-/* Each record stored in InnoDB has a heap number. */
-
-/** Page Infimum */
+/// `PAGE_HEAP_NO_INFIMUM`.
 pub const PAGE_HEAP_NO_INFIMUM: usize = 0;
-
-/** Page Supremum */
+/// `PAGE_HEAP_NO_SUPREMUM`.
 pub const PAGE_HEAP_NO_SUPREMUM: usize = 1;
-
-/** First user record in creation (insertion) order. */
+/// `PAGE_HEAP_NO_USER_LOW`: the first heap number of a user record.
 pub const PAGE_HEAP_NO_USER_LOW: usize = 2;
 
-/* Directions of cursor movement */
-/* Values 1..5 as in include/page0page.h:132-136. */
+/// `PAGE_LEFT`.
 pub const PAGE_LEFT: usize = 1;
+/// `PAGE_RIGHT`.
 pub const PAGE_RIGHT: usize = 2;
+/// `PAGE_SAME_REC`.
 pub const PAGE_SAME_REC: usize = 3;
+/// `PAGE_SAME_PAGE`.
 pub const PAGE_SAME_PAGE: usize = 4;
+/// `PAGE_NO_DIRECTION`.
 pub const PAGE_NO_DIRECTION: usize = 5;
 
-/// Data of the REDUNDANT infimum record (`infimum_supremum_redundant`,
-/// page/page0page.c).
+/// The data of the infimum record.
 pub const INFIMUM_DATA: &[u8; 8] = b"infimum\0";
-/// Data of the REDUNDANT supremum record.
+/// The data of the REDUNDANT supremum record (9 bytes with the NUL; the
+/// COMPACT one has 8).
 pub const SUPREMUM_DATA: &[u8; 9] = b"supremum\0";
 
-/// The maximum and the minimum number of records owned by a directory slot.
-/// The number may drop below the minimum in the first and last slot in the directory.
+/// `PAGE_DIR_SLOT_MAX_N_OWNED`.
 pub const PAGE_DIR_SLOT_MAX_N_OWNED: usize = 8;
+/// `PAGE_DIR_SLOT_MIN_N_OWNED`.
 pub const PAGE_DIR_SLOT_MIN_N_OWNED: usize = 4;
-
-/*	PAGE DIRECTORY */
-
-/// Offset of the directory starts from the page end.
-/// We call the slot with the highest file address directory start
-/// as it points to the first record in the list.
+/// `PAGE_DIR`: the directory ends this many bytes before the page end.
 pub const PAGE_DIR: usize = FIL_PAGE_DATA_END;
-
-/// We define a slot in the page directory as two bytes.
+/// `PAGE_DIR_SLOT_SIZE`.
 pub const PAGE_DIR_SLOT_SIZE: usize = 2;
+/// `PAGE_EMPTY_DIR_START`.
+pub const PAGE_EMPTY_DIR_START: usize = PAGE_DIR + 2 * PAGE_DIR_SLOT_SIZE;
 
-/// Free space on an empty index page.
-pub fn page_get_free_space_of_empty() -> usize {
-    const_assert!(
-        UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
-            == 16247
-    );
-    UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
+// ---------------------------------------------------------------------------
+// Small helpers.
+
+#[inline]
+fn rd2(p: &[u8], off: usize) -> usize {
+    u16::from_be_bytes([p[off], p[off + 1]]) as usize
 }
 
-/// Space reserved for the directory slots of `n_recs` records, rounded up.
-#[inline(always)]
+#[inline]
+fn wr2(p: &mut [u8], off: usize, v: usize) {
+    p[off..off + 2].copy_from_slice(&(v as u16).to_be_bytes());
+}
+
+#[inline]
+fn corrupt<T>(what: &str) -> Result<T, DbErr> {
+    tracing::error!("page corruption: {what}");
+    Err(DbErr::Corruption)
+}
+
+// ---------------------------------------------------------------------------
+// Page header.
+
+/// `page_header_get_field`.
+#[inline]
+pub fn page_header_get_field(p: &[u8], field: usize) -> usize {
+    rd2(p, PAGE_HEADER + field)
+}
+
+/// `page_header_set_field`.
+#[inline]
+pub fn page_header_set_field(p: &mut [u8], field: usize, v: usize) {
+    wr2(p, PAGE_HEADER + field, v)
+}
+
+/// `page_is_comp`.
+#[inline]
+pub fn page_is_comp(p: &[u8]) -> bool {
+    page_header_get_field(p, PAGE_N_HEAP) & 0x8000 != 0
+}
+
+/// `page_dir_get_n_heap`.
+#[inline]
+pub fn page_dir_get_n_heap(p: &[u8]) -> usize {
+    page_header_get_field(p, PAGE_N_HEAP) & 0x7FFF
+}
+
+/// `page_dir_set_n_heap`: keeps the format flag.
+#[inline]
+pub fn page_dir_set_n_heap(p: &mut [u8], n: usize) {
+    let flag = page_header_get_field(p, PAGE_N_HEAP) & 0x8000;
+    page_header_set_field(p, PAGE_N_HEAP, flag | n);
+}
+
+/// `page_get_n_recs`.
+#[inline]
+pub fn page_get_n_recs(p: &[u8]) -> usize {
+    page_header_get_field(p, PAGE_N_RECS)
+}
+
+/// `page_dir_get_n_slots`.
+#[inline]
+pub fn page_dir_get_n_slots(p: &[u8]) -> usize {
+    page_header_get_field(p, PAGE_N_DIR_SLOTS)
+}
+
+/// `page_dir_set_n_slots`.
+#[inline]
+pub fn page_dir_set_n_slots(p: &mut [u8], n: usize) {
+    page_header_set_field(p, PAGE_N_DIR_SLOTS, n)
+}
+
+/// `btr_page_get_level_low`.
+#[inline]
+pub fn page_get_level(p: &[u8]) -> usize {
+    page_header_get_field(p, PAGE_LEVEL)
+}
+
+/// `btr_page_set_level` (unlogged).
+#[inline]
+pub fn page_set_level(p: &mut [u8], level: usize) {
+    page_header_set_field(p, PAGE_LEVEL, level)
+}
+
+/// `page_is_leaf`.
+#[inline]
+pub fn page_is_leaf(p: &[u8]) -> bool {
+    page_get_level(p) == 0
+}
+
+/// `btr_page_get_index_id`.
+#[inline]
+pub fn page_get_index_id(p: &[u8]) -> u64 {
+    u64::from_be_bytes(
+        p[PAGE_HEADER + PAGE_INDEX_ID..PAGE_HEADER + PAGE_INDEX_ID + 8]
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
+
+/// `btr_page_set_index_id` (unlogged).
+#[inline]
+pub fn page_set_index_id(p: &mut [u8], id: u64) {
+    p[PAGE_HEADER + PAGE_INDEX_ID..PAGE_HEADER + PAGE_INDEX_ID + 8]
+        .copy_from_slice(&id.to_be_bytes());
+}
+
+/// `page_get_max_trx_id`.
+#[inline]
+pub fn page_get_max_trx_id(p: &[u8]) -> TrxId {
+    TrxId(u64::from_be_bytes(
+        p[PAGE_HEADER + PAGE_MAX_TRX_ID..PAGE_HEADER + PAGE_MAX_TRX_ID + 8]
+            .try_into()
+            .expect("8 bytes"),
+    ))
+}
+
+/// `page_set_max_trx_id`.
+#[inline]
+pub fn page_set_max_trx_id(p: &mut [u8], id: TrxId) {
+    p[PAGE_HEADER + PAGE_MAX_TRX_ID..PAGE_HEADER + PAGE_MAX_TRX_ID + 8]
+        .copy_from_slice(&id.0.to_be_bytes());
+}
+
+/// `page_update_max_trx_id`: raises `PAGE_MAX_TRX_ID` to `id`.
+#[inline]
+pub fn page_update_max_trx_id(p: &mut [u8], id: TrxId) {
+    if page_get_max_trx_id(p) < id {
+        page_set_max_trx_id(p, id);
+    }
+}
+
+/// `page_header_reset_last_insert`.
+pub fn page_header_reset_last_insert(p: &mut [u8]) {
+    page_header_set_field(p, PAGE_LAST_INSERT, 0);
+    page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
+    page_header_set_field(p, PAGE_N_DIRECTION, 0);
+}
+
+/// `page_get_infimum_offset`.
+#[inline]
+pub fn page_get_infimum_rec(p: &[u8]) -> usize {
+    if page_is_comp(p) { PAGE_NEW_INFIMUM } else { PAGE_OLD_INFIMUM }
+}
+
+/// `page_get_supremum_offset`.
+#[inline]
+pub fn page_get_supremum_rec(p: &[u8]) -> usize {
+    if page_is_comp(p) { PAGE_NEW_SUPREMUM } else { PAGE_OLD_SUPREMUM }
+}
+
+/// `page_rec_is_infimum_low`.
+#[inline]
+pub fn page_rec_is_infimum(rec: usize) -> bool {
+    rec == PAGE_NEW_INFIMUM || rec == PAGE_OLD_INFIMUM
+}
+
+/// `page_rec_is_supremum_low`.
+#[inline]
+pub fn page_rec_is_supremum(rec: usize) -> bool {
+    rec == PAGE_NEW_SUPREMUM || rec == PAGE_OLD_SUPREMUM
+}
+
+/// `page_rec_is_user_rec_low`.
+#[inline]
+pub fn page_rec_is_user_rec(rec: usize) -> bool {
+    !page_rec_is_infimum(rec) && !page_rec_is_supremum(rec)
+}
+
+/// `page_rec_get_heap_no`.
+#[inline]
+pub fn page_rec_get_heap_no(p: &[u8], rec: usize) -> usize {
+    rec_get_heap_no(p, rec, page_is_comp(p))
+}
+
+/// The smallest offset a record origin can have on a page of this format.
+#[inline]
+fn min_rec_offset(comp: bool) -> usize {
+    if comp { PAGE_NEW_INFIMUM } else { PAGE_OLD_INFIMUM }
+}
+
+/// Checks that `rec` can be a record origin on the page.
+#[inline]
+fn check_rec(rec: usize, comp: bool) -> Result<usize, DbErr> {
+    if rec < min_rec_offset(comp) || rec >= UNIV_PAGE_SIZE - PAGE_DIR {
+        return corrupt("record offset out of range");
+    }
+    Ok(rec)
+}
+
+/// `page_rec_get_next`: the successor of `rec` (not the supremum).
+#[inline]
+pub fn page_rec_get_next(p: &[u8], rec: usize) -> Result<usize, DbErr> {
+    let comp = page_is_comp(p);
+    let next = rec_get_next_offs(p, rec, comp);
+    if next == 0 {
+        return corrupt("next of the supremum");
+    }
+    check_rec(next, comp)
+}
+
+/// `page_rec_set_next`.
+#[inline]
+pub fn page_rec_set_next(p: &mut [u8], rec: usize, next: usize) {
+    let comp = page_is_comp(p);
+    rec_set_next_offs(p, rec, comp, next);
+}
+
+// ---------------------------------------------------------------------------
+// Directory.
+
+/// `page_dir_get_nth_slot`: the page offset of slot `n`.
+#[inline]
+pub fn page_dir_get_nth_slot(n: SlotId) -> usize {
+    UNIV_PAGE_SIZE - PAGE_DIR - (n + 1) * PAGE_DIR_SLOT_SIZE
+}
+
+/// `page_dir_slot_get_rec`.
+#[inline]
+pub fn page_dir_slot_get_rec(p: &[u8], n: SlotId) -> usize {
+    rd2(p, page_dir_get_nth_slot(n))
+}
+
+/// `page_dir_slot_set_rec`.
+#[inline]
+pub fn page_dir_slot_set_rec(p: &mut [u8], n: SlotId, rec: usize) {
+    wr2(p, page_dir_get_nth_slot(n), rec)
+}
+
+/// `page_dir_slot_get_n_owned`.
+#[inline]
+pub fn page_dir_slot_get_n_owned(p: &[u8], n: SlotId) -> usize {
+    rec_get_n_owned(p, page_dir_slot_get_rec(p, n), page_is_comp(p))
+}
+
+/// `page_dir_slot_set_n_owned`.
+#[inline]
+pub fn page_dir_slot_set_n_owned(p: &mut [u8], n: SlotId, n_owned: usize) {
+    let rec = page_dir_slot_get_rec(p, n);
+    let comp = page_is_comp(p);
+    rec_set_n_owned(p, rec, comp, n_owned);
+}
+
+/// `page_dir_calc_reserved_space`.
+#[inline]
 pub fn page_dir_calc_reserved_space(n_recs: usize) -> usize {
     (PAGE_DIR_SLOT_SIZE * n_recs).div_ceil(PAGE_DIR_SLOT_MIN_N_OWNED)
 }
 
-/// Whether a record of `rec_size` bytes must be stored externally.
-pub fn page_rec_needs_ext(rec_size: usize) -> bool {
-    ut_ad!(rec_size > REC_N_EXTRA_BYTES);
-    rec_size > page_get_free_space_of_empty() / 2
+/// `page_rec_find_owner_rec`.
+pub fn page_rec_find_owner_rec(
+    p: &[u8],
+    mut rec: usize,
+) -> Result<usize, DbErr> {
+    let comp = page_is_comp(p);
+    let mut steps = 0;
+    while rec_get_n_owned(p, rec, comp) == 0 {
+        rec = page_rec_get_next(p, rec)?;
+        steps += 1;
+        if steps > UNIV_PAGE_SIZE {
+            return corrupt("owner loop");
+        }
+    }
+    Ok(rec)
 }
 
-/// Byte offset of directory slot `slot_id` in the page.
-pub fn page_dir_get_nth_slot(slot_id: SlotId) -> usize {
-    UNIV_PAGE_SIZE - PAGE_DIR - ((slot_id + 1) * PAGE_DIR_SLOT_SIZE)
+/// `page_dir_find_owner_slot`.
+pub fn page_dir_find_owner_slot(
+    p: &[u8],
+    rec: usize,
+) -> Result<SlotId, DbErr> {
+    let owner = page_rec_find_owner_rec(p, rec)?;
+    let n_slots = page_dir_get_n_slots(p);
+    (0..n_slots)
+        .rev()
+        .find(|&s| page_dir_slot_get_rec(p, s) == owner)
+        .map_or_else(|| corrupt("no dir slot owns the record"), Ok)
 }
 
-/// Upper bound on the number of directory slots a page can hold.
-const PAGE_DIR_MAX_SLOTS: usize =
-    (UNIV_PAGE_SIZE - PAGE_DIR - PAGE_SUPREMUM_END) / PAGE_DIR_SLOT_SIZE;
+/// `page_rec_get_prev`: the predecessor of `rec` (not the infimum).
+pub fn page_rec_get_prev(p: &[u8], rec: usize) -> Result<usize, DbErr> {
+    if page_rec_is_infimum(rec) {
+        return corrupt("prev of the infimum");
+    }
+    let slot_no = page_dir_find_owner_slot(p, rec)?;
+    if slot_no == 0 {
+        return corrupt("record owned by slot 0");
+    }
+    let mut rec2 = page_dir_slot_get_rec(p, slot_no - 1);
+    let mut prev = None;
+    let mut steps = 0;
+    while rec2 != rec {
+        prev = Some(rec2);
+        rec2 = page_rec_get_next(p, rec2)?;
+        steps += 1;
+        if steps > UNIV_PAGE_SIZE {
+            return corrupt("prev loop");
+        }
+    }
+    prev.map_or_else(|| corrupt("no predecessor"), Ok)
+}
 
-/// Upper bound on the records of a page: bounds every list walk, so a
-/// cyclic list on a corrupt page ends in an error instead of a hang.
-const PAGE_MAX_RECS: usize = UNIV_PAGE_SIZE / (REC_N_EXTRA_BYTES + 1);
+/// `page_dir_delete_slot`: merges slot `slot_no` into the next one.
+pub fn page_dir_delete_slot(p: &mut [u8], slot_no: SlotId) {
+    let n_slots = page_dir_get_n_slots(p);
+    debug_assert!(slot_no > 0 && slot_no + 1 < n_slots);
+    let n_owned = page_dir_slot_get_n_owned(p, slot_no);
+    page_dir_slot_set_n_owned(p, slot_no, 0);
+    let up = page_dir_slot_get_n_owned(p, slot_no + 1);
+    page_dir_slot_set_n_owned(p, slot_no + 1, n_owned + up);
+    for i in slot_no + 1..n_slots {
+        let rec = page_dir_slot_get_rec(p, i);
+        page_dir_slot_set_rec(p, i - 1, rec);
+    }
+    wr2(p, page_dir_get_nth_slot(n_slots - 1), 0);
+    page_dir_set_n_slots(p, n_slots - 1);
+}
 
-/// A typed view of a B-tree index page (`FIL_PAGE_INDEX`).
-///
-/// Records are addressed by their origin offset in the page. Reads work on
-/// any `B: AsRef<[u8]>`; writes need `B: AsMut<[u8]>` and are crate-private
-/// raw setters (INTERIM(P4): unlogged).
-#[derive(Clone, Copy, Debug)]
+/// `page_dir_add_slot`: makes room for a new slot above `start`.
+pub fn page_dir_add_slot(p: &mut [u8], start: SlotId) {
+    let n_slots = page_dir_get_n_slots(p);
+    debug_assert!(start < n_slots - 1);
+    page_dir_set_n_slots(p, n_slots + 1);
+    let dst = page_dir_get_nth_slot(n_slots);
+    let len = (n_slots - 1 - start) * PAGE_DIR_SLOT_SIZE;
+    p.copy_within(
+        dst + PAGE_DIR_SLOT_SIZE..dst + PAGE_DIR_SLOT_SIZE + len,
+        dst,
+    );
+}
+
+/// `page_dir_split_slot`: splits a slot that owns
+/// `PAGE_DIR_SLOT_MAX_N_OWNED + 1` records.
+pub fn page_dir_split_slot(
+    p: &mut [u8],
+    slot_no: SlotId,
+) -> Result<(), DbErr> {
+    debug_assert!(slot_no > 0);
+    let n_owned = page_dir_slot_get_n_owned(p, slot_no);
+    let mut rec = page_dir_slot_get_rec(p, slot_no - 1);
+    for _ in 0..n_owned / 2 {
+        rec = page_rec_get_next(p, rec)?;
+    }
+    page_dir_add_slot(p, slot_no - 1);
+    page_dir_slot_set_rec(p, slot_no, rec);
+    page_dir_slot_set_n_owned(p, slot_no, n_owned / 2);
+    page_dir_slot_set_n_owned(p, slot_no + 1, n_owned - n_owned / 2);
+    Ok(())
+}
+
+/// `page_dir_balance_slot`: a slot with too few records takes one from
+/// the next slot, or merges with it.
+pub fn page_dir_balance_slot(
+    p: &mut [u8],
+    slot_no: SlotId,
+) -> Result<(), DbErr> {
+    debug_assert!(slot_no > 0);
+    if slot_no == page_dir_get_n_slots(p) - 1 {
+        return Ok(());
+    }
+    let n_owned = page_dir_slot_get_n_owned(p, slot_no);
+    let up_n_owned = page_dir_slot_get_n_owned(p, slot_no + 1);
+    if up_n_owned > PAGE_DIR_SLOT_MIN_N_OWNED {
+        let comp = page_is_comp(p);
+        let old_rec = page_dir_slot_get_rec(p, slot_no);
+        let new_rec = page_rec_get_next(p, old_rec)?;
+        rec_set_n_owned(p, old_rec, comp, 0);
+        rec_set_n_owned(p, new_rec, comp, n_owned + 1);
+        page_dir_slot_set_rec(p, slot_no, new_rec);
+        page_dir_slot_set_n_owned(p, slot_no + 1, up_n_owned - 1);
+    } else {
+        page_dir_delete_slot(p, slot_no);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Space accounting.
+
+/// `page_get_free_space_of_empty`.
+#[inline]
+pub fn page_get_free_space_of_empty(comp: bool) -> usize {
+    let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
+    UNIV_PAGE_SIZE - end - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
+}
+
+/// `page_get_data_size`: bytes of the user records.
+#[inline]
+pub fn page_get_data_size(p: &[u8]) -> usize {
+    let end = if page_is_comp(p) {
+        PAGE_NEW_SUPREMUM_END
+    } else {
+        PAGE_OLD_SUPREMUM_END
+    };
+    (page_header_get_field(p, PAGE_HEAP_TOP) - end)
+        .wrapping_sub(page_header_get_field(p, PAGE_GARBAGE))
+}
+
+/// `page_get_max_insert_size`: the space for `n_recs` new records on top
+/// of the heap.
+pub fn page_get_max_insert_size(p: &[u8], n_recs: usize) -> usize {
+    let comp = page_is_comp(p);
+    let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
+    let occupied = page_header_get_field(p, PAGE_HEAP_TOP) - end
+        + page_dir_calc_reserved_space(n_recs + page_dir_get_n_heap(p) - 2);
+    page_get_free_space_of_empty(comp).saturating_sub(occupied)
+}
+
+/// `page_get_max_insert_size_after_reorganize`.
+pub fn page_get_max_insert_size_after_reorganize(
+    p: &[u8],
+    n_recs: usize,
+) -> usize {
+    let occupied = page_get_data_size(p)
+        + page_dir_calc_reserved_space(n_recs + page_get_n_recs(p));
+    page_get_free_space_of_empty(page_is_comp(p)).saturating_sub(occupied)
+}
+
+/// `page_rec_needs_ext`: whether a record of `rec_size` bytes must store
+/// some columns externally.
+#[inline]
+pub fn page_rec_needs_ext(rec_size: usize, comp: bool) -> bool {
+    rec_size >= crate::rem::rem0rec::REC_MAX_DATA_SIZE
+        || rec_size >= page_get_free_space_of_empty(comp) / 2
+}
+
+/// `page_mem_alloc_heap`: `need` bytes from the top of the heap. Returns
+/// the start of the block and its heap number, or `None` if it does not
+/// fit.
+pub fn page_mem_alloc_heap(
+    p: &mut [u8],
+    need: usize,
+) -> Option<(usize, usize)> {
+    if page_get_max_insert_size(p, 1) < need {
+        return None;
+    }
+    let block = page_header_get_field(p, PAGE_HEAP_TOP);
+    page_header_set_field(p, PAGE_HEAP_TOP, block + need);
+    let heap_no = page_dir_get_n_heap(p);
+    page_dir_set_n_heap(p, heap_no + 1);
+    Some((block, heap_no))
+}
+
+/// `page_mem_alloc_free`: takes the head of the free list; `next_rec` is
+/// its successor and `need` the size of the record put there.
+pub fn page_mem_alloc_free(p: &mut [u8], next_rec: usize, need: usize) {
+    page_header_set_field(p, PAGE_FREE, next_rec);
+    let garbage = page_header_get_field(p, PAGE_GARBAGE);
+    page_header_set_field(p, PAGE_GARBAGE, garbage - need);
+}
+
+/// `page_mem_free`: puts `rec` on the free list.
+pub fn page_mem_free(p: &mut [u8], rec: usize, offsets: &RecOffsets) {
+    let free = page_header_get_field(p, PAGE_FREE);
+    page_rec_set_next(p, rec, free);
+    page_header_set_field(p, PAGE_FREE, rec);
+    let garbage = page_header_get_field(p, PAGE_GARBAGE);
+    page_header_set_field(p, PAGE_GARBAGE, garbage + offsets.size());
+    let n = page_get_n_recs(p);
+    page_header_set_field(p, PAGE_N_RECS, n - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Creation.
+
+/// `page_create_low`: formats `p` as an empty index page of the given
+/// format. Like 1.0.6 it sets `FIL_PAGE_TYPE` and the page header but not
+/// `PAGE_LEVEL`, `PAGE_INDEX_ID`, the segment headers or the FIL
+/// prev/next links. The caller increments the block's modify clock.
+pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
+    if p.len() != UNIV_PAGE_SIZE {
+        return Err(DbErr::Corruption);
+    }
+    let index = IndexDef::dummy(comp);
+    p[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+        .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
+
+    let typ = DType {
+        m_type: DATA_VARCHAR as u16,
+        len: 8,
+        pr_type: DATA_ENGLISH | DATA_NOT_NULL,
+        mb_min_len: 0,
+        mb_max_len: 0,
+    };
+    let mut tuple = DTuple::new(1);
+    tuple.info_bits = REC_STATUS_INFIMUM as usize;
+    tuple.fields[0] = DFieldBuilder::default()
+        .data(INFIMUM_DATA.to_vec())
+        .len(8)
+        .dtype(typ.clone())
+        .build()
+        .expect("all fields set");
+    let infimum = rec_convert_dtuple_to_rec(p, PAGE_DATA, &index, &tuple, 0)?;
+    debug_assert_eq!(infimum, page_infimum_for(comp));
+    rec_set_n_owned(p, infimum, comp, 1);
+    rec_set_heap_no(p, infimum, comp, PAGE_HEAP_NO_INFIMUM);
+    let infimum_end = infimum + 8;
+
+    let sup_len = if comp { 8 } else { 9 };
+    let mut tuple = DTuple::new(1);
+    tuple.info_bits = REC_STATUS_SUPREMUM as usize;
+    tuple.fields[0] = DFieldBuilder::default()
+        .data(SUPREMUM_DATA[..sup_len].to_vec())
+        .len(sup_len)
+        .dtype(DType { len: sup_len as u16, ..typ })
+        .build()
+        .expect("all fields set");
+    let supremum =
+        rec_convert_dtuple_to_rec(p, infimum_end, &index, &tuple, 0)?;
+    debug_assert_eq!(supremum, page_supremum_for(comp));
+    rec_set_n_owned(p, supremum, comp, 1);
+    rec_set_heap_no(p, supremum, comp, PAGE_HEAP_NO_SUPREMUM);
+    let heap_top = supremum + sup_len;
+
+    page_header_set_field(p, PAGE_N_DIR_SLOTS, 2);
+    page_header_set_field(p, PAGE_HEAP_TOP, heap_top);
+    page_header_set_field(
+        p,
+        PAGE_N_HEAP,
+        if comp {
+            0x8000 | PAGE_HEAP_NO_USER_LOW
+        } else {
+            PAGE_HEAP_NO_USER_LOW
+        },
+    );
+    page_header_set_field(p, PAGE_FREE, 0);
+    page_header_set_field(p, PAGE_GARBAGE, 0);
+    page_header_set_field(p, PAGE_LAST_INSERT, 0);
+    page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
+    page_header_set_field(p, PAGE_N_DIRECTION, 0);
+    page_header_set_field(p, PAGE_N_RECS, 0);
+    page_set_max_trx_id(p, TrxId(0));
+    p[heap_top..UNIV_PAGE_SIZE - PAGE_EMPTY_DIR_START].fill(0);
+
+    page_dir_slot_set_rec(p, 0, infimum);
+    page_dir_slot_set_rec(p, 1, supremum);
+    rec_set_next_offs(p, infimum, comp, supremum);
+    rec_set_next_offs(p, supremum, comp, 0);
+    Ok(())
+}
+
+fn page_infimum_for(comp: bool) -> usize {
+    if comp { PAGE_NEW_INFIMUM } else { PAGE_OLD_INFIMUM }
+}
+
+fn page_supremum_for(comp: bool) -> usize {
+    if comp { PAGE_NEW_SUPREMUM } else { PAGE_OLD_SUPREMUM }
+}
+
+// ---------------------------------------------------------------------------
+// Record lists.
+
+/// The user records of the page in key order.
+pub fn page_get_user_recs(p: &[u8]) -> Result<Vec<usize>, DbErr> {
+    let mut out = Vec::with_capacity(page_get_n_recs(p));
+    let mut rec = page_rec_get_next(p, page_get_infimum_rec(p))?;
+    while !page_rec_is_supremum(rec) {
+        out.push(rec);
+        if out.len() > UNIV_PAGE_SIZE {
+            return corrupt("record list loop");
+        }
+        rec = page_rec_get_next(p, rec)?;
+    }
+    Ok(out)
+}
+
+/// The heap numbers of all records in list order, from the infimum to
+/// the supremum (for the lock table).
+pub fn page_heap_nos(p: &[u8]) -> Result<Vec<usize>, DbErr> {
+    let comp = page_is_comp(p);
+    let mut out = vec![PAGE_HEAP_NO_INFIMUM];
+    let mut rec = page_get_infimum_rec(p);
+    loop {
+        rec = page_rec_get_next(p, rec)?;
+        out.push(rec_get_heap_no(p, rec, comp));
+        if page_rec_is_supremum(rec) {
+            return Ok(out);
+        }
+        if out.len() > UNIV_PAGE_SIZE {
+            return corrupt("record list loop");
+        }
+    }
+}
+
+/// `page_get_middle_rec`: the middle record (the first of the upper half
+/// for an even count).
+pub fn page_get_middle_rec(p: &[u8]) -> Result<usize, DbErr> {
+    let middle = (page_get_n_recs(p) + PAGE_HEAP_NO_USER_LOW) / 2;
+    let mut count = 0;
+    let mut i = 0;
+    loop {
+        if i >= page_dir_get_n_slots(p) {
+            return corrupt("middle record");
+        }
+        let n_owned = page_dir_slot_get_n_owned(p, i);
+        if count + n_owned > middle {
+            break;
+        }
+        count += n_owned;
+        i += 1;
+    }
+    if i == 0 {
+        return corrupt("middle record in slot 0");
+    }
+    let mut rec = page_dir_slot_get_rec(p, i - 1);
+    rec = page_rec_get_next(p, rec)?;
+    for _ in 0..middle - count {
+        rec = page_rec_get_next(p, rec)?;
+    }
+    Ok(rec)
+}
+
+/// `page_rec_get_n_recs_before`: records before `rec` in the list,
+/// counting the infimum.
+pub fn page_rec_get_n_recs_before(
+    p: &[u8],
+    mut rec: usize,
+) -> Result<usize, DbErr> {
+    let comp = page_is_comp(p);
+    let mut n: isize = 0;
+    while rec_get_n_owned(p, rec, comp) == 0 {
+        rec = page_rec_get_next(p, rec)?;
+        n -= 1;
+    }
+    let mut i = 0;
+    loop {
+        if i >= page_dir_get_n_slots(p) {
+            return corrupt("n_recs_before");
+        }
+        let slot_rec = page_dir_slot_get_rec(p, i);
+        n += rec_get_n_owned(p, slot_rec, comp) as isize;
+        if rec == slot_rec {
+            break;
+        }
+        i += 1;
+    }
+    n -= 1;
+    if n < 0 {
+        return corrupt("n_recs_before negative");
+    }
+    Ok(n as usize)
+}
+
+/// `page_find_rec_with_heap_no`.
+pub fn page_find_rec_with_heap_no(p: &[u8], heap_no: usize) -> Option<usize> {
+    let comp = page_is_comp(p);
+    let mut rec = page_get_infimum_rec(p);
+    for _ in 0..UNIV_PAGE_SIZE {
+        let h = rec_get_heap_no(p, rec, comp);
+        if h == heap_no {
+            return Some(rec);
+        }
+        if h == PAGE_HEAP_NO_SUPREMUM {
+            return None;
+        }
+        rec = page_rec_get_next(p, rec).ok()?;
+    }
+    None
+}
+
+/// Heap numbers `(old, new)` of the records a copy or move transferred,
+/// in list order.
+pub type MovedRecs = Vec<(usize, usize)>;
+
+/// `page_copy_rec_list_end_no_locks`: copies the records from `rec` (the
+/// infimum meaning the first user record) to the end of `src` to the
+/// start of the record list of `dst`, by repeated inserts.
+pub fn page_copy_rec_list_end_no_locks(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<MovedRecs, DbErr> {
+    let comp = page_is_comp(src);
+    let mut cur1 = rec;
+    if page_rec_is_infimum(cur1) {
+        cur1 = page_rec_get_next(src, cur1)?;
+    }
+    let mut cur2 = page_get_infimum_rec(dst);
+    let mut moved = Vec::new();
+    while !page_rec_is_supremum(cur1) {
+        let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
+        let ins = crate::page::page0cur::page_cur_insert_rec_low(
+            dst, cur2, index, src, cur1, &offsets,
+        )?
+        .ok_or(DbErr::Corruption)?;
+        moved.push((
+            rec_get_heap_no(src, cur1, comp),
+            rec_get_heap_no(dst, ins, comp),
+        ));
+        cur1 = page_rec_get_next(src, cur1)?;
+        cur2 = ins;
+    }
+    Ok(moved)
+}
+
+/// `page_copy_rec_list_end`: copies the records from `rec` onwards of
+/// `src` to the start of `dst` (using the faster
+/// `page_copy_rec_list_end_to_created_page` when `dst` is empty). Updates
+/// `PAGE_MAX_TRX_ID` of secondary index leaves. Returns the original
+/// successor of the infimum of `dst` and the moved heap numbers; the
+/// caller updates the lock table (`lock_move_rec_list_end`).
+pub fn page_copy_rec_list_end(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<(usize, MovedRecs), DbErr> {
+    let ret = page_rec_get_next(dst, page_get_infimum_rec(dst))?;
+    let moved = if page_dir_get_n_heap(dst) == PAGE_HEAP_NO_USER_LOW {
+        crate::page::page0cur::page_copy_rec_list_end_to_created_page(
+            dst, src, rec, index,
+        )?
+    } else {
+        page_copy_rec_list_end_no_locks(dst, src, rec, index)?
+    };
+    if index.is_sec_or_ibuf() && page_is_leaf(src) {
+        page_update_max_trx_id(dst, page_get_max_trx_id(src));
+    }
+    // `ret` was the successor of the infimum; records were inserted
+    // before it, so it is still at the same offset.
+    Ok((ret, moved))
+}
+
+/// `page_copy_rec_list_start`: copies the records of `src` before `rec`
+/// to the end of `dst`. Returns the original predecessor of the supremum
+/// of `dst` and the moved heap numbers (`lock_move_rec_list_start`).
+pub fn page_copy_rec_list_start(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<(usize, MovedRecs), DbErr> {
+    let comp = page_is_comp(src);
+    let ret = page_rec_get_prev(dst, page_get_supremum_rec(dst))?;
+    let mut moved = Vec::new();
+    if page_rec_is_infimum(rec) {
+        return Ok((ret, moved));
+    }
+    let mut cur1 = page_rec_get_next(src, page_get_infimum_rec(src))?;
+    let mut cur2 = ret;
+    while cur1 != rec {
+        if page_rec_is_supremum(cur1) {
+            return corrupt("copy_rec_list_start: rec not found");
+        }
+        let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
+        let ins = crate::page::page0cur::page_cur_insert_rec_low(
+            dst, cur2, index, src, cur1, &offsets,
+        )?
+        .ok_or(DbErr::Corruption)?;
+        moved.push((
+            rec_get_heap_no(src, cur1, comp),
+            rec_get_heap_no(dst, ins, comp),
+        ));
+        cur2 = ins;
+        cur1 = page_rec_get_next(src, cur1)?;
+    }
+    if index.is_sec_or_ibuf() && page_is_leaf(src) {
+        page_update_max_trx_id(dst, page_get_max_trx_id(src));
+    }
+    Ok((ret, moved))
+}
+
+/// `page_delete_rec_list_end`: deletes the records from `rec` (the
+/// infimum meaning the first user record) to the end. `n_recs` and `size`
+/// are their count and total size if known. The caller increments the
+/// modify clock.
+pub fn page_delete_rec_list_end(
+    p: &mut [u8],
+    mut rec: usize,
+    index: &IndexDef,
+    known: Option<(usize, usize)>,
+) -> Result<(), DbErr> {
+    let comp = page_is_comp(p);
+    if page_rec_is_infimum(rec) {
+        rec = page_rec_get_next(p, rec)?;
+    }
+    if page_rec_is_supremum(rec) {
+        return Ok(());
+    }
+    page_header_set_field(p, PAGE_LAST_INSERT, 0);
+    let prev_rec = page_rec_get_prev(p, rec)?;
+    let last_rec = page_rec_get_prev(p, page_get_supremum_rec(p))?;
+    let (n_recs, size) = match known {
+        Some(k) => k,
+        None => {
+            let (mut n, mut s) = (0, 0);
+            let mut r = rec;
+            while !page_rec_is_supremum(r) {
+                s += rec_get_offsets(p, r, index, usize::MAX)?.size();
+                n += 1;
+                r = page_rec_get_next(p, r)?;
+            }
+            (n, s)
+        }
+    };
+    let mut rec2 = rec;
+    let mut count = 0;
+    while rec_get_n_owned(p, rec2, comp) == 0 {
+        count += 1;
+        rec2 = page_rec_get_next(p, rec2)?;
+    }
+    let n_owned = rec_get_n_owned(p, rec2, comp)
+        .checked_sub(count)
+        .ok_or(DbErr::Corruption)?;
+    let slot_index = page_dir_find_owner_slot(p, rec2)?;
+    let sup = page_get_supremum_rec(p);
+    page_dir_slot_set_rec(p, slot_index, sup);
+    page_dir_slot_set_n_owned(p, slot_index, n_owned);
+    page_dir_set_n_slots(p, slot_index + 1);
+
+    page_rec_set_next(p, prev_rec, sup);
+    let free = page_header_get_field(p, PAGE_FREE);
+    page_rec_set_next(p, last_rec, free);
+    page_header_set_field(p, PAGE_FREE, rec);
+    let garbage = page_header_get_field(p, PAGE_GARBAGE);
+    page_header_set_field(p, PAGE_GARBAGE, size + garbage);
+    let n = page_get_n_recs(p);
+    page_header_set_field(p, PAGE_N_RECS, n - n_recs);
+    Ok(())
+}
+
+/// `page_delete_rec_list_start`: deletes the records before `rec`.
+pub fn page_delete_rec_list_start(
+    p: &mut [u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    if page_rec_is_infimum(rec) {
+        return Ok(());
+    }
+    let mut cur = page_rec_get_next(p, page_get_infimum_rec(p))?;
+    while cur != rec {
+        if page_rec_is_supremum(cur) {
+            return corrupt("delete_rec_list_start: rec not found");
+        }
+        let offsets = rec_get_offsets(p, cur, index, usize::MAX)?;
+        cur = crate::page::page0cur::page_cur_delete_rec(
+            p, cur, index, &offsets,
+        )?;
+    }
+    Ok(())
+}
+
+/// `page_move_rec_list_end`: moves the records from `split_rec` onwards
+/// of `src` to the start of `dst`.
+pub fn page_move_rec_list_end(
+    dst: &mut [u8],
+    src: &mut [u8],
+    split_rec: usize,
+    index: &IndexDef,
+) -> Result<MovedRecs, DbErr> {
+    let old_data_size = page_get_data_size(dst);
+    let old_n_recs = page_get_n_recs(dst);
+    let (_, moved) = page_copy_rec_list_end(dst, src, split_rec, index)?;
+    let new_data_size = page_get_data_size(dst);
+    let new_n_recs = page_get_n_recs(dst);
+    page_delete_rec_list_end(
+        src,
+        split_rec,
+        index,
+        Some((new_n_recs - old_n_recs, new_data_size - old_data_size)),
+    )?;
+    Ok(moved)
+}
+
+/// `page_move_rec_list_start`: moves the records of `src` before
+/// `split_rec` to the end of `dst`.
+pub fn page_move_rec_list_start(
+    dst: &mut [u8],
+    src: &mut [u8],
+    split_rec: usize,
+    index: &IndexDef,
+) -> Result<MovedRecs, DbErr> {
+    let (_, moved) = page_copy_rec_list_start(dst, src, split_rec, index)?;
+    page_delete_rec_list_start(src, split_rec, index)?;
+    Ok(moved)
+}
+
+// ---------------------------------------------------------------------------
+// Validation.
+
+/// `page_rec_validate`.
+fn page_rec_validate(
+    p: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> Result<(), String> {
+    let comp = page_is_comp(p);
+    if !rec_validate(p, rec, offsets) {
+        return Err(format!("record {rec} does not validate"));
+    }
+    let n_owned = rec_get_n_owned(p, rec, comp);
+    let heap_no = rec_get_heap_no(p, rec, comp);
+    if n_owned > PAGE_DIR_SLOT_MAX_N_OWNED {
+        return Err(format!(
+            "dir slot of rec {rec}: n owned too big {n_owned}"
+        ));
+    }
+    if heap_no >= page_dir_get_n_heap(p) {
+        return Err(format!(
+            "heap no of rec {rec} too big {heap_no} {}",
+            page_dir_get_n_heap(p)
+        ));
+    }
+    Ok(())
+}
+
+/// `page_dir_slot_check`.
+fn page_dir_slot_check(p: &[u8], slot: SlotId) -> Result<(), String> {
+    let n_slots = page_dir_get_n_slots(p);
+    let n_owned = page_dir_slot_get_n_owned(p, slot);
+    let ok = if slot == 0 {
+        n_owned == 1
+    } else if slot == n_slots - 1 {
+        (1..=PAGE_DIR_SLOT_MAX_N_OWNED).contains(&n_owned)
+    } else {
+        (PAGE_DIR_SLOT_MIN_N_OWNED..=PAGE_DIR_SLOT_MAX_N_OWNED)
+            .contains(&n_owned)
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("slot {slot} owns {n_owned} records"))
+    }
+}
+
+/// `page_simple_validate_old` / `_new`: structural checks that do not
+/// need the index.
+pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
+    if p.len() != UNIV_PAGE_SIZE {
+        return Err("page size".into());
+    }
+    let comp = page_is_comp(p);
+    let n_slots = page_dir_get_n_slots(p);
+    if !(2..=UNIV_PAGE_SIZE / 4).contains(&n_slots) {
+        return Err(format!("nonsensical number {n_slots} of page dir slots"));
+    }
+    let heap_top = page_header_get_field(p, PAGE_HEAP_TOP);
+    if heap_top > page_dir_get_nth_slot(n_slots - 1) {
+        return Err(format!(
+            "record heap and dir overlap on a page, heap top {heap_top}, dir {}",
+            page_dir_get_nth_slot(n_slots - 1)
+        ));
+    }
+    if page_dir_slot_get_rec(p, 0) != page_infimum_for(comp) {
+        return Err("slot 0 does not point to the infimum".into());
+    }
+    if page_dir_slot_get_rec(p, n_slots - 1) != page_supremum_for(comp) {
+        return Err("last slot does not point to the supremum".into());
+    }
+    let mut count = 0usize;
+    let mut own_count = 1usize;
+    let mut slot_no = 0;
+    let mut rec = page_infimum_for(comp);
+    loop {
+        if rec > heap_top || rec < page_infimum_for(comp) {
+            return Err(format!("record {rec} is out of bounds"));
+        }
+        let rec_own = rec_get_n_owned(p, rec, comp);
+        if rec_own != 0 {
+            if rec_own != own_count {
+                return Err(format!(
+                    "wrong owned count {rec_own}, {own_count}, rec {rec}"
+                ));
+            }
+            if page_dir_slot_get_rec(p, slot_no) != rec {
+                return Err(format!(
+                    "dir slot {slot_no} does not point to right rec {rec}"
+                ));
+            }
+            own_count = 0;
+            if !page_rec_is_supremum(rec) {
+                slot_no += 1;
+                if slot_no >= n_slots {
+                    return Err("too few dir slots".into());
+                }
+            }
+        }
+        if page_rec_is_supremum(rec) {
+            break;
+        }
+        let next = rec_get_next_offs(p, rec, comp);
+        if next < page_infimum_for(comp) || next >= UNIV_PAGE_SIZE {
+            return Err(format!(
+                "next record offset {next} nonsensical for rec {rec}"
+            ));
+        }
+        count += 1;
+        if count > UNIV_PAGE_SIZE {
+            return Err("page record list appears to be circular".into());
+        }
+        rec = next;
+        own_count += 1;
+    }
+    if rec_get_n_owned(p, rec, comp) == 0 {
+        return Err("n owned is zero in a supremum rec".into());
+    }
+    if slot_no != n_slots - 1 {
+        return Err(format!("n slots wrong {slot_no}, {}", n_slots - 1));
+    }
+    if page_get_n_recs(p) + PAGE_HEAP_NO_USER_LOW != count + 1 {
+        return Err(format!(
+            "n recs wrong {} {}",
+            page_get_n_recs(p) + PAGE_HEAP_NO_USER_LOW,
+            count + 1
+        ));
+    }
+    let mut rec = page_header_get_field(p, PAGE_FREE);
+    while rec != 0 {
+        if rec < page_infimum_for(comp) || rec >= heap_top {
+            return Err(format!(
+                "free list record has a nonsensical offset {rec}"
+            ));
+        }
+        count += 1;
+        if count > UNIV_PAGE_SIZE {
+            return Err("page free list appears to be circular".into());
+        }
+        rec = rec_get_next_offs(p, rec, comp);
+    }
+    if page_dir_get_n_heap(p) != count + 1 {
+        return Err(format!(
+            "n heap is wrong {}, {}",
+            page_dir_get_n_heap(p),
+            count + 1
+        ));
+    }
+    Ok(())
+}
+
+/// `page_validate`: checks the page against its index: the simple
+/// structure, the order of the records, that records do not overlap,
+/// the directory, `PAGE_N_RECS`, the data size, the free list and
+/// `PAGE_N_HEAP`. Also checks (beyond 1.0.6) that every heap number below
+/// `PAGE_N_HEAP` is used exactly once.
+pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
+    let comp = page_is_comp(p);
+    if comp != index.comp {
+        return Err("'compact format' flag mismatch".into());
+    }
+    page_simple_validate(p)?;
+    let n_slots = page_dir_get_n_slots(p);
+    let mut used = vec![false; UNIV_PAGE_SIZE];
+    let mut heap_used = vec![false; page_dir_get_n_heap(p)];
+    let mut count = 0usize;
+    let mut data_size = 0usize;
+    let mut own_count = 1usize;
+    let mut slot_no = 0;
+    let mut rec = page_get_infimum_rec(p);
+    let mut old: Option<(usize, RecOffsets)> = None;
+    let e = |e: DbErr| format!("{e:?}");
+    loop {
+        let offsets = rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
+        if comp
+            && page_rec_is_user_rec(rec)
+            && rec_get_node_ptr_flag(p, rec) == page_is_leaf(p)
+        {
+            return Err(format!("node_ptr flag mismatch on rec {rec}"));
+        }
+        page_rec_validate(p, rec, &offsets)?;
+        let heap_no = rec_get_heap_no(p, rec, comp);
+        if std::mem::replace(&mut heap_used[heap_no], true) {
+            return Err(format!("heap no {heap_no} used twice (rec {rec})"));
+        }
+        if count >= PAGE_HEAP_NO_USER_LOW && !page_rec_is_supremum(rec) {
+            let (orec, ooffs) = old.as_ref().expect("previous record");
+            if cmp_rec_rec(p, rec, &offsets, p, *orec, ooffs, index) != 1 {
+                return Err(format!(
+                    "records in wrong order on page {}: {} / {}",
+                    crate::page::page0types::Page::new_checked(p)
+                        .map(|x| x.page_no())
+                        .unwrap_or(0),
+                    rec_print(p, *orec, ooffs),
+                    rec_print(p, rec, &offsets)
+                ));
+            }
+        }
+        if page_rec_is_user_rec(rec) {
+            data_size += offsets.size();
+        }
+        let start = rec_get_start(rec, &offsets);
+        for b in &mut used[start..start + offsets.size()] {
+            if std::mem::replace(b, true) {
+                return Err(format!("record overlaps another: rec {rec}"));
+            }
+        }
+        let rec_own = rec_get_n_owned(p, rec, comp);
+        if rec_own != 0 {
+            if rec_own != own_count {
+                return Err(format!(
+                    "wrong owned count {rec_own}, {own_count}"
+                ));
+            }
+            if page_dir_slot_get_rec(p, slot_no) != rec {
+                return Err(format!(
+                    "dir slot {slot_no} does not point to right rec {rec}"
+                ));
+            }
+            page_dir_slot_check(p, slot_no)?;
+            own_count = 0;
+            if !page_rec_is_supremum(rec) {
+                slot_no += 1;
+            }
+        }
+        if page_rec_is_supremum(rec) {
+            break;
+        }
+        count += 1;
+        own_count += 1;
+        old = Some((rec, offsets));
+        rec = page_rec_get_next(p, rec).map_err(e)?;
+    }
+    if rec_get_n_owned(p, rec, comp) == 0 {
+        return Err("n owned is zero".into());
+    }
+    if slot_no != n_slots - 1 {
+        return Err(format!("n slots wrong {slot_no} {}", n_slots - 1));
+    }
+    if page_get_n_recs(p) + PAGE_HEAP_NO_USER_LOW != count + 1 {
+        return Err(format!(
+            "n recs wrong {} {}",
+            page_get_n_recs(p) + PAGE_HEAP_NO_USER_LOW,
+            count + 1
+        ));
+    }
+    if data_size != page_get_data_size(p) {
+        return Err(format!(
+            "summed data size {data_size}, returned by func {}",
+            page_get_data_size(p)
+        ));
+    }
+    let mut rec = page_header_get_field(p, PAGE_FREE);
+    while rec != 0 {
+        let offsets = rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
+        page_rec_validate(p, rec, &offsets)?;
+        let heap_no = rec_get_heap_no(p, rec, comp);
+        if std::mem::replace(&mut heap_used[heap_no], true) {
+            return Err(format!(
+                "heap no {heap_no} used twice (free rec {rec})"
+            ));
+        }
+        count += 1;
+        let start = rec_get_start(rec, &offsets);
+        for b in &mut used[start..start + offsets.size()] {
+            if std::mem::replace(b, true) {
+                return Err(format!(
+                    "free record overlaps another: rec {rec}"
+                ));
+            }
+        }
+        rec = rec_get_next_offs(p, rec, comp);
+    }
+    if page_dir_get_n_heap(p) != count + 1 {
+        return Err(format!(
+            "n heap is wrong {} {}",
+            page_dir_get_n_heap(p),
+            count + 1
+        ));
+    }
+    if let Some(h) = heap_used.iter().position(|u| !u) {
+        return Err(format!("heap no {h} is not used by any record"));
+    }
+    Ok(())
+}
+
+/// `page_header_print`.
+pub fn page_header_print(p: &[u8]) -> String {
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "n_dir_slots {}, heap_top {}, n_heap {}, free {}, garbage {}, last_insert {}, \
+         direction {}, n_direction {}, n_recs {}, level {}, comp {}",
+        page_dir_get_n_slots(p),
+        page_header_get_field(p, PAGE_HEAP_TOP),
+        page_dir_get_n_heap(p),
+        page_header_get_field(p, PAGE_FREE),
+        page_header_get_field(p, PAGE_GARBAGE),
+        page_header_get_field(p, PAGE_LAST_INSERT),
+        page_header_get_field(p, PAGE_DIRECTION),
+        page_header_get_field(p, PAGE_N_DIRECTION),
+        page_get_n_recs(p),
+        page_get_level(p),
+        page_is_comp(p),
+    );
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility view for code that formats pages through `Page<B>`.
+
+/// A thin wrapper used by the system tablespace bootstrap
+/// (`fsp0sys::index_root_page_init`) to create REDUNDANT index pages.
 pub struct IndexPage<B> {
     page: Page<B>,
 }
 
 impl<B: AsRef<[u8]>> IndexPage<B> {
-    /// Wraps a created index page.
-    ///
-    /// Fails with `Corruption` unless the buffer is page sized, the
-    /// directory has between 2 and the maximum number of slots and the heap
-    /// top lies between the supremum and the directory.
+    /// Wraps a page that must already be an index page.
     pub fn new_checked(buf: B) -> Result<Self, DbErr> {
-        let page = IndexPage { page: Page::new_checked(buf)? };
-        let n_slots = page.page_dir_get_n_slots();
-        let heap_top = page.page_header_get_field(PAGE_HEAP_TOP);
-        if !(2..=PAGE_DIR_MAX_SLOTS).contains(&n_slots)
-            || heap_top < PAGE_SUPREMUM_END
-            || heap_top > page_dir_get_nth_slot(n_slots - 1)
-        {
-            return Err(DbErr::Corruption);
-        }
-        Ok(page)
+        Ok(IndexPage { page: Page::new_checked(buf)? })
     }
 
-    /// The FIL-level page view.
+    /// The wrapped page.
     pub fn page(&self) -> &Page<B> {
         &self.page
     }
-
-    /// The page bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.page.as_bytes()
-    }
-
-    pub fn page_get_space_id(&self) -> SpaceId {
-        self.page.space_id()
-    }
-
-    pub fn page_get_fil_offset(&self) -> PageNo {
-        self.page.page_no()
-    }
-
-    pub fn page_get_page_id(&self) -> PageId {
-        self.page.page_id()
-    }
-
-    pub fn get_prev_page(&self) -> PageNo {
-        self.page.prev()
-    }
-
-    pub fn get_next_page(&self) -> PageNo {
-        self.page.next()
-    }
-
-    /// The 2-byte page-header field at `PAGE_HEADER + field`.
-    pub fn page_header_get_field(&self, field: usize) -> usize {
-        self.page
-            .u16_at(PAGE_HEADER + field)
-            .expect("page header fields lie inside the page") as usize
-    }
-
-    pub fn page_get_max_trx_id(&self) -> TrxId {
-        TrxId(
-            self.page
-                .u64_at(PAGE_HEADER + PAGE_MAX_TRX_ID)
-                .expect("page header fields lie inside the page"),
-        )
-    }
-
-    pub fn page_get_n_recs(&self) -> usize {
-        self.page_header_get_field(PAGE_N_RECS)
-    }
-
-    pub fn page_n_get_recs(&self) -> usize {
-        self.page_get_n_recs()
-    }
-
-    pub fn page_dir_get_n_slots(&self) -> usize {
-        self.page_header_get_field(PAGE_N_DIR_SLOTS)
-    }
-
-    pub fn page_dir_get_n_heap(&self) -> usize {
-        self.page_header_get_field(PAGE_N_HEAP) & 0x7fff
-    }
-
-    pub fn page_is_leaf(&self) -> bool {
-        self.page_header_get_field(PAGE_LEVEL) == 0
-    }
-
-    /// The record whose origin is `off`, validated.
-    pub fn rec(&self, off: usize) -> Result<Record<&[u8]>, DbErr> {
-        if !(PAGE_INFIMUM..UNIV_PAGE_SIZE).contains(&off) {
-            return Err(DbErr::Corruption);
-        }
-        Record::new_checked(self.page.as_bytes(), off)
-    }
-
-    pub fn page_get_infimum_rec(&self) -> usize {
-        PAGE_INFIMUM
-    }
-
-    pub fn page_get_supremum_rec(&self) -> usize {
-        PAGE_SUPREMUM
-    }
-
-    pub fn page_rec_is_infimum(&self, off: usize) -> bool {
-        off == PAGE_INFIMUM
-    }
-
-    pub fn page_rec_is_supremum(&self, off: usize) -> bool {
-        off == PAGE_SUPREMUM
-    }
-
-    pub fn page_rec_is_user_rec(&self, off: usize) -> bool {
-        off != PAGE_INFIMUM && off != PAGE_SUPREMUM
-    }
-
-    /// The next record in list order, or `None` after the supremum.
-    pub fn next(&self, off: usize) -> Result<Option<usize>, DbErr> {
-        let next = self.rec(off)?.rec_get_next_offs();
-        if next == 0 {
-            return Ok(None);
-        }
-        // Records live between the infimum and the heap top (a record
-        // with no data has its origin at the heap top).
-        let heap_top = self.page_header_get_field(PAGE_HEAP_TOP);
-        if !(PAGE_INFIMUM..=heap_top).contains(&next) {
-            return Err(DbErr::Corruption);
-        }
-        Ok(Some(next))
-    }
-
-    /// The next record, which must exist (`off` is not the supremum).
-    pub fn next_some(&self, off: usize) -> Result<usize, DbErr> {
-        self.next(off)?.ok_or(DbErr::Corruption)
-    }
-
-    /// The record of directory slot `slot`.
-    pub fn page_dir_slot_get_rec(&self, slot: SlotId) -> Result<usize, DbErr> {
-        if slot >= self.page_dir_get_n_slots() {
-            return Err(DbErr::Corruption);
-        }
-        Ok(self
-            .page
-            .u16_at(page_dir_get_nth_slot(slot))
-            .expect("slot lies inside the page") as usize)
-    }
-
-    pub fn page_dir_get_n_owned(&self, slot: SlotId) -> Result<usize, DbErr> {
-        Ok(self.rec(self.page_dir_slot_get_rec(slot)?)?.rec_get_n_owned())
-    }
-
-    /// The record that owns `off`: the first record from `off` on with a
-    /// non-zero n_owned.
-    pub fn page_rec_find_owner_rec(&self, off: usize) -> Result<usize, DbErr> {
-        let mut cur = off;
-        for _ in 0..PAGE_MAX_RECS {
-            if self.rec(cur)?.rec_get_n_owned() != 0 {
-                return Ok(cur);
-            }
-            cur = self.next_some(cur)?;
-        }
-        Err(DbErr::Corruption)
-    }
-
-    /// The directory slot that owns `off`.
-    pub fn page_dir_find_owner_slot(
-        &self,
-        off: usize,
-    ) -> Result<SlotId, DbErr> {
-        let owner = self.page_rec_find_owner_rec(off)?;
-        (0..self.page_dir_get_n_slots())
-            .find(|&slot| self.page_dir_slot_get_rec(slot).ok() == Some(owner))
-            .ok_or(DbErr::Corruption)
-    }
-
-    /// The record before `off` in list order.
-    pub fn prev(&self, off: usize) -> Result<Option<usize>, DbErr> {
-        if off == PAGE_INFIMUM {
-            return Ok(None);
-        }
-        let slot_no = self.page_dir_find_owner_slot(off)?;
-        let slot_no = slot_no.checked_sub(1).ok_or(DbErr::Corruption)?;
-        let mut rec = self.page_dir_slot_get_rec(slot_no)?;
-        let mut prev = rec;
-        for _ in 0..PAGE_MAX_RECS {
-            if rec == off {
-                return Ok(Some(prev));
-            }
-            prev = rec;
-            rec = self.next_some(rec)?;
-        }
-        Err(DbErr::Corruption)
-    }
-
-    /// The user records in list order.
-    pub fn page_get_user_records(&self) -> Result<Vec<usize>, DbErr> {
-        let mut result = Vec::new();
-        let mut cur = Some(PAGE_INFIMUM);
-        let mut steps = 0;
-        while let Some(off) = cur {
-            steps += 1;
-            if steps > PAGE_MAX_RECS {
-                return Err(DbErr::Corruption);
-            }
-            if self.page_rec_is_user_rec(off) {
-                result.push(off);
-            }
-            cur = self.next(off)?;
-        }
-        Ok(result)
-    }
-
-    /// The record with heap number `heap_no`, if any.
-    pub fn page_find_rec_with_heap_no(&self, heap_no: usize) -> Option<usize> {
-        let mut rec = PAGE_INFIMUM;
-        for _ in 0..PAGE_MAX_RECS {
-            if self.rec(rec).ok()?.rec_get_heap_no() == heap_no {
-                return Some(rec);
-            }
-            if heap_no == PAGE_HEAP_NO_SUPREMUM {
-                return None;
-            }
-            rec = self.next(rec).ok()??;
-        }
-        None
-    }
-
-    /// The record in the middle of the page.
-    pub fn page_get_middle_rec(&self) -> Result<Option<usize>, DbErr> {
-        let n_recs = self.page_n_get_recs();
-        if n_recs == 0 {
-            return Ok(None);
-        }
-
-        let middle = (n_recs + PAGE_HEAP_NO_USER_LOW) / 2;
-        let n_slots = self.page_dir_get_n_slots();
-        let mut i: usize = 0;
-        let mut count: usize = 0;
-        loop {
-            if i >= n_slots {
-                return Err(DbErr::Corruption);
-            }
-            let n_owned = self.page_dir_get_n_owned(i)?;
-            if (count + n_owned) > middle {
-                break;
-            }
-            count += n_owned;
-            i += 1;
-        }
-
-        let slot = i.checked_sub(1).ok_or(DbErr::Corruption)?;
-        let mut rec = self.page_dir_slot_get_rec(slot)?;
-        for _ in 0..(middle - count) {
-            rec = self.next_some(rec)?;
-        }
-        Ok(Some(rec))
-    }
-
-    pub fn page_get_max_insert_size(&self, n_recs: usize) -> usize {
-        ut_ad!(self.page_header_get_field(PAGE_HEAP_TOP) != 0);
-        let occupied = (self.page_header_get_field(PAGE_HEAP_TOP)
-            - PAGE_SUPREMUM_END)
-            + page_dir_calc_reserved_space(
-                (n_recs + self.page_dir_get_n_heap()).saturating_sub(2),
-            );
-        page_get_free_space_of_empty().saturating_sub(occupied)
-    }
-
-    pub fn page_get_data_size(&self) -> usize {
-        (self.page_header_get_field(PAGE_HEAP_TOP) - PAGE_SUPREMUM_END)
-            .saturating_sub(self.page_header_get_field(PAGE_GARBAGE))
-    }
-
-    pub fn page_get_max_insert_size_after_reorganize(
-        &self,
-        n_recs: usize,
-    ) -> usize {
-        let occupied = self.page_get_data_size()
-            + page_dir_calc_reserved_space(n_recs + self.page_get_n_recs());
-        page_get_free_space_of_empty().saturating_sub(occupied)
-    }
-
-    pub fn page_get_current_fill_factor(&self) -> usize {
-        let remaining_size = self.page_get_max_insert_size(1);
-        let empty = page_get_free_space_of_empty();
-        ((empty - remaining_size) * 100) / empty
-    }
-
-    pub fn page_get_fill_factor_after_insert(
-        &self,
-        insert_size: usize,
-    ) -> usize {
-        let max_insert_size = self.page_get_max_insert_size(1);
-        let Some(remaining_size) = max_insert_size.checked_sub(insert_size)
-        else {
-            return 100;
-        };
-        let empty = page_get_free_space_of_empty();
-        ((empty - remaining_size) * 100) / empty
-    }
-
-    pub fn page_validate(&self) -> bool {
-        self.page_header_get_field(PAGE_HEAP_TOP) != 0
-    }
-
-    /// Size of the user records from the first up to the one at
-    /// `rec_index` (inclusive).
-    pub fn page_get_rec_size_from_start_to_rec(
-        &self,
-        rec_index: usize,
-    ) -> Result<usize, DbErr> {
-        let mut sum = 0;
-        for (i, off) in self.page_get_user_records()?.into_iter().enumerate() {
-            if i <= rec_index {
-                sum += self.rec(off)?.rec_offs_size();
-            }
-        }
-        Ok(sum)
-    }
-
-    /// Size of the user records after the one at `rec_index`.
-    pub fn page_get_rec_size_from_rec_to_end(
-        &self,
-        rec_index: usize,
-    ) -> Result<usize, DbErr> {
-        let mut sum = 0;
-        for (i, off) in self.page_get_user_records()?.into_iter().enumerate() {
-            if i > rec_index {
-                sum += self.rec(off)?.rec_offs_size();
-            }
-        }
-        Ok(sum)
-    }
-
-    /// The position of `off` among the user records.
-    pub fn page_get_rec_index(&self, off: usize) -> Result<usize, DbErr> {
-        self.page_get_user_records()?
-            .iter()
-            .position(|&r| r == off)
-            .ok_or(DbErr::Corruption)
-    }
-
-    pub fn page_header_str(&self) -> String {
-        format!(
-            "\
---------------------------------\n\
-PAGE HEADER INFO\n\
-Page {}, n records {} \n\
-n dir slots {}, heap top {}\n\
-Page n heap {}, free {}, garbage {}\n\
-Page last insert {}, direction {}, n direction {}\n",
-            self.page_get_page_id(),
-            self.page_get_n_recs(),
-            self.page_header_get_field(PAGE_N_DIR_SLOTS),
-            self.page_header_get_field(PAGE_HEAP_TOP),
-            self.page_header_get_field(PAGE_N_HEAP),
-            self.page_header_get_field(PAGE_FREE),
-            self.page_header_get_field(PAGE_GARBAGE),
-            self.page_header_get_field(PAGE_LAST_INSERT),
-            self.page_header_get_field(PAGE_DIRECTION),
-            self.page_header_get_field(PAGE_N_DIRECTION),
-        )
-    }
-
-    pub fn page_header_print(&self) {
-        info!("{}", self.page_header_str());
-    }
 }
 
-/// Raw setters. INTERIM(P4): unlogged; they become `MtrPage` writes.
 impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
-    /// Creates an empty index page (infimum, supremum, header and a
-    /// two-slot directory) in `page`.
-    pub fn page_create(page: Page<B>, index: &Index) -> Result<Self, DbErr> {
-        let mut page = IndexPage { page };
-
-        // page_create_low (page/page0page.c:364,451-456): the page type,
-        // a zeroed header (up to PAGE_LEVEL, which btr sets) and a zeroed
-        // area between the system records and the directory.
-        page.page.write_u16(FIL_PAGE_TYPE, FilPageType::Index as u16)?;
-        page.page.slice_mut(PAGE_HEADER, PAGE_LEVEL)?.fill(0);
-        page.page
-            .slice_mut(
-                PAGE_SUPREMUM_END,
-                UNIV_PAGE_SIZE - PAGE_DIR - PAGE_SUPREMUM_END,
-            )?
-            .fill(0);
-
-        let mut infimum_d_tuple = DTuple::new(1);
-        infimum_d_tuple.dtuple_set_info_bits(REC_STATUS_INFIMUM);
-        let infimum_field = infimum_d_tuple.dtuple_get_nth_field_mut(0);
-        infimum_field.dfield_set_data(INFIMUM_DATA.to_vec(), 8);
-        infimum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 8);
-
-        {
-            let mut infimum =
-                Record::at(page.page.as_bytes_mut(), PAGE_INFIMUM)?;
-            infimum.rec_convert_dtuple_to_rec(index, &infimum_d_tuple, 0)?;
-            infimum.rec_set_n_owned(1);
-            infimum.rec_set_heap_no(0);
-        }
-
-        let mut supremum_tuple = DTuple::new(1);
-        supremum_tuple.dtuple_set_info_bits(REC_STATUS_SUPREMUM);
-        let supremum_field = supremum_tuple.dtuple_get_nth_field_mut(0);
-        supremum_field.dfield_set_data(SUPREMUM_DATA.to_vec(), 9);
-        supremum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 9);
-
-        {
-            let mut supremum =
-                Record::at(page.page.as_bytes_mut(), PAGE_SUPREMUM)?;
-            supremum.rec_convert_dtuple_to_rec(index, &supremum_tuple, 0)?;
-            supremum.rec_set_n_owned(1);
-            supremum.rec_set_heap_no(1);
-        }
-
-        page.page_header_set_field(PAGE_N_DIR_SLOTS, 2);
-        page.page_header_set_field(PAGE_HEAP_TOP, PAGE_SUPREMUM_END);
-        page.page_dir_set_n_heap(PAGE_HEAP_NO_USER_LOW);
-        page.page_header_set_field(PAGE_FREE, 0);
-        page.page_header_set_field(PAGE_GARBAGE, 0);
-        page.page_header_set_field(PAGE_LAST_INSERT, 0);
-        page.page_header_set_field(PAGE_DIRECTION, PAGE_NO_DIRECTION);
-        page.page_header_set_field(PAGE_N_DIRECTION, 0);
-        page.page_header_set_field(PAGE_N_RECS, 0);
-        page.page_set_max_trx_id(TrxId(0));
-
-        page.page_dir_slot_set_rec(0, PAGE_INFIMUM);
-        page.page_dir_slot_set_rec(1, PAGE_SUPREMUM);
-
-        page.rec_mut(PAGE_INFIMUM)?.rec_set_next_offs(PAGE_SUPREMUM);
-        page.rec_mut(PAGE_SUPREMUM)?.rec_set_next_offs(0);
-
-        Ok(page)
+    /// `page_create(.., comp = dict_table_is_comp(index->table))`. The
+    /// dictionary's [`Index`] only describes REDUNDANT tables.
+    pub fn page_create(
+        mut page: Page<B>,
+        _index: &Index,
+    ) -> Result<Self, DbErr> {
+        page_create(page.as_bytes_mut(), false)?;
+        Ok(IndexPage { page })
     }
 
-    /// The FIL-level page view, mutably.
+    /// The wrapped page, mutably.
     pub(crate) fn page_mut(&mut self) -> &mut Page<B> {
         &mut self.page
     }
-
-    /// The record whose origin is `off`, validated, mutably.
-    pub(crate) fn rec_mut(
-        &mut self,
-        off: usize,
-    ) -> Result<Record<&mut [u8]>, DbErr> {
-        if !(PAGE_INFIMUM..UNIV_PAGE_SIZE).contains(&off) {
-            return Err(DbErr::Corruption);
-        }
-        Record::new_checked(self.page.as_bytes_mut(), off)
-    }
-
-    pub(crate) fn page_header_set_field(
-        &mut self,
-        field: usize,
-        value: usize,
-    ) {
-        self.page
-            .write_u16(PAGE_HEADER + field, value as u16)
-            .expect("page header fields lie inside the page");
-    }
-
-    pub(crate) fn page_set_max_trx_id(&mut self, max_trx_id: TrxId) {
-        // Not redo logged: recovery assumes the max trx id of every page is
-        // the maximum assigned before the crash.
-        self.page
-            .write_u64(PAGE_HEADER + PAGE_MAX_TRX_ID, max_trx_id.0)
-            .expect("page header fields lie inside the page");
-    }
-
-    pub(crate) fn page_update_max_trx_id(&mut self, txn_id: TrxId) {
-        ut_ad!(self.page_is_leaf());
-        if self.page_get_max_trx_id() < txn_id {
-            self.page_set_max_trx_id(txn_id);
-        }
-    }
-
-    pub(crate) fn page_dir_set_n_slots(&mut self, n_slots: usize) {
-        self.page_header_set_field(PAGE_N_DIR_SLOTS, n_slots)
-    }
-
-    pub(crate) fn page_dir_set_n_heap(&mut self, n_recs: usize) {
-        let prev_val = self.page_header_get_field(PAGE_N_HEAP);
-        self.page_header_set_field(PAGE_N_HEAP, n_recs | (0x8000 & prev_val));
-    }
-
-    pub(crate) fn page_dir_slot_set_rec(&mut self, slot: SlotId, off: usize) {
-        self.page
-            .write_u16(page_dir_get_nth_slot(slot), off as u16)
-            .expect("slot lies inside the page");
-    }
-
-    pub(crate) fn page_dir_set_n_owned(
-        &mut self,
-        slot: SlotId,
-        n_owned: usize,
-    ) -> Result<(), DbErr> {
-        let off = self.page_dir_slot_get_rec(slot)?;
-        self.rec_mut(off)?.rec_set_n_owned(n_owned);
-        Ok(())
-    }
-
-    pub(crate) fn set_prev_page(&mut self, page_no: PageNo) {
-        self.page.set_prev(page_no);
-    }
-
-    pub(crate) fn set_next_page(&mut self, page_no: PageNo) {
-        self.page.set_next(page_no);
-    }
-
-    /// Adds a directory slot just above `slot`.
-    pub(crate) fn page_dir_add_slot(
-        &mut self,
-        slot: SlotId,
-    ) -> Result<(), DbErr> {
-        let n_slots = self.page_dir_get_n_slots();
-        if slot >= n_slots || n_slots + 1 > PAGE_DIR_MAX_SLOTS {
-            return Err(DbErr::Corruption);
-        }
-        self.page_dir_set_n_slots(n_slots + 1);
-        // Slots grow downwards: move slots slot+1..n_slots down by one.
-        let new_last = page_dir_get_nth_slot(n_slots);
-        let low = new_last + PAGE_DIR_SLOT_SIZE;
-        let high = low + (n_slots - 1 - slot) * PAGE_DIR_SLOT_SIZE;
-        self.page.as_bytes_mut().copy_within(low..high, new_last);
-        Ok(())
-    }
-
-    /// Splits directory slot `slot`, which owns one record too many.
-    pub(crate) fn page_dir_split_slot(
-        &mut self,
-        slot: SlotId,
-    ) -> Result<(), DbErr> {
-        let prev_slot = slot.checked_sub(1).ok_or(DbErr::Corruption)?;
-        let n_owned = self.page_dir_get_n_owned(slot)?;
-        ut_ad!(n_owned == PAGE_DIR_SLOT_MAX_N_OWNED + 1);
-
-        // 1. Find the record about in the middle of those the slot owns.
-        let mut rec = self.page_dir_slot_get_rec(prev_slot)?;
-        for _ in 0..(n_owned / 2) {
-            rec = self.next_some(rec)?;
-        }
-
-        // 2. Add a slot just below the one being split.
-        self.page_dir_add_slot(prev_slot)?;
-
-        // 3. The new slot is `slot`; the old one is now `slot + 1`.
-        self.page_dir_slot_set_rec(slot, rec);
-        self.page_dir_set_n_owned(slot, n_owned / 2)?;
-        self.page_dir_set_n_owned(slot + 1, n_owned - (n_owned / 2))
-    }
-
-    /// Allocates `need` bytes at the heap top; returns their start.
-    pub(crate) fn page_mem_alloc_heap(
-        &mut self,
-        need: usize,
-    ) -> Option<usize> {
-        if self.page_get_max_insert_size(1) < need {
-            return None;
-        }
-        let block_offset = self.page_header_get_field(PAGE_HEAP_TOP);
-        ut_ad!(block_offset < UNIV_PAGE_SIZE);
-        self.page_header_set_field(PAGE_HEAP_TOP, block_offset + need);
-        let heap_no = self.page_dir_get_n_heap();
-        self.page_dir_set_n_heap(heap_no + 1);
-        Some(block_offset)
-    }
-
-    /// Sets the next pointer of `off` to `next` (`None` = 0).
-    pub(crate) fn page_rec_set_next(
-        &mut self,
-        off: usize,
-        next: Option<usize>,
-    ) -> Result<(), DbErr> {
-        ut_ad!(!self.page_rec_is_supremum(off));
-        ut_ad!(next != Some(off));
-        ut_ad!(next != Some(PAGE_INFIMUM));
-        self.rec_mut(off)?.rec_set_next_offs(next.unwrap_or(0));
-        Ok(())
-    }
-
-    /// Puts the record at `off` on the free list.
-    pub(crate) fn page_mem_free(&mut self, off: usize) -> Result<(), DbErr> {
-        let free = self.page_header_get_field(PAGE_FREE);
-        self.page_rec_set_next(off, (free != 0).then_some(free))?;
-        self.page_header_set_field(PAGE_FREE, off);
-        let size = self.rec(off)?.rec_offs_size();
-        let garbage = self.page_header_get_field(PAGE_GARBAGE);
-        self.page_header_set_field(PAGE_GARBAGE, garbage + size);
-        let n_recs = self.page_n_get_recs();
-        self.page_header_set_field(PAGE_N_RECS, n_recs.saturating_sub(1));
-        Ok(())
-    }
-
-    /// Deletes the records from `off` to the end of the page.
-    pub(crate) fn page_delete_rec_list_end(
-        &mut self,
-        off: usize,
-        n_recs: Option<usize>,
-        size: Option<usize>,
-    ) -> Result<(), DbErr> {
-        let off = if self.page_rec_is_infimum(off) {
-            self.next_some(off)?
-        } else {
-            off
-        };
-        if self.page_rec_is_supremum(off) {
-            return Ok(());
-        }
-
-        let (deleted_size, deleted_n_recs) = match (size, n_recs) {
-            (Some(s), Some(n)) => (s, n),
-            _ => (0, 0),
-        };
-
-        self.page_header_set_field(PAGE_LAST_INSERT, 0);
-
-        let prev_rec = self.prev(off)?.ok_or(DbErr::Corruption)?;
-        let last_rec = self.prev(PAGE_SUPREMUM)?.ok_or(DbErr::Corruption)?;
-
-        let mut count = 0;
-        let mut rec2 = off;
-        while self.rec(rec2)?.rec_get_n_owned() == 0 {
-            count += 1;
-            if count > PAGE_MAX_RECS {
-                return Err(DbErr::Corruption);
-            }
-            rec2 = self.next_some(rec2)?;
-        }
-
-        let owned = self.rec(rec2)?.rec_get_n_owned();
-        let n_owned = owned.checked_sub(count).ok_or(DbErr::Corruption)?;
-        let slot_id = self.page_dir_find_owner_slot(rec2)?;
-        self.page_dir_slot_set_rec(slot_id, PAGE_SUPREMUM);
-        self.page_dir_set_n_owned(slot_id, n_owned)?;
-        self.page_dir_set_n_slots(slot_id + 1);
-
-        self.page_rec_set_next(prev_rec, Some(PAGE_SUPREMUM))?;
-        self.page_rec_set_next(last_rec, Some(PAGE_SUPREMUM))?;
-
-        let garbage = self.page_header_get_field(PAGE_GARBAGE);
-        self.page_header_set_field(PAGE_GARBAGE, deleted_size + garbage);
-        let n = self.page_header_get_field(PAGE_N_RECS);
-        self.page_header_set_field(
-            PAGE_N_RECS,
-            n.saturating_sub(deleted_n_recs),
-        );
-        Ok(())
-    }
-
-    /// Copies `src` (a record of another buffer) into the heap and links it
-    /// after `after`. Returns the origin of the new record, or `None` if the
-    /// page is full.
-    pub(crate) fn page_insert_rec_after(
-        &mut self,
-        after: usize,
-        src: &Record<impl AsRef<[u8]>>,
-    ) -> Result<Option<usize>, DbErr> {
-        ut_ad!(!self.page_rec_is_supremum(after));
-
-        // 1. The size of the physical record.
-        let rec_size = src.rec_offs_size();
-        let extra = rec_size - src.rec_get_data_size();
-
-        // 2. Space from the heap (the free list is not reused yet).
-        let Some(heap_location) = self.page_mem_alloc_heap(rec_size) else {
-            return Ok(None);
-        };
-        let insert_off = heap_location + extra;
-
-        // 3. Copy the record.
-        Record::at(self.page.as_bytes_mut(), insert_off)?
-            .rec_copy_from(src.rec_bytes(), extra)?;
-
-        // 4. Link it in.
-        let next = self.next_some(after)?;
-        self.page_rec_set_next(insert_off, Some(next))?;
-        self.page_rec_set_next(after, Some(insert_off))?;
-
-        let n_recs = self.page_header_get_field(PAGE_N_RECS);
-        self.page_header_set_field(PAGE_N_RECS, 1 + n_recs);
-
-        // 5. n_owned is 0; the owner gains one record.
-        self.rec_mut(insert_off)?.rec_set_n_owned(0);
-        let owner = self.page_rec_find_owner_rec(insert_off)?;
-        let n_owned = self.rec(owner)?.rec_get_n_owned();
-        self.rec_mut(owner)?.rec_set_n_owned(n_owned + 1);
-
-        // 6. Split the slot if it now owns too many records.
-        if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
-            let slot = self.page_dir_find_owner_slot(owner)?;
-            self.page_dir_split_slot(slot)?;
-        }
-
-        Ok(Some(insert_off))
-    }
-
-    /// Removes the user record at `off` from the list and frees it.
-    pub(crate) fn page_delete_rec(&mut self, off: usize) -> Result<(), DbErr> {
-        if !self.page_rec_is_user_rec(off) {
-            return Err(DbErr::Corruption);
-        }
-        let cur_slot_no = self.page_dir_find_owner_slot(off)?;
-        let cur_n_owned = self.page_dir_get_n_owned(cur_slot_no)?;
-        let prev_rec = self.prev(off)?.ok_or(DbErr::Corruption)?;
-        let next_rec = self.next_some(off)?;
-
-        self.page_rec_set_next(prev_rec, Some(next_rec))?;
-
-        if off == self.page_dir_slot_get_rec(cur_slot_no)? {
-            self.page_dir_slot_set_rec(cur_slot_no, prev_rec);
-        }
-
-        self.page_dir_set_n_owned(cur_slot_no, cur_n_owned.saturating_sub(1))?;
-        self.page_mem_free(off)
-
-        // todo: balance the slots once the owner count drops below
-        // PAGE_DIR_SLOT_MIN_N_OWNED.
-    }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
-    /// Deletes the user records before `off` (exclusive).
-    pub(crate) fn page_delete_rec_list_start(
-        &mut self,
-        off: usize,
-    ) -> Result<(), DbErr> {
-        if self.page_rec_is_infimum(off) {
-            return Ok(());
-        }
-        let mut cur = self.next_some(PAGE_INFIMUM)?;
-        let mut steps = 0;
-        while cur != off {
-            steps += 1;
-            if steps > PAGE_MAX_RECS || self.page_rec_is_supremum(cur) {
-                return Err(DbErr::Corruption);
-            }
-            let next = self.next_some(cur)?;
-            self.page_delete_rec(cur)?;
-            cur = next;
-        }
-        Ok(())
-    }
+/// Copies `src` and returns it; used where 1.0.6 reads one page while
+/// writing another one of the same mini-transaction.
+pub fn page_snapshot(src: &[u8]) -> Vec<u8> {
+    src.to_vec()
 }
 
-/// Appends the records `from..until` of `src` (list order; `until`
-/// exclusive) after the last record of the freshly created `dest`.
-fn page_copy_recs_to_created_page(
-    src: &IndexPage<impl AsRef<[u8]>>,
-    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
-    from: usize,
-    until: usize,
-) -> Result<(), DbErr> {
-    ut_ad!(dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW);
-    let mut after = PAGE_INFIMUM;
-    let mut cur = from;
-    let mut steps = 0;
-    while cur != until && !src.page_rec_is_supremum(cur) {
-        steps += 1;
-        if steps > PAGE_MAX_RECS {
-            return Err(DbErr::Corruption);
-        }
-        let rec = src.rec(cur)?;
-        after = dest
-            .page_insert_rec_after(after, &rec)?
-            .ok_or(DbErr::Corruption)?;
-        cur = src.next_some(cur)?;
-    }
-    Ok(())
-}
-
-/// Copies the records of `src` from `off` (inclusive; the infimum means the
-/// first user record) to the end, into the empty page `dest`.
-pub(crate) fn page_copy_rec_list_end(
-    src: &IndexPage<impl AsRef<[u8]>>,
-    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
-    off: usize,
-    index: &Index,
-) -> Result<(), DbErr> {
-    let from =
-        if src.page_rec_is_infimum(off) { src.next_some(off)? } else { off };
-    if dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
-        page_copy_recs_to_created_page(src, dest, from, PAGE_SUPREMUM)?;
-    }
-    if index.is_clustered() && src.page_is_leaf() {
-        dest.page_update_max_trx_id(src.page_get_max_trx_id());
-    }
-    Ok(())
-}
-
-/// Copies the user records of `src` before `off` (exclusive) into the
-/// empty page `dest`.
-pub(crate) fn page_copy_rec_list_start(
-    src: &IndexPage<impl AsRef<[u8]>>,
-    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
-    off: usize,
-    index: &Index,
-) -> Result<(), DbErr> {
-    ut_ad!(dest.page_is_leaf() == src.page_is_leaf());
-    if src.page_rec_is_infimum(off) {
-        return Ok(());
-    }
-    if dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
-        let first = src.next_some(PAGE_INFIMUM)?;
-        page_copy_recs_to_created_page(src, dest, first, off)?;
-    }
-    if index.is_clustered() && src.page_is_leaf() {
-        dest.page_update_max_trx_id(src.page_get_max_trx_id());
-    }
-    Ok(())
-}
-
-/// Moves the records of `src` from `off` to the end into the empty page
-/// `dest`.
-pub(crate) fn page_move_rec_list_end(
-    src: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
-    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
-    off: usize,
-    index: &Index,
-) -> Result<(), DbErr> {
-    let old_n_recs = dest.page_get_n_recs();
-    let old_page_size = dest.page_get_data_size();
-
-    page_copy_rec_list_end(src, dest, off, index)?;
-
-    let new_n_recs = dest.page_get_n_recs();
-    let new_page_size = dest.page_get_data_size();
-    ut_ad!(new_page_size > old_page_size);
-
-    src.page_delete_rec_list_end(
-        off,
-        Some(new_n_recs - old_n_recs),
-        Some(new_page_size - old_page_size),
-    )
+/// Used by [`crate::page::page0cur`] for the copy helper.
+pub(crate) fn copy_rec_to(
+    dst: &mut [u8],
+    dst_start: usize,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> Result<usize, DbErr> {
+    rec_copy(dst, dst_start, src, rec, offsets)
 }

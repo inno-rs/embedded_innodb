@@ -13,9 +13,9 @@ use crate::{
         lock0trx::TrxHandle,
         lock0types::{LockIndex, PageRef},
     },
-    page::{
-        page0cur::with_index_page, page0page::PAGE_HEAP_NO_SUPREMUM,
-        page0page::PAGE_INFIMUM,
+    page::page0page::{
+        page_dir_get_n_heap, page_heap_nos, page_rec_get_heap_no,
+        page_rec_get_next,
     },
 };
 
@@ -23,9 +23,8 @@ use crate::{
 pub fn block_page_ref(
     block: &Arc<RwLock<BufBlock>>,
 ) -> Result<PageRef, DbErr> {
-    let page_id = block.read().unwrap().get_page_id();
-    let n_heap = with_index_page(block, |p| Ok(p.page_dir_get_n_heap()))?;
-    Ok(PageRef::new(page_id, n_heap))
+    let g = block.read().unwrap();
+    Ok(PageRef::new(g.get_page_id(), page_dir_get_n_heap(g.bytes())))
 }
 
 /// Heap numbers of the records of a page in list order, from the
@@ -33,18 +32,7 @@ pub fn block_page_ref(
 pub fn block_heap_nos(
     block: &Arc<RwLock<BufBlock>>,
 ) -> Result<Vec<usize>, DbErr> {
-    with_index_page(block, |p| {
-        let mut heap_nos = Vec::new();
-        let mut rec = PAGE_INFIMUM;
-        loop {
-            let heap_no = p.rec(rec)?.rec_get_heap_no();
-            heap_nos.push(heap_no);
-            if heap_no == PAGE_HEAP_NO_SUPREMUM {
-                return Ok(heap_nos);
-            }
-            rec = p.next_some(rec)?;
-        }
-    })
+    page_heap_nos(block.read().unwrap().bytes())
 }
 
 /// Heap number of the record at offset `rec` and of its successor.
@@ -52,11 +40,10 @@ pub fn block_rec_and_next_heap_no(
     block: &Arc<RwLock<BufBlock>>,
     rec: usize,
 ) -> Result<(usize, usize), DbErr> {
-    with_index_page(block, |p| {
-        let heap_no = p.rec(rec)?.rec_get_heap_no();
-        let next = p.rec(p.next_some(rec)?)?.rec_get_heap_no();
-        Ok((heap_no, next))
-    })
+    let g = block.read().unwrap();
+    let p = g.bytes();
+    let next = page_rec_get_next(p, rec)?;
+    Ok((page_rec_get_heap_no(p, rec), page_rec_get_heap_no(p, next)))
 }
 
 impl LockSys {

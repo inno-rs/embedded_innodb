@@ -1,528 +1,206 @@
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
-    use pretty_assertions::assert_eq;
     use rstest::rstest;
-    use tracing::{debug, info};
 
     use crate::{
-        dict::dict0types::Index,
-        innodb::innodb0types::PageId,
-        rem::rem0cmp::{cmp_dtuple_rec_with_match, cmp_rec_rec},
-        tests::test0utils::{
-            FieldType, create_dtuples, create_new_fields, create_records,
+        data::data0types::{
+            DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_DECIMAL,
+            DATA_DOUBLE, DATA_FLOAT, DATA_INT, DATA_VARCHAR, DTuple,
         },
+        rem::{
+            rem0cmp::*,
+            rem0rec::{
+                REC_INFO_MIN_REC_FLAG, rec_convert_dtuple_to_owned,
+                rec_get_offsets, rec_set_info_bits,
+            },
+            rem0types::IndexDef,
+        },
+        tests::test0utils::{kv_index, kv_tuple},
     };
 
-    #[derive(Debug)]
-    struct ComparisonInput<const N: usize> {
-        pub left: [FieldType; N],
-        pub right: [FieldType; N],
-        pub expected: Ordering,
+    fn d(
+        mtype: usize,
+        prtype: usize,
+        a: Option<&[u8]>,
+        b: Option<&[u8]>,
+    ) -> i32 {
+        cmp_data_data(default_client_cmp, mtype as u16, prtype as u32, a, b)
     }
 
+    /// Byte strings of the padded types compare as if the shorter one
+    /// were padded with spaces (`dtype_get_pad_char`); binary types do
+    /// not pad.
     #[rstest]
-    #[case("", "", Ordering::Equal)]
-    #[case("", "a", Ordering::Less)]
-    #[case("a", "", Ordering::Greater)]
-    #[case("a", "a", Ordering::Equal)]
-    #[case("a", "b", Ordering::Less)]
-    #[case("b", "a", Ordering::Greater)]
-    #[case("abc", "abc", Ordering::Equal)]
-    #[case("abc", "abd", Ordering::Less)]
-    #[case("abd", "abc", Ordering::Greater)]
-    #[case("abc", "abcd", Ordering::Less)] // prefix
-    #[case("abcd", "abc", Ordering::Greater)]
-    #[case("abc1", "abc2", Ordering::Less)] // numeric tail
-    #[case("abc2", "abc1", Ordering::Greater)]
-    #[case("abc", "ABC", Ordering::Greater)] // ASCII case: lowercase > uppercase
-    #[case("ABC", "abc", Ordering::Less)]
-    #[case("abc", "abC", Ordering::Greater)] // mixed case
-    #[case("abC", "abc", Ordering::Less)]
-    #[case("abc", "abc ", Ordering::Less)] // trailing space
-    #[case("abc ", "abc", Ordering::Greater)]
-    #[case("abc", "abc\n", Ordering::Less)] // newline
-    #[case("abc\n", "abc", Ordering::Greater)]
-    #[case("123", "123", Ordering::Equal)] // numeric strings
-    #[case("123", "124", Ordering::Less)]
-    #[case("124", "123", Ordering::Greater)]
-    #[case("🙂", "🙂", Ordering::Equal)] // Unicode emoji
-    #[case("🙂", "🙃", Ordering::Less)]
-    #[case("🙃", "🙂", Ordering::Greater)]
-    #[case("Z", "a", Ordering::Less)] // Uppercase vs lowercase farther apart
-    #[case("a", "Z", Ordering::Greater)]
-    fn test_rec_rec_match(
-        #[case] str1: &str,
-        #[case] str2: &str,
-        #[case] out: Ordering,
+    #[case(b"", b"", 0)]
+    #[case(b"", b"a", -1)]
+    #[case(b"a", b"b", -1)]
+    #[case(b"abc", b"abd", -1)]
+    #[case(b"abc", b"abcd", -1)]
+    #[case(b"abc", b"ABC", 1)]
+    #[case(b"abc", b"abc ", 0)]
+    #[case(b"abc", b"abc\n", 1)]
+    #[case(b"abc", b"abc!", -1)]
+    #[case(b"Z", b"a", -1)]
+    fn varchar_pads_with_spaces(
+        #[case] a: &[u8],
+        #[case] b: &[u8],
+        #[case] want: i32,
     ) {
-        info!("case: 1={}, 2={}", str1, str2);
-        let owning_page_1 =
-            create_records(1, vec![FieldType::String(Some(str1.to_string()))]);
-        let rec1 = owning_page_1.first_user_record();
-
-        let owning_page_2 =
-            create_records(1, vec![FieldType::String(Some(str2.to_string()))]);
-        let rec2 = owning_page_2.first_user_record();
-
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let fields = create_new_fields(1);
-        for field in fields {
-            index.add_field(field);
-        }
-
-        let result = cmp_rec_rec(&rec1, &rec2, &index);
-
-        assert_eq!(result, out);
-    }
-
-    #[rstest]
-    #[case(vec![s("hello"), s("world")], vec![s("hello"), s("world")], Ordering::Equal)]
-    #[case(vec![s("a"), s("z")],vec![s("b"), s("z")],Ordering::Less)]
-    #[case(vec![s("a"), s("z")],vec![s("a"), s("zz")],Ordering::Less)]
-    #[case(vec![s("abc"), s("def")],vec![s("abc"), s("defg")],Ordering::Less)]
-    #[case(vec![s("abc"), s("defg")],vec![s("abc"), s("def")],Ordering::Greater)]
-    // Only the common first fields are compared.
-    #[case(vec![s("a")],vec![s("a"), s("b")],Ordering::Equal)]
-    #[case(vec![s("a"), s("b")],vec![s("a")],Ordering::Equal)]
-    #[case(vec![s("a")],vec![s("b"), s("a")],Ordering::Less)]
-    #[case(vec![s("abc"), s("def")],vec![s("abc"), s("abc")],Ordering::Greater
-    )]
-    #[case(vec![s("abc"), s("abc")],vec![s("abc"), s("abc")],Ordering::Equal)]
-    #[case(vec![s("abc"), s("abc")],vec![s("abc"), s("zzz")],Ordering::Less)]
-    #[case(vec![s(""), s("a")],vec![s(""), s("b")],Ordering::Less)]
-    #[case(vec![s("a"), s("")],vec![s("a"), s("")],Ordering::Equal)]
-    #[case(vec![s("Hello"), s("World")],vec![s("hello"), s("world")],Ordering::Less // because "H" < "h" in ASCII
-    )]
-    #[case(vec![s("a"), s("b")],vec![s("a"), s("b")],Ordering::Equal)]
-    #[case(vec![s("a"), s("b")],vec![s("a"), s("c")],Ordering::Less)]
-    #[case(vec![s("a"), s("c")],vec![s("a"), s("b")],Ordering::Greater)]
-    #[case(vec![FieldType::StringNullable, s("a")],vec![s("a"), s("a")],Ordering::Less)]
-    #[case(vec![s("a"), FieldType::StringNullable],vec![s("a"), s("a")],Ordering::Less)]
-    #[case(vec![FieldType::StringNullable, FieldType::StringNullable],vec![FieldType::StringNullable, FieldType::StringNullable],Ordering::Equal
-    )]
-    #[case(vec![s("a"), s("a")],vec![FieldType::StringNullable, s("a")],Ordering::Greater)]
-    #[case(vec![s(""), s("a")],vec![s(""), s("a")],Ordering::Equal)]
-    fn test_rec_rec_match_with_multiple_string_fields(
-        #[case] fields1: Vec<FieldType>,
-        #[case] fields2: Vec<FieldType>,
-        #[case] out: Ordering,
-    ) {
-        let owning_page_1 = create_records(1, fields1);
-        let rec1 = owning_page_1.first_user_record();
-
-        let owning_page_2 = create_records(1, fields2);
-        let rec2 = owning_page_2.first_user_record();
-
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let fields = create_new_fields(8);
-        for field in fields {
-            index.add_field(field);
-        }
-
-        debug!("rec1={}", rec1);
-        debug!("rec2={}", rec2);
-
-        let result = cmp_rec_rec(&rec1, &rec2, &index);
-
-        assert_eq!(result, out);
-    }
-
-    #[rstest]
-    #[case(vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Equal
-    )]
-    #[case(vec![FieldType::Int(Some(5)), FieldType::Int(Some(100))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(100))], Ordering::Less
-    )]
-    #[case(vec![FieldType::Int(Some(15)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(15)), FieldType::Int(Some(10))], Ordering::Greater
-    )]
-    #[case(vec![FieldType::Int(Some(0)), FieldType::Int(Some(0))], vec![FieldType::Int(Some(0)), FieldType::Int(Some(1))], Ordering::Less
-    )]
-    #[case(vec![FieldType::IntNullable(None), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Less
-    )]
-    #[case(vec![FieldType::Int(Some(10)), FieldType::IntNullable(None)], vec![FieldType::Int(Some(10)), FieldType::Int(Some(10))], Ordering::Less
-    )]
-    // #[case(vec![FieldType::IntNullable(None), FieldType::IntNullable(None)], vec![FieldType::IntNullable(None), FieldType::IntNullable(None)], Ordering::Equal
-    // )]
-    #[case(vec![FieldType::Int(Some(42)), FieldType::Int(Some(0))], vec![FieldType::Int(Some(42)), FieldType::Int(Some(1))], Ordering::Less
-    )]
-    fn test_rec_rec_match_with_multiple_int_fields(
-        #[case] fields1: Vec<FieldType>,
-        #[case] fields2: Vec<FieldType>,
-        #[case] out: Ordering,
-    ) {
-        let owning_page_1 = create_records(1, fields1);
-        let rec1 = owning_page_1.first_user_record();
-
-        let owning_page_2 = create_records(1, fields2);
-        let rec2 = owning_page_2.first_user_record();
-
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let fields = create_new_fields(8);
-        for field in fields {
-            index.add_field(field);
-        }
-
-        let result = cmp_rec_rec(&rec1, &rec2, &index);
-
-        assert_eq!(result, out);
-    }
-
-    #[rstest]
-    #[case(vec![s("hello"), s("world")], vec![s("hello"), s("world")], Ordering::Equal)]
-    #[case(vec![s("a"), s("z")],vec![s("b"), s("z")],Ordering::Less)]
-    // #[case(vec![s("a"), s("z")],vec![s("a"), s("zz")],Ordering::Less)]
-    // #[case(vec![s("abc"), s("def")],vec![s("abc"), s("defg")],Ordering::Less)]
-    #[case(vec![s("abc"), s("def")],vec![s("abc"), s("abc")],Ordering::Greater
-    )]
-    #[case(vec![s("abc"), s("abc")],vec![s("abc"), s("abc")],Ordering::Equal)]
-    #[case(vec![s("abc"), s("abc")],vec![s("abc"), s("zzz")],Ordering::Less)]
-    #[case(vec![s(""), s("a")],vec![s(""), s("b")],Ordering::Less)]
-    // #[case(vec![s("a"), s("")],vec![s("a"), s("")],Ordering::Equal)]
-    #[case(vec![s("Hello"), s("World")],vec![s("hello"), s("world")],Ordering::Less // because "H" < "h" in ASCII
-    )]
-    #[case(vec![s("a"), s("b")],vec![s("a"), s("b")],Ordering::Equal)]
-    #[case(vec![s("a"), s("b")],vec![s("a"), s("c")],Ordering::Less)]
-    #[case(vec![s("a"), s("c")],vec![s("a"), s("b")],Ordering::Greater)]
-    #[case(vec![FieldType::StringNullable, s("a")],vec![s("a"), s("a")],Ordering::Less)]
-    // #[case(vec![s("a"), FieldType::StringNull],vec![s("a"), s("a")],Ordering::Less)]
-    // #[case(vec![FieldType::StringNull, FieldType::StringNull],vec![FieldType::StringNull, FieldType::StringNull],Ordering::Equal
-    // )]
-    #[case(vec![s("a"), s("a")],vec![FieldType::StringNullable, s("a")],Ordering::Greater)]
-    #[case(vec![s(""), s("a")],vec![s(""), s("a")],Ordering::Equal)]
-    fn test_cmp_dtuple_rec_match_with_multiple_string_fields(
-        #[case] fields1: Vec<FieldType>,
-        #[case] fields2: Vec<FieldType>,
-        #[case] out: Ordering,
-    ) {
-        let dtuples = create_dtuples(1, fields1);
-        let dtuple = &dtuples[0];
-
-        let owning_page = create_records(1, fields2);
-        let rec2 = owning_page.first_user_record();
-
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let fields = create_new_fields(8);
-        for field in fields {
-            index.add_field(field);
-        }
-
-        let mut matched_fields = 0;
-        let mut matched_bytes = 0;
-        let result = cmp_dtuple_rec_with_match(
-            dtuple,
-            &rec2,
-            &mut matched_fields,
-            &mut matched_bytes,
-        );
-
-        assert_eq!(result, out);
-    }
-
-    #[rstest]
-    #[case(vec![FieldType::Int(Some(i32::MAX)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Greater
-    )]
-    #[case(vec![FieldType::Int(Some(i32::MAX)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(i32::MAX)), FieldType::Int(Some(i32::MAX))], Ordering::Less
-    )]
-    #[case(vec![FieldType::Int(Some(312910472)), FieldType::Int(Some(170239484))], vec![FieldType::Int(Some(289174102)), FieldType::Int(Some(754120931))], Ordering::Greater
-    )]
-    #[case(vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Equal
-    )]
-    #[case(vec![FieldType::Int(Some(i32::MAX)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Greater
-    )]
-    #[case(vec![FieldType::Int(Some(5)), FieldType::Int(Some(100))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(100))], Ordering::Less
-    )]
-    #[case(vec![FieldType::Int(Some(15)), FieldType::Int(Some(20))], vec![FieldType::Int(Some(15)), FieldType::Int(Some(10))], Ordering::Greater
-    )]
-    #[case(vec![FieldType::Int(Some(0)), FieldType::Int(Some(0))], vec![FieldType::Int(Some(0)), FieldType::Int(Some(1))], Ordering::Less
-    )]
-    #[case(vec![FieldType::IntNullable(None), FieldType::Int(Some(20))], vec![FieldType::Int(Some(10)), FieldType::Int(Some(20))], Ordering::Less
-    )]
-    // todo: Handle nulls
-    // #[case(vec![FieldType::Int(Some(10)), FieldType::IntNullable(None)], vec![FieldType::Int(Some(10)), FieldType::Int(Some(10))], Ordering::Less
-    // )]
-    #[case(vec![FieldType::Int(Some(10)), FieldType::Int(Some(10))], vec![FieldType::Int(Some(10)), FieldType::IntNullable(None)], Ordering::Greater
-    )]
-    #[case(vec![FieldType::IntNullable(None), FieldType::IntNullable(None)], vec![FieldType::IntNullable(None), FieldType::IntNullable(None)], Ordering::Equal
-    )]
-    #[case(vec![FieldType::Int(Some(42)), FieldType::Int(Some(0))], vec![FieldType::Int(Some(42)), FieldType::Int(Some(1))], Ordering::Less
-    )]
-    fn test_cmp_dtuple_rec_match_with_multiple_int_fields(
-        #[case] fields1: Vec<FieldType>,
-        #[case] fields2: Vec<FieldType>,
-        #[case] out: Ordering,
-    ) {
-        let dtuples = create_dtuples(1, fields1);
-        let dtuple = &dtuples[0];
-
-        let owning_page = create_records(1, fields2);
-        let rec2 = owning_page.first_user_record();
-
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let fields = create_new_fields(8);
-        for field in fields {
-            index.add_field(field);
-        }
-
-        let mut matched_fields = 0;
-        let mut matched_bytes = 0;
-        let result = cmp_dtuple_rec_with_match(
-            dtuple,
-            &rec2,
-            &mut matched_fields,
-            &mut matched_bytes,
-        );
-
-        assert_eq!(result, out);
+        assert_eq!(d(DATA_VARCHAR, 0, Some(a), Some(b)), want);
+        assert_eq!(d(DATA_VARCHAR, 0, Some(b), Some(a)), -want);
     }
 
     #[test]
-    fn test_cmp_dtuple_rec_match_with_multiple_float_fields() {
-        let input = Vec::from([
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(1.0e30)),
-                    FieldType::Float(Some(2.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(1.0e30)),
-                    FieldType::Float(Some(2.0)),
-                ],
-                expected: Ordering::Equal,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(1.0e38)), // near max f32
-                    FieldType::Float(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(1.0e37)),
-                    FieldType::Float(Some(0.0)),
-                ],
-                expected: Ordering::Greater,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(-1.0e30)),
-                    FieldType::Float(Some(5.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(-1.0e30)),
-                    FieldType::Float(Some(10.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(1.0e-30)),
-                    FieldType::Float(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(1.0e-30)),
-                    FieldType::Float(Some(0.1)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(0.0)),
-                    FieldType::Float(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(0.0)),
-                    FieldType::Float(Some(-1.0e-38)),
-                ],
-                expected: Ordering::Greater,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Float(Some(-3.4e38)), // near min f32
-                    FieldType::Float(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(-3.0e38)),
-                    FieldType::Float(Some(0.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::FloatNullable(None),
-                    FieldType::Float(Some(10.0)),
-                ],
-                right: [
-                    FieldType::Float(Some(1.0e5)),
-                    FieldType::Float(Some(10.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::FloatNullable(None),
-                    FieldType::FloatNullable(None),
-                ],
-                right: [
-                    FieldType::FloatNullable(None),
-                    FieldType::FloatNullable(None),
-                ],
-                expected: Ordering::Equal,
-            },
-        ]);
+    fn binary_does_not_pad() {
+        // DATA_BINARY with the binary charset: no pad character, the
+        // longer field is greater.
+        let bin = DATA_BINARY_TYPE | (63 << 16);
+        assert_eq!(d(DATA_BINARY, bin, Some(b"abc"), Some(b"abc ")), -1);
+        assert_eq!(
+            d(DATA_INT, 0, Some(&[0, 0, 0, 1]), Some(&[0, 0, 1, 0])),
+            -1
+        );
+        assert_eq!(
+            d(DATA_BLOB, DATA_BINARY_TYPE, Some(b"ab"), Some(b"ab\0")),
+            -1
+        );
+    }
 
-        for comp_input in input {
-            let dtuples = create_dtuples(1, comp_input.left.to_vec());
-            let dtuple = &dtuples[0];
+    #[test]
+    fn nulls_are_smallest() {
+        assert_eq!(d(DATA_VARCHAR, 0, None, None), 0);
+        assert_eq!(d(DATA_VARCHAR, 0, None, Some(b"")), -1);
+        assert_eq!(d(DATA_VARCHAR, 0, Some(b""), None), 1);
+    }
 
-            let owning_page = create_records(1, comp_input.right.to_vec());
-            let rec2 = owning_page.first_user_record();
+    #[test]
+    fn floats_and_doubles_are_little_endian_numbers() {
+        let f = |x: f32| x.to_le_bytes();
+        assert_eq!(d(DATA_FLOAT, 0, Some(&f(1.0e30)), Some(&f(1.0e30))), 0);
+        assert_eq!(d(DATA_FLOAT, 0, Some(&f(-3.4e38)), Some(&f(-3.0e38))), -1);
+        assert_eq!(d(DATA_FLOAT, 0, Some(&f(0.0)), Some(&f(-1.0e-38))), 1);
+        let g = |x: f64| x.to_le_bytes();
+        assert_eq!(d(DATA_DOUBLE, 0, Some(&g(2.5)), Some(&g(-7.0))), 1);
+        assert_eq!(d(DATA_DOUBLE, 0, Some(&g(1e300)), Some(&g(1e301))), -1);
+    }
 
-            let index = Index::new(PageId { space_id: 0, page_no: 0 });
-            let fields = create_new_fields(8);
-            for field in fields {
-                index.add_field(field);
-            }
+    #[rstest]
+    #[case(b"1", b"2", -1)]
+    #[case(b"10", b"9", 1)]
+    #[case(b"-10", b"-9", -1)]
+    #[case(b"-1", b"1", -1)]
+    #[case(b"  +007", b"7", 0)]
+    #[case(b"123.45", b"123.46", -1)]
+    fn decimals_compare_as_ascii_numbers(
+        #[case] a: &[u8],
+        #[case] b: &[u8],
+        #[case] want: i32,
+    ) {
+        assert_eq!(d(DATA_DECIMAL, 0, Some(a), Some(b)), want);
+    }
 
-            let mut matched_fields = 0;
-            let mut matched_bytes = 0;
-            let result = cmp_dtuple_rec_with_match(
-                dtuple,
-                &rec2,
-                &mut matched_fields,
-                &mut matched_bytes,
+    fn rec(index: &IndexDef, t: &DTuple) -> (Vec<u8>, usize) {
+        rec_convert_dtuple_to_owned(index, t, 0).unwrap()
+    }
+
+    #[rstest]
+    fn dtuple_rec_with_match(#[values(false, true)] comp: bool) {
+        let index = kv_index(comp);
+        let (b, r) =
+            rec(&index, &kv_tuple(&index, 0x0102_0304, Some(b"hello")));
+        let offsets = rec_get_offsets(&b, r, &index, usize::MAX).unwrap();
+        let run = |t: &DTuple| {
+            let (mut f, mut by) = (0, 0);
+            let c = cmp_dtuple_rec_with_match(
+                index.cmp, t, &b, r, &offsets, &mut f, &mut by,
             );
+            (c, f, by)
+        };
+        assert_eq!(
+            run(&kv_tuple(&index, 0x0102_0304, Some(b"hello"))),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            run(&kv_tuple(&index, 0x0102_0304, Some(b"help"))),
+            (1, 1, 3)
+        );
+        assert_eq!(
+            run(&kv_tuple(&index, 0x0102_0300, Some(b"hello"))),
+            (-1, 0, 3)
+        );
+        assert_eq!(run(&kv_tuple(&index, 0x0102_0304, None)), (-1, 1, 0));
+        // Only n_fields_cmp fields are compared.
+        let mut t = kv_tuple(&index, 0x0102_0304, Some(b"zzz"));
+        t.n_fields_cmp = 1;
+        assert_eq!(run(&t), (0, 1, 0));
+        // The MIN_REC flag on the tuple makes it smaller than any record.
+        t.info_bits = REC_INFO_MIN_REC_FLAG as usize;
+        assert_eq!(run(&t).0, -1);
+        // A record with the flag is smaller than any tuple without it.
+        let mut b2 = b.clone();
+        rec_set_info_bits(&mut b2, r, comp, REC_INFO_MIN_REC_FLAG);
+        let (mut f, mut by) = (0, 0);
+        let t = kv_tuple(&index, 0, None);
+        assert_eq!(
+            cmp_dtuple_rec_with_match(
+                index.cmp, &t, &b2, r, &offsets, &mut f, &mut by
+            ),
+            1
+        );
+    }
 
+    #[rstest]
+    fn rec_rec(#[values(false, true)] comp: bool) {
+        let index = kv_index(comp);
+        type Case<'a> = (u32, Option<&'a [u8]>, u32, Option<&'a [u8]>, i32);
+        let cases: &[Case] = &[
+            (1, Some(b"a"), 1, Some(b"a"), 0),
+            (1, Some(b"a"), 2, Some(b"a"), -1),
+            (2, None, 1, Some(b"z"), 1),
+            (1, None, 1, Some(b""), -1),
+            (1, Some(b"ab"), 1, Some(b"ab  "), 0),
+            (1, Some(b"abc"), 1, Some(b"abd"), -1),
+        ];
+        for &(k1, v1, k2, v2, want) in cases {
+            let (b1, r1) = rec(&index, &kv_tuple(&index, k1, v1));
+            let (b2, r2) = rec(&index, &kv_tuple(&index, k2, v2));
+            let o1 = rec_get_offsets(&b1, r1, &index, usize::MAX).unwrap();
+            let o2 = rec_get_offsets(&b2, r2, &index, usize::MAX).unwrap();
             assert_eq!(
-                result, comp_input.expected,
-                "Failed for input: {:?}",
-                comp_input
+                cmp_rec_rec(&b1, r1, &o1, &b2, r2, &o2, &index),
+                want,
+                "{k1} {v1:?} {k2} {v2:?}"
             );
+            assert_eq!(cmp_rec_rec(&b2, r2, &o2, &b1, r1, &o1, &index), -want);
         }
     }
 
     #[test]
-    fn test_cmp_dtuple_rec_match_with_multiple_double_fields() {
-        let input = Vec::from([
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(1.0e300)),
-                    FieldType::Double(Some(2.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(1.0e300)),
-                    FieldType::Double(Some(2.0)),
-                ],
-                expected: Ordering::Equal,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(1.0e308)), // near max f64
-                    FieldType::Double(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(1.0e307)),
-                    FieldType::Double(Some(0.0)),
-                ],
-                expected: Ordering::Greater,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(-1.0e300)),
-                    FieldType::Double(Some(5.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(-1.0e300)),
-                    FieldType::Double(Some(10.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(1.0e-300)),
-                    FieldType::Double(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(1.0e-300)),
-                    FieldType::Double(Some(0.1)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(0.0)),
-                    FieldType::Double(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(0.0)),
-                    FieldType::Double(Some(-1.0e-308)),
-                ],
-                expected: Ordering::Greater,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::Double(Some(-1.7e308)), // near min f64
-                    FieldType::Double(Some(0.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(-1.5e308)),
-                    FieldType::Double(Some(0.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::DoubleNullable(None),
-                    FieldType::Double(Some(10.0)),
-                ],
-                right: [
-                    FieldType::Double(Some(1.0e5)),
-                    FieldType::Double(Some(10.0)),
-                ],
-                expected: Ordering::Less,
-            },
-            ComparisonInput {
-                left: [
-                    FieldType::DoubleNullable(None),
-                    FieldType::DoubleNullable(None),
-                ],
-                right: [
-                    FieldType::DoubleNullable(None),
-                    FieldType::DoubleNullable(None),
-                ],
-                expected: Ordering::Equal,
-            },
-        ]);
-
-        for comp_input in input {
-            let dtuples = create_dtuples(1, comp_input.left.to_vec());
-            let dtuple = &dtuples[0];
-
-            let owning_page = create_records(1, comp_input.right.to_vec());
-            let rec2 = owning_page.first_user_record();
-
-            let index = Index::new(PageId { space_id: 0, page_no: 0 });
-            let fields = create_new_fields(8);
-            for field in fields {
-                index.add_field(field);
-            }
-
-            let mut matched_fields = 0;
-            let mut matched_bytes = 0;
-            let result = cmp_dtuple_rec_with_match(
-                dtuple,
-                &rec2,
-                &mut matched_fields,
-                &mut matched_bytes,
-            );
-
-            assert_eq!(
-                result, comp_input.expected,
-                "Failed for input: {:?}",
-                comp_input
-            );
-        }
-    }
-
-    fn s(value: &str) -> FieldType {
-        FieldType::String(Some(value.to_string()))
+    fn prefix_of_rec() {
+        let index = kv_index(true);
+        let (b, r) =
+            rec(&index, &kv_tuple(&index, 5, Some(b"prefix-and-more")));
+        let offsets = rec_get_offsets(&b, r, &index, usize::MAX).unwrap();
+        assert!(cmp_dtuple_is_prefix_of_rec(
+            index.cmp,
+            &kv_tuple(&index, 5, Some(b"prefix")),
+            &b,
+            r,
+            &offsets
+        ));
+        assert!(!cmp_dtuple_is_prefix_of_rec(
+            index.cmp,
+            &kv_tuple(&index, 5, Some(b"prefiz")),
+            &b,
+            r,
+            &offsets
+        ));
+        assert!(!cmp_dtuple_is_prefix_of_rec(
+            index.cmp,
+            &kv_tuple(&index, 6, Some(b"p")),
+            &b,
+            r,
+            &offsets
+        ));
     }
 }

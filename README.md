@@ -52,7 +52,7 @@ the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function st
 | Transactions, undo, MVCC | `trx` | Skeleton and partial undo; no read views. Planned |
 | Locking | `lock` | Exists (in-memory lock queues, deadlock detection), to be audited and integrated |
 | Crash recovery | `log`, `srv` | Not started. Planned |
-| `ib_*` Rust API | `api` | Not started (0 of 111 functions complete; `api0kv` is an experimental KV layer). Planned |
+| `ib_*` Rust API | `api` | Not started (0 of 111 functions complete). Planned |
 | C ABI and header | `capi` | All 111 `ib_*` functions exported with 1.0.6 names, types and error codes (`libinnodb.a`/`.so`, `capi/include/innodb.h`); the 24 original 1.0.6 test programs compile and link unchanged. Behaviour is that of `innodb::api`: storage calls return `DB_UNSUPPORTED` for now. See the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) |
 
 ## Architecture

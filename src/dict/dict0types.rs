@@ -12,7 +12,7 @@ use crate::{
     },
     dict::dict0table::Table,
     innodb::innodb0types::{PageId, PageNo},
-    rem::rem0rec::{REC_STATUS_NODE_PTR, Record},
+    rem::rem0legacy::{REC_STATUS_NODE_PTR, Record},
     some_or_panic,
     ut::ut0dbg::ut_ad,
 };

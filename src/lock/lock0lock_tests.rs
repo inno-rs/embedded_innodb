@@ -1269,12 +1269,9 @@ fn move_without_locks_is_a_no_op() {
 // -------------------------------------------------------------------
 
 mod blocks {
-    use std::sync::Arc;
-
     use super::{IDX, TABLE, granted, sys, trx};
     use crate::{
-        dict::{dict0table::Table, dict0types::Index},
-        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+        innodb::innodb0types::UNIV_PAGE_SIZE,
         lock::{
             lock0lock::LockStatus,
             lock0page::{
@@ -1285,34 +1282,24 @@ mod blocks {
         some_or_panic,
         tests::{
             test0fixture::CommonFixture,
-            test0utils::{BlockPage, FieldType, create_records_in_page},
+            test0utils::{FieldType, create_records},
         },
     };
-
-    fn index() -> Arc<Index> {
-        let table = Arc::new(Table::new(100, "table_100".to_string()));
-        let mut index = Index::new(PageId { space_id: 0, page_no: 0 });
-        index.set_table(table);
-        Arc::new(index)
-    }
 
     /// Ported from the old test_rec_insert_check_and_lock and
     /// ..._with_conflict, which went through the block interface.
     #[test]
     fn insert_check_on_a_real_page() {
         let fixture = CommonFixture::default();
-        let index = index();
         let buf_pool = &fixture.buf_pool;
         buf_pool.open(10 * UNIV_PAGE_SIZE);
         let block = some_or_panic!(buf_pool.block_alloc());
-        let page = BlockPage::create(&block, &index);
-        create_records_in_page(
+        let page = create_records(
             20,
             vec![FieldType::String(Some("test".to_string()))],
-            index.clone(),
-            block.clone(),
         );
-        let recs = page.page_get_user_records();
+        block.write().unwrap().bytes_mut().copy_from_slice(&page.frame);
+        let recs = page.user_records();
         let heap_nos = block_heap_nos(&block).unwrap();
         assert_eq!(heap_nos.len(), recs.len() + 2, "{heap_nos:?}");
         let pref = block_page_ref(&block).unwrap();

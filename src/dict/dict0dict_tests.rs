@@ -15,7 +15,7 @@ mod tests {
             dict0types::{Column, Field, Index, IndexId, IndexType},
         },
         innodb::innodb0types::PageId,
-        rem::rem0rec::OrphanRecord,
+        rem::rem0legacy::OrphanRecord,
         tests::test0fixture::CommonFixture,
     };
 
