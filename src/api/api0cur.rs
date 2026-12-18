@@ -244,6 +244,7 @@ impl<'t> Cursor<'t> {
         if !trx.schema_lock_is_exclusive() {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
+        // INTEGRATION(dict): DictDdl::truncate_table (dict0ddl).
         not_yet("ib_cursor_truncate: DDL")
     }
 
