@@ -1,0 +1,28 @@
+[package]
+name = "innodb-capi-abi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Implementation of the synchronous ib_* C ABI over innodb::api (Embedded InnoDB 1.0.6 names, types and error codes)"
+publish = false
+build = "build.rs"
+links = "innodb_capi_shim"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Exports `innodb_capi_test_cursor_from_schema`, a non-1.0.6 entry point that
+# lets C tests reach the tuple functions before tables can be opened. Only the
+# test crate `innodb-capi-ctest` enables it.
+test-hooks = []
+
+[dependencies]
+embedded_innodb = { path = "../.." }
+parking_lot = { version = "0.12.1" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+cc = { version = "1" }

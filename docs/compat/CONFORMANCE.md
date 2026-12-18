@@ -237,6 +237,12 @@ twice on the same dir. Perf has a published baseline.
 
 ### Phase 5: original C tests unchanged against our C ABI
 
+**Status:** the C ABI exists (`capi/`, see the book chapter "C ABI"). The 24 programs are
+compiled unchanged from the oracle submodule and linked into a test binary by
+`capi/ctest` (`cargo test -p innodb-capi-ctest`); they are not run yet, because the
+storage layers return `DB_UNSUPPORTED`. On macOS `ib_deadlock` and `ib_perf1` do not
+compile (no `pthread_barrier_t`). The design below remains the plan for running them.
+
 | Item | Design |
 |---|---|
 | Artifacts | `crate-type = ["rlib", "staticlib", "cdylib"]` (or a separate `innodb-capi` crate); generated header `include/innodb.h` (cbindgen + hand-checked) that is **source-compatible with 1.0.6 `innodb.h`/`api0api.h`**: same type names, enum values, `DB_*` numbers, and macros `ib_cfg_set_int/text/bool_on/bool_off` |

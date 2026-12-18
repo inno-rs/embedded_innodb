@@ -319,6 +319,9 @@ the `va_list` and forwards to a non-variadic Rust entry point.
 Depends on: L11.
 DoD: the original `tests/*.c` compile and link unchanged against our header and library
 and pass in CI (CONFORMANCE.md Phase 5). Cross-engine data-directory round-trips pass.
+Status: the surface is done (crates `innodb-capi`, `innodb-capi-abi`, `innodb-capi-ctest`
+under `capi/`; header `capi/include/innodb.h`; C shim `capi/shim/cfg.c`). The original
+test programs compile and link in CI; running them waits for L1-L11.
 
 ## Deferred or out of scope (revisit after L12)
 

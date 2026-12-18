@@ -1,0 +1,22 @@
+[package]
+name = "innodb-capi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "The C library: libinnodb.a / libinnodb.so (.dylib) exporting the ib_* C ABI of Embedded InnoDB 1.0.6"
+publish = false
+
+# The C artifacts are named like the original library, so C programs keep
+# linking with `-linnodb`. There is deliberately no `rlib` here: the main
+# crate's library is also called `innodb`, and two `libinnodb.rlib` outputs
+# in one workspace collide. Rust code (and the tests) use the implementation
+# crate `innodb-capi-abi` instead.
+[lib]
+name = "innodb"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib"]
+doctest = false
+test = false
+
+[dependencies]
+innodb-capi-abi = { path = "abi" }

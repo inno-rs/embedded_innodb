@@ -50,6 +50,36 @@ jobs:
     - name: Run tests
       run: cargo test
 
+  # The C ABI (capi/): Rust tests of the extern "C" functions, the C smoke
+  # test, the compile-and-link check of the original 1.0.6 test programs
+  # (needs the oracle submodule for their sources), and a C program linked
+  # against the built static and dynamic libraries.
+  capi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: capi
+    - name: Test the C ABI
+      run: cargo test -p innodb-capi-abi -p innodb-capi-ctest -- --nocapture
+    - name: Link a C program against libinnodb (static and dynamic)
+      run: |
+        LIBS=$(cargo rustc -q --color never -p innodb-capi --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/.*native-static-libs: //p')
+        echo "native-static-libs: $LIBS"
+        cargo build -p innodb-capi
+        cc -Wall -Werror -I capi/include capi/ctest/c/link_check.c target/debug/libinnodb.a $LIBS -o link_check_static
+        ./link_check_static
+        cc -Wall -Werror -I capi/include capi/ctest/c/link_check.c -L target/debug -linnodb -o link_check_dynamic
+        LD_LIBRARY_PATH=target/debug DYLD_LIBRARY_PATH=target/debug ./link_check_dynamic
+
   coverage:
     runs-on: ubuntu-latest
     steps:

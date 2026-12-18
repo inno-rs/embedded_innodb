@@ -80,7 +80,9 @@ trx.commit()?;                                 // ib_trx_commit
 engine.shutdown()?;                            // ib_shutdown
 ```
 
-The C ABI will expose the same functions with their original names and
-signatures (`ib_init`, `ib_cursor_insert_row`, ...), so existing C programs
-should compile against the generated `innodb.h` and link against the
-`cdylib`/`staticlib` build. See [C ABI](api/c-abi.md).
+The C ABI exposes the same functions with their original names and
+signatures (`ib_init`, `ib_cursor_insert_row`, ...): existing C programs
+compile against `capi/include/innodb.h` and link against `libinnodb.a` or
+`libinnodb.so` / `.dylib`, built with `cargo build -p innodb-capi`. Until the
+storage layers land, calls that need storage return `DB_UNSUPPORTED`. See
+[C ABI](api/c-abi.md).

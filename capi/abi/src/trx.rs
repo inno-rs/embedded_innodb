@@ -1,0 +1,439 @@
+//! Transactions (`ib_trx_*`), savepoints, the schema latch, table locks,
+//! and the DDL and introspection calls that run in a user transaction.
+
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    ops::ControlFlow,
+};
+
+use innodb::api::{
+    ColAttr, ColType, DbErr, Error, IndexId, LckMode, SchemaVisitor,
+    SchemaVisitorVersion, TableId, TblFmt, TrxLevel, TrxState,
+};
+
+use crate::{
+    state::{
+        block_on, c_enum, cstr, engine, err_guard, guard, handle, invalid,
+    },
+    types::*,
+};
+
+/// `ib_trx_begin`: a started transaction, or NULL on failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_begin(
+    ib_trx_level: ib_trx_level_t,
+) -> ib_trx_t {
+    let mut trx = std::ptr::null_mut();
+    err_guard("ib_trx_begin", || {
+        let level: TrxLevel = c_enum(ib_trx_level)?;
+        let t = block_on(engine().trx_begin(level))??;
+        trx = Box::into_raw(Box::new(ib_trx_struct { trx: t }));
+        Ok(())
+    });
+    trx
+}
+
+/// `ib_trx_start`: restarts a transaction in `IB_TRX_NOT_STARTED` state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_start(
+    ib_trx: ib_trx_t,
+    ib_trx_level: ib_trx_level_t,
+) -> ib_err_t {
+    err_guard("ib_trx_start", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        let level: TrxLevel = c_enum(ib_trx_level)?;
+        block_on(trx.trx.start(level))?
+    })
+}
+
+/// `ib_trx_state`. NULL reports `IB_TRX_NOT_STARTED`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_state(ib_trx: ib_trx_t) -> ib_trx_state_t {
+    guard("ib_trx_state", TrxState::NotStarted.as_u32(), || {
+        // SAFETY: NULL or a live handle.
+        unsafe { ib_trx.as_ref() }
+            .map_or(TrxState::NotStarted, |t| t.trx.state())
+            .as_u32()
+    })
+}
+
+/// Takes ownership of a transaction handle.
+///
+/// # Safety
+///
+/// `p` is NULL or a live handle, not used afterwards.
+unsafe fn take(p: ib_trx_t) -> Result<Box<ib_trx_struct>, Error> {
+    if p.is_null() {
+        return Err(invalid("ib_trx is NULL"));
+    }
+    // SAFETY: as documented.
+    Ok(unsafe { Box::from_raw(p) })
+}
+
+/// `ib_trx_release`: frees the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_release(ib_trx: ib_trx_t) -> ib_err_t {
+    err_guard("ib_trx_release", || {
+        // SAFETY: the caller gives up the handle.
+        let t = unsafe { take(ib_trx) }?;
+        block_on(t.trx.release())?
+    })
+}
+
+/// `ib_trx_commit`: commits and frees the handle (whatever the result).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_commit(ib_trx: ib_trx_t) -> ib_err_t {
+    err_guard("ib_trx_commit", || {
+        // SAFETY: the caller gives up the handle.
+        let t = unsafe { take(ib_trx) }?;
+        block_on(t.trx.commit())?
+    })
+}
+
+/// `ib_trx_rollback`: rolls back and frees the handle (whatever the
+/// result).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_trx_rollback(ib_trx: ib_trx_t) -> ib_err_t {
+    err_guard("ib_trx_rollback", || {
+        // SAFETY: the caller gives up the handle.
+        let t = unsafe { take(ib_trx) }?;
+        block_on(t.trx.rollback())?
+    })
+}
+
+/// Savepoint name bytes.
+///
+/// # Safety
+///
+/// `name` is valid for `len` bytes (or NULL with `len == 0`).
+unsafe fn name_bytes<'a>(name: *const c_void, len: ib_ulint_t) -> &'a [u8] {
+    if name.is_null() || len == 0 {
+        &[]
+    } else {
+        // SAFETY: as documented.
+        unsafe { std::slice::from_raw_parts(name.cast(), len as usize) }
+    }
+}
+
+/// `ib_savepoint_take`. Returns nothing in 1.0.6; failures are logged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_savepoint_take(
+    ib_trx: ib_trx_t,
+    name: *const c_void,
+    name_len: ib_ulint_t,
+) {
+    let r = err_guard("ib_savepoint_take", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        // SAFETY: name buffer argument.
+        let name = unsafe { name_bytes(name, name_len) };
+        block_on(trx.trx.savepoint_take(name))?
+    });
+    if r != DbErr::Success.as_i32() {
+        tracing::warn!(
+            "ib_savepoint_take failed: {}",
+            innodb::api::strerror(r)
+        );
+    }
+}
+
+/// `ib_savepoint_release`. `DB_NO_SAVEPOINT` if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_savepoint_release(
+    ib_trx: ib_trx_t,
+    name: *const c_void,
+    name_len: ib_ulint_t,
+) -> ib_err_t {
+    err_guard("ib_savepoint_release", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        // SAFETY: name buffer argument.
+        let name = unsafe { name_bytes(name, name_len) };
+        block_on(trx.trx.savepoint_release(name))?
+    })
+}
+
+/// `ib_savepoint_rollback`. A NULL name rolls back to the first
+/// savepoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_savepoint_rollback(
+    ib_trx: ib_trx_t,
+    name: *const c_void,
+    name_len: ib_ulint_t,
+) -> ib_err_t {
+    err_guard("ib_savepoint_rollback", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        let name = if name.is_null() {
+            None
+        } else {
+            // SAFETY: name buffer argument.
+            Some(unsafe { name_bytes(name, name_len) })
+        };
+        block_on(trx.trx.savepoint_rollback(name))?
+    })
+}
+
+/// `ib_table_lock`: only `IB_LOCK_IS` and `IB_LOCK_IX` are accepted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_table_lock(
+    ib_trx: ib_trx_t,
+    table_id: ib_id_t,
+    ib_lck_mode: ib_lck_mode_t,
+) -> ib_err_t {
+    err_guard("ib_table_lock", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        let mode: LckMode = c_enum(ib_lck_mode)?;
+        block_on(trx.trx.table_lock(TableId(table_id), mode))?
+    })
+}
+
+/// `ib_schema_lock_shared`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_lock_shared(ib_trx: ib_trx_t) -> ib_err_t {
+    err_guard("ib_schema_lock_shared", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        block_on(trx.trx.schema_lock_shared())?
+    })
+}
+
+/// `ib_schema_lock_exclusive`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_lock_exclusive(
+    ib_trx: ib_trx_t,
+) -> ib_err_t {
+    err_guard("ib_schema_lock_exclusive", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        block_on(trx.trx.schema_lock_exclusive())?
+    })
+}
+
+/// `ib_schema_lock_is_exclusive`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_lock_is_exclusive(
+    ib_trx: ib_trx_t,
+) -> ib_bool_t {
+    guard("ib_schema_lock_is_exclusive", IB_FALSE, || {
+        // SAFETY: NULL or a live handle.
+        match unsafe { ib_trx.as_ref() } {
+            Some(t) if t.trx.schema_lock_is_exclusive() => IB_TRUE,
+            _ => IB_FALSE,
+        }
+    })
+}
+
+/// `ib_schema_lock_is_shared`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_lock_is_shared(
+    ib_trx: ib_trx_t,
+) -> ib_bool_t {
+    guard("ib_schema_lock_is_shared", IB_FALSE, || {
+        // SAFETY: NULL or a live handle.
+        match unsafe { ib_trx.as_ref() } {
+            Some(t) if t.trx.schema_lock_is_shared() => IB_TRUE,
+            _ => IB_FALSE,
+        }
+    })
+}
+
+/// `ib_schema_unlock`. `DB_SCHEMA_NOT_LOCKED` if no latch is held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_unlock(ib_trx: ib_trx_t) -> ib_err_t {
+    err_guard("ib_schema_unlock", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        block_on(trx.trx.schema_unlock())?
+    })
+}
+
+/// `ib_table_rename`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_table_rename(
+    ib_trx: ib_trx_t,
+    old_name: *const c_char,
+    new_name: *const c_char,
+) -> ib_err_t {
+    err_guard("ib_table_rename", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        // SAFETY: C string arguments.
+        let old = unsafe { cstr(old_name, "old_name") }?;
+        // SAFETY: as above.
+        let new = unsafe { cstr(new_name, "new_name") }?;
+        block_on(trx.trx.table_rename(old, new))?
+    })
+}
+
+/// `ib_table_drop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_table_drop(
+    trx: ib_trx_t,
+    name: *const c_char,
+) -> ib_err_t {
+    err_guard("ib_table_drop", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(trx, "trx") }?;
+        // SAFETY: C string argument.
+        let name = unsafe { cstr(name, "name") }?;
+        block_on(trx.trx.table_drop(name))?
+    })
+}
+
+/// `ib_index_drop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_index_drop(
+    trx: ib_trx_t,
+    index_id: ib_id_t,
+) -> ib_err_t {
+    err_guard("ib_index_drop", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(trx, "trx") }?;
+        block_on(trx.trx.index_drop(IndexId(index_id)))?
+    })
+}
+
+/// Adapts a C `ib_schema_visitor_t` to [`SchemaVisitor`].
+struct CVisitor {
+    v: ib_schema_visitor_t,
+    version: SchemaVisitorVersion,
+    arg: *mut c_void,
+}
+
+fn flow(r: c_int) -> ControlFlow<()> {
+    if r == 0 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+}
+
+fn c_name(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).expect("NULs removed")
+}
+
+impl SchemaVisitor for CVisitor {
+    fn version(&self) -> SchemaVisitorVersion {
+        self.version
+    }
+
+    fn table(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+        n_cols: usize,
+        n_indexes: usize,
+    ) -> ControlFlow<()> {
+        let Some(f) = self.v.table else { return ControlFlow::Continue(()) };
+        let name = c_name(name);
+        // SAFETY: calling the user's visitor with valid arguments.
+        flow(unsafe {
+            f(
+                self.arg,
+                name.as_ptr(),
+                format.as_u32(),
+                page_size as ib_ulint_t,
+                n_cols as c_int,
+                n_indexes as c_int,
+            )
+        })
+    }
+
+    fn table_col(
+        &mut self,
+        name: &str,
+        col_type: ColType,
+        len: u32,
+        attr: ColAttr,
+    ) -> ControlFlow<()> {
+        let Some(f) = self.v.table_col else {
+            return ControlFlow::Continue(());
+        };
+        let name = c_name(name);
+        // SAFETY: calling the user's visitor with valid arguments.
+        flow(unsafe {
+            f(
+                self.arg,
+                name.as_ptr(),
+                col_type.as_u32(),
+                len as ib_ulint_t,
+                attr.bits(),
+            )
+        })
+    }
+
+    fn index(
+        &mut self,
+        name: &str,
+        clustered: bool,
+        unique: bool,
+        n_cols: usize,
+    ) -> ControlFlow<()> {
+        let Some(f) = self.v.index else { return ControlFlow::Continue(()) };
+        let name = c_name(name);
+        let b = |x: bool| if x { IB_TRUE } else { IB_FALSE };
+        // SAFETY: calling the user's visitor with valid arguments.
+        flow(unsafe {
+            f(
+                self.arg,
+                name.as_ptr(),
+                b(clustered),
+                b(unique),
+                n_cols as c_int,
+            )
+        })
+    }
+
+    fn index_col(&mut self, name: &str, prefix_len: u32) -> ControlFlow<()> {
+        let Some(f) = self.v.index_col else {
+            return ControlFlow::Continue(());
+        };
+        let name = c_name(name);
+        // SAFETY: calling the user's visitor with valid arguments.
+        flow(unsafe { f(self.arg, name.as_ptr(), prefix_len as ib_ulint_t) })
+    }
+}
+
+/// `ib_table_schema_visit`: needs the exclusive schema latch; a non-zero
+/// return from a callback ends the walk with `DB_ERROR`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_table_schema_visit(
+    ib_trx: ib_trx_t,
+    name: *const c_char,
+    visitor: *const ib_schema_visitor_t,
+    arg: *mut c_void,
+) -> ib_err_t {
+    err_guard("ib_table_schema_visit", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        // SAFETY: C string argument.
+        let name = unsafe { cstr(name, "name") }?;
+        // SAFETY: NULL or a valid visitor struct.
+        let v = *unsafe { visitor.as_ref() }
+            .ok_or_else(|| invalid("visitor is NULL"))?;
+        let version = c_enum(v.version)?;
+        let mut cv = CVisitor { v, version, arg };
+        block_on(trx.trx.table_schema_visit(name, &mut cv))?
+    })
+}
+
+/// `ib_schema_tables_iterate`: calls `visitor` with every table name; a
+/// non-zero return stops the scan (not an error).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_schema_tables_iterate(
+    ib_trx: ib_trx_t,
+    visitor: ib_schema_visitor_table_all_t,
+    arg: *mut c_void,
+) -> ib_err_t {
+    err_guard("ib_schema_tables_iterate", || {
+        // SAFETY: handle argument.
+        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        let f = visitor.ok_or_else(|| invalid("visitor is NULL"))?;
+        let mut call = |name: &str| {
+            let c = c_name(name);
+            // SAFETY: calling the user's visitor with valid arguments.
+            flow(unsafe { f(arg, c.as_ptr(), name.len() as c_int) })
+        };
+        block_on(trx.trx.schema_tables_iterate(&mut call))?
+    })
+}
