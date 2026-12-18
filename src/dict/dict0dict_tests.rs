@@ -167,7 +167,6 @@ mod tests {
     }
 
     #[rstest]
-    #[ignore]
     fn test_n_nullable(index: Arc<Index>) {
         assert_eq!(index.n_nullable(), 0);
 
@@ -306,7 +305,7 @@ mod tests {
         let dict = common_fixture.dict.clone();
         let table_ref = table.deref();
         // Add the table to the cache
-        dict.table_add_to_cache(table.clone());
+        dict.table_add_to_cache(table.clone()).unwrap();
 
         // Verify the table is in the cache
         let resp = dict.table_find_by_id(table.get_id());
@@ -348,11 +347,53 @@ mod tests {
         table.add_index(index.clone());
 
         // Add the table to the cache
-        dict.table_add_to_cache(table.clone());
+        dict.table_add_to_cache(table.clone()).unwrap();
 
         // Find the index by ID
         let found_index = dict.index_find_by_id(index.get_index_id());
         assert!(found_index.is_some());
         assert_eq!(found_index.unwrap().get_id(), index.get_id());
+    }
+
+    #[rstest]
+    fn test_table_add_to_cache_rejects_duplicates(
+        common_fixture: CommonFixture,
+        table: Arc<Table>,
+    ) {
+        let dict = common_fixture.dict.clone();
+        dict.table_add_to_cache(table.clone()).unwrap();
+
+        // Same name and id.
+        let same = Arc::new(Table::new(100, "test_table".to_string()));
+        assert_eq!(
+            dict.table_add_to_cache(same),
+            Err(crate::dict::dict0err::DictErr::DuplicateKey)
+        );
+        // Same name, other id.
+        let same_name = Arc::new(Table::new(101, "test_table".to_string()));
+        assert!(dict.table_add_to_cache(same_name).is_err());
+        // Same id, other name.
+        let same_id = Arc::new(Table::new(100, "other".to_string()));
+        assert!(dict.table_add_to_cache(same_id).is_err());
+
+        // The original entry is untouched.
+        let cached = dict.table_find_by_id(table.get_id()).unwrap();
+        assert!(Arc::ptr_eq(&cached, &table));
+        assert!(dict.table_find_by_name(&"other".to_string()).is_none());
+    }
+
+    #[rstest]
+    fn test_is_unique_by_type(index: Arc<Index>) {
+        let cases = [
+            (IndexType::DictClusteredUnique, true, true),
+            (IndexType::DictClusteredNonUnique, true, false),
+            (IndexType::DictUniversalUnique, false, true),
+            (IndexType::DictUniversalNonUnique, false, false),
+        ];
+        for (ty, clustered, unique) in cases {
+            index.set_index_type(ty);
+            assert_eq!(index.is_clustered(), clustered, "{ty:?}");
+            assert_eq!(index.is_unique(), unique, "{ty:?}");
+        }
     }
 }
