@@ -32,7 +32,7 @@ pub mod word;
 #[cfg(all(test, bufpool_loom))]
 mod loom_tests;
 #[cfg(all(test, not(bufpool_loom)))]
-mod tests;
+pub(crate) mod tests;
 
 pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,

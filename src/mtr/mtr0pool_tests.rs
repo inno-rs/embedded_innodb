@@ -1,0 +1,517 @@
+//! Tests of [`PoolMtr`](super::mtr0pool::PoolMtr): memo semantics, byte-exact
+//! record groups, the WAL rule with the real redo log, crash replay and
+//! cancellation.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use parking_lot::Mutex;
+
+use crate::{
+    buf::pool::{
+        BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
+        runtime::BoxFuture,
+        tests::conformance::{Env, SPACE, initial_page, pid},
+        wal::{LsnSource, RedoWal},
+    },
+    innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
+    log::{
+        log0apply::{RecvRecord, recv_recover_page},
+        log0group::LogGroupGeometry,
+        log0log::Log,
+        log0recv::{
+            MlogBody, MlogRecord, encode_mtr_group, recv_calc_lsn_on_data_add,
+            recv_parse_log_rec, recv_scan_log,
+        },
+        log0types::{LOG_BLOCK_HDR_SIZE, LOG_FILE_HDR_SIZE, LOG_START_LSN},
+    },
+    mach::mach0data::mach_get_compressed_size,
+    mtr::{
+        mtr0pool::{MtrLogSink, PoolMtr},
+        mtr0types::{MlogType, MtrLogMode},
+    },
+};
+
+/// Records every group; LSNs from the MockWal's source so the pool's WAL
+/// hook sees them.
+struct Recorder {
+    lsn: Arc<LsnSource>,
+    groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
+    free_checks: AtomicUsize,
+}
+
+impl Recorder {
+    fn new(env: &Env) -> Self {
+        Self {
+            lsn: env.wal.lsn.clone(),
+            groups: Mutex::default(),
+            free_checks: AtomicUsize::new(0),
+        }
+    }
+
+    fn last(&self) -> Vec<u8> {
+        self.groups.lock().last().unwrap().2.clone()
+    }
+}
+
+impl MtrLogSink for Recorder {
+    async fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> Result<R, DbErr> {
+        let mut groups = self.groups.lock();
+        let (s, e) = if group.is_empty() {
+            let c = self.lsn.current();
+            (c, c)
+        } else {
+            self.lsn.alloc(group.len() as u64)
+        };
+        groups.push((s, e, group.to_vec()));
+        Ok(f(s, e))
+    }
+
+    fn log_free_check(&self) -> BoxFuture<'_, Result<(), DbErr>> {
+        self.free_checks.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn pool(env: &Env) -> HashPool {
+    HashPool::new(BufPoolConfig::with_frames(16), env.deps()).unwrap()
+}
+
+async fn redo_log(dir: &std::path::Path) -> Arc<Log> {
+    Arc::new(
+        Log::create_in_dir(
+            dir,
+            LogGroupGeometry::new(2, 1024 * 1024),
+            64 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// Can every page in `ids` be X-latched again right now?
+fn all_free(p: &HashPool, ids: &[u32]) -> bool {
+    ids.iter()
+        .all(|&n| p.try_get(pid(n), LatchMode::Exclusive).map(drop).is_some())
+}
+
+// ---------------------------------------------------------------------
+// Memo semantics
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_s_reuses_slot_and_never_latches_twice() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let a = m.get_s(pid(3)).await.unwrap();
+    let b = m.get_s(pid(3)).await.unwrap();
+    assert_eq!(a, b);
+    let x = m.get_x(pid(4)).await.unwrap();
+    assert_eq!(m.get_s(pid(4)).await.unwrap(), x, "S on an X-held page");
+    assert_eq!(m.get_x(pid(4)).await.unwrap(), x);
+    assert_eq!(m.slot_of(pid(3)), Some(a));
+    assert_eq!(m.page_id(x), pid(4));
+    assert_eq!(m.page(a).as_bytes(), &initial_page(3)[..]);
+    // Not modified: commit writes no log.
+    assert_eq!(m.commit().await.unwrap(), None);
+    assert!(log.groups.lock().is_empty());
+    assert!(all_free(&p, &[3, 4]));
+}
+
+#[tokio::test]
+async fn adopt_and_release_s() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let g = p
+        .get(pid(5), LatchMode::Exclusive, GetMode::Always)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut m = PoolMtr::new(&p, &log);
+    let s = m.adopt(g);
+    let s6 = m.get_s(pid(6)).await.unwrap();
+    m.release_s(s6);
+    assert!(all_free(&p, &[6]));
+    m.page_mut(s).write_u8(100, 9);
+    m.commit().await.unwrap().unwrap();
+    assert!(all_free(&p, &[5]));
+}
+
+#[tokio::test]
+#[should_panic(expected = "page_mut on an S-latched slot")]
+async fn page_mut_requires_x() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let s = m.get_s(pid(3)).await.unwrap();
+    m.page_mut(s).write_u8(100, 1);
+}
+
+#[tokio::test]
+async fn start_runs_log_free_check() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let m = PoolMtr::start(&p, &log).await.unwrap();
+    drop(m);
+    let _ = PoolMtr::new(&p, &log);
+    assert_eq!(log.free_checks.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------
+// Byte-exact record groups
+// ---------------------------------------------------------------------
+
+/// One record: `MLOG_SINGLE_REC_FLAG` on its type byte, no end marker.
+/// Hand-derived from mtr0log.c `mlog_write_ulint` +
+/// `mlog_write_initial_log_record_fast` + `mach_write_compressed`.
+#[tokio::test]
+async fn single_record_group_is_byte_exact() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u32(300, 0xDEAD_BEEF);
+    let (start, end) = m.commit().await.unwrap().unwrap();
+    let golden = [
+        0x84, // MLOG_4BYTES | MLOG_SINGLE_REC_FLAG
+        0x01, 0x03, // space 1, page 3 (compressed)
+        0x01, 0x2C, // offset 300
+        0xF0, 0xDE, 0xAD, 0xBE, 0xEF, // compressed 0xDEADBEEF
+    ];
+    assert_eq!(log.last(), golden);
+    assert_eq!(end - start, golden.len() as Lsn);
+    // The frame holds the value and the page LSN = end (noted).
+    let g = p.try_get(pid(3), LatchMode::Shared).unwrap();
+    assert_eq!(&g.as_ref()[300..304], &0xDEAD_BEEFu32.to_be_bytes());
+    assert_eq!(g.page_id(), pid(3));
+    assert_eq!(p.oldest_modification(), Some(start));
+}
+
+#[tokio::test]
+async fn multi_record_group_is_byte_exact() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let a = m.get_x(pid(3)).await.unwrap();
+    let b = m.get_x(pid(200)).await.unwrap();
+    {
+        let mut w = m.page_mut(a);
+        w.write_u8(100, 0x7F);
+        w.write_u16(200, 0x1234);
+        w.write_u64(400, 0x0000_0001_0000_0002);
+        w.write_bytes(500, b"abc");
+    }
+    m.page_mut(b).write_u32(38, 5);
+    assert_eq!(m.n_log_recs(), 5);
+    m.commit().await.unwrap().unwrap();
+    #[rustfmt::skip]
+    let golden: Vec<u8> = vec![
+        0x01, 0x01, 0x03, 0x00, 0x64, 0x7F,                   // MLOG_1BYTE
+        0x02, 0x01, 0x03, 0x00, 0xC8, 0x92, 0x34,             // MLOG_2BYTES
+        0x08, 0x01, 0x03, 0x01, 0x90, 0x01, 0, 0, 0, 0x02,    // MLOG_8BYTES
+        0x1E, 0x01, 0x03, 0x01, 0xF4, 0x00, 0x03, b'a', b'b', b'c', // WRITE_STRING
+        0x04, 0x01, 0x80, 0xC8, 0x00, 0x26, 0x05,             // MLOG_4BYTES, page 200
+        0x1F,                                                 // MLOG_MULTI_REC_END
+    ];
+    assert_eq!(log.last(), golden);
+    // Same bytes as the reference encoder.
+    let n = |off, value| MlogBody::NBytes { offset: off, value };
+    let recs = [
+        MlogRecord::new(MlogType::MLog1Byte, SPACE, 3, n(100, 0x7F)),
+        MlogRecord::new(MlogType::MLog2Bytes, SPACE, 3, n(200, 0x1234)),
+        MlogRecord::new(
+            MlogType::MLog8Bytes,
+            SPACE,
+            3,
+            MlogBody::EightBytes { offset: 400, value: 1 << 32 | 2 },
+        ),
+        MlogRecord::new(
+            MlogType::MLogWriteString,
+            SPACE,
+            3,
+            MlogBody::WriteString { offset: 500, data: b"abc".to_vec() },
+        ),
+        MlogRecord::new(MlogType::MLog4Bytes, SPACE, 200, n(38, 5)),
+    ];
+    assert_eq!(encode_mtr_group(&recs), golden);
+}
+
+/// Higher-level records go through `logged` / `log_record` unchanged and
+/// the group closes the same way.
+#[tokio::test]
+async fn logged_records_and_log_mode_none() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let s = m.get_x(pid(7)).await.unwrap();
+    let undo = MlogRecord::new(
+        MlogType::MLogUndoHdrCreate,
+        SPACE,
+        7,
+        MlogBody::UndoHdr { trx_id: 0x1234 },
+    );
+    let r = m.page_mut(s).logged(undo.clone(), |f| {
+        f[1000] = 1;
+        42
+    });
+    assert_eq!(r, 42);
+    let file_op = MlogRecord::new(
+        MlogType::MLogFileCreate,
+        9,
+        0,
+        MlogBody::FileOp {
+            flags: 0,
+            name: b"t/x.ibd\0".to_vec(),
+            new_name: None,
+        },
+    );
+    m.log_record(file_op.clone());
+    m.commit().await.unwrap().unwrap();
+    assert_eq!(log.last(), encode_mtr_group(&[undo, file_op]));
+
+    // MTR_LOG_NONE: the page is changed and noted, nothing is logged.
+    let mut m = PoolMtr::new(&p, &log);
+    assert_eq!(
+        m.set_log_mode(MtrLogMode::MtrLogNone),
+        MtrLogMode::MtrLogModeAll
+    );
+    let s = m.get_x(pid(8)).await.unwrap();
+    m.page_mut(s).write_u32(300, 1);
+    assert_eq!(m.n_log_recs(), 0);
+    let (a, b) = m.commit().await.unwrap().unwrap();
+    assert_eq!(a, b);
+    assert!(log.last().is_empty());
+    assert!(all_free(&p, &[7, 8]));
+}
+
+// ---------------------------------------------------------------------
+// With the real redo log
+// ---------------------------------------------------------------------
+
+fn files(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    (0..2)
+        .map(|i| std::fs::read(dir.join(format!("ib_logfile{i}"))).unwrap())
+        .collect()
+}
+
+/// The group the mtr appended is what the scanner reads back, and the page
+/// reaches disk only after its log (WAL through `RedoWal`).
+#[tokio::test]
+async fn wal_rule_end_to_end() {
+    let env = Env::new();
+    let logdir = tempfile::tempdir().unwrap();
+    let log = redo_log(logdir.path()).await;
+    let mut deps = env.deps();
+    deps.wal = Arc::new(RedoWal(log.clone()));
+    let p = HashPool::new(BufPoolConfig::with_frames(16), deps).unwrap();
+
+    let mut m = PoolMtr::start(&p, &*log).await.unwrap();
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u32(300, 0xDEAD_BEEF);
+    let (start, end) = m.commit().await.unwrap().unwrap();
+    assert_eq!(start, LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn);
+    assert!(log.flushed_to_disk_lsn() < end, "commit does not flush");
+    assert_eq!(
+        &env.disk_page(SPACE, 3).await[300..304],
+        &initial_page(3)[300..304]
+    );
+
+    let rep = p.flush_list_up_to(u64::MAX, 64).await.unwrap();
+    assert_eq!(rep.pages_written, 1);
+    assert!(log.flushed_to_disk_lsn() >= end, "WAL rule");
+    let disk = env.disk_page(SPACE, 3).await;
+    assert_eq!(&disk[300..304], &0xDEAD_BEEFu32.to_be_bytes());
+    assert_eq!(&disk[16..24], &end.to_be_bytes(), "FIL_PAGE_LSN");
+
+    let f = files(logdir.path());
+    let f: Vec<&[u8]> = f.iter().map(|v| v.as_slice()).collect();
+    let scan = recv_scan_log(
+        &f,
+        &log.geometry(),
+        LOG_START_LSN,
+        LOG_FILE_HDR_SIZE as u64,
+        start,
+    )
+    .unwrap();
+    assert_eq!(scan.groups.len(), 1);
+    assert_eq!(
+        (scan.groups[0].start_lsn, scan.groups[0].end_lsn),
+        (start, end)
+    );
+    assert_eq!(
+        scan.groups[0].bytes,
+        [0x84, 0x01, 0x03, 0x01, 0x2C, 0xF0, 0xDE, 0xAD, 0xBE, 0xEF]
+    );
+}
+
+/// mtr writes -> commit -> flush only the log -> drop the pool (pages
+/// never written) -> replay the scanned log onto the on-disk pages with
+/// the recovery apply functions -> the pages equal what the mtrs built.
+#[tokio::test]
+async fn crash_after_log_flush_replays_to_same_pages() {
+    let env = Env::new();
+    let logdir = tempfile::tempdir().unwrap();
+    let log = redo_log(logdir.path()).await;
+    let mut deps = env.deps();
+    deps.wal = Arc::new(RedoWal(log.clone()));
+    let p = HashPool::new(BufPoolConfig::with_frames(16), deps).unwrap();
+
+    let pages = [3u32, 4, 9];
+    for round in 0..40u32 {
+        let mut m = PoolMtr::start(&p, &*log).await.unwrap();
+        for &n in &pages {
+            let s = m.get_x(pid(n)).await.unwrap();
+            let mut w = m.page_mut(s);
+            let off = 100 + (round as usize * 37 + n as usize * 11) % 15000;
+            match round % 4 {
+                0 => w.write_u8(off, round as u8),
+                1 => w.write_u16(off, (round * 1000 + n) as u16),
+                2 => w.write_u64(off, u64::from(round) << 40 | u64::from(n)),
+                _ => w.write_bytes(off, format!("r{round}p{n}").as_bytes()),
+            }
+        }
+        m.commit().await.unwrap().unwrap();
+    }
+    // Expected images, then "crash": the log is durable, the pages are not.
+    let mut expected = Vec::new();
+    for &n in &pages {
+        let g = p.try_get(pid(n), LatchMode::Shared).unwrap();
+        expected.push(g.as_ref().to_vec());
+    }
+    log.flush_up_to(log.get_lsn()).await.unwrap();
+    drop(p);
+    for &n in &pages {
+        assert_eq!(env.disk_page(SPACE, n).await, initial_page(n).to_vec());
+    }
+
+    let f = files(logdir.path());
+    let f: Vec<&[u8]> = f.iter().map(|v| v.as_slice()).collect();
+    let scan = recv_scan_log(
+        &f,
+        &log.geometry(),
+        LOG_START_LSN,
+        LOG_FILE_HDR_SIZE as u64,
+        LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn,
+    )
+    .unwrap();
+    assert_eq!(scan.groups.len(), 40);
+    assert_eq!(scan.recovered_lsn, log.get_lsn());
+    for (i, &n) in pages.iter().enumerate() {
+        let mut recs = Vec::new();
+        for g in &scan.groups {
+            let mut off = 0;
+            while off < g.bytes.len() {
+                let (rec, len) = recv_parse_log_rec(&g.bytes[off..]).unwrap();
+                if rec.ty != MlogType::MLogMultiRecEnd && rec.page_no == n {
+                    let hdr = 1
+                        + mach_get_compressed_size(rec.space)
+                        + mach_get_compressed_size(rec.page_no);
+                    recs.push(RecvRecord {
+                        start_lsn: recv_calc_lsn_on_data_add(
+                            g.start_lsn,
+                            off as u64,
+                        ),
+                        end_lsn: g.end_lsn,
+                        body_len: len - hdr,
+                        rec,
+                    });
+                }
+                off += len;
+            }
+        }
+        assert_eq!(recs.len(), 40);
+        let mut page = env.disk_page(SPACE, n).await;
+        let r = recv_recover_page(&mut page, &recs, 0).unwrap();
+        assert!(r.modified.is_some());
+        // Everything but the LSN fields (the pool stamps the group end,
+        // recovery its per-record LSN, the flush both) is identical.
+        let strip = |b: &[u8]| {
+            let mut b = b.to_vec();
+            b[16..24].fill(0);
+            b[UNIV_PAGE_SIZE - 8..].fill(0);
+            b
+        };
+        assert_eq!(strip(&page), strip(&expected[i]), "page {n}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// Drop and cancellation
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn dropping_unmodified_mtr_releases_everything() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    m.get_x(pid(3)).await.unwrap();
+    m.get_s(pid(4)).await.unwrap();
+    m.page_mut(m.slot_of(pid(3)).unwrap()); // no write: not modified
+    drop(m);
+    assert!(all_free(&p, &[3, 4]));
+    assert!(log.groups.lock().is_empty());
+}
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "mtr dropped without commit")]
+async fn dropping_modified_mtr_is_a_debug_error() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = PoolMtr::new(&p, &log);
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u8(100, 1);
+    drop(m);
+}
+
+/// A task whose mtr holds latches and is parked waiting for another one
+/// is aborted: every latch it held is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_mtr_releases_everything() {
+    let env = Env::new();
+    let p = Arc::new(pool(&env));
+    let log = Arc::new(Recorder::new(&env));
+    let blocker = p
+        .get(pid(5), LatchMode::Exclusive, GetMode::Always)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = Arc::new(tokio::sync::Notify::new());
+    let task = tokio::spawn({
+        let (p, log, held) = (p.clone(), log.clone(), held.clone());
+        async move {
+            let mut m = PoolMtr::start(&*p, &*log).await.unwrap();
+            m.get_x(pid(3)).await.unwrap();
+            m.get_s(pid(4)).await.unwrap();
+            held.notify_one();
+            m.get_x(pid(5)).await.unwrap(); // parks
+            unreachable!("page 5 is held");
+        }
+    });
+    held.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!all_free(&p, &[3]));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(all_free(&p, &[3, 4]));
+    drop(blocker);
+    assert!(all_free(&p, &[5]));
+    assert!(log.groups.lock().is_empty());
+    p.debug_check_quiescent();
+}

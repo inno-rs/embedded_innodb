@@ -1,0 +1,39 @@
+name: Miri
+
+# Manually triggered (Actions > Miri > Run workflow): Miri is too slow for
+# every PR. Checks the unsafe core of the new buffer pool (state word,
+# async parking lot, guards; docs/design/buffer-pool.md 6.4) for undefined
+# behaviour and data races.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Test filter(s) passed to the test harness"
+        required: false
+        default: "buf::pool::tests::word_tests buf::pool::tests::park_tests buf::pool::tests::guard_tests"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: miri, rust-src
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: miri
+    - name: Miri
+      env:
+        # Nightly may add lints the pinned toolchain does not have.
+        RUSTFLAGS: "--cap-lints warn"
+        # Tests create temp files and read the clock.
+        MIRIFLAGS: "-Zmiri-disable-isolation"
+        FILTER: ${{ inputs.filter }}
+      # Only the main crate: the C ABI crates need a C toolchain Miri
+      # cannot use.
+      run: cargo miri test -p embedded_innodb --lib -- $FILTER
