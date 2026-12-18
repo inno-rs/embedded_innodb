@@ -12,12 +12,23 @@
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
+    path::Path,
     sync::Arc,
 };
 
 use parking_lot::Mutex;
+use tracing::warn;
 
-use crate::innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE};
+use crate::{
+    fil::fil0types::FIL_PAGE_FILE_FLUSH_LSN,
+    fsp::fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_ID},
+    innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
+    mach::mach0data::{mach_read_from_4, mach_read_from_8},
+    os::{
+        os0file::CreateMode,
+        os0io::{IoBackend, IoFile},
+    },
+};
 
 /// A database page.
 pub type PageBuf = Box<[u8; UNIV_PAGE_SIZE]>;
@@ -223,5 +234,224 @@ impl PageStore for MemPageStore {
             }
         }
         std::future::ready(Ok(()))
+    }
+}
+
+/// One file of a tablespace.
+#[derive(Debug, Clone)]
+struct SpaceFile {
+    file: Arc<dyn IoFile>,
+    /// Size in pages.
+    n_pages: u32,
+}
+
+/// A [`PageStore`] over data files: the system tablespace (one or more
+/// `ibdata` files, the last of which grows) and single-table tablespaces
+/// (one `.ibd` file each).
+#[derive(Debug, Default)]
+pub struct FilePageStore {
+    spaces: Mutex<BTreeMap<u32, Vec<SpaceFile>>>,
+}
+
+impl FilePageStore {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add tablespace `space` made of `files`, in order. Each file's size
+    /// is read from the file.
+    pub async fn add_space(
+        &self,
+        space: u32,
+        files: Vec<Arc<dyn IoFile>>,
+    ) -> Result<(), DbErr> {
+        let mut v = Vec::new();
+        for file in files {
+            let n_pages = (file.size().await? / UNIV_PAGE_SIZE as u64) as u32;
+            v.push(SpaceFile { file, n_pages });
+        }
+        self.spaces.lock().insert(space, v);
+        Ok(())
+    }
+
+    /// Open the system tablespace files `system_files` (names relative to
+    /// `data_dir`) and every `*.ibd` file one directory below `data_dir`,
+    /// whose space id is read from its FSP header.
+    ///
+    /// ref: fil/fil0fil.c `fil_load_single_table_tablespaces`,
+    /// `fil_load_single_table_tablespace`.
+    pub async fn open_dir(
+        backend: &dyn IoBackend,
+        data_dir: &Path,
+        system_files: &[&str],
+    ) -> Result<Self, DbErr> {
+        let store = Self::new();
+        let mut sys = Vec::new();
+        for name in system_files {
+            sys.push(
+                backend
+                    .open(data_dir.join(name), CreateMode::OsFileOpen)
+                    .await?,
+            );
+        }
+        store.add_space(0, sys).await?;
+        let mut ibds = Vec::new();
+        for db in std::fs::read_dir(data_dir).map_err(|_| DbErr::IoError)? {
+            let db = db.map_err(|_| DbErr::IoError)?.path();
+            if !db.is_dir() {
+                continue;
+            }
+            for f in std::fs::read_dir(&db).map_err(|_| DbErr::IoError)? {
+                let path = f.map_err(|_| DbErr::IoError)?.path();
+                if path.extension().is_some_and(|e| e == "ibd") {
+                    ibds.push(path);
+                }
+            }
+        }
+        ibds.sort();
+        for path in ibds {
+            let file =
+                backend.open(path.clone(), CreateMode::OsFileOpen).await?;
+            if file.size().await? < UNIV_PAGE_SIZE as u64 {
+                warn!(
+                    "{} is too small to be a tablespace; ignored",
+                    path.display()
+                );
+                continue;
+            }
+            let page = file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await?;
+            let space =
+                mach_read_from_4(&page[FSP_HEADER_OFFSET + FSP_SPACE_ID..]);
+            if space == 0 || space == u32::MAX {
+                warn!(
+                    "{} has an invalid space id {space}; ignored",
+                    path.display()
+                );
+                continue;
+            }
+            if store.space_exists(space) {
+                warn!(
+                    "{} has the space id {space} of another tablespace; ignored",
+                    path.display()
+                );
+                continue;
+            }
+            store.add_space(space, vec![file]).await?;
+        }
+        Ok(store)
+    }
+
+    /// The smallest and largest `FIL_PAGE_FILE_FLUSH_LSN` on the first
+    /// pages of the system tablespace files.
+    ///
+    /// ref: fil/fil0fil.c `fil_read_flushed_lsn_and_arch_log_no`.
+    pub async fn system_flushed_lsn_range(&self) -> Result<(Lsn, Lsn), DbErr> {
+        let files: Vec<_> =
+            self.spaces.lock().get(&0).cloned().unwrap_or_default();
+        let (mut min, mut max) = (Lsn::MAX, 0);
+        for f in files {
+            let page =
+                f.file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await?;
+            let lsn = mach_read_from_8(&page[FIL_PAGE_FILE_FLUSH_LSN..]);
+            min = min.min(lsn);
+            max = max.max(lsn);
+        }
+        if max == 0 && min == Lsn::MAX {
+            return Err(DbErr::Error);
+        }
+        Ok((min, max))
+    }
+
+    /// The file and offset of a page; past the end, the last file (which
+    /// grows).
+    fn locate(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> Option<(Arc<dyn IoFile>, u64, bool)> {
+        let spaces = self.spaces.lock();
+        let files = spaces.get(&space)?;
+        let mut first = 0u32;
+        for (i, f) in files.iter().enumerate() {
+            if page_no < first + f.n_pages || i + 1 == files.len() {
+                let in_file = page_no - first;
+                return Some((
+                    f.file.clone(),
+                    u64::from(in_file) * UNIV_PAGE_SIZE as u64,
+                    in_file >= f.n_pages,
+                ));
+            }
+            first += f.n_pages;
+        }
+        None
+    }
+}
+
+impl PageStore for FilePageStore {
+    fn space_exists(&self, space: u32) -> bool {
+        self.spaces.lock().contains_key(&space)
+    }
+
+    fn space_size(&self, space: u32) -> Option<u32> {
+        Some(self.spaces.lock().get(&space)?.iter().map(|f| f.n_pages).sum())
+    }
+
+    fn read_page(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
+        let loc = self.locate(space, page_no);
+        async move {
+            let (file, offset, beyond) =
+                loc.ok_or(DbErr::TablespaceDeleted)?;
+            if beyond {
+                return Ok(page_buf_zeroed());
+            }
+            let v =
+                file.read_exact_at(vec![0; UNIV_PAGE_SIZE], offset).await?;
+            Ok(v.into_boxed_slice().try_into().expect("page size"))
+        }
+    }
+
+    fn write_page(
+        &self,
+        space: u32,
+        page_no: u32,
+        page: &[u8; UNIV_PAGE_SIZE],
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        let loc = self.locate(space, page_no);
+        let bytes = page.to_vec();
+        async move {
+            let (file, offset, beyond) =
+                loc.ok_or(DbErr::TablespaceDeleted)?;
+            file.write_all_at(bytes, offset).await?;
+            if beyond {
+                let mut spaces = self.spaces.lock();
+                if let Some(last) =
+                    spaces.get_mut(&space).and_then(|v| v.last_mut())
+                {
+                    let n = (offset / UNIV_PAGE_SIZE as u64) as u32 + 1;
+                    last.n_pages = last.n_pages.max(n);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn flush(&self) -> impl Future<Output = Result<(), DbErr>> + Send {
+        let files: Vec<_> = self
+            .spaces
+            .lock()
+            .values()
+            .flat_map(|v| v.iter().map(|f| f.file.clone()))
+            .collect();
+        async move {
+            for f in files {
+                f.fsync().await?;
+            }
+            Ok(())
+        }
     }
 }
