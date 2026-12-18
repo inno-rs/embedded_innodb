@@ -574,6 +574,10 @@ The segment header ends at 86 (`TRX_UNDO_SEG_HDR_SIZE = 30`), where the first un
 
 `TRX_UNDO_LOG_XA_HDR_SIZE = 186` *(derived; `XIDDATASIZE = 128`)*.
 
+The XA space is added only if `trx->support_xa`, which the 1.0.6 embedded API never sets (`trx_create`, `trx/trx0trx.c:125,715`), so the records of a log start right after the old-style header: `LOG_START = header + 46` (132 for the first log of a segment). `trx_undo_set_state_at_prepare` still writes the XID at `header + 46` (`trx/trx0undo.c:1921-1970`).
+
+A cached update undo segment gets a new log header at `PAGE_FREE` after the previous log (`NEXT_LOG`/`PREV_LOG` link them); a cached insert undo segment is reset to one log at offset 86 (`trx_undo_insert_header_reuse`). A record that does not fit leaves the page end filled with `0xFF` (`trx_undo_erase_page_end`).
+
 **Undo record** (`trx/trx0rec.c:160-200,210-280,524-820`):
 
 ```
@@ -658,14 +662,14 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 | 28 | `rem/rem0rec.rs:426` | 1-byte offsets are chosen when `data_size < 0x7F`. This disagrees with `rec_get_converted_extra_size` (`<=`, :949), so a record with exactly 127 data bytes is sized for one format and written in the other. | `data_size <= REC_1BYTE_OFFS_LIMIT` (`rem/rem0rec.c:962`) |
 | 29 | `rem/rem0rec.rs:470-500` and `:1043` | The extern bit `0x4000` is never set. `rec_nth_external` tests `(start_off & 0x3FFF) == 0x4000`, which is always false. | Set on the 2-byte end-info; test `end_info & 0x4000` (`include/rem0rec.ic:129`) |
 | 30 | `trx/trx0undo.rs:317,324` | **Fixed**: much-compressed. Was: undo_no and table_id use `mach_uint64_write_compressed`, which is always 5 bytes or more. | `mach_dulint_write_much_compressed` (`trx/trx0rec.c:245-246`) |
-| 31 | `trx/trx0undo.rs:333-360` | The next-pointer is the *relative* size. `PAGE_FREE` is set to that relative size. The trailing 2-byte record start is missing. NULL length is `u32::MAX`, which encodes as 2 bytes through finding 11. | Absolute end offset, trailing u16 start, `UNIV_SQL_NULL` as 5-byte compressed (`trx/trx0rec.c:160-200`) |
+| 31 | `trx/trx0undo.rs:333-360` | **Fixed** (`trx/trx0rec.rs`, oracle-checked by `harness/tests/c_oracle_undo.rs`). Was: the next-pointer and `PAGE_FREE` were the *relative* size, the trailing 2-byte record start was missing, NULL length was `u32::MAX`, a full page panicked and `undo_no` was never incremented. | Absolute end offset, trailing u16 start, `UNIV_SQL_NULL` as 5-byte compressed (`trx/trx0rec.c:160-200`) |
 
 ### Medium: missing structures
 
 | # | Rust location | Problem | Correct (reference) |
 |---|---|---|---|
 | 32 | `rem/rem0rec.rs:35`, `page/page0page.rs:118-125` | Only REDUNDANT format exists. There is no COMPACT header, null bitmap, variable-length array, relative next pointer, `PAGE_N_HEAP` bit 15, or COMPACT infimum/supremum. | Section 5 |
-| 33 | `fsp/fsp0types.rs`, `trx/trx0sys.rs` | ~~No fixed system page numbers (3-7). No trx-sys header, rseg header, dict header.~~ **Fixed** (`trx0sys`, `trx0rseg`, `dict0boot`, `fsp0sys::create_system_tablespace`; oracle-checked). Still missing: the SYS_* bootstrap table records, SYS_FOREIGN. No BLOB pages or 20-byte extern refs. No undo segment/log headers beyond the page header. No `TRX_UNDO_DICT_TRANS` (21) or XA fields. | Sections 3, 5, 7, 8 |
+| 33 | `fsp/fsp0types.rs`, `trx/trx0sys.rs` | ~~No fixed system page numbers (3-7). No trx-sys header, rseg header, dict header.~~ **Fixed** (`trx0sys`, `trx0rseg`, `dict0boot`, `fsp0sys::create_system_tablespace`; oracle-checked). Still missing: the SYS_* bootstrap table records, SYS_FOREIGN. No BLOB pages or 20-byte extern refs. Undo segment/log headers, `TRX_UNDO_DICT_TRANS` and the XA fields are **fixed** (`trx/trx0undo.rs`). | Sections 3, 5, 7, 8 |
 | 34 | `buf/` | No `buf_page_is_corrupted` equivalent on read (LSN-trailer check, dual checksum acceptance including `0xDEADBEEF` and 0). | `buf/buf0buf.c:369-466` |
 | 35 | `fil/fil0types.rs:341-360` | `FilPageType` lacks `IBUF_FREE_LIST = 4`, `IBUF_BITMAP = 5`, `ZBLOB = 11` and `ZBLOB2 = 12`. | `include/fil0fil.h:131-144` |
 | 36 | `innodb/innodb0types.rs:18` | `UNIV_SQL_NULL = usize::MAX`. Anything that serializes it (undo, redo) must use `0xFFFFFFFF`. | `include/univ.i:345` |
