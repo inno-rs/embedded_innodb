@@ -62,3 +62,8 @@ jobs:
     # and re-encoded byte for byte by the Rust undo record writers.
     - name: Undo logs (C oracle)
       run: cargo test -p harness --features c-oracle --test c_oracle_undo
+    # Crash-recovery cross-check: the C engine is killed mid-workload; the
+    # Rust recovery and the C recovery must produce byte-identical pages,
+    # and the C engine must accept the Rust-recovered files.
+    - name: Crash recovery cross-check (Rust recovery vs C recovery)
+      run: cargo test -p harness --features c-oracle --test recovery_oracle -- --nocapture

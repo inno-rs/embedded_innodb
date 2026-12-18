@@ -356,7 +356,9 @@ extern "C" fn shutdown_at_exit() {
     unsafe {
         sys::ib_shutdown(sys::IB_SHUTDOWN_NO_IBUFMERGE_PURGE);
     }
-    if std::env::var_os("INNODB_ORACLE_KEEP_DIR").is_none() {
+    if std::env::var_os("INNODB_ORACLE_KEEP_DIR").is_none()
+        && std::env::var_os(DATA_DIR_ENV).is_none()
+    {
         let _ = std::fs::remove_dir_all(&engine.data_dir);
     }
 }
@@ -380,12 +382,25 @@ fn cfg_set_text(name: &str, value: &str) {
     IbErr::check(err).unwrap_or_else(|e| panic!("ib_cfg_set({name}): {e}"));
 }
 
+/// Environment variable naming an existing data directory to run the
+/// engine in, instead of a fresh temporary one. The directory is kept at
+/// exit. Crash-recovery tests use it to start the engine on the files of
+/// a crashed process.
+pub const DATA_DIR_ENV: &str = "INNODB_ORACLE_DATA_DIR";
+
 fn start_engine() -> Mutex<Engine> {
-    let data_dir = tempfile::Builder::new()
-        .prefix("innodb-oracle-")
-        .tempdir()
-        .expect("create oracle data dir")
-        .keep();
+    let data_dir = match std::env::var_os(DATA_DIR_ENV) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create oracle data dir");
+            dir
+        }
+        None => tempfile::Builder::new()
+            .prefix("innodb-oracle-")
+            .tempdir()
+            .expect("create oracle data dir")
+            .keep(),
+    };
     let mut home = data_dir.to_str().expect("utf-8 temp dir").to_owned();
     if !home.ends_with('/') {
         home.push('/');

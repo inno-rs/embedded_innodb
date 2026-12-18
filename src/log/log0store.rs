@@ -342,6 +342,19 @@ impl FilePageStore {
         Ok(store)
     }
 
+    /// [`open_dir`](Self::open_dir) with the default (std) I/O backend.
+    pub async fn open_dir_default(
+        data_dir: &Path,
+        system_files: &[&str],
+    ) -> Result<Self, DbErr> {
+        Self::open_dir(
+            &*crate::os::os0io::default_backend(),
+            data_dir,
+            system_files,
+        )
+        .await
+    }
+
     /// The smallest and largest `FIL_PAGE_FILE_FLUSH_LSN` on the first
     /// pages of the system tablespace files.
     ///
@@ -454,4 +467,11 @@ impl PageStore for FilePageStore {
             Ok(())
         }
     }
+}
+
+/// Whether `page` fails the 1.0.6 page check (LSN fields or checksums;
+/// `buf_page_is_corrupted`). An all-zero page passes.
+pub fn page_is_corrupted(page: &[u8], use_checksums: bool) -> bool {
+    let page: &[u8; UNIV_PAGE_SIZE] = page.try_into().expect("page size");
+    crate::buf::buf0checksum::buf_page_is_corrupted(page, use_checksums)
 }
