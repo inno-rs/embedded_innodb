@@ -80,6 +80,12 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowEnv<IO> {
         RowUndoer { env: self.clone() }
     }
 
+    /// The [`RowPurge`](crate::trx::trx0purge::RowPurge) of this
+    /// environment.
+    pub fn purger(&self) -> crate::row::row0purge::RowPurger<IO> {
+        crate::row::row0purge::RowPurger { env: self.clone() }
+    }
+
     /// `ib_handle_errors` for an error that is not a lock wait: rolls
     /// back the statement (to `savept`) or the whole transaction as
     /// 1.0.6 does, and returns the error to report.
