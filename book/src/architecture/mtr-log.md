@@ -23,38 +23,52 @@ pub struct Mtr {
 ```
 
 `start`, `memo_push`, `memo_contains`, savepoints and `rollback_to_savepoint`
-manage the memo *stack* correctly, and `src/mtr/mtr0log.rs` (`MLog`) encodes a
-useful set of redo records: the initial record header (type + compressed space id
-+ compressed page number), `MLOG_1/2/4/8BYTES`, `MLOG_WRITE_STRING`, index
-descriptions for record-level records, and `MLOG_MULTI_REC_END`.
+manage the memo *stack* correctly. `src/mtr/mtr0log.rs` (`MLog`) writes redo
+records in the 1.0.6 format through `log::log0recv::MlogRecord`. The format is
+described in [Redo log](../on-disk/redo-log.md). `Mtr::close_log_group` closes
+the record group the way `mtr_commit` does: it sets the single-record flag or
+appends `MLOG_MULTI_REC_END`.
 
 What is missing is the part that makes an mtr an mtr:
 
-- `Mtr::commit` neither copies `log_buffer` into the redo log nor releases memo
+- `Mtr::commit` neither appends the group to the redo log nor releases memo
   entries (the loop body is a placeholder), and `memo_slot_release` is a set of
-  TODOs. Pages are never marked dirty with an LSN or added to the flush list by
-  commit.
+  TODOs. Commit never marks pages dirty with an LSN or adds them to the flush
+  list.
 - Memo entries are *descriptions* (`PageFix(PageId, FixMode)`), not owned
   resources, so even a completed release routine would have to look the block up
   again.
-- `MLog::mlog_write_u32` writes the value as 4 raw bytes; in 1.0.6 the
-  `MLOG_nBYTES` body is a 2-byte page offset followed by the value in
-  **compressed** form (and `MLOG_8BYTES` uses the compressed 64-bit form).
+- `mlog_open_and_write_index` writes no index description, so the compact
+  (36–46) record-level records cannot be produced yet. Records for compressed
+  pages (`MLOG_ZIP_*`) are not supported.
 
 ### `log`
 
-`src/log/log0log.rs` defines `Log` (buffer, `lsn`, `buf_free`, one `LogGroup`,
-flush/write LSN bookkeeping, checkpoint numbers) with block-header helpers,
-`reserve_and_write_fast`, `write_low`, `write_up_to`, `flush_margin`,
-`checkpoint`, `group_checkpoint` and LSN-to-file-offset arithmetic.
-`src/log/log0flusher_loop.rs` is a Tokio task that flushes the log periodically
-or on demand and notifies listeners. Gaps:
+`src/log/log0log.rs` defines `Log`, the redo log of one log group:
 
-- Block header and trailer fields are encoded little-endian; 1.0.6 is big-endian.
-- The block checksum is not the 1.0.6 algorithm.
-- There is no log *reader* or recovery scanner yet.
-- `Log` is shared as `Arc<Mutex<Log>>`; there is no separation between the fast
-  append path (log buffer mutex) and file writes.
+- `Log::create` creates the log files.
+- `append` / `append_with` / `try_append` add a closed mtr group and return its
+  LSN range.
+- `flush_up_to(lsn)` makes the log durable up to `lsn`. File writes are
+  serialized and each one covers everything appended so far, so one write and
+  fsync serve every waiting committer (group commit). `subscribe_flushed`
+  broadcasts the flushed LSN.
+- `checkpoint` writes a checkpoint block to the alternating slot.
+
+The log state is behind a short `parking_lot` mutex that is never held across an
+`.await`, and the I/O runs in a spawned task, so a cancelled caller cannot leave
+a write half-done. `Log::new` builds a log with no files for the legacy buffer
+pool, which calls the synchronous `write_up_to`.
+
+`src/log/log0recv.rs` parses records and mtr groups and scans a log group from
+an LSN (`recv_scan_log`). Gaps:
+
+- No recovery: the scan does not apply records to pages, and the server does not
+  open an existing log at startup (`srv` does not use `Log::create` yet).
+- No log margins: `log_check_margins`, the checkpoint age and the preflush of
+  the buffer pool are not ported, so nothing stops the log from overwriting
+  data that has no checkpoint yet.
+- One log group only, and no archiving.
 
 ## Target design
 

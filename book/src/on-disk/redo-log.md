@@ -157,4 +157,15 @@ The exact body of every type is listed in
   and `Mtr::close_log_group` applies the single-record flag or
   `MLOG_MULTI_REC_END`.
 
+- `src/log/log0log.rs` is the log writer. It appends groups to the buffer with
+  the 1.0.6 LSN accounting, writes blocks to the files (flush bit, copied-up last
+  block, checksums, file headers) and writes checkpoints.
+  `recv_scan_log` reads a log group back from any LSN.
+- `harness/tests/redo_oracle.rs` (feature `c-oracle`) cross-checks the format
+  against the C library. It runs the scenarios on the C engine, then reads its
+  `ib_logfile*`. The file header, the checkpoints, every block checksum and
+  every record must parse and validate. Replaying the parsed mtr groups through
+  the Rust writer must then produce the same block bytes, apart from the flush
+  bit, the checkpoint number and the checksum.
+
 See [mtr and log](../architecture/mtr-log.md) for what is still missing.

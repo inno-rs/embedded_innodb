@@ -1,0 +1,18 @@
+[package]
+name = "innodb-capi-ctest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "C-language tests of the innodb-capi C ABI: a smoke test and a link check of the original 1.0.6 test programs"
+publish = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+innodb-capi-abi = { path = "../abi", features = ["test-hooks"] }
+
+[build-dependencies]
+cc = { version = "1" }

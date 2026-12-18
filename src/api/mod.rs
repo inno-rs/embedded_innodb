@@ -5,8 +5,9 @@
 //! argument validation, error codes ([`DbErr`], exact `ib_err_t` values)
 //! and enum values. Handles become owned types whose `Drop` does what the
 //! matching `*_delete` / `*_close` / `ib_trx_release` call does. Methods
-//! that may do I/O are `async` (the engine runs on Tokio); a synchronous
-//! `extern "C"` ABI will later wrap this module.
+//! that may do I/O are `async` (the engine runs on Tokio); the synchronous
+//! `extern "C"` ABI (crates `innodb-capi` / `innodb-capi-abi` under
+//! `capi/`) wraps this module.
 //!
 //! The per-function contract is `docs/compat/API.md`.
 //!
@@ -117,7 +118,7 @@
 //! | 104 | `ib_tuple_get_n_cols` | [`Tuple::n_cols`] | real |
 //! | 105 | `ib_tuple_delete` | `Drop for Tuple` | real |
 //! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (not yet used by comparisons) |
-//! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing`; the C ABI will bridge a `tracing` subscriber to the C callback | by design |
+//! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing`; the C ABI bridges a `tracing` subscriber to the C callback | by design |
 //! | 108 | `ib_strerror` | [`strerror`], [`DbErr::message`] | real |
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | unsupported (names validated) |
 //! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP) |

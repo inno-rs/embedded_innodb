@@ -47,3 +47,8 @@ jobs:
     # against an ibdata1 created by the C library, page by page.
     - name: System tablespace (Rust vs C oracle)
       run: cargo test -p harness --features c-oracle --test c_oracle_system_space
+    # Golden cross-check of the redo log format: the C library's
+    # ib_logfile* files must parse with the Rust log code, and replaying
+    # their records through the Rust log writer must give the same blocks.
+    - name: Redo log cross-check (C log files vs Rust log format)
+      run: cargo test -p harness --features c-oracle --test redo_oracle -- --nocapture
