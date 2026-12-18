@@ -6,6 +6,7 @@ pub mod log0dblwr;
 pub mod log0group;
 pub mod log0log;
 mod log0log_tests;
+mod log0margin_tests;
 pub mod log0recovery;
 mod log0recovery_tests;
 pub mod log0recv;

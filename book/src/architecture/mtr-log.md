@@ -61,13 +61,36 @@ a write half-done. `Log::new` builds a log with no files for the legacy buffer
 pool, which calls the synchronous `write_up_to`.
 
 `src/log/log0recv.rs` parses records and mtr groups and scans a log group from
-an LSN (`recv_scan_log`). Gaps:
+an LSN (`recv_scan_log`).
 
-- No recovery: the scan does not apply records to pages, and the server does not
-  open an existing log at startup (`srv` does not use `Log::create` yet).
-- No log margins: `log_check_margins`, the checkpoint age and the preflush of
-  the buffer pool are not ported, so nothing stops the log from overwriting
-  data that has no checkpoint yet.
+Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0dblwr.rs`,
+`log0store.rs`):
+
+- `log0apply` applies one record body to a page for every type 1.0.6 applies
+  (`recv_parse_or_apply_log_rec_body`), builds the dummy index of compact
+  records (`mlog_parse_index`), and `recv_recover_page` applies a page's
+  records in LSN order, skipping those older than the page LSN.
+- `recv_recovery_from_checkpoint_start` picks the newest valid checkpoint, scans
+  the group from it with the 1.0.6 end-of-log rules, hashes the records of
+  complete mtr groups per page, restores torn pages from the doublewrite buffer
+  before anything is applied, rewrites the checkpoint and returns the `Log`
+  positioned after the last complete group. `Recovery::finish` applies the
+  records and writes the pages through the doublewrite area.
+- Pages are reached through the `PageStore` trait, not the buffer pool
+  (`FilePageStore` over the data files, `MemPageStore` for tests). 1.0.6 applies
+  records as pages are read into the buffer pool; here they are applied before
+  anything else reads pages.
+- `srv/srv0start.rs` opens or creates the log files at startup and starts
+  recovery, in the 1.0.6 order.
+
+Margins: `Log::free_check` (`log_free_check`) keeps free space in the group
+before an mtr: it writes the log buffer, asks the buffer pool to flush old pages
+(`Preflush::flush_list`) and checkpoints, with the ages of `log_calc_max_ages`.
+`LogBackgroundTask` syncs the log every second and checkpoints every ten.
+
+Gaps:
+
+- The insert buffer is not merged into recovered pages.
 - One log group only, and no archiving.
 
 ## Target design
@@ -155,7 +178,7 @@ changes cannot be rolled back.
   checkpoint slot, fsync.
 - Log free-space margin: before an mtr appends, if `lsn - last_checkpoint_lsn`
   approaches capacity, the caller first triggers a flush-list flush and a
-  checkpoint.
-- A `LogReader` that scans blocks from a checkpoint for recovery.
+  checkpoint (`Log::free_check`, done).
+- Recovery that scans blocks from a checkpoint (`log0recovery`, done).
 
 All formats follow [Redo log format](../on-disk/redo-log.md).
