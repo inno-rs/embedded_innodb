@@ -28,6 +28,14 @@ criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
 proptest = { version = "1.7.0" }
 
+# Model checking of the page latch (src/buf/pool, design 6.3). Enabled with
+# RUSTFLAGS="--cfg bufpool_loom" (not `loom`: Tokio reacts to that cfg).
+[target.'cfg(bufpool_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bufpool_loom)"] }
+
 [dependencies]
 ctor = { version = "0.4.2" }
 derive_builder = { version = "0.20.2" }

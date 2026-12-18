@@ -1,0 +1,157 @@
+//! Synchronization primitives used by the latch core, with a `loom` switch.
+//!
+//! The state word ([`super::word`]) and the parking lot ([`super::park`])
+//! use the atomics and the mutex re-exported here. A normal build uses
+//! `std` atomics and `parking_lot::Mutex`; a build with
+//! `RUSTFLAGS="--cfg bufpool_loom"` swaps in `loom`'s model-checked
+//! versions so `loom_tests` can explore every interleaving (design 6.3).
+//! The cfg is deliberately not `loom`: Tokio reacts to `cfg(loom)` itself.
+//!
+//! It also holds [`CachePadded`] and the debug lock-order checker for the
+//! pool-structure locks L2..L5 (design 4.3).
+
+#[cfg(bufpool_loom)]
+pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(bufpool_loom))]
+pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A mutex with an infallible `lock()` (no poisoning).
+#[cfg(not(bufpool_loom))]
+#[derive(Debug, Default)]
+pub(crate) struct Mutex<T>(parking_lot::Mutex<T>);
+
+#[cfg(not(bufpool_loom))]
+impl<T> Mutex<T> {
+    pub(crate) fn new(v: T) -> Self {
+        Self(parking_lot::Mutex::new(v))
+    }
+
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.0.lock()
+    }
+}
+
+/// A mutex with an infallible `lock()` (loom build).
+#[cfg(bufpool_loom)]
+#[derive(Debug)]
+pub(crate) struct Mutex<T>(loom::sync::Mutex<T>);
+
+#[cfg(bufpool_loom)]
+impl<T> Mutex<T> {
+    pub(crate) fn new(v: T) -> Self {
+        Self(loom::sync::Mutex::new(v))
+    }
+
+    pub(crate) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Pads and aligns a value to a cache line pair (128 bytes covers the
+/// adjacent-line prefetcher on x86 and the 128-byte lines on Apple M).
+#[derive(Debug, Default)]
+#[repr(align(128))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Levels of the pool-structure locks (design 4.3). Page latches (L0) and
+/// the log mutex (L1) are not tracked here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum LockLevel {
+    /// L2: free list + LRU (`HashPool` `Lists`).
+    Lists = 2,
+    /// L3: one page-hash shard.
+    HashShard = 3,
+    /// L4: the flush list.
+    FlushList = 4,
+    /// L5: a parking-lot bucket (leaf).
+    Bucket = 5,
+}
+
+/// Debug-only lock-order checker. Every L2..L5 acquisition calls
+/// [`order_enter`] and its release [`order_exit`]; acquiring a level that
+/// is not strictly above every level the thread already holds panics
+/// (rule L-ORD). These locks are never held across `.await` (L-IO), so a
+/// thread-local is the right scope.
+#[cfg(all(debug_assertions, not(bufpool_loom)))]
+mod order {
+    use std::cell::Cell;
+
+    use super::LockLevel;
+
+    thread_local! {
+        static HELD: Cell<u8> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn enter(l: LockLevel) {
+        HELD.with(|h| {
+            let held = h.get();
+            let bit = 1u8 << (l as u8);
+            assert!(
+                held < bit,
+                "buffer pool lock order violated: acquiring {l:?} while \
+                 holding level mask {held:#010b} (design 4.3, L-ORD)"
+            );
+            h.set(held | bit);
+        });
+    }
+
+    pub(crate) fn exit(l: LockLevel) {
+        HELD.with(|h| h.set(h.get() & !(1u8 << (l as u8))));
+    }
+
+    pub(crate) fn held() -> u8 {
+        HELD.with(|h| h.get())
+    }
+}
+
+/// Record that the current thread acquires a lock of level `l`.
+#[inline]
+pub(crate) fn order_enter(l: LockLevel) {
+    #[cfg(all(debug_assertions, not(bufpool_loom)))]
+    order::enter(l);
+    let _ = l;
+}
+
+/// Record that the current thread released a lock of level `l`.
+#[inline]
+pub(crate) fn order_exit(l: LockLevel) {
+    #[cfg(all(debug_assertions, not(bufpool_loom)))]
+    order::exit(l);
+    let _ = l;
+}
+
+/// Debug check for rule L-IO/L-TRY: true if the thread holds no tracked
+/// pool-structure lock (so it may park on a page latch or await).
+#[inline]
+pub(crate) fn holds_no_pool_lock() -> bool {
+    #[cfg(all(debug_assertions, not(bufpool_loom)))]
+    return order::held() == 0;
+    #[cfg(not(all(debug_assertions, not(bufpool_loom))))]
+    true
+}
+
+/// RAII marker pairing [`order_enter`] / [`order_exit`].
+pub(crate) struct OrderToken(LockLevel);
+
+impl OrderToken {
+    #[inline]
+    pub(crate) fn new(l: LockLevel) -> Self {
+        order_enter(l);
+        Self(l)
+    }
+}
+
+impl Drop for OrderToken {
+    #[inline]
+    fn drop(&mut self) {
+        order_exit(self.0);
+    }
+}
