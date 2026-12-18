@@ -20,23 +20,20 @@ impl Preflush for HashPool {
 
     /// Flushes every page with `oldest_modification < lsn_limit` that is
     /// not X-latched (one pass; pages under X are left for the next call,
-    /// as 1.0.6 leaves io-fixed blocks). This pool allows concurrent
-    /// batches (candidates being written are skipped), so the result is
-    /// always `true`. With `sync == false` the batch runs on the pool's
-    /// runtime and the call returns at once.
+    /// as 1.0.6 leaves io-fixed blocks). The batch runs in the caller's
+    /// task whether or not `sync` is set: the log's margin loop retries
+    /// without yielding, so a batch spawned elsewhere might never run on
+    /// a current-thread runtime. This pool allows concurrent batches
+    /// (pages being written are skipped), so the result is always `true`.
     fn flush_list(
         &self,
         lsn_limit: Lsn,
-        sync: bool,
+        _sync: bool,
     ) -> PreflushFuture<'_, bool> {
-        if sync {
-            return Box::pin(async move {
-                self.flush_list_up_to(lsn_limit, usize::MAX).await?;
-                Ok(true)
-            });
-        }
-        self.spawn_flush(lsn_limit);
-        Box::pin(async { Ok(true) })
+        Box::pin(async move {
+            self.preflush(lsn_limit).await?;
+            Ok(true)
+        })
     }
 
     fn sync_data_files(&self) -> PreflushFuture<'_, ()> {

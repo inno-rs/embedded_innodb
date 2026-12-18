@@ -232,15 +232,19 @@ impl HashPool {
         self.inner.wait_in_flight().await;
     }
 
-    /// Start a flush-list batch up to `lsn` on the pool's runtime without
-    /// waiting for it (`buf_flush_batch` without `buf_flush_wait_batch_end`).
-    pub(crate) fn spawn_flush(&self, lsn: Lsn) {
-        let inner = self.inner.clone();
-        self.inner.rt.spawn(Box::pin(async move {
-            if let Err(e) = inner.flush_list_up_to(lsn, usize::MAX).await {
-                warn!("background flush-list batch failed: {e}");
-            }
-        }));
+    /// One flush-list pass for the log's preflush: every page with
+    /// `oldest_modification < lsn` that is not X-latched is written. If
+    /// nothing could be written while such pages remain (latched, or being
+    /// written by another batch), sleeps briefly on the pool's runtime so
+    /// that a caller retrying in a loop lets the other side progress.
+    pub(crate) async fn preflush(&self, lsn: Lsn) -> Result<(), DbErr> {
+        let r = self.inner.flush_list_up_to(lsn, usize::MAX).await?;
+        if r.pages_written == 0
+            && self.inner.flush.list.oldest().is_some_and(|o| o < lsn)
+        {
+            self.inner.rt.sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
     }
 
     /// Wake the background flusher now.

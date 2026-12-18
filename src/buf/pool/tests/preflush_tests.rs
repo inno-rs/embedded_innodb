@@ -1,7 +1,7 @@
 //! The pool as the log sees it ([`Preflush`]) and as recovery sees it
 //! ([`PoolPageStore`], [`FilStore`]), and the consolidated doublewrite.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -69,15 +69,9 @@ async fn preflush_flushes_pages_older_than_the_limit() {
     assert_eq!(Preflush::oldest_modification(&p), Some(l5));
     p.sync_data_files().await.unwrap();
 
-    // Asynchronous batch: returns at once, the page becomes clean.
+    // An asynchronous request also writes the batch before returning.
     assert!(Preflush::flush_list(&p, Lsn::MAX, false).await.unwrap());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while Preflush::oldest_modification(&p).is_some() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(Preflush::oldest_modification(&p), None);
     assert_eq!(be(&env.disk_page(SPACE, 5).await), 55);
 }
 
