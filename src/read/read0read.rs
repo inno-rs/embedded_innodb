@@ -1,0 +1,275 @@
+//! Read views (`read/read0read.c`, `include/read0read.ic`).
+//!
+//! A read view is a snapshot of the set of transactions whose changes a
+//! consistent read sees: those that committed before the view was opened
+//! (and the creating transaction itself). It is taken under the trx
+//! system mutex from the transaction list.
+
+use std::sync::Arc;
+
+use crate::trx::{
+    trx0sys::{TrxSys, TrxSysState},
+    trx0trx::Trx,
+    trx0types::{TrxState, UndoNo},
+};
+
+/// `VIEW_NORMAL` / `VIEW_HIGH_GRANULARITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadViewType {
+    /// A normal transaction-level view.
+    Normal,
+    /// A cursor view: also hides the creating transaction's own changes
+    /// made after the view was created (undo number `>= undo_no`).
+    HighGranularity,
+}
+
+/// A consistent read view (`read_view_t`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadView {
+    /// `type`.
+    pub view_type: ReadViewType,
+    /// `undo_no`: for a high-granularity view, the creating
+    /// transaction's undo number at creation.
+    pub undo_no: UndoNo,
+    /// `low_limit_no`: purge may remove undo logs of transactions with a
+    /// number below this: the view does not need them.
+    pub low_limit_no: u64,
+    /// `low_limit_id`: changes by transactions with id `>=` this are not
+    /// seen.
+    pub low_limit_id: u64,
+    /// `up_limit_id`: changes by transactions with id `<` this are seen.
+    pub up_limit_id: u64,
+    /// `trx_ids`: the transactions active when the view was opened, other
+    /// than the creator, in descending order.
+    pub trx_ids: Vec<u64>,
+    /// `creator_trx_id`: 0 for the purge view.
+    pub creator_trx_id: u64,
+}
+
+impl ReadView {
+    /// `read_view_sees_trx_id`: whether the view sees the changes of
+    /// transaction `trx_id`.
+    pub fn sees_trx_id(&self, trx_id: u64) -> bool {
+        if trx_id < self.up_limit_id {
+            return true;
+        }
+        if trx_id >= self.low_limit_id {
+            return false;
+        }
+        // Smallest first, like the reference.
+        for &id in self.trx_ids.iter().rev() {
+            if trx_id <= id {
+                return trx_id < id;
+            }
+        }
+        true
+    }
+
+    /// `lock_clust_rec_cons_read_sees`: whether a clustered index record
+    /// with `DB_TRX_ID = trx_id` is visible as is; if not, an older
+    /// version must be built ([`row_vers_build_for_consistent_read`]).
+    ///
+    /// [`row_vers_build_for_consistent_read`]:
+    /// crate::read::row0vers::row_vers_build_for_consistent_read
+    pub fn changes_visible(&self, trx_id: u64) -> bool {
+        self.sees_trx_id(trx_id)
+    }
+
+    /// `lock_sec_rec_cons_read_sees`: whether all records of a secondary
+    /// index page whose `PAGE_MAX_TRX_ID` is `max_trx_id` are visible; if
+    /// not, the clustered index record must be consulted.
+    pub fn sec_rec_visible(&self, max_trx_id: u64) -> bool {
+        max_trx_id < self.up_limit_id
+    }
+
+    /// `read_view_open_now` over the transaction list in `st`.
+    fn open_now(
+        st: &TrxSysState,
+        creator: u64,
+        view_type: ReadViewType,
+        undo_no: UndoNo,
+    ) -> Self {
+        let mut v = ReadView {
+            view_type,
+            undo_no,
+            low_limit_no: st.max_trx_id,
+            low_limit_id: st.max_trx_id,
+            up_limit_id: 0,
+            trx_ids: Vec::new(),
+            creator_trx_id: creator,
+        };
+        // The transaction list is in descending id order.
+        for (&id, e) in st.trx_list.iter().rev() {
+            // A cursor view also lists its creator: its own changes are
+            // filtered by undo number.
+            let skip = view_type == ReadViewType::Normal && id == creator;
+            if !skip
+                && matches!(e.state, TrxState::Active | TrxState::Prepared)
+            {
+                v.trx_ids.push(id);
+                // A transaction with a number below max_trx_id may still
+                // be active, in the middle of its commit.
+                v.low_limit_no = v.low_limit_no.min(e.no);
+            }
+        }
+        v.up_limit_id = v.trx_ids.last().copied().unwrap_or(v.low_limit_id);
+        v
+    }
+
+    /// `read_view_oldest_copy_or_open_new` (used by purge with creator 0):
+    /// a copy of the oldest open view, which also does not see the changes
+    /// of that view's creator; or a new view if none is open.
+    fn oldest_copy_or_open_new(st: &TrxSysState, creator: u64) -> Self {
+        let Some((_, old)) = st.view_list.first() else {
+            return ReadView::open_now(st, creator, ReadViewType::Normal, 0);
+        };
+        let mut ids = old.trx_ids.clone();
+        if old.creator_trx_id != 0 {
+            let pos = ids
+                .iter()
+                .position(|&id| old.creator_trx_id > id)
+                .unwrap_or(ids.len());
+            ids.insert(pos, old.creator_trx_id);
+        }
+        ReadView {
+            view_type: ReadViewType::Normal,
+            undo_no: 0,
+            low_limit_no: old.low_limit_no,
+            low_limit_id: old.low_limit_id,
+            up_limit_id: ids.last().copied().unwrap_or(old.up_limit_id),
+            trx_ids: ids,
+            creator_trx_id: creator,
+        }
+    }
+}
+
+/// An open read view, registered in the view list of the transaction
+/// system until it is closed or dropped (`read_view_close`).
+pub struct ReadViewHandle {
+    sys: TrxSys,
+    serial: u64,
+    view: Arc<ReadView>,
+}
+
+impl std::fmt::Debug for ReadViewHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadViewHandle")
+            .field("serial", &self.serial)
+            .field("view", &self.view)
+            .finish()
+    }
+}
+
+impl std::ops::Deref for ReadViewHandle {
+    type Target = ReadView;
+
+    fn deref(&self) -> &ReadView {
+        &self.view
+    }
+}
+
+impl ReadViewHandle {
+    /// The view.
+    pub fn view(&self) -> &Arc<ReadView> {
+        &self.view
+    }
+
+    /// `read_view_close`.
+    pub fn close(self) {}
+}
+
+impl Drop for ReadViewHandle {
+    fn drop(&mut self) {
+        let mut st = self.sys.state();
+        st.view_list.retain(|(s, _)| *s != self.serial);
+    }
+}
+
+impl TrxSys {
+    fn register_view(
+        &self,
+        st: &mut TrxSysState,
+        view: ReadView,
+    ) -> ReadViewHandle {
+        st.next_view_serial += 1;
+        let serial = st.next_view_serial;
+        let view = Arc::new(view);
+        // Oldest first: the reference adds new views first and takes the
+        // oldest from the end.
+        st.view_list.push((serial, view.clone()));
+        ReadViewHandle { sys: self.clone(), serial, view }
+    }
+
+    /// `read_view_open_now`: a view for transaction `creator` (0 for none)
+    /// that sees exactly the transactions committed now.
+    pub fn read_view_open_now(&self, creator: u64) -> ReadViewHandle {
+        let mut st = self.state();
+        let v = ReadView::open_now(&st, creator, ReadViewType::Normal, 0);
+        self.register_view(&mut st, v)
+    }
+
+    /// `read_view_oldest_copy_or_open_new`: the view purge uses: it sees
+    /// nothing that the oldest open view does not see.
+    pub fn read_view_oldest_copy_or_open_new(
+        &self,
+        creator: u64,
+    ) -> ReadViewHandle {
+        let mut st = self.state();
+        let v = ReadView::oldest_copy_or_open_new(&st, creator);
+        self.register_view(&mut st, v)
+    }
+
+    /// Number of open read views (`UT_LIST_GET_LEN(view_list)`).
+    pub fn n_read_views(&self) -> usize {
+        self.state().view_list.len()
+    }
+
+    /// `read_cursor_view_create`: a high-granularity view for a cursor of
+    /// `trx`, which does not see the changes `trx` makes after it.
+    pub fn read_cursor_view_create(&self, trx: &Trx) -> ReadViewHandle {
+        let undo_no = trx.get_undo_no();
+        let mut st = self.state();
+        let v = ReadView::open_now(
+            &st,
+            trx.id(),
+            ReadViewType::HighGranularity,
+            undo_no,
+        );
+        self.register_view(&mut st, v)
+    }
+}
+
+impl Trx {
+    /// `trx_assign_read_view`: the transaction's consistent read view,
+    /// opened at the first consistent read and kept until commit (or, at
+    /// READ COMMITTED, until [`Trx::close_read_view_for_read_committed`]).
+    /// The transaction must be active.
+    pub fn assign_read_view(
+        &self,
+    ) -> Result<Arc<ReadView>, crate::innodb::innodb0types::DbErr> {
+        let sys = self.sys_handle()?;
+        let mut i = self.lock_inner();
+        if i.state != TrxState::Active {
+            return Err(crate::innodb::innodb0types::DbErr::Error);
+        }
+        if let Some(v) = &i.read_view {
+            return Ok(v.view().clone());
+        }
+        let h = sys.read_view_open_now(self.id());
+        let v = h.view().clone();
+        i.read_view = Some(h);
+        Ok(v)
+    }
+
+    /// The transaction's read view, if one is open.
+    pub fn read_view(&self) -> Option<Arc<ReadView>> {
+        self.lock_inner().read_view.as_ref().map(|h| h.view().clone())
+    }
+
+    /// `read_view_close_for_read_committed`: closes the read view at the
+    /// end of a statement, so that the next one sees newer commits.
+    pub fn close_read_view_for_read_committed(&self) {
+        let h = self.lock_inner().read_view.take();
+        drop(h);
+    }
+}
