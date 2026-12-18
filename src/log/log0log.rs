@@ -19,7 +19,7 @@ use crate::{
     mach::mach0data::{mach_write_to_4, mach_write_to_8},
     os::os0file::IORequest,
     srv::srv0srv::Config,
-    ut::{ut0dbg::ut_ad, ut0math::ut_align_down, ut0rnd::ut_fold_string},
+    ut::{ut0dbg::ut_ad, ut0math::ut_align_down, ut0rnd::ut_fold_binary},
 };
 
 pub const LOG_SPACE_FIRST_ID: usize = 0xFFFFFFF0;
@@ -865,7 +865,7 @@ impl Log {
         );
 
         // 6. Write Checksum
-        let checksum1 = ut_fold_string(
+        let checksum1 = ut_fold_binary(
             &log_group.checkpoint_buf.0[0..LOG_CHECKPOINT_CHECKSUM_1],
         );
         mach_write_to_4(
