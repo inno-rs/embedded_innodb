@@ -437,6 +437,15 @@ pub struct TrxSysState {
     pub latest_rseg: usize,
     /// Number of undo logs in all history lists.
     pub rseg_history_len: u64,
+    /// Open read views, oldest first, with their registration serials
+    /// (`trx_sys->view_list`).
+    pub view_list:
+        Vec<(u64, std::sync::Arc<crate::read::read0read::ReadView>)>,
+    /// Serial of the last registered read view.
+    pub next_view_serial: u64,
+    /// The purge view (`purge_sys->view`), once purge has run: undo
+    /// records of transactions it sees may have been purged.
+    pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
 }
 
 /// The shared part of the transaction system.

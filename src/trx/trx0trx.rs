@@ -106,6 +106,8 @@ pub struct TrxInner {
     pub wait_lock: Option<LockId>,
     /// Legacy deadlock mark.
     pub deadlock_mark: bool,
+    /// The consistent read view (`trx->read_view`).
+    pub read_view: Option<crate::read::read0read::ReadViewHandle>,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -509,8 +511,11 @@ impl Trx {
         Ok(())
     }
 
-    /// Hook for the read view of the transaction (closed at commit).
-    fn close_read_view(&self) {}
+    /// Closes the read view of the transaction (at commit).
+    fn close_read_view(&self) {
+        let h = self.inner.lock().read_view.take();
+        drop(h);
+    }
 
     /// `trx_prepare_off_kernel`: marks the undo logs prepared with the
     /// transaction's XID.

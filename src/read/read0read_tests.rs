@@ -1,0 +1,423 @@
+//! Tests of read views and version building.
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pretty_assertions::assert_eq;
+
+    use crate::{
+        fsp::{fsp0io::MemSpaces, fsp0sys::create_system_tablespace},
+        innodb::innodb0types::DbErr,
+        lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+        read::{
+            read0read::{ReadView, ReadViewType},
+            row0vers::{
+                VersionBuilder, row_vers_build_for_consistent_read,
+                trx_undo_prev_version_build,
+            },
+        },
+        trx::{
+            trx0rec::{
+                ModifyOp, ModifyRec, NoExtern, RollPtr,
+                UPD_NODE_NO_ORD_CHANGE, UndoField, UndoRec,
+            },
+            trx0sys::{TrxSys, shared_io},
+            trx0trx::Trx,
+        },
+    };
+
+    fn sys() -> TrxSys {
+        let mut io = MemSpaces::new();
+        io.create_space(0, 640);
+        create_system_tablespace(&mut io, 640).unwrap();
+        TrxSys::open(shared_io(io), LockSys::new()).unwrap().0
+    }
+
+    fn view(up: u64, low: u64, ids: &[u64], creator: u64) -> ReadView {
+        ReadView {
+            view_type: ReadViewType::Normal,
+            undo_no: 0,
+            low_limit_no: low,
+            low_limit_id: low,
+            up_limit_id: up,
+            trx_ids: ids.to_vec(),
+            creator_trx_id: creator,
+        }
+    }
+
+    #[test]
+    fn sees_trx_id_matrix() {
+        // Active at open: 12, 15 (descending); creator 13; next id 20.
+        let v = view(12, 20, &[15, 12], 13);
+        let expect = [
+            (0, true),
+            (11, true),
+            (12, false),
+            (13, true), // the creator's own changes (not in the list)
+            (14, true),
+            (15, false),
+            (16, true),
+            (19, true),
+            (20, false),
+            (21, false),
+            (u64::MAX, false),
+        ];
+        for (id, sees) in expect {
+            assert_eq!(v.sees_trx_id(id), sees, "trx id {id}");
+            assert_eq!(v.changes_visible(id), sees, "trx id {id}");
+        }
+        // No active transactions.
+        let v = view(20, 20, &[], 0);
+        assert!(v.sees_trx_id(19) && !v.sees_trx_id(20));
+        // Secondary index pages: visible when all changes predate up_limit.
+        let v = view(12, 20, &[15, 12], 13);
+        assert!(v.sec_rec_visible(11));
+        assert!(!v.sec_rec_visible(12));
+    }
+
+    proptest::proptest! {
+        /// sees_trx_id agrees with the definition: committed before the
+        /// view opened, i.e. below low_limit_id and not active then.
+        #[test]
+        fn sees_trx_id_matches_model(
+            active in proptest::collection::btree_set(0u64..200, 0..20),
+            low in 0u64..220,
+            probe in proptest::collection::vec(0u64..240, 1..40),
+        ) {
+            let ids: Vec<u64> = active.iter().copied().filter(|&i| i < low).rev().collect();
+            let v = view(ids.last().copied().unwrap_or(low), low, &ids, 0);
+            for p in probe {
+                proptest::prop_assert_eq!(v.sees_trx_id(p), p < low && !ids.contains(&p));
+            }
+        }
+    }
+
+    #[test]
+    fn open_now_snapshots_the_trx_list() {
+        let sys = sys();
+        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let t3 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        t2.commit().unwrap();
+        let v = t3.assign_read_view().unwrap();
+        // The same view on every call.
+        assert!(Arc::ptr_eq(&v, &t3.assign_read_view().unwrap()));
+        assert_eq!(v.trx_ids, vec![t1.id()]);
+        assert_eq!(v.creator_trx_id, t3.id());
+        assert_eq!(v.up_limit_id, t1.id());
+        assert_eq!(v.low_limit_id, sys.max_trx_id());
+        assert_eq!(v.low_limit_no, sys.max_trx_id());
+        let t4 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        // Matrix over the four transactions.
+        assert!(!v.changes_visible(t1.id())); // active at open
+        assert!(v.changes_visible(t2.id())); // committed before open
+        assert!(v.changes_visible(t3.id())); // own
+        assert!(!v.changes_visible(t4.id())); // started after open
+        t1.commit().unwrap();
+        // Committing later does not change the snapshot.
+        assert!(!v.changes_visible(t1.id()));
+        assert_eq!(sys.n_read_views(), 1);
+        t3.commit().unwrap();
+        assert_eq!(sys.n_read_views(), 0);
+        assert!(t3.read_view().is_none());
+        t4.commit().unwrap();
+    }
+
+    #[test]
+    fn low_limit_no_covers_committing_trx() {
+        let sys = sys();
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        // Simulate a transaction in the middle of its commit: it has a
+        // number but is still listed as active.
+        sys.state().trx_list.get_mut(&t.id()).unwrap().no = 3;
+        let v = sys.read_view_open_now(0);
+        assert_eq!(v.low_limit_no, 3);
+        drop(v);
+        t.commit().unwrap();
+    }
+
+    #[test]
+    fn read_committed_view_is_reopened() {
+        let sys = sys();
+        let w = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let r = sys.trx_begin(IsolationLevel::ReadCommitted).unwrap();
+        let v1 = r.assign_read_view().unwrap();
+        assert!(!v1.changes_visible(w.id()));
+        w.commit().unwrap();
+        r.close_read_view_for_read_committed();
+        assert_eq!(sys.n_read_views(), 0);
+        let v2 = r.assign_read_view().unwrap();
+        assert!(v2.changes_visible(w.id()));
+        r.commit().unwrap();
+        // Not active: no view.
+        assert_eq!(r.assign_read_view(), Err(DbErr::Error));
+    }
+
+    #[test]
+    fn oldest_copy_for_purge() {
+        let sys = sys();
+        let a = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let b = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let c = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        // b's view: a and c active.
+        let vb = b.assign_read_view().unwrap();
+        assert_eq!(vb.trx_ids, vec![c.id(), a.id()]);
+        let d = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let _vd = d.assign_read_view().unwrap();
+        // The purge view copies the oldest (b's) and adds b itself.
+        let p = sys.read_view_oldest_copy_or_open_new(0);
+        assert_eq!(p.trx_ids, vec![c.id(), b.id(), a.id()]);
+        assert_eq!(p.creator_trx_id, 0);
+        assert_eq!(p.low_limit_id, vb.low_limit_id);
+        assert_eq!(p.up_limit_id, a.id());
+        assert!(!p.sees_trx_id(b.id()));
+        assert!(!p.sees_trx_id(d.id()));
+        drop(p);
+        for t in [a, b, c, d] {
+            t.commit().unwrap();
+        }
+        // No view open: a fresh one.
+        let p = sys.read_view_oldest_copy_or_open_new(0);
+        assert!(p.trx_ids.is_empty());
+        assert_eq!(p.up_limit_id, sys.max_trx_id());
+        // A view whose creator is the largest id goes first.
+        drop(p);
+        let e = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let f = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let _ve = f.assign_read_view().unwrap();
+        let p = sys.read_view_oldest_copy_or_open_new(0);
+        assert_eq!(p.trx_ids, vec![f.id(), e.id()]);
+        drop(p);
+        e.commit().unwrap();
+        f.commit().unwrap();
+    }
+
+    // -------------------------------------------------------------------
+    // Version building with synthetic records.
+
+    /// A synthetic clustered index record: key, DB_TRX_ID, DB_ROLL_PTR,
+    /// value.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Row {
+        key: Vec<u8>,
+        trx_id: u64,
+        roll_ptr: u64,
+        val: Vec<u8>,
+        deleted: bool,
+    }
+
+    struct Rows;
+
+    impl VersionBuilder for Rows {
+        type Rec = Row;
+        fn table_id(&self) -> u64 {
+            42
+        }
+        fn n_unique(&self) -> usize {
+            1
+        }
+        fn trx_id(&self, r: &Row) -> u64 {
+            r.trx_id
+        }
+        fn roll_ptr(&self, r: &Row) -> u64 {
+            r.roll_ptr
+        }
+        fn apply_undo(
+            &mut self,
+            r: &Row,
+            u: &UndoRec<'_>,
+        ) -> Result<Row, DbErr> {
+            assert_eq!(u.row_ref[0].data, Some(&r.key[..]));
+            let mut p = r.clone();
+            for (pos, f) in &u.update {
+                assert_eq!(*pos, 3);
+                p.val = f.data.unwrap().to_vec();
+            }
+            p.trx_id = u.trx_id;
+            p.roll_ptr = u.roll_ptr;
+            p.deleted = u.info_bits & 0x20 != 0;
+            Ok(p)
+        }
+        fn copy(&self, r: &Row) -> Row {
+            r.clone()
+        }
+    }
+
+    fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
+        let rp = t.report_insert(42, &[UndoField::new(key)]).unwrap();
+        Row {
+            key: key.to_vec(),
+            trx_id: t.id(),
+            roll_ptr: rp.to_u64(),
+            val: val.to_vec(),
+            deleted: false,
+        }
+    }
+
+    fn modify(t: &Trx, r: &Row, new_val: Option<&[u8]>) -> Row {
+        let trx_id = r.trx_id.to_be_bytes()[2..].to_vec();
+        let roll = r.roll_ptr.to_be_bytes()[1..].to_vec();
+        let rec = ModifyRec {
+            fields: vec![
+                UndoField::new(&r.key),
+                UndoField::new(&trx_id),
+                UndoField::new(&roll),
+                UndoField::new(&r.val),
+            ],
+            n_unique: 1,
+            info_bits: if r.deleted { 0x20 } else { 0 },
+            trx_id: r.trx_id,
+            roll_ptr: r.roll_ptr,
+            ord_part: vec![true, false, false, false],
+            ord_fields: vec![0],
+        };
+        let upd = [3usize];
+        let (op, cmpl) = match new_val {
+            Some(_) => (ModifyOp::Update(&upd), UPD_NODE_NO_ORD_CHANGE),
+            None => (ModifyOp::DelMark, 0),
+        };
+        let rp = t.report_modify(42, &rec, op, cmpl, &mut NoExtern).unwrap();
+        let mut n = r.clone();
+        n.trx_id = t.id();
+        n.roll_ptr = rp.to_u64();
+        match new_val {
+            Some(v) => n.val = v.to_vec(),
+            None => n.deleted = true,
+        }
+        n
+    }
+
+    #[test]
+    fn version_chain_for_consistent_read() {
+        let sys = sys();
+        // v0: inserted by t0 and committed.
+        let t0 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let v0 = insert(&t0, b"k", b"zero");
+        t0.commit().unwrap();
+        let r_after_v0 =
+            sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let view0 = r_after_v0.assign_read_view().unwrap();
+        // v1: t1 updates, commits.
+        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let v1 = modify(&t1, &v0, Some(b"one"));
+        t1.commit().unwrap();
+        let r_after_v1 =
+            sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let view1 = r_after_v1.assign_read_view().unwrap();
+        // v2: t2 updates twice, v3: then delete marks; not committed.
+        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let v2a = modify(&t2, &v1, Some(b"two-a"));
+        let v2 = modify(&t2, &v2a, Some(b"two"));
+        let v3 = modify(&t2, &v2, None);
+        assert!(v3.deleted);
+
+        let mut b = Rows;
+        // view0 sees v0 (t1 had not started).
+        assert!(!view0.changes_visible(v3.trx_id));
+        assert_eq!(
+            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view0)
+                .unwrap(),
+            Some(v0.clone())
+        );
+        // view1 sees v1.
+        assert_eq!(
+            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view1)
+                .unwrap(),
+            Some(v1.clone())
+        );
+        // t2 sees its own latest version without building.
+        let own = t2.assign_read_view().unwrap();
+        assert!(own.changes_visible(v3.trx_id));
+        // A view opened before the insert does not see the row at all.
+        let early = ReadView {
+            up_limit_id: v0.trx_id,
+            low_limit_id: v0.trx_id,
+            ..(*view0).clone()
+        };
+        assert_eq!(
+            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &early)
+                .unwrap(),
+            None
+        );
+        // The chain one step at a time.
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v3).unwrap(),
+            Some(v2.clone())
+        );
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v2).unwrap(),
+            Some(v2a.clone())
+        );
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v2a).unwrap(),
+            Some(v1.clone())
+        );
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v0).unwrap(),
+            None
+        );
+
+        // A cursor view of t2 created now sees t2's changes so far, not
+        // later ones.
+        let cv = sys.read_cursor_view_create(&t2);
+        assert_eq!(cv.view_type, ReadViewType::HighGranularity);
+        let v4 = modify(&t2, &v3, Some(b"four"));
+        assert_eq!(
+            row_vers_build_for_consistent_read(&sys, &mut b, &v4, &cv)
+                .unwrap(),
+            Some(v3.clone())
+        );
+        drop(cv);
+
+        // A wrong table id in the undo record is corruption.
+        struct Other;
+        impl VersionBuilder for Other {
+            type Rec = Row;
+            fn table_id(&self) -> u64 {
+                7
+            }
+            fn n_unique(&self) -> usize {
+                1
+            }
+            fn trx_id(&self, r: &Row) -> u64 {
+                r.trx_id
+            }
+            fn roll_ptr(&self, r: &Row) -> u64 {
+                r.roll_ptr
+            }
+            fn apply_undo(
+                &mut self,
+                _: &Row,
+                _: &UndoRec<'_>,
+            ) -> Result<Row, DbErr> {
+                unreachable!()
+            }
+            fn copy(&self, r: &Row) -> Row {
+                r.clone()
+            }
+        }
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut Other, &v3),
+            Err(DbErr::Corruption)
+        );
+
+        // Once the purge view sees t1, its undo may be gone.
+        let pv = Arc::new(ReadView {
+            up_limit_id: t2.id(),
+            low_limit_id: t2.id(),
+            ..(*view1).clone()
+        });
+        sys.state().purge_view = Some(pv);
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v1),
+            Err(DbErr::MissingHistory)
+        );
+        // t2's undo must still exist.
+        assert_eq!(
+            trx_undo_prev_version_build(&sys, &mut b, &v2).unwrap(),
+            Some(v2a)
+        );
+        assert!(RollPtr::u64_is_insert(v0.roll_ptr));
+    }
+}
