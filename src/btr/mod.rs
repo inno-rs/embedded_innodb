@@ -4,3 +4,4 @@ mod btr0btr_tests;
 pub mod btr0cur;
 pub mod btr0io;
 pub mod btr0types;
+pub mod btr0upd;

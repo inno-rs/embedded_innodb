@@ -16,7 +16,8 @@ use std::fmt::Write as _;
 use crate::{
     btr::{
         btr0cur::{
-            BtrCur, btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
+            BtrCur, btr_cur_compress_if_useful, btr_cur_pessimistic_delete,
+            btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -1182,6 +1183,296 @@ pub fn btr_get_next_user_rec<IO: BtrIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     Ok(Some((np, page_rec_get_next(nf, page_get_infimum_rec(nf))?)))
+}
+
+// ---------------------------------------------------------------------------
+// Merges and discards.
+
+/// `btr_node_ptr_delete`: deletes the node pointer to `page` from its
+/// father, compressing the father if useful.
+pub fn btr_node_ptr_delete<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<(), DbErr> {
+    debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
+    let (mut cursor, _) = btr_page_get_father_block(io, index, page)?;
+    let compressed = btr_cur_pessimistic_delete(io, true, &mut cursor, index)?;
+    if !compressed {
+        btr_cur_compress_if_useful(io, &mut cursor, index)?;
+    }
+    Ok(())
+}
+
+/// The heap numbers of `page` in list order, for `lock_update_discard`.
+fn heap_nos<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<Vec<usize>, DbErr> {
+    page_heap_nos(frame(io, page)?)
+}
+
+/// `btr_lift_page_up`: moves the records of `page`, the only page on its
+/// level, to its father, making the tree one level lower.
+fn btr_lift_page_up<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<(), DbErr> {
+    let (page_level, src) = {
+        let p = frame(io, page)?;
+        debug_assert_eq!(btr_page_get_prev(p), FILL_NULL);
+        debug_assert_eq!(btr_page_get_next(p), FILL_NULL);
+        (page_get_level(p), p.to_vec())
+    };
+    // Find all ancestors first: once the father is replaced the tree
+    // cannot be searched.
+    let (father_cur, _) = btr_page_get_father_block(io, index, page)?;
+    let father = father_cur.page;
+    let mut ancestors = vec![];
+    let mut b = father;
+    while b.page_no != index.page {
+        let (c, _) = btr_page_get_father_block(io, index, b)?;
+        b = c.page;
+        ancestors.push(b);
+    }
+    btr_page_empty(io, father, index, page_level)?;
+    let moved = page_copy_rec_list_end(
+        frame_mut(io, father)?,
+        &src,
+        page_get_infimum_rec(&src),
+        index,
+    )?
+    .1;
+    if let Some(sys) = io.lock_sys() {
+        let (fref, pref) = (page_ref(io, father)?, page_ref(io, page)?);
+        sys.move_rec_list_end(fref, pref, &moved);
+        sys.update_copy_and_discard(fref, pref);
+    }
+    // Each ancestor goes one level down. (The 1.0.6 loop starts from the
+    // lifted page's level, which would give the grandfather the level of
+    // the father; we give every ancestor its old level minus one, which
+    // is what its own debug assertion expects.)
+    for a in ancestors {
+        let p = frame_mut(io, a)?;
+        let level = page_get_level(p);
+        debug_assert!(level >= page_level + 2);
+        page_set_level(p, level - 1);
+    }
+    btr_page_free(io, index, page)?;
+    // TODO(ibuf): ibuf_reset_free_bits(father) for secondary indexes.
+    debug_assert!(page_validate(frame(io, father)?, index).is_ok());
+    Ok(())
+}
+
+/// `btr_compress`: merges the cursor page into its left sibling if it
+/// fits, else into its right sibling, or lifts it up if it is the only
+/// page on its level. The tree and the page (and on the leaf level its
+/// siblings) must be X-latched; the page must not be empty. Returns
+/// whether the page was merged (the cursor is then invalid).
+pub fn btr_compress<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+) -> Result<bool, DbErr> {
+    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    let page = cursor.page;
+    let space = index.space;
+    let (left_no, right_no, n_recs, data_size, src) = {
+        let p = frame(io, page)?;
+        if page_is_comp(p) != index.comp {
+            return Err(DbErr::Corruption);
+        }
+        (
+            btr_page_get_prev(p),
+            btr_page_get_next(p),
+            page_get_n_recs(p),
+            page_get_data_size(p),
+            p.to_vec(),
+        )
+    };
+    let (father_cur, father_offsets) =
+        btr_page_get_father_block(io, index, page)?;
+    let is_left = left_no != FILL_NULL;
+    let merge = if is_left {
+        PageId { space_id: space, page_no: left_no }
+    } else if right_no != FILL_NULL {
+        PageId { space_id: space, page_no: right_no }
+    } else {
+        btr_lift_page_up(io, index, page)?;
+        return Ok(true);
+    };
+    io.latch_page(merge, PageLatch::X)?;
+    {
+        let m = frame(io, merge)?;
+        debug_assert_eq!(
+            if is_left { btr_page_get_next(m) } else { btr_page_get_prev(m) },
+            page.page_no
+        );
+        if page_get_max_insert_size_after_reorganize(m, n_recs) < data_size {
+            // No space for the merge.
+            return Ok(false);
+        }
+    }
+    if page_get_max_insert_size(frame(io, merge)?, n_recs) < data_size {
+        if !btr_page_reorganize(io, merge, index)? {
+            return Ok(false);
+        }
+        if page_get_max_insert_size(frame(io, merge)?, n_recs) < data_size {
+            return Ok(false);
+        }
+    }
+    if is_left {
+        let (orig_pred, moved) = page_copy_rec_list_start(
+            frame_mut(io, merge)?,
+            &src,
+            page_get_supremum_rec(&src),
+            index,
+        )?;
+        if let Some(sys) = io.lock_sys() {
+            let (mref, pref) = (page_ref(io, merge)?, page_ref(io, page)?);
+            sys.move_rec_list_start(mref, pref, &moved);
+        }
+        btr_level_list_remove(io, page)?;
+        btr_node_ptr_delete(io, index, page)?;
+        if let Some(sys) = io.lock_sys() {
+            let m = frame(io, merge)?;
+            let next = page_rec_get_next(m, orig_pred)?;
+            let next_heap_no = (!page_rec_is_supremum(next))
+                .then(|| page_rec_get_heap_no(m, next));
+            let (mref, pref) = (page_ref(io, merge)?, page_ref(io, page)?);
+            sys.update_merge_left(mref, next_heap_no, pref);
+        }
+    } else {
+        let (orig_succ, moved) = page_copy_rec_list_end(
+            frame_mut(io, merge)?,
+            &src,
+            page_get_infimum_rec(&src),
+            index,
+        )?;
+        if let Some(sys) = io.lock_sys() {
+            let (mref, pref) = (page_ref(io, merge)?, page_ref(io, page)?);
+            sys.move_rec_list_end(mref, pref, &moved);
+        }
+        btr_level_list_remove(io, page)?;
+        // The father's node pointer to the page now points to the merge
+        // page; the merge page's own node pointer goes.
+        btr_node_ptr_set_child_page_no(
+            frame_mut(io, father_cur.page)?,
+            father_cur.rec,
+            &father_offsets,
+            right_no,
+        );
+        btr_node_ptr_delete(io, index, merge)?;
+        if let Some(sys) = io.lock_sys() {
+            let succ_heap_no =
+                page_rec_get_heap_no(frame(io, merge)?, orig_succ);
+            let (mref, pref) = (page_ref(io, merge)?, page_ref(io, page)?);
+            sys.update_merge_right(mref, succ_heap_no, pref);
+        }
+    }
+    // TODO(ibuf): ibuf_update_free_bits_if_full(merge) for secondary
+    // leaves.
+    debug_assert!(page_validate(frame(io, merge)?, index).is_ok());
+    btr_page_free(io, index, page)?;
+    Ok(true)
+}
+
+/// `btr_discard_only_page_on_level`: discards `page`, the only page on
+/// its level, and its ancestors, leaving an empty root (only reached
+/// through `btr_discard_page`, since `btr_compress` lifts such pages).
+fn btr_discard_only_page_on_level<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    mut page: PageId,
+) -> Result<(), DbErr> {
+    let max_trx_id = page_get_max_trx_id(frame(io, page)?);
+    let mut page_level = 0;
+    while page.page_no != index.page {
+        {
+            let p = frame(io, page)?;
+            if page_get_n_recs(p) != 1
+                || page_get_level(p) != page_level
+                || btr_page_get_prev(p) != FILL_NULL
+                || btr_page_get_next(p) != FILL_NULL
+            {
+                return Err(DbErr::Corruption);
+            }
+        }
+        let (cur, _) = btr_page_get_father_block(io, index, page)?;
+        let father = cur.page;
+        if let Some(sys) = io.lock_sys() {
+            let hn = heap_nos(io, page)?;
+            let (fref, pref) = (page_ref(io, father)?, page_ref(io, page)?);
+            sys.update_discard(fref, PAGE_HEAP_NO_SUPREMUM, pref, &hn);
+        }
+        btr_page_free(io, index, page)?;
+        page = father;
+        page_level += 1;
+    }
+    btr_page_empty(io, page, index, 0)?;
+    if !index.is_clust() {
+        // TODO(ibuf): ibuf_reset_free_bits(root).
+        let p = frame_mut(io, page)?;
+        if page_is_leaf(p) {
+            page_set_max_trx_id(p, max_trx_id);
+        }
+    }
+    Ok(())
+}
+
+/// `btr_discard_page`: removes `cursor.page`, whose last record is being
+/// deleted, from the tree; not for the root. Its locks go to the left
+/// sibling's supremum, or to the right sibling's first record.
+pub fn btr_discard_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &BtrCur,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    let page = cursor.page;
+    debug_assert_ne!(page.page_no, index.page);
+    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    let (left_no, right_no, leaf) = {
+        let p = frame(io, page)?;
+        (btr_page_get_prev(p), btr_page_get_next(p), page_is_leaf(p))
+    };
+    let merge = if left_no != FILL_NULL {
+        PageId { space_id: page.space_id, page_no: left_no }
+    } else if right_no != FILL_NULL {
+        PageId { space_id: page.space_id, page_no: right_no }
+    } else {
+        return btr_discard_only_page_on_level(io, index, page);
+    };
+    io.latch_page(merge, PageLatch::X)?;
+    if page_is_comp(frame(io, merge)?) != page_is_comp(frame(io, page)?) {
+        return Err(DbErr::Corruption);
+    }
+    if left_no == FILL_NULL && !leaf {
+        // The right sibling's first node pointer becomes the leftmost of
+        // the level.
+        let m = frame_mut(io, merge)?;
+        let node_ptr = page_rec_get_next(m, page_get_infimum_rec(m))?;
+        btr_set_min_rec_mark(m, node_ptr);
+    }
+    btr_node_ptr_delete(io, index, page)?;
+    btr_level_list_remove(io, page)?;
+    if let Some(sys) = io.lock_sys() {
+        let heir_heap_no = if left_no != FILL_NULL {
+            PAGE_HEAP_NO_SUPREMUM
+        } else {
+            // `lock_get_min_heap_no`.
+            let m = frame(io, merge)?;
+            page_rec_get_heap_no(
+                m,
+                page_rec_get_next(m, page_get_infimum_rec(m))?,
+            )
+        };
+        let hn = heap_nos(io, page)?;
+        let (mref, pref) = (page_ref(io, merge)?, page_ref(io, page)?);
+        sys.update_discard(mref, heir_heap_no, pref, &hn);
+    }
+    btr_page_free(io, index, page)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
