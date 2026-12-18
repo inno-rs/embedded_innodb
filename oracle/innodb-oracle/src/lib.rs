@@ -484,13 +484,43 @@ pub fn with_database_files<R>(
     shutdown: Shutdown,
     f: impl FnOnce(&Oracle) -> R,
 ) -> R {
+    let db = format!("files_{}", std::process::id());
+    files_session(dir, data_file_path, shutdown, db, false, f)
+}
+
+/// As [`with_database_files`] with [`Shutdown::Normal`], but the session's
+/// database, `"oracle"`, is *kept*: the files in `dir` hold the tables
+/// that `f` created (for loading them with the Rust code).
+pub fn build_database_files<R>(
+    dir: &Path,
+    data_file_path: &str,
+    f: impl FnOnce(&Oracle) -> R,
+) -> R {
+    files_session(
+        dir,
+        data_file_path,
+        Shutdown::Normal,
+        "oracle".into(),
+        true,
+        f,
+    )
+}
+
+fn files_session<R>(
+    dir: &Path,
+    data_file_path: &str,
+    shutdown: Shutdown,
+    db: String,
+    keep_db: bool,
+    f: impl FnOnce(&Oracle) -> R,
+) -> R {
     start_files_engine(dir, data_file_path);
     let engine = FILES_ENGINE
         .get_or_init(|| Mutex::new(Engine { data_dir: dir.to_owned() }));
     let r = {
         let guard = engine.lock().unwrap_or_else(|p| p.into_inner());
-        let db = format!("files_{}", std::process::id());
-        let oracle = Oracle { data_dir: dir.to_owned(), db, _guard: guard };
+        let oracle =
+            Oracle { data_dir: dir.to_owned(), db, keep_db, _guard: guard };
         assert!(oracle.create_database(&oracle.db), "ib_database_create");
         f(&oracle)
     };
@@ -559,6 +589,8 @@ pub fn api_version() -> u64 {
 pub struct Oracle {
     db: String,
     data_dir: PathBuf,
+    /// Keep the database when the session ends ([`build_database_files`]).
+    keep_db: bool,
     // Last field: released after the database is dropped.
     _guard: MutexGuard<'static, Engine>,
 }
@@ -576,8 +608,12 @@ impl Oracle {
             std::process::id(),
             SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let oracle =
-            Oracle { data_dir: guard.data_dir.clone(), db, _guard: guard };
+        let oracle = Oracle {
+            data_dir: guard.data_dir.clone(),
+            db,
+            keep_db: false,
+            _guard: guard,
+        };
         assert!(
             oracle.create_database(&oracle.db),
             "ib_database_create({}) failed",
@@ -682,6 +718,18 @@ impl Oracle {
         Ok(id)
     }
 
+    /// `ib_index_get_id()`: `table_id << 32 | index_id`.
+    pub fn index_id(&self, table: &str, index: &str) -> IbResult<u64> {
+        let t = cstr(table);
+        let i = cstr(index);
+        let mut id = 0;
+        // SAFETY: as above.
+        IbErr::check(unsafe {
+            sys::ib_index_get_id(t.as_ptr(), i.as_ptr(), &mut id)
+        })?;
+        Ok(id)
+    }
+
     /// `ib_cfg_set()` for an integer/boolean variable (escape hatch; the
     /// configuration is process-global).
     pub fn cfg_set_int(&self, name: &str, value: u64) -> IbResult<()> {
@@ -695,6 +743,9 @@ impl Oracle {
 
 impl Drop for Oracle {
     fn drop(&mut self) {
+        if self.keep_db {
+            return;
+        }
         // Best effort: if a test leaked a handle (mem::forget) this may fail.
         let _ = self.drop_database(&self.db.clone());
         // Upstream's fil_rmdir() calls rmdir() on the database name relative
@@ -825,6 +876,140 @@ impl Drop for IndexSchema<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// Schema visits.
+
+/// A table as [`Trx::table_schema_visit`] reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisitedTable {
+    pub name: String,
+    /// `ib_tbl_fmt_t`.
+    pub format: u32,
+    pub page_size: u64,
+    /// `table->n_cols`: includes the three system columns.
+    pub n_cols: i32,
+    /// The number of indexes, without a generated clustered index.
+    pub n_indexes: i32,
+    pub cols: Vec<VisitedCol>,
+    /// The user-defined indexes (`n_user_defined_cols > 0`).
+    pub indexes: Vec<VisitedIndex>,
+}
+
+/// A column as the table column visitor reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitedCol {
+    pub name: String,
+    /// `col->mtype` (an `ib_col_type_t`, or `DATA_SYS` = 8).
+    pub mtype: u32,
+    pub len: u64,
+    pub attr: ColAttr,
+}
+
+/// An index as the index visitor reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitedIndex {
+    pub name: String,
+    /// `dict_index_is_clust`. (1.0.6 passes the unique flag in the
+    /// `clustered` parameter position and vice versa; this is unswapped.)
+    pub clustered: bool,
+    pub unique: bool,
+    /// `n_user_defined_cols`.
+    pub n_cols: i32,
+    /// `(column name, prefix length)` of the user-defined fields.
+    pub cols: Vec<(String, u64)>,
+}
+
+/// # Safety
+/// `arg` is the `VisitedTable` of `table_schema_visit`; `p` is NUL-terminated.
+unsafe fn visited<'a>(arg: *mut c_void) -> &'a mut VisitedTable {
+    // SAFETY: by the caller's contract.
+    unsafe { &mut *(arg as *mut VisitedTable) }
+}
+
+/// # Safety
+/// `p` is a NUL-terminated string.
+unsafe fn owned_str(p: *const std::ffi::c_char) -> String {
+    // SAFETY: by the caller's contract.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+// `ib_ulint_t` is `unsigned long`: 32 bits on some targets.
+#[allow(clippy::unnecessary_cast)]
+unsafe extern "C" fn visit_table(
+    arg: *mut c_void,
+    name: *const std::ffi::c_char,
+    tbl_fmt: sys::ib_tbl_fmt_t,
+    page_size: sys::ib_ulint_t,
+    n_cols: c_int,
+    n_indexes: c_int,
+) -> c_int {
+    // SAFETY: called by ib_table_schema_visit with our `arg`.
+    let t = unsafe { visited(arg) };
+    t.name = unsafe { owned_str(name) };
+    t.format = tbl_fmt;
+    t.page_size = page_size as u64;
+    t.n_cols = n_cols;
+    t.n_indexes = n_indexes;
+    0
+}
+
+// `ib_ulint_t` is `unsigned long`: 32 bits on some targets.
+#[allow(clippy::unnecessary_cast)]
+unsafe extern "C" fn visit_table_col(
+    arg: *mut c_void,
+    name: *const std::ffi::c_char,
+    col_type: sys::ib_col_type_t,
+    len: sys::ib_ulint_t,
+    attr: sys::ib_col_attr_t,
+) -> c_int {
+    // SAFETY: as above.
+    let t = unsafe { visited(arg) };
+    t.cols.push(VisitedCol {
+        name: unsafe { owned_str(name) },
+        mtype: col_type,
+        len: len as u64,
+        attr: ColAttr(attr),
+    });
+    0
+}
+
+unsafe extern "C" fn visit_index(
+    arg: *mut c_void,
+    name: *const std::ffi::c_char,
+    // 1.0.6 passes dict_index_is_unique here ...
+    first: sys::ib_bool_t,
+    // ... and dict_index_is_clust here.
+    second: sys::ib_bool_t,
+    n_cols: c_int,
+) -> c_int {
+    // SAFETY: as above.
+    let t = unsafe { visited(arg) };
+    t.indexes.push(VisitedIndex {
+        name: unsafe { owned_str(name) },
+        clustered: second != 0,
+        unique: first != 0,
+        n_cols,
+        cols: Vec::new(),
+    });
+    0
+}
+
+// `ib_ulint_t` is `unsigned long`: 32 bits on some targets.
+#[allow(clippy::unnecessary_cast)]
+unsafe extern "C" fn visit_index_col(
+    arg: *mut c_void,
+    name: *const std::ffi::c_char,
+    prefix_len: sys::ib_ulint_t,
+) -> c_int {
+    // SAFETY: as above.
+    let t = unsafe { visited(arg) };
+    let name = unsafe { owned_str(name) };
+    if let Some(i) = t.indexes.last_mut() {
+        i.cols.push((name, prefix_len as u64));
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
 // Transactions.
 
 /// `ib_trx_t`. Rolled back on drop unless committed / rolled back.
@@ -879,6 +1064,32 @@ impl<'o> Trx<'o> {
     pub fn schema_unlock(&self) -> IbResult<()> {
         // SAFETY: valid trx.
         IbErr::check(unsafe { sys::ib_schema_unlock(self.ptr) })
+    }
+
+    /// `ib_table_schema_visit()` with every callback: the table as the C
+    /// dictionary cache describes it. Needs
+    /// [`Trx::schema_lock_exclusive`] first.
+    pub fn table_schema_visit(&self, name: &str) -> IbResult<VisitedTable> {
+        let n = cstr(name);
+        let mut out = VisitedTable::default();
+        let visitor = sys::ib_schema_visitor_t {
+            version: sys::IB_SCHEMA_VISITOR_TABLE_AND_INDEX_COL,
+            table: Some(visit_table),
+            table_col: Some(visit_table_col),
+            index: Some(visit_index),
+            index_col: Some(visit_index_col),
+        };
+        // SAFETY: valid trx; the callbacks only write to `out`, which
+        // outlives the call.
+        IbErr::check(unsafe {
+            sys::ib_table_schema_visit(
+                self.ptr,
+                n.as_ptr(),
+                &visitor,
+                &mut out as *mut VisitedTable as *mut c_void,
+            )
+        })?;
+        Ok(out)
     }
 
     /// `ib_table_create()`. Needs [`Trx::schema_lock_exclusive`] first.

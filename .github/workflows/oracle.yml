@@ -47,6 +47,10 @@ jobs:
     # against an ibdata1 created by the C library, page by page.
     - name: System tablespace (Rust vs C oracle)
       run: cargo test -p harness --features c-oracle --test c_oracle_system_space
+    # The dictionary loader on the SYS_* records of a C-created database,
+    # against what the C API reports for each table.
+    - name: Dictionary loader (Rust vs C oracle)
+      run: cargo test -p harness --features c-oracle --test c_oracle_dict_load -- --nocapture
     # Golden cross-check of the redo log format: the C library's
     # ib_logfile* files must parse with the Rust log code, and replaying
     # their records through the Rust log writer must give the same blocks.

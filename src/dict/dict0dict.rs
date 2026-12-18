@@ -189,7 +189,10 @@ use tokio::sync::{
 use crate::dict::dict0mem::{
     DictForeign, DictIndex, DictName, DictTable, dict_tables_have_same_db,
 };
-use crate::innodb::innodb0types::PageNo;
+use crate::{
+    dict::dict0boot::{DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps},
+    innodb::innodb0types::PageNo,
+};
 
 /// `DICT_TABLES_ID`..`DICT_FIELDS_ID`: ids up to this one are the system
 /// tables that are always cached (`dict_table_get_on_id`).
@@ -232,6 +235,9 @@ pub struct DictSys {
     cache: Mutex<DictCache>,
     mutex: Arc<AsyncMutex<()>>,
     operation_lock: Arc<AsyncRwLock<()>>,
+    /// `dict_sys->row_id`: the next row id for tables without a primary
+    /// key. An async mutex, as the header flush is I/O.
+    row_id: AsyncMutex<u64>,
 }
 
 /// `dict_sys->mutex` held across `.await` points.
@@ -269,6 +275,7 @@ impl DictSys {
             cache: Mutex::new(DictCache::default()),
             mutex: Arc::new(AsyncMutex::new(())),
             operation_lock: Arc::new(AsyncRwLock::new(())),
+            row_id: AsyncMutex::new(0),
         }
     }
 
@@ -292,6 +299,28 @@ impl DictSys {
     /// `dict_freeze_data_dictionary`: S-latches the operation latch.
     pub async fn freeze_data_dictionary(&self) -> DictLatch {
         DictLatch::Shared(self.operation_lock.clone().read_owned().await)
+    }
+
+    /// Sets the row id counter (`dict_boot`).
+    pub async fn set_row_id(&self, row_id: u64) {
+        *self.row_id.lock().await = row_id;
+    }
+
+    /// `dict_sys_get_new_row_id`: returns the next row id. When the id is
+    /// a multiple of `DICT_HDR_ROW_ID_WRITE_MARGIN` it is first written
+    /// to the dictionary header, so that the counter on disk is never more
+    /// than the margin behind (see `dict_boot_row_id`).
+    pub async fn get_new_row_id<H: DictHeaderOps>(
+        &self,
+        hdr: &H,
+    ) -> DictResult<u64> {
+        let mut row_id = self.row_id.lock().await;
+        let id = *row_id;
+        if id % DICT_HDR_ROW_ID_WRITE_MARGIN == 0 {
+            hdr.flush_row_id(id).await?;
+        }
+        *row_id += 1;
+        Ok(id)
     }
 
     /// `dict_col_name_is_reserved`: `DB_ROW_ID`, `DB_TRX_ID` or
@@ -644,18 +673,18 @@ impl DictSys {
     /// foreign and referenced tables (finding the indexes whose first
     /// fields are the constraint columns, `dict_foreign_find_index`) and
     /// stores it. If the constraint is already cached, only the missing
-    /// links are added. Fails with `CannotAddConstraint`-like `Error` if
-    /// neither table is cached or no matching index exists.
+    /// links are added. Fails with `CannotAddConstraint` if neither table
+    /// is cached or no matching index exists.
     pub fn foreign_add_to_cache(
         &self,
         foreign: DictForeign,
     ) -> DictResult<()> {
         let mut c = self.cache();
-        let mut f = c.foreigns.remove(&foreign.id).unwrap_or(foreign);
+        let mut f = c.foreigns.get(&foreign.id).cloned().unwrap_or(foreign);
         let ref_id = c.names.get(&f.referenced_table_name).copied();
         let for_id = c.names.get(&f.foreign_table_name).copied();
         if ref_id.is_none() && for_id.is_none() {
-            return Err(DictErr::Error);
+            return Err(DictErr::CannotAddConstraint);
         }
         let mut updates = Vec::new();
         if let Some(rid) = ref_id
@@ -666,7 +695,7 @@ impl DictSys {
                 rt,
                 &f.referenced_col_names[..f.n_fields],
             )
-            .ok_or(DictErr::Error)?;
+            .ok_or(DictErr::CannotAddConstraint)?;
             f.referenced_index = Some(index.name.clone());
             let mut rt = (**rt).clone();
             if !rt.referenced_list.contains(&f.id) {
@@ -686,7 +715,7 @@ impl DictSys {
                 &ft,
                 &f.foreign_col_names[..f.n_fields],
             )
-            .ok_or(DictErr::Error)?;
+            .ok_or(DictErr::CannotAddConstraint)?;
             f.foreign_index = Some(index.name.clone());
             let mut ft = ft;
             if !ft.foreign_list.contains(&f.id) {

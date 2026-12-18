@@ -36,6 +36,41 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
 - `dict0err.rs`: `DictErr`, the `db_err` codes the dictionary returns, with
   their `ib_err_t` values.
 - `dict0boot.rs`: the dictionary header page (page 7) and its id counters.
+  `DictHeaderOps` is how the dictionary reads the header, allocates table and
+  index ids, and flushes the row id counter (`FspDictHeader` implements it over
+  an `FspIo`). `dict_boot` puts the hard-coded SYS_TABLES (with CLUST_IND and
+  ID_IND), SYS_COLUMNS, SYS_INDEXES and SYS_FIELDS in the cache. It also sets
+  the row id counter to the stored value rounded up to 256, plus 256.
+  `DictSys::get_new_row_id` writes the counter to the header whenever it hands
+  out a multiple of 256.
+- `dict0rec.rs`: the records of the system tables. `SysTablesRow`,
+  `SysColumnsRow`, `SysIndexesRow`, `SysFieldsRow`, `SysForeignRow` and
+  `SysForeignColsRow` build the rows exactly as `dict0crea.c` does. This covers
+  several quirks:
+  - the COMPACT bit in the high bit of `N_COLS`;
+  - `TYPE` holds the table flags only beyond COMPACT;
+  - `MIX_LEN` holds the `DICT_TF2` flags;
+  - `CLUSTER_NAME` is SQL NULL;
+  - `PAGE_NO` is `FIL_NULL` until the tree exists;
+  - `POS` is `(i << 16) + prefix_len` when any field of the index is a prefix.
+
+  The rows decode back with the `dict0load.c` rules.
+  `rec_encode_redundant` / `rec_decode_redundant` convert a record between its
+  fields and the physical REDUNDANT form. Unit tests compare the encoding with
+  golden records from a C-created `ibdata1`.
+- `dict0load.rs`: the loader (`dict_load_table`, `_table_on_id`, `_columns`,
+  `_indexes`, `_fields`, `_foreigns`, `dict_get_first_table_name_in_db`). It
+  reads through the `SysTableReader` trait, which scans one index of a system
+  table by its first field. Where 1.0.6 asserts, the loader returns
+  `DB_CORRUPTION`.
+- `dict0sysmem.rs`: `MemSysTables`, an in-memory system table store for tests,
+  and `PageSysTableReader`, which walks the system table B-trees in a
+  tablespace image. The `c_oracle_dict_load` harness test uses the page reader
+  on a database created by the C library, with tables of every format and
+  several column types and indexes. Every loaded table must match
+  `ib_table_get_id`, `ib_table_schema_visit` and `ib_index_get_id`. The rows
+  that `dict0crea` would write for each table must equal the C rows, and every
+  system record must re-encode to the same bytes.
 - `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
   the interim `Dict` cache that the B-tree, page and record code still uses.
   The integration step moves those users to `DictIndex` and `DictSys` and then

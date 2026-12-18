@@ -30,6 +30,8 @@ pub enum DictErr {
     TableIsBeingUsed,
     /// `DB_TOO_BIG_RECORD`
     TooBigRecord,
+    /// `DB_CANNOT_ADD_CONSTRAINT`
+    CannotAddConstraint,
     /// `DB_CORRUPTION`
     Corruption,
     /// `DB_COL_APPEARS_TWICE_IN_INDEX`
@@ -61,6 +63,7 @@ impl DictErr {
             DictErr::MustGetMoreFileSpace => 32,
             DictErr::TableIsBeingUsed => 33,
             DictErr::TooBigRecord => 34,
+            DictErr::CannotAddConstraint => 38,
             DictErr::Corruption => 39,
             DictErr::ColAppearsTwiceInIndex => 40,
             DictErr::CannotDropConstraint => 41,
