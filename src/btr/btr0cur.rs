@@ -23,7 +23,11 @@ use crate::{
         DbErr::{Fail, TooBigRecord},
         PageId, PageNo,
     },
-    lock::lock0lock::LockSys,
+    lock::{
+        lock0lock::{LockStatus, LockSys},
+        lock0trx::TrxHandle,
+        lock0types::LockIndex,
+    },
     mtr::{
         mtr0mtr::Mtr,
         mtr0types::{FixMode, MemoSlot},
@@ -263,24 +267,35 @@ impl BTreeCursor {
         })
     }
 
+    /// Lock check of an insert (`btr_cur_ins_lock_and_undo`, lock part).
+    /// A `LockStatus::Waiting` result is `DB_LOCK_WAIT`: the caller
+    /// releases its latches and awaits it.
     pub fn ins_lock_and_undo(
         &self,
         flags: usize,
         dtuple: &DTuple,
         trx: Arc<Trx>,
         mtr: &mut Mtr,
-    ) -> Result<(), DbErr> {
+    ) -> Result<LockStatus, DbErr> {
         let rec = self.get_rec().unwrap();
-        let mut lock_sys = self.lock_sys.lock().unwrap();
+        let lock_sys = self.lock_sys.lock().unwrap().clone();
         let buf_block = self.buf_block.as_ref().unwrap();
-        lock_sys.rec_insert_check_and_lock(
-            flags,
-            rec,
-            buf_block.clone(),
-            self.index.clone(),
-            trx,
-            mtr,
-        )
+        let index = LockIndex {
+            table_id: self.index.get_table().get_id().0,
+            index_id: self.index.get_index_id().0,
+        };
+        let trx_id = trx.trx_get_id();
+        let trx: TrxHandle = trx;
+        let check = lock_sys.rec_insert_check_and_lock_block(
+            flags, &trx, buf_block, rec, index,
+        )?;
+        if check.status.is_granted() && !self.index.is_clustered() {
+            with_index_page_mut(buf_block, |p| {
+                p.page_update_max_trx_id(trx_id);
+                Ok(())
+            })?;
+        }
+        Ok(check.status)
     }
 
     pub fn page_reorganize(&self, mtr: &mut Mtr) -> bool {

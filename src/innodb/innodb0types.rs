@@ -160,6 +160,9 @@ pub enum DbErr {
     /// A lock request by a transaction resulted in a lock wait.
     /// The thread is suspended internally, and it is put on the lock wait queue.
     LockWait,
+    /// A lock wait lasted longer than `lock_wait_timeout`
+    /// (`DB_LOCK_WAIT_TIMEOUT`); the waiting request was removed.
+    LockWaitTimeout,
 }
 
 /// Defines the search modes used when positioning a cursor in the B-tree.
