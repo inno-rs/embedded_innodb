@@ -21,6 +21,7 @@ use crate::{
     },
     lock::lock0lock::LockSys,
     row::{
+        row0env::RowEnv,
         row0row::RowIdAlloc,
         row0types::{RowTable, col_dtype, data_field, null_field},
     },
@@ -126,6 +127,21 @@ impl Env {
                 ("c3", 0, &[("c3", 10)]),
             ],
         )
+    }
+}
+
+impl Env {
+    /// The row environment over these trees, with `tables` registered.
+    pub fn row_env(&self, tables: &[&Arc<RowTable>]) -> RowEnv<MemBtr> {
+        let env = RowEnv::new(
+            self.io.clone(),
+            self.sys.clone(),
+            self.row_ids.clone(),
+        );
+        for t in tables {
+            env.add_table((*t).clone());
+        }
+        env
     }
 }
 

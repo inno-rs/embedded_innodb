@@ -1,0 +1,525 @@
+//! Rollback of row operations (`row/row0undo.c`, `row/row0uins.c`,
+//! `row/row0umod.c`): [`RowUndoer`] implements the transaction system's
+//! [`RowUndo`].
+
+use crate::{
+    btr::{
+        btr0blob::RbCtx,
+        btr0cur::{
+            UpdateResult, btr_cur_del_mark_set_sec_rec,
+            btr_cur_optimistic_delete, btr_cur_optimistic_update,
+            btr_cur_pessimistic_delete, btr_cur_pessimistic_update,
+        },
+        btr0io::BtrIo,
+        btr0pcur::BtrPcur,
+        btr0types::{
+            BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_TREE,
+            BTR_NO_LOCKING_FLAG, BTR_NO_UNDO_LOG_FLAG,
+        },
+    },
+    data::data0types::DTuple,
+    innodb::innodb0types::DbErr,
+    row::{
+        row0env::RowEnv,
+        row0ext::{BtrExtern, RowExt},
+        row0row::{
+            row_build, row_build_index_entry, row_get_rec_roll_ptr,
+            row_search_index_entry,
+        },
+        row0types::{
+            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
+            tuple_of,
+        },
+        row0upd::{
+            Upd, row_upd_build_sec_rec_difference_binary,
+            row_upd_changes_ord_field_binary, row_upd_from_undo,
+            row_upd_replace,
+        },
+        row0vers::{pcur_user_rec, row_vers_old_has_index_entry},
+    },
+    trx::{
+        trx0rec::{
+            TRX_UNDO_DEL_MARK_REC, TRX_UNDO_UPD_DEL_REC,
+            TRX_UNDO_UPD_EXIST_REC, UPD_NODE_NO_ORD_CHANGE, UndoField,
+            trx_undo_rec_parse,
+        },
+        trx0roll::{RowUndo, UndoRecToApply},
+        trx0sys::TrxSys,
+        trx0trx::Trx,
+    },
+};
+
+/// The [`RowUndo`] of a [`RowEnv`].
+pub struct RowUndoer<IO: ?Sized> {
+    /// The environment.
+    pub env: RowEnv<IO>,
+}
+
+/// `trx_undo_rec_get_row_ref`: the clustered index reference stored in
+/// an undo record, typed with the clustered index field types.
+pub fn row_ref_from_undo(
+    table: &RowTable,
+    fields: &[UndoField<'_>],
+) -> DTuple {
+    let clust = table.clust();
+    tuple_of(
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let t = col_dtype(&table.dict.cols[clust.col_no(i)]);
+                match f.data {
+                    Some(d) => data_field(t, d),
+                    None => null_field(t),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The clustered index record the undo record is about, as
+/// `row_undo_search_clust_to_pcur` finds it.
+struct Found {
+    pcur: BtrPcur,
+    rec: RecCopy,
+    row: DTuple,
+    ext: Option<RowExt>,
+}
+
+/// `row_undo_search_clust_to_pcur`: the clustered index record with the
+/// reference `r` if its `DB_ROLL_PTR` is `roll_ptr` (else the
+/// modification was already undone, or never reached the record).
+fn search_clust<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    table: &RowTable,
+    r: &DTuple,
+    roll_ptr: u64,
+) -> Result<Option<Found>, DbErr> {
+    let clust = table.clust();
+    let mut pcur = BtrPcur::new(&clust.def);
+    let res = (|| {
+        if !row_search_index_entry(
+            io,
+            &clust.def,
+            r,
+            BTR_MODIFY_LEAF,
+            &mut pcur,
+        )? {
+            return Ok(None);
+        }
+        let rec = pcur_user_rec(io, clust, &pcur)?.ok_or(DbErr::Corruption)?;
+        if row_get_rec_roll_ptr(table, &rec)? != roll_ptr {
+            return Ok(None);
+        }
+        let (row, ext) = {
+            let mut x = BtrExtern { io: &mut *io, index: &clust.def };
+            row_build(table, &rec, Some(&mut x))?
+        };
+        pcur.store_position(io, &clust.def)?;
+        Ok(Some(Found { pcur: pcur.clone(), rec, row, ext }))
+    })();
+    io.commit();
+    res
+}
+
+/// `row_undo_ins_remove_sec`: removes the entry if found.
+fn remove_sec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &RowIndex,
+    entry: &DTuple,
+) -> Result<(), DbErr> {
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let mut pcur = BtrPcur::new(&index.def);
+        let r = (|| -> Result<bool, DbErr> {
+            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)?
+            {
+                return Ok(true);
+            }
+            if mode == BTR_MODIFY_LEAF {
+                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+            } else {
+                btr_cur_pessimistic_delete(
+                    io,
+                    false,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    RbCtx::Normal,
+                )?;
+                Ok(true)
+            }
+        })();
+        io.commit();
+        if r? {
+            return Ok(());
+        }
+    }
+    Err(DbErr::OutOfFileSpace)
+}
+
+/// Removes the clustered index record `pcur` was stored on.
+fn remove_clust<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    clust: &RowIndex,
+    pcur: &mut BtrPcur,
+    rb_ctx: RbCtx,
+    check: &mut dyn FnMut(&mut IO, &BtrPcur) -> Result<bool, DbErr>,
+) -> Result<(), DbErr> {
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let r = (|| -> Result<bool, DbErr> {
+            if !pcur.restore_position(io, &clust.def, mode)?
+                || !check(io, pcur)?
+            {
+                return Ok(true);
+            }
+            if mode == BTR_MODIFY_LEAF {
+                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &clust.def)
+            } else {
+                btr_cur_pessimistic_delete(
+                    io,
+                    false,
+                    &mut pcur.btr_cur,
+                    &clust.def,
+                    rb_ctx,
+                )?;
+                Ok(true)
+            }
+        })();
+        pcur.commit_specify_mtr(io);
+        if r? {
+            return Ok(());
+        }
+    }
+    Err(DbErr::OutOfFileSpace)
+}
+
+/// `row_undo_mod_del_mark_or_remove_sec`: delete-marks the entry if a
+/// version of the row that purge may not remove yet needs it, else
+/// removes it.
+fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    sys: &TrxSys,
+    table: &RowTable,
+    clust_rec: &RecCopy,
+    index: &RowIndex,
+    entry: &DTuple,
+) -> Result<(), DbErr> {
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let mut pcur = BtrPcur::new(&index.def);
+        let r = (|| -> Result<bool, DbErr> {
+            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)?
+            {
+                return Ok(true);
+            }
+            if row_vers_old_has_index_entry(
+                &mut *io, false, sys, table, clust_rec, index, entry,
+            )? {
+                btr_cur_del_mark_set_sec_rec(
+                    io,
+                    BTR_NO_LOCKING_FLAG,
+                    &pcur.btr_cur,
+                    &index.def,
+                    true,
+                    &mut None,
+                )?;
+                return Ok(true);
+            }
+            if mode == BTR_MODIFY_LEAF {
+                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+            } else {
+                btr_cur_pessimistic_delete(
+                    io,
+                    false,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    RbCtx::Normal,
+                )?;
+                Ok(true)
+            }
+        })();
+        io.commit();
+        if r? {
+            return Ok(());
+        }
+    }
+    Err(DbErr::OutOfFileSpace)
+}
+
+/// `row_undo_mod_del_unmark_sec_and_undo_update`: removes the delete mark
+/// of the entry and restores its fields if they changed but compared
+/// equal (`'abc'` -> `'aBc'`).
+fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &RowIndex,
+    entry: &DTuple,
+) -> Result<(), DbErr> {
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let mut pcur = BtrPcur::new(&index.def);
+        let r = (|| -> Result<bool, DbErr> {
+            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)?
+            {
+                // The reference logs the missing entry and goes on.
+                return Ok(true);
+            }
+            btr_cur_del_mark_set_sec_rec(
+                io,
+                BTR_NO_LOCKING_FLAG,
+                &pcur.btr_cur,
+                &index.def,
+                false,
+                &mut None,
+            )?;
+            let rec =
+                pcur_user_rec(io, index, &pcur)?.ok_or(DbErr::Corruption)?;
+            let upd = row_upd_build_sec_rec_difference_binary(entry, &rec);
+            if upd.fields.is_empty() {
+                return Ok(true);
+            }
+            let flags = BTR_KEEP_SYS_FLAG | BTR_NO_LOCKING_FLAG;
+            if mode == BTR_MODIFY_LEAF {
+                let r = btr_cur_optimistic_update(
+                    io,
+                    flags,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    &upd,
+                    0,
+                    &mut None,
+                )?;
+                Ok(r == UpdateResult::Success)
+            } else {
+                btr_cur_pessimistic_update(
+                    io,
+                    flags,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    &upd,
+                    0,
+                    &mut None,
+                    &mut None,
+                )?;
+                Ok(true)
+            }
+        })();
+        io.commit();
+        if r? {
+            return Ok(());
+        }
+    }
+    Err(DbErr::OutOfFileSpace)
+}
+
+/// `row_undo_mod_clust_low`: restores the old version of the clustered
+/// index record.
+fn undo_clust_update<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    clust: &RowIndex,
+    pcur: &mut BtrPcur,
+    upd: &Upd,
+    cmpl_info: usize,
+) -> Result<(), DbErr> {
+    let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let r = (|| -> Result<bool, DbErr> {
+            if !pcur.restore_position(io, &clust.def, mode)? {
+                return Err(DbErr::Corruption);
+            }
+            if mode == BTR_MODIFY_LEAF {
+                let r = btr_cur_optimistic_update(
+                    io,
+                    flags,
+                    &mut pcur.btr_cur,
+                    &clust.def,
+                    upd,
+                    cmpl_info,
+                    &mut None,
+                )?;
+                Ok(r == UpdateResult::Success)
+            } else {
+                let mut big = None;
+                btr_cur_pessimistic_update(
+                    io,
+                    flags,
+                    &mut pcur.btr_cur,
+                    &clust.def,
+                    upd,
+                    cmpl_info,
+                    &mut None,
+                    &mut big,
+                )?;
+                debug_assert!(big.is_none());
+                Ok(true)
+            }
+        })();
+        pcur.commit_specify_mtr(io);
+        if r? {
+            return Ok(());
+        }
+    }
+    Err(DbErr::OutOfFileSpace)
+}
+
+impl<IO: BtrIo + Send + ?Sized + 'static> RowUndoer<IO> {
+    /// `row_undo_ins`.
+    pub fn undo_insert_sync(
+        &self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        let Some(table) = self.env.table(rec.pars.table_id) else {
+            return Ok(());
+        };
+        let clust = table.clust();
+        let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
+        let r = row_ref_from_undo(&table, &undo.row_ref);
+        let mut io = self.env.io.lock();
+        let io = &mut *io;
+        let Some(mut found) =
+            search_clust(io, &table, &r, rec.roll_ptr.to_u64())?
+        else {
+            return Ok(());
+        };
+        for index in table.secondaries() {
+            // No entry: the clustered record lacks a BLOB (a crash
+            // during the insert); its secondary entries were never made.
+            if let Some(entry) =
+                row_build_index_entry(&found.row, found.ext.as_ref(), index)
+            {
+                remove_sec(io, index, &entry)?;
+            }
+        }
+        let rb = if trx.lock_inner().is_recovered {
+            RbCtx::Recovery
+        } else {
+            RbCtx::Normal
+        };
+        remove_clust(io, clust, &mut found.pcur, rb, &mut |_, _| Ok(true))
+    }
+
+    /// `row_undo_mod`.
+    pub fn undo_modify_sync(
+        &self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        let Some(table) = self.env.table(rec.pars.table_id) else {
+            return Ok(());
+        };
+        let clust = table.clust();
+        let sys = &self.env.sys;
+        let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
+        let upd = row_upd_from_undo(&table, &undo)?;
+        let r = row_ref_from_undo(&table, &undo.row_ref);
+        let mut io = self.env.io.lock();
+        let io = &mut *io;
+        let Some(mut found) =
+            search_clust(io, &table, &r, rec.roll_ptr.to_u64())?
+        else {
+            return Ok(());
+        };
+        let rec_type = rec.pars.rec_type;
+        let cmpl_info = rec.pars.cmpl_info;
+        let mut undo_row = found.row.clone();
+        let undo_ext = {
+            let mut x = BtrExtern { io: &mut *io, index: &clust.def };
+            row_upd_replace(&table, &mut undo_row, &upd, Some(&mut x))?
+        };
+        for index in table.secondaries() {
+            match rec_type {
+                TRX_UNDO_UPD_EXIST_REC => {
+                    if cmpl_info & UPD_NODE_NO_ORD_CHANGE != 0
+                        || !row_upd_changes_ord_field_binary(
+                            &table,
+                            Some(&found.row),
+                            index,
+                            &upd,
+                        )
+                    {
+                        continue;
+                    }
+                    let entry = row_build_index_entry(
+                        &found.row,
+                        found.ext.as_ref(),
+                        index,
+                    )
+                    .ok_or(DbErr::Corruption)?;
+                    del_mark_or_remove_sec(
+                        io, sys, &table, &found.rec, index, &entry,
+                    )?;
+                    let entry = row_build_index_entry(
+                        &undo_row,
+                        undo_ext.as_ref(),
+                        index,
+                    )
+                    .ok_or(DbErr::Corruption)?;
+                    del_unmark_sec_and_undo_update(io, index, &entry)?;
+                }
+                TRX_UNDO_DEL_MARK_REC => {
+                    let entry = row_build_index_entry(
+                        &found.row,
+                        found.ext.as_ref(),
+                        index,
+                    )
+                    .ok_or(DbErr::Corruption)?;
+                    del_unmark_sec_and_undo_update(io, index, &entry)?;
+                }
+                TRX_UNDO_UPD_DEL_REC => {
+                    if let Some(entry) = row_build_index_entry(
+                        &found.row,
+                        found.ext.as_ref(),
+                        index,
+                    ) {
+                        del_mark_or_remove_sec(
+                            io, sys, &table, &found.rec, index, &entry,
+                        )?;
+                    }
+                }
+                _ => return Err(DbErr::Corruption),
+            }
+        }
+        undo_clust_update(
+            io,
+            clust,
+            &mut found.pcur,
+            &upd,
+            cmpl_info as usize,
+        )?;
+        if rec_type == TRX_UNDO_UPD_DEL_REC {
+            // row_undo_mod_remove_clust_low: the insert by modify of a
+            // delete-marked record is rolled back by purging the record,
+            // once no read view needs the delete-marked version.
+            let preserve = match sys.state().purge_view.clone() {
+                Some(v) => !v.sees_trx_id(undo.trx_id),
+                None => true,
+            };
+            if !preserve {
+                let rb = if trx.lock_inner().is_recovered {
+                    RbCtx::RecoveryPurgeRec
+                } else {
+                    RbCtx::None
+                };
+                remove_clust(io, clust, &mut found.pcur, rb, &mut |_, _| {
+                    Ok(true)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<IO: BtrIo + Send + ?Sized + 'static> RowUndo for RowUndoer<IO> {
+    async fn undo_insert(
+        &mut self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.undo_insert_sync(trx, rec)
+    }
+
+    async fn undo_modify(
+        &mut self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.undo_modify_sync(trx, rec)
+    }
+}
