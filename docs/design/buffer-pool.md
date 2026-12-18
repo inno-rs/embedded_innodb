@@ -1059,3 +1059,40 @@ normative and is reflected in the body text above.
 | Q12 | `'static` guards only via `get_owned` (one `Arc` refcount per access), with borrowed `'p` guards on the hot path? | **Accepted.** | `Page<PageReadGuard>` can still own its guard, and the hot path avoids a shared refcount cache line. |
 | Q13 | Slot-based `mtr.page_mut(slot)` rather than `mtr.page_mut(&mut guard)`? | **Accepted, with `mtr.adopt(guard)`.** | A dirty page can never be unlatched without an LSN. |
 | Q14 | May unlogged raw setters stay in use until the logged-write PR? | **Accepted**: crate-private and marked `// INTERIM(P4)`, denied after P5. | Redo does not exist yet, and P1 must not block on `MtrPage`. |
+
+---
+
+## 10. Implementation status and notes
+
+| Phase | Status | Where |
+|---|---|---|
+| P2 shared core | merged (#190) | `src/buf/pool/{word,park,guard,core,meta,api,runtime,sync}.rs` |
+| P3 `HashPool` + P4 flush/doublewrite subset | merged (P3 PR) | `src/buf/pool/{hash,lru,flush,dblwr,wal,dispatch}.rs` |
+
+Deviations from the text above, all compatible with the on-disk format:
+
+- **Flush list** is an ordered set of `(oldest_modification, desc)` under the L4 mutex instead
+  of the intrusive list of 3.4. It is sorted by construction, so it stays correct while the
+  interim `LsnSource` hands out LSNs without a log mutex (mtr commits are not serialized yet).
+  `note_modification` and write completion both run under L4, which is what makes the
+  re-dirty check of D19 race-free.
+- **`note_modification` takes `&mut PageWriteGuard`**: it writes `FIL_PAGE_LSN` into the frame
+  and clears the guard's dirty flag. A debug assertion fires when an X guard that was written
+  through `as_mut` is dropped without an LSN.
+- **WAL force happens after the staging copy** (and after the S latch is released), using the
+  copied `newest_modification` values, so no latch is held across the `flush_up_to` await.
+- **Doublewrite block reservation** is held until the batch's home writes are fsynced, not only
+  across the doublewrite write; otherwise a second batch could overwrite the copy of a page whose
+  home write is still in flight. Block locations come from the trx-sys header
+  (`DoubleWrite::from_trx_sys`, magic required) or are given explicitly (`PoolDeps::doublewrite`);
+  creating the area still waits for fsp (L4 of the roadmap).
+- **`create`** zeroes the frame before writing the FIL fields, also for a resident page. 1.0.6
+  leaves stale bytes of the frame's previous page in place; the fields it does write are the same.
+- **WAL hook**: `WalFlush` has two implementations: the interim `NoRedo` over `LsnSource` (the
+  default in `PoolDeps::new`), and `RedoWal`, which wraps the redo log's `Log::flush_up_to` /
+  `flushed_to_disk_lsn` (src/log, #188). Switching is a `PoolDeps::wal` change.
+- **Miri** is not run yet: the crate-wide `#[ctor]` in `src/ut/ut0dbg.rs` trips Miri's ABI check
+  before any test starts; `cfg_attr(not(miri), ctor)` there unblocks it.
+- **Deferred to P4/P5**: `Mtr<'p>` memo owning guards and `MtrPage` logged writes, `get_with_hint`,
+  vectored read-ahead, per-core sharded counters, the `ib_status` wiring of `BufPoolStats` (P6),
+  C-oracle verification of pages flushed by the new pool.
