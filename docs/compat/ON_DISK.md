@@ -56,7 +56,7 @@ Values marked *(derived)* are computed from the cited constants. They are not li
 | -8 | 4 | trailer[0..4] | old-formula checksum (`FIL_PAGE_END_LSN_OLD_CHKSUM=8`) | `:123` |
 | -4 | 4 | trailer[4..8] | low 4 bytes of `FIL_PAGE_LSN` | `buf/buf0flu.c:725` |
 
-`buf_page_create` initializes PREV and NEXT to `0xFFFFFFFF` and TYPE to `ALLOCATED`, and zeroes FLUSH_LSN (`buf/buf0buf.c:3227-3238`). `fsp_init_file_page_low` zeroes the page, then writes OFFSET and SPACE_ID and zeroes LSN and the trailer (`fsp/fsp0fsp.c:874-884`).
+`buf_page_create` initializes PREV and NEXT to `0xFFFFFFFF` and TYPE to `ALLOCATED`, and zeroes FLUSH_LSN (`buf/buf0buf.c:3227-3238`). `fsp_init_file_page_low` writes OFFSET and SPACE_ID and zeroes LSN and the trailer (`fsp/fsp0fsp.c:874-884`); it does **not** clear the rest of the frame (`UNIV_MEM_INVALID` only marks it for Valgrind), so the body keeps whatever the buffer frame held. In a fresh database that is zeros; the Rust `MemSpaces` behaves the same (zero frames, a re-created page keeps its contents).
 
 **Page types** (`include/fil0fil.h:131-144`): `ALLOCATED=0`, `UNDO_LOG=2`, `INODE=3`, `IBUF_FREE_LIST=4`, `IBUF_BITMAP=5`, `TYPE_SYS=6`, `TYPE_TRX_SYS=7`, `TYPE_FSP_HDR=8`, `TYPE_XDES=9`, `TYPE_BLOB=10`, `TYPE_ZBLOB=11`, `TYPE_ZBLOB2=12`, `INDEX=17855 (0x45BF)`.
 
@@ -620,9 +620,9 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 | 17 | `log/log0log.rs:834-890` | **Fixed** (`log/log0group.rs` `Checkpoint`). Was: Checkpoint is incomplete: `OFFSET` written as 0; checksum is xxh3 and covers the wrong field; no `CHECKSUM_2`, `FSP_FREE_LIMIT` or `FSP_MAGIC_N`; it fills `log_group.checkpoint_buf` but writes `self.group.checkpoint_buf`. | Section 6 (`log/log0log.c:1764-1860`) |
 | 18 | `log/log0log.rs:146` | **Fixed** (`LogGroupGeometry`). Was: `group_calc_size_offset` is `offset - (1 + offset/file_size)`, missing the `* LOG_FILE_HDR_SIZE` factor. `:175` passes `group.lsn` where `group.lsn_offset` is required. | `log/log0log.c:521-530,555-600` |
 | 19 | `log/` and `srv/srv0srv.rs:56` | No log file header (GROUP_ID, START_LSN, `"    "`) is ever written. Only `ib_logfile0` exists. | `log/log0log.c:1160-1215` |
-| 20 | `fsp/fsp0fsp.rs:1406-1417` | `FSP_SEG_ID` is written as 4 bytes of 0. | 8-byte dulint = 1 (`fsp/fsp0fsp.c:1010`) |
-| 21 | `fsp/fsp0fsp.rs:1378` | Header init forces flags 0. It never sets `FIL_PAGE_TYPE = FSP_HDR`; that is still to be verified at call sites. | `fsp/fsp0fsp.c:990-1002` |
-| 22 | `fsp/fsp0fsp.rs:386-421` | `fill_free_list` marks pages 0-3 used, leaves the extent in `FSP_FREE` and never updates `FSP_FREE_LIMIT`. It also never creates XDES/ibuf-bitmap pages at multiples of 16384, never adds 2 to `FRAG_N_USED`, and always passes `init_space=true` (including space 0). | Pages 0 and 1 used, state `FREE_FRAG`, list `FSP_FREE_FRAG`, `FRAG_N_USED += 2`, ibuf bitmap at page 1 (`fsp/fsp0fsp.c:1391-1480`) |
+| 20 | ~~`fsp/fsp0fsp.rs:1406-1417`~~ **fixed** | `FSP_SEG_ID` is written as 4 bytes of 0. | 8-byte dulint = 1 (`fsp/fsp0fsp.c:1010`) |
+| 21 | ~~`fsp/fsp0fsp.rs:1378`~~ **fixed** | Header init forces flags 0. It never sets `FIL_PAGE_TYPE = FSP_HDR`; that is still to be verified at call sites. | `fsp/fsp0fsp.c:990-1002` |
+| 22 | ~~`fsp/fsp0fsp.rs:386-421`~~ **fixed** | `fill_free_list` marks pages 0-3 used, leaves the extent in `FSP_FREE` and never updates `FSP_FREE_LIMIT`. It also never creates XDES/ibuf-bitmap pages at multiples of 16384, never adds 2 to `FRAG_N_USED`, and always passes `init_space=true` (including space 0). | Pages 0 and 1 used, state `FREE_FRAG`, list `FSP_FREE_FRAG`, `FRAG_N_USED += 2`, ibuf bitmap at page 1 (`fsp/fsp0fsp.c:1391-1480`) |
 | 23 | `page/page0page.rs:142-146` | `PAGE_LEFT..PAGE_NO_DIRECTION` = 0..4. | 1..5 (`include/page0page.h:132-136`) |
 | 24 | `page/page0page.rs:864,888` | Infimum and supremum data are `"infimumr"` / `"supremumr"`. | `"infimum\0"` / `"supremum\0"` (redundant) or `"supremum"` (compact) |
 | 25 | `page/page0page.rs:909` | `PAGE_LAST_INSERT` is initialized to `0xFFFF`. | 0 (`page/page0page.c:451`) |
@@ -644,6 +644,16 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 | 36 | `innodb/innodb0types.rs:18` | `UNIV_SQL_NULL = usize::MAX`. Anything that serializes it (undo, redo) must use `0xFFFFFFFF`. | `include/univ.i:345` |
 | 37 | `buf/buf0types.rs:27` | `BUF_NO_CHECKSUM_MAGIC` is `usize`. Writing it with `to_*_bytes` produces 8 bytes. | u32 `0xDEADBEEF` |
 | 38 | API, `tests/test0utils.rs:350` | There is no `ib_col_set_value` equivalent. Integer columns must be BE with the 1.0.6 sign-bit rule from section 5. Test helpers write unsigned values LE. | `include/mach0data.ic:821-838` |
+
+### Fixed by the fsp rewrite (`src/fsp`, `src/fut`)
+
+Rows 20-22 above, plus these, each covered by a golden-byte or behaviour test in `fsp/fsp0fsp_tests.rs` / `fut/fut0lst_test.rs`:
+
+- The extent descriptor list node was read and written at descriptor offset 0 (over `XDES_ID`); it is at `XDES_FLST_NODE = 8`.
+- The segment fragment array was at inode offset 50 (over `FSEG_MAGIC_N`); it is at `FSEG_FRAG_ARR = 64`.
+- List persistence wrote the base node twice and `alloc_free_extent` passed the neighbours of the removed node swapped to the list removal.
+- A new inode page never got its FIL page number, space id or `INODE` page type.
+- The space header was not given page type `FSP_HDR`; ibuf bitmap pages were never created; extents were never moved between `FREE`, `FREE_FRAG` and `FULL_FRAG`; segment allocation was a page counter.
 
 ### Matches the reference (verified)
 
