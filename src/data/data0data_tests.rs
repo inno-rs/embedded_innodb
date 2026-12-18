@@ -4,7 +4,6 @@ mod tests {
 
     use crate::{
         data::data0types::DTuple,
-        page::page0page::PageDebug,
         rem::rem0cmp::cmp_dtuple_rec,
         tests::test0utils::{FieldType, create_dtuples, create_records},
     };
@@ -156,8 +155,14 @@ mod tests {
         let owning_page =
             create_records(1, vec![FieldType::Int(Some(i32::MIN))]);
 
-        for record in owning_page.page.page_get_user_records() {
-            assert_eq!(cmp_dtuple_rec(&smallest, record), Ordering::Less);
-        }
+        owning_page.with_page(|p| {
+            for off in p.page_get_user_records()? {
+                assert_eq!(
+                    cmp_dtuple_rec(&smallest, &p.rec(off)?),
+                    Ordering::Less
+                );
+            }
+            Ok(())
+        });
     }
 }

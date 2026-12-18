@@ -1,76 +1,41 @@
 #[cfg(test)]
 mod tests {
-    use std::{
-        alloc::{Layout, alloc_zeroed},
-        ops::Deref,
-        sync::{Arc, RwLock},
-    };
+    use std::sync::Arc;
 
     use rstest::{fixture, rstest};
     use tracing::info;
 
     use crate::{
-        buf::buf0types::{BufBlock, BufPage, Frame},
         dict::dict0types::Index,
-        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+        innodb::innodb0types::PageId,
         mtr::mtr0mtr::Mtr,
         page::{
             page0cur::PageCur,
-            page0page::{Page, PageDebug},
+            page0page::{PAGE_INFIMUM, PAGE_SUPREMUM},
         },
-        rem::rem0rec::{OrphanRecord, Record},
+        rem::rem0rec::OrphanRecord,
         tests::test0utils::{
-            FieldType, FieldType::Int, create_dtuples,
-            create_dtuples_from_input_data_chunk, create_records,
+            FieldType, FieldType::Int, OwningPage, create_dtuples,
+            create_dtuples_from_input_data_chunk, create_raw_page,
+            create_records,
         },
     };
 
-    fn get_raw_block() -> Frame {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { alloc_zeroed(layout) }
-    }
-
-    fn free_raw_block(frame: Frame) {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(frame, layout) }
-    }
-
     struct PageCurFixture {
-        ptr: *mut u8,
+        page: OwningPage,
         page_cur: PageCur,
-        page: Page,
     }
 
     impl PageCurFixture {
-        // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
-        // Send/Sync; revisit when the buf layer is rewritten.
-        #[allow(clippy::arc_with_non_send_sync)]
         fn new() -> PageCurFixture {
-            let frame = get_raw_block();
-            let buf_page = BufPage::dummy();
-            let buf_block = Arc::new(RwLock::new(
-                unsafe { BufBlock::new(buf_page, frame) }, /* SAFETY: test frame allocated above, freed after the block */
-            ));
-            let index = Index::new(PageId::dummy());
-            let page = Page::page_create(
-                &index,
-                buf_block.write().unwrap().deref(),
-                None,
-            );
-            let infimum_rec = page.page_get_infimum_rec();
-            PageCurFixture {
-                ptr: frame,
-                page_cur: PageCur::new(Some(infimum_rec), buf_block),
-                page,
-            }
+            let page = create_raw_page();
+            let page_cur =
+                PageCur::new(Some(PAGE_INFIMUM), page.buf_block.clone());
+            PageCurFixture { page, page_cur }
         }
-    }
 
-    impl Drop for PageCurFixture {
-        fn drop(&mut self) {
-            free_raw_block(self.ptr);
+        fn n_recs(&self) -> usize {
+            self.page.with_page(|p| Ok(p.page_n_get_recs()))
         }
     }
 
@@ -81,10 +46,8 @@ mod tests {
 
     #[rstest]
     fn test_page_cur_get_rec(page_cur_fixture: PageCurFixture) {
-        assert_eq!(
-            page_cur_fixture.page_cur.page_cur_get_rec(),
-            page_cur_fixture.page.page_get_infimum_rec()
-        )
+        assert_eq!(page_cur_fixture.page_cur.page_cur_get_rec(), PAGE_INFIMUM);
+        assert!(page_cur_fixture.page_cur.page_cur_is_before_first());
     }
 
     #[rstest]
@@ -95,80 +58,77 @@ mod tests {
             vec![FieldType::String(Some("Hello World 89".to_string()))],
         );
         let dtuple = dtuples.first().unwrap();
-        let n_fields = dtuple.n_fields;
-
-        let mut orphan_record =
-            OrphanRecord::new(vec![0; UNIV_PAGE_SIZE], n_fields);
-
-        let rec: Record = orphan_record.get_record();
 
         let index = Index::new(PageId::dummy());
-        rec.rec_convert_dtuple_to_rec(&index, dtuple, 0);
+        let orphan = OrphanRecord::from_dtuple(&index, dtuple, 0).unwrap();
+        let rec = orphan.record().unwrap();
 
-        assert_eq!(page_cur_fixture.page.page_n_get_recs(), 0);
-        let new_rec =
-            page_cur_fixture.page_cur.page_cur_insert_rec_low(rec, &mut mtr);
+        assert_eq!(page_cur_fixture.n_recs(), 0);
+        let new_rec = page_cur_fixture
+            .page_cur
+            .page_cur_insert_rec_low(&rec, &mut mtr)
+            .unwrap();
 
-        assert_eq!(page_cur_fixture.page.page_n_get_recs(), 1);
-        assert!(new_rec.is_some());
-
-        let rec = new_rec.unwrap();
-
-        assert_eq!(rec.rec_get_n_fields(), 1);
+        assert_eq!(page_cur_fixture.n_recs(), 1);
+        let off = new_rec.expect("the record fits");
+        let n_fields = page_cur_fixture
+            .page
+            .with_page(|p| Ok(p.rec(off)?.rec_get_n_fields()));
+        assert_eq!(n_fields, 1);
     }
 
     #[rstest]
     fn test_page_cur_insert_multiple(mut page_cur_fixture: PageCurFixture) {
         let mut mtr = Mtr::new();
-        let index = Index::new(PageId::dummy());
 
-        let owing_page = create_records(
+        let src = create_records(
             10,
             vec![FieldType::String(Some("Hello World 9".to_string()))],
         );
 
-        assert_eq!(page_cur_fixture.page.page_n_get_recs(), 0);
+        assert_eq!(page_cur_fixture.n_recs(), 0);
 
-        let mut n_recs = 0;
-        for rec in owing_page.page.page_get_user_records() {
-            n_recs += 1;
+        for n in 0..10 {
+            let rec = src.user_record(n);
             let new_rec = page_cur_fixture
                 .page_cur
-                .page_cur_insert_rec_low(rec, &mut mtr);
+                .page_cur_insert_rec_low(&rec, &mut mtr)
+                .unwrap();
             assert!(new_rec.is_some());
-            assert_eq!(page_cur_fixture.page.page_n_get_recs(), n_recs);
+            assert_eq!(page_cur_fixture.n_recs(), n + 1);
 
-            page_cur_fixture.page_cur.page_cur_move_to_next();
+            page_cur_fixture.page_cur.page_cur_move_to_next().unwrap();
 
-            let new_rec = new_rec.unwrap();
-            assert_eq!(new_rec.rec_get_n_fields(), 1);
-            info!("rec={}", new_rec);
+            let off = new_rec.unwrap();
+            page_cur_fixture.page.with_page(|p| {
+                let r = p.rec(off)?;
+                assert_eq!(r.rec_get_n_fields(), 1);
+                info!("rec={}", r);
+                Ok(())
+            });
         }
     }
 
     #[test]
     fn test_page_cur_delete_rec_single() {
         let mut mtr = Mtr::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
 
         let owning_page = create_records(
             1,
             vec![FieldType::String(Some("Hello World 9".to_string()))],
         );
-        let page = owning_page.page;
 
-        assert_eq!(page.page_get_n_recs(), 1);
-        assert_eq!(page.page_get_user_records().len(), 1);
+        assert_eq!(owning_page.with_page(|p| Ok(p.page_get_n_recs())), 1);
+        let recs = owning_page.user_records();
+        assert_eq!(recs.len(), 1);
 
-        let mut page_cur = PageCur::new(
-            Some(page.page_get_user_records()[0]),
-            owning_page.buf_block.clone(),
-        );
+        let mut page_cur =
+            PageCur::new(Some(recs[0]), owning_page.buf_block.clone());
 
-        page_cur.page_cur_delete_rec(Some(&mut mtr));
+        page_cur.page_cur_delete_rec(Some(&mut mtr)).unwrap();
 
-        assert_eq!(page.page_get_n_recs(), 0);
-        assert_eq!(page.page_get_user_records().len(), 0);
+        assert_eq!(owning_page.with_page(|p| Ok(p.page_get_n_recs())), 0);
+        assert_eq!(owning_page.user_records().len(), 0);
     }
 
     #[test]
@@ -176,10 +136,8 @@ mod tests {
         let mut mtr = Mtr::new();
         let index = Arc::new(Index::new(PageId::dummy()));
         let owning_page = create_records(0, vec![]);
-        let page = owning_page.page;
         let mut page_cur = PageCur::new(None, owning_page.buf_block.clone());
 
-        let page = owning_page.page;
         let limit = 700;
 
         for i in 0..limit {
@@ -187,24 +145,21 @@ mod tests {
                 FieldType::String(Some(format!("hello world {i}"))),
             ]]);
 
-            page_cur.page_cur_tuple_insert(
-                &dtuples[0],
-                index.deref(),
-                0,
-                &mut mtr,
-            );
+            page_cur
+                .page_cur_tuple_insert(&dtuples[0], &index, 0, &mut mtr)
+                .unwrap();
         }
 
-        assert_eq!(page.page_get_n_recs(), limit);
-        assert_eq!(page.page_get_user_records().len(), limit);
+        assert_eq!(owning_page.with_page(|p| Ok(p.page_get_n_recs())), limit);
+        assert_eq!(owning_page.user_records().len(), limit);
 
-        for rec in owning_page.page.page_get_user_records() {
+        for rec in owning_page.user_records() {
             page_cur.page_cur_position(rec);
-            page_cur.page_cur_delete_rec(Some(&mut mtr));
+            page_cur.page_cur_delete_rec(Some(&mut mtr)).unwrap();
         }
 
-        assert_eq!(page.page_get_n_recs(), 0);
-        assert_eq!(page.page_get_user_records().len(), 0);
+        assert_eq!(owning_page.with_page(|p| Ok(p.page_get_n_recs())), 0);
+        assert_eq!(owning_page.user_records().len(), 0);
     }
 
     #[test]
@@ -213,7 +168,6 @@ mod tests {
         let mut mtr = Mtr::new();
         let index = Arc::new(Index::new(PageId::dummy()));
         let owning_page = create_records(0, vec![]);
-        let page = owning_page.page;
         let mut page_cur = PageCur::new(None, owning_page.buf_block.clone());
 
         for i in 0..limit {
@@ -225,59 +179,65 @@ mod tests {
             ]]);
 
             page_cur.page_cur_set_before_first();
-            page_cur.page_cur_tuple_insert(
-                &dtuples[0],
-                index.deref(),
-                0,
-                &mut mtr,
-            );
+            page_cur
+                .page_cur_tuple_insert(&dtuples[0], &index, 0, &mut mtr)
+                .unwrap();
         }
 
         page_cur.page_cur_set_before_first();
-        page_cur.page_cur_move_to_next();
+        page_cur.page_cur_move_to_next().unwrap();
 
         for i in 0..limit {
-            page_cur.page_cur_delete_rec(Some(&mut mtr));
+            page_cur.page_cur_delete_rec(Some(&mut mtr)).unwrap();
 
-            let row_data = page_cur
-                .page_cur_get_rec()
-                .rec_get_data(0)
-                .unwrap()
-                .data_or_panic();
+            let off = page_cur.page_cur_get_rec();
             if i < limit - 1 {
+                let row_data = owning_page.with_page(|p| {
+                    Ok(p.rec(off)?.rec_get_data(0).unwrap().data_or_panic())
+                });
                 assert_eq!(row_data, format!("hello world {:05}", i + 2))
             } else {
-                // last data should be supremum
-                assert_eq!(row_data, "supremumr")
+                // The cursor ends on the supremum.
+                assert_eq!(off, PAGE_SUPREMUM);
             }
         }
 
-        assert_eq!(page.page_get_n_recs(), 0);
+        assert_eq!(owning_page.with_page(|p| Ok(p.page_get_n_recs())), 0);
     }
 
     #[test]
     fn test_page_cur_is_before_first() {
-        let index = Arc::new(Index::new(PageId::dummy()));
         let owning_page = create_records(20, vec![Int(Some(45))]);
         let mut page_cur = PageCur::new(None, owning_page.buf_block.clone());
 
         page_cur.page_cur_set_before_first();
 
-        assert!(
-            owning_page.page.page_rec_is_infimum(page_cur.page_cur_get_rec())
-        );
+        assert_eq!(page_cur.page_cur_get_rec(), PAGE_INFIMUM);
+        assert!(page_cur.page_cur_is_before_first());
     }
 
     #[test]
     fn test_page_cur_is_after_last() {
-        let index = Arc::new(Index::new(PageId::dummy()));
         let owning_page = create_records(20, vec![Int(Some(45))]);
         let mut page_cur = PageCur::new(None, owning_page.buf_block.clone());
 
         page_cur.page_cur_set_after_last();
 
-        assert!(
-            owning_page.page.page_rec_is_supremum(page_cur.page_cur_get_rec())
-        );
+        assert_eq!(page_cur.page_cur_get_rec(), PAGE_SUPREMUM);
+        assert!(page_cur.page_cur_is_after_last());
+    }
+
+    #[test]
+    fn test_page_cur_move_prev_from_infimum_fails() {
+        let owning_page = create_records(2, vec![Int(Some(1))]);
+        let mut page_cur = PageCur::new(None, owning_page.buf_block.clone());
+
+        page_cur.page_cur_set_before_first();
+        assert!(page_cur.page_cur_move_to_prev().is_err());
+        assert_eq!(page_cur.page_cur_get_rec(), PAGE_INFIMUM);
+
+        page_cur.page_cur_move_to_next().unwrap();
+        page_cur.page_cur_move_to_prev().unwrap();
+        assert_eq!(page_cur.page_cur_get_rec(), PAGE_INFIMUM);
     }
 }

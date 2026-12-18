@@ -297,11 +297,8 @@ pub(super) mod tests {
 
         // 4) Initialize the page in the pool (this sets in_file & hashes it).
         {
-            buf_pool.page_init(
-                owning_page.page.page_get_space_id(),
-                page_no,
-                block.clone(),
-            );
+            let page_space_id = block.read().unwrap().page().space_id();
+            buf_pool.page_init(page_space_id, page_no, block.clone());
         }
 
         // 5) Add it to LRU as the “young” end.
@@ -356,23 +353,16 @@ pub(super) mod tests {
 
         // 11) Finally, verify that the two header fields were overwritten with 0xFF:
         {
-            let page = {
-                // assuming your BufBlock exposes the frame as &_[u8]_
-                let guard = block.read().unwrap();
-                guard.get_page()
-            };
+            let guard = block.read().unwrap();
+            let page = guard.page();
 
             // Check that exactly those 4 bytes at each offset are 0xFF
             assert_eq!(
-                page.page_get_space_id(),
+                page.space_id(),
                 0xFF,
                 "space_id field must be scrubbed"
             );
-            assert_eq!(
-                page.page_get_fil_offset(),
-                0xFF,
-                "page_no field must be scrubbed"
-            );
+            assert_eq!(page.page_no(), 0xFF, "page_no field must be scrubbed");
         }
     }
 
@@ -490,25 +480,24 @@ pub(super) mod tests {
         // 4) check that we wrote the on-disk header exactly as in InnoDB:
         {
             let guard = block.read().unwrap();
-            let page = guard.get_page();
-            let frame = page.to_page_frame();
+            let frame = guard.bytes();
             // prev & next both 0xFFFF_FFFF
             let prev = u32::from_be_bytes(
-                frame.0[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].try_into().unwrap(),
+                frame[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].try_into().unwrap(),
             );
             let next = u32::from_be_bytes(
-                frame.0[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].try_into().unwrap(),
+                frame[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].try_into().unwrap(),
             );
             assert_eq!(prev, 0xFFFF_FFFF);
             assert_eq!(next, 0xFFFF_FFFF);
             // type == Allocated
             let ftype = u16::from_be_bytes(
-                frame.0[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2].try_into().unwrap(),
+                frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2].try_into().unwrap(),
             );
             assert_eq!(ftype, FilPageType::Allocated as u16);
             // flush_lsn == 0
             let flush_lsn = u64::from_be_bytes(
-                frame.0[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
+                frame[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
                     .try_into()
                     .unwrap(),
             );

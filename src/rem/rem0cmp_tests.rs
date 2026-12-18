@@ -9,7 +9,6 @@ mod tests {
     use crate::{
         dict::dict0types::Index,
         innodb::innodb0types::PageId,
-        page::page0page::PageDebug,
         rem::rem0cmp::{cmp_dtuple_rec_with_match, cmp_rec_rec},
         tests::test0utils::{
             FieldType, create_dtuples, create_new_fields, create_records,
@@ -61,13 +60,11 @@ mod tests {
         info!("case: 1={}, 2={}", str1, str2);
         let owning_page_1 =
             create_records(1, vec![FieldType::String(Some(str1.to_string()))]);
-        let user_records_1 = owning_page_1.page.page_get_user_records();
-        let rec1 = user_records_1[0];
+        let rec1 = owning_page_1.first_user_record();
 
         let owning_page_2 =
             create_records(1, vec![FieldType::String(Some(str2.to_string()))]);
-        let user_records_2 = owning_page_2.page.page_get_user_records();
-        let rec2 = user_records_2[0];
+        let rec2 = owning_page_2.first_user_record();
 
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let fields = create_new_fields(1);
@@ -75,7 +72,7 @@ mod tests {
             index.add_field(field);
         }
 
-        let result = cmp_rec_rec(rec1, rec2, &index);
+        let result = cmp_rec_rec(&rec1, &rec2, &index);
 
         assert_eq!(result, out);
     }
@@ -113,12 +110,10 @@ mod tests {
         #[case] out: Ordering,
     ) {
         let owning_page_1 = create_records(1, fields1);
-        let user_records_1 = owning_page_1.page.page_get_user_records();
-        let rec1 = user_records_1[0];
+        let rec1 = owning_page_1.first_user_record();
 
         let owning_page_2 = create_records(1, fields2);
-        let user_records_2 = owning_page_2.page.page_get_user_records();
-        let rec2 = user_records_2[0];
+        let rec2 = owning_page_2.first_user_record();
 
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let fields = create_new_fields(8);
@@ -129,7 +124,7 @@ mod tests {
         debug!("rec1={}", rec1);
         debug!("rec2={}", rec2);
 
-        let result = cmp_rec_rec(rec1, rec2, &index);
+        let result = cmp_rec_rec(&rec1, &rec2, &index);
 
         assert_eq!(result, out);
     }
@@ -157,12 +152,10 @@ mod tests {
         #[case] out: Ordering,
     ) {
         let owning_page_1 = create_records(1, fields1);
-        let user_records_1 = owning_page_1.page.page_get_user_records();
-        let rec1 = user_records_1[0];
+        let rec1 = owning_page_1.first_user_record();
 
         let owning_page_2 = create_records(1, fields2);
-        let user_records_2 = owning_page_2.page.page_get_user_records();
-        let rec2 = user_records_2[0];
+        let rec2 = owning_page_2.first_user_record();
 
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let fields = create_new_fields(8);
@@ -170,7 +163,7 @@ mod tests {
             index.add_field(field);
         }
 
-        let result = cmp_rec_rec(rec1, rec2, &index);
+        let result = cmp_rec_rec(&rec1, &rec2, &index);
 
         assert_eq!(result, out);
     }
@@ -206,8 +199,7 @@ mod tests {
         let dtuple = &dtuples[0];
 
         let owning_page = create_records(1, fields2);
-        let user_records = owning_page.page.page_get_user_records();
-        let rec2 = user_records[0];
+        let rec2 = owning_page.first_user_record();
 
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let fields = create_new_fields(8);
@@ -219,7 +211,7 @@ mod tests {
         let mut matched_bytes = 0;
         let result = cmp_dtuple_rec_with_match(
             dtuple,
-            rec2,
+            &rec2,
             &mut matched_fields,
             &mut matched_bytes,
         );
@@ -264,8 +256,7 @@ mod tests {
         let dtuple = &dtuples[0];
 
         let owning_page = create_records(1, fields2);
-        let user_records = owning_page.page.page_get_user_records();
-        let rec2 = user_records[0];
+        let rec2 = owning_page.first_user_record();
 
         let index = Index::new(PageId { space_id: 0, page_no: 0 });
         let fields = create_new_fields(8);
@@ -277,7 +268,7 @@ mod tests {
         let mut matched_bytes = 0;
         let result = cmp_dtuple_rec_with_match(
             dtuple,
-            rec2,
+            &rec2,
             &mut matched_fields,
             &mut matched_bytes,
         );
@@ -383,8 +374,7 @@ mod tests {
             let dtuple = &dtuples[0];
 
             let owning_page = create_records(1, comp_input.right.to_vec());
-            let user_records = owning_page.page.page_get_user_records();
-            let rec2 = user_records[0];
+            let rec2 = owning_page.first_user_record();
 
             let index = Index::new(PageId { space_id: 0, page_no: 0 });
             let fields = create_new_fields(8);
@@ -396,7 +386,7 @@ mod tests {
             let mut matched_bytes = 0;
             let result = cmp_dtuple_rec_with_match(
                 dtuple,
-                rec2,
+                &rec2,
                 &mut matched_fields,
                 &mut matched_bytes,
             );
@@ -507,8 +497,7 @@ mod tests {
             let dtuple = &dtuples[0];
 
             let owning_page = create_records(1, comp_input.right.to_vec());
-            let user_records = owning_page.page.page_get_user_records();
-            let rec2 = user_records[0];
+            let rec2 = owning_page.first_user_record();
 
             let index = Index::new(PageId { space_id: 0, page_no: 0 });
             let fields = create_new_fields(8);
@@ -520,7 +509,7 @@ mod tests {
             let mut matched_bytes = 0;
             let result = cmp_dtuple_rec_with_match(
                 dtuple,
-                rec2,
+                &rec2,
                 &mut matched_fields,
                 &mut matched_bytes,
             );

@@ -71,8 +71,8 @@ fn cmp_whole_field(
 /// * `Ordering::Greater` if the first record is greater than the second record.
 /// * `Ordering::Equal` if the records are equal.
 pub fn cmp_rec_rec_with_match(
-    rec_1: Record,
-    rec_2: Record,
+    rec_1: &Record<impl AsRef<[u8]>>,
+    rec_2: &Record<impl AsRef<[u8]>>,
     index: &Index,
     matched_fields: usize,
     matched_bytes: usize,
@@ -132,16 +132,16 @@ pub fn cmp_rec_rec_with_match(
         }
 
         let rec1_data =
-            some_or_panic!(rec_1.rec_get_data(cur_field)).data_or_panic();
+            some_or_panic!(rec_1.rec_get_nth_field_bytes(cur_field));
         let rec2_data =
-            some_or_panic!(rec_2.rec_get_data(cur_field)).data_or_panic();
+            some_or_panic!(rec_2.rec_get_nth_field_bytes(cur_field));
 
         if m_type == DATA_FLOAT as u16 {
             let ret = cmp_whole_field(
                 m_type as usize,
                 pr_type,
-                rec1_data.as_bytes(),
-                rec2_data.as_bytes(),
+                rec1_data,
+                rec2_data,
             );
             if ret != Ordering::Equal {
                 return ret;
@@ -203,7 +203,11 @@ pub fn cmp_rec_rec_with_match(
 /// * `Ordering::Less` if the first record is less than the second record.
 /// * `Ordering::Greater` if the first record is greater than the second record.
 /// * `Ordering::Equal` if the records are equal.
-pub fn cmp_rec_rec(rec_1: Record, rec_2: Record, index: &Index) -> Ordering {
+pub fn cmp_rec_rec(
+    rec_1: &Record<impl AsRef<[u8]>>,
+    rec_2: &Record<impl AsRef<[u8]>>,
+    index: &Index,
+) -> Ordering {
     cmp_rec_rec_with_match(rec_1, rec_2, index, 0, 0)
 }
 
@@ -221,7 +225,10 @@ pub fn cmp_rec_rec(rec_1: Record, rec_2: Record, index: &Index) -> Ordering {
 /// * `Ordering::Less` if the data tuple is less than the record.
 /// * `Ordering::Greater` if the data tuple is greater than the record.
 /// * `Ordering::Equal` if they are equal.
-pub fn cmp_dtuple_rec(dtuple: &DTuple, rec: Record) -> Ordering {
+pub fn cmp_dtuple_rec(
+    dtuple: &DTuple,
+    rec: &Record<impl AsRef<[u8]>>,
+) -> Ordering {
     cmp_dtuple_rec_with_match(dtuple, rec, &mut 0, &mut 0)
 }
 
@@ -231,7 +238,7 @@ pub fn cmp_dtuple_rec(dtuple: &DTuple, rec: Record) -> Ordering {
 /// we do not compare then but return Ordering::Equal if such a comparison is made.
 pub fn cmp_dtuple_rec_with_match(
     dtuple: &DTuple,
-    rec: Record,
+    rec: &Record<impl AsRef<[u8]>>,
     matched_fields: &mut usize,
     matched_bytes: &mut usize,
 ) -> Ordering {
@@ -290,14 +297,14 @@ pub fn cmp_dtuple_rec_with_match(
 
             let dfield_data = dtuple_field.dfield_get_data();
             let rec_data =
-                some_or_panic!(rec.rec_get_data(cur_field)).data_or_panic();
+                some_or_panic!(rec.rec_get_nth_field_bytes(cur_field));
 
             if dtuple_field.dtype.m_type >= DATA_FLOAT as u16 {
                 result = cmp_whole_field(
                     dtuple_field.dtype.m_type as usize,
                     dtuple_field.dtype.pr_type,
                     dfield_data.as_slice(),
-                    rec_data.as_bytes(),
+                    rec_data,
                 );
 
                 if result != Ordering::Equal {

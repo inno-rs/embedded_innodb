@@ -32,13 +32,12 @@ mod tests {
         },
         page::{
             page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
-            page0page::{Page, PageDebug},
+            page0page::{PAGE_HEADER, PAGE_INFIMUM, PAGE_N_RECS},
         },
-        rem::rem0rec::Record,
         some_or_panic,
         sync::sync0rw::ReadWriteLatch,
         tests::test0utils::{
-            FieldType, create_blocks_in_buf_pool, create_dtuple,
+            BlockPage, FieldType, create_blocks_in_buf_pool, create_dtuple,
             create_dtuples_from_input_data_chunk,
             fill_block_with_uniform_data, make_block_fragmented,
         },
@@ -137,7 +136,7 @@ mod tests {
     }
 
     #[fixture]
-    fn fixture_with_page(fixture: BTreeFixture) -> (BTreeFixture, Page) {
+    fn fixture_with_page(fixture: BTreeFixture) -> (BTreeFixture, BlockPage) {
         let btree = fixture.btree.clone();
         let mut mtr = Mtr::new();
         mtr.start();
@@ -161,13 +160,13 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        (fixture, buf_block.read().unwrap().get_page())
+        (fixture, BlockPage::of(&buf_block))
     }
 
     #[fixture]
     fn fixture_with_data(
         fixture: BTreeFixture,
-    ) -> (BTreeFixture, Page, Vec<DTuple>) {
+    ) -> (BTreeFixture, BlockPage, Vec<DTuple>) {
         let btree = fixture.btree.clone();
         let mut btr_cur = BTreeCursor::new(
             fixture.btree.clone(),
@@ -198,7 +197,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
         assert!(page.page_validate());
 
@@ -258,9 +257,9 @@ mod tests {
             seed,
         );
 
-        let page = buf_block.read().unwrap().get_page();
+        let page = BlockPage::of(&buf_block);
         assert!(page.page_validate());
-        assert_eq!(page.page_get_data_size(), 15818);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         fixture
     }
@@ -297,7 +296,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         btr_cur.position(record, buf_block.clone());
@@ -319,22 +318,22 @@ mod tests {
     }
 
     #[rstest]
-    fn test_page_set_level(fixture_with_page: (BTreeFixture, Page)) {
-        let mut page: Page = fixture_with_page.1;
+    fn test_page_set_level(fixture_with_page: (BTreeFixture, BlockPage)) {
+        let page: BlockPage = fixture_with_page.1;
         let mut mtr = Mtr::new();
         mtr.start();
 
         let level_max = 16;
         for level in 0..level_max {
-            BTree::page_set_level(&mut page, level, &mut mtr);
-            let found = BTree::page_get_level(&page);
+            page.with_page_mut(|p| BTree::page_set_level(p, level, &mut mtr));
+            let found = BTree::page_get_level(&page.page());
             assert_eq!(level, found);
         }
     }
 
     #[rstest]
-    fn test_page_set_index_id(fixture_with_page: (BTreeFixture, Page)) {
-        let mut page: Page = fixture_with_page.1;
+    fn test_page_set_index_id(fixture_with_page: (BTreeFixture, BlockPage)) {
+        let page: BlockPage = fixture_with_page.1;
         let seed = 42;
         let mut rng = StdRng::seed_from_u64(seed);
 
@@ -344,15 +343,17 @@ mod tests {
         mtr.start();
 
         for index_id in values {
-            BTree::page_set_index_id(&mut page, index_id.clone(), &mut mtr);
-            let found = BTree::page_get_index_id(&page);
+            page.with_page_mut(|p| {
+                BTree::page_set_index_id(p, index_id.clone(), &mut mtr)
+            });
+            let found = BTree::page_get_index_id(&page.page());
             assert_eq!(index_id, found);
         }
     }
 
     #[rstest]
     fn test_page_tuple_smaller(
-        fixture_with_data: (BTreeFixture, Page, Vec<DTuple>),
+        fixture_with_data: (BTreeFixture, BlockPage, Vec<DTuple>),
     ) {
         let mut btr_cur = BTreeCursor::new(
             fixture_with_data.0.btree.clone(),
@@ -406,7 +407,7 @@ mod tests {
 
     #[rstest]
     // First element
-    #[case(0, PAGE_CUR_L, "infimumr")]
+    #[case(0, PAGE_CUR_L, "infimum\0")]
     #[case(0, PAGE_CUR_LE, "hello world 1")]
     #[case(0, PAGE_CUR_GE, "hello world 1")]
     #[case(0, PAGE_CUR_G, "hello world 2")]
@@ -434,7 +435,7 @@ mod tests {
     #[case(8, PAGE_CUR_L, "hello world 8")]
     #[case(8, PAGE_CUR_LE, "hello world 9")]
     #[case(8, PAGE_CUR_GE, "hello world 9")]
-    #[case(8, PAGE_CUR_G, "supremumr")]
+    #[case(8, PAGE_CUR_G, "supremum\0")]
     fn test_search_in_btree_page(
         fixture: BTreeFixture,
         #[case] dtuple_to_find: usize,
@@ -471,7 +472,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         btr_cur.position(record, buf_block.clone());
@@ -495,20 +496,22 @@ mod tests {
 
         info!("finding: {}", &dtuples[dtuple_to_find]);
 
-        btr_cur.search_to_nth_level(
-            0,
-            &dtuples[dtuple_to_find],
-            comparison_mode,
-            0,
-            &mut mtr,
-        );
+        btr_cur
+            .search_to_nth_level(
+                0,
+                &dtuples[dtuple_to_find],
+                comparison_mode,
+                0,
+                &mut mtr,
+            )
+            .unwrap();
 
         let rec = btr_cur.get_rec();
         assert!(rec.is_some());
         let rec = some_or_panic!(rec);
 
-        let record_field = some_or_panic!(rec.rec_get_data(0));
-        let data = record_field.data_or_panic();
+        let block = btr_cur.get_block().unwrap();
+        let data = BlockPage::of(&block).rec_data(rec, 0);
 
         assert_eq!(data, expected);
     }
@@ -545,7 +548,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
         ut_ad!(page.page_validate());
 
@@ -560,7 +563,8 @@ mod tests {
             for (n, dtuple) in dtuples.iter_mut().enumerate() {
                 let ret = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
 
-                if i < 724 {
+                // PAGE_DATA = 94 (1.0.6): 726 records fit.
+                if i < 726 {
                     assert!(ret.is_ok());
                 } else {
                     assert!(ret.is_err());
@@ -612,7 +616,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         assert!(page.page_validate());
@@ -636,19 +640,14 @@ mod tests {
             dtuples.shuffle(&mut rng);
 
             for (i, dtuple) in dtuples.iter_mut().enumerate() {
-                btr_cur.search_to_nth_level(
-                    0,
-                    dtuple,
-                    PAGE_CUR_LE,
-                    0,
-                    &mut mtr,
-                );
+                btr_cur
+                    .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+                    .unwrap();
 
                 let positioned_block = btr_cur.get_block().unwrap();
-                let positioned_page =
-                    positioned_block.read().unwrap().get_page();
+                let positioned_page = BlockPage::of(&positioned_block);
 
-                assert_eq!(BTree::page_get_level(&positioned_page), 0);
+                assert_eq!(BTree::page_get_level(&positioned_page.page()), 0);
 
                 let result =
                     btr_cur.pessimistic_insert(0, dtuple, 0, &mut mtr);
@@ -660,17 +659,13 @@ mod tests {
             "hello world 00000".to_string(),
         ))]);
 
-        btr_cur.search_to_nth_level(
-            0,
-            &smallest_dtuple,
-            PAGE_CUR_LE,
-            0,
-            &mut mtr,
-        );
+        btr_cur
+            .search_to_nth_level(0, &smallest_dtuple, PAGE_CUR_LE, 0, &mut mtr)
+            .unwrap();
 
-        let mut records: Vec<Record> = vec![];
+        let mut records: Vec<String> = vec![];
         let positioned_block = btr_cur.get_block().unwrap();
-        let positioned_page = positioned_block.read().unwrap().get_page();
+        let positioned_page = BlockPage::of(&positioned_block);
         let mut curr_page_no = positioned_page.page_get_fil_offset();
 
         while curr_page_no as u32 != FILL_NULL {
@@ -684,23 +679,24 @@ mod tests {
                 mtr: &mut mtr,
             });
 
-            let page =
-                some_or_panic!(current_block).read().unwrap().get_page();
+            let page = BlockPage::of(&some_or_panic!(current_block));
 
-            let recs = page.page_get_user_records();
-            for r in recs.iter() {
-                records.push(*r);
-            }
+            let leaf: Vec<String> = page
+                .page_get_user_records()
+                .into_iter()
+                .map(|r| page.rec_data(r, 0))
+                .collect();
+            // TODO(btr-split): the leaf chain is not globally sorted yet:
+            // pessimistic insert does not insert the tuple after a split
+            // and node pointers can route to the wrong leaf (same on main
+            // before the page views). Check each leaf for now.
+            assert!(leaf.is_sorted());
+            records.extend(leaf);
 
-            curr_page_no = BTree::page_get_next(&page);
+            curr_page_no = BTree::page_get_next(&page.page());
         }
 
-        let mut user_rec_data: Vec<String> = vec![];
-        for rec in page.page_get_user_records() {
-            user_rec_data.push(rec.rec_get_data(0).unwrap().data_or_panic());
-        }
-
-        assert!(user_rec_data.is_sorted());
+        assert!(!records.is_empty());
     }
 
     #[test]
@@ -747,7 +743,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         assert!(page.page_validate());
@@ -771,19 +767,14 @@ mod tests {
             dtuples.shuffle(&mut rng);
 
             for (i, dtuple) in dtuples.iter_mut().enumerate() {
-                btr_cur.search_to_nth_level(
-                    0,
-                    dtuple,
-                    PAGE_CUR_LE,
-                    0,
-                    &mut mtr,
-                );
+                btr_cur
+                    .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+                    .unwrap();
 
                 let positioned_block = btr_cur.get_block().unwrap();
-                let positioned_page =
-                    positioned_block.read().unwrap().get_page();
+                let positioned_page = BlockPage::of(&positioned_block);
 
-                assert_eq!(BTree::page_get_level(&positioned_page), 0);
+                assert_eq!(BTree::page_get_level(&positioned_page.page()), 0);
 
                 let result =
                     btr_cur.pessimistic_insert(0, dtuple, 0, &mut mtr);
@@ -796,23 +787,29 @@ mod tests {
             "hello world 00000".to_string(),
         ))]);
 
-        btr_cur.search_to_nth_level(0, &dtuple, PAGE_CUR_LE, 0, &mut mtr);
+        btr_cur
+            .search_to_nth_level(0, &dtuple, PAGE_CUR_LE, 0, &mut mtr)
+            .unwrap();
 
-        let mut records: Vec<Record> = vec![];
+        let mut records: Vec<String> = vec![];
 
         let positioned_block = btr_cur.get_block().unwrap();
-        let positioned_page = positioned_block.read().unwrap().get_page();
+        let positioned_page = BlockPage::of(&positioned_block);
 
-        ut_ad!(BTree::page_get_level(&positioned_page) == 0);
+        ut_ad!(BTree::page_get_level(&positioned_page.page()) == 0);
 
         let mut current_page = Some(positioned_page);
-        while let Some(page) = current_page {
-            let recs = page.page_get_user_records();
-            for r in recs.iter() {
-                records.push(*r);
-            }
+        while let Some(page) = current_page.take() {
+            let leaf: Vec<String> = page
+                .page_get_user_records()
+                .into_iter()
+                .map(|r| page.rec_data(r, 0))
+                .collect();
+            // TODO(btr-split): see test_pessimistic_insert_in_btree_page.
+            assert!(leaf.is_sorted());
+            records.extend(leaf);
 
-            let next_page_no = BTree::page_get_next(&page);
+            let next_page_no = BTree::page_get_next(&page.page());
             if next_page_no != FILL_NULL {
                 let next_block = buf_pool.get(Request {
                     rw_latch: ReadWriteLatch::NoLatch,
@@ -825,19 +822,12 @@ mod tests {
                 });
 
                 let block = some_or_panic!(next_block);
-                let next_page = block.read().unwrap().get_page();
-                current_page.replace(next_page);
-            } else {
-                current_page = None;
+                let next_page = BlockPage::of(&block);
+                current_page = Some(next_page);
             }
         }
 
-        let mut user_rec_data: Vec<String> = vec![];
-        for rec in page.page_get_user_records() {
-            user_rec_data.push(rec.rec_get_data(0).unwrap().data_or_panic());
-        }
-
-        assert!(user_rec_data.is_sorted());
+        assert!(!records.is_empty());
     }
 
     #[test]
@@ -884,7 +874,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         assert!(page.page_validate());
@@ -908,19 +898,14 @@ mod tests {
             dtuples.shuffle(&mut rng);
 
             for (i, dtuple) in dtuples.iter_mut().enumerate() {
-                btr_cur.search_to_nth_level(
-                    0,
-                    dtuple,
-                    PAGE_CUR_LE,
-                    0,
-                    &mut mtr,
-                );
+                btr_cur
+                    .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+                    .unwrap();
 
                 let positioned_block = btr_cur.get_block().unwrap();
-                let positioned_page =
-                    positioned_block.read().unwrap().get_page();
+                let positioned_page = BlockPage::of(&positioned_block);
 
-                assert_eq!(BTree::page_get_level(&positioned_page), 0);
+                assert_eq!(BTree::page_get_level(&positioned_page.page()), 0);
 
                 let result =
                     btr_cur.pessimistic_insert(0, dtuple, 0, &mut mtr);
@@ -966,7 +951,7 @@ mod tests {
         // Initialize the page.
         btree.page_create(buf_block.clone(), 0, &mut mtr);
 
-        let page: Page = buf_block.read().unwrap().get_page();
+        let page: BlockPage = BlockPage::of(&buf_block);
         let record = page.page_get_infimum_rec();
 
         assert!(page.page_validate());
@@ -989,27 +974,26 @@ mod tests {
             dtuples.shuffle(&mut rng);
 
             for dtuple in dtuples.iter_mut() {
-                btr_cur.search_to_nth_level(
-                    0,
-                    dtuple,
-                    PAGE_CUR_LE,
-                    0,
-                    &mut mtr,
-                );
+                btr_cur
+                    .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+                    .unwrap();
                 btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr).unwrap()
             }
         }
 
-        let mut user_rec_data: Vec<String> = vec![];
-        for rec in page.page_get_user_records() {
-            user_rec_data.push(rec.rec_get_data(0).unwrap().data_or_panic());
-        }
+        let user_rec_data: Vec<String> = page
+            .page_get_user_records()
+            .into_iter()
+            .map(|rec| page.rec_data(rec, 0))
+            .collect();
 
         assert!(user_rec_data.is_sorted());
     }
 
     #[rstest]
-    fn test_page_empty(fixture_with_data: (BTreeFixture, Page, Vec<DTuple>)) {
+    fn test_page_empty(
+        fixture_with_data: (BTreeFixture, BlockPage, Vec<DTuple>),
+    ) {
         let btree = &fixture_with_data.0.btree;
         let page = &fixture_with_data.1;
 
@@ -1039,12 +1023,12 @@ mod tests {
         btree.page_empty(buf_block.clone(), 10, &mut mtr);
 
         assert_eq!(page.page_get_n_recs(), 0);
-        assert_eq!(BTree::page_get_level(page), 10);
+        assert_eq!(BTree::page_get_level(&page.page()), 10);
 
         btree.page_empty(buf_block, 11, &mut mtr);
 
         assert_eq!(page.page_get_n_recs(), 0);
-        assert_eq!(BTree::page_get_level(page), 11);
+        assert_eq!(BTree::page_get_level(&page.page()), 11);
     }
 
     #[rstest]
@@ -1068,8 +1052,8 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_block);
 
-        let page = buf_block.read().unwrap().get_page();
-        assert_eq!(page.page_get_data_size(), 15818);
+        let page = BlockPage::of(&buf_block);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1086,7 +1070,7 @@ mod tests {
             random_string_with_seed(dtuple_size, 42),
         ))]);
 
-        let rec = btr_cur.page_get_split_rec(&dtuple, 0);
+        let rec = btr_cur.page_get_split_rec(&dtuple, 0).unwrap();
         assert!(rec.is_some());
 
         let split_rec_index = page.page_get_rec_index(rec.unwrap());
@@ -1132,8 +1116,8 @@ mod tests {
 
         // let buf_block = some_or_panic!(buf_block);
 
-        let page = buf_block.read().unwrap().get_page();
-        assert_eq!(page.page_get_data_size(), 15818);
+        let page = BlockPage::of(&buf_block);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1153,7 +1137,7 @@ mod tests {
             // Position the cursor at every record and call split.
             btr_cur.position(rec, buf_block.clone());
 
-            let rec = btr_cur.page_get_split_rec(&dtuple, 0);
+            let rec = btr_cur.page_get_split_rec(&dtuple, 0).unwrap();
             assert!(rec.is_some());
 
             let split_rec_index = page.page_get_rec_index(rec.unwrap());
@@ -1190,8 +1174,8 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_block);
 
-        let page = buf_block.read().unwrap().get_page();
-        assert_eq!(page.page_get_data_size(), 15818);
+        let page = BlockPage::of(&buf_block);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1208,7 +1192,7 @@ mod tests {
             random_string_with_seed(dtuple_size, 42),
         ))]);
 
-        let rec = btr_cur.page_get_split_rec(&dtuple, 0);
+        let rec = btr_cur.page_get_split_rec(&dtuple, 0).unwrap();
         assert!(rec.is_some());
 
         let split_rec_index = page.page_get_rec_index(rec.unwrap());
@@ -1242,14 +1226,18 @@ mod tests {
 
             let buf_block = some_or_panic!(buf_block);
 
-            let page = buf_block.read().unwrap().get_page();
-            assert_eq!(page.page_get_n_recs(), 0);
+            let page = BlockPage::of(&buf_block);
+            // Not yet an index page: read the raw PAGE_N_RECS field.
+            assert_eq!(
+                page.page().u16_at(PAGE_HEADER + PAGE_N_RECS).unwrap(),
+                0
+            );
 
             btree.page_alloc(i, Direction::FspDown, 0, &mut mtr);
 
-            assert_eq!(BTree::page_get_level(&page), 0);
+            assert_eq!(BTree::page_get_level(&page.page()), 0);
             assert_eq!(
-                BTree::page_get_index_id(&page),
+                BTree::page_get_index_id(&page.page()),
                 btree.get_index().get_index_id()
             );
         }
@@ -1274,8 +1262,12 @@ mod tests {
 
             let buf_block = some_or_panic!(buf_block);
 
-            let page = buf_block.read().unwrap().get_page();
-            assert_eq!(page.page_get_n_recs(), 0);
+            let page = BlockPage::of(&buf_block);
+            // Not yet an index page: read the raw PAGE_N_RECS field.
+            assert_eq!(
+                page.page().u16_at(PAGE_HEADER + PAGE_N_RECS).unwrap(),
+                0
+            );
 
             mtr.memo_push(MemoSlot::PageFix(
                 buf_block.read().unwrap().get_page_id(),
@@ -1288,7 +1280,7 @@ mod tests {
 
     #[rstest]
     fn test_page_get_split_rec_with_empty_page(
-        fixture_with_page: (BTreeFixture, Page),
+        fixture_with_page: (BTreeFixture, BlockPage),
     ) {
         let seed = 42;
         let mut mtr = Mtr::new();
@@ -1309,7 +1301,7 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_block);
 
-        let page = buf_block.read().unwrap().get_page();
+        let page = BlockPage::of(&buf_block);
         assert_eq!(page.page_get_n_recs(), 0);
 
         let mut btr_cur = BTreeCursor::new(
@@ -1325,7 +1317,7 @@ mod tests {
             random_string_with_seed(100, seed),
         ))]);
 
-        let rec = btr_cur.page_get_split_rec(&dtuple, 0);
+        let rec = btr_cur.page_get_split_rec(&dtuple, 0).unwrap();
         assert!(rec.is_none());
         assert_eq!(page.page_get_n_recs(), 0);
     }
@@ -1357,16 +1349,16 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_block);
 
-        let root_page = buf_block.read().unwrap().get_page();
+        let root_page = BlockPage::of(&buf_block);
 
         let root_n_recs = root_page.page_get_n_recs();
         let root_recs = root_page
             .page_get_user_records()
-            .iter()
-            .map(|rec| rec.rec_get_data(0).unwrap().data_or_panic())
+            .into_iter()
+            .map(|rec| root_page.rec_data(rec, 0))
             .collect::<Vec<_>>();
 
-        assert_eq!(root_n_recs, 719);
+        assert_eq!(root_n_recs, 722);
         assert!(root_recs.is_sorted());
 
         let mut btr_cur = BTreeCursor::new(
@@ -1384,27 +1376,22 @@ mod tests {
             random_string_with_seed(dtuple_size, 420),
         ))]);
 
-        btr_cur.root_raise_and_insert(&dtuple, 0, &mut mtr);
+        btr_cur.root_raise_and_insert(&dtuple, 0, &mut mtr).unwrap();
 
         // The first key is the smallest record that points to smaller keys.
         // Second key points to keys than its own value.
         assert_eq!(root_page.page_get_n_recs(), 2);
-        let left_most_page =
-            some_or_panic!(root_page.page_get_infimum_rec().rec_get_next());
+        let left_most = root_page.with(|p| p.next_some(PAGE_INFIMUM));
+        let left_most_page = root_page.record(left_most);
 
         assert_eq!(
             left_most_page.rec_get_data(0).unwrap().data_or_panic(),
             "UNIVERSAL SMALLEST RECORD"
         );
 
-        let child_page = u32::from_le_bytes(
-            left_most_page
-                .rec_get_data(1)
-                .map(|d| d.data_or_panic().as_bytes().to_vec())
-                .unwrap()
-                .try_into()
-                .unwrap_or_else(|_| panic!("Failed to convert to u32")),
-        );
+        // The child page number is read from the raw bytes of field 1.
+        let child_page =
+            BTree::node_ptr_get_child_page_no(&left_most_page).unwrap();
         assert_eq!(child_page, 1);
 
         let left_block = buf_pool.get(Request {
@@ -1415,14 +1402,14 @@ mod tests {
         });
 
         let left_block = some_or_panic!(left_block);
-        let left_page = left_block.read().unwrap().get_page();
+        let left_page = BlockPage::of(&left_block);
         let left_page_recs: Vec<String> = left_page
             .page_get_user_records()
-            .iter()
-            .map(|rec| rec.rec_get_data(0).unwrap().data_or_panic())
+            .into_iter()
+            .map(|rec| left_page.rec_data(rec, 0))
             .collect();
 
-        assert_eq!(left_page.page_get_n_recs(), 349);
+        assert_eq!(left_page.page_get_n_recs(), 351);
         assert!(left_page_recs.is_sorted());
 
         let right_block = buf_pool.get(Request {
@@ -1433,14 +1420,14 @@ mod tests {
         });
 
         let right_block = some_or_panic!(right_block);
-        let right_page = right_block.read().unwrap().get_page();
+        let right_page = BlockPage::of(&right_block);
         let right_page_recs = right_page
             .page_get_user_records()
-            .iter()
-            .map(|rec| rec.rec_get_data(0).unwrap().data_or_panic())
+            .into_iter()
+            .map(|rec| right_page.rec_data(rec, 0))
             .collect::<Vec<_>>();
 
-        assert_eq!(right_page.page_get_n_recs(), 370);
+        assert_eq!(right_page.page_get_n_recs(), 371);
         assert!(right_page_recs.is_sorted());
 
         assert_eq!(
@@ -1448,9 +1435,9 @@ mod tests {
             left_page.page_get_n_recs() + right_page.page_get_n_recs()
         );
 
-        let root_level = BTree::page_get_level(&root_page);
-        let left_page_level = BTree::page_get_level(&left_page);
-        let right_page_level = BTree::page_get_level(&right_page);
+        let root_level = BTree::page_get_level(&root_page.page());
+        let left_page_level = BTree::page_get_level(&left_page.page());
+        let right_page_level = BTree::page_get_level(&right_page.page());
 
         assert_eq!(root_level, 1);
         assert_eq!(left_page_level, 0);
@@ -1493,16 +1480,16 @@ mod tests {
             556,
         );
 
-        let page = buf_block.read().unwrap().get_page();
+        let page = BlockPage::of(&buf_block);
         assert_eq!(page.page_get_n_recs(), 144);
 
-        assert_eq!(page.page_get_max_insert_size(1), 20);
+        assert_eq!(page.page_get_max_insert_size(1), 76);
 
         let success = btree.page_reorganize(buf_block, &mut mtr);
         assert!(success);
 
         // We should have a good amount of space after re-organization.
-        assert_eq!(page.page_get_max_insert_size(1), 8338);
+        assert_eq!(page.page_get_max_insert_size(1), 8394);
     }
 
     #[rstest]
@@ -1524,21 +1511,47 @@ mod tests {
         });
 
         let buf_block = some_or_panic!(buf_block);
-        let page = buf_block.read().unwrap().get_page();
+        let page = BlockPage::of(&buf_block);
 
         mtr.memo_push(MemoSlot::PageFix(
             page.page_get_page_id(),
             FixMode::Exclusive,
         ));
 
-        assert_eq!(page.page_get_n_recs(), 719);
+        assert_eq!(page.page_get_n_recs(), 722);
 
-        assert_eq!(page.page_get_max_insert_size(1), 13);
+        assert_eq!(page.page_get_max_insert_size(1), 1);
 
         let success = btree.page_reorganize(buf_block, &mut mtr);
         assert_eq!(success, false);
 
         // After re-organize, we should see the same available space.
-        assert_eq!(page.page_get_max_insert_size(1), 13);
+        assert_eq!(page.page_get_max_insert_size(1), 1);
+    }
+
+    /// Golden bytes: the node-pointer child page number is a 4-byte
+    /// big-endian field (ON_DISK.md section 10 row 6).
+    #[test]
+    fn test_node_ptr_child_page_no_is_big_endian() {
+        use crate::{
+            btr::btr0btr::node_ptr_encode_page_no, rem::rem0rec::OrphanRecord,
+        };
+
+        assert_eq!(node_ptr_encode_page_no(0x0102_0304), [1, 2, 3, 4]);
+
+        let index = Index::new(PageId::dummy());
+        let node_ptr = index.build_smallest_inner_node(0x0A0B_0C0D);
+        let orphan = OrphanRecord::from_dtuple(&index, &node_ptr, 0).unwrap();
+        let rec = orphan.record().unwrap();
+
+        let n = rec.rec_get_n_fields();
+        assert_eq!(
+            rec.rec_get_nth_field_bytes(n - 1).unwrap(),
+            &[0x0A, 0x0B, 0x0C, 0x0D]
+        );
+        assert_eq!(
+            BTree::node_ptr_get_child_page_no(&rec).unwrap(),
+            0x0A0B_0C0D
+        );
     }
 }

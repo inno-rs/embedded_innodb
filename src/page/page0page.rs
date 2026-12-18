@@ -1,37 +1,21 @@
-use std::{
-    ops::Add,
-    sync::{Arc, RwLock},
-};
-
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
-    buf::buf0types::BufBlock,
     const_assert,
     data::data0types::{DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DTuple},
     dict::dict0types::Index,
     fil::fil0types::{
-        FIL_PAGE_DATA_END, FIL_PAGE_END_LSN_CHKSUM_RANGE, FIL_PAGE_NEXT,
-        FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID, FSEG_PAGE_DATA,
+        FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
+        FilPageType,
     },
     innodb::innodb0types::{
-        PageFrame, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
+        DbErr, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
     },
-    mach::mach0data::{
-        mach_read_from_2, mach_read_from_4, mach_read_from_8, mach_write_to_2,
-        mach_write_to_4, mach_write_to_8,
-    },
-    mtr::{mtr0mtr::Mtr, mtr0types::MtrLogMode::MtrLogNone},
-    page::page0cur::PageCur,
+    page::page0types::Page,
     rem::rem0rec::{
         REC_N_EXTRA_BYTES, REC_STATUS_INFIMUM, REC_STATUS_SUPREMUM, Record,
     },
-    some_or_panic,
-    ut::{
-        ut0dbg::{ut_a, ut_ad},
-        ut0math::ut_align_down,
-    },
-    ut_panic,
+    ut::ut0dbg::ut_ad,
 };
 
 pub type SlotId = usize;
@@ -110,8 +94,9 @@ pub const PAGE_INDEX_ID: usize = 28;
 It is defined only on the root page of the BTree. */
 pub const PAGE_BTR_SEG_LEAF: usize = 36;
 
-/** Start of data on the page */
-pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_PAGE_DATA;
+/** Start of data on the page: the 36-byte header plus the two file
+segment headers of the root (`include/page0page.h:100`): 38 + 36 + 20 = 94. */
+pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_HEADER_SIZE;
 
 /** Offset of the page Infimum record on a page */
 pub const PAGE_INFIMUM: usize = PAGE_DATA + 1 + REC_N_EXTRA_BYTES;
@@ -138,11 +123,18 @@ pub const PAGE_HEAP_NO_SUPREMUM: usize = 1;
 pub const PAGE_HEAP_NO_USER_LOW: usize = 2;
 
 /* Directions of cursor movement */
-pub const PAGE_LEFT: usize = 0;
-pub const PAGE_RIGHT: usize = 1;
-pub const PAGE_SAME_REC: usize = 2;
-pub const PAGE_SAME_PAGE: usize = 3;
-pub const PAGE_NO_DIRECTION: usize = 4;
+/* Values 1..5 as in include/page0page.h:132-136. */
+pub const PAGE_LEFT: usize = 1;
+pub const PAGE_RIGHT: usize = 2;
+pub const PAGE_SAME_REC: usize = 3;
+pub const PAGE_SAME_PAGE: usize = 4;
+pub const PAGE_NO_DIRECTION: usize = 5;
+
+/// Data of the REDUNDANT infimum record (`infimum_supremum_redundant`,
+/// page/page0page.c).
+pub const INFIMUM_DATA: &[u8; 8] = b"infimum\0";
+/// Data of the REDUNDANT supremum record.
+pub const SUPREMUM_DATA: &[u8; 9] = b"supremum\0";
 
 /// The maximum and the minimum number of records owned by a directory slot.
 /// The number may drop below the minimum in the first and last slot in the directory.
@@ -159,1797 +151,878 @@ pub const PAGE_DIR: usize = FIL_PAGE_DATA_END;
 /// We define a slot in the page directory as two bytes.
 pub const PAGE_DIR_SLOT_SIZE: usize = 2;
 
-#[derive(Copy, Clone)]
-pub struct Page {
-    ptr: *mut u8,
+/// Free space on an empty index page.
+pub fn page_get_free_space_of_empty() -> usize {
+    const_assert!(
+        UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
+            == 16247
+    );
+    UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
 }
 
-impl Page {
-    /// Creates a new Page instance.
+/// Space reserved for the directory slots of `n_recs` records, rounded up.
+#[inline(always)]
+pub fn page_dir_calc_reserved_space(n_recs: usize) -> usize {
+    (PAGE_DIR_SLOT_SIZE * n_recs).div_ceil(PAGE_DIR_SLOT_MIN_N_OWNED)
+}
+
+/// Whether a record of `rec_size` bytes must be stored externally.
+pub fn page_rec_needs_ext(rec_size: usize) -> bool {
+    ut_ad!(rec_size > REC_N_EXTRA_BYTES);
+    rec_size > page_get_free_space_of_empty() / 2
+}
+
+/// Byte offset of directory slot `slot_id` in the page.
+pub fn page_dir_get_nth_slot(slot_id: SlotId) -> usize {
+    UNIV_PAGE_SIZE - PAGE_DIR - ((slot_id + 1) * PAGE_DIR_SLOT_SIZE)
+}
+
+/// Upper bound on the number of directory slots a page can hold.
+const PAGE_DIR_MAX_SLOTS: usize =
+    (UNIV_PAGE_SIZE - PAGE_DIR - PAGE_SUPREMUM_END) / PAGE_DIR_SLOT_SIZE;
+
+/// Upper bound on the records of a page: bounds every list walk, so a
+/// cyclic list on a corrupt page ends in an error instead of a hang.
+const PAGE_MAX_RECS: usize = UNIV_PAGE_SIZE / (REC_N_EXTRA_BYTES + 1);
+
+/// A typed view of a B-tree index page (`FIL_PAGE_INDEX`).
+///
+/// Records are addressed by their origin offset in the page. Reads work on
+/// any `B: AsRef<[u8]>`; writes need `B: AsMut<[u8]>` and are crate-private
+/// raw setters (INTERIM(P4): unlogged).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexPage<B> {
+    page: Page<B>,
+}
+
+impl<B: AsRef<[u8]>> IndexPage<B> {
+    /// Wraps a created index page.
     ///
-    /// # Arguments
-    ///
-    /// * `ptr`: A raw pointer to the page data.
-    ///
-    /// # Returns
-    ///
-    /// * A new `Page` instance.
-    pub fn new(ptr: *mut u8) -> Self {
-        Page { ptr }
+    /// Fails with `Corruption` unless the buffer is page sized, the
+    /// directory has between 2 and the maximum number of slots and the heap
+    /// top lies between the supremum and the directory.
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        let page = IndexPage { page: Page::new_checked(buf)? };
+        let n_slots = page.page_dir_get_n_slots();
+        let heap_top = page.page_header_get_field(PAGE_HEAP_TOP);
+        if !(2..=PAGE_DIR_MAX_SLOTS).contains(&n_slots)
+            || heap_top < PAGE_SUPREMUM_END
+            || heap_top > page_dir_get_nth_slot(n_slots - 1)
+        {
+            return Err(DbErr::Corruption);
+        }
+        Ok(page)
     }
 
-    /// Checks if a record belongs to the page and is within valid boundaries.
-    ///
-    /// # Arguments
-    /// * `rec` - The record to check
-    ///
-    /// # Returns
-    /// * `true` if the record is valid, assertions will fail in debug mode if invalid
-    pub fn page_rec_check(&self, rec: Record) -> bool {
-        ut_ad!(
-            self.page_offset(rec) <= self.page_header_get_field(PAGE_HEAP_TOP)
-        );
-        ut_ad!(self.page_offset(rec) >= PAGE_DATA);
-
-        true
+    /// The FIL-level page view.
+    pub fn page(&self) -> &Page<B> {
+        &self.page
     }
 
-    /// Get the tablespace identifier of the page.
-    ///
-    /// # Returns
-    ///
-    /// * The tablespace identifier as a `SpaceId`.
+    /// The page bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.page.as_bytes()
+    }
+
     pub fn page_get_space_id(&self) -> SpaceId {
-        let page = self.to_page_frame();
-        mach_read_from_4(&page.0[FIL_PAGE_SPACE_ID..])
+        self.page.space_id()
     }
 
-    /// Copy the page to a destination buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `buffer` - The destination buffer to write to.
-    ///
-    pub fn copy_to(&self, buffer: &mut [u8; UNIV_PAGE_SIZE]) {
-        let src = self.to_page_frame();
-        ut_a!(src.0.len() == buffer.len());
-
-        buffer.copy_from_slice(src.0);
-    }
-
-    /// Set the tablespace identifier of the page.
-    ///
-    /// # Arguments
-    ///
-    /// * `space_id`: The tablespace identifier to set as a `SpaceId`.
-    ///
-    /// # Returns
-    ///
-    /// * `()`: This function does not return a value.
-    pub fn page_set_space_id(&mut self, space_id: SpaceId) {
-        let page = self.to_page_frame();
-        mach_write_to_4(&mut page.0[FIL_PAGE_SPACE_ID..], space_id);
-    }
-
-    /// Resets the page by filling it with zeros.
-    ///
-    /// This function converts the page to a page frame and then fills
-    /// the entire page with zeros, effectively clearing all data on the page.
-    ///
-    /// # Returns
-    ///
-    /// * `()`: This function does not return a value.
-    pub fn page_reset(&mut self) {
-        let mut pf = self.to_page_frame();
-        pf.fill(0);
-    }
-
-    /// Get the file page offset of the page.
-    ///
-    /// # Returns
-    ///
-    /// * The file page offset as a `usize`.
     pub fn page_get_fil_offset(&self) -> PageNo {
-        let page = self.to_page_frame();
-        mach_read_from_4(&page.0[FIL_PAGE_OFFSET..]) as PageNo
+        self.page.page_no()
     }
 
-    /// Write a new 4-byte page-offset field (little-endian).
-    pub fn page_set_fil_offset(&mut self, new_offset: usize) {
-        let page = self.to_page_frame();
-        mach_write_to_4(&mut page.0[FIL_PAGE_OFFSET..], new_offset as u32);
-    }
-
-    /// Get the page_id from the page structure.
-    ///
-    /// # Returns
-    ///
-    /// `PageId` object contains space_id and page_no.
     pub fn page_get_page_id(&self) -> PageId {
-        PageId {
-            space_id: self.page_get_space_id(),
-            page_no: self.page_get_fil_offset() as PageNo,
-        }
+        self.page.page_id()
     }
 
-    /// The page as a typed byte view.
-    ///
-    /// TODO(page-views): legacy bridge, deleted together with `Page { ptr }`
-    /// later in this series.
-    pub fn as_view(&self) -> crate::page::page0types::Page<&mut [u8]> {
-        crate::page::page0types::Page::new_checked(
-            &mut self.to_page_frame().0[..],
-        )
-        .expect("frames are page sized")
+    pub fn get_prev_page(&self) -> PageNo {
+        self.page.prev()
     }
 
-    /// Converts the page to a PageFrame reference.
-    ///
-    /// This method creates a PageFrame reference from the page's raw pointer,
-    /// allowing access to the page data as a fixed-size array.
-    ///
-    /// # Returns
-    /// * A `PageFrame` reference to the page data
-    pub fn to_page_frame(&self) -> PageFrame<'_> {
-        unsafe {
-            let array_ptr = self.ptr as *mut [u8; UNIV_PAGE_SIZE];
-            PageFrame::new(&mut *array_ptr)
-        }
+    pub fn get_next_page(&self) -> PageNo {
+        self.page.next()
     }
 
-    /// Set the max transaction id on the page.
-    ///
-    /// # Arguments
-    ///
-    /// * `max_trx_id`: The maximum transaction id to set.
-    /// * `mtr`: An optional transaction object.
-    ///
-    /// # Returns
-    ///
-    /// * `()`: This function does not return a value.
-    pub fn page_set_max_trx_id(
-        &self,
-        max_trx_id: TrxId,
-        mtr: Option<&mut Mtr>,
-    ) {
-        /* It is not necessary to write this change to the redo log as
-        during the database recovery we assume that the max transaction id
-        of every pae is the maximum transaction id assigned before the crash.
-        */
-        match mtr {
-            None => {
-                let page = self.to_page_frame();
-                mach_write_to_8(
-                    &mut page.0[PAGE_HEADER + PAGE_MAX_TRX_ID..],
-                    max_trx_id.0,
-                );
-            }
-            Some(_) => {
-                warn!("don't know how to handle Mtr");
-                ut_panic!("don't know how to handle Mtr");
-            }
-        }
-    }
-
-    /// Retrieves the maximum transaction ID stored in the page.
-    /// # Returns
-    /// The maximum transaction ID (`TrxId`) stored in the page.
-    pub fn page_get_max_trx_id(&self) -> TrxId {
-        let page = self.to_page_frame();
-        TrxId(mach_read_from_8(&page.0[PAGE_HEADER + PAGE_MAX_TRX_ID..]))
-    }
-
-    /// Calculates the free space available in an empty page.
-    ///
-    /// # Returns
-    /// The amount of free space in bytes.
-    pub fn page_get_free_space_of_empty() -> usize {
-        // UNIV_PAGE_SIZE = Page Size
-        // PAGE_SUPREMUM_END = Offset of the supremum record end.
-        // This is where everything's related to the header ends.
-        // PAGE_DIR = Size of the page trailer.
-        // 2 * PAGE_DIR_SLOT_SIZE = Both infimum and supremum records are stored in the page directory in an empty page as well.
-        const_assert!(
-            UNIV_PAGE_SIZE
-                - PAGE_SUPREMUM_END
-                - PAGE_DIR
-                - 2 * PAGE_DIR_SLOT_SIZE
-                == 16191
-        );
-
-        UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
-    }
-
-    /// Retrieves the infimum record from the page.
-    ///
-    /// # Returns
-    /// A `Record` object representing the infimum record.
-    ///
-    pub fn page_get_infimum_rec(&self) -> Record {
-        let ptr = unsafe { self.ptr.add(PAGE_INFIMUM) };
-        Record::new(ptr)
-    }
-
-    /// Gets the record from the given offset in the page.
-    /// The offset is relative to the start of the page.
-    ///
-    /// This method creates a new `Record` object from the specified offset.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset`: The offset in bytes from the start of the page where the record is located.
-    ///
-    /// # Returns
-    ///
-    /// A `Record` object representing the record at the specified offset.
-    pub fn page_get_rec(&self, offset: usize) -> Record {
-        ut_ad!(offset < UNIV_PAGE_SIZE, "offset: {}", offset);
-        Record::new(unsafe { self.ptr.add(offset) })
-    }
-
-    /// Checks if the given record belongs to the page.
-    ///
-    /// This method verifies that the record is stored within this page by comparing
-    /// the page-aligned address of the record with the page's address.
-    ///
-    /// # Arguments
-    /// * `record` - The record to check
-    ///
-    /// # Returns
-    /// * `true` if the record belongs to this page, `false` otherwise
-    #[cfg(debug_assertions)]
-    pub fn is_page_record(&self, record: Record) -> bool {
-        record.page_align() == self.ptr
-    }
-
-    /// Retrieves the supremum record from the page.
-    ///
-    /// # Returns
-    /// A `Record` object representing the supremum record.
-    ///
-    pub fn page_get_supremum_rec(&self) -> Record {
-        let ptr = unsafe { self.ptr.add(PAGE_SUPREMUM) };
-        Record::new(ptr)
-    }
-
-    /// Sets the value of a given field in the page header.
-    ///
-    /// # Arguments
-    /// - `field`: The offset (in `usize`) of the specific field within the page header.
-    /// - `value`: The value to set for the field.
-    ///
-    /// # Returns
-    /// - None
-    pub fn page_header_set_field(&self, field: usize, value: usize) {
-        let page = self.to_page_frame();
-        mach_write_to_2(&mut page.0[PAGE_HEADER + field..], value as u16);
-    }
-
-    /// Retrieves the value of a given field from the page header.
-    ///
-    /// # Arguments
-    /// - `field`: The offset (in `usize`) of the specific field within the page header.
-    ///
-    /// # Returns
-    /// - Returns the value of the field as a `usize`.
+    /// The 2-byte page-header field at `PAGE_HEADER + field`.
     pub fn page_header_get_field(&self, field: usize) -> usize {
-        let page = self.to_page_frame();
-        mach_read_from_2(&page.0[PAGE_HEADER + field..]) as usize
+        self.page
+            .u16_at(PAGE_HEADER + field)
+            .expect("page header fields lie inside the page") as usize
     }
 
-    /// Set the header of the free list.
-    ///
-    /// # Arguments
-    ///
-    /// * `record`: The record to set as the head of the free list.
-    ///
-    /// # Returns
-    ///
-    /// * `()`: This function does not return a value.
-    pub fn page_header_set_page_free(&self, record: Record) {
-        self.page_header_set_field(PAGE_FREE, self.page_offset(record));
+    pub fn page_get_max_trx_id(&self) -> TrxId {
+        TrxId(
+            self.page
+                .u64_at(PAGE_HEADER + PAGE_MAX_TRX_ID)
+                .expect("page header fields lie inside the page"),
+        )
     }
 
-    /// Get the head of the free list.
-    ///
-    /// # Returns
-    ///
-    /// * `Option<Record>`: The head record of the free list if it exists, or `None` if the free list is empty.
-    pub fn page_header_get_page_free(&self) -> Option<Record> {
-        ut_ad!(self.page_validate());
-
-        let offset = self.page_header_get_field(PAGE_FREE);
-        if offset == 0 { None } else { Some(self.page_get_rec(offset)) }
-    }
-
-    /// Retrieves the number of records in the page.
-    ///
-    /// # Returns
-    ///
-    /// * The number of records in the page as a `usize`.
     pub fn page_get_n_recs(&self) -> usize {
         self.page_header_get_field(PAGE_N_RECS)
     }
 
-    /// Allocates memory from the page heap.
-    ///
-    /// This method attempts to allocate a block of memory of the specified size from
-    /// the page's heap area. It updates the page header to reflect the new heap top
-    /// and increments the heap number counter.
-    ///
-    /// # Arguments
-    ///
-    /// * `need`: The amount of memory needed in bytes.
-    ///
-    /// # Returns
-    ///
-    /// * `Some(usize)`: Offset of the allocated memory block if successful.
-    /// * `None`: If there is not enough space available in the page.
-    pub fn page_mem_alloc_heap(&self, need: usize) -> Option<usize> {
-        let available_space = self.page_get_max_insert_size(1);
-
-        if available_space >= need {
-            let block_offset = self.page_header_get_field(PAGE_HEAP_TOP);
-            ut_ad!(block_offset < UNIV_PAGE_SIZE);
-
-            /* 1. Update the page header to point to the new heap top.  */
-            let new_heap_top =
-                self.page_header_get_field(PAGE_HEAP_TOP) + need;
-            self.page_header_set_field(PAGE_HEAP_TOP, new_heap_top);
-            ut_ad!(self.page_header_get_field(PAGE_HEAP_TOP) != 0);
-
-            /* 2. Update the heap no in the page header. */
-            let heap_no = self.page_dir_get_n_heap();
-            self.page_dir_set_n_heap(heap_no + 1);
-
-            return Some(block_offset);
-        }
-
-        None
-    }
-
-    /// Checks if the current page is a leaf node.
-    ///
-    /// # Returns
-    ///
-    /// * `true` - If the page level is 0, indicating the page is a leaf node.
-    /// * `false` - If the page level is greater than 0, indicating the page is not a leaf node.
-    pub fn page_is_leaf(&self) -> bool {
-        let level = self.page_header_get_field(PAGE_LEVEL);
-        level == 0
-    }
-
-    /// Retrieves the middle record from the page.
-    ///
-    /// This method calculates the middle position based on the number of records
-    /// and then traverses the records to find the one at that position.
-    ///
-    /// # Returns
-    ///
-    /// * A `Record` object representing the middle record in the page.
-    pub fn page_get_middle_rec(&self) -> Option<Record> {
-        // todo: this function only works with pages with more than 1 record. Why not 1?
-        let n_recs = self.page_n_get_recs();
-        if n_recs == 0 {
-            return None;
-        }
-
-        let middle = (n_recs + PAGE_HEAP_NO_USER_LOW) / 2;
-
-        let mut i: usize = 0;
-        let mut count: usize = 0;
-        loop {
-            let n_owned = self.page_dir_get_n_owned(i);
-
-            if (count + n_owned) > middle {
-                break;
-            }
-
-            count += n_owned;
-            i += 1;
-        }
-
-        ut_ad!(i > 0);
-
-        let mut rec = self.page_dir_slot_get_rec(i - 1);
-        for _ in 0..(middle - count) {
-            let next = rec.rec_get_next();
-            rec = next.unwrap();
-        }
-
-        Some(rec)
-    }
-
-    /// Sets the record pointer in the page directory slot.
-    ///
-    /// # Arguments
-    /// - `slot`: The slot number in the page directory.
-    /// - `rec`: The record to set in the slot.
-    /// # Returns
-    /// - None
-    pub fn page_dir_slot_set_rec(&self, slot: SlotId, rec: Record) {
-        let record_offset = self.page_offset(rec);
-        let page = self.to_page_frame();
-
-        let slot_offset = self.page_dir_get_nth_slot(slot);
-        mach_write_to_2(&mut page.0[slot_offset..], record_offset as u16);
-    }
-
-    /// Get the record pointer to by the slot in the page directory.
-    ///
-    /// # Arguments
-    /// - `slot`: The slot number in the page directory.
-    ///
-    /// # Returns
-    /// - A `Record` object representing the record at the specified slot.
-    ///
-    pub fn page_dir_slot_get_rec(&self, slot: SlotId) -> Record {
-        let slot_offset = self.page_dir_get_nth_slot(slot);
-        let page = self.to_page_frame();
-        let record_offset = mach_read_from_2(&page.0[slot_offset..]) as usize;
-
-        unsafe { Record::new(self.ptr.add(record_offset)) }
-    }
-
-    /// Add a slot to the page directory.
-    ///
-    /// This method adds a new slot to the page directory at the specified position.
-    /// It does not set the record pointers in the added slots or update n_owned values.
-    /// The caller is responsible for these changes.
-    ///
-    /// # Arguments
-    /// * `slot` - The position where the new slot should be added
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method only updates the page directory structure and the slot count.
-    /// The caller must set appropriate record pointers and ownership values.
-    pub fn page_dir_add_slot(&self, slot: SlotId) {
-        let n_slots = self.page_dir_get_n_slots();
-
-        ut_ad!(slot < n_slots);
-
-        /* Update the page header */
-        self.page_dir_set_n_slots(n_slots + 1);
-
-        let slot_offset = self.page_dir_get_nth_slot(n_slots);
-        /* Move slots up */
-        let page = self.to_page_frame();
-
-        let low = slot_offset + PAGE_DIR_SLOT_SIZE;
-        let high = low + (n_slots - 1 - slot) * PAGE_DIR_SLOT_SIZE;
-        page.0.copy_within(low..high, slot_offset);
-    }
-
-    /// Splits a directory slot that owns too many records.
-    ///
-    /// # Arguments
-    ///
-    /// `slot`: The slot to split.
-    ///
-    pub fn page_dir_split_slot(&self, slot: SlotId) {
-        ut_ad!(slot > 0);
-
-        let n_owned = self.page_dir_get_n_owned(slot);
-        ut_ad!(n_owned == PAGE_DIR_SLOT_MAX_N_OWNED + 1);
-
-        /* 1. We loop
-        to find a record approximately in the middle of the records owned by the slot. */
-        let prev_slot = slot - 1;
-        let mut rec = self.page_dir_slot_get_rec(prev_slot);
-
-        for i in 0..(n_owned / 2) {
-            rec = rec.rec_get_next().unwrap();
-        }
-
-        /* 2. Add a slot immediately below the slot to be split. */
-        self.page_dir_add_slot(slot - 1);
-
-        /* The added slot is now the slot, and the old slot is slot + 1. */
-        let new_slot = slot;
-
-        /* 3. Store appropriate values in the new slot. */
-        self.page_dir_slot_set_rec(new_slot, rec);
-        self.page_dir_set_n_owned(new_slot, n_owned / 2);
-
-        /* 4. Finally, we update the number of record-field of the original slot.*/
-        self.page_dir_set_n_owned(slot + 1, n_owned - (n_owned / 2));
-    }
-
-    /// Retrieves the number of records in the page.
-    ///
-    /// # Returns
-    ///
-    /// - The number of records in the page as a `usize`.
-    ///
     pub fn page_n_get_recs(&self) -> usize {
-        self.page_header_get_field(PAGE_N_RECS)
+        self.page_get_n_recs()
     }
 
-    /// Retrieves the number of slots in the page directory.
-    ///
-    /// # Returns
-    ///
-    /// - The number of slots in the page directory as a `SlotId`.
     pub fn page_dir_get_n_slots(&self) -> usize {
         self.page_header_get_field(PAGE_N_DIR_SLOTS)
     }
 
-    /// Sets the number of slots in the page directory.
-    ///
-    /// This method updates the page header to reflect the new number of slots
-    /// in the page directory. This is typically called when adding or removing
-    /// slots from the directory.
-    ///
-    /// # Arguments
-    /// * `n_slots` - The new number of slots to set
-    ///
-    /// # Returns
-    /// * None
-    pub fn page_dir_set_n_slots(&self, n_slots: usize) {
-        self.page_header_set_field(PAGE_N_DIR_SLOTS, n_slots)
-    }
-
-    /// Retrieves the number of records owned by a specific slot in the page directory.
-    ///
-    /// # Arguments
-    ///
-    /// * `slot`: The slot ID to get the number of owned records for.
-    ///
-    /// # Returns
-    ///
-    /// * The number of records owned by the specified slot as a `SlotId`.
-    pub fn page_dir_get_n_owned(&self, slot: SlotId) -> usize {
-        let rec = self.page_dir_slot_get_rec(slot);
-        rec.rec_get_n_owned()
-    }
-
-    /// Sets the number of records owned by a specific slot in the page directory.
-    ///
-    /// This method updates the number of records that a particular slot in the
-    /// page directory owns. This is important for maintaining the balance of
-    /// records across directory slots.
-    ///
-    /// # Arguments
-    /// * `slot` - The slot ID to set the number of owned records for
-    /// * `n_owned` - The new number of records owned by the slot
-    pub fn page_dir_set_n_owned(&self, slot: SlotId, n_owned: usize) {
-        let rec = self.page_dir_slot_get_rec(slot);
-        rec.rec_set_n_owned(n_owned);
-    }
-
-    /// Finds the owner slot of a given record in the page directory.
-    ///
-    /// # Arguments
-    ///
-    /// - `record`: The record to find the owner slot for.
-    ///
-    /// # Returns
-    ///
-    /// - The slot ID of the owner slot as a `SlotId`.
-    ///
-    pub fn page_dir_find_owner_slot(&self, record: Record) -> SlotId {
-        let page = self.to_page_frame();
-        let first_slot = self.page_dir_get_nth_slot(0);
-        let mut rec = record;
-        while rec.rec_get_n_owned() == 0 {
-            rec = some_or_panic!(rec.rec_get_next());
-        }
-
-        let record_offset = self.page_offset(rec);
-        let mut slot_offset =
-            self.page_dir_get_nth_slot(self.page_dir_get_n_slots() - 1);
-
-        while mach_read_from_2(&page.0[slot_offset..]) as usize
-            != record_offset
-        {
-            slot_offset = slot_offset.add(PAGE_DIR_SLOT_SIZE);
-        }
-
-        (first_slot - slot_offset) / PAGE_DIR_SLOT_SIZE
-    }
-
-    /// Retrieves the pointer to the nth slot in the page directory.
-    ///
-    /// # Arguments
-    ///
-    /// - `slot_id`: The slot ID of the directory slot.
-    ///
-    /// # Returns
-    ///
-    /// - Offset to the nth slot in the page directory.
-    ///
-    pub fn page_dir_get_nth_slot(&self, slot_id: SlotId) -> usize {
-        UNIV_PAGE_SIZE - PAGE_DIR - ((slot_id + 1) * PAGE_DIR_SLOT_SIZE)
-    }
-
-    /// Get the number of records in the heap.
-    ///
-    /// This method retrieves the number of records in the heap by reading the PAGE_N_HEAP
-    /// field from the page header and applying a bitmask to get only the lower 15 bits.
-    ///
-    /// # Returns
-    ///
-    /// * The number of records in the heap as a `usize`.
     pub fn page_dir_get_n_heap(&self) -> usize {
         self.page_header_get_field(PAGE_N_HEAP) & 0x7fff
     }
 
-    /// Sets the number of records in the heap.
-    ///
-    /// This method sets the number of records in the heap while preserving
-    /// the high bit (0x8000) of the previous value.
-    ///
-    /// # Arguments
-    ///
-    /// * `n_recs`: The new number of records to set.
-    ///
-    /// # Returns
-    ///
-    /// * This function does not return a value.
-    pub fn page_dir_set_n_heap(&self, n_recs: usize) {
-        let prev_val = self.page_dir_get_n_heap();
-        self.page_header_set_field(PAGE_N_HEAP, n_recs | (0x8000 & prev_val));
+    pub fn page_is_leaf(&self) -> bool {
+        self.page_header_get_field(PAGE_LEVEL) == 0
     }
 
-    /// Get the checksum of the page.
-    pub fn page_get_checksum(&self) -> u32 {
-        let page = self.to_page_frame();
-        mach_read_from_4(&page.0[FIL_PAGE_END_LSN_CHKSUM_RANGE])
-    }
-
-    /// Reset the checksum of the page to zero.
-    pub fn page_reset_checksum(&mut self) {
-        let page = self.to_page_frame();
-        mach_write_to_4(&mut page.0[FIL_PAGE_END_LSN_CHKSUM_RANGE], 0);
-    }
-
-    /// Calculates the space reserved for directory slots of a given number of records.
-    /// The exact value is a fraction number (n * PAGE_DIR_SLOT_SIZE) / PAGE_DIR_SLOT_MIN_N_OWNED,
-    /// and it rounded upwards to an integer.
-    ///
-    /// # Arguments
-    ///
-    /// * `n_recs`: The number of records for which to calculate the reserved space.
-    ///
-    /// # Returns
-    ///
-    /// * The amount of space reserved for directory slots in bytes.
-    #[inline(always)]
-    pub fn page_dir_calc_reserved_space(n_recs: usize) -> usize {
-        (PAGE_DIR_SLOT_SIZE * n_recs).div_ceil(PAGE_DIR_SLOT_MIN_N_OWNED)
-    }
-
-    /// Create a B-tree index page.
-    ///
-    /// This method initializes a new page for use in a B-tree index structure. It performs
-    /// several key operations:
-    /// 1. Creates and initializes page header
-    /// 2. Creates infimum and supremum records that serve as boundaries for the page
-    /// 3. Sets up the page directory with initial slots
-    /// 4. Establishes the record linkage between infimum and supremum
-    /// 5. Logs the page creation operation if a mini-transaction is provided
-    ///
-    /// The created page is empty except for the system records (infimum and supremum)
-    /// and is ready to have user records inserted into it.
-    ///
-    /// # Arguments
-    ///
-    /// * `index` - The index to which the page belongs
-    /// * `buf` - The buffer block where the page will be created
-    /// * `mtr` - Optional mini-transaction for logging the operation
-    ///
-    /// # Returns
-    ///
-    /// * A `Page` object representing the newly created page
-    ///
-    pub fn page_create(
-        index: &Index,
-        buf: &BufBlock,
-        mtr: Option<&mut Mtr>,
-    ) -> Page {
-        let page = buf.get_page();
-        let ptr = page.ptr;
-
-        ut_ad!(
-            page.ptr as usize % UNIV_PAGE_SIZE == 0,
-            "page needs to be aligned to UNIV_PAGE_SIZE"
-        );
-
-        if let Some(mtr) = mtr {
-            page.page_create_write_log(buf, mtr);
+    /// The record whose origin is `off`, validated.
+    pub fn rec(&self, off: usize) -> Result<Record<&[u8]>, DbErr> {
+        if !(PAGE_INFIMUM..UNIV_PAGE_SIZE).contains(&off) {
+            return Err(DbErr::Corruption);
         }
-
-        /* CREATE THE INFIMUM AND SUPREMUM RECORDS */
-
-        // Create tuple for infimum record
-        let mut infimum_d_tuple = DTuple::new(1);
-        infimum_d_tuple.dtuple_set_info_bits(REC_STATUS_INFIMUM);
-
-        let infimum_field = infimum_d_tuple.dtuple_get_nth_field_mut(0);
-
-        infimum_field.dfield_set_data(
-            "infimumr".as_bytes().to_vec(),
-            8, /* size of infimum string*/
-        );
-        infimum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 8);
-
-        let heap_top = unsafe { ptr.add(PAGE_INFIMUM) };
-        info!("heap_top: {}", heap_top as usize);
-        let infimum_rec = Record::new(heap_top).rec_convert_dtuple_to_rec(
-            index,
-            &infimum_d_tuple,
-            0,
-        );
-        ut_ad!(infimum_rec.rec_get_n_fields() == 1);
-        info!("infimum position: {}", infimum_rec.get_ptr() as usize);
-        infimum_rec.rec_set_n_owned(1);
-        infimum_rec.rec_set_heap_no(0);
-
-        // Create tuple for supremum record
-
-        let mut supremum_tuple = DTuple::new(1);
-        supremum_tuple.dtuple_set_info_bits(REC_STATUS_SUPREMUM);
-
-        let supremum_field = supremum_tuple.dtuple_get_nth_field_mut(0);
-        supremum_field.dfield_set_data(
-            "supremumr".as_bytes().to_vec(),
-            9, /* size of supremum string*/
-        );
-        supremum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 9);
-
-        let heap_top = unsafe { ptr.add(PAGE_SUPREMUM) };
-        let supremum_rec = Record::new(heap_top).rec_convert_dtuple_to_rec(
-            index,
-            &supremum_tuple,
-            0,
-        );
-        ut_ad!(supremum_rec.rec_get_n_fields() == 1);
-        info!("supremum position: {}", supremum_rec.get_ptr() as usize);
-        supremum_rec.rec_set_n_owned(1);
-        supremum_rec.rec_set_heap_no(1);
-
-        /* 4. INITIALIZE THE PAGE */
-        page.page_header_set_field(PAGE_N_DIR_SLOTS, 2);
-        page.page_header_set_field(PAGE_HEAP_TOP, PAGE_SUPREMUM_END);
-        page.page_dir_set_n_heap(PAGE_HEAP_NO_USER_LOW);
-        page.page_header_set_field(PAGE_FREE, 0);
-        page.page_header_set_field(PAGE_GARBAGE, 0);
-        page.page_header_set_field(PAGE_LAST_INSERT, u16::MAX as usize);
-        page.page_header_set_field(PAGE_DIRECTION, PAGE_NO_DIRECTION);
-        page.page_header_set_field(PAGE_N_DIRECTION, 0);
-        page.page_header_set_field(PAGE_N_RECS, 0);
-        page.page_set_max_trx_id(TrxId(0), None);
-
-        // // Do I need to perform memset here?
-
-        /* 5. SET POINTERS IN RECORDS AND DIR SLOTS */
-
-        // Set the slots to point to the infimum and supremum records.
-        page.page_dir_slot_set_rec(0, infimum_rec);
-        page.page_dir_slot_set_rec(1, supremum_rec);
-
-        info!(
-            "infimum position: {}",
-            page.page_get_infimum_rec().get_ptr() as usize
-        );
-        info!(
-            "supremum position: {}",
-            page.page_get_supremum_rec().get_ptr() as usize
-        );
-        // Set the infimum record to point to the supremum record.
-        page.page_get_infimum_rec().rec_set_next_offs(PAGE_SUPREMUM);
-        // Set the supremum record to point to the infimum record.
-        page.page_get_supremum_rec().rec_set_next_offs(0);
-
-        page
+        Record::new_checked(self.page.as_bytes(), off)
     }
 
-    /// Get the offset of the record within the page.
-    ///
-    /// # Arguments
-    ///
-    /// - `rec`: The record to get the offset for.
-    ///
-    /// # Returns
-    ///
-    /// - The offset of the record within the page as a `usize`.
-    fn page_offset(&self, rec: Record) -> usize {
-        ut_ad!(self.is_page_record(rec));
-        rec.get_ptr() as usize % UNIV_PAGE_SIZE
+    pub fn page_get_infimum_rec(&self) -> usize {
+        PAGE_INFIMUM
     }
 
-    /// Checks if the given record is the infimum record of the page.
-    ///
-    /// # Arguments
-    ///
-    /// - `rec`: The record to check.
-    ///
-    /// # Returns
-    ///
-    /// - `true`: If the record is the infimum record.
-    /// - `false`: If the record is not the infimum record.
-    ///
-    pub fn page_rec_is_infimum(&self, rec: Record) -> bool {
-        let rec_offset = self.page_offset(rec);
-        rec_offset == PAGE_INFIMUM
+    pub fn page_get_supremum_rec(&self) -> usize {
+        PAGE_SUPREMUM
     }
 
-    /// Checks if the given record is the supremum record of the page.
-    ///
-    /// # Arguments
-    ///
-    /// - `rec`: The record to check.
-    ///
-    /// # Returns
-    ///
-    /// - `true`: If the record is the supremum record.
-    /// - `false`: If the record is not the supremum record.
-    ///
-    pub fn page_rec_is_supremum(&self, rec: Record) -> bool {
-        let rec_offset = self.page_offset(rec);
-
-        rec_offset == PAGE_SUPREMUM
+    pub fn page_rec_is_infimum(&self, off: usize) -> bool {
+        off == PAGE_INFIMUM
     }
 
-    /// Checks if the given record is a user record.
-    ///
-    /// # Arguments
-    ///
-    /// - `rec`: The record to check.
-    ///
-    /// # Returns
-    ///
-    /// - `true`: If the record is a user record.
-    /// - `false`: If the record is not a user record.
-    ///
-    pub fn page_rec_is_user_rec(&self, rec: Record) -> bool {
-        ut_ad!(
-            ut_align_down(self.ptr as usize, UNIV_PAGE_SIZE)
-                == ut_align_down(rec.get_ptr() as usize, UNIV_PAGE_SIZE)
-        );
-
-        let rec_offset = self.page_offset(rec);
-
-        rec_offset != PAGE_INFIMUM && rec_offset != PAGE_SUPREMUM
+    pub fn page_rec_is_supremum(&self, off: usize) -> bool {
+        off == PAGE_SUPREMUM
     }
 
-    /// Searches for a record within a page that corresponds to the given heap number.
-    ///
-    /// This method starts at the infimum record of the page and traverses the record list
-    /// sequentially until it finds a record with a matching `heap_no`
-    /// or reaches the supremum record.
-    ///
-    /// # Arguments
-    ///
-    /// - `heap_no`: The heap number of the record to find.
-    ///
-    /// # Returns
-    ///
-    /// - `Some(Record)`: If a record with the specified `heap_no` is found.
-    /// - `None`: If no record with the specified `heap_no` exists within the page.
-    pub fn page_find_rec_with_heap_no(
+    pub fn page_rec_is_user_rec(&self, off: usize) -> bool {
+        off != PAGE_INFIMUM && off != PAGE_SUPREMUM
+    }
+
+    /// The next record in list order, or `None` after the supremum.
+    pub fn next(&self, off: usize) -> Result<Option<usize>, DbErr> {
+        let next = self.rec(off)?.rec_get_next_offs();
+        if next == 0 {
+            return Ok(None);
+        }
+        // Records live between the infimum and the heap top (a record
+        // with no data has its origin at the heap top).
+        let heap_top = self.page_header_get_field(PAGE_HEAP_TOP);
+        if !(PAGE_INFIMUM..=heap_top).contains(&next) {
+            return Err(DbErr::Corruption);
+        }
+        Ok(Some(next))
+    }
+
+    /// The next record, which must exist (`off` is not the supremum).
+    pub fn next_some(&self, off: usize) -> Result<usize, DbErr> {
+        self.next(off)?.ok_or(DbErr::Corruption)
+    }
+
+    /// The record of directory slot `slot`.
+    pub fn page_dir_slot_get_rec(&self, slot: SlotId) -> Result<usize, DbErr> {
+        if slot >= self.page_dir_get_n_slots() {
+            return Err(DbErr::Corruption);
+        }
+        Ok(self
+            .page
+            .u16_at(page_dir_get_nth_slot(slot))
+            .expect("slot lies inside the page") as usize)
+    }
+
+    pub fn page_dir_get_n_owned(&self, slot: SlotId) -> Result<usize, DbErr> {
+        Ok(self.rec(self.page_dir_slot_get_rec(slot)?)?.rec_get_n_owned())
+    }
+
+    /// The record that owns `off`: the first record from `off` on with a
+    /// non-zero n_owned.
+    pub fn page_rec_find_owner_rec(&self, off: usize) -> Result<usize, DbErr> {
+        let mut cur = off;
+        for _ in 0..PAGE_MAX_RECS {
+            if self.rec(cur)?.rec_get_n_owned() != 0 {
+                return Ok(cur);
+            }
+            cur = self.next_some(cur)?;
+        }
+        Err(DbErr::Corruption)
+    }
+
+    /// The directory slot that owns `off`.
+    pub fn page_dir_find_owner_slot(
         &self,
-        heap_no: usize,
-    ) -> Option<Record> {
-        let mut rec = self.page_get_infimum_rec();
-        loop {
-            let rec_heap_no = rec.rec_get_heap_no();
+        off: usize,
+    ) -> Result<SlotId, DbErr> {
+        let owner = self.page_rec_find_owner_rec(off)?;
+        (0..self.page_dir_get_n_slots())
+            .find(|&slot| self.page_dir_slot_get_rec(slot).ok() == Some(owner))
+            .ok_or(DbErr::Corruption)
+    }
 
-            if rec_heap_no == heap_no {
+    /// The record before `off` in list order.
+    pub fn prev(&self, off: usize) -> Result<Option<usize>, DbErr> {
+        if off == PAGE_INFIMUM {
+            return Ok(None);
+        }
+        let slot_no = self.page_dir_find_owner_slot(off)?;
+        let slot_no = slot_no.checked_sub(1).ok_or(DbErr::Corruption)?;
+        let mut rec = self.page_dir_slot_get_rec(slot_no)?;
+        let mut prev = rec;
+        for _ in 0..PAGE_MAX_RECS {
+            if rec == off {
+                return Ok(Some(prev));
+            }
+            prev = rec;
+            rec = self.next_some(rec)?;
+        }
+        Err(DbErr::Corruption)
+    }
+
+    /// The user records in list order.
+    pub fn page_get_user_records(&self) -> Result<Vec<usize>, DbErr> {
+        let mut result = Vec::new();
+        let mut cur = Some(PAGE_INFIMUM);
+        let mut steps = 0;
+        while let Some(off) = cur {
+            steps += 1;
+            if steps > PAGE_MAX_RECS {
+                return Err(DbErr::Corruption);
+            }
+            if self.page_rec_is_user_rec(off) {
+                result.push(off);
+            }
+            cur = self.next(off)?;
+        }
+        Ok(result)
+    }
+
+    /// The record with heap number `heap_no`, if any.
+    pub fn page_find_rec_with_heap_no(&self, heap_no: usize) -> Option<usize> {
+        let mut rec = PAGE_INFIMUM;
+        for _ in 0..PAGE_MAX_RECS {
+            if self.rec(rec).ok()?.rec_get_heap_no() == heap_no {
                 return Some(rec);
             }
-
-            // We have reached the end of the list, and there is nothing left.
             if heap_no == PAGE_HEAP_NO_SUPREMUM {
                 return None;
             }
-
-            // Move to the next record
-            rec = rec.rec_get_next().unwrap();
+            rec = self.next(rec).ok()??;
         }
+        None
     }
 
-    /// Create a log record for the creation of page.
-    ///
-    /// # Arguments
-    ///
-    /// - `buf`: The buffer block associated with the page.
-    /// - `mtr`: The transaction object.
-    ///
-    /// # Returns
-    ///
-    /// * `()`: This function does not return a value.
-    pub fn page_create_write_log(&self, buf: &BufBlock, mtr: &mut Mtr) {
-        // todo
+    /// The record in the middle of the page.
+    pub fn page_get_middle_rec(&self) -> Result<Option<usize>, DbErr> {
+        let n_recs = self.page_n_get_recs();
+        if n_recs == 0 {
+            return Ok(None);
+        }
+
+        let middle = (n_recs + PAGE_HEAP_NO_USER_LOW) / 2;
+        let n_slots = self.page_dir_get_n_slots();
+        let mut i: usize = 0;
+        let mut count: usize = 0;
+        loop {
+            if i >= n_slots {
+                return Err(DbErr::Corruption);
+            }
+            let n_owned = self.page_dir_get_n_owned(i)?;
+            if (count + n_owned) > middle {
+                break;
+            }
+            count += n_owned;
+            i += 1;
+        }
+
+        let slot = i.checked_sub(1).ok_or(DbErr::Corruption)?;
+        let mut rec = self.page_dir_slot_get_rec(slot)?;
+        for _ in 0..(middle - count) {
+            rec = self.next_some(rec)?;
+        }
+        Ok(Some(rec))
     }
 
-    /// Add a record to the free list.
-    ///
-    /// # Arguments
-    ///
-    /// `rec`: The record to be freed.
-    ///
-    /// # Returns
-    ///
-    /// None
-    pub fn page_mem_free(&self, rec: Record) {
-        // Get the head of the free list. None if empty.
-        let free_rec = self.page_header_get_page_free();
-
-        self.page_rec_set_next(rec, free_rec);
-        self.page_rec_set_next(rec, free_rec);
-
-        // Make the head of the free list point to the newly freed up record.
-        self.page_header_set_page_free(rec);
-
-        // Update the total garbage present on the page.
-        let garbage = self.page_header_get_field(PAGE_GARBAGE);
-        let total_garbage = garbage + rec.rec_offs_size();
-        self.page_header_set_field(PAGE_GARBAGE, total_garbage);
-
-        // Reduce the total number of records present on the page.
-        self.page_header_set_field(PAGE_N_RECS, self.page_n_get_recs() - 1);
-    }
-
-    /// Calculate the combined maximum size of records that can be inserted on top of the heap record.
-    ///
-    /// # Arguments
-    ///
-    /// * `n_recs`: The number of records to consider when calculating the maximum insert size.
-    ///
-    /// # Returns
-    ///
-    /// * The maximum size in bytes that can be inserted on top of the heap record.
     pub fn page_get_max_insert_size(&self, n_recs: usize) -> usize {
         ut_ad!(self.page_header_get_field(PAGE_HEAP_TOP) != 0);
-
-        let occupied = self.page_header_get_field(PAGE_HEAP_TOP)
-            - PAGE_SUPREMUM_END
-            + Self::page_dir_calc_reserved_space(
-                n_recs + self.page_dir_get_n_heap() - 2,
+        let occupied = (self.page_header_get_field(PAGE_HEAP_TOP)
+            - PAGE_SUPREMUM_END)
+            + page_dir_calc_reserved_space(
+                (n_recs + self.page_dir_get_n_heap()).saturating_sub(2),
             );
-
-        let free_space = Self::page_get_free_space_of_empty();
-
-        free_space.saturating_sub(occupied)
+        page_get_free_space_of_empty().saturating_sub(occupied)
     }
 
-    /// Sets the pointer to the next record on the page.
-    ///
-    /// This method updates the next-record pointer of the given record to point to
-    /// another record or to null (indicating end of list). This is used to maintain
-    /// the linked list of records on the page.
-    ///
-    /// # Arguments
-    /// * `rec` - The record whose next pointer will be updated
-    /// * `next_rec` - The record that should be set as the next record, or None to indicate the end of the list
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method performs several assertions in debug mode to ensure the integrity of the record chain.
-    pub fn page_rec_set_next(&self, rec: Record, next_rec: Option<Record>) {
-        ut_ad!(self.page_rec_check(rec));
-        ut_ad!(!self.page_rec_is_supremum(rec));
-        ut_ad!(next_rec.is_none() || rec != next_rec.unwrap());
-        ut_ad!(
-            next_rec.is_none() || !self.page_rec_is_infimum(next_rec.unwrap())
-        );
-        ut_ad!(
-            next_rec.is_none()
-                || rec.page_align() == next_rec.unwrap().page_align()
-        );
-
-        let offset = match next_rec {
-            None => 0,
-            Some(next) => self.page_offset(next),
-        };
-
-        rec.rec_set_next_offs(offset);
-    }
-
-    /// Finds the record that owns the given record in the page directory.
-    ///
-    /// This method traverses the record list starting from the given record
-    /// until it finds a record that has a non-zero n_owned value, indicating
-    /// that it's an owner record in the page directory.
-    ///
-    /// # Arguments
-    /// * `rec` - The record to find the owner for
-    ///
-    /// # Returns
-    /// * The owner record for the given record
-    pub fn page_rec_find_owner_rec(&self, rec: Record) -> Record {
-        let mut cur = rec;
-        while cur.rec_get_n_owned() == 0 {
-            cur = some_or_panic!(cur.rec_get_next());
-        }
-
-        cur
-    }
-
-    /// Gets the page number of the previous page in the linked list of pages.
-    ///
-    /// This method retrieves the page number of the previous page in the
-    /// doubly linked list of pages in the tablespace.
-    ///
-    /// # Returns
-    /// * The page number of the previous page as a `PageNo`
-    pub fn get_prev_page(&self) -> PageNo {
-        let page = self.to_page_frame();
-        mach_read_from_4(&page.0[FIL_PAGE_PREV..])
-    }
-
-    /// Set the link to the previous page in the linked list of pages.
-    ///
-    /// # Arguments
-    ///
-    /// * `page_no` - The page number of the previous page to set
-    ///
-    pub fn set_prev_page(&self, page_no: PageNo) {
-        let page = self.to_page_frame();
-        mach_write_to_4(&mut page.0[FIL_PAGE_PREV..], page_no);
-    }
-
-    /// Gets the page number of the next page in the linked list of pages.
-    ///
-    /// This method retrieves the page number of the next page in the
-    /// doubly linked list of pages in the tablespace.
-    ///
-    /// # Returns
-    /// * The page number of the next page as a `PageNo`
-    pub fn get_next_page(&self) -> PageNo {
-        let page = self.to_page_frame();
-        mach_read_from_4(&page.0[FIL_PAGE_NEXT..])
-    }
-
-    /// Set the link to the next page in the linked list of pages.
-    ///
-    /// # Arguments
-    ///
-    /// * `page_no` - The page number of the previous page to set
-    ///
-    pub fn set_next_page(&self, page_no: PageNo) {
-        let page = self.to_page_frame();
-        mach_write_to_4(&mut page.0[FIL_PAGE_NEXT..], page_no);
-    }
-
-    /// Checks if a record needs to be stored externally due to its size.
-    ///
-    /// This method determines if a record is too large to be stored inline
-    /// within a page and should instead be stored externally with only a
-    /// pointer in the page. A record is considered too large if its size
-    /// exceeds half of the free space available in an empty page.
-    ///
-    /// # Arguments
-    /// * `rec_size` - The size of the record in bytes
-    ///
-    /// # Returns
-    /// * `true` if the record needs to be stored externally, `false` otherwise
-    ///
-    /// # Panic
-    /// Panics in debug mode if the record size is not greater than the extra bytes needed for a record
-    pub fn page_rec_needs_ext(rec_size: usize) -> bool {
-        ut_ad!(rec_size > REC_N_EXTRA_BYTES);
-
-        rec_size > Self::page_get_free_space_of_empty() / 2
-    }
-
-    /// New-formula page checksum (`buf_calc_page_new_checksum`).
-    ///
-    /// ref: buf/buf0buf.c `buf_calc_page_new_checksum`. Kept here as a
-    /// convenience; the implementation lives in `buf::buf0checksum`.
-    pub fn page_data_calc_checksum(page_frame: &PageFrame) -> u32 {
-        crate::buf::buf0checksum::buf_calc_page_new_checksum(page_frame.0)
-    }
-
-    /// Copies records from the source page to the destination page.
-    ///
-    /// This method copies records from the beginning of the source page up to (including)
-    /// the specified record.
-    /// Infimum and Supremum records are not copied.
-    ///
-    /// # Arguments
-    /// * `dest` - Destination buffer block where records will be copied to
-    /// * `src` - Source buffer block where records will be copied from
-    /// * `rec` - The record up to which copying should occur (exclusive)
-    /// * `index` - Index to which the records belong
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// If the destination page is empty (newly created), it will use a specialized method
-    /// for copying to an empty page.
-    /// For clustered indexes on leaf pages, the maximum
-    /// transaction ID is also updated.
-    pub fn page_copy_rec_list_start(
-        &self,
-        dest: Arc<RwLock<BufBlock>>,
-        src: Arc<RwLock<BufBlock>>,
-        rec: Record,
-        index: Arc<Index>,
-        mtr: &mut Mtr,
-    ) {
-        let dest_page = dest.write().unwrap().get_page();
-        let src_page = src.write().unwrap().get_page();
-
-        ut_ad!(dest_page.page_is_leaf() == src_page.page_is_leaf());
-
-        if dest_page.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
-            dest_page.page_copy_rec_list_start_to_created_page(
-                dest_page,
-                rec,
-                index.clone(),
-                dest,
-                mtr,
-            );
-        }
-
-        if index.is_clustered() && src_page.page_is_leaf() {
-            dest_page.page_update_max_trx_id(self.page_get_max_trx_id(), mtr);
-        }
-    }
-
-    /// Copies records from the source page to the destination page.
-    ///
-    /// This method copies records from the specified record to the end of the source page.
-    /// Infimum and Supremum records are not copied.
-    /// The records are copied to the start of the record list on the destination page.
-    ///
-    /// # Arguments
-    /// * `dest` - Destination buffer block where records will be copied to
-    /// * `rec` - The starting record from which copying should begin (inclusive)
-    /// * `index` - Index to which the records belong
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// If the destination page is empty (newly created), it will use a specialized method
-    /// for copying to an empty page.
-    /// For clustered indexes on leaf pages, the maximum
-    /// transaction ID is also updated.
-    pub fn page_copy_rec_list_end(
-        &self,
-        dest: Arc<RwLock<BufBlock>>,
-        rec: Record,
-        index: Arc<Index>,
-        mtr: &mut Mtr,
-    ) {
-        ut_ad!(self.is_page_record(rec));
-
-        let dest_page = dest.write().unwrap().get_page();
-
-        if dest_page.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
-            self.page_copy_rec_list_end_to_created_page(
-                dest_page,
-                rec,
-                index.clone(),
-                dest,
-                mtr,
-            );
-        }
-
-        if index.is_clustered() && self.page_is_leaf() {
-            dest_page.page_update_max_trx_id(self.page_get_max_trx_id(), mtr);
-        }
-    }
-
-    /// Moves records from source page to the destination page.
-    ///
-    /// This function moves records from the current page (source) to a destination page,
-    /// starting from the given record and including all subsequent records up to the end
-    /// of the page. The function first copies the records to the destination page and then
-    /// deletes them from the source page.
-    ///
-    /// # Arguments
-    /// * `dest` - Destination buffer block where records will be moved to
-    /// * `rec` - Starting record to be moved (and all records after it)
-    /// * `index` - Index to which the records belong
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Notes
-    /// * Infimum and Supremum records are not moved
-    /// * The function maintains the integrity of the page directory and record chains
-    /// * This operation is logged in the mini-transaction
-    pub fn page_move_rec_list_end(
-        &self,
-        dest: Arc<RwLock<BufBlock>>,
-        rec: Record,
-        index: Arc<Index>,
-        mtr: &mut Mtr,
-    ) {
-        let dest_page = dest.read().unwrap().get_page();
-
-        let old_n_recs = dest_page.page_get_n_recs();
-        let old_page_size = dest_page.page_get_data_size();
-
-        self.page_copy_rec_list_end(dest, rec, index, mtr);
-
-        let new_n_recs = dest_page.page_get_n_recs();
-        let new_page_size = dest_page.page_get_data_size();
-
-        ut_ad!(new_page_size > old_page_size);
-
-        self.page_delete_rec_list_end(
-            rec,
-            Some(new_n_recs - old_n_recs),
-            Some(new_page_size - old_page_size),
-            mtr,
-        );
-    }
-
-    /// Deletes records from the page starting from the beginning up to the given record.
-    ///
-    /// This method removes records from the page, starting from the first user record
-    /// (after infimum) and continuing up to (but not including) the specified record.
-    /// It uses a page cursor to navigate and delete each record individually.
-    ///
-    /// # Arguments
-    /// * `rec` - The record up to which deletion should occur (exclusive)
-    /// * `buf_block` - The buffer block containing the page
-    /// * `index` - Index to which the records belong
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// If the specified record is the infimum record, no deletion occurs.
-    /// The method temporarily disables logging of individual record deletions
-    /// and then restores the original log mode.
-    pub fn page_delete_rec_list_start(
-        &mut self,
-        rec: Record,
-        buf_block: Arc<RwLock<BufBlock>>,
-        index: Arc<Index>,
-        mtr: &mut Mtr,
-    ) {
-        if self.page_rec_is_infimum(rec) {
-            return;
-        }
-
-        // page_delete_rec_list_write_log
-
-        let mut page_cur = PageCur::new(Some(rec), buf_block);
-
-        page_cur.page_cur_set_before_first();
-        page_cur.page_cur_move_to_next();
-
-        while page_cur.page_cur_get_rec() != rec {
-            page_cur.page_cur_delete_rec(Some(mtr));
-        }
-
-        // Individual delete records are not logged.
-        // todo: Why??
-        let log_mode = mtr.set_log_mode(MtrLogNone);
-
-        // Restore log mode
-        let old_mode = mtr.set_log_mode(log_mode);
-        ut_ad!(old_mode == MtrLogNone);
-    }
-
-    /// Deletes records from the page starting from the given record to the end of the page.
-    ///
-    /// This function removes a chain of records from the page, starting from the specified record
-    /// and continuing to the end of the page (before the supremum record). It updates the page
-    /// directory, record links, and page metadata to maintain consistency after deletion.
-    ///
-    /// # Arguments
-    /// * `rec` - The first record to be deleted (and all records after it)
-    /// * `n_recs` - Optional number of records being deleted (if known)
-    /// * `size` - Optional total size of records being deleted in bytes (if known)
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Notes
-    /// * The Infimum and Supremum records are never deleted
-    /// * If the record is the infimum record, deletion starts from the next record
-    /// * If the record is the supremum record, no deletion occurs
-    /// * The function updates page metadata including garbage size and record count
-    /// * This operation is logged in the mini-transaction
-    /// * The page directory is updated to maintain proper record ownership
-    pub fn page_delete_rec_list_end(
-        &self,
-        rec: Record,
-        n_recs: Option<usize>,
-        size: Option<usize>,
-        mtr: &mut Mtr,
-    ) {
-        let rec = if self.page_rec_is_infimum(rec) {
-            some_or_panic!(rec.rec_get_next())
-        } else {
-            rec
-        };
-
-        if self.page_rec_is_supremum(rec) {
-            return;
-        }
-
-        let (deleted_size, deleted_n_recs) =
-            if size.is_none() || n_recs.is_none() {
-                (0, 0)
-            } else {
-                (some_or_panic!(size), some_or_panic!(n_recs))
-            };
-
-        // 1. Reset the last insert info in the page header.
-        self.page_header_set_field(PAGE_LAST_INSERT, 0);
-
-        // 2. Increment the modify clock of the block.
-        // buf_block_modify_clock_inc
-
-        // 3. Write the log record.
-        // page_delete_rec_list_write_log
-
-        let prev_rec = rec.rec_get_prev();
-        let last_rec = self.page_get_supremum_rec().rec_get_prev();
-
-        // Update the page directory.
-        let mut count = 0;
-        let mut rec2 = rec;
-        while rec2.rec_get_n_owned() == 0 {
-            count += 1;
-            rec2 = some_or_panic!(rec2.rec_get_next());
-        }
-
-        ut_ad!(rec2.rec_get_n_owned() > count);
-        let n_owned = rec2.rec_get_n_owned() - count;
-        let slot_id = self.page_dir_find_owner_slot(rec2);
-
-        self.page_dir_slot_set_rec(slot_id, self.page_get_supremum_rec());
-        self.page_dir_set_n_owned(slot_id, n_owned);
-
-        self.page_dir_set_n_slots(slot_id + 1);
-
-        // Remove the record chain segment from the page.
-        self.page_rec_set_next(
-            some_or_panic!(prev_rec),
-            Some(self.page_get_supremum_rec()),
-        );
-
-        // Concatenate the record list freed up to the free list.
-        self.page_rec_set_next(
-            some_or_panic!(last_rec),
-            Some(self.page_get_supremum_rec()),
-        );
-
-        self.page_header_set_field(
-            PAGE_GARBAGE,
-            deleted_size + self.page_header_get_field(PAGE_GARBAGE),
-        );
-        self.page_header_set_field(
-            PAGE_N_RECS,
-            self.page_header_get_field(PAGE_N_RECS) - deleted_n_recs,
-        );
-    }
-
-    /// Set the max transaction id to the new value if it exceeds the previous value.
-    ///
-    /// This method updates the maximum transaction ID stored in the page if the provided
-    /// transaction ID is greater than the current maximum. This is used to track the
-    /// highest transaction ID that has modified the page.
-    ///
-    /// # Arguments
-    /// * `txn_id` - The transaction ID to potentially set as the new maximum
-    /// * `mtr` - Mini-transaction handle for logging the change
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method only operates on leaf pages and will assert in debug mode if called on a non-leaf page.
-    pub fn page_update_max_trx_id(&self, txn_id: TrxId, mtr: &mut Mtr) {
-        ut_ad!(self.page_is_leaf());
-
-        let mut mtr = mtr;
-
-        if self.page_get_max_trx_id() < txn_id {
-            self.page_set_max_trx_id(txn_id, Some(&mut mtr));
-        }
-    }
-
-    /// Returns the fill factor of the page as a percentage.
-    /// This is calculated as the ratio of the remaining space available for inserting records
-    /// to the total free space of an empty page, multiplied by 100.
-    ///
-    /// # Returns
-    ///
-    /// * The fill factor of the page as a `usize` percentage.
-    pub fn page_get_current_fill_factor(&self) -> usize {
-        let remaining_size = self.page_get_max_insert_size(1);
-        let empty_page_free_space = Self::page_get_free_space_of_empty();
-
-        ((empty_page_free_space - remaining_size) * 100)
-            / empty_page_free_space
-    }
-
-    /// Returns the fill factor of the page after inserting a record of the given size.
-    ///
-    /// # Arguments
-    ///
-    /// * `insert_size`: The size of the record to be inserted.
-    ///
-    /// # Returns
-    ///
-    /// * The fill factor of the page after the insertion as a `usize` percentage.
-    ///
-    pub fn page_get_fill_factor_after_insert(
-        &self,
-        insert_size: usize,
-    ) -> usize {
-        let max_insert_size = self.page_get_max_insert_size(1);
-        let (remaining_size, overflowed) =
-            max_insert_size.overflowing_sub(insert_size);
-
-        if overflowed {
-            return 100;
-        }
-
-        let empty_page_free_space = Self::page_get_free_space_of_empty();
-
-        ((empty_page_free_space - remaining_size) * 100)
-            / empty_page_free_space
-    }
-
-    /// Copies records from the start to the given record (exclusive) to a newly created page.
-    ///
-    /// This specialized method copies records from the beginning of the source page up to
-    /// (but not including) the specified record to a newly created (empty) destination page.
-    /// It is optimized for the case where the destination page has just been initialized.
-    ///
-    /// # Arguments
-    /// * `dest_page` - Destination page where records will be copied to
-    /// * `rec` - The record up to which copying should occur (exclusive)
-    /// * `index` - Index to which the records belong
-    /// * `buf_block` - The buffer block containing the destination page
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method asserts that the destination page is empty (has the initial heap number).
-    /// If the specified record is the infimum record, no copying occurs.
-    pub fn page_copy_rec_list_start_to_created_page(
-        &self,
-        dest_page: Page,
-        rec: Record,
-        index: Arc<Index>,
-        buf_block: Arc<RwLock<BufBlock>>,
-        mtr: &mut Mtr,
-    ) {
-        ut_ad!(dest_page.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW);
-
-        // If the given record is infimum, we don't have to copy anything.
-        if self.page_rec_is_infimum(rec) {
-            return;
-        }
-
-        let mut cur_rec = if self.page_rec_is_infimum(rec) {
-            some_or_panic!(rec.rec_get_next())
-        } else {
-            rec
-        };
-
-        // Uncomment
-        // page_copy_rec_list_to_created_page_write_log
-
-        let dest_page_cur = PageCur::new(None, buf_block);
-        while cur_rec != rec {
-            dest_page_cur.page_cur_insert_rec_low(cur_rec, mtr);
-            cur_rec = some_or_panic!(cur_rec.rec_get_next());
-        }
-    }
-
-    /// Copies records from the specified record to the end of the page to a newly created page.
-    ///
-    /// This specialized method copies records from the specified record to the end of the source page
-    /// (including the specified record) to a newly created (empty) destination page.
-    /// It is optimized for the case where the destination page has just been initialized.
-    ///
-    /// # Arguments
-    /// * `dest_page` - Destination page where records will be copied to
-    /// * `rec` - The starting record from which copying should begin (inclusive)
-    /// * `index` - Index to which the records belong
-    /// * `buf_block` - The buffer block containing the destination page
-    /// * `mtr` - Mini-transaction handle
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method asserts that the destination page is empty (has the initial heap number).
-    /// If the specified record is the infimum record, copying starts from the next record.
-    /// If the specified record is the supremum record, no copying occurs.
-    pub fn page_copy_rec_list_end_to_created_page(
-        &self,
-        dest_page: Page,
-        rec: Record,
-        index: Arc<Index>,
-        buf_block: Arc<RwLock<BufBlock>>,
-        mtr: &mut Mtr,
-    ) {
-        ut_ad!(self.is_page_record(rec));
-        ut_ad!(dest_page.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW);
-
-        let mut rec = if self.page_rec_is_infimum(rec) {
-            some_or_panic!(rec.rec_get_next())
-        } else {
-            rec
-        };
-
-        if self.page_rec_is_supremum(rec) {
-            return;
-        }
-
-        // Uncomment
-        // page_copy_rec_list_to_created_page_write_log
-
-        let mut dest_page_cur = PageCur::new(None, buf_block);
-        while !self.page_rec_is_supremum(rec) {
-            dest_page_cur.page_cur_insert_rec_low(rec, mtr);
-            dest_page_cur.page_cur_move_to_next();
-
-            rec = some_or_panic!(rec.rec_get_next());
-        }
-    }
-
-    /// Returns the sum of records in the record list excluding the infimum and supremum records.
-    ///
-    /// This function calculates the total size of user data stored in the page by subtracting
-    /// the space used by system records (infimum and supremum) and garbage from the total
-    /// heap space used.
-    ///
-    /// # Returns
-    ///
-    /// The total size (in bytes) of user data in the page
     pub fn page_get_data_size(&self) -> usize {
-        let ret = self.page_header_get_field(PAGE_HEAP_TOP)
-            - PAGE_SUPREMUM_END
-            - self.page_header_get_field(PAGE_GARBAGE);
-
-        ut_ad!(ret < UNIV_PAGE_SIZE);
-
-        ret
+        (self.page_header_get_field(PAGE_HEAP_TOP) - PAGE_SUPREMUM_END)
+            .saturating_sub(self.page_header_get_field(PAGE_GARBAGE))
     }
 
-    /// Returns the maximum combined size of records that can be inserted on top of the record heap if the page is first reorganized.
-    ///
-    /// This function calculates how much space would be available for new records if the page
-    /// were reorganized. It takes into account the current data size, the space needed for
-    /// directory slots, and the total free space available in an empty page.
-    ///
-    /// # Arguments
-    ///
-    /// * `n_recs` - The number of records to be inserted
-    ///
-    /// # Returns
-    ///
-    /// The maximum size (in bytes) available for new records after reorganization,
-    /// or 0 if the page would be full
     pub fn page_get_max_insert_size_after_reorganize(
         &self,
         n_recs: usize,
     ) -> usize {
         let occupied = self.page_get_data_size()
-            + Self::page_dir_calc_reserved_space(
-                n_recs + self.page_get_n_recs(),
-            );
-
-        let free_space = Self::page_get_free_space_of_empty();
-
-        free_space.saturating_sub(occupied)
+            + page_dir_calc_reserved_space(n_recs + self.page_get_n_recs());
+        page_get_free_space_of_empty().saturating_sub(occupied)
     }
 
-    /// Validates the integrity of a page.
-    ///
-    /// This function performs basic validation checks on the page structure to ensure
-    /// its integrity. Currently, it verifies that the page heap top pointer is not zero,
-    /// which is a fundamental requirement for a properly initialized page.
-    ///
-    /// # Returns
-    /// * `true` if the page passes all validation checks
-    /// * In debug mode, assertions will fail if validation errors are detected
-    ///
-    /// # Note
-    /// This function is important for detecting corruption in the database pages.
-    /// Additional validation checks may be added in the future to enhance the
-    /// robustness of page integrity verification.
+    pub fn page_get_current_fill_factor(&self) -> usize {
+        let remaining_size = self.page_get_max_insert_size(1);
+        let empty = page_get_free_space_of_empty();
+        ((empty - remaining_size) * 100) / empty
+    }
+
+    pub fn page_get_fill_factor_after_insert(
+        &self,
+        insert_size: usize,
+    ) -> usize {
+        let max_insert_size = self.page_get_max_insert_size(1);
+        let Some(remaining_size) = max_insert_size.checked_sub(insert_size)
+        else {
+            return 100;
+        };
+        let empty = page_get_free_space_of_empty();
+        ((empty - remaining_size) * 100) / empty
+    }
+
     pub fn page_validate(&self) -> bool {
-        ut_ad!(self.page_header_get_field(PAGE_HEAP_TOP) != 0);
-
-        true
+        self.page_header_get_field(PAGE_HEAP_TOP) != 0
     }
 
-    /// Get the page header output string for debugging purposes.
-    ///
-    /// This method creates a formatted string containing the key information from the page header,
-    /// including the page address, record count, directory slots, heap information, and other
-    /// page metadata. This is useful for debugging and logging.
-    ///
-    /// # Returns
-    /// * A formatted string containing the page header information
+    /// Size of the user records from the first up to the one at
+    /// `rec_index` (inclusive).
+    pub fn page_get_rec_size_from_start_to_rec(
+        &self,
+        rec_index: usize,
+    ) -> Result<usize, DbErr> {
+        let mut sum = 0;
+        for (i, off) in self.page_get_user_records()?.into_iter().enumerate() {
+            if i <= rec_index {
+                sum += self.rec(off)?.rec_offs_size();
+            }
+        }
+        Ok(sum)
+    }
+
+    /// Size of the user records after the one at `rec_index`.
+    pub fn page_get_rec_size_from_rec_to_end(
+        &self,
+        rec_index: usize,
+    ) -> Result<usize, DbErr> {
+        let mut sum = 0;
+        for (i, off) in self.page_get_user_records()?.into_iter().enumerate() {
+            if i > rec_index {
+                sum += self.rec(off)?.rec_offs_size();
+            }
+        }
+        Ok(sum)
+    }
+
+    /// The position of `off` among the user records.
+    pub fn page_get_rec_index(&self, off: usize) -> Result<usize, DbErr> {
+        self.page_get_user_records()?
+            .iter()
+            .position(|&r| r == off)
+            .ok_or(DbErr::Corruption)
+    }
+
     pub fn page_header_str(&self) -> String {
-        let mut out = String::new();
-        out.push_str(
-            &format!(
-                "\
+        format!(
+            "\
 --------------------------------\n\
 PAGE HEADER INFO\n\
-Page address {}, n records {} \n\
+Page {}, n records {} \n\
 n dir slots {}, heap top {}\n\
 Page n heap {}, free {}, garbage {}\n\
 Page last insert {}, direction {}, n direction {}\n",
-                self.ptr as usize,
-                self.page_get_n_recs(),
-                self.page_header_get_field(PAGE_N_DIR_SLOTS),
-                self.page_header_get_field(PAGE_HEAP_TOP),
-                self.page_header_get_field(PAGE_N_HEAP),
-                self.page_header_get_field(PAGE_FREE),
-                self.page_header_get_field(PAGE_GARBAGE),
-                self.page_header_get_field(PAGE_LAST_INSERT),
-                self.page_header_get_field(PAGE_DIRECTION),
-                self.page_header_get_field(PAGE_N_DIRECTION),
-            )
-            .to_string(),
-        );
-
-        out
-    }
-
-    /// Print out the page header information for debugging purposes.
-    ///
-    /// This method formats the page header information into a string and logs it
-    /// using the tracing framework. It includes details such as the page address,
-    /// record count, directory slots, heap information, and other page metadata.
-    ///
-    /// # Returns
-    /// * None
-    ///
-    /// # Note
-    /// This method uses the same formatting as `page_header_str()` but outputs
-    /// the result to the log instead of returning it as a string.
-    pub fn page_header_print(&self) {
-        let mut out = String::new();
-        out.push_str(
-            &format!(
-                "\
---------------------------------\n\
-PAGE HEADER INFO\n\
-Page address {}, n records {} \n\
-n dir slots {}, heap top {}\n\
-Page n heap {}, free {}, garbage {}\n\
-Page last insert {}, direction {}, n direction {}\n",
-                self.ptr as usize,
-                self.page_get_n_recs(),
-                self.page_header_get_field(PAGE_N_DIR_SLOTS),
-                self.page_header_get_field(PAGE_HEAP_TOP),
-                self.page_dir_get_n_heap(),
-                self.page_header_get_field(PAGE_FREE),
-                self.page_header_get_field(PAGE_GARBAGE),
-                self.page_header_get_field(PAGE_LAST_INSERT),
-                self.page_header_get_field(PAGE_DIRECTION),
-                self.page_header_get_field(PAGE_N_DIRECTION),
-            )
-            .to_string(),
-        );
-
-        info!("{}", out);
-    }
-}
-
-#[cfg(debug_assertions)]
-pub trait PageDebug {
-    /// Calculates the total size of all records from the beginning up to and including the record at the specified index.
-    ///
-    /// This function sums the sizes of all user records from the start of the page up to and including
-    /// the record at the given index. It is primarily used for debugging and testing purposes.
-    ///
-    /// # Arguments
-    /// * `rec_index` - The index of the record up to which sizes should be summed
-    ///
-    /// # Returns
-    /// * The total size in bytes of all records from the beginning up to and including the specified index
-    ///
-    /// # Panics
-    /// * If there are no records in the specified range
-    fn page_get_rec_size_from_start_to_rec(&self, rec_index: usize) -> usize;
-
-    /// Calculates the total size of all records after the specified index to the end of the page.
-    ///
-    /// This function sums the sizes of all user records that come after the record at the given index.
-    /// It is primarily used for debugging and testing purposes.
-    ///
-    /// # Arguments
-    /// * `rec_index` - The index after which record sizes should be summed
-    ///
-    /// # Returns
-    /// * The total size in bytes of all records after the specified index to the end of the page
-    ///
-    /// # Panics
-    /// * If there are no records in the specified range
-    fn page_get_rec_size_from_rec_to_end(&self, rec_index: usize) -> usize;
-
-    /// Returns the index of a record within the page's user records.
-    ///
-    /// This function finds the position (index) of the given record in the list of user records
-    /// on the page.
-    /// It is primarily used for testing purposes.
-    ///
-    /// # Arguments
-    /// * `rec` - The record whose index is to be found
-    ///
-    /// # Returns
-    /// * The zero-based index of the record within the page's user records
-    ///
-    /// # Panics
-    /// * If the record is not a user record
-    /// * If the record is not found in the page's user records
-    fn page_get_rec_index(&self, rec: Record) -> usize;
-
-    /// Retrieves all user records on the page.
-    ///
-    /// This function collects all user records (excluding infimum and supremum) from the page
-    /// into a vector. It is primarily used for debugging and testing purposes.
-    ///
-    /// # Returns
-    /// * A vector of user records (excluding infimum and supremum)
-    fn page_get_user_records(&self) -> Vec<Record>;
-}
-
-#[cfg(debug_assertions)]
-impl PageDebug for Page {
-    fn page_get_rec_size_from_start_to_rec(&self, rec_index: usize) -> usize {
-        let user_recs = self.page_get_user_records();
-        let left_sum = user_recs
-            .iter()
-            .enumerate()
-            .filter(|item| item.0 <= rec_index)
-            .map(|item| item.1.rec_offs_size())
-            .reduce(|a, b| a + b);
-
-        some_or_panic!(left_sum)
-    }
-
-    fn page_get_rec_size_from_rec_to_end(&self, rec_index: usize) -> usize {
-        let user_recs = self.page_get_user_records();
-        let left_sum = user_recs
-            .iter()
-            .enumerate()
-            .filter(|item| item.0 > rec_index)
-            .map(|item| item.1.rec_offs_size())
-            .reduce(|a, b| a + b);
-
-        some_or_panic!(left_sum)
-    }
-
-    fn page_get_rec_index(&self, rec: Record) -> usize {
-        ut_ad!(self.page_rec_is_user_rec(rec));
-
-        some_or_panic!(
-            self.page_get_user_records().iter().position(|r| r == &rec)
+            self.page_get_page_id(),
+            self.page_get_n_recs(),
+            self.page_header_get_field(PAGE_N_DIR_SLOTS),
+            self.page_header_get_field(PAGE_HEAP_TOP),
+            self.page_header_get_field(PAGE_N_HEAP),
+            self.page_header_get_field(PAGE_FREE),
+            self.page_header_get_field(PAGE_GARBAGE),
+            self.page_header_get_field(PAGE_LAST_INSERT),
+            self.page_header_get_field(PAGE_DIRECTION),
+            self.page_header_get_field(PAGE_N_DIRECTION),
         )
     }
 
-    fn page_get_user_records(&self) -> Vec<Record> {
-        let mut result = Vec::<Record>::new();
-        let mut cur_rec = Some(self.page_get_infimum_rec());
-        while cur_rec.is_some() {
-            let rec = some_or_panic!(cur_rec);
-            if self.page_rec_is_user_rec(rec) {
-                result.push(rec);
-            }
+    pub fn page_header_print(&self) {
+        info!("{}", self.page_header_str());
+    }
+}
 
-            cur_rec = cur_rec.unwrap().rec_get_next();
+/// Raw setters. INTERIM(P4): unlogged; they become `MtrPage` writes.
+impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
+    /// Creates an empty index page (infimum, supremum, header and a
+    /// two-slot directory) in `page`.
+    pub fn page_create(page: Page<B>, index: &Index) -> Result<Self, DbErr> {
+        let mut page = IndexPage { page };
+
+        // page_create_low (page/page0page.c:364,451-456): the page type,
+        // a zeroed header (up to PAGE_LEVEL, which btr sets) and a zeroed
+        // area between the system records and the directory.
+        page.page.write_u16(FIL_PAGE_TYPE, FilPageType::Index as u16)?;
+        page.page.slice_mut(PAGE_HEADER, PAGE_LEVEL)?.fill(0);
+        page.page
+            .slice_mut(
+                PAGE_SUPREMUM_END,
+                UNIV_PAGE_SIZE - PAGE_DIR - PAGE_SUPREMUM_END,
+            )?
+            .fill(0);
+
+        let mut infimum_d_tuple = DTuple::new(1);
+        infimum_d_tuple.dtuple_set_info_bits(REC_STATUS_INFIMUM);
+        let infimum_field = infimum_d_tuple.dtuple_get_nth_field_mut(0);
+        infimum_field.dfield_set_data(INFIMUM_DATA.to_vec(), 8);
+        infimum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 8);
+
+        {
+            let mut infimum =
+                Record::at(page.page.as_bytes_mut(), PAGE_INFIMUM)?;
+            infimum.rec_convert_dtuple_to_rec(index, &infimum_d_tuple, 0)?;
+            infimum.rec_set_n_owned(1);
+            infimum.rec_set_heap_no(0);
         }
 
-        result
+        let mut supremum_tuple = DTuple::new(1);
+        supremum_tuple.dtuple_set_info_bits(REC_STATUS_SUPREMUM);
+        let supremum_field = supremum_tuple.dtuple_get_nth_field_mut(0);
+        supremum_field.dfield_set_data(SUPREMUM_DATA.to_vec(), 9);
+        supremum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 9);
+
+        {
+            let mut supremum =
+                Record::at(page.page.as_bytes_mut(), PAGE_SUPREMUM)?;
+            supremum.rec_convert_dtuple_to_rec(index, &supremum_tuple, 0)?;
+            supremum.rec_set_n_owned(1);
+            supremum.rec_set_heap_no(1);
+        }
+
+        page.page_header_set_field(PAGE_N_DIR_SLOTS, 2);
+        page.page_header_set_field(PAGE_HEAP_TOP, PAGE_SUPREMUM_END);
+        page.page_dir_set_n_heap(PAGE_HEAP_NO_USER_LOW);
+        page.page_header_set_field(PAGE_FREE, 0);
+        page.page_header_set_field(PAGE_GARBAGE, 0);
+        page.page_header_set_field(PAGE_LAST_INSERT, 0);
+        page.page_header_set_field(PAGE_DIRECTION, PAGE_NO_DIRECTION);
+        page.page_header_set_field(PAGE_N_DIRECTION, 0);
+        page.page_header_set_field(PAGE_N_RECS, 0);
+        page.page_set_max_trx_id(TrxId(0));
+
+        page.page_dir_slot_set_rec(0, PAGE_INFIMUM);
+        page.page_dir_slot_set_rec(1, PAGE_SUPREMUM);
+
+        page.rec_mut(PAGE_INFIMUM)?.rec_set_next_offs(PAGE_SUPREMUM);
+        page.rec_mut(PAGE_SUPREMUM)?.rec_set_next_offs(0);
+
+        Ok(page)
     }
+
+    /// The FIL-level page view, mutably.
+    pub(crate) fn page_mut(&mut self) -> &mut Page<B> {
+        &mut self.page
+    }
+
+    /// The record whose origin is `off`, validated, mutably.
+    pub(crate) fn rec_mut(
+        &mut self,
+        off: usize,
+    ) -> Result<Record<&mut [u8]>, DbErr> {
+        if !(PAGE_INFIMUM..UNIV_PAGE_SIZE).contains(&off) {
+            return Err(DbErr::Corruption);
+        }
+        Record::new_checked(self.page.as_bytes_mut(), off)
+    }
+
+    pub(crate) fn page_header_set_field(
+        &mut self,
+        field: usize,
+        value: usize,
+    ) {
+        self.page
+            .write_u16(PAGE_HEADER + field, value as u16)
+            .expect("page header fields lie inside the page");
+    }
+
+    pub(crate) fn page_set_max_trx_id(&mut self, max_trx_id: TrxId) {
+        // Not redo logged: recovery assumes the max trx id of every page is
+        // the maximum assigned before the crash.
+        self.page
+            .write_u64(PAGE_HEADER + PAGE_MAX_TRX_ID, max_trx_id.0)
+            .expect("page header fields lie inside the page");
+    }
+
+    pub(crate) fn page_update_max_trx_id(&mut self, txn_id: TrxId) {
+        ut_ad!(self.page_is_leaf());
+        if self.page_get_max_trx_id() < txn_id {
+            self.page_set_max_trx_id(txn_id);
+        }
+    }
+
+    pub(crate) fn page_dir_set_n_slots(&mut self, n_slots: usize) {
+        self.page_header_set_field(PAGE_N_DIR_SLOTS, n_slots)
+    }
+
+    pub(crate) fn page_dir_set_n_heap(&mut self, n_recs: usize) {
+        let prev_val = self.page_header_get_field(PAGE_N_HEAP);
+        self.page_header_set_field(PAGE_N_HEAP, n_recs | (0x8000 & prev_val));
+    }
+
+    pub(crate) fn page_dir_slot_set_rec(&mut self, slot: SlotId, off: usize) {
+        self.page
+            .write_u16(page_dir_get_nth_slot(slot), off as u16)
+            .expect("slot lies inside the page");
+    }
+
+    pub(crate) fn page_dir_set_n_owned(
+        &mut self,
+        slot: SlotId,
+        n_owned: usize,
+    ) -> Result<(), DbErr> {
+        let off = self.page_dir_slot_get_rec(slot)?;
+        self.rec_mut(off)?.rec_set_n_owned(n_owned);
+        Ok(())
+    }
+
+    pub(crate) fn set_prev_page(&mut self, page_no: PageNo) {
+        self.page.set_prev(page_no);
+    }
+
+    pub(crate) fn set_next_page(&mut self, page_no: PageNo) {
+        self.page.set_next(page_no);
+    }
+
+    /// Adds a directory slot just above `slot`.
+    pub(crate) fn page_dir_add_slot(
+        &mut self,
+        slot: SlotId,
+    ) -> Result<(), DbErr> {
+        let n_slots = self.page_dir_get_n_slots();
+        if slot >= n_slots || n_slots + 1 > PAGE_DIR_MAX_SLOTS {
+            return Err(DbErr::Corruption);
+        }
+        self.page_dir_set_n_slots(n_slots + 1);
+        // Slots grow downwards: move slots slot+1..n_slots down by one.
+        let new_last = page_dir_get_nth_slot(n_slots);
+        let low = new_last + PAGE_DIR_SLOT_SIZE;
+        let high = low + (n_slots - 1 - slot) * PAGE_DIR_SLOT_SIZE;
+        self.page.as_bytes_mut().copy_within(low..high, new_last);
+        Ok(())
+    }
+
+    /// Splits directory slot `slot`, which owns one record too many.
+    pub(crate) fn page_dir_split_slot(
+        &mut self,
+        slot: SlotId,
+    ) -> Result<(), DbErr> {
+        let prev_slot = slot.checked_sub(1).ok_or(DbErr::Corruption)?;
+        let n_owned = self.page_dir_get_n_owned(slot)?;
+        ut_ad!(n_owned == PAGE_DIR_SLOT_MAX_N_OWNED + 1);
+
+        // 1. Find the record about in the middle of those the slot owns.
+        let mut rec = self.page_dir_slot_get_rec(prev_slot)?;
+        for _ in 0..(n_owned / 2) {
+            rec = self.next_some(rec)?;
+        }
+
+        // 2. Add a slot just below the one being split.
+        self.page_dir_add_slot(prev_slot)?;
+
+        // 3. The new slot is `slot`; the old one is now `slot + 1`.
+        self.page_dir_slot_set_rec(slot, rec);
+        self.page_dir_set_n_owned(slot, n_owned / 2)?;
+        self.page_dir_set_n_owned(slot + 1, n_owned - (n_owned / 2))
+    }
+
+    /// Allocates `need` bytes at the heap top; returns their start.
+    pub(crate) fn page_mem_alloc_heap(
+        &mut self,
+        need: usize,
+    ) -> Option<usize> {
+        if self.page_get_max_insert_size(1) < need {
+            return None;
+        }
+        let block_offset = self.page_header_get_field(PAGE_HEAP_TOP);
+        ut_ad!(block_offset < UNIV_PAGE_SIZE);
+        self.page_header_set_field(PAGE_HEAP_TOP, block_offset + need);
+        let heap_no = self.page_dir_get_n_heap();
+        self.page_dir_set_n_heap(heap_no + 1);
+        Some(block_offset)
+    }
+
+    /// Sets the next pointer of `off` to `next` (`None` = 0).
+    pub(crate) fn page_rec_set_next(
+        &mut self,
+        off: usize,
+        next: Option<usize>,
+    ) -> Result<(), DbErr> {
+        ut_ad!(!self.page_rec_is_supremum(off));
+        ut_ad!(next != Some(off));
+        ut_ad!(next != Some(PAGE_INFIMUM));
+        self.rec_mut(off)?.rec_set_next_offs(next.unwrap_or(0));
+        Ok(())
+    }
+
+    /// Puts the record at `off` on the free list.
+    pub(crate) fn page_mem_free(&mut self, off: usize) -> Result<(), DbErr> {
+        let free = self.page_header_get_field(PAGE_FREE);
+        self.page_rec_set_next(off, (free != 0).then_some(free))?;
+        self.page_header_set_field(PAGE_FREE, off);
+        let size = self.rec(off)?.rec_offs_size();
+        let garbage = self.page_header_get_field(PAGE_GARBAGE);
+        self.page_header_set_field(PAGE_GARBAGE, garbage + size);
+        let n_recs = self.page_n_get_recs();
+        self.page_header_set_field(PAGE_N_RECS, n_recs.saturating_sub(1));
+        Ok(())
+    }
+
+    /// Deletes the records from `off` to the end of the page.
+    pub(crate) fn page_delete_rec_list_end(
+        &mut self,
+        off: usize,
+        n_recs: Option<usize>,
+        size: Option<usize>,
+    ) -> Result<(), DbErr> {
+        let off = if self.page_rec_is_infimum(off) {
+            self.next_some(off)?
+        } else {
+            off
+        };
+        if self.page_rec_is_supremum(off) {
+            return Ok(());
+        }
+
+        let (deleted_size, deleted_n_recs) = match (size, n_recs) {
+            (Some(s), Some(n)) => (s, n),
+            _ => (0, 0),
+        };
+
+        self.page_header_set_field(PAGE_LAST_INSERT, 0);
+
+        let prev_rec = self.prev(off)?.ok_or(DbErr::Corruption)?;
+        let last_rec = self.prev(PAGE_SUPREMUM)?.ok_or(DbErr::Corruption)?;
+
+        let mut count = 0;
+        let mut rec2 = off;
+        while self.rec(rec2)?.rec_get_n_owned() == 0 {
+            count += 1;
+            if count > PAGE_MAX_RECS {
+                return Err(DbErr::Corruption);
+            }
+            rec2 = self.next_some(rec2)?;
+        }
+
+        let owned = self.rec(rec2)?.rec_get_n_owned();
+        let n_owned = owned.checked_sub(count).ok_or(DbErr::Corruption)?;
+        let slot_id = self.page_dir_find_owner_slot(rec2)?;
+        self.page_dir_slot_set_rec(slot_id, PAGE_SUPREMUM);
+        self.page_dir_set_n_owned(slot_id, n_owned)?;
+        self.page_dir_set_n_slots(slot_id + 1);
+
+        self.page_rec_set_next(prev_rec, Some(PAGE_SUPREMUM))?;
+        self.page_rec_set_next(last_rec, Some(PAGE_SUPREMUM))?;
+
+        let garbage = self.page_header_get_field(PAGE_GARBAGE);
+        self.page_header_set_field(PAGE_GARBAGE, deleted_size + garbage);
+        let n = self.page_header_get_field(PAGE_N_RECS);
+        self.page_header_set_field(
+            PAGE_N_RECS,
+            n.saturating_sub(deleted_n_recs),
+        );
+        Ok(())
+    }
+
+    /// Copies `src` (a record of another buffer) into the heap and links it
+    /// after `after`. Returns the origin of the new record, or `None` if the
+    /// page is full.
+    pub(crate) fn page_insert_rec_after(
+        &mut self,
+        after: usize,
+        src: &Record<impl AsRef<[u8]>>,
+    ) -> Result<Option<usize>, DbErr> {
+        ut_ad!(!self.page_rec_is_supremum(after));
+
+        // 1. The size of the physical record.
+        let rec_size = src.rec_offs_size();
+        let extra = rec_size - src.rec_get_data_size();
+
+        // 2. Space from the heap (the free list is not reused yet).
+        let Some(heap_location) = self.page_mem_alloc_heap(rec_size) else {
+            return Ok(None);
+        };
+        let insert_off = heap_location + extra;
+
+        // 3. Copy the record.
+        Record::at(self.page.as_bytes_mut(), insert_off)?
+            .rec_copy_from(src.rec_bytes(), extra)?;
+
+        // 4. Link it in.
+        let next = self.next_some(after)?;
+        self.page_rec_set_next(insert_off, Some(next))?;
+        self.page_rec_set_next(after, Some(insert_off))?;
+
+        let n_recs = self.page_header_get_field(PAGE_N_RECS);
+        self.page_header_set_field(PAGE_N_RECS, 1 + n_recs);
+
+        // 5. n_owned is 0; the owner gains one record.
+        self.rec_mut(insert_off)?.rec_set_n_owned(0);
+        let owner = self.page_rec_find_owner_rec(insert_off)?;
+        let n_owned = self.rec(owner)?.rec_get_n_owned();
+        self.rec_mut(owner)?.rec_set_n_owned(n_owned + 1);
+
+        // 6. Split the slot if it now owns too many records.
+        if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
+            let slot = self.page_dir_find_owner_slot(owner)?;
+            self.page_dir_split_slot(slot)?;
+        }
+
+        Ok(Some(insert_off))
+    }
+
+    /// Removes the user record at `off` from the list and frees it.
+    pub(crate) fn page_delete_rec(&mut self, off: usize) -> Result<(), DbErr> {
+        if !self.page_rec_is_user_rec(off) {
+            return Err(DbErr::Corruption);
+        }
+        let cur_slot_no = self.page_dir_find_owner_slot(off)?;
+        let cur_n_owned = self.page_dir_get_n_owned(cur_slot_no)?;
+        let prev_rec = self.prev(off)?.ok_or(DbErr::Corruption)?;
+        let next_rec = self.next_some(off)?;
+
+        self.page_rec_set_next(prev_rec, Some(next_rec))?;
+
+        if off == self.page_dir_slot_get_rec(cur_slot_no)? {
+            self.page_dir_slot_set_rec(cur_slot_no, prev_rec);
+        }
+
+        self.page_dir_set_n_owned(cur_slot_no, cur_n_owned.saturating_sub(1))?;
+        self.page_mem_free(off)
+
+        // todo: balance the slots once the owner count drops below
+        // PAGE_DIR_SLOT_MIN_N_OWNED.
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
+    /// Deletes the user records before `off` (exclusive).
+    pub(crate) fn page_delete_rec_list_start(
+        &mut self,
+        off: usize,
+    ) -> Result<(), DbErr> {
+        if self.page_rec_is_infimum(off) {
+            return Ok(());
+        }
+        let mut cur = self.next_some(PAGE_INFIMUM)?;
+        let mut steps = 0;
+        while cur != off {
+            steps += 1;
+            if steps > PAGE_MAX_RECS || self.page_rec_is_supremum(cur) {
+                return Err(DbErr::Corruption);
+            }
+            let next = self.next_some(cur)?;
+            self.page_delete_rec(cur)?;
+            cur = next;
+        }
+        Ok(())
+    }
+}
+
+/// Appends the records `from..until` of `src` (list order; `until`
+/// exclusive) after the last record of the freshly created `dest`.
+fn page_copy_recs_to_created_page(
+    src: &IndexPage<impl AsRef<[u8]>>,
+    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
+    from: usize,
+    until: usize,
+) -> Result<(), DbErr> {
+    ut_ad!(dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW);
+    let mut after = PAGE_INFIMUM;
+    let mut cur = from;
+    let mut steps = 0;
+    while cur != until && !src.page_rec_is_supremum(cur) {
+        steps += 1;
+        if steps > PAGE_MAX_RECS {
+            return Err(DbErr::Corruption);
+        }
+        let rec = src.rec(cur)?;
+        after = dest
+            .page_insert_rec_after(after, &rec)?
+            .ok_or(DbErr::Corruption)?;
+        cur = src.next_some(cur)?;
+    }
+    Ok(())
+}
+
+/// Copies the records of `src` from `off` (inclusive; the infimum means the
+/// first user record) to the end, into the empty page `dest`.
+pub(crate) fn page_copy_rec_list_end(
+    src: &IndexPage<impl AsRef<[u8]>>,
+    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
+    off: usize,
+    index: &Index,
+) -> Result<(), DbErr> {
+    let from =
+        if src.page_rec_is_infimum(off) { src.next_some(off)? } else { off };
+    if dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
+        page_copy_recs_to_created_page(src, dest, from, PAGE_SUPREMUM)?;
+    }
+    if index.is_clustered() && src.page_is_leaf() {
+        dest.page_update_max_trx_id(src.page_get_max_trx_id());
+    }
+    Ok(())
+}
+
+/// Copies the user records of `src` before `off` (exclusive) into the
+/// empty page `dest`.
+pub(crate) fn page_copy_rec_list_start(
+    src: &IndexPage<impl AsRef<[u8]>>,
+    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
+    off: usize,
+    index: &Index,
+) -> Result<(), DbErr> {
+    ut_ad!(dest.page_is_leaf() == src.page_is_leaf());
+    if src.page_rec_is_infimum(off) {
+        return Ok(());
+    }
+    if dest.page_dir_get_n_heap() == PAGE_HEAP_NO_USER_LOW {
+        let first = src.next_some(PAGE_INFIMUM)?;
+        page_copy_recs_to_created_page(src, dest, first, off)?;
+    }
+    if index.is_clustered() && src.page_is_leaf() {
+        dest.page_update_max_trx_id(src.page_get_max_trx_id());
+    }
+    Ok(())
+}
+
+/// Moves the records of `src` from `off` to the end into the empty page
+/// `dest`.
+pub(crate) fn page_move_rec_list_end(
+    src: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
+    dest: &mut IndexPage<impl AsRef<[u8]> + AsMut<[u8]>>,
+    off: usize,
+    index: &Index,
+) -> Result<(), DbErr> {
+    let old_n_recs = dest.page_get_n_recs();
+    let old_page_size = dest.page_get_data_size();
+
+    page_copy_rec_list_end(src, dest, off, index)?;
+
+    let new_n_recs = dest.page_get_n_recs();
+    let new_page_size = dest.page_get_data_size();
+    ut_ad!(new_page_size > old_page_size);
+
+    src.page_delete_rec_list_end(
+        off,
+        Some(new_n_recs - old_n_recs),
+        Some(new_page_size - old_page_size),
+    )
 }

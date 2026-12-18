@@ -9,7 +9,7 @@ use crate::{
         UNIV_SMALLEST_REC_DATA,
     },
     innodb::innodb0types::UNIV_SQL_NULL,
-    rem::rem0rec::{REC_INFO_MIN_REC_FLAG, Record},
+    rem::rem0rec::{REC_INFO_MIN_REC_FLAG, rec_get_converted_extra_size},
     ut::ut0dbg::{ut_a, ut_ad},
     ut_panic,
 };
@@ -240,7 +240,7 @@ impl DTuple {
     /// Size
     pub fn rec_get_converted_size(&self, n_ext: usize) -> usize {
         let data_size = self.dtuple_get_data_size();
-        let extra_size = Record::rec_get_converted_extra_size(
+        let extra_size = rec_get_converted_extra_size(
             data_size,
             self.dtuple_get_n_fields(),
             n_ext,

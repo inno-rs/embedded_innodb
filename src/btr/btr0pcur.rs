@@ -11,11 +11,11 @@
 use std::sync::Arc;
 
 use crate::{
-    btr::{btr0btr::BTree, btr0cur::BTreeCursor, btr0types::BtrLatchMode},
+    btr::{btr0cur::BTreeCursor, btr0types::BtrLatchMode},
     data::data0types::DTuple,
     dict::dict0types::Index,
     fil::fil0types::FILL_NULL,
-    innodb::innodb0types::{IbSearchMode, PageNo},
+    innodb::innodb0types::{DbErr, IbSearchMode, PageNo},
     mtr::mtr0mtr::Mtr,
     some_or_panic,
     ut::ut0dbg::ut_ad,
@@ -90,7 +90,8 @@ impl BTreePCursor {
     /// * `latch_mode` - Required latch mode for the operation.
     /// * `mtr` - Mini-transaction context used for latching and page access.
     ///
-    /// On success, the persistent cursor is marked as positioned.
+    /// On success, the persistent cursor is marked as positioned. Returns
+    /// an error if a page on the search path is corrupt.
     pub fn open(
         &mut self,
         index: Arc<Index>,
@@ -98,16 +99,17 @@ impl BTreePCursor {
         search_mode: IbSearchMode,
         latch_mode: BtrLatchMode,
         mtr: &mut Mtr,
-    ) {
+    ) -> Result<(), DbErr> {
         self.btree_cursor.search_to_nth_level(
             self.read_level,
             dtuple,
             search_mode as usize,
             latch_mode as usize,
             mtr,
-        );
+        )?;
 
         self.cursor_positioned = BTreeCursorPositioned::IsPositioned;
+        Ok(())
     }
 
     /// Returns true if the cursor is positioned after the last record on the current page.
@@ -141,7 +143,7 @@ impl BTreePCursor {
         ut_ad!(self.cursor_positioned == BTreeCursorPositioned::IsPositioned);
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur());
-        page_cur.page_cur_get_page().page_get_fil_offset()
+        page_cur.page_cur_get_block().read().unwrap().page().page_no()
     }
 
     /// Returns true if the cursor is positioned before the first record in the B-Tree.
@@ -150,9 +152,9 @@ impl BTreePCursor {
         ut_ad!(self.latch_mode != BtrLatchMode::NoLatches);
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur());
-        let page = page_cur.page_cur_get_page();
+        let prev = page_cur.page_cur_get_block().read().unwrap().page().prev();
 
-        if BTree::page_get_prev(&page) != FILL_NULL {
+        if prev != FILL_NULL {
             false
         } else {
             page_cur.page_cur_is_before_first()
@@ -165,9 +167,9 @@ impl BTreePCursor {
         ut_ad!(self.latch_mode != BtrLatchMode::NoLatches);
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur());
-        let page = page_cur.page_cur_get_page();
+        let next = page_cur.page_cur_get_block().read().unwrap().page().next();
 
-        if BTree::page_get_next(&page) != FILL_NULL {
+        if next != FILL_NULL {
             false
         } else {
             page_cur.page_cur_is_after_last()
@@ -180,7 +182,7 @@ impl BTreePCursor {
         ut_ad!(self.latch_mode != BtrLatchMode::NoLatches);
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur_mut());
-        page_cur.page_cur_move_to_next();
+        some_or_panic!(page_cur.page_cur_move_to_next().ok());
     }
 
     /// Move to the previous record on the current page.
@@ -189,7 +191,7 @@ impl BTreePCursor {
         ut_ad!(self.latch_mode != BtrLatchMode::NoLatches);
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur_mut());
-        page_cur.page_cur_move_to_prev();
+        some_or_panic!(page_cur.page_cur_move_to_prev().ok());
     }
 
     /// Move to the next user record, advancing to the next page if needed.
@@ -208,8 +210,8 @@ impl BTreePCursor {
         ut_ad!(self.is_after_last_on_page());
 
         let page_cur = some_or_panic!(self.btree_cursor.get_page_cur());
-        let page = page_cur.page_cur_get_page();
-        let next_page_no = BTree::page_get_next(&page);
+        let next_page_no =
+            page_cur.page_cur_get_block().read().unwrap().page().next();
 
         ut_ad!(next_page_no != FILL_NULL);
         false
@@ -226,10 +228,12 @@ impl BTreePCursor {
         ut_ad!(self.latch_mode != BtrLatchMode::NoLatches);
         ut_ad!(self.is_after_last_on_page());
 
-        let page = some_or_panic!(self.btree_cursor.get_page_cur())
-            .page_cur_get_page();
-
-        let next_page_no = BTree::page_get_next(&page);
+        let next_page_no = some_or_panic!(self.btree_cursor.get_page_cur())
+            .page_cur_get_block()
+            .read()
+            .unwrap()
+            .page()
+            .next();
         ut_ad!(next_page_no != FILL_NULL);
 
         let next_page =

@@ -49,7 +49,6 @@ mod tests {
         let space_id = 0;
         let page_no = 42;
         let owning_page = test0utils::create_raw_page();
-        let buf_page = owning_page.page;
         let block = owning_page.buf_block.clone();
 
         // PHASE A: setup
@@ -102,7 +101,6 @@ mod tests {
         let page_no = 2;
         let owning_page = test0utils::create_raw_page();
 
-        let buf_page = owning_page.page;
         let block = owning_page.buf_block.clone();
 
         // precondition: free_list empty
