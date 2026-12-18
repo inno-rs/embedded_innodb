@@ -16,6 +16,8 @@ mod row0ins_tests;
 pub mod row0lock;
 pub mod row0row;
 mod row0row_tests;
+pub mod row0sel;
+mod row0sel_tests;
 #[cfg(test)]
 pub(crate) mod row0test;
 pub mod row0trx;
