@@ -236,13 +236,11 @@ mod tests {
 
     #[rstest]
     fn test_group_calc_size_offset(log: Log) {
-        // Does not work for 0. Why??
-
-        let val = log.group_calc_size_offset(1000);
-        assert_eq!(val, 999);
-
-        let val = log.group_calc_size_offset(2453235235);
-        assert_eq!(val, 2453234486);
+        // ref: log_group_calc_size_offset: offset - 2048 * (1 + offset /
+        // file_size). The fixture's files are 200 pages (3,276,800 bytes).
+        assert_eq!(log.group_calc_size_offset(2048), 0);
+        assert_eq!(log.group_calc_size_offset(3000), 952);
+        assert_eq!(log.group_calc_size_offset(3_276_800 + 2048), 3_274_752);
     }
 
     #[rstest]

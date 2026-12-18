@@ -603,9 +603,9 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 | 5 | `buf/buf0dblwr.rs:119,270-277` | Doublewrite `page_no` is 0 ("todo"), so every batch is written over **page 0** of space 0 (the FSP header). The buffer is 10 pages and has no TRX_SYS doublewrite header. | Pages 64..191, header at trx-sys page offset 16184, magic 536853855 (`include/trx0sys.h:443-488`) |
 | 6 | `dict/dict0types.rs:383,413` and `btr/btr0btr.rs:308,582` | Node-pointer child page number is written with `to_le_bytes`. It is read with `usize::from_le_bytes` on a 4-byte slice at :308 (panics: needs 8 bytes) and `u32::from_le_bytes` at :582. | 4-byte BE (`dict/dict0dict.c:3992`, `include/btr0btr.ic:296`) |
 | 7 | `fil/fil0fil.rs:695-696` | Space id at offset 34 of the new .ibd page 0 is written LE. | BE (`fil/fil0fil.c:2769`) |
-| 8 | `log/log0log.rs:245,268,286,305-307,324,346,363,386,449,459` | Every log block header and trailer field is LE. `HDR_DATA_LEN` is written as **4** bytes, which overlaps `FIRST_REC_GROUP` at 6. | BE; DATA_LEN is 2 bytes (`include/log0log.h:607-643`) |
-| 9 | `log/log0log.rs:418` | Block checksum starts with `sum = 0`. | `sum = 1` (`include/log0log.ic:236`) |
-| 10 | `log/log0log.rs:635-637` | `block_store_checksum(block_offset + i)` steps by 1 byte instead of 512. | `buf + i*512` (`log/log0log.c:1313`) |
+| 8 | `log/log0log.rs:245,268,286,305-307,324,346,363,386,449,459` | **Fixed** (`log/log0block.rs`): BE fields, 2-byte DATA_LEN. Was: Every log block header and trailer field is LE. `HDR_DATA_LEN` is written as **4** bytes, which overlaps `FIRST_REC_GROUP` at 6. | BE; DATA_LEN is 2 bytes (`include/log0log.h:607-643`) |
+| 9 | `log/log0log.rs:418` | **Fixed**: `sum = 1`, golden-tested. Was: Block checksum starts with `sum = 0`. | `sum = 1` (`include/log0log.ic:236`) |
+| 10 | `log/log0log.rs:635-637` | **Fixed**: stride is 512. Was: `block_store_checksum(block_offset + i)` steps by 1 byte instead of 512. | `buf + i*512` (`log/log0log.c:1313`) |
 | 11 | `mach/mach0data.rs:120-133,180-197` | **Fixed**: one 1.0.6 form per range, bounds-checked parsers, golden vectors from the reference. Was: `mach_write_compressed` and `mach_parse_compressed` use MySQL-8 "extended" encodings for values ≥ `0xFF000000`. For example, `FIL_NULL` and `UNIV_SQL_NULL` become 2 bytes `FB FF`. | Always 5 bytes `F0 xx xx xx xx` (`include/mach0data.ic:202-225`) |
 | 12 | `ut/ut0rnd.rs:6-7` | **Fixed**: all folds are the reference ones; the checkpoint uses `ut_fold_binary`. Was: `ut_fold_string` is `xxh3`. It is used for the checkpoint checksum (`log/log0log.rs:866`). | `ut_fold_ulint_pair` / `ut_fold_binary` (`include/ut0rnd.ic:165-230`) |
 
@@ -613,12 +613,12 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 
 | # | Rust location | Problem | Correct (reference) |
 |---|---|---|---|
-| 13 | `mtr/mtr0log.rs:326` | Initial log record writes `page_get_space_id()` as the page number. | `compressed(page_no)` (`include/mtr0log.ic:225`) |
-| 14 | `mtr/mtr0log.rs:99-107` | MLOG_1/2/4BYTES body is a fixed 4-byte value. | `compressed(value)` (`mtr/mtr0log.c:283`) |
-| 15 | `mtr/mtr0mtr.rs:262-268` and `mtr/mtr0log.rs:226` | No `MLOG_SINGLE_REC_FLAG` logic in commit. Multi-rec end is not conditional on `n_log_recs > 1`. | `mtr/mtr0mtr.c:125-131` |
-| 16 | `mtr/mtr0types.rs:104,121` | Defines `MLogFullPage = 28` and `MLogBiggestType = 47`. Types 27 and 36-51 are missing. | Section 6 table; biggest = 51 |
-| 17 | `log/log0log.rs:834-890` | Checkpoint is incomplete: `OFFSET` written as 0; checksum is xxh3 and covers the wrong field; no `CHECKSUM_2`, `FSP_FREE_LIMIT` or `FSP_MAGIC_N`; it fills `log_group.checkpoint_buf` but writes `self.group.checkpoint_buf`. | Section 6 (`log/log0log.c:1764-1860`) |
-| 18 | `log/log0log.rs:146` | `group_calc_size_offset` is `offset - (1 + offset/file_size)`, missing the `* LOG_FILE_HDR_SIZE` factor. `:175` passes `group.lsn` where `group.lsn_offset` is required. | `log/log0log.c:521-530,555-600` |
+| 13 | `mtr/mtr0log.rs:326` | **Fixed**: header is `compressed(page_no)`. Was: Initial log record writes `page_get_space_id()` as the page number. | `compressed(page_no)` (`include/mtr0log.ic:225`) |
+| 14 | `mtr/mtr0log.rs:99-107` | **Fixed**: `compressed(value)`. Was: MLOG_1/2/4BYTES body is a fixed 4-byte value. | `compressed(value)` (`mtr/mtr0log.c:283`) |
+| 15 | `mtr/mtr0mtr.rs:262-268` and `mtr/mtr0log.rs:226` | **Fixed** (encoding): `Mtr::close_log_group`; the write into the log follows with the log writer. Was: No `MLOG_SINGLE_REC_FLAG` logic in commit. Multi-rec end is not conditional on `n_log_recs > 1`. | `mtr/mtr0mtr.c:125-131` |
+| 16 | `mtr/mtr0types.rs:104,121` | **Fixed**: all types 1-51, biggest 51. Was: Defines `MLogFullPage = 28` and `MLogBiggestType = 47`. Types 27 and 36-51 are missing. | Section 6 table; biggest = 51 |
+| 17 | `log/log0log.rs:834-890` | **Fixed** (`log/log0group.rs` `Checkpoint`). Was: Checkpoint is incomplete: `OFFSET` written as 0; checksum is xxh3 and covers the wrong field; no `CHECKSUM_2`, `FSP_FREE_LIMIT` or `FSP_MAGIC_N`; it fills `log_group.checkpoint_buf` but writes `self.group.checkpoint_buf`. | Section 6 (`log/log0log.c:1764-1860`) |
+| 18 | `log/log0log.rs:146` | **Fixed** (`LogGroupGeometry`). Was: `group_calc_size_offset` is `offset - (1 + offset/file_size)`, missing the `* LOG_FILE_HDR_SIZE` factor. `:175` passes `group.lsn` where `group.lsn_offset` is required. | `log/log0log.c:521-530,555-600` |
 | 19 | `log/` and `srv/srv0srv.rs:56` | No log file header (GROUP_ID, START_LSN, `"    "`) is ever written. Only `ib_logfile0` exists. | `log/log0log.c:1160-1215` |
 | 20 | `fsp/fsp0fsp.rs:1406-1417` | `FSP_SEG_ID` is written as 4 bytes of 0. | 8-byte dulint = 1 (`fsp/fsp0fsp.c:1010`) |
 | 21 | `fsp/fsp0fsp.rs:1378` | Header init forces flags 0. It never sets `FIL_PAGE_TYPE = FSP_HDR`; that is still to be verified at call sites. | `fsp/fsp0fsp.c:990-1002` |
@@ -654,7 +654,7 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 - REDUNDANT header bit-field constants.
 - `DATA_*` type and length constants.
 - `TRX_UNDO_*` page and log-header offsets that exist.
-- MLOG values 1-26 and 29-35.
+- MLOG values 1-51 (`mtr/mtr0types.rs`).
 - `LOG_BLOCK_*` and checkpoint offsets up to `CHECKSUM_1` (288).
 - `LOG_START_LSN = 8192`.
 - `block_convert_lsn_to_no`.

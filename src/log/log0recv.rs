@@ -1,0 +1,831 @@
+//! Redo record model, encoder and parser.
+//!
+//! [`MlogRecord`] is a typed redo log record. [`MlogRecord::encode`] writes
+//! the exact bytes 1.0.6 writes, and [`recv_parse_log_rec`] parses one
+//! record the way `recv_parse_log_rec` + `recv_parse_or_apply_log_rec_body`
+//! do (without a page, i.e. the scan pass of recovery). It is bounds-checked
+//! throughout: truncated input is [`ParseError::Incomplete`] (the reference's
+//! NULL return) and input the reference rejects or asserts on is
+//! [`ParseError::Corrupt`] (`recv_sys->found_corrupt_log`, or a `ut_a`).
+//!
+//! The compressed-page types 48..=51 (`MLOG_ZIP_*`) are reported as
+//! [`ParseError::Unsupported`]: compressed tables are out of scope, and
+//! such records cannot appear in a log written without them.
+//!
+//! ref: log/log0recv.c `recv_parse_log_rec`,
+//! `recv_parse_or_apply_log_rec_body`, `recv_parse_log_recs`; the
+//! `*_parse_*` function of each record type cited below.
+
+use crate::{
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+    mach::mach0data::{
+        mach_dulint_parse_compressed, mach_parse_compressed,
+        mach_push_compressed, mach_push_dulint_compressed, mach_read_from_2,
+        mach_read_from_4,
+    },
+    mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType},
+};
+
+/// `UNIV_SQL_NULL` as stored in redo and undo records.
+pub const UNIV_SQL_NULL_U32: u32 = 0xFFFF_FFFF;
+/// `DATA_ROLL_PTR_LEN`.
+pub const DATA_ROLL_PTR_LEN: usize = 7;
+/// `DATA_TRX_ID_LEN`.
+pub const DATA_TRX_ID_LEN: u16 = 6;
+
+/// Why a record could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// The buffer ends inside the record: more log is needed.
+    Incomplete,
+    /// The record is corrupt (the reference sets `found_corrupt_log` or
+    /// fails an assertion).
+    Corrupt(&'static str),
+    /// A valid record type this port does not parse (`MLOG_ZIP_*`).
+    Unsupported(MlogType),
+}
+
+type PResult<T> = Result<T, ParseError>;
+
+/// The field description that prefixes the body of compact-format records.
+///
+/// ref: mtr/mtr0log.c `mlog_open_and_write_index`, `mlog_parse_index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDesc {
+    /// `dict_index_get_n_unique_in_tree`.
+    pub n_uniq: u16,
+    /// One entry per field: bit 15 is NOT NULL; the rest is the fixed
+    /// length, or 0 / 0x7FFF for variable-length fields.
+    pub fields: Vec<u16>,
+}
+
+/// System column values logged with clustered-index changes.
+///
+/// ref: row/row0upd.c `row_upd_write_sys_vals_to_log`,
+/// `row_upd_parse_sys_vals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SysVals {
+    /// Position of `DB_TRX_ID` in the record.
+    pub pos: u32,
+    /// `DB_ROLL_PTR`, 7 bytes as stored.
+    pub roll_ptr: [u8; DATA_ROLL_PTR_LEN],
+    /// `DB_TRX_ID`.
+    pub trx_id: u64,
+}
+
+/// The optional part of an insert record, present when the inserted
+/// record's header differs from the cursor record's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertInfo {
+    /// Info and status bits of the new record.
+    pub info_and_status_bits: u8,
+    /// Extra size (offset of the origin) of the new record.
+    pub origin_offset: u32,
+    /// Bytes shared with the cursor record.
+    pub mismatch_index: u32,
+}
+
+/// An inserted record.
+///
+/// ref: page/page0cur.c `page_cur_insert_rec_write_log`,
+/// `page_cur_parse_insert_rec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertRec {
+    /// Page offset of the cursor record. `None` in the short form used
+    /// inside `MLOG_LIST_END_COPY_CREATED`, where the cursor is the last
+    /// record on the page.
+    pub cursor_offset: Option<u16>,
+    /// Present iff bit 0 of the encoded `end_seg_len` is set.
+    pub info: Option<InsertInfo>,
+    /// The end segment of the record that differs from the cursor record.
+    pub data: Vec<u8>,
+}
+
+/// One field of an update vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdField {
+    /// Field number in the index.
+    pub field_no: u32,
+    /// New value; `None` is SQL NULL.
+    pub data: Option<Vec<u8>>,
+}
+
+/// An update vector.
+///
+/// ref: row/row0upd.c `row_upd_index_write_log`, `row_upd_index_parse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdVector {
+    /// New info bits.
+    pub info_bits: u8,
+    /// Updated fields.
+    pub fields: Vec<UpdField>,
+}
+
+/// The type-specific part of a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MlogBody {
+    /// No body: `MULTI_REC_END`, `DUMMY_RECORD`, `PAGE_CREATE`,
+    /// `COMP_PAGE_CREATE`, `UNDO_ERASE_END`, `UNDO_HDR_DISCARD`,
+    /// `IBUF_BITMAP_INIT`, `INIT_FILE_PAGE`.
+    Empty,
+    /// `MLOG_1BYTE`, `MLOG_2BYTES`, `MLOG_4BYTES`: u16 offset, compressed
+    /// value. ref: mtr/mtr0log.c `mlog_write_ulint`, `mlog_parse_nbytes`.
+    NBytes { offset: u16, value: u32 },
+    /// `MLOG_8BYTES`: u16 offset, dulint-compressed value.
+    /// ref: mtr/mtr0log.c `mlog_write_dulint`.
+    EightBytes { offset: u16, value: u64 },
+    /// `MLOG_WRITE_STRING`: u16 offset, u16 length, bytes.
+    /// ref: mtr/mtr0log.c `mlog_log_string`, `mlog_parse_string`.
+    WriteString { offset: u16, data: Vec<u8> },
+    /// `MLOG_(COMP_)REC_INSERT`.
+    RecInsert { index: Option<IndexDesc>, rec: InsertRec },
+    /// `MLOG_(COMP_)REC_CLUST_DELETE_MARK`: flags, value, sys values,
+    /// record offset. ref: btr/btr0cur.c
+    /// `btr_cur_del_mark_set_clust_rec_write_log`.
+    ClustDeleteMark {
+        index: Option<IndexDesc>,
+        flags: u8,
+        val: u8,
+        sys: SysVals,
+        offset: u16,
+    },
+    /// `MLOG_REC_SEC_DELETE_MARK` (and the obsolete
+    /// `MLOG_COMP_REC_SEC_DELETE_MARK`): value, record offset.
+    /// ref: btr/btr0cur.c `btr_cur_del_mark_set_sec_rec_write_log`.
+    SecDeleteMark { index: Option<IndexDesc>, val: u8, offset: u16 },
+    /// `MLOG_(COMP_)REC_UPDATE_IN_PLACE`.
+    /// ref: btr/btr0cur.c `btr_cur_update_in_place_log`.
+    UpdateInPlace {
+        index: Option<IndexDesc>,
+        flags: u8,
+        sys: SysVals,
+        offset: u16,
+        update: UpdVector,
+    },
+    /// `MLOG_(COMP_)REC_DELETE`: record offset.
+    /// ref: page/page0cur.c `page_cur_delete_rec_write_log`.
+    RecDelete { index: Option<IndexDesc>, offset: u16 },
+    /// `MLOG_(COMP_)LIST_{END,START}_DELETE`: record offset.
+    /// ref: page/page0page.c `page_delete_rec_list_write_log`.
+    ListDelete { index: Option<IndexDesc>, offset: u16 },
+    /// `MLOG_(COMP_)LIST_END_COPY_CREATED`: u32 length, then short-form
+    /// insert records. ref: page/page0cur.c
+    /// `page_copy_rec_list_to_created_page_write_log`.
+    ListEndCopyCreated { index: Option<IndexDesc>, recs: Vec<InsertRec> },
+    /// `MLOG_(COMP_)PAGE_REORGANIZE`: only the index description.
+    PageReorganize { index: Option<IndexDesc> },
+    /// `MLOG_(COMP_)REC_MIN_MARK`: record offset.
+    /// ref: btr/btr0btr.c `btr_set_min_rec_mark_log`.
+    MinMark { offset: u16 },
+    /// `MLOG_UNDO_INSERT`: u16 length, undo record bytes.
+    /// ref: trx/trx0rec.c `trx_undof_page_add_undo_rec_log`.
+    UndoInsert { data: Vec<u8> },
+    /// `MLOG_UNDO_INIT`: compressed undo log type.
+    /// ref: trx/trx0undo.c `trx_undo_page_init_log`.
+    UndoInit { undo_type: u32 },
+    /// `MLOG_UNDO_HDR_CREATE` / `MLOG_UNDO_HDR_REUSE`: dulint-compressed
+    /// trx id. ref: trx/trx0undo.c `trx_undo_header_create_log`.
+    UndoHdr { trx_id: u64 },
+    /// `MLOG_FILE_CREATE` / `RENAME` / `DELETE` / `CREATE2`: (u32 flags for
+    /// `CREATE2`), u16 length + NUL-terminated name, (rename: u16 length +
+    /// new name). ref: fil/fil0fil.c `fil_op_write_log`.
+    FileOp { flags: u32, name: Vec<u8>, new_name: Option<Vec<u8>> },
+}
+
+/// A redo log record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MlogRecord {
+    /// Record type.
+    pub ty: MlogType,
+    /// `MLOG_SINGLE_REC_FLAG` was set in the type byte.
+    pub single_rec: bool,
+    /// Space id (0 for `MULTI_REC_END` and `DUMMY_RECORD`, which have no
+    /// space and page). For file operations this is the tablespace id.
+    pub space: u32,
+    /// Page number (for file operations: the log flags, 0).
+    pub page_no: u32,
+    /// The body.
+    pub body: MlogBody,
+}
+
+impl MlogRecord {
+    /// A page record.
+    pub fn new(
+        ty: MlogType,
+        space: u32,
+        page_no: u32,
+        body: MlogBody,
+    ) -> Self {
+        Self { ty, single_rec: false, space, page_no, body }
+    }
+
+    /// `MLOG_MULTI_REC_END`.
+    pub fn multi_rec_end() -> Self {
+        Self::new(MlogType::MLogMultiRecEnd, 0, 0, MlogBody::Empty)
+    }
+
+    /// Append the record's bytes to `out`.
+    ///
+    /// # Panics
+    ///
+    /// If the body does not fit the type (a programming error).
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        use MlogType::*;
+        let flag = if self.single_rec { MLOG_SINGLE_REC_FLAG } else { 0 };
+        out.push(self.ty as u8 | flag);
+        if matches!(self.ty, MLogMultiRecEnd | MLogDummyRecord) {
+            assert!(!self.single_rec, "1-byte records carry no flag");
+            assert_eq!(self.body, MlogBody::Empty);
+            return;
+        }
+        // ref: include/mtr0log.ic `mlog_write_initial_log_record_fast`.
+        mach_push_compressed(out, self.space);
+        mach_push_compressed(out, self.page_no);
+        let comp = self.ty.is_compact();
+        match &self.body {
+            MlogBody::Empty => assert!(matches!(
+                self.ty,
+                MLogPageCreate
+                    | MLogCompPageCreate
+                    | MLogUndoEraseEnd
+                    | MLogUndoHdrDiscard
+                    | MLogIbufBitmapInit
+                    | MLogInitFilePage
+            )),
+            MlogBody::NBytes { offset, value } => {
+                assert!(matches!(
+                    self.ty,
+                    MLog1Byte | MLog2Bytes | MLog4Bytes
+                ));
+                push_u16(out, *offset);
+                mach_push_compressed(out, *value);
+            }
+            MlogBody::EightBytes { offset, value } => {
+                assert_eq!(self.ty, MLog8Bytes);
+                push_u16(out, *offset);
+                mach_push_dulint_compressed(out, *value);
+            }
+            MlogBody::WriteString { offset, data } => {
+                assert_eq!(self.ty, MLogWriteString);
+                push_u16(out, *offset);
+                push_u16(out, data.len() as u16);
+                out.extend_from_slice(data);
+            }
+            MlogBody::RecInsert { index, rec } => {
+                assert!(matches!(self.ty, MLogRecInsert | MLogCompRecInsert));
+                encode_index(out, comp, index);
+                encode_insert(out, rec);
+            }
+            MlogBody::ClustDeleteMark { index, flags, val, sys, offset } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogRecClustDeleteMark | MLogCompRecClustDeleteMark
+                ));
+                encode_index(out, comp, index);
+                out.push(*flags);
+                out.push(*val);
+                encode_sys_vals(out, sys);
+                push_u16(out, *offset);
+            }
+            MlogBody::SecDeleteMark { index, val, offset } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogRecSecDeleteMark | MLogCompRecSecDeleteMark
+                ));
+                encode_index(out, comp, index);
+                out.push(*val);
+                push_u16(out, *offset);
+            }
+            MlogBody::UpdateInPlace { index, flags, sys, offset, update } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogRecUpdateInPlace | MLogCompRecUpdateInPlace
+                ));
+                encode_index(out, comp, index);
+                out.push(*flags);
+                encode_sys_vals(out, sys);
+                push_u16(out, *offset);
+                out.push(update.info_bits);
+                mach_push_compressed(out, update.fields.len() as u32);
+                for f in &update.fields {
+                    mach_push_compressed(out, f.field_no);
+                    match &f.data {
+                        Some(d) => {
+                            mach_push_compressed(out, d.len() as u32);
+                            out.extend_from_slice(d);
+                        }
+                        None => mach_push_compressed(out, UNIV_SQL_NULL_U32),
+                    }
+                }
+            }
+            MlogBody::RecDelete { index, offset } => {
+                assert!(matches!(self.ty, MLogRecDelete | MLogCompRecDelete));
+                encode_index(out, comp, index);
+                push_u16(out, *offset);
+            }
+            MlogBody::ListDelete { index, offset } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogListEndDelete
+                        | MLogListStartDelete
+                        | MLogCompListEndDelete
+                        | MLogCompListStartDelete
+                ));
+                encode_index(out, comp, index);
+                push_u16(out, *offset);
+            }
+            MlogBody::ListEndCopyCreated { index, recs } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogListEndCopyCreated | MLogCompListEndCopyCreated
+                ));
+                encode_index(out, comp, index);
+                let mut inner = Vec::new();
+                for r in recs {
+                    assert!(r.cursor_offset.is_none(), "short inserts only");
+                    encode_insert(&mut inner, r);
+                }
+                out.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+                out.extend_from_slice(&inner);
+            }
+            MlogBody::PageReorganize { index } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogPageReorganize | MLogCompPageReorganize
+                ));
+                encode_index(out, comp, index);
+            }
+            MlogBody::MinMark { offset } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogRecMinMark | MLogCompRecMinMark
+                ));
+                push_u16(out, *offset);
+            }
+            MlogBody::UndoInsert { data } => {
+                assert_eq!(self.ty, MLogUndoInsert);
+                push_u16(out, data.len() as u16);
+                out.extend_from_slice(data);
+            }
+            MlogBody::UndoInit { undo_type } => {
+                assert_eq!(self.ty, MLogUndoInit);
+                mach_push_compressed(out, *undo_type);
+            }
+            MlogBody::UndoHdr { trx_id } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogUndoHdrCreate | MLogUndoHdrReuse
+                ));
+                mach_push_dulint_compressed(out, *trx_id);
+            }
+            MlogBody::FileOp { flags, name, new_name } => {
+                assert!(matches!(
+                    self.ty,
+                    MLogFileCreate
+                        | MLogFileCreate2
+                        | MLogFileRename
+                        | MLogFileDelete
+                ));
+                if self.ty == MLogFileCreate2 {
+                    out.extend_from_slice(&flags.to_be_bytes());
+                } else {
+                    assert_eq!(*flags, 0);
+                }
+                push_u16(out, name.len() as u16);
+                out.extend_from_slice(name);
+                assert_eq!(new_name.is_some(), self.ty == MLogFileRename);
+                if let Some(n) = new_name {
+                    push_u16(out, n.len() as u16);
+                    out.extend_from_slice(n);
+                }
+            }
+        }
+    }
+
+    /// The encoded bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        self.encode(&mut v);
+        v
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn encode_index(out: &mut Vec<u8>, comp: bool, index: &Option<IndexDesc>) {
+    assert_eq!(index.is_some(), comp, "index description iff compact type");
+    if let Some(ix) = index {
+        push_u16(out, ix.fields.len() as u16);
+        push_u16(out, ix.n_uniq);
+        for f in &ix.fields {
+            push_u16(out, *f);
+        }
+    }
+}
+
+fn encode_sys_vals(out: &mut Vec<u8>, sys: &SysVals) {
+    mach_push_compressed(out, sys.pos);
+    out.extend_from_slice(&sys.roll_ptr);
+    mach_push_dulint_compressed(out, sys.trx_id);
+}
+
+fn encode_insert(out: &mut Vec<u8>, rec: &InsertRec) {
+    if let Some(off) = rec.cursor_offset {
+        push_u16(out, off);
+    }
+    let end_seg_len =
+        ((rec.data.len() as u32) << 1) | rec.info.is_some() as u32;
+    mach_push_compressed(out, end_seg_len);
+    if let Some(info) = &rec.info {
+        out.push(info.info_and_status_bits);
+        mach_push_compressed(out, info.origin_offset);
+        mach_push_compressed(out, info.mismatch_index);
+    }
+    out.extend_from_slice(&rec.data);
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+
+/// A bounds-checked read cursor.
+struct Cur<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn need(&self, n: usize) -> PResult<()> {
+        if self.buf.len() - self.pos < n {
+            Err(ParseError::Incomplete)
+        } else {
+            Ok(())
+        }
+    }
+    fn u8(&mut self) -> PResult<u8> {
+        self.need(1)?;
+        self.pos += 1;
+        Ok(self.buf[self.pos - 1])
+    }
+    fn u16(&mut self) -> PResult<u16> {
+        self.need(2)?;
+        self.pos += 2;
+        Ok(mach_read_from_2(&self.buf[self.pos - 2..]))
+    }
+    fn u32(&mut self) -> PResult<u32> {
+        self.need(4)?;
+        self.pos += 4;
+        Ok(mach_read_from_4(&self.buf[self.pos - 4..]))
+    }
+    fn bytes(&mut self, n: usize) -> PResult<&'a [u8]> {
+        self.need(n)?;
+        self.pos += n;
+        Ok(&self.buf[self.pos - n..self.pos])
+    }
+    fn compressed(&mut self) -> PResult<u32> {
+        let (v, n) = mach_parse_compressed(&self.buf[self.pos..])
+            .ok_or(ParseError::Incomplete)?;
+        self.pos += n;
+        Ok(v)
+    }
+    fn dulint(&mut self) -> PResult<u64> {
+        let (v, n) = mach_dulint_parse_compressed(&self.buf[self.pos..])
+            .ok_or(ParseError::Incomplete)?;
+        self.pos += n;
+        Ok(v)
+    }
+}
+
+fn corrupt<T>(why: &'static str) -> PResult<T> {
+    Err(ParseError::Corrupt(why))
+}
+
+/// ref: mtr/mtr0log.c `mlog_parse_index`.
+fn parse_index(c: &mut Cur<'_>, comp: bool) -> PResult<Option<IndexDesc>> {
+    if !comp {
+        return Ok(None);
+    }
+    let n = c.u16()?;
+    let n_uniq = c.u16()?;
+    c.need(n as usize * 2)?;
+    let fields: Vec<u16> = (0..n).map(|_| c.u16()).collect::<PResult<_>>()?;
+    if n_uniq != n {
+        // ut_a(n_uniq + DATA_ROLL_PTR <= n), and the system columns must
+        // have the DB_TRX_ID / DB_ROLL_PTR lengths.
+        let u = n_uniq as usize;
+        if u + 2 > n as usize {
+            return corrupt("index: n_uniq + 2 > n");
+        }
+        if fields[u] & 0x7FFF != DATA_TRX_ID_LEN
+            || fields[u + 1] & 0x7FFF != DATA_ROLL_PTR_LEN as u16
+        {
+            return corrupt("index: bad DB_TRX_ID/DB_ROLL_PTR length");
+        }
+    }
+    Ok(Some(IndexDesc { n_uniq, fields }))
+}
+
+/// ref: row/row0upd.c `row_upd_parse_sys_vals`.
+fn parse_sys_vals(c: &mut Cur<'_>) -> PResult<SysVals> {
+    let pos = c.compressed()?;
+    let mut roll_ptr = [0u8; DATA_ROLL_PTR_LEN];
+    roll_ptr.copy_from_slice(c.bytes(DATA_ROLL_PTR_LEN)?);
+    let trx_id = c.dulint()?;
+    Ok(SysVals { pos, roll_ptr, trx_id })
+}
+
+/// ref: page/page0cur.c `page_cur_parse_insert_rec`.
+fn parse_insert(c: &mut Cur<'_>, is_short: bool) -> PResult<InsertRec> {
+    let cursor_offset = if is_short {
+        None
+    } else {
+        let off = c.u16()?;
+        if off as usize >= UNIV_PAGE_SIZE {
+            return corrupt("insert: cursor offset");
+        }
+        Some(off)
+    };
+    let end_seg_len = c.compressed()?;
+    if end_seg_len as usize >= UNIV_PAGE_SIZE << 1 {
+        return corrupt("insert: end_seg_len");
+    }
+    let info = if end_seg_len & 1 != 0 {
+        let info_and_status_bits = c.u8()?;
+        let origin_offset = c.compressed()?;
+        if origin_offset as usize >= UNIV_PAGE_SIZE {
+            return corrupt("insert: origin offset");
+        }
+        let mismatch_index = c.compressed()?;
+        if mismatch_index as usize >= UNIV_PAGE_SIZE {
+            return corrupt("insert: mismatch index");
+        }
+        Some(InsertInfo {
+            info_and_status_bits,
+            origin_offset,
+            mismatch_index,
+        })
+    } else {
+        None
+    };
+    let data = c.bytes((end_seg_len >> 1) as usize)?.to_vec();
+    Ok(InsertRec { cursor_offset, info, data })
+}
+
+fn offset_le_page(off: u16, what: &'static str) -> PResult<u16> {
+    // The reference has ut_a(offset <= UNIV_PAGE_SIZE) here.
+    if off as usize > UNIV_PAGE_SIZE { corrupt(what) } else { Ok(off) }
+}
+
+/// Parse the body of a record of type `ty`.
+///
+/// ref: log/log0recv.c `recv_parse_or_apply_log_rec_body` (with
+/// `block == NULL`).
+fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
+    use MlogType::*;
+    let comp = ty.is_compact();
+    Ok(match ty {
+        MLog1Byte | MLog2Bytes | MLog4Bytes | MLog8Bytes => {
+            // ref: mtr/mtr0log.c `mlog_parse_nbytes`.
+            let offset = c.u16()?;
+            if offset as usize >= UNIV_PAGE_SIZE {
+                return corrupt("nbytes: offset");
+            }
+            if ty == MLog8Bytes {
+                MlogBody::EightBytes { offset, value: c.dulint()? }
+            } else {
+                let value = c.compressed()?;
+                if (ty == MLog1Byte && value > 0xFF)
+                    || (ty == MLog2Bytes && value > 0xFFFF)
+                {
+                    return corrupt("nbytes: value too big");
+                }
+                MlogBody::NBytes { offset, value }
+            }
+        }
+        MLogRecInsert | MLogCompRecInsert => {
+            let index = parse_index(c, comp)?;
+            MlogBody::RecInsert { index, rec: parse_insert(c, false)? }
+        }
+        MLogRecClustDeleteMark | MLogCompRecClustDeleteMark => {
+            // ref: btr/btr0cur.c `btr_cur_parse_del_mark_set_clust_rec`.
+            let index = parse_index(c, comp)?;
+            c.need(2)?;
+            let flags = c.u8()?;
+            let val = c.u8()?;
+            let sys = parse_sys_vals(c)?;
+            let offset = offset_le_page(c.u16()?, "del mark: offset")?;
+            MlogBody::ClustDeleteMark { index, flags, val, sys, offset }
+        }
+        MLogRecSecDeleteMark | MLogCompRecSecDeleteMark => {
+            // ref: btr/btr0cur.c `btr_cur_parse_del_mark_set_sec_rec`.
+            let index = parse_index(c, comp)?;
+            c.need(3)?;
+            let val = c.u8()?;
+            let offset = offset_le_page(c.u16()?, "sec del mark: offset")?;
+            MlogBody::SecDeleteMark { index, val, offset }
+        }
+        MLogRecUpdateInPlace | MLogCompRecUpdateInPlace => {
+            // ref: btr/btr0cur.c `btr_cur_parse_update_in_place`,
+            // row/row0upd.c `row_upd_index_parse`.
+            let index = parse_index(c, comp)?;
+            let flags = c.u8()?;
+            let sys = parse_sys_vals(c)?;
+            let offset = offset_le_page(c.u16()?, "update: offset")?;
+            let info_bits = c.u8()?;
+            let n_fields = c.compressed()?;
+            let mut fields = Vec::new();
+            for _ in 0..n_fields {
+                let field_no = c.compressed()?;
+                let len = c.compressed()?;
+                let data = if len == UNIV_SQL_NULL_U32 {
+                    None
+                } else {
+                    Some(c.bytes(len as usize)?.to_vec())
+                };
+                fields.push(UpdField { field_no, data });
+            }
+            MlogBody::UpdateInPlace {
+                index,
+                flags,
+                sys,
+                offset,
+                update: UpdVector { info_bits, fields },
+            }
+        }
+        MLogListEndDelete
+        | MLogListStartDelete
+        | MLogCompListEndDelete
+        | MLogCompListStartDelete => {
+            // ref: page/page0page.c `page_parse_delete_rec_list`.
+            let index = parse_index(c, comp)?;
+            MlogBody::ListDelete { index, offset: c.u16()? }
+        }
+        MLogListEndCopyCreated | MLogCompListEndCopyCreated => {
+            // ref: page/page0cur.c `page_parse_copy_rec_list_to_created_page`.
+            let index = parse_index(c, comp)?;
+            let len = c.u32()? as usize;
+            let inner = c.bytes(len)?;
+            let mut ic = Cur { buf: inner, pos: 0 };
+            let mut recs = Vec::new();
+            while ic.pos < inner.len() {
+                match parse_insert(&mut ic, true) {
+                    Ok(r) => recs.push(r),
+                    Err(ParseError::Incomplete) => {
+                        return corrupt("copy created: truncated insert");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            MlogBody::ListEndCopyCreated { index, recs }
+        }
+        MLogPageReorganize | MLogCompPageReorganize => {
+            MlogBody::PageReorganize { index: parse_index(c, comp)? }
+        }
+        MLogPageCreate | MLogCompPageCreate | MLogUndoEraseEnd
+        | MLogUndoHdrDiscard | MLogIbufBitmapInit | MLogInitFilePage => {
+            MlogBody::Empty
+        }
+        MLogUndoInsert => {
+            // ref: trx/trx0rec.c `trx_undo_parse_add_undo_rec`.
+            let len = c.u16()? as usize;
+            MlogBody::UndoInsert { data: c.bytes(len)?.to_vec() }
+        }
+        MLogUndoInit => MlogBody::UndoInit { undo_type: c.compressed()? },
+        MLogUndoHdrCreate | MLogUndoHdrReuse => {
+            MlogBody::UndoHdr { trx_id: c.dulint()? }
+        }
+        MLogRecMinMark | MLogCompRecMinMark => {
+            // ref: btr/btr0btr.c `btr_parse_set_min_rec_mark`.
+            MlogBody::MinMark { offset: c.u16()? }
+        }
+        MLogRecDelete | MLogCompRecDelete => {
+            // ref: page/page0cur.c `page_cur_parse_delete_rec`.
+            let index = parse_index(c, comp)?;
+            let offset = offset_le_page(c.u16()?, "delete: offset")?;
+            MlogBody::RecDelete { index, offset }
+        }
+        MLogWriteString => {
+            let offset = c.u16()?;
+            let len = c.u16()?;
+            if offset as usize >= UNIV_PAGE_SIZE
+                || offset as usize + len as usize > UNIV_PAGE_SIZE
+            {
+                return corrupt("write string: range");
+            }
+            MlogBody::WriteString {
+                offset,
+                data: c.bytes(len as usize)?.to_vec(),
+            }
+        }
+        MLogFileCreate | MLogFileRename | MLogFileDelete | MLogFileCreate2 => {
+            // ref: fil/fil0fil.c `fil_op_log_parse_or_replay`.
+            let flags = if ty == MLogFileCreate2 { c.u32()? } else { 0 };
+            let len = c.u16()? as usize;
+            let name = c.bytes(len)?.to_vec();
+            let new_name = if ty == MLogFileRename {
+                let len = c.u16()? as usize;
+                Some(c.bytes(len)?.to_vec())
+            } else {
+                None
+            };
+            MlogBody::FileOp { flags, name, new_name }
+        }
+        MLogZipWriteNodePtr | MLogZipWriteBlobPtr | MLogZipWriteHeader
+        | MLogZipPageCompress => return Err(ParseError::Unsupported(ty)),
+        MLogMultiRecEnd | MLogDummyRecord => {
+            // Only reached with the single-record flag set or after a
+            // space/page header, which the reference rejects.
+            return corrupt("1-byte record type in a page record");
+        }
+    })
+}
+
+/// Parse one record at the start of `buf`. Returns the record and its
+/// length.
+///
+/// ref: log/log0recv.c `recv_parse_log_rec`.
+pub fn recv_parse_log_rec(buf: &[u8]) -> PResult<(MlogRecord, usize)> {
+    let first = *buf.first().ok_or(ParseError::Incomplete)?;
+    if first == MlogType::MLogMultiRecEnd as u8 {
+        return Ok((MlogRecord::multi_rec_end(), 1));
+    }
+    if first == MlogType::MLogDummyRecord as u8 {
+        let r =
+            MlogRecord::new(MlogType::MLogDummyRecord, 0, 0, MlogBody::Empty);
+        return Ok((r, 1));
+    }
+    // ref: mtr/mtr0log.c `mlog_parse_initial_log_record`.
+    let ty = MlogType::from_u8(first & !MLOG_SINGLE_REC_FLAG)
+        .ok_or(ParseError::Corrupt("unknown record type"))?;
+    let single_rec = first & MLOG_SINGLE_REC_FLAG != 0;
+    if buf.len() < 3 {
+        return Err(ParseError::Incomplete);
+    }
+    let mut c = Cur { buf, pos: 1 };
+    let space = c.compressed()?;
+    let page_no = c.compressed()?;
+    if page_no > 0x8FFF_FFFF {
+        return corrupt("page number out of range");
+    }
+    let body = parse_body(ty, &mut c)?;
+    Ok((MlogRecord { ty, single_rec, space, page_no, body }, c.pos))
+}
+
+/// The records of one mini-transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtrGroup {
+    /// The records, including the closing `MLOG_MULTI_REC_END` of a
+    /// multi-record group.
+    pub records: Vec<MlogRecord>,
+    /// Encoded length in bytes.
+    pub len: usize,
+}
+
+/// Parse the mtr record group at the start of `buf`: one record if its
+/// type byte has `MLOG_SINGLE_REC_FLAG` or it is `MLOG_DUMMY_RECORD`,
+/// otherwise records up to and including `MLOG_MULTI_REC_END`.
+///
+/// ref: log/log0recv.c `recv_parse_log_recs`.
+pub fn recv_parse_mtr_group(buf: &[u8]) -> PResult<MtrGroup> {
+    let first = *buf.first().ok_or(ParseError::Incomplete)?;
+    if first & MLOG_SINGLE_REC_FLAG != 0
+        || first == MlogType::MLogDummyRecord as u8
+    {
+        let (r, len) = recv_parse_log_rec(buf)?;
+        return Ok(MtrGroup { records: vec![r], len });
+    }
+    let mut records = Vec::new();
+    let mut pos = 0;
+    loop {
+        let (r, len) = recv_parse_log_rec(&buf[pos..])?;
+        pos += len;
+        if r.single_rec {
+            // ut_a(!(type & MLOG_SINGLE_REC_FLAG)) in the reference.
+            return corrupt("single-record flag inside a multi-record group");
+        }
+        let end = r.ty == MlogType::MLogMultiRecEnd;
+        records.push(r);
+        if end {
+            return Ok(MtrGroup { records, len: pos });
+        }
+    }
+}
+
+/// Encode the records of one mtr as `mtr_commit` does: a single record
+/// gets `MLOG_SINGLE_REC_FLAG`, several are followed by
+/// `MLOG_MULTI_REC_END`.
+///
+/// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
+pub fn encode_mtr_group(records: &[MlogRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in records {
+        r.encode(&mut out);
+    }
+    if records.len() > 1 {
+        MlogRecord::multi_rec_end().encode(&mut out);
+    } else if let Some(b) = out.first_mut() {
+        *b |= MLOG_SINGLE_REC_FLAG;
+    }
+    out
+}

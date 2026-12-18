@@ -111,18 +111,50 @@ Bodies of the simplest records:
 
 Record-level types (`MLOG_REC_INSERT` 9, `MLOG_REC_CLUST_DELETE_MARK` 10,
 `MLOG_REC_SEC_DELETE_MARK` 11, `MLOG_REC_UPDATE_IN_PLACE` 13, `MLOG_REC_DELETE`
-14, list deletes and copies 15–17, `MLOG_PAGE_REORGANIZE` 18) have compact twins
-in the range 36–46 that prefix the body with an index field description, so
-recovery can parse compact records without the data dictionary. Undo page types
-are 20–25. 1.0.6 defines types up to 51 (`MLOG_ZIP_*` for compressed pages).
+14, list deletes and copies 15–17, `MLOG_PAGE_REORGANIZE` 18, `MLOG_REC_MIN_MARK`
+26) have compact twins in the range 36–46. A compact twin prefixes the body with
+an index field description, so recovery can parse compact records without the
+data dictionary: `n` (2), `n_uniq` (2), then `n` 2-byte entries (bit 15 = NOT
+NULL, the rest the fixed length, or 0 / `0x7FFF` for variable-length fields).
+
+| Type | Body after the (optional) index description |
+|---|---|
+| `REC_INSERT` | cursor record offset (2), `compressed(end_seg_len)`; if bit 0 of `end_seg_len` is set: info bits (1), `compressed(origin offset)`, `compressed(mismatch index)`; then `end_seg_len >> 1` record bytes |
+| `REC_CLUST_DELETE_MARK` | flags (1), value (1), sys values, record offset (2) |
+| `REC_SEC_DELETE_MARK` | value (1), record offset (2) |
+| `REC_UPDATE_IN_PLACE` | flags (1), sys values, record offset (2), info bits (1), `compressed(n)`, then per field `compressed(field_no)`, `compressed(len)` and `len` bytes (`len = 0xFFFFFFFF` is SQL NULL, no bytes) |
+| `REC_DELETE`, `LIST_END_DELETE`, `LIST_START_DELETE` | record offset (2) |
+| `LIST_END_COPY_CREATED` | length (4), then that many bytes of short-form inserts (an insert without the cursor offset) |
+| `PAGE_REORGANIZE` | nothing |
+| `REC_MIN_MARK` | record offset (2) |
+| `UNDO_INSERT` | length (2) + undo record bytes |
+| `UNDO_INIT` | `compressed(undo type)` |
+| `UNDO_HDR_CREATE`, `UNDO_HDR_REUSE` | dulint-compressed trx id |
+| `UNDO_ERASE_END`, `UNDO_HDR_DISCARD`, `IBUF_BITMAP_INIT` | nothing |
+| `FILE_CREATE2` (47) | flags (4), then as `FILE_CREATE` |
+
+"Sys values" are `compressed(position of DB_TRX_ID)`, the 7-byte roll pointer
+and the dulint-compressed trx id. 1.0.6 defines types up to 51; 48–51 are the
+`MLOG_ZIP_*` records for compressed pages, which this crate does not parse. Type
+28 is unused (`MLOG_LSN` exists only in debug builds).
 
 The exact body of every type is listed in
 [`docs/compat/ON_DISK.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md).
 
 ## Where this crate stands
 
-`log0types.rs` has the right offsets for blocks and checkpoint slots, and
-`mtr0types.rs` has the redundant-format `MLOG_*` values up to 35. The compact
-(36–46) and compressed (47–51) types are missing, block header fields are
-encoded little-endian, and `MLOG_nBYTES` bodies write the raw value instead of the
-compressed form. See [mtr and log](../architecture/mtr-log.md).
+- `src/log/log0types.rs` has every block, file-header and checkpoint offset.
+  `src/log/log0block.rs` reads and writes block headers, trailers and checksums,
+  and `src/log/log0group.rs` maps LSNs to group offsets and writes and validates
+  file headers and checkpoint blocks. Golden values come from the compiled 1.0.6
+  functions.
+- `src/mtr/mtr0types.rs` has all `MLOG_*` types (1–51). `src/log/log0recv.rs`
+  models every record as a typed `MlogRecord`. Its `encode` writes the reference
+  bytes, and `recv_parse_log_rec` / `recv_parse_mtr_group` parse records and mtr
+  groups with bounds checks, reporting input as incomplete, corrupt or
+  unsupported. Proptest round trips cover every type.
+- The `mlog_*` writers in `src/mtr/mtr0log.rs` emit records through the encoder,
+  and `Mtr::close_log_group` applies the single-record flag or
+  `MLOG_MULTI_REC_END`.
+
+See [mtr and log](../architecture/mtr-log.md) for what is still missing.

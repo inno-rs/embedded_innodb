@@ -195,7 +195,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> UndoPage<B> {
         mtr.write_initial_log_record(&self.page, MLogUndoInit, MtrLogModeAll);
 
         // Log the undo type
-        mtr.catenate_u64_compressed(undo_type as u64);
+        // ref: trx/trx0undo.c `trx_undo_page_init_log`.
+        mtr.catenate_ulint_compressed(undo_type as u32);
     }
 
     pub fn trx_undo_page_report_insert(

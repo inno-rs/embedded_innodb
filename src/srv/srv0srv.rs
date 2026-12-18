@@ -5,7 +5,7 @@ use derive_builder::Builder;
 use crate::{
     fil::{fil0fil::Fil, fil0types::FilType::FilLog},
     innodb::innodb0types::SpaceId,
-    log::log0log::LOG_SPACE_FIRST_ID,
+    log::log0types::LOG_SPACE_FIRST_ID,
     ut::ut0dbg::ut_ad,
 };
 
