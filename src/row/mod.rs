@@ -22,4 +22,6 @@ pub mod row0trx;
 pub mod row0types;
 pub mod row0undo;
 pub mod row0upd;
+mod row0upd_tests;
+pub mod row0updn;
 pub mod row0vers;

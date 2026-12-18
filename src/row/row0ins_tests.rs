@@ -8,14 +8,13 @@ mod tests {
 
     use crate::{
         btr::{
-            btr0btr::btr_validate_index,
             btr0cur::{
                 BtrCur, BtrTrx, btr_cur_del_mark_set_clust_rec,
                 btr_cur_del_mark_set_sec_rec,
             },
             btr0io::{BtrIo, MemBtr},
             btr0pcur::BtrPcur,
-            btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
+            btr0types::BTR_MODIFY_LEAF,
         },
         data::data0types::DATA_INT,
         dict::dict0mem::{DICT_CLUSTERED, DictTable},
@@ -26,47 +25,13 @@ mod tests {
             row0ext::{BtrExtern, ExternRead},
             row0ins::{InsNode, row_insert_for_client},
             row0row::{row_build_index_entry, row_search_index_entry},
-            row0test::{Env, SPACE, t1_row},
+            row0test::{Env, SPACE, keys, scan, t1_row, validate},
             row0trx::RowTrx,
-            row0types::{RecCopy, RowIndex, RowTable},
+            row0types::RowTable,
             row0vers::pcur_user_rec,
         },
         trx::trx0trx::Trx,
     };
-
-    /// All records of `index` in order.
-    fn scan(io: &mut MemBtr, index: &RowIndex) -> Vec<RecCopy> {
-        let mut pcur = BtrPcur::new(&index.def);
-        pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF)
-            .unwrap();
-        let mut out = Vec::new();
-        while pcur.move_to_next(io).unwrap() {
-            if let Some(r) = pcur_user_rec(io, index, &pcur).unwrap() {
-                out.push(r);
-            }
-        }
-        io.commit();
-        out
-    }
-
-    /// `(c1, deleted)` of the clustered records, `(key, deleted)` of the
-    /// secondary ones.
-    fn keys(
-        io: &mut MemBtr,
-        index: &RowIndex,
-    ) -> Vec<(Option<Vec<u8>>, bool)> {
-        scan(io, index)
-            .iter()
-            .map(|r| (r.field(0).map(<[u8]>::to_vec), r.is_deleted()))
-            .collect()
-    }
-
-    fn validate(io: &mut MemBtr, t: &RowTable) {
-        for i in &t.indexes {
-            btr_validate_index(io, &i.def).unwrap();
-            io.commit();
-        }
-    }
 
     async fn insert(
         env: &RowEnv<MemBtr>,
