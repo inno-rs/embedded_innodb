@@ -10,6 +10,10 @@
 //! * [`dict0rec`]: the records of the system tables.
 //! * [`dict0load`]: loading table definitions from the system tables
 //!   through [`dict0load::SysTableReader`].
+//! * [`dict0crea`] / [`dict0ddl`]: native DDL (create, drop, rename,
+//!   truncate) through the integration traits [`dict0crea::SysTableWriter`],
+//!   [`dict0crea::BtreeOps`], [`dict0crea::DictTrx`] and
+//!   [`dict0crea::DdlFil`].
 //! * [`dict0sysmem`]: an in-memory system table store and a reader of
 //!   system table index pages.
 //! * [`dict0err`]: the dictionary error codes.
@@ -17,6 +21,9 @@
 //!   the B-tree code uses until the integration step moves it to
 //!   [`dict0mem::DictIndex`].
 pub mod dict0boot;
+pub mod dict0crea;
+pub mod dict0ddl;
+mod dict0ddl_tests;
 pub mod dict0dict;
 mod dict0dict_tests;
 pub mod dict0err;
