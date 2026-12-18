@@ -38,7 +38,7 @@ The files used are `include/api0api.h` (2280 lines), `include/db0err.h`, `api/ap
 | trx | partial skeleton | `trx::trx0trx::Trx` (id, wait lock, lock set). No begin, commit, rollback, isolation level or savepoints |
 | undo | partial | `trx::trx0undo`, `trx::trx0rec` |
 | mvcc | missing | no read view |
-| lock | partial | `lock::lock0lock::LockSys::{rec_insert_check_and_lock, table_create, deadlock_occurs, ...}` |
+| lock | done (L9 lock system; callers pending) | `lock::lock0lock::LockSys`: table and record locks, async waits with timeout, deadlock detection, B-tree lock moves |
 | recv | missing | none |
 | srv | minimal | `srv::srv0srv::{Config, Innodb::start}` |
 | pars/que | types only | `que::que0types` (no parser and no SQL evaluation) |

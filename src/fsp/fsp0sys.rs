@@ -1,0 +1,168 @@
+//! Creation of empty index trees on file segments: the insert buffer tree
+//! of the system tablespace (`btr_create(DICT_IBUF)`, called from
+//! `fsp_header_init` for space 0) and the empty B-trees whose roots the
+//! dictionary header points to (`btr_create` in `dict_hdr_create`).
+//!
+//! These are the space-management half of 1.0.6 `btr_create`: segments,
+//! root page and its empty REDUNDANT index page. They live here until the
+//! B-tree layer (L5) creates its trees on segments itself.
+
+use crate::{
+    dict::dict0types::Index,
+    fil::fil0types::FILL_NULL,
+    fsp::{
+        fsp0fsp::{
+            FsegHeaderRef, fseg_alloc_free_page, fseg_create, fseg_free,
+            xdes_calc_descriptor_page,
+        },
+        fsp0io::FspIo,
+        fsp0types::{
+            Direction, FSP_IBUF_BITMAP_OFFSET, FSP_IBUF_HEADER_PAGE_NO,
+            FSP_IBUF_TREE_ROOT_PAGE_NO,
+        },
+    },
+    fut::fut0lst::{FilAddr, flst_init},
+    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    page::{
+        page0page::{
+            IndexPage, PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER,
+            PAGE_INDEX_ID, PAGE_LEVEL,
+        },
+        page0types::{Page, be},
+    },
+};
+
+/// `PAGE_BTR_SEG_TOP`: the non-leaf segment header on a root page.
+pub const PAGE_BTR_SEG_TOP: usize =
+    36 + crate::fsp::fsp0types::FSEG_HEADER_SIZE;
+/// `PAGE_BTR_IBUF_FREE_LIST`: the ibuf free list base node on the ibuf
+/// tree root (in place of the leaf segment header).
+pub const PAGE_BTR_IBUF_FREE_LIST: usize = PAGE_BTR_SEG_LEAF;
+
+/// `IBUF_HEADER`: the ibuf header on the ibuf header page.
+pub const IBUF_HEADER: usize = PAGE_DATA;
+/// `IBUF_TREE_SEG_HEADER`: the ibuf tree segment header, inside
+/// `IBUF_HEADER`.
+pub const IBUF_TREE_SEG_HEADER: usize = 0;
+
+/// `DICT_IBUF_ID_MIN`: the ibuf index of space `s` has id
+/// `DICT_IBUF_ID_MIN + s`.
+pub const DICT_IBUF_ID_MIN: u64 = 0xFFFF_FFFF << 32;
+
+/// `IBUF_BITMAP_FREE`: the free-space bits (2) of a page in the bitmap.
+const IBUF_BITMAP_FREE: usize = 0;
+/// `IBUF_BITS_PER_PAGE`.
+const IBUF_BITS_PER_PAGE: usize = 4;
+
+/// The kind of tree [`btr_create`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeType {
+    /// A clustered index (`DICT_CLUSTERED`).
+    Clustered,
+    /// A secondary index.
+    Secondary,
+}
+
+/// `page_create` + `btr_page_set_level(0)` + `btr_page_set_index_id` +
+/// `btr_page_set_next/prev(FIL_NULL)`: an empty REDUNDANT leaf root.
+fn index_root_page_init<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    page_no: PageNo,
+    index_id: u64,
+) -> Result<(), DbErr> {
+    // The system tables and the ibuf tree are REDUNDANT
+    // (dict_ind_redundant); `Index::new` describes such an index.
+    let index = Index::new(PageId { space_id: space, page_no });
+    let frame = io.page_mut(space, page_no)?;
+    let mut ip =
+        IndexPage::page_create(Page::new_checked(&mut *frame)?, &index)?;
+    let p = ip.page_mut();
+    p.write_u16(PAGE_HEADER + PAGE_LEVEL, 0)?;
+    p.write_u64(PAGE_HEADER + PAGE_INDEX_ID, index_id)?;
+    p.set_next(FILL_NULL);
+    p.set_prev(FILL_NULL);
+    Ok(())
+}
+
+/// `ibuf_reset_free_bits`: sets the ibuf bitmap free bits of a leaf page to
+/// 0. INTERIM(P4): unlogged.
+fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    page_no: PageNo,
+) -> Result<(), DbErr> {
+    let bitmap = xdes_calc_descriptor_page(page_no) + FSP_IBUF_BITMAP_OFFSET;
+    let bit = (page_no as usize % UNIV_PAGE_SIZE) * IBUF_BITS_PER_PAGE
+        + IBUF_BITMAP_FREE;
+    let p = io.page_mut(space, bitmap)?;
+    let off = PAGE_DATA + bit / 8;
+    let mut b = be::u8_at(p, off)?;
+    b &= !(0b11 << (bit % 8));
+    be::set_u8(p, off, b)
+}
+
+/// `btr_create` for an ordinary (non-ibuf) tree: a segment for the
+/// non-leaf pages whose first page is the root, a segment for the leaf
+/// pages with its header on the root, and an empty root page. Returns the
+/// root page number, or `None` if the space is full.
+pub fn btr_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    index_id: u64,
+    tree: TreeType,
+) -> Result<Option<PageNo>, DbErr> {
+    let Some(page_no) =
+        fseg_create(io, space, 0, PAGE_HEADER + PAGE_BTR_SEG_TOP)?
+    else {
+        return Ok(None);
+    };
+    if fseg_create(io, space, page_no, PAGE_HEADER + PAGE_BTR_SEG_LEAF)?
+        .is_none()
+    {
+        // btr_free_root: free the non-leaf segment again.
+        fseg_free(
+            io,
+            space,
+            FsegHeaderRef { page_no, off: PAGE_HEADER + PAGE_BTR_SEG_TOP },
+        )?;
+        return Ok(None);
+    }
+    index_root_page_init(io, space, page_no, index_id)?;
+    if tree == TreeType::Secondary {
+        ibuf_reset_free_bits(io, space, page_no)?;
+    }
+    Ok(Some(page_no))
+}
+
+/// `btr_create(DICT_CLUSTERED | DICT_UNIVERSAL | DICT_IBUF)` for space 0:
+/// the ibuf header page (3) holding the ibuf tree segment, and the empty
+/// ibuf tree root (4) with an empty ibuf free list.
+pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
+    let space = 0;
+    let hdr_page =
+        fseg_create(io, space, 0, IBUF_HEADER + IBUF_TREE_SEG_HEADER)?
+            .ok_or(DbErr::OutOfFileSpace)?;
+    if hdr_page != FSP_IBUF_HEADER_PAGE_NO {
+        return Err(DbErr::Corruption);
+    }
+    let root = fseg_alloc_free_page(
+        io,
+        space,
+        FsegHeaderRef {
+            page_no: hdr_page,
+            off: IBUF_HEADER + IBUF_TREE_SEG_HEADER,
+        },
+        FSP_IBUF_TREE_ROOT_PAGE_NO,
+        Direction::FspUp,
+    )?;
+    if root != FSP_IBUF_TREE_ROOT_PAGE_NO {
+        return Err(DbErr::Corruption);
+    }
+    flst_init(
+        io,
+        space,
+        FilAddr::new(root, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST),
+    )?;
+    index_root_page_init(io, space, root, DICT_IBUF_ID_MIN + u64::from(space))
+}

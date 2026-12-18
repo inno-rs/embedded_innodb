@@ -1,97 +1,77 @@
-/*
-The fut0lst module (in C++ fut0lst.h, here ported to fut0lst.rs) is simply InnoDB’s on-disk intrusive doubly-linked-list library. Its job is to give you a uniform, low-level way to:
-
-Anchor a list in a header (the “base-node”), which stores:
-
-A 4-byte length (LEN)
-
-A 6-byte pointer to the first element (FIRST)
-
-A 6-byte pointer to the last element (LAST)
-
-Link each element (a “list-node” embedded in, say, an extent descriptor) by storing in that element:
-
-A 6-byte prev pointer (PREV)
-
-A 6-byte next pointer (NEXT)
-
-All pointers on-disk are represented by a 6-byte FilAddr (4 bytes of page number + 2 bytes of byte-offset within that page).
-
-With these primitives you can in O(1):
-
-Append a new element to the tail of any list (flst_add_last),
-
-Remove an existing element from anywhere in the list (flst_remove),
-
-Traverse forward or backward through the chain.
-*/
-
-use std::{ops::Range, sync::Arc};
+//! File-based doubly linked lists (`fut/fut0lst.c`, `include/fut0lst.ic`).
+//!
+//! A list is anchored in a *base node* (16 bytes: `FLST_LEN` u32,
+//! `FLST_FIRST` and `FLST_LAST` file addresses) and threads through *nodes*
+//! (12 bytes: `FLST_PREV`, `FLST_NEXT`) embedded in other structures, for
+//! example extent descriptors or segment inode pages. Every pointer is a
+//! 6-byte [`FilAddr`] (u32 page number, u16 byte offset), big-endian.
+//!
+//! The views ([`FlstBase`], [`FlstNode`]) work on a byte slice that starts at
+//! the base node or node. The list operations (`flst_*`) work on any
+//! [`FilePages`] and address the base node and nodes by `(space, FilAddr)`;
+//! they read and write exactly the fields 1.0.6 does, in particular a removed
+//! node keeps its stale `PREV`/`NEXT` (`flst_remove` never clears them).
+//!
+//! INTERIM(P4): the setters are raw, unlogged writes (resolved Q14).
 
 use crate::{
-    buf::buf0buf::BufPool,
-    fil::fil0types::FILL_NULL,
-    innodb::innodb0types::{DbErr, SpaceId},
+    fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{DbErr, SpaceId, UNIV_PAGE_SIZE},
     mach::mach0data::{
         mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
     },
-    mtr::mtr0mtr::Mtr,
-    some_or_panic,
-    ut::ut0dbg::ut_ad,
+    page::page0types::{be, checked_range},
 };
 
-// On-disk list-node constants specific to this module
-pub const FIL_ADDR_PAGE: usize = 0; // page_no at buf[offset+0..offset+4]
-pub const FIL_ADDR_BYTE: usize = 4; // byte_off at buf[offset+4..offset+6]
-pub const FIL_ADDR_SIZE: usize = 6; // total size for a FilAddr
+/// Offset of the page number in a file address.
+pub const FIL_ADDR_PAGE: usize = 0;
+/// Offset of the byte offset in a file address.
+pub const FIL_ADDR_BYTE: usize = 4;
+/// Size of a file address.
+pub const FIL_ADDR_SIZE: usize = 6;
 
-pub const FLST_LEN: usize = 0; // length field at buf[0..4] of a base node
-pub const FLST_FIRST: usize = 4; // first pointer at buf[4..10]
-pub const FLST_LAST: usize = FLST_FIRST + FIL_ADDR_SIZE; // last pointer at buf[10..16]
+/// Offset of the 32-bit list length in a base node.
+pub const FLST_LEN: usize = 0;
+/// Offset of the address of the first node in a base node.
+pub const FLST_FIRST: usize = 4;
+/// Offset of the address of the last node in a base node.
+pub const FLST_LAST: usize = 4 + FIL_ADDR_SIZE;
 
-const FLST_FIRST_PAGE_NO_RANGE: Range<usize> = FLST_FIRST..FLST_FIRST + 4;
-const FLST_FIRST_BYTE_OFF_RANGE: Range<usize> = FLST_FIRST + 4..FLST_FIRST + 6;
+/// Offset of the address of the previous node in a node.
+pub const FLST_PREV: usize = 0;
+/// Offset of the address of the next node in a node.
+pub const FLST_NEXT: usize = FIL_ADDR_SIZE;
 
-const FLST_LAST_PAGE_NO_RANGE: Range<usize> = FLST_LAST..FLST_LAST + 4;
-const FLST_LAST_BYTE_OFF_RANGE: Range<usize> = FLST_LAST + 4..FLST_LAST + 6;
+/// Size of a list base node: LEN (4) + FIRST (6) + LAST (6).
+pub const FLST_BASE_NODE_SIZE: usize = 4 + 2 * FIL_ADDR_SIZE;
 
-pub const FLST_PREV: usize = 0; // prev pointer at buf[0..6] of a node
-pub const FLST_NEXT: usize = FIL_ADDR_SIZE; // next pointer at buf[6..12] of a node
+/// Size of a list node: PREV (6) + NEXT (6).
+pub const FLST_NODE_SIZE: usize = 2 * FIL_ADDR_SIZE;
 
-const FLST_PREV_PAGE_NO_RANGE: Range<usize> = FLST_PREV..FLST_PREV + 4;
-const FLST_PREV_BYTE_OFF_RANGE: Range<usize> = FLST_PREV + 4..FLST_PREV + 6;
-
-const FLST_NEXT_PAGE_NO_RANGE: Range<usize> = FLST_NEXT..FLST_NEXT + 4;
-const FLST_NEXT_BYTE_OFF_RANGE: Range<usize> = FLST_NEXT + 4..FLST_NEXT + 6;
-
-/// A 6-byte on-disk pointer: 4 bytes page number + 2 bytes byte offset.
-///
-/// Read more here https://docs.google.com/document/d/17Cv1R1ELip8PYuCrQFgbkxe1KRfgsjWFyCje9bS9dRI/edit?tab=t.0#heading=h.z4emgsn9c5v6
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A file address (`fil_addr_t`): page number and byte offset in the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FilAddr {
     pub page_no: u32,
     pub byte_off: u16,
 }
 
 impl FilAddr {
-    /// All-0xFF page_no means “null pointer”
-    pub const NULL: FilAddr = FilAddr { page_no: u32::MAX, byte_off: 0 };
+    /// `fil_addr_null`: page `FIL_NULL`, offset 0.
+    pub const NULL: FilAddr = FilAddr { page_no: FILL_NULL, byte_off: 0 };
 
-    /// Write this 6-byte FilAddr into `buf[offset..offset+FIL_ADDR_SIZE]`
+    /// An address inside a page.
+    pub const fn new(page_no: u32, byte_off: usize) -> FilAddr {
+        FilAddr { page_no, byte_off: byte_off as u16 }
+    }
+
+    /// Writes this address at `buf[offset..offset + 6]` (big-endian).
     pub fn write(self, buf: &mut [u8], offset: usize) {
-        // (Optional) sanity‐check in debug builds
-        debug_assert!(
-            buf.len() >= offset + FIL_ADDR_SIZE,
-            "buffer too small for FilAddr::write"
-        );
-
-        // 4-byte big-endian page_no, then 2-byte big-endian byte offset
-        // (include/fut0lst.ic, ON_DISK.md section 3).
         mach_write_to_4(&mut buf[offset + FIL_ADDR_PAGE..], self.page_no);
         mach_write_to_2(&mut buf[offset + FIL_ADDR_BYTE..], self.byte_off);
     }
 
-    /// Read a FilAddr from `buf[offset..offset+6]` (big-endian).
+    /// Reads an address from `buf[offset..offset + 6]` (big-endian).
     pub fn read(buf: &[u8], offset: usize) -> FilAddr {
         let page_no = mach_read_from_4(&buf[offset + FIL_ADDR_PAGE..]);
         let byte_off = mach_read_from_2(&buf[offset + FIL_ADDR_BYTE..]);
@@ -102,24 +82,33 @@ impl FilAddr {
     pub fn is_null(&self) -> bool {
         self.page_no == FILL_NULL
     }
+
+    /// The byte offset, as a page offset.
+    pub fn off(&self) -> usize {
+        self.byte_off as usize
+    }
+
+    /// `ut_a(addr.page == FIL_NULL || addr.boffset >= FIL_PAGE_DATA)` from
+    /// `flst_read_addr` / `flst_write_addr`, plus the page bound.
+    fn check(self) -> Result<FilAddr, DbErr> {
+        if self.is_null()
+            || (FIL_PAGE_DATA..UNIV_PAGE_SIZE).contains(&self.off())
+        {
+            Ok(self)
+        } else {
+            Err(DbErr::Corruption)
+        }
+    }
 }
 
-/// Size of a list base node: LEN (4) + FIRST (6) + LAST (6).
-pub const FLST_BASE_NODE_SIZE: usize = 4 + 2 * FIL_ADDR_SIZE;
-
-/// Size of a list node: PREV (6) + NEXT (6).
-pub const FLST_NODE_SIZE: usize = 2 * FIL_ADDR_SIZE;
-
-/// A typed view of a list base node (`flst_base_node_t`): a sub-slice of a
-/// page starting at the base node. The constructor checks that the slice
-/// holds at least [`FLST_BASE_NODE_SIZE`] bytes; all fields are big-endian.
+/// A typed view of a list base node (`flst_base_node_t`): a slice that
+/// starts at the base node and is at least [`FLST_BASE_NODE_SIZE`] bytes.
 pub struct FlstBase<B> {
     buf: B,
 }
 
 impl<B: AsRef<[u8]>> FlstBase<B> {
-    /// Wraps `buf`, which must start at the base node and be at least
-    /// [`FLST_BASE_NODE_SIZE`] bytes long.
+    /// Wraps `buf`, which must start at the base node.
     pub fn new_checked(buf: B) -> Result<Self, DbErr> {
         if buf.as_ref().len() < FLST_BASE_NODE_SIZE {
             return Err(DbErr::Corruption);
@@ -172,77 +161,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> FlstBase<B> {
         self.set_first(FilAddr::NULL);
         self.set_last(FilAddr::NULL);
     }
-
-    /// Appends the node at `addr` (whose bytes are `node`) when the old last
-    /// node, if any, lives in `prev` (`flst_add_last` with every node in
-    /// buffers the caller already holds).
-    pub(crate) fn add_last<N, P>(
-        &mut self,
-        addr: FilAddr,
-        node: &mut FlstNode<N>,
-        prev: Option<&mut FlstNode<P>>,
-    ) -> Result<(), DbErr>
-    where
-        N: AsRef<[u8]> + AsMut<[u8]>,
-        P: AsRef<[u8]> + AsMut<[u8]>,
-    {
-        let len = self.len();
-        if len == 0 {
-            node.set_prev(FilAddr::NULL);
-            self.set_first(addr);
-        } else {
-            node.set_prev(self.last());
-            prev.ok_or(DbErr::Corruption)?.set_next(addr);
-        }
-        node.set_next(FilAddr::NULL);
-        self.set_last(addr);
-        self.set_len(len.checked_add(1).ok_or(DbErr::Corruption)?);
-        Ok(())
-    }
-
-    /// Removes `node` (`flst_remove`). Its neighbours, when they are not
-    /// null, must be passed in `prev` / `next`.
-    pub(crate) fn remove<N, P, Q>(
-        &mut self,
-        node: &FlstNode<N>,
-        prev: Option<&mut FlstNode<P>>,
-        next: Option<&mut FlstNode<Q>>,
-    ) -> Result<(), DbErr>
-    where
-        N: AsRef<[u8]>,
-        P: AsRef<[u8]> + AsMut<[u8]>,
-        Q: AsRef<[u8]> + AsMut<[u8]>,
-    {
-        let len = self.len();
-        let prev_addr = node.prev();
-        let next_addr = node.next();
-
-        if prev_addr.is_null() {
-            self.set_first(next_addr);
-        } else {
-            prev.ok_or(DbErr::Corruption)?.set_next(next_addr);
-        }
-
-        if next_addr.is_null() {
-            self.set_last(prev_addr);
-        } else {
-            next.ok_or(DbErr::Corruption)?.set_prev(prev_addr);
-        }
-
-        self.set_len(len.checked_sub(1).ok_or(DbErr::Corruption)?);
-        Ok(())
-    }
 }
 
-/// A typed view of a list node (`flst_node_t`): a sub-slice of a page
-/// starting at the node, at least [`FLST_NODE_SIZE`] bytes long.
+/// A typed view of a list node (`flst_node_t`): a slice that starts at the
+/// node and is at least [`FLST_NODE_SIZE`] bytes.
 pub struct FlstNode<B> {
     buf: B,
 }
 
 impl<B: AsRef<[u8]>> FlstNode<B> {
-    /// Wraps `buf`, which must start at the node and be at least
-    /// [`FLST_NODE_SIZE`] bytes long.
+    /// Wraps `buf`, which must start at the node.
     pub fn new_checked(buf: B) -> Result<Self, DbErr> {
         if buf.as_ref().len() < FLST_NODE_SIZE {
             return Err(DbErr::Corruption);
@@ -273,380 +201,328 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> FlstNode<B> {
     }
 }
 
-pub trait PersistFLstOperation {
-    /// Persist the operation to the file system.
-    fn persist(
-        &self,
-        space_id: SpaceId,
-        buf_pool: &Arc<BufPool>,
-        mtr: &mut Mtr,
-    ) -> Result<(), String>;
+// ---------------------------------------------------------------------------
+// Field access by file address. Every list operation below is built from
+// these: one page per access, as in 1.0.6 where each step dereferences a
+// pointer into an x-latched frame.
+
+/// Reads the file address stored at `at + field`.
+fn read_addr<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    at: FilAddr,
+    field: usize,
+) -> Result<FilAddr, DbErr> {
+    let page = io.page(space, at.page_no)?;
+    let r = checked_range(page.len(), at.off() + field, FIL_ADDR_SIZE)?;
+    FilAddr::read(&page[r], 0).check()
 }
 
-pub struct FLstOperation {
-    pub flst_base_node: FLstBaseNode,
-    pub nodes: Vec<FLstNode>,
+/// `flst_write_addr`: writes `addr` at `at + field`.
+fn write_addr<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    at: FilAddr,
+    field: usize,
+    addr: FilAddr,
+) -> Result<(), DbErr> {
+    addr.check()?;
+    let page = io.page_mut(space, at.page_no)?;
+    let r = checked_range(page.len(), at.off() + field, FIL_ADDR_SIZE)?;
+    addr.write(&mut page[r], 0);
+    Ok(())
 }
 
-const FLST_BASE_NODE_LEN: usize = 16;
-/// A base-node for an intrusive list, which contains the length and pointers to the first and last nodes.
-/// The base-node is used to anchor the list and provides a uniform way to access the list
-/// properties such as length, first, and last nodes.
-#[derive(Debug, Clone, Copy)]
-pub struct FLstBaseNode {
-    /// The fil address of the node.
-    fil_addr: FilAddr,
-    /// Length of the list.
-    len: usize,
-    /// Pointer to the first node in the list.
-    first: FilAddr,
-    /// Pointer to the last node in the list.
-    last: FilAddr,
+/// Writes the list length of the base node at `base`.
+fn write_len<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    len: u32,
+) -> Result<(), DbErr> {
+    let page = io.page_mut(space, base.page_no)?;
+    be::set_u32(page, base.off() + FLST_LEN, len)
 }
 
-impl FLstBaseNode {
-    pub fn new(
-        fil_addr: FilAddr,
-        len: usize,
-        first: FilAddr,
-        last: FilAddr,
-    ) -> Self {
-        Self { fil_addr, len, first, last }
-    }
-
-    /// Check if the list is empty.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the list is empty, `false` otherwise.
-    ///
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Returns the length of the list.
-    ///
-    /// # Returns
-    ///
-    /// `usize` specifying the length of the list.
-    ///
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Set the length of the list.
-    ///
-    /// # Arguments
-    ///
-    /// * `len` - Length of the list to set, as u32.
-    ///
-    pub fn set_len(&mut self, len: usize) {
-        self.len = len;
-    }
-
-    /// Get the fil address of the base node.
-    ///
-    /// # Returns
-    ///
-    /// `FilAddr` of the base node.
-    ///
-    pub fn get_fil_addr(&self) -> FilAddr {
-        self.fil_addr
-    }
-
-    /// Get the first node of the list.
-    ///
-    /// # Returns
-    ///
-    /// `FilAddr` of the first node.
-    ///
-    pub fn get_first(&self) -> &FilAddr {
-        &self.first
-    }
-
-    /// Set the first node of the linked list.
-    ///
-    /// # Arguments
-    ///
-    /// * `addr` - `FilAddr` of the first node.
-    ///
-    pub fn set_first(&mut self, addr: &FilAddr) {
-        self.first = *addr;
-    }
-
-    /// Get the fil address of the last node.
-    ///
-    /// # Returns
-    ///
-    /// `FilAddr` of the last node of the list.
-    ///
-    pub fn get_last(&self) -> &FilAddr {
-        &self.last
-    }
-
-    /// Set the last node of the linked list.
-    ///
-    /// # Arguments
-    ///
-    /// * `addr` - `FilAddr` of the last node.
-    ///
-    pub fn set_last(&mut self, addr: &FilAddr) {
-        self.last = *addr;
-    }
+/// `flst_get_len`.
+pub fn flst_get_len<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<u32, DbErr> {
+    let page = io.page(space, base.page_no)?;
+    be::u32_at(page, base.off() + FLST_LEN)
 }
 
-const FLST_NODE_LEN: usize = 12;
-#[derive(Debug, Clone, Copy)]
-pub struct FLstNode {
-    fil_addr: FilAddr,
-    prev: FilAddr,
-    next: FilAddr,
+/// `flst_get_first`.
+pub fn flst_get_first<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<FilAddr, DbErr> {
+    read_addr(io, space, base, FLST_FIRST)
 }
 
-impl FLstNode {
-    pub fn new(
-        fil_addr: FilAddr,
-        prev: Option<FilAddr>,
-        next: Option<FilAddr>,
-    ) -> Self {
-        Self {
-            fil_addr,
-            prev: prev.unwrap_or(FilAddr::NULL),
-            next: next.unwrap_or(FilAddr::NULL),
-        }
-    }
+/// `flst_get_last`.
+pub fn flst_get_last<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<FilAddr, DbErr> {
+    read_addr(io, space, base, FLST_LAST)
+}
 
-    pub fn get_fil_addr(&self) -> &FilAddr {
-        &self.fil_addr
-    }
+/// `flst_get_next_addr`.
+pub fn flst_get_next_addr<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    node: FilAddr,
+) -> Result<FilAddr, DbErr> {
+    read_addr(io, space, node, FLST_NEXT)
+}
 
-    pub fn get_prev(&self) -> &FilAddr {
-        &self.prev
-    }
+/// `flst_get_prev_addr`.
+pub fn flst_get_prev_addr<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    node: FilAddr,
+) -> Result<FilAddr, DbErr> {
+    read_addr(io, space, node, FLST_PREV)
+}
 
-    pub fn set_prev(&mut self, addr: &FilAddr) {
-        self.prev = *addr;
-    }
+/// `flst_init`: LEN 0, FIRST and LAST null.
+pub fn flst_init<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<(), DbErr> {
+    let page = io.page_mut(space, base.page_no)?;
+    let r = checked_range(page.len(), base.off(), FLST_BASE_NODE_SIZE)?;
+    FlstBase::new_checked(&mut page[r])?.init();
+    Ok(())
+}
 
-    pub fn get_next(&self) -> &FilAddr {
-        &self.next
+/// `flst_add_to_empty`.
+fn flst_add_to_empty<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node: FilAddr,
+) -> Result<(), DbErr> {
+    let len = flst_get_len(io, space, base)?;
+    if len != 0 {
+        return Err(DbErr::Corruption);
     }
+    write_addr(io, space, base, FLST_FIRST, node)?;
+    write_addr(io, space, base, FLST_LAST, node)?;
+    write_addr(io, space, node, FLST_PREV, FilAddr::NULL)?;
+    write_addr(io, space, node, FLST_NEXT, FilAddr::NULL)?;
+    write_len(io, space, base, len + 1)
+}
 
-    pub fn set_next(&mut self, addr: &FilAddr) {
-        self.next = *addr;
+/// `flst_add_last`: appends `node`.
+pub fn flst_add_last<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node: FilAddr,
+) -> Result<(), DbErr> {
+    let len = flst_get_len(io, space, base)?;
+    let last = flst_get_last(io, space, base)?;
+    if len != 0 {
+        flst_insert_after(io, space, base, last, node)
+    } else {
+        flst_add_to_empty(io, space, base, node)
     }
 }
 
-/// A file-based doubly-linked list (intrusive list) implementation.
-/// This structure provides methods to manipulate the list, such as adding nodes to the end,
-/// removing nodes, and accessing the first and last nodes.
-/// It uses `FLstBaseNode` to anchor the list and `FLstNode` to represent each node in the list.
-#[derive(Debug, Clone, Copy)]
-pub struct FLst {
-    base: FLstBaseNode,
+/// `flst_add_first`: prepends `node`.
+pub fn flst_add_first<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node: FilAddr,
+) -> Result<(), DbErr> {
+    let len = flst_get_len(io, space, base)?;
+    let first = flst_get_first(io, space, base)?;
+    if len != 0 {
+        flst_insert_before(io, space, base, node, first)
+    } else {
+        flst_add_to_empty(io, space, base, node)
+    }
 }
 
-impl FLst {
-    pub fn new(base: FLstBaseNode) -> Self {
-        Self { base }
+/// `flst_insert_after`: inserts `node2` after `node1`.
+pub fn flst_insert_after<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node1: FilAddr,
+    node2: FilAddr,
+) -> Result<(), DbErr> {
+    if node1.is_null() {
+        return Err(DbErr::Corruption);
     }
-
-    /// Get the base node of the flst.
-    ///
-    /// # Returns
-    ///
-    /// `FLstBaseNode` a reference to the base node.
-    ///
-    pub fn get_base(&self) -> &FLstBaseNode {
-        &self.base
+    let node3 = flst_get_next_addr(io, space, node1)?;
+    write_addr(io, space, node2, FLST_PREV, node1)?;
+    write_addr(io, space, node2, FLST_NEXT, node3)?;
+    if !node3.is_null() {
+        write_addr(io, space, node3, FLST_PREV, node2)?;
+    } else {
+        write_addr(io, space, base, FLST_LAST, node2)?;
     }
+    write_addr(io, space, node1, FLST_NEXT, node2)?;
+    let len = flst_get_len(io, space, base)?;
+    write_len(io, space, base, len.checked_add(1).ok_or(DbErr::Corruption)?)
+}
 
-    /// Add a node at the end of the linked list.
-    ///
-    /// # Arguments
-    ///
-    /// * `node` - A mutable reference to the node to be added.
-    /// * `last` - An optional mutable reference to the last node in the list.
-    ///
-    pub fn add_last(
-        &mut self,
-        node: &mut FLstNode,
-        last: Option<FLstNode>,
-    ) -> FLstOperation {
-        // Get the current length of the list
-        let len = self.base.len();
+/// `flst_insert_before`: inserts `node2` before `node3`.
+pub fn flst_insert_before<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node2: FilAddr,
+    node3: FilAddr,
+) -> Result<(), DbErr> {
+    if node3.is_null() {
+        return Err(DbErr::Corruption);
+    }
+    let node1 = flst_get_prev_addr(io, space, node3)?;
+    write_addr(io, space, node2, FLST_PREV, node1)?;
+    write_addr(io, space, node2, FLST_NEXT, node3)?;
+    if !node1.is_null() {
+        write_addr(io, space, node1, FLST_NEXT, node2)?;
+    } else {
+        write_addr(io, space, base, FLST_FIRST, node2)?;
+    }
+    write_addr(io, space, node3, FLST_PREV, node2)?;
+    let len = flst_get_len(io, space, base)?;
+    write_len(io, space, base, len.checked_add(1).ok_or(DbErr::Corruption)?)
+}
 
-        // If the list is empty, set the first and last pointers to the new node
-        if len == 0 {
-            ut_ad!(last.is_none());
+/// `flst_remove`: unlinks `node2`. The node's own PREV/NEXT are left as
+/// they were, as in 1.0.6.
+pub fn flst_remove<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node2: FilAddr,
+) -> Result<(), DbErr> {
+    let node1 = flst_get_prev_addr(io, space, node2)?;
+    let node3 = flst_get_next_addr(io, space, node2)?;
+    if !node1.is_null() {
+        write_addr(io, space, node1, FLST_NEXT, node3)?;
+    } else {
+        write_addr(io, space, base, FLST_FIRST, node3)?;
+    }
+    if !node3.is_null() {
+        write_addr(io, space, node3, FLST_PREV, node1)?;
+    } else {
+        write_addr(io, space, base, FLST_LAST, node1)?;
+    }
+    let len = flst_get_len(io, space, base)?;
+    write_len(io, space, base, len.checked_sub(1).ok_or(DbErr::Corruption)?)
+}
 
-            self.base.set_first(node.get_fil_addr());
-            self.base.set_last(node.get_fil_addr());
+/// `flst_cut_end`: cuts off the tail of the list starting at `node2`
+/// (inclusive); the caller gives the number of nodes removed.
+pub fn flst_cut_end<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node2: FilAddr,
+    n_nodes: u32,
+) -> Result<(), DbErr> {
+    if n_nodes == 0 {
+        return Err(DbErr::Corruption);
+    }
+    let node1 = flst_get_prev_addr(io, space, node2)?;
+    if !node1.is_null() {
+        write_addr(io, space, node1, FLST_NEXT, FilAddr::NULL)?;
+    } else {
+        write_addr(io, space, base, FLST_FIRST, FilAddr::NULL)?;
+    }
+    write_addr(io, space, base, FLST_LAST, node1)?;
+    let len = flst_get_len(io, space, base)?;
+    write_len(
+        io,
+        space,
+        base,
+        len.checked_sub(n_nodes).ok_or(DbErr::Corruption)?,
+    )
+}
 
-            node.set_prev(&FilAddr::NULL);
-            node.set_next(&FilAddr::NULL);
-        } else {
-            // If the list is not empty, the caller should provide the previous last node.
-            let mut prev = some_or_panic!(last);
-            // Otherwise, we need to update the last node's next pointer
-            let last_addr = self.base.get_last();
+/// `flst_truncate_end`: cuts off the tail of the list after `node2`
+/// (exclusive); the caller gives the number of nodes removed.
+pub fn flst_truncate_end<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    node2: FilAddr,
+    n_nodes: u32,
+) -> Result<(), DbErr> {
+    if n_nodes == 0 {
+        let next = flst_get_next_addr(io, space, node2)?;
+        return if next.is_null() { Ok(()) } else { Err(DbErr::Corruption) };
+    }
+    write_addr(io, space, node2, FLST_NEXT, FilAddr::NULL)?;
+    write_addr(io, space, base, FLST_LAST, node2)?;
+    let len = flst_get_len(io, space, base)?;
+    write_len(
+        io,
+        space,
+        base,
+        len.checked_sub(n_nodes).ok_or(DbErr::Corruption)?,
+    )
+}
 
-            ut_ad!(last_addr == prev.get_fil_addr());
-            ut_ad!(prev.get_next() == &FilAddr::NULL);
-
-            prev.set_next(node.get_fil_addr());
-            node.set_next(&FilAddr::NULL);
-            node.set_prev(last_addr);
-
-            self.base.set_last(node.get_fil_addr());
+/// `flst_validate`: walks the list forward and backward and checks that
+/// both walks visit `FLST_LEN` nodes and end at null.
+pub fn flst_validate<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<bool, DbErr> {
+    let len = flst_get_len(io, space, base)?;
+    let mut addr = flst_get_first(io, space, base)?;
+    for _ in 0..len {
+        if addr.is_null() {
+            return Ok(false);
         }
-
-        // Increment the length of the list
-        self.base.set_len(len + 1);
-
-        let mut ret =
-            FLstOperation { flst_base_node: self.base, nodes: vec![*node] };
-
-        if let Some(last) = last {
-            ret.nodes.push(last);
+        addr = flst_get_next_addr(io, space, addr)?;
+    }
+    if !addr.is_null() {
+        return Ok(false);
+    }
+    let mut addr = flst_get_last(io, space, base)?;
+    for _ in 0..len {
+        if addr.is_null() {
+            return Ok(false);
         }
-
-        ret
+        addr = flst_get_prev_addr(io, space, addr)?;
     }
+    Ok(addr.is_null())
+}
 
-    /// Remove *this* node from the intrusive list in `base`.
-    /// Can remove the item from anywhere in the list.
-    /// - `node_buf` is the 12-byte PREV/NEXT area for this node.
-    /// - `prev_node_buf` is `Some(&mut [u8])` of the previous neighbor, if any.
-    /// - `next_node_buf` is `Some(&mut [u8])` of the next neighbor, if any.
-    ///
-    /// # Arguments
-    ///
-    /// * `node` - The node to remove to.
-    /// * `prev_node` - An optional previous node in the list.
-    /// * `next_node` - An optional next node in the list.
-    ///
-    pub fn remove(
-        mut self,
-        node: FLstNode,
-        prev_node: Option<FLstNode>,
-        next_node: Option<FLstNode>,
-    ) -> FLstOperation {
-        // 1) load list state
-        let len = self.base.len();
-
-        // 2) patch the previous neighbor (or FIRST in base)
-        if let Some(mut prev_node) = prev_node {
-            ut_ad!(
-                prev_node.get_fil_addr() != node.get_prev(),
-                "prev_node_buf required when prev != NULL"
-            );
-
-            // old-prev.next = my next
-            prev_node.set_next(node.get_next());
-        } else {
-            // I was the first node → update base.FIRST to my next
-            self.base.set_first(node.get_next());
+/// The addresses of the nodes of a list, first to last (test and
+/// validation helper).
+pub fn flst_collect<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+) -> Result<Vec<FilAddr>, DbErr> {
+    let len = flst_get_len(io, space, base)?;
+    let mut out = Vec::with_capacity(len as usize);
+    let mut addr = flst_get_first(io, space, base)?;
+    while !addr.is_null() {
+        if out.len() as u32 >= len {
+            return Err(DbErr::Corruption);
         }
-
-        // 3) patch the next neighbor (or LAST in base)
-        if let Some(mut next_node) = next_node {
-            ut_ad!(
-                next_node.get_fil_addr() != node.get_next(),
-                "next_node_buf required when next != NULL"
-            );
-
-            // old-next.prev = my prev
-            next_node.set_prev(node.get_prev());
-        } else {
-            // I was the last node → update base.LAST = my prev
-            self.base.set_last(node.get_prev());
-        }
-
-        // 4) decrement the stored length
-        self.base.set_len(len - 1);
-
-        let mut ret =
-            FLstOperation { flst_base_node: self.base, nodes: vec![node] };
-
-        if let Some(prev_node) = prev_node {
-            ret.nodes.push(prev_node);
-        }
-
-        if let Some(next_node) = next_node {
-            ret.nodes.push(next_node);
-        }
-
-        ret
+        out.push(addr);
+        addr = flst_get_next_addr(io, space, addr)?;
     }
-
-    /// Get the last element of the linked list.
-    ///
-    /// # Returns
-    ///
-    /// `FillAddr` of the last element in the list.
-    ///
-    pub fn get_last(&self) -> &FilAddr {
-        self.base.get_last()
+    if out.len() as u32 != len {
+        return Err(DbErr::Corruption);
     }
-
-    /// Get the first element of the linked list.
-    ///
-    /// # Returns
-    ///
-    /// `FillAddr` of the first element in the list.
-    ///
-    pub fn get_first(&self) -> &FilAddr {
-        self.base.get_first()
-    }
-
-    /// Get the length of the list
-    ///
-    /// # Returns
-    ///
-    /// `usize` representing the length of the list.
-    ///
-    pub fn len(&self) -> usize {
-        self.base.len()
-    }
-
-    /// Check if the list is empty
-    ///
-    /// # Returns
-    ///
-    /// `true` is the list is empty, `false` otherwise.
-    pub fn is_empty(&self) -> bool {
-        self.base.is_empty()
-    }
-
-    // ****** Start Low-level list operations ******
-    // The methods listed below are only used in the scenarios where the caller takes on the responsibility of managing the list state.
-
-    /// Set the first element of the linked list.
-    ///
-    /// * `addr` - `FilAddr` of the first element to be added.
-    ///
-    pub fn set_first(&mut self, addr: FilAddr) {
-        self.base.set_first(&addr);
-    }
-
-    /// Set the first element of the linked list.
-    ///
-    /// * `addr` - `FilAddr` of the last element to be added.
-    ///
-    pub fn set_last(&mut self, addr: FilAddr) {
-        self.base.set_last(&addr);
-    }
-
-    /// Increase the length of the linked list by 1.
-    pub fn incr_length(&mut self) {
-        self.base.set_len(self.base.len() + 1);
-    }
-
-    /// Decrease the length of the linked list by 1.
-    pub fn decr_length(&mut self) {
-        self.base.set_len(self.base.len() - 1);
-    }
-
-    // ****** End Low-level list operations ******
+    Ok(out)
 }

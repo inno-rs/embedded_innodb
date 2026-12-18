@@ -1,78 +1,174 @@
+//! Lock modes, `type_mode` flag bits and the mode matrices.
+//!
+//! ref: include/lock0types.h, include/lock0lock.h, lock/lock0lock.c
+//! (`LOCK_MODE_COMPATIBILITY`, `LOCK_MODE_STRONGER_OR_EQ`).
+
 use std::fmt::{Display, Formatter};
 
-use strum_macros::Display;
+use crate::innodb::innodb0types::PageId;
 
-/// Lock types
-pub type LockType = u16;
+/// The `type_mode` word of a lock: a [`LockMode`] in the low 4 bits,
+/// `LOCK_TABLE`/`LOCK_REC` in bits 4..8, and the flag bits above.
+pub type TypeMode = u32;
 
-/// Mask used to extract mode from the type_mode field in a lock.
-pub const LOCK_MODE_MASK: LockType = 0xF;
+/// Mask used to extract the mode from `type_mode`.
+pub const LOCK_MODE_MASK: TypeMode = 0xF;
 
-/// This flag denotes an ordinary next key lock.
-pub const LOCK_ORDINARY: LockType = 0;
+/// Table lock.
+pub const LOCK_TABLE: TypeMode = 16;
 
-/// Table Lock
-pub const LOCK_TABLE: LockType = 16;
+/// Record lock.
+pub const LOCK_REC: TypeMode = 32;
 
-/// Record Lock
-pub const LOCK_REC: LockType = 32;
+/// Mask used to extract the type (table or record) from `type_mode`.
+pub const LOCK_TYPE_MASK: TypeMode = 0xF0;
 
-/// Mask used to extract the type from the type_mode field in a lock.
-pub const LOCK_TYPE_MASK: LockType = 0xF0;
+/// The lock is waiting to be granted.
+pub const LOCK_WAIT: TypeMode = 256;
 
-/// Wait lock flag. This flag is used to indicate that the lock is waiting for its turn in the wait queue.
-pub const LOCK_WAIT: LockType = 256;
+/// An ordinary next-key lock: the record and the gap before it. This is
+/// the absence of `LOCK_GAP` and `LOCK_REC_NOT_GAP`.
+pub const LOCK_ORDINARY: TypeMode = 0;
 
-/// When this bit is set, it means that the lock holds only on the gap before the record. An x-lock on the gap does not give permission to modify the record on which the bit is set. Locks of this type are created when records are removed from the index chain of records.
-pub const LOCK_GAP: LockType = 512;
+/// The lock holds only on the gap before the record.
+pub const LOCK_GAP: TypeMode = 512;
 
-/// This means that the lock is only present on the record and does not block inserts to the gap before the record. This is used in the case when we retrieve a record with a unique key, and is also used in locking plain SELECTs when the user has set READ_COMMITTED isolation level.
-pub const LOCK_REC_NOT_GAP: LockType = 1024;
+/// The lock holds only on the record, not on the gap before it.
+pub const LOCK_REC_NOT_GAP: TypeMode = 1024;
 
-/// This bit is set when we place a waiting gap type record lock request in order to let an insert of an index record to wait until there are no more conflicting locks by other transactions on the gap.
-pub const LOCK_INSERT_INTENTION: LockType = 2048;
+/// A gap lock requested by an insert that has to wait for conflicting
+/// gap locks of other transactions. Only meaningful with `LOCK_GAP`.
+pub const LOCK_INSERT_INTENTION: TypeMode = 2048;
 
-/// Lock compatibility matrix.
+/// Number of real lock modes (`LOCK_NUM`).
+pub const LOCK_NUM: usize = 5;
+
+/// Basic lock mode (`enum lock_mode`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum LockMode {
+    /// `LOCK_IS`: intention shared.
+    IS = 0,
+    /// `LOCK_IX`: intention exclusive.
+    IX = 1,
+    /// `LOCK_S`: shared.
+    S = 2,
+    /// `LOCK_X`: exclusive.
+    X = 3,
+    /// `LOCK_AUTO_INC`: the table's auto-increment counter, exclusive.
+    AutoInc = 4,
+    /// `LOCK_NONE`: consistent read, no lock.
+    None = 5,
+}
+
+impl LockMode {
+    /// Decodes the mode bits of a `type_mode` word.
+    pub fn from_type_mode(type_mode: TypeMode) -> LockMode {
+        match type_mode & LOCK_MODE_MASK {
+            0 => LockMode::IS,
+            1 => LockMode::IX,
+            2 => LockMode::S,
+            3 => LockMode::X,
+            4 => LockMode::AutoInc,
+            _ => LockMode::None,
+        }
+    }
+
+    /// The mode as `type_mode` bits.
+    pub const fn bits(self) -> TypeMode {
+        self as TypeMode
+    }
+
+    /// `lock_get_mode_str`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockMode::IS => "IS",
+            LockMode::IX => "IX",
+            LockMode::S => "S",
+            LockMode::X => "X",
+            LockMode::AutoInc => "AUTO_INC",
+            LockMode::None => "NONE",
+        }
+    }
+
+    /// `lock_mode_compatible`: can `self` and `other` be granted to two
+    /// different transactions at the same time?
+    pub fn compatible(self, other: LockMode) -> bool {
+        debug_assert!(self != LockMode::None && other != LockMode::None);
+        LOCK_COMPATIBILITY_MATRIX[self as usize][other as usize]
+    }
+
+    /// `lock_mode_stronger_or_eq`.
+    pub fn stronger_or_eq(self, other: LockMode) -> bool {
+        debug_assert!(self != LockMode::None && other != LockMode::None);
+        LOCK_STRENGTH_MATRIX[self as usize][other as usize]
+    }
+}
+
+impl Display for LockMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lock compatibility matrix (`LOCK_MODE_COMPATIBILITY`).
 #[rustfmt::skip]
-pub const LOCK_COMPATIBILITY_MATRIX: [[bool; 4]; 4] = [
-    /*          IS     IX       S     X     */ //
-    /* IS */ [  true,  true,  true,  false  ], //
-    /* IX */ [  true,  true,  false, false  ], //
-    /* S  */ [  true,  false, true,  false  ], //
-    /* X  */ [  false, false, false, false  ], //
+pub const LOCK_COMPATIBILITY_MATRIX: [[bool; LOCK_NUM]; LOCK_NUM] = [
+    /*          IS     IX     S      X      AI    */
+    /* IS */ [  true,  true,  true,  false, true  ],
+    /* IX */ [  true,  true,  false, false, true  ],
+    /* S  */ [  true,  false, true,  false, false ],
+    /* X  */ [  false, false, false, false, false ],
+    /* AI */ [  true,  true,  false, false, false ],
 ];
 
-/// Lock strength matrix. This defines the stronger-or-equal lock relation.
+/// Stronger-or-equal relation (`LOCK_MODE_STRONGER_OR_EQ`); row = mode1,
+/// column = mode2.
 #[rustfmt::skip]
-pub const LOCK_STRENGTH_MATRIX: [[bool; 4]; 4] = [
-    /*            IS     IX       S     X     */ //
-    /* IS */ [  true,  false,  false,  false  ], //
-    /* IX */ [  true,  true,   false,  false  ], //
-    /* S  */ [  true,  false,  true,   false  ], //
-    /* X  */ [  true,  true,   true,    true  ], //
+pub const LOCK_STRENGTH_MATRIX: [[bool; LOCK_NUM]; LOCK_NUM] = [
+    /*          IS     IX     S      X      AI    */
+    /* IS */ [  true,  false, false, false, false ],
+    /* IX */ [  true,  true,  false, false, false ],
+    /* S  */ [  true,  false, true,  false, false ],
+    /* X  */ [  true,  true,  true,  true,  true  ],
+    /* AI */ [  false, false, false, false, true  ],
 ];
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
+/// Identifier of a lock struct inside one [`LockSys`].
+///
+/// [`LockSys`]: crate::lock::lock0lock::LockSys
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash, PartialOrd, Ord)]
 pub struct LockId(pub u64);
 
 impl Display for LockId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!("{}", self.0))
+        write!(f, "{}", self.0)
     }
 }
 
-/// Basic Lock Mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Display)]
-#[repr(u16)]
-pub enum LockMode {
-    /// Intention shared.
-    LockIS = 0,
-    /// Intention exclusive.
-    LockIX = 1,
-    /// Shared.
-    LockS = 2,
-    /// Exclusive.
-    LockX = 3,
-    /// No lock.
-    LockNone = 4,
+/// The index (and its table) a record lock belongs to (`lock->index`).
+/// Plain ids so the lock system does not depend on dictionary objects.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash, Default)]
+pub struct LockIndex {
+    /// Id of the table the index belongs to.
+    pub table_id: u64,
+    /// Id of the index.
+    pub index_id: u64,
+}
+
+/// A page as the lock system sees it: its id and the number of records
+/// in its heap (`page_dir_get_n_heap`), which sizes new lock bitmaps.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
+pub struct PageRef {
+    /// Page id.
+    pub page_id: PageId,
+    /// `PAGE_N_HEAP` of the page (without the compact-format flag).
+    pub n_heap: usize,
+}
+
+impl PageRef {
+    /// A page reference.
+    pub fn new(page_id: PageId, n_heap: usize) -> Self {
+        PageRef { page_id, n_heap }
+    }
 }
