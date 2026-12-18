@@ -394,3 +394,267 @@ pub fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
     trx_sys_header(io)?.set_file_format(format_id);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// The in-memory transaction system (`trx_sys_t`).
+
+/// The page source of the transaction system, shared by the transaction
+/// objects, the rollback segments and purge.
+///
+/// INTERIM(P4): a mutex over an [`FspIo`] page source, standing in for
+/// the buffer pool and mini-transactions until `MtrPage` lands. It is the
+/// last latch in the order (trx undo mutex, then rseg mutex, then the trx
+/// system mutex, then this).
+pub type SharedIo = std::sync::Arc<parking_lot::Mutex<dyn FspIo + Send>>;
+
+/// Wraps a page source as a [`SharedIo`].
+pub fn shared_io<IO: FspIo + Send + 'static>(io: IO) -> SharedIo {
+    std::sync::Arc::new(parking_lot::Mutex::new(io))
+}
+
+/// A transaction in the transaction list, as read views and purge see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrxListEntry {
+    /// `trx->no`: `u64::MAX` until the transaction commits with an update
+    /// undo log.
+    pub no: u64,
+    /// `trx->conc_state`.
+    pub state: crate::trx::trx0types::TrxState,
+}
+
+/// The fields of `trx_sys_t` protected by the trx system mutex (the
+/// reference's `kernel_mutex`).
+#[derive(Debug, Default)]
+pub struct TrxSysState {
+    /// The next transaction id or number to assign.
+    pub max_trx_id: u64,
+    /// Transactions that are started and not yet fully committed, by id
+    /// (`trx_sys->trx_list`; the reference keeps it in descending id
+    /// order).
+    pub trx_list: std::collections::BTreeMap<u64, TrxListEntry>,
+    /// Index in the rollback segment list of the last rollback segment
+    /// assigned (`trx_sys->latest_rseg`).
+    pub latest_rseg: usize,
+    /// Number of undo logs in all history lists.
+    pub rseg_history_len: u64,
+}
+
+/// The shared part of the transaction system.
+pub(crate) struct TrxSysShared {
+    pub(crate) io: SharedIo,
+    pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
+    pub(crate) state: parking_lot::Mutex<TrxSysState>,
+    /// Rollback segments by id (`trx_sys->rseg_array`).
+    pub(crate) rsegs: Vec<
+        Option<
+            std::sync::Arc<parking_lot::Mutex<crate::trx::trx0rseg::TrxRseg>>,
+        >,
+    >,
+    /// Ids of the rollback segments in creation order (`rseg_list`).
+    pub(crate) rseg_list: Vec<usize>,
+}
+
+/// The transaction system (`trx_sys`): transaction ids and numbers, the
+/// transaction list, the rollback segments and the read views. A cheap,
+/// clonable `Send + Sync` handle.
+#[derive(Clone)]
+pub struct TrxSys {
+    pub(crate) shared: std::sync::Arc<TrxSysShared>,
+}
+
+impl std::fmt::Debug for TrxSys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.shared.state.lock();
+        f.debug_struct("TrxSys")
+            .field("max_trx_id", &st.max_trx_id)
+            .field("trx_list", &st.trx_list.len())
+            .field("rseg_history_len", &st.rseg_history_len)
+            .finish()
+    }
+}
+
+impl TrxSys {
+    /// `trx_sys_init_at_db_start`: builds the transaction system from the
+    /// trx sys header and the rollback segments of an existing (or newly
+    /// created) system tablespace. Transactions found in undo logs are
+    /// recovered and returned; see [`TrxSys::rollback_or_clean_recovered`].
+    pub fn open(
+        io: SharedIo,
+        lock_sys: crate::lock::lock0lock::LockSys,
+    ) -> Result<(TrxSys, Vec<std::sync::Arc<crate::trx::trx0trx::Trx>>), DbErr>
+    {
+        use crate::trx::trx0rseg::trx_rseg_mem_create;
+        let mut rsegs: Vec<Option<_>> =
+            (0..TRX_SYS_N_RSEGS).map(|_| None).collect();
+        let mut rseg_list = Vec::new();
+        let mut recovered_undo = Vec::new();
+        let mut history_len = 0u64;
+        let stored = {
+            let mut g = io.lock();
+            let slots: Vec<RsegSlot> = {
+                let h = TrxSysHeader::new_checked(
+                    g.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+                )?;
+                (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect()
+            };
+            for (i, s) in slots.iter().enumerate() {
+                if s.page_no == FILL_NULL {
+                    continue;
+                }
+                let (rseg, rec, hist) =
+                    trx_rseg_mem_create(&mut *g, i, s.space, s.page_no)?;
+                history_len += hist as u64;
+                rsegs[i] =
+                    Some(std::sync::Arc::new(parking_lot::Mutex::new(rseg)));
+                rseg_list.push(i);
+                recovered_undo.push((i, rec));
+            }
+            TrxSysHeader::new_checked(
+                g.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+            )?
+            .trx_id_store()
+        };
+        if rseg_list.is_empty() {
+            return Err(DbErr::Corruption);
+        }
+        let margin = TRX_SYS_TRX_ID_WRITE_MARGIN;
+        let max_trx_id = stored.div_ceil(margin) * margin + 2 * margin;
+        let sys = TrxSys {
+            shared: std::sync::Arc::new(TrxSysShared {
+                io,
+                lock_sys,
+                state: parking_lot::Mutex::new(TrxSysState {
+                    max_trx_id,
+                    rseg_history_len: history_len,
+                    ..TrxSysState::default()
+                }),
+                rsegs,
+                rseg_list,
+            }),
+        };
+        let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(
+            &sys,
+            recovered_undo,
+        );
+        Ok((sys, recovered))
+    }
+
+    /// The page source.
+    pub fn io(&self) -> &SharedIo {
+        &self.shared.io
+    }
+
+    /// The lock system transactions release their locks to.
+    pub fn lock_sys(&self) -> &crate::lock::lock0lock::LockSys {
+        &self.shared.lock_sys
+    }
+
+    /// The trx system mutex and the state it protects.
+    pub fn state(&self) -> parking_lot::MutexGuard<'_, TrxSysState> {
+        self.shared.state.lock()
+    }
+
+    /// Rollback segment `id` (`trx_sys_get_nth_rseg`).
+    pub fn rseg(
+        &self,
+        id: usize,
+    ) -> Option<
+        &std::sync::Arc<parking_lot::Mutex<crate::trx::trx0rseg::TrxRseg>>,
+    > {
+        self.shared.rsegs.get(id).and_then(|r| r.as_ref())
+    }
+
+    /// The ids of the rollback segments.
+    pub fn rseg_ids(&self) -> &[usize] {
+        &self.shared.rseg_list
+    }
+
+    /// `trx_sys_get_new_trx_id`: assigns a transaction id, writing the
+    /// counter to the trx sys header every `TRX_SYS_TRX_ID_WRITE_MARGIN`
+    /// ids. Transaction numbers come from the same counter
+    /// (`trx_sys_get_new_trx_no`).
+    pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> Result<u64, DbErr> {
+        if st.max_trx_id % TRX_SYS_TRX_ID_WRITE_MARGIN == 0 {
+            // trx_sys_flush_max_trx_id
+            let mut g = self.shared.io.lock();
+            TrxSysHeader::new_checked(
+                g.page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+            )?
+            .set_trx_id_store(st.max_trx_id);
+        }
+        let id = st.max_trx_id;
+        st.max_trx_id += 1;
+        Ok(id)
+    }
+
+    /// `trx_assign_rseg`: the next rollback segment in round-robin order,
+    /// skipping the system one if there are others.
+    pub(crate) fn assign_rseg(&self, st: &mut TrxSysState) -> usize {
+        let list = &self.shared.rseg_list;
+        loop {
+            st.latest_rseg = (st.latest_rseg + 1) % list.len();
+            let id = list[st.latest_rseg];
+            if !(id == TRX_SYS_SYSTEM_RSEG_ID && list.len() > 1) {
+                return id;
+            }
+        }
+    }
+
+    /// `trx_list_get_min_trx_id`: the smallest id in the transaction list,
+    /// or the next id to assign if the list is empty.
+    pub fn min_trx_id(&self) -> u64 {
+        let st = self.state();
+        st.trx_list.keys().next().copied().unwrap_or(st.max_trx_id)
+    }
+
+    /// `trx_is_active`: whether transaction `trx_id` is active or
+    /// prepared (so that a record it modified carries an implicit lock).
+    pub fn trx_is_active(&self, trx_id: u64) -> bool {
+        use crate::trx::trx0types::TrxState;
+        let st = self.state();
+        let min = st.trx_list.keys().next().copied().unwrap_or(st.max_trx_id);
+        if trx_id < min {
+            return false;
+        }
+        if trx_id >= st.max_trx_id {
+            // A corrupt trx id in a record; the reference returns TRUE.
+            return true;
+        }
+        matches!(
+            st.trx_list.get(&trx_id).map(|e| e.state),
+            Some(TrxState::Active | TrxState::Prepared)
+        )
+    }
+
+    /// `trx_sys->rseg_history_len`.
+    pub fn history_len(&self) -> u64 {
+        self.state().rseg_history_len
+    }
+
+    /// `trx_sys->max_trx_id`.
+    pub fn max_trx_id(&self) -> u64 {
+        self.state().max_trx_id
+    }
+
+    /// `trx_undo_get_undo_rec_low`: a copy of the undo record `roll_ptr`
+    /// points to.
+    pub fn undo_rec(
+        &self,
+        roll_ptr: crate::trx::trx0rec::RollPtr,
+    ) -> Result<Vec<u8>, DbErr> {
+        let space = self
+            .rseg(roll_ptr.rseg_id as usize)
+            .ok_or(DbErr::Corruption)?
+            .lock()
+            .space;
+        let mut g = self.shared.io.lock();
+        crate::trx::trx0undo::trx_undo_rec_copy(
+            &mut *g,
+            space,
+            crate::trx::trx0undo::UndoRecPos {
+                page_no: roll_ptr.page_no,
+                offset: roll_ptr.offset as usize,
+            },
+        )
+    }
+}
