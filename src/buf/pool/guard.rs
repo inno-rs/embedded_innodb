@@ -1,0 +1,333 @@
+//! Page guards (design 2.3, D2, D3, D15).
+//!
+//! One set of guard types serves every pool implementation. A guard is a
+//! held latch on one page's state word plus the frame address; dropping it
+//! is a state-word transition and, if `W` was set, an unpark. Nothing else
+//! happens at unlatch, so no per-implementation `Drop` logic exists.
+//!
+//! * [`PageReadGuard`] holds S and implements only `AsRef<[u8]>`.
+//! * [`PageWriteGuard`] holds X and implements `AsRef<[u8]>` and
+//!   `AsMut<[u8]>` (which marks it dirty).
+//!
+//! So `Page<PageReadGuard>` has the read accessors only, and writing under
+//! S does not compile:
+//!
+//! ```compile_fail
+//! use innodb::buf::pool::PageReadGuard;
+//! fn needs_write_access<B: AsMut<[u8]>>(_b: B) {}
+//! fn under_s(g: PageReadGuard<'_>) {
+//!     needs_write_access(g); // error: PageReadGuard has no AsMut
+//! }
+//! ```
+//!
+//! while the same code compiles for an X guard:
+//!
+//! ```
+//! use innodb::buf::pool::PageWriteGuard;
+//! fn needs_write_access<B: AsMut<[u8]>>(_b: B) {}
+//! fn under_x(g: PageWriteGuard<'_>) {
+//!     needs_write_access(g);
+//! }
+//! ```
+//!
+//! Both guards are `Send + Sync` and may be held across `.await`: the latch
+//! has no thread affinity. Guards from `get` borrow the pool (`'p`); guards
+//! from `get_owned` are `'static` and keep the pool alive through an `Arc`.
+
+use std::{fmt, marker::PhantomData, ptr::NonNull, sync::Arc};
+
+use super::{
+    api::LatchMode,
+    core::{HeldToken, PoolCore},
+    meta::{DescId, FrameMeta},
+};
+use crate::innodb::innodb0types::{PageId, UNIV_PAGE_SIZE};
+
+/// Something that owns a [`PoolCore`] and can be kept alive by an `Arc`
+/// (the pool's shared internals). Used by `'static` guards.
+pub trait CoreOwner: Send + Sync + 'static {
+    /// The core.
+    fn core(&self) -> &PoolCore;
+}
+
+/// How a guard reaches its pool core.
+pub(crate) enum PoolRef<'p> {
+    /// Borrowed from the pool (`get`): no refcount traffic.
+    Borrowed(&'p PoolCore),
+    /// Owned (`get_owned`): keeps the pool alive; `'static`.
+    Owned(Arc<dyn CoreOwner>),
+}
+
+impl PoolRef<'_> {
+    fn core(&self) -> &PoolCore {
+        match self {
+            PoolRef::Borrowed(c) => c,
+            PoolRef::Owned(o) => o.core(),
+        }
+    }
+}
+
+/// A held latch on one frame. Releases it on drop.
+pub(crate) struct RawGuard<'p> {
+    pool: PoolRef<'p>,
+    frame: NonNull<u8>,
+    desc: DescId,
+    id: PageId,
+    mode: LatchMode,
+    held: HeldToken,
+    _p: PhantomData<&'p PoolCore>,
+}
+
+// SAFETY: U1-U5 (design 6.1). The latch is a state-word value, not a
+// thread-bound lock, so it may be released from any thread; `frame` points
+// into memory kept alive by `pool` (a borrow or an `Arc`) and is accessed
+// only as allowed by the held latch.
+unsafe impl Send for RawGuard<'_> {}
+// SAFETY: `&RawGuard` exposes only shared frame access (`&[u8]`), which the
+// held latch (S or X) makes data-race free (U2, U3).
+unsafe impl Sync for RawGuard<'_> {}
+
+impl<'p> RawGuard<'p> {
+    /// Wrap a latch that the caller has already acquired in `mode` on frame
+    /// `desc`, which holds page `id`.
+    pub(crate) fn new(
+        pool: PoolRef<'p>,
+        desc: DescId,
+        id: PageId,
+        mode: LatchMode,
+    ) -> Self {
+        let core = pool.core();
+        let frame = core.frame_ptr(desc);
+        let held = core.debug_note_acquire(desc);
+        Self { pool, frame, desc, id, mode, held, _p: PhantomData }
+    }
+
+    fn core(&self) -> &PoolCore {
+        self.pool.core()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: U1/U2: the latch (S or X) is held for the guard's
+        // lifetime and the slice borrows the guard, so no writer exists
+        // while it is alive.
+        unsafe {
+            std::slice::from_raw_parts(self.frame.as_ptr(), UNIV_PAGE_SIZE)
+        }
+    }
+
+    /// # Safety
+    /// Only for X guards (U3); the `&mut self` borrow makes it unique.
+    unsafe fn bytes_mut(&mut self) -> &mut [u8] {
+        debug_assert!(self.mode.is_x());
+        // SAFETY: X is held (caller), so no other guard of this frame
+        // exists, and `&mut self` excludes other borrows of this guard.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.frame.as_ptr(), UNIV_PAGE_SIZE)
+        }
+    }
+}
+
+impl Drop for RawGuard<'_> {
+    fn drop(&mut self) {
+        let core = self.pool.core();
+        core.debug_note_release(self.desc, self.held);
+        core.release(self.desc, self.mode);
+    }
+}
+
+/// An S-latched page. `AsRef<[u8]>` only.
+pub struct PageReadGuard<'p> {
+    raw: RawGuard<'p>,
+}
+
+/// An X-latched page. `AsRef<[u8]>` and `AsMut<[u8]>`.
+pub struct PageWriteGuard<'p> {
+    raw: RawGuard<'p>,
+    dirty: bool,
+}
+
+/// Either guard, as returned by `get`.
+pub enum PageGuard<'p> {
+    /// Shared.
+    Read(PageReadGuard<'p>),
+    /// Exclusive.
+    Write(PageWriteGuard<'p>),
+}
+
+impl<'p> PageReadGuard<'p> {
+    pub(crate) fn from_raw(raw: RawGuard<'p>) -> Self {
+        debug_assert!(!raw.mode.is_x());
+        Self { raw }
+    }
+
+    /// The page id.
+    pub fn page_id(&self) -> PageId {
+        self.raw.id
+    }
+
+    /// The descriptor slot (frame index in `HashPool`).
+    pub fn desc(&self) -> DescId {
+        self.raw.desc
+    }
+
+    /// The page's metadata.
+    pub fn meta(&self) -> &FrameMeta {
+        self.raw.core().meta(self.raw.desc)
+    }
+}
+
+impl<'p> PageWriteGuard<'p> {
+    pub(crate) fn from_raw(raw: RawGuard<'p>) -> Self {
+        debug_assert!(raw.mode.is_x());
+        Self { raw, dirty: false }
+    }
+
+    /// The page id.
+    pub fn page_id(&self) -> PageId {
+        self.raw.id
+    }
+
+    /// The descriptor slot (frame index in `HashPool`).
+    pub fn desc(&self) -> DescId {
+        self.raw.desc
+    }
+
+    /// The page's metadata.
+    pub fn meta(&self) -> &FrameMeta {
+        self.raw.core().meta(self.raw.desc)
+    }
+
+    /// True if the frame was written through `as_mut` since the last
+    /// `note_modification`.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Pool-internal write access that does not set `dirty` (page
+    /// initialization in `create`, `FIL_PAGE_LSN` in `note_modification`).
+    pub(crate) fn bytes_mut_internal(&mut self) -> &mut [u8] {
+        // SAFETY: a PageWriteGuard always holds X (from_raw asserts it).
+        unsafe { self.raw.bytes_mut() }
+    }
+
+    /// Called by `note_modification`: the modification now has an LSN.
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    /// The core this guard belongs to (pool-internal checks).
+    pub(crate) fn core(&self) -> &PoolCore {
+        self.raw.core()
+    }
+}
+
+impl<'p> PageGuard<'p> {
+    /// The page id.
+    pub fn page_id(&self) -> PageId {
+        match self {
+            PageGuard::Read(g) => g.page_id(),
+            PageGuard::Write(g) => g.page_id(),
+        }
+    }
+
+    /// The latch mode held.
+    pub fn mode(&self) -> LatchMode {
+        match self {
+            PageGuard::Read(_) => LatchMode::Shared,
+            PageGuard::Write(_) => LatchMode::Exclusive,
+        }
+    }
+
+    /// The S guard; panics on an X guard.
+    pub fn into_read(self) -> PageReadGuard<'p> {
+        match self {
+            PageGuard::Read(g) => g,
+            PageGuard::Write(_) => panic!("expected an S guard"),
+        }
+    }
+
+    /// The X guard; panics on an S guard.
+    pub fn into_write(self) -> PageWriteGuard<'p> {
+        match self {
+            PageGuard::Write(g) => g,
+            PageGuard::Read(_) => panic!("expected an X guard"),
+        }
+    }
+}
+
+impl AsRef<[u8]> for PageReadGuard<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.raw.bytes()
+    }
+}
+
+impl AsRef<[u8]> for PageWriteGuard<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.raw.bytes()
+    }
+}
+
+impl AsMut<[u8]> for PageWriteGuard<'_> {
+    /// Mutable frame access; marks the guard dirty.
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.dirty = true;
+        // SAFETY: X is held (U3).
+        unsafe { self.raw.bytes_mut() }
+    }
+}
+
+impl AsRef<[u8]> for PageGuard<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            PageGuard::Read(g) => g.as_ref(),
+            PageGuard::Write(g) => g.as_ref(),
+        }
+    }
+}
+
+impl Drop for PageWriteGuard<'_> {
+    fn drop(&mut self) {
+        // A page written under X must get an LSN (note_modification)
+        // before it is unlatched, or the change is never flushed (2.3).
+        if self.dirty && !std::thread::panicking() {
+            debug_assert!(
+                false,
+                "page {} written under X and released without \
+                 note_modification",
+                self.raw.id
+            );
+            tracing::error!(
+                page = %self.raw.id,
+                "page written under X and released without note_modification"
+            );
+        }
+    }
+}
+
+impl fmt::Debug for PageReadGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageReadGuard")
+            .field("page", &self.raw.id)
+            .field("desc", &self.raw.desc)
+            .finish()
+    }
+}
+
+impl fmt::Debug for PageWriteGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageWriteGuard")
+            .field("page", &self.raw.id)
+            .field("desc", &self.raw.desc)
+            .field("dirty", &self.dirty)
+            .finish()
+    }
+}
+
+impl fmt::Debug for PageGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageGuard::Read(g) => g.fmt(f),
+            PageGuard::Write(g) => g.fmt(f),
+        }
+    }
+}

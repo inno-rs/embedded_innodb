@@ -1,0 +1,277 @@
+//! The `BufferPool` interface (design 2.1, 2.2): modes, the trait,
+//! configuration and statistics shared by every implementation.
+
+use std::{future::Future, time::Duration};
+
+use super::guard::{PageGuard, PageWriteGuard};
+use crate::innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId};
+
+/// Page latch mode (`RW_S_LATCH` / `RW_X_LATCH`). There is intentionally
+/// no `NO_LATCH` (D7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LatchMode {
+    /// Shared latch (`RW_S_LATCH`).
+    Shared,
+    /// Exclusive latch (`RW_X_LATCH`).
+    Exclusive,
+}
+
+impl LatchMode {
+    /// True for [`LatchMode::Exclusive`].
+    pub fn is_x(self) -> bool {
+        matches!(self, LatchMode::Exclusive)
+    }
+}
+
+/// What `get` does on a miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GetMode {
+    /// `BUF_GET`: read the page on a miss.
+    Always,
+    /// `BUF_GET_IF_IN_POOL`: `Ok(None)` on a miss; waits if the page is
+    /// being read in.
+    IfInPool,
+}
+
+/// What `shutdown` does with dirty pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownFlush {
+    /// `IB_SHUTDOWN_NORMAL`: write every dirty page first.
+    Normal,
+    /// `IB_SHUTDOWN_NO_BUFPOOL_FLUSH`: drop dirty pages.
+    NoFlush,
+}
+
+/// Result of a flush batch or a series of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushReport {
+    /// Pages written to their home location.
+    pub pages_written: usize,
+    /// Pages skipped because they were latched, being written, or
+    /// re-dirtied during the write.
+    pub pages_skipped: usize,
+    /// Pages written but modified again during the write (they stay
+    /// dirty, D19 rule 3).
+    pub pages_redirtied: usize,
+    /// Pages written through the doublewrite area.
+    pub dblwr_pages: usize,
+    /// Doublewrite block writes (each followed by an fsync of space 0).
+    pub dblwr_writes: usize,
+}
+
+impl FlushReport {
+    /// Add `o` to `self`.
+    pub fn merge(&mut self, o: FlushReport) {
+        self.pages_written += o.pages_written;
+        self.pages_skipped += o.pages_skipped;
+        self.pages_redirtied += o.pages_redirtied;
+        self.dblwr_pages += o.dblwr_pages;
+        self.dblwr_writes += o.dblwr_writes;
+    }
+}
+
+/// A snapshot of pool statistics (design 3.10; the `buffer_pool_*` and
+/// `double_write_*` status variables of API.md section 9 map onto these).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BufPoolStats {
+    /// Frames in the pool.
+    pub pages_total: usize,
+    /// Free frames.
+    pub pages_free: usize,
+    /// Resident pages (on the LRU).
+    pub pages_data: usize,
+    /// Dirty pages (on the flush list).
+    pub pages_dirty: usize,
+    /// Logical read requests (`buffer_pool_read_requests`).
+    pub read_requests: u64,
+    /// Pages read from disk (`buffer_pool_reads`).
+    pub reads: u64,
+    /// Pages created without a read (`pages_created`).
+    pub pages_created: u64,
+    /// Pages written (`buffer_pool_pages_flushed`).
+    pub pages_written: u64,
+    /// Pages evicted.
+    pub pages_evicted: u64,
+    /// Waits for a free frame (`buffer_pool_wait_free`).
+    pub waited_for_free: u64,
+    /// Pages written through the doublewrite area
+    /// (`double_write_pages_written`).
+    pub dblwr_pages_written: u64,
+    /// Doublewrite block writes (`double_write_writes`).
+    pub dblwr_writes: u64,
+    /// Read errors (I/O or checksum).
+    pub read_errors: u64,
+}
+
+/// Pool configuration.
+#[derive(Debug, Clone)]
+pub struct BufPoolConfig {
+    /// Number of 16 KiB frames.
+    pub n_frames: usize,
+    /// Verify and write the 1.0.6 page checksums (`checksums`).
+    pub use_checksums: bool,
+    /// How long `ensure_free` (and so a miss) waits for a frame before
+    /// failing with `DbErr::OutOfMemory` (design 3.9).
+    pub alloc_wait: Duration,
+    /// Page-hash shards (rounded up to a power of two). 0 = 4 x CPUs.
+    pub hash_shards: usize,
+    /// Parking-lot buckets (rounded up to a power of two). 0 = 4 x CPUs.
+    pub lot_buckets: usize,
+    /// Maximum pages per flush batch (at most one doublewrite block, 64).
+    pub flush_batch: usize,
+    /// Free-frame low watermark kept by the background flusher.
+    pub free_low_watermark: usize,
+    /// Background flusher period.
+    pub flush_interval: Duration,
+    /// The flusher writes from the flush list while dirty pages exceed
+    /// this percentage of the pool (`max_dirty_pages_pct`).
+    pub max_dirty_pct: usize,
+}
+
+impl Default for BufPoolConfig {
+    fn default() -> Self {
+        Self::with_frames(512)
+    }
+}
+
+impl BufPoolConfig {
+    /// Defaults for a pool of `n_frames` frames.
+    pub fn with_frames(n_frames: usize) -> Self {
+        Self {
+            n_frames,
+            use_checksums: true,
+            alloc_wait: Duration::from_secs(10),
+            hash_shards: 0,
+            lot_buckets: 0,
+            flush_batch: 64,
+            free_low_watermark: (n_frames / 100).max(2).min(n_frames / 4),
+            flush_interval: Duration::from_secs(1),
+            max_dirty_pct: 90,
+        }
+    }
+}
+
+/// The buffer pool interface (design 2.1). Static dispatch only: methods
+/// return `impl Future + Send`, so the trait is not object safe; the
+/// engine uses the `BufPool` enum, which implements it.
+pub trait BufferPool: Send + Sync + 'static {
+    // ---- page access (2.2) ----
+
+    /// Fix and latch page `id`, reading it on a miss (`GetMode::Always`).
+    /// `Ok(None)` only for `GetMode::IfInPool` misses. The guard borrows
+    /// the pool.
+    fn get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'p>>, DbErr>> + Send + 'p;
+
+    /// Like [`BufferPool::get`], returning a `'static` guard that keeps
+    /// the pool alive (one `Arc` count per access; not for hot paths).
+    fn get_owned(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'static>>, DbErr>> + Send + '_;
+
+    /// `buf_page_create`: X-latch page `id` without reading it and
+    /// initialize the frame (zeroed; FIL `PREV`/`NEXT` = `FIL_NULL`, type
+    /// `ALLOCATED`, flush LSN 0).
+    fn create<'p>(
+        &'p self,
+        id: PageId,
+    ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p;
+
+    /// `buf_page_try_get`: latch a resident page with a CAS. Never waits,
+    /// never reads.
+    fn try_get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Option<PageGuard<'p>>;
+
+    /// `buf_page_peek`: residency hint only.
+    fn peek(&self, id: PageId) -> bool;
+
+    /// Read-ahead: start reads of the absent pages among `ids` (inserted
+    /// as old), fire and forget.
+    fn prefetch(&self, ids: &[PageId]);
+
+    // ---- mtr hooks (3.4) ----
+
+    /// Record a modification made under `g`'s X latch by an mtr covering
+    /// LSNs `start..end` (`buf_flush_note_modification`): sets
+    /// `newest_modification = end` and the frame's `FIL_PAGE_LSN`; a clean
+    /// page also gets `oldest_modification = start` and joins the flush
+    /// list.
+    fn note_modification(
+        &self,
+        g: &mut PageWriteGuard<'_>,
+        start: Lsn,
+        end: Lsn,
+    );
+
+    /// `buf_block_modify_clock_inc`.
+    fn modify_clock_inc(&self, g: &PageWriteGuard<'_>);
+
+    // ---- flushing / checkpoint (3.4-3.6) ----
+
+    /// Smallest `oldest_modification` over the dirty pages, if any.
+    fn oldest_modification(&self) -> Option<Lsn>;
+
+    /// Write dirty pages with `oldest_modification < lsn`, at most
+    /// `max_pages` of them.
+    fn flush_list_up_to(
+        &self,
+        lsn: Lsn,
+        max_pages: usize,
+    ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_;
+
+    /// Evict (flushing if needed) until at least `n` frames are free.
+    /// Returns the number of free frames.
+    fn ensure_free(
+        &self,
+        n: usize,
+    ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_;
+
+    /// Write every dirty page.
+    fn flush_all(&self)
+    -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
+    // ---- tablespaces (3.8) ----
+
+    /// A tablespace was added (`VmPool` reserves address space).
+    fn space_added(
+        &self,
+        space: SpaceId,
+        size_pages: u32,
+    ) -> Result<(), DbErr>;
+
+    /// A tablespace grew.
+    fn space_extended(
+        &self,
+        space: SpaceId,
+        new_size_pages: u32,
+    ) -> Result<(), DbErr>;
+
+    /// `buf_LRU_invalidate_tablespace`: discard every page of `space`
+    /// without writing it.
+    fn drop_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
+    // ---- lifecycle / stats ----
+
+    /// A statistics snapshot.
+    fn stats(&self) -> BufPoolStats;
+
+    /// Stop background work and, for [`ShutdownFlush::Normal`], write every
+    /// dirty page.
+    fn shutdown(
+        &self,
+        mode: ShutdownFlush,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+}

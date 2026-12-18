@@ -50,6 +50,23 @@ jobs:
     - name: Run tests
       run: cargo test
 
+  # Model-checks the buffer-pool page latch (state word + async parking
+  # lot) with loom: no lost wakeup, no double X, cancellation handoff
+  # (docs/design/buffer-pool.md 6.3).
+  loom:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: loom
+    - name: Loom model check
+      env:
+        RUSTFLAGS: "--cfg bufpool_loom"
+        CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+      run: cargo test --lib buf::pool::loom_tests
+
   coverage:
     runs-on: ubuntu-latest
     steps:

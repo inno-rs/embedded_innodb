@@ -1,0 +1,118 @@
+//! Per-resident metadata: the descriptor table (design 3.4).
+//!
+//! `HashPool` has one descriptor per frame; `VmPool` one per resident page.
+//! The fields are atomics so they can be read without the page latch
+//! (e.g. by the flusher's candidate scan); their writers are documented
+//! per field.
+
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+use crate::innodb::innodb0types::{Lsn, PageId};
+
+/// Index into a descriptor table.
+pub type DescId = u32;
+
+/// Encoded "no page" value of [`FrameMeta::page_id`].
+pub const NO_PAGE: u64 = u64::MAX;
+
+/// Flag: a flush of this page is in flight (D19 rule 2).
+pub const F_BEING_WRITTEN: u8 = 1 << 0;
+/// Flag: the page is on the flush list.
+pub const F_IN_FLUSH_LIST: u8 = 1 << 1;
+/// Flag: a read of this page is in flight (the reader owns X).
+pub const F_READ_IN: u8 = 1 << 2;
+
+/// Encode a page id as `(space << 32) | page_no`.
+pub fn encode_page_id(id: PageId) -> u64 {
+    (u64::from(id.space_id) << 32) | u64::from(id.page_no)
+}
+
+/// Decode [`encode_page_id`]; `None` for [`NO_PAGE`].
+pub fn decode_page_id(v: u64) -> Option<PageId> {
+    (v != NO_PAGE)
+        .then_some(PageId { space_id: (v >> 32) as u32, page_no: v as u32 })
+}
+
+/// Metadata of one resident page.
+#[derive(Debug)]
+pub struct FrameMeta {
+    /// Encoded page id; valid while resident. Written under X (miss claim,
+    /// eviction).
+    pub page_id: AtomicU64,
+    /// LSN of the first unflushed modification; 0 = clean. Written under
+    /// the flush-list mutex.
+    pub oldest_modification: AtomicU64,
+    /// LSN of the last modification. Written under X and the flush-list
+    /// mutex.
+    pub newest_modification: AtomicU64,
+    /// `buf_block_modify_clock`: bumped under X on structural changes,
+    /// used by optimistic cursor restore.
+    pub modify_clock: AtomicU64,
+    /// `HashPool` fix count: tasks that found the frame in the page hash
+    /// and are waiting for its latch. Eviction requires 0.
+    pub fix: AtomicU32,
+    /// `F_*` flags.
+    pub flags: AtomicU8,
+    /// `HashPool` LRU: value of the pool's freed-page clock when the page
+    /// was last made young (`buf_page_peek_if_too_old`).
+    pub lru_clock: AtomicU64,
+}
+
+impl Default for FrameMeta {
+    fn default() -> Self {
+        Self {
+            page_id: AtomicU64::new(NO_PAGE),
+            oldest_modification: AtomicU64::new(0),
+            newest_modification: AtomicU64::new(0),
+            modify_clock: AtomicU64::new(0),
+            fix: AtomicU32::new(0),
+            flags: AtomicU8::new(0),
+            lru_clock: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FrameMeta {
+    /// The page id, if resident.
+    pub fn page_id(&self) -> Option<PageId> {
+        decode_page_id(self.page_id.load(Ordering::Acquire))
+    }
+
+    /// `oldest_modification`.
+    pub fn oldest(&self) -> Lsn {
+        self.oldest_modification.load(Ordering::Acquire)
+    }
+
+    /// `newest_modification`.
+    pub fn newest(&self) -> Lsn {
+        self.newest_modification.load(Ordering::Acquire)
+    }
+
+    /// True if any of `f` is set.
+    pub fn has_flag(&self, f: u8) -> bool {
+        self.flags.load(Ordering::Acquire) & f != 0
+    }
+
+    /// Set `f`.
+    pub fn set_flag(&self, f: u8) {
+        self.flags.fetch_or(f, Ordering::AcqRel);
+    }
+
+    /// Clear `f`.
+    pub fn clear_flag(&self, f: u8) {
+        self.flags.fetch_and(!f, Ordering::AcqRel);
+    }
+
+    /// Reset to the free state (called under X before the frame is
+    /// returned to the free list).
+    pub fn reset(&self) {
+        self.page_id.store(NO_PAGE, Ordering::Release);
+        self.oldest_modification.store(0, Ordering::Release);
+        self.newest_modification.store(0, Ordering::Release);
+        self.flags.store(0, Ordering::Release);
+        // 1.0.6 bumps the modify clock when a block leaves the pool, so a
+        // cursor that remembered (block, clock) cannot restore onto a
+        // reused frame (buf_LRU_block_remove_hashed_page).
+        self.modify_clock.fetch_add(1, Ordering::AcqRel);
+    }
+}
