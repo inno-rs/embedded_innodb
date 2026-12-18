@@ -26,6 +26,7 @@ resolver = "3"
 rstest = { version = "0.26.1" }
 criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
+proptest = { version = "1.7.0" }
 
 [dependencies]
 ctor = { version = "0.4.2" }

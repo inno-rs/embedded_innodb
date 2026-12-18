@@ -1,6 +1,6 @@
 use crate::{
     innodb::innodb0types::UNIV_PAGE_SIZE,
-    mach::mach0data::{mach_uint64_write_compressed, mach_write_compressed},
+    mach::mach0data::{mach_dulint_write_compressed, mach_write_compressed},
     mtr::mtr0types::{MlogType, MtrLogMode, MtrLogMode::MtrLogNone},
     page::page0types::Page,
     ut::ut0dbg::ut_ad,
@@ -146,7 +146,7 @@ impl MLog {
         pos += 2;
 
         // 7) Write the compressed u64 (high varint + low 4 bytes)
-        let written = mach_uint64_write_compressed(&mut self.buf[pos..], val);
+        let written = mach_dulint_write_compressed(&mut self.buf[pos..], val);
         pos += written;
         self.buf.truncate(pos);
     }
@@ -237,7 +237,7 @@ impl MLog {
 
         // 2) Append compressed u64
         let mut buf = [0; 10];
-        let bytes_length = mach_uint64_write_compressed(&mut buf, val);
+        let bytes_length = mach_dulint_write_compressed(&mut buf, val);
 
         self.buf.extend_from_slice(&buf[0..bytes_length]);
     }

@@ -1,172 +1,145 @@
 #[cfg(test)]
 mod tests {
     use crate::mach::mach0data::{
-        mach_parse_compressed, mach_read_from_1, mach_read_from_2,
-        mach_read_from_3, mach_read_from_4, mach_read_from_8,
-        mach_uint64_parse_compressed, mach_write_compressed, mach_write_to_1,
+        mach_dulint_get_compressed_size, mach_dulint_get_much_compressed_size,
+        mach_dulint_parse_compressed, mach_dulint_parse_much_compressed,
+        mach_dulint_write_compressed, mach_dulint_write_much_compressed,
+        mach_get_compressed_size, mach_parse_compressed, mach_read_from_1,
+        mach_read_from_2, mach_read_from_3, mach_read_from_4,
+        mach_read_from_8, mach_write_compressed, mach_write_to_1,
         mach_write_to_2, mach_write_to_3, mach_write_to_4, mach_write_to_8,
     };
 
-    #[test]
-    fn test_compress_1_byte_max() {
-        let mut buf = [0u8; 5];
-        let n = mach_write_compressed(&mut buf, 0x7F);
-        assert_eq!(n, 1);
-        assert_eq!(buf[0], 0x7F);
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
+    // Golden vectors produced by compiling the 1.0.6 reference
+    // `mach_write_compressed` (include/mach0data.ic) and printing its output.
+    const COMPRESSED_GOLDEN: &[(u32, &str)] = &[
+        (0, "00"),
+        (1, "01"),
+        (0x7F, "7f"),
+        (0x80, "8080"),
+        (0x3FFF, "bfff"),
+        (0x4000, "c04000"),
+        (0x1F_FFFF, "dfffff"),
+        (0x20_0000, "e0200000"),
+        (0x0FFF_FFFF, "efffffff"),
+        (0x1000_0000, "f010000000"),
+        (0x1234_5678, "f012345678"),
+        (0xFF00_0000, "f0ff000000"),
+        (0xFFFF_FC00, "f0fffffc00"),
+        (0xFFFF_FFFE, "f0fffffffe"),
+        (0xFFFF_FFFF, "f0ffffffff"),
+    ];
+
     #[test]
-    fn test_compress_2_byte_standard() {
-        let v = 0x1234u32;
-        let mut buf = [0u8; 5];
-        let n = mach_write_compressed(&mut buf, v);
-        assert_eq!(n, 2);
-
-        // Big-endian varint: [ high|0x80, low ]
-        let combined_be = u16::from_be_bytes([buf[0], buf[1]]);
-        // lower 14 bits == v
-        assert_eq!(combined_be & 0x3FFF, v as u16);
-        // high-bit set
-        assert_eq!(combined_be & 0x8000, 0x8000);
-    }
-
-    #[test]
-    fn test_compress_3_byte_standard() {
-        let v = 0x1F_FFFFu32;
-        let mut buf = [0u8; 5];
-        let n = mach_write_compressed(&mut buf, v);
-        assert_eq!(n, 3);
-
-        // high-order tag bits in buf[0]
-        assert_eq!(buf[0] & 0xE0, 0xC0);
-
-        // reconstruct big-endian raw, mask off the 5 tag bits:
-        let raw_be =
-            ((buf[0] as u32) << 16) | ((buf[1] as u32) << 8) | (buf[2] as u32);
-        assert_eq!(raw_be & 0x1F_FFFF, v);
+    fn compressed_matches_reference_golden() {
+        for &(v, want) in COMPRESSED_GOLDEN {
+            let mut buf = [0u8; 5];
+            let n = mach_write_compressed(&mut buf, v);
+            assert_eq!(hex(&buf[..n]), want, "value {v:#x}");
+            assert_eq!(n, mach_get_compressed_size(v));
+            assert_eq!(mach_parse_compressed(&buf[..n]), Some((v, n)));
+        }
     }
 
     #[test]
-    fn test_compress_4_byte_standard() {
-        let v = 0x0FFF_FFFF_u32;
-        let mut buf = [0u8; 5];
-        let n = mach_write_compressed(&mut buf, v);
-        assert_eq!(n, 4);
-
-        // high-order tag bits in buf[0]
-        assert_eq!(buf[0] & 0xF0, 0xE0);
-
-        // reconstruct big-endian raw, mask off the 4 tag bits:
-        let raw_be = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        assert_eq!(raw_be & 0x0FFF_FFFF, v);
+    fn compressed_parse_rejects_truncated_input() {
+        for &(v, _) in COMPRESSED_GOLDEN {
+            let mut buf = [0u8; 5];
+            let n = mach_write_compressed(&mut buf, v);
+            for cut in 0..n {
+                assert_eq!(mach_parse_compressed(&buf[..cut]), None);
+            }
+        }
     }
 
+    // Reference behaviour on non-canonical input (mach/mach0data.c
+    // `mach_parse_compressed`, run on these bytes).
     #[test]
-    fn test_compress_5_byte_full() {
-        let v = 0x1234_5678u32;
-        let mut buf = [0u8; 5];
-        let n = mach_write_compressed(&mut buf, v);
-        assert_eq!(n, 5);
-
-        // first byte == 0xF0 tag
-        assert_eq!(buf[0], 0xF0);
-
-        // tail was written with mach_write_to_4 (big-endian)
-        let tail_be = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-        assert_eq!(tail_be, v);
-    }
-
-    fn round_trip(v: u32) {
-        // allocate max 5 bytes
-        let mut buf = [0u8; 5];
-        let written = mach_write_compressed(&mut buf, v);
-        let (decoded, consumed) = mach_parse_compressed(&buf[..written])
-            .expect("parse should succeed");
-        assert_eq!(decoded, v, "value round-trip for 0x{:X}", v);
-        assert_eq!(consumed, written, "length for 0x{:X}", v);
-    }
-
-    #[test]
-    fn test_compress_and_parse_varints() {
-        // 1-byte
-        round_trip(0x7F);
-        // 2-byte standard
-        round_trip(0x1234);
-        // 3-byte standard (max: 2^21-1)
-        round_trip(0x1F_FFFF);
-        // 4-byte standard (max: 2^28-1)
-        round_trip(0x0FFF_FFFF);
-        // full 5-byte fallback
-        round_trip(0x1234_5678);
-        // extended 2-byte (≥0xFFFFFC00)
-        round_trip(0xFFFF_FC10);
-        // extended 3-byte (0xFFFE0000..0xFFFFFC00)
-        round_trip(0xFFFE_00AA);
-        // extended 4-byte (0xFF000000..0xFFFE0000)
-        round_trip(0xFF00_1234);
-    }
-
-    /// Helper: build a compressed-64 buffer for `v`, then parse it.
-    fn round_trip_64(v: u64) {
-        let high = (v >> 32) as u32;
-        let low = v as u32;
-
-        // 1) compress high-word
-        let mut tmp = [0u8; 5];
-        let n_hi = mach_write_compressed(&mut tmp, high);
-
-        // 2) append low-word BE
-        let mut buf = Vec::with_capacity(n_hi + 4);
-        buf.extend_from_slice(&tmp[..n_hi]);
-        buf.extend_from_slice(&low.to_be_bytes());
-
-        // 3) parse it back
-        let (decoded, consumed) = mach_uint64_parse_compressed(&buf)
-            .unwrap_or_else(|| panic!("parse failed for 0x{:X}", v));
-
-        assert_eq!(decoded, v, "decoded value mismatch for 0x{:X}", v);
-        assert_eq!(consumed, n_hi + 4, "consumed length for 0x{:X}", v);
-    }
-
-    #[test]
-    fn test_uint64_roundtrips() {
-        // tiny high-word (1-byte varint)
-        round_trip_64((0x7F_u64 << 32) | 0xDEADBEEFu64);
-        // 2-byte normal
-        round_trip_64((0x1234_u64 << 32) | 0xFEEDFACEu64);
-        // 3-byte normal
-        round_trip_64((0x1F_FFFF_u64 << 32) | 0xCAFEBABEu64);
-        // 4-byte normal
-        round_trip_64((0x0FFF_FFFF_u64 << 32) | 0x01234567u64);
-        // 5-byte fallback (high≥2^28)
-        round_trip_64((0x1234_5678_u64 << 32) | 0x89ABCDEFu64);
-        // extended-2 (≥0xFFFF_FC00)
-        round_trip_64((0xFFFF_FC10_u64 << 32) | 0x00000001u64);
-        // extended-3 (0xFFFE_0000..)
-        round_trip_64((0xFFFE_00AA_u64 << 32) | 0x00000002u64);
-        // extended-4 (0xFF00_0000..)
-        round_trip_64((0xFF00_1234_u64 << 32) | 0x00000003u64);
-    }
-
-    #[test]
-    fn test_uint64_underflow() {
-        // too short for even minimal header
-        assert!(mach_uint64_parse_compressed(&[]).is_none());
-        assert!(
-            mach_uint64_parse_compressed(&[0x00, 0x01, 0x02, 0x03]).is_none()
+    fn compressed_parse_non_canonical_like_reference() {
+        // Any first byte >= 0xF0 is the 5-byte form.
+        assert_eq!(
+            mach_parse_compressed(&[0xF5, 1, 2, 3, 4]),
+            Some((0x0102_0304, 5))
         );
-        // high varint OK but missing some low bytes
-        let mut tmp = [0u8; 5];
-        let n_hi = {
-            // compress a small high-word so uses 1 byte
-            mach_write_compressed(&mut tmp, 0x12)
-        };
-        let buf = &tmp[..n_hi]; // only high-word
-        assert!(mach_uint64_parse_compressed(buf).is_none());
-        // high + only 3 low‐bytes
-        let mut buf2 = Vec::from(&tmp[..n_hi]);
-        buf2.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        assert!(mach_uint64_parse_compressed(&buf2).is_none());
+        // A 2-byte encoding of a small value is accepted as is.
+        assert_eq!(mach_parse_compressed(&[0x80, 0x05]), Some((5, 2)));
+    }
+
+    // (high, low, dulint compressed, much compressed), from the reference
+    // `mach_dulint_write_compressed` / `mach_dulint_write_much_compressed`.
+    const DULINT_GOLDEN: &[(u32, u32, &str, &str)] = &[
+        (0, 0, "0000000000", "00"),
+        (0, 0x7F, "000000007f", "7f"),
+        (0, 0x1234_5678, "0012345678", "f012345678"),
+        (1, 0, "0100000000", "ff0100"),
+        (0x7F, 0xFFFF_FFFF, "7fffffffff", "ff7ff0ffffffff"),
+        (0x1_2345, 0xABCD_EF01, "c12345abcdef01", "ffc12345f0abcdef01"),
+        (
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            "f0ffffffffffffffff",
+            "fff0fffffffff0ffffffff",
+        ),
+    ];
+
+    #[test]
+    fn dulint_forms_match_reference_golden() {
+        for &(hi, lo, comp, much) in DULINT_GOLDEN {
+            let v = ((hi as u64) << 32) | lo as u64;
+            let mut buf = [0u8; 11];
+
+            let n = mach_dulint_write_compressed(&mut buf, v);
+            assert_eq!(hex(&buf[..n]), comp, "compressed {v:#x}");
+            assert_eq!(n, mach_dulint_get_compressed_size(v));
+            assert_eq!(mach_dulint_parse_compressed(&buf[..n]), Some((v, n)));
+            for cut in 0..n {
+                assert_eq!(mach_dulint_parse_compressed(&buf[..cut]), None);
+            }
+
+            let n = mach_dulint_write_much_compressed(&mut buf, v);
+            assert_eq!(hex(&buf[..n]), much, "much compressed {v:#x}");
+            assert_eq!(n, mach_dulint_get_much_compressed_size(v));
+            assert_eq!(
+                mach_dulint_parse_much_compressed(&buf[..n]),
+                Some((v, n))
+            );
+            for cut in 0..n {
+                assert_eq!(
+                    mach_dulint_parse_much_compressed(&buf[..cut]),
+                    None
+                );
+            }
+        }
+    }
+
+    // The reference skips the high part by `mach_get_compressed_size(high)`,
+    // not by the bytes it read: C0 00 05 decodes high = 5 (3 bytes) but
+    // only 1 byte is skipped. Output of the reference on these bytes.
+    #[test]
+    fn dulint_parse_non_canonical_like_reference() {
+        let b = [0xC0, 0x00, 0x05, 9, 9, 9, 9, 9];
+        assert_eq!(
+            mach_dulint_parse_compressed(&b),
+            Some(((5u64 << 32) | 0x0005_0909, 5))
+        );
+    }
+
+    #[test]
+    fn exhaustive_small_and_boundary_round_trips() {
+        let mut vals: Vec<u32> = (0..0x5000).collect();
+        for b in [0x80u32, 0x4000, 0x20_0000, 0x1000_0000] {
+            vals.extend([b - 2, b - 1, b, b + 1]);
+        }
+        vals.extend([u32::MAX - 1, u32::MAX]);
+        for v in vals {
+            let mut buf = [0u8; 5];
+            let n = mach_write_compressed(&mut buf, v);
+            assert_eq!(mach_parse_compressed(&buf), Some((v, n)));
+        }
     }
 
     #[test]
@@ -226,6 +199,62 @@ mod tests {
             mach_write_to_8(&mut buf, v);
             let got = mach_read_from_8(&buf);
             assert_eq!(got, v, "8-byte roundtrip failed for 0x{:016X}", v);
+        }
+    }
+
+    mod prop {
+        use proptest::prelude::*;
+
+        use crate::mach::mach0data::{
+            mach_dulint_parse_compressed, mach_dulint_parse_much_compressed,
+            mach_dulint_write_much_compressed, mach_parse_compressed,
+            mach_push_compressed, mach_push_dulint_compressed,
+            mach_write_compressed,
+        };
+
+        proptest! {
+            #[test]
+            fn compressed_round_trip(v: u32, tail in proptest::collection::vec(any::<u8>(), 0..8)) {
+                let mut buf = Vec::new();
+                mach_push_compressed(&mut buf, v);
+                let n = buf.len();
+                buf.extend_from_slice(&tail);
+                prop_assert_eq!(mach_parse_compressed(&buf), Some((v, n)));
+            }
+
+            #[test]
+            fn dulint_round_trip(v: u64) {
+                let mut buf = Vec::new();
+                mach_push_dulint_compressed(&mut buf, v);
+                prop_assert_eq!(
+                    mach_dulint_parse_compressed(&buf),
+                    Some((v, buf.len()))
+                );
+            }
+
+            #[test]
+            fn much_compressed_round_trip(v: u64) {
+                let mut buf = [0u8; 11];
+                let n = mach_dulint_write_much_compressed(&mut buf, v);
+                prop_assert_eq!(
+                    mach_dulint_parse_much_compressed(&buf[..n]),
+                    Some((v, n))
+                );
+            }
+
+            /// Parsers never panic and never claim more bytes than given.
+            #[test]
+            fn parsers_are_total(bytes in proptest::collection::vec(any::<u8>(), 0..12)) {
+                if let Some((_, n)) = mach_parse_compressed(&bytes) {
+                    prop_assert!(n <= bytes.len());
+                }
+                if let Some((_, n)) = mach_dulint_parse_compressed(&bytes) {
+                    prop_assert!(n <= bytes.len());
+                }
+                let _ = mach_dulint_parse_much_compressed(&bytes);
+                let mut b = [0u8; 5];
+                let _ = mach_write_compressed(&mut b, bytes.len() as u32);
+            }
         }
     }
 }
