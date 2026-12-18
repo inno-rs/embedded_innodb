@@ -590,7 +590,7 @@ No ibuf tree, trx sys, rseg or dict pages exist in .ibd files. Space ids come fr
 
 ## 10. Divergences in the current Rust code (ranked)
 
-Paths are relative to the worktree root `src/`.
+Paths are relative to the worktree root `src/`. Rows whose problem starts with **Fixed** have been corrected on main and are kept for traceability.
 
 ### Critical: every file the Rust code writes is unreadable by 1.0.6, and the reverse
 
@@ -606,8 +606,8 @@ Paths are relative to the worktree root `src/`.
 | 8 | `log/log0log.rs:245,268,286,305-307,324,346,363,386,449,459` | Every log block header and trailer field is LE. `HDR_DATA_LEN` is written as **4** bytes, which overlaps `FIRST_REC_GROUP` at 6. | BE; DATA_LEN is 2 bytes (`include/log0log.h:607-643`) |
 | 9 | `log/log0log.rs:418` | Block checksum starts with `sum = 0`. | `sum = 1` (`include/log0log.ic:236`) |
 | 10 | `log/log0log.rs:635-637` | `block_store_checksum(block_offset + i)` steps by 1 byte instead of 512. | `buf + i*512` (`log/log0log.c:1313`) |
-| 11 | `mach/mach0data.rs:120-133,180-197` | `mach_write_compressed` and `mach_parse_compressed` use MySQL-8 "extended" encodings for values ≥ `0xFF000000`. For example, `FIL_NULL` and `UNIV_SQL_NULL` become 2 bytes `FB FF`. | Always 5 bytes `F0 xx xx xx xx` (`include/mach0data.ic:202-225`) |
-| 12 | `ut/ut0rnd.rs:6-7` | `ut_fold_string` is `xxh3`. It is used for the checkpoint checksum (`log/log0log.rs:866`). | `ut_fold_ulint_pair` / `ut_fold_binary` (`include/ut0rnd.ic:165-230`) |
+| 11 | `mach/mach0data.rs:120-133,180-197` | **Fixed**: one 1.0.6 form per range, bounds-checked parsers, golden vectors from the reference. Was: `mach_write_compressed` and `mach_parse_compressed` use MySQL-8 "extended" encodings for values ≥ `0xFF000000`. For example, `FIL_NULL` and `UNIV_SQL_NULL` become 2 bytes `FB FF`. | Always 5 bytes `F0 xx xx xx xx` (`include/mach0data.ic:202-225`) |
+| 12 | `ut/ut0rnd.rs:6-7` | **Fixed**: all folds are the reference ones; the checkpoint uses `ut_fold_binary`. Was: `ut_fold_string` is `xxh3`. It is used for the checkpoint checksum (`log/log0log.rs:866`). | `ut_fold_ulint_pair` / `ut_fold_binary` (`include/ut0rnd.ic:165-230`) |
 
 ### High: redo log, FSP and record semantics
 
@@ -630,7 +630,7 @@ Paths are relative to the worktree root `src/`.
 | 27 | `rem/rem0rec.rs:420` and `:1171-1190` | `rec_set_info_bits(dtuple.info_bits)` does not mask, so status bits (`NODE_PTR=1`, `INFIMUM=2`) land in the n_owned nibble. | `info & REC_INFO_BITS_MASK` (`rem/rem0rec.c:955`) |
 | 28 | `rem/rem0rec.rs:426` | 1-byte offsets are chosen when `data_size < 0x7F`. This disagrees with `rec_get_converted_extra_size` (`<=`, :949), so a record with exactly 127 data bytes is sized for one format and written in the other. | `data_size <= REC_1BYTE_OFFS_LIMIT` (`rem/rem0rec.c:962`) |
 | 29 | `rem/rem0rec.rs:470-500` and `:1043` | The extern bit `0x4000` is never set. `rec_nth_external` tests `(start_off & 0x3FFF) == 0x4000`, which is always false. | Set on the 2-byte end-info; test `end_info & 0x4000` (`include/rem0rec.ic:129`) |
-| 30 | `trx/trx0undo.rs:317,324` | undo_no and table_id use `mach_uint64_write_compressed`, which is always 5 bytes or more. | `mach_dulint_write_much_compressed` (`trx/trx0rec.c:245-246`) |
+| 30 | `trx/trx0undo.rs:317,324` | **Fixed**: much-compressed. Was: undo_no and table_id use `mach_uint64_write_compressed`, which is always 5 bytes or more. | `mach_dulint_write_much_compressed` (`trx/trx0rec.c:245-246`) |
 | 31 | `trx/trx0undo.rs:333-360` | The next-pointer is the *relative* size. `PAGE_FREE` is set to that relative size. The trailing 2-byte record start is missing. NULL length is `u32::MAX`, which encodes as 2 bytes through finding 11. | Absolute end offset, trailing u16 start, `UNIV_SQL_NULL` as 5-byte compressed (`trx/trx0rec.c:160-200`) |
 
 ### Medium: missing structures

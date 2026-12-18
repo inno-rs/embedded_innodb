@@ -26,6 +26,7 @@ resolver = "3"
 rstest = { version = "0.26.1" }
 criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
+proptest = { version = "1.7.0" }
 
 [dependencies]
 ctor = { version = "0.4.2" }
@@ -43,7 +44,6 @@ tokio = { version = "1", features = ["full"] }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
-xxhash-rust = { version = "0.8.15", features = ["xxh3", "const_xxh3"] }
 
 
 [lib]

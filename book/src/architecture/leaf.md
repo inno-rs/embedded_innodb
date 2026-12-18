@@ -8,8 +8,12 @@ own pages or latches.
 
 `src/mach/mach0data.rs` provides `mach_read_from_{1,2,3,4,8}` and
 `mach_write_to_{1,2,3,4,8}` over slices, plus InnoDB's **compressed integer**
-encoding (1 to 5 bytes for a 32-bit value, used in redo records and undo records)
-and the "much compressed" 64-bit form. Everything is big-endian, as on disk.
+encoding (1 to 5 bytes for a 32-bit value, used in redo records and undo records),
+the "dulint compressed" 64-bit form (compressed high half + 4-byte low half) and
+the "much compressed" 64-bit form. Everything is big-endian, as on disk. The
+encoders are byte-identical to 1.0.6 (no MySQL 8.0 "extended" forms), and the
+`mach_*parse*` decoders are bounds-checked: they return `None` on truncated
+input and mirror the reference on non-canonical input.
 All on-disk integer access must go through these helpers — see the
 [coding guidelines](../contributing/guidelines.md#big-endian-via-mach_).
 
@@ -19,11 +23,12 @@ All on-disk integer access must go through these helpers — see the
 helpers and pseudo-random numbers), `ut0dbg` (the `ut_a!`/`ut_ad!` assertion macros, mirroring InnoDB's
 always-on and debug-only assertions) and `ut0ut` (time helpers).
 
-> **Compatibility note.** `ut0rnd::ut_fold_string` currently uses `xxh3`, which is
-> fine for in-memory hashing. Page checksums in 1.0.6, however, are defined in
-> terms of InnoDB's own `ut_fold_binary`, so the on-disk checksum path needs a
-> faithful port of that folding function (see
-> [FIL header and trailer](../on-disk/fil-page.md#checksums)).
+The fold functions (`ut_fold_ulint_pair`, `ut_fold_binary`, `ut_fold_string`,
+`ut_fold_dulint`) are the 1.0.6 ones bit for bit, computed in wrapping `u32`
+(the low 32 bits of the reference's 64-bit `ulint` result). Their values reach
+the disk through the page checksums (see
+[FIL header and trailer](../on-disk/fil-page.md#checksums)) and the redo
+checkpoint checksums.
 
 ## `fut` — file-based lists
 

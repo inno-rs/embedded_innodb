@@ -27,7 +27,8 @@ use crate::{
     fsp::fsp0fsp::FLST_NODE_SIZE,
     innodb::innodb0types::{PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE},
     mach::mach0data::{
-        mach_uint64_write_compressed, mach_write_compressed, mach_write_to_2,
+        mach_dulint_write_much_compressed, mach_write_compressed,
+        mach_write_to_2,
     },
     mtr::{
         mtr0mtr::Mtr,
@@ -262,7 +263,8 @@ fn write_insert_undo_rec(
     index: &Index,
     dtuple: &DTuple,
 ) -> Option<usize> {
-    // Worst-case encodings: compressed u32 5 bytes, compressed u64 9 bytes.
+    // Worst-case encodings: compressed u32 5 bytes, much-compressed u64 11
+    // bytes.
     let mut offset = 0usize;
     // 0. Leave 2 bytes for storing the offset to the next log record.
     // It can only be calculated if we know the size of the current record.
@@ -273,15 +275,16 @@ fn write_insert_undo_rec(
     offset += 1;
 
     // 2. Write undo no
-    offset += mach_uint64_write_compressed(
-        rec.get_mut(offset..offset + 9)?,
+    // ref: trx/trx0rec.c `trx_undo_page_report_insert`.
+    offset += mach_dulint_write_much_compressed(
+        rec.get_mut(offset..offset + 11)?,
         trx.get_undo_no(),
     );
 
     // 3. Write table id.
     let table_id = index.get_table().get_id();
-    offset += mach_uint64_write_compressed(
-        rec.get_mut(offset..offset + 9)?,
+    offset += mach_dulint_write_much_compressed(
+        rec.get_mut(offset..offset + 11)?,
         table_id.0,
     );
 
