@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, ops::Deref, rc::Rc, sync::Arc};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     use pretty_assertions::assert_eq;
     use rstest::{fixture, rstest};
@@ -21,11 +21,12 @@ mod tests {
             },
         },
         mtr::mtr0mtr::Mtr,
-        page::page0page::{Page, PageDebug},
         some_or_panic,
         tests::{
             test0fixture::CommonFixture,
-            test0utils::{FieldType, create_records, create_records_in_page},
+            test0utils::{
+                BlockPage, FieldType, create_records, create_records_in_page,
+            },
         },
         trx::{trx0trx::Trx, trx0types::TrxQueState::TrxQueLockWait},
     };
@@ -1636,22 +1637,21 @@ mod tests {
         let n_bits = 100;
 
         // Create locks for each record in the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
         let mut mtr = Mtr::new();
         mtr.start();
 
-        src_page.page_copy_rec_list_end(
-            dest_block.clone(),
+        src_page.copy_rec_list_end(
+            &dest_block,
             user_records[0],
-            index.clone(),
-            &mut mtr,
+            &index.clone(),
         );
 
         for (i, rec) in user_records.iter().enumerate() {
-            let heap_no = rec.rec_get_heap_no();
+            let heap_no = src_page.heap_no(*rec);
 
             // Create a lock for this record
             lock_sys.rec_create_low(
@@ -1673,7 +1673,7 @@ mod tests {
         }
 
         // Create a waiting lock for one of the records
-        let waiting_heap_no = user_records[2].rec_get_heap_no();
+        let waiting_heap_no = src_page.heap_no(user_records[2]);
         lock_sys.rec_create_low(
             page_id,
             LockModeType {
@@ -1726,7 +1726,7 @@ mod tests {
         let page_id = src_block.read().unwrap().get_page_id();
 
         // Get a record from the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
@@ -1788,20 +1788,15 @@ mod tests {
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
 
         // Get a record from the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
         let mut mtr = Mtr::new();
         mtr.start();
 
-        let dest_page = dest_block.read().unwrap().get_page();
-        src_page.page_copy_rec_list_end(
-            dest_block.clone(),
-            user_records[0],
-            index,
-            &mut mtr,
-        );
+        let dest_page = BlockPage::of(&dest_block);
+        src_page.copy_rec_list_end(&dest_block, user_records[0], &index);
 
         // Call move_rec_list_end to move locks from source to destination
         lock_sys.move_rec_list_end(
@@ -1845,12 +1840,12 @@ mod tests {
         let n_bits = 100;
 
         // Create locks for each record in the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
         for (i, rec) in user_records.iter().enumerate() {
-            let heap_no = rec.rec_get_heap_no();
+            let heap_no = src_page.heap_no(*rec);
 
             // Create a lock for this record
             lock_sys.rec_create_low(
@@ -1872,7 +1867,7 @@ mod tests {
         }
 
         // Create a waiting lock for one of the records
-        let waiting_heap_no = user_records[2].rec_get_heap_no();
+        let waiting_heap_no = src_page.heap_no(user_records[2]);
         lock_sys.rec_create_low(
             page_id,
             LockModeType {
@@ -1925,7 +1920,7 @@ mod tests {
         let page_id = src_block.read().unwrap().get_page_id();
 
         // Get a record from the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
@@ -1987,7 +1982,7 @@ mod tests {
         assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
 
         // Get a record from the source block
-        let src_page = src_block.read().unwrap().get_page();
+        let src_page = BlockPage::of(&src_block);
         let user_records = src_page.page_get_user_records();
         assert_eq!(user_records.len(), 5);
 
@@ -2031,17 +2026,17 @@ mod tests {
         let trx = Arc::new(Trx::new(TrxId(1)));
 
         // Get a specific record from the source block to move locks from
-        let donor_page = donor_block.read().unwrap().get_page();
+        let donor_page = BlockPage::of(&donor_block);
         let donor_user_records = donor_page.page_get_user_records();
         assert_eq!(donor_user_records.len(), 5);
-        let donor_heap_no = donor_user_records[2].rec_get_heap_no(); // Use the third record
+        let donor_heap_no = donor_page.heap_no(donor_user_records[2]); // Use the third record
 
         // Get a specific record from the destination block to move locks to
-        let receiver_page = receiver_block.read().unwrap().get_page();
+        let receiver_page = BlockPage::of(&receiver_block);
         let receiver_page_id = receiver_block.read().unwrap().get_page_id();
         let receiver_user_records = receiver_page.page_get_user_records();
         assert_eq!(receiver_user_records.len(), 3);
-        let receiver_heap_no = receiver_user_records[1].rec_get_heap_no(); // Use the second record
+        let receiver_heap_no = receiver_page.heap_no(receiver_user_records[1]); // Use the second record
 
         // Add a lock to the source record
         let n_bits = 100;
@@ -2111,16 +2106,16 @@ mod tests {
         let donor_page_id = donor_block.read().unwrap().get_page_id();
 
         // Get a specific record from the source block
-        let donor_page = donor_block.read().unwrap().get_page();
+        let donor_page = BlockPage::of(&donor_block);
         let donor_user_records = donor_page.page_get_user_records();
         assert_eq!(donor_user_records.len(), 5);
-        let donor_heap_no = donor_user_records[2].rec_get_heap_no(); // Use the third record
+        let donor_heap_no = donor_page.heap_no(donor_user_records[2]); // Use the third record
 
         // Get a specific record from the destination block
-        let receiver_page = receiver_block.read().unwrap().get_page();
+        let receiver_page = BlockPage::of(&receiver_block);
         let receiver_user_records = receiver_page.page_get_user_records();
         assert_eq!(receiver_user_records.len(), 3);
-        let receiver_heap_no = receiver_user_records[1].rec_get_heap_no(); // Use the second record
+        let receiver_heap_no = receiver_page.heap_no(receiver_user_records[1]); // Use the second record
 
         // Verify that there are no locks for the donor record
         let (lock, _) =
@@ -2553,17 +2548,11 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_pool.block_alloc());
 
-        let page = buf_block.read().unwrap().get_page();
-        Page::page_create(
-            index.deref(),
-            buf_block.read().unwrap().deref(),
-            Some(&mut mtr),
-        );
+        let page = BlockPage::create(&buf_block, &index);
 
         create_records_in_page(
             100,
             vec![FieldType::String(Some("test".to_string()))],
-            &page,
             index.clone(),
             buf_block.clone(),
         );
@@ -2612,17 +2601,11 @@ mod tests {
 
         let buf_block = some_or_panic!(buf_pool.block_alloc());
 
-        let page = buf_block.read().unwrap().get_page();
-        Page::page_create(
-            index.deref(),
-            buf_block.read().unwrap().deref(),
-            Some(&mut mtr),
-        );
+        let page = BlockPage::create(&buf_block, &index);
 
         create_records_in_page(
             100,
             vec![FieldType::String(Some("test".to_string()))],
-            &page,
             index.clone(),
             buf_block.clone(),
         );
@@ -2682,7 +2665,7 @@ mod tests {
 
         // Get a X lock on the first rec and then try again
         let rec = user_records[0];
-        let heap_no = user_records[1].rec_get_heap_no();
+        let heap_no = page.heap_no(user_records[1]);
         let ret = lock_sys.rec_enqueue_waiting(
             LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
             buf_block.clone(),

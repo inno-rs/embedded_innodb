@@ -701,19 +701,6 @@ impl BufBlock {
         }
     }
 
-    /// Legacy raw-pointer page handle for the index-page code that has not
-    /// been migrated to the views yet.
-    ///
-    /// TODO(page-views 1b): removed together with `page0page::Page { ptr }`.
-    pub fn get_page(&self) -> crate::page::page0page::Page {
-        match &self.frame {
-            FrameMem::Pool(p) => crate::page::page0page::Page::new(*p),
-            FrameMem::Owned(_) => {
-                panic!("legacy Page handles need a pool frame")
-            }
-        }
-    }
-
     /// A read-only `Page` view of the frame.
     pub fn page(&self) -> Page<&[u8]> {
         Page::new_checked(self.bytes()).expect("frames are UNIV_PAGE_SIZE")

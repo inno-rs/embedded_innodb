@@ -30,8 +30,10 @@ use crate::{
         },
     },
     mtr::mtr0mtr::Mtr,
-    page::{page0cur::PageCur, page0page::PAGE_HEAP_NO_SUPREMUM},
-    rem::rem0rec::Record,
+    page::{
+        page0cur::{PageCur, with_index_page, with_index_page_mut},
+        page0page::{PAGE_HEAP_NO_SUPREMUM, PAGE_SUPREMUM},
+    },
     some_or_panic,
     trx::{trx0trx::Trx, trx0types::TrxQueState::TrxQueLockWait},
     ut::ut0dbg::ut_ad,
@@ -644,14 +646,15 @@ impl LockSys {
     pub fn rec_insert_check_and_lock(
         &mut self,
         flags: usize,
-        rec: Record,
+        rec: usize,
         buf_block: Arc<RwLock<BufBlock>>,
         index: Arc<Index>,
         trx: Arc<Trx>,
         mtr: &mut Mtr,
     ) -> Result<(), DbErr> {
-        let next_rec = some_or_panic!(rec.rec_get_next());
-        let next_rec_heap_no = next_rec.rec_get_heap_no();
+        let next_rec_heap_no = with_index_page(&buf_block, |p| {
+            Ok(p.rec(p.next_some(rec)?)?.rec_get_heap_no())
+        })?;
         // When inserting a record in the table, the table must have at least IX lock.
         ut_ad!(
             self.table_has(
@@ -663,11 +666,16 @@ impl LockSys {
         );
 
         let page_id = buf_block.read().unwrap().get_page_id();
-        let page = buf_block.read().unwrap().get_page();
+        let update_max_trx_id = |trx: &Trx| {
+            with_index_page_mut(&buf_block, |p| {
+                p.page_update_max_trx_id(trx.trx_get_id());
+                Ok(())
+            })
+        };
 
         if !self.rec_locks.contains_key(&page_id) {
             if !index.is_clustered() {
-                page.page_update_max_trx_id(trx.trx_get_id(), mtr);
+                update_max_trx_id(&trx)?;
             }
 
             return Ok(());
@@ -686,7 +694,7 @@ impl LockSys {
         ) {
             self.rec_enqueue_waiting(
                 lock_mode_type,
-                buf_block,
+                buf_block.clone(),
                 next_rec_heap_no,
                 index.clone(),
                 trx.clone(),
@@ -697,7 +705,7 @@ impl LockSys {
 
         match &ret {
             Ok(_) if !index.is_clustered() => {
-                page.page_update_max_trx_id(trx.trx_get_id(), mtr);
+                update_max_trx_id(&trx)?;
             }
             _ => {}
         }
@@ -1199,7 +1207,7 @@ impl LockSys {
         &mut self,
         new_block: Arc<RwLock<BufBlock>>,
         old_block: Arc<RwLock<BufBlock>>,
-        rec: Record,
+        rec: usize,
     ) {
         let page_id = old_block.read().unwrap().get_page_id();
         let index = Arc::new(Index::new(page_id));
@@ -1216,19 +1224,23 @@ impl LockSys {
                     PageCur::new(Some(rec), old_block.clone());
 
                 if old_block_page_cur.page_cur_is_before_first() {
-                    old_block_page_cur.page_cur_move_to_next();
+                    old_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
                 }
 
                 let mut new_block_page_cur =
                     PageCur::new(None, new_block.clone());
-                new_block_page_cur.page_cur_move_to_next();
+                new_block_page_cur
+                    .page_cur_move_to_next()
+                    .expect("page list is consistent");
 
                 // copy lock requests on user records to the new page, and reset the lock bits on the old.
 
                 while !old_block_page_cur.page_cur_is_after_last() {
                     let heap_no = old_block_page_cur
-                        .page_cur_get_rec()
-                        .rec_get_heap_no();
+                        .page_cur_get_heap_no()
+                        .expect("page list is consistent");
 
                     if lock_ref.rec_is_nth_bit_set(heap_no) {
                         lock_ref.rec_set_nth_bit(heap_no);
@@ -1238,8 +1250,8 @@ impl LockSys {
                         }
 
                         let heap_no = new_block_page_cur
-                            .page_cur_get_rec()
-                            .rec_get_heap_no();
+                            .page_cur_get_heap_no()
+                            .expect("page list is consistent");
 
                         move_lock_requests.push(MoveLockRequest {
                             lock_mode_type: lock_mode_type.clone(),
@@ -1248,8 +1260,12 @@ impl LockSys {
                         });
                     }
 
-                    old_block_page_cur.page_cur_move_to_next();
-                    new_block_page_cur.page_cur_move_to_next();
+                    old_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
+                    new_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
                 }
             }
         }
@@ -1281,10 +1297,9 @@ impl LockSys {
         &mut self,
         new_block: Arc<RwLock<BufBlock>>,
         old_block: Arc<RwLock<BufBlock>>,
-        rec: Record,
+        rec: usize,
     ) {
         let page_id = old_block.read().unwrap().get_page_id();
-        let page = old_block.read().unwrap().get_page();
         let index = Arc::new(Index::new(page_id));
         let mut move_lock_requests: Vec<MoveLockRequest> = vec![];
 
@@ -1299,19 +1314,23 @@ impl LockSys {
                     PageCur::new(Some(rec), old_block.clone());
 
                 if old_block_page_cur.page_cur_is_before_first() {
-                    old_block_page_cur.page_cur_move_to_next();
+                    old_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
                 }
 
                 let mut new_block_page_cur =
                     PageCur::new(None, new_block.clone());
-                new_block_page_cur.page_cur_move_to_next();
+                new_block_page_cur
+                    .page_cur_move_to_next()
+                    .expect("page list is consistent");
 
                 // copy lock requests on user records to the new page, and reset the lock bits on the old.
 
                 while old_block_page_cur.page_cur_get_rec() != rec {
                     let heap_no = old_block_page_cur
-                        .page_cur_get_rec()
-                        .rec_get_heap_no();
+                        .page_cur_get_heap_no()
+                        .expect("page list is consistent");
 
                     if lock_ref.rec_is_nth_bit_set(heap_no) {
                         lock_ref.rec_set_nth_bit(heap_no);
@@ -1321,8 +1340,8 @@ impl LockSys {
                         }
 
                         let heap_no = new_block_page_cur
-                            .page_cur_get_rec()
-                            .rec_get_heap_no();
+                            .page_cur_get_heap_no()
+                            .expect("page list is consistent");
 
                         move_lock_requests.push(MoveLockRequest {
                             lock_mode_type: lock_mode_type.clone(),
@@ -1331,8 +1350,12 @@ impl LockSys {
                         });
                     }
 
-                    old_block_page_cur.page_cur_move_to_next();
-                    new_block_page_cur.page_cur_move_to_next();
+                    old_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
+                    new_block_page_cur
+                        .page_cur_move_to_next()
+                        .expect("page list is consistent");
                 }
             }
         }
@@ -1457,10 +1480,7 @@ impl LockSys {
         new_buf_block: Arc<RwLock<BufBlock>>,
         old_buf_block: Arc<RwLock<BufBlock>>,
     ) {
-        let new_page = new_buf_block.read().unwrap().get_page();
-        let old_page = old_buf_block.read().unwrap().get_page();
-
-        let page_id = new_page.page_get_page_id();
+        let page_id = new_buf_block.read().unwrap().get_page_id();
 
         let mut old_locks: Vec<Rc<RefCell<Lock>>> = vec![];
         if let Some(locks) = self.rec_locks.get(&page_id) {
@@ -1481,10 +1501,14 @@ impl LockSys {
 
         loop {
             let old_rec = old_page_cur.page_cur_get_rec();
-            let old_heap_no = old_rec.rec_get_heap_no();
+            let old_heap_no = old_page_cur
+                .page_cur_get_heap_no()
+                .expect("page list is consistent");
 
             let new_rec = new_page_cur.page_cur_get_rec();
-            let new_heap_no = new_rec.rec_get_heap_no();
+            let new_heap_no = new_page_cur
+                .page_cur_get_heap_no()
+                .expect("page list is consistent");
 
             for lock in &old_locks {
                 let mut lock_ref = lock.borrow_mut();
@@ -1515,14 +1539,18 @@ impl LockSys {
                 }
             }
 
-            if old_page.page_rec_is_supremum(old_rec) {
+            if old_rec == PAGE_SUPREMUM {
                 // We have iterated through all the records.
-                ut_ad!(new_page.page_rec_is_supremum(new_rec));
+                ut_ad!(new_rec == PAGE_SUPREMUM);
                 break;
             }
 
-            old_page_cur.page_cur_move_to_next();
-            new_page_cur.page_cur_move_to_next();
+            old_page_cur
+                .page_cur_move_to_next()
+                .expect("page list is consistent");
+            new_page_cur
+                .page_cur_move_to_next()
+                .expect("page list is consistent");
         }
     }
 
@@ -1593,9 +1621,9 @@ impl LockSys {
             lock_type: lock_mode_type.lock_type | LOCK_WAIT,
         };
 
-        let page = buf_block.read().unwrap().get_page();
-        let page_id = page.page_get_page_id();
-        let n_bits = page.page_dir_get_n_heap();
+        let (page_id, n_bits) = with_index_page(&buf_block, |p| {
+            Ok((p.page_get_page_id(), p.page_dir_get_n_heap()))
+        })?;
         let lock = self.rec_create_low(
             page_id,
             lock_mode_type,

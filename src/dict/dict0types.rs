@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{
+    btr::btr0btr::node_ptr_encode_page_no,
     data::data0types::{
         DATA_NOT_NULL, DATA_SYS_CHILD, DFieldBuilder, DTuple, DType,
     },
@@ -364,7 +365,11 @@ impl Index {
     /// # Returns
     ///
     /// `DTuple` containing the contents of the record and the child page number in addition.
-    pub fn build_inner_node(&self, rec: Record, page_no: PageNo) -> DTuple {
+    pub fn build_inner_node(
+        &self,
+        rec: &Record<impl AsRef<[u8]>>,
+        page_no: PageNo,
+    ) -> DTuple {
         let n_unique = self.get_n_unique_in_tree();
         // We are creating a non-leaf node.
         // The last field is the page no to the child nodes of the btree.
@@ -379,7 +384,8 @@ impl Index {
         self.copy_types(&mut dtuple, n_unique);
 
         let nth_field = dtuple.dtuple_get_nth_field_mut(n_unique);
-        nth_field.dfield_set_data(page_no.to_le_bytes().to_vec(), 4);
+        nth_field
+            .dfield_set_data(node_ptr_encode_page_no(page_no).to_vec(), 4);
 
         let dtype = &mut nth_field.dtype;
         dtype.m_type = DATA_SYS_CHILD as u16;
@@ -410,7 +416,7 @@ impl Index {
     /// A data tuple representing the smallest inner node
     pub fn build_smallest_inner_node(&self, page_no: PageNo) -> DTuple {
         let dfield = DFieldBuilder::default()
-            .data(page_no.to_le_bytes().to_vec())
+            .data(node_ptr_encode_page_no(page_no).to_vec())
             .len(4)
             .ext(false)
             .dtype(DType {
@@ -442,7 +448,7 @@ impl Index {
     /// # Returns
     ///
     /// `DTuple` containing the contents of the record.
-    pub fn build_data_tuple(&self, rec: Record) -> DTuple {
+    pub fn build_data_tuple(&self, rec: &Record<impl AsRef<[u8]>>) -> DTuple {
         let n_fields = rec.rec_get_n_fields();
         let mut dtuple = DTuple::new(n_fields);
 

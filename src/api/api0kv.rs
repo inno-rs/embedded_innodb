@@ -16,7 +16,7 @@ use crate::{
     dict::dict0types::Index,
     lock::lock0lock::LockSys,
     mtr::mtr0mtr::Mtr,
-    page::page0cur::PAGE_CUR_LE,
+    page::page0cur::{PAGE_CUR_LE, with_index_page},
     rem::rem0rec::RecordFieldData,
     some_or_panic,
     tests::test0utils::{
@@ -95,17 +95,27 @@ impl KeyValueStore {
 
         let dtuple = create_dtuple(&[FieldType::String(Some(key.clone()))]);
 
-        btree_cursor.search_to_nth_level(0, &dtuple, PAGE_CUR_LE, 0, &mut mtr);
+        if btree_cursor
+            .search_to_nth_level(0, &dtuple, PAGE_CUR_LE, 0, &mut mtr)
+            .is_err()
+        {
+            return Status::Error;
+        }
 
-        let rec = some_or_panic!(btree_cursor.get_rec());
-        for i in 0..rec.rec_get_n_fields() {
-            let data = rec.rec_get_data(i);
-            let data = some_or_panic!(data);
-            let value = match data {
-                RecordFieldData::Data(data) => data,
-                RecordFieldData::SqlNullData() => "NULL".to_string(),
-            };
-
+        let rec = some_or_panic!(btree_cursor.get_block_rec());
+        let fields = with_index_page(&rec.block, |p| {
+            let r = p.rec(rec.off)?;
+            Ok((0..r.rec_get_n_fields())
+                .map(|i| match r.rec_get_data(i) {
+                    Some(RecordFieldData::Data(data)) => data,
+                    _ => "NULL".to_string(),
+                })
+                .collect::<Vec<_>>())
+        });
+        let Ok(fields) = fields else {
+            return Status::Error;
+        };
+        for (i, value) in fields.into_iter().enumerate() {
             values.insert(format!("field_{}", i), value);
         }
 

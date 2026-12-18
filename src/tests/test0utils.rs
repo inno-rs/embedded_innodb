@@ -1,7 +1,5 @@
 use std::{
-    alloc::{Layout, alloc_zeroed},
     mem::discriminant,
-    ops::Deref,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -17,6 +15,7 @@ use crate::{
         DTupleBuilder, DType,
     },
     dict::dict0types::{Column, Field, Index},
+    innodb::innodb0types::DbErr,
     innodb::innodb0types::{
         PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -27,8 +26,11 @@ use crate::{
         mtr0types::{FixMode, MemoSlot},
     },
     page::{
-        page0cur::{PAGE_CUR_LE, PageCur},
-        page0page::{Page, PageDebug},
+        page0cur::{
+            PAGE_CUR_LE, PageCur, with_index_page, with_index_page_mut,
+        },
+        page0page::{IndexPage, PAGE_INFIMUM, page_copy_rec_list_end},
+        page0types::Page,
     },
     rem::rem0rec::Record,
     srv::srv0srv::Config,
@@ -40,24 +42,184 @@ use crate::{
     },
 };
 
-/// A structure that owns both the page memory and the Page object that references it.
-///
-/// This ensures that the memory referenced by the Page remains valid for the lifetime
-/// of the OwningPage instance.
+/// A test index page in a block that owns its frame.
 pub struct OwningPage {
-    /// Vector containing the raw page memory
-    pub page_mem: *mut u8,
-    /// The Page structure that references the memory in page_mem
-    pub page: Page,
-    /// BufBlock containing page, and bufpage.
+    /// The block holding the page.
     pub buf_block: Arc<RwLock<BufBlock>>,
 }
 
-impl Drop for OwningPage {
-    fn drop(&mut self) {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(self.page_mem, layout) }
+impl OwningPage {
+    /// Runs `f` on the index page under the block's read latch.
+    pub fn with_page<R>(
+        &self,
+        f: impl FnOnce(&IndexPage<&[u8]>) -> Result<R, DbErr>,
+    ) -> R {
+        with_index_page(&self.buf_block, f).expect("test page is valid")
+    }
+
+    /// Runs `f` on the index page under the block's write latch.
+    pub fn with_page_mut<R>(
+        &self,
+        f: impl FnOnce(&mut IndexPage<&mut [u8]>) -> Result<R, DbErr>,
+    ) -> R {
+        with_index_page_mut(&self.buf_block, f).expect("test page is valid")
+    }
+
+    /// A copy of the `n`th user record, owning a snapshot of the page.
+    pub fn user_record(&self, n: usize) -> Record<Vec<u8>> {
+        let (bytes, off) = self.with_page(|p| {
+            Ok((p.as_bytes().to_vec(), p.page_get_user_records()?[n]))
+        });
+        Record::new_checked(bytes, off).expect("test record is valid")
+    }
+
+    /// A copy of the first user record; see [`OwningPage::user_record`].
+    pub fn first_user_record(&self) -> Record<Vec<u8>> {
+        self.user_record(0)
+    }
+
+    /// The user records of the page, in list order.
+    pub fn user_records(&self) -> Vec<usize> {
+        self.with_page(|p| p.page_get_user_records())
+    }
+}
+
+/// A test handle on the index page of a block.
+///
+/// Every call latches the block for that call only; records are addressed
+/// by offset. [`BlockPage::record`] returns an owned snapshot.
+#[derive(Clone)]
+pub struct BlockPage(pub Arc<RwLock<BufBlock>>);
+
+impl BlockPage {
+    pub fn of(block: &Arc<RwLock<BufBlock>>) -> Self {
+        BlockPage(block.clone())
+    }
+
+    /// Creates an empty index page in `block`.
+    pub fn create(block: &Arc<RwLock<BufBlock>>, index: &Index) -> Self {
+        {
+            let mut g = block.write().unwrap();
+            IndexPage::page_create(g.page_mut(), index)
+                .expect("page sized frame");
+        }
+        BlockPage(block.clone())
+    }
+
+    /// Copies the records from `off` to the end of this page to the end of
+    /// the page in `dest`.
+    pub fn copy_rec_list_end(
+        &self,
+        dest: &Arc<RwLock<BufBlock>>,
+        off: usize,
+        index: &Index,
+    ) {
+        let src_g = self.0.read().unwrap();
+        let mut dst_g = dest.write().unwrap();
+        let src = IndexPage::new_checked(src_g.bytes()).expect("src page");
+        let mut dst =
+            IndexPage::new_checked(dst_g.bytes_mut()).expect("dest page");
+        page_copy_rec_list_end(&src, &mut dst, off, index).expect("copy fits");
+    }
+
+    /// The heap number of the record at `off`.
+    pub fn heap_no(&self, off: usize) -> usize {
+        self.with(|p| Ok(p.rec(off)?.rec_get_heap_no()))
+    }
+
+    /// Runs `f` on the index page under the block's read latch.
+    pub fn with<R>(
+        &self,
+        f: impl FnOnce(&IndexPage<&[u8]>) -> Result<R, DbErr>,
+    ) -> R {
+        with_index_page(&self.0, f).expect("test page is valid")
+    }
+
+    /// Runs `f` on the index page under the block's write latch.
+    pub fn with_mut<R>(
+        &self,
+        f: impl FnOnce(&mut IndexPage<&mut [u8]>) -> Result<R, DbErr>,
+    ) -> R {
+        with_index_page_mut(&self.0, f).expect("test page is valid")
+    }
+
+    /// Runs `f` on the FIL page under the block's write latch.
+    pub fn with_page_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Page<&mut [u8]>) -> R,
+    ) -> R {
+        let mut g = self.0.write().unwrap();
+        f(&mut g.page_mut())
+    }
+
+    /// A snapshot of the FIL page.
+    pub fn page(&self) -> Page<Vec<u8>> {
+        Page::new_checked(self.0.read().unwrap().bytes().to_vec())
+            .expect("page sized frame")
+    }
+
+    /// An owned snapshot of the record at `off`.
+    pub fn record(&self, off: usize) -> Record<Vec<u8>> {
+        let bytes = self.0.read().unwrap().bytes().to_vec();
+        Record::new_checked(bytes, off).expect("test record is valid")
+    }
+
+    pub fn page_get_infimum_rec(&self) -> usize {
+        PAGE_INFIMUM
+    }
+
+    pub fn page_get_n_recs(&self) -> usize {
+        self.with(|p| Ok(p.page_get_n_recs()))
+    }
+
+    pub fn page_validate(&self) -> bool {
+        self.with(|p| Ok(p.page_validate()))
+    }
+
+    pub fn page_get_data_size(&self) -> usize {
+        self.with(|p| Ok(p.page_get_data_size()))
+    }
+
+    pub fn page_get_max_insert_size(&self, n_recs: usize) -> usize {
+        self.with(|p| Ok(p.page_get_max_insert_size(n_recs)))
+    }
+
+    pub fn page_get_user_records(&self) -> Vec<usize> {
+        self.with(|p| p.page_get_user_records())
+    }
+
+    pub fn page_get_rec_index(&self, off: usize) -> usize {
+        self.with(|p| p.page_get_rec_index(off))
+    }
+
+    pub fn page_get_rec_size_from_start_to_rec(&self, index: usize) -> usize {
+        self.with(|p| p.page_get_rec_size_from_start_to_rec(index))
+    }
+
+    pub fn page_get_rec_size_from_rec_to_end(&self, index: usize) -> usize {
+        self.with(|p| p.page_get_rec_size_from_rec_to_end(index))
+    }
+
+    pub fn page_get_page_id(&self) -> PageId {
+        self.with(|p| Ok(p.page_get_page_id()))
+    }
+
+    pub fn page_get_space_id(&self) -> SpaceId {
+        self.with(|p| Ok(p.page_get_space_id()))
+    }
+
+    pub fn page_get_fil_offset(&self) -> PageNo {
+        self.with(|p| Ok(p.page_get_fil_offset()))
+    }
+
+    /// Field `n` of the record at `off`, as a string.
+    pub fn rec_data(&self, off: usize, n: usize) -> String {
+        self.with(|p| {
+            Ok(p.rec(off)?
+                .rec_get_data(n)
+                .expect("field exists")
+                .data_or_panic())
+        })
     }
 }
 
@@ -99,16 +261,12 @@ pub enum FieldType {
 /// `OwningPage`: A page that contains the newly created records.
 pub fn create_records(n: usize, fields: Vec<FieldType>) -> OwningPage {
     let owning_page = create_raw_page();
-    let buf_block = owning_page.buf_block.clone();
-
     create_records_in_page(
         n,
         fields,
-        &owning_page.page,
         Arc::new(Index::new(PageId::dummy())),
-        buf_block,
+        owning_page.buf_block.clone(),
     );
-
     owning_page
 }
 
@@ -122,64 +280,57 @@ pub fn create_records(n: usize, fields: Vec<FieldType>) -> OwningPage {
 ///
 /// * `n` - The number of records to create and insert
 /// * `fields` - The field types for each record
-/// * `page` - The page to insert records into
 /// * `index` - The index associated with the page
 /// * `buf_block` - The buffer block containing the page
 pub fn create_records_in_page(
     n: usize,
     fields: Vec<FieldType>,
-    page: &Page,
     index: Arc<Index>,
     buf_block: Arc<RwLock<BufBlock>>,
 ) {
     let dtuples = create_dtuples(n, fields);
 
-    let mut page_cur =
-        PageCur::new(Some(page.page_get_infimum_rec()), buf_block);
+    let mut page_cur = PageCur::new(Some(PAGE_INFIMUM), buf_block);
 
     let mut mtr = Mtr::new();
-    let index = Index::new(PageId::dummy());
     for dtuple in dtuples {
-        page_cur.page_cur_tuple_insert(&dtuple, &index, 0, &mut mtr);
-        page_cur.page_cur_move_to_next();
+        page_cur
+            .page_cur_tuple_insert(&dtuple, &index, 0, &mut mtr)
+            .expect("test insert");
+        page_cur.page_cur_move_to_next().expect("test page is valid");
     }
 }
 
 /// Creates a new empty page for testing purposes.
 ///
-/// This function allocates memory for a page of size `UNIV_PAGE_SIZE`, initializes it,
-/// and returns an `OwningPage` that contains both the raw memory and the initialized Page.
+/// The page lives in a block that owns its frame; it is created as an empty
+/// index page.
 ///
 /// # Returns
 ///
-/// An `OwningPage` instance containing the newly created page and its memory.
+/// An `OwningPage` holding the block.
 // TODO(buf-rewrite): buffer pool types are shared via Arc but are not
 // Send/Sync; revisit when the buf layer is rewritten.
 #[allow(clippy::arc_with_non_send_sync)]
 pub fn create_raw_page() -> OwningPage {
-    // 1) allocate frame
-    let layout =
-        Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-    let mem = unsafe { alloc_zeroed(layout) };
+    let buf_block =
+        Arc::new(RwLock::new(BufBlock::new_owned(BufPage::dummy())));
 
-    // 2) BufBlock inside Arc
-    let buf_block = Arc::new(RwLock::new(
-        unsafe { BufBlock::new(BufPage::dummy(), mem) }, /* SAFETY: test frame allocated above, freed after the block */
-    ));
-
-    // 3) set back-pointer on the *BufBlock’s* BufPage
+    // Set the back-pointer on the block's BufPage.
     {
         let mut g = buf_block.write().unwrap();
         g.buf_block_get_page_mut()
             .set_buf_block_ref(Arc::downgrade(&buf_block));
     }
 
-    // 4) (optional) keep Page if you use it elsewhere, but it’s not part of LRU
     let index = Index::new(PageId::dummy());
-    let page =
-        Page::page_create(&index, buf_block.read().unwrap().deref(), None);
+    {
+        let mut g = buf_block.write().unwrap();
+        IndexPage::page_create(g.page_mut(), &index)
+            .expect("page sized frame");
+    }
 
-    OwningPage { page_mem: mem, page, buf_block }
+    OwningPage { buf_block }
 }
 
 /// Create a zeroed page buffer for an fseg inode page.
@@ -598,10 +749,11 @@ pub fn fill_block_with_uniform_data(
     lock_sys: Arc<Mutex<LockSys>>,
     seed: u64,
 ) {
-    let page: Page = buf_block.read().unwrap().get_page();
-    let record = page.page_get_infimum_rec();
-
-    ut_ad!(page.page_validate());
+    let record = PAGE_INFIMUM;
+    ut_ad!(
+        with_index_page(&buf_block, |p| Ok(p.page_validate()))
+            .unwrap_or(false)
+    );
 
     let mut btr_cur = BTreeCursor::new(
         btree.clone(),
@@ -632,7 +784,9 @@ pub fn fill_block_with_uniform_data(
     ));
 
     for dtuple in dtuples.iter_mut() {
-        btr_cur.search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr);
+        btr_cur
+            .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+            .expect("test search");
 
         let result = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
 
@@ -641,11 +795,15 @@ pub fn fill_block_with_uniform_data(
         }
     }
 
-    let user_recs = page.page_get_user_records();
+    let sizes = with_index_page(&buf_block, |p| {
+        p.page_get_user_records()?
+            .into_iter()
+            .map(|off| Ok(p.rec(off)?.rec_offs_size()))
+            .collect::<Result<Vec<_>, DbErr>>()
+    })
+    .expect("test page is valid");
 
-    ut_ad!(all_equal_by(&user_recs, |a: &Record, b: &Record| {
-        a.rec_offs_size() == b.rec_offs_size()
-    }));
+    ut_ad!(all_equal_by(&sizes, |a: &usize, b: &usize| a == b));
 }
 
 /// Fills a buffer block with uniform data for testing purposes, but also makes it fragmented in the process.
@@ -667,10 +825,11 @@ pub fn make_block_fragmented(
     lock_sys: Arc<Mutex<LockSys>>,
     seed: u64,
 ) {
-    let page: Page = buf_block.read().unwrap().get_page();
-    let record = page.page_get_infimum_rec();
-
-    ut_ad!(page.page_validate());
+    let record = PAGE_INFIMUM;
+    ut_ad!(
+        with_index_page(&buf_block, |p| Ok(p.page_validate()))
+            .unwrap_or(false)
+    );
 
     let mut btr_cur = BTreeCursor::new(
         btree.clone(),
@@ -701,20 +860,26 @@ pub fn make_block_fragmented(
     ));
 
     for (i, dtuple) in dtuples.iter_mut().enumerate() {
-        btr_cur.search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr);
+        btr_cur
+            .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
+            .expect("test search");
 
         let result = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
 
         // we delete every other rec to make it fragmented
         if i % 2 == 0 {
-            let old_recs = page.page_get_user_records();
+            let user_records = || {
+                with_index_page(&buf_block, |p| p.page_get_user_records())
+                    .expect("test page is valid")
+            };
+            let old_recs = user_records();
 
             let mut page_cur = PageCur::new(None, buf_block.clone());
-            page_cur.page_cur_move_to_next();
+            page_cur.page_cur_move_to_next().expect("test page is valid");
 
-            page_cur.page_cur_delete_rec(None);
+            page_cur.page_cur_delete_rec(None).expect("test delete");
 
-            let new_recs = page.page_get_user_records();
+            let new_recs = user_records();
 
             ut_ad!(old_recs.len() == new_recs.len() + 1);
         }

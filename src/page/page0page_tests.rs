@@ -1,11 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use std::{
-        alloc::{Layout, alloc_zeroed},
-        collections::HashMap,
-        ops::Add,
-        sync::Arc,
-    };
+    use std::collections::HashMap;
 
     use rand::{
         SeedableRng,
@@ -14,56 +9,41 @@ mod tests {
     use rstest::{fixture, rstest};
     use tracing::info;
 
-    use super::super::page0page::Page;
     use crate::{
-        buf::buf0types::{BufBlock, BufPage, Frame},
+        buf::buf0checksum::buf_calc_page_new_checksum,
         dict::dict0types::Index,
         fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID},
-        innodb::innodb0types::{PageFrame, PageId, TrxId, UNIV_PAGE_SIZE},
+        innodb::innodb0types::{DbErr, PageId, TrxId, UNIV_PAGE_SIZE},
         mach::mach0data::{mach_read_from_4, mach_write_to_4},
-        mtr::mtr0mtr::Mtr,
-        page::page0page::*,
-        rem::rem0rec::{Record, RecordFieldData},
-        tests::test0utils::{FieldType, create_records},
+        page::{page0page::*, page0types::Page},
+        rem::rem0rec::RecordFieldData,
+        tests::test0utils::{FieldType, OwningPage, create_records},
     };
 
+    /// An empty index page in a plain buffer.
     struct PageFixture {
-        index: Index,
-        frame: Frame,
-        buf_block: BufBlock,
-        mtr: Option<Mtr>,
-        page: Page,
+        buf: Vec<u8>,
     }
 
     impl PageFixture {
         fn new() -> PageFixture {
             let index = Index::new(PageId { space_id: 0, page_no: 0 });
-            let frame = get_raw_block();
-            let buf_page = BufPage::dummy();
-            let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
-            let mtr = None;
-            let page = Page::page_create(&index, &buf_block, mtr);
-
-            PageFixture { index, frame, buf_block, mtr: None, page }
+            let mut buf = vec![0u8; UNIV_PAGE_SIZE];
+            IndexPage::page_create(
+                Page::new_checked(&mut buf[..]).unwrap(),
+                &index,
+            )
+            .unwrap();
+            PageFixture { buf }
         }
-    }
 
-    impl Drop for PageFixture {
-        fn drop(&mut self) {
-            free_raw_block(self.frame);
+        fn page(&self) -> IndexPage<&[u8]> {
+            IndexPage::new_checked(&self.buf[..]).unwrap()
         }
-    }
 
-    fn get_raw_block() -> Frame {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { alloc_zeroed(layout) }
-    }
-
-    fn free_raw_block(frame: Frame) {
-        let layout =
-            Layout::from_size_align(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(frame, layout) }
+        fn page_mut(&mut self) -> IndexPage<&mut [u8]> {
+            IndexPage::new_checked(&mut self.buf[..]).unwrap()
+        }
     }
 
     #[fixture]
@@ -71,13 +51,21 @@ mod tests {
         PageFixture::new()
     }
 
+    fn foo_page(n: usize) -> OwningPage {
+        create_records(n, vec![FieldType::String(Some("foo".to_string()))])
+    }
+
     #[rstest]
     fn test_page_create(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+        let page = page_fixture.page();
 
         let infimum_rec = page.page_get_infimum_rec();
-        let extract_data = |rec: Record| -> String {
-            match rec.rec_get_data(0).unwrap() {
+        let supremum_rec = page.page_get_supremum_rec();
+        assert_eq!(infimum_rec, PAGE_INFIMUM);
+        assert_eq!(supremum_rec, PAGE_SUPREMUM);
+
+        let extract_data = |off: usize| -> String {
+            match page.rec(off).unwrap().rec_get_data(0).unwrap() {
                 RecordFieldData::Data(d) => d,
                 RecordFieldData::SqlNullData() => {
                     panic!("SQL NULL DATA");
@@ -86,9 +74,7 @@ mod tests {
         };
 
         assert_eq!(extract_data(infimum_rec), "infimumr");
-
-        let supremum_rec = page.page_get_supremum_rec();
-        info!("{:?}", supremum_rec.rec_get_n_fields());
+        info!("{:?}", page.rec(supremum_rec).unwrap().rec_get_n_fields());
         assert_eq!(extract_data(supremum_rec), "supremumr");
 
         assert_eq!(page.page_header_get_field(PAGE_N_DIR_SLOTS), 2);
@@ -111,251 +97,181 @@ mod tests {
         assert_eq!(page.page_header_get_field(PAGE_N_RECS), 0);
         assert_eq!(page.page_get_max_trx_id(), TrxId(0));
 
-        // Check the slots in the page header
+        // The directory slots point at infimum and supremum.
+        assert_eq!(page.page_dir_slot_get_rec(0).unwrap(), infimum_rec);
+        assert_eq!(page.page_dir_slot_get_rec(1).unwrap(), supremum_rec);
+
+        // Next offsets of the infimum and supremum records.
+        let infimum = page.rec(infimum_rec).unwrap();
+        let supremum = page.rec(supremum_rec).unwrap();
+        assert_eq!(infimum.rec_get_next_offs(), PAGE_SUPREMUM);
+        assert_eq!(supremum.rec_get_next_offs(), 0);
+
+        // Heap numbers of the infimum and supremum records.
+        assert_eq!(infimum.rec_get_heap_no(), 0);
+        assert_eq!(supremum.rec_get_heap_no(), 1);
+
+        assert_eq!(page.page_header_get_field(PAGE_FREE), 0);
+    }
+
+    /// Golden bytes: the header fields are big-endian at their 1.0.6
+    /// offsets.
+    #[rstest]
+    fn test_page_header_is_big_endian(mut page_fixture: PageFixture) {
+        {
+            let mut page = page_fixture.page_mut();
+            page.page_header_set_field(PAGE_N_RECS, 0x0102);
+            page.page_set_max_trx_id(TrxId(0x0102_0304_0506_0708));
+        }
+        let b = &page_fixture.buf;
+        let n_recs = PAGE_HEADER + PAGE_N_RECS;
+        assert_eq!(&b[n_recs..n_recs + 2], &[0x01, 0x02]);
+        let trx = PAGE_HEADER + PAGE_MAX_TRX_ID;
         assert_eq!(
-            page.page_dir_slot_get_rec(0).get_ptr() as usize,
-            infimum_rec.get_ptr() as usize
+            &b[trx..trx + 8],
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
         );
+        // Two directory slots, big-endian.
+        let n_slots = PAGE_HEADER + PAGE_N_DIR_SLOTS;
+        assert_eq!(&b[n_slots..n_slots + 2], &[0x00, 0x02]);
+    }
 
-        assert_eq!(
-            page.page_dir_slot_get_rec(1).get_ptr() as usize,
-            supremum_rec.get_ptr() as usize
-        );
+    #[test]
+    fn test_index_page_new_checked_rejects_corruption() {
+        // A zeroed page has no directory slots.
+        let zero = vec![0u8; UNIV_PAGE_SIZE];
+        assert!(matches!(
+            IndexPage::new_checked(&zero[..]),
+            Err(DbErr::Corruption)
+        ));
 
-        // Check next offsets of the infimum and supremum records
-        assert_eq!(infimum_rec.rec_get_next_offs(), PAGE_SUPREMUM);
-        assert_eq!(page.page_get_supremum_rec().rec_get_next_offs(), 0);
+        // A short buffer is not a page.
+        let short = [0u8; 100];
+        assert!(IndexPage::new_checked(&short[..]).is_err());
 
-        // Check heap no of the infimum record and supremum record
-        assert_eq!(infimum_rec.rec_get_heap_no(), 0);
-        assert_eq!(supremum_rec.rec_get_heap_no(), 1);
+        // A heap top past the directory.
+        let mut fixture = PageFixture::new();
+        fixture
+            .page_mut()
+            .page_header_set_field(PAGE_HEAP_TOP, UNIV_PAGE_SIZE - 1);
+        assert!(matches!(
+            IndexPage::new_checked(&fixture.buf[..]),
+            Err(DbErr::Corruption)
+        ));
+    }
 
-        assert!(page.page_header_get_page_free().is_none());
+    #[test]
+    fn test_index_page_next_rejects_out_of_page_offset() {
+        let mut fixture = PageFixture::new();
+        fixture
+            .page_mut()
+            .rec_mut(PAGE_INFIMUM)
+            .unwrap()
+            .rec_set_next_offs(UNIV_PAGE_SIZE - 1);
+        assert!(fixture.page().next(PAGE_INFIMUM).is_err());
     }
 
     #[rstest]
     fn test_page_get_n_recs(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        assert_eq!(page.page_n_get_recs(), 0);
+        assert_eq!(page_fixture.page().page_n_get_recs(), 0);
     }
 
     #[rstest]
     fn test_page_get_next_record(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+        let page = page_fixture.page();
 
         let infimum_rec = page.page_get_infimum_rec();
-        let supremum_rec = infimum_rec.rec_get_next().unwrap();
-        let supremum_next = supremum_rec.rec_get_next();
+        let supremum_rec = page.next(infimum_rec).unwrap().unwrap();
 
         assert!(page.page_rec_is_infimum(infimum_rec));
         assert!(page.page_rec_is_supremum(supremum_rec));
-
-        assert_eq!(supremum_next, None);
+        assert_eq!(page.next(supremum_rec).unwrap(), None);
     }
 
-    #[rstest]
-    fn test_page_dir_get_nth_slot(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    #[test]
+    fn test_page_dir_get_nth_slot() {
         let mut expected = UNIV_PAGE_SIZE - PAGE_DIR - PAGE_DIR_SLOT_SIZE;
         for i in 0..100 {
-            let slot_offset = page.page_dir_get_nth_slot(i);
-            assert_eq!(expected, slot_offset);
+            assert_eq!(expected, page_dir_get_nth_slot(i));
             expected -= PAGE_DIR_SLOT_SIZE;
         }
     }
 
     #[rstest]
     fn test_page_rec_is_user_record(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        let infimum_rec = page.page_get_infimum_rec();
-        let supremum_rec = infimum_rec.rec_get_next().unwrap();
-
-        assert!(!page.page_rec_is_user_rec(infimum_rec));
-        assert!(!page.page_rec_is_user_rec(supremum_rec));
+        let page = page_fixture.page();
+        assert!(!page.page_rec_is_user_rec(PAGE_INFIMUM));
+        assert!(!page.page_rec_is_user_rec(PAGE_SUPREMUM));
     }
 
     #[rstest]
-    fn test_page_set_max_trx_id(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    fn test_page_set_max_trx_id(mut page_fixture: PageFixture) {
         let max_trx_id: TrxId = TrxId(2352325);
-
-        page.page_set_max_trx_id(max_trx_id, None);
-
-        let retrieved_max_trx_id = page.page_get_max_trx_id();
-        assert_eq!(retrieved_max_trx_id, max_trx_id);
+        page_fixture.page_mut().page_set_max_trx_id(max_trx_id);
+        assert_eq!(page_fixture.page().page_get_max_trx_id(), max_trx_id);
     }
 
     #[rstest]
-    fn test_page_set_header_field(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        {
-            let field_offset: usize = PAGE_N_DIR_SLOTS;
-            let value = 42;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
+    fn test_page_set_header_field(mut page_fixture: PageFixture) {
+        let fields = [
+            (PAGE_N_DIR_SLOTS, 42),
+            (PAGE_HEAP_TOP, 44),
+            (PAGE_FREE, 47),
+            (PAGE_GARBAGE, 48),
+            (PAGE_LAST_INSERT, 54),
+            (PAGE_DIRECTION, 56),
+            (PAGE_N_DIRECTION, 58),
+            (PAGE_N_RECS, 60),
+            (PAGE_MAX_TRX_ID, 62),
+            (PAGE_LEVEL, 64),
+            (PAGE_INDEX_ID, 66),
+        ];
+        let mut page = page_fixture.page_mut();
+        for (field, value) in fields {
+            page.page_header_set_field(field, value);
+            assert_eq!(page.page_header_get_field(field), value);
         }
 
-        {
-            let field_offset: usize = PAGE_HEAP_TOP;
-            let value = 44;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let value = 46;
-
-            page.page_dir_set_n_heap(value);
-
-            let retrieved_value = page.page_dir_get_n_heap();
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_FREE;
-            let value = 47;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_GARBAGE;
-            let value = 48;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_LAST_INSERT;
-            let value = 54;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_DIRECTION;
-            let value = 56;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_N_DIRECTION;
-            let value = 58;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_N_RECS;
-            let value = 60;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_MAX_TRX_ID;
-            let value = 62;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_LEVEL;
-            let value = 64;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
-
-        {
-            let field_offset: usize = PAGE_INDEX_ID;
-            let value = 66;
-
-            page.page_header_set_field(field_offset, value);
-
-            let retrieved_value = page.page_header_get_field(field_offset);
-            assert_eq!(retrieved_value, value);
-        }
+        page.page_dir_set_n_heap(46);
+        assert_eq!(page.page_dir_get_n_heap(), 46);
     }
 
     #[test]
     fn test_page_dir_calc_reserved_space() {
-        let val = Page::page_dir_calc_reserved_space(1);
-        assert_eq!(val, 1);
-
-        let val = Page::page_dir_calc_reserved_space(100);
-        assert_eq!(val, 50);
+        assert_eq!(page_dir_calc_reserved_space(1), 1);
+        assert_eq!(page_dir_calc_reserved_space(100), 50);
     }
 
     #[test]
     fn test_page_get_free_space_of_empty() {
-        assert_eq!(16191, Page::page_get_free_space_of_empty());
+        assert_eq!(16191, page_get_free_space_of_empty());
     }
 
     #[test]
     fn test_page_data_calc_checksum() {
-        let mut my_byte_array: [u8; UNIV_PAGE_SIZE] = [0; UNIV_PAGE_SIZE];
-        let page_frame = PageFrame::new(&mut my_byte_array);
+        let page = [0u8; UNIV_PAGE_SIZE];
         // 1.0.6 new-formula checksum of an all-zero page (0x5DEFCC00).
-        assert_eq!(1_575_996_416, Page::page_data_calc_checksum(&page_frame));
+        assert_eq!(1_575_996_416, buf_calc_page_new_checksum(&page));
     }
 
     #[rstest]
     fn test_page_get_max_insert_size(page_fixture: PageFixture) {
-        // Empty page
-        {
-            let page = &page_fixture.page;
-
-            let size = page.page_get_max_insert_size(1);
-            assert_eq!(size, 16190);
-        }
+        assert_eq!(page_fixture.page().page_get_max_insert_size(1), 16190);
     }
 
     #[test]
     fn test_page_get_middle_rec_on_empty_page() {
         let owning_page = create_records(0, vec![]);
-        let rec = owning_page.page.page_get_middle_rec();
-        assert!(rec.is_none());
+        assert!(owning_page.with_page(|p| p.page_get_middle_rec()).is_none());
     }
 
     #[test]
     fn test_page_fil_factor_on_empty_page() {
         let owning_page = create_records(0, vec![]);
-        let page = owning_page.page;
-        assert_eq!(page.page_get_current_fill_factor(), 0);
+        assert_eq!(
+            owning_page.with_page(|p| Ok(p.page_get_current_fill_factor())),
+            0
+        );
     }
 
     #[test]
@@ -364,48 +280,66 @@ mod tests {
             100,
             vec![FieldType::String(Some("hello world!".to_string()))],
         );
-        let page = owning_page.page;
-        assert_eq!(page.page_get_current_fill_factor(), 12);
+        assert_eq!(
+            owning_page.with_page(|p| Ok(p.page_get_current_fill_factor())),
+            12
+        );
     }
 
     #[test]
     fn test_page_get_middle_rec_on_page_with_2_rec() {
-        let owning_page = create_records(
-            2,
-            vec![FieldType::String(Some("foo".to_string()))],
-        );
-        let rec = owning_page.page.page_get_middle_rec();
-        assert!(rec.is_some());
+        let owning_page = foo_page(2);
+        assert!(owning_page.with_page(|p| p.page_get_middle_rec()).is_some());
     }
 
     #[test]
     fn test_page_move_rec_list_end() {
         let n_recs = 30;
+        let index = Index::new(PageId::dummy());
         for i in 0..n_recs {
-            let mut mtr = Mtr::new();
-            let index = Arc::new(Index::new(PageId::dummy()));
-            let src_owning_page = create_records(
-                n_recs,
-                vec![FieldType::String(Some("foo".to_string()))],
-            );
-
+            let src_owning_page = foo_page(n_recs);
             let dest_owning_page = create_records(0, vec![]);
 
-            let src_page = src_owning_page.page;
-            let dest_page = dest_owning_page.page;
-            let rec = src_page.page_get_user_records()[i];
+            let rec = src_owning_page.user_records()[i];
+            assert_eq!(src_owning_page.user_records().len(), n_recs);
 
-            assert_eq!(src_page.page_get_user_records().len(), n_recs);
+            {
+                let mut src_g = src_owning_page.buf_block.write().unwrap();
+                let mut dst_g = dest_owning_page.buf_block.write().unwrap();
+                let mut src =
+                    IndexPage::new_checked(src_g.bytes_mut()).unwrap();
+                let mut dst =
+                    IndexPage::new_checked(dst_g.bytes_mut()).unwrap();
+                page_move_rec_list_end(&mut src, &mut dst, rec, &index)
+                    .unwrap();
+            }
 
-            src_page.page_move_rec_list_end(
-                dest_owning_page.buf_block.clone(),
-                rec,
-                index,
-                &mut mtr,
-            );
+            assert_eq!(src_owning_page.user_records().len(), i);
+            assert_eq!(dest_owning_page.user_records().len(), n_recs - i);
+        }
+    }
 
-            assert_eq!(src_page.page_get_user_records().len(), i);
-            assert_eq!(dest_page.page_get_user_records().len(), n_recs - i);
+    #[test]
+    fn test_page_copy_rec_list_start() {
+        let n_recs = 20;
+        let index = Index::new(PageId::dummy());
+        for i in 0..n_recs {
+            let src_owning_page = foo_page(n_recs);
+            let dest_owning_page = create_records(0, vec![]);
+            let rec = src_owning_page.user_records()[i];
+
+            {
+                let src_g = src_owning_page.buf_block.read().unwrap();
+                let mut dst_g = dest_owning_page.buf_block.write().unwrap();
+                let src = IndexPage::new_checked(src_g.bytes()).unwrap();
+                let mut dst =
+                    IndexPage::new_checked(dst_g.bytes_mut()).unwrap();
+                page_copy_rec_list_start(&src, &mut dst, rec, &index).unwrap();
+            }
+
+            // The records before `rec` are copied; the source is unchanged.
+            assert_eq!(dest_owning_page.user_records().len(), i);
+            assert_eq!(src_owning_page.user_records().len(), n_recs);
         }
     }
 
@@ -413,228 +347,148 @@ mod tests {
     fn test_page_delete_rec_list_start() {
         let n_recs = 30;
         for i in 0..n_recs {
-            let mut mtr = Mtr::new();
-            let index = Arc::new(Index::new(PageId::dummy()));
-            let owning_page = create_records(
-                n_recs,
-                vec![FieldType::String(Some("foo".to_string()))],
-            );
+            let owning_page = foo_page(n_recs);
+            let rec = owning_page.user_records()[i];
 
-            let mut page = owning_page.page;
-            let rec = page.page_get_user_records()[i];
+            assert_eq!(owning_page.user_records().len(), n_recs);
 
-            assert_eq!(page.page_get_user_records().len(), n_recs);
+            // The record `rec` itself is kept.
+            owning_page.with_page_mut(|p| p.page_delete_rec_list_start(rec));
 
-            // deletion does not delete the record being pointed to by the page cursor.
-            page.page_delete_rec_list_start(
-                rec,
-                owning_page.buf_block.clone(),
-                index,
-                &mut mtr,
-            );
-
-            // Since the record being pointed to is not being deleted, the number of records after the first deletion does not change the number of records.
-            assert_eq!(page.page_get_user_records().len(), n_recs - i);
+            assert_eq!(owning_page.user_records().len(), n_recs - i);
         }
     }
 
     #[test]
     fn test_page_delete_rec_list_start_when_rec_points_to_supremum() {
         let n_recs = 45;
-        let mut mtr = Mtr::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let src_owning_page = create_records(
-            n_recs,
-            vec![FieldType::String(Some("foo".to_string()))],
-        );
+        let owning_page = foo_page(n_recs);
+        assert_eq!(owning_page.user_records().len(), n_recs);
 
-        let mut page = src_owning_page.page;
+        owning_page
+            .with_page_mut(|p| p.page_delete_rec_list_start(PAGE_SUPREMUM));
 
-        assert_eq!(page.page_get_user_records().len(), n_recs);
-
-        page.page_delete_rec_list_start(
-            page.page_get_supremum_rec(),
-            src_owning_page.buf_block.clone(),
-            index,
-            &mut mtr,
-        );
-
-        assert_eq!(page.page_get_user_records().len(), 0);
+        assert_eq!(owning_page.user_records().len(), 0);
     }
 
     #[test]
     fn test_page_delete_rec_list_start_when_rec_points_to_infimum() {
         let n_recs = 45;
-        let mut mtr = Mtr::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let src_owning_page = create_records(
-            n_recs,
-            vec![FieldType::String(Some("foo".to_string()))],
-        );
+        let owning_page = foo_page(n_recs);
+        assert_eq!(owning_page.user_records().len(), n_recs);
 
-        let mut page = src_owning_page.page;
+        owning_page
+            .with_page_mut(|p| p.page_delete_rec_list_start(PAGE_INFIMUM));
 
-        assert_eq!(page.page_get_user_records().len(), n_recs);
-
-        page.page_delete_rec_list_start(
-            page.page_get_infimum_rec(),
-            src_owning_page.buf_block.clone(),
-            index,
-            &mut mtr,
-        );
-
-        assert_eq!(page.page_get_user_records().len(), n_recs);
+        assert_eq!(owning_page.user_records().len(), n_recs);
     }
 
     #[test]
     fn test_page_n_owned() {
-        let owning_page = create_records(
-            100,
-            vec![FieldType::String(Some("foo".to_string()))],
-        );
+        let owning_page = foo_page(100);
 
-        let page = owning_page.page;
+        owning_page.with_page(|page| {
+            let n_slots = page.page_dir_get_n_slots();
+            // The first slot is the infimum, the last the supremum.
+            let mut slot_recs = (1..n_slots - 1)
+                .map(|slot| page.page_dir_slot_get_rec(slot))
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let mut slot_recs = vec![];
-
-        let n_slots = page.page_dir_get_n_slots();
-        // First slot == infimum
-        // Last slot == supremum
-        for slot_id in 1..n_slots - 1 {
-            let rec = page.page_dir_slot_get_rec(slot_id);
-            slot_recs.push(rec);
-        }
-
-        let mut n_owned_recs = vec![];
-        for rec in page.page_get_user_records() {
-            if rec.rec_get_n_owned() != 0 {
-                n_owned_recs.push(rec);
+            let mut n_owned_recs = vec![];
+            for off in page.page_get_user_records()? {
+                if page.rec(off)?.rec_get_n_owned() != 0 {
+                    n_owned_recs.push(off);
+                }
             }
-        }
 
-        let rec_cmp = |x: &Record, y: &Record| x.get_ptr().cmp(&y.get_ptr());
-
-        slot_recs.sort_by(rec_cmp);
-        n_owned_recs.sort_by(rec_cmp);
-
-        assert_eq!(slot_recs, n_owned_recs);
+            slot_recs.sort();
+            n_owned_recs.sort();
+            assert_eq!(slot_recs, n_owned_recs);
+            Ok(())
+        });
     }
 
     /* START PAGE DIRECTORY TESTS */
 
     #[rstest]
-    fn test_page_dir_add_slot(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    fn test_page_dir_add_slot(mut page_fixture: PageFixture) {
+        let mut page = page_fixture.page_mut();
 
         assert_eq!(2, page.page_dir_get_n_slots());
 
-        page.page_dir_add_slot(1);
+        page.page_dir_add_slot(1).unwrap();
         assert_eq!(3, page.page_dir_get_n_slots());
 
-        page.page_dir_add_slot(0);
+        page.page_dir_add_slot(0).unwrap();
         assert_eq!(4, page.page_dir_get_n_slots());
 
-        page.page_dir_add_slot(3);
+        page.page_dir_add_slot(3).unwrap();
         assert_eq!(5, page.page_dir_get_n_slots());
     }
 
     #[rstest]
     fn test_page_dir_find_owner_slot_on_empty_page(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        let infimum_rec = page.page_get_infimum_rec();
-        let supremum_rec = infimum_rec.rec_get_next().unwrap();
-
-        assert_eq!(page.page_dir_find_owner_slot(infimum_rec), 0);
-        assert_eq!(page.page_dir_find_owner_slot(supremum_rec), 1);
+        let page = page_fixture.page();
+        assert_eq!(page.page_dir_find_owner_slot(PAGE_INFIMUM).unwrap(), 0);
+        assert_eq!(page.page_dir_find_owner_slot(PAGE_SUPREMUM).unwrap(), 1);
     }
 
     #[test]
     fn test_page_dir_find_owner_slot_with_multiple_records() {
-        // Set a deterministic seed for reproducibility
-        let seed = 42;
-        let mut rng = StdRng::seed_from_u64(seed);
+        let mut rng = StdRng::seed_from_u64(42);
 
         let mut range: Vec<usize> = (1..=200).collect();
         range.shuffle(&mut rng);
         let result: Vec<usize> = range.into_iter().take(10).collect();
 
         for total_records in result {
-            let owning_page = create_records(
-                total_records,
-                vec![FieldType::String(Some("foo".to_string()))],
-            );
+            let owning_page = foo_page(total_records);
 
-            let page = owning_page.page;
+            owning_page.with_page(|page| {
+                let mut slot_map = HashMap::<SlotId, Vec<usize>>::new();
+                for off in page.page_get_user_records()? {
+                    let slot_id = page.page_dir_find_owner_slot(off)?;
+                    slot_map.entry(slot_id).or_default().push(off);
+                }
 
-            let mut slot_map = HashMap::<SlotId, Vec<Record>>::new();
+                let mut recs: Vec<usize> =
+                    slot_map.into_values().flatten().collect();
+                assert_eq!(recs.len(), total_records);
+                recs.sort();
 
-            for rec in page.page_get_user_records() {
-                let slot_id = page.page_dir_find_owner_slot(rec);
-                slot_map.entry(slot_id).or_default().push(rec);
-            }
+                let mut user_recs = page.page_get_user_records()?;
+                user_recs.sort();
 
-            let mut total_recs_from_slot_map = 0;
-            let mut recs = Vec::<Record>::new();
-            for (_key, value) in slot_map {
-                total_recs_from_slot_map =
-                    total_recs_from_slot_map.add(value.len());
-                recs.extend(value);
-            }
-
-            assert_eq!(total_recs_from_slot_map, total_records);
-            recs.sort_by_key(|x| x.get_ptr());
-
-            let mut user_recs = owning_page.page.page_get_user_records();
-            user_recs.sort_by_key(|x| x.get_ptr());
-
-            assert_eq!(recs, user_recs);
+                assert_eq!(recs, user_recs);
+                Ok(())
+            });
         }
     }
 
     #[rstest]
     fn test_page_directory_on_empty_page(page_fixture: PageFixture) {
-        let page = page_fixture.page;
+        let page = page_fixture.page();
 
         assert_eq!(2, page.page_dir_get_n_slots());
 
-        let rec = page.page_dir_slot_get_rec(0);
+        let rec = page.page_dir_slot_get_rec(0).unwrap();
         assert!(page.page_rec_is_infimum(rec));
-        assert_eq!(page.page_dir_find_owner_slot(rec), 0);
+        assert_eq!(page.page_dir_find_owner_slot(rec).unwrap(), 0);
 
-        let rec = page.page_dir_slot_get_rec(1);
+        let rec = page.page_dir_slot_get_rec(1).unwrap();
         assert!(page.page_rec_is_supremum(rec));
-        assert_eq!(page.page_dir_find_owner_slot(rec), 1);
+        assert_eq!(page.page_dir_find_owner_slot(rec).unwrap(), 1);
     }
 
     #[test]
     fn test_page_directory_slot_size() {
-        // If the page has 7 records, the supremum will own only 8 recs. This will not lead to splitting.
-        {
-            let owning_page = create_records(
-                7,
-                vec![FieldType::String(Some("foo".to_string()))],
+        // With 7 records the supremum owns 8: no split.
+        for (n, slots) in [(7, 2), (11, 3), (20, 6)] {
+            let owning_page = foo_page(n);
+            assert_eq!(
+                owning_page.with_page(|p| Ok(p.page_dir_get_n_slots())),
+                slots
             );
-
-            assert_eq!(owning_page.page.page_dir_get_n_slots(), 2);
-        }
-
-        {
-            let owning_page = create_records(
-                11,
-                vec![FieldType::String(Some("foo".to_string()))],
-            );
-
-            assert_eq!(owning_page.page.page_dir_get_n_slots(), 3);
-        }
-
-        {
-            let owning_page = create_records(
-                20,
-                vec![FieldType::String(Some("foo".to_string()))],
-            );
-
-            assert_eq!(owning_page.page.page_dir_get_n_slots(), 6);
         }
     }
 
@@ -644,8 +498,7 @@ mod tests {
 
     #[rstest]
     fn test_page_validate(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-        assert!(page.page_validate());
+        assert!(page_fixture.page().page_validate());
     }
 
     #[test]
@@ -654,8 +507,7 @@ mod tests {
             20,
             vec![FieldType::String(Some("test validation".to_string()))],
         );
-        let page = owning_page.page;
-        assert!(page.page_validate());
+        assert!(owning_page.with_page(|p| Ok(p.page_validate())));
     }
 
     /* END PAGE VALIDATION TESTS */
@@ -666,9 +518,9 @@ mod tests {
     fn test_page_get_max_insert_size_after_reorganize(
         page_fixture: PageFixture,
     ) {
-        let page = &page_fixture.page;
-        let size = page.page_get_max_insert_size_after_reorganize(0);
-        assert_eq!(size, Page::page_get_free_space_of_empty());
+        let size =
+            page_fixture.page().page_get_max_insert_size_after_reorganize(0);
+        assert_eq!(size, page_get_free_space_of_empty());
     }
 
     #[test]
@@ -677,95 +529,74 @@ mod tests {
             10,
             vec![FieldType::String(Some("reorganize test".to_string()))],
         );
-        let page = owning_page.page;
-        let n_recs = page.page_get_user_records().len();
-        let size = page.page_get_max_insert_size_after_reorganize(n_recs);
+        let size = owning_page.with_page(|p| {
+            let n_recs = p.page_get_user_records()?.len();
+            Ok(p.page_get_max_insert_size_after_reorganize(n_recs))
+        });
 
-        // The size should be less than the empty page free space
-        assert!(size < Page::page_get_free_space_of_empty());
-        // But greater than 0
+        assert!(size < page_get_free_space_of_empty());
         assert!(size > 0);
     }
 
     /* END PAGE REORGANIZE TESTS */
 
-    /* START PAGE RECORD EXTENSION TESTS */
-
     #[test]
     fn test_page_rec_needs_ext() {
-        // Small record size should not need extension
-        assert!(!Page::page_rec_needs_ext(100));
-
-        // Very large record size should need extension
-        assert!(Page::page_rec_needs_ext(UNIV_PAGE_SIZE / 2));
+        assert!(!page_rec_needs_ext(100));
+        assert!(page_rec_needs_ext(UNIV_PAGE_SIZE / 2));
     }
-
-    /* END PAGE RECORD EXTENSION TESTS */
 
     /* START PAGE NAVIGATION TESTS */
 
     #[rstest]
-    fn test_page_get_prev_next_page(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    fn test_page_get_prev_next_page(mut page_fixture: PageFixture) {
+        {
+            let page = page_fixture.page();
+            assert_eq!(page.get_prev_page(), 0);
+            assert_eq!(page.get_next_page(), 0);
+        }
 
-        // Default values should be 0 for a newly created page
-        assert_eq!(page.get_prev_page(), 0);
-        assert_eq!(page.get_next_page(), 0);
+        // Golden bytes: written big-endian at the FIL offsets.
+        mach_write_to_4(&mut page_fixture.buf[FIL_PAGE_PREV..], 123);
+        mach_write_to_4(&mut page_fixture.buf[FIL_PAGE_NEXT..], 456);
+        {
+            let page = page_fixture.page();
+            assert_eq!(page.get_prev_page(), 123);
+            assert_eq!(page.get_next_page(), 456);
+        }
 
-        // We'll use a different approach to test these values
-        // Instead of directly modifying memory, we'll create a new page with the values set
-
-        // Create a buffer to copy to
-        let mut buffer = [0u8; UNIV_PAGE_SIZE];
-
-        // Copy the page to the buffer
-        page.copy_to(&mut buffer);
-
-        // Set the prev and next page values in the buffer
-        mach_write_to_4(&mut buffer[FIL_PAGE_PREV..FIL_PAGE_PREV + 4], 123);
-        mach_write_to_4(&mut buffer[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4], 456);
-
-        // Create a new page from the buffer
-        let new_page = Page::new(buffer.as_mut_ptr());
-
-        // Check if values were set correctly
-        assert_eq!(new_page.get_prev_page(), 123);
-        assert_eq!(new_page.get_next_page(), 456);
+        {
+            let mut page = page_fixture.page_mut();
+            page.set_prev_page(7);
+            page.set_next_page(0x0102_0304);
+        }
+        assert_eq!(
+            &page_fixture.buf[FIL_PAGE_PREV..FIL_PAGE_PREV + 4],
+            &[0, 0, 0, 7]
+        );
+        assert_eq!(
+            &page_fixture.buf[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4],
+            &[1, 2, 3, 4]
+        );
     }
 
     /* END PAGE NAVIGATION TESTS */
 
-    /* START PAGE SPACE ID TESTS */
-
     #[rstest]
     fn test_page_space_id(mut page_fixture: PageFixture) {
-        let page = &mut page_fixture.page;
-
-        // Set a new space ID
-        page.page_set_space_id(42);
-
-        // Verify it was set correctly
-        assert_eq!(page.page_get_space_id(), 42);
+        mach_write_to_4(&mut page_fixture.buf[FIL_PAGE_SPACE_ID..], 42);
+        assert_eq!(page_fixture.page().page_get_space_id(), 42);
+        assert_eq!(
+            mach_read_from_4(&page_fixture.buf[FIL_PAGE_SPACE_ID..]),
+            42
+        );
     }
-
-    /* END PAGE SPACE ID TESTS */
-
-    /* START PAGE OFFSET TESTS */
 
     #[rstest]
     fn test_page_fil_offset(mut page_fixture: PageFixture) {
-        let page = &mut page_fixture.page;
-
-        // Set a new file offset
-        page.page_set_fil_offset(789);
-
-        // Verify it was set correctly
-        assert_eq!(page.page_get_fil_offset(), 789);
+        page_fixture.page_mut().page_mut().set_page_no(789);
+        assert_eq!(page_fixture.page().page_get_fil_offset(), 789);
     }
-
-    /* END PAGE OFFSET TESTS */
-
-    /* START PAGE FILL FACTOR TESTS */
 
     #[test]
     fn test_page_get_fill_factor_after_insert() {
@@ -773,223 +604,89 @@ mod tests {
             10,
             vec![FieldType::String(Some("fill factor test".to_string()))],
         );
-        let page = owning_page.page;
+        owning_page.with_page(|page| {
+            let factor1 = page.page_get_fill_factor_after_insert(100);
+            let factor2 = page.page_get_fill_factor_after_insert(500);
 
-        // Test with a small insert size
-        let factor1 = page.page_get_fill_factor_after_insert(100);
+            // The fill factor grows with the insert size.
+            assert!(factor2 > factor1);
 
-        // Test with a larger insert size
-        let factor2 = page.page_get_fill_factor_after_insert(500);
-
-        // The fill factor should increase with larger insert size
-        assert!(factor2 > factor1);
-
-        // Both should be greater than the current fill factor
-        let current_factor = page.page_get_current_fill_factor();
-        assert!(factor1 > current_factor);
-        assert!(factor2 > current_factor);
+            let current_factor = page.page_get_current_fill_factor();
+            assert!(factor1 > current_factor);
+            assert!(factor2 > current_factor);
+            Ok(())
+        });
     }
 
-    /* END PAGE FILL FACTOR TESTS */
-
-    /* START PAGE LEAF TESTS */
-
     #[rstest]
-    fn test_page_is_leaf(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    fn test_page_is_leaf(mut page_fixture: PageFixture) {
+        let mut page = page_fixture.page_mut();
 
-        // By default, a new page should be a leaf page (level 0)
+        // A new page is a leaf (level 0).
         assert!(page.page_is_leaf());
 
-        // Set the page level to 1 (non-leaf)
         page.page_header_set_field(PAGE_LEVEL, 1);
-
-        // Now it should not be a leaf page
         assert!(!page.page_is_leaf());
     }
 
-    /* END PAGE LEAF TESTS */
-
-    /* START PAGE COPY TESTS */
-
-    #[test]
-    fn test_page_copy_to() {
-        // Create a simple page with no records
-        let index = Index::new(PageId { space_id: 0, page_no: 0 });
-        let frame = get_raw_block();
-        let buf_page = BufPage::dummy();
-        let buf_block = unsafe { BufBlock::new(buf_page, frame) } /* SAFETY: test frame allocated above, freed after the block */;
-        let mut page = Page::page_create(&index, &buf_block, None);
-
-        // Set a space ID directly using the page method
-        let space_id = 42;
-        page.page_set_space_id(space_id);
-
-        // Create a buffer to copy to
-        let mut buffer = [0u8; UNIV_PAGE_SIZE];
-
-        // Copy the page to the buffer
-        page.copy_to(&mut buffer);
-
-        // Create a new page from the buffer
-        let new_page = Page::new(buffer.as_mut_ptr());
-
-        // Verify the space ID was copied correctly
-        assert_eq!(new_page.page_get_space_id(), space_id);
-
-        // Clean up
-        free_raw_block(frame);
-    }
-
-    /* END PAGE COPY TESTS */
-
-    /* START PAGE RECORD CHECK TESTS */
-
     #[rstest]
-    fn test_page_rec_check(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
+    fn test_page_mem_alloc_heap(mut page_fixture: PageFixture) {
+        let mut page = page_fixture.page_mut();
 
-        // Test with infimum record (should be valid)
-        let infimum_rec = page.page_get_infimum_rec();
-        assert!(page.page_rec_check(infimum_rec));
-
-        // Test with supremum record (should be valid)
-        let supremum_rec = page.page_get_supremum_rec();
-        assert!(page.page_rec_check(supremum_rec));
-    }
-
-    /* END PAGE RECORD CHECK TESTS */
-
-    /* START PAGE FRAME TESTS */
-
-    #[rstest]
-    fn test_to_page_frame(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        // Get the page frame
-        let page_frame = page.to_page_frame();
-
-        // Verify the page frame has the correct size
-        assert_eq!(page_frame.0.len(), UNIV_PAGE_SIZE);
-
-        // Verify we can read data from the page frame
-        // The space ID should be 0 for a newly created page
-        let space_id = mach_read_from_4(&page_frame.0[FIL_PAGE_SPACE_ID..]);
-        assert_eq!(space_id, 0);
-    }
-
-    /* END PAGE FRAME TESTS */
-
-    /* START PAGE MEMORY ALLOCATION TESTS */
-
-    #[rstest]
-    fn test_page_mem_alloc_heap(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        // Get initial heap top and heap number
         let initial_heap_top = page.page_header_get_field(PAGE_HEAP_TOP);
         let initial_heap_no = page.page_dir_get_n_heap();
 
-        // Allocate a small amount of memory
         let need = 100;
-        let offset = page.page_mem_alloc_heap(need);
-
-        // Verify allocation was successful
-        assert!(offset.is_some());
-        let offset = offset.unwrap();
-
-        // Verify the offset is the initial heap top
+        let offset = page.page_mem_alloc_heap(need).expect("room on page");
         assert_eq!(offset, initial_heap_top);
-
-        // Verify heap top has increased by the allocated amount
         assert_eq!(
             page.page_header_get_field(PAGE_HEAP_TOP),
             initial_heap_top + need
         );
-
-        // Verify heap number has increased by 1
         assert_eq!(page.page_dir_get_n_heap(), initial_heap_no + 1);
 
-        // Try to allocate more memory than available
-        let large_need = UNIV_PAGE_SIZE * 2; // Definitely too large
-        let result = page.page_mem_alloc_heap(large_need);
-
-        // Verify allocation failed
-        assert!(result.is_none());
+        // More than the page can hold.
+        assert!(page.page_mem_alloc_heap(UNIV_PAGE_SIZE * 2).is_none());
     }
-
-    /* END PAGE MEMORY ALLOCATION TESTS */
-
-    /* START PAGE DIRECTORY SPLIT SLOT TESTS */
 
     #[test]
     fn test_page_dir_split_slot() {
-        // Create a page with 9 records (PAGE_DIR_SLOT_MAX_N_OWNED + 1)
         let owning_page = create_records(
             9,
             vec![FieldType::String(Some("split slot test".to_string()))],
         );
-        let page = owning_page.page;
+        owning_page.with_page_mut(|page| {
+            let initial_slots = page.page_dir_get_n_slots();
 
-        // Check the initial number of slots
-        let initial_slots = page.page_dir_get_n_slots();
-
-        // Find a slot with records
-        let mut slot_to_split = 0;
-        for slot in 1..initial_slots {
-            if page.page_dir_get_n_owned(slot) > 0 {
-                slot_to_split = slot;
-                break;
+            let mut slot_to_split = 0;
+            for slot in 1..initial_slots {
+                if page.page_dir_get_n_owned(slot)? > 0 {
+                    slot_to_split = slot;
+                    break;
+                }
             }
-        }
 
-        // Set the number of records owned by the slot to PAGE_DIR_SLOT_MAX_N_OWNED + 1
-        page.page_dir_set_n_owned(
-            slot_to_split,
-            PAGE_DIR_SLOT_MAX_N_OWNED + 1,
-        );
+            page.page_dir_set_n_owned(
+                slot_to_split,
+                PAGE_DIR_SLOT_MAX_N_OWNED + 1,
+            )?;
+            page.page_dir_split_slot(slot_to_split)?;
 
-        // Split the slot
-        page.page_dir_split_slot(slot_to_split);
-
-        // Verify the number of slots has increased by 1
-        assert_eq!(page.page_dir_get_n_slots(), initial_slots + 1);
-
-        // Verify the records are distributed between the two slots
-        let n_owned_new_slot = page.page_dir_get_n_owned(slot_to_split);
-        let n_owned_old_slot = page.page_dir_get_n_owned(slot_to_split + 1);
-
-        // Each slot should have approximately half the records
-        assert!(n_owned_new_slot > 0);
-        assert!(n_owned_old_slot > 0);
+            assert_eq!(page.page_dir_get_n_slots(), initial_slots + 1);
+            assert!(page.page_dir_get_n_owned(slot_to_split)? > 0);
+            assert!(page.page_dir_get_n_owned(slot_to_split + 1)? > 0);
+            Ok(())
+        });
     }
-
-    /* END PAGE DIRECTORY SPLIT SLOT TESTS */
-
-    /* START PAGE DIRECTORY SET N OWNED TESTS */
 
     #[rstest]
-    fn test_page_dir_set_n_owned(page_fixture: PageFixture) {
-        let page = &page_fixture.page;
-
-        // Get initial number of slots
-        let n_slots = page.page_dir_get_n_slots();
-
-        // Test setting n_owned for each slot
-        for slot in 0..n_slots {
-            let initial_n_owned = page.page_dir_get_n_owned(slot);
-            let new_n_owned = 5; // Arbitrary value
-
-            // Set new n_owned value
-            page.page_dir_set_n_owned(slot, new_n_owned);
-
-            // Verify the value was set correctly
-            assert_eq!(page.page_dir_get_n_owned(slot), new_n_owned);
-
-            // Restore original value
-            page.page_dir_set_n_owned(slot, initial_n_owned);
+    fn test_page_dir_set_n_owned(mut page_fixture: PageFixture) {
+        let mut page = page_fixture.page_mut();
+        for slot in 0..page.page_dir_get_n_slots() {
+            let initial_n_owned = page.page_dir_get_n_owned(slot).unwrap();
+            page.page_dir_set_n_owned(slot, 5).unwrap();
+            assert_eq!(page.page_dir_get_n_owned(slot).unwrap(), 5);
+            page.page_dir_set_n_owned(slot, initial_n_owned).unwrap();
         }
     }
-
-    /* END PAGE DIRECTORY SET N OWNED TESTS */
 }
