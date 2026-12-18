@@ -1,2690 +1,1506 @@
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, rc::Rc, sync::Arc};
+//! Tests of the lock system. A child module of `lock0lock`, so the
+//! queue-level rules are tested directly on `LockState` as well as
+//! through the public `LockSys` handle.
 
-    use pretty_assertions::assert_eq;
-    use rstest::{fixture, rstest};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+    },
+    time::Duration,
+};
 
+use pretty_assertions::assert_eq;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use super::*;
+use crate::{
+    innodb::innodb0types::{PageId, TrxId},
+    lock::{
+        lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+        lock0types::{
+            LOCK_GAP, LOCK_INSERT_INTENTION, LOCK_ORDINARY, LOCK_REC,
+            LOCK_REC_NOT_GAP, LOCK_TABLE, LOCK_WAIT, LockIndex, LockMode,
+            PageRef, TypeMode,
+        },
+    },
+};
+
+// -------------------------------------------------------------------
+// Fixtures.
+// -------------------------------------------------------------------
+
+struct TestTrx {
+    id: TrxId,
+    undo_no: AtomicU64,
+    iso: IsolationLevel,
+}
+
+impl LockTrx for TestTrx {
+    fn id(&self) -> TrxId {
+        self.id
+    }
+
+    fn undo_no(&self) -> u64 {
+        self.undo_no.load(AtomicOrdering::Relaxed)
+    }
+
+    fn isolation_level(&self) -> IsolationLevel {
+        self.iso
+    }
+}
+
+fn trx(id: u64) -> TrxHandle {
+    trx_with(id, 0, IsolationLevel::RepeatableRead)
+}
+
+fn trx_with(id: u64, undo_no: u64, iso: IsolationLevel) -> TrxHandle {
+    Arc::new(TestTrx { id: TrxId(id), undo_no: AtomicU64::new(undo_no), iso })
+}
+
+const TABLE: u64 = 1;
+const IDX: LockIndex = LockIndex { table_id: TABLE, index_id: 10 };
+const S: TypeMode = LockMode::S.bits();
+const X: TypeMode = LockMode::X.bits();
+const SUP: usize = PAGE_HEAP_NO_SUPREMUM;
+const INF: usize = PAGE_HEAP_NO_INFIMUM;
+
+fn page(no: u32) -> PageRef {
+    PageRef::new(PageId { space_id: 0, page_no: no }, 10)
+}
+
+fn p() -> PageRef {
+    page(3)
+}
+
+fn sys() -> LockSys {
+    LockSys::with_lock_wait_timeout(Some(Duration::from_secs(30)))
+}
+
+fn granted(r: Result<LockStatus, DbErr>) {
+    match r {
+        Ok(LockStatus::Granted) => {}
+        Ok(LockStatus::Waiting(_)) => panic!("expected granted, got wait"),
+        Err(e) => panic!("expected granted, got {e:?}"),
+    }
+}
+
+fn waiting(r: Result<LockStatus, DbErr>) -> LockWait {
+    match r {
+        Ok(LockStatus::Waiting(w)) => w,
+        Ok(LockStatus::Granted) => panic!("expected wait, got granted"),
+        Err(e) => panic!("expected wait, got {e:?}"),
+    }
+}
+
+fn rec(
+    sys: &LockSys,
+    t: &TrxHandle,
+    mode: TypeMode,
+    heap_no: usize,
+) -> Result<LockStatus, DbErr> {
+    sys.rec_lock(false, mode, p(), heap_no, IDX, t)
+}
+
+fn ix(sys: &LockSys, t: &TrxHandle) {
+    granted(sys.lock_table(0, t, TABLE, LockMode::IX));
+}
+
+fn valid(sys: &LockSys) {
+    sys.validate().unwrap_or_else(|e| panic!("invalid lock table: {e}"));
+}
+
+/// A standalone record lock struct for rule tests.
+fn rlock(trx_id: u64, type_mode: TypeMode, heap_no: usize) -> Lock {
+    let mut bits = FixedBitSet::with_capacity(80);
+    bits.insert(heap_no);
+    Lock {
+        id: LockId(0),
+        trx_id: TrxId(trx_id),
+        type_mode: type_mode | LOCK_REC,
+        kind: LockKind::Rec { page_id: p().page_id, index: IDX, bits },
+    }
+}
+
+fn tlock(trx_id: u64, mode: LockMode) -> Lock {
+    Lock {
+        id: LockId(0),
+        trx_id: TrxId(trx_id),
+        type_mode: mode.bits() | LOCK_TABLE,
+        kind: LockKind::Table { table_id: TABLE },
+    }
+}
+
+// -------------------------------------------------------------------
+// Mode matrices.
+// -------------------------------------------------------------------
+
+#[test]
+fn compatibility_matrix_matches_reference() {
+    use LockMode::*;
+    let modes = [IS, IX, S, X, AutoInc];
+    // IS IX S X AI, rows as in the lock0lock.c comment.
+    let expected = [
+        [true, true, true, false, true],
+        [true, true, false, false, true],
+        [true, false, true, false, false],
+        [false, false, false, false, false],
+        [true, true, false, false, false],
+    ];
+    for (i, a) in modes.iter().enumerate() {
+        for (j, b) in modes.iter().enumerate() {
+            assert_eq!(a.compatible(*b), expected[i][j], "{a} vs {b}");
+            assert_eq!(a.compatible(*b), b.compatible(*a), "symmetric");
+        }
+    }
+}
+
+#[test]
+fn strength_matrix_matches_reference() {
+    use LockMode::*;
+    let modes = [IS, IX, S, X, AutoInc];
+    let expected = [
+        [true, false, false, false, false],
+        [true, true, false, false, false],
+        [true, false, true, false, false],
+        [true, true, true, true, true],
+        [false, false, false, false, true],
+    ];
+    for (i, a) in modes.iter().enumerate() {
+        for (j, b) in modes.iter().enumerate() {
+            assert_eq!(a.stronger_or_eq(*b), expected[i][j], "{a} >= {b}");
+        }
+    }
+}
+
+#[test]
+fn type_mode_bits_match_reference() {
+    assert_eq!(
+        (LOCK_TABLE, LOCK_REC, LOCK_WAIT, LOCK_ORDINARY),
+        (16, 32, 256, 0)
+    );
+    assert_eq!(
+        (LOCK_GAP, LOCK_REC_NOT_GAP, LOCK_INSERT_INTENTION),
+        (512, 1024, 2048)
+    );
+    for m in [LockMode::IS, LockMode::IX, LockMode::S, LockMode::X] {
+        assert_eq!(LockMode::from_type_mode(m.bits() | LOCK_WAIT), m);
+    }
+    assert_eq!(LockMode::AutoInc.bits(), 4);
+}
+
+// -------------------------------------------------------------------
+// lock_rec_has_to_wait / lock_has_to_wait rules.
+// -------------------------------------------------------------------
+
+#[test]
+fn rec_wait_rule_same_trx_never_waits() {
+    assert!(!rec_has_to_wait(TrxId(1), X, &rlock(1, X, 5), false));
+}
+
+#[test]
+fn rec_wait_rule_compatible_modes_never_wait() {
+    assert!(!rec_has_to_wait(TrxId(1), S, &rlock(2, S, 5), false));
+}
+
+#[test]
+fn rec_wait_rule_incompatible_ordinary_waits() {
+    assert!(rec_has_to_wait(TrxId(1), X, &rlock(2, S, 5), false));
+    assert!(rec_has_to_wait(TrxId(1), S, &rlock(2, X, 5), false));
+    assert!(rec_has_to_wait(
+        TrxId(1),
+        X | LOCK_REC_NOT_GAP,
+        &rlock(2, X | LOCK_REC_NOT_GAP, 5),
+        false
+    ));
+}
+
+#[test]
+fn rec_wait_rule_gap_request_never_waits() {
+    // Gap locks without insert intention do not wait for anything.
+    assert!(!rec_has_to_wait(TrxId(1), X | LOCK_GAP, &rlock(2, X, 5), false));
+    // Nor does any non-insert-intention request on the supremum.
+    assert!(!rec_has_to_wait(TrxId(1), X, &rlock(2, X, SUP), true));
+}
+
+#[test]
+fn rec_wait_rule_record_request_ignores_gap_locks() {
+    assert!(!rec_has_to_wait(TrxId(1), X, &rlock(2, X | LOCK_GAP, 5), false));
+    assert!(!rec_has_to_wait(
+        TrxId(1),
+        X | LOCK_REC_NOT_GAP,
+        &rlock(2, S | LOCK_GAP, 5),
+        false
+    ));
+}
+
+#[test]
+fn rec_wait_rule_insert_intention_waits_for_gap_and_next_key() {
+    let ii = X | LOCK_GAP | LOCK_INSERT_INTENTION;
+    assert!(rec_has_to_wait(TrxId(1), ii, &rlock(2, S | LOCK_GAP, 5), false));
+    assert!(rec_has_to_wait(TrxId(1), ii, &rlock(2, S, 5), false));
+    assert!(rec_has_to_wait(TrxId(1), ii, &rlock(2, X, SUP), true));
+    // ... but not for a record-only lock.
+    assert!(!rec_has_to_wait(
+        TrxId(1),
+        ii,
+        &rlock(2, X | LOCK_REC_NOT_GAP, 5),
+        false
+    ));
+}
+
+#[test]
+fn rec_wait_rule_nobody_waits_for_insert_intention() {
+    let ii = X | LOCK_GAP | LOCK_INSERT_INTENTION;
+    assert!(!rec_has_to_wait(TrxId(1), ii, &rlock(2, ii, 5), false));
+    assert!(!rec_has_to_wait(TrxId(1), S, &rlock(2, ii, 5), false));
+}
+
+#[test]
+fn has_to_wait_table_locks() {
+    assert!(has_to_wait(&tlock(1, LockMode::S), &tlock(2, LockMode::IX)));
+    assert!(!has_to_wait(&tlock(1, LockMode::IS), &tlock(2, LockMode::IX)));
+    assert!(!has_to_wait(&tlock(1, LockMode::X), &tlock(1, LockMode::S)));
+    assert!(has_to_wait(
+        &tlock(1, LockMode::AutoInc),
+        &tlock(2, LockMode::AutoInc)
+    ));
+}
+
+#[test]
+fn has_to_wait_record_uses_supremum_bit_of_waiting_lock() {
+    // A waiting X on the supremum is a gap request: it waits for nothing
+    // (unless insert intention).
+    assert!(!has_to_wait(&rlock(1, X, SUP), &rlock(2, X, SUP)));
+    let ii = X | LOCK_GAP | LOCK_INSERT_INTENTION;
+    assert!(has_to_wait(&rlock(1, ii, SUP), &rlock(2, S, SUP)));
+}
+
+// -------------------------------------------------------------------
+// Lock creation, fast and slow path.
+// -------------------------------------------------------------------
+
+/// Regression: the old rec_create_low asserted that a supremum lock HAS
+/// LOCK_REC_NOT_GAP (inverted); every supremum request panicked in debug.
+#[test]
+fn supremum_lock_drops_gap_and_not_gap_flags() {
+    let sys = sys();
+    let t = trx(1);
+    granted(rec(&sys, &t, X | LOCK_REC_NOT_GAP, SUP));
+    granted(rec(&sys, &trx(2), S | LOCK_GAP, SUP));
+    for l in sys.rec_locks(p().page_id) {
+        assert_eq!(l.flags(), 0, "{l:?}");
+    }
+    valid(&sys);
+}
+
+#[test]
+fn bitmap_is_sized_from_n_heap_plus_margin() {
+    let mut st = LockState::default();
+    let t = trx(1);
+    st.ensure_trx(&t);
+    let id = st.rec_create(X, PageRef::new(p().page_id, 10), 2, IDX, t.id());
+    // 1 + (10 + 64) / 8 = 10 bytes.
+    assert_eq!(st.lock(id).n_bits(), 80);
+}
+
+#[test]
+fn fast_path_reuses_the_single_lock_on_the_page() {
+    let sys = sys();
+    let t = trx(1);
+    for heap_no in 2..6 {
+        granted(rec(&sys, &t, X, heap_no));
+    }
+    let locks = sys.rec_locks(p().page_id);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].heap_nos, vec![2, 3, 4, 5]);
+}
+
+#[test]
+fn impl_request_creates_no_lock_without_conflict() {
+    let sys = sys();
+    granted(sys.rec_lock(true, X | LOCK_REC_NOT_GAP, p(), 4, IDX, &trx(1)));
+    assert_eq!(sys.n_locks(), 0);
+}
+
+#[test]
+fn slow_path_stronger_lock_already_held() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &b, S, 7));
+    granted(rec(&sys, &a, X, 4));
+    let before = sys.n_locks();
+    // X ordinary covers S, S|REC_NOT_GAP and S|GAP.
+    granted(rec(&sys, &a, S, 4));
+    granted(rec(&sys, &a, S | LOCK_REC_NOT_GAP, 4));
+    granted(rec(&sys, &a, X | LOCK_GAP, 4));
+    assert_eq!(sys.n_locks(), before);
+}
+
+#[test]
+fn slow_path_reuses_similar_lock_of_same_trx() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &b, S, 2));
+    granted(rec(&sys, &a, S, 3));
+    granted(rec(&sys, &a, S, 4));
+    assert_eq!(sys.trx_locks(a.id()).len(), 1);
+    assert_eq!(sys.trx_locks(a.id())[0].heap_nos, vec![3, 4]);
+}
+
+#[test]
+fn shared_locks_are_compatible() {
+    let sys = sys();
+    granted(rec(&sys, &trx(1), S, 4));
+    granted(rec(&sys, &trx(2), S, 4));
+    valid(&sys);
+}
+
+#[test]
+fn exclusive_conflict_enqueues_a_waiting_request() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    let _w = waiting(rec(&sys, &b, X, 4));
+    let wl = sys.wait_lock(b.id()).unwrap();
+    assert!(wl.is_waiting());
+    assert_eq!(wl.heap_nos, vec![4]);
+    assert!(sys.is_waiting(b.id()));
+    valid(&sys);
+}
+
+#[test]
+fn gap_locks_never_conflict() {
+    let sys = sys();
+    granted(rec(&sys, &trx(1), X | LOCK_GAP, 4));
+    granted(rec(&sys, &trx(2), X | LOCK_GAP, 4));
+    granted(rec(&sys, &trx(3), S | LOCK_GAP, 4));
+    valid(&sys);
+}
+
+#[test]
+fn gap_request_does_not_wait_for_record_only_lock() {
+    let sys = sys();
+    granted(rec(&sys, &trx(1), X | LOCK_REC_NOT_GAP, 4));
+    granted(rec(&sys, &trx(2), X | LOCK_GAP, 4));
+    // A next-key request does wait.
+    let _w = waiting(rec(&sys, &trx(3), S, 4));
+    valid(&sys);
+}
+
+#[test]
+fn waiting_request_blocks_later_requests() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, S, 4));
+    let _wb = waiting(rec(&sys, &b, X, 4));
+    // S is compatible with A's S but not with B's waiting X.
+    let _wc = waiting(rec(&sys, &c, S, 4));
+    valid(&sys);
+}
+
+// -------------------------------------------------------------------
+// Insert intention.
+// -------------------------------------------------------------------
+
+#[test]
+fn insert_check_without_locks_needs_nothing() {
+    let sys = sys();
+    let t = trx(1);
+    ix(&sys, &t);
+    let c = sys.rec_insert_check_and_lock(0, &t, p(), 4, IDX).unwrap();
+    assert!(c.status.is_granted());
+    assert!(!c.inherit);
+    assert_eq!(sys.rec_locks(p().page_id).len(), 0);
+}
+
+#[test]
+fn insert_check_own_locks_do_not_block() {
+    let sys = sys();
+    let t = trx(1);
+    ix(&sys, &t);
+    granted(rec(&sys, &t, X, 4));
+    let c = sys.rec_insert_check_and_lock(0, &t, p(), 4, IDX).unwrap();
+    assert!(c.status.is_granted());
+    assert!(c.inherit);
+}
+
+#[test]
+fn insert_waits_for_next_key_lock_and_not_for_other_inserts() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    for t in [&a, &b, &c] {
+        ix(&sys, t);
+    }
+    granted(rec(&sys, &a, S, 4));
+    let cb = sys.rec_insert_check_and_lock(0, &b, p(), 4, IDX).unwrap();
+    let LockStatus::Waiting(wb) = cb.status else { panic!("b must wait") };
+    let wl = sys.wait_lock(b.id()).unwrap();
+    assert!(wl.is_gap() && wl.is_insert_intention());
+    // C's insert waits for A's S but not for B's insert intention.
+    let cc = sys.rec_insert_check_and_lock(0, &c, p(), 4, IDX).unwrap();
+    let LockStatus::Waiting(wc) = cc.status else { panic!("c must wait") };
+    valid(&sys);
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()) && !sys.is_waiting(c.id()));
+    valid(&sys);
+    drop((wb, wc));
+    // Granted insert intention locks do not block a reader.
+    granted(rec(&sys, &a, S | LOCK_REC_NOT_GAP, 4));
+}
+
+#[test]
+fn insert_does_not_wait_for_record_only_lock() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    ix(&sys, &a);
+    ix(&sys, &b);
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let c = sys.rec_insert_check_and_lock(0, &b, p(), 4, IDX).unwrap();
+    assert!(c.status.is_granted());
+}
+
+#[test]
+fn no_locking_flag_skips_everything() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    ix(&sys, &a);
+    granted(rec(&sys, &a, X, 4));
+    let c = sys
+        .rec_insert_check_and_lock(BTR_NO_LOCKING_FLAG, &b, p(), 4, IDX)
+        .unwrap();
+    assert!(c.status.is_granted());
+    granted(sys.lock_table(BTR_NO_LOCKING_FLAG, &b, TABLE, LockMode::X));
+    assert!(sys.trx_locks(b.id()).is_empty());
+}
+
+// -------------------------------------------------------------------
+// Implicit locks, read/modify checks.
+// -------------------------------------------------------------------
+
+#[test]
+fn clust_modify_converts_implicit_lock_and_waits() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    ix(&sys, &a);
+    ix(&sys, &b);
+    // A inserted heap 5 (implicit lock); B wants to modify it.
+    let _w = waiting(sys.clust_rec_modify_check_and_lock(
+        0,
+        &b,
+        p(),
+        5,
+        IDX,
+        Some(&a),
+    ));
+    let on = sys.rec_locks_on(p().page_id, 5);
+    assert_eq!(on[0].trx_id, a.id());
+    assert!(on[0].is_rec_not_gap() && on[0].mode() == LockMode::X);
+    assert!(on[1].is_waiting() && on[1].trx_id == b.id());
+    valid(&sys);
+}
+
+#[test]
+fn modify_of_own_implicit_lock_creates_nothing() {
+    let sys = sys();
+    let a = trx(1);
+    ix(&sys, &a);
+    granted(sys.clust_rec_modify_check_and_lock(0, &a, p(), 5, IDX, None));
+    granted(sys.sec_rec_modify_check_and_lock(0, &a, p(), 5, IDX));
+    assert_eq!(sys.rec_locks(p().page_id).len(), 0);
+}
+
+#[test]
+fn locking_read_on_supremum_skips_implicit_conversion() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &b, TABLE, LockMode::IS));
+    granted(sys.clust_rec_read_check_and_lock(
+        0,
+        &b,
+        p(),
+        SUP,
+        IDX,
+        LockMode::S,
+        LOCK_ORDINARY,
+        Some(&a),
+    ));
+    let on = sys.rec_locks_on(p().page_id, SUP);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].trx_id, b.id());
+    granted(sys.sec_rec_read_check_and_lock(
+        0,
+        &b,
+        p(),
+        6,
+        IDX,
+        LockMode::S,
+        LOCK_REC_NOT_GAP,
+        None,
+    ));
+}
+
+#[test]
+fn rec_unlock_releases_bit_and_grants_waiter() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let w = waiting(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 4));
+    assert!(!sys.rec_unlock(a.id(), p().page_id, 4, LockMode::S));
+    assert!(sys.rec_unlock(a.id(), p().page_id, 4, LockMode::X));
+    assert!(!sys.is_waiting(b.id()));
+    drop(w);
+    valid(&sys);
+}
+
+// -------------------------------------------------------------------
+// Table locks.
+// -------------------------------------------------------------------
+
+#[test]
+fn table_intention_locks_are_compatible() {
+    let sys = sys();
+    granted(sys.lock_table(0, &trx(1), TABLE, LockMode::IS));
+    granted(sys.lock_table(0, &trx(2), TABLE, LockMode::IX));
+    granted(sys.lock_table(0, &trx(3), TABLE, LockMode::AutoInc));
+    let _w = waiting(sys.lock_table(0, &trx(4), TABLE, LockMode::S));
+    let _w2 = waiting(sys.lock_table(0, &trx(5), TABLE, LockMode::AutoInc));
+    valid(&sys);
+}
+
+#[test]
+fn table_has_stronger_lock() {
+    let sys = sys();
+    let a = trx(1);
+    assert!(!sys.table_has(a.id(), TABLE, LockMode::IS));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::X));
+    for m in [LockMode::IS, LockMode::IX, LockMode::S, LockMode::X] {
+        assert!(sys.table_has(a.id(), TABLE, m));
+        granted(sys.lock_table(0, &a, TABLE, m));
+    }
+    assert_eq!(sys.table_locks(TABLE).len(), 1);
+    assert!(!sys.table_has(trx(2).id(), TABLE, LockMode::IS));
+}
+
+#[test]
+fn table_weaker_lock_does_not_cover_stronger() {
+    let sys = sys();
+    let a = trx(1);
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IS));
+    assert!(!sys.table_has(a.id(), TABLE, LockMode::IX));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IX));
+    assert_eq!(sys.table_locks(TABLE).len(), 2);
+}
+
+#[test]
+fn table_waiters_are_granted_in_order() {
+    let sys = sys();
+    let (a, b, c, d) = (trx(1), trx(2), trx(3), trx(4));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::X));
+    let wb = waiting(sys.lock_table(0, &b, TABLE, LockMode::S));
+    let wc = waiting(sys.lock_table(0, &c, TABLE, LockMode::IS));
+    let wd = waiting(sys.lock_table(0, &d, TABLE, LockMode::IX));
+    sys.release(a.id());
+    // B (S) and C (IS) are granted; D (IX) still waits for B's S.
+    assert!(!sys.is_waiting(b.id()));
+    assert!(!sys.is_waiting(c.id()));
+    assert!(sys.is_waiting(d.id()));
+    valid(&sys);
+    sys.release(b.id());
+    assert!(!sys.is_waiting(d.id()));
+    valid(&sys);
+    drop((wb, wc, wd));
+}
+
+#[test]
+fn table_exclusive_check() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    assert!(!sys.is_table_exclusive(TABLE, a.id()));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IX));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::AutoInc));
+    assert!(sys.is_table_exclusive(TABLE, a.id()));
+    granted(sys.lock_table(0, &b, TABLE, LockMode::IS));
+    assert!(!sys.is_table_exclusive(TABLE, a.id()));
+}
+
+#[test]
+fn remove_all_on_table_keeps_sx_unless_asked() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::S));
+    granted(sys.lock_table(0, &b, TABLE, LockMode::IS));
+    granted(rec(&sys, &b, S, 4));
+    granted(sys.lock_table(0, &b, 2, LockMode::IX));
+    sys.remove_all_on_table(TABLE, false);
+    let left: Vec<_> = sys.table_locks(TABLE);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].trx_id, a.id());
+    assert!(sys.rec_locks(p().page_id).is_empty());
+    assert_eq!(sys.table_locks(2).len(), 1);
+    sys.remove_all_on_table(TABLE, true);
+    assert!(sys.table_locks(TABLE).is_empty());
+    valid(&sys);
+}
+
+// -------------------------------------------------------------------
+// Release and grant.
+// -------------------------------------------------------------------
+
+#[test]
+fn release_grants_record_waiters_fifo() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 4));
+    let wb = waiting(rec(&sys, &b, X, 4));
+    let wc = waiting(rec(&sys, &c, X, 4));
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()));
+    assert!(sys.is_waiting(c.id()));
+    valid(&sys);
+    sys.release(b.id());
+    assert!(!sys.is_waiting(c.id()));
+    valid(&sys);
+    sys.release(c.id());
+    assert_eq!(sys.n_locks(), 0);
+    assert_eq!(sys.n_trxs(), 0);
+    drop((wb, wc));
+}
+
+#[test]
+fn release_grants_all_compatible_waiters() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 4));
+    let wb = waiting(rec(&sys, &b, S, 4));
+    let wc = waiting(rec(&sys, &c, S, 4));
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()) && !sys.is_waiting(c.id()));
+    valid(&sys);
+    drop((wb, wc));
+}
+
+/// Regression: rec_dequeue_from_page removed the first lock on the page
+/// (its `find` compared the page id with itself) instead of the lock
+/// being released, and never granted waiters.
+#[test]
+fn release_removes_exactly_the_trx_locks_and_grants() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 3));
+    granted(rec(&sys, &b, X, 4));
+    let wc = waiting(rec(&sys, &c, X, 4));
+    sys.release(b.id());
+    let on3 = sys.rec_locks_on(p().page_id, 3);
+    assert_eq!(on3.len(), 1);
+    assert_eq!(on3[0].trx_id, a.id());
+    let on4 = sys.rec_locks_on(p().page_id, 4);
+    assert_eq!(on4.len(), 1);
+    assert_eq!(on4[0].trx_id, c.id());
+    assert!(!on4[0].is_waiting());
+    valid(&sys);
+    drop(wc);
+}
+
+/// Regression: txn_locks kept a trx's old wait edge after the grant, so
+/// a later request formed a false cycle.
+#[test]
+fn granted_wait_leaves_no_stale_wait_for_edge() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &b, X, 4));
+    let wa = waiting(rec(&sys, &a, X, 4));
+    // B gives up its lock on 4 (unlock), A is granted.
+    assert!(sys.rec_unlock(b.id(), p().page_id, 4, LockMode::X));
+    assert!(sys.wait_lock(a.id()).is_none());
+    drop(wa);
+    // B waits for A: no deadlock.
+    let _wb = waiting(rec(&sys, &b, X, 4));
+    valid(&sys);
+}
+
+#[test]
+fn cancel_wait_removes_request_and_grants_behind() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, S, 4));
+    let wb = waiting(rec(&sys, &b, X, 4));
+    let wc = waiting(rec(&sys, &c, S, 4));
+    sys.cancel_wait(b.id());
+    assert!(sys.trx_locks(b.id()).is_empty());
+    assert!(!sys.is_waiting(c.id()));
+    valid(&sys);
+    drop((wb, wc));
+}
+
+#[test]
+fn dropping_an_unawaited_lock_wait_cancels_it() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    let w = waiting(rec(&sys, &b, X, 4));
+    assert_eq!(sys.n_locks(), 2);
+    drop(w);
+    assert_eq!(sys.n_locks(), 1);
+    assert!(!sys.is_waiting(b.id()));
+    valid(&sys);
+}
+
+#[test]
+fn stale_lock_wait_does_not_cancel_a_newer_wait() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    granted(rec(&sys, &a, X, 5));
+    let old = waiting(rec(&sys, &b, X, 4));
+    assert!(sys.rec_unlock(a.id(), p().page_id, 4, LockMode::X));
+    let _new = waiting(rec(&sys, &b, X, 5));
+    drop(old);
+    assert!(sys.is_waiting(b.id()));
+}
+
+// -------------------------------------------------------------------
+// Deadlocks.
+// -------------------------------------------------------------------
+
+#[test]
+fn two_trx_record_deadlock_rolls_back_requester() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 3));
+    granted(rec(&sys, &b, X, 4));
+    let wa = waiting(rec(&sys, &a, X, 4));
+    // Equal weights: the requester (start) is the victim.
+    assert_eq!(rec(&sys, &b, X, 3).err(), Some(DbErr::Deadlock));
+    // B's request was removed, its granted lock kept (old rec_discard
+    // removed all of the trx's locks on the page).
+    let bl = sys.trx_locks(b.id());
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].heap_nos, vec![4]);
+    assert!(sys.is_waiting(a.id()));
+    valid(&sys);
+    sys.release(b.id());
+    assert!(!sys.is_waiting(a.id()));
+    drop(wa);
+}
+
+#[tokio::test]
+async fn lighter_waiting_trx_is_chosen_as_victim() {
+    let sys = sys();
+    let a = trx(1);
+    let b = trx_with(2, 100, IsolationLevel::RepeatableRead);
+    granted(rec(&sys, &a, X, 3));
+    granted(rec(&sys, &b, X, 4));
+    let wa = waiting(rec(&sys, &a, X, 4));
+    // B is heavier: A (waiting) becomes the victim, B waits.
+    let wb = waiting(rec(&sys, &b, X, 3));
+    assert_eq!(wa.wait().await, Err(DbErr::Deadlock));
+    assert!(sys.wait_lock(a.id()).is_none());
+    valid(&sys);
+    sys.release(a.id());
+    assert_eq!(wb.wait().await, Ok(()));
+    valid(&sys);
+}
+
+#[test]
+fn table_deadlock_is_detected() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &a, 1, LockMode::S));
+    granted(sys.lock_table(0, &b, 2, LockMode::S));
+    let _wa = waiting(sys.lock_table(0, &a, 2, LockMode::X));
+    assert_eq!(
+        sys.lock_table(0, &b, 1, LockMode::X).err(),
+        Some(DbErr::Deadlock)
+    );
+    assert!(sys.table_locks(1).len() == 1);
+    valid(&sys);
+}
+
+/// Regression: the old search went in the wrong direction and compared
+/// a table wait_lock with itself.
+#[test]
+fn deadlock_three_trx_cycle_mixed_table_and_record() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(sys.lock_table(0, &a, 7, LockMode::X));
+    granted(rec(&sys, &b, X, 4));
+    granted(rec(&sys, &c, X, 5));
+    let _wb = waiting(sys.lock_table(0, &b, 7, LockMode::IS)); // B -> A
+    let _wc = waiting(rec(&sys, &c, X, 4)); // C -> B
+    assert_eq!(rec(&sys, &a, X, 5).err(), Some(DbErr::Deadlock)); // A -> C
+    valid(&sys);
+}
+
+#[test]
+fn no_deadlock_for_plain_waits_chain() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 3));
+    let _wb = waiting(rec(&sys, &b, X, 3));
+    let _wc = waiting(rec(&sys, &c, X, 3));
+    valid(&sys);
+}
+
+#[test]
+fn too_deep_search_rolls_back_requester() {
+    let sys = sys();
+    let pg = PageRef::new(p().page_id, 400);
+    let trxs: Vec<TrxHandle> = (0..260).map(|i| trx(i + 1)).collect();
+    granted(sys.rec_lock(false, X, pg, 2, IDX, &trxs[0]));
+    let mut waits = vec![];
+    let mut failed_at = None;
+    for (k, t) in trxs.iter().enumerate().skip(1) {
+        granted(sys.rec_lock(false, X, pg, k + 2, IDX, t));
+        match sys.rec_lock(false, X, pg, k + 1, IDX, t) {
+            Ok(LockStatus::Waiting(w)) => waits.push(w),
+            Err(DbErr::Deadlock) => {
+                failed_at = Some(k);
+                break;
+            }
+            Ok(LockStatus::Granted) => panic!("must not be granted"),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    // The chain T_k -> ... -> T_0 hits depth > 200 at k = 202.
+    assert_eq!(failed_at, Some(LOCK_MAX_DEPTH_IN_DEADLOCK_CHECK + 2));
+    valid(&sys);
+}
+
+#[test]
+fn weight_counts_undo_and_locks() {
+    let sys = sys();
+    let a = trx_with(1, 5, IsolationLevel::RepeatableRead);
+    let b = trx(2);
+    granted(rec(&sys, &a, S, 3));
+    for h in 4..9 {
+        granted(rec(&sys, &b, X | LOCK_REC_NOT_GAP, h));
+        granted(rec(&sys, &b, S | LOCK_GAP, h));
+    }
+    let st = sys.shared.state.lock();
+    // a: 5 + 1 lock; b: 0 + 2 locks.
+    assert_eq!(st.trx_weight_cmp(a.id(), b.id()), CmpOrdering::Greater);
+}
+
+// -------------------------------------------------------------------
+// Async waits.
+// -------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_is_woken_by_release() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 4));
+    let w = waiting(rec(&sys, &b, X, 4));
+    let task = tokio::spawn(w.wait());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!task.is_finished());
+    sys.release(a.id());
+    assert_eq!(task.await.unwrap(), Ok(()));
+    let on = sys.rec_locks_on(p().page_id, 4);
+    assert_eq!(on.len(), 1);
+    assert!(!on[0].is_waiting() && on[0].trx_id == b.id());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lock_wait_timeout_cancels_request() {
+    let sys =
+        LockSys::with_lock_wait_timeout(Some(Duration::from_millis(100)));
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, S, 4));
+    let wb = waiting(rec(&sys, &b, X, 4));
+    let wc = waiting(rec(&sys, &c, S, 4));
+    let started = std::time::Instant::now();
+    assert_eq!(wb.wait().await, Err(DbErr::LockWaitTimeout));
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(sys.trx_locks(b.id()).is_empty());
+    // C was queued behind B's X only, so it is granted now.
+    assert_eq!(wc.wait().await, Ok(()));
+    valid(&sys);
+}
+
+#[tokio::test]
+async fn timeout_configuration() {
+    let sys = LockSys::new();
+    assert_eq!(
+        sys.lock_wait_timeout(),
+        Some(Duration::from_secs(DEFAULT_LOCK_WAIT_TIMEOUT_SECS))
+    );
+    sys.set_lock_wait_timeout_secs(LOCK_WAIT_TIMEOUT_INFINITE_SECS);
+    assert_eq!(sys.lock_wait_timeout(), None);
+    sys.set_lock_wait_timeout_secs(3);
+    assert_eq!(sys.lock_wait_timeout(), Some(Duration::from_secs(3)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_wait_future_removes_request() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, S, 4));
+    let wb = waiting(rec(&sys, &b, X, 4));
+    let wc = waiting(rec(&sys, &c, S, 4));
+    // The caller gives up after 50 ms: the future is dropped mid-wait.
+    let r = tokio::time::timeout(Duration::from_millis(50), wb.wait()).await;
+    assert!(r.is_err());
+    assert!(sys.trx_locks(b.id()).is_empty());
+    assert!(!sys.is_waiting(b.id()));
+    assert_eq!(wc.wait().await, Ok(()));
+    valid(&sys);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cross_locking_one_deadlock_victim() {
+    for round in 0..20u64 {
+        let sys = sys();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = vec![];
+        for (i, (first, second)) in
+            [(3usize, 4usize), (4, 3)].into_iter().enumerate()
+        {
+            let sys = sys.clone();
+            let barrier = barrier.clone();
+            let t = trx(round * 10 + i as u64 + 1);
+            tasks.push(tokio::spawn(async move {
+                sys.rec_lock_wait(X, p(), first, IDX, &t).await.unwrap();
+                barrier.wait().await;
+                let r = sys.rec_lock_wait(X, p(), second, IDX, &t).await;
+                sys.release(t.id());
+                r
+            }));
+        }
+        let mut results = vec![];
+        for t in tasks {
+            results.push(t.await.unwrap());
+        }
+        let deadlocks =
+            results.iter().filter(|r| **r == Err(DbErr::Deadlock)).count();
+        assert_eq!(deadlocks, 1, "{results:?}");
+        assert!(results.contains(&Ok(())));
+        assert_eq!(sys.n_locks(), 0);
+        assert_eq!(sys.n_trxs(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn exclusive_record_lock_serializes_updates() {
+    let sys = sys();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let ids = Arc::new(AtomicU64::new(1));
+    let deadlocks = Arc::new(AtomicUsize::new(0));
+    let mut tasks = vec![];
+    for _ in 0..8 {
+        let (sys, counter, ids, deadlocks) =
+            (sys.clone(), counter.clone(), ids.clone(), deadlocks.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut done = 0;
+            while done < 40 {
+                let t = trx(ids.fetch_add(1, AtomicOrdering::Relaxed));
+                let r: Result<(), DbErr> = async {
+                    sys.lock_table_wait(&t, TABLE, LockMode::IX).await?;
+                    // Take two records in random order to provoke
+                    // deadlocks; the counter is guarded by heap 2.
+                    let order =
+                        if rand::random::<bool>() { [2, 3] } else { [3, 2] };
+                    for h in order {
+                        sys.rec_lock_wait(X, p(), h, IDX, &t).await?;
+                        tokio::task::yield_now().await;
+                    }
+                    let v = counter.load(AtomicOrdering::SeqCst);
+                    tokio::task::yield_now().await;
+                    counter.store(v + 1, AtomicOrdering::SeqCst);
+                    Ok(())
+                }
+                .await;
+                sys.release(t.id());
+                match r {
+                    Ok(()) => done += 1,
+                    Err(DbErr::Deadlock) => {
+                        deadlocks.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(counter.load(AtomicOrdering::SeqCst), 8 * 40);
+    assert_eq!(sys.n_locks(), 0);
+    valid(&sys);
+}
+
+#[test]
+fn lock_sys_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<LockSys>();
+    check::<LockWait>();
+    fn check_future<F: std::future::Future + Send>(_: F) {}
+    let sys = sys();
+    let t = trx(1);
+    check_future(sys.rec_lock_wait(X, p(), 2, IDX, &t));
+    check_future(sys.lock_table_wait(&t, TABLE, LockMode::IX));
+}
+
+// -------------------------------------------------------------------
+// Page maintenance.
+// -------------------------------------------------------------------
+
+#[test]
+fn update_delete_inherits_x_locks_as_gap_and_releases_waiters() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 4));
+    granted(rec(&sys, &c, S | LOCK_REC_NOT_GAP, 5));
+    let wb = waiting(rec(&sys, &b, X, 4));
+    sys.update_delete(p(), 4, 5);
+    // 4 has no locks; B's wait was cancelled (retry, not an error).
+    assert!(sys.rec_locks_on(p().page_id, 4).is_empty());
+    assert!(!sys.is_waiting(b.id()));
+    let on5 = sys.rec_locks_on(p().page_id, 5);
+    // A's X became a gap lock on 5; B's waiting X also became a
+    // granted gap lock (1.0.6 inherits waiting requests as granted).
+    let gap: Vec<_> = on5.iter().filter(|l| l.is_gap()).collect();
+    assert_eq!(gap.len(), 2);
+    assert!(gap.iter().all(|l| l.mode() == LockMode::X && !l.is_waiting()));
+    valid(&sys);
+    drop(wb);
+}
+
+#[test]
+fn update_delete_does_not_inherit_s_or_read_committed() {
+    // 1.0.6 inherits only X locks of non-READ COMMITTED transactions.
+    let sys = sys();
+    let a = trx(1);
+    let rc = trx_with(2, 0, IsolationLevel::ReadCommitted);
+    granted(rec(&sys, &a, S, 4));
+    granted(rec(&sys, &rc, X | LOCK_GAP, 4));
+    sys.update_delete(p(), 4, 5);
+    assert!(sys.rec_locks_on(p().page_id, 5).is_empty());
+}
+
+#[test]
+fn update_insert_inherits_gap_locks_from_successor() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, S, 5));
+    granted(rec(&sys, &b, S | LOCK_REC_NOT_GAP, 5));
+    granted(rec(&sys, &c, X, SUP));
+    sys.update_insert(p(), 6, 5);
+    let on6 = sys.rec_locks_on(p().page_id, 6);
+    assert_eq!(on6.len(), 1);
+    assert_eq!(on6[0].trx_id, a.id());
+    assert!(on6[0].is_gap() && on6[0].mode() == LockMode::S);
+    // Before the supremum, every lock is a gap lock.
+    sys.update_insert(p(), 7, SUP);
+    let on7 = sys.rec_locks_on(p().page_id, 7);
+    assert_eq!(on7.len(), 1);
+    assert_eq!(on7[0].trx_id, c.id());
+}
+
+#[test]
+fn store_and_restore_on_page_infimum() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let wb = waiting(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 4));
+    sys.rec_store_on_page_infimum(p(), 4);
+    assert!(sys.rec_locks_on(p().page_id, 4).is_empty());
+    assert_eq!(sys.rec_locks_on(p().page_id, INF).len(), 2);
+    // The record moves to page 9, heap 6.
+    sys.rec_restore_from_page_infimum(page(9), 6, p());
+    let on = sys.rec_locks_on(page(9).page_id, 6);
+    assert_eq!(on.len(), 2);
+    assert_eq!(on[0].trx_id, a.id());
+    assert!(on[1].is_waiting() && on[1].trx_id == b.id());
+    assert_eq!(sys.wait_lock(b.id()).unwrap().id, on[1].id);
+    valid(&sys);
+    // Releasing A grants B at the new place.
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()));
+    drop(wb);
+}
+
+#[test]
+fn split_right_moves_supremum_and_inherits_first_record() {
+    let sys = sys();
+    let (left, right) = (page(3), page(4));
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.rec_lock(false, X, left, SUP, IDX, &a));
+    granted(sys.rec_lock(false, X, right, 2, IDX, &b));
+    sys.update_split_right(right, left, 2);
+    let r = sys.rec_locks_on(right.page_id, SUP);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].trx_id, a.id());
+    let l = sys.rec_locks_on(left.page_id, SUP);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].trx_id, b.id());
+    valid(&sys);
+}
+
+#[test]
+fn split_left_inherits_first_record_of_right() {
+    let sys = sys();
+    let (left, right) = (page(3), page(4));
+    let a = trx(1);
+    granted(sys.rec_lock(false, X, right, 5, IDX, &a));
+    sys.update_split_left(right, left, 5);
+    assert_eq!(sys.rec_locks_on(left.page_id, SUP)[0].trx_id, a.id());
+}
+
+#[test]
+fn merge_left_and_right_discard_the_merged_page() {
+    let sys = sys();
+    let (left, right) = (page(3), page(4));
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.rec_lock(false, X, left, SUP, IDX, &a));
+    granted(sys.rec_lock(false, X, right, SUP, IDX, &b));
+    sys.update_merge_left(left, Some(7), right);
+    assert!(sys.rec_locks(right.page_id).is_empty());
+    assert_eq!(sys.rec_locks_on(left.page_id, 7)[0].trx_id, a.id());
+    assert_eq!(sys.rec_locks_on(left.page_id, SUP)[0].trx_id, b.id());
+    valid(&sys);
+
+    let sys = sys_with_left_sup(left);
+    sys.update_merge_right(right, 9, left);
+    assert!(sys.rec_locks(left.page_id).is_empty());
+    assert_eq!(sys.rec_locks_on(right.page_id, 9).len(), 1);
+    valid(&sys);
+}
+
+fn sys_with_left_sup(left: PageRef) -> LockSys {
+    let sys = sys();
+    granted(sys.rec_lock(false, X, left, SUP, IDX, &trx(1)));
+    sys
+}
+
+#[test]
+fn root_raise_and_copy_and_discard_move_supremum() {
+    let sys = sys();
+    let (root, new) = (page(3), page(5));
+    let a = trx(1);
+    granted(sys.rec_lock(false, X, root, SUP, IDX, &a));
+    sys.update_root_raise(new, root);
+    assert_eq!(sys.rec_locks_on(new.page_id, SUP).len(), 1);
+    // Root keeps the (now empty) lock struct, as in the reference.
+    assert!(sys.rec_locks_on(root.page_id, SUP).is_empty());
+    sys.update_copy_and_discard(page(6), new);
+    assert!(sys.rec_locks(new.page_id).is_empty());
+    assert_eq!(sys.rec_locks_on(page(6).page_id, SUP).len(), 1);
+    valid(&sys);
+}
+
+#[test]
+fn update_discard_inherits_everything_to_heir() {
+    let sys = sys();
+    let (heir, gone) = (page(3), page(4));
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.rec_lock(false, X, gone, 2, IDX, &a));
+    granted(sys.rec_lock(false, X, gone, 3, IDX, &b));
+    sys.update_discard(heir, 5, gone, &[INF, 2, 3, SUP]);
+    assert!(sys.rec_locks(gone.page_id).is_empty());
+    let on = sys.rec_locks_on(heir.page_id, 5);
+    assert_eq!(on.len(), 2);
+    assert!(on.iter().all(LockInfo::is_gap));
+    valid(&sys);
+}
+
+#[test]
+fn move_reorganize_page_maps_heap_numbers_and_keeps_waits() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X, 5));
+    granted(rec(&sys, &a, X, 7));
+    let wb = waiting(rec(&sys, &b, X, 7));
+    // Old heap numbers 5, 7 become 2, 3.
+    sys.move_reorganize_page(p(), &[(INF, INF), (5, 2), (7, 3), (SUP, SUP)]);
+    let on2 = sys.rec_locks_on(p().page_id, 2);
+    assert_eq!(on2.len(), 1);
+    let on3 = sys.rec_locks_on(p().page_id, 3);
+    assert_eq!(on3.len(), 2);
+    assert!(on3[1].is_waiting() && on3[1].trx_id == b.id());
+    assert!(sys.rec_locks_on(p().page_id, 5).is_empty());
+    assert!(sys.rec_locks_on(p().page_id, 7).is_empty());
+    sys.validate_structure().unwrap();
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()));
+    drop(wb);
+}
+
+#[test]
+fn move_rec_list_end_and_start() {
+    let sys = sys();
+    let (old, new) = (page(3), page(4));
+    let (a, b) = (trx(1), trx(2));
+    for h in [2, 3, 4] {
+        granted(sys.rec_lock(false, S, old, h, IDX, &a));
+    }
+    let wb = waiting(sys.rec_lock(false, X, old, 4, IDX, &b));
+    sys.move_rec_list_end(new, old, &[(3, 2), (4, 3)]);
+    assert_eq!(sys.rec_locks_on(old.page_id, 2).len(), 1);
+    assert!(sys.rec_locks_on(old.page_id, 3).is_empty());
+    assert!(sys.rec_locks_on(old.page_id, 4).is_empty());
+    assert_eq!(sys.rec_locks_on(new.page_id, 2).len(), 1);
+    let on3 = sys.rec_locks_on(new.page_id, 3);
+    assert_eq!(on3.len(), 2);
+    assert!(on3[1].is_waiting());
+    sys.validate_structure().unwrap();
+
+    sys.move_rec_list_start(page(5), old, &[(2, 4)]);
+    assert!(sys.rec_locks_on(old.page_id, 2).is_empty());
+    assert_eq!(sys.rec_locks_on(page(5).page_id, 4).len(), 1);
+    sys.validate_structure().unwrap();
+    drop(wb);
+}
+
+#[test]
+fn move_without_locks_is_a_no_op() {
+    let sys = sys();
+    sys.move_rec_list_end(page(4), page(3), &[(2, 2)]);
+    sys.move_reorganize_page(p(), &[(INF, INF), (SUP, SUP)]);
+    sys.update_discard(page(4), 2, page(3), &[INF, SUP]);
+    assert_eq!(sys.n_locks(), 0);
+}
+
+// -------------------------------------------------------------------
+// Block adapters (lock0page).
+// -------------------------------------------------------------------
+
+mod blocks {
+    use std::sync::Arc;
+
+    use super::{IDX, TABLE, granted, sys, trx};
     use crate::{
         dict::{dict0table::Table, dict0types::Index},
-        innodb::innodb0types::{
-            DbErr::LockWait, PageId, TrxId, UNIV_PAGE_SIZE,
-        },
+        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
         lock::{
-            lock0lock::{
-                DeadlockSearchResult::{LockVictimIsStart, NoDeadlock},
-                Lock, LockModeType, LockSys, RecLock, TableLock, TxnLock,
+            lock0lock::LockStatus,
+            lock0page::{
+                block_heap_nos, block_page_ref, block_rec_and_next_heap_no,
             },
-            lock0types::{
-                LOCK_GAP, LOCK_INSERT_INTENTION, LOCK_REC, LOCK_REC_NOT_GAP,
-                LOCK_TABLE, LOCK_WAIT, LockId, LockMode,
-            },
+            lock0types::LockMode,
         },
-        mtr::mtr0mtr::Mtr,
         some_or_panic,
         tests::{
             test0fixture::CommonFixture,
-            test0utils::{
-                BlockPage, FieldType, create_records, create_records_in_page,
-            },
+            test0utils::{BlockPage, FieldType, create_records_in_page},
         },
-        trx::{trx0trx::Trx, trx0types::TrxQueState::TrxQueLockWait},
     };
 
-    #[fixture]
-    fn common_fixture() -> CommonFixture {
-        Default::default()
-    }
-
-    #[fixture]
-    fn trx() -> Arc<Trx> {
-        Arc::new(Trx::new(TrxId(1)))
-    }
-
-    #[fixture]
-    fn table() -> Arc<Table> {
-        Arc::new(Table::new(100, "table_100".to_string()))
-    }
-
-    #[fixture]
-    fn index(table: Arc<Table>) -> Arc<Index> {
+    fn index() -> Arc<Index> {
+        let table = Arc::new(Table::new(100, "table_100".to_string()));
         let mut index = Index::new(PageId { space_id: 0, page_no: 0 });
         index.set_table(table);
-
         Arc::new(index)
     }
 
-    #[fixture]
-    fn page_id() -> PageId {
-        PageId { space_id: 0, page_no: 0 }
-    }
-
-    #[fixture]
-    fn table_lock(table: Arc<Table>) -> TableLock {
-        TableLock { table }
-    }
-
-    #[fixture]
-    fn rec_lock(index: Arc<Index>, page_id: PageId) -> RecLock {
-        RecLock { index, page_id }
-    }
-
-    #[fixture]
-    fn txn_lock_table(table_lock: TableLock) -> TxnLock {
-        TxnLock::TableLock(table_lock)
-    }
-
-    #[fixture]
-    fn txn_lock_rec(rec_lock: RecLock) -> TxnLock {
-        TxnLock::RecLock(rec_lock)
-    }
-
-    #[rstest]
-    fn test_lock_new(trx: Arc<Trx>, txn_lock_table: TxnLock) {
-        // Test creating a new lock with LOCK_NONE mode and TABLE_LOCK type
-        let lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            10,
-            txn_lock_table,
-            LockMode::LockNone,
-            LOCK_TABLE,
-        );
-
-        // Verify the lock has the expected properties
-        // Since LockMode doesn't implement PartialEq; we need to use pattern matching
-        match lock.lock_mode() {
-            LockMode::LockNone => {} // This is what we expect
-            _ => panic!("Expected LOCK_NONE, got a different lock mode"),
-        }
-
-        assert_eq!(lock.trx_id(), trx.trx_get_id());
-        assert_eq!(lock.lock_type(), LOCK_TABLE);
-    }
-
-    #[rstest]
-    fn test_lock_type_and_mode(trx: Arc<Trx>, txn_lock_table: TxnLock) {
-        // Create a lock with LOCK_NONE mode and TABLE_LOCK type
-        let lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            10,
-            txn_lock_table,
-            LockMode::LockNone,
-            LOCK_TABLE,
-        );
-
-        // Verify the lock has the expected properties
-        // Since LockMode doesn't implement PartialEq, we need to use pattern matching
-        match lock.lock_mode() {
-            LockMode::LockNone => {} // This is what we expect
-            _ => panic!("Expected LOCK_NONE, got a different lock mode"),
-        }
-
-        // Verify the lock type is TABLE_LOCK
-        assert_eq!(lock.lock_type(), LOCK_TABLE);
-    }
-
-    #[rstest]
-    fn test_lock_rec_lock(trx: Arc<Trx>, rec_lock: RecLock) {
-        // Create a lock with LOCK_NONE mode and REC_LOCK type
-        let lock = Lock::new(
-            LockId(0),
-            trx.clone(),
+    /// Ported from the old test_rec_insert_check_and_lock and
+    /// ..._with_conflict, which went through the block interface.
+    #[test]
+    fn insert_check_on_a_real_page() {
+        let fixture = CommonFixture::default();
+        let index = index();
+        let buf_pool = &fixture.buf_pool;
+        buf_pool.open(10 * UNIV_PAGE_SIZE);
+        let block = some_or_panic!(buf_pool.block_alloc());
+        let page = BlockPage::create(&block, &index);
+        create_records_in_page(
             20,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Verify the lock has the expected properties
-        // Since LockMode doesn't implement PartialEq, we need to use pattern matching
-        match lock.lock_mode() {
-            LockMode::LockNone => {} // This is what we expect
-            _ => panic!("Expected LOCK_NONE, got a different lock mode"),
-        }
-
-        // Verify the lock type is REC_LOCK
-        assert_eq!(lock.lock_type(), LOCK_REC);
-    }
-
-    #[rstest]
-    fn test_lock_gap_and_insert_intention(trx: Arc<Trx>, rec_lock: RecLock) {
-        // Create a lock with LOCK_GAP type
-        let gap_lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            30,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockNone,
-            LOCK_GAP | LOCK_REC,
-        );
-        assert!(gap_lock.rec_is_gap());
-
-        // Create a lock with LOCK_INSERT_INTENTION type
-        let insert_intention_lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            40,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_INSERT_INTENTION | LOCK_REC,
-        );
-        assert!(insert_intention_lock.rec_is_insert_intention());
-    }
-
-    #[rstest]
-    fn test_trx_id(trx: Arc<Trx>, txn_lock_table: TxnLock) {
-        // Create a lock with a specific trx
-        let lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            10,
-            txn_lock_table,
-            LockMode::LockNone,
-            LOCK_TABLE,
-        );
-
-        // Verify the trx_id of the lock
-        assert_eq!(lock.trx_id(), trx.trx_get_id());
-    }
-    #[rstest]
-    fn test_rec_is_gap(rec_lock: RecLock) {
-        // Create a RecLock with a specific page_id
-        let lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            60,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockNone,
-            LOCK_GAP | LOCK_REC,
-        );
-
-        // Verify if the lock is a gap lock
-        assert!(lock.rec_is_gap());
-
-        // Create a lock that is not a gap lock
-        let non_gap_lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(2))),
-            70,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Verify that it is not a gap lock
-        assert!(!non_gap_lock.rec_is_gap());
-    }
-    #[rstest]
-    fn test_rec_is_insert_intention(rec_lock: RecLock) {
-        // Create a RecLock with a specific page_id
-        let lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            80,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockNone,
-            LOCK_INSERT_INTENTION | LOCK_REC,
-        );
-
-        // Verify if the lock is an insert intention lock
-        assert!(lock.rec_is_insert_intention());
-
-        // Create a lock that is not an insert intention lock
-        let non_insert_intention_lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(2))),
-            90,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Verify that it is not an insert intention lock
-        assert!(!non_insert_intention_lock.rec_is_insert_intention());
-    }
-
-    #[rstest]
-    fn test_rec_is_not_gap(rec_lock: RecLock) {
-        // Create a RecLock with a specific page_id
-        let lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            80,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockNone,
-            LOCK_REC_NOT_GAP | LOCK_REC,
-        );
-
-        // Verify if the lock is an insert intention lock
-        assert!(lock.rec_is_not_gap());
-
-        // Create a lock that is not an insert intention lock
-        let non_insert_intention_lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(2))),
-            90,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Verify that it is not an insert intention lock
-        assert_eq!(non_insert_intention_lock.rec_is_not_gap(), false);
-    }
-
-    #[rstest]
-    fn test_rec_set_nth_bit(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let mut lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Initially, all bits should be unset
-        for i in 0..total_bits {
-            assert!(!lock.rec_is_nth_bit_set(i));
-        }
-
-        // Set some bits
-        lock.rec_set_nth_bit(10);
-        lock.rec_set_nth_bit(20);
-
-        // Verify the bits are set
-        assert!(lock.rec_is_nth_bit_set(10));
-        assert!(lock.rec_is_nth_bit_set(20));
-
-        // Other bits should still be unset
-        for i in 0..total_bits {
-            if i != 10 && i != 20 {
-                assert!(!lock.rec_is_nth_bit_set(i));
-            }
-        }
-    }
-
-    #[rstest]
-    fn test_rec_get_n_bits(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Get the number of set bits
-        let expected = lock.rec_get_n_bits();
-        assert_eq!(expected, total_bits); // Should return the count of bits
-    }
-
-    #[rstest]
-    fn test_rec_find_set_bit(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let mut lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Set some bits
-        lock.rec_set_nth_bit(10);
-        lock.rec_set_nth_bit(20);
-
-        // Find the first set bit
-        let first_set_bit = lock.rec_find_set_bit();
-        assert_eq!(first_set_bit, Some(10)); // Should return the first set bit
-
-        // Reset the nth bit and find again
-        lock.rec_reset_nth_bit(10);
-        let next_set_bit = lock.rec_find_set_bit();
-        assert_eq!(next_set_bit, Some(20)); // Should return the next set bit
-    }
-
-    #[rstest]
-    fn test_rec_is_nth_bit_set(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let mut lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Set some bits
-        lock.rec_set_nth_bit(10);
-        lock.rec_set_nth_bit(20);
-
-        // Check if the nth bit is set
-        assert!(lock.rec_is_nth_bit_set(10));
-        assert!(lock.rec_is_nth_bit_set(20));
-        assert!(!lock.rec_is_nth_bit_set(30)); // Assuming 30 is not set
-
-        // Check for bits that are not set
-        for i in 0..total_bits {
-            if i == 10 || i == 20 {
-                assert!(lock.rec_is_nth_bit_set(i));
-            } else {
-                assert!(!lock.rec_is_nth_bit_set(i));
-            }
-        }
-    }
-
-    #[rstest]
-    fn test_rec_reset_nth_bit(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let mut lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Set some bits
-        lock.rec_set_nth_bit(10);
-        lock.rec_set_nth_bit(20);
-
-        // Reset the nth bit
-        lock.rec_reset_nth_bit(10);
-
-        // Check if the nth bit is reset
-        assert!(!lock.rec_is_nth_bit_set(10));
-        assert!(lock.rec_is_nth_bit_set(20));
-    }
-
-    #[rstest]
-    fn test_rec_bitmap_reset(rec_lock: RecLock) {
-        let total_bits = 50; // Total bits for the record lock
-        // Create a RecLock with a specific page_id
-        let mut lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            total_bits,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Set some bits
-        lock.rec_set_nth_bit(10);
-        lock.rec_set_nth_bit(20);
-
-        // Reset the bitmap
-        lock.rec_bitmap_reset();
-
-        // Check if all bits are reset
-        for i in 0..total_bits {
-            assert!(!lock.rec_is_nth_bit_set(i));
-        }
-    }
-
-    #[rstest]
-    fn test_rec_page_id(rec_lock: RecLock, page_id: PageId) {
-        // Create a RecLock with a specific page_id
-        let lock = Lock::new(
-            LockId(0),
-            Arc::new(Trx::new(TrxId(1))),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockNone,
-            LOCK_REC,
-        );
-
-        // Verify the page_id of the lock
-        assert_eq!(lock.rec_page_id(), page_id);
-    }
-
-    #[test]
-    fn test_mode_compatible() {
-        // Test compatibility matrix
-        assert!(Lock::mode_compatible(LockMode::LockIS, LockMode::LockIS));
-        assert!(Lock::mode_compatible(LockMode::LockIS, LockMode::LockIX));
-        assert!(Lock::mode_compatible(LockMode::LockIS, LockMode::LockS));
-        assert!(!Lock::mode_compatible(LockMode::LockIS, LockMode::LockX));
-
-        assert!(Lock::mode_compatible(LockMode::LockIX, LockMode::LockIS));
-        assert!(Lock::mode_compatible(LockMode::LockIX, LockMode::LockIX));
-        assert!(!Lock::mode_compatible(LockMode::LockIX, LockMode::LockS));
-        assert!(!Lock::mode_compatible(LockMode::LockIX, LockMode::LockX));
-
-        assert!(Lock::mode_compatible(LockMode::LockS, LockMode::LockIS));
-        assert!(!Lock::mode_compatible(LockMode::LockS, LockMode::LockIX));
-        assert!(Lock::mode_compatible(LockMode::LockS, LockMode::LockS));
-        assert!(!Lock::mode_compatible(LockMode::LockS, LockMode::LockX));
-
-        assert!(!Lock::mode_compatible(LockMode::LockX, LockMode::LockIS));
-        assert!(!Lock::mode_compatible(LockMode::LockX, LockMode::LockIX));
-        assert!(!Lock::mode_compatible(LockMode::LockX, LockMode::LockS));
-        assert!(!Lock::mode_compatible(LockMode::LockX, LockMode::LockX));
-    }
-
-    #[test]
-    fn test_mode_stronger_or_eq() {
-        // Test strength matrix
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockIS, LockMode::LockIS));
-        assert!(!Lock::mode_stronger_or_eq(
-            LockMode::LockIS,
-            LockMode::LockIX
-        ));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockIS, LockMode::LockS));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockIS, LockMode::LockX));
-
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockIX, LockMode::LockIS));
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockIX, LockMode::LockIX));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockIX, LockMode::LockS));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockIX, LockMode::LockX));
-
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockS, LockMode::LockIS));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockS, LockMode::LockIX));
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockS, LockMode::LockS));
-        assert!(!Lock::mode_stronger_or_eq(LockMode::LockS, LockMode::LockX));
-
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockX, LockMode::LockIS));
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockX, LockMode::LockIX));
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockX, LockMode::LockS));
-        assert!(Lock::mode_stronger_or_eq(LockMode::LockX, LockMode::LockX));
-    }
-
-    #[rstest]
-    fn test_rec_blocks_same_transaction(rec_lock: RecLock) {
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a lock with the same transaction ID
-        let lock = Lock::new(
-            LockId(0),
-            trx.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC,
-        );
-
-        // Create a lock mode type for testing
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC,
-        };
-
-        // Test with the same transaction - should not block
-        assert!(!lock.rec_blocks(trx.clone(), lock_mode_type, false));
-    }
-
-    #[rstest]
-    fn test_rec_blocks_compatible_modes(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with IS mode
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockIS,
-            LOCK_REC,
-        );
-
-        // Create a lock mode type with IS mode (compatible with IS)
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockIS,
-            lock_type: LOCK_REC,
-        };
-
-        // Test with compatible lock modes - should not block
-        assert_eq!(
-            lock.rec_blocks(trx2.clone(), lock_mode_type, false),
-            false
-        );
-    }
-
-    #[rstest]
-    fn test_rec_blocks_incompatible_gap_lock(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and GAP type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X) and GAP type
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC | LOCK_GAP,
-        };
-
-        // Test with incompatible lock modes but gap lock - should not block
-        assert_eq!(
-            lock.rec_blocks(trx2.clone(), lock_mode_type, false),
-            false
-        );
-    }
-
-    #[rstest]
-    fn test_rec_blocks_gap_lock_on_gap_lock(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and GAP type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X) and GAP type
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC | LOCK_GAP,
-        };
-
-        // Test with incompatible lock modes but both gap locks - should not block
-        assert_eq!(
-            lock.rec_blocks(trx2.clone(), lock_mode_type, false),
-            false
-        );
-    }
-
-    #[rstest]
-    fn test_rec_blocks_insert_intention_on_gap_lock(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and GAP type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X) and INSERT_INTENTION type
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC | LOCK_INSERT_INTENTION,
-        };
-
-        // Test with incompatible lock modes, insert intention on gap lock
-        assert!(lock.rec_blocks(trx2.clone(), lock_mode_type, false));
-    }
-
-    #[rstest]
-    fn test_rec_blocks_on_supremum(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X)
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC,
-        };
-
-        // Test with lock on supremum record
-        assert_eq!(lock.rec_blocks(trx2.clone(), lock_mode_type, true), false);
-    }
-
-    #[rstest]
-    fn test_rec_blocks_incompatible_modes_should_block(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and LOCK_REC_NOT_GAP type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_REC_NOT_GAP,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X) and LOCK_REC_NOT_GAP type
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC | LOCK_REC_NOT_GAP,
-        };
-
-        // Test with incompatible lock modes and non-gap locks - should block
-        assert!(lock.rec_blocks(trx2.clone(), lock_mode_type, false));
-    }
-
-    #[rstest]
-    fn test_rec_blocks_non_insert_intention_on_gap_lock(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and GAP type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X) and non-INSERT_INTENTION type
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC,
-        };
-
-        // Test with incompatible lock modes, non-insert intention on gap lock - should not block
-        assert_eq!(
-            lock.rec_blocks(trx2.clone(), lock_mode_type, false),
-            false
-        );
-    }
-
-    #[rstest]
-    fn test_rec_blocks_insert_intention_lock_blocks(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with X mode and INSERT_INTENTION type
-        let lock = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_INSERT_INTENTION,
-        );
-
-        // Create a lock mode type with S mode (incompatible with X)
-        let lock_mode_type = crate::lock::lock0lock::LockModeType {
-            lock_mode: LockMode::LockS,
-            lock_type: LOCK_REC,
-        };
-
-        // Test with incompatible lock modes, current lock is insert intention - should not block
-        assert_eq!(
-            lock.rec_blocks(trx2.clone(), lock_mode_type, false),
-            false
-        );
-    }
-
-    #[rstest]
-    fn test_has_to_wait_for_compatible_modes(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with S mode
-        let mut lock1 = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockS,
-            LOCK_REC,
-        );
-
-        // Create another lock with S mode (compatible with S)
-        let mut lock2 = Lock::new(
-            LockId(0),
-            trx2.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockS,
-            LOCK_REC,
-        );
-
-        // Set the bit for the record in both locks
-        let heap_no = 5;
-        lock1.rec_set_nth_bit(heap_no);
-        lock2.rec_set_nth_bit(heap_no);
-
-        // Test with compatible lock modes - should not wait
-        assert_eq!(lock1.has_to_wait_for(&lock2, Some(heap_no)), false);
-    }
-
-    #[rstest]
-    fn test_has_to_wait_for_incompatible_table_locks() {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create table locks
-        let table = table();
-        let table_lock = table_lock(table.clone());
-
-        // Create a lock with S mode
-        let lock1 = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::TableLock(table_lock.clone()),
-            LockMode::LockS,
-            0, // Table lock
-        );
-
-        // Create another lock with X mode (incompatible with S)
-        let lock2 = Lock::new(
-            LockId(0),
-            trx2.clone(),
-            50,
-            TxnLock::TableLock(table_lock),
-            LockMode::LockX,
-            0, // Table lock
-        );
-
-        // Test with incompatible lock modes for table locks - should wait
-        assert_eq!(lock1.has_to_wait_for(&lock2, None), true);
-    }
-
-    #[rstest]
-    fn test_has_to_wait_for_incompatible_rec_locks(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with S mode
-        let mut lock1 = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockS,
-            LOCK_REC,
-        );
-
-        // Create another lock with X mode (incompatible with S)
-        let mut lock2 = Lock::new(
-            LockId(0),
-            trx2.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_REC_NOT_GAP,
-        );
-
-        // Set the bit for the record in both locks
-        let heap_no = 5;
-        lock1.rec_set_nth_bit(heap_no);
-        lock2.rec_set_nth_bit(heap_no);
-
-        // Test with incompatible lock modes for record locks - should call rec_blocks
-        assert!(lock1.has_to_wait_for(&lock2, Some(heap_no)));
-    }
-
-    #[rstest]
-    fn test_has_to_wait_for_same_transaction(rec_lock: RecLock) {
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a lock with S mode
-        let mut lock1 = Lock::new(
-            LockId(0),
-            trx.clone(),
-            50,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockS,
-            LOCK_REC,
-        );
-
-        // Create another lock with X mode (incompatible with S) but same transaction
-        let mut lock2 = Lock::new(
-            LockId(0),
-            trx.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC,
-        );
-
-        // Set the bit for the record in both locks
-        let heap_no = 5;
-        lock1.rec_set_nth_bit(heap_no);
-        lock2.rec_set_nth_bit(heap_no);
-
-        // Test with same transaction - should not wait (rec_blocks returns false for same transaction)
-        assert_eq!(lock1.has_to_wait_for(&lock2, Some(heap_no)), false);
-    }
-
-    #[rstest]
-    fn test_has_to_wait_for_gap_locks(rec_lock: RecLock) {
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Create a lock with S mode and GAP type
-        let mut lock1 = Lock::new(
-            LockId(0),
-            trx1.clone(),
-            50,
-            TxnLock::RecLock(rec_lock.clone()),
-            LockMode::LockS,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Create another lock with X mode (incompatible with S) and GAP type
-        let mut lock2 = Lock::new(
-            LockId(0),
-            trx2.clone(),
-            50,
-            TxnLock::RecLock(rec_lock),
-            LockMode::LockX,
-            LOCK_REC | LOCK_GAP,
-        );
-
-        // Set the bit for the record in both locks
-        let heap_no = 5;
-        lock1.rec_set_nth_bit(heap_no);
-        lock2.rec_set_nth_bit(heap_no);
-
-        // Test with gap locks - should not wait (gap locks don't block each other)
-        assert_eq!(lock1.has_to_wait_for(&lock2, Some(heap_no)), false);
-    }
-
-    #[test]
-    fn test_rec_create_low() {
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        {
-            let trx = Arc::new(Trx::new(TrxId(1)));
-            // Not waiting for lock.
-            let lock = lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-
-            let lock = lock.borrow();
-            assert_eq!(lock.rec_page_id(), page_id);
-            assert!(lock.rec_is_nth_bit_set(rec_heap_no));
-            assert_eq!(lock.lock_type() & LOCK_REC, LOCK_REC);
-            assert!(trx.get_wait_lock().is_none());
-        }
-
-        {
-            let trx = Arc::new(Trx::new(TrxId(1)));
-            // Waiting lock.
-            let lock = lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC | LOCK_WAIT,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-
-            let lock = lock.borrow();
-            assert_eq!(lock.rec_page_id(), page_id);
-            assert!(lock.rec_is_nth_bit_set(rec_heap_no));
-            assert_eq!(lock.lock_type() & LOCK_REC, LOCK_REC);
-            assert_eq!(lock.get_id(), some_or_panic!(trx.get_wait_lock()));
-        }
-    }
-
-    #[test]
-    fn test_deadlock_recursive_with_non_conflicting_cycle() {
-        // trxA -> trxB -> trxA
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-
-        let page_id = PageId::dummy();
-        let rec_x_heap_no = 10;
-        let rec_y_heap_no = 20;
-        let n_bits = 100;
-
-        // Create trxA, trxB
-        let trx_a = Arc::new(Trx::new(TrxId(1)));
-        let trx_b = Arc::new(Trx::new(TrxId(2)));
-
-        // trx_a has lock for rec_x, but waiting for rec_y
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockIS, lock_type: LOCK_REC },
-            rec_x_heap_no,
-            n_bits,
-            index.clone(),
-            trx_a.clone(),
-        );
-
-        let wait_for = lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockIS,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_y_heap_no,
-            n_bits,
-            index.clone(),
-            trx_a.clone(),
-        );
-
-        // trx_b has rec_y, but waiting for rec_x
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockIS, lock_type: LOCK_REC },
-            rec_y_heap_no,
-            n_bits,
-            index.clone(),
-            trx_b.clone(),
-        );
-
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockIS,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_x_heap_no,
-            n_bits,
-            index.clone(),
-            trx_b.clone(),
-        );
-
-        let result =
-            lock_sys.deadlock_recursive(trx_a, trx_b, wait_for, &mut 0, 0);
-
-        assert_eq!(result, NoDeadlock);
-    }
-
-    #[test]
-    fn test_deadlock_recursive_with_cycle() {
-        // trxA -> trxB -> trxA
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-
-        let page_id = PageId::dummy();
-        let rec_x_heap_no = 10;
-        let rec_y_heap_no = 20;
-        let n_bits = 100;
-
-        // Create trxA, trxB
-        let trx_a = Arc::new(Trx::new(TrxId(1)));
-        let trx_b = Arc::new(Trx::new(TrxId(2)));
-
-        // trx_a has lock for rec_x, but waiting for rec_y
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_x_heap_no,
-            n_bits,
-            index.clone(),
-            trx_a.clone(),
-        );
-
-        let wait_for = lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockX,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_y_heap_no,
-            n_bits,
-            index.clone(),
-            trx_a.clone(),
-        );
-
-        // trx_b has rec_y, but waiting for rec_x
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_y_heap_no,
-            n_bits,
-            index.clone(),
-            trx_b.clone(),
-        );
-
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockX,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_x_heap_no,
-            n_bits,
-            index.clone(),
-            trx_b.clone(),
-        );
-
-        let result =
-            lock_sys.deadlock_recursive(trx_a, trx_b, wait_for, &mut 0, 0);
-
-        assert_eq!(result, LockVictimIsStart);
-    }
-
-    #[test]
-    fn get_next_rec_lock_all_belonging_to_same_page() {
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-        let limit = 100;
-
-        // Add 100 rec_locks
-        for i in 0..limit {
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-        }
-
-        // Get locks for the same page
-        let mut locks: Vec<Rc<RefCell<Lock>>> = vec![];
-        let mut index = 0;
-        while let (Some(lock), i) =
-            lock_sys.get_next_rec_lock(page_id, index, rec_heap_no)
-        {
-            locks.push(lock);
-            index = i;
-        }
-
-        assert_eq!(locks.len(), limit);
-    }
-
-    #[test]
-    fn get_next_rec_lock_all_belonging_diff_heap_no() {
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-        let limit = 100;
-
-        // Add 100 rec_locks
-        for i in 0..limit {
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-        }
-
-        // Get locks for the same page
-        let mut locks: Vec<Rc<RefCell<Lock>>> = vec![];
-        let mut index = 0;
-        while let (Some(lock), i) =
-            lock_sys.get_next_rec_lock(page_id, index, rec_heap_no + 1)
-        {
-            locks.push(lock);
-            index = i;
-        }
-
-        assert_eq!(locks.len(), 0);
-    }
-
-    #[test]
-    fn get_next_rec_lock_belonging_to_non_existing_page() {
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-        let limit = 100;
-
-        // Add 100 rec_locks
-        for i in 0..limit {
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-        }
-
-        let mut locks: Vec<Rc<RefCell<Lock>>> = vec![];
-        let mut index = 0;
-        let page_id = PageId { space_id: 100, page_no: 0 };
-        while let (Some(lock), i) =
-            lock_sys.get_next_rec_lock(page_id, index, rec_heap_no)
-        {
-            locks.push(lock);
-            index = i;
-        }
-
-        assert_eq!(locks.len(), 0);
-    }
-
-    #[test]
-    fn get_next_rec_lock_having_mix_of_pages_and_heap_no() {
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-        let limit = 100;
-
-        // Add 50 rec_locks
-        for _ in 0..limit / 2 {
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-        }
-
-        // Add 50 rec_locks
-        for i in 0..limit / 2 {
-            lock_sys.rec_create_low(
-                PageId { space_id: i * 100, page_no: i * 78 },
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                rec_heap_no + 1 + i as usize,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-        }
-
-        // Get locks for the same page
-        let mut locks: Vec<Rc<RefCell<Lock>>> = vec![];
-        let mut index = 0;
-        while let (Some(lock), i) =
-            lock_sys.get_next_rec_lock(page_id, index, rec_heap_no)
-        {
-            locks.push(lock);
-            index = i;
-        }
-
-        assert_eq!(locks.len(), (limit / 2) as usize);
-    }
-
-    #[test]
-    fn test_rec_has_to_wait_in_queue_no_other_locks() {
-        // Test case where there are no other locks on the page
-        let lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a waiting lock
-        let waiting_lock = Rc::new(RefCell::new(Lock::new(
-            LockId(1),
-            trx.clone(),
-            n_bits,
-            TxnLock::RecLock(RecLock { index: index.clone(), page_id }),
-            LockMode::LockX,
-            LOCK_REC | LOCK_WAIT,
-        )));
-
-        // Set the bit for the record in the waiting lock
-        waiting_lock.borrow_mut().rec_set_nth_bit(rec_heap_no);
-
-        // Since there are no other locks on the page, the waiting lock should not have to wait
-        assert_eq!(
-            lock_sys.rec_has_to_wait_in_queue(waiting_lock, rec_heap_no),
-            false
-        );
-    }
-
-    #[test]
-    fn test_rec_has_to_wait_in_queue_compatible_locks() {
-        // Test case where there are other locks on the page but they are compatible
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an S lock from trx1
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx1.clone(),
-        );
-
-        // Create a waiting S lock from trx2 (compatible with existing S lock)
-        let waiting_lock = Rc::new(RefCell::new(Lock::new(
-            LockId(2),
-            trx2.clone(),
-            n_bits,
-            TxnLock::RecLock(RecLock { index: index.clone(), page_id }),
-            LockMode::LockS,
-            LOCK_REC | LOCK_WAIT,
-        )));
-
-        // Set the bit for the record in the waiting lock
-        waiting_lock.borrow_mut().rec_set_nth_bit(rec_heap_no);
-
-        // Since the existing lock is compatible (S mode) with the waiting lock (also S mode),
-        // the waiting lock should not have to wait
-        assert_eq!(
-            lock_sys.rec_has_to_wait_in_queue(waiting_lock, rec_heap_no),
-            false
-        );
-    }
-
-    #[test]
-    fn test_rec_has_to_wait_in_queue_incompatible_locks() {
-        // Test case where there are other locks on the page that are incompatible
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx1.clone(),
-        );
-
-        // Create a waiting S lock from trx2 (incompatible with existing X lock)
-        let waiting_lock = Rc::new(RefCell::new(Lock::new(
-            LockId(2),
-            trx2.clone(),
-            n_bits,
-            TxnLock::RecLock(RecLock { index: index.clone(), page_id }),
-            LockMode::LockS,
-            LOCK_REC | LOCK_WAIT,
-        )));
-
-        // Set the bit for the record in the waiting lock
-        waiting_lock.borrow_mut().rec_set_nth_bit(rec_heap_no);
-
-        // Since the existing lock is incompatible (X mode) with the waiting lock (S mode),
-        // the waiting lock should have to wait
-        assert_eq!(
-            lock_sys.rec_has_to_wait_in_queue(waiting_lock, rec_heap_no),
-            true
-        );
-    }
-
-    #[test]
-    fn test_rec_has_to_wait_in_queue_same_transaction() {
-        // Test case where there are other locks on the page from the same transaction
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an X lock from trx
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Create a waiting S lock from the same trx
-        let waiting_lock = Rc::new(RefCell::new(Lock::new(
-            LockId(2),
-            trx.clone(),
-            n_bits,
-            TxnLock::RecLock(RecLock { index: index.clone(), page_id }),
-            LockMode::LockS,
-            LOCK_REC | LOCK_WAIT,
-        )));
-
-        // Set the bit for the record in the waiting lock
-        waiting_lock.borrow_mut().rec_set_nth_bit(rec_heap_no);
-
-        // Since the existing lock is from the same transaction,
-        // the waiting lock should not have to wait (locks from the same transaction don't block each other)
-        assert_eq!(
-            lock_sys.rec_has_to_wait_in_queue(waiting_lock, rec_heap_no),
-            false
-        );
-    }
-
-    #[test]
-    fn test_rec_has_to_wait_in_queue_different_heap_no() {
-        // Test case where there are other locks on the page but for different heap numbers
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let different_heap_no = 20;
-        let n_bits = 100;
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1 on a different heap number
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            different_heap_no,
-            n_bits,
-            index.clone(),
-            trx1.clone(),
-        );
-
-        // Create a waiting S lock from trx2
-        let waiting_lock = Rc::new(RefCell::new(Lock::new(
-            LockId(2),
-            trx2.clone(),
-            n_bits,
-            TxnLock::RecLock(RecLock { index: index.clone(), page_id }),
-            LockMode::LockS,
-            LOCK_REC | LOCK_WAIT,
-        )));
-
-        // Set the bit for the record in the waiting lock
-        waiting_lock.borrow_mut().rec_set_nth_bit(rec_heap_no);
-
-        // Since the existing lock is for a different heap number,
-        // the waiting lock should not have to wait
-        assert_eq!(
-            lock_sys.rec_has_to_wait_in_queue(waiting_lock, rec_heap_no),
-            false
-        );
-    }
-
-    #[test]
-    fn test_rec_other_has_conflicting_no_locks() {
-        // Test case where there are no locks on the page
-        let lock_sys = LockSys::new();
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Check if there are any conflicting locks
-        let result = lock_sys.rec_other_has_conflicting(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            trx,
-        );
-
-        // Since there are no locks on the page, there should be no conflicts
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_rec_other_has_conflicting_no_conflict() {
-        // Test case where there are locks but none conflict
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let different_heap_no = 20;
-        let n_bits = 100;
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an S lock from trx1 on a different heap number
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
-            different_heap_no,
-            n_bits,
-            index.clone(),
-            trx1.clone(),
-        );
-
-        // Check if there are any conflicting locks for trx2
-        let result = lock_sys.rec_other_has_conflicting(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            trx2,
-        );
-
-        // Since the existing lock is for a different heap number,
-        // there should be no conflicts
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_rec_other_has_conflicting_with_conflict() {
-        // Test case where there are conflicting locks
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1
-        let lock = lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx1.clone(),
-        );
-
-        // Check if there are any conflicting locks for trx2
-        let result = lock_sys.rec_other_has_conflicting(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
-            rec_heap_no,
-            trx2,
-        );
-
-        // Since the existing lock is incompatible (X mode) with the requested lock (S mode),
-        // there should be a conflict
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_rec_other_has_conflicting_same_transaction() {
-        // Test case where there are locks from the same transaction
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an X lock from trx
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Check if there are any conflicting locks for the same trx
-        let result = lock_sys.rec_other_has_conflicting(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_REC },
-            rec_heap_no,
-            trx,
-        );
-
-        // Since the existing lock is from the same transaction,
-        // there should be no conflicts (locks from the same transaction don't block each other)
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_move_rec_list_end_basic() {
-        // Test basic functionality of moving locks from one block to another
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-        let index = Arc::new(Index::new(page_id));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add locks to the source block for different heap numbers
-        let n_bits = 100;
-
-        // Create locks for each record in the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        let mut mtr = Mtr::new();
-        mtr.start();
-
-        src_page.copy_rec_list_end(
-            &dest_block,
-            user_records[0],
-            &index.clone(),
-        );
-
-        for (i, rec) in user_records.iter().enumerate() {
-            let heap_no = src_page.heap_no(*rec);
-
-            // Create a lock for this record
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-
-            // Verify that the lock was created
-            let (lock, _) = lock_sys.get_next_rec_lock(page_id, i, heap_no);
-            assert!(lock.is_some());
-            assert!(lock.unwrap().borrow().rec_is_nth_bit_set(heap_no));
-        }
-
-        // Create a waiting lock for one of the records
-        let waiting_heap_no = src_page.heap_no(user_records[2]);
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockS,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            waiting_heap_no,
-            n_bits,
-            index.clone(),
-            Arc::new(Trx::new(TrxId(2))), // Different transaction
-        );
-
-        // Call move_rec_list_end to move locks from source to destination
-        lock_sys.move_rec_list_end(
-            dest_block.clone(),
-            src_block.clone(),
-            src_page.page_get_infimum_rec(), // Start with the first record
-        );
-
-        // Since rec_add_to_queue is empty, we can't verify that locks were added to the destination.
-        // Instead, verify that the locks on the source were correctly reset
-
-        // Check that the waiting lock was reset
-        let (locks, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, waiting_heap_no);
-        assert!(locks.is_some());
-        let lock = locks.unwrap();
-        assert!(!lock.borrow().is_waiting());
-    }
-
-    #[test]
-    fn test_move_rec_list_end_no_locks() {
-        // Test moving locks when there are no locks on the source block
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-
-        // Get a record from the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        // Call move_rec_list_end to move locks from source to destination
-        // This should not cause any errors even though there are no locks
-        lock_sys.move_rec_list_end(
-            dest_block.clone(),
-            src_block.clone(),
-            user_records[0], // Start with the first record
-        );
-
-        // Verify that there are still no locks for the page
-        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id, 0, 0);
-        assert!(no_locks.is_none());
-    }
-
-    #[test]
-    fn test_move_rec_list_end_no_bits_set() {
-        // Test moving locks when there are locks on the source block but none have bits set for the records being moved
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(None)],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-        let index = Arc::new(Index::new(page_id));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add a lock to the source block for a different heap number than any of the records
-        let n_bits = 100;
-        let different_heap_no = 99; // Assuming this is different from any record's heap_no
-
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            different_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Verify that the lock was created
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
-        assert!(lock.is_some());
-        assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
-
-        // Get a record from the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        let mut mtr = Mtr::new();
-        mtr.start();
-
-        let dest_page = BlockPage::of(&dest_block);
-        src_page.copy_rec_list_end(&dest_block, user_records[0], &index);
-
-        // Call move_rec_list_end to move locks from source to destination
-        lock_sys.move_rec_list_end(
-            dest_block.clone(),
-            src_block.clone(),
-            user_records[0], // Start with the first record
-        );
-
-        // Verify that the lock still exists and its bit is still set
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
-        assert!(lock.is_some());
-        assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
-    }
-    #[test]
-    fn test_move_rec_list_start_basic() {
-        // Test basic functionality of moving locks from one block to another
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-        let index = Arc::new(Index::new(page_id));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add locks to the source block for different heap numbers
-        let n_bits = 100;
-
-        // Create locks for each record in the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        for (i, rec) in user_records.iter().enumerate() {
-            let heap_no = src_page.heap_no(*rec);
-
-            // Create a lock for this record
-            lock_sys.rec_create_low(
-                page_id,
-                LockModeType {
-                    lock_mode: LockMode::LockX,
-                    lock_type: LOCK_REC,
-                },
-                heap_no,
-                n_bits,
-                index.clone(),
-                trx.clone(),
-            );
-
-            // Verify that the lock was created
-            let (lock, _) = lock_sys.get_next_rec_lock(page_id, i, heap_no);
-            assert!(lock.is_some());
-            assert!(lock.unwrap().borrow().rec_is_nth_bit_set(heap_no));
-        }
-
-        // Create a waiting lock for one of the records
-        let waiting_heap_no = src_page.heap_no(user_records[2]);
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockS,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            waiting_heap_no,
-            n_bits,
-            index.clone(),
-            Arc::new(Trx::new(TrxId(2))), // Different transaction
-        );
-
-        // Call move_rec_list_start to move locks from source to destination
-        lock_sys.move_rec_list_start(
-            dest_block.clone(),
-            src_block.clone(),
-            user_records[3], // Stop at the fourth record (index 3)
-        );
-
-        // Since rec_add_to_queue is empty, we can't verify that locks were added to the destination.
-        // Instead, verify that the locks on the source were correctly reset
-
-        // Check that the waiting lock was reset
-        let (locks, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, waiting_heap_no);
-        assert!(locks.is_some());
-        let lock = locks.unwrap();
-        assert!(!lock.borrow().is_waiting());
-    }
-
-    #[test]
-    fn test_move_rec_list_start_no_locks() {
-        // Test moving locks when there are no locks on the source block
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-
-        // Get a record from the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        // Call move_rec_list_start to move locks from source to destination
-        // This should not cause any errors even though there are no locks
-        lock_sys.move_rec_list_start(
-            dest_block.clone(),
-            src_block.clone(),
-            user_records[3], // Stop at the fourth record (index 3)
-        );
-
-        // Verify that there are still no locks for the page
-        let (no_locks, _) = lock_sys.get_next_rec_lock(page_id, 0, 0);
-        assert!(no_locks.is_none());
-    }
-
-    #[test]
-    fn test_move_rec_list_start_no_bits_set() {
-        // Test moving locks when there are locks on the source block but none have bits set for the records being moved
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let src_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let dest_owning_page = create_records(
-            0, // No records initially
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let src_block = src_owning_page.buf_block.clone();
-        let dest_block = dest_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let page_id = src_block.read().unwrap().get_page_id();
-        let index = Arc::new(Index::new(page_id));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add a lock to the source block for a different heap number than any of the records
-        let n_bits = 100;
-        let different_heap_no = 99; // Assuming this is different from any record's heap_no
-
-        lock_sys.rec_create_low(
-            page_id,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            different_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Verify that the lock was created
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
-        assert!(lock.is_some());
-        assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
-
-        // Get a record from the source block
-        let src_page = BlockPage::of(&src_block);
-        let user_records = src_page.page_get_user_records();
-        assert_eq!(user_records.len(), 5);
-
-        // Call move_rec_list_start to move locks from source to destination
-        lock_sys.move_rec_list_start(
-            dest_block.clone(),
-            src_block.clone(),
-            user_records[3], // Stop at the fourth record (index 3)
-        );
-
-        // Verify that the lock still exists and its bit is still set
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(page_id, 0, different_heap_no);
-        assert!(lock.is_some());
-        assert!(lock.unwrap().borrow().rec_is_nth_bit_set(different_heap_no));
-    }
-
-    #[test]
-    fn test_rec_move_basic() {
-        // Test the basic functionality of moving locks from one record to another
-        let mut lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let donor_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let receiver_owning_page = create_records(
-            3, // 3 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let donor_block = donor_owning_page.buf_block.clone();
-        let receiver_block = receiver_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let donor_page_id = donor_block.read().unwrap().get_page_id();
-        let index = Arc::new(Index::new(donor_page_id));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Get a specific record from the source block to move locks from
-        let donor_page = BlockPage::of(&donor_block);
-        let donor_user_records = donor_page.page_get_user_records();
-        assert_eq!(donor_user_records.len(), 5);
-        let donor_heap_no = donor_page.heap_no(donor_user_records[2]); // Use the third record
-
-        // Get a specific record from the destination block to move locks to
-        let receiver_page = BlockPage::of(&receiver_block);
-        let receiver_page_id = receiver_block.read().unwrap().get_page_id();
-        let receiver_user_records = receiver_page.page_get_user_records();
-        assert_eq!(receiver_user_records.len(), 3);
-        let receiver_heap_no = receiver_page.heap_no(receiver_user_records[1]); // Use the second record
-
-        // Add a lock to the source record
-        let n_bits = 100;
-        lock_sys.rec_create_low(
-            donor_page_id,
-            LockModeType {
-                lock_mode: LockMode::LockX,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            donor_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Verify that the waiting lock was created
-        let (waiting_lock, _) =
-            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
-
-        assert!(waiting_lock.is_some());
-        assert!(waiting_lock.unwrap().borrow().is_waiting());
-
-        // Call rec_move to move locks from donor to receiver
-        lock_sys.rec_move(
-            receiver_block.clone(),
-            donor_block.clone(),
-            receiver_heap_no,
-            donor_heap_no,
-        );
-
-        // Verify that the locks on the donor record do not exist
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
-        assert!(lock.is_none());
-
-        // todo: Uncomment this
-        // Verify that the waiting lock was set on receiving heap no
-        // let (lock, _) = lock_sys.get_next_rec_lock(
-        //     receiver_page_id.clone(),
-        //     0,
-        //     receiver_heap_no,
-        // );
-        // let lock_ref = some_or_panic!(lock);
-        // assert!(lock_ref.borrow().rec_is_nth_bit_set(receiver_heap_no));
-        // assert!(Lock::is_lock_type(lock_ref.borrow().lock_type(), LOCK_WAIT));
-    }
-
-    #[test]
-    fn test_rec_move_no_locks() {
-        // Test moving locks when there are no locks on the donor record
-        let lock_sys = LockSys::new();
-
-        // Create source and destination pages with records
-        let donor_owning_page = create_records(
-            5, // 5 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-        let receiver_owning_page = create_records(
-            3, // 3 records
-            vec![FieldType::String(Some("test".to_string()))],
-        );
-
-        let donor_block = donor_owning_page.buf_block.clone();
-        let receiver_block = receiver_owning_page.buf_block.clone();
-
-        // Get the page ID of the source block
-        let donor_page_id = donor_block.read().unwrap().get_page_id();
-
-        // Get a specific record from the source block
-        let donor_page = BlockPage::of(&donor_block);
-        let donor_user_records = donor_page.page_get_user_records();
-        assert_eq!(donor_user_records.len(), 5);
-        let donor_heap_no = donor_page.heap_no(donor_user_records[2]); // Use the third record
-
-        // Get a specific record from the destination block
-        let receiver_page = BlockPage::of(&receiver_block);
-        let receiver_user_records = receiver_page.page_get_user_records();
-        assert_eq!(receiver_user_records.len(), 3);
-        let receiver_heap_no = receiver_page.heap_no(receiver_user_records[1]); // Use the second record
-
-        // Verify that there are no locks for the donor record
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
-        assert!(lock.is_none());
-
-        // This should not cause any errors even though there are no locks
-        // Note: This would normally fail the assertion in rec_move, so we're not calling it directly
-        // Instead, we're just verifying that there are no locks before and after
-
-        // Verify again that there are no locks for the donor record
-        let (lock, _) =
-            lock_sys.get_next_rec_lock(donor_page_id, 0, donor_heap_no);
-        assert!(lock.is_none());
-    }
-
-    #[test]
-    fn test_grant() {
-        // Test granting a waiting lock
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a waiting lock
-        let lock = lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockX,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-
-        // Verify the lock is waiting
-        {
-            let lock_ref = lock.borrow();
-            assert!(lock_ref.is_waiting());
-            assert_eq!(some_or_panic!(trx.get_wait_lock()), lock_ref.get_id());
-        }
-
-        // Grant the lock
-        {
-            let mut lock_ref = lock.borrow_mut();
-            lock_sys.grant(&mut lock_ref);
-        }
-
-        // Verify the lock is no longer waiting
-        {
-            let lock_ref = lock.borrow();
-            assert!(!lock_ref.is_waiting());
-            assert_eq!(lock_ref.lock_type() & LOCK_WAIT, 0);
-            assert!(trx.get_wait_lock().is_none());
-        }
-    }
-
-    #[test]
-    fn test_rec_cancel() {
-        // Test canceling a waiting record lock
-        let mut lock_sys = LockSys::new();
-        let index = Arc::new(Index::new(PageId::dummy()));
-        let page_id = PageId { space_id: 45, page_no: 54 };
-        let rec_heap_no = 10;
-        let n_bits = 100;
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a waiting record lock
-        let lock = lock_sys.rec_create_low(
-            page_id,
-            LockModeType {
-                lock_mode: LockMode::LockX,
-                lock_type: LOCK_REC | LOCK_WAIT,
-            },
-            rec_heap_no,
-            n_bits,
-            index.clone(),
-            trx.clone(),
-        );
-        // Make the transaction wait
-        trx.trx_set_que_state(TrxQueLockWait);
-
-        // Verify the lock is waiting and the bit is set
-        {
-            let lock_ref = lock.borrow();
-            assert!(lock_ref.is_waiting());
-            assert!(lock_ref.rec_is_nth_bit_set(rec_heap_no));
-            assert_eq!(some_or_panic!(trx.get_wait_lock()), lock_ref.get_id());
-        }
-
-        // Cancel the lock
-        {
-            let mut lock_ref = lock.borrow_mut();
-            lock_sys.rec_cancel(&mut lock_ref);
-        }
-
-        // Verify the lock is no longer waiting and the bit is reset
-        {
-            let lock_ref = lock.borrow();
-            assert!(!lock_ref.is_waiting());
-            assert_eq!(lock_ref.lock_type() & LOCK_WAIT, 0);
-            assert!(!lock_ref.rec_is_nth_bit_set(rec_heap_no));
-            assert!(trx.get_wait_lock().is_none());
-        }
-    }
-
-    #[test]
-    fn test_table_other_has_incompatible_no_locks() {
-        // Test case where there are no locks on the table
-        let lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Check if there are any incompatible locks
-        let result = lock_sys.table_other_has_incompatible(
-            trx,
-            table,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-        );
-
-        // Since there are no locks on the table, there should be no incompatible locks
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_table_other_has_incompatible_compatible_locks() {
-        // Test case where there are locks but they are compatible
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an S lock from trx1
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-            trx1.clone(),
-        );
-
-        // Check if there are any incompatible locks for trx2 requesting an S lock (compatible with existing S lock)
-        let result = lock_sys.table_other_has_incompatible(
-            trx2,
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since S locks are compatible with other S locks, there should be no incompatible locks
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_table_other_has_incompatible_with_conflict() {
-        // Test case where there are incompatible locks
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-            trx1.clone(),
-        );
-
-        // Check if there are any incompatible locks for trx2 requesting an S lock (incompatible with existing X lock)
-        let result = lock_sys.table_other_has_incompatible(
-            trx2,
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since X locks are incompatible with S locks, there should be a conflict
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_table_other_has_incompatible_same_transaction() {
-        // Test case where there are locks from the same transaction
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create a transaction
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an X lock from trx
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-            trx.clone(),
-        );
-
-        // Check if there are any incompatible locks for the same trx requesting an S lock
-        let result = lock_sys.table_other_has_incompatible(
-            trx,
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since we're checking for locks from other transactions, and this is the same transaction,
-        // there should be no incompatible locks reported
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_table_has_to_wait_in_queue_no_other_locks() {
-        // Test case where there are no other locks on the table
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Create a waiting lock
-        let waiting_lock = Lock::new(
-            LockId(1),
-            trx.clone(),
-            0,
-            TxnLock::TableLock(TableLock { table: table.clone() }),
-            LockMode::LockX,
-            LOCK_TABLE | LOCK_WAIT,
-        );
-
-        // Since there are no other locks on the table, the waiting lock should not have to wait
-        assert_eq!(lock_sys.table_has_to_wait_in_queue(&waiting_lock), false);
-    }
-
-    #[test]
-    fn test_table_has_to_wait_in_queue_compatible_locks() {
-        // Test case where there are other locks on the table but they are compatible
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an S lock from trx1
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-            trx1.clone(),
-        );
-
-        // Create a waiting S lock from trx2 (compatible with existing S lock)
-        let waiting_lock = Lock::new(
-            LockId(2),
-            trx2.clone(),
-            0,
-            TxnLock::TableLock(TableLock { table: table.clone() }),
-            LockMode::LockS,
-            LOCK_TABLE | LOCK_WAIT,
-        );
-
-        // Since the existing lock is compatible (S mode) with the waiting lock (also S mode),
-        // the waiting lock should not have to wait
-        assert_eq!(lock_sys.table_has_to_wait_in_queue(&waiting_lock), false);
-    }
-
-    #[test]
-    fn test_table_has_to_wait_in_queue_incompatible_locks() {
-        // Test case where there are other locks on the table that are incompatible
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-            trx1.clone(),
-        );
-
-        // Create a waiting S lock from trx2 (incompatible with existing X lock)
-        let waiting_lock = Lock::new(
-            LockId(2),
-            trx2.clone(),
-            0,
-            TxnLock::TableLock(TableLock { table: table.clone() }),
-            LockMode::LockS,
-            LOCK_TABLE | LOCK_WAIT,
-        );
-
-        // Since the existing lock is incompatible (X mode) with the waiting lock (S mode),
-        // the waiting lock should have to wait
-        assert_eq!(lock_sys.table_has_to_wait_in_queue(&waiting_lock), true);
-    }
-
-    #[test]
-    fn test_table_has_no_locks() {
-        // Test case where there are no locks on the table
-        let lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Check if the transaction has an S lock on the table
-        let result = lock_sys.table_has(
-            trx,
-            table,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since there are no locks on the table, the result should be None
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_table_has_exact_mode() {
-        // Test case where the transaction has a lock with the exact same mode
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an S lock from the transaction
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-            trx.clone(),
-        );
-
-        // Check if the transaction has an S lock on the table
-        let result = lock_sys.table_has(
-            trx,
-            table,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since the transaction has an S lock, the result should be Some
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_table_has_stronger_mode() {
-        // Test case where the transaction has a lock with a stronger mode
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an X lock from the transaction (stronger than S)
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-            trx.clone(),
-        );
-
-        // Check if the transaction has an S lock on the table
-        let result = lock_sys.table_has(
-            trx,
-            table,
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-        );
-
-        // Since the transaction has an X lock (stronger than S), the result should be Some
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_table_has_weaker_mode() {
-        // Test case where the transaction has a lock with a weaker mode
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        // Add an S lock from the transaction (weaker than X)
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockS, lock_type: LOCK_TABLE },
-            trx.clone(),
-        );
-
-        // Check if the transaction has an X lock on the table
-        let result = lock_sys.table_has(
-            trx,
-            table,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-        );
-
-        // Since the transaction has an S lock (weaker than X), the result should be None
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_table_has_different_transaction() {
-        // Test case where there are locks but from different transactions
-        let mut lock_sys = LockSys::new();
-        let table = Arc::new(Table::new(100, "test_table".to_string()));
-
-        // Create two different transactions
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-
-        // Add an X lock from trx1
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-            trx1.clone(),
-        );
-
-        // Check if trx2 has an X lock on the table
-        let result = lock_sys.table_has(
-            trx2,
-            table,
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_TABLE },
-        );
-
-        // Since the lock is from a different transaction, the result should be None
-        assert!(result.is_none());
-    }
-
-    #[rstest]
-    fn test_rec_insert_check_and_lock(
-        table: Arc<Table>,
-        index: Arc<Index>,
-        common_fixture: CommonFixture,
-    ) {
-        let mut mtr = Mtr::new();
-        mtr.start();
-        let mut lock_sys = LockSys::new();
-        let buf_pool = &common_fixture.buf_pool;
-        buf_pool.open(10 * UNIV_PAGE_SIZE);
-
-        let buf_block = some_or_panic!(buf_pool.block_alloc());
-
-        let page = BlockPage::create(&buf_block, &index);
-
-        create_records_in_page(
-            100,
             vec![FieldType::String(Some("test".to_string()))],
             index.clone(),
-            buf_block.clone(),
+            block.clone(),
         );
+        let recs = page.page_get_user_records();
+        let heap_nos = block_heap_nos(&block).unwrap();
+        assert_eq!(heap_nos.len(), recs.len() + 2, "{heap_nos:?}");
+        let pref = block_page_ref(&block).unwrap();
 
-        let trx = Arc::new(Trx::new(TrxId(1)));
-
-        let user_records = page.page_get_user_records();
-
-        // get IX lock on table.
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType {
-                lock_mode: LockMode::LockIX,
-                lock_type: LOCK_TABLE,
-            },
-            trx.clone(),
-        );
-
-        for rec in user_records {
-            let ret = lock_sys.rec_insert_check_and_lock(
-                0,
-                rec,
-                buf_block.clone(),
-                index.clone(),
-                trx.clone(),
-                &mut mtr,
-            );
-
-            assert!(ret.is_ok());
-        }
-    }
-
-    #[rstest]
-    fn test_rec_insert_check_and_lock_with_conflict(
-        table: Arc<Table>,
-        index: Arc<Index>,
-        common_fixture: CommonFixture,
-    ) {
-        // Some other transaction trying to get insert lock should not block
-        // as INSERT_INTENTION locks are compatible with each other.
-        let mut mtr = Mtr::new();
-        mtr.start();
-        let mut lock_sys = LockSys::new();
-        let buf_pool = &common_fixture.buf_pool;
-        buf_pool.open(10 * UNIV_PAGE_SIZE);
-
-        let buf_block = some_or_panic!(buf_pool.block_alloc());
-
-        let page = BlockPage::create(&buf_block, &index);
-
-        create_records_in_page(
-            100,
-            vec![FieldType::String(Some("test".to_string()))],
-            index.clone(),
-            buf_block.clone(),
-        );
-
-        let trx1 = Arc::new(Trx::new(TrxId(1)));
-
-        let user_records = page.page_get_user_records();
-
-        // get IX lock on table.
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType {
-                lock_mode: LockMode::LockIX,
-                lock_type: LOCK_TABLE,
-            },
-            trx1.clone(),
-        );
-
-        // skip the first rec to get X later.
-        // We have to skip 2 as the lock is the next key lock.
-        for rec in user_records.iter().skip(2) {
-            let ret = lock_sys.rec_insert_check_and_lock(
-                0,
-                *rec,
-                buf_block.clone(),
-                index.clone(),
-                trx1.clone(),
-                &mut mtr,
-            );
-
-            assert!(ret.is_ok());
+        let sys = sys();
+        let (a, b) = (trx(1), trx(2));
+        granted(sys.lock_table(0, &a, TABLE, LockMode::IX));
+        granted(sys.lock_table(0, &b, TABLE, LockMode::IX));
+        for rec in &recs {
+            let c = sys
+                .rec_insert_check_and_lock_block(0, &a, &block, *rec, IDX)
+                .unwrap();
+            assert!(c.status.is_granted());
         }
 
-        let trx2 = Arc::new(Trx::new(TrxId(2)));
-        // get IX lock on table.
-        lock_sys.table_create(
-            table.clone(),
-            LockModeType {
-                lock_mode: LockMode::LockIX,
-                lock_type: LOCK_TABLE,
-            },
-            trx2.clone(),
-        );
-
-        for rec in user_records.iter().skip(2) {
-            let ret = lock_sys.rec_insert_check_and_lock(
-                0,
-                *rec,
-                buf_block.clone(),
-                index.clone(),
-                trx2.clone(),
-                &mut mtr,
-            );
-
-            assert!(ret.is_ok());
-        }
-
-        // Get a X lock on the first rec and then try again
-        let rec = user_records[0];
-        let heap_no = page.heap_no(user_records[1]);
-        let ret = lock_sys.rec_enqueue_waiting(
-            LockModeType { lock_mode: LockMode::LockX, lock_type: LOCK_REC },
-            buf_block.clone(),
+        // A takes a next-key X on the successor of recs[0]: B may not
+        // insert right after recs[0], but may elsewhere.
+        let (_, heap_no) =
+            block_rec_and_next_heap_no(&block, recs[0]).unwrap();
+        granted(sys.rec_lock(
+            false,
+            LockMode::X.bits(),
+            pref,
             heap_no,
-            index.clone(),
-            trx1.clone(),
-        );
-        assert_eq!(ret.err().unwrap(), LockWait);
+            IDX,
+            &a,
+        ));
+        let c = sys
+            .rec_insert_check_and_lock_block(0, &b, &block, recs[0], IDX)
+            .unwrap();
+        assert!(matches!(c.status, LockStatus::Waiting(_)));
+        drop(c);
+        sys.validate().unwrap();
 
-        // Not trx2 should fail to insert
-        let ret = lock_sys.rec_insert_check_and_lock(
-            0,
-            rec,
-            buf_block.clone(),
-            index.clone(),
-            trx2.clone(),
-            &mut mtr,
-        );
+        // Reorganizing a page onto itself keeps every lock in place.
+        let before = sys.rec_locks(pref.page_id);
+        sys.move_reorganize_page_blocks(&block, &block).unwrap();
+        let after = sys.rec_locks(pref.page_id);
+        let bits = |v: &Vec<crate::lock::lock0lock::LockInfo>| {
+            let mut x: Vec<_> = v
+                .iter()
+                .flat_map(|l| l.heap_nos.iter().map(move |h| (l.trx_id, *h)))
+                .collect();
+            x.sort();
+            x
+        };
+        assert_eq!(bits(&before), bits(&after));
+    }
+}
 
-        assert!(ret.is_err());
+// -------------------------------------------------------------------
+// Property test: random lock/unlock sequences keep the invariants.
+// -------------------------------------------------------------------
+
+#[test]
+fn random_sequences_keep_invariants() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for seed in 0..64u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let sys = sys();
+        let mut next_id = 1u64;
+        let mut live: Vec<TrxHandle> = vec![];
+        let mut tickets: HashMap<TrxId, LockWait> = HashMap::new();
+        let pages = [page(3), page(4)];
+
+        for step in 0..400 {
+            if live.len() < 5 {
+                live.push(trx_with(
+                    next_id,
+                    rng.random_range(0..3),
+                    IsolationLevel::RepeatableRead,
+                ));
+                next_id += 1;
+            }
+            let i = rng.random_range(0..live.len());
+            let t = live[i].clone();
+
+            // Consume finished waits.
+            if let Some(w) = tickets.remove(&t.id()) {
+                if sys.is_waiting(t.id()) {
+                    match rng.random_range(0..4) {
+                        0 => drop(w), // cancel
+                        1 => {
+                            sys.release(t.id());
+                            live.swap_remove(i);
+                            drop(w);
+                        }
+                        _ => {
+                            tickets.insert(t.id(), w);
+                        }
+                    }
+                    valid(&sys);
+                    continue;
+                }
+                let r = rt.block_on(w.wait());
+                if r.is_err() {
+                    sys.release(t.id());
+                    live.swap_remove(i);
+                    valid(&sys);
+                    continue;
+                }
+            }
+
+            let r = match rng.random_range(0..10) {
+                0..=5 => {
+                    let mode = if rng.random_bool(0.5) { S } else { X };
+                    let gap = match rng.random_range(0..3) {
+                        0 => LOCK_ORDINARY,
+                        1 => LOCK_GAP,
+                        _ => LOCK_REC_NOT_GAP,
+                    };
+                    let heap_no = rng.random_range(1..8);
+                    let pg = pages[rng.random_range(0..2)];
+                    sys.rec_lock(false, mode | gap, pg, heap_no, IDX, &t)
+                }
+                6 => {
+                    let mode = [
+                        LockMode::IS,
+                        LockMode::IX,
+                        LockMode::S,
+                        LockMode::X,
+                        LockMode::AutoInc,
+                    ][rng.random_range(0..5)];
+                    sys.lock_table(0, &t, rng.random_range(2..4), mode)
+                }
+                7 => {
+                    granted(sys.lock_table(0, &t, TABLE, LockMode::IX));
+                    let c = sys.rec_insert_check_and_lock(
+                        0,
+                        &t,
+                        pages[0],
+                        rng.random_range(2..8),
+                        IDX,
+                    );
+                    c.map(|c| c.status)
+                }
+                8 => {
+                    let heap_no = rng.random_range(1..8);
+                    let m = if rng.random_bool(0.5) {
+                        LockMode::S
+                    } else {
+                        LockMode::X
+                    };
+                    sys.rec_unlock(t.id(), pages[0].page_id, heap_no, m);
+                    Ok(LockStatus::Granted)
+                }
+                _ => {
+                    sys.release(t.id());
+                    live.swap_remove(i);
+                    Ok(LockStatus::Granted)
+                }
+            };
+            match r {
+                Ok(LockStatus::Granted) => {}
+                Ok(LockStatus::Waiting(w)) => {
+                    tickets.insert(t.id(), w);
+                }
+                Err(DbErr::Deadlock) => {
+                    // The trx rolls back.
+                    assert!(!sys.is_waiting(t.id()));
+                    sys.release(t.id());
+                    if let Some(pos) =
+                        live.iter().position(|x| x.id() == t.id())
+                    {
+                        live.swap_remove(pos);
+                    }
+                }
+                Err(e) => panic!("seed {seed} step {step}: {e:?}"),
+            }
+            if let Err(e) = sys.validate() {
+                panic!("seed {seed} step {step}: {e}");
+            }
+            // Every waiting trx has a ticket.
+            for t in &live {
+                if sys.is_waiting(t.id()) {
+                    assert!(tickets.contains_key(&t.id()));
+                }
+            }
+        }
+        for t in live {
+            tickets.remove(&t.id());
+            sys.release(t.id());
+        }
+        drop(tickets);
+        assert_eq!(sys.n_locks(), 0, "seed {seed}");
+        assert_eq!(sys.n_trxs(), 0, "seed {seed}");
     }
 }

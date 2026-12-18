@@ -19,14 +19,35 @@ no commit or rollback, and no read views.
 
 ### `lock`
 
-`lock0lock.rs` is the most complete upper layer: `Lock` (table and record locks
-with heap-number bitmaps and type/mode bits), `LockSys` with record lock queues,
-`rec_insert_check_and_lock`, `rec_has_to_wait_in_queue`, `rec_add_to_queue`,
-`rec_enqueue_waiting`, `grant`, `rec_move` for page reorganisation, and recursive
-deadlock detection (`deadlock_occurs` / `deadlock_recursive`) with a large test
-suite. It is shared as `Arc<Mutex<LockSys>>`. Missing: wait/wake-up of real
-threads, lock wait timeouts, implicit-to-explicit lock conversion, lock
-inheritance on purge, and release at commit.
+`src/lock` is a re-implementation of `lock/lock0lock.c` with 1.0.6
+semantics. `LockSys` is a clonable `Send + Sync` handle; all state sits
+behind one internal mutex (the reference's `kernel_mutex`) that is never
+held across an `.await`.
+
+- Record locks are kept per page in creation order, one struct per
+  (transaction, page, `type_mode`) with a heap-number bitmap sized from
+  `PAGE_N_HEAP` plus 64 bits. Table locks are kept per table in FIFO order.
+- All modes and flags: table `IS`/`IX`/`S`/`X`/`AUTO_INC`, record `S`/`X`
+  with `LOCK_GAP`, `LOCK_REC_NOT_GAP`, `LOCK_INSERT_INTENTION` and next-key,
+  the fast and slow `lock_rec_lock` paths, implicit-to-explicit conversion,
+  and the read/modify/insert check functions.
+- Lock moves for the B-tree (`update_split_*`, `update_merge_*`,
+  `update_root_raise`, `update_copy_and_discard`, `update_discard`,
+  `update_insert`, `update_delete`, `move_reorganize_page`,
+  `move_rec_list_*`, store/restore on the page infimum) take page ids and
+  heap numbers; `lock0page` has adapters that read them from buffer blocks.
+- A conflicting request returns `LockStatus::Waiting(LockWait)`
+  (`DB_LOCK_WAIT`). The caller releases its latches and awaits
+  `LockWait::wait`, which parks on a per-transaction `tokio::sync::Notify`
+  and ends with `Ok` (retry), `DB_DEADLOCK` (chosen as victim) or
+  `DB_LOCK_WAIT_TIMEOUT` (`lock_wait_timeout`, 60 s by default as set by
+  `ib_cfg_init`; 100 000 000 s or more means no timeout). Dropping the
+  `LockWait` or its future removes the request.
+- Deadlock detection follows `lock_deadlock_recursive`: depth limit 200,
+  step limit 1 000 000, victim by `TRX_WEIGHT` (undo records plus lock
+  structs).
+- The trx layer implements the `LockTrx` trait (id, `undo_no`, isolation
+  level) and calls `LockSys::release` at commit and rollback.
 
 ### `row` and `que`
 

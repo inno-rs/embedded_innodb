@@ -419,10 +419,12 @@ impl BTree {
             }
         }
 
-        self.lock_sys
-            .lock()
-            .unwrap()
-            .move_reorganize_page(temp_buf_block.clone(), buf_block.clone());
+        let lock_sys = self.lock_sys.lock().unwrap().clone();
+        some_or_panic!(
+            lock_sys
+                .move_reorganize_page_blocks(&buf_block, &temp_buf_block)
+                .ok()
+        );
 
         let new_page_size = some_or_panic!(
             with_index_page(&buf_block, |p| Ok(p.page_get_max_insert_size(1)))
