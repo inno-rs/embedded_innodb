@@ -28,7 +28,7 @@ use super::{
     core::{Counters, PoolCore},
     dblwr::DoubleWrite,
     meta::{DescId, F_BEING_WRITTEN, F_IN_FLUSH_LIST},
-    sync::{LockLevel, Mutex, OrderToken},
+    sync::{LockLevel, OrderToken},
     wal::WalFlush,
     word::TryLock,
 };
@@ -47,7 +47,8 @@ use crate::{
 /// tests) note modifications from many tasks without a log mutex.
 #[derive(Debug, Default)]
 pub struct FlushList {
-    set: Mutex<BTreeSet<(Lsn, DescId)>>,
+    // Not the loom-switchable mutex: only the latch core is model-checked.
+    set: parking_lot::Mutex<BTreeSet<(Lsn, DescId)>>,
 }
 
 impl FlushList {
