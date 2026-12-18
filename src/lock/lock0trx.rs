@@ -66,4 +66,8 @@ impl LockTrx for Trx {
     fn undo_no(&self) -> u64 {
         self.get_undo_no()
     }
+
+    fn isolation_level(&self) -> IsolationLevel {
+        Trx::isolation_level(self)
+    }
 }
