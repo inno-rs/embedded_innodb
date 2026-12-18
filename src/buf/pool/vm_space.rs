@@ -218,6 +218,13 @@ pub(crate) struct PageAddr<'a> {
     pub(crate) desc: &'a AtomicU32,
 }
 
+// SAFETY: U1-U5: a `PageAddr` is a set of addresses into arenas that stay
+// mapped while the address space lives (its borrow); the frame is only
+// dereferenced under the page's latch, from whichever thread holds it.
+unsafe impl Send for PageAddr<'_> {}
+// SAFETY: as above; shared access exposes only atomics and the address.
+unsafe impl Sync for PageAddr<'_> {}
+
 #[derive(Debug, Default)]
 struct AllocState {
     arenas: Vec<Arena>,
@@ -425,11 +432,24 @@ impl AddressSpace {
         }
         let mut st = self.alloc.lock();
         let r = self.region_or_create(space);
+        // All or nothing: segments are allocated first and published only
+        // when every one of them succeeded.
+        let mut fresh = Vec::new();
         for s in 0..segs_for(n_pages) {
             if r.segs[s].load(Ordering::Acquire) != 0 {
                 continue;
             }
-            let (arena, unit) = self.alloc_segment(&mut st, s)?;
+            match self.alloc_segment(&mut st, s) {
+                Ok(a) => fresh.push((s, a)),
+                Err(e) => {
+                    for (s, (arena, unit)) in fresh {
+                        st.arenas[arena].buddy.free(unit, s);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for (s, (arena, unit)) in fresh {
             let v = ((arena as u64 + 1) << 40) | (unit * SEG_BASE_PAGES);
             r.segs[s].store(v, Ordering::Release);
             self.segments.fetch_add(1, Ordering::Relaxed);

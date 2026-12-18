@@ -3,7 +3,11 @@
 
 use std::{future::Future, time::Duration};
 
-use super::guard::{PageGuard, PageWriteGuard};
+use super::{
+    guard::{PageGuard, PageWriteGuard},
+    vm_ops::VmOpsKind,
+    vm_space::VmSpaceConfig,
+};
 use crate::innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId};
 
 /// Page latch mode (`RW_S_LATCH` / `RW_X_LATCH`). There is intentionally
@@ -103,6 +107,28 @@ pub struct BufPoolStats {
     pub read_errors: u64,
 }
 
+/// Which pool implementation `BufPool::new` builds (`buf_pool_impl`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PoolImpl {
+    /// The classic hash-table pool.
+    Hash,
+    /// The vmcache pool; falls back to `Hash` (logged) when the host
+    /// cannot run it (VM page > 16 KiB, reservation refused).
+    VmCache,
+    /// `Hash` until the gates of design 7.4 pass for `VmCache`.
+    #[default]
+    Auto,
+}
+
+/// `VmPool` configuration (design 5.2, 5.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmConfig {
+    /// Arena size and total address-space reserve.
+    pub space: VmSpaceConfig,
+    /// How memory is released to the OS.
+    pub ops: VmOpsKind,
+}
+
 /// Pool configuration.
 #[derive(Debug, Clone)]
 pub struct BufPoolConfig {
@@ -126,6 +152,10 @@ pub struct BufPoolConfig {
     /// The flusher writes from the flush list while dirty pages exceed
     /// this percentage of the pool (`max_dirty_pages_pct`).
     pub max_dirty_pct: usize,
+    /// Implementation chosen by `BufPool::new`.
+    pub pool_impl: PoolImpl,
+    /// `VmPool` settings.
+    pub vm: VmConfig,
 }
 
 impl Default for BufPoolConfig {
@@ -147,6 +177,8 @@ impl BufPoolConfig {
             free_low_watermark: (n_frames / 100).max(2).min(n_frames / 4),
             flush_interval: Duration::from_secs(1),
             max_dirty_pct: 90,
+            pool_impl: PoolImpl::Auto,
+            vm: VmConfig::default(),
         }
     }
 }

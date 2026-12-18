@@ -33,7 +33,7 @@ impl PoolFactory for EnumFactory {
     }
 
     async fn quiescent(p: &BufPool) {
-        let BufPool::Hash(h) = p;
+        let BufPool::Hash(h) = p else { panic!("expected the hash pool") };
         h.wait_io_idle().await;
         h.debug_check_quiescent();
     }

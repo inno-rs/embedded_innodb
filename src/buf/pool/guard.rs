@@ -40,6 +40,7 @@ use super::{
     api::LatchMode,
     core::{HeldToken, PoolCore},
     meta::{DescId, FrameMeta},
+    word::PageWord,
 };
 use crate::innodb::innodb0types::{PageId, UNIV_PAGE_SIZE};
 
@@ -70,6 +71,7 @@ impl PoolRef<'_> {
 /// A held latch on one frame. Releases it on drop.
 pub(crate) struct RawGuard<'p> {
     pool: PoolRef<'p>,
+    word: NonNull<PageWord>,
     frame: NonNull<u8>,
     desc: DescId,
     id: PageId,
@@ -98,8 +100,26 @@ impl<'p> RawGuard<'p> {
     ) -> Self {
         let core = pool.core();
         let frame = core.frame_ptr(desc);
+        let word = NonNull::from(core.word(desc));
         let held = core.debug_note_acquire(desc);
-        Self { pool, frame, desc, id, mode, held, _p: PhantomData }
+        Self { pool, word, frame, desc, id, mode, held, _p: PhantomData }
+    }
+
+    /// Wrap a latch already held in `mode` on `word`, the state word of
+    /// page `id` whose frame is `frame` and descriptor `desc` (`VmPool`:
+    /// words and frames are not indexed by descriptor). `word` and `frame`
+    /// must belong to `pool` and stay valid while it lives (U7).
+    pub(crate) fn new_at(
+        pool: PoolRef<'p>,
+        desc: DescId,
+        id: PageId,
+        mode: LatchMode,
+        word: &PageWord,
+        frame: NonNull<u8>,
+    ) -> Self {
+        let held = pool.core().debug_note_acquire(desc);
+        let word = NonNull::from(word);
+        Self { pool, word, frame, desc, id, mode, held, _p: PhantomData }
     }
 
     fn core(&self) -> &PoolCore {
@@ -131,7 +151,9 @@ impl Drop for RawGuard<'_> {
     fn drop(&mut self) {
         let core = self.pool.core();
         core.debug_note_release(self.desc, self.held);
-        core.release(self.desc, self.mode);
+        // SAFETY: U7: the word belongs to the pool kept alive by
+        // `self.pool`, and words are never freed while the pool lives.
+        core.release_word(unsafe { self.word.as_ref() }, self.mode);
     }
 }
 

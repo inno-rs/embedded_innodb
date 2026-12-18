@@ -1,0 +1,1217 @@
+//! `VmPool`: the vmcache buffer pool (design section 5; [VMC] = Leis et
+//! al., *Virtual-Memory Assisted Buffer Management*, SIGMOD'23).
+//!
+//! ```text
+//! address space: arenas of [frames | PageWords | desc indices]  (vm_space)
+//!                per-space doubling segments; page -> addresses is arithmetic
+//! descriptors:   PoolCore in External layout: FrameMeta[N] + bound (word, frame)
+//!                N = capacity = the memory limit (resident pages)
+//! free:          Mutex<Vec<DescId>>                               (L2)
+//! clock:         a hand over the descriptor table, UNLOCKED -> MARKED
+//! release:       VmOps (madvise / mmap remap / ...)               (vm_ops)
+//! ```
+//!
+//! **Hit path.** Directory and segment loads, then the latch CAS on the
+//! page's own word; the descriptor index is read after the latch is held.
+//! No hash table and no list mutex.
+//!
+//! **Miss path** (3.3). Pop a free descriptor (evicting if none), claim the
+//! word `EVICTED -> X`, bind the descriptor, and read in a detached task
+//! that owns X (`Fil::read_raw` straight into the frame). A cancelled
+//! requester leaves the read running; a failed or dropped read releases
+//! the frame memory only after the I/O has finished (the raw I/O future
+//! blocks in `Drop`) and evicts the word (v+1), so the page never becomes
+//! resident with undefined bytes.
+//!
+//! **Eviction** (5.5). The clock hand marks `UNLOCKED` pages and collects
+//! `MARKED` ones; dirty candidates go through the shared write path (try S,
+//! staging copy, D19); then each candidate is *tried* X (never waited for),
+//! and the whole batch's memory is released in one `VmOps::release` call
+//! (adjacent pages coalesced) before the words become `EVICTED` (v+1).
+//!
+//! Lock order: L0 page latches, L2 free list, L4 flush list, L5 parking
+//! lot buckets (design 4.3); the address-space mutex is only taken on
+//! segment growth and drop, holding nothing else.
+//!
+//! Soundness rules U1-U7 (design 6.1) are cited by every `unsafe` block.
+
+use std::{
+    ptr::NonNull,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use parking_lot::Mutex;
+use tokio::sync::{Notify, oneshot};
+use tracing::{error, warn};
+
+use super::{
+    api::{
+        BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
+        LatchMode, ShutdownFlush,
+    },
+    core::{Counters, PoolCore},
+    dblwr::DoubleWrite,
+    flush::{FlushCtx, FlushList},
+    guard::{
+        CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
+    },
+    hash::PoolDeps,
+    meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
+    runtime::PoolRuntime,
+    sync::{LockLevel, OrderToken, holds_no_pool_lock},
+    vm_ops::{VmError, VmOps, coalesce},
+    vm_space::{AddressSpace, PageAddr, VmSpaceStats},
+    word::{LockState, PageWord, TryLock},
+};
+use crate::{
+    buf::buf0checksum::buf_page_check,
+    fil::fil0types::{
+        FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_FILE_FLUSH_LSN,
+        FIL_PAGE_LSN, FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV,
+        FIL_PAGE_TYPE,
+    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    mach::mach0data::mach_read_from_4,
+    os::os0io::RawBuf,
+};
+
+/// `FIL_NULL`.
+const FIL_NULL: u32 = 0xFFFF_FFFF;
+/// `FIL_PAGE_TYPE_ALLOCATED`.
+const FIL_PAGE_TYPE_ALLOCATED: u16 = 0;
+
+/// `VmPool`-specific statistics (design 3.10, 5.8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmPoolStats {
+    /// The `VmOps` implementation.
+    pub ops: &'static str,
+    /// Address space.
+    pub space: VmSpaceStats,
+    /// Resident pages (bound descriptors).
+    pub resident: usize,
+    /// `VmOps::release` system calls.
+    pub release_calls: u64,
+    /// Pages whose memory was released.
+    pub released_pages: u64,
+    /// Bytes of per-resident metadata (descriptor table).
+    pub overhead_bytes: usize,
+}
+
+/// A page latched by the pool-internal paths.
+#[derive(Clone, Copy)]
+struct Latched<'a> {
+    b: DescId,
+    word: &'a PageWord,
+    frame: NonNull<u8>,
+}
+
+// SAFETY: U1-U5: the frame address points into an arena that outlives
+// `'a`; it is dereferenced only by the latch holder (whichever thread
+// runs its task).
+unsafe impl Send for Latched<'_> {}
+
+/// Shared internals; kept alive by the pool, owned guards, read-in tasks
+/// and (weakly) the flusher.
+pub(crate) struct VmInner {
+    // Field order: `core` holds raw pointers into `space`'s arenas and is
+    // declared first, so it is dropped first (nothing dereferences them
+    // in drop either way).
+    core: PoolCore,
+    space: AddressSpace,
+    ops: Arc<dyn VmOps>,
+    free: Mutex<Vec<DescId>>,
+    hand: AtomicUsize,
+    flush: FlushCtx,
+    cfg: BufPoolConfig,
+    rt: Arc<dyn PoolRuntime>,
+    in_flight: AtomicUsize,
+    in_flight_done: Notify,
+    shutdown: AtomicBool,
+    flusher_wake: Notify,
+    flusher_busy: AtomicBool,
+    flusher_idle: Notify,
+    release_calls: AtomicU64,
+    released_pages: AtomicU64,
+}
+
+impl std::fmt::Debug for VmInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmInner")
+            .field("space", &self.space)
+            .field("frames", &self.core.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CoreOwner for VmInner {
+    fn core(&self) -> &PoolCore {
+        &self.core
+    }
+}
+
+/// The vmcache buffer pool.
+#[derive(Debug)]
+pub struct VmPool {
+    inner: Arc<VmInner>,
+}
+
+impl VmPool {
+    /// A pool of `cfg.n_frames` resident pages over the `VmOps` chosen by
+    /// `cfg.vm.ops`. Fails (so the caller can fall back to `HashPool`) when
+    /// the VM page is larger than 16 KiB or the first arena cannot be
+    /// reserved.
+    pub fn new(cfg: BufPoolConfig, deps: PoolDeps) -> Result<Self, VmError> {
+        let ops = cfg.vm.ops.build()?;
+        Self::with_ops(cfg, deps, ops)
+    }
+
+    /// Like [`VmPool::new`] with an explicit `VmOps`.
+    pub fn with_ops(
+        cfg: BufPoolConfig,
+        deps: PoolDeps,
+        ops: Arc<dyn VmOps>,
+    ) -> Result<Self, VmError> {
+        if cfg.n_frames < 2 || cfg.n_frames > u32::MAX as usize / 2 {
+            return Err(VmError::Config("n_frames out of range"));
+        }
+        let space = AddressSpace::new(ops.clone(), cfg.vm.space)?;
+        let n = cfg.n_frames;
+        let inner = Arc::new(VmInner {
+            // SAFETY: U7: every word/frame bound to a descriptor lies in
+            // `space`'s arenas, which live as long as `core` (same struct,
+            // dropped together; arenas are unmapped only after all users).
+            core: unsafe { PoolCore::new_external(n, cfg.lot_buckets) },
+            space,
+            ops,
+            // Pop order: descriptor 0 first.
+            free: Mutex::new((0..n as DescId).rev().collect()),
+            hand: AtomicUsize::new(0),
+            flush: FlushCtx {
+                list: FlushList::default(),
+                fil: deps.fil,
+                wal: deps.wal,
+                dblwr: deps.doublewrite.map(|[a, b]| DoubleWrite::new(a, b)),
+                use_checksums: cfg.use_checksums,
+            },
+            cfg,
+            rt: deps.runtime,
+            in_flight: AtomicUsize::new(0),
+            in_flight_done: Notify::new(),
+            shutdown: AtomicBool::new(false),
+            flusher_wake: Notify::new(),
+            flusher_busy: AtomicBool::new(false),
+            flusher_idle: Notify::new(),
+            release_calls: AtomicU64::new(0),
+            released_pages: AtomicU64::new(0),
+        });
+        if deps.background_flusher {
+            let weak = Arc::downgrade(&inner);
+            inner.rt.spawn(Box::pin(flusher_loop(weak)));
+        }
+        Ok(Self { inner })
+    }
+
+    /// The data files the pool reads and writes.
+    pub fn fil(&self) -> &Arc<crate::fil::fil0fil::Fil> {
+        &self.inner.flush.fil
+    }
+
+    /// The doublewrite area in use, if any.
+    pub fn doublewrite(&self) -> Option<&DoubleWrite> {
+        self.inner.flush.dblwr.as_ref()
+    }
+
+    /// `VmPool`-specific statistics.
+    pub fn vm_stats(&self) -> VmPoolStats {
+        let i = &self.inner;
+        VmPoolStats {
+            ops: i.ops.name(),
+            space: i.space.stats(),
+            resident: i.core.len() - i.free_len(),
+            release_calls: i.release_calls.load(Ordering::Relaxed),
+            released_pages: i.released_pages.load(Ordering::Relaxed),
+            overhead_bytes: i.core.len()
+                * (std::mem::size_of::<super::meta::FrameMeta>() + 16),
+        }
+    }
+
+    /// Debug: assert that nothing is latched, parked, being read or
+    /// written, and that the descriptor table matches the address space
+    /// (design 7.1 "quiescence").
+    pub fn debug_check_quiescent(&self) {
+        self.inner.check_quiescent();
+    }
+
+    /// Wait until no detached read-in is in flight.
+    pub async fn wait_io_idle(&self) {
+        self.inner.wait_in_flight().await;
+    }
+
+    /// Wake the background flusher now.
+    pub fn wake_flusher(&self) {
+        self.inner.flusher_wake.notify_one();
+    }
+
+    /// One flush-list pass for the log's preflush (as `HashPool::preflush`).
+    pub(crate) async fn preflush(&self, lsn: Lsn) -> Result<(), DbErr> {
+        let r = self.inner.flush_list_up_to(lsn, usize::MAX).await?;
+        if r.pages_written == 0
+            && self.inner.flush.list.oldest().is_some_and(|o| o < lsn)
+        {
+            self.inner.rt.sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+
+    /// Frame address of a page whose segment exists (tests, benchmarks).
+    pub fn frame_addr(&self, id: PageId) -> Option<NonNull<u8>> {
+        self.inner.space.locate(id).map(|a| a.frame)
+    }
+
+    /// The lock state of page `id`'s word, if its segment exists (tests).
+    pub fn word_state(&self, id: PageId) -> Option<LockState> {
+        self.inner.space.locate(id).map(|a| a.word.load().state())
+    }
+
+    /// Pages of `space` covered by its segments.
+    pub fn covered_pages(&self, space: SpaceId) -> u64 {
+        self.inner.space.covered_pages(space)
+    }
+}
+
+impl Drop for VmPool {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.flusher_wake.notify_one();
+    }
+}
+
+impl VmInner {
+    fn free_list(
+        &self,
+    ) -> (OrderToken, parking_lot::MutexGuard<'_, Vec<DescId>>) {
+        let t = OrderToken::new(LockLevel::Lists);
+        (t, self.free.lock())
+    }
+
+    fn free_len(&self) -> usize {
+        self.free_list().1.len()
+    }
+
+    fn push_free(&self, b: DescId) {
+        self.free_list().1.push(b);
+        self.core.notify_free_waiters();
+    }
+
+    fn in_flight_dec(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.in_flight_done.notify_waiters();
+        }
+    }
+
+    /// Addresses of `id`, growing the space's segments on demand (a miss
+    /// or create on a page beyond the reserved range). The space must
+    /// exist in `fil`.
+    fn locate_or_grow(&self, id: PageId) -> Result<PageAddr<'_>, DbErr> {
+        if let Some(a) = self.space.locate(id) {
+            return Ok(a);
+        }
+        if self.flush.fil.space_get_by_id(id.space_id).is_none() {
+            // Counted like the failed read HashPool performs here.
+            Counters::inc(&self.core.counters.read_errors);
+            return Err(DbErr::TablespaceDeleted);
+        }
+        self.space.ensure(id.space_id, u64::from(id.page_no) + 1)?;
+        Ok(self.space.locate(id).expect("segment just ensured"))
+    }
+
+    /// After a latch on `at.word` is held: the descriptor and whether it
+    /// still holds `id` (a recycled segment of a dropped space can map the
+    /// same word to another page; callers guarantee that does not happen
+    /// while the space is in use, so this is defensive).
+    fn check_latched(&self, at: &PageAddr<'_>, id: PageId) -> Option<DescId> {
+        let b = at.desc.load(Ordering::Acquire);
+        ((b as usize) < self.core.len()
+            && self.core.meta(b).page_id() == Some(id))
+        .then_some(b)
+    }
+
+    /// Debug check against recursive latching (D18). The descriptor index
+    /// is read without the latch: it is either the page's current or last
+    /// descriptor, and a descriptor this task holds is bound to the held
+    /// page, so the check has no false positives.
+    fn debug_not_held(&self, at: &PageAddr<'_>) {
+        if cfg!(debug_assertions) && !at.word.load().is_evicted() {
+            let b = at.desc.load(Ordering::Acquire);
+            if (b as usize) < self.core.len() {
+                self.core.debug_assert_not_held(b);
+            }
+        }
+    }
+
+    /// Latch path shared by `get` and `get_owned`.
+    async fn acquire(
+        self: &Arc<Self>,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> Result<Option<Latched<'_>>, DbErr> {
+        debug_assert!(holds_no_pool_lock(), "L-IO: pool lock held at get");
+        Counters::inc(&self.core.counters.read_requests);
+        loop {
+            let at = match self.space.locate(id) {
+                Some(a) => a,
+                None if mode == GetMode::IfInPool => return Ok(None),
+                None => self.locate_or_grow(id)?,
+            };
+            self.debug_not_held(&at);
+            match self.core.lot.latch(at.word, latch).await {
+                Ok(()) => match self.check_latched(&at, id) {
+                    Some(b) => {
+                        return Ok(Some(Latched {
+                            b,
+                            word: at.word,
+                            frame: at.frame,
+                        }));
+                    }
+                    None => {
+                        self.core.release_word(at.word, latch);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                },
+                Err(_) if mode == GetMode::IfInPool => return Ok(None),
+                Err(_) => {
+                    if let Some(l) = self.miss(id, at, latch).await? {
+                        return Ok(Some(l));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pop a free descriptor, evicting (and flushing) if none is free.
+    async fn alloc_desc(self: &Arc<Self>) -> Result<DescId, DbErr> {
+        loop {
+            if let Some(b) = self.free_list().1.pop() {
+                return Ok(b);
+            }
+            self.ensure_free(1).await?;
+        }
+    }
+
+    /// Claim `at` (`EVICTED -> X`) for `id` with descriptor `b`. Returns
+    /// false (and frees `b`) if someone else claimed it first.
+    fn claim(
+        &self,
+        at: &PageAddr<'_>,
+        id: PageId,
+        b: DescId,
+        read_in: bool,
+    ) -> bool {
+        if !at.word.claim() {
+            self.push_free(b);
+            return false;
+        }
+        let m = self.core.meta(b);
+        m.page_id.store(encode_page_id(id), Ordering::Release);
+        if read_in {
+            m.set_flag(F_READ_IN);
+        }
+        at.desc.store(b, Ordering::Release);
+        // SAFETY: X is held on `at.word` (claimed above), whose memory and
+        // frame live in the arenas (U7).
+        unsafe { self.core.bind(b, at.word, at.frame) };
+        // SAFETY: U4: X held, no I/O on the frame yet.
+        unsafe { self.ops.prepare_reuse(at.frame, UNIV_PAGE_SIZE) };
+        true
+    }
+
+    /// Miss (3.3): claim, read in a detached task, then latch. `Ok(None)`:
+    /// lost a race; retry.
+    async fn miss<'a>(
+        self: &'a Arc<Self>,
+        id: PageId,
+        at: PageAddr<'a>,
+        latch: LatchMode,
+    ) -> Result<Option<Latched<'a>>, DbErr> {
+        let b = self.alloc_desc().await?;
+        if !self.claim(&at, id, b, true) {
+            return Ok(None);
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(Box::pin(read_in(self.clone(), b, id, Some(tx))));
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(DbErr::IoError),
+        }
+        self.debug_not_held(&at);
+        match self.core.lot.latch(at.word, latch).await {
+            Ok(()) => match self.check_latched(&at, id) {
+                Some(b) => {
+                    Ok(Some(Latched { b, word: at.word, frame: at.frame }))
+                }
+                None => {
+                    self.core.release_word(at.word, latch);
+                    Ok(None)
+                }
+            },
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Evict X-held descriptor `b` after its memory was released: metadata
+    /// reset, unbind, `EVICTED` (v+1, wakes waiters), descriptor freed.
+    fn finish_evict(&self, b: DescId) {
+        let word = self.core.word(b);
+        self.core.meta(b).reset();
+        self.core.unbind(b);
+        self.core.evict_word_at(word);
+        self.push_free(b);
+    }
+
+    /// Release the memory of X-held frames in one batch (U4).
+    fn release_frames(&self, frames: &[NonNull<u8>]) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut ranges: Vec<_> =
+            frames.iter().map(|&f| (f, UNIV_PAGE_SIZE)).collect();
+        coalesce(&mut ranges);
+        // SAFETY: U4: the caller holds X on every page in `frames`, none
+        // has I/O in flight (no READ_IN, no BEING_WRITTEN; writes go from a
+        // staging copy), and no guard (hence no reference) exists.
+        let calls = unsafe { self.ops.release(&ranges) };
+        self.release_calls.fetch_add(calls as u64, Ordering::Relaxed);
+        self.released_pages.fetch_add(frames.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Undo a read-in (X held, I/O finished): the page never becomes
+    /// resident (3.3).
+    fn fail_read_in(&self, b: DescId) {
+        let frame = self.core.frame_ptr(b);
+        self.release_frames(&[frame]);
+        self.finish_evict(b);
+        self.in_flight_dec();
+    }
+
+    /// Clock sweep: mark `UNLOCKED` pages, collect `MARKED` ones as
+    /// `(clean, dirty)` candidates.
+    fn clock_candidates(&self, want: usize) -> (Vec<DescId>, Vec<DescId>) {
+        let n = self.core.len();
+        let mut clean = Vec::new();
+        let mut dirty = Vec::new();
+        for _ in 0..2 * n {
+            let b = (self.hand.fetch_add(1, Ordering::Relaxed) % n) as DescId;
+            let m = self.core.meta(b);
+            if m.has_flag(F_BEING_WRITTEN | F_READ_IN) {
+                continue;
+            }
+            let w = self.core.word(b);
+            match w.load().state() {
+                LockState::Unlocked => {
+                    w.mark();
+                }
+                LockState::Marked => {
+                    if m.oldest() == 0 {
+                        if clean.len() < want {
+                            clean.push(b);
+                        }
+                    } else if dirty.len() < self.cfg.flush_batch {
+                        dirty.push(b);
+                    }
+                }
+                _ => {}
+            }
+            if clean.len() >= want {
+                break;
+            }
+        }
+        (clean, dirty)
+    }
+
+    /// Try X on candidate `b` (never waits) and check it is evictable.
+    fn try_evict_lock(&self, b: DescId, marked_only: bool) -> bool {
+        if marked_only && self.core.word(b).load().state() != LockState::Marked
+        {
+            return false; // accessed since the clock marked it
+        }
+        if self.core.try_lock(b, LatchMode::Exclusive) != TryLock::Acquired {
+            return false;
+        }
+        let m = self.core.meta(b);
+        if m.page_id().is_none()
+            || m.oldest() != 0
+            || m.has_flag(F_BEING_WRITTEN | F_READ_IN)
+        {
+            self.core.release(b, LatchMode::Exclusive);
+            return false;
+        }
+        true
+    }
+
+    /// One batch eviction round (5.5). Returns the number of descriptors
+    /// freed.
+    async fn evict_round(&self, want: usize) -> Result<usize, DbErr> {
+        let batch =
+            want.max((self.core.len() / 8).clamp(1, self.cfg.flush_batch));
+        let (clean, dirty) = self.clock_candidates(batch);
+        let mut locked: Vec<DescId> = clean
+            .into_iter()
+            .filter(|&b| self.try_evict_lock(b, true))
+            .collect();
+        if locked.len() < want && !dirty.is_empty() {
+            // X-locked clean candidates wait for the batch: the write path
+            // only tries latches, so this cannot deadlock (L-TRY).
+            if let Err(e) = self.flush.write_batch(&self.core, &dirty).await {
+                for &b in &locked {
+                    self.core.release(b, LatchMode::Exclusive);
+                }
+                return Err(e);
+            }
+            // The flusher's try-S cleared the mark: accept UNLOCKED.
+            locked.extend(
+                dirty.into_iter().filter(|&b| self.try_evict_lock(b, false)),
+            );
+        }
+        let frames: Vec<_> =
+            locked.iter().map(|&b| self.core.frame_ptr(b)).collect();
+        self.release_frames(&frames);
+        for &b in &locked {
+            self.finish_evict(b);
+        }
+        Counters::add(&self.core.counters.evicted, locked.len() as u64);
+        Ok(locked.len())
+    }
+
+    async fn ensure_free(self: &Arc<Self>, n: usize) -> Result<usize, DbErr> {
+        let n = n.min(self.core.len());
+        let deadline = Instant::now() + self.cfg.alloc_wait;
+        loop {
+            let free = self.free_len();
+            if free >= n {
+                return Ok(free);
+            }
+            if self.evict_round(n - free).await? > 0 {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                warn!(
+                    n,
+                    frames = self.core.len(),
+                    "no free frame within alloc_wait: buffer pool too small \
+                     or all pages latched"
+                );
+                return Err(DbErr::OutOfMemory);
+            }
+            Counters::inc(&self.core.counters.waited_for_free);
+            self.core.free_waiters.fetch_add(1, Ordering::AcqRel);
+            let notified = self.core.free_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.free_len() < n {
+                let wait = (deadline - now).min(Duration::from_millis(20));
+                tokio::select! {
+                    _ = notified => {}
+                    _ = self.rt.sleep(wait) => {}
+                }
+            }
+            self.core.free_waiters.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn page_guard<'p>(
+        pool: PoolRef<'p>,
+        l: Latched<'_>,
+        id: PageId,
+        latch: LatchMode,
+    ) -> PageGuard<'p> {
+        let raw = RawGuard::new_at(pool, l.b, id, latch, l.word, l.frame);
+        match latch {
+            LatchMode::Shared => PageGuard::Read(PageReadGuard::from_raw(raw)),
+            LatchMode::Exclusive => {
+                PageGuard::Write(PageWriteGuard::from_raw(raw))
+            }
+        }
+    }
+
+    /// `buf_page_create` (2.2): returns the X-latched page.
+    async fn create(
+        self: &Arc<Self>,
+        id: PageId,
+    ) -> Result<Latched<'_>, DbErr> {
+        debug_assert!(holds_no_pool_lock());
+        loop {
+            let at = self.locate_or_grow(id)?;
+            self.debug_not_held(&at);
+            match self.core.lot.latch(at.word, LatchMode::Exclusive).await {
+                Ok(()) => match self.check_latched(&at, id) {
+                    Some(b) => {
+                        Self::init_created(at.frame);
+                        return Ok(Latched {
+                            b,
+                            word: at.word,
+                            frame: at.frame,
+                        });
+                    }
+                    None => {
+                        self.core.release_word(at.word, LatchMode::Exclusive);
+                        tokio::task::yield_now().await;
+                    }
+                },
+                Err(_) => {
+                    let b = self.alloc_desc().await?;
+                    if !self.claim(&at, id, b, false) {
+                        continue;
+                    }
+                    Self::init_created(at.frame);
+                    Counters::inc(&self.core.counters.created);
+                    return Ok(Latched { b, word: at.word, frame: at.frame });
+                }
+            }
+        }
+    }
+
+    /// Initialize a created frame (X held): zero it, then FIL PREV/NEXT =
+    /// FIL_NULL, type ALLOCATED, FLUSH_LSN 0 (ON_DISK.md section 2).
+    fn init_created(frame: NonNull<u8>) {
+        // SAFETY: U3: the caller holds X on the page and no guard exists
+        // yet; the frame is a mapped 16 KiB range of an arena.
+        let f = unsafe {
+            std::slice::from_raw_parts_mut(frame.as_ptr(), UNIV_PAGE_SIZE)
+        };
+        f.fill(0);
+        f[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
+            .copy_from_slice(&FIL_NULL.to_be_bytes());
+        f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
+            .copy_from_slice(&FIL_NULL.to_be_bytes());
+        f[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+            .copy_from_slice(&FIL_PAGE_TYPE_ALLOCATED.to_be_bytes());
+        f[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+    }
+
+    fn try_get(&self, id: PageId, latch: LatchMode) -> Option<Latched<'_>> {
+        let at = self.space.locate(id)?;
+        let r = if latch.is_x() {
+            at.word.try_lock_x()
+        } else {
+            at.word.try_lock_s()
+        };
+        if r != TryLock::Acquired {
+            return None;
+        }
+        match self.check_latched(&at, id) {
+            Some(b) if !self.core.meta(b).has_flag(F_READ_IN) => {
+                Some(Latched { b, word: at.word, frame: at.frame })
+            }
+            _ => {
+                self.core.release_word(at.word, latch);
+                None
+            }
+        }
+    }
+
+    fn prefetch(self: &Arc<Self>, ids: &[PageId]) {
+        for &id in ids {
+            let Ok(at) = self.locate_or_grow(id) else { continue };
+            if !at.word.load().is_evicted() {
+                continue;
+            }
+            let Some(b) = self.free_list().1.pop() else { return };
+            if !self.claim(&at, id, b, true) {
+                continue;
+            }
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            self.rt.spawn(Box::pin(read_in(self.clone(), b, id, None)));
+        }
+    }
+
+    fn note_modification(
+        &self,
+        g: &mut PageWriteGuard<'_>,
+        start: Lsn,
+        end: Lsn,
+    ) {
+        assert!(
+            std::ptr::eq(g.core(), &self.core),
+            "note_modification: guard of another pool"
+        );
+        debug_assert!(start <= end);
+        let f = g.bytes_mut_internal();
+        f[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].copy_from_slice(&end.to_be_bytes());
+        self.flush.list.note(&self.core, g.desc(), start, end);
+        g.clear_dirty();
+    }
+
+    async fn flush_list_up_to(
+        &self,
+        lsn: Lsn,
+        max_pages: usize,
+    ) -> Result<FlushReport, DbErr> {
+        let mut report = FlushReport::default();
+        let mut left = max_pages;
+        while left > 0 {
+            let cands = self.flush.list.candidates(
+                &self.core,
+                lsn,
+                left.min(self.cfg.flush_batch),
+            );
+            if cands.is_empty() {
+                break;
+            }
+            let r = self.flush.write_batch(&self.core, &cands).await?;
+            report.merge(r);
+            if r.pages_written == 0 {
+                break;
+            }
+            left = left.saturating_sub(r.pages_written);
+        }
+        Ok(report)
+    }
+
+    async fn flush_all(&self) -> Result<(), DbErr> {
+        let mut last_progress = Instant::now();
+        loop {
+            if self.flush.list.is_empty() {
+                return Ok(());
+            }
+            let r = self.flush_list_up_to(Lsn::MAX, usize::MAX).await?;
+            if r.pages_written > 0 {
+                last_progress = Instant::now();
+            } else {
+                if last_progress.elapsed() > self.cfg.alloc_wait {
+                    error!("flush_all: dirty pages stay latched");
+                    return Err(DbErr::Error);
+                }
+                self.rt.sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// Descriptors currently holding a page of `space`.
+    fn descs_of(&self, space: SpaceId) -> Vec<(DescId, PageId)> {
+        (0..self.core.len() as DescId)
+            .filter_map(|b| {
+                let id = self.core.meta(b).page_id()?;
+                (id.space_id == space).then_some((b, id))
+            })
+            .collect()
+    }
+
+    /// `buf_LRU_invalidate_tablespace` (3.8, 5.7): X-latch every resident
+    /// page of `space` (waiting), drop it from the flush list without
+    /// writing, release its memory and evict it (v+1); then recycle the
+    /// space's segments.
+    async fn drop_space(&self, space: SpaceId) -> Result<(), DbErr> {
+        for (_, id) in self.descs_of(space) {
+            let Some(at) = self.space.locate(id) else { continue };
+            if self
+                .core
+                .lot
+                .latch(at.word, LatchMode::Exclusive)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let Some(b) = self.check_latched(&at, id) else {
+                self.core.release_word(at.word, LatchMode::Exclusive);
+                continue;
+            };
+            let m = self.core.meta(b);
+            // A write copied before our X may still be in flight.
+            while m.has_flag(F_BEING_WRITTEN) {
+                self.rt.sleep(Duration::from_millis(1)).await;
+            }
+            self.flush.list.discard(&self.core, b);
+            self.release_frames(&[at.frame]);
+            self.finish_evict(b);
+            Counters::inc(&self.core.counters.evicted);
+        }
+        if self.descs_of(space).is_empty() {
+            // SAFETY: U4: no page of `space` is resident (checked above;
+            // callers guarantee no new users of a space being dropped).
+            unsafe { self.space.release_space(space) };
+        } else {
+            warn!(
+                space,
+                "drop_space: pages of the space were loaded again; segments kept"
+            );
+        }
+        Ok(())
+    }
+
+    async fn wait_in_flight(&self) {
+        loop {
+            let n = self.in_flight_done.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            n.await;
+        }
+    }
+
+    fn flusher_done(&self) {
+        self.flusher_busy.store(false, Ordering::SeqCst);
+        self.flusher_idle.notify_waiters();
+    }
+
+    async fn stop_flusher(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.flusher_wake.notify_one();
+        loop {
+            let n = self.flusher_idle.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if !self.flusher_busy.load(Ordering::SeqCst) {
+                return;
+            }
+            n.await;
+        }
+    }
+
+    fn stats(&self) -> BufPoolStats {
+        let c = &self.core.counters;
+        let free = self.free_len();
+        BufPoolStats {
+            pages_total: self.core.len(),
+            pages_free: free,
+            pages_data: self.core.len() - free,
+            pages_dirty: self.flush.list.len(),
+            read_requests: Counters::get(&c.read_requests),
+            reads: Counters::get(&c.reads),
+            pages_created: Counters::get(&c.created),
+            pages_written: Counters::get(&c.written),
+            pages_evicted: Counters::get(&c.evicted),
+            waited_for_free: Counters::get(&c.waited_for_free),
+            dblwr_pages_written: Counters::get(&c.dblwr_pages),
+            dblwr_writes: Counters::get(&c.dblwr_writes),
+            read_errors: Counters::get(&c.read_errors),
+        }
+    }
+
+    fn check_quiescent(&self) {
+        let core = &self.core;
+        assert_eq!(core.lot.waiter_count(), 0, "parked waiters remain");
+        assert_eq!(
+            self.in_flight.load(Ordering::Acquire),
+            0,
+            "reads in flight"
+        );
+        assert_eq!(
+            core.debug_held_count(),
+            0,
+            "latches still recorded as held"
+        );
+        let mut bound = 0;
+        for b in 0..core.len() as DescId {
+            let m = core.meta(b);
+            assert!(
+                !m.has_flag(F_BEING_WRITTEN | F_READ_IN),
+                "desc {b} in I/O"
+            );
+            let Some(id) = m.page_id() else {
+                assert!(!core.is_bound(b), "free desc {b} bound");
+                continue;
+            };
+            bound += 1;
+            let w = core.word(b).load();
+            assert!(!w.waiters() && !w.x_waiting(), "desc {b}: {w:?}");
+            assert!(
+                matches!(w.state(), LockState::Unlocked | LockState::Marked),
+                "desc {b} ({id}) latched or evicted: {w:?}"
+            );
+            let at =
+                self.space.locate(id).expect("resident page has a segment");
+            assert!(std::ptr::eq(at.word, core.word(b)), "desc {b} word");
+            assert_eq!(at.frame, core.frame_ptr(b), "desc {b} frame");
+            assert_eq!(at.desc.load(Ordering::Acquire), b, "desc {b} index");
+        }
+        assert_eq!(self.free_len() + bound, core.len(), "descriptors leaked");
+    }
+}
+
+/// Detached read-in task (3.3, D6). Owns the X latch of the page until it
+/// is verified; on failure, or if the task is dropped, the frame is
+/// released and the word evicted after the I/O has finished.
+async fn read_in(
+    inner: Arc<VmInner>,
+    b: DescId,
+    id: PageId,
+    tx: Option<oneshot::Sender<Result<(), DbErr>>>,
+) {
+    struct Undo {
+        inner: Arc<VmInner>,
+        b: DescId,
+        armed: bool,
+    }
+    impl Drop for Undo {
+        fn drop(&mut self) {
+            if self.armed {
+                Counters::inc(&self.inner.core.counters.read_errors);
+                self.inner.fail_read_in(self.b);
+            }
+        }
+    }
+    let mut undo = Undo { inner, b, armed: true };
+    let inner = undo.inner.clone();
+    let core = &inner.core;
+    let frame = core.frame_ptr(b);
+    let buf = RawBuf::new(frame, UNIV_PAGE_SIZE);
+    // SAFETY: U5: this task holds X on the page (claimed by the miss), so
+    // nobody else touches the frame until we release it; the arena lives as
+    // long as `inner`, which this task owns. If this future is dropped
+    // mid-read, `RawIoFuture::drop` waits for the operation before `undo`
+    // releases the memory (never with I/O in flight, U4).
+    let res =
+        unsafe { inner.flush.fil.read_raw(id.space_id, id.page_no, 0, buf) }
+            .await;
+    let res = res.and_then(|()| {
+        // SAFETY: U2: X held by this task, no writer.
+        let frame: &[u8; UNIV_PAGE_SIZE] =
+            unsafe { core.frame(b) }.try_into().expect("page sized");
+        if let Err(c) = buf_page_check(frame, inner.cfg.use_checksums) {
+            error!(%id, "page failed the checksum check on read: {c}");
+            return Err(DbErr::Corruption);
+        }
+        let space =
+            mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
+        let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
+        if (space, page_no) != (id.space_id, id.page_no)
+            && frame.iter().any(|&x| x != 0)
+        {
+            warn!(%id, space, page_no, "page header names another page");
+        }
+        Ok(())
+    });
+    if res.is_ok() {
+        undo.armed = false;
+        core.meta(b).clear_flag(F_READ_IN);
+        Counters::inc(&core.counters.reads);
+        let word = core.word(b);
+        core.release(b, LatchMode::Exclusive);
+        if tx.is_none() {
+            // Read-ahead is inserted marked (D10): a first access unmarks.
+            word.mark();
+        }
+        inner.in_flight_dec();
+    }
+    drop(undo);
+    if let Some(tx) = tx {
+        let _ = tx.send(res);
+    }
+}
+
+/// Background flusher (3.6), as in `HashPool`.
+async fn flusher_loop(weak: Weak<VmInner>) {
+    loop {
+        let (wake, interval) = {
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            (inner.clone(), inner.cfg.flush_interval)
+        };
+        {
+            let n = wake.flusher_wake.notified();
+            tokio::select! {
+                _ = n => {}
+                _ = wake.rt.sleep(interval) => {}
+            }
+        }
+        drop(wake);
+        let Some(inner) = weak.upgrade() else { return };
+        inner.flusher_busy.store(true, Ordering::SeqCst);
+        if inner.shutdown.load(Ordering::SeqCst) {
+            inner.flusher_done();
+            return;
+        }
+        let low = inner.cfg.free_low_watermark;
+        let free = inner.free_len();
+        if free < low
+            && let Err(e) = inner.evict_round(low - free).await
+        {
+            warn!("background flusher: eviction failed: {e}");
+        }
+        let dirty = inner.flush.list.len();
+        if dirty * 100 > inner.core.len() * inner.cfg.max_dirty_pct
+            && let Err(e) =
+                inner.flush_list_up_to(Lsn::MAX, inner.cfg.flush_batch).await
+        {
+            warn!("background flusher: flush failed: {e}");
+        }
+        inner.flusher_done();
+    }
+}
+
+// The explicit `impl Future + Send` signatures mirror the trait, so the
+// `Send` bound of every future stays visible here.
+#[allow(clippy::manual_async_fn)]
+impl BufferPool for VmPool {
+    fn get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'p>>, DbErr>> + Send + 'p
+    {
+        async move {
+            let l = self.inner.acquire(id, latch, mode).await?;
+            Ok(l.map(|l| {
+                VmInner::page_guard(
+                    PoolRef::Borrowed(&self.inner.core),
+                    l,
+                    id,
+                    latch,
+                )
+            }))
+        }
+    }
+
+    fn get_owned(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'static>>, DbErr>> + Send + '_
+    {
+        async move {
+            let l = self.inner.acquire(id, latch, mode).await?;
+            Ok(l.map(|l| {
+                let owner: Arc<dyn CoreOwner> = self.inner.clone();
+                VmInner::page_guard(PoolRef::Owned(owner), l, id, latch)
+            }))
+        }
+    }
+
+    fn create<'p>(
+        &'p self,
+        id: PageId,
+    ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p
+    {
+        async move {
+            let l = self.inner.create(id).await?;
+            Ok(PageWriteGuard::from_raw(RawGuard::new_at(
+                PoolRef::Borrowed(&self.inner.core),
+                l.b,
+                id,
+                LatchMode::Exclusive,
+                l.word,
+                l.frame,
+            )))
+        }
+    }
+
+    fn try_get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Option<PageGuard<'p>> {
+        let l = self.inner.try_get(id, latch)?;
+        Some(VmInner::page_guard(
+            PoolRef::Borrowed(&self.inner.core),
+            l,
+            id,
+            latch,
+        ))
+    }
+
+    fn peek(&self, id: PageId) -> bool {
+        self.inner
+            .space
+            .locate(id)
+            .is_some_and(|a| !a.word.load().is_evicted())
+    }
+
+    fn prefetch(&self, ids: &[PageId]) {
+        self.inner.prefetch(ids);
+    }
+
+    fn note_modification(
+        &self,
+        g: &mut PageWriteGuard<'_>,
+        start: Lsn,
+        end: Lsn,
+    ) {
+        self.inner.note_modification(g, start, end);
+    }
+
+    fn modify_clock_inc(&self, g: &PageWriteGuard<'_>) {
+        g.meta().modify_clock.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn oldest_modification(&self) -> Option<Lsn> {
+        self.inner.flush.list.oldest()
+    }
+
+    fn flush_list_up_to(
+        &self,
+        lsn: Lsn,
+        max_pages: usize,
+    ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_ {
+        self.inner.flush_list_up_to(lsn, max_pages)
+    }
+
+    fn ensure_free(
+        &self,
+        n: usize,
+    ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_ {
+        async move { self.inner.ensure_free(n).await }
+    }
+
+    fn flush_all(
+        &self,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        self.inner.flush_all()
+    }
+
+    fn space_added(
+        &self,
+        space: SpaceId,
+        size_pages: u32,
+    ) -> Result<(), DbErr> {
+        self.inner.space.ensure(space, u64::from(size_pages))
+    }
+
+    fn space_extended(
+        &self,
+        space: SpaceId,
+        new_size_pages: u32,
+    ) -> Result<(), DbErr> {
+        self.inner.space.ensure(space, u64::from(new_size_pages))
+    }
+
+    fn drop_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        self.inner.drop_space(space)
+    }
+
+    fn stats(&self) -> BufPoolStats {
+        self.inner.stats()
+    }
+
+    fn shutdown(
+        &self,
+        mode: ShutdownFlush,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            self.inner.stop_flusher().await;
+            self.inner.wait_in_flight().await;
+            if mode == ShutdownFlush::Normal {
+                self.inner.flush_all().await?;
+            }
+            Ok(())
+        }
+    }
+}
