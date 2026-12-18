@@ -28,9 +28,40 @@ the same operations. Writes are not yet redo-logged.
 
 ## `btr` — current state
 
-The old `BTree`/`BTreeCursor`/`BTreePCursor` code has been removed; the tree
-layer is being ported anew on top of `page` and `fsp`. Only the node pointer
-child page number codec (big-endian, as `mach_read_from_4`) remains.
+The tree layer works on any `btr::btr0io::BtrIo`: the `fsp` page and segment
+interface plus the mini-transaction memo (page latches, the index tree latch),
+the per-page modify clock and the lock system. `MemBtr` is the in-memory
+implementation used by the tests.
+
+`src/btr/btr0cur.rs` has the tree cursor: `btr_cur_search_to_nth_level` with the
+1.0.6 latch modes (`BTR_SEARCH_LEAF`, `BTR_MODIFY_LEAF`, `BTR_MODIFY_TREE`,
+`BTR_CONT_MODIFY_TREE`, `BTR_SEARCH_PREV`, `BTR_MODIFY_PREV`), the `>=`/`>`
+search modes mapped to `<`/`<=` on the non-leaf levels, and the up/low match
+counts; `btr_cur_open_at_index_side`; the optimistic insert (with the 1.0.6
+rules for when a page is too full and when a clustered leaf must be split
+rather than filled) and the pessimistic insert (free extent reservation, root
+raise or split). The lock check and the undo record go through the `BtrTrx`
+trait, which the row layer implements.
+
+`src/btr/btr0btr.rs` has the tree structure: `btr_create`, `btr_free_but_not_root`
+and `btr_free_root` on the two file segments of a tree, page allocation and
+freeing, node pointers (`dict_index_build_node_ptr` and the father lookups),
+page reorganization, the root raise and the page split with the 1.0.6 split
+point heuristics (`PAGE_LAST_INSERT` for sequential inserts to the right and
+to the left, the middle record otherwise, and a split that is sure to make room
+on the second try), level lists, and `btr_validate_index`, which checks every
+page and record and the node pointers, sibling links and record order of every
+level. Splits, root raises and reorganizations move record locks with their
+records through the `lock_update_*`/`lock_move_*` hooks.
+
+The `btr_oracle` harness test cross-checks this against the C library: the
+index pages of trees built by 1.0.6 pass our validators, and our code builds
+trees of exactly the same shape (pages per level and records per page) for the
+same inserts, in both row formats, in ascending, descending and random order.
+
+Not yet ported: delete, merge and update; the persistent cursor; externally
+stored columns (records too big for a page are refused with
+`DB_TOO_BIG_RECORD`); the insert buffer; redo logging of tree changes.
 
 ## Target design
 
