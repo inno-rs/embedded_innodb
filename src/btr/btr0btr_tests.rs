@@ -1527,4 +1527,30 @@ mod tests {
         // After re-organize, we should see the same available space.
         assert_eq!(page.page_get_max_insert_size(1), 13);
     }
+
+    /// Golden bytes: the node-pointer child page number is a 4-byte
+    /// big-endian field (ON_DISK.md section 10 row 6).
+    #[test]
+    fn test_node_ptr_child_page_no_is_big_endian() {
+        use crate::{
+            btr::btr0btr::node_ptr_encode_page_no, rem::rem0rec::OrphanRecord,
+        };
+
+        assert_eq!(node_ptr_encode_page_no(0x0102_0304), [1, 2, 3, 4]);
+
+        let index = Index::new(PageId::dummy());
+        let node_ptr = index.build_smallest_inner_node(0x0A0B_0C0D);
+        let orphan = OrphanRecord::from_dtuple(&index, &node_ptr, 0).unwrap();
+        let rec = orphan.record().unwrap();
+
+        let n = rec.rec_get_n_fields();
+        assert_eq!(
+            rec.rec_get_nth_field_bytes(n - 1).unwrap(),
+            &[0x0A, 0x0B, 0x0C, 0x0D]
+        );
+        assert_eq!(
+            BTree::node_ptr_get_child_page_no(&rec).unwrap(),
+            0x0A0B_0C0D
+        );
+    }
 }

@@ -613,17 +613,16 @@ impl BTree {
     }
 }
 
-/// Decodes the 4-byte child page number of a node pointer.
-///
-/// The port has written it little-endian; ON_DISK.md section 10 row 6.
+/// Decodes the 4-byte child page number of a node pointer: big-endian
+/// (`btr_node_ptr_get_child_page_no` uses `mach_read_from_4`).
 pub fn node_ptr_decode_page_no(bytes: [u8; 4]) -> PageNo {
-    u32::from_le_bytes(bytes)
+    u32::from_be_bytes(bytes)
 }
 
 /// Encodes the 4-byte child page number of a node pointer; see
 /// [`node_ptr_decode_page_no`].
 pub fn node_ptr_encode_page_no(page_no: PageNo) -> [u8; 4] {
-    page_no.to_le_bytes()
+    page_no.to_be_bytes()
 }
 
 impl Display for BTree {
