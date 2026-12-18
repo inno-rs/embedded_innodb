@@ -172,6 +172,14 @@ pub enum DbErr {
     /// The undo log needed for an old version has been purged
     /// (`DB_MISSING_HISTORY`).
     MissingHistory,
+    /// A unique key would be violated (`DB_DUPLICATE_KEY`).
+    DuplicateKey,
+    /// A search found no matching record (`DB_RECORD_NOT_FOUND`).
+    RecordNotFound,
+    /// A cursor moved past either end of an index (`DB_END_OF_INDEX`).
+    EndOfIndex,
+    /// The operation is not supported (`DB_UNSUPPORTED`).
+    Unsupported,
 }
 
 /// Defines the search modes used when positioning a cursor in the B-tree.
