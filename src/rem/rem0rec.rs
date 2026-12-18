@@ -872,17 +872,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Record<B> {
     }
 }
 
-/// Encodes a 2-byte field-end entry.
-///
-/// The port has stored these in host (little-endian) order; ON_DISK.md
-/// section 5 has them big-endian.
+/// Encodes a 2-byte field-end entry: big-endian, like every 1.0.6
+/// multi-byte field (`rec_2_set_field_end_info` uses `mach_write_to_2`;
+/// ON_DISK.md section 5).
 fn field_end_2_encode(v: u16) -> [u8; 2] {
-    v.to_le_bytes()
+    v.to_be_bytes()
 }
 
 /// Decodes a 2-byte field-end entry; see [`field_end_2_encode`].
 fn field_end_2_decode(b: [u8; 2]) -> u16 {
-    u16::from_le_bytes(b)
+    u16::from_be_bytes(b)
 }
 
 /// The header size (fixed header plus field-end array) a record of

@@ -810,4 +810,33 @@ mod tests {
         let orphan = OrphanRecord::new(vec![0u8; 64], n_fields);
         assert!(orphan.origin() >= REC_N_EXTRA_BYTES + 2 * n_fields);
     }
+
+    /// Golden bytes: the 2-byte field-end entries are big-endian and lie
+    /// before the 6-byte header, field 0 nearest to it.
+    #[test]
+    fn test_rec_2byte_field_end_is_big_endian() {
+        let mut dtuple = create_dtuples(
+            1,
+            vec![
+                FieldType::String(Some("abc".to_string())),
+                FieldType::String(Some(random_string_with_seed(300, 7))),
+            ],
+        )
+        .remove(0);
+        dtuple.fields[1].ext = false;
+
+        let index = Index::new(PageId::dummy());
+        let orphan = OrphanRecord::from_dtuple(&index, &dtuple, 0).unwrap();
+        let rec = orphan.record().unwrap();
+        assert!(!rec.rec_get_1byte_offs_flag());
+
+        let o = orphan.origin();
+        let buf = rec.buf();
+        // Field 0 ends at 3, field 1 at 303 = 0x012F.
+        let f0 = o - REC_N_EXTRA_BYTES - 2;
+        let f1 = o - REC_N_EXTRA_BYTES - 4;
+        assert_eq!(&buf[f0..f0 + 2], &[0x00, 0x03]);
+        assert_eq!(&buf[f1..f1 + 2], &[0x01, 0x2F]);
+        assert_eq!(rec.rec_get_nth_field_offs(1), (3, 300));
+    }
 }
