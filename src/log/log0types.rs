@@ -1,118 +1,120 @@
-use std::ops::Range;
+//! Redo log constants and on-disk offsets.
+//!
+//! ref: include/log0log.h. Every multi-byte field is big-endian
+//! (`mach_write_to_N`). See docs/compat/ON_DISK.md section 6.
 
-use crate::innodb::innodb0types::{IB_FILE_BLOCK_SIZE, Lsn, SpaceId};
+use crate::innodb::innodb0types::{IB_FILE_BLOCK_SIZE, Lsn, UNIV_PAGE_SIZE};
 
-/// The counting of the log sequence numbers (LSN) starts from the given value.
-pub const LOG_START_LSN: Lsn = 16 * IB_FILE_BLOCK_SIZE as Lsn;
+/// `OS_FILE_LOG_BLOCK_SIZE`: the redo log is written in 512-byte blocks.
+pub const LOG_BLOCK_SIZE: usize = IB_FILE_BLOCK_SIZE;
 
-// Offsets to the log block header.
+/// The counting of LSNs starts from this value (one log block per 512
+/// bytes of a 16 KiB page; every record has a non-zero start LSN).
+///
+/// ref: include/log0log.h `LOG_START_LSN`.
+pub const LOG_START_LSN: Lsn = 16 * LOG_BLOCK_SIZE as Lsn;
 
-/**************************************************************************
- *                InnoDB Redo Log Block Header (12 bytes)                 *
- *       (Found at the start of each 512-byte log block)                  *
- **************************************************************************
- * Offset | Length | Field                         | Description          *
- *--------+--------+-------------------------------+----------------------*
- * 0x00   | 4 B    | LOG_BLOCK_HDR_NO              | Monotonic block #    *
- * 0x04   | 2 B    | LOG_BLOCK_HDR_DATA_LENGTH     | Valid bytes in DATA  *
- * 0x06   | 2 B    | LOG_BLOCK_FIRST_REC_GROUP     | Offset to first rec   *
- * 0x08   | 4 B    | LOG_BLOCK_CHECKPOINT_NO       | Checkpoint # at write*
- *************************************************************************/
+// ---------------------------------------------------------------------------
+// Log block header and trailer (include/log0log.h:607-643).
 
-/// Block number which must be > 0 and is allowed to wrap around at 2G.
-/// The highest bit is set to 1 if this is the first block in a log flush write segment.
+/// Block number (4 bytes). Must be > 0; wraps at 1G. The highest bit is
+/// the flush bit, set in the first block of each write to the file.
 pub const LOG_BLOCK_HDR_NO: usize = 0;
-
-/// Mask used to get the highest bit in the field.
-pub const LOG_BLOCK_FLUSH_BIT_MASK: usize = 0x80000000;
-
-/// The number of bytes written to the block.
-pub const LOG_BLOCK_HDR_DATA_LENGTH: usize = 4;
-
-/// The offset of the first mtr log record group in the log block. If it is 0, it is none.
+/// Mask of the flush bit in `LOG_BLOCK_HDR_NO`.
+pub const LOG_BLOCK_FLUSH_BIT_MASK: u32 = 0x8000_0000;
+/// Bytes used in the block, including the header; `LOG_BLOCK_SIZE` when the
+/// block is full (2 bytes).
+pub const LOG_BLOCK_HDR_DATA_LEN: usize = 4;
+/// Offset of the first mtr log record group that starts in this block, or
+/// 0 if none starts here (2 bytes).
 pub const LOG_BLOCK_FIRST_REC_GROUP: usize = 6;
-
-/// 4 bytes of the checkpoint number.
+/// Low 4 bytes of the checkpoint number at the time the block was written.
 pub const LOG_BLOCK_CHECKPOINT_NO: usize = 8;
-
-/// Size of the log block header (bytes).
+/// Size of the block header.
 pub const LOG_BLOCK_HDR_SIZE: usize = 12;
-
-/// 4 byte-checksum of the log block contents.
+/// Offset of the checksum, counted back from the end of the block.
 pub const LOG_BLOCK_CHECKSUM: usize = 4;
-/// Trailer size in bytes.
+/// Size of the block trailer.
 pub const LOG_BLOCK_TRL_SIZE: usize = 4;
+/// Record bytes a block can hold.
+pub const LOG_BLOCK_DATA_SIZE: usize =
+    LOG_BLOCK_SIZE - LOG_BLOCK_HDR_SIZE - LOG_BLOCK_TRL_SIZE;
 
-/// Offsets for checkpoint number.
+// ---------------------------------------------------------------------------
+// Log file header (include/log0log.h:680-717).
+
+/// Log group id (4 bytes).
+pub const LOG_GROUP_ID: usize = 0;
+/// LSN of the start of data in this file (8 bytes).
+pub const LOG_FILE_START_LSN: usize = 4;
+/// 4-byte archived log file number; 0 when archiving is off.
+pub const LOG_FILE_NO: usize = 12;
+/// A 32-byte field: `"    "` written by the engine, or an
+/// `"ibbackup <timestamp>"` label written by `ibbackup --restore`.
+pub const LOG_FILE_WAS_CREATED_BY_HOT_BACKUP: usize = 16;
+/// Length of the `LOG_FILE_WAS_CREATED_BY_HOT_BACKUP` field.
+pub const LOG_FILE_WAS_CREATED_BY_HOT_BACKUP_LEN: usize = 32;
+/// The first checkpoint block (file 0 only).
+pub const LOG_CHECKPOINT_1: usize = LOG_BLOCK_SIZE;
+/// The second checkpoint block (file 0 only). Checkpoints alternate between
+/// the two by the parity of the checkpoint number.
+pub const LOG_CHECKPOINT_2: usize = 3 * LOG_BLOCK_SIZE;
+/// Size of each file's header; log data starts here.
+pub const LOG_FILE_HDR_SIZE: usize = 4 * LOG_BLOCK_SIZE;
+
+// ---------------------------------------------------------------------------
+// Checkpoint block (include/log0log.h:646-677).
+
+/// Checkpoint number (8 bytes).
 pub const LOG_CHECKPOINT_NO: usize = 0;
-pub const LOG_CHECKPOINT_NO_RANGE: Range<usize> =
-    LOG_CHECKPOINT_NO..LOG_CHECKPOINT_NO + 8;
+/// Checkpoint LSN (8 bytes).
 pub const LOG_CHECKPOINT_LSN: usize = 8;
-pub const LOG_CHECKPOINT_LSN_RANGE: Range<usize> =
-    LOG_CHECKPOINT_LSN..LOG_CHECKPOINT_LSN + 8;
+/// Byte offset of the checkpoint LSN in the log group, file headers
+/// included (4 bytes).
 pub const LOG_CHECKPOINT_OFFSET: usize = 16;
-pub const LOG_CHECKPOINT_OFFSET_RANGE: Range<usize> =
-    LOG_CHECKPOINT_OFFSET..LOG_CHECKPOINT_OFFSET + 4;
+/// Log buffer size at the time of the checkpoint (4 bytes).
 pub const LOG_CHECKPOINT_LOG_BUF_SIZE: usize = 20;
-pub const LOG_CHECKPOINT_LOG_BUF_SIZE_RANGE: Range<usize> =
-    LOG_CHECKPOINT_LOG_BUF_SIZE..LOG_CHECKPOINT_LOG_BUF_SIZE + 4;
-pub const LOG_CHECKPOINT_UNUSED_LSN: usize = 24;
-pub const LOG_CHECKPOINT_UNUSED_LSN_RANGE: Range<usize> =
-    LOG_CHECKPOINT_UNUSED_LSN..LOG_CHECKPOINT_UNUSED_LSN + 8;
-
+/// Archived LSN (8 bytes); `u64::MAX` when archiving is off.
+pub const LOG_CHECKPOINT_ARCHIVED_LSN: usize = 24;
+/// Per-group archive info: `LOG_MAX_N_GROUPS` x 8 bytes.
 pub const LOG_CHECKPOINT_GROUP_ARRAY: usize = 32;
+/// Number of entries in the group array.
+pub const LOG_MAX_N_GROUPS: usize = 32;
+/// Offset of `archived_file_no` (4 bytes) inside a group array entry.
+pub const LOG_CHECKPOINT_ARCHIVED_FILE_NO: usize = 0;
+/// Offset of `archived_offset` (4 bytes) inside a group array entry.
+pub const LOG_CHECKPOINT_ARCHIVED_OFFSET: usize = 4;
+/// End of the group array.
+pub const LOG_CHECKPOINT_ARRAY_END: usize =
+    LOG_CHECKPOINT_GROUP_ARRAY + LOG_MAX_N_GROUPS * 8;
+/// `ut_fold_binary(block[0..288])`.
+pub const LOG_CHECKPOINT_CHECKSUM_1: usize = LOG_CHECKPOINT_ARRAY_END;
+/// `ut_fold_binary(block[8..292])`.
+pub const LOG_CHECKPOINT_CHECKSUM_2: usize = 4 + LOG_CHECKPOINT_ARRAY_END;
+/// Current system tablespace free limit in MB (not covered by the
+/// checksums).
+pub const LOG_CHECKPOINT_FSP_FREE_LIMIT: usize = 8 + LOG_CHECKPOINT_ARRAY_END;
+/// Equals [`LOG_CHECKPOINT_FSP_MAGIC_N_VAL`] if `FSP_FREE_LIMIT` is valid.
+pub const LOG_CHECKPOINT_FSP_MAGIC_N: usize = 12 + LOG_CHECKPOINT_ARRAY_END;
+/// Bytes of the checkpoint block that carry data.
+pub const LOG_CHECKPOINT_SIZE: usize = 16 + LOG_CHECKPOINT_ARRAY_END;
+/// ref: include/log0log.h `LOG_CHECKPOINT_FSP_MAGIC_N_VAL`.
+pub const LOG_CHECKPOINT_FSP_MAGIC_N_VAL: u32 = 1_441_231_243;
 
-pub const LOG_CHECKPOINT_CHECKSUM_1: usize =
-    LOG_CHECKPOINT_GROUP_ARRAY + 32 * 8;
-pub const LOG_CHECKPOINT_CHECKSUM_1_RANGE: Range<usize> =
-    LOG_CHECKPOINT_CHECKSUM_1..LOG_CHECKPOINT_CHECKSUM_1 + 4;
+// ---------------------------------------------------------------------------
+// Log buffer sizing (log/log0log.c).
 
-pub const LOG_CHECKPOINT_1: usize = IB_FILE_BLOCK_SIZE;
+/// Margin for the free space in the log buffer before a log entry is
+/// catenated.
+pub const LOG_BUF_WRITE_MARGIN: usize = 4 * LOG_BLOCK_SIZE;
+/// Margin for the free space in the log buffer after a log entry is
+/// catenated.
+pub const LOG_BUF_FLUSH_RATIO: usize = 2;
+/// `LOG_BUF_WRITE_MARGIN + 4 * UNIV_PAGE_SIZE`.
+pub const LOG_BUF_FLUSH_MARGIN: usize =
+    LOG_BUF_WRITE_MARGIN + 4 * UNIV_PAGE_SIZE;
 
-/// This is the second location in the log header where we write checkpoint information.
-/// We alternate between LOG_CHECKPOINT_1 and LOG_CHECKPOINT_2 to prevent corruption.
-pub const LOG_CHECKPOINT_2: usize = 3 * IB_FILE_BLOCK_SIZE;
-
-pub const LOG_FILE_HEADER_SIZE: u64 = 4 * IB_FILE_BLOCK_SIZE as u64;
-
-#[repr(align(512))]
-pub struct CheckpointBuf<const SIZE: usize>(pub [u8; SIZE]);
-
-impl<const SIZE: usize> Default for CheckpointBuf<SIZE> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const SIZE: usize> CheckpointBuf<SIZE> {
-    pub fn new() -> Self {
-        Self([0; SIZE])
-    }
-}
-
-pub enum LogGroupState {
-    Ok,
-    Corrupted,
-}
-
-/// LogGroup consists of a number of log files, each of which is of the same size.
-pub struct LogGroup {
-    /// Log group id.
-    pub id: usize,
-    /// Number of files in the log group.
-    pub n_files: usize,
-    /// Size of the individual file in bytes. This also includes the file header.
-    pub file_size: usize,
-    /// File space id.
-    pub space_id: SpaceId,
-    /// State of the log group.
-    pub state: LogGroupState,
-    /// Lsn used to fix coordinates within the log group.
-    pub lsn: Lsn,
-    /// The offset of the above lsn.
-    pub lsn_offset: u64,
-    /// Number of pending flush-writes to this log group.
-    pub n_pending_writes: usize,
-    /// Buffer to keep checkpoint information.
-    pub checkpoint_buf: Box<CheckpointBuf<IB_FILE_BLOCK_SIZE>>,
-}
+/// Space id of the first log group's file space.
+///
+/// ref: include/fil0fil.h `SRV_LOG_SPACE_FIRST_ID`.
+pub const LOG_SPACE_FIRST_ID: u32 = 0xFFFF_FFF0;

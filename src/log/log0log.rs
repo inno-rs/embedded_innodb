@@ -7,27 +7,58 @@ use crate::{
     innodb::innodb0types::{
         IB_FILE_BLOCK_SIZE, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
-    log::log0types::{
-        CheckpointBuf, LOG_BLOCK_CHECKPOINT_NO, LOG_BLOCK_FIRST_REC_GROUP,
-        LOG_BLOCK_FLUSH_BIT_MASK, LOG_BLOCK_HDR_DATA_LENGTH, LOG_BLOCK_HDR_NO,
-        LOG_BLOCK_HDR_SIZE, LOG_BLOCK_TRL_SIZE, LOG_CHECKPOINT_CHECKSUM_1,
-        LOG_CHECKPOINT_CHECKSUM_1_RANGE, LOG_CHECKPOINT_LOG_BUF_SIZE_RANGE,
-        LOG_CHECKPOINT_LSN_RANGE, LOG_CHECKPOINT_NO_RANGE,
-        LOG_CHECKPOINT_OFFSET_RANGE, LOG_CHECKPOINT_UNUSED_LSN_RANGE,
-        LOG_FILE_HEADER_SIZE, LOG_START_LSN, LogGroup, LogGroupState,
+    log::{
+        log0block::{
+            log_block_calc_checksum, log_block_convert_lsn_to_no,
+            log_block_get_checkpoint_no, log_block_get_checksum,
+            log_block_get_data_len, log_block_get_first_rec_group,
+            log_block_get_flush_bit, log_block_get_hdr_no, log_block_init,
+            log_block_set_checkpoint_no, log_block_set_data_len,
+            log_block_set_first_rec_group, log_block_set_flush_bit,
+            log_block_set_hdr_no, log_block_store_checksum,
+        },
+        log0group::{Checkpoint, LogGroupGeometry},
+        log0types::{
+            LOG_BLOCK_HDR_SIZE, LOG_BLOCK_TRL_SIZE, LOG_FILE_HDR_SIZE,
+            LOG_START_LSN,
+        },
     },
-    mach::mach0data::{mach_write_to_4, mach_write_to_8},
     os::os0file::IORequest,
     srv::srv0srv::Config,
-    ut::{ut0dbg::ut_ad, ut0math::ut_align_down, ut0rnd::ut_fold_binary},
+    ut::{ut0dbg::ut_ad, ut0math::ut_align_down},
 };
 
-pub const LOG_SPACE_FIRST_ID: usize = 0xFFFFFFF0;
+pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
 
-/// We write to alternative checkpoint blocks when we make new checkpoints.
-/// This is to avoid overwriting the previous checkpoint blocks resulting in corruption.
-pub const LOG_CHECKPOINT_1: usize = IB_FILE_BLOCK_SIZE;
-pub const LOG_CHECKPOINT_2: usize = IB_FILE_BLOCK_SIZE * 3;
+#[repr(align(512))]
+pub struct CheckpointBuf<const SIZE: usize>(pub [u8; SIZE]);
+
+pub enum LogGroupState {
+    Ok,
+    Corrupted,
+}
+
+/// LogGroup consists of a number of log files, each of which is of the same size.
+pub struct LogGroup {
+    /// Log group id.
+    pub id: usize,
+    /// Number of files in the log group.
+    pub n_files: usize,
+    /// Size of the individual file in bytes. This also includes the file header.
+    pub file_size: usize,
+    /// File space id.
+    pub space_id: SpaceId,
+    /// State of the log group.
+    pub state: LogGroupState,
+    /// Lsn used to fix coordinates within the log group.
+    pub lsn: Lsn,
+    /// The offset of the above lsn.
+    pub lsn_offset: u64,
+    /// Number of pending flush-writes to this log group.
+    pub n_pending_writes: usize,
+    /// Buffer to keep checkpoint information.
+    pub checkpoint_buf: Box<CheckpointBuf<IB_FILE_BLOCK_SIZE>>,
+}
 
 pub enum LogWaitMode {
     LogNoWait,
@@ -112,9 +143,11 @@ impl Log {
                 space_id: 0,
                 state: LogGroupState::Ok,
                 lsn: LOG_START_LSN,
-                lsn_offset: LOG_FILE_HEADER_SIZE,
+                lsn_offset: LOG_FILE_HDR_SIZE as u64,
                 n_pending_writes: 0,
-                checkpoint_buf: Box::new(CheckpointBuf::new()),
+                checkpoint_buf: Box::new(CheckpointBuf(
+                    [0; IB_FILE_BLOCK_SIZE],
+                )),
             },
             buf_next_to_write: 0,
             write_lsn: 0,
@@ -130,6 +163,14 @@ impl Log {
         }
     }
 
+    /// The group's file layout.
+    pub fn geometry(&self) -> LogGroupGeometry {
+        LogGroupGeometry::new(
+            self.group.n_files as u64,
+            self.group.file_size as u64,
+        )
+    }
+
     /// Calculate the offset within the group excluding the log file headers.
     /// Since the offset keeps on increasing,
     /// and we are writing logs in a circular fashion between the two log files,
@@ -143,7 +184,7 @@ impl Log {
     ///
     /// The offset within the log group.
     pub fn group_calc_size_offset(&self, offset: u64) -> u64 {
-        offset - (1 + (offset / self.group.file_size as u64))
+        self.geometry().calc_size_offset(offset)
     }
 
     /// Calculates the offset within a log group when the log file headers are included.
@@ -157,34 +198,21 @@ impl Log {
     /// * The real offset within the log group including headers.
     ///
     pub fn group_calc_real_offset(&self, offset: u64) -> u64 {
-        offset
-            + LOG_FILE_HEADER_SIZE
-                * (1 + offset
-                    / (self.group.file_size as u64 - LOG_FILE_HEADER_SIZE))
+        self.geometry().calc_real_offset(offset)
     }
 
     /// Total capacity of the log group. Log file headers are not included.
     pub fn group_get_capacity(&self) -> u64 {
-        (self.group.file_size as u64 - LOG_FILE_HEADER_SIZE)
-            * self.group.n_files as u64
+        self.geometry().capacity()
     }
 
     /// Calculates an offset of the lsn within the group.
     pub fn group_calc_lsn_offset(&self) -> u64 {
-        let gr_lsn = self.group.lsn;
-        let gr_lsn_offset_size = self.group_calc_size_offset(gr_lsn);
-        let group_size = self.group_get_capacity();
-
-        let difference = if self.lsn > gr_lsn {
-            self.lsn - gr_lsn
-        } else {
-            let diff = (gr_lsn - self.lsn) % group_size;
-            group_size - diff
-        };
-
-        let offset = (gr_lsn_offset_size + difference) % group_size;
-
-        self.group_calc_real_offset(offset)
+        self.geometry().calc_lsn_offset(
+            self.lsn,
+            self.group.lsn,
+            self.group.lsn_offset,
+        )
     }
 
     /// Gets the flush bit from the log block header.
@@ -197,8 +225,7 @@ impl Log {
     ///
     /// * The flush bit from the block header.
     pub fn block_get_flush_bit(&self, block_offset: usize) -> bool {
-        let block_number = self.block_get_hdr_no(block_offset);
-        (block_number & LOG_BLOCK_FLUSH_BIT_MASK) != 0
+        log_block_get_flush_bit(&self.buf[block_offset..])
     }
 
     /// Sets the flush bit in the log block header.
@@ -216,15 +243,7 @@ impl Log {
         block_offset: usize,
         flush_bit: bool,
     ) {
-        // Set the flush bit in the header
-        let block_number = self.block_get_hdr_no(block_offset);
-        let new_block_number = if flush_bit {
-            block_number | LOG_BLOCK_FLUSH_BIT_MASK
-        } else {
-            block_number & !LOG_BLOCK_FLUSH_BIT_MASK
-        };
-
-        self.block_set_hdr_no(block_offset, new_block_number);
+        log_block_set_flush_bit(&mut self.buf[block_offset..], flush_bit);
     }
 
     /// Gets the block number from the log block header.
@@ -238,11 +257,7 @@ impl Log {
     /// * The block number from the header.
     ///
     pub fn block_get_hdr_no(&self, block_offset: usize) -> usize {
-        // Get the block number from the header
-        let start = block_offset + LOG_BLOCK_HDR_NO;
-        let end = block_offset + LOG_BLOCK_HDR_NO + 4;
-        let block_number_bytes = &self.buf[start..end];
-        u32::from_le_bytes(block_number_bytes.try_into().unwrap()) as usize
+        log_block_get_hdr_no(&self.buf[block_offset..]) as usize
     }
 
     /// Sets the block number in the log block header.
@@ -260,12 +275,10 @@ impl Log {
         block_offset: usize,
         log_block_number: usize,
     ) {
-        // Set the block number in the header
-        let start = block_offset + LOG_BLOCK_HDR_NO;
-        let end = block_offset + LOG_BLOCK_HDR_NO + 4;
-        debug_assert!(end - start == 4);
-        self.buf[start..end]
-            .copy_from_slice(&(log_block_number as u32).to_le_bytes());
+        log_block_set_hdr_no(
+            &mut self.buf[block_offset..],
+            log_block_number as u32,
+        );
     }
 
     /// Gets the data length of the log block.
@@ -279,11 +292,7 @@ impl Log {
     /// * The data length of the block.
     ///
     pub fn block_get_data_length(&self, block_offset: usize) -> usize {
-        // Get the data length from the block
-        let start = block_offset + LOG_BLOCK_HDR_DATA_LENGTH;
-        let end = block_offset + LOG_BLOCK_HDR_DATA_LENGTH + 4;
-        let data_length_bytes = &self.buf[start..end];
-        u32::from_le_bytes(data_length_bytes.try_into().unwrap()) as usize
+        log_block_get_data_len(&self.buf[block_offset..])
     }
 
     /// Set the data length of the log block.
@@ -301,10 +310,7 @@ impl Log {
         block_offset: usize,
         data_len: usize,
     ) {
-        // Set the data length in the block
-        let start = block_offset + LOG_BLOCK_HDR_DATA_LENGTH;
-        let end = block_offset + LOG_BLOCK_HDR_DATA_LENGTH + 4;
-        self.buf[start..end].copy_from_slice(&(data_len as u32).to_le_bytes());
+        log_block_set_data_len(&mut self.buf[block_offset..], data_len);
     }
 
     /// Gets the offset of the first mtr log record in a log block.
@@ -318,10 +324,7 @@ impl Log {
     /// * The offset of the first mtr log record in the block.
     ///
     pub fn block_get_first_rec_group(&self, block_offset: usize) -> usize {
-        let start = block_offset + LOG_BLOCK_FIRST_REC_GROUP;
-        let end = block_offset + LOG_BLOCK_FIRST_REC_GROUP + 2;
-        let first_rec_group_bytes = &self.buf[start..end];
-        u16::from_le_bytes(first_rec_group_bytes.try_into().unwrap()) as usize
+        log_block_get_first_rec_group(&self.buf[block_offset..])
     }
 
     /// Sets the offset of the first mtr log record in a log block.
@@ -339,11 +342,10 @@ impl Log {
         block_offset: usize,
         rec_offset: usize,
     ) {
-        // Set the offset of the first mtr log record in the block
-        let start = block_offset + LOG_BLOCK_FIRST_REC_GROUP;
-        let end = block_offset + LOG_BLOCK_FIRST_REC_GROUP + 2;
-        self.buf[start..end]
-            .copy_from_slice(&(rec_offset as u16).to_le_bytes());
+        log_block_set_first_rec_group(
+            &mut self.buf[block_offset..],
+            rec_offset,
+        );
     }
 
     /// Gets the checkpoint number from the log block header.
@@ -356,12 +358,7 @@ impl Log {
     ///
     /// * The checkpoint number from the block header.
     pub fn block_get_checkpoint_number(&self, block_offset: usize) -> usize {
-        // Get the checkpoint number from the block
-        let start = block_offset + LOG_BLOCK_CHECKPOINT_NO;
-        let end = block_offset + LOG_BLOCK_CHECKPOINT_NO + 4;
-        let checkpoint_number_bytes = &self.buf[start..end];
-        u32::from_le_bytes(checkpoint_number_bytes.try_into().unwrap())
-            as usize
+        log_block_get_checkpoint_no(&self.buf[block_offset..]) as usize
     }
 
     /// Set the checkpoint number fields of the log block header.
@@ -379,11 +376,10 @@ impl Log {
         block_offset: usize,
         checkpoint_number: usize,
     ) {
-        // Set the checkpoint number in the header
-        let start = block_offset + LOG_BLOCK_CHECKPOINT_NO;
-        let end = block_offset + LOG_BLOCK_CHECKPOINT_NO + 4;
-        self.buf[start..end]
-            .copy_from_slice(&(checkpoint_number as u32).to_le_bytes());
+        log_block_set_checkpoint_no(
+            &mut self.buf[block_offset..],
+            checkpoint_number as u64,
+        );
     }
 
     /// Converts a log sequence number (LSN) to a block number.
@@ -397,8 +393,7 @@ impl Log {
     /// * The block number corresponding to the given LSN. It is > 0 and <= 1G.
     ///
     pub fn block_convert_lsn_to_no(lsn: Lsn) -> usize {
-        // Convert the LSN to a block number
-        ((lsn as usize / IB_FILE_BLOCK_SIZE) & 0x3FFFFFFF) + 1
+        log_block_convert_lsn_to_no(lsn) as usize
     }
 
     /// Calculates the checksum for a log block.
@@ -411,26 +406,7 @@ impl Log {
     ///
     /// * The checksum for the block.
     pub fn block_calc_checksum(&self, block_offset: usize) -> u32 {
-        // Calculate the checksum for the block
-        let start = block_offset;
-        let end = block_offset + IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE;
-
-        let mut sh: u32 = 0;
-        let mut sum: u32 = 0;
-
-        for i in start..end {
-            let b = self.buf[i] as u32;
-            sum &= 0x7FFFFFFF;
-            sum += b;
-            sum += b << sh;
-
-            sh += 1;
-            if sh > 24 {
-                sh = 0;
-            }
-        }
-
-        sum
+        log_block_calc_checksum(&self.buf[block_offset..])
     }
 
     /// Retrieve the checksum from the trailer checksum field of the log block.
@@ -443,20 +419,14 @@ impl Log {
     ///
     /// * The checksum for the block.
     pub fn block_get_checksum(&self, block_offset: usize) -> u32 {
-        let start = block_offset + IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE;
-        let end = block_offset + IB_FILE_BLOCK_SIZE;
-        let checksum_bytes = &self.buf[start..end];
-        u32::from_le_bytes(checksum_bytes.try_into().unwrap())
+        log_block_get_checksum(&self.buf[block_offset..])
     }
 
     /// Store a 4-byte checksum in the trailer checksum field of the log block
     /// before writing it to a log file.
     /// This checksum is used during recovery to check the consistency of the log block.
     pub fn block_store_checksum(&mut self, block_offset: usize) {
-        let checksum = self.block_calc_checksum(block_offset);
-        let start = block_offset + IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE;
-        let end = block_offset + IB_FILE_BLOCK_SIZE;
-        self.buf[start..end].copy_from_slice(&checksum.to_le_bytes());
+        log_block_store_checksum(&mut self.buf[block_offset..]);
     }
 
     /// Initializes a log block with the given LSN.
@@ -467,11 +437,7 @@ impl Log {
     /// * `lsn` - The log sequence number to set.
     ///
     pub fn block_init(&mut self, block_offset: usize, lsn: Lsn) {
-        let block_no = Self::block_convert_lsn_to_no(lsn);
-
-        self.block_set_hdr_no(block_offset, block_no);
-        self.block_set_data_length(block_offset, LOG_BLOCK_HDR_SIZE);
-        self.block_set_first_rec_group(block_offset, 0);
+        log_block_init(&mut self.buf[block_offset..], lsn);
     }
 
     /// Reserves space in the log buffer and writes the data to it.
@@ -634,7 +600,7 @@ impl Log {
         ut_ad!(len % IB_FILE_BLOCK_SIZE == 0);
 
         for i in 0..(len / IB_FILE_BLOCK_SIZE) {
-            self.block_store_checksum(block_offset + i)
+            self.block_store_checksum(block_offset + i * IB_FILE_BLOCK_SIZE)
         }
 
         self.n_log_ios += 1;
@@ -820,79 +786,37 @@ impl Log {
         false
     }
 
-    /// Writes checkpoint information to the log group's checkpoint buffer.
+    /// Writes the checkpoint block for `next_checkpoint_lsn` to the
+    /// alternating checkpoint slot of the first log file.
     ///
-    /// This method populates the checkpoint buffer with various pieces of information:
-    /// 1. The checkpoint number
-    /// 2. The checkpoint LSN (Log Sequence Number)
-    /// 3. The checkpoint offset (set to 0)
-    /// 4. The log buffer size
-    /// 5. The unused LSN (set to maximum value)
-    ///
-    /// # Arguments
-    ///
-    /// * `log_group` - The log group whose checkpoint buffer will be updated
+    /// ref: log/log0log.c `log_group_checkpoint`.
     #[allow(deprecated)] // legacy_block_on: transitional, see its docs
-    pub fn group_checkpoint(&mut self, log_group: &mut LogGroup) {
-        // 1. Write the checkpoint number.
-        mach_write_to_8(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_NO_RANGE],
-            self.next_checkpoint_number as u64,
-        );
-
-        // 2. Write the checkpoint lsn.
-        mach_write_to_8(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_LSN_RANGE],
+    pub fn group_checkpoint(&mut self) {
+        let offset = self.geometry().calc_lsn_offset(
             self.next_checkpoint_lsn,
+            self.group.lsn,
+            self.group.lsn_offset,
         );
-
-        // 3. Write the checkpoint offset.
-        mach_write_to_4(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_OFFSET_RANGE],
+        let cp = Checkpoint::new(
+            self.next_checkpoint_number as u64,
+            self.next_checkpoint_lsn,
+            offset as u32,
+            self.buf_size as u32,
             0,
         );
-
-        // 4. Log buffer size.
-        mach_write_to_4(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_LOG_BUF_SIZE_RANGE],
-            self.buf_size as u32,
-        );
-
-        // 5. Write unused LSN
-        mach_write_to_8(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_UNUSED_LSN_RANGE],
-            u64::MAX,
-        );
-
-        // 6. Write Checksum
-        let checksum1 = ut_fold_binary(
-            &log_group.checkpoint_buf.0[0..LOG_CHECKPOINT_CHECKSUM_1],
-        );
-        mach_write_to_4(
-            &mut log_group.checkpoint_buf.0[LOG_CHECKPOINT_CHECKSUM_1_RANGE],
-            checksum1,
-        );
-
-        // We write the checkpoint information alternatively to each checkpoint place.
-        let write_offset = if self.next_checkpoint_number & 1 == 0 {
-            LOG_CHECKPOINT_1
-        } else {
-            LOG_CHECKPOINT_2
-        };
+        cp.write(&mut self.group.checkpoint_buf.0);
+        let write_offset = cp.slot_offset();
 
         // Checkpoint information is written to the first log file only.
-        let write_result = {
-            let fil_guard = &self.fil;
-            crate::os::os0io::legacy_block_on(fil_guard.io(
-                IORequest::AsyncLogWrite,
-                false,
-                self.group.space_id,
-                (write_offset / UNIV_PAGE_SIZE) as PageNo,
-                write_offset % UNIV_PAGE_SIZE,
-                &mut self.group.checkpoint_buf.0,
-                IB_FILE_BLOCK_SIZE,
-            ))
-        };
+        let write_result = crate::os::os0io::legacy_block_on(self.fil.io(
+            IORequest::AsyncLogWrite,
+            false,
+            self.group.space_id,
+            (write_offset / UNIV_PAGE_SIZE) as PageNo,
+            write_offset % UNIV_PAGE_SIZE,
+            &mut self.group.checkpoint_buf.0,
+            IB_FILE_BLOCK_SIZE,
+        ));
 
         ut_ad!(write_result.is_ok());
     }
