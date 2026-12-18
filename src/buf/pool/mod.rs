@@ -5,7 +5,10 @@
 //! (P2): the 64-bit page state word ([`word`]), the async parking lot
 //! ([`park`]), guards ([`guard`]), per-page metadata ([`meta`]), the
 //! [`BufferPool`] trait and its modes ([`api`]), and the runtime shim
-//! ([`runtime`]).
+//! ([`runtime`]). On top of it (P3): [`HashPool`] ([`hash`]) with the
+//! midpoint LRU ([`lru`]), dirty tracking and the batch write path
+//! ([`flush`]), doublewrite ([`dblwr`]), the WAL hook with the interim LSN
+//! source ([`wal`]), and the [`BufPool`] dispatch enum ([`dispatch`]).
 //!
 //! Soundness rules U1-U7 (design 6.1) are cited by every `unsafe` block.
 
@@ -13,11 +16,17 @@
 
 pub mod api;
 pub mod core;
+pub mod dblwr;
+pub mod dispatch;
+pub mod flush;
 pub mod guard;
+pub mod hash;
+pub mod lru;
 pub mod meta;
 pub mod park;
 pub mod runtime;
 pub(crate) mod sync;
+pub mod wal;
 pub mod word;
 
 #[cfg(all(test, bufpool_loom))]
@@ -29,4 +38,8 @@ pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
     ShutdownFlush,
 };
+pub use dblwr::DoubleWrite;
+pub use dispatch::BufPool;
 pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};
+pub use hash::{HashPool, PoolDeps};
+pub use wal::{LsnSource, NoRedo, WalFlush};

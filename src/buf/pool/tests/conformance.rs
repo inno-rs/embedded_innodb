@@ -1,0 +1,1114 @@
+//! Conformance suite for the `BufferPool` trait (design 7.1, 7.2).
+//!
+//! Every test is a generic function over a [`PoolFactory`];
+//! [`conformance_suite!`] instantiates the whole suite for one factory, so
+//! `VmPool` (P7) reuses it unchanged. Tests run on real files in a temp
+//! dir, through a [`FaultyBackend`] that counts raw reads and can delay
+//! them, and with a [`MockWal`] whose durable LSN is only what the pool
+//! asked for, so the WAL assertion of the flusher is meaningful.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use crate::{
+    buf::{
+        buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
+        pool::{
+            BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
+            ShutdownFlush,
+            hash::PoolDeps,
+            runtime::{BoxFuture, TokioRuntime},
+            wal::{LsnSource, WalFlush},
+        },
+    },
+    fil::{
+        fil0fil::Fil,
+        fil0types::{
+            FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_FILE_FLUSH_LSN,
+            FIL_PAGE_LSN, FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV,
+            FIL_PAGE_TYPE, FilType,
+        },
+    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    os::{
+        os0file::{CreateMode, OsFile},
+        os0io::{
+            IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
+        },
+    },
+};
+
+/// Data space used by the tests.
+pub(crate) const SPACE: u32 = 1;
+/// Pages in the data space.
+pub(crate) const SPACE_PAGES: u32 = 256;
+/// Offset of the test payload (after the FIL header).
+const PAYLOAD: usize = 38;
+/// Offset of the per-page modification counter used by stress tests.
+const COUNTER: usize = 200;
+
+pub(crate) fn pid(n: u32) -> PageId {
+    PageId { space_id: SPACE, page_no: n }
+}
+
+// ---------------------------------------------------------------------
+// Fault-injecting I/O backend
+// ---------------------------------------------------------------------
+
+/// Wraps [`StdIoBackend`]: counts raw reads per (file, offset) and can
+/// delay them.
+#[derive(Debug, Default)]
+pub(crate) struct FaultyBackend {
+    inner: StdIoBackend,
+    pub(crate) raw_reads: AtomicUsize,
+    pub(crate) read_delay_us: AtomicU64,
+    per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
+}
+
+impl FaultyBackend {
+    pub(crate) fn reads_of(&self, path: &Path, page_no: u32) -> usize {
+        let off = u64::from(page_no) * UNIV_PAGE_SIZE as u64;
+        *self.per_offset.lock().get(&(path.to_path_buf(), off)).unwrap_or(&0)
+    }
+}
+
+#[derive(Debug)]
+struct FaultyFile {
+    inner: Arc<dyn IoFile>,
+    backend: Arc<FaultyBackend>,
+}
+
+impl IoFile for FaultyFile {
+    fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    fn read_exact_at(
+        &self,
+        buf: Vec<u8>,
+        offset: u64,
+    ) -> IoFuture<'static, Vec<u8>> {
+        self.inner.read_exact_at(buf, offset)
+    }
+
+    fn write_all_at(
+        &self,
+        buf: Vec<u8>,
+        offset: u64,
+    ) -> IoFuture<'static, Vec<u8>> {
+        self.inner.write_all_at(buf, offset)
+    }
+
+    unsafe fn read_exact_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        self.backend.raw_reads.fetch_add(1, Ordering::SeqCst);
+        *self
+            .backend
+            .per_offset
+            .lock()
+            .entry((self.inner.path().to_path_buf(), offset))
+            .or_default() += 1;
+        let delay = self.backend.read_delay_us.load(Ordering::SeqCst);
+        let inner = self.inner.clone();
+        RawIoFuture::from_polled(Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_micros(delay)).await;
+            }
+            let v = inner.read_exact_at(vec![0u8; buf.len()], offset).await?;
+            // SAFETY: the raw-read contract: `buf` is valid for writes and
+            // unaliased until this future completes or is dropped; the copy
+            // happens inside a poll, never after a drop.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    v.as_ptr(),
+                    buf.as_ptr(),
+                    v.len(),
+                )
+            };
+            Ok(())
+        }))
+    }
+
+    unsafe fn write_all_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        // SAFETY: forwarded contract.
+        unsafe { self.inner.write_all_at_raw(buf, offset) }
+    }
+
+    fn size(&self) -> IoFuture<'static, u64> {
+        self.inner.size()
+    }
+
+    fn set_len(&self, size: u64) -> IoFuture<'static, ()> {
+        self.inner.set_len(size)
+    }
+
+    fn fsync(&self) -> IoFuture<'static, ()> {
+        self.inner.fsync()
+    }
+}
+
+/// `IoBackend` over a shared [`FaultyBackend`].
+#[derive(Debug)]
+struct FaultyHandle(Arc<FaultyBackend>);
+
+impl IoBackend for FaultyHandle {
+    fn open(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        let fut = self.0.inner.open(path, mode);
+        let backend = self.0.clone();
+        Box::pin(async move {
+            let inner = fut.await?;
+            Ok(Arc::new(FaultyFile { inner, backend }) as Arc<dyn IoFile>)
+        })
+    }
+
+    fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.0.inner.delete(path)
+    }
+}
+
+// ---------------------------------------------------------------------
+// WAL mock
+// ---------------------------------------------------------------------
+
+/// Durable LSN = the largest LSN the pool asked to flush.
+#[derive(Debug, Default)]
+pub(crate) struct MockWal {
+    pub(crate) lsn: Arc<LsnSource>,
+    pub(crate) flushed: AtomicU64,
+    pub(crate) calls: AtomicUsize,
+}
+
+impl WalFlush for MockWal {
+    fn flush_up_to(&self, lsn: Lsn) -> BoxFuture<'_, Result<(), DbErr>> {
+        assert!(lsn <= self.lsn.current(), "flush beyond the log end");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.flushed.fetch_max(lsn, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn flushed_lsn(&self) -> Lsn {
+        self.flushed.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------
+
+/// Data files + backend + WAL shared by the pools of one test.
+pub(crate) struct Env {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) fil: Arc<Fil>,
+    pub(crate) io: Arc<FaultyBackend>,
+    pub(crate) wal: Arc<MockWal>,
+}
+
+/// Expected initial image of data page `n` (valid checksums).
+pub(crate) fn initial_page(n: u32) -> Box<[u8; UNIV_PAGE_SIZE]> {
+    let mut p = Box::new([0u8; UNIV_PAGE_SIZE]);
+    p[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4].copy_from_slice(&n.to_be_bytes());
+    p[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID + 4]
+        .copy_from_slice(&SPACE.to_be_bytes());
+    p[PAYLOAD..PAYLOAD + 4].copy_from_slice(&(n ^ 0xA5A5_0000).to_be_bytes());
+    buf_flush_init_for_writing(&mut p, 1000 + u64::from(n), true);
+    p
+}
+
+impl Env {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(FaultyBackend::default());
+        let fil = Arc::new(Fil::with_backend(
+            100,
+            Arc::new(crate::srv::srv0srv::Config::default()),
+            Arc::new(FaultyHandle(io.clone())),
+        ));
+        // Space 0: room for the doublewrite area (pages 64..191).
+        let sys = dir.path().join("ibdata1");
+        let f =
+            OsFile::create(sys.to_str().unwrap(), CreateMode::OsFileCreate)
+                .unwrap();
+        f.set_size(256 * UNIV_PAGE_SIZE as u64).unwrap();
+        assert!(fil.space_create("sys", 0, 0, FilType::FilTablespace));
+        assert!(fil.node_create(sys.to_str().unwrap(), 256, 0, false));
+        // Space 1: SPACE_PAGES valid pages.
+        let data = dir.path().join("t1.ibd");
+        let f =
+            OsFile::create(data.to_str().unwrap(), CreateMode::OsFileCreate)
+                .unwrap();
+        for n in 0..SPACE_PAGES {
+            f.write_all_at(
+                initial_page(n).as_slice(),
+                u64::from(n) * UNIV_PAGE_SIZE as u64,
+            )
+            .unwrap();
+        }
+        assert!(fil.space_create("t1", SPACE, 0, FilType::FilTablespace));
+        assert!(fil.node_create(
+            data.to_str().unwrap(),
+            SPACE_PAGES as usize,
+            SPACE,
+            false
+        ));
+        Self { dir, fil, io, wal: Arc::new(MockWal::default()) }
+    }
+
+    pub(crate) fn data_path(&self) -> PathBuf {
+        self.dir.path().join("t1.ibd")
+    }
+
+    pub(crate) fn deps(&self) -> PoolDeps {
+        PoolDeps {
+            fil: self.fil.clone(),
+            wal: self.wal.clone(),
+            doublewrite: None,
+            runtime: TokioRuntime::current(),
+            background_flusher: false,
+        }
+    }
+
+    /// Read page `n` of `space` straight from the file.
+    pub(crate) async fn disk_page(&self, space: u32, n: u32) -> Vec<u8> {
+        self.fil.read(space, n, 0, UNIV_PAGE_SIZE).await.unwrap()
+    }
+
+    /// Overwrite page `n` of the data space on disk.
+    pub(crate) async fn put_disk_page(&self, n: u32, bytes: &[u8]) {
+        self.fil.write(SPACE, n, 0, bytes).await.unwrap();
+    }
+
+    /// Allocate an mtr-like LSN range.
+    pub(crate) fn lsn(&self) -> (Lsn, Lsn) {
+        self.wal.lsn.alloc(100)
+    }
+}
+
+/// Builds pools for the suite.
+pub(crate) trait PoolFactory: 'static {
+    type P: BufferPool;
+    fn make(env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> Self::P;
+    /// Wait for detached I/O, then assert quiescence (design 7.1).
+    fn quiescent(p: &Self::P) -> impl Future<Output = ()> + Send;
+}
+
+fn cfg(frames: usize) -> BufPoolConfig {
+    BufPoolConfig {
+        alloc_wait: Duration::from_secs(10),
+        ..BufPoolConfig::with_frames(frames)
+    }
+}
+
+fn payload(b: &[u8]) -> u32 {
+    u32::from_be_bytes(b[PAYLOAD..PAYLOAD + 4].try_into().unwrap())
+}
+
+fn counter(b: &[u8]) -> u64 {
+    u64::from_be_bytes(b[COUNTER..COUNTER + 8].try_into().unwrap())
+}
+
+fn be32(b: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+async fn get<P: BufferPool>(
+    p: &P,
+    n: u32,
+    l: LatchMode,
+) -> Result<PageGuard<'_>, DbErr> {
+    Ok(p.get(pid(n), l, GetMode::Always).await?.expect("Always yields"))
+}
+
+/// Modify page `n` under X: bump the counter, note the modification.
+async fn bump<P: BufferPool>(env: &Env, p: &P, n: u32) -> Result<(), DbErr> {
+    let mut g = get(p, n, LatchMode::Exclusive).await?.into_write();
+    let c = counter(g.as_ref()) + 1;
+    g.as_mut()[COUNTER..COUNTER + 8].copy_from_slice(&c.to_be_bytes());
+    let (s, e) = env.lsn();
+    p.note_modification(&mut g, s, e);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Access
+// ---------------------------------------------------------------------
+
+pub(crate) async fn hit_and_miss<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let g = get(&p, 3, LatchMode::Shared).await.unwrap();
+    assert_eq!(g.as_ref(), initial_page(3).as_slice());
+    assert_eq!(payload(g.as_ref()), 3 ^ 0xA5A5_0000);
+    drop(g);
+    let reads = env.io.raw_reads.load(Ordering::SeqCst);
+    let g = get(&p, 3, LatchMode::Shared).await.unwrap();
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), reads, "hit read");
+    drop(g);
+    let st = p.stats();
+    assert_eq!(st.reads, 1);
+    assert_eq!(st.read_requests, 2);
+    assert_eq!(st.pages_data, 1);
+    // X on a resident page.
+    let g = get(&p, 3, LatchMode::Exclusive).await.unwrap();
+    assert_eq!(g.mode(), LatchMode::Exclusive);
+    drop(g);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    assert!(!p.peek(pid(5)));
+    assert!(
+        p.get(pid(5), LatchMode::Shared, GetMode::IfInPool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 0, "IfInPool read");
+    assert!(p.try_get(pid(5), LatchMode::Shared).is_none());
+    drop(get(&p, 5, LatchMode::Shared).await.unwrap());
+    assert!(p.peek(pid(5)));
+    let s = p
+        .get(pid(5), LatchMode::Shared, GetMode::IfInPool)
+        .await
+        .unwrap()
+        .expect("resident");
+    // try_get on an S-held page: S ok, X refused.
+    let s2 = p.try_get(pid(5), LatchMode::Shared).expect("try S under S");
+    assert!(p.try_get(pid(5), LatchMode::Exclusive).is_none());
+    drop((s, s2));
+    // try_get on an X-held page: both refused.
+    let x = p.try_get(pid(5), LatchMode::Exclusive).expect("try X");
+    assert!(p.try_get(pid(5), LatchMode::Shared).is_none());
+    assert!(p.try_get(pid(5), LatchMode::Exclusive).is_none());
+    drop(x);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn create_absent_and_resident<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let check = |b: &[u8]| {
+        assert_eq!(be32(b, FIL_PAGE_PREV), 0xFFFF_FFFF);
+        assert_eq!(be32(b, FIL_PAGE_NEXT), 0xFFFF_FFFF);
+        assert_eq!(
+            u16::from_be_bytes([b[FIL_PAGE_TYPE], b[FIL_PAGE_TYPE + 1]]),
+            0
+        );
+        assert!(
+            b[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
+                .iter()
+                .all(|&x| x == 0)
+        );
+        assert_eq!(payload(b), 0, "frame zeroed");
+    };
+    let g = p.create(pid(7)).await.unwrap();
+    check(g.as_ref());
+    assert!(!g.is_dirty());
+    drop(g);
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 0, "create read");
+    // Resident: read it, then create re-initializes it.
+    drop(get(&p, 8, LatchMode::Shared).await.unwrap());
+    let g = p.create(pid(8)).await.unwrap();
+    check(g.as_ref());
+    drop(g);
+    assert_eq!(p.stats().pages_created, 1);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn owned_guard_moves_to_another_task<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let g = p
+        .get_owned(pid(9), LatchMode::Shared, GetMode::Always)
+        .await
+        .unwrap()
+        .unwrap();
+    let v = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        payload(g.as_ref())
+    })
+    .await
+    .unwrap();
+    assert_eq!(v, 9 ^ 0xA5A5_0000);
+    F::quiescent(&p).await;
+}
+
+// ---------------------------------------------------------------------
+// Single load, errors
+// ---------------------------------------------------------------------
+
+pub(crate) async fn concurrent_misses_read_once<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let mut hs = Vec::new();
+    for i in 0..32 {
+        let p = p.clone();
+        hs.push(tokio::spawn(async move {
+            let l = if i % 4 == 0 {
+                LatchMode::Exclusive
+            } else {
+                LatchMode::Shared
+            };
+            let g = p.get(pid(11), l, GetMode::Always).await.unwrap().unwrap();
+            payload(g.as_ref())
+        }));
+    }
+    for h in hs {
+        assert_eq!(h.await.unwrap(), 11 ^ 0xA5A5_0000);
+    }
+    assert_eq!(env.io.reads_of(&env.data_path(), 11), 1, "double load");
+    assert_eq!(p.stats().reads, 1);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn read_errors_never_panic<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    // Every PageCorruption variant.
+    let mut lsn_torn = initial_page(20);
+    lsn_torn[UNIV_PAGE_SIZE - 1] ^= 1;
+    let mut old_bad = initial_page(21);
+    old_bad[UNIV_PAGE_SIZE - 8] ^= 1;
+    let mut new_bad = initial_page(22);
+    // A body change breaks only the new-formula checksum (the old formula
+    // covers the FIL header); recomputing the old one keeps it that way.
+    new_bad[PAYLOAD] ^= 1;
+    {
+        let fixed_old =
+            crate::buf::buf0checksum::buf_calc_page_old_checksum(&new_bad);
+        new_bad[UNIV_PAGE_SIZE - 8..UNIV_PAGE_SIZE - 4]
+            .copy_from_slice(&fixed_old.to_be_bytes());
+    }
+    for (n, img) in [(20, &lsn_torn), (21, &old_bad), (22, &new_bad)] {
+        env.put_disk_page(n, img.as_slice()).await;
+    }
+    for n in [20, 21, 22] {
+        for l in [LatchMode::Shared, LatchMode::Exclusive] {
+            let r = p.get(pid(n), l, GetMode::Always).await;
+            assert_eq!(r.err(), Some(DbErr::Corruption), "page {n}");
+            assert!(!p.peek(pid(n)), "corrupt page must not stay resident");
+        }
+    }
+    // Beyond the end of the space, and a missing space.
+    assert!(
+        p.get(pid(SPACE_PAGES + 5), LatchMode::Shared, GetMode::Always)
+            .await
+            .is_err()
+    );
+    let missing = PageId { space_id: 99, page_no: 0 };
+    assert_eq!(
+        p.get(missing, LatchMode::Shared, GetMode::Always).await.err(),
+        Some(DbErr::TablespaceDeleted)
+    );
+    assert!(p.stats().read_errors >= 8);
+    // The pool is still usable, and a repaired page reads fine.
+    env.put_disk_page(20, initial_page(20).as_slice()).await;
+    let g = get(&p, 20, LatchMode::Shared).await.unwrap();
+    assert_eq!(payload(g.as_ref()), 20 ^ 0xA5A5_0000);
+    drop(g);
+    // Pages written without checksums (magic) are accepted.
+    let mut magic = initial_page(23);
+    buf_flush_init_for_writing(&mut magic, 5000, false);
+    assert_eq!(be32(magic.as_slice(), 0), BUF_NO_CHECKSUM_MAGIC);
+    env.put_disk_page(23, magic.as_slice()).await;
+    drop(get(&p, 23, LatchMode::Shared).await.unwrap());
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn concurrent_waiters_on_failed_read<F: PoolFactory>() {
+    let env = Env::new();
+    let mut bad = initial_page(30);
+    bad[UNIV_PAGE_SIZE - 1] ^= 1;
+    env.put_disk_page(30, bad.as_slice()).await;
+    env.io.read_delay_us.store(10_000, Ordering::SeqCst);
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.get(pid(30), LatchMode::Shared, GetMode::Always)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    for h in hs {
+        assert_eq!(h.await.unwrap(), Err(DbErr::Corruption));
+    }
+    assert!(!p.peek(pid(30)));
+    F::quiescent(&p).await;
+}
+
+// ---------------------------------------------------------------------
+// Eviction
+// ---------------------------------------------------------------------
+
+pub(crate) async fn eviction_clean_under_pressure<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(8), env.deps());
+    // A latched page must survive the churn.
+    let pinned = get(&p, 0, LatchMode::Shared).await.unwrap();
+    for round in 0..2 {
+        for n in 1..81 {
+            let g = get(&p, n, LatchMode::Shared).await.unwrap();
+            assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000, "round {round}");
+        }
+    }
+    assert_eq!(payload(pinned.as_ref()), 0xA5A5_0000);
+    assert!(p.peek(pid(0)));
+    drop(pinned);
+    let st = p.stats();
+    assert!(st.pages_evicted >= 140, "{st:?}");
+    assert_eq!(st.pages_free + st.pages_data, 8);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn exhaustion_times_out_then_recovers<F: PoolFactory>() {
+    let env = Env::new();
+    let c = BufPoolConfig { alloc_wait: Duration::from_millis(300), ..cfg(4) };
+    let p = F::make(&env, c, env.deps());
+    let mut held = Vec::new();
+    for n in 0..4 {
+        held.push(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    let t0 = std::time::Instant::now();
+    let r = get(&p, 50, LatchMode::Shared).await;
+    assert_eq!(r.err(), Some(DbErr::OutOfMemory));
+    assert!(t0.elapsed() >= Duration::from_millis(250));
+    assert!(p.stats().waited_for_free > 0);
+    // A waiter is released by a guard drop.
+    let last = held.pop().unwrap();
+    let p2 = &p;
+    let (r, ()) = tokio::join!(get(p2, 51, LatchMode::Shared), async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(last);
+    });
+    drop(r.unwrap());
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+// ---------------------------------------------------------------------
+// Dirty tracking, flush, WAL, reopen
+// ---------------------------------------------------------------------
+
+pub(crate) async fn flush_list_order_and_wal<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(32), env.deps());
+    assert_eq!(p.oldest_modification(), None);
+    let mut starts = Vec::new();
+    for n in [5u32, 3, 9, 1] {
+        let mut g =
+            get(&p, n, LatchMode::Exclusive).await.unwrap().into_write();
+        g.as_mut()[PAYLOAD..PAYLOAD + 4]
+            .copy_from_slice(&(n + 100).to_be_bytes());
+        let (s, e) = env.lsn();
+        p.note_modification(&mut g, s, e);
+        // FIL_PAGE_LSN of the frame is the mtr's end LSN.
+        assert_eq!(
+            u64::from_be_bytes(
+                g.as_ref()[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].try_into().unwrap()
+            ),
+            e
+        );
+        // A second modification keeps oldest, raises newest.
+        let (s2, e2) = env.lsn();
+        g.as_mut()[COUNTER] = 1;
+        p.note_modification(&mut g, s2, e2);
+        assert_eq!(g.meta().oldest(), s);
+        assert_eq!(g.meta().newest(), e2);
+        starts.push((s, n));
+    }
+    assert_eq!(p.oldest_modification(), Some(starts[0].0));
+    assert_eq!(p.stats().pages_dirty, 4);
+    // Flush the two oldest only.
+    let cut = starts[2].0;
+    let r = p.flush_list_up_to(cut, usize::MAX).await.unwrap();
+    assert_eq!(r.pages_written, 2);
+    assert_eq!(p.oldest_modification(), Some(starts[2].0));
+    assert!(env.wal.flushed_lsn() > 0, "WAL forced before the write");
+    // Stamped bytes on disk = buf_flush_init_for_writing(frame copy).
+    for &(_, n) in &starts[..2] {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        let mut want: Box<[u8; UNIV_PAGE_SIZE]> =
+            Box::new(g.as_ref().try_into().unwrap());
+        let newest = g.into_read().meta().newest();
+        buf_flush_init_for_writing(&mut want, newest, true);
+        assert_eq!(env.disk_page(SPACE, n).await, want.to_vec(), "page {n}");
+        assert!(newest <= env.wal.flushed_lsn(), "WAL rule");
+    }
+    for &(_, n) in &starts[2..] {
+        assert_eq!(env.disk_page(SPACE, n).await, initial_page(n).to_vec());
+    }
+    p.flush_all().await.unwrap();
+    assert_eq!(p.oldest_modification(), None);
+    assert_eq!(p.stats().pages_dirty, 0);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn write_flush_reopen_verify<F: PoolFactory>() {
+    let env = Env::new();
+    {
+        let p = F::make(&env, cfg(8), env.deps());
+        // 40 pages through an 8-frame pool: dirty pages must be written
+        // before their frames are reused.
+        for n in 0..40 {
+            bump(&env, &p, n).await.unwrap();
+            if n % 3 == 0 {
+                bump(&env, &p, n).await.unwrap();
+            }
+        }
+        // Created pages too.
+        for n in 200..204 {
+            let mut g = p.create(pid(n)).await.unwrap();
+            g.as_mut()[PAYLOAD..PAYLOAD + 4].copy_from_slice(&n.to_be_bytes());
+            let (s, e) = env.lsn();
+            p.note_modification(&mut g, s, e);
+        }
+        p.shutdown(ShutdownFlush::Normal).await.unwrap();
+        F::quiescent(&p).await;
+        assert!(p.stats().pages_written >= 44);
+    }
+    let p = F::make(&env, cfg(8), env.deps());
+    for n in 0..40 {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        let want = if n % 3 == 0 { 2 } else { 1 };
+        assert_eq!(counter(g.as_ref()), want, "page {n}");
+        assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+    }
+    for n in 200..204 {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(payload(g.as_ref()), n);
+    }
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn no_flush_shutdown_discards<F: PoolFactory>() {
+    let env = Env::new();
+    {
+        let p = F::make(&env, cfg(16), env.deps());
+        bump(&env, &p, 2).await.unwrap();
+        p.shutdown(ShutdownFlush::NoFlush).await.unwrap();
+    }
+    assert_eq!(env.disk_page(SPACE, 2).await, initial_page(2).to_vec());
+}
+
+pub(crate) async fn redirty_during_write_stays_dirty<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    bump(&env, &*p, 4).await.unwrap();
+    // Slow fsync is not injectable; instead race many writers with flushes
+    // and check the invariant: after the last flush, nothing is dirty and
+    // the disk holds the final counter.
+    let mut hs = Vec::new();
+    for _ in 0..4 {
+        let (p, wal) = (p.clone(), env.wal.clone());
+        hs.push(tokio::spawn(async move {
+            for _ in 0..25 {
+                let mut g = p
+                    .get(pid(4), LatchMode::Exclusive, GetMode::Always)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_write();
+                let c = counter(g.as_ref()) + 1;
+                g.as_mut()[COUNTER..COUNTER + 8]
+                    .copy_from_slice(&c.to_be_bytes());
+                let (s, e) = wal.lsn.alloc(10);
+                p.note_modification(&mut g, s, e);
+                drop(g);
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    let flusher = {
+        let p = p.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                p.flush_list_up_to(Lsn::MAX, 64).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    for h in hs {
+        h.await.unwrap();
+    }
+    flusher.await.unwrap();
+    p.flush_all().await.unwrap();
+    assert_eq!(p.oldest_modification(), None);
+    assert_eq!(counter(&env.disk_page(SPACE, 4).await), 101);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    for n in 0..5 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    drop(get(&p, 6, LatchMode::Shared).await.unwrap());
+    assert_eq!(p.stats().pages_dirty, 5);
+    p.drop_space(SPACE).await.unwrap();
+    assert_eq!(p.stats().pages_dirty, 0);
+    for n in 0..7 {
+        assert!(!p.peek(pid(n)));
+    }
+    assert_eq!(env.disk_page(SPACE, 1).await, initial_page(1).to_vec());
+    p.space_added(SPACE + 1, 10).unwrap();
+    p.space_extended(SPACE + 1, 20).unwrap();
+    F::quiescent(&p).await;
+}
+
+// ---------------------------------------------------------------------
+// Doublewrite
+// ---------------------------------------------------------------------
+
+pub(crate) async fn doublewrite_area_and_restore<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = F::make(&env, cfg(32), deps);
+    for n in 0..10 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+    assert_eq!(r.pages_written, 10);
+    assert_eq!(r.dblwr_pages, 10);
+    assert_eq!(r.dblwr_writes, 1);
+    assert_eq!(p.stats().dblwr_pages_written, 10);
+    // The block holds the stamped images, in batch order (flush-list
+    // order = page order here), identical to the home pages.
+    let mut seen = Vec::new();
+    for i in 0..10 {
+        let copy = env.disk_page(0, 64 + i).await;
+        let home_no = be32(&copy, FIL_PAGE_OFFSET);
+        assert_eq!(be32(&copy, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID), SPACE);
+        assert_eq!(copy, env.disk_page(SPACE, home_no).await);
+        seen.push(home_no);
+    }
+    seen.sort();
+    assert_eq!(seen, (0..10).collect::<Vec<_>>());
+    // Tear a home page (half written), then restore.
+    let mut torn = env.disk_page(SPACE, 3).await;
+    torn[8192..].copy_from_slice(&initial_page(3)[8192..]);
+    torn[UNIV_PAGE_SIZE - 4..].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    env.put_disk_page(3, &torn).await;
+    let d = crate::buf::pool::dblwr::DoubleWrite::new(64, 128);
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 1);
+    let fixed = env.disk_page(SPACE, 3).await;
+    assert_eq!(counter(&fixed), 1);
+    assert!(
+        crate::buf::buf0checksum::buf_page_check(
+            fixed.as_slice().try_into().unwrap(),
+            true
+        )
+        .is_ok()
+    );
+    // Restore is idempotent.
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn doublewrite_from_trx_sys_header<F: PoolFactory>() {
+    use crate::buf::pool::dblwr::*;
+    let env = Env::new();
+    assert!(DoubleWrite::from_trx_sys(&env.fil).await.unwrap().is_none());
+    let mut page = vec![0u8; UNIV_PAGE_SIZE];
+    let h = TRX_SYS_DOUBLEWRITE;
+    page[h + TRX_SYS_DOUBLEWRITE_MAGIC..h + TRX_SYS_DOUBLEWRITE_MAGIC + 4]
+        .copy_from_slice(&TRX_SYS_DOUBLEWRITE_MAGIC_N.to_be_bytes());
+    page[h + TRX_SYS_DOUBLEWRITE_BLOCK1..h + TRX_SYS_DOUBLEWRITE_BLOCK1 + 4]
+        .copy_from_slice(&64u32.to_be_bytes());
+    page[h + TRX_SYS_DOUBLEWRITE_BLOCK2..h + TRX_SYS_DOUBLEWRITE_BLOCK2 + 4]
+        .copy_from_slice(&128u32.to_be_bytes());
+    env.fil.write(0, TRX_SYS_PAGE_NO, 0, &page).await.unwrap();
+    let d = DoubleWrite::from_trx_sys(&env.fil).await.unwrap().unwrap();
+    assert_eq!(d.blocks(), [64, 128]);
+    assert_eq!(d.slot_page_no(0), 64);
+    assert_eq!(d.slot_page_no(64), 128);
+    assert_eq!(d.slot_page_no(127), 191);
+}
+
+// ---------------------------------------------------------------------
+// Concurrency and cancellation
+// ---------------------------------------------------------------------
+
+/// Many tasks, S/X mix, pool much smaller than the working set: X writers
+/// bump a per-page counter. At the end every increment is on disk.
+pub(crate) async fn stress_counters_survive_eviction<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(8), env.deps()));
+    let tasks = 24;
+    let iters = 120;
+    let pages = 20u32;
+    let expected: Arc<Vec<AtomicU64>> =
+        Arc::new((0..pages).map(|_| AtomicU64::new(0)).collect());
+    let mut hs = Vec::new();
+    for t in 0..tasks {
+        let (p, wal, expected) =
+            (p.clone(), env.wal.clone(), expected.clone());
+        hs.push(tokio::spawn(async move {
+            let mut rng = t as u64 * 2654435761 + 7;
+            for _ in 0..iters {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let n = (rng % u64::from(pages)) as u32;
+                if rng % 3 == 0 {
+                    let mut g = p
+                        .get(pid(n), LatchMode::Exclusive, GetMode::Always)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_write();
+                    let c = counter(g.as_ref()) + 1;
+                    g.as_mut()[COUNTER..COUNTER + 8]
+                        .copy_from_slice(&c.to_be_bytes());
+                    let (s, e) = wal.lsn.alloc(10);
+                    p.note_modification(&mut g, s, e);
+                    expected[n as usize].fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await; // hold X across an await
+                } else {
+                    let g = p
+                        .get(pid(n), LatchMode::Shared, GetMode::Always)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+                    tokio::task::yield_now().await;
+                }
+                if rng % 17 == 0 {
+                    p.flush_list_up_to(Lsn::MAX, 16).await.unwrap();
+                }
+            }
+        }));
+    }
+    let all = async {
+        for h in hs {
+            h.await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), all)
+        .await
+        .expect("deadlock: stress did not finish");
+    p.flush_all().await.unwrap();
+    F::quiescent(&p).await;
+    for n in 0..pages {
+        assert_eq!(
+            counter(&env.disk_page(SPACE, n).await),
+            expected[n as usize].load(Ordering::SeqCst),
+            "page {n}"
+        );
+    }
+}
+
+/// Every get/create/flush raced against a random timeout (cancellation
+/// at every await point), with slow reads so misses are in flight.
+pub(crate) async fn random_cancellation_leaves_pool_consistent<
+    F: PoolFactory,
+>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(300, Ordering::SeqCst);
+    let p = Arc::new(F::make(&env, cfg(8), env.deps()));
+    let mut hs = Vec::new();
+    for t in 0..16u64 {
+        let (p, wal) = (p.clone(), env.wal.clone());
+        hs.push(tokio::spawn(async move {
+            let mut rng = t * 977 + 3;
+            for _ in 0..60 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let n = (rng % 24) as u32;
+                let budget = Duration::from_micros(rng % 700);
+                let op = rng % 5;
+                let p2 = p.clone();
+                let wal2 = wal.clone();
+                let fut = async move {
+                    match op {
+                        0 => {
+                            let mut g = p2
+                                .get(
+                                    pid(n),
+                                    LatchMode::Exclusive,
+                                    GetMode::Always,
+                                )
+                                .await?
+                                .unwrap()
+                                .into_write();
+                            g.as_mut()[COUNTER + 8] ^= 1;
+                            let (s, e) = wal2.lsn.alloc(10);
+                            p2.note_modification(&mut g, s, e);
+                            tokio::task::yield_now().await;
+                        }
+                        1 => {
+                            p2.flush_list_up_to(Lsn::MAX, 8).await?;
+                        }
+                        2 => {
+                            let _ = p2
+                                .get(
+                                    pid(n),
+                                    LatchMode::Shared,
+                                    GetMode::IfInPool,
+                                )
+                                .await?;
+                        }
+                        _ => {
+                            let g = p2
+                                .get(
+                                    pid(n),
+                                    LatchMode::Shared,
+                                    GetMode::Always,
+                                )
+                                .await?
+                                .unwrap();
+                            assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    Ok::<(), DbErr>(())
+                };
+                if let Ok(r) = tokio::time::timeout(budget, fut).await {
+                    r.unwrap();
+                }
+            }
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for h in hs {
+            h.await.unwrap();
+        }
+    })
+    .await
+    .expect("deadlock under cancellation");
+    p.flush_all().await.unwrap();
+    F::quiescent(&p).await;
+    // Everything still readable and correct afterwards.
+    for n in 0..24 {
+        let g = get(&*p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+    }
+    F::quiescent(&p).await;
+}
+
+/// A miss whose requester is cancelled while the read is in flight: the
+/// detached read completes and the page becomes resident (no X leak).
+pub(crate) async fn cancelled_miss_completes_in_background<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(30_000, Ordering::SeqCst);
+    let p = F::make(&env, cfg(8), env.deps());
+    let r = tokio::time::timeout(
+        Duration::from_millis(5),
+        p.get(pid(12), LatchMode::Exclusive, GetMode::Always),
+    )
+    .await;
+    assert!(r.is_err(), "should have timed out mid-read");
+    F::quiescent(&p).await; // waits for the detached read
+    assert!(p.peek(pid(12)));
+    let reads = env.io.raw_reads.load(Ordering::SeqCst);
+    drop(get(&p, 12, LatchMode::Shared).await.unwrap());
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), reads);
+}
+
+pub(crate) async fn prefetch_reads_in_background<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    p.prefetch(&[pid(40), pid(41), pid(42)]);
+    F::quiescent(&p).await;
+    let reads = env.io.raw_reads.load(Ordering::SeqCst);
+    assert_eq!(reads, 3);
+    for n in 40..43 {
+        assert!(p.peek(pid(n)));
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+    }
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 3);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn background_flusher_keeps_free_frames<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.background_flusher = true;
+    let c = BufPoolConfig {
+        flush_interval: Duration::from_millis(5),
+        free_low_watermark: 4,
+        max_dirty_pct: 10,
+        ..cfg(16)
+    };
+    let p = F::make(&env, c, deps);
+    for n in 0..16 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let ok = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = p.stats();
+            if st.pages_free >= 4 && st.pages_dirty * 100 <= 16 * 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "flusher did not run: {:?}", p.stats());
+    p.shutdown(ShutdownFlush::Normal).await.unwrap();
+    F::quiescent(&p).await;
+}
+
+/// Instantiate the suite for a factory.
+#[macro_export]
+macro_rules! conformance_suite {
+    ($factory:ty) => {
+        $crate::conformance_suite!(@t $factory;
+            hit_and_miss,
+            if_in_pool_try_get_peek,
+            create_absent_and_resident,
+            owned_guard_moves_to_another_task,
+            concurrent_misses_read_once,
+            read_errors_never_panic,
+            concurrent_waiters_on_failed_read,
+            eviction_clean_under_pressure,
+            exhaustion_times_out_then_recovers,
+            flush_list_order_and_wal,
+            write_flush_reopen_verify,
+            no_flush_shutdown_discards,
+            redirty_during_write_stays_dirty,
+            drop_space_discards_pages,
+            doublewrite_area_and_restore,
+            doublewrite_from_trx_sys_header,
+            stress_counters_survive_eviction,
+            random_cancellation_leaves_pool_consistent,
+            cancelled_miss_completes_in_background,
+            prefetch_reads_in_background,
+            background_flusher_keeps_free_frames,
+        );
+    };
+    (@t $factory:ty; $($name:ident),* $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+            async fn $name() {
+                $crate::buf::pool::tests::conformance::$name::<$factory>().await
+            }
+        )*
+    };
+}
