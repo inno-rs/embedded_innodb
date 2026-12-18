@@ -524,6 +524,21 @@ impl Log {
         Ok(Self::with_state(LogState::new(buf_size, geometry), Some(files)))
     }
 
+    /// [`create`](Self::create) with the default (std) I/O backend.
+    pub async fn create_in_dir(
+        dir: &Path,
+        geometry: LogGroupGeometry,
+        buf_size: usize,
+    ) -> Result<Self, DbErr> {
+        Self::create(
+            &*crate::os::os0io::default_backend(),
+            dir,
+            geometry,
+            buf_size,
+        )
+        .await
+    }
+
     /// The current LSN.
     pub fn get_lsn(&self) -> Lsn {
         self.shared.state.lock().lsn
