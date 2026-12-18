@@ -10,18 +10,12 @@ mod tests {
 
     use crate::{
         buf::buf0checksum::buf_flush_init_for_writing,
+        buf::pool::dblwr::DblwrArea,
         fil::fil0types::FIL_PAGE_LSN,
         innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
         log::{
             log0apply::{fsp_init_file_page_low, recv_apply_log_rec_body},
             log0block::log_block_get_data_len,
-            log0dblwr::{
-                Doublewrite, TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
-                TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
-                TRX_SYS_DOUBLEWRITE_MAGIC_N, TRX_SYS_DOUBLEWRITE_REPEAT,
-                TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED,
-                TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO,
-            },
             log0group::{LogGroupGeometry, recv_find_max_checkpoint},
             log0log::Log,
             log0recovery::{
@@ -37,12 +31,19 @@ mod tests {
         mach::mach0data::{mach_read_from_8, mach_write_to_4},
         mtr::mtr0types::MlogType,
         os::os0io::default_backend,
+        trx::trx0sys::{
+            TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
+            TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
+            TRX_SYS_DOUBLEWRITE_MAGIC_N, TRX_SYS_DOUBLEWRITE_REPEAT,
+            TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED,
+            TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO,
+        },
     };
 
     const SYS_SIZE: u32 = 192;
     const USER_SPACE: u32 = 7;
     const USER_SIZE: u32 = 16;
-    const DBLWR: Doublewrite = Doublewrite { block1: 64, block2: 128 };
+    const DBLWR: DblwrArea = DblwrArea { block1: 64, block2: 128 };
     const LOG_BUF: usize = 64 * 1024;
 
     fn geometry() -> LogGroupGeometry {

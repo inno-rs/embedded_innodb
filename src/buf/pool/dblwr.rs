@@ -1,66 +1,220 @@
-//! Doublewrite for the new pool (design 3.5, D9; ON_DISK.md section 7).
+//! The doublewrite buffer: the one implementation, used by the new pool's
+//! flusher ([`DoubleWrite`]) and by crash recovery
+//! ([`trx_sys_doublewrite_init_or_restore_pages`], [`DblwrArea::write_pages`]).
+//! The header layout (`TRX_SYS_DOUBLEWRITE_*`) belongs to
+//! [`crate::trx::trx0sys`], which this module reads through
+//! [`DoublewriteHeader`]. (The legacy pool's `buf::buf0dblwr` goes away
+//! with that pool in P5.)
 //!
-//! The area is two blocks of `FSP_EXTENT_SIZE = 64` pages in the system
-//! tablespace (on a 1.0.6-created data dir: `BLOCK1 = 64`, `BLOCK2 = 128`,
-//! so pages 64..191). A flush batch is at most 64 pages, one block. The
-//! batch is written to a block and space 0 is fsynced; then the pages go
-//! to their home locations and the data files are fsynced; only then can
-//! the block be reused. Each block has an async mutex held for that whole
+//! Design 3.5, D9; ON_DISK.md section 7. The area is two blocks of
+//! `FSP_EXTENT_SIZE = 64` pages in the system tablespace (on a
+//! 1.0.6-created data dir: `BLOCK1 = 64`, `BLOCK2 = 128`, so pages
+//! 64..191). A pool flush batch is at most 64 pages, one block. The batch
+//! is written to a block and space 0 is fsynced; then the pages go to
+//! their home locations and the data files are fsynced; only then can the
+//! block be reused. Each block has an async mutex held for that whole
 //! sequence (the one deliberate lock-across-I/O), so at most two batches
 //! are in flight, one per block (resolved Q7).
 //!
 //! Creating the area (`trx_sys_create_doublewrite_buf`) allocates two
-//! extents through an fseg and needs fsp (L4), so it is not done here:
+//! extents through an fseg and needs fsp, so it is not done here:
 //! [`DoubleWrite::from_trx_sys`] uses the area only if the trx-sys header
 //! magic is present, and [`DoubleWrite::new`] takes the block locations
 //! explicitly (tests, or a caller that reserved the pages itself).
-//!
-//! [`DoubleWrite::restore`] runs at startup, before redo recovery: a home
-//! page that fails the checksum check is replaced by its copy from the
-//! area (`trx_sys_doublewrite_init_or_restore_pages`).
-
-use std::collections::BTreeSet;
 
 use tokio::sync::{Mutex, MutexGuard};
-use tracing::{info, warn};
+use tracing::{error, info};
 
 use crate::{
-    buf::buf0checksum::buf_page_check,
+    buf::{buf0checksum::buf_page_is_corrupted, pool::store::FilStore},
     fil::{
         fil0fil::Fil,
         fil0types::{FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_OFFSET},
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mach::mach0data::mach_read_from_4,
+    log::log0store::PageStore,
+    mach::mach0data::{mach_read_from_4, mach_write_to_4},
+    trx::trx0sys::{
+        DoublewriteHeader, TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
+        TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO, TRX_SYS_SPACE,
+        TrxSysHeader,
+    },
 };
 
-/// Pages per block. ref: `TRX_SYS_DOUBLEWRITE_BLOCK_SIZE` (=
-/// `FSP_EXTENT_SIZE`).
-pub const DBLWR_BLOCK_SIZE: usize = 64;
+/// Pages per block (`TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`).
+pub const DBLWR_BLOCK_SIZE: usize = TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize;
 /// First page of block 1 on a 1.0.6-created system tablespace.
 pub const DBLWR_DEFAULT_BLOCK1: PageNo = 64;
 /// First page of block 2 on a 1.0.6-created system tablespace.
 pub const DBLWR_DEFAULT_BLOCK2: PageNo = 128;
-/// The trx-sys page. ref: `TRX_SYS_PAGE_NO`.
-pub const TRX_SYS_PAGE_NO: PageNo = 5;
-/// Offset of the doublewrite header in the trx-sys page. ref:
-/// `TRX_SYS_DOUBLEWRITE` (`UNIV_PAGE_SIZE - 200`).
-pub const TRX_SYS_DOUBLEWRITE: usize = UNIV_PAGE_SIZE - 200;
-/// ref: `TRX_SYS_DOUBLEWRITE_MAGIC` (after the 10-byte fseg header).
-pub const TRX_SYS_DOUBLEWRITE_MAGIC: usize = 10;
-/// ref: `TRX_SYS_DOUBLEWRITE_BLOCK1`.
-pub const TRX_SYS_DOUBLEWRITE_BLOCK1: usize = 14;
-/// ref: `TRX_SYS_DOUBLEWRITE_BLOCK2`.
-pub const TRX_SYS_DOUBLEWRITE_BLOCK2: usize = 18;
-/// ref: `TRX_SYS_DOUBLEWRITE_MAGIC_N`.
-pub const TRX_SYS_DOUBLEWRITE_MAGIC_N: u32 = 536_853_855;
 /// The system tablespace.
-const SYS_SPACE: SpaceId = 0;
+const SYS_SPACE: SpaceId = TRX_SYS_SPACE as SpaceId;
 
-/// The doublewrite area and its two block locks.
+/// Where the doublewrite area is (`trx_doublewrite_t`'s `block1`,
+/// `block2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DblwrArea {
+    /// First page of block 1.
+    pub block1: PageNo,
+    /// First page of block 2.
+    pub block2: PageNo,
+}
+
+impl DblwrArea {
+    /// The area recorded in a doublewrite header, `None` if the buffer has
+    /// not been created (magic absent).
+    pub fn from_header<B: AsRef<[u8]>>(
+        h: &DoublewriteHeader<B>,
+    ) -> Option<Self> {
+        h.is_created().then(|| Self { block1: h.block1(), block2: h.block2() })
+    }
+
+    /// The area recorded on a trx-sys page image (page 5 of space 0).
+    pub fn from_trx_sys_page(page: &[u8]) -> Result<Option<Self>, DbErr> {
+        Ok(Self::from_header(&TrxSysHeader::new_checked(page)?.doublewrite()))
+    }
+
+    /// The `i`th page of the area (`0 .. 2 * BLOCK_SIZE`).
+    pub fn page_no(&self, i: u32) -> PageNo {
+        assert!(i < 2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE);
+        if i < TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
+            self.block1 + i
+        } else {
+            self.block2 + i - TRX_SYS_DOUBLEWRITE_BLOCK_SIZE
+        }
+    }
+
+    /// Whether `page_no` of `space` is a doublewrite page.
+    pub fn contains(&self, space: SpaceId, page_no: PageNo) -> bool {
+        let n = TRX_SYS_DOUBLEWRITE_BLOCK_SIZE;
+        space == SYS_SPACE
+            && ((self.block1..self.block1 + n).contains(&page_no)
+                || (self.block2..self.block2 + n).contains(&page_no))
+    }
+
+    /// Write `pages` (at most `2 * BLOCK_SIZE` of them) to the area, flush,
+    /// then write them to their homes and flush again. Recovery writes its
+    /// batches this way.
+    ///
+    /// ref: buf/buf0flu.c `buf_flush_buffered_writes`.
+    pub async fn write_pages<S: PageStore>(
+        &self,
+        store: &S,
+        pages: &[(SpaceId, PageNo, &[u8; UNIV_PAGE_SIZE])],
+    ) -> Result<(), DbErr> {
+        assert!(pages.len() <= 2 * DBLWR_BLOCK_SIZE);
+        for (i, (_, _, page)) in pages.iter().enumerate() {
+            store.write_page(SYS_SPACE, self.page_no(i as u32), page).await?;
+        }
+        store.flush().await?;
+        for (space, page_no, page) in pages {
+            store.write_page(*space, *page_no, page).await?;
+        }
+        store.flush().await
+    }
+
+    /// Restore every page whose home copy is corrupt (a write torn by a
+    /// crash) while its copy in the area is intact. If
+    /// `reset_space_ids`, the copies' space id fields are first zeroed (a
+    /// pre-4.1.1 area). Returns the number of pages restored.
+    ///
+    /// A page corrupt both at home and in the area is fatal in 1.0.6
+    /// (`exit(1)`); here it is [`DbErr::Corruption`].
+    ///
+    /// ref: trx/trx0sys.c `trx_sys_doublewrite_init_or_restore_pages` (the
+    /// loop).
+    pub async fn restore_pages<S: PageStore>(
+        &self,
+        store: &S,
+        restore_corrupt_pages: bool,
+        reset_space_ids: bool,
+        use_checksums: bool,
+    ) -> Result<usize, DbErr> {
+        let mut restored = 0;
+        for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
+            let source_page_no = self.page_no(i);
+            let mut page = store.read_page(SYS_SPACE, source_page_no).await?;
+            let page_no = mach_read_from_4(&page[FIL_PAGE_OFFSET..]);
+            let space_id = if reset_space_ids {
+                mach_write_to_4(
+                    &mut page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
+                    0,
+                );
+                store.write_page(SYS_SPACE, source_page_no, &page).await?;
+                0
+            } else {
+                mach_read_from_4(&page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..])
+            };
+
+            if !restore_corrupt_pages || !store.space_exists(space_id) {
+                // Shut down cleanly, or a page of a dropped tablespace.
+                continue;
+            }
+            if store.space_size(space_id).is_none_or(|size| page_no >= size) {
+                info!(
+                    "doublewrite page {i} is for space {space_id} page {page_no} \
+                     beyond the end of the space; ignored"
+                );
+                continue;
+            }
+            if self.contains(space_id, page_no) {
+                // An unwritten doublewrite page.
+                continue;
+            }
+            let home = store.read_page(space_id, page_no).await?;
+            if buf_page_is_corrupted(&home, use_checksums) {
+                info!(
+                    "restoring space {space_id} page {page_no} from the doublewrite buffer"
+                );
+                if buf_page_is_corrupted(&page, use_checksums) {
+                    error!(
+                        "space {space_id} page {page_no} is corrupt in the data file \
+                         and in the doublewrite buffer"
+                    );
+                    return Err(DbErr::Corruption);
+                }
+                store.write_page(space_id, page_no, &page).await?;
+                restored += 1;
+            }
+        }
+        store.flush().await?;
+        Ok(restored)
+    }
+}
+
+/// Read the doublewrite header from the trx sys page and, if
+/// `restore_corrupt_pages`, restore torn pages from the area
+/// ([`DblwrArea::restore_pages`]). `None` if the database has no
+/// doublewrite buffer.
+///
+/// ref: trx/trx0sys.c `trx_sys_doublewrite_init_or_restore_pages`.
+pub async fn trx_sys_doublewrite_init_or_restore_pages<S: PageStore>(
+    store: &S,
+    restore_corrupt_pages: bool,
+    use_checksums: bool,
+) -> Result<Option<DblwrArea>, DbErr> {
+    if !store.space_exists(SYS_SPACE) {
+        return Ok(None);
+    }
+    let sys = store.read_page(SYS_SPACE, TRX_SYS_PAGE_NO).await?;
+    let hdr = TrxSysHeader::new_checked(&sys[..])?;
+    let hdr = hdr.doublewrite();
+    let Some(area) = DblwrArea::from_header(&hdr) else {
+        return Ok(None);
+    };
+    let reset = hdr.space_id_stored() != TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N;
+    if reset {
+        info!("resetting space id's in the doublewrite buffer");
+    }
+    area.restore_pages(store, restore_corrupt_pages, reset, use_checksums)
+        .await?;
+    Ok(Some(area))
+}
+
+/// The pool's doublewrite area and its two block locks.
 #[derive(Debug)]
 pub struct DoubleWrite {
-    blocks: [PageNo; 2],
+    area: DblwrArea,
     locks: [Mutex<()>; 2],
 }
 
@@ -77,10 +231,12 @@ impl DoubleWrite {
     /// (each [`DBLWR_BLOCK_SIZE`] pages). The caller guarantees these
     /// pages are reserved for doublewrite.
     pub fn new(block1: PageNo, block2: PageNo) -> Self {
-        Self {
-            blocks: [block1, block2],
-            locks: [Mutex::new(()), Mutex::new(())],
-        }
+        Self::from_area(DblwrArea { block1, block2 })
+    }
+
+    /// The pool's handle on `area`.
+    pub fn from_area(area: DblwrArea) -> Self {
+        Self { area, locks: [Mutex::new(()), Mutex::new(())] }
     }
 
     /// The area described by the trx-sys page header of space 0, or `None`
@@ -89,35 +245,27 @@ impl DoubleWrite {
     pub async fn from_trx_sys(fil: &Fil) -> Result<Option<Self>, DbErr> {
         let page =
             fil.read(SYS_SPACE, TRX_SYS_PAGE_NO, 0, UNIV_PAGE_SIZE).await?;
-        let h = &page[TRX_SYS_DOUBLEWRITE..];
-        if mach_read_from_4(&h[TRX_SYS_DOUBLEWRITE_MAGIC..])
-            != TRX_SYS_DOUBLEWRITE_MAGIC_N
-        {
-            return Ok(None);
-        }
-        Ok(Some(Self::new(
-            mach_read_from_4(&h[TRX_SYS_DOUBLEWRITE_BLOCK1..]),
-            mach_read_from_4(&h[TRX_SYS_DOUBLEWRITE_BLOCK2..]),
-        )))
+        Ok(DblwrArea::from_trx_sys_page(&page)?.map(Self::from_area))
+    }
+
+    /// The area.
+    pub fn area(&self) -> DblwrArea {
+        self.area
     }
 
     /// First pages of the two blocks.
     pub fn blocks(&self) -> [PageNo; 2] {
-        self.blocks
+        [self.area.block1, self.area.block2]
     }
 
     /// Space-0 page number of area slot `i` (0..128).
     pub fn slot_page_no(&self, i: usize) -> PageNo {
-        assert!(i < 2 * DBLWR_BLOCK_SIZE);
-        self.blocks[i / DBLWR_BLOCK_SIZE] + (i % DBLWR_BLOCK_SIZE) as PageNo
+        self.area.page_no(i as u32)
     }
 
     /// True if `id` lies inside the area.
     pub fn contains(&self, id: PageId) -> bool {
-        id.space_id == SYS_SPACE
-            && self.blocks.iter().any(|&b| {
-                id.page_no >= b && id.page_no < b + DBLWR_BLOCK_SIZE as PageNo
-            })
+        self.area.contains(id.space_id, id.page_no)
     }
 
     /// Write `pages` (`n * UNIV_PAGE_SIZE` bytes of stamped page images,
@@ -144,81 +292,27 @@ impl DoubleWrite {
                 }
             },
         };
-        let first_page = self.blocks[i];
+        let first_page = self.blocks()[i];
         fil.write(SYS_SPACE, first_page, 0, pages).await?;
         fil.flush(SYS_SPACE).await?;
         Ok(DblwrSlot { _g: g, first_page })
     }
 
-    /// Repair torn pages from the area. For each non-zero slot whose home
-    /// `(space, page_no)` (from its FIL header) exists, the home page is
-    /// read; if it fails the corruption check it is overwritten with the
-    /// copy. A slot whose copy is itself corrupt is used only to report a
-    /// fatal error when its home page is corrupt too (1.0.6 aborts there).
-    /// Returns the number of pages restored.
-    ///
-    /// ref: trx/trx0sys.c `trx_sys_doublewrite_init_or_restore_pages`.
+    /// Repair torn pages of the spaces known to `fil` from the area (the
+    /// restore pass of [`trx_sys_doublewrite_init_or_restore_pages`] over
+    /// [`FilStore`]). Returns the number of pages restored.
     pub async fn restore(
         &self,
-        fil: &Fil,
+        fil: &std::sync::Arc<Fil>,
         use_checksums: bool,
     ) -> Result<usize, DbErr> {
-        let mut restored = 0;
-        let mut spaces = BTreeSet::new();
-        for i in 0..2 * DBLWR_BLOCK_SIZE {
-            let slot = self.slot_page_no(i);
-            let copy = match fil.read(SYS_SPACE, slot, 0, UNIV_PAGE_SIZE).await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(slot, "doublewrite slot unreadable: {e}");
-                    continue;
-                }
-            };
-            if copy.iter().all(|&b| b == 0) {
-                continue;
-            }
-            let home = PageId {
-                space_id: mach_read_from_4(
-                    &copy[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
-                ),
-                page_no: mach_read_from_4(&copy[FIL_PAGE_OFFSET..]),
-            };
-            if fil.space_get_by_id(home.space_id).is_none()
-                || self.contains(home)
-            {
-                // Dropped space (1.0.6 ignores these), or a stale image
-                // naming the area itself.
-                continue;
-            }
-            let Ok(cur) =
-                fil.read(home.space_id, home.page_no, 0, UNIV_PAGE_SIZE).await
-            else {
-                warn!(%home, "doublewrite copy of a page beyond its space; ignored");
-                continue;
-            };
-            let cur: &[u8; UNIV_PAGE_SIZE] =
-                cur.as_slice().try_into().expect("page");
-            if buf_page_check(cur, use_checksums).is_ok() {
-                continue;
-            }
-            let copy_page: &[u8; UNIV_PAGE_SIZE] =
-                copy.as_slice().try_into().expect("page");
-            if let Err(c) = buf_page_check(copy_page, use_checksums) {
-                tracing::error!(
-                    %home,
-                    "page is corrupt and its doublewrite copy is corrupt too: {c}"
-                );
-                return Err(DbErr::Corruption);
-            }
-            info!(%home, "restoring page from the doublewrite buffer");
-            fil.write(home.space_id, home.page_no, 0, &copy).await?;
-            spaces.insert(home.space_id);
-            restored += 1;
-        }
-        for s in spaces {
-            fil.flush(s).await?;
-        }
-        Ok(restored)
+        self.area
+            .restore_pages(
+                &FilStore::new(fil.clone()),
+                true,
+                false,
+                use_checksums,
+            )
+            .await
     }
 }

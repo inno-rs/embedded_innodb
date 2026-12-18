@@ -1067,7 +1067,9 @@ normative and is reflected in the body text above.
 | Phase | Status | Where |
 |---|---|---|
 | P2 shared core | merged (#190) | `src/buf/pool/{word,park,guard,core,meta,api,runtime,sync}.rs` |
-| P3 `HashPool` + P4 flush/doublewrite subset | merged (P3 PR) | `src/buf/pool/{hash,lru,flush,dblwr,wal,dispatch}.rs` |
+| P3 `HashPool` + P4 flush/doublewrite subset | merged (#192) | `src/buf/pool/{hash,lru,flush,dblwr,wal,dispatch}.rs` |
+| P4 mtr owning guards | merged (#205) | `src/mtr/mtr0pool.rs` (`PoolMtr`, `MtrPage`, `MtrLogSink`) |
+| Log/recovery integration (`Preflush`, `PageStore`, one doublewrite) | merged | `src/buf/pool/{preflush,store,dblwr}.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1091,8 +1093,20 @@ Deviations from the text above, all compatible with the on-disk format:
 - **WAL hook**: `WalFlush` has two implementations: the interim `NoRedo` over `LsnSource` (the
   default in `PoolDeps::new`), and `RedoWal`, which wraps the redo log's `Log::flush_up_to` /
   `flushed_to_disk_lsn` (src/log, #188). Switching is a `PoolDeps::wal` change.
-- **Miri** is not run yet: the crate-wide `#[ctor]` in `src/ut/ut0dbg.rs` trips Miri's ABI check
-  before any test starts; `cfg_attr(not(miri), ctor)` there unblocks it.
-- **Deferred to P4/P5**: `Mtr<'p>` memo owning guards and `MtrPage` logged writes, `get_with_hint`,
+- **Miri** runs on demand (`.github/workflows/miri.yml`, `workflow_dispatch`) on a Linux target
+  (tokio's `kqueue` is unsupported on macOS under Miri); the state-word, parking-lot and guard
+  tests pass.
+- **`PoolMtr`** lives next to the legacy `Mtr` until P5 renames it. It notes `(start, end)` on its
+  modified pages inside the log append (`Log::append_with`), and `PoolMtr::start` runs
+  `Log::free_check` with the pool as `Preflush`, so margins and checkpoints use the pool's real
+  oldest modification.
+- **Doublewrite** has one implementation, `buf::pool::dblwr`: the pool's `DoubleWrite` (block
+  locks, `write_block`) and recovery's `DblwrArea` (`write_pages`,
+  `trx_sys_doublewrite_init_or_restore_pages`) share the restore loop; the header layout is read
+  through `trx::trx0sys::DoublewriteHeader`. The legacy `buf::buf0dblwr` goes with the old pool.
+- **Recovery over the pool**: `store::PoolPageStore` is a `PageStore` that reads through the pool
+  and writes through to the files (for a pool without dirty pages, as during recovery);
+  `store::FilStore` is the uncached one. Startup ordering is unchanged.
+- **Deferred to P5**: `get_with_hint`,
   vectored read-ahead, per-core sharded counters, the `ib_status` wiring of `BufPoolStats` (P6),
   C-oracle verification of pages flushed by the new pool.

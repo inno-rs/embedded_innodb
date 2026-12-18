@@ -830,7 +830,14 @@ pub(crate) async fn doublewrite_area_and_restore<F: PoolFactory>() {
 }
 
 pub(crate) async fn doublewrite_from_trx_sys_header<F: PoolFactory>() {
-    use crate::buf::pool::dblwr::*;
+    use crate::{
+        buf::pool::dblwr::DoubleWrite,
+        trx::trx0sys::{
+            TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
+            TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
+            TRX_SYS_DOUBLEWRITE_MAGIC_N, TRX_SYS_PAGE_NO,
+        },
+    };
     let env = Env::new();
     assert!(DoubleWrite::from_trx_sys(&env.fil).await.unwrap().is_none());
     let mut page = vec![0u8; UNIV_PAGE_SIZE];

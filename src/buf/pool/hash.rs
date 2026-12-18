@@ -211,6 +211,11 @@ impl HashPool {
         Ok(Self { inner })
     }
 
+    /// The data files the pool reads and writes.
+    pub fn fil(&self) -> &Arc<Fil> {
+        &self.inner.flush.fil
+    }
+
     /// The doublewrite area in use, if any.
     pub fn doublewrite(&self) -> Option<&DoubleWrite> {
         self.inner.flush.dblwr.as_ref()
@@ -225,6 +230,21 @@ impl HashPool {
     /// Wait until no detached read-in is in flight.
     pub async fn wait_io_idle(&self) {
         self.inner.wait_in_flight().await;
+    }
+
+    /// One flush-list pass for the log's preflush: every page with
+    /// `oldest_modification < lsn` that is not X-latched is written. If
+    /// nothing could be written while such pages remain (latched, or being
+    /// written by another batch), sleeps briefly on the pool's runtime so
+    /// that a caller retrying in a loop lets the other side progress.
+    pub(crate) async fn preflush(&self, lsn: Lsn) -> Result<(), DbErr> {
+        let r = self.inner.flush_list_up_to(lsn, usize::MAX).await?;
+        if r.pages_written == 0
+            && self.inner.flush.list.oldest().is_some_and(|o| o < lsn)
+        {
+            self.inner.rt.sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
     }
 
     /// Wake the background flusher now.

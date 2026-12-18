@@ -27,6 +27,15 @@ impl From<HashPool> for BufPool {
     }
 }
 
+impl BufPool {
+    /// The data files the pool reads and writes.
+    pub fn fil(&self) -> &std::sync::Arc<crate::fil::fil0fil::Fil> {
+        match self {
+            BufPool::Hash(p) => p.fil(),
+        }
+    }
+}
+
 // The explicit `impl Future + Send` signatures mirror the trait, so the
 // `Send` bound of every future stays visible here.
 #[allow(clippy::manual_async_fn)]
