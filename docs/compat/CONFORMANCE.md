@@ -122,7 +122,7 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 | Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
 | Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
 | Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
-| API layer | `innodb::api` (`src/api/api0*.rs`) declares the Rust form of all 111 `ib_*` functions; pure calls work, storage-backed calls return `DB_UNSUPPORTED` (see API.md). `src/api/api0kv.rs` remains an internal KV facade, not the public surface. |
+| API layer | `innodb::api` (`src/api/api0*.rs`) declares the Rust form of all 111 `ib_*` functions; pure calls work, storage-backed calls return `DB_UNSUPPORTED` (see API.md). |
 | Differential harness | Workspace crate `harness/` (not published): `Engine` trait, `ModelEngine` reference model, `InnodbEngine` (over `innodb::api`), `COracleEngine` (feature `c-oracle`, over `oracle/innodb-oracle`), proptest generators, lock-step runner, ported scenarios. See §6. |
 
 ---

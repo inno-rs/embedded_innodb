@@ -4,7 +4,6 @@ use std::{
 };
 
 use crate::{
-    btr::{btr0btr::BTree, btr0cur::BTreeCursor},
     buf::{
         buf0buf::BufPool,
         buf0types::{BUF_GET_ALWAYS, BufBlock, BufPage, Request},
@@ -15,212 +14,31 @@ use crate::{
         DTupleBuilder, DType,
     },
     dict::dict0types::{Column, Field, Index},
-    innodb::innodb0types::DbErr,
     innodb::innodb0types::{
         PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
-    lock::lock0lock::LockSys,
     mach::mach0data::mach_write_to_4,
-    mtr::{
-        mtr0mtr::Mtr,
-        mtr0types::{FixMode, MemoSlot},
-    },
+    mtr::mtr0mtr::Mtr,
     page::{
-        page0cur::{
-            PAGE_CUR_LE, PageCur, with_index_page, with_index_page_mut,
+        page0cur::page_cur_tuple_insert,
+        page0page::{
+            IndexPage, page_create, page_get_infimum_rec, page_get_user_recs,
+            page_validate,
         },
-        page0page::{IndexPage, PAGE_INFIMUM, page_copy_rec_list_end},
-        page0types::Page,
     },
-    rem::rem0rec::Record,
+    rem::{
+        rem0rec::{RecOffsets, rec_get_offsets},
+        rem0types::{FieldDef, IndexDef},
+    },
     srv::srv0srv::Config,
     sync::sync0rw::ReadWriteLatch,
-    ut::{
-        ut0dbg::{ut_a, ut_ad},
-        ut0rnd::ut_next_seed,
-        ut0ut::{all_equal_by, random_string_with_seed},
-    },
+    ut::ut0dbg::{ut_a, ut_ad},
 };
 
 /// A test index page in a block that owns its frame.
 pub struct OwningPage {
     /// The block holding the page.
     pub buf_block: Arc<RwLock<BufBlock>>,
-}
-
-impl OwningPage {
-    /// Runs `f` on the index page under the block's read latch.
-    pub fn with_page<R>(
-        &self,
-        f: impl FnOnce(&IndexPage<&[u8]>) -> Result<R, DbErr>,
-    ) -> R {
-        with_index_page(&self.buf_block, f).expect("test page is valid")
-    }
-
-    /// Runs `f` on the index page under the block's write latch.
-    pub fn with_page_mut<R>(
-        &self,
-        f: impl FnOnce(&mut IndexPage<&mut [u8]>) -> Result<R, DbErr>,
-    ) -> R {
-        with_index_page_mut(&self.buf_block, f).expect("test page is valid")
-    }
-
-    /// A copy of the `n`th user record, owning a snapshot of the page.
-    pub fn user_record(&self, n: usize) -> Record<Vec<u8>> {
-        let (bytes, off) = self.with_page(|p| {
-            Ok((p.as_bytes().to_vec(), p.page_get_user_records()?[n]))
-        });
-        Record::new_checked(bytes, off).expect("test record is valid")
-    }
-
-    /// A copy of the first user record; see [`OwningPage::user_record`].
-    pub fn first_user_record(&self) -> Record<Vec<u8>> {
-        self.user_record(0)
-    }
-
-    /// The user records of the page, in list order.
-    pub fn user_records(&self) -> Vec<usize> {
-        self.with_page(|p| p.page_get_user_records())
-    }
-}
-
-/// A test handle on the index page of a block.
-///
-/// Every call latches the block for that call only; records are addressed
-/// by offset. [`BlockPage::record`] returns an owned snapshot.
-#[derive(Clone)]
-pub struct BlockPage(pub Arc<RwLock<BufBlock>>);
-
-impl BlockPage {
-    pub fn of(block: &Arc<RwLock<BufBlock>>) -> Self {
-        BlockPage(block.clone())
-    }
-
-    /// Creates an empty index page in `block`.
-    pub fn create(block: &Arc<RwLock<BufBlock>>, index: &Index) -> Self {
-        {
-            let mut g = block.write().unwrap();
-            IndexPage::page_create(g.page_mut(), index)
-                .expect("page sized frame");
-        }
-        BlockPage(block.clone())
-    }
-
-    /// Copies the records from `off` to the end of this page to the end of
-    /// the page in `dest`.
-    pub fn copy_rec_list_end(
-        &self,
-        dest: &Arc<RwLock<BufBlock>>,
-        off: usize,
-        index: &Index,
-    ) {
-        let src_g = self.0.read().unwrap();
-        let mut dst_g = dest.write().unwrap();
-        let src = IndexPage::new_checked(src_g.bytes()).expect("src page");
-        let mut dst =
-            IndexPage::new_checked(dst_g.bytes_mut()).expect("dest page");
-        page_copy_rec_list_end(&src, &mut dst, off, index).expect("copy fits");
-    }
-
-    /// The heap number of the record at `off`.
-    pub fn heap_no(&self, off: usize) -> usize {
-        self.with(|p| Ok(p.rec(off)?.rec_get_heap_no()))
-    }
-
-    /// Runs `f` on the index page under the block's read latch.
-    pub fn with<R>(
-        &self,
-        f: impl FnOnce(&IndexPage<&[u8]>) -> Result<R, DbErr>,
-    ) -> R {
-        with_index_page(&self.0, f).expect("test page is valid")
-    }
-
-    /// Runs `f` on the index page under the block's write latch.
-    pub fn with_mut<R>(
-        &self,
-        f: impl FnOnce(&mut IndexPage<&mut [u8]>) -> Result<R, DbErr>,
-    ) -> R {
-        with_index_page_mut(&self.0, f).expect("test page is valid")
-    }
-
-    /// Runs `f` on the FIL page under the block's write latch.
-    pub fn with_page_mut<R>(
-        &self,
-        f: impl FnOnce(&mut Page<&mut [u8]>) -> R,
-    ) -> R {
-        let mut g = self.0.write().unwrap();
-        f(&mut g.page_mut())
-    }
-
-    /// A snapshot of the FIL page.
-    pub fn page(&self) -> Page<Vec<u8>> {
-        Page::new_checked(self.0.read().unwrap().bytes().to_vec())
-            .expect("page sized frame")
-    }
-
-    /// An owned snapshot of the record at `off`.
-    pub fn record(&self, off: usize) -> Record<Vec<u8>> {
-        let bytes = self.0.read().unwrap().bytes().to_vec();
-        Record::new_checked(bytes, off).expect("test record is valid")
-    }
-
-    pub fn page_get_infimum_rec(&self) -> usize {
-        PAGE_INFIMUM
-    }
-
-    pub fn page_get_n_recs(&self) -> usize {
-        self.with(|p| Ok(p.page_get_n_recs()))
-    }
-
-    pub fn page_validate(&self) -> bool {
-        self.with(|p| Ok(p.page_validate()))
-    }
-
-    pub fn page_get_data_size(&self) -> usize {
-        self.with(|p| Ok(p.page_get_data_size()))
-    }
-
-    pub fn page_get_max_insert_size(&self, n_recs: usize) -> usize {
-        self.with(|p| Ok(p.page_get_max_insert_size(n_recs)))
-    }
-
-    pub fn page_get_user_records(&self) -> Vec<usize> {
-        self.with(|p| p.page_get_user_records())
-    }
-
-    pub fn page_get_rec_index(&self, off: usize) -> usize {
-        self.with(|p| p.page_get_rec_index(off))
-    }
-
-    pub fn page_get_rec_size_from_start_to_rec(&self, index: usize) -> usize {
-        self.with(|p| p.page_get_rec_size_from_start_to_rec(index))
-    }
-
-    pub fn page_get_rec_size_from_rec_to_end(&self, index: usize) -> usize {
-        self.with(|p| p.page_get_rec_size_from_rec_to_end(index))
-    }
-
-    pub fn page_get_page_id(&self) -> PageId {
-        self.with(|p| Ok(p.page_get_page_id()))
-    }
-
-    pub fn page_get_space_id(&self) -> SpaceId {
-        self.with(|p| Ok(p.page_get_space_id()))
-    }
-
-    pub fn page_get_fil_offset(&self) -> PageNo {
-        self.with(|p| Ok(p.page_get_fil_offset()))
-    }
-
-    /// Field `n` of the record at `off`, as a string.
-    pub fn rec_data(&self, off: usize, n: usize) -> String {
-        self.with(|p| {
-            Ok(p.rec(off)?
-                .rec_get_data(n)
-                .expect("field exists")
-                .data_or_panic())
-        })
-    }
 }
 
 /// Enum representing different field types that can be used in test data.
@@ -249,56 +67,86 @@ pub enum FieldType {
     DoubleNullable(Option<f64>),
 }
 
-/// Create records.
-///
-/// # Arguments
-///
-/// `n`: Number of records.
-/// `fields`: Type of field in each record.
-///
-/// # Returns
-///
-/// `OwningPage`: A page that contains the newly created records.
-pub fn create_records(n: usize, fields: Vec<FieldType>) -> OwningPage {
-    let owning_page = create_raw_page();
-    create_records_in_page(
-        n,
-        fields,
-        Arc::new(Index::new(PageId::dummy())),
-        owning_page.buf_block.clone(),
-    );
-    owning_page
+/// A test index page built with the page cursor: a frame and the
+/// index describing its records.
+pub struct TestPage {
+    /// The page frame.
+    pub frame: Vec<u8>,
+    /// The record descriptor.
+    pub index: IndexDef,
 }
 
-/// Creates and inserts records into a page.
-///
-/// This function creates a specified number of data tuples with the given field types
-/// and inserts them into the provided page. It uses a page cursor to insert each tuple
-/// at the appropriate position in the page.
-///
-/// # Arguments
-///
-/// * `n` - The number of records to create and insert
-/// * `fields` - The field types for each record
-/// * `index` - The index associated with the page
-/// * `buf_block` - The buffer block containing the page
-pub fn create_records_in_page(
+impl TestPage {
+    /// The user records in key order.
+    pub fn user_records(&self) -> Vec<usize> {
+        page_get_user_recs(&self.frame).expect("test page is valid")
+    }
+
+    /// The `n`th user record.
+    pub fn user_record(&self, n: usize) -> usize {
+        self.user_records()[n]
+    }
+
+    /// The first user record.
+    pub fn first_user_record(&self) -> usize {
+        self.user_record(0)
+    }
+
+    /// The offsets of the record at `rec`.
+    pub fn offsets(&self, rec: usize) -> RecOffsets {
+        rec_get_offsets(&self.frame, rec, &self.index, usize::MAX)
+            .expect("test record is valid")
+    }
+
+    /// Checks the page with `page_validate`.
+    pub fn validate(&self) {
+        page_validate(&self.frame, &self.index)
+            .unwrap_or_else(|e| panic!("page_validate: {e}"));
+    }
+}
+
+/// The record descriptor of an index whose fields have the types of the
+/// fields of `tuple` (all fields unique).
+pub fn index_def_for(tuple: &DTuple, comp: bool) -> IndexDef {
+    let fields = tuple.fields[..tuple.n_fields]
+        .iter()
+        .map(|f| {
+            let t = &f.dtype;
+            let len = if f.len == UNIV_SQL_NULL {
+                t.len
+            } else {
+                t.len.max(f.len as u16)
+            };
+            FieldDef::new(t.m_type, t.pr_type as u32, len, comp)
+        })
+        .collect::<Vec<_>>();
+    let n = fields.len();
+    IndexDef::new(1, 0, 3, comp, 0, n, fields)
+}
+
+/// Creates a page of the given format holding `n` records with fields of
+/// the given types, inserted in list order after each other.
+pub fn create_records_fmt(
     n: usize,
     fields: Vec<FieldType>,
-    index: Arc<Index>,
-    buf_block: Arc<RwLock<BufBlock>>,
-) {
-    let dtuples = create_dtuples(n, fields);
-
-    let mut page_cur = PageCur::new(Some(PAGE_INFIMUM), buf_block);
-
-    let mut mtr = Mtr::new();
-    for dtuple in dtuples {
-        page_cur
-            .page_cur_tuple_insert(&dtuple, &index, 0, &mut mtr)
-            .expect("test insert");
-        page_cur.page_cur_move_to_next().expect("test page is valid");
+    comp: bool,
+) -> TestPage {
+    let dtuples = create_dtuples(n.max(1), fields);
+    let index = index_def_for(&dtuples[0], comp);
+    let mut frame = vec![0u8; UNIV_PAGE_SIZE];
+    page_create(&mut frame, comp).expect("page sized frame");
+    let mut cur = page_get_infimum_rec(&frame);
+    for dtuple in dtuples.iter().take(n) {
+        cur = page_cur_tuple_insert(&mut frame, cur, &index, dtuple, 0)
+            .expect("test insert")
+            .expect("test record fits");
     }
+    TestPage { frame, index }
+}
+
+/// [`create_records_fmt`] for a REDUNDANT page.
+pub fn create_records(n: usize, fields: Vec<FieldType>) -> TestPage {
+    create_records_fmt(n, fields, false)
 }
 
 /// Creates a new empty page for testing purposes.
@@ -728,168 +576,6 @@ pub fn create_blocks_in_buf_pool(
     }
 }
 
-/// Fills a buffer block with uniform data for testing purposes.
-///
-/// This function populates a buffer block with a large number of records containing
-/// random string data. It creates a B-tree cursor, positions it at the infimum record,
-/// generates random string data, creates data tuples from this data, and inserts them
-/// into the B-tree using optimistic insert.
-///
-/// # Arguments
-/// * `btree` - The B-tree to insert records into
-/// * `buf_block` - The buffer block to fill with data
-/// * `buf_pool` - The buffer pool for managing pages
-/// * `lock_sys` - The lock system for managing locks
-/// * `seed` - A seed value for random string generation
-///
-pub fn fill_block_with_uniform_data(
-    btree: Arc<BTree>,
-    buf_block: Arc<RwLock<BufBlock>>,
-    buf_pool: Arc<BufPool>,
-    lock_sys: Arc<Mutex<LockSys>>,
-    seed: u64,
-) {
-    let record = PAGE_INFIMUM;
-    ut_ad!(
-        with_index_page(&buf_block, |p| Ok(p.page_validate()))
-            .unwrap_or(false)
-    );
-
-    let mut btr_cur = BTreeCursor::new(
-        btree.clone(),
-        btree.get_index().clone(),
-        buf_pool,
-        lock_sys,
-    );
-    btr_cur.position(record, buf_block.clone());
-
-    let low_limit = 0;
-    let up_limit = 725;
-    let mut input: Vec<[FieldType; 1]> = vec![];
-    let mut current_seed = seed;
-    for _ in low_limit..up_limit {
-        let str = random_string_with_seed(15, current_seed);
-        input.push([FieldType::String(Some(str))]);
-
-        current_seed = ut_next_seed(current_seed);
-    }
-
-    let mut dtuples = create_dtuples_from_input_data_chunk(input);
-
-    let mut mtr = Mtr::new();
-    mtr.start();
-    mtr.memo_push(MemoSlot::PageFix(
-        PageId { space_id: 0, page_no: 0 },
-        FixMode::Exclusive,
-    ));
-
-    for dtuple in dtuples.iter_mut() {
-        btr_cur
-            .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
-            .expect("test search");
-
-        let result = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
-
-        if result.is_err() {
-            break;
-        }
-    }
-
-    let sizes = with_index_page(&buf_block, |p| {
-        p.page_get_user_records()?
-            .into_iter()
-            .map(|off| Ok(p.rec(off)?.rec_offs_size()))
-            .collect::<Result<Vec<_>, DbErr>>()
-    })
-    .expect("test page is valid");
-
-    ut_ad!(all_equal_by(&sizes, |a: &usize, b: &usize| a == b));
-}
-
-/// Fills a buffer block with uniform data for testing purposes, but also makes it fragmented in the process.
-///
-/// To make the block fragmented, we add two records and delete one of them.
-/// Since the deleted record space goes back to free list, the block becomes fragmented.
-///
-/// # Arguments
-/// * `btree` - The B-tree to insert records into
-/// * `buf_block` - The buffer block to fill with data
-/// * `buf_pool` - The buffer pool for managing pages
-/// * `lock_sys` - The lock system for managing locks
-/// * `seed` - A seed value for random string generation
-///
-pub fn make_block_fragmented(
-    btree: Arc<BTree>,
-    buf_block: Arc<RwLock<BufBlock>>,
-    buf_pool: Arc<BufPool>,
-    lock_sys: Arc<Mutex<LockSys>>,
-    seed: u64,
-) {
-    let record = PAGE_INFIMUM;
-    ut_ad!(
-        with_index_page(&buf_block, |p| Ok(p.page_validate()))
-            .unwrap_or(false)
-    );
-
-    let mut btr_cur = BTreeCursor::new(
-        btree.clone(),
-        btree.get_index().clone(),
-        buf_pool.clone(),
-        lock_sys,
-    );
-    btr_cur.position(record, buf_block.clone());
-
-    let low_limit = 0;
-    let up_limit = 725;
-    let mut input: Vec<[FieldType; 1]> = vec![];
-    let mut current_seed = seed;
-    for i in low_limit..up_limit {
-        let str = random_string_with_seed((i + 1) % 100, current_seed);
-        input.push([FieldType::String(Some(str))]);
-
-        current_seed = ut_next_seed(current_seed);
-    }
-
-    let mut dtuples = create_dtuples_from_input_data_chunk(input);
-
-    let mut mtr = Mtr::new();
-    mtr.start();
-    mtr.memo_push(MemoSlot::PageFix(
-        PageId { space_id: 0, page_no: 0 },
-        FixMode::Exclusive,
-    ));
-
-    for (i, dtuple) in dtuples.iter_mut().enumerate() {
-        btr_cur
-            .search_to_nth_level(0, dtuple, PAGE_CUR_LE, 0, &mut mtr)
-            .expect("test search");
-
-        let result = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
-
-        // we delete every other rec to make it fragmented
-        if i % 2 == 0 {
-            let user_records = || {
-                with_index_page(&buf_block, |p| p.page_get_user_records())
-                    .expect("test page is valid")
-            };
-            let old_recs = user_records();
-
-            let mut page_cur = PageCur::new(None, buf_block.clone());
-            page_cur.page_cur_move_to_next().expect("test page is valid");
-
-            page_cur.page_cur_delete_rec(None).expect("test delete");
-
-            let new_recs = user_records();
-
-            ut_ad!(old_recs.len() == new_recs.len() + 1);
-        }
-
-        if result.is_err() {
-            break;
-        }
-    }
-}
-
 /// Creates a fresh, per-test temporary directory and a server `Config`
 /// whose `data_home` and `log_dir` point into it, so tests that create
 /// files never collide with each other (or with other `cargo test` runs).
@@ -906,4 +592,64 @@ pub fn temp_data_home() -> (tempfile::TempDir, Arc<Config>) {
         ..Default::default()
     };
     (dir, Arc::new(config))
+}
+
+/// A two-field index for page and B-tree tests: `INT UNSIGNED NOT NULL`
+/// key, `VARCHAR(400)` nullable value; one unique field.
+pub fn kv_index(comp: bool) -> IndexDef {
+    use crate::data::data0types::{
+        DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
+    };
+    IndexDef::new(
+        7,
+        0,
+        3,
+        comp,
+        crate::rem::rem0types::DICT_CLUSTERED
+            | crate::rem::rem0types::DICT_UNIQUE,
+        1,
+        vec![
+            FieldDef::new(
+                DATA_INT as u16,
+                (DATA_NOT_NULL | DATA_UNSIGNED) as u32,
+                4,
+                comp,
+            ),
+            FieldDef::new(DATA_VARCHAR as u16, 0, 400, comp),
+        ],
+    )
+}
+
+/// A tuple for [`kv_index`].
+pub fn kv_tuple(index: &IndexDef, key: u32, val: Option<&[u8]>) -> DTuple {
+    let mut t = DTuple::new(2);
+    t.fields[0] = DFieldBuilder::default()
+        .data(key.to_be_bytes().to_vec())
+        .len(4)
+        .dtype(index.fields[0].dtype())
+        .build()
+        .expect("all fields set");
+    t.fields[1] = DFieldBuilder::default()
+        .data(val.map(<[u8]>::to_vec).unwrap_or_default())
+        .len(val.map_or(UNIV_SQL_NULL, <[u8]>::len))
+        .dtype(index.fields[1].dtype())
+        .build()
+        .expect("all fields set");
+    t
+}
+
+/// A search tuple with the key only.
+pub fn kv_key(index: &IndexDef, key: u32) -> DTuple {
+    let mut t = kv_tuple(index, key, None);
+    t.n_fields_cmp = 1;
+    t
+}
+
+/// The key of the [`kv_index`] record at `rec` of `frame`.
+pub fn kv_rec_key(frame: &[u8], index: &IndexDef, rec: usize) -> u32 {
+    let offsets =
+        rec_get_offsets(frame, rec, index, usize::MAX).expect("valid record");
+    let f = crate::rem::rem0rec::rec_get_nth_field(frame, rec, &offsets, 0)
+        .expect("not null");
+    u32::from_be_bytes(f.try_into().expect("4 bytes"))
 }

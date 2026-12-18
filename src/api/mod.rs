@@ -139,8 +139,6 @@ mod api0types;
 #[cfg(test)]
 mod api0_tests;
 
-pub(crate) mod api0kv;
-
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
 };

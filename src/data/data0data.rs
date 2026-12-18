@@ -9,7 +9,10 @@ use crate::{
         UNIV_SMALLEST_REC_DATA,
     },
     innodb::innodb0types::UNIV_SQL_NULL,
-    rem::rem0rec::{REC_INFO_MIN_REC_FLAG, rec_get_converted_extra_size},
+    rem::rem0rec::{
+        REC_INFO_MIN_REC_FLAG, dtuple_get_data_size_old,
+        rec_get_converted_extra_size,
+    },
     ut::ut0dbg::{ut_a, ut_ad},
     ut_panic,
 };
@@ -211,22 +214,7 @@ impl DTuple {
     ///
     /// * The sum of data lengths of the tuple.
     pub fn dtuple_get_data_size(&self) -> usize {
-        let mut sum = 0;
-
-        let n_fields = self.n_fields;
-        for i in 0..n_fields {
-            let field = self.fields.get(i).unwrap();
-            let mut length = field.dfield_get_len();
-
-            if length == UNIV_SQL_NULL {
-                let dtype = field.dfield_get_type();
-                length = dtype.dtype_get_sql_null_size();
-            }
-
-            sum += length;
-        }
-
-        sum
+        dtuple_get_data_size_old(&self.fields[..self.n_fields])
     }
 
     /// Return the size of data tuple when converted to physical record.
@@ -301,7 +289,7 @@ impl DTuple {
                 std::iter::once(dfield).chain(fields).collect::<Vec<DField>>(),
             )
             .n_fields(fields_len)
-            .info_bits(REC_INFO_MIN_REC_FLAG)
+            .info_bits(REC_INFO_MIN_REC_FLAG as usize)
             .n_fields_cmp(1)
             .build()
             .unwrap()
@@ -456,7 +444,13 @@ impl DType {
     ///
     /// * The size of an SQL NULL value for this data type.
     pub fn dtype_get_sql_null_size(&self) -> usize {
-        // The size of SQL NULL is 0
-        0
+        crate::rem::rem0types::dtype_get_fixed_size_low(
+            self.m_type,
+            self.pr_type as u32,
+            self.len as usize,
+            self.mb_min_len,
+            self.mb_max_len,
+            false,
+        )
     }
 }

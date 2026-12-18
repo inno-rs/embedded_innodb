@@ -48,8 +48,7 @@ Be clear-eyed about where things stand:
   the buffer pool (`buf`), mini-transactions and redo (`mtr`/`log`), then `fsp`
   allocation, `btr`, the persistent data dictionary, rows, transactions and
   undo, locking, crash recovery, and finally the public API and C ABI.
-- Today there is **no usable public API**. `api::api0kv::KeyValueStore` is an
-  internal test facade, not the planned API. Nothing is persisted in a
+- Today there is **no usable public API**. Nothing is persisted in a
   recoverable way yet: mini-transaction commit does not write redo, and several
   on-disk fields are written in the wrong byte order (see
   [Coding guidelines](contributing/guidelines.md#big-endian-via-mach_)).

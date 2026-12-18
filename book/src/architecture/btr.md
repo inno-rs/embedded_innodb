@@ -1,40 +1,36 @@
 # page and btr: index pages and B+trees
 
-## `page` — current state (keep the layout)
+## `rem` and `page` — current state
 
-`src/page/page0page.rs` wraps a page frame (`Page`, holding a raw pointer) and
-implements the index page header fields, the record heap (`page_mem_alloc_heap`,
-`page_mem_free`), the page directory (slot get/set, `n_owned`, adding and
-splitting slots), max insert size, finding records by heap number, copying record
-lists for splits, and `page_create_write_log`. `src/page/page0cur.rs` is the page
-cursor: positioning, next/prev, `page_cur_search_with_match` (binary search over
-directory slots then linear scan with a match cache), `page_cur_insert_rec_low`
-and `page_cur_delete_rec`.
+`src/rem/rem0rec.rs` reads and writes physical records of both row formats,
+REDUNDANT and COMPACT, as offsets into a byte slice: header fields (`n_owned`,
+heap number, info bits, status, next record), `rec_get_offsets` (the field
+offsets, SQL NULL and externally stored flags), conversion of a data tuple to a
+record, prefix copies and in-place field updates. The layers above describe an
+index with `rem::rem0types::IndexDef` (the row format, type flags, `n_uniq` and
+per field the column type, fixed length and nullability) instead of the
+dictionary cache object. `src/rem/rem0cmp.rs` compares tuples and records with
+the 1.0.6 rules: space padding for character types, whole-field comparison of
+`FLOAT`, `DOUBLE`, `DECIMAL` and client types, SQL NULL smallest, the
+`REC_INFO_MIN_REC_FLAG` rule, and the matched fields and bytes the page search
+needs.
 
-The algorithms are right in shape and covered by tests. Changes needed:
-`Page`/`PageCur` must borrow from guards instead of raw pointers, mutations must go
-through the mtr's `PageWriter` and emit record-level redo, the compact format must
-be added, and `page_data_calc_checksum` (CRC32 today) must move to the 1.0.6 fold
-checksum in `buf`.
+`src/page/page0page.rs` works on a page frame: the index page header, the
+directory (slot split, balance and delete), the record heap and free list,
+`page_create`, the middle record, copying, moving and deleting record lists
+(returning the old and new heap numbers of moved records for the lock table),
+and `page_validate`. `src/page/page0cur.rs` is the page cursor:
+`page_cur_search_with_match`, `page_cur_insert_rec_low` (free list reuse, heap
+numbers from `PAGE_N_HEAP`, the `PAGE_LAST_INSERT` and direction fields, slot
+splits), `page_copy_rec_list_end_to_created_page` and `page_cur_delete_rec`.
+Pages built by these functions are byte-identical to the pages 1.0.6 builds for
+the same operations. Writes are not yet redo-logged.
 
-## `btr` — current state (rewrite)
+## `btr` — current state
 
-- `btr0btr.rs` — `BTree` (holding `Arc<BufPool>`, `Arc<Mutex<Fsp>>`,
-  `Arc<Mutex<LockSys>>`, `Arc<Index>`): page allocation, level and index-id
-  setters, prev/next links, root lookup, reorganisation, node pointer decoding,
-  and an index printer.
-- `btr0cur.rs` — `BTreeCursor`: `search_to_nth_level`, `optimistic_insert`,
-  `pessimistic_insert`, `page_split_and_insert`, `root_raise_and_insert`,
-  `insert_on_non_leaf_level`.
-- `btr0pcur.rs` — `BTreePCursor`: position state (before-first / on-record /
-  after-last on page and in tree) and in-page movement; store/restore of position
-  is not yet implemented.
-
-Node pointers encode the child page number with native little-endian
-`to_le_bytes` (both in `btr0btr.rs` and `dict0types.rs`), which is not
-compatible with 1.0.6. Latching during descent is not modelled (pages are fetched
-with whatever latch the old `BufPool::get` provides), and modifications are not
-redo-logged.
+The old `BTree`/`BTreeCursor`/`BTreePCursor` code has been removed; the tree
+layer is being ported anew on top of `page` and `fsp`. Only the node pointer
+child page number codec (big-endian, as `mach_read_from_4`) remains.
 
 ## Target design
 

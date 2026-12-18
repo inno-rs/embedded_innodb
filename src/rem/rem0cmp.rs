@@ -1,426 +1,518 @@
+//! Comparison of data tuples and physical records (`rem/rem0cmp.c`).
+//!
+//! The alphabetical order of 1.0.6:
+//!
+//! - SQL NULL is smaller than any other value;
+//! - `DATA_FLOAT`, `DATA_DOUBLE` and `DATA_DECIMAL` compare as numbers,
+//!   `DATA_VARCLIENT`, `DATA_CLIENT` and non-binary `DATA_BLOB` through
+//!   the client compare function (`ib_client_compare`, [`ClientCmp`]);
+//! - everything else compares byte by byte, the shorter value padded with
+//!   the type's pad character (a space for character types), or, if the
+//!   type has none, the shorter value being smaller. The latin1 collation
+//!   hook of 1.0.6 (`cmp_collate`) is the identity.
+//!
+//! As in 1.0.6, the record-side comparisons report how many fields and
+//! bytes matched ([`cmp_dtuple_rec_with_match`]); the page cursor search
+//! uses that to skip already-compared prefixes. An externally stored
+//! field ends a comparison with "equal".
+
 use std::cmp::Ordering;
 
 use crate::{
-    data::data0types::{DATA_DECIMAL, DATA_DOUBLE, DATA_FLOAT, DTuple},
-    dict::dict0types::Index,
+    data::data0types::{
+        DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT,
+        DATA_DECIMAL, DATA_DOUBLE, DATA_FIXBINARY, DATA_FLOAT, DATA_VARCHAR,
+        DATA_VARCLIENT, DTuple,
+    },
     innodb::innodb0types::UNIV_SQL_NULL,
-    rem::rem0rec::{REC_INFO_MIN_REC_FLAG, Record},
-    some_or_panic,
-    ut::ut0dbg::ut_ad,
-    ut_panic,
+    rem::{
+        rem0rec::{
+            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_get_info_bits,
+            rec_get_nth_field,
+        },
+        rem0types::IndexDef,
+    },
 };
 
-/// Compare two data fields for which the data types are such that we must compare whole fields.
-///
-/// # Arguments
-///
-/// * `m_type` - The type of the first field.
-/// * `pr_type` - The type of the second field.
-/// * `a` - Pointer to the first field.
-/// * `a_length` - Length of the first field.
-/// * `b` - Pointer to the second field.
-/// * `b_length` - Length of the second field.
-///
-/// # Returns
-///
-/// * `Ordering::Less` if the first field is less than the second field.
-/// * `Ordering::Greater` if the first field is greater than the second field.
-/// * `Ordering::Equal` if the fields are equal.
-fn cmp_whole_field(
-    m_type: usize,
-    pr_type: usize,
+/// `DATA_CLIENT_LATIN1_SWEDISH_CHARSET_COLL`.
+pub const DATA_CLIENT_LATIN1_SWEDISH_CHARSET_COLL: u32 = 8;
+/// `DATA_CLIENT_BINARY_CHARSET_COLL`.
+pub const DATA_CLIENT_BINARY_CHARSET_COLL: u32 = 63;
+
+/// `ib_client_compare`: compares two non-NULL values of a client type
+/// `(mtype, prtype)`.
+pub type ClientCmp =
+    fn(mtype: u16, prtype: u32, a: &[u8], b: &[u8]) -> Ordering;
+
+/// `ib_default_compare`: `memcmp` on the common prefix, then the length.
+pub fn default_client_cmp(
+    _mtype: u16,
+    _prtype: u32,
     a: &[u8],
     b: &[u8],
 ) -> Ordering {
-    match m_type {
-        e if e == DATA_FLOAT => {
-            let d1 = f32::from_le_bytes(a.try_into().unwrap());
-            let d2 = f32::from_le_bytes(b.try_into().unwrap());
-            d1.total_cmp(&d2)
-        }
-
-        e if e == DATA_DOUBLE => {
-            let d1 = f64::from_le_bytes(a.try_into().unwrap());
-            let d2 = f64::from_le_bytes(b.try_into().unwrap());
-            d1.total_cmp(&d2)
-        }
-
-        e if e == DATA_DECIMAL => {
-            ut_panic!("Handle decimal comparison")
-        }
-
-        _ => {
-            // Handle other types
-            ut_panic!("Unhandled type");
-        }
-    }
+    a.cmp(b)
 }
 
-/// Compare two physical records. Only the common first fields are compared.
-///
-/// # Arguments
-/// * `rec_1` - The first record.
-/// * `rec_2` - The second record.
-/// * `index` - The index to which the records belong.
-/// * `matched_fields` - The number of completely matched fields.
-/// * `matched_bytes` - The number of bytes which are already matching for the current field.
-///
-/// # Returns
-///
-/// * `Ordering::Less` if the first record is less than the second record.
-/// * `Ordering::Greater` if the first record is greater than the second record.
-/// * `Ordering::Equal` if the records are equal.
-pub fn cmp_rec_rec_with_match(
-    rec_1: &Record<impl AsRef<[u8]>>,
-    rec_2: &Record<impl AsRef<[u8]>>,
-    index: &Index,
-    matched_fields: usize,
-    matched_bytes: usize,
-) -> Ordering {
-    let rec1_n_fields = rec_1.rec_get_n_fields();
-    let rec2_n_fields = rec_2.rec_get_n_fields();
+/// `dtype_get_charset_coll`.
+#[inline]
+pub fn dtype_get_charset_coll(prtype: u32) -> u32 {
+    (prtype >> 16) & 0xFF
+}
 
-    let mut cur_field = matched_fields;
-    let mut cur_bytes = matched_bytes;
-    while (cur_field < rec1_n_fields) && (cur_field < rec2_n_fields) {
-        let col = index.get_nth_col(cur_field);
-
-        let m_type = col.lock().unwrap().dtype.m_type;
-        let pr_type = col.lock().unwrap().dtype.pr_type;
-
-        let (_, rec1_f_len) = rec_1.rec_get_nth_field_offs(cur_field);
-        let (_, rec2_f_len) = rec_2.rec_get_nth_field_offs(cur_field);
-
-        if cur_bytes == 0 {
-            if cur_field == 0 {
-                let rec1_info_bits = rec_1.rec_get_info_bits();
-                let rec2_info_bits = rec_2.rec_get_info_bits();
-
-                if (rec1_info_bits & REC_INFO_MIN_REC_FLAG)
-                    == REC_INFO_MIN_REC_FLAG
-                {
-                    if (rec2_info_bits & REC_INFO_MIN_REC_FLAG)
-                        != REC_INFO_MIN_REC_FLAG
-                    {
-                        return Ordering::Less;
-                    }
-                } else if (rec2_info_bits & REC_INFO_MIN_REC_FLAG)
-                    == REC_INFO_MIN_REC_FLAG
-                {
-                    return Ordering::Greater;
-                }
-            }
-
-            if rec_1.rec_nth_external(cur_field)
-                || rec_2.rec_nth_external(cur_field)
+/// `dtype_get_pad_char`: the pad byte of a type, or `None`.
+#[inline]
+pub fn dtype_get_pad_char(mtype: u16, prtype: u32) -> Option<u8> {
+    match mtype as usize {
+        DATA_FIXBINARY | DATA_BINARY => {
+            if dtype_get_charset_coll(prtype)
+                == DATA_CLIENT_BINARY_CHARSET_COLL
             {
-                return Ordering::Equal;
-            }
-
-            if rec1_f_len == UNIV_SQL_NULL || rec2_f_len == UNIV_SQL_NULL {
-                if rec1_f_len == rec2_f_len {
-                    // implement next_field
-                    cur_field += 1;
-                    continue;
-                } else if rec1_f_len == UNIV_SQL_NULL {
-                    /* We define the SQL null to be the smallest possible value of a field in the alphabetical order. */
-                    return Ordering::Less;
-                } else {
-                    return Ordering::Greater;
-                }
-            }
-        }
-
-        let rec1_data =
-            some_or_panic!(rec_1.rec_get_nth_field_bytes(cur_field));
-        let rec2_data =
-            some_or_panic!(rec_2.rec_get_nth_field_bytes(cur_field));
-
-        if m_type == DATA_FLOAT as u16 {
-            let ret = cmp_whole_field(
-                m_type as usize,
-                pr_type,
-                rec1_data,
-                rec2_data,
-            );
-            if ret != Ordering::Equal {
-                return ret;
-            }
-
-            cur_field += 1;
-            continue;
-        }
-
-        loop {
-            if cur_bytes >= rec1_f_len && cur_bytes < rec2_f_len {
-                return Ordering::Less;
-            } else if cur_bytes >= rec2_f_len && cur_bytes < rec1_f_len {
-                return Ordering::Greater;
-            }
-
-            if rec2_f_len <= cur_bytes || rec1_f_len <= cur_bytes {
-                // Both fields are exhausted and equal: move on to the next
-                // field (`goto next_field` in the original). The outer loop
-                // reloads the field lengths/type and re-checks the bounds.
-                break;
-            }
-
-            let rec1_byte =
-                rec_1.get_nth_field_byte_at_offset(cur_field, cur_bytes);
-            let rec2_byte =
-                rec_2.get_nth_field_byte_at_offset(cur_field, cur_bytes);
-
-            if rec1_byte < rec2_byte {
-                return Ordering::Less;
-            } else if rec1_byte > rec2_byte {
-                return Ordering::Greater;
+                None
             } else {
-                cur_bytes += 1;
+                Some(0x20)
             }
         }
-
-        cur_field += 1;
-        cur_bytes = 0;
+        DATA_CHAR | DATA_VARCHAR | DATA_CLIENT | DATA_VARCLIENT => Some(0x20),
+        DATA_BLOB if prtype & DATA_BINARY_TYPE as u32 == 0 => Some(0x20),
+        _ => None,
     }
-
-    // We ran out of fields in at least one record: the records are equal up
-    // to the common fields. As in the original cmp_rec_rec_with_match, only
-    // the common first fields are compared, so a record having more fields
-    // does not by itself make it greater.
-    Ordering::Equal
 }
 
-/// Compare two physical records.
-/// Only the common first fields are compared.
-///
-/// # Arguments
-/// * `rec_1` - The first record.
-/// * `rec_2` - The second record.
-/// * `index` - The index to which the records belong.
-///
-/// # Returns
-///
-/// * `Ordering::Less` if the first record is less than the second record.
-/// * `Ordering::Greater` if the first record is greater than the second record.
-/// * `Ordering::Equal` if the records are equal.
-pub fn cmp_rec_rec(
-    rec_1: &Record<impl AsRef<[u8]>>,
-    rec_2: &Record<impl AsRef<[u8]>>,
-    index: &Index,
-) -> Ordering {
-    cmp_rec_rec_with_match(rec_1, rec_2, index, 0, 0)
+/// `cmp_collate`: the latin1 ordering hook; 1.0.6 defaults to ASCII.
+#[inline]
+fn cmp_collate(code: u8) -> u8 {
+    code
 }
 
-/// Compare a data tuple to a physical record.
-/// Only dtuple.n_fields_cmp are used for comparison.
-/// If rec has some externally stored fields,
-/// we do not compare them but return Ordering::Equal if such a comparison is made.
-///
-/// # Arguments
-/// * `dtuple` - The data tuple to compare.
-/// * `rec` - The physical record to compare.
-///
-/// # Returns
-///
-/// * `Ordering::Less` if the data tuple is less than the record.
-/// * `Ordering::Greater` if the data tuple is greater than the record.
-/// * `Ordering::Equal` if they are equal.
-pub fn cmp_dtuple_rec(
-    dtuple: &DTuple,
-    rec: &Record<impl AsRef<[u8]>>,
-) -> Ordering {
-    cmp_dtuple_rec_with_match(dtuple, rec, &mut 0, &mut 0)
+/// Whether the type is compared as a whole field (numbers, decimals,
+/// client types) rather than byte by byte.
+#[inline]
+fn is_whole_field(mtype: u16, prtype: u32) -> bool {
+    mtype as usize >= DATA_FLOAT
+        || (mtype as usize == DATA_BLOB
+            && prtype & DATA_BINARY_TYPE as u32 == 0
+            && dtype_get_charset_coll(prtype)
+                != DATA_CLIENT_LATIN1_SWEDISH_CHARSET_COLL)
 }
 
-/// Compare a data tuple to a physical record.
-/// Only dtuple.n_fields_cmp are used for comparison.
-/// If rec has some externally stored fields,
-/// we do not compare then but return Ordering::Equal if such a comparison is made.
+/// Whether differing bytes go through [`cmp_collate`].
+#[inline]
+fn collates(mtype: u16, prtype: u32) -> bool {
+    mtype as usize <= DATA_CHAR
+        || (mtype as usize == DATA_BLOB
+            && prtype & DATA_BINARY_TYPE as u32 == 0)
+}
+
+fn sign(o: Ordering) -> i32 {
+    match o {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+/// `cmp_whole_field`.
+fn cmp_whole_field(
+    cmp: ClientCmp,
+    mtype: u16,
+    prtype: u32,
+    a: &[u8],
+    b: &[u8],
+) -> i32 {
+    match mtype as usize {
+        DATA_DECIMAL => cmp_decimal(a, b),
+        DATA_DOUBLE => {
+            let x = f64::from_le_bytes(
+                a.get(..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 8]),
+            );
+            let y = f64::from_le_bytes(
+                b.get(..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 8]),
+            );
+            if x > y {
+                1
+            } else if y > x {
+                -1
+            } else {
+                0
+            }
+        }
+        DATA_FLOAT => {
+            let x = f32::from_le_bytes(
+                a.get(..4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]),
+            );
+            let y = f32::from_le_bytes(
+                b.get(..4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]),
+            );
+            if x > y {
+                1
+            } else if y > x {
+                -1
+            } else {
+                0
+            }
+        }
+        _ => sign(cmp(mtype, prtype, a, b)),
+    }
+}
+
+/// The `DATA_DECIMAL` case of `cmp_whole_field`: ASCII numbers.
+fn cmp_decimal(mut a: &[u8], mut b: &[u8]) -> i32 {
+    while let [b' ', rest @ ..] = a {
+        a = rest;
+    }
+    while let [b' ', rest @ ..] = b {
+        b = rest;
+    }
+    let mut swap = 1;
+    match (a.first(), b.first()) {
+        (Some(b'-'), Some(b'-')) => {
+            a = &a[1..];
+            b = &b[1..];
+            swap = -1;
+        }
+        (Some(b'-'), _) => return -1,
+        (_, Some(b'-')) => return 1,
+        _ => {}
+    }
+    while let [b'+' | b'0', rest @ ..] = a {
+        a = rest;
+    }
+    while let [b'+' | b'0', rest @ ..] = b {
+        b = rest;
+    }
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -swap } else { swap };
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return if x > y { swap } else { -swap };
+        }
+    }
+    0
+}
+
+/// `cmp_data_data_slow`: compares two fields of type `(mtype, prtype)`;
+/// `None` is SQL NULL.
+pub fn cmp_data_data(
+    cmp: ClientCmp,
+    mtype: u16,
+    prtype: u32,
+    a: Option<&[u8]>,
+    b: Option<&[u8]>,
+) -> i32 {
+    let (a, b) = match (a, b) {
+        (None, None) => return 0,
+        (None, _) => return -1,
+        (_, None) => return 1,
+        (Some(a), Some(b)) => (a, b),
+    };
+    if is_whole_field(mtype, prtype) {
+        return cmp_whole_field(cmp, mtype, prtype, a, b);
+    }
+    let pad = dtype_get_pad_char(mtype, prtype);
+    let mut i = 0;
+    loop {
+        let x = if i >= a.len() {
+            if i >= b.len() {
+                return 0;
+            }
+            match pad {
+                Some(p) => p,
+                None => return -1,
+            }
+        } else {
+            a[i]
+        };
+        let y = if i >= b.len() {
+            match pad {
+                Some(p) => p,
+                None => return 1,
+            }
+        } else {
+            b[i]
+        };
+        if x != y {
+            let (x, y) = if collates(mtype, prtype) {
+                (cmp_collate(x), cmp_collate(y))
+            } else {
+                (x, y)
+            };
+            if x > y {
+                return 1;
+            } else if x < y {
+                return -1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Byte-wise comparison of `a` and `b` starting at byte `*cur_bytes`;
+/// on return `*cur_bytes` is the number of matched bytes. Returns 0 if
+/// the fields are equal.
+fn cmp_bytes_from(
+    mtype: u16,
+    prtype: u32,
+    a: &[u8],
+    b: &[u8],
+    cur_bytes: &mut usize,
+) -> i32 {
+    let pad = dtype_get_pad_char(mtype, prtype);
+    loop {
+        let i = *cur_bytes;
+        let y = if b.len() <= i {
+            if a.len() <= i {
+                return 0;
+            }
+            match pad {
+                Some(p) => p,
+                None => return 1,
+            }
+        } else {
+            b[i]
+        };
+        let x = if a.len() <= i {
+            match pad {
+                Some(p) => p,
+                None => return -1,
+            }
+        } else {
+            a[i]
+        };
+        if x != y {
+            let (x, y) = if collates(mtype, prtype) {
+                (cmp_collate(x), cmp_collate(y))
+            } else {
+                (x, y)
+            };
+            if x != y {
+                return if x < y { -1 } else { 1 };
+            }
+        }
+        *cur_bytes += 1;
+    }
+}
+
+/// `cmp_dtuple_rec_with_match`: compares the first
+/// `dtuple.n_fields_cmp` fields of `dtuple` with the record `rec` of
+/// `b`. `matched_fields` / `matched_bytes` give the already known common
+/// prefix on entry and the common prefix on return. Returns 1, 0 or -1
+/// as the tuple is greater, equal or smaller (equal also when an
+/// externally stored field is reached).
 pub fn cmp_dtuple_rec_with_match(
+    cmp: ClientCmp,
     dtuple: &DTuple,
-    rec: &Record<impl AsRef<[u8]>>,
+    b: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
     matched_fields: &mut usize,
     matched_bytes: &mut usize,
-) -> Ordering {
-    let rec_n_fields = rec.rec_get_n_fields();
-    let dtuple_n_fields = dtuple.dtuple_get_n_fields_cmp();
-
+) -> i32 {
     let mut cur_field = *matched_fields;
     let mut cur_bytes = *matched_bytes;
-
-    ut_ad!(cur_field < rec_n_fields);
-    ut_ad!(cur_field < dtuple_n_fields);
-
-    // 1. the first step is to check if one of them is set to min rec flag.
-    if cur_field == 0 && cur_bytes == 0 {
-        let rec_info = rec.rec_get_info_bits();
-        let tup_info = dtuple.dtuple_get_info_bits();
-
-        if tup_info & REC_INFO_MIN_REC_FLAG == REC_INFO_MIN_REC_FLAG {
-            return Ordering::Less;
-        } else if rec_info & REC_INFO_MIN_REC_FLAG == REC_INFO_MIN_REC_FLAG {
-            return Ordering::Greater;
-        }
-    }
-
-    // Match fields in a loop. We stop if we run out of fields in dtuple or find an externally stored field.
-
-    let mut result = Ordering::Equal;
-
-    while cur_field < dtuple_n_fields {
-        // If we have matched 0 bytes, it may be the case that both fields are SQL NULL, or the record or the dtuple may be a predefined minimum.
-
-        let dtuple_field = dtuple.dtuple_get_nth_field(cur_field);
-        let dtuple_f_len = dtuple_field.dfield_get_len();
-
-        let (_rec_field_offset, rec_f_len) = rec.rec_get_nth_field(cur_field);
-
-        if cur_bytes == 0 {
-            if rec.rec_nth_external(cur_field) {
-                // We do not compare the externally stored field.
-                return Ordering::Equal;
-            }
-
-            if dtuple_f_len == UNIV_SQL_NULL {
-                if rec_f_len == UNIV_SQL_NULL {
-                    result = Ordering::Equal;
-                    // We need to move to the next field.
-                    cur_field += 1;
-                    cur_bytes = 0;
-                    continue;
+    let n_cmp = dtuple.n_fields_cmp;
+    let ret = 'resolved: {
+        if cur_bytes == 0 && cur_field == 0 {
+            let rec_info = rec_get_info_bits(b, rec, offsets.comp());
+            let tup_info = dtuple.info_bits as u8;
+            if rec_info & REC_INFO_MIN_REC_FLAG != 0 {
+                break 'resolved if tup_info & REC_INFO_MIN_REC_FLAG != 0 {
+                    0
                 } else {
-                    return Ordering::Less;
-                }
-            } else if rec_f_len == UNIV_SQL_NULL {
-                return Ordering::Greater;
-            }
-
-            let dfield_data = dtuple_field.dfield_get_data();
-            let rec_data =
-                some_or_panic!(rec.rec_get_nth_field_bytes(cur_field));
-
-            if dtuple_field.dtype.m_type >= DATA_FLOAT as u16 {
-                result = cmp_whole_field(
-                    dtuple_field.dtype.m_type as usize,
-                    dtuple_field.dtype.pr_type,
-                    dfield_data.as_slice(),
-                    rec_data,
-                );
-
-                if result != Ordering::Equal {
-                    return result;
-                }
-                cur_field += 1;
-                cur_bytes = 0;
-                continue;
+                    1
+                };
+            } else if tup_info & REC_INFO_MIN_REC_FLAG != 0 {
+                break 'resolved -1;
             }
         }
-
-        loop {
-            if cur_bytes >= dtuple_f_len && cur_bytes < rec_f_len {
-                return Ordering::Less;
-            } else if cur_bytes >= rec_f_len && cur_bytes < dtuple_f_len {
-                return Ordering::Greater;
-            }
-
-            if dtuple_f_len <= cur_bytes || rec_f_len <= cur_bytes {
-                cur_field += 1;
-                cur_bytes = 0;
-
-                // We have matched everything till now, but rec1 has more fields.
-                if cur_field < rec_n_fields && cur_field > dtuple_n_fields {
-                    return Ordering::Greater;
-                } else if cur_field > rec_n_fields
-                    && cur_field < dtuple_n_fields
-                {
-                    return Ordering::Less;
-                } else if cur_field == rec_n_fields
-                    && cur_field == dtuple_n_fields
-                {
-                    return Ordering::Equal;
+        while cur_field < n_cmp {
+            let f = &dtuple.fields[cur_field];
+            let mtype = f.dtype.m_type;
+            // 1.0.6 narrows prtype to 16 bits here (ib_u16_t).
+            let prtype = (f.dtype.pr_type as u32) & 0xFFFF;
+            let rec_f = rec_get_nth_field(b, rec, offsets, cur_field);
+            if cur_bytes == 0 {
+                if offsets.nth_extern(cur_field) {
+                    break 'resolved 0;
+                }
+                if f.len == UNIV_SQL_NULL {
+                    if rec_f.is_none() {
+                        cur_field += 1;
+                        cur_bytes = 0;
+                        continue;
+                    }
+                    break 'resolved -1;
+                } else if rec_f.is_none() {
+                    break 'resolved 1;
                 }
             }
-
-            let rec1_byte =
-                rec.get_nth_field_byte_at_offset(cur_field, cur_bytes);
-            let dtuple_byte = *dtuple
-                .dtuple_get_nth_field(cur_field)
-                .dfield_get_data()
-                .as_slice()
-                .get(cur_bytes)
-                .unwrap();
-
-            if dtuple_byte < rec1_byte {
-                return Ordering::Less;
-            } else if dtuple_byte > rec1_byte {
-                return Ordering::Greater;
+            let rec_f = rec_f.unwrap_or(&[]);
+            let tup_f = &f.data[..f.len.min(f.data.len())];
+            if is_whole_field(mtype, prtype) {
+                let r = cmp_whole_field(cmp, mtype, prtype, tup_f, rec_f);
+                if r != 0 {
+                    cur_bytes = 0;
+                    break 'resolved r;
+                }
             } else {
-                cur_bytes += 1;
+                let r = cmp_bytes_from(
+                    mtype,
+                    prtype,
+                    tup_f,
+                    rec_f,
+                    &mut cur_bytes,
+                );
+                if r != 0 {
+                    break 'resolved r;
+                }
             }
+            cur_field += 1;
+            cur_bytes = 0;
         }
-    }
-
-    result
+        0
+    };
+    *matched_fields = cur_field;
+    *matched_bytes = cur_bytes;
+    ret
 }
 
-#[cfg(test)]
-mod tests {
-    use std::cmp::Ordering;
+/// `cmp_dtuple_rec`.
+pub fn cmp_dtuple_rec(
+    cmp: ClientCmp,
+    dtuple: &DTuple,
+    b: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> i32 {
+    let (mut f, mut by) = (0, 0);
+    cmp_dtuple_rec_with_match(cmp, dtuple, b, rec, offsets, &mut f, &mut by)
+}
 
-    use crate::{
-        data::data0types::{DATA_DOUBLE, DATA_FLOAT},
-        rem::rem0cmp::cmp_whole_field,
+/// `cmp_dtuple_is_prefix_of_rec`: whether `dtuple` is a prefix of the
+/// record (its last field may be a prefix of the record's field).
+pub fn cmp_dtuple_is_prefix_of_rec(
+    cmp: ClientCmp,
+    dtuple: &DTuple,
+    b: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> bool {
+    let n_fields = dtuple.n_fields;
+    if n_fields > offsets.n_fields() {
+        return false;
+    }
+    let (mut mf, mut mb) = (0, 0);
+    cmp_dtuple_rec_with_match(cmp, dtuple, b, rec, offsets, &mut mf, &mut mb);
+    if mf == n_fields {
+        return true;
+    }
+    mf + 1 == n_fields && mb == dtuple.fields[n_fields - 1].len
+}
+
+/// `cmp_rec_rec_with_match`: compares two records of `index`, only the
+/// common first fields. Returns 1, 0 or -1 as `rec1` is greater, equal or
+/// smaller.
+#[allow(clippy::too_many_arguments)]
+pub fn cmp_rec_rec_with_match(
+    b1: &[u8],
+    rec1: usize,
+    offsets1: &RecOffsets,
+    b2: &[u8],
+    rec2: usize,
+    offsets2: &RecOffsets,
+    index: &IndexDef,
+    matched_fields: &mut usize,
+    matched_bytes: &mut usize,
+) -> i32 {
+    let comp = offsets1.comp();
+    let n1 = offsets1.n_fields();
+    let n2 = offsets2.n_fields();
+    let mut cur_field = *matched_fields;
+    let mut cur_bytes = *matched_bytes;
+    let ret = 'resolved: {
+        while cur_field < n1 && cur_field < n2 {
+            let (mtype, prtype) = index.cmp_type(cur_field);
+            let prtype = prtype & 0xFFFF;
+            let f1 = rec_get_nth_field(b1, rec1, offsets1, cur_field);
+            let f2 = rec_get_nth_field(b2, rec2, offsets2, cur_field);
+            if cur_bytes == 0 {
+                if cur_field == 0 {
+                    let i1 = rec_get_info_bits(b1, rec1, comp);
+                    let i2 = rec_get_info_bits(b2, rec2, comp);
+                    if i1 & REC_INFO_MIN_REC_FLAG != 0 {
+                        break 'resolved if i2 & REC_INFO_MIN_REC_FLAG == 0 {
+                            -1
+                        } else {
+                            0
+                        };
+                    } else if i2 & REC_INFO_MIN_REC_FLAG != 0 {
+                        break 'resolved 1;
+                    }
+                }
+                if offsets1.nth_extern(cur_field)
+                    || offsets2.nth_extern(cur_field)
+                {
+                    break 'resolved 0;
+                }
+                match (f1, f2) {
+                    (None, None) => {
+                        cur_field += 1;
+                        continue;
+                    }
+                    (_, None) => break 'resolved 1,
+                    (None, _) => break 'resolved -1,
+                    _ => {}
+                }
+            }
+            let f1 = f1.unwrap_or(&[]);
+            let f2 = f2.unwrap_or(&[]);
+            if is_whole_field(mtype, prtype) {
+                let r = cmp_whole_field(index.cmp, mtype, prtype, f1, f2);
+                if r != 0 {
+                    cur_bytes = 0;
+                    break 'resolved r;
+                }
+            } else {
+                let r = cmp_bytes_from(mtype, prtype, f1, f2, &mut cur_bytes);
+                if r != 0 {
+                    break 'resolved r;
+                }
+            }
+            cur_field += 1;
+            cur_bytes = 0;
+        }
+        0
     };
+    *matched_fields = cur_field;
+    *matched_bytes = cur_bytes;
+    ret
+}
 
-    #[test]
-    fn test_cmp_whole_field_float32() {
-        {
-            let f1 = 34.5f32.to_le_bytes();
-            let f2 = 14.3f32.to_le_bytes();
+/// `cmp_rec_rec`.
+pub fn cmp_rec_rec(
+    b1: &[u8],
+    rec1: usize,
+    offsets1: &RecOffsets,
+    b2: &[u8],
+    rec2: usize,
+    offsets2: &RecOffsets,
+    index: &IndexDef,
+) -> i32 {
+    let (mut f, mut by) = (0, 0);
+    cmp_rec_rec_with_match(
+        b1, rec1, offsets1, b2, rec2, offsets2, index, &mut f, &mut by,
+    )
+}
 
-            let cmp = cmp_whole_field(DATA_FLOAT, 0, &f1, &f2);
-            assert_eq!(cmp, Ordering::Greater);
-        }
-
-        {
-            let f1 = 14.3f32.to_le_bytes();
-            let f2 = 34.5f32.to_le_bytes();
-
-            let cmp = cmp_whole_field(DATA_FLOAT, 0, &f1, &f2);
-            assert_eq!(cmp, Ordering::Less);
-        }
-
-        {
-            let f1 = 14.3f32.to_le_bytes();
-
-            let cmp = cmp_whole_field(DATA_FLOAT, 0, &f1, &f1);
-            assert_eq!(cmp, Ordering::Equal);
-        }
-    }
-
-    #[test]
-    fn test_cmp_whole_field_float64() {
-        {
-            let f1 = 34.5f64.to_le_bytes();
-            let f2 = 14.3f64.to_le_bytes();
-
-            let cmp = cmp_whole_field(DATA_DOUBLE, 0, &f1, &f2);
-            assert_eq!(cmp, Ordering::Greater);
-        }
-
-        {
-            let f1 = 14.3f64.to_le_bytes();
-            let f2 = 34.5f64.to_le_bytes();
-
-            let cmp = cmp_whole_field(DATA_DOUBLE, 0, &f1, &f2);
-            assert_eq!(cmp, Ordering::Less);
-        }
-
-        {
-            let f1 = 14.3f64.to_le_bytes();
-
-            let cmp = cmp_whole_field(DATA_DOUBLE, 0, &f1, &f1);
-            assert_eq!(cmp, Ordering::Equal);
-        }
-    }
+/// `cmp_dfield_dfield`-like helper: compares two tuple fields of the
+/// type of `a`.
+pub fn cmp_dfield_dfield(
+    cmp: ClientCmp,
+    a: &crate::data::data0types::DField,
+    b: &crate::data::data0types::DField,
+) -> i32 {
+    let da = if a.dfield_is_null() { None } else { Some(&a.data[..a.len]) };
+    let db = if b.dfield_is_null() { None } else { Some(&b.data[..b.len]) };
+    cmp_data_data(cmp, a.dtype.m_type, a.dtype.pr_type as u32, da, db)
 }

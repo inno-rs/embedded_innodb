@@ -1,903 +1,1244 @@
-use std::fmt;
+//! Physical records in both 1.0.6 row formats (`rem/rem0rec.c`,
+//! `include/rem0rec.ic`).
+//!
+//! A record is addressed like in 1.0.6: by its *origin*, the byte offset
+//! in a buffer (normally a page frame) where the header ends and the data
+//! starts. The header grows downwards from the origin, the data upwards.
+//!
+//! **REDUNDANT** (old-style) records have a 6-byte fixed header
+//! (`REC_N_OLD_EXTRA_BYTES`) preceded by an array of 1- or 2-byte field end
+//! offsets, one per field, in reverse order:
+//!
+//! ```text
+//! origin-1..-2  next record: absolute page offset (REC_NEXT)
+//! origin-3      bit 0: 1-byte offsets flag; bits 1..7: n_fields (low)
+//! origin-4      bits 0..2: n_fields (high); bits 3..7: heap_no (low)
+//! origin-5      heap_no (high)            [heap_no: 13 bits]
+//! origin-6      bits 0..3: n_owned; bits 4..7: info bits
+//! ```
+//!
+//! **COMPACT** (new-style) records have a 5-byte fixed header
+//! (`REC_N_NEW_EXTRA_BYTES`) preceded by the SQL NULL bitmap of the
+//! nullable fields and then the lengths of the variable-length fields,
+//! both in reverse order:
+//!
+//! ```text
+//! origin-1..-2  next record: offset relative to this origin, mod page size
+//! origin-3      bits 0..2: status (ORDINARY, NODE_PTR, INFIMUM, SUPREMUM);
+//!               bits 3..7: heap_no (low)
+//! origin-4      heap_no (high)            [heap_no: 13 bits]
+//! origin-5      bits 0..3: n_owned; bits 4..7: info bits
+//! ```
+//!
+//! A COMPACT record cannot be parsed without its index ([`IndexDef`]): the
+//! number of fields, which fields are nullable and which have a fixed
+//! length all come from the index. [`rec_get_offsets`] does the parsing
+//! and returns [`RecOffsets`], the equivalent of the 1.0.6 `offsets`
+//! array; every field access goes through it.
+//!
+//! All functions are bounds-checked: a record whose header or fields do
+//! not lie inside the buffer is reported as [`DbErr::Corruption`].
 
-use tracing::{debug, error};
+use std::fmt::Write as _;
 
 use crate::{
-    data::data0types::DTuple,
-    dict::dict0types::Index,
+    data::data0types::{DATA_BLOB, DField, DTuple},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
-    rem::rem0types::REC_MAX_N_FIELDS,
-    ut::ut0dbg::ut_ad,
-    ut_panic,
+    rem::rem0types::{
+        IndexDef, REC_MAX_INDEX_COL_LEN, REC_MAX_N_FIELDS,
+        dtype_get_fixed_size_low,
+    },
 };
 
-/// Info bit denoting the predefined minimum record:
-/// this bit is set if and only if the record
-/// is the first user record on a non-leaf B-Tree page that is the leftmost page on its level.
-pub const REC_INFO_MIN_REC_FLAG: usize = 0x10;
+/// `REC_INFO_MIN_REC_FLAG`: set on the first record of the leftmost page
+/// of each non-leaf level.
+pub const REC_INFO_MIN_REC_FLAG: u8 = 0x10;
+/// `REC_INFO_DELETED_FLAG`: the record is delete-marked.
+pub const REC_INFO_DELETED_FLAG: u8 = 0x20;
+/// `REC_INFO_BITS_MASK`.
+pub const REC_INFO_BITS_MASK: u8 = 0xF0;
 
-/** Number of extra bytes in a record in addition to the data and offsets. */
-/** Record status values */
-pub const REC_STATUS_ORDINARY: usize = 0;
-/// Non-leaf record.
-/// The first n fields are from record, and the last one is the pointer to child node page no.
-pub const REC_STATUS_NODE_PTR: usize = 1;
-pub const REC_STATUS_INFIMUM: usize = 2;
-pub const REC_STATUS_SUPREMUM: usize = 3;
+/// `REC_N_OLD_EXTRA_BYTES`.
+pub const REC_N_OLD_EXTRA_BYTES: usize = 6;
+/// `REC_N_NEW_EXTRA_BYTES`.
+pub const REC_N_NEW_EXTRA_BYTES: usize = 5;
 
-/// When the bit is set, the record has been marked as deleted.
-pub const REC_INFO_DELETED_FLAG: usize = 0x20;
+/// `REC_STATUS_ORDINARY`: a leaf record.
+pub const REC_STATUS_ORDINARY: u8 = 0;
+/// `REC_STATUS_NODE_PTR`: a node pointer.
+pub const REC_STATUS_NODE_PTR: u8 = 1;
+/// `REC_STATUS_INFIMUM`.
+pub const REC_STATUS_INFIMUM: u8 = 2;
+/// `REC_STATUS_SUPREMUM`.
+pub const REC_STATUS_SUPREMUM: u8 = 3;
+/// `REC_NEW_STATUS_MASK`.
+pub const REC_NEW_STATUS_MASK: u8 = 0x7;
 
-pub const REC_N_EXTRA_BYTES: usize = 6;
+/// `REC_NODE_PTR_SIZE`: the child page number in a node pointer.
+pub const REC_NODE_PTR_SIZE: usize = 4;
 
-/// Maximum length of the data in the physical record if the offsets are in 1-byte format.
+/// `REC_1BYTE_OFFS_LIMIT`.
 pub const REC_1BYTE_OFFS_LIMIT: usize = 0x7F;
-
-/// The record header is 6 bytes long and contains the following fields:
-///
-/// 1. Next record pointer (2 bytes)
-/// 2. Short flag (1 bit)
-/// 3. Number of fields (7 bits)
-/// 4. Heap number (5 bits)
-/// 5. Number of records owned (4 bits)
-/// 6. Info bits (4 bits)
-///
-/// Row Format: [... record header | data]
-///
-/// The layout of the record header is as follows:
-/// ```text
-/// ╔══════════════╦══════════════════════════════════════════════╗
-/// ║ Byte Offset  ║ Bit Usage (within byte)                      ║
-/// ╠══════════════╬══════════════════════════════════════════════╣
-/// ║ -1           ║ [0..7] → Next record pointer (low byte)      ║
-/// ║ -2           ║ [0..7] → Next record pointer (high byte)     ║
-/// ║ -3           ║ [7]    → Short flag                          ║
-/// ║              ║ [0..6] → Number of fields (bits 0–6)         ║
-/// ║ -4           ║ [6..7] → Number of fields (bits 6–7)         ║
-/// ║              ║ [0..5] → Heap number (bits 0–5)              ║
-/// ║ -5           ║ [0..7] → Heap number (bits 5–12)             ║
-/// ║ -6           ║ [4..7] → Number of records owned (n_owned)   ║
-/// ║              ║ [0..3] → Info bits (e.g., delete mark, etc.) ║
-/// ╚══════════════╩══════════════════════════════════════════════╝
-/// ```
-/// Read the table upwards.
-///
-/// [ info_bits (4) | n_owned (4) | heap_no (13) | n_fields (10) | short_flag (1) | next_rec_ptr (16) ]
-pub const REC_NEXT: usize = 2;
-pub const REC_NEXT_MASK: usize = 0xFFFF;
-pub const REC_NEXT_SHIFT: usize = 0;
-
-pub const REC_SHORT: usize = 3;
-pub const REC_SHORT_MASK: usize = 0x1;
-pub const REC_SHORT_SHIFT: usize = 0;
-
-pub const REC_N_FIELDS: usize = 4;
-pub const REC_N_FIELDS_MASK: usize = 0x7FE;
-pub const REC_N_FIELDS_SHIFT: usize = 1;
-
-pub const REC_N_OWNED: usize = 6;
-pub const REC_N_OWNED_MASK: usize = 0xF;
-pub const REC_N_OWNED_SHIFT: usize = 0;
-
-pub const REC_HEAP_NO: usize = 5;
-pub const REC_HEAP_NO_MASK: usize = 0xFFF8;
-pub const REC_HEAP_NO_SHIFT: usize = 3;
-
-pub const REC_INFO_BITS: usize = 6;
-pub const REC_INFO_BITS_MASK: usize = 0xF0;
-pub const REC_INFO_BITS_SHIFT: usize = 0;
-
-/// The following masks are used to filter the SQL null bit from the one byte and two byte offsets.
+/// `REC_2BYTE_OFFS_LIMIT`.
+pub const REC_2BYTE_OFFS_LIMIT: usize = 0x7FFF;
+/// `REC_1BYTE_SQL_NULL_MASK`.
 pub const REC_1BYTE_SQL_NULL_MASK: usize = 0x80;
+/// `REC_2BYTE_SQL_NULL_MASK`.
 pub const REC_2BYTE_SQL_NULL_MASK: usize = 0x8000;
+/// `REC_2BYTE_EXTERN_MASK`: the field is stored externally.
+pub const REC_2BYTE_EXTERN_MASK: usize = 0x4000;
+/// `REC_MAX_DATA_SIZE`.
+pub const REC_MAX_DATA_SIZE: usize = 16 * 1024;
 
-/// Bit to specify that the column is stored externally.
-/// 1 byte format (aka REC_SHORT) does not support external fields.
-/// We have to use 2 byte format if we want to store fields externally.
-/// This is a flag bit in the 2-byte field end info (REC_2BYTE_EXTERN_MASK in
-/// the original InnoDB); it must be tested with `& REC_OFFS_EXTERNAL != 0`.
-pub const REC_OFFS_EXTERNAL: u16 = 0x4000;
-pub const REC_OFFS_EXTERNAL_MASK: u16 = 0x3FFF;
+/// `BTR_EXTERN_FIELD_REF_SIZE`: the reference to an externally stored
+/// column at the end of the locally stored prefix.
+pub const BTR_EXTERN_FIELD_REF_SIZE: usize = 20;
 
-/// Both flag bits that can be ORed into a 2-byte field end info.
-const REC_2BYTE_FLAGS_MASK: usize =
-    REC_2BYTE_SQL_NULL_MASK | REC_OFFS_EXTERNAL as usize;
+// Header field positions (bytes before the origin) and masks.
+const REC_NEXT: usize = 2;
+const REC_OLD_SHORT: usize = 3;
+const REC_OLD_SHORT_MASK: u8 = 0x1;
+const REC_OLD_N_FIELDS: usize = 4;
+const REC_OLD_N_FIELDS_MASK: u16 = 0x7FE;
+const REC_OLD_N_FIELDS_SHIFT: u32 = 1;
+const REC_OLD_HEAP_NO: usize = 5;
+const REC_NEW_HEAP_NO: usize = 4;
+const REC_HEAP_NO_MASK: u16 = 0xFFF8;
+const REC_HEAP_NO_SHIFT: u32 = 3;
+const REC_OLD_N_OWNED: usize = 6;
+const REC_NEW_N_OWNED: usize = 5;
+const REC_N_OWNED_MASK: u8 = 0xF;
+const REC_OLD_INFO_BITS: usize = 6;
+const REC_NEW_INFO_BITS: usize = 5;
+const REC_NEW_STATUS: usize = 3;
 
-/// Record data enum.
-#[derive(Debug)]
-pub enum RecordFieldData {
-    Data(String),
-    SqlNullData(),
+// ---------------------------------------------------------------------------
+// Fixed header fields. `rec` must have the fixed header inside `b`
+// (`rec >= REC_N_OLD_EXTRA_BYTES` resp. `REC_N_NEW_EXTRA_BYTES`); the page
+// layer only hands out such offsets.
+
+#[inline]
+fn get_1(b: &[u8], rec: usize, offs: usize) -> u8 {
+    b[rec - offs]
 }
 
-impl RecordFieldData {
-    /// Check if the data is SQL null.
-    ///
-    /// # Returns
-    ///
-    /// A bool specifying if the record field data is null or not.
-    pub fn is_sql_null(&self) -> bool {
-        match self {
-            RecordFieldData::Data(_) => false,
-            RecordFieldData::SqlNullData() => true,
-        }
-    }
+#[inline]
+fn get_2(b: &[u8], rec: usize, offs: usize) -> u16 {
+    u16::from_be_bytes([b[rec - offs], b[rec - offs + 1]])
+}
 
-    /// Get data from RecordData or panic if SQL null.
-    ///
-    /// # Returns
-    ///
-    /// String representation of the record data.
-    /// Panic otherwise.
-    pub fn data_or_panic(&self) -> String {
-        match self {
-            RecordFieldData::Data(d) => d.to_string(),
-            RecordFieldData::SqlNullData() => {
-                ut_panic!("field has data and is not null")
-            }
-        }
+#[inline]
+fn set_1(b: &mut [u8], rec: usize, offs: usize, mask: u8, val: u8) {
+    let p = rec - offs;
+    b[p] = (b[p] & !mask) | (val & mask);
+}
+
+#[inline]
+fn set_2(b: &mut [u8], rec: usize, offs: usize, mask: u16, val: u16) {
+    let p = rec - offs;
+    let old = u16::from_be_bytes([b[p], b[p + 1]]);
+    let new = (old & !mask) | (val & mask);
+    b[p..p + 2].copy_from_slice(&new.to_be_bytes());
+}
+
+/// `rec_get_next_offs`: the page offset of the next record, or 0.
+#[inline]
+pub fn rec_get_next_offs(b: &[u8], rec: usize, comp: bool) -> usize {
+    let v = get_2(b, rec, REC_NEXT) as usize;
+    if comp {
+        if v == 0 { 0 } else { (rec + v) & (UNIV_PAGE_SIZE - 1) }
+    } else {
+        v
     }
 }
 
-/// A record with no backing page: its own buffer, sized for the record.
+/// `rec_set_next_offs_old` / `rec_set_next_offs_new`: `next` is a page
+/// offset, or 0 for none.
+#[inline]
+pub fn rec_set_next_offs(b: &mut [u8], rec: usize, comp: bool, next: usize) {
+    let v = if comp && next != 0 {
+        (next.wrapping_sub(rec & (UNIV_PAGE_SIZE - 1))) as u16
+    } else {
+        next as u16
+    };
+    set_2(b, rec, REC_NEXT, 0xFFFF, v);
+}
+
+/// `rec_get_n_owned_old` / `rec_get_n_owned_new`.
+#[inline]
+pub fn rec_get_n_owned(b: &[u8], rec: usize, comp: bool) -> usize {
+    let offs = if comp { REC_NEW_N_OWNED } else { REC_OLD_N_OWNED };
+    (get_1(b, rec, offs) & REC_N_OWNED_MASK) as usize
+}
+
+/// `rec_set_n_owned_old` / `rec_set_n_owned_new`.
+#[inline]
+pub fn rec_set_n_owned(b: &mut [u8], rec: usize, comp: bool, n: usize) {
+    let offs = if comp { REC_NEW_N_OWNED } else { REC_OLD_N_OWNED };
+    set_1(b, rec, offs, REC_N_OWNED_MASK, n as u8);
+}
+
+/// `rec_get_heap_no_old` / `rec_get_heap_no_new`.
+#[inline]
+pub fn rec_get_heap_no(b: &[u8], rec: usize, comp: bool) -> usize {
+    let offs = if comp { REC_NEW_HEAP_NO } else { REC_OLD_HEAP_NO };
+    ((get_2(b, rec, offs) & REC_HEAP_NO_MASK) >> REC_HEAP_NO_SHIFT) as usize
+}
+
+/// `rec_set_heap_no_old` / `rec_set_heap_no_new`.
+#[inline]
+pub fn rec_set_heap_no(b: &mut [u8], rec: usize, comp: bool, heap_no: usize) {
+    let offs = if comp { REC_NEW_HEAP_NO } else { REC_OLD_HEAP_NO };
+    set_2(
+        b,
+        rec,
+        offs,
+        REC_HEAP_NO_MASK,
+        (heap_no as u16) << REC_HEAP_NO_SHIFT,
+    );
+}
+
+/// `rec_get_info_bits`: the info bits (`REC_INFO_*`, high nibble).
+#[inline]
+pub fn rec_get_info_bits(b: &[u8], rec: usize, comp: bool) -> u8 {
+    let offs = if comp { REC_NEW_INFO_BITS } else { REC_OLD_INFO_BITS };
+    get_1(b, rec, offs) & REC_INFO_BITS_MASK
+}
+
+/// `rec_set_info_bits_old` / `rec_set_info_bits_new`.
+#[inline]
+pub fn rec_set_info_bits(b: &mut [u8], rec: usize, comp: bool, bits: u8) {
+    let offs = if comp { REC_NEW_INFO_BITS } else { REC_OLD_INFO_BITS };
+    set_1(b, rec, offs, REC_INFO_BITS_MASK, bits);
+}
+
+/// `rec_get_status`: the status bits of a COMPACT record.
+#[inline]
+pub fn rec_get_status(b: &[u8], rec: usize) -> u8 {
+    get_1(b, rec, REC_NEW_STATUS) & REC_NEW_STATUS_MASK
+}
+
+/// `rec_set_status`.
+#[inline]
+pub fn rec_set_status(b: &mut [u8], rec: usize, status: u8) {
+    set_1(b, rec, REC_NEW_STATUS, REC_NEW_STATUS_MASK, status);
+}
+
+/// `rec_get_info_and_status_bits`.
+pub fn rec_get_info_and_status_bits(b: &[u8], rec: usize, comp: bool) -> u8 {
+    if comp {
+        rec_get_status(b, rec) | rec_get_info_bits(b, rec, true)
+    } else {
+        rec_get_info_bits(b, rec, false)
+    }
+}
+
+/// `rec_set_info_and_status_bits` (COMPACT).
+pub fn rec_set_info_and_status_bits(b: &mut [u8], rec: usize, bits: u8) {
+    rec_set_status(b, rec, bits & REC_NEW_STATUS_MASK);
+    rec_set_info_bits(b, rec, true, bits & !REC_NEW_STATUS_MASK);
+}
+
+/// `rec_get_deleted_flag`.
+#[inline]
+pub fn rec_get_deleted_flag(b: &[u8], rec: usize, comp: bool) -> bool {
+    rec_get_info_bits(b, rec, comp) & REC_INFO_DELETED_FLAG != 0
+}
+
+/// `rec_set_deleted_flag_old` / `rec_set_deleted_flag_new`.
+pub fn rec_set_deleted_flag(b: &mut [u8], rec: usize, comp: bool, on: bool) {
+    let bits = rec_get_info_bits(b, rec, comp);
+    let bits = if on {
+        bits | REC_INFO_DELETED_FLAG
+    } else {
+        bits & !REC_INFO_DELETED_FLAG
+    };
+    rec_set_info_bits(b, rec, comp, bits);
+}
+
+/// `rec_get_node_ptr_flag`: whether a COMPACT record is a node pointer.
+pub fn rec_get_node_ptr_flag(b: &[u8], rec: usize) -> bool {
+    rec_get_status(b, rec) == REC_STATUS_NODE_PTR
+}
+
+/// `rec_get_n_fields_old`.
+#[inline]
+pub fn rec_get_n_fields_old(b: &[u8], rec: usize) -> usize {
+    ((get_2(b, rec, REC_OLD_N_FIELDS) & REC_OLD_N_FIELDS_MASK)
+        >> REC_OLD_N_FIELDS_SHIFT) as usize
+}
+
+/// `rec_set_n_fields_old`.
+#[inline]
+pub fn rec_set_n_fields_old(b: &mut [u8], rec: usize, n: usize) {
+    set_2(
+        b,
+        rec,
+        REC_OLD_N_FIELDS,
+        REC_OLD_N_FIELDS_MASK,
+        (n as u16) << REC_OLD_N_FIELDS_SHIFT,
+    );
+}
+
+/// `rec_get_1byte_offs_flag`.
+#[inline]
+pub fn rec_get_1byte_offs_flag(b: &[u8], rec: usize) -> bool {
+    get_1(b, rec, REC_OLD_SHORT) & REC_OLD_SHORT_MASK != 0
+}
+
+/// `rec_set_1byte_offs_flag`.
+#[inline]
+pub fn rec_set_1byte_offs_flag(b: &mut [u8], rec: usize, on: bool) {
+    set_1(b, rec, REC_OLD_SHORT, REC_OLD_SHORT_MASK, on as u8);
+}
+
+/// `rec_get_n_fields`: the number of fields of a record (for COMPACT
+/// records as stored for the record's status in `index`).
+pub fn rec_get_n_fields(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<usize, DbErr> {
+    if !index.comp {
+        return Ok(rec_get_n_fields_old(b, rec));
+    }
+    match rec_get_status(b, rec) {
+        REC_STATUS_ORDINARY => Ok(index.n_fields()),
+        REC_STATUS_NODE_PTR => Ok(index.n_unique_in_tree() + 1),
+        REC_STATUS_INFIMUM | REC_STATUS_SUPREMUM => Ok(1),
+        _ => Err(DbErr::Corruption),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field offsets.
+
+const OFFS_SQL_NULL: u32 = 1 << 31;
+const OFFS_EXTERNAL: u32 = 1 << 30;
+const OFFS_MASK: u32 = OFFS_EXTERNAL - 1;
+
+/// The parsed layout of one record: `rec_get_offsets`.
 ///
-/// The origin leaves room for the 2-byte offset format (2 bytes per
-/// field), because the format is only chosen when the tuple is converted.
-pub struct OrphanRecord {
-    data: Vec<u8>,
-    origin: usize,
+/// Field positions are relative to the record origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecOffsets {
+    comp: bool,
+    extra: usize,
+    any_ext: bool,
+    /// Per field: end offset, plus `OFFS_SQL_NULL` / `OFFS_EXTERNAL`.
+    ends: Vec<u32>,
 }
 
-impl OrphanRecord {
-    /// Creates an orphan record buffer for a record of `n_fields` fields.
-    /// `data` must hold the header and the data; the record starts at
-    /// `REC_N_EXTRA_BYTES + 2 * n_fields`.
-    pub fn new(data: Vec<u8>, n_fields: usize) -> Self {
-        let origin = REC_N_EXTRA_BYTES + 2 * n_fields;
-        OrphanRecord { data, origin }
+impl RecOffsets {
+    /// `rec_offs_comp`.
+    pub fn comp(&self) -> bool {
+        self.comp
     }
 
-    /// Builds an orphan record from `dtuple`.
-    pub fn from_dtuple(
-        index: &Index,
-        dtuple: &DTuple,
-        n_ext: usize,
-    ) -> Result<Self, DbErr> {
-        let n_fields = dtuple.dtuple_get_n_fields();
-        let size = REC_N_EXTRA_BYTES
-            + 2 * n_fields
-            + dtuple.dtuple_get_data_size()
-            + 1;
-        let mut orphan = OrphanRecord::new(vec![0; size], n_fields);
-        orphan
-            .record_mut()?
-            .rec_convert_dtuple_to_rec(index, dtuple, n_ext)?;
-        Ok(orphan)
+    /// `rec_offs_n_fields`.
+    pub fn n_fields(&self) -> usize {
+        self.ends.len()
     }
 
-    /// Byte offset of the record origin in the buffer.
-    pub fn origin(&self) -> usize {
-        self.origin
+    /// `rec_offs_extra_size`: bytes before the origin.
+    pub fn extra_size(&self) -> usize {
+        self.extra
     }
 
-    /// The validated record.
-    pub fn record(&self) -> Result<Record<&[u8]>, DbErr> {
-        Record::new_checked(&self.data[..], self.origin)
+    /// `rec_offs_data_size`: bytes from the origin to the end.
+    pub fn data_size(&self) -> usize {
+        self.ends.last().map_or(0, |e| (e & OFFS_MASK) as usize)
     }
 
-    /// The record, positioned but not validated, for building it in place.
-    pub fn record_mut(&mut self) -> Result<Record<&mut [u8]>, DbErr> {
-        Record::at(&mut self.data[..], self.origin)
-    }
-}
-
-/// A typed view of a REDUNDANT-format physical record.
-///
-/// `buf` holds the record (usually the whole page) and `origin` is the
-/// offset of the record origin in it: the header and the field-end array
-/// lie before `origin`, the data after it. Records are addressed by
-/// `(buffer, origin)`, never by pointer.
-///
-/// [`Record::new_checked`] validates the header and the offsets, so every
-/// read accessor of a validated record stays inside `buf`.
-#[derive(Clone, Copy, Debug)]
-pub struct Record<B> {
-    buf: B,
-    origin: usize,
-}
-
-impl<B: AsRef<[u8]>> PartialEq for Record<B> {
-    /// Two records are equal when they are the same record of the same
-    /// buffer.
-    fn eq(&self, other: &Self) -> bool {
-        self.origin == other.origin
-            && std::ptr::eq(self.buf.as_ref(), other.buf.as_ref())
-    }
-}
-
-impl<B: AsRef<[u8]>> fmt::Display for Record<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n_fields = self.rec_get_n_fields();
-        let info_bits = self.rec_get_info_bits();
-        let byte_format = if self.rec_get_1byte_offs_flag() { 1 } else { 2 };
-
-        write!(
-            f,
-            "PHYSICAL RECORD: n_fields {}; {}-byte offsets; info bits {}; n owned {};",
-            n_fields,
-            byte_format,
-            info_bits,
-            self.rec_get_n_owned()
-        )?;
-
-        write!(f, " fields ")?;
-        for n_field in 0..n_fields {
-            write!(f, " {}: ", n_field)?;
-            match self.rec_get_data(n_field) {
-                None => write!(f, " <corrupt>")?,
-                Some(RecordFieldData::Data(data)) => {
-                    write!(f, " {}; len: {} ", data, data.len())?;
-                }
-                Some(RecordFieldData::SqlNullData()) => {
-                    write!(f, " SQL NULL, len: {}", 5)?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl<B: AsRef<[u8]>> Record<B> {
-    /// Positions a record at `origin` without validating its contents.
-    ///
-    /// Only the origin is checked (room for the fixed header before it).
-    /// Use it to build a record in place; read records through
-    /// [`Record::new_checked`].
-    pub(crate) fn at(buf: B, origin: usize) -> Result<Self, DbErr> {
-        if origin < REC_N_EXTRA_BYTES || origin > buf.as_ref().len() {
-            return Err(DbErr::Corruption);
-        }
-        Ok(Record { buf, origin })
+    /// `rec_offs_size`.
+    pub fn size(&self) -> usize {
+        self.extra + self.data_size()
     }
 
-    /// Wraps the record at `origin` of `buf` after validating it.
-    ///
-    /// Checks that the header, the field-end array and the data all lie
-    /// inside `buf`, that the field count is in range and that the field
-    /// ends do not decrease. Fails with [`DbErr::Corruption`] otherwise.
-    pub fn new_checked(buf: B, origin: usize) -> Result<Self, DbErr> {
-        let rec = Self::at(buf, origin)?;
-        rec.check()?;
-        Ok(rec)
-    }
-
-    fn check(&self) -> Result<(), DbErr> {
-        let n_fields = self.rec_get_n_fields();
-        if n_fields == 0 || n_fields > REC_MAX_N_FIELDS {
-            return Err(DbErr::Corruption);
-        }
-        let width = if self.rec_get_1byte_offs_flag() { 1 } else { 2 };
-        if self.origin < REC_N_EXTRA_BYTES + n_fields * width {
-            return Err(DbErr::Corruption);
-        }
-        let room = self.buf.as_ref().len() - self.origin;
-        let mut prev = 0;
-        for i in 0..n_fields {
-            let end = self.field_end(i);
-            if end < prev || end > room {
-                return Err(DbErr::Corruption);
-            }
-            prev = end;
-        }
-        Ok(())
-    }
-
-    /// The record origin: its byte offset in the buffer.
-    pub fn origin(&self) -> usize {
-        self.origin
-    }
-
-    /// The underlying buffer.
-    pub fn buf(&self) -> &[u8] {
-        self.buf.as_ref()
-    }
-
-    /// Byte `n` before the origin.
-    fn before(&self, n: usize) -> u8 {
-        self.buf.as_ref()[self.origin - n]
-    }
-
-    /// Big-endian `u16` whose first byte is `n` bytes before the origin.
-    fn before_u16(&self, n: usize) -> u16 {
-        let b = self.buf.as_ref();
-        u16::from_be_bytes([b[self.origin - n], b[self.origin - n + 1]])
-    }
-
-    /// The 2-byte field-end entry of field `field_no`.
-    fn end_info_2(&self, field_no: usize) -> usize {
-        let p = self.origin - (REC_N_EXTRA_BYTES + field_no * 2 + 2);
-        let b = self.buf.as_ref();
-        field_end_2_decode([b[p], b[p + 1]]) as usize
-    }
-
-    /// The end offset of field `field_no` (flags masked).
-    fn field_end(&self, field_no: usize) -> usize {
-        if self.rec_get_1byte_offs_flag() {
-            self.rec_1_get_field_end_info(field_no) & !REC_1BYTE_SQL_NULL_MASK
+    /// `rec_get_nth_field_offs`: `(start, len)` of field `n`, relative to
+    /// the origin; `len` is `None` for SQL NULL.
+    pub fn nth(&self, n: usize) -> (usize, Option<usize>) {
+        let start =
+            if n == 0 { 0 } else { (self.ends[n - 1] & OFFS_MASK) as usize };
+        let e = self.ends[n];
+        if e & OFFS_SQL_NULL != 0 {
+            (start, None)
         } else {
-            self.rec_2_get_field_end_info(field_no) & !REC_2BYTE_FLAGS_MASK
+            (start, Some((e & OFFS_MASK) as usize - start))
         }
     }
 
-    /// The offset of the next record in the page, or 0 if there is none.
-    pub fn rec_get_next_offs(&self) -> usize {
-        self.rec_get_bit_field_2(REC_NEXT, REC_NEXT_MASK, REC_NEXT_SHIFT)
+    /// `rec_offs_nth_size`: the stored size of field `n` (0 for a NULL
+    /// field of a COMPACT record).
+    pub fn nth_size(&self, n: usize) -> usize {
+        let start =
+            if n == 0 { 0 } else { (self.ends[n - 1] & OFFS_MASK) as usize };
+        (self.ends[n] & OFFS_MASK) as usize - start
     }
 
-    /// The next record of the same buffer, or `None` at the end of the
-    /// list. Fails if the next record does not validate.
-    pub fn rec_get_next(&self) -> Result<Option<Record<B>>, DbErr>
-    where
-        B: Copy,
-    {
-        let offset = self.rec_get_next_offs();
-        if offset == 0 {
-            return Ok(None);
-        }
-        Record::new_checked(self.buf, offset).map(Some)
+    /// `rec_offs_nth_sql_null`.
+    pub fn nth_sql_null(&self, n: usize) -> bool {
+        self.ends[n] & OFFS_SQL_NULL != 0
     }
 
-    /// Copies the first `n_fields` fields (and their header) to a new
-    /// buffer; returns the buffer and the origin of the copy in it. The
-    /// copy's field count is set to `n_fields`.
-    pub fn rec_copy_prefix_to_buf(
-        &self,
-        n_fields: usize,
-    ) -> Result<(Vec<u8>, usize), DbErr> {
-        if n_fields == 0 || n_fields > self.rec_get_n_fields() {
-            return Err(DbErr::Corruption);
-        }
-        let area_start = if self.rec_get_1byte_offs_flag() {
-            REC_N_EXTRA_BYTES + n_fields
-        } else {
-            REC_N_EXTRA_BYTES + 2 * n_fields
-        };
-        let area_end = self.rec_get_field_start_offs(n_fields);
-        let src = &self.buf.as_ref()[self.origin - area_start..];
-        // The kept field-end entries and the fixed header are contiguous
-        // just before the origin.
-        let mut buf = src[..area_start + area_end].to_vec();
-        let mut rec = Record::at(&mut buf[..], area_start)?;
-        rec.rec_set_n_fields(n_fields);
-        Ok((buf, area_start))
+    /// `rec_offs_nth_extern`.
+    pub fn nth_extern(&self, n: usize) -> bool {
+        self.ends[n] & OFFS_EXTERNAL != 0
     }
 
-    fn rec_get_extra_size_at(&self) -> usize {
-        let n = self.rec_get_n_fields();
-        if self.rec_get_1byte_offs_flag() {
-            REC_N_EXTRA_BYTES + n
-        } else {
-            REC_N_EXTRA_BYTES + 2 * n
-        }
+    /// `rec_offs_any_extern`.
+    pub fn any_extern(&self) -> bool {
+        self.any_ext
     }
 
-    /// The bytes of the record: its header and field-end array, then the
-    /// data.
-    pub fn rec_bytes(&self) -> &[u8] {
-        let extra = self.rec_get_extra_size_at();
-        let data = self.rec_get_data_size();
-        &self.buf.as_ref()[self.origin - extra..self.origin + data]
-    }
-
-    pub fn rec_get_n_fields(&self) -> usize {
-        self.rec_get_bit_field_2(
-            REC_N_FIELDS,
-            REC_N_FIELDS_MASK,
-            REC_N_FIELDS_SHIFT,
-        )
-    }
-
-    pub fn rec_get_n_owned(&self) -> usize {
-        self.rec_get_bit_field_1(
-            REC_N_OWNED,
-            REC_N_OWNED_MASK,
-            REC_N_OWNED_SHIFT,
-        )
-    }
-
-    pub fn rec_get_info_bits(&self) -> usize {
-        self.rec_get_bit_field_1(
-            REC_INFO_BITS,
-            REC_INFO_BITS_MASK,
-            REC_INFO_BITS_SHIFT,
-        )
-    }
-
-    pub fn rec_get_heap_no(&self) -> usize {
-        self.rec_get_bit_field_2(
-            REC_HEAP_NO,
-            REC_HEAP_NO_MASK,
-            REC_HEAP_NO_SHIFT,
-        )
-    }
-
-    /// The start offset of field `field_no`, relative to the origin.
-    pub fn rec_get_field_start_offs(&self, field_no: usize) -> usize {
-        if self.rec_get_1byte_offs_flag() {
-            self.rec_1_get_field_start_offs(field_no)
-        } else {
-            self.rec_2_get_field_start_offs(field_no)
-        }
-    }
-
-    pub fn rec_2_get_field_end_info(&self, field_no: usize) -> usize {
-        self.end_info_2(field_no)
-    }
-
-    pub fn rec_1_get_prev_field_end_info(&self, field_no: usize) -> usize {
-        self.before(REC_N_EXTRA_BYTES + field_no) as usize
-    }
-
-    pub fn rec_2_get_prev_field_end_info(&self, field_no: usize) -> usize {
-        self.end_info_2(field_no - 1)
-    }
-
-    pub fn rec_1_get_field_start_offs(&self, field_no: usize) -> usize {
-        if field_no == 0 {
+    /// `rec_offs_n_extern`.
+    pub fn n_extern(&self) -> usize {
+        if !self.any_ext {
             return 0;
         }
-        self.rec_1_get_prev_field_end_info(field_no) & !REC_1BYTE_SQL_NULL_MASK
+        (0..self.n_fields()).filter(|&i| self.nth_extern(i)).count()
     }
 
-    pub fn rec_2_get_field_start_offs(&self, field_no: usize) -> usize {
-        if field_no == 0 {
-            return 0;
-        }
-        self.rec_2_get_prev_field_end_info(field_no) & !REC_2BYTE_FLAGS_MASK
-    }
-
-    pub fn rec_1_get_field_end_info(&self, field_no: usize) -> usize {
-        self.before(REC_N_EXTRA_BYTES + field_no + 1) as usize
-    }
-
-    /// The offset (from the origin) and length of field `n_field`; the
-    /// length is `UNIV_SQL_NULL` for an SQL NULL.
-    pub fn rec_get_nth_field_offs(&self, n_field: usize) -> (usize, usize) {
-        let fields_count = self.rec_get_n_fields();
-        if n_field >= fields_count {
-            ut_panic!(
-                "rec_get_nth_field_offs: n_field out of range. fields_count={}",
-                fields_count
-            );
-        }
-
-        if self.rec_get_1byte_offs_flag() {
-            let offset = self.rec_1_get_field_start_offs(n_field);
-            let next_offset = self.rec_1_get_field_end_info(n_field);
-            if next_offset & REC_1BYTE_SQL_NULL_MASK != 0 {
-                return (offset, UNIV_SQL_NULL);
-            }
-            return (offset, next_offset - offset);
-        }
-
-        let offset = self.rec_2_get_field_start_offs(n_field);
-        let next_offset = self.rec_2_get_field_end_info(n_field);
-        if next_offset & REC_2BYTE_SQL_NULL_MASK != 0 {
-            return (offset, UNIV_SQL_NULL);
-        }
-        let next_offset = next_offset & !REC_2BYTE_FLAGS_MASK;
-        (offset, next_offset - offset)
-    }
-
-    pub fn rec_get_nth_field(&self, n_field: usize) -> (usize, usize) {
-        self.rec_get_nth_field_offs(n_field)
-    }
-
-    /// The bytes of field `n_field`, or `None` for an SQL NULL or an
-    /// out-of-range field.
-    pub fn rec_get_nth_field_bytes(&self, n_field: usize) -> Option<&[u8]> {
-        if n_field >= self.rec_get_n_fields() {
-            return None;
-        }
-        let (offset, length) = self.rec_get_nth_field_offs(n_field);
-        if length == UNIV_SQL_NULL {
-            return None;
-        }
-        let start = self.origin + offset;
-        self.buf.as_ref().get(start..start + length)
-    }
-
-    pub fn rec_get_data_size(&self) -> usize {
-        self.rec_get_field_start_offs(self.rec_get_n_fields())
-    }
-
-    /// Field `n_field` as text (lossy UTF-8), `SqlNullData` for an SQL
-    /// NULL, or `None` if the field is out of range.
-    pub fn rec_get_data(&self, n_field: usize) -> Option<RecordFieldData> {
-        if n_field >= self.rec_get_n_fields() {
-            return None;
-        }
-        let (offset, length) = self.rec_get_nth_field_offs(n_field);
-        debug!(
-            "rec_get_data: origin={} offset={}, length={}",
-            self.origin, offset, length
-        );
-
-        if length == UNIV_SQL_NULL {
-            return Some(RecordFieldData::SqlNullData());
-        }
-
-        let start = self.origin + offset;
-        let bytes = self.buf.as_ref().get(start..start + length)?;
-        Some(RecordFieldData::Data(
-            String::from_utf8_lossy(bytes).into_owned(),
-        ))
-    }
-
-    pub fn rec_get_extra_size(&self) -> usize {
-        let data_size = self.rec_get_data_size();
-        let n_fields = self.rec_get_n_fields();
-        rec_get_converted_extra_size(data_size, n_fields, 0)
-    }
-
-    /// Total size of the record: header, field-end array and data.
-    pub fn rec_offs_size(&self) -> usize {
-        self.rec_get_extra_size_at() + self.rec_get_data_size()
-    }
-
-    pub fn rec_get_1byte_offs_flag(&self) -> bool {
-        self.rec_get_bit_field_1(REC_SHORT, REC_SHORT_MASK, REC_SHORT_SHIFT)
-            == 1
-    }
-
-    pub fn rec_nth_external(&self, n_field: usize) -> bool {
-        ut_ad!(n_field < self.rec_get_n_fields());
-
-        if self.rec_get_1byte_offs_flag() {
-            false
-        } else {
-            self.rec_2_get_field_end_info(n_field) & REC_OFFS_EXTERNAL as usize
-                != 0
-        }
-    }
-
-    pub fn rec_copy_prefix_to_dtuple(
-        &self,
-        n_fields: usize,
-        dtuple: &mut DTuple,
-    ) {
-        ut_ad!(self.rec_validate());
-        dtuple.dtuple_set_info_bits(self.rec_get_info_bits());
-        ut_ad!(dtuple.dtuple_type_checked());
-
-        for field_index in 0..n_fields {
-            let dfield = dtuple.dtuple_get_nth_field_mut(field_index);
-            match self.rec_get_nth_field_bytes(field_index) {
-                Some(d) => dfield.dfield_set_data(d.to_vec(), d.len()),
-                None => dfield.dfield_set_null(),
-            }
-        }
-    }
-
-    pub fn rec_get_nth_field_size(&self, n: usize) -> usize {
-        self.rec_get_nth_field_offs(n).1
-    }
-
-    pub fn rec_validate(&self) -> bool {
-        let n_fields = self.rec_get_n_fields();
-        if n_fields == 0 || n_fields >= REC_MAX_N_FIELDS {
-            error!("record has {} fields", n_fields);
-            return false;
-        }
-
-        let mut length_sum: usize = 0;
-        for field_index in 0..n_fields {
-            let size = self.rec_get_nth_field_size(field_index);
-            if !(size < UNIV_PAGE_SIZE || size == UNIV_SQL_NULL) {
-                error!("record field {} length {}", field_index, size);
-                return false;
-            }
-            if size != UNIV_SQL_NULL {
-                length_sum += size;
-            }
-        }
-
-        if length_sum != self.rec_get_data_size() {
-            error!(
-                "record length should be {} but is {}",
-                length_sum,
-                self.rec_get_data_size()
-            );
-            return false;
-        }
-
-        true
-    }
-
-    /// Byte `offset` of field `n_field`.
-    pub fn get_nth_field_byte_at_offset(
-        &self,
-        n_field: usize,
-        offset: usize,
-    ) -> u8 {
-        ut_ad!(self.rec_get_n_fields() > n_field);
-        let (field_offset, _size) = self.rec_get_nth_field_offs(n_field);
-        self.buf.as_ref()[self.origin + field_offset + offset]
-    }
-
-    pub fn rec_get_bit_field_1(
-        &self,
-        offset: usize,
-        mask: usize,
-        shift: usize,
-    ) -> usize {
-        ut_ad!(offset <= REC_N_EXTRA_BYTES);
-        ut_ad!((mask >> shift) << shift == mask);
-        (self.before(offset) as usize & mask) >> shift
-    }
-
-    pub fn rec_get_bit_field_2(
-        &self,
-        offset: usize,
-        mask: usize,
-        shift: usize,
-    ) -> usize {
-        ut_ad!(offset <= REC_N_EXTRA_BYTES);
-        ut_ad!((mask >> shift) << shift == mask);
-        (self.before_u16(offset) as usize & mask) >> shift
-    }
-
-    pub fn rec_get_deleted_flag(&self) -> bool {
-        self.rec_get_bit_field_1(
-            REC_INFO_BITS,
-            REC_INFO_DELETED_FLAG,
-            REC_INFO_BITS_SHIFT,
-        ) != 0
+    /// `rec_offs_make_nth_extern`: marks field `n` as stored externally
+    /// in the offsets (the record itself is changed separately).
+    pub fn make_nth_extern(&mut self, n: usize) {
+        self.ends[n] |= OFFS_EXTERNAL;
+        self.any_ext = true;
     }
 }
 
-/// Raw setters. INTERIM(P4): unlogged; they become `MtrPage` writes.
-impl<B: AsRef<[u8]> + AsMut<[u8]>> Record<B> {
-    fn before_mut(&mut self, n: usize) -> &mut u8 {
-        let o = self.origin;
-        &mut self.buf.as_mut()[o - n]
+/// Reads a byte at `p`, or fails if it lies outside the buffer.
+#[inline]
+fn byte_at(b: &[u8], p: isize) -> Result<u8, DbErr> {
+    if p < 0 {
+        return Err(DbErr::Corruption);
     }
+    b.get(p as usize).copied().ok_or(DbErr::Corruption)
+}
 
-    /// Builds the record from `dtuple` at the origin. Fails with
-    /// `Corruption` if the record does not fit in the buffer.
-    pub(crate) fn rec_convert_dtuple_to_rec(
-        &mut self,
-        _index: &Index,
-        dtuple: &DTuple,
-        n_ext: usize,
-    ) -> Result<(), DbErr> {
-        ut_ad!(dtuple.dtuple_validate());
-        ut_ad!(dtuple.dtuple_type_checked());
+/// `rec_get_offsets`: parses the header of the record at `rec` for at
+/// most `n_limit` fields (`usize::MAX` for all).
+pub fn rec_get_offsets(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+) -> Result<RecOffsets, DbErr> {
+    let offs = if index.comp {
+        rec_init_offsets_comp(b, rec, index, n_limit)?
+    } else {
+        rec_init_offsets_old(b, rec, n_limit)?
+    };
+    if rec < offs.extra || rec + offs.data_size() > b.len() {
+        return Err(DbErr::Corruption);
+    }
+    Ok(offs)
+}
 
-        let n_fields = dtuple.dtuple_get_n_fields();
-        let data_size = dtuple.dtuple_get_data_size();
-        // Same rule as rec_get_converted_extra_size (rem0rec.c:962).
-        let one_byte = n_ext == 0 && data_size <= REC_1BYTE_OFFS_LIMIT;
-        let extra =
-            REC_N_EXTRA_BYTES + n_fields * if one_byte { 1 } else { 2 };
-        if n_fields == 0
-            || n_fields > REC_MAX_N_FIELDS
-            || self.origin < extra
-            || self.origin + data_size > self.buf.as_ref().len()
-        {
+fn rec_init_offsets_old(
+    b: &[u8],
+    rec: usize,
+    n_limit: usize,
+) -> Result<RecOffsets, DbErr> {
+    if rec < REC_N_OLD_EXTRA_BYTES || rec > b.len() {
+        return Err(DbErr::Corruption);
+    }
+    let n_stored = rec_get_n_fields_old(b, rec);
+    if n_stored == 0 || n_stored > REC_MAX_N_FIELDS {
+        return Err(DbErr::Corruption);
+    }
+    let n = n_stored.min(n_limit);
+    let short = rec_get_1byte_offs_flag(b, rec);
+    let mut ends = Vec::with_capacity(n);
+    let mut any_ext = false;
+    let extra;
+    if short {
+        extra = REC_N_OLD_EXTRA_BYTES + n_stored;
+        if rec < extra {
             return Err(DbErr::Corruption);
         }
+        for i in 0..n {
+            let v = b[rec - (REC_N_OLD_EXTRA_BYTES + i + 1)] as usize;
+            let mut e = (v & !REC_1BYTE_SQL_NULL_MASK) as u32;
+            if v & REC_1BYTE_SQL_NULL_MASK != 0 {
+                e |= OFFS_SQL_NULL;
+            }
+            ends.push(e);
+        }
+    } else {
+        extra = REC_N_OLD_EXTRA_BYTES + 2 * n_stored;
+        if rec < extra {
+            return Err(DbErr::Corruption);
+        }
+        for i in 0..n {
+            let p = rec - (REC_N_OLD_EXTRA_BYTES + 2 * i + 2);
+            let v = u16::from_be_bytes([b[p], b[p + 1]]) as usize;
+            let mut e = (v & !(REC_2BYTE_SQL_NULL_MASK
+                | REC_2BYTE_EXTERN_MASK)) as u32;
+            if v & REC_2BYTE_SQL_NULL_MASK != 0 {
+                e |= OFFS_SQL_NULL;
+            }
+            if v & REC_2BYTE_EXTERN_MASK != 0 {
+                e |= OFFS_EXTERNAL;
+                any_ext = true;
+            }
+            ends.push(e);
+        }
+    }
+    // In 1.0.6 the extra size is computed from the *limited* number of
+    // fields (rec_init_offsets uses rec_offs_n_fields(offsets)); keep that.
+    let extra = if short {
+        REC_N_OLD_EXTRA_BYTES + n
+    } else {
+        REC_N_OLD_EXTRA_BYTES + 2 * n
+    };
+    let mut prev = 0u32;
+    for e in &ends {
+        let v = e & OFFS_MASK;
+        if v < prev {
+            return Err(DbErr::Corruption);
+        }
+        prev = v;
+    }
+    Ok(RecOffsets { comp: false, extra, any_ext, ends })
+}
 
-        self.rec_set_n_fields(n_fields);
-        // Old-style records keep no status bits: only the info bits are
-        // stored (rem0rec.c:955).
-        self.rec_set_info_bits(
-            dtuple.dtuple_get_info_bits() & REC_INFO_BITS_MASK,
-        );
-        self.rec_set_1byte_offs_flag(one_byte);
-
-        let origin = self.origin;
-        let mut end_offset = 0;
-        for i in 0..n_fields {
-            let field = dtuple.dtuple_get_nth_field(i);
-            let start = origin + end_offset;
-            let ored_offset = if field.dfield_is_null() {
-                let length = field.dfield_get_type().dtype_get_sql_null_size();
-                let dst = self
-                    .buf
-                    .as_mut()
-                    .get_mut(start..start + length)
-                    .ok_or(DbErr::Corruption)?;
-                dst.fill(0);
-                end_offset += length;
-                end_offset
-                    | if one_byte {
-                        REC_1BYTE_SQL_NULL_MASK
-                    } else {
-                        REC_2BYTE_SQL_NULL_MASK
+fn rec_init_offsets_comp(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+) -> Result<RecOffsets, DbErr> {
+    if rec < REC_N_NEW_EXTRA_BYTES || rec > b.len() {
+        return Err(DbErr::Corruption);
+    }
+    let status = rec_get_status(b, rec);
+    let (n_all, node_ptr_field) = match status {
+        REC_STATUS_INFIMUM | REC_STATUS_SUPREMUM => {
+            return Ok(RecOffsets {
+                comp: true,
+                extra: REC_N_NEW_EXTRA_BYTES,
+                any_ext: false,
+                ends: vec![8],
+            });
+        }
+        REC_STATUS_NODE_PTR => {
+            let n = index.n_unique_in_tree();
+            (n + 1, Some(n))
+        }
+        REC_STATUS_ORDINARY => (index.n_fields(), None),
+        _ => return Err(DbErr::Corruption),
+    };
+    let n = n_all.min(n_limit);
+    let mut nulls = rec as isize - (REC_N_NEW_EXTRA_BYTES as isize + 1);
+    let mut lens = nulls - index.n_nullable.div_ceil(8) as isize;
+    let mut offs: u32 = 0;
+    let mut null_mask: u32 = 1;
+    let mut any_ext = false;
+    let mut ends = Vec::with_capacity(n);
+    for i in 0..n {
+        if Some(i) == node_ptr_field {
+            offs += REC_NODE_PTR_SIZE as u32;
+            ends.push(offs);
+            continue;
+        }
+        let field = index.fields.get(i).ok_or(DbErr::Corruption)?;
+        if field.nullable() {
+            if null_mask & 0xFF == 0 {
+                nulls -= 1;
+                null_mask = 1;
+            }
+            let is_null = byte_at(b, nulls)? as u32 & null_mask != 0;
+            null_mask <<= 1;
+            if is_null {
+                ends.push(offs | OFFS_SQL_NULL);
+                continue;
+            }
+        }
+        if field.fixed_len == 0 {
+            let mut len = byte_at(b, lens)? as u32;
+            lens -= 1;
+            if field.is_big() && len & 0x80 != 0 {
+                len = (len << 8) | byte_at(b, lens)? as u32;
+                lens -= 1;
+                offs += len & 0x3FFF;
+                if len & 0x4000 != 0 {
+                    if node_ptr_field.is_some() {
+                        // Node pointers never contain external fields.
+                        return Err(DbErr::Corruption);
                     }
-            } else {
-                let length = field.dfield_get_len();
-                let src = field.dfield_get_data();
-                let dst = self
-                    .buf
-                    .as_mut()
-                    .get_mut(start..start + length)
-                    .ok_or(DbErr::Corruption)?;
-                dst.copy_from_slice(
-                    src.get(..length).ok_or(DbErr::Corruption)?,
-                );
-                end_offset += length;
-                if !one_byte && field.dfield_is_ext() {
-                    end_offset | REC_OFFS_EXTERNAL as usize
+                    any_ext = true;
+                    ends.push(offs | OFFS_EXTERNAL);
                 } else {
-                    end_offset
+                    ends.push(offs);
                 }
-            };
-
-            if one_byte {
-                self.rec_1_set_field_end_info(i, ored_offset);
-                ut_ad!(self.rec_1_get_field_end_info(i) == ored_offset)
-            } else {
-                self.rec_2_set_field_end_info(i, ored_offset);
-                ut_ad!(self.rec_2_get_field_end_info(i) == ored_offset)
+                continue;
             }
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn rec_set_n_fields(&mut self, n_fields: usize) {
-        self.rec_set_bit_field_2(
-            n_fields,
-            REC_N_FIELDS,
-            REC_N_FIELDS_MASK,
-            REC_N_FIELDS_SHIFT,
-        );
-    }
-
-    pub(crate) fn rec_set_info_bits(&mut self, info_bits: usize) {
-        self.rec_set_bit_field_1(
-            info_bits,
-            REC_INFO_BITS,
-            REC_INFO_BITS_MASK,
-            REC_INFO_BITS_SHIFT,
-        )
-    }
-
-    pub(crate) fn rec_set_n_owned(&mut self, n_owned: usize) {
-        self.rec_set_bit_field_1(
-            n_owned,
-            REC_N_OWNED,
-            REC_N_OWNED_MASK,
-            REC_N_OWNED_SHIFT,
-        );
-    }
-
-    pub(crate) fn rec_set_heap_no(&mut self, heap_no: usize) {
-        self.rec_set_bit_field_2(
-            heap_no,
-            REC_HEAP_NO,
-            REC_HEAP_NO_MASK,
-            REC_HEAP_NO_SHIFT,
-        );
-    }
-
-    pub(crate) fn rec_set_next_offs(&mut self, next: usize) {
-        ut_ad!(next < UNIV_PAGE_SIZE);
-        self.rec_set_bit_field_2(
-            next,
-            REC_NEXT,
-            REC_NEXT_MASK,
-            REC_NEXT_SHIFT,
-        );
-    }
-
-    pub(crate) fn rec_2_set_field_end_info(
-        &mut self,
-        field_no: usize,
-        field_end: usize,
-    ) {
-        let p = self.origin - (REC_N_EXTRA_BYTES + field_no * 2 + 2);
-        let bytes = field_end_2_encode(field_end as u16);
-        self.buf.as_mut()[p..p + 2].copy_from_slice(&bytes);
-    }
-
-    pub(crate) fn rec_1_set_field_end_info(
-        &mut self,
-        field_no: usize,
-        field_end: usize,
-    ) {
-        *self.before_mut(REC_N_EXTRA_BYTES + field_no + 1) = field_end as u8;
-    }
-
-    pub(crate) fn rec_set_1byte_offs_flag(&mut self, flag: bool) {
-        self.rec_set_bit_field_1(
-            usize::from(flag),
-            REC_SHORT,
-            REC_SHORT_MASK,
-            REC_SHORT_SHIFT,
-        );
-    }
-
-    pub(crate) fn rec_set_bit_field_1(
-        &mut self,
-        val: usize,
-        offset: usize,
-        mask: usize,
-        shift: usize,
-    ) {
-        ut_ad!(offset <= REC_N_EXTRA_BYTES);
-        ut_ad!((mask >> shift) << shift == mask);
-        let b = self.before_mut(offset);
-        *b = (*b & !(mask as u8)) | (val << shift) as u8;
-    }
-
-    pub(crate) fn rec_set_bit_field_2(
-        &mut self,
-        val: usize,
-        offset: usize,
-        mask: usize,
-        shift: usize,
-    ) {
-        ut_ad!(offset <= REC_N_EXTRA_BYTES);
-        ut_ad!((mask >> shift) << shift == mask);
-        ut_ad!((val << shift) & mask == (val << shift));
-        let old = self.before_u16(offset);
-        let new = (old & !(mask as u16)) | (val << shift) as u16;
-        let o = self.origin - offset;
-        self.buf.as_mut()[o..o + 2].copy_from_slice(&new.to_be_bytes());
-    }
-
-    pub(crate) fn rec_set_deleted_flag(&mut self, deleted: bool) {
-        let val = self.rec_get_info_bits();
-        if deleted {
-            self.rec_set_info_bits(val | REC_INFO_DELETED_FLAG);
+            offs += len;
         } else {
-            self.rec_set_info_bits(val & !REC_INFO_DELETED_FLAG);
+            offs += field.fixed_len as u32;
         }
+        ends.push(offs);
     }
+    let extra = (rec as isize - (lens + 1)) as usize;
+    Ok(RecOffsets { comp: true, extra, any_ext, ends })
+}
 
-    /// Copies `src` (a record's [`Record::rec_bytes`], with `extra` header
-    /// bytes) so that its origin lands at this record's origin.
-    pub(crate) fn rec_copy_from(
-        &mut self,
-        src: &[u8],
-        extra: usize,
-    ) -> Result<(), DbErr> {
-        let start = self.origin.checked_sub(extra).ok_or(DbErr::Corruption)?;
-        let dst = self
-            .buf
-            .as_mut()
-            .get_mut(start..start + src.len())
-            .ok_or(DbErr::Corruption)?;
-        dst.copy_from_slice(src);
-        Ok(())
+/// `rec_get_nth_field`: the bytes of field `n`, or `None` for SQL NULL.
+/// `offsets` must come from [`rec_get_offsets`] on the same record.
+#[inline]
+pub fn rec_get_nth_field<'a>(
+    b: &'a [u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    n: usize,
+) -> Option<&'a [u8]> {
+    let (start, len) = offsets.nth(n);
+    len.map(|l| &b[rec + start..rec + start + l])
+}
+
+/// `rec_get_start`: the offset of the first header byte.
+pub fn rec_get_start(rec: usize, offsets: &RecOffsets) -> usize {
+    rec - offsets.extra_size()
+}
+
+/// `rec_get_end`: the offset just past the data.
+pub fn rec_get_end(rec: usize, offsets: &RecOffsets) -> usize {
+    rec + offsets.data_size()
+}
+
+/// `rec_copy`: copies the record (header and data) to `dst` so that it
+/// starts at `dst_start`. Returns the origin of the copy.
+pub fn rec_copy(
+    dst: &mut [u8],
+    dst_start: usize,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> Result<usize, DbErr> {
+    let size = offsets.size();
+    let start = rec_get_start(rec, offsets);
+    let d =
+        dst.get_mut(dst_start..dst_start + size).ok_or(DbErr::Corruption)?;
+    d.copy_from_slice(src.get(start..start + size).ok_or(DbErr::Corruption)?);
+    Ok(dst_start + offsets.extra_size())
+}
+
+/// `rec_copy` within one buffer: copies the record at `rec` to
+/// `dst_start`. The areas may overlap.
+pub fn rec_copy_within(
+    b: &mut [u8],
+    dst_start: usize,
+    rec: usize,
+    offsets: &RecOffsets,
+) -> Result<usize, DbErr> {
+    let size = offsets.size();
+    let start = rec_get_start(rec, offsets);
+    if start + size > b.len() || dst_start + size > b.len() {
+        return Err(DbErr::Corruption);
     }
+    b.copy_within(start..start + size, dst_start);
+    Ok(dst_start + offsets.extra_size())
 }
 
-/// Encodes a 2-byte field-end entry: big-endian, like every 1.0.6
-/// multi-byte field (`rec_2_set_field_end_info` uses `mach_write_to_2`;
-/// ON_DISK.md section 5).
-fn field_end_2_encode(v: u16) -> [u8; 2] {
-    v.to_be_bytes()
+/// The record as an owned buffer: `(bytes, origin)`.
+pub fn rec_to_owned(
+    b: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+) -> (Vec<u8>, usize) {
+    let start = rec_get_start(rec, offsets);
+    (b[start..rec + offsets.data_size()].to_vec(), offsets.extra_size())
 }
 
-/// Decodes a 2-byte field-end entry; see [`field_end_2_encode`].
-fn field_end_2_decode(b: [u8; 2]) -> u16 {
-    u16::from_be_bytes(b)
+// ---------------------------------------------------------------------------
+// Building records from tuples.
+
+/// `dtype_get_sql_null_size` for a field of a REDUNDANT record.
+fn sql_null_size(f: &DField) -> usize {
+    let t = &f.dtype;
+    dtype_get_fixed_size_low(
+        t.m_type,
+        t.pr_type as u32,
+        t.len as usize,
+        t.mb_min_len,
+        t.mb_max_len,
+        false,
+    )
 }
 
-/// The header size (fixed header plus field-end array) a record of
-/// `n_fields` fields and `data_size` bytes of data is written with.
+/// `dtuple_get_data_size(tuple, 0)`: the data size of `fields` in a
+/// REDUNDANT record.
+pub fn dtuple_get_data_size_old(fields: &[DField]) -> usize {
+    fields
+        .iter()
+        .map(|f| if f.dfield_is_null() { sql_null_size(f) } else { f.len })
+        .sum()
+}
+
+/// `rec_get_converted_extra_size` (REDUNDANT).
 pub fn rec_get_converted_extra_size(
     data_size: usize,
     n_fields: usize,
     n_ext: usize,
 ) -> usize {
     if n_ext == 0 && data_size <= REC_1BYTE_OFFS_LIMIT {
-        return REC_N_EXTRA_BYTES + n_fields;
+        REC_N_OLD_EXTRA_BYTES + n_fields
+    } else {
+        REC_N_OLD_EXTRA_BYTES + 2 * n_fields
     }
-    REC_N_EXTRA_BYTES + n_fields * 2
+}
+
+/// `rec_get_converted_size_comp_prefix`: `(total size, extra size)` of
+/// the first fields of a COMPACT record.
+pub fn rec_get_converted_size_comp_prefix(
+    index: &IndexDef,
+    fields: &[DField],
+) -> Result<(usize, usize), DbErr> {
+    let mut extra = REC_N_NEW_EXTRA_BYTES + index.n_nullable.div_ceil(8);
+    let mut data = 0;
+    for (i, f) in fields.iter().enumerate() {
+        let field = index.fields.get(i).ok_or(DbErr::Corruption)?;
+        if f.dfield_is_null() {
+            continue;
+        }
+        let len = f.len;
+        if field.fixed_len != 0 {
+            // dict_index_add_col guarantees len == fixed_len.
+        } else if f.dfield_is_ext() {
+            extra += 2;
+        } else if len < 128
+            || (field.col_len < 256 && field.mtype as usize != DATA_BLOB)
+        {
+            extra += 1;
+        } else {
+            extra += 2;
+        }
+        data += len;
+    }
+    Ok((extra + data, extra))
+}
+
+/// `rec_get_converted_size_comp`: `(total size, extra size)`.
+pub fn rec_get_converted_size_comp(
+    index: &IndexDef,
+    status: u8,
+    fields: &[DField],
+) -> Result<(usize, usize), DbErr> {
+    match status {
+        REC_STATUS_ORDINARY => {
+            rec_get_converted_size_comp_prefix(index, fields)
+        }
+        REC_STATUS_NODE_PTR => {
+            let n = fields.len().checked_sub(1).ok_or(DbErr::Corruption)?;
+            let (s, e) =
+                rec_get_converted_size_comp_prefix(index, &fields[..n])?;
+            Ok((s + REC_NODE_PTR_SIZE, e))
+        }
+        REC_STATUS_INFIMUM | REC_STATUS_SUPREMUM => {
+            Ok((REC_N_NEW_EXTRA_BYTES + 8, REC_N_NEW_EXTRA_BYTES))
+        }
+        _ => Err(DbErr::Corruption),
+    }
+}
+
+fn tuple_fields(dtuple: &DTuple) -> &[DField] {
+    &dtuple.fields[..dtuple.n_fields]
+}
+
+/// `rec_get_converted_size`: the size of the record `dtuple` converts to.
+pub fn rec_get_converted_size(
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+) -> Result<usize, DbErr> {
+    let fields = tuple_fields(dtuple);
+    if index.comp {
+        let status = dtuple.info_bits as u8 & REC_NEW_STATUS_MASK;
+        return Ok(rec_get_converted_size_comp(index, status, fields)?.0);
+    }
+    let data = dtuple_get_data_size_old(fields);
+    Ok(data + rec_get_converted_extra_size(data, fields.len(), n_ext))
+}
+
+/// `rec_convert_dtuple_to_rec`: writes the record for `dtuple` into
+/// `buf` starting at `start` and returns its origin. `buf[start..]` must
+/// have room for [`rec_get_converted_size`] bytes.
+pub fn rec_convert_dtuple_to_rec(
+    buf: &mut [u8],
+    start: usize,
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+) -> Result<usize, DbErr> {
+    let fields = tuple_fields(dtuple);
+    if fields.is_empty() || fields.len() > REC_MAX_N_FIELDS {
+        return Err(DbErr::Corruption);
+    }
+    let size = rec_get_converted_size(index, dtuple, n_ext)?;
+    if start + size > buf.len() {
+        return Err(DbErr::Corruption);
+    }
+    if index.comp {
+        let status = dtuple.info_bits as u8 & REC_NEW_STATUS_MASK;
+        let (_, extra) = rec_get_converted_size_comp(index, status, fields)?;
+        let rec = start + extra;
+        rec_convert_dtuple_to_rec_comp(
+            buf,
+            rec,
+            REC_N_NEW_EXTRA_BYTES,
+            index,
+            status,
+            fields,
+        )?;
+        rec_set_info_and_status_bits(buf, rec, dtuple.info_bits as u8);
+        Ok(rec)
+    } else {
+        Ok(rec_convert_dtuple_to_rec_old(buf, start, dtuple, n_ext))
+    }
+}
+
+fn rec_convert_dtuple_to_rec_old(
+    buf: &mut [u8],
+    start: usize,
+    dtuple: &DTuple,
+    n_ext: usize,
+) -> usize {
+    let fields = tuple_fields(dtuple);
+    let n_fields = fields.len();
+    let data_size = dtuple_get_data_size_old(fields);
+    let rec = start + rec_get_converted_extra_size(data_size, n_fields, n_ext);
+    // The fixed header bytes that are bit fields start from zero.
+    buf[rec - REC_N_OLD_EXTRA_BYTES..rec].fill(0);
+    rec_set_n_fields_old(buf, rec, n_fields);
+    rec_set_info_bits(
+        buf,
+        rec,
+        false,
+        dtuple.info_bits as u8 & REC_INFO_BITS_MASK,
+    );
+    let short = n_ext == 0 && data_size <= REC_1BYTE_OFFS_LIMIT;
+    rec_set_1byte_offs_flag(buf, rec, short);
+    let mut end = 0usize;
+    for (i, f) in fields.iter().enumerate() {
+        let ored = if f.dfield_is_null() {
+            let len = sql_null_size(f);
+            buf[rec + end..rec + end + len].fill(0);
+            end += len;
+            end | if short {
+                REC_1BYTE_SQL_NULL_MASK
+            } else {
+                REC_2BYTE_SQL_NULL_MASK
+            }
+        } else {
+            let len = f.len;
+            buf[rec + end..rec + end + len].copy_from_slice(&f.data[..len]);
+            end += len;
+            if !short && f.dfield_is_ext() {
+                end | REC_2BYTE_EXTERN_MASK
+            } else {
+                end
+            }
+        };
+        if short {
+            buf[rec - (REC_N_OLD_EXTRA_BYTES + i + 1)] = ored as u8;
+        } else {
+            let p = rec - (REC_N_OLD_EXTRA_BYTES + 2 * i + 2);
+            buf[p..p + 2].copy_from_slice(&(ored as u16).to_be_bytes());
+        }
+    }
+    rec
+}
+
+/// `rec_convert_dtuple_to_rec_comp`: writes the null bitmap, the lengths
+/// and the data of a COMPACT record whose origin is `rec`; `extra` is the
+/// size of the fixed header (`REC_N_NEW_EXTRA_BYTES`, or 0 for the
+/// header-less copies used by `row0merge`).
+pub fn rec_convert_dtuple_to_rec_comp(
+    buf: &mut [u8],
+    rec: usize,
+    extra: usize,
+    index: &IndexDef,
+    status: u8,
+    fields: &[DField],
+) -> Result<(), DbErr> {
+    let node_ptr_field = match status {
+        REC_STATUS_ORDINARY | REC_STATUS_INFIMUM | REC_STATUS_SUPREMUM => None,
+        REC_STATUS_NODE_PTR => Some(fields.len() - 1),
+        _ => return Err(DbErr::Corruption),
+    };
+    // As in 1.0.6, `nulls` and `lens` point one byte below the area they
+    // fill downwards; they may point below the buffer (wrapping) when
+    // the record has no nullable or variable-length fields.
+    let mut nulls = rec.wrapping_sub(extra + 1);
+    let n_null_bytes = index.n_nullable.div_ceil(8);
+    let mut lens = nulls.wrapping_sub(n_null_bytes);
+    if n_null_bytes > 0 {
+        buf[rec - extra - n_null_bytes..rec - extra].fill(0);
+    }
+    let mut end = rec;
+    let mut null_mask: u32 = 1;
+    for (i, f) in fields.iter().enumerate() {
+        let len = f.len;
+        if Some(i) == node_ptr_field {
+            buf[end..end + 4].copy_from_slice(&f.data[..4]);
+            break;
+        }
+        if f.dtype.pr_type & crate::data::data0types::DATA_NOT_NULL == 0 {
+            if null_mask & 0xFF == 0 {
+                nulls = nulls.wrapping_sub(1);
+                null_mask = 1;
+            }
+            if f.dfield_is_null() {
+                buf[nulls] |= null_mask as u8;
+                null_mask <<= 1;
+                continue;
+            }
+            null_mask <<= 1;
+        }
+        if f.dfield_is_null() {
+            return Err(DbErr::Corruption);
+        }
+        let fixed_len = index.fields.get(i).map_or(0, |fd| fd.fixed_len);
+        if fixed_len != 0 {
+            // len == fixed_len
+        } else if f.dfield_is_ext() {
+            if len > REC_MAX_INDEX_COL_LEN + BTR_EXTERN_FIELD_REF_SIZE {
+                return Err(DbErr::Corruption);
+            }
+            buf[lens] = ((len >> 8) as u8) | 0xC0;
+            lens = lens.wrapping_sub(1);
+            buf[lens] = len as u8;
+            lens = lens.wrapping_sub(1);
+        } else if len < 128
+            || (f.dtype.len < 256 && f.dtype.m_type as usize != DATA_BLOB)
+        {
+            buf[lens] = len as u8;
+            lens = lens.wrapping_sub(1);
+        } else {
+            buf[lens] = ((len >> 8) as u8) | 0x80;
+            lens = lens.wrapping_sub(1);
+            buf[lens] = len as u8;
+            lens = lens.wrapping_sub(1);
+        }
+        buf[end..end + len].copy_from_slice(&f.data[..len]);
+        end += len;
+    }
+    Ok(())
+}
+
+/// Builds the record for `dtuple` in a new buffer: `(bytes, origin)`.
+pub fn rec_convert_dtuple_to_owned(
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+) -> Result<(Vec<u8>, usize), DbErr> {
+    let size = rec_get_converted_size(index, dtuple, n_ext)?;
+    let mut buf = vec![0u8; size];
+    let rec = rec_convert_dtuple_to_rec(&mut buf, 0, index, dtuple, n_ext)?;
+    Ok((buf, rec))
+}
+
+// ---------------------------------------------------------------------------
+// Copying prefixes.
+
+/// `rec_copy_prefix_to_dtuple`: a tuple of the first `n_fields` fields of
+/// the record, typed with the index field types (`dict_index_copy_types`)
+/// and with the record's info bits.
+pub fn rec_copy_prefix_to_dtuple(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_fields: usize,
+) -> Result<DTuple, DbErr> {
+    let offsets = rec_get_offsets(b, rec, index, n_fields)?;
+    if offsets.n_fields() < n_fields {
+        return Err(DbErr::Corruption);
+    }
+    let mut tuple = DTuple::new(n_fields);
+    tuple.info_bits = rec_get_info_bits(b, rec, index.comp) as usize;
+    for i in 0..n_fields {
+        let f = &mut tuple.fields[i];
+        if let Some(fd) = index.fields.get(i) {
+            f.dtype = fd.dtype();
+        }
+        match rec_get_nth_field(b, rec, &offsets, i) {
+            Some(data) => {
+                f.data = data.to_vec();
+                f.len = data.len();
+            }
+            None => {
+                f.data = Vec::new();
+                f.len = UNIV_SQL_NULL;
+            }
+        }
+    }
+    Ok(tuple)
+}
+
+/// `rec_copy_prefix_to_buf`: copies the header and the first `n_fields`
+/// fields of a user record (or node pointer, without the child page
+/// number) to a new buffer. Returns `(bytes, origin)`; for REDUNDANT
+/// records the copy's field count is set to `n_fields`.
+pub fn rec_copy_prefix_to_buf(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_fields: usize,
+) -> Result<(Vec<u8>, usize), DbErr> {
+    if !index.comp {
+        let offsets = rec_get_offsets(b, rec, index, usize::MAX)?;
+        if n_fields == 0 || n_fields > offsets.n_fields() {
+            return Err(DbErr::Corruption);
+        }
+        let area_start = if rec_get_1byte_offs_flag(b, rec) {
+            REC_N_OLD_EXTRA_BYTES + n_fields
+        } else {
+            REC_N_OLD_EXTRA_BYTES + 2 * n_fields
+        };
+        let area_end =
+            offsets.nth(n_fields - 1).0 + offsets.nth_size(n_fields - 1);
+        let mut buf = b
+            .get(rec - area_start..rec + area_end)
+            .ok_or(DbErr::Corruption)?
+            .to_vec();
+        rec_set_n_fields_old(&mut buf, area_start, n_fields);
+        return Ok((buf, area_start));
+    }
+    match rec_get_status(b, rec) {
+        REC_STATUS_ORDINARY => {
+            if n_fields > index.n_fields() {
+                return Err(DbErr::Corruption);
+            }
+        }
+        REC_STATUS_NODE_PTR => {
+            if n_fields > index.n_unique_in_tree() {
+                return Err(DbErr::Corruption);
+            }
+        }
+        _ => return Err(DbErr::Corruption),
+    }
+    let mut nulls = rec as isize - (REC_N_NEW_EXTRA_BYTES as isize + 1);
+    let mut lens = nulls - index.n_nullable.div_ceil(8) as isize;
+    let mut prefix_len = 0usize;
+    let mut null_mask: u32 = 1;
+    for i in 0..n_fields {
+        let field = &index.fields[i];
+        if field.nullable() {
+            if null_mask & 0xFF == 0 {
+                nulls -= 1;
+                null_mask = 1;
+            }
+            let is_null = byte_at(b, nulls)? as u32 & null_mask != 0;
+            null_mask <<= 1;
+            if is_null {
+                continue;
+            }
+        }
+        if field.fixed_len != 0 {
+            prefix_len += field.fixed_len as usize;
+        } else {
+            let mut len = byte_at(b, lens)? as usize;
+            lens -= 1;
+            if field.is_big() && len & 0x80 != 0 {
+                len = ((len & 0x3F) << 8) | byte_at(b, lens)? as usize;
+                lens -= 1;
+            }
+            prefix_len += len;
+        }
+    }
+    let header = (rec as isize - (lens + 1)) as usize;
+    let start = (lens + 1) as usize;
+    let buf =
+        b.get(start..rec + prefix_len).ok_or(DbErr::Corruption)?.to_vec();
+    Ok((buf, header))
+}
+
+// ---------------------------------------------------------------------------
+// In-place updates.
+
+/// `rec_set_nth_field`: overwrites field `n` with `data` of the same
+/// stored length (`None` = SQL NULL, only for REDUNDANT records, where
+/// the space is kept and zero-filled).
+pub fn rec_set_nth_field(
+    b: &mut [u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    n: usize,
+    data: Option<&[u8]>,
+) -> Result<(), DbErr> {
+    let (start, len) = offsets.nth(n);
+    match data {
+        None => {
+            if len.is_some() {
+                if offsets.comp() {
+                    return Err(DbErr::Corruption);
+                }
+                let size = offsets.nth_size(n);
+                b[rec + start..rec + start + size].fill(0);
+                rec_set_nth_field_null_bit_old(b, rec, n, true);
+            }
+        }
+        Some(d) => {
+            if len.is_none() {
+                if offsets.comp() {
+                    return Err(DbErr::Corruption);
+                }
+                rec_set_nth_field_null_bit_old(b, rec, n, false);
+            }
+            if d.len() != offsets.nth_size(n) {
+                return Err(DbErr::Corruption);
+            }
+            b[rec + start..rec + start + d.len()].copy_from_slice(d);
+        }
+    }
+    Ok(())
+}
+
+/// `rec_set_nth_field_null_bit` (REDUNDANT).
+fn rec_set_nth_field_null_bit_old(
+    b: &mut [u8],
+    rec: usize,
+    n: usize,
+    on: bool,
+) {
+    if rec_get_1byte_offs_flag(b, rec) {
+        let p = rec - (REC_N_OLD_EXTRA_BYTES + n + 1);
+        if on {
+            b[p] |= REC_1BYTE_SQL_NULL_MASK as u8;
+        } else {
+            b[p] &= !(REC_1BYTE_SQL_NULL_MASK as u8);
+        }
+    } else {
+        let p = rec - (REC_N_OLD_EXTRA_BYTES + 2 * n + 2);
+        if on {
+            b[p] |= (REC_2BYTE_SQL_NULL_MASK >> 8) as u8;
+        } else {
+            b[p] &= !((REC_2BYTE_SQL_NULL_MASK >> 8) as u8);
+        }
+    }
+}
+
+/// Sets or clears the "stored externally" flag of field `n` in the
+/// record header (`rec_set_nth_field_extern_bit` of the InnoDB plugin;
+/// 1.0.6 does this inside `btr_cur_mark_extern_inherited_fields` and
+/// `rec_offs_make_nth_extern`). REDUNDANT records need 2-byte offsets.
+pub fn rec_set_nth_field_extern_bit(
+    b: &mut [u8],
+    rec: usize,
+    index: &IndexDef,
+    offsets: &mut RecOffsets,
+    n: usize,
+) -> Result<(), DbErr> {
+    if !offsets.comp() {
+        if rec_get_1byte_offs_flag(b, rec) {
+            return Err(DbErr::Corruption);
+        }
+        let p = rec - (REC_N_OLD_EXTRA_BYTES + 2 * n + 2);
+        b[p] |= (REC_2BYTE_EXTERN_MASK >> 8) as u8;
+        offsets.make_nth_extern(n);
+        return Ok(());
+    }
+    // COMPACT: find the length bytes of field n.
+    let mut nulls = rec as isize - (REC_N_NEW_EXTRA_BYTES as isize + 1);
+    let mut lens = nulls - index.n_nullable.div_ceil(8) as isize;
+    let mut null_mask: u32 = 1;
+    for i in 0..=n {
+        let field = &index.fields[i];
+        if field.nullable() {
+            if null_mask & 0xFF == 0 {
+                nulls -= 1;
+                null_mask = 1;
+            }
+            let is_null = byte_at(b, nulls)? as u32 & null_mask != 0;
+            null_mask <<= 1;
+            if is_null {
+                if i == n {
+                    return Err(DbErr::Corruption);
+                }
+                continue;
+            }
+        }
+        if field.fixed_len != 0 {
+            if i == n {
+                return Err(DbErr::Corruption);
+            }
+            continue;
+        }
+        let len = byte_at(b, lens)?;
+        if field.is_big() && len & 0x80 != 0 {
+            if i == n {
+                b[lens as usize] |= 0x40;
+                offsets.make_nth_extern(n);
+                return Ok(());
+            }
+            lens -= 2;
+        } else {
+            if i == n {
+                // A 1-byte length cannot carry the flag.
+                return Err(DbErr::Corruption);
+            }
+            lens -= 1;
+        }
+    }
+    Err(DbErr::Corruption)
+}
+
+// ---------------------------------------------------------------------------
+// Validation and printing.
+
+/// `rec_validate`: the field lengths are sane and add up.
+pub fn rec_validate(b: &[u8], rec: usize, offsets: &RecOffsets) -> bool {
+    let n = offsets.n_fields();
+    if n == 0 || n > REC_MAX_N_FIELDS {
+        return false;
+    }
+    if !offsets.comp() {
+        let stored = rec_get_n_fields_old(b, rec);
+        if stored == 0 || stored > REC_MAX_N_FIELDS || n > stored {
+            return false;
+        }
+    }
+    let mut len_sum = 0;
+    for i in 0..n {
+        let size = offsets.nth_size(i);
+        if size >= UNIV_PAGE_SIZE {
+            return false;
+        }
+        len_sum += size;
+    }
+    len_sum == offsets.data_size()
+        && rec + offsets.data_size() <= b.len()
+        && rec >= offsets.extra_size()
+}
+
+/// `rec_print`: a human-readable dump of the record.
+pub fn rec_print(b: &[u8], rec: usize, offsets: &RecOffsets) -> String {
+    let mut s = String::new();
+    let comp = offsets.comp();
+    let _ = write!(
+        s,
+        "PHYSICAL RECORD: n_fields {}; {}; info bits {}",
+        offsets.n_fields(),
+        if comp { "compact format" } else { "redundant format" },
+        rec_get_info_bits(b, rec, comp)
+    );
+    for i in 0..offsets.n_fields() {
+        let _ = write!(s, " {i}:");
+        match rec_get_nth_field(b, rec, offsets, i) {
+            None => s.push_str(" SQL NULL;"),
+            Some(d) => {
+                s.push_str(" len ");
+                let _ = write!(s, "{}; hex ", d.len());
+                for byte in d.iter().take(30) {
+                    let _ = write!(s, "{byte:02x}");
+                }
+                if offsets.nth_extern(i) {
+                    s.push_str(" (external)");
+                }
+                s.push(';');
+            }
+        }
+    }
+    s
 }

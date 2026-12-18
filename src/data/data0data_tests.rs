@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
 
     use crate::{
         data::data0types::DTuple,
@@ -51,7 +50,9 @@ mod tests {
         let dtuples = create_dtuples(1, vec![FieldType::IntNullable(None)]);
         let dtuple = dtuples.first().unwrap();
 
-        assert_eq!(dtuple.dtuple_get_data_size(), 0);
+        // A NULL of a fixed-size type takes its fixed size in the
+        // REDUNDANT format (dtype_get_sql_null_size).
+        assert_eq!(dtuple.dtuple_get_data_size(), 4);
         assert!(dtuple.dtuple_get_nth_field(0).dfield_is_null());
     }
 
@@ -116,7 +117,9 @@ mod tests {
         let dtuples = create_dtuples(1, vec![FieldType::FloatNullable(None)]);
         let dtuple = dtuples.first().unwrap();
 
-        assert_eq!(dtuple.dtuple_get_data_size(), 0);
+        // A NULL of a fixed-size type takes its fixed size in the
+        // REDUNDANT format (dtype_get_sql_null_size).
+        assert_eq!(dtuple.dtuple_get_data_size(), 4);
         assert!(dtuple.dtuple_get_nth_field(0).dfield_is_null());
     }
 
@@ -144,7 +147,9 @@ mod tests {
         let dtuples = create_dtuples(1, vec![FieldType::DoubleNullable(None)]);
         let dtuple = dtuples.first().unwrap();
 
-        assert_eq!(dtuple.dtuple_get_data_size(), 0);
+        // A NULL of a fixed-size type takes its fixed size in the
+        // REDUNDANT format (dtype_get_sql_null_size).
+        assert_eq!(dtuple.dtuple_get_data_size(), 8);
         assert!(dtuple.dtuple_get_nth_field(0).dfield_is_null());
     }
 
@@ -155,14 +160,18 @@ mod tests {
         let owning_page =
             create_records(1, vec![FieldType::Int(Some(i32::MIN))]);
 
-        owning_page.with_page(|p| {
-            for off in p.page_get_user_records()? {
-                assert_eq!(
-                    cmp_dtuple_rec(&smallest, &p.rec(off)?),
-                    Ordering::Less
-                );
-            }
-            Ok(())
-        });
+        for off in owning_page.user_records() {
+            let offsets = owning_page.offsets(off);
+            assert_eq!(
+                cmp_dtuple_rec(
+                    owning_page.index.cmp,
+                    &smallest,
+                    &owning_page.frame,
+                    off,
+                    &offsets,
+                ),
+                -1
+            );
+        }
     }
 }
