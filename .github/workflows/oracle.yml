@@ -52,3 +52,8 @@ jobs:
     # their records through the Rust log writer must give the same blocks.
     - name: Redo log cross-check (C log files vs Rust log format)
       run: cargo test -p harness --features c-oracle --test redo_oracle -- --nocapture
+    # B-tree cross-check: the C library's index pages must pass the Rust
+    # page and tree validators, and the Rust B-tree must build trees of
+    # exactly the same shape for the same inserts.
+    - name: B-tree cross-check (C index pages vs Rust B-tree)
+      run: cargo test -p harness --features c-oracle --test btr_oracle -- --nocapture
