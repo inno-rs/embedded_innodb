@@ -117,6 +117,11 @@ impl LogFiles {
         Ok(Self::from_files(files, LogGroupGeometry::new(n_files, size)))
     }
 
+    /// [`open`](Self::open) with the default (std) I/O backend.
+    pub async fn open_in_dir(dir: &Path, n_files: u64) -> Result<Self, DbErr> {
+        Self::open(&*crate::os::os0io::default_backend(), dir, n_files).await
+    }
+
     /// Log files already open.
     pub fn from_files(
         files: Vec<Arc<dyn IoFile>>,

@@ -177,5 +177,11 @@ The exact body of every type is listed in
   `start_lsn + body length` as the page LSN; the page is then written with the
   end LSN of its last mtr group. After the scan the checkpoint is written again
   with the next checkpoint number, and the next checkpoint reuses that number.
+- `harness/tests/recovery_oracle.rs` (feature `c-oracle`) cross-checks recovery
+  against the C library. The C engine is killed in the middle of a workload,
+  and copies of its files are recovered once by the Rust recovery and once by
+  the C engine. Every page with the same LSN in both copies must be
+  byte-identical, every Rust-recovered page must pass the checksum test, and
+  the C engine must start on the Rust-recovered files and read the same rows.
 
 See [mtr and log](../architecture/mtr-log.md) for what is still missing.

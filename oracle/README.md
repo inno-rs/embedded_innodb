@@ -104,7 +104,10 @@ aborts the process. The wrapper therefore runs **one engine per process**:
 
 - The engine starts lazily on the first `Oracle::acquire()`, in a fresh
   temporary directory, and is shut down (and the directory deleted) from an
-  `atexit` hook. Set `INNODB_ORACLE_KEEP_DIR=1` to keep the files.
+  `atexit` hook. Set `INNODB_ORACLE_KEEP_DIR=1` to keep the files, or
+  `INNODB_ORACLE_DATA_DIR=<dir>` to run the engine in an existing directory
+  (kept at exit; crash-recovery tests start the engine on a crashed
+  process's files this way).
 - `Oracle::acquire()` takes a process-wide mutex, so tests in one test binary
   use the engine one at a time even though `cargo test` runs them in
   parallel.
