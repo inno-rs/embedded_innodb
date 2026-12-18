@@ -741,7 +741,7 @@ pub fn undo_page_mut<IO: FspIo + ?Sized>(
 
 /// The file address of the segment page list base on header page
 /// `hdr_page_no`.
-fn page_list_addr(hdr_page_no: PageNo) -> FilAddr {
+pub(crate) fn page_list_addr(hdr_page_no: PageNo) -> FilAddr {
     FilAddr::new(hdr_page_no, TRX_UNDO_SEG_HDR + TRX_UNDO_PAGE_LIST)
 }
 
@@ -751,7 +751,7 @@ fn page_node_addr(page_no: PageNo) -> FilAddr {
 }
 
 /// The segment's fseg header on header page `hdr_page_no`.
-fn fseg_hdr(hdr_page_no: PageNo) -> FsegHeaderRef {
+pub(crate) fn fseg_hdr(hdr_page_no: PageNo) -> FsegHeaderRef {
     FsegHeaderRef {
         page_no: hdr_page_no,
         off: TRX_UNDO_SEG_HDR + TRX_UNDO_FSEG_HEADER,

@@ -595,6 +595,12 @@ u16 start_offset_of_this_record
 
 Afterwards, `PAGE_FREE` is set to the end of the record.
 
+**History list truncation** (`trx/trx0purge.c:494-597`): purge cuts logs off the oldest
+end of the history only when it meets a log whose trx number is at or past its limit, or
+when it frees a segment (`TO_PURGE` and the last log of its segment). Purged logs on
+cached segments therefore stay in the list (and `rseg_history_len`) until a newer log
+blocks purge, and a restart purges them again. The Rust purge keeps this behavior.
+
 Record types (`include/trx0rec.h:313-330`): `INSERT_REC=11`, `UPD_EXIST_REC=12`, `UPD_DEL_REC=13`, `DEL_MARK_REC=14`, `CMPL_INFO_MULT=16`, `UPD_EXTERN=128`.
 
 ---

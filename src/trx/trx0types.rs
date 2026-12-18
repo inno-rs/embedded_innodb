@@ -1,5 +1,9 @@
 //! Small transaction types (`include/trx0types.h`).
 
+/// The internal error type of the transaction subsystem, re-exported for
+/// implementors of its hook traits.
+pub use crate::innodb::innodb0types::DbErr;
+
 /// Undo record number (`undo_no_t`).
 pub type UndoNo = u64;
 

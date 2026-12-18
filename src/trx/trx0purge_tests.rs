@@ -1,0 +1,444 @@
+//! Tests of purge with a fake row layer.
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use parking_lot::Mutex;
+    use pretty_assertions::assert_eq;
+
+    use crate::{
+        fil::fil0types::FILL_NULL,
+        fsp::{
+            fsp0fsp::fsp_validate, fsp0io::MemSpaces,
+            fsp0sys::create_system_tablespace,
+        },
+        fut::fut0lst::{FilAddr, flst_get_len},
+        innodb::innodb0types::DbErr,
+        lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+        read::{read0read::ReadView, row0vers::trx_undo_get_undo_rec},
+        trx::{
+            trx0purge::{PurgeRec, RowPurge, TrxPurge},
+            trx0rec::{
+                ModifyOp, ModifyRec, NoExtern, RollPtr, TRX_UNDO_DEL_MARK_REC,
+                TRX_UNDO_UPD_EXIST_REC, UPD_NODE_NO_ORD_CHANGE, UndoField,
+                trx_undo_rec_parse,
+            },
+            trx0rseg::{RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY},
+            trx0sys::{TrxSys, shared_io},
+            trx0trx::Trx,
+        },
+    };
+
+    const RSEG_PAGE: u32 = 6;
+
+    fn sys_from(io: MemSpaces) -> TrxSys {
+        TrxSys::open(shared_io(io), LockSys::new()).unwrap().0
+    }
+
+    fn sys() -> TrxSys {
+        let mut io = MemSpaces::new();
+        io.create_space(0, 1280);
+        create_system_tablespace(&mut io, 1280).unwrap();
+        sys_from(io)
+    }
+
+    fn reopen(sys: &TrxSys) -> TrxSys {
+        let mut g = sys.io().lock();
+        let mut img = Vec::new();
+        for p in 0..1280 {
+            img.extend_from_slice(g.page(0, p).unwrap());
+        }
+        drop(g);
+        let mut io = MemSpaces::new();
+        io.load_space(0, &img);
+        sys_from(io)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        /// Update of a non-ordering field: nothing to purge.
+        Plain,
+        /// Update of an ordering field.
+        Ord,
+        /// Delete mark.
+        Del,
+    }
+
+    fn modify(t: &Trx, key: &[u8], kind: Kind, pad: usize) -> RollPtr {
+        let trx_id = [0, 0, 0, 0, 0, 1];
+        let roll = [0x80, 0, 0, 0, 6, 0, 0x56];
+        let val = vec![7u8; pad];
+        let rec = ModifyRec {
+            fields: vec![
+                UndoField::new(key),
+                UndoField::new(&trx_id),
+                UndoField::new(&roll),
+                UndoField::new(&val),
+            ],
+            n_unique: 1,
+            info_bits: 0,
+            trx_id: 1,
+            roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
+            ord_part: vec![true, false, false, true],
+            ord_fields: vec![0, 3],
+        };
+        let upd = [3usize];
+        let (op, cmpl) = match kind {
+            Kind::Plain => (ModifyOp::Update(&upd), UPD_NODE_NO_ORD_CHANGE),
+            Kind::Ord => (ModifyOp::Update(&upd), 0),
+            Kind::Del => (ModifyOp::DelMark, 0),
+        };
+        t.report_modify(42, &rec, op, cmpl, &mut NoExtern).unwrap()
+    }
+
+    /// What purge handed over: (trx_no, undo_no, type, key).
+    type Seen = Vec<(u64, u64, u8, Vec<u8>)>;
+
+    /// Records what purge hands over.
+    #[derive(Clone, Default)]
+    struct FakePurge {
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl RowPurge for FakePurge {
+        async fn purge(
+            &mut self,
+            rec: &PurgeRec,
+            view: &ReadView,
+        ) -> Result<(), DbErr> {
+            assert!(rec.trx_no < view.low_limit_no);
+            assert!(!rec.roll_ptr.is_insert);
+            let p = trx_undo_rec_parse(&rec.rec, 1)?;
+            assert_eq!(p.pars, rec.pars);
+            let key = p.row_ref[0].data.unwrap().to_vec();
+            self.seen.lock().push((
+                rec.trx_no,
+                rec.pars.undo_no,
+                rec.pars.rec_type,
+                key,
+            ));
+            Ok(())
+        }
+    }
+
+    impl FakePurge {
+        fn keys(&self) -> Vec<Vec<u8>> {
+            self.seen.lock().iter().map(|s| s.3.clone()).collect()
+        }
+    }
+
+    fn history_on_disk(sys: &TrxSys) -> (u32, u32) {
+        let mut g = sys.io().lock();
+        let len = flst_get_len(
+            &mut *g,
+            0,
+            FilAddr::new(RSEG_PAGE, TRX_RSEG + TRX_RSEG_HISTORY),
+        )
+        .unwrap();
+        let size = RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap())
+            .unwrap()
+            .history_size();
+        (len, size)
+    }
+
+    fn check_space(sys: &TrxSys) {
+        fsp_validate(&mut *sys.io().lock(), 0).unwrap();
+    }
+
+    fn commit_mods(sys: &TrxSys, mods: &[(&[u8], Kind)]) -> Arc<Trx> {
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        for (k, kind) in mods {
+            modify(&t, k, *kind, 4);
+        }
+        t.commit().unwrap();
+        t
+    }
+
+    #[tokio::test]
+    async fn purges_in_trx_no_order_and_skips_what_needs_nothing() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        let t1 = commit_mods(
+            &sys,
+            &[(b"a1", Kind::Del), (b"a2", Kind::Plain), (b"a3", Kind::Ord)],
+        );
+        // A log without delete marks or ordering changes is skipped whole.
+        let _t2 =
+            commit_mods(&sys, &[(b"b1", Kind::Plain), (b"b2", Kind::Plain)]);
+        let t3 =
+            commit_mods(&sys, &[(b"c1", Kind::Plain), (b"c2", Kind::Del)]);
+        assert_eq!(sys.history_len(), 3);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        // c1 is purged: the first record of a log with delete marks is
+        // always handed over; on the same page, records that need nothing
+        // are skipped after it (a2).
+        assert_eq!(
+            row.keys(),
+            vec![
+                b"a1".to_vec(),
+                b"a3".to_vec(),
+                b"c1".to_vec(),
+                b"c2".to_vec()
+            ]
+        );
+        let seen = row.seen.lock().clone();
+        assert_eq!(seen[0].0, t1.no());
+        assert_eq!((seen[0].1, seen[0].2), (0, TRX_UNDO_DEL_MARK_REC));
+        assert_eq!((seen[1].1, seen[1].2), (2, TRX_UNDO_UPD_EXIST_REC));
+        assert_eq!(seen[3].0, t3.no());
+        assert_eq!(purge.position().0, t3.no() + 1);
+        // As in 1.0.6, logs whose segment is not freed (here all three
+        // share one cached segment) are cut off the history only when
+        // truncation meets a log at or past the limit: a newer one.
+        assert_eq!(sys.history_len(), 3);
+        assert_eq!(history_on_disk(&sys).0, 3);
+        // Purging again does not hand them over twice.
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.seen.lock().len(), 4);
+        // A reader keeps t4 from being purged: purge stops at t4, and the
+        // older logs are cut off.
+        let reader = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        reader.assign_read_view().unwrap();
+        let t4 = commit_mods(&sys, &[(b"d", Kind::Del)]);
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.seen.lock().len(), 4);
+        assert_eq!(sys.history_len(), 1);
+        assert_eq!(history_on_disk(&sys), (1, 0));
+        reader.commit().unwrap();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys().last().unwrap(), &b"d".to_vec());
+        assert_eq!(row.seen.lock().last().unwrap().0, t4.no());
+        assert_eq!(sys.history_len(), 1);
+        check_space(&sys);
+    }
+
+    #[tokio::test]
+    async fn open_read_view_holds_purge_back() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        let _t1 = commit_mods(&sys, &[(b"a", Kind::Del)]);
+        let reader = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let view = reader.assign_read_view().unwrap();
+        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let rp = modify(&t2, b"b", Kind::Del, 4);
+        t2.commit().unwrap();
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        // The reader may still need t2's undo: only t1 is purged.
+        assert_eq!(row.keys(), vec![b"a".to_vec()]);
+        assert_eq!(sys.history_len(), 1);
+        assert!(!view.changes_visible(t2.id()));
+        assert!(trx_undo_get_undo_rec(&sys, rp.to_u64(), t2.id()).is_ok());
+        reader.commit().unwrap();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"a".to_vec(), b"b".to_vec()]);
+        // t2's log stays in the history until a newer one arrives.
+        assert_eq!(sys.history_len(), 1);
+        // The purge view now sees t2: its history may be gone.
+        assert_eq!(
+            trx_undo_get_undo_rec(&sys, rp.to_u64(), t2.id()),
+            Err(DbErr::MissingHistory)
+        );
+        check_space(&sys);
+    }
+
+    #[tokio::test]
+    async fn active_trx_at_purge_start_is_not_purged() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        // Active (and later committed) after the purge view was taken.
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        modify(&t, b"x", Kind::Del, 4);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert!(row.keys().is_empty());
+        t.commit().unwrap();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"x".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn large_logs_are_freed_in_batches() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        let mut sizes = Vec::new();
+        let mut n_recs = 0;
+        for t in 0..4u8 {
+            let trx = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            for i in 0..40u8 {
+                modify(
+                    &trx,
+                    &[t, i],
+                    if i % 2 == 0 { Kind::Del } else { Kind::Ord },
+                    1500,
+                );
+                n_recs += 1;
+            }
+            sizes.push(trx.lock_inner().update_undo.as_ref().unwrap().size);
+            trx.commit().unwrap();
+        }
+        let total: u32 = sizes.iter().sum();
+        assert!(sizes.iter().all(|&s| s > 1));
+        assert_eq!(history_on_disk(&sys), (4, total));
+        let curr = sys.rseg(0).unwrap().lock().curr_size;
+        let mut row = FakePurge::default();
+        // One batch handles a bounded number of pages.
+        let n = purge.run_batch(&mut row).await.unwrap();
+        assert!(n > 0 && n <= 21, "{n}");
+        assert!(row.seen.lock().len() < n_recs);
+        check_space(&sys);
+        purge.run_until_idle(&mut row).await.unwrap();
+        let seen = row.seen.lock().clone();
+        assert_eq!(seen.len(), n_recs);
+        // Strictly increasing (trx_no, undo_no).
+        assert!(seen.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+        assert_eq!(sys.history_len(), 0);
+        assert_eq!(history_on_disk(&sys), (0, 0));
+        // The segments are freed and their slots released.
+        let rseg = sys.rseg(0).unwrap().lock();
+        assert_eq!(rseg.curr_size, curr - total);
+        drop(rseg);
+        let mut g = sys.io().lock();
+        let h =
+            RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap()).unwrap();
+        assert!((0..1024).all(|n| h.undo_slot(n) == FILL_NULL));
+        drop(g);
+        check_space(&sys);
+    }
+
+    #[tokio::test]
+    async fn cached_segment_logs_are_purged_one_by_one() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        // Sequential small transactions reuse one cached update segment:
+        // several logs in one page.
+        let mut nos = Vec::new();
+        for i in 0..5u8 {
+            nos.push(commit_mods(&sys, &[(&[i], Kind::Del)]).no());
+        }
+        assert_eq!(sys.rseg(0).unwrap().lock().update_undo_cached.len(), 1);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(
+            row.seen.lock().iter().map(|s| s.0).collect::<Vec<_>>(),
+            nos
+        );
+        assert_eq!(sys.history_len(), 5);
+        // The cached segment is still usable.
+        commit_mods(&sys, &[(b"z", Kind::Del)]);
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys().last().unwrap(), &b"z".to_vec());
+        assert_eq!(row.seen.lock().len(), 6);
+        assert_eq!(sys.history_len(), 6);
+        assert_eq!(history_on_disk(&sys), (6, 0));
+        check_space(&sys);
+    }
+
+    #[tokio::test]
+    async fn purge_resumes_after_restart() {
+        let sys = sys();
+        let t1 = commit_mods(&sys, &[(b"a", Kind::Del)]);
+        let _t2 = commit_mods(&sys, &[(b"b", Kind::Ord)]);
+        let sys2 = reopen(&sys);
+        assert_eq!(sys2.history_len(), 2);
+        let purge = TrxPurge::new(&sys2);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(row.seen.lock()[0].0, t1.no());
+        // Both logs share a cached segment: they stay in the history and,
+        // as in 1.0.6, a restart purges them again (row purge checks the
+        // roll pointer, so this is harmless).
+        assert_eq!(sys2.history_len(), 2);
+        check_space(&sys2);
+        let sys3 = reopen(&sys2);
+        assert_eq!(sys3.history_len(), 2);
+        let purge = TrxPurge::new(&sys3);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn rolled_back_trx_log_is_purged() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        modify(&t, b"r", Kind::Del, 4);
+        struct NoUndo;
+        impl crate::trx::trx0roll::RowUndo for NoUndo {
+            async fn undo_insert(
+                &mut self,
+                _: &Trx,
+                _: &crate::trx::trx0roll::UndoRecToApply,
+            ) -> Result<(), DbErr> {
+                Ok(())
+            }
+            async fn undo_modify(
+                &mut self,
+                _: &Trx,
+                _: &crate::trx::trx0roll::UndoRecToApply,
+            ) -> Result<(), DbErr> {
+                Ok(())
+            }
+        }
+        t.rollback(&mut NoUndo).await.unwrap();
+        // The empty log is in the history (with del_marks set): purge
+        // finds no record and removes it.
+        assert_eq!(sys.history_len(), 1);
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert!(row.keys().is_empty());
+        assert_eq!(sys.history_len(), 1);
+        commit_mods(&sys, &[(b"s", Kind::Del)]);
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"s".to_vec()]);
+        assert_eq!(sys.history_len(), 2);
+        check_space(&sys);
+    }
+
+    #[tokio::test]
+    async fn row_purge_error_stops_the_batch() {
+        #[derive(Default)]
+        struct Failing;
+        impl RowPurge for Failing {
+            async fn purge(
+                &mut self,
+                _: &PurgeRec,
+                _: &ReadView,
+            ) -> Result<(), DbErr> {
+                Err(DbErr::Error)
+            }
+        }
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        commit_mods(&sys, &[(b"a", Kind::Del)]);
+        assert_eq!(purge.run_batch(&mut Failing).await, Err(DbErr::Error));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_task_purges_and_shuts_down() {
+        let sys = sys();
+        let purge = TrxPurge::new(&sys);
+        let row = FakePurge::default();
+        let task = purge.spawn(row.clone(), Duration::from_secs(3600));
+        for i in 0..10u8 {
+            commit_mods(&sys, &[(&[i], Kind::Del)]);
+        }
+        task.wake();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while row.seen.lock().len() < 10 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "purge did not catch up"
+            );
+            task.wake();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(row.seen.lock().len(), 10);
+        task.shutdown().await.unwrap();
+        check_space(&sys);
+    }
+}
