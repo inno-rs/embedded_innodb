@@ -421,6 +421,60 @@ fn start_engine() -> Mutex<Engine> {
     Mutex::new(Engine { data_dir })
 }
 
+/// Creates a brand-new database (system tablespace `ibdata1` and two
+/// 4 MiB redo logs) in `dir` with the C library, then shuts the engine down
+/// cleanly (`IB_SHUTDOWN_NORMAL`), so every page is flushed to `ibdata1`.
+///
+/// `data_file_path` is the 1.0.6 `data_file_path` setting, for example
+/// `"ibdata1:16M:autoextend"`. The settings other than the paths match
+/// those of the shared engine ([`Oracle::acquire`]).
+///
+/// This uses the process-global C engine, which can be started only once
+/// per process: call it at most once, in a test binary of its own that
+/// never calls [`Oracle::acquire`]. It panics if the shared engine was
+/// already started in this process.
+pub fn create_database_files(dir: &Path, data_file_path: &str) {
+    assert!(
+        ENGINE.get().is_none(),
+        "the shared oracle engine is already running in this process"
+    );
+    static STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    assert!(
+        !STARTED.swap(true, Ordering::SeqCst),
+        "create_database_files may be called once per process"
+    );
+    let mut home = dir.to_str().expect("utf-8 dir").to_owned();
+    if !home.ends_with('/') {
+        home.push('/');
+    }
+    // SAFETY: called once per process (checked above), before any other
+    // ib_* call (the shared engine is not running).
+    unsafe {
+        IbErr::check(sys::ib_init()).expect("ib_init");
+    }
+    cfg_set_text("data_home_dir", &home);
+    cfg_set_text("log_group_home_dir", &home);
+    cfg_set_text("data_file_path", data_file_path);
+    cfg_set_ulint("log_files_in_group", 2);
+    cfg_set_ulint("log_file_size", 4 * 1024 * 1024);
+    cfg_set_ulint("log_buffer_size", 384 * 1024);
+    cfg_set_ulint("buffer_pool_size", 16 * 1024 * 1024);
+    cfg_set_ulint("additional_mem_pool_size", 4 * 1024 * 1024);
+    cfg_set_ulint("file_per_table", sys::IB_TRUE as u64);
+    cfg_set_ulint("doublewrite", sys::IB_TRUE as u64);
+    cfg_set_ulint("checksums", sys::IB_TRUE as u64);
+    cfg_set_ulint("print_verbose_log", sys::IB_FALSE as u64);
+    let fmt = cstr("barracuda");
+    // SAFETY: ib_init succeeded and the configuration is set; no handle is
+    // open when the engine is shut down.
+    unsafe {
+        IbErr::check(sys::ib_startup(fmt.as_ptr())).expect("ib_startup");
+        IbErr::check(sys::ib_shutdown(sys::IB_SHUTDOWN_NORMAL))
+            .expect("ib_shutdown");
+    }
+}
+
 /// `ib_api_version()`: `current << 32 | revision << 16 | age`.
 pub fn api_version() -> u64 {
     // SAFETY: pure function.

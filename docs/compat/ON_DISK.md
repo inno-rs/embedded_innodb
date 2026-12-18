@@ -450,13 +450,13 @@ Redo is not generated for pages 64..191 of space 0 (the doublewrite area) while 
 - Each block is `FSP_EXTENT_SIZE = 64` pages, so the buffer covers pages 64..191 (`trx/trx0sys.c:231-380`).
 - The doublewrite buffer is created at first startup and magic is 0 until then (`trx/trx0sys.c:741`, `srv/srv0start.c:1758-1762`).
 - 1.0.6 has **no MySQL binlog/master info fields** in the trx sys page.
-- **File format tag** at absolute 16368: 8 bytes, written as dulint `{HIGH = 2745987765, LOW = 3645922177 + format_id}` (`include/trx0sys.h:496-502`, `trx/trx0sys.c:891-920`).
+- **File format tag** at absolute 16368: 8 bytes, still 0 in a newly created database (the tag is only written when a table needs a newer format), written as dulint `{HIGH = 2745987765, LOW = 3645922177 + format_id}` (`include/trx0sys.h:496-502`, `trx/trx0sys.c:891-920`).
 
-**Rollback segment header** (page 6, type `TRX_SYS`; header at 38; `include/trx0rseg.h:127-201`; `trx/trx0rseg.c:85-125`):
+**Rollback segment header** (page 6, type `SYS` = 6 like every page `fseg_create` makes; header at 38; `include/trx0rseg.h:127-201`; `trx/trx0rseg.c:85-125`):
 
 | Off | Size | Field |
 |---|---|---|
-| 0 | 4 | `MAX_SIZE` (`ULINT_MAX` truncated to `0xFFFFFFFF`) |
+| 0 | 4 | `MAX_SIZE`: `ULINT_MAX` is `(ulint)-2`, so `0xFFFFFFFE` is stored (verified against a C-created `ibdata1`) |
 | 4 | 4 | `HISTORY_SIZE` |
 | 8 | 16 | `HISTORY` base |
 | 24 | 10 | `FSEG_HEADER` |
@@ -500,6 +500,33 @@ SYS_TABLES row encoding (`dict/dict0crea.c:54-125`):
 **SYS_FOREIGN / SYS_FOREIGN_COLS are created at every startup if missing**, through internal SQL. They get ordinary ids from the dict header (`srv/srv0start.c:1765`, `dict/dict0crea.c:1262-1284`):
 - `SYS_FOREIGN(ID CHAR, FOR_NAME CHAR, REF_NAME CHAR, N_COLS INT)` with ID_IND (unique clustered), FOR_IND and REF_IND;
 - `SYS_FOREIGN_COLS(ID, POS, FOR_COL_NAME, REF_COL_NAME)` with ID_IND (unique clustered).
+
+### System tablespace of a new database
+
+`innobase_start_or_create` with a new `ibdata1:16M:autoextend` (1024 pages). Segment ids are given in order; every segment header page gets type `SYS` (6):
+
+| Pages | Made by | Segment |
+|---|---|---|
+| 0 | `fsp_header_init`: FSP header and XDES of pages 0..16383 | |
+| 1 | ibuf bitmap page (all zero bitmap) | |
+| 2 | first inode page, created by the first `fseg_create` | |
+| 3, 4 | ibuf header (fseg header at 94) and ibuf tree root (index id `0xFFFFFFFF00000000`, free list base at 38+36) | 1 |
+| 5 | `trx_sysf_create`: trx sys header | 2 |
+| 6 | `trx_rseg_header_create`: first rollback segment, slot 0 | 3 |
+| 7 | `dict_hdr_create`: dictionary header | 4 |
+| 8..12 | `btr_create` roots of SYS_TABLES (index id 1), SYS_TABLES.ID_IND (5), SYS_COLUMNS (2), SYS_INDEXES (3), SYS_FIELDS (4): a top and a leaf segment each | 5..14 |
+| 13..44, 64..191 | `trx_sys_create_doublewrite_buf`: 32 fragment pages, then extents 1 and 2 (blocks 1 and 2) | 15 |
+| 45 | undo log of the transaction that creates SYS_FOREIGN | 16 |
+| 46..49 | roots of SYS_FOREIGN (index ids 11, 12, 13) and SYS_FOREIGN_COLS (14); the table ids are 11 and 12 | 17..24 |
+
+Afterwards the FSP header shows: size 1024; free limit 320 (5 extents initialized; `FSP_FREE` holds extents 3 and 4); `FRAG_N_USED` 50; `FSP_SEG_ID` 25. Every page `fsp_init_file_page` initialises but that is never written stays zero apart from its FIL header (for example the doublewrite fragment pages 13..44).
+
+The Rust code builds this with `fsp::fsp0sys::create_system_tablespace` (pages 0..44 and 64..191). The test `harness/tests/c_oracle_system_space.rs` (`c-oracle` feature) creates a database with the C library and compares both images page by page, ignoring the checksums, `FIL_PAGE_LSN` and `FIL_PAGE_FILE_FLUSH_LSN`. Before comparing, the test replays the fsp operations of the SYS_FOREIGN step. All 1024 pages are byte-identical except these documented differences:
+
+- page 5: `TRX_SYS_TRX_ID_STORE` (C: 768, after the startup transactions);
+- page 6: undo slot 0 (C: 45);
+- pages 8..12 and 45: the system table records and the undo log, which need B-tree inserts and undo logging;
+- pages 64..191: after the doublewrite flushes, the C blocks hold copies of other pages.
 
 ---
 
@@ -638,7 +665,7 @@ Paths are relative to the worktree root `src/`. Rows whose problem starts with *
 | # | Rust location | Problem | Correct (reference) |
 |---|---|---|---|
 | 32 | `rem/rem0rec.rs:35`, `page/page0page.rs:118-125` | Only REDUNDANT format exists. There is no COMPACT header, null bitmap, variable-length array, relative next pointer, `PAGE_N_HEAP` bit 15, or COMPACT infimum/supremum. | Section 5 |
-| 33 | `fsp/fsp0types.rs`, `trx/trx0sys.rs` | No fixed system page numbers (3-7). No trx-sys header, rseg header, dict header, SYS_* bootstrap tables or SYS_FOREIGN. No BLOB pages or 20-byte extern refs. No undo segment/log headers beyond the page header. No `TRX_UNDO_DICT_TRANS` (21) or XA fields. | Sections 3, 5, 7, 8 |
+| 33 | `fsp/fsp0types.rs`, `trx/trx0sys.rs` | ~~No fixed system page numbers (3-7). No trx-sys header, rseg header, dict header.~~ **Fixed** (`trx0sys`, `trx0rseg`, `dict0boot`, `fsp0sys::create_system_tablespace`; oracle-checked). Still missing: the SYS_* bootstrap table records, SYS_FOREIGN. No BLOB pages or 20-byte extern refs. No undo segment/log headers beyond the page header. No `TRX_UNDO_DICT_TRANS` (21) or XA fields. | Sections 3, 5, 7, 8 |
 | 34 | `buf/` | No `buf_page_is_corrupted` equivalent on read (LSN-trailer check, dual checksum acceptance including `0xDEADBEEF` and 0). | `buf/buf0buf.c:369-466` |
 | 35 | `fil/fil0types.rs:341-360` | `FilPageType` lacks `IBUF_FREE_LIST = 4`, `IBUF_BITMAP = 5`, `ZBLOB = 11` and `ZBLOB2 = 12`. | `include/fil0fil.h:131-144` |
 | 36 | `innodb/innodb0types.rs:18` | `UNIV_SQL_NULL = usize::MAX`. Anything that serializes it (undo, redo) must use `0xFFFFFFFF`. | `include/univ.i:345` |
