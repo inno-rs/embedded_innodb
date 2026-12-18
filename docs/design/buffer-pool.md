@@ -1070,6 +1070,9 @@ normative and is reflected in the body text above.
 | P3 `HashPool` + P4 flush/doublewrite subset | merged (#192) | `src/buf/pool/{hash,lru,flush,dblwr,wal,dispatch}.rs` |
 | P4 mtr owning guards | merged (#205) | `src/mtr/mtr0pool.rs` (`PoolMtr`, `MtrPage`, `MtrLogSink`) |
 | Log/recovery integration (`Preflush`, `PageStore`, one doublewrite) | merged | `src/buf/pool/{preflush,store,dblwr}.rs` |
+| P7 `VmOps` + address space | merged (#214) | `src/buf/pool/{vm_ops,vm_space}.rs` |
+| P7 `VmPool`, `BufPool::Vm`, `PoolImpl` | merged (#216) | `src/buf/pool/vm.rs`, `tests/vm_tests.rs` |
+| P7 benchmarks | this section | `benches/buf_pool.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1110,3 +1113,101 @@ Deviations from the text above, all compatible with the on-disk format:
 - **Deferred to P5**: `get_with_hint`,
   vectored read-ahead, per-core sharded counters, the `ib_status` wiring of `BufPoolStats` (P6),
   C-oracle verification of pages flushed by the new pool.
+
+### 10.1 `VmPool` (P7) notes and deviations
+
+- **Selection.** `BufPoolConfig::pool_impl` is `Hash | VmCache | Auto` (default `Auto`, which is
+  `Hash` until the 7.4 gates pass). `BufPool::new` with `VmCache` **falls back to `HashPool`
+  with a logged warning** when `VmPool` cannot start (VM page larger than 16 KiB, reservation
+  refused, exmap, bad VM config). This differs from 5.2, where an explicit `vmcache` request was
+  meant to fail; `VmPool::new` itself still returns the error for callers that want it.
+- **Arena layout.** Each arena is one reservation holding three parallel arrays indexed by slot:
+  frames, `PageWord`s and descriptor indices. A segment is a buddy block of slots, so one
+  allocator serves data and state. The state and descriptor arrays are never released (U7).
+  Arenas default to 1 TiB, which limits a single tablespace segment to one arena: a space can grow
+  to 2 TiB (segments 0..=20) with the default; larger spaces need a larger `vm.space.arena_bytes`.
+  Exhaustion gives `DB_OUT_OF_FILE_SPACE`, and a failed growth is rolled back.
+- **Space directory.** A two-level radix of `AtomicPtr`s (2^16 x 2^16). Regions, one per space
+  id ever used, are freed only when the pool is dropped, so lookups need no reclamation. A miss or
+  `create` on a page beyond the current segments grows the space on demand, but only for a space
+  `fil` knows; others return `TablespaceDeleted` without reserving anything.
+- **Descriptors.** The shared `PoolCore` gained an *External* layout: descriptor `b` is bound to
+  the resident page's word and frame under X, and unbound at eviction. `PoolCore::try_lock`
+  re-checks the binding after the CAS, so the shared flush path (which starts from descriptor
+  ids) never latches one page and reads another. Guards now store their word pointer
+  (`RawGuard::new_at`), so the hit path never touches the descriptor table except to read the
+  descriptor index after latching. `HashPool` is unchanged (Dense layout).
+- **No residency hash.** [VMC]'s resident-PID hash table is replaced by the dense descriptor
+  table, as planned in 5.4; the clock hand sweeps it.
+- **Eviction batch** = `max(want, min(64, n/8))` descriptors per round. Clean candidates must
+  still be `MARKED` when tried X; dirty ones written in the round accept `UNLOCKED` (the
+  flusher's try-S clears the mark). Clean candidates are kept X-latched across the dirty write
+  (only tries are made while they are held, L-TRY).
+- **`drop_space`** waits for each resident page's X latch, removes it from the flush list without
+  writing, releases its memory, evicts it (v+1), then returns the space's segments to the buddy
+  allocator after one `VmOps::release` of the whole data range.
+- **Not done in P7:** `process_madvise` batching, exmap (stub only), per-core counters, and
+  loom models specific to `VmPool`. The new concurrency is in the descriptor-binding check, and
+  it is covered by the multi-thread conformance, cancellation and differential tests rather than
+  loom. Miri runs the address-space tests over `HeapMock`; mmap-backed tests are
+  `cfg(not(miri))`.
+- **Dispatch.** `BufPool::get` returns a poll-forwarding enum future instead of an
+  `async move { match .. }` block. This cut the enum overhead on a cache-resident hit from about
+  +18% to about +5% (table below).
+
+### 10.2 Benchmark results (P7)
+
+`cargo bench --bench buf_pool`. Machine: Apple M5 Max (18 cores), 64 GiB RAM, macOS (Darwin
+27.3), 16 KiB VM pages, rustc 1.89.0, criterion 0.7, release profile. The figures are the median
+of two consecutive full runs whose medians agreed within 3%. The machine was shared with other
+builds (load ~3.5), and the scheduler sometimes ran a whole benchmark on efficiency cores, about
+2x slower; runs affected that way were discarded. Linux numbers, perf counters and the >= 16 GiB
+working set of 7.3 are still to be collected.
+
+**`hit_latency`** (one `get` + guard drop of a resident page, random order, current-thread
+Tokio runtime; ns per op):
+
+| Working set | raw array read | `HashPool` S | `VmPool` S | `HashPool` X | `VmPool` X | `HashPool` `try_get` S | `VmPool` `try_get` S |
+|---|---|---|---|---|---|---|---|
+| 2 pages (32 KiB) | 0.67 | 39.0 | **17.9** | 39.3 | **17.9** | 21.0 | **9.1** |
+| 16 Ki pages (256 MiB) | 2.7 | 80.5 | **56.4** | 80.8 | **60.2** | 37.3 | **21.6** |
+
+`VmPool` S fix+unfix is 54% lower than `HashPool` with a cache-resident working set and 30% lower
+at 256 MiB, which is the shape of [VMC] Table 2: no hash probe, and the word's address is known
+up front.
+
+**Enum dispatch (design 2.1 / Q2, 2% gate)**, S hit through `BufPool` vs a direct call:
+
+| Working set | `BufPool::Hash` vs `HashPool` | `BufPool::Vm` vs `VmPool` |
+|---|---|---|
+| 2 pages | 42.5 vs 39.0 ns (+9%) | 18.8 vs 17.9 ns (+5%) |
+| 16 Ki pages | 81.6 vs 80.5 ns (+1.4%) | 57.1 vs 56.4 ns (+1.1%) |
+
+With the poll-forwarding future, the gate is met once page accesses miss the cache. It is
+**not** met for a cache-resident working set, where the whole operation costs about 18 ns and
+the extra ~1 ns is the dispatch branch plus the larger future. Per 2.1, the decision between a
+leaner enum and option B (generic engine) is left to P5/P8, when real B-tree descents can be
+measured. This is recorded as open.
+
+**`miss_evict`** (sequential scan of 8 Ki pages, 128 MiB in the OS page cache, through a
+1 Ki-frame pool; every access is a miss plus an eviction; pages/s):
+
+| Tasks | `HashPool` | `VmPool` |
+|---|---|---|
+| 1 | 66 K/s | 70 K/s |
+| 4 | 178-211 K/s (noisy) | 189 K/s |
+
+Both pools are bound by the `spawn_blocking` read path here. `VmPool` is no worse than
+`HashPool` (gate 7.4(3) asks for within 10%).
+
+**`vm_release`** (refault + release of one 64-page, 1 MiB batch):
+
+| `VmOps` | per batch | per page |
+|---|---|---|
+| `mmap(MAP_FIXED)` remap (macOS default) | 36 us | 0.57 us |
+| `MADV_FREE_REUSABLE` + `MADV_FREE_REUSE` | 29 us | 0.46 us |
+| `HeapMock` (memset) | 4.5 us | 0.07 us |
+
+These include refaulting 64 pages. On macOS the lazy `MADV_FREE_REUSABLE` is about 20% cheaper
+than the eager remap, which stays the default because it really returns memory (resolved Q5).
+

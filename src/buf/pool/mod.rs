@@ -31,6 +31,8 @@ pub mod runtime;
 pub mod store;
 pub(crate) mod sync;
 pub mod vm;
+#[doc(hidden)]
+pub mod vm_bench;
 pub mod vm_ops;
 pub mod vm_space;
 pub mod wal;

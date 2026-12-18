@@ -2,7 +2,11 @@
 //! D1). It implements [`BufferPool`] by matching on the implementation;
 //! the hit path costs one predictable branch.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use super::{
     api::{
@@ -14,6 +18,36 @@ use super::{
     vm::VmPool,
 };
 use crate::innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId};
+
+/// The future of one implementation's method, chosen by the match in the
+/// `BufPool` method. Polling forwards to the variant, so dispatch costs one
+/// branch per poll and no extra async state machine around the inner
+/// future (measured in `benches/buf_pool.rs`, design 2.1 / Q2).
+enum Either<A, B> {
+    Hash(A),
+    Vm(B),
+}
+
+impl<A, B> Future for Either<A, B>
+where
+    A: Future,
+    B: Future<Output = A::Output>,
+{
+    type Output = A::Output;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<A::Output> {
+        // SAFETY: structural pinning: the variant's future is never moved
+        // out of `self` and `Either` has no `Drop` or `Unpin` impl of its
+        // own that could move it.
+        unsafe {
+            match self.get_unchecked_mut() {
+                Either::Hash(a) => Pin::new_unchecked(a).poll(cx),
+                Either::Vm(b) => Pin::new_unchecked(b).poll(cx),
+            }
+        }
+    }
+}
 
 /// The buffer pool, by implementation.
 #[derive(Debug)]
@@ -86,11 +120,9 @@ impl BufferPool for BufPool {
         mode: GetMode,
     ) -> impl Future<Output = Result<Option<PageGuard<'p>>, DbErr>> + Send + 'p
     {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.get(id, latch, mode).await,
-                BufPool::Vm(p) => p.get(id, latch, mode).await,
-            }
+        match self {
+            BufPool::Hash(p) => Either::Hash(p.get(id, latch, mode)),
+            BufPool::Vm(p) => Either::Vm(p.get(id, latch, mode)),
         }
     }
 

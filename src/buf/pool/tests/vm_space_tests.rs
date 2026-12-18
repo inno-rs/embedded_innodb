@@ -125,7 +125,11 @@ fn page_size_check_and_coalesce() {
     ));
     let base = 0x10_0000usize;
     let r = |off: usize, len: usize| {
-        (NonNull::new((base + off) as *mut u8).unwrap(), len)
+        (
+            NonNull::new(std::ptr::without_provenance_mut::<u8>(base + off))
+                .unwrap(),
+            len,
+        )
     };
     let mut v =
         vec![r(32768, 16384), r(0, 16384), r(16384, 16384), r(65536, 16384)];

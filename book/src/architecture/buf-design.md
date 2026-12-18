@@ -52,6 +52,50 @@ compile error. Typed views (`IndexPage`, `FspHeader`, `Xdes`, `Inode`,
 `FlstNode`, `Record`) sit on top. Ordinary modifications go through
 `mtr.page_mut(slot)`, which writes and appends the matching redo record.
 
+## `VmPool` as implemented
+
+`VmPool` (`src/buf/pool/vm.rs`) is implemented. It is selected with
+`BufPoolConfig::pool_impl = PoolImpl::VmCache`. The default, `Auto`, still
+builds `HashPool` until the benchmark gates are met.
+
+```text
+arena (one MAP_NORESERVE reservation, 1 TiB by default, up to a 16 TiB reserve):
+  [ frames: N x 16 KiB ][ state words: N x 8 B ][ descriptor index: N x 4 B ]
+
+tablespace segment k = pages [64(2^k - 1), 64(2^(k+1) - 1)), one buddy block
+
+get(space, page):  dir[space] -> segs[k] -> arena slot      (no hash, no mutex)
+                   CAS on the page's own state word          (the latch)
+```
+
+- **Address space** (`vm_space.rs`). Each tablespace owns doubling segments
+  handed out by a buddy allocator from a few large arenas, so a small table
+  costs 1 MiB of address space, and the VMA count stays small. A multi-file
+  system tablespace is one logical page range; only `fil` knows where the file
+  boundaries are. Growing past the reserve returns `DB_OUT_OF_FILE_SPACE`.
+- **Residency.** The memory limit is the number of descriptors (the pool size
+  in pages). A descriptor is bound to a page's state word and frame while the
+  page is resident, so the flush list, the doublewrite path and the guards are
+  the same code as in `HashPool`.
+- **Eviction.** The clock hand sweeps the descriptor table, marking
+  `UNLOCKED` pages and collecting `MARKED` ones. Dirty candidates are written
+  through the shared flush path. Every candidate is then *tried* X, and the
+  memory of the whole batch is returned to the OS in one `VmOps::release`
+  call, with adjacent pages coalesced.
+- **Memory release** (`vm_ops.rs`). Linux uses `madvise(MADV_DONTNEED)`.
+  macOS and other Unixes use `mmap(MAP_FIXED)` remap by default, or
+  `MADV_FREE_REUSABLE` if chosen. `HeapMock` serves tests and Miri, and an
+  exmap stub always refuses. If the VM page is larger than 16 KiB, or the
+  reservation is refused, `BufPool::new` logs the reason and builds
+  `HashPool` instead.
+- **Misses** are claimed in the state word (`EVICTED -> X`) and read straight
+  into the reserved frame by a detached task, as in `HashPool`. Frame memory is
+  never released while that I/O is in flight.
+
+Both pools pass the same conformance suite, and a differential test runs them
+side by side on random workloads; their data files must match byte for byte.
+Benchmark results are recorded in section 10 of the design document.
+
 ## Order of work
 
 1. `Page<B>` views. Callers move off the unsound `Page { ptr }`.
@@ -60,7 +104,7 @@ compile error. Typed views (`IndexPage`, `FspHeader`, `Xdes`, `Inode`,
 4. Flushing, doublewrite and `MtrPage`.
 5. Switching callers and deleting the old pool.
 6. Tablespaces and stats.
-7. `VmPool`.
+7. `VmPool` (done).
 8. Optimistic reads for B-tree descent.
 9. io_uring and exmap fast paths.
 
