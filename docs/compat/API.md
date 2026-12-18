@@ -17,7 +17,7 @@ The files used are `include/api0api.h` (2280 lines), `include/db0err.h`, `api/ap
   * `exists`: an equivalent Rust function with comparable semantics is implemented (no `todo!` or `unimplemented!`).
   * `partial`: a Rust function plays the role of this API call, but it is incomplete, a stub (for example it returns `Ok` and does nothing), or its semantics differ materially.
   * `missing`: nothing in Rust plays this role. Internal layers it would need may exist.
-* **C ABI**: there is no `extern "C"` / `#[no_mangle]` layer and no `cdylib` target. **The C ABI status is `missing` for all 111 functions.** This is not repeated per row.
+* **C ABI**: all 111 functions are exported by the `innodb-capi` crate (`capi/`, header `capi/include/innodb.h`) with the 1.0.6 names, signatures and error codes, delegating to `innodb::api`; each behaves as its Rust API counterpart does today. See the book chapter "C ABI". This is not repeated per row.
 * **Layers** are the internal subsystems the C implementation drives. `os`, `fil`, `buf`, `mtr/log`, `fsp`, `btr/pcur`, `page/rem`, `dict`, `row`, `trx`, `undo`, `mvcc` (read view), `lock`, `recv` (recovery), `srv`, and `pars/que` (SQL graph) are used as defined in the task. `row` includes `row0merge`/`ddl0ddl` for DDL. `data` covers dtuple/dfield.
 * Errors: an "asserts" note means the C code uses `ut_a()` (process abort) rather than returning an error. A compatible port must decide whether to reproduce that.
 

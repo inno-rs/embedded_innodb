@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    DbErr, Error, LckMode, MatchMode, Result, SrchMode, TableId, Trx, Tuple,
-    TupleKind,
+    DbErr, Engine, Error, LckMode, MatchMode, Result, SrchMode, TableId,
+    TableSchema, Trx, Tuple, TupleKind,
     api0eng::{EngineInner, TableMeta, not_yet},
 };
 
@@ -26,6 +26,24 @@ pub struct Cursor<'t> {
     pub(crate) cluster_access: bool,
     pub(crate) simple_select: bool,
     pub(crate) positioned: bool,
+}
+
+impl Cursor<'static> {
+    /// A cursor on the clustered index of a table that exists only as
+    /// `schema` (with id `table_id`), not in storage, and with no
+    /// transaction. The tuple constructors and the other calls that need
+    /// no storage work; row operations return `DB_UNSUPPORTED`. Used by
+    /// the C ABI tests (`innodb-capi`) to reach the tuple functions before
+    /// tables can be opened. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn detached(
+        engine: &Engine,
+        table_id: TableId,
+        schema: TableSchema,
+    ) -> Cursor<'static> {
+        let table = Arc::new(TableMeta::new(table_id, schema));
+        Cursor::new(engine.inner.clone(), None, table, 0)
+    }
 }
 
 impl<'t> Cursor<'t> {
