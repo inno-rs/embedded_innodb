@@ -27,24 +27,12 @@
 //! allocation in space 0, `btr_search_drop_page_hash_when_freed`, and the
 //! log free-limit checkpoint (`log_fsp_current_free_limit_set_and_checkpoint`).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
-
 use tracing::error;
 
 use crate::{
-    buf::{
-        buf0buf::BufPool,
-        buf0types::{BUF_GET_ALWAYS, Request},
-    },
-    fil::{
-        fil0fil::Fil,
-        fil0types::{
-            FIL_PAGE_DATA, FIL_PAGE_LSN, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID,
-            FIL_PAGE_TYPE, FILL_NULL, FilPageType,
-        },
+    fil::fil0types::{
+        FIL_PAGE_DATA, FIL_PAGE_LSN, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID,
+        FIL_PAGE_TYPE, FILL_NULL, FilPageType,
     },
     fsp::{
         fsp0io::FspIo,
@@ -61,10 +49,8 @@ use crate::{
             flst_get_first, flst_get_len, flst_remove, flst_validate,
         },
     },
-    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mtr::mtr0mtr::Mtr,
+    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::page0types::{be, checked_range},
-    sync::sync0rw::ReadWriteLatch,
 };
 
 pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
@@ -2314,55 +2300,4 @@ pub fn fsp_validate<IO: FspIo + ?Sized>(
         return Err(verr(format!("extent {e} is on no list")));
     }
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Legacy shim used by the B-tree layer.
-
-/// The B-tree layer's handle on file-space management.
-///
-/// LEGACY: `btr` does not create file segments yet (its roots carry no
-/// `PAGE_BTR_SEG_LEAF`/`TOP` headers), so [`Fsp::fseg_alloc_free_page_general`]
-/// hands out increasing page numbers. Once `btr_create` makes segments
-/// (L5), callers switch to [`fseg_alloc_free_page_general`] on the root's
-/// segment header and this type goes away.
-pub struct Fsp {
-    buf_pool: Arc<BufPool>,
-    fil: Arc<Fil>,
-    page_no: AtomicU32,
-}
-
-impl Fsp {
-    pub fn new(buf_pool: Arc<BufPool>, fil: Arc<Fil>) -> Fsp {
-        Fsp { buf_pool, fil, page_no: AtomicU32::new(1) }
-    }
-
-    /// `fsp_header_init_fields` on a raw page.
-    pub fn init_fields(buf: &mut [u8], space_id: SpaceId, flags: usize) {
-        fsp_header_init_fields(buf, space_id, flags as u32);
-    }
-
-    /// LEGACY bump allocator, see the type docs.
-    pub fn fseg_alloc_free_page_general(
-        &self,
-        space_id: SpaceId,
-        _hint: PageNo,
-        _direction: Direction,
-        _reserved: bool,
-        mtr: &mut Mtr,
-    ) -> PageNo {
-        let page_no = self.page_no.fetch_add(1, Ordering::SeqCst);
-        if let Some(buf_block) = self.buf_pool.get(Request {
-            rw_latch: ReadWriteLatch::NoLatch,
-            page_id: PageId { space_id, page_no },
-            mode: BUF_GET_ALWAYS,
-            mtr,
-        }) {
-            let mut g = buf_block.write().unwrap();
-            let mut page = g.page_mut();
-            page.set_space_id(space_id);
-            page.set_page_no(page_no);
-        }
-        page_no
-    }
 }

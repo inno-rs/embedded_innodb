@@ -16,7 +16,6 @@ mod tests {
         },
         innodb::innodb0types::PageId,
         rem::rem0legacy::OrphanRecord,
-        tests::test0fixture::CommonFixture,
     };
 
     #[fixture]
@@ -62,8 +61,8 @@ mod tests {
     }
 
     #[fixture]
-    fn common_fixture() -> CommonFixture {
-        CommonFixture::new()
+    fn dict() -> Arc<Dict> {
+        Arc::new(Dict::new())
     }
 
     #[rstest]
@@ -298,11 +297,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_table_add_to_cache(
-        common_fixture: CommonFixture,
-        table: Arc<Table>,
-    ) {
-        let dict = common_fixture.dict.clone();
+    fn test_table_add_to_cache(dict: Arc<Dict>, table: Arc<Table>) {
         let table_ref = table.deref();
         // Add the table to the cache
         dict.table_add_to_cache(table.clone()).unwrap();
@@ -322,11 +317,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_index_find_by_id(
-        common_fixture: CommonFixture,
-        table: Arc<Table>,
-    ) {
-        let dict = common_fixture.dict.clone();
+    fn test_index_find_by_id(dict: Arc<Dict>, table: Arc<Table>) {
         let mut index = Index::new(PageId { space_id: 0, page_no: 0 });
         index.set_table(table.clone());
         index.set_n_uniq(1);
@@ -357,10 +348,9 @@ mod tests {
 
     #[rstest]
     fn test_table_add_to_cache_rejects_duplicates(
-        common_fixture: CommonFixture,
+        dict: Arc<Dict>,
         table: Arc<Table>,
     ) {
-        let dict = common_fixture.dict.clone();
         dict.table_add_to_cache(table.clone()).unwrap();
 
         // Same name and id.

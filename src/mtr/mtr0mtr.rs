@@ -1,786 +1,1088 @@
-use std::sync::Arc;
+//! The mini-transaction (design 2.3, 2.5, D16 of
+//! `docs/design/buffer-pool.md`; `mtr/mtr0mtr.c`, `mtr/mtr0log.c`).
+//!
+//! # Shape
+//!
+//! ```text
+//! let mut mtr = Mtr::start(&pool, &log).await?;       // log_free_check + mtr_start
+//! let s = mtr.get_x(page_id).await?;                   // X guard kept in the memo
+//! let mut p = mtr.page_mut(s);                         // MtrPage: writes AND logs
+//! p.write_u32(FIL_PAGE_NEXT, next);                    // MLOG_4BYTES
+//! p.logged(rec, |frame| { /* compound change */ });    // any MlogRecord
+//! mtr.commit().await?;                                 // log, note LSNs, release
+//! ```
+//!
+//! * The memo owns the guards ([`Slot`] indexes it), so a modified page can
+//!   never be unlatched before its modification has an LSN.
+//! * [`Mtr::get_s`] returns the existing slot if the page is already
+//!   latched by this mtr (S or X): recursive S is forbidden (D18).
+//! * [`Mtr::commit`] closes the record group as `mtr_commit` does
+//!   (`MLOG_SINGLE_REC_FLAG` on a single record, `MLOG_MULTI_REC_END`
+//!   after several), appends it to the log and, *while the log append is
+//!   still serialized* (inside [`MtrLogSink::append_group`]), notes
+//!   `(start_lsn, end_lsn)` on every modified X page, then releases the
+//!   guards in reverse order (`mtr_memo_pop_all`). The mtr can then be
+//!   used again, like `mtr_commit` followed by `mtr_start`.
+//! * The memo also holds index tree latches ([`IndexLatches`],
+//!   `dict_index_get_lock`), released at commit like page latches.
+//! * Dropping an mtr without committing releases every latch without
+//!   logging. That is only correct if nothing was modified; a modified page
+//!   would keep unlogged bytes, so debug builds assert.
+//! * **Redo self-check** ([`set_redo_verify`], on by default in debug
+//!   builds): every page an mtr modifies is copied when it is first written;
+//!   at commit the record group is parsed back and applied to the copy with
+//!   the recovery code (`recv_apply_log_rec_body`), and the result must
+//!   equal the frame. An unlogged write, a wrong record type or an apply
+//!   function that is not the inverse of its encoder fails the commit.
+//!
+//! ref: mtr/mtr0mtr.c, mtr/mtr0log.c, include/mtr0log.ic.
 
-use parking_lot::Mutex;
-
-use crate::{
-    buf::buf0types::BufBlock,
-    log::log0log::{Log, LogWriteResult},
-    mach::mach0data::{mach_read_from_1, mach_read_from_2, mach_read_from_4},
-    mtr::{
-        mtr0log::MLog,
-        mtr0types::{
-            LatchHandle, LockMode, MLOG_SINGLE_REC_FLAG, MemoSlot, MlogType,
-            MtrLogMode, MtrState, OtherResource, Savepoint,
-        },
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
-    page::page0types::Page,
-    ut::ut0dbg::ut_ad,
-    ut_panic,
 };
 
-pub const MTR_MAGIC_N: u32 = 54551;
-/// Mini-transaction (MTR) for managing atomic operations in the database.
-///
-/// A mini-transaction is a sequence of database operations that must be
-/// performed atomically. It provides mechanisms for latching resources,
-/// logging changes, and ensuring that operations can be rolled back if needed.
-///
-/// The MTR tracks all resources it acquires in a memo structure and manages
-/// a log buffer for recording changes that need to be applied to the redo log.
-pub struct Mtr {
-    mtr_state: MtrState,
-    log_mode: MtrLogMode,
-    modifications: bool,
-    n_log_records: usize,
-    memo: Vec<MemoSlot>,
-    log_buffer: MLog,
-    savepoints: Vec<Savepoint>,
-    dblwr_create_in_progress: bool,
-    magic_n: u32,
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+use crate::{
+    buf::pool::{
+        BufferPool, GetMode, LatchMode, PageGuard, PageReadGuard,
+        PageWriteGuard,
+        runtime::BoxFuture,
+        wal::{LsnSource, RedoWal},
+    },
+    fil::fil0fil::Fil,
+    fsp::fsp0io::SysAutoExtend,
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    lock::lock0lock::LockSys,
+    log::{
+        log0apply::recv_apply_log_rec_body,
+        log0log::{Log, Preflush},
+        log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
+    },
+    mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
+    page::page0types::{Page, PageWrite},
+};
+
+static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
+
+/// Turns the redo self-check (module docs) on or off for mtrs started
+/// afterwards. On by default in debug builds.
+pub fn set_redo_verify(on: bool) {
+    REDO_VERIFY.store(on, Ordering::Relaxed);
 }
 
-impl Default for Mtr {
-    fn default() -> Self {
-        Self::new()
+/// Whether the redo self-check is on.
+pub fn redo_verify() -> bool {
+    REDO_VERIFY.load(Ordering::Relaxed)
+}
+
+/// Where a committed mtr's record group goes.
+pub trait MtrLogSink: Send + Sync {
+    /// Append `group` (a closed mtr record group, possibly empty for
+    /// `MTR_LOG_NONE`) and call `f(start_lsn, end_lsn)` while the append is
+    /// still serialized against other appends and checkpoints (the 1.0.6
+    /// log mutex), so the flush list never misses a modification that a
+    /// checkpoint could skip.
+    fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a;
+
+    /// `log_free_check()`: called before an mtr that will modify pages
+    /// starts, holding no latches, so the log can make room before the mtr
+    /// needs it: write the log buffer, flush the pool's oldest pages
+    /// through `pool` ([`Preflush`]) and checkpoint at the pool's oldest
+    /// modification. The default (sinks without margins) does nothing.
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        let _ = pool;
+        Box::pin(async { Ok(()) })
     }
 }
 
-impl Mtr {
-    /// Creates a new mini-transaction (MTR) instance.
-    ///
-    /// This constructor initializes a new MTR with default values:
-    /// - State is set to `MtrUndefined`
-    /// - Log mode is set to `MTR_LOG_NONE` (no logging)
-    /// - No modification flag is set to false
-    /// - Log record count is initialized to 0
-    /// - Empty memo list for tracking resources
-    /// - Empty log buffer
-    /// - Empty savepoints list
-    /// - a Double-write buffer creation flag is set to false
-    /// - Magic number is set to the constant value for validation
-    ///
-    /// # Returns
-    /// A new `Mtr` instance in the undefined state
+impl MtrLogSink for Log {
+    fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
+        self.append_with(group, move |r| f(r.start_lsn, r.end_lsn))
+    }
+
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        Box::pin(self.free_check(pool))
+    }
+}
+
+impl MtrLogSink for RedoWal {
+    fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
+        self.0.append_group(group, f)
+    }
+
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        self.0.log_free_check(pool)
+    }
+}
+
+/// Interim sink without redo (design 3.4): LSNs come from the in-memory
+/// [`LsnSource`]; the bytes are dropped.
+impl MtrLogSink for LsnSource {
+    fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
+        let (s, e) = if group.is_empty() {
+            let c = self.current();
+            (c, c)
+        } else {
+            self.alloc(group.len() as u64)
+        };
+        let r = f(s, e);
+        async move { Ok(r) }
+    }
+}
+
+/// The log of an engine: the redo log, or (tests, tools) only LSNs.
+#[derive(Clone)]
+pub enum LogSink {
+    /// The redo log.
+    Redo(Arc<Log>),
+    /// No redo: LSNs from an in-memory counter.
+    NoRedo(Arc<LsnSource>),
+}
+
+impl MtrLogSink for LogSink {
+    async fn append_group<'a, R: Send + 'a>(
+        &'a self,
+        group: &'a [u8],
+        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
+    ) -> Result<R, DbErr> {
+        match self {
+            LogSink::Redo(l) => l.append_group(group, f).await,
+            LogSink::NoRedo(l) => l.append_group(group, f).await,
+        }
+    }
+
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        match self {
+            LogSink::Redo(l) => l.log_free_check(pool),
+            LogSink::NoRedo(l) => l.log_free_check(pool),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Index tree latches.
+
+/// The index tree latches (`dict_index_t::lock`, an rw-lock per index),
+/// keyed by the index's root page. Async rw-latches: a task waiting for
+/// one parks instead of blocking its worker thread. Writer-fair (Tokio's
+/// `RwLock` queues readers behind a waiting writer), like InnoDB's
+/// `rw_lock_t`.
+#[derive(Default)]
+pub struct IndexLatches {
+    map: parking_lot::Mutex<HashMap<PageId, Arc<RwLock<()>>>>,
+}
+
+impl IndexLatches {
+    fn latch(&self, root: PageId) -> Arc<RwLock<()>> {
+        self.map.lock().entry(root).or_default().clone()
+    }
+
+    /// Forget the latch of a dropped index.
+    pub fn remove(&self, root: PageId) {
+        self.map.lock().remove(&root);
+    }
+}
+
+/// What an mtr needs besides the pool and the log to serve the page-access
+/// traits of the upper layers (`FspIo`, `BtrIo`): file sizes and extension,
+/// extent reservations, the index tree latches and the lock system.
+pub struct MtrEnv {
+    /// The tablespaces.
+    pub fil: Arc<Fil>,
+    /// `fil_space_t::n_reserved_extents`.
+    reserved: parking_lot::Mutex<HashMap<SpaceId, u32>>,
+    /// The system tablespace auto-extend settings.
+    autoextend: parking_lot::Mutex<Option<SysAutoExtend>>,
+    /// The index tree latches.
+    pub index_latches: IndexLatches,
+    /// The lock system whose record locks follow records the B-tree moves.
+    pub lock_sys: Option<LockSys>,
+}
+
+impl MtrEnv {
+    /// An environment over `fil`.
+    pub fn new(
+        fil: Arc<Fil>,
+        autoextend: Option<SysAutoExtend>,
+        lock_sys: Option<LockSys>,
+    ) -> Self {
+        MtrEnv {
+            fil,
+            reserved: Default::default(),
+            autoextend: parking_lot::Mutex::new(autoextend),
+            index_latches: IndexLatches::default(),
+            lock_sys,
+        }
+    }
+
+    /// `fil_space_reserve_free_extents`.
+    pub fn reserve_free_extents(
+        &self,
+        space: SpaceId,
+        n_free_now: u32,
+        n_to_reserve: u32,
+    ) -> bool {
+        let mut m = self.reserved.lock();
+        let r = m.entry(space).or_default();
+        if *r + n_to_reserve > n_free_now {
+            false
+        } else {
+            *r += n_to_reserve;
+            true
+        }
+    }
+
+    /// `fil_space_release_free_extents`.
+    pub fn release_free_extents(&self, space: SpaceId, n: u32) {
+        let mut m = self.reserved.lock();
+        let r = m.entry(space).or_default();
+        *r = r.saturating_sub(n);
+    }
+
+    /// Extents currently reserved in `space`.
+    pub fn n_reserved_extents(&self, space: SpaceId) -> u32 {
+        self.reserved.lock().get(&space).copied().unwrap_or(0)
+    }
+
+    /// The system tablespace auto-extend settings.
+    pub fn sys_autoextend(&self) -> Option<SysAutoExtend> {
+        *self.autoextend.lock()
+    }
+
+    /// Updates the last data file size after an extension of space 0.
+    pub(crate) fn set_sys_last_file_size(&self, pages: u32) {
+        if let Some(a) = self.autoextend.lock().as_mut() {
+            a.last_file_size = pages;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The record buffer and per-page state.
+
+/// Redo bytes of an mtr being built (`mtr->log` + `n_log_recs`).
+#[derive(Debug, Default)]
+pub struct MtrLog {
+    bytes: Vec<u8>,
+    n_recs: usize,
+    mode: Option<MtrLogMode>,
+    /// `MTR_LOG_NONE` was set at some point: the group does not describe
+    /// every change, so the redo self-check is skipped.
+    had_none: bool,
+}
+
+impl MtrLog {
+    /// An empty buffer in `MTR_LOG_ALL` mode.
     pub fn new() -> Self {
-        Self {
-            mtr_state: MtrState::MtrUndefined,
-            log_mode: MtrLogMode::MtrLogNone,
-            modifications: false,
-            n_log_records: 0,
-            memo: Vec::new(),
-            log_buffer: MLog::new(),
-            savepoints: Vec::new(),
-            dblwr_create_in_progress: false,
-            magic_n: MTR_MAGIC_N,
+        MtrLog { mode: Some(MtrLogMode::MtrLogModeAll), ..Default::default() }
+    }
+
+    fn push(&mut self, rec: &MlogRecord) {
+        if matches!(self.mode, Some(MtrLogMode::MtrLogNone)) {
+            return;
         }
+        debug_assert!(!rec.single_rec, "the mtr sets the single-record flag");
+        rec.encode(&mut self.bytes);
+        self.n_recs += 1;
     }
 
-    /// Starts a new mini-transaction by setting its state to ACTIVE
-    /// and resetting the log record count.
-    /// Start (or restart) this mini‐transaction.
-    pub fn start(&mut self) {
-        // logging mode → ALL
-        self.log_mode = MtrLogMode::MtrLogModeAll;
-        // no buffer‐page modifications yet
-        self.modifications = false;
-        // clear any prior log-record count
-        self.n_log_records = 0;
-        // now Active
-        self.mtr_state = MtrState::MtrActive;
-
-        // clear out any old memo/log data
-        self.memo.clear();
-        self.log_buffer.clear();
-        self.savepoints.clear();
-
-        // debug-only magic number check
-
-        ut_ad!(self.magic_n == MTR_MAGIC_N);
-    }
-
-    /// Records a resource in the mini-transaction's memo list so it can be tracked and released later.
-    ///
-    /// This method adds a resource (like a page fix, latch, etc.) to the memo list,
-    /// which keeps track of all resources acquired during the mini-transaction.
-    /// These resources will be automatically released when the mini-transaction commits or rolls back.
-    ///
-    /// # Arguments
-    /// * `slot` - The memo slot representing the resource to be recorded
-    ///
-    /// Panics in debug mode if the mini-transaction is not in the ACTIVE state
-    pub fn memo_push(&mut self, slot: MemoSlot) {
-        ut_ad!(
-            self.mtr_state == MtrState::MtrActive,
-            "memo push is only allowed in the ACTIVE state"
-        );
-        // ut_ad!(
-        //     self.memo.contains(&slot) == false,
-        //     "memo_push: slot already exists in memo"
-        // );
-
-        self.memo.push(slot);
-    }
-
-    /// Check if memo contains the given item.
-    ///
-    /// This function checks if the mini-transaction's memo list contains
-    /// a specific resource that matches the provided slot.
-    ///
-    /// # Arguments
-    /// * `slot` - The memo slot to check for
-    ///
-    /// # Returns
-    /// `true` if the memo list contains the specified slot, `false` otherwise
-    pub fn memo_contains(&self, slot: &MemoSlot) -> bool {
-        ut_ad!(
-            self.mtr_state == MtrState::MtrActive
-                || self.mtr_state == MtrState::MtrCommitting
-        );
-
-        self.memo.contains(slot)
-    }
-
-    /// Releases a specific resource from the mini-transaction's memo list.
-    ///
-    /// This method finds and removes a specific memo slot from the memo list,
-    /// then performs the appropriate release action based on the type of resource.
-    /// The resource is completely released from the mini-transaction's control.
-    ///
-    /// # Arguments
-    /// * `to_release` - The memo slot representing the resource to be released
-    ///
-    pub fn memo_release(&mut self, to_release: &MemoSlot) {
-        ut_ad!(
-            self.mtr_state == MtrState::MtrActive,
-            "memo release only allowed when ACTIVE"
-        );
-        if let Some(pos) = self.memo.iter().rposition(|s| s == to_release) {
-            let slot = self.memo.remove(pos);
-            // release slot exactly as in rollback_to_savepoint:
-            match slot {
-                MemoSlot::PageFix(page, mode) => {
-                    /* buf_pool.unfix(page, mode) */
-                }
-                MemoSlot::PageDirty(page) => { /* clear dirty flag? */ }
-                MemoSlot::Latch(handle, mode) => { /* handle.release(mode) */ }
-                MemoSlot::Other(res) => { /* custom cleanup */ }
-            }
-        } else {
-            ut_panic!("memo_release: slot not found");
+    /// `mtr_set_log_mode`; returns the old mode.
+    pub fn set_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
+        if mode == MtrLogMode::MtrLogNone {
+            self.had_none = true;
         }
+        self.mode.replace(mode).unwrap_or(MtrLogMode::MtrLogModeAll)
     }
 
-    /// Sets a savepoint in the mini-transaction.
-    ///
-    /// A savepoint marks the current state of the memo stack, allowing
-    /// for partial rollbacks to this point later.
-    ///
-    /// # Returns
-    /// The index of the newly created savepoint.
-    pub fn set_savepoint(&mut self) -> Savepoint {
-        let sp = self.memo.len();
-        self.savepoints.push(sp);
-        sp
-    }
-    /// Gets the current savepoint from the mini-transaction.
-    ///
-    /// # Returns
-    /// The current savepoint index.
-    ///
-    /// Panics if no savepoint has been set.
-    pub fn get_savepoint(&self) -> Savepoint {
-        *self.savepoints.last().expect("get_savepoint: no savepoint set")
-    }
-
-    /// Gets the current log mode of the mini-transaction.
-    ///
-    /// # Returns
     /// The current log mode.
-    pub fn get_log_mode(&self) -> MtrLogMode {
-        self.log_mode
+    pub fn mode(&self) -> MtrLogMode {
+        self.mode.unwrap_or(MtrLogMode::MtrLogModeAll)
     }
 
-    /// Sets a new log mode for the mini-transaction.
-    ///
-    /// # Arguments
-    /// * `new_mode` - The new log mode to set
-    ///
-    /// # Returns
-    /// The previous log mode.
-    pub fn set_log_mode(&mut self, new_mode: MtrLogMode) -> MtrLogMode {
-        let old = self.log_mode;
-        self.log_mode = new_mode;
-        old
+    /// Number of records (`mtr->n_log_recs`).
+    pub fn n_recs(&self) -> usize {
+        self.n_recs
     }
 
-    /// Releases a single memo slot in-place (C++ `mtr_memo_slot_release`).
-    ///
-    /// This method releases a specific memo slot by replacing it with a dummy slot
-    /// and then performing the appropriate release action based on the type of resource.
-    /// Unlike `memo_release`, this method modifies the slot in-place rather than
-    /// removing it from the memo list.
-    ///
-    /// # Arguments
-    /// * `slot` - A mutable reference to the memo slot to be released
-    ///
-    pub fn memo_slot_release(&mut self, slot: &mut MemoSlot) {
-        // Swap out the slot with a dummy so we don't double-release
-        let owned = std::mem::replace(
-            slot,
-            MemoSlot::Other(OtherResource { id: 0, flags: 0 }),
-        );
-        match owned {
-            MemoSlot::PageFix(page_id, mode) => {
-                // TODO: call buffer-pool release: srv_buf_pool.release(page, mode, self)
-            }
-            MemoSlot::PageDirty(page) => {
-                // TODO: release dirty page: srv_buf_pool.release(page, /* buf_fix type */, self)
-            }
-            MemoSlot::Latch(handle, mode) => {
-                match mode {
-                    LockMode::Shared => {
-                        // TODO: rw_lock_s_unlock(handle)
-                    }
-                    LockMode::Exclusive => {
-                        // TODO: rw_lock_x_unlock(handle)
-                    }
-                }
-            }
-            MemoSlot::Other(res) => {
-                // TODO: debug assert for MTR_MEMO_MODIFY and memo_contains
-            }
+    /// The record bytes so far (before the group is closed).
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Close the group as `mtr_log_reserve_and_write` does and take it,
+    /// leaving an empty `MTR_LOG_ALL` buffer.
+    pub fn take_group(&mut self) -> Vec<u8> {
+        match self.n_recs {
+            0 => {}
+            1 => self.bytes[0] |= MLOG_SINGLE_REC_FLAG,
+            _ => MlogRecord::multi_rec_end().encode(&mut self.bytes),
+        }
+        let g = std::mem::take(&mut self.bytes);
+        *self = MtrLog::new();
+        g
+    }
+
+    /// Whether the redo self-check applies to this group.
+    pub fn verifiable(&self) -> bool {
+        !self.had_none
+    }
+}
+
+/// What an mtr knows about a page it X-latched.
+#[derive(Debug, Default)]
+pub struct PageState {
+    /// The page was written (`mtr->modifications`).
+    pub modified: bool,
+    /// The page was written through [`MtrPage::raw_mut`]: the redo
+    /// self-check cannot vouch for it.
+    pub raw: bool,
+    /// The page before the first write of this mtr (redo self-check).
+    pub before: Option<Box<[u8]>>,
+}
+
+impl PageState {
+    /// Copy `frame` as the before-image if the self-check is on and none
+    /// was taken yet.
+    pub fn snapshot(&mut self, frame: &[u8]) {
+        if self.before.is_none() && redo_verify() {
+            self.before = Some(frame.into());
         }
     }
+}
 
-    /// Commits the mini-transaction, making all its changes permanent.
-    ///
-    /// This method transitions the mini-transaction from the ACTIVE state to COMMITTING,
-    /// flushes the log buffer to the shared redo-log, releases all remaining resources
-    /// in the memo list, and finally transitions to the COMMITTED and then UNDEFINED state.
-    ///
-    /// # Implementation Details
-    /// The commit process involves:
-    /// 1. Flushing the log buffer to the shared redo-log
-    /// 2. Releasing all remaining memo slots (similar to rollback_to_savepoint(0))
-    /// 3. Clearing all savepoints
-    /// 4. Transitioning through state changes: ACTIVE -> COMMITTING -> COMMITTED -> UNDEFINED
-    ///
-    pub fn commit(&mut self) {
-        ut_ad!(self.mtr_state == MtrState::MtrActive);
-        self.mtr_state = MtrState::MtrCommitting;
-        // 1) flush self.log_buffer.buf into the shared redo‐log
-        //    (call into your Log Manager API here)
-        // 2) release all remaining memo slots (same as rollback_to_savepoint(0))
-        while let Some(slot) = self.memo.pop() { /* ... */ }
-        self.savepoints.clear();
-        self.mtr_state = MtrState::MtrCommitted;
-        self.magic_n = 0;
-        // Optionally transition to UNDEFINED
-        self.mtr_state = MtrState::MtrUndefined;
+/// The redo self-check (module docs): parse `group` and apply the records
+/// of each page to its before-image; the result must equal the frame.
+/// Panics with the first difference.
+pub fn verify_redo_group<'a>(
+    group: &[u8],
+    pages: impl IntoIterator<Item = (PageId, &'a PageState, &'a [u8])>,
+) {
+    let mut recs: Vec<MlogRecord> = Vec::new();
+    let mut pos = 0;
+    while pos < group.len() {
+        let (r, len) = recv_parse_log_rec(&group[pos..]).unwrap_or_else(|e| {
+            panic!("redo self-check: unparsable record at {pos}: {e:?}")
+        });
+        pos += len;
+        recs.push(r);
     }
-
-    /// Mark that this MTR is doing a doublewrite-buffer create.
-    /// In InnoDB, every page write goes through an MTR so we can record a redo entry.
-    ///  But when we’re in the special double-write phase (copying pages into the double-write area),
-    /// we don’t want to generate new redo log records for those low-level copies.
-    /// So right before we start that work, we call:
-    pub fn dblwr_create_in_progress(&mut self) -> &mut Self {
-        self.dblwr_create_in_progress = true;
-        self
-    }
-
-    /// Release all memo entries (locks, latches, etc.) acquired after the given savepoint.  
-    /// Imagine your mini‐transaction as a stack of little “to-do” entries—every time you latch a page, fix a buffer, or grab any resource,
-    /// you push a note onto that stack.
-    /// A savepoint is just a marker you drop into the stack to remember “this spot.”
-    ///
-    pub fn rollback_to_savepoint(&mut self, savepoint: usize) {
-        ut_ad!(
-            self.magic_n == MTR_MAGIC_N,
-            "MTR magic mismatch in rollback_to_savepoint"
-        );
-        ut_ad!(
-            self.mtr_state == MtrState::MtrActive,
-            "must be ACTIVE to rollback to savepoint"
-        );
-
-        // 1) Pop & release each slot beyond the savepoint
-        while self.memo.len() > savepoint {
-            let slot = self.memo.pop().unwrap();
-            match slot {
-                MemoSlot::PageFix(page_id, mode) => {
-                    // e.g. buf_pool.unfix(page, mode);
-                }
-                MemoSlot::PageDirty(page) => {
-                    // maybe clear dirty flag or no-op
-                }
-                MemoSlot::Latch(handle, mode) => {
-                    // e.g. handle.release(mode);
-                }
-                MemoSlot::Other(res) => {
-                    // any custom cleanup for OtherResource
-                }
+    for (id, st, frame) in pages {
+        if !st.modified || st.raw {
+            continue;
+        }
+        let Some(before) = &st.before else { continue };
+        let mut img = before.to_vec();
+        for r in recs.iter().filter(|r| {
+            r.space == id.space_id
+                && r.page_no == id.page_no
+                && !matches!(
+                    r.ty,
+                    MlogType::MLogMultiRecEnd
+                        | MlogType::MLogDummyRecord
+                        | MlogType::MLogFileCreate
+                        | MlogType::MLogFileCreate2
+                        | MlogType::MLogFileRename
+                        | MlogType::MLogFileDelete
+                )
+        }) {
+            if let Err(e) = recv_apply_log_rec_body(r, &mut img) {
+                panic!("redo self-check: applying {:?} to {id}: {e:?}", r.ty);
             }
         }
-
-        // 2) Remove the savepoint marker itself
-        if let Some(popped_sp) = self.savepoints.pop() {
-            ut_ad!(
-                popped_sp == savepoint,
-                "rollback_to_savepoint: popped savepoint {popped_sp}, but expected {savepoint}"
+        if let Some(i) = img.iter().zip(frame).position(|(a, b)| a != b) {
+            let types: Vec<_> = recs
+                .iter()
+                .filter(|r| r.space == id.space_id && r.page_no == id.page_no)
+                .map(|r| r.ty)
+                .collect();
+            panic!(
+                "redo self-check: page {id} differs from its redo at byte \
+                 {i} (frame {:#04x}, redo {:#04x}); records {types:?}",
+                frame[i], img[i]
             );
-        } else {
-            ut_panic!("rollback_to_savepoint: no savepoint to pop");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mtr.
+
+/// Index of a page latched by an mtr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Slot(usize);
+
+enum MemoEntry<'p> {
+    S(PageReadGuard<'p>),
+    X { g: PageWriteGuard<'p>, st: PageState },
+    IndexS(PageId, #[allow(dead_code)] OwnedRwLockReadGuard<()>),
+    IndexX(PageId, #[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+    Released,
+}
+
+impl MemoEntry<'_> {
+    fn page_id(&self) -> Option<PageId> {
+        match self {
+            MemoEntry::S(g) => Some(g.page_id()),
+            MemoEntry::X { g, .. } => Some(g.page_id()),
+            _ => None,
+        }
+    }
+}
+
+/// A mini-transaction over a [`BufferPool`] (module docs).
+pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
+    pool: &'p P,
+    log: &'p L,
+    env: Option<&'p MtrEnv>,
+    memo: Vec<MemoEntry<'p>>,
+    buf: MtrLog,
+}
+
+impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+    /// `mtr_start` without `log_free_check` (read-only mtrs, or callers
+    /// that already ran it).
+    pub fn new(pool: &'p P, log: &'p L) -> Self {
+        Self { pool, log, env: None, memo: Vec::new(), buf: MtrLog::new() }
+    }
+
+    /// [`Mtr::new`] with an [`MtrEnv`], for the page-access traits.
+    pub fn with_env(pool: &'p P, log: &'p L, env: &'p MtrEnv) -> Self {
+        Self {
+            pool,
+            log,
+            env: Some(env),
+            memo: Vec::new(),
+            buf: MtrLog::new(),
         }
     }
 
-    /// Drain & release *all* memo slots (the C++ `mtr_memo_pop_all`).
-    ///
-    /// # Panics
-    ///
-    /// - If the magic number has been corrupted.
-    /// - If we're not in the COMMITTING state.
-    pub fn memo_pop_all(&mut self) {
-        // debug‐only assertions to mirror the C++ ut_ad checks:
-        ut_ad!(self.magic_n == MTR_MAGIC_N);
-        ut_ad!(self.mtr_state == MtrState::MtrCommitting);
-
-        // Pop off *each* MemoSlot, from last to first:
-        while let Some(mut slot) = self.memo.pop() {
-            // We take ownership of the slot, wrap it in a temporary `&mut`
-            // so we can call your in-place release helper:
-            self.memo_slot_release(&mut slot);
-        }
+    /// `log_free_check(); mtr_start()`: for mtrs that will modify pages.
+    /// The log's margins are kept through the pool's [`Preflush`]
+    /// (`HashPool` and `BufPool` implement it).
+    pub async fn start(pool: &'p P, log: &'p L) -> Result<Self, DbErr>
+    where
+        P: Preflush,
+    {
+        log.log_free_check(pool).await?;
+        Ok(Self::new(pool, log))
     }
 
-    /// Read a 1-, 2-, or 4-byte ULINT from `buf` (all big-endian),
-    /// only allowed when the MTR is ACTIVE and the page has been fixed.
-    pub fn read_ulint(&self, buf: &[u8], ty: usize) -> u64 {
-        ut_ad!(self.is_active(), "read_ulint only in ACTIVE state");
-        // Here you’d assert the page-that-owns-`buf` is in memo, e.g.:
-        // ut_ad!(self.memo_contains_page(ptr, PAGE_S_FIX) || self.memo_contains_page(ptr, PAGE_X_FIX));
-
-        ut_ad!([1, 2, 4].contains(&ty), "type must be 1,2, or 4");
-        ut_ad!(buf.len() >= ty, "buffer too small for read_ulint");
-
-        match ty {
-            1 => mach_read_from_1(&buf[0..1]) as u64,
-            2 => mach_read_from_2(&buf[0..2]) as u64,
-            4 => mach_read_from_4(&buf[0..4]) as u64,
-            _ => unreachable!(),
-        }
+    /// The pool.
+    pub fn pool(&self) -> &'p P {
+        self.pool
     }
 
-    /// Read an 8-byte ULINT from `buf` (big-endian).
-    ///
-    /// This method mirrors the C++ `mtr_t::read_uint64(ptr)` function.
-    ///
-    /// # Arguments
-    /// * `buf` - The buffer to read from (must be at least 8 bytes)
-    ///
-    /// # Returns
-    /// The unsigned 64-bit integer value read from the buffer
-    ///
-    pub fn read_uint64(&self, buf: &[u8]) -> u64 {
-        ut_ad!(self.is_active(), "read_uint64 only in ACTIVE state");
-        // ut_ad!(self.memo_contains_page(ptr, PAGE_S_FIX) || self.memo_contains_page(ptr, PAGE_X_FIX));
-
-        ut_ad!(buf.len() >= 8, "buffer too small for read_uint64");
-
-        let high = mach_read_from_4(&buf[0..4]) as u64;
-        let low = mach_read_from_4(&buf[4..8]) as u64;
-        (high << 32) | low
-    }
-    /// Increment the number of log records in the mini-transaction.
-    pub fn inc_n_log_records(&mut self) {
-        self.n_log_records += 1;
+    /// The environment, if any.
+    pub fn env(&self) -> Option<&'p MtrEnv> {
+        self.env
     }
 
-    /// Gets the number of log records in the mini-transaction.
-    ///
-    /// # Returns
-    /// The count of log records.
-    pub fn get_n_log_records(&self) -> usize {
-        self.n_log_records
+    pub(crate) fn env_or_err(&self) -> Result<&'p MtrEnv, DbErr> {
+        self.env.ok_or(DbErr::Error)
     }
 
-    /// Disable redo logging for this mini-transaction.
-    ///
-    /// This sets the log mode to NONE, preventing any redo log records
-    /// from being generated during this mini-transaction.
-    pub fn disable_redo_logging(&mut self) {
-        self.log_mode = MtrLogMode::MtrLogNone;
+    /// `mtr_set_log_mode`. Only `MtrLogModeAll` and `MtrLogNone` change
+    /// what this mtr writes (`MtrLogShortInserts` / `MtrLogSpace` are
+    /// interpreted by the record emitters, as in 1.0.6). Returns the old
+    /// mode.
+    pub fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
+        self.buf.set_mode(mode)
     }
 
-    /// Release a shared latch stored at a savepoint.
-    ///
-    /// # Arguments
-    /// * `savepoint` - The savepoint at which the latch was acquired
-    /// * `handle` - The latch handle to release
-    pub fn release_s_latch_at_savepoint(
-        &mut self,
-        savepoint: Savepoint,
-        handle: LatchHandle,
-    ) {
-        // TODO: check memo[savepoint] matches Latch {{ Shared }} and release it
-    }
-
-    /// Acquire a shared latch and record it in the memo structure.
-    ///
-    /// # Arguments
-    /// * `handle` - The latch handle to acquire in shared mode
-    pub fn s_lock(&mut self, handle: &mut LatchHandle) {
-        // handle.lock_shared();
-        self.memo_push(MemoSlot::Latch(*handle, LockMode::Shared));
-    }
-
-    /// Acquire an exclusive latch and record it in the memo structure.
-    ///
-    /// # Arguments
-    /// * `handle` - The latch handle to acquire in exclusive mode
-    pub fn x_lock(&mut self, handle: &mut LatchHandle) {
-        // handle.lock_exclusive();
-        self.memo_push(MemoSlot::Latch(*handle, LockMode::Exclusive));
-    }
-
-    /// Checks if this mini-transaction is in the active state.
-    ///
-    /// # Returns
-    /// `true` if the mini-transaction is active, `false` otherwise
-    pub fn is_active(&self) -> bool {
-        self.mtr_state == MtrState::MtrActive
-    }
-
-    /// Releases a buffer block at a specific savepoint without rolling back other operations.
-    ///
-    /// This method allows for selective release of a buffer block that was acquired
-    /// at a specific savepoint, without affecting other resources acquired by the
-    /// mini-transaction.
-    ///
-    /// # Arguments
-    /// * `savepoint` - The savepoint at which the block was acquired
-    /// * `block` - The buffer block to release
-    ///
-    /// # Panic
-    /// Panics if the savepoint is invalid or if the slot at the savepoint is not a page slot.
-    pub fn release_block_at_savepoint(
-        &mut self,
-        savepoint: Savepoint,
-        block: &mut BufBlock,
-    ) {
-        ut_ad!(self.is_active(), "release only in ACTIVE state");
-        #[cfg(debug_assertions)]
-        {
-            ut_ad!(self.magic_n == MTR_MAGIC_N, "magic mismatch");
-        }
-        assert!(savepoint < self.memo.len(), "invalid savepoint");
-
-        // 1) ensure the memo slot really is that page:
-        let mut slot_ref = std::mem::replace(
-            &mut self.memo[savepoint],
-            MemoSlot::Other(OtherResource { id: 0, flags: 0 }),
-        );
-        match slot_ref {
-            MemoSlot::PageFix(page_id, ..) | MemoSlot::PageDirty(page_id) => {
-                // In debug: check page ID matches block
-                ut_ad!(block.buf_block_get_page().get_page_id() == page_id);
-            }
-            _ => ut_panic!("slot at {} is not a page slot", savepoint),
-        }
-
-        // 2) release that slot (unfix/dirty) in place
-        self.memo_slot_release(&mut slot_ref);
-
-        // 3) drop the fix count under lock
-        block.fix_dec(); // Unpinning the page
-    }
-
-    /// Gets a reference to the current state of the mini-transaction.
-    ///
-    /// # Returns
-    /// A reference to the current mini-transaction state.
-    pub fn mtr_state(&self) -> &MtrState {
-        &self.mtr_state
-    }
-
-    /// Gets the current log mode of the mini-transaction.
-    ///
-    /// # Returns
     /// The current log mode.
     pub fn log_mode(&self) -> MtrLogMode {
-        self.log_mode
+        self.buf.mode()
     }
 
-    /// Checks if this mini-transaction has made any modifications.
-    ///
-    /// # Returns
-    /// `true` if modifications have been made, `false` otherwise.
-    pub fn modifications(&self) -> bool {
-        self.modifications
+    fn find(&self, id: PageId) -> Option<Slot> {
+        self.memo.iter().position(|e| e.page_id() == Some(id)).map(Slot)
     }
 
-    /// Gets the number of log records in the mini-transaction.
-    ///
-    /// # Returns
-    /// The count of log records.
-    pub fn n_log_records(&self) -> usize {
-        self.n_log_records
+    fn push(&mut self, g: PageGuard<'p>) -> Slot {
+        let e = match g {
+            PageGuard::Read(g) => MemoEntry::S(g),
+            PageGuard::Write(g) => {
+                MemoEntry::X { g, st: PageState::default() }
+            }
+        };
+        self.memo.push(e);
+        Slot(self.memo.len() - 1)
     }
 
-    /// Gets a reference to the memo structure of the mini-transaction.
-    ///
-    /// The memo structure contains all resources acquired by this mini-transaction.
-    ///
-    /// # Returns
-    /// A reference to the vector of memo slots.
-    pub fn memo(&self) -> &Vec<MemoSlot> {
-        &self.memo
+    /// The slot of `id` if this mtr holds it (`mtr_memo_contains`).
+    pub fn slot_of(&self, id: PageId) -> Option<Slot> {
+        self.find(id)
     }
 
-    /// Gets a reference to the savepoints vector of the mini-transaction.
-    ///
-    /// # Returns
-    /// A reference to the vector of savepoints.
-    pub fn savepoints(&self) -> &Vec<Savepoint> {
-        &self.savepoints
+    /// The latch this mtr holds on `id`.
+    pub fn latch_of(&self, id: PageId) -> Option<LatchMode> {
+        self.find(id).map(|s| match self.memo[s.0] {
+            MemoEntry::X { .. } => LatchMode::Exclusive,
+            _ => LatchMode::Shared,
+        })
     }
 
-    /// Gets the magic number of the mini-transaction.
-    ///
-    /// This is used for debugging to verify the integrity of the mini-transaction.
-    ///
-    /// # Returns
-    /// The magic number.
-    pub fn magic_n(&self) -> u32 {
-        self.magic_n
-    }
-
-    /// Checks if a doublewrite buffer creation is in progress.
-    ///
-    /// # Returns
-    /// `true` if a doublewrite buffer creation is in progress, `false` otherwise.
-    pub fn get_dblwr_create_in_progress(&self) -> bool {
-        self.dblwr_create_in_progress
-    }
-
-    /// Closes this mtr's record group and appends it to `log` without
-    /// waiting. Returns the group's LSN range, or an error if the log buffer
-    /// must be written out first (async callers use [`Log::append_with`],
-    /// which does that).
-    ///
-    /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
-    pub fn log_reserve_and_write(
-        &mut self,
-        _recovery: u32,
-        log: Arc<Mutex<Log>>,
-    ) -> Result<LogWriteResult, String> {
-        let data = self.close_log_group().to_vec();
-        log.lock()
-            .try_append(&data)
-            .ok_or_else(|| "log buffer full: flush the log first".to_string())
-    }
-
-    // mlog calling methods
-    /// Writes a 32-bit unsigned integer to the log buffer.
-    ///
-    /// # Arguments
-    /// * `page` - The page being modified
-    /// * `offset` - The offset within the page
-    /// * `val` - The 32-bit value to write
-    /// * `mlog_type` - The type of log record to create
-    pub fn write_u32(
-        &mut self,
-        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
-        offset: usize,
-        val: u32,
-        mlog_type: MlogType,
-    ) {
-        self.log_buffer.mlog_write_u32(
-            page,
-            offset,
-            val,
-            mlog_type,
-            self.log_mode(),
-        );
-        self.inc_n_log_records();
-    }
-
-    /// Writes a 64-bit unsigned integer to the log buffer.
-    ///
-    /// # Arguments
-    /// * `page` - The page being modified
-    /// * `offset` - The offset within the page
-    /// * `val` - The 64-bit value to write
-    pub fn write_uint64(
-        &mut self,
-        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
-        offset: usize,
-        val: u64,
-    ) {
-        self.log_buffer.mlog_write_uint64(page, offset, val, self.log_mode());
-        self.inc_n_log_records();
-    }
-
-    /// Concatenates a 64-bit unsigned integer in a compressed format to the log buffer.
-    ///
-    /// This method appends a compressed representation of a 64-bit integer to the
-    /// mini-transaction's log buffer. The compression reduces the space required
-    /// for storing large integers in the log, especially when many high-order bits are zero.
-    ///
-    /// # Arguments
-    /// * `val` - The 64-bit unsigned integer to be compressed and appended to the log buffer
-    ///
-    /// # Implementation Details
-    /// The compression is performed by the underlying log buffer's `mlog_catenate_u64_compressed` method,
-    /// which uses the current log mode to determine whether logging is enabled.
-    pub fn catenate_u64_compressed(&mut self, val: u64) {
-        self.log_buffer.mlog_catenate_u64_compressed(val, self.log_mode)
-    }
-
-    /// Appends a compressed 32-bit value to the log buffer.
-    ///
-    /// ref: include/mtr0log.ic `mlog_catenate_ulint_compressed`.
-    pub fn catenate_ulint_compressed(&mut self, val: u32) {
-        self.log_buffer.mlog_catenate_ulint_compressed(val, self.log_mode)
-    }
-
-    /// Writes a byte string to the log buffer.
-    ///
-    /// # Arguments
-    /// * `page` - The page being modified
-    /// * `offset` - The offset within the page
-    /// * `data` - The byte slice to write
-    pub fn write_string(
-        &mut self,
-        page: &mut Page<impl AsRef<[u8]> + AsMut<[u8]>>,
-        offset: usize,
-        data: &[u8],
-    ) {
-        self.log_buffer.mlog_write_string(page, offset, data, self.log_mode());
-        self.inc_n_log_records();
-    }
-
-    /// Catenate string to the log buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `page` - The page to copy contents from.
-    /// * `offset` - Offset in the page to copy from.
-    /// * `len` - Length of bytes to copy.
-    ///
-    pub fn catenate_string(
-        &mut self,
-        page: &Page<impl AsRef<[u8]>>,
-        offset: usize,
-        len: usize,
-    ) {
-        self.log_buffer.mlog_catenate_string(
-            page.as_bytes(),
-            offset,
-            len,
-            self.log_mode,
-        );
-    }
-
-    /// Reserves space and writes an index payload to the log buffer.
-    ///
-    /// This method allocates space in the log buffer for an index-related
-    /// operation and returns a mutable slice for the caller to fill with data.
-    ///
-    /// # Arguments
-    /// * `page` - The page being modified
-    /// * `mlog_type` - The type of log record to create
-    /// * `index` - The index description, for a record on a compact page
-    ///   ([`mlog_index_desc`](crate::log::log0apply::mlog_index_desc))
-    /// * `size` - The size of the payload to reserve
-    ///
-    /// # Returns
-    /// An optional mutable slice to the reserved payload area, or None if logging is disabled
-    pub fn open_and_write_index(
-        &mut self,
-        page: &Page<impl AsRef<[u8]>>,
-        mlog_type: MlogType,
-        index: Option<&crate::log::log0recv::IndexDesc>,
-        size: usize,
-    ) -> Option<&mut [u8]> {
-        let payload = self.log_buffer.mlog_open_and_write_index(
-            page,
-            mlog_type,
-            index,
-            size,
-            self.log_mode(),
-        );
-
-        if payload.is_some() {
-            self.n_log_records += 1;
+    /// S-latch `id` (`buf_page_get(.., RW_S_LATCH, ..)`). If this mtr
+    /// already holds the page (S or X), returns that slot.
+    pub async fn get_s(&mut self, id: PageId) -> Result<Slot, DbErr> {
+        if let Some(s) = self.find(id) {
+            return Ok(s);
         }
-
-        payload
+        let g = self
+            .pool
+            .get(id, LatchMode::Shared, GetMode::Always)
+            .await?
+            .ok_or(DbErr::Error)?;
+        Ok(self.push(g))
     }
 
-    /// Writes the initial part of a log record consisting of a one-byte type and four-byte space id and page number.
-    ///
-    /// This method writes the header portion of a log record to the mini-transaction's log buffer.
-    /// The header includes the log record type, space ID, and page number, which are essential
-    /// for identifying the affected page during recovery.
-    ///
-    /// # Arguments
-    /// * `page` - The page being modified, which provides the space ID and page number
-    /// * `mlog_type` - The type of log record to create
-    /// * `log_mode` - The logging mode that determines whether logging is enabled
-    ///
-    /// # Implementation Details
-    /// The method delegates to the log buffer's `mlog_write_initial_log_record` method,
-    /// passing the page, log type, log mode, and a flag indicating this is not a multi-record operation.
-    pub fn write_initial_log_record(
+    /// X-latch `id`. Returns the slot if already held X; asking for X on a
+    /// page this mtr holds S is an error (the upgrade would deadlock).
+    pub async fn get_x(&mut self, id: PageId) -> Result<Slot, DbErr> {
+        if let Some(s) = self.find(id) {
+            return match self.memo[s.0] {
+                MemoEntry::X { .. } => Ok(s),
+                _ => {
+                    debug_assert!(false, "S -> X upgrade of {id} in one mtr");
+                    Err(DbErr::Error)
+                }
+            };
+        }
+        let g = self
+            .pool
+            .get(id, LatchMode::Exclusive, GetMode::Always)
+            .await?
+            .ok_or(DbErr::Error)?;
+        Ok(self.push(g))
+    }
+
+    /// `BUF_GET_IF_IN_POOL` in `latch` mode: `None` if not resident.
+    pub async fn get_if_in_pool(
         &mut self,
-        page: &Page<impl AsRef<[u8]>>,
-        mlog_type: MlogType,
-        log_mode: MtrLogMode,
-    ) {
-        let before = self.log_buffer.buf.len();
-        self.log_buffer.mlog_write_initial_log_record(
-            page,
-            mlog_type,
-            log_mode,
-            self.dblwr_create_in_progress,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Result<Option<Slot>, DbErr> {
+        if let Some(s) = self.find(id) {
+            return Ok(Some(s));
+        }
+        Ok(self
+            .pool
+            .get(id, latch, GetMode::IfInPool)
+            .await?
+            .map(|g| self.push(g)))
+    }
+
+    /// `buf_page_create`: X-latch `id` without reading it (frame
+    /// initialized per `BufferPool::create`). The caller then initializes
+    /// the page through [`Mtr::page_mut`] with logged records (e.g.
+    /// `MLOG_INIT_FILE_PAGE`).
+    ///
+    /// If this mtr already holds the page X (it freed and re-allocated it),
+    /// the frame is re-initialized in place.
+    pub async fn create(&mut self, id: PageId) -> Result<Slot, DbErr> {
+        if let Some(s) = self.find(id) {
+            let MemoEntry::X { g, st } = &mut self.memo[s.0] else {
+                debug_assert!(false, "create of {id}, S-latched by this mtr");
+                return Err(DbErr::Error);
+            };
+            let f = g.bytes_mut_internal();
+            crate::buf::pool::init_created_frame(f);
+            st.modified = true;
+            // The redo self-check cannot replay buf_page_create; restart it
+            // from the created frame.
+            st.before = None;
+            st.snapshot(f);
+            return Ok(s);
+        }
+        let mut g = self.pool.create(id).await?;
+        let mut st = PageState::default();
+        st.snapshot(g.bytes_mut_internal());
+        self.memo.push(MemoEntry::X { g, st });
+        Ok(Slot(self.memo.len() - 1))
+    }
+
+    /// Bring a guard acquired elsewhere into the memo. If this mtr already
+    /// holds the page, the guard is dropped (released) and the existing
+    /// slot is returned.
+    pub fn adopt(&mut self, g: PageGuard<'p>) -> Slot {
+        if let Some(s) = self.find(g.page_id()) {
+            drop(g);
+            return s;
+        }
+        self.push(g)
+    }
+
+    /// Release a latch before commit: an S latch (latch coupling,
+    /// `mtr_release_s_latch_at_savepoint`) or an X latch on a page this mtr
+    /// did not modify (`btr_leaf_page_release`). Releasing a modified page
+    /// would unlatch it without an LSN; that panics.
+    pub fn release(&mut self, s: Slot) {
+        match &self.memo[s.0] {
+            MemoEntry::S(_) => {}
+            MemoEntry::X { st, .. } => {
+                assert!(!st.modified, "release of a modified page");
+            }
+            _ => panic!("slot released twice"),
+        }
+        self.memo[s.0] = MemoEntry::Released;
+    }
+
+    /// Release an S latch before commit.
+    pub fn release_s(&mut self, s: Slot) {
+        assert!(
+            matches!(self.memo[s.0], MemoEntry::S(_)),
+            "release_s on a slot that is not S"
         );
-        if self.log_buffer.buf.len() != before {
-            // ref: include/mtr0log.ic `mlog_write_initial_log_record_fast`
-            // counts every record header.
-            self.inc_n_log_records();
+        self.memo[s.0] = MemoEntry::Released;
+    }
+
+    /// `mtr_s_lock` / `mtr_x_lock` of the tree latch of the index rooted
+    /// at `root`. A latch this mtr already holds is not taken again
+    /// (asking for X while holding S is an error: it would deadlock).
+    pub async fn lock_index(
+        &mut self,
+        root: PageId,
+        exclusive: bool,
+    ) -> Result<(), DbErr> {
+        match self.index_latch(root) {
+            Some(true) => return Ok(()),
+            Some(false) if !exclusive => return Ok(()),
+            Some(false) => {
+                debug_assert!(false, "index latch S -> X upgrade");
+                return Err(DbErr::Error);
+            }
+            None => {}
+        }
+        let l = self.env_or_err()?.index_latches.latch(root);
+        let e = if exclusive {
+            MemoEntry::IndexX(root, l.write_owned().await)
+        } else {
+            MemoEntry::IndexS(root, l.read_owned().await)
+        };
+        self.memo.push(e);
+        Ok(())
+    }
+
+    /// The index tree latch this mtr holds: `Some(true)` for X.
+    pub fn index_latch(&self, root: PageId) -> Option<bool> {
+        let mut out = None;
+        for e in &self.memo {
+            match e {
+                MemoEntry::IndexX(r, _) if *r == root => return Some(true),
+                MemoEntry::IndexS(r, _) if *r == root => out = Some(false),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Release the index tree latch of `root` before commit.
+    pub fn release_index(&mut self, root: PageId) {
+        for e in &mut self.memo {
+            if matches!(e, MemoEntry::IndexS(r, _) | MemoEntry::IndexX(r, _)
+                if *r == root)
+            {
+                *e = MemoEntry::Released;
+            }
         }
     }
 
-    /// Marks the end of a multi-record log entry.
-    ///
-    /// This method is called to finalize a sequence of related log records
-    /// that should be treated as a single atomic operation.
-    pub fn multi_record_end(&mut self) {
-        // Not a record of its own: n_log_recs is not incremented.
-        self.log_buffer.mlog_multi_rec_end();
+    /// Read access to a latched page.
+    pub fn page(&self, s: Slot) -> Page<&[u8]> {
+        Page::new_checked(self.bytes(s)).expect("frames are page sized")
     }
 
-    /// Close this mtr's record group as `mtr_commit` does and return the
-    /// bytes to append to the redo log: with more than one record,
-    /// `MLOG_MULTI_REC_END` is appended; with exactly one,
-    /// `MLOG_SINGLE_REC_FLAG` is OR-ed into its type byte.
-    ///
-    /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
-    pub fn close_log_group(&mut self) -> &[u8] {
-        if self.n_log_records > 1 {
-            self.log_buffer.mlog_multi_rec_end();
-        } else if let Some(b) = self.log_buffer.buf.first_mut() {
-            *b |= MLOG_SINGLE_REC_FLAG;
+    /// The bytes of a latched page.
+    pub fn bytes(&self, s: Slot) -> &[u8] {
+        match &self.memo[s.0] {
+            MemoEntry::S(g) => g.as_ref(),
+            MemoEntry::X { g, .. } => g.as_ref(),
+            _ => panic!("slot was released"),
         }
-        &self.log_buffer.buf
     }
 
-    pub fn get_mtr_state(&self) -> MtrState {
-        self.mtr_state.clone()
+    /// The page id of a slot.
+    pub fn page_id(&self, s: Slot) -> PageId {
+        self.memo[s.0].page_id().expect("slot was released")
     }
 
-    pub fn set_mtr_state(&mut self, mtr_state: MtrState) {
-        self.mtr_state = mtr_state;
+    /// Logged write access to an X-latched page. Panics on an S slot.
+    pub fn page_mut(&mut self, s: Slot) -> MtrPage<'_> {
+        let (bytes, st, id) = match &mut self.memo[s.0] {
+            MemoEntry::X { g, st } => {
+                let id = g.page_id();
+                // Not `as_mut`: the guard's dirty flag would demand a
+                // note_modification even if nothing is written; the memo's
+                // state tracks writes instead.
+                let bytes = g.bytes_mut_internal();
+                st.snapshot(bytes);
+                (bytes, st, id)
+            }
+            MemoEntry::S(_) => panic!("page_mut on an S-latched slot"),
+            _ => panic!("slot was released"),
+        };
+        MtrPage { bytes, log: &mut self.buf, st, id }
+    }
+
+    /// `buf_block_get_modify_clock` of a latched page.
+    pub fn modify_clock(&self, s: Slot) -> u64 {
+        match &self.memo[s.0] {
+            MemoEntry::S(g) => g.meta().modify_clock.load(Ordering::Acquire),
+            MemoEntry::X { g, .. } => {
+                g.meta().modify_clock.load(Ordering::Acquire)
+            }
+            _ => panic!("slot was released"),
+        }
+    }
+
+    /// `buf_block_modify_clock_inc` (needs X).
+    pub fn modify_clock_inc(&mut self, s: Slot) {
+        match &self.memo[s.0] {
+            MemoEntry::X { g, .. } => self.pool.modify_clock_inc(g),
+            _ => panic!("modify_clock_inc without an X latch"),
+        }
+    }
+
+    /// Append a record that is not tied to a page modification through
+    /// [`MtrPage`] (file operations, `MLOG_DUMMY_RECORD`). Page records
+    /// belong in [`MtrPage::logged`], so the page gets its LSN.
+    pub fn log_record(&mut self, rec: MlogRecord) {
+        debug_assert!(
+            !matches!(
+                rec.body,
+                MlogBody::NBytes { .. } | MlogBody::EightBytes { .. }
+            ),
+            "page writes go through page_mut"
+        );
+        self.buf.push(&rec);
+    }
+
+    /// Number of records logged so far (`mtr->n_log_recs`).
+    pub fn n_log_recs(&self) -> usize {
+        self.buf.n_recs
+    }
+
+    /// True if a page was modified (`mtr->modifications`).
+    pub fn has_modifications(&self) -> bool {
+        self.memo
+            .iter()
+            .any(|e| matches!(e, MemoEntry::X { st, .. } if st.modified))
+    }
+
+    /// The record bytes written so far (before the group is closed).
+    pub fn log_bytes(&self) -> &[u8] {
+        &self.buf.bytes
+    }
+
+    /// `mtr_commit`. Returns `(start_lsn, end_lsn)` of the group, or
+    /// `None` if nothing was modified or logged (no log write, latches
+    /// released). The mtr is empty afterwards and may be used again.
+    pub async fn commit(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        let modified = self.has_modifications();
+        let logged = self.buf.n_recs > 0;
+        if !modified && !logged {
+            self.release_all();
+            self.buf = MtrLog::new();
+            return Ok(None);
+        }
+        let verifiable = self.buf.verifiable();
+        let group = self.buf.take_group();
+        if verifiable && redo_verify() {
+            verify_redo_group(
+                &group,
+                self.memo.iter().filter_map(|e| match e {
+                    MemoEntry::X { g, st } => {
+                        Some((g.page_id(), st, g.as_ref()))
+                    }
+                    _ => None,
+                }),
+            );
+        }
+        let pool = self.pool;
+        let memo = &mut self.memo;
+        let lsns = self
+            .log
+            .append_group(&group, move |start, end| {
+                // Still serialized with other appends: note every modified
+                // page (buf_flush_note_modification under the log mutex).
+                for e in memo.iter_mut() {
+                    if let MemoEntry::X { g, st } = e
+                        && st.modified
+                    {
+                        pool.note_modification(g, start, end);
+                    }
+                }
+                (start, end)
+            })
+            .await;
+        let lsns = match lsns {
+            Ok(l) => l,
+            Err(e) => {
+                // The log refused the group (it is full or failed): the
+                // frames hold changes no LSN covers. They must not be
+                // flushed; keep the latches out of reach by leaking them
+                // would deadlock, so release and report.
+                tracing::error!("mtr commit: log append failed: {e:?}");
+                for e in self.memo.iter_mut() {
+                    if let MemoEntry::X { st, .. } = e {
+                        st.modified = false;
+                    }
+                }
+                self.release_all();
+                return Err(e);
+            }
+        };
+        self.release_all();
+        Ok(Some(lsns))
+    }
+
+    /// Release every latch, last acquired first.
+    fn release_all(&mut self) {
+        while let Some(e) = self.memo.pop() {
+            drop(e);
+        }
+    }
+}
+
+impl<P: BufferPool, L: MtrLogSink> Drop for Mtr<'_, P, L> {
+    fn drop(&mut self) {
+        if self.has_modifications() {
+            // Unlogged changes stay in the frames: the caller lost data.
+            let ids: Vec<PageId> = self
+                .memo
+                .iter()
+                .filter_map(|e| match e {
+                    MemoEntry::X { g, st } if st.modified => Some(g.page_id()),
+                    _ => None,
+                })
+                .collect();
+            tracing::error!(
+                ?ids,
+                "mtr dropped without commit after modifying pages"
+            );
+            if !std::thread::panicking() {
+                debug_assert!(
+                    false,
+                    "mtr dropped without commit after modifying {ids:?}"
+                );
+            }
+        }
+        self.release_all();
+    }
+}
+
+/// Logged write access to one X-latched page of an mtr (design 2.5). Every
+/// setter writes the page *and* appends the matching redo record.
+pub struct MtrPage<'m> {
+    bytes: &'m mut [u8],
+    log: &'m mut MtrLog,
+    st: &'m mut PageState,
+    id: PageId,
+}
+
+impl<'m> MtrPage<'m> {
+    /// A logged view of `bytes` (page `id`) whose records go to `log`.
+    /// For page sources other than [`Mtr`] (the in-memory test spaces);
+    /// the caller takes the before-image ([`PageState::snapshot`]).
+    pub fn new(
+        bytes: &'m mut [u8],
+        log: &'m mut MtrLog,
+        st: &'m mut PageState,
+        id: PageId,
+    ) -> Self {
+        debug_assert_eq!(bytes.len(), UNIV_PAGE_SIZE);
+        MtrPage { bytes, log, st, id }
+    }
+
+    fn check(&self, off: usize, len: usize) {
+        assert!(
+            off.checked_add(len).is_some_and(|e| e <= UNIV_PAGE_SIZE),
+            "write of {len} bytes at {off} outside the page"
+        );
+    }
+
+    fn record(&mut self, ty: MlogType, body: MlogBody) {
+        self.st.modified = true;
+        self.log.push(&MlogRecord::new(
+            ty,
+            self.id.space_id,
+            self.id.page_no,
+            body,
+        ));
+    }
+
+    /// The page id.
+    pub fn page_id(&self) -> PageId {
+        self.id
+    }
+
+    /// The current log mode of the mtr.
+    pub fn log_mode(&self) -> MtrLogMode {
+        self.log.mode()
+    }
+
+    /// The page bytes.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    /// A read view of the page.
+    pub fn view(&self) -> Page<&[u8]> {
+        Page::new_checked(&*self.bytes).expect("frames are page sized")
+    }
+
+    /// A compound change described by `rec` (record insert/delete, page
+    /// create, undo records, ...): `f` performs the physical change and
+    /// `rec` is appended. `rec` must name this page (its space and page
+    /// number are checked).
+    pub fn logged<R>(
+        &mut self,
+        rec: MlogRecord,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        assert_eq!(
+            (rec.space, rec.page_no),
+            (self.id.space_id, self.id.page_no),
+            "record for another page"
+        );
+        let r = f(self.bytes);
+        self.st.modified = true;
+        self.log.push(&rec);
+        r
+    }
+
+    /// A compound change whose record depends on the result: `f` changes
+    /// the page and returns its value and the record describing the
+    /// change (for example `page_cur_insert_rec` and the insert record
+    /// built from the inserted record), or `None` when it changed nothing.
+    pub fn logged_with<R>(
+        &mut self,
+        f: impl FnOnce(&mut [u8]) -> Result<(R, Option<MlogRecord>), DbErr>,
+    ) -> Result<R, DbErr> {
+        let (r, rec) = f(self.bytes)?;
+        self.st.modified = true;
+        if let Some(rec) = rec {
+            self.log_only(rec);
+        }
+        Ok(r)
+    }
+
+    /// Raw, *unlogged* access for the cases 2.5 allows (redo apply,
+    /// tests). Marks the page modified and exempts it from the redo
+    /// self-check.
+    pub fn raw_mut(&mut self) -> &mut [u8] {
+        self.st.modified = true;
+        self.st.raw = true;
+        self.bytes
+    }
+
+    /// Append `rec` for this page without changing it (the change was
+    /// made already, e.g. by a 1.0.6 function that writes then logs).
+    pub fn log_only(&mut self, rec: MlogRecord) {
+        assert_eq!(
+            (rec.space, rec.page_no),
+            (self.id.space_id, self.id.page_no),
+            "record for another page"
+        );
+        self.st.modified = true;
+        self.log.push(&rec);
+    }
+
+    /// Append a body-less record of `ty` for this page
+    /// (`mlog_write_initial_log_record`), e.g. `MLOG_INIT_FILE_PAGE`.
+    pub fn log_initial(&mut self, ty: MlogType) {
+        self.record(ty, MlogBody::Empty);
+    }
+}
+
+impl AsRef<[u8]> for MtrPage<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+impl PageWrite for MtrPage<'_> {
+    /// `mlog_write_ulint(.., MLOG_1BYTE)`.
+    fn write_u8(&mut self, off: usize, v: u8) {
+        self.check(off, 1);
+        self.bytes[off] = v;
+        self.record(
+            MlogType::MLog1Byte,
+            MlogBody::NBytes { offset: off as u16, value: v.into() },
+        );
+    }
+
+    /// `mlog_write_ulint(.., MLOG_2BYTES)`.
+    fn write_u16(&mut self, off: usize, v: u16) {
+        self.check(off, 2);
+        self.bytes[off..off + 2].copy_from_slice(&v.to_be_bytes());
+        self.record(
+            MlogType::MLog2Bytes,
+            MlogBody::NBytes { offset: off as u16, value: v.into() },
+        );
+    }
+
+    /// `mlog_write_ulint(.., MLOG_4BYTES)`.
+    fn write_u32(&mut self, off: usize, v: u32) {
+        self.check(off, 4);
+        self.bytes[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        self.record(
+            MlogType::MLog4Bytes,
+            MlogBody::NBytes { offset: off as u16, value: v },
+        );
+    }
+
+    /// `mlog_write_dulint` (`MLOG_8BYTES`).
+    fn write_u64(&mut self, off: usize, v: u64) {
+        self.check(off, 8);
+        self.bytes[off..off + 8].copy_from_slice(&v.to_be_bytes());
+        self.record(
+            MlogType::MLog8Bytes,
+            MlogBody::EightBytes { offset: off as u16, value: v },
+        );
+    }
+
+    /// `mlog_write_string` (`MLOG_WRITE_STRING`).
+    fn write_bytes(&mut self, off: usize, b: &[u8]) {
+        self.check(off, b.len());
+        self.bytes[off..off + b.len()].copy_from_slice(b);
+        self.record(
+            MlogType::MLogWriteString,
+            MlogBody::WriteString { offset: off as u16, data: b.to_vec() },
+        );
     }
 }

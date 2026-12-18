@@ -11,7 +11,6 @@ use crate::{
         dict0table::{Table, TableId},
         dict0types::{Index, IndexId},
     },
-    fsp::fsp0fsp::Fsp,
 };
 
 /// The size of a big row in InnoDB.
@@ -20,8 +19,6 @@ const BIG_ROW_SIZE: usize = 1024;
 /// The `Dict` struct represents a dictionary in the InnoDB storage engine.
 /// It is responsible for managing the metadata of tables and indexes.
 pub struct Dict {
-    /// Reference to Fsp.
-    fsp: Arc<Mutex<Fsp>>,
     /// Inner dictionary structure containing tables.
     inner: Arc<Mutex<DictInner>>,
 }
@@ -44,19 +41,20 @@ pub struct DictInner {
 /// This includes adding tables to the cache, retrieving tables by name or ID,
 /// and checking if a column name is reserved in InnoDB.
 ///
+impl Default for Dict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Dict {
-    pub fn new(fsp: Arc<Mutex<Fsp>>) -> Self {
+    pub fn new() -> Self {
         Self {
-            fsp,
             inner: Arc::new(Mutex::new(DictInner {
                 tables: Default::default(),
                 tables_by_id: Default::default(),
             })),
         }
-    }
-
-    pub fn get_fsp(&self) -> Arc<Mutex<Fsp>> {
-        self.fsp.clone()
     }
 
     /// Determines if a table name is reserved in InnoDB.

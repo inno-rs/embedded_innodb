@@ -46,7 +46,7 @@ use crate::{
         FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
         FIL_SPACE_MAGIC_N, FilType,
     },
-    fsp::{fsp0fsp::Fsp, fsp0types::SYS_TABLESPACE},
+    fsp::{fsp0fsp::fsp_header_init_fields, fsp0types::SYS_TABLESPACE},
     innodb::innodb0types::{
         DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
@@ -735,7 +735,7 @@ impl Fil {
         {
             let frame: &mut [u8; UNIV_PAGE_SIZE] =
                 page.as_mut_slice().try_into().expect("page sized");
-            Fsp::init_fields(frame, space_id, flags);
+            fsp_header_init_fields(frame, space_id, flags as u32);
             mach_write_to_4(
                 &mut frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
                 space_id,

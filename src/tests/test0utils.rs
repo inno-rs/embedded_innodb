@@ -1,28 +1,21 @@
 use std::{
     mem::discriminant,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
 };
 
 use crate::{
-    buf::{
-        buf0buf::BufPool,
-        buf0types::{BUF_GET_ALWAYS, BufBlock, BufPage, Request},
-    },
     data::data0types::{
         DATA_NOT_NULL, DField, DFieldBuilder, DTYPE_DECIMAL, DTYPE_DOUBLE,
         DTYPE_FLOAT, DTYPE_INT, DTYPE_INT_UNSIGNED, DTYPE_VARCHAR, DTuple,
         DTupleBuilder, DType,
     },
-    dict::dict0types::{Column, Field, Index},
-    innodb::innodb0types::{
-        PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
-    },
+    dict::dict0types::{Column, Field},
+    innodb::innodb0types::{UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     mach::mach0data::mach_write_to_4,
-    mtr::mtr0mtr::Mtr,
     page::{
         page0cur::page_cur_tuple_insert,
         page0page::{
-            IndexPage, page_create, page_get_infimum_rec, page_get_user_recs,
+            page_create, page_get_infimum_rec, page_get_user_recs,
             page_validate,
         },
     },
@@ -31,15 +24,8 @@ use crate::{
         rem0types::{FieldDef, IndexDef},
     },
     srv::srv0srv::Config,
-    sync::sync0rw::ReadWriteLatch,
-    ut::ut0dbg::{ut_a, ut_ad},
+    ut::ut0dbg::ut_a,
 };
-
-/// A test index page in a block that owns its frame.
-pub struct OwningPage {
-    /// The block holding the page.
-    pub buf_block: Arc<RwLock<BufBlock>>,
-}
 
 /// Enum representing different field types that can be used in test data.
 ///
@@ -157,30 +143,6 @@ pub fn create_records(n: usize, fields: Vec<FieldType>) -> TestPage {
 /// # Returns
 ///
 /// An `OwningPage` holding the block.
-// TODO(buf-rewrite): buffer pool types are shared via Arc but are not
-// Send/Sync; revisit when the buf layer is rewritten.
-#[allow(clippy::arc_with_non_send_sync)]
-pub fn create_raw_page() -> OwningPage {
-    let buf_block =
-        Arc::new(RwLock::new(BufBlock::new_owned(BufPage::dummy())));
-
-    // Set the back-pointer on the block's BufPage.
-    {
-        let mut g = buf_block.write().unwrap();
-        g.buf_block_get_page_mut()
-            .set_buf_block_ref(Arc::downgrade(&buf_block));
-    }
-
-    let index = Index::new(PageId::dummy());
-    {
-        let mut g = buf_block.write().unwrap();
-        IndexPage::page_create(g.page_mut(), &index)
-            .expect("page sized frame");
-    }
-
-    OwningPage { buf_block }
-}
-
 /// Create a zeroed page buffer for an fseg inode page.
 pub fn create_fseg_inode_page() -> Vec<u8> {
     vec![0u8; UNIV_PAGE_SIZE]
@@ -512,68 +474,6 @@ pub fn create_new_fields(n: usize) -> Vec<Field> {
     }
 
     fields
-}
-
-/// Function to add some pages to the buffer pool.
-///
-/// This function initializes the buffer pool with a specified number of pages,
-/// creates pages with unique space and page IDs, and verifies that the pages
-/// can be retrieved from the buffer pool.
-///
-/// # Arguments
-///
-/// `space_id` - The space ID to use for creating pages
-/// * `buf_pool` - The buffer pool to add blocks to
-/// * `count` - The number of blocks to add to the buffer pool
-/// * `free_page_count` - The number of free pages
-///
-pub fn create_blocks_in_buf_pool(
-    space_id: SpaceId,
-    buf_pool: Arc<BufPool>,
-    count: usize,
-    free_page_count: usize,
-) {
-    let mut mtr = Mtr::new();
-    mtr.start();
-
-    // Add some pages, and then retry creating.
-    let total_pages = count + free_page_count;
-    buf_pool.open((total_pages) * UNIV_PAGE_SIZE);
-    ut_ad!(buf_pool.get_free_list_size() == total_pages);
-    ut_ad!(buf_pool.get_curr_size() == total_pages);
-
-    for i in 0..count as PageNo {
-        let resp = buf_pool.create(space_id, i, &mut mtr);
-        ut_ad!(resp.is_some());
-    }
-
-    ut_ad!(buf_pool.get_free_list_size() == free_page_count);
-
-    let mut prev_frame_address: Option<usize> = None;
-    for i in 0..count as PageNo {
-        let buf_block = buf_pool.get(Request {
-            rw_latch: ReadWriteLatch::NoLatch,
-            page_id: PageId { space_id, page_no: i },
-            mode: BUF_GET_ALWAYS,
-            mtr: &mut mtr,
-        });
-
-        if let Some(frame_address) = prev_frame_address {
-            let current_address =
-                buf_block.as_ref().unwrap().read().unwrap().frame_addr();
-            ut_ad!(current_address == frame_address + UNIV_PAGE_SIZE);
-        }
-
-        prev_frame_address
-            .replace(buf_block.as_ref().unwrap().read().unwrap().frame_addr());
-
-        ut_ad!(
-            buf_block.is_some(),
-            "Failed to get page for space_id: {}, page_no: {}",
-            i,
-            i
-        );
-    }
 }
 
 /// Creates a fresh, per-test temporary directory and a server `Config`
