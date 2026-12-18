@@ -145,6 +145,10 @@ pub(crate) struct HashInner {
     freed_clock: AtomicU64,
     shutdown: AtomicBool,
     flusher_wake: Notify,
+    /// The background flusher is inside a round (it may hold try-latches);
+    /// `shutdown` waits for it (Dekker pairing with `shutdown`, SeqCst).
+    flusher_busy: AtomicBool,
+    flusher_idle: Notify,
 }
 
 impl CoreOwner for HashInner {
@@ -203,6 +207,8 @@ impl HashPool {
             freed_clock: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             flusher_wake: Notify::new(),
+            flusher_busy: AtomicBool::new(false),
+            flusher_idle: Notify::new(),
         });
         if deps.background_flusher {
             let weak = Arc::downgrade(&inner);
@@ -807,6 +813,26 @@ impl HashInner {
         Ok(())
     }
 
+    fn flusher_done(&self) {
+        self.flusher_busy.store(false, Ordering::SeqCst);
+        self.flusher_idle.notify_waiters();
+    }
+
+    /// Stop the background flusher and wait until it is out of its round.
+    async fn stop_flusher(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.flusher_wake.notify_one();
+        loop {
+            let n = self.flusher_idle.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if !self.flusher_busy.load(Ordering::SeqCst) {
+                return;
+            }
+            n.await;
+        }
+    }
+
     async fn wait_in_flight(&self) {
         loop {
             let n = self.in_flight_done.notified();
@@ -976,23 +1002,30 @@ async fn flusher_loop(weak: Weak<HashInner>) {
         }
         drop(wake);
         let Some(inner) = weak.upgrade() else { return };
-        if inner.shutdown.load(Ordering::Acquire) {
+        inner.flusher_busy.store(true, Ordering::SeqCst);
+        if inner.shutdown.load(Ordering::SeqCst) {
+            inner.flusher_done();
             return;
         }
-        let low = inner.cfg.free_low_watermark;
-        let free = inner.free_len();
-        if free < low
-            && let Err(e) = inner.evict_round(low - free).await
-        {
-            warn!("background flusher: eviction failed: {e}");
-        }
-        let dirty = inner.flush.list.len();
-        if dirty * 100 > inner.core.len() * inner.cfg.max_dirty_pct
-            && let Err(e) =
-                inner.flush_list_up_to(Lsn::MAX, inner.cfg.flush_batch).await
-        {
-            warn!("background flusher: flush failed: {e}");
-        }
+        flusher_round(&inner).await;
+        inner.flusher_done();
+    }
+}
+
+async fn flusher_round(inner: &HashInner) {
+    let low = inner.cfg.free_low_watermark;
+    let free = inner.free_len();
+    if free < low
+        && let Err(e) = inner.evict_round(low - free).await
+    {
+        warn!("background flusher: eviction failed: {e}");
+    }
+    let dirty = inner.flush.list.len();
+    if dirty * 100 > inner.core.len() * inner.cfg.max_dirty_pct
+        && let Err(e) =
+            inner.flush_list_up_to(Lsn::MAX, inner.cfg.flush_batch).await
+    {
+        warn!("background flusher: flush failed: {e}");
     }
 }
 
@@ -1144,8 +1177,7 @@ impl BufferPool for HashPool {
         mode: ShutdownFlush,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         async move {
-            self.inner.shutdown.store(true, Ordering::Release);
-            self.inner.flusher_wake.notify_one();
+            self.inner.stop_flusher().await;
             self.inner.wait_in_flight().await;
             if mode == ShutdownFlush::Normal {
                 self.inner.flush_all().await?;
