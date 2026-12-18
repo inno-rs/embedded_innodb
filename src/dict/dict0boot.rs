@@ -3,7 +3,20 @@
 //! of the clustered indexes of the system tables (ON_DISK.md section 7).
 //!
 //! INTERIM(P4): raw, unlogged writes through [`FspIo`] (resolved Q14).
+//!
+//! [`dict_boot`] puts the hard-coded definitions of SYS_TABLES,
+//! SYS_COLUMNS, SYS_INDEXES and SYS_FIELDS in the cache.
+//! [`DictHeaderOps`] is how the dictionary reaches the header page at run
+//! time; [`FspDictHeader`] implements it over an [`FspIo`].
 
+use crate::{
+    data::data0types::{DATA_BINARY, DATA_INT},
+    dict::{
+        dict0dict::DictSys,
+        dict0err::{DictErr, DictResult},
+        dict0mem::{DICT_CLUSTERED, DICT_UNIQUE, DictIndex, DictTable},
+    },
+};
 use crate::{
     fil::fil0types::FIL_PAGE_DATA,
     fsp::{
@@ -219,4 +232,229 @@ pub fn dict_hdr_flush_row_id<IO: FspIo + ?Sized>(
 pub fn dict_boot_row_id(stored: u64) -> u64 {
     stored.next_multiple_of(DICT_HDR_ROW_ID_WRITE_MARGIN)
         + DICT_HDR_ROW_ID_WRITE_MARGIN
+}
+
+/// The counters and roots of the dictionary header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictHdrSnapshot {
+    pub row_id: u64,
+    pub table_id: u64,
+    pub index_id: u64,
+    pub mix_id: u64,
+    /// The roots, in [`DictHdrRoot::ALL`] order.
+    pub roots: [PageNo; 5],
+}
+
+impl DictHdrSnapshot {
+    /// The root page of `which`.
+    pub fn root(&self, which: DictHdrRoot) -> PageNo {
+        let i = DictHdrRoot::ALL
+            .iter()
+            .position(|(r, _, _)| *r == which)
+            .expect("listed");
+        self.roots[i]
+    }
+}
+
+impl<B: AsRef<[u8]>> DictHeader<B> {
+    /// All the counters and roots.
+    pub fn snapshot(&self) -> DictHdrSnapshot {
+        DictHdrSnapshot {
+            row_id: self.id(DictHdrId::Row),
+            table_id: self.id(DictHdrId::Table),
+            index_id: self.id(DictHdrId::Index),
+            mix_id: self.id(DictHdrId::Mix),
+            roots: DictHdrRoot::ALL.map(|(r, _, _)| self.root(r)),
+        }
+    }
+}
+
+/// Access to the dictionary header page (`dict_hdr_get` under a
+/// mini-transaction). INTEGRATION(buf, mtr): the production
+/// implementation x-latches page 7 through the buffer pool and logs the
+/// writes (`MLOG_8BYTES`).
+pub trait DictHeaderOps: Send + Sync {
+    /// Reads the counters and roots.
+    fn read_header(
+        &self,
+    ) -> impl Future<Output = DictResult<DictHdrSnapshot>> + Send;
+
+    /// `dict_hdr_get_new_id` for a table, index or mix id: increments the
+    /// stored counter and returns the new value.
+    fn get_new_id(
+        &self,
+        which: DictHdrId,
+    ) -> impl Future<Output = DictResult<u64>> + Send;
+
+    /// `dict_hdr_flush_row_id`: stores the row id counter.
+    fn flush_row_id(
+        &self,
+        row_id: u64,
+    ) -> impl Future<Output = DictResult<()>> + Send;
+}
+
+/// [`DictHeaderOps`] over an [`FspIo`] (a [`MemSpaces`] in tests).
+///
+/// [`MemSpaces`]: crate::fsp::fsp0io::MemSpaces
+pub struct FspDictHeader<IO> {
+    io: std::sync::Arc<tokio::sync::Mutex<IO>>,
+}
+
+impl<IO> FspDictHeader<IO> {
+    /// Uses the header page of `io`, shared with other users of `io`.
+    pub fn new(io: std::sync::Arc<tokio::sync::Mutex<IO>>) -> Self {
+        FspDictHeader { io }
+    }
+}
+
+impl<IO: FspIo + Send> DictHeaderOps for FspDictHeader<IO> {
+    async fn read_header(&self) -> DictResult<DictHdrSnapshot> {
+        let mut io = self.io.lock().await;
+        let page = io.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?;
+        Ok(DictHeader::new_checked(page)?.snapshot())
+    }
+
+    async fn get_new_id(&self, which: DictHdrId) -> DictResult<u64> {
+        if which == DictHdrId::Row {
+            return Err(DictErr::InvalidInput);
+        }
+        Ok(dict_hdr_get_new_id(&mut *self.io.lock().await, which)?)
+    }
+
+    async fn flush_row_id(&self, row_id: u64) -> DictResult<()> {
+        Ok(dict_hdr_flush_row_id(&mut *self.io.lock().await, row_id)?)
+    }
+}
+
+/// The name of SYS_TABLES.
+pub const SYS_TABLES: &str = "SYS_TABLES";
+/// The name of SYS_COLUMNS.
+pub const SYS_COLUMNS: &str = "SYS_COLUMNS";
+/// The name of SYS_INDEXES.
+pub const SYS_INDEXES: &str = "SYS_INDEXES";
+/// The name of SYS_FIELDS.
+pub const SYS_FIELDS: &str = "SYS_FIELDS";
+/// The name of SYS_FOREIGN.
+pub const SYS_FOREIGN: &str = "SYS_FOREIGN";
+/// The name of SYS_FOREIGN_COLS.
+pub const SYS_FOREIGN_COLS: &str = "SYS_FOREIGN_COLS";
+
+/// The four boot tables as `dict_boot` defines them: `(name, id,
+/// columns as (name, mtype, len), clustered key columns, root)`.
+type BootTable = (
+    &'static str,
+    u64,
+    &'static [(&'static str, usize, u32)],
+    &'static [&'static str],
+    DictHdrRoot,
+);
+
+const BOOT_TABLES: [BootTable; 4] = [
+    (
+        SYS_TABLES,
+        DICT_TABLES_ID,
+        &[
+            ("NAME", DATA_BINARY, 0),
+            ("ID", DATA_BINARY, 0),
+            ("N_COLS", DATA_INT, 4),
+            ("TYPE", DATA_INT, 4),
+            ("MIX_ID", DATA_BINARY, 0),
+            ("MIX_LEN", DATA_INT, 4),
+            ("CLUSTER_NAME", DATA_BINARY, 0),
+            ("SPACE", DATA_INT, 4),
+        ],
+        &["NAME"],
+        DictHdrRoot::Tables,
+    ),
+    (
+        SYS_COLUMNS,
+        DICT_COLUMNS_ID,
+        &[
+            ("TABLE_ID", DATA_BINARY, 0),
+            ("POS", DATA_INT, 4),
+            ("NAME", DATA_BINARY, 0),
+            ("MTYPE", DATA_INT, 4),
+            ("PRTYPE", DATA_INT, 4),
+            ("LEN", DATA_INT, 4),
+            ("PREC", DATA_INT, 4),
+        ],
+        &["TABLE_ID", "POS"],
+        DictHdrRoot::Columns,
+    ),
+    (
+        SYS_INDEXES,
+        DICT_INDEXES_ID,
+        &[
+            ("TABLE_ID", DATA_BINARY, 0),
+            ("ID", DATA_BINARY, 0),
+            ("NAME", DATA_BINARY, 0),
+            ("N_FIELDS", DATA_INT, 4),
+            ("TYPE", DATA_INT, 4),
+            ("SPACE", DATA_INT, 4),
+            ("PAGE_NO", DATA_INT, 4),
+        ],
+        &["TABLE_ID", "ID"],
+        DictHdrRoot::Indexes,
+    ),
+    (
+        SYS_FIELDS,
+        DICT_FIELDS_ID,
+        &[
+            ("INDEX_ID", DATA_BINARY, 0),
+            ("POS", DATA_INT, 4),
+            ("COL_NAME", DATA_BINARY, 0),
+        ],
+        &["INDEX_ID", "POS"],
+        DictHdrRoot::Fields,
+    ),
+];
+
+/// `dict_boot` (the cache part): sets the row id counter from the header
+/// and adds SYS_TABLES (with CLUST_IND and ID_IND), SYS_COLUMNS,
+/// SYS_INDEXES and SYS_FIELDS with their hard-coded definitions and the
+/// roots in the header. The other indexes of these tables, if any, are
+/// loaded by `dict_load_sys_table` ([`crate::dict::dict0load`]).
+pub async fn dict_boot(
+    sys: &DictSys,
+    hdr: &DictHdrSnapshot,
+) -> DictResult<()> {
+    sys.set_row_id(dict_boot_row_id(hdr.row_id)).await;
+    for (name, id, cols, key, root) in BOOT_TABLES {
+        let mut table = DictTable::new(name, DICT_HDR_SPACE, cols.len(), 0);
+        for &(col, mtype, len) in cols {
+            table.add_col(col, mtype as u32, 0, len);
+        }
+        table.id = id;
+        sys.table_add_to_cache(table)?;
+        let mut index = DictIndex::new_proto(
+            name,
+            "CLUST_IND",
+            DICT_HDR_SPACE,
+            DICT_UNIQUE | DICT_CLUSTERED,
+            key.len(),
+        );
+        for &k in key {
+            index.add_field(k, 0);
+        }
+        index.id = id;
+        sys.index_add_to_cache(id, index, hdr.root(root), false)?;
+        if name == SYS_TABLES {
+            let mut index = DictIndex::new_proto(
+                name,
+                "ID_IND",
+                DICT_HDR_SPACE,
+                DICT_UNIQUE,
+                1,
+            );
+            index.add_field("ID", 0);
+            index.id = DICT_TABLE_IDS_ID;
+            sys.index_add_to_cache(
+                id,
+                index,
+                hdr.root(DictHdrRoot::TableIds),
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }

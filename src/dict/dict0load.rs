@@ -1,0 +1,502 @@
+//! Loading table definitions from the system tables (`dict/dict0load.c`).
+//!
+//! The loader reads the system tables through [`SysTableReader`], a scan
+//! of one index of a system table by its first field. INTEGRATION(btr):
+//! the production reader is a B-tree cursor (`btr_pcur_open_on_user_rec`
+//! and `btr_pcur_move_to_next_user_rec`) under a mini-transaction.
+//! [`crate::dict::dict0sysmem::MemSysTables`] is an in-memory
+//! implementation and [`crate::dict::dict0sysmem::PageSysTableReader`]
+//! reads the index pages of a tablespace image.
+//!
+//! As in 1.0.6, every loader function runs with `dict_sys->mutex` held;
+//! the functions take the [`DictMutexGuard`] as proof.
+//!
+//! Where 1.0.6 asserts on an inconsistent dictionary (`ut_a`), the loader
+//! returns `DB_CORRUPTION`.
+
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use crate::{
+    data::data0types::DATA_N_SYS_COLS,
+    dict::{
+        dict0boot::{
+            DICT_HDR_FIRST_ID, SYS_FOREIGN, SYS_FOREIGN_COLS, SYS_TABLES,
+        },
+        dict0dict::{DictMutexGuard, DictSys},
+        dict0err::{DictErr, DictResult},
+        dict0mem::{
+            DICT_CLUSTERED, DICT_TF2_SHIFT, DICT_TF2_TEMPORARY, DICT_UNIQUE,
+            DictForeign, DictIndex, DictName, DictTable, FIL_NULL,
+        },
+        dict0rec::{
+            SysColumnsRow, SysFieldsRow, SysForeignColsRow, SysForeignRow,
+            SysIndexesRow, SysRec, SysTablesRow,
+        },
+    },
+    innodb::innodb0types::SpaceId,
+};
+
+/// Which records of an index a [`SysTableReader`] scan returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SysKey {
+    /// The records whose first field equals these bytes.
+    Eq(Vec<u8>),
+    /// The records whose first field starts with these bytes.
+    Prefix(Vec<u8>),
+}
+
+impl SysKey {
+    /// Whether the first field `field` matches.
+    pub fn matches(&self, field: Option<&[u8]>) -> bool {
+        match (self, field) {
+            (SysKey::Eq(k), Some(f)) => f == k.as_slice(),
+            (SysKey::Prefix(k), Some(f)) => f.starts_with(k),
+            (_, None) => false,
+        }
+    }
+}
+
+/// Read access to the system tables.
+pub trait SysTableReader: Send + Sync {
+    /// The records of `index`, an index of system table `table`, that
+    /// match `key`, in index order, delete-marked records included (the
+    /// loader skips them where 1.0.6 does). The index is located by
+    /// `index.space` / `index.page`.
+    fn scan(
+        &self,
+        table: &DictTable,
+        index: &DictIndex,
+        key: &SysKey,
+    ) -> impl Future<Output = DictResult<Vec<SysRec>>> + Send;
+}
+
+/// Checks that the tablespace of a table is available
+/// (`fil_space_for_table_exists_in_mem`, then
+/// `fil_open_single_table_tablespace`). INTEGRATION(fil).
+pub trait DictFil: Send + Sync {
+    /// Whether space `space` of table `name` exists or could be opened.
+    fn space_for_table_exists(
+        &self,
+        space: SpaceId,
+        name: &DictName,
+        temporary: bool,
+    ) -> impl Future<Output = bool> + Send;
+}
+
+/// A [`DictFil`] that reports every tablespace as available.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AssumeSpacesExist;
+
+impl DictFil for AssumeSpacesExist {
+    async fn space_for_table_exists(
+        &self,
+        _space: SpaceId,
+        _name: &DictName,
+        _temporary: bool,
+    ) -> bool {
+        true
+    }
+}
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The dictionary loader.
+pub struct DictLoader<'a, R, F = AssumeSpacesExist> {
+    pub sys: &'a DictSys,
+    pub reader: &'a R,
+    pub fil: &'a F,
+    /// `srv_force_recovery != IB_RECOVERY_DEFAULT`: keep a table whose
+    /// indexes failed to load (to dump its clustered index).
+    pub force_recovery: bool,
+}
+
+fn sys_table(sys: &DictSys, name: &str) -> DictResult<Arc<DictTable>> {
+    sys.table_check_if_in_cache(name.as_bytes()).ok_or(DictErr::Corruption)
+}
+
+fn clust(table: &DictTable) -> DictResult<&DictIndex> {
+    table.first_index().map(|i| &**i).ok_or(DictErr::Corruption)
+}
+
+impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
+    /// A loader over `reader`.
+    pub fn new(sys: &'a DictSys, reader: &'a R, fil: &'a F) -> Self {
+        DictLoader { sys, reader, fil, force_recovery: false }
+    }
+
+    /// `dict_load_sys_table`: loads the indexes of a boot table that are
+    /// not hard-coded in `dict_boot`.
+    pub async fn load_sys_table(
+        &self,
+        g: &DictMutexGuard,
+        name: &str,
+    ) -> DictResult<()> {
+        let table = sys_table(self.sys, name)?;
+        self.load_indexes(g, &table).await
+    }
+
+    /// `dict_table_get_low`: the cached table called `name`, or the table
+    /// loaded from the system tables. `Ok(None)` if there is no such
+    /// table.
+    pub fn table_get_low<'s>(
+        &'s self,
+        g: &'s DictMutexGuard,
+        name: &'s [u8],
+    ) -> BoxFut<'s, DictResult<Option<Arc<DictTable>>>> {
+        Box::pin(async move {
+            if let Some(t) = self.sys.table_check_if_in_cache(name) {
+                return Ok(Some(t));
+            }
+            self.load_table(g, name).await
+        })
+    }
+
+    /// `dict_table_get`: [`Self::table_get_low`], and with `inc_count`
+    /// one more open handle.
+    pub async fn table_get(
+        &self,
+        g: &DictMutexGuard,
+        name: &[u8],
+        inc_count: bool,
+    ) -> DictResult<Option<Arc<DictTable>>> {
+        let t = self.table_get_low(g, name).await?;
+        if let Some(t) = &t
+            && inc_count
+        {
+            self.sys.table_increment_handle_count(t);
+        }
+        Ok(t)
+    }
+
+    /// `dict_table_get_on_id`: the cached table with id `id`, or the
+    /// table loaded through SYS_TABLES.ID_IND.
+    pub async fn table_get_on_id(
+        &self,
+        g: &DictMutexGuard,
+        id: u64,
+    ) -> DictResult<Option<Arc<DictTable>>> {
+        if let Some(t) = self.sys.table_get_on_id_in_cache(id) {
+            return Ok(Some(t));
+        }
+        if DictSys::is_boot_table_id(id) {
+            return Ok(None);
+        }
+        self.load_table_on_id(g, id).await
+    }
+
+    /// `dict_load_table`: loads the definition of table `name` into the
+    /// cache. `Ok(None)` if there is no (valid) SYS_TABLES row. If the
+    /// indexes cannot be loaded, the table is removed from the cache and
+    /// the error is returned (1.0.6 returns NULL), unless
+    /// `force_recovery`. Errors loading the foreign keys are ignored, as
+    /// in 1.0.6.
+    pub async fn load_table(
+        &self,
+        g: &DictMutexGuard,
+        name: &[u8],
+    ) -> DictResult<Option<Arc<DictTable>>> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let recs = self
+            .reader
+            .scan(&sys_tables, clust(&sys_tables)?, &SysKey::Eq(name.to_vec()))
+            .await?;
+        let Some(rec) = recs.first() else { return Ok(None) };
+        if rec.deleted {
+            return Ok(None);
+        }
+        let row = SysTablesRow::from_rec(rec)?;
+        if row.name.as_bytes() != name {
+            return Ok(None);
+        }
+        // "has unknown type": not loadable.
+        let Some(flags) = row.table_flags() else { return Ok(None) };
+        let mut table = DictTable::new(
+            row.name.clone(),
+            row.space,
+            row.n_user_cols(),
+            flags,
+        );
+        table.id = row.id;
+        if row.space != 0 {
+            let temporary =
+                (flags >> DICT_TF2_SHIFT) & DICT_TF2_TEMPORARY != 0;
+            table.ibd_file_missing = !self
+                .fil
+                .space_for_table_exists(row.space, &table.name, temporary)
+                .await;
+        }
+        self.load_columns(g, &mut table).await?;
+        let table = self.sys.table_add_to_cache(table)?;
+        match self.load_indexes(g, &table).await {
+            Ok(()) => {
+                let _ = self.load_foreigns(g, name).await;
+            }
+            Err(e) if !self.force_recovery => {
+                self.sys.table_remove_from_cache(table.id)?;
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+        Ok(self.sys.table_get_on_id_in_cache(table.id))
+    }
+
+    /// `dict_load_columns`.
+    async fn load_columns(
+        &self,
+        _g: &DictMutexGuard,
+        table: &mut DictTable,
+    ) -> DictResult<()> {
+        let sys_columns =
+            sys_table(self.sys, crate::dict::dict0boot::SYS_COLUMNS)?;
+        let key = SysKey::Eq(table.id.to_be_bytes().to_vec());
+        let recs =
+            self.reader.scan(&sys_columns, clust(&sys_columns)?, &key).await?;
+        let n = table.n_cols() - DATA_N_SYS_COLS;
+        for i in 0..n {
+            let rec = recs.get(i).ok_or(DictErr::Corruption)?;
+            if rec.deleted {
+                return Err(DictErr::Corruption);
+            }
+            let row = SysColumnsRow::from_rec(rec)?;
+            if row.table_id != table.id || row.pos as usize != i {
+                return Err(DictErr::Corruption);
+            }
+            table.add_col(
+                row.name.clone(),
+                row.mtype,
+                row.loaded_prtype(),
+                row.len,
+            );
+        }
+        Ok(())
+    }
+
+    /// `dict_load_indexes`: loads the indexes of cached table `table`.
+    async fn load_indexes(
+        &self,
+        g: &DictMutexGuard,
+        table: &DictTable,
+    ) -> DictResult<()> {
+        let is_sys_table = table.id < DICT_HDR_FIRST_ID;
+        let sys_indexes =
+            sys_table(self.sys, crate::dict::dict0boot::SYS_INDEXES)?;
+        let key = SysKey::Eq(table.id.to_be_bytes().to_vec());
+        let recs =
+            self.reader.scan(&sys_indexes, clust(&sys_indexes)?, &key).await?;
+        for rec in &recs {
+            if rec.deleted {
+                continue;
+            }
+            let row = SysIndexesRow::from_rec(rec)?;
+            let is_clust = row.type_ & DICT_CLUSTERED != 0;
+            if row.type_ & !(DICT_CLUSTERED | DICT_UNIQUE) != 0 {
+                return Err(DictErr::Unsupported);
+            } else if row.page_no == FIL_NULL {
+                // The index tree has been freed.
+                return Err(DictErr::Corruption);
+            } else if !is_clust
+                && self
+                    .sys
+                    .table_get_on_id_in_cache(table.id)
+                    .and_then(|t| t.first_index().cloned())
+                    .is_none()
+            {
+                // The first index is not clustered.
+                return Err(DictErr::Corruption);
+            } else if is_sys_table
+                && (is_clust
+                    || (table.name == SYS_TABLES && row.name == "ID_IND"))
+            {
+                // Created by dict_boot.
+            } else {
+                let mut index = DictIndex::new_proto(
+                    table.name.clone(),
+                    row.name.clone(),
+                    row.space,
+                    row.type_,
+                    row.n_fields as usize,
+                );
+                index.id = row.id;
+                self.load_fields(g, &mut index).await?;
+                self.sys.index_add_to_cache(
+                    table.id,
+                    index,
+                    row.page_no,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `dict_load_fields`: the fields of prototype `index`. A
+    /// delete-marked record is skipped but still takes a field number, as
+    /// in 1.0.6.
+    async fn load_fields(
+        &self,
+        _g: &DictMutexGuard,
+        index: &mut DictIndex,
+    ) -> DictResult<()> {
+        let sys_fields =
+            sys_table(self.sys, crate::dict::dict0boot::SYS_FIELDS)?;
+        let key = SysKey::Eq(index.id.to_be_bytes().to_vec());
+        let recs =
+            self.reader.scan(&sys_fields, clust(&sys_fields)?, &key).await?;
+        for i in 0..index.n_fields {
+            let rec = recs.get(i).ok_or(DictErr::Corruption)?;
+            if rec.deleted {
+                continue;
+            }
+            let row = SysFieldsRow::from_rec(rec)?;
+            let (_, prefix_len) =
+                row.decode_pos(i).ok_or(DictErr::Corruption)?;
+            index.add_field(row.col_name.clone(), prefix_len);
+        }
+        Ok(())
+    }
+
+    /// `dict_load_table_on_id`: looks the name up in SYS_TABLES.ID_IND
+    /// and loads the table.
+    pub async fn load_table_on_id(
+        &self,
+        g: &DictMutexGuard,
+        id: u64,
+    ) -> DictResult<Option<Arc<DictTable>>> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let id_ind = sys_tables.indexes.get(1).ok_or(DictErr::Corruption)?;
+        let recs = self
+            .reader
+            .scan(&sys_tables, id_ind, &SysKey::Eq(id.to_be_bytes().to_vec()))
+            .await?;
+        let Some(rec) = recs.first() else { return Ok(None) };
+        if rec.deleted || rec.u64(0)? != id {
+            return Ok(None);
+        }
+        let name = rec.field(1)?.to_vec();
+        self.load_table(g, &name).await
+    }
+
+    /// `dict_get_first_table_name_in_db`: the first table (in name order)
+    /// whose name starts with `db` (a database name ending in `/`).
+    pub async fn get_first_table_name_in_db(
+        &self,
+        _g: &DictMutexGuard,
+        db: &[u8],
+    ) -> DictResult<Option<DictName>> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let recs = self
+            .reader
+            .scan(
+                &sys_tables,
+                clust(&sys_tables)?,
+                &SysKey::Prefix(db.to_vec()),
+            )
+            .await?;
+        recs.iter().find(|r| !r.deleted).map(|r| r.name(0)).transpose()
+    }
+
+    /// The names of all tables in SYS_TABLES, in name order
+    /// (`ib_schema_tables_iterate`).
+    pub async fn table_names(
+        &self,
+        _g: &DictMutexGuard,
+    ) -> DictResult<Vec<DictName>> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let recs = self
+            .reader
+            .scan(
+                &sys_tables,
+                clust(&sys_tables)?,
+                &SysKey::Prefix(Vec::new()),
+            )
+            .await?;
+        recs.iter().filter(|r| !r.deleted).map(|r| r.name(0)).collect()
+    }
+
+    /// `dict_load_foreigns`: loads the foreign key constraints in which
+    /// table `table_name` is the foreign or the referenced table, through
+    /// SYS_FOREIGN.FOR_IND and REF_IND. Fails with `DB_ERROR` if there is
+    /// no SYS_FOREIGN.
+    pub async fn load_foreigns(
+        &self,
+        g: &DictMutexGuard,
+        table_name: &[u8],
+    ) -> DictResult<()> {
+        let Some(sys_foreign) =
+            self.table_get_low(g, SYS_FOREIGN.as_bytes()).await?
+        else {
+            return Err(DictErr::Error);
+        };
+        if sys_foreign.is_comp() {
+            return Err(DictErr::Corruption);
+        }
+        for sec in sys_foreign.indexes.iter().skip(1) {
+            let recs = self
+                .reader
+                .scan(&sys_foreign, sec, &SysKey::Eq(table_name.to_vec()))
+                .await?;
+            for rec in &recs {
+                if rec.deleted {
+                    continue;
+                }
+                let id = rec.field(1)?.to_vec();
+                self.load_foreign(g, &id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `dict_load_foreign`: loads constraint `id` and adds it to the
+    /// cache, loading its foreign table first.
+    async fn load_foreign(
+        &self,
+        g: &DictMutexGuard,
+        id: &[u8],
+    ) -> DictResult<()> {
+        let sys_foreign = sys_table(self.sys, SYS_FOREIGN)?;
+        let recs = self
+            .reader
+            .scan(&sys_foreign, clust(&sys_foreign)?, &SysKey::Eq(id.to_vec()))
+            .await?;
+        let Some(rec) = recs.first() else { return Err(DictErr::Error) };
+        if rec.deleted {
+            return Err(DictErr::Error);
+        }
+        let row = SysForeignRow::from_rec(rec)?;
+        let n_fields = row.n_fields();
+        let mut foreign = DictForeign {
+            id: row.id.clone(),
+            n_fields,
+            type_: row.type_(),
+            foreign_table_name: row.for_name.clone(),
+            foreign_col_names: Vec::with_capacity(n_fields),
+            referenced_table_name: row.ref_name.clone(),
+            referenced_col_names: Vec::with_capacity(n_fields),
+            foreign_index: None,
+            referenced_index: None,
+        };
+        // dict_load_foreign_cols
+        let sys_cols = sys_table(self.sys, SYS_FOREIGN_COLS)?;
+        let recs = self
+            .reader
+            .scan(&sys_cols, clust(&sys_cols)?, &SysKey::Eq(id.to_vec()))
+            .await?;
+        for i in 0..n_fields {
+            let rec = recs.get(i).ok_or(DictErr::Corruption)?;
+            if rec.deleted {
+                return Err(DictErr::Corruption);
+            }
+            let c = SysForeignColsRow::from_rec(rec)?;
+            if c.pos as usize != i {
+                return Err(DictErr::Corruption);
+            }
+            foreign.foreign_col_names.push(c.for_col_name);
+            foreign.referenced_col_names.push(c.ref_col_name);
+        }
+        // Load the foreign table so that the constraint can be linked to
+        // its index.
+        let for_name = foreign.foreign_table_name.as_bytes().to_vec();
+        self.table_get_low(g, &for_name).await?;
+        self.sys.foreign_add_to_cache(foreign)
+    }
+}
