@@ -8,7 +8,9 @@
 
 use crate::{
     innodb::innodb0types::{PageNo, SpaceId},
-    log::log0recv::{MlogBody, MlogRecord, ParseError, recv_parse_log_rec},
+    log::log0recv::{
+        IndexDesc, MlogBody, MlogRecord, ParseError, recv_parse_log_rec,
+    },
     mach::mach0data::{mach_push_compressed, mach_push_dulint_compressed},
     mtr::mtr0types::{
         MLOG_BIGGEST_TYPE, MlogType, MtrLogMode, MtrLogMode::MtrLogNone,
@@ -261,16 +263,19 @@ impl MLog {
         Some(&input[len - 3..])
     }
 
-    /// Writes the header of a record-level record and reserves `size`
-    /// bytes for the caller's body; returns that area, or `None` if
-    /// logging is off. Only the redundant format is supported here: no
-    /// index field description is written.
+    /// Writes the header of a record-level record and, for a record on a
+    /// compact page, the index field description `index` (see
+    /// [`mlog_index_desc`](crate::log::log0apply::mlog_index_desc)), then
+    /// reserves `size` bytes for the caller's body; returns that area, or
+    /// `None` if logging is off. Redundant pages pass `None`: no
+    /// description is written for them.
     ///
-    /// ref: mtr/mtr0log.c `mlog_open_and_write_index` (non-compact branch).
+    /// ref: mtr/mtr0log.c `mlog_open_and_write_index`.
     pub(in crate::mtr) fn mlog_open_and_write_index(
         &mut self,
         page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
+        index: Option<&IndexDesc>,
         size: usize,
         mtr_log_mode: MtrLogMode,
     ) -> Option<&mut [u8]> {
@@ -278,8 +283,16 @@ impl MLog {
             return None;
         }
         let pos = self.buf.len();
-        let after =
-            self.mlog_write_initial_log_record_fast(page, mlog_type, pos);
+        self.mlog_write_initial_log_record_fast(page, mlog_type, pos);
+        if let Some(ix) = index {
+            self.buf
+                .extend_from_slice(&(ix.fields.len() as u16).to_be_bytes());
+            self.buf.extend_from_slice(&ix.n_uniq.to_be_bytes());
+            for f in &ix.fields {
+                self.buf.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+        let after = self.buf.len();
         self.buf.resize(after + size, 0);
         Some(&mut self.buf[after..])
     }
