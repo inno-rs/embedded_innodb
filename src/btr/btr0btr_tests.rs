@@ -38,9 +38,17 @@ pub(crate) mod tests {
 
     /// A tablespace with an empty tree of [`kv_index`].
     pub(crate) fn new_tree(comp: bool) -> (MemBtr, IndexDef) {
+        new_tree_sized(comp, 64)
+    }
+
+    /// [`new_tree`] in a tablespace of `n_pages` pages.
+    pub(crate) fn new_tree_sized(
+        comp: bool,
+        n_pages: u32,
+    ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
-        io.spaces.create_space(SPACE, 64);
-        fsp_header_init(&mut io, SPACE, 64, 0).unwrap();
+        io.spaces.create_space(SPACE, n_pages);
+        fsp_header_init(&mut io, SPACE, n_pages, 0).unwrap();
         let root = btr_create(
             &mut io,
             crate::rem::rem0types::DICT_CLUSTERED,
@@ -77,12 +85,22 @@ pub(crate) mod tests {
             &mut cur,
         )?;
         assert!(io.index_latch(index.root_page_id()).is_none());
+        let mut big_rec = None;
         let r = btr_cur_optimistic_insert(
-            io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &mut entry,
+            0,
+            &mut None,
+            &mut big_rec,
         );
         io.commit();
         match r? {
-            InsertResult::Inserted(_) => return Ok(()),
+            InsertResult::Inserted(_) => {
+                return store_big_rec(io, index, key, big_rec);
+            }
             InsertResult::Fail => {}
         }
         btr_cur_search_to_nth_level(
@@ -95,10 +113,43 @@ pub(crate) mod tests {
             &mut cur,
         )?;
         let r = btr_cur_pessimistic_insert(
-            io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &mut entry,
+            0,
+            &mut None,
+            &mut big_rec,
         );
         io.commit();
-        r.map(|_| ())
+        r?;
+        store_big_rec(io, index, key, big_rec)
+    }
+
+    /// The second half of `row_ins_index_entry_low` /
+    /// `row_upd_clust_rec`: writes the externally stored fields of the
+    /// record `key` under `BTR_MODIFY_TREE`.
+    fn store_big_rec(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+        big_rec: Option<crate::data::data0types::BigRec>,
+    ) -> Result<(), DbErr> {
+        let Some(big_rec) = big_rec else {
+            return Ok(());
+        };
+        let mut cur = BtrCur::for_index(index);
+        assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
+        let offsets = {
+            let p = io.page(SPACE, cur.page.page_no).unwrap();
+            rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
+        };
+        let r = crate::btr::btr0blob::btr_store_big_rec_extern_fields(
+            io, index, cur.page, cur.rec, &offsets, &big_rec,
+        );
+        io.commit();
+        r
     }
 
     /// Positions a cursor on `key` with `latch_mode`; returns whether the
@@ -143,7 +194,13 @@ pub(crate) mod tests {
             return Ok(true);
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
-        let r = btr_cur_pessimistic_delete(io, false, &mut cur, index);
+        let r = btr_cur_pessimistic_delete(
+            io,
+            false,
+            &mut cur,
+            index,
+            crate::btr::btr0blob::RbCtx::None,
+        );
         io.commit();
         r.map(|_| true)
     }
@@ -161,6 +218,7 @@ pub(crate) mod tests {
             fields: vec![UpdField {
                 field_no: 1,
                 new_val: kv_tuple(index, key, val).fields[1].clone(),
+                orig_len: 0,
             }],
         };
         let mut cur = BtrCur::for_index(index);
@@ -173,11 +231,20 @@ pub(crate) mod tests {
             return Ok(());
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
+        let mut big_rec = None;
         let r = btr_cur_pessimistic_update(
-            io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &update,
+            0,
+            &mut None,
+            &mut big_rec,
         );
         io.commit();
-        r
+        r?;
+        store_big_rec(io, index, key, big_rec)
     }
 
     pub(crate) fn validate(io: &mut MemBtr, index: &IndexDef) {
@@ -691,6 +758,7 @@ pub(crate) mod tests {
                 &mut entry,
                 0,
                 &mut Some(&mut thr as &mut dyn BtrTrx),
+                &mut None,
             );
             io.commit();
             r
@@ -760,9 +828,13 @@ pub(crate) mod tests {
         assert!(got.windows(2).all(|w| w[0] < w[1]));
     }
 
+    /// Only clustered index records can store columns externally: a
+    /// secondary index record that does not fit is refused.
     #[test]
     fn too_big_record_is_rejected() {
-        let (mut io, index) = new_tree(true);
+        let (mut io, mut index) = new_tree(true);
+        index.type_ = 0;
+        index.n_uniq = 2;
         let big = vec![b'x'; 9000];
         let mut entry = kv_tuple(&index, 1, Some(&big));
         let mut cur = BtrCur::for_index(&index);
@@ -778,7 +850,8 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             btr_cur_optimistic_insert(
-                &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None
+                &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
+                &mut None,
             ),
             Err(DbErr::TooBigRecord)
         );
@@ -976,6 +1049,7 @@ pub(crate) mod tests {
             .unwrap();
             btr_cur_optimistic_insert(
                 &mut io, NO_LOG, &mut cur, &index, &mut e, 0, &mut None,
+                &mut None,
             )
             .unwrap();
             io.commit();

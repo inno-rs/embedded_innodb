@@ -6,6 +6,12 @@
 //! descriptor and the [`BtrIo`] explicitly.
 
 use crate::{
+    btr::btr0blob::{
+        RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
+        btr_rec_free_externally_stored_fields,
+        btr_rec_free_updated_extern_fields, dtuple_convert_back_big_rec,
+        dtuple_convert_big_rec,
+    },
     btr::btr0upd::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
         row_upd_changes_field_size_or_external, row_upd_index_entry_sys_field,
@@ -25,7 +31,9 @@ use crate::{
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
-    data::data0types::{DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DTuple},
+    data::data0types::{
+        BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DTuple,
+    },
     fil::fil0types::FILL_NULL,
     fsp::{fsp0fsp::fsp_reserve_free_extents, fsp0types::AllocType},
     innodb::innodb0types::{DbErr, PageId, TrxId},
@@ -133,6 +141,12 @@ pub trait BtrTrx {
 
     /// The transaction id written into modified clustered index records.
     fn trx_id(&self) -> TrxId;
+
+    /// The rollback context for freeing externally stored fields
+    /// (`trx_is_recv(trx) ? RB_RECOVERY : RB_NORMAL`).
+    fn rb_ctx(&self) -> RbCtx {
+        RbCtx::Normal
+    }
 
     /// `lock_clust_rec_modify_check_and_lock` (clustered index; `rec_trx_id`
     /// is the `DB_TRX_ID` of the record, for its implicit lock) or
@@ -558,6 +572,7 @@ fn lock_update_insert<IO: BtrIo + ?Sized>(
 /// fits on the page (after a reorganization if needed). The page must be
 /// X-latched. If the page has a single record the insert always succeeds
 /// (so a page with one record is never split).
+#[allow(clippy::too_many_arguments)]
 pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
@@ -566,8 +581,47 @@ pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
     entry: &mut DTuple,
     n_ext: usize,
     thr: &mut Option<&mut dyn BtrTrx>,
+    big_rec: &mut Option<BigRec>,
 ) -> Result<InsertResult, DbErr> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
+    *big_rec = None;
+    let mut n_ext = n_ext;
+    let mut big_rec_vec = None;
+    let r = optimistic_insert_low(
+        io,
+        flags,
+        cursor,
+        index,
+        entry,
+        &mut n_ext,
+        thr,
+        &mut big_rec_vec,
+    );
+    match r {
+        Ok(InsertResult::Inserted(rec)) => {
+            *big_rec = big_rec_vec;
+            Ok(InsertResult::Inserted(rec))
+        }
+        other => {
+            if let Some(v) = big_rec_vec {
+                dtuple_convert_back_big_rec(entry, v);
+            }
+            other
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimistic_insert_low<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: &mut usize,
+    thr: &mut Option<&mut dyn BtrTrx>,
+    big_rec_vec: &mut Option<BigRec>,
+) -> Result<InsertResult, DbErr> {
     let (max_size, leaf, n_recs, comp) = {
         let p = frame(io, cursor.page)?;
         (
@@ -577,10 +631,14 @@ pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
             page_is_comp(p),
         )
     };
-    let rec_size = rec_get_converted_size(index, entry, n_ext)?;
+    let mut rec_size = rec_get_converted_size(index, entry, *n_ext)?;
     if page_rec_needs_ext(rec_size, comp) {
-        // TODO(btr-blob): dtuple_convert_big_rec and external storage.
-        return Err(DbErr::TooBigRecord);
+        // Store the longest fields externally.
+        match dtuple_convert_big_rec(index, entry, n_ext)? {
+            Some(v) => *big_rec_vec = Some(v),
+            None => return Err(DbErr::TooBigRecord),
+        }
+        rec_size = rec_get_converted_size(index, entry, *n_ext)?;
     }
     {
         let p = frame(io, cursor.page)?;
@@ -602,6 +660,7 @@ pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
     }
     let inherit =
         btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)?;
+    let n_ext = *n_ext;
     let p = frame_mut(io, cursor.page)?;
     let rec = match page_cur_tuple_insert(p, cursor.rec, index, entry, n_ext)?
     {
@@ -637,6 +696,7 @@ pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
 /// as after a `BTR_MODIFY_TREE` search. Returns the inserted record,
 /// which may be on another page than the cursor's: the cursor is left
 /// on the predecessor of the record.
+#[allow(clippy::too_many_arguments)]
 pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
@@ -645,14 +705,16 @@ pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
     entry: &mut DTuple,
     n_ext: usize,
     thr: &mut Option<&mut dyn BtrTrx>,
+    big_rec: &mut Option<BigRec>,
 ) -> Result<usize, DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     cursor.flag = BtrCurFlag::Binary;
-    if let InsertResult::Inserted(rec) =
-        btr_cur_optimistic_insert(io, flags, cursor, index, entry, n_ext, thr)?
-    {
+    if let InsertResult::Inserted(rec) = btr_cur_optimistic_insert(
+        io, flags, cursor, index, entry, n_ext, thr, big_rec,
+    )? {
         return Ok(rec);
     }
+    let mut n_ext = n_ext;
     btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)?;
     let mut n_reserved = 0;
     if flags & BTR_NO_UNDO_LOG_FLAG == 0 {
@@ -669,11 +731,19 @@ pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
         n_reserved = n;
     }
     let comp = index.comp;
+    let mut big_rec_vec = None;
     if page_rec_needs_ext(rec_get_converted_size(index, entry, n_ext)?, comp) {
-        if n_reserved > 0 {
-            io.release_free_extents(index.space, n_reserved);
+        // Store the longest fields externally.
+        match dtuple_convert_big_rec(index, entry, &mut n_ext) {
+            Ok(Some(v)) => big_rec_vec = Some(v),
+            r => {
+                if n_reserved > 0 {
+                    io.release_free_extents(index.space, n_reserved);
+                }
+                r?;
+                return Err(DbErr::TooBigRecord);
+            }
         }
-        return Err(DbErr::TooBigRecord);
     }
     let result = if cursor.page.page_no == index.page {
         btr_root_raise_and_insert(io, cursor, index, entry, n_ext)
@@ -688,6 +758,7 @@ pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
         // The record is on the page the split left the cursor on.
         lock_update_insert(io, cursor.page, rec)?;
     }
+    *big_rec = big_rec_vec;
     Ok(rec)
 }
 
@@ -924,6 +995,7 @@ pub fn btr_cur_pessimistic_delete<IO: BtrIo + ?Sized>(
     has_reserved_extents: bool,
     cursor: &mut BtrCur,
     index: &IndexDef,
+    rb_ctx: RbCtx,
 ) -> Result<bool, DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
@@ -941,7 +1013,7 @@ pub fn btr_cur_pessimistic_delete<IO: BtrIo + ?Sized>(
         }
         n_reserved = n;
     }
-    let r = pessimistic_delete_low(io, cursor, index);
+    let r = pessimistic_delete_low(io, cursor, index, rb_ctx);
     if n_reserved > 0 {
         io.release_free_extents(index.space, n_reserved);
     }
@@ -952,6 +1024,7 @@ fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
+    rb_ctx: RbCtx,
 ) -> Result<bool, DbErr> {
     let page = cursor.page;
     let (offsets, n_recs, level, prev, first) = {
@@ -966,9 +1039,9 @@ fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         )
     };
     if offsets.any_extern() {
-        // TODO(btr-blob): btr_rec_free_externally_stored_fields.
-        tracing::error!("deleting a record with externally stored fields");
-        return Err(DbErr::Error);
+        btr_rec_free_externally_stored_fields(
+            io, index, page, cursor.rec, &offsets, rb_ctx,
+        )?;
     }
     if n_recs < 2 && index.page != page.page_no {
         // The last record: drop the whole page.
@@ -1077,8 +1150,8 @@ pub fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     let was_delete_marked = rec_get_deleted_flag(p, cursor.rec, index.comp);
     row_upd_rec_in_place(p, cursor.rec, index, &offsets, update)?;
     if was_delete_marked && !rec_get_deleted_flag(p, cursor.rec, index.comp) {
-        // TODO(btr-blob): btr_cur_unmark_extern_fields (the record owns
-        // its externally stored fields again).
+        // The record owns its externally stored fields again.
+        btr_cur_unmark_extern_fields(p, cursor.rec, &offsets)?;
     }
     Ok(())
 }
@@ -1244,6 +1317,9 @@ fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
 /// splitting the page if the new version does not fit. The ordering
 /// fields must not change. The tree and the page (and on the leaf level
 /// its siblings) must be X-latched. The cursor ends on the new record.
+/// Fields that must be stored externally are returned in `big_rec`; the
+/// caller writes them with `btr_store_big_rec_extern_fields`.
+#[allow(clippy::too_many_arguments)]
 pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
@@ -1252,8 +1328,10 @@ pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     update: &Upd,
     cmpl_info: usize,
     thr: &mut Option<&mut dyn BtrTrx>,
+    big_rec: &mut Option<BigRec>,
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    *big_rec = None;
     debug_assert!(!index.is_ibuf());
     let optim = btr_cur_optimistic_update(
         io, flags, cursor, index, update, cmpl_info, thr,
@@ -1280,7 +1358,7 @@ pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
         n_reserved = n;
     }
     let r = pessimistic_update_low(
-        io, flags, cursor, index, update, roll_ptr, optim, thr,
+        io, flags, cursor, index, update, roll_ptr, optim, thr, big_rec,
     );
     if n_reserved > 0 {
         io.release_free_extents(index.space, n_reserved);
@@ -1298,9 +1376,10 @@ fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     roll_ptr: RollPtr,
     optim: UpdateResult,
     thr: &mut Option<&mut dyn BtrTrx>,
+    big_rec: &mut Option<BigRec>,
 ) -> Result<(), DbErr> {
     let page = cursor.page;
-    let (offsets, mut new_entry, n_ext) = {
+    let (offsets, mut new_entry, mut n_ext) = {
         let p = frame(io, page)?;
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
         let (mut entry, n_ext) =
@@ -1328,17 +1407,25 @@ fn pessimistic_update_low<IO: BtrIo + ?Sized>(
             trx_id.0,
         );
     }
-    if offsets.any_extern() || n_ext > 0 {
-        // TODO(btr-blob): btr_rec_free_updated_extern_fields,
-        // btr_push_update_extern_fields.
-        return Err(DbErr::Error);
+    if flags & BTR_NO_UNDO_LOG_FLAG != 0 && offsets.any_extern() {
+        // A rollback of an update: free the externally stored fields
+        // that got new values, unless inherited.
+        let rb_ctx = thr.as_deref().map_or(RbCtx::Normal, |t| t.rb_ctx());
+        btr_rec_free_updated_extern_fields(
+            io, index, page, cursor.rec, &offsets, update, rb_ctx,
+        )?;
     }
+    // Remember which fields the new version stores externally.
+    n_ext += btr_push_update_extern_fields(&mut new_entry, update)?;
+    let mut big_rec_vec = None;
     if page_rec_needs_ext(
         rec_get_converted_size(index, &new_entry, n_ext)?,
         index.comp,
     ) {
-        // TODO(btr-blob): dtuple_convert_big_rec.
-        return Err(DbErr::TooBigRecord);
+        match dtuple_convert_big_rec(index, &mut new_entry, &mut n_ext)? {
+            Some(v) => big_rec_vec = Some(v),
+            None => return Err(DbErr::TooBigRecord),
+        }
     }
     lock_store_on_infimum(io, page, cursor.rec)?;
     cursor_delete_rec(io, cursor, index, &offsets)?;
@@ -1348,14 +1435,16 @@ fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     {
         lock_restore_from_infimum(io, cursor.page, rec, page)?;
         cursor.rec = rec;
-        // TODO(btr-blob): btr_cur_unmark_extern_fields.
+        unmark_extern_if_not_deleted(io, cursor.page, rec, index)?;
         let mut c = cursor.clone();
         btr_cur_compress_if_useful(io, &mut c, index)?;
+        *big_rec = big_rec_vec;
         return Ok(());
     }
     debug_assert_ne!(optim, UpdateResult::Underflow);
     // TODO(ibuf): ibuf_reset_free_bits for secondary leaves.
     let was_first = page_rec_is_infimum(cursor.rec);
+    let mut dummy_big_rec = None;
     let rec = btr_cur_pessimistic_insert(
         io,
         BTR_NO_UNDO_LOG_FLAG | BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG,
@@ -1364,16 +1453,38 @@ fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         &mut new_entry,
         n_ext,
         &mut None,
+        &mut dummy_big_rec,
     )?;
+    if dummy_big_rec.is_some() {
+        return Err(DbErr::Corruption);
+    }
     if index.is_sec_or_ibuf()
         && let Some(trx_id) = trx_id
     {
         page_update_max_trx_id(frame_mut(io, cursor.page)?, trx_id);
     }
+    unmark_extern_if_not_deleted(io, cursor.page, rec, index)?;
     lock_restore_from_infimum(io, cursor.page, rec, page)?;
     if !was_first {
         btr_cur_pess_upd_restore_supremum(io, cursor.page, rec)?;
     }
     cursor.rec = rec;
+    *big_rec = big_rec_vec;
+    Ok(())
+}
+
+/// The new version of an updated record owns its externally stored
+/// fields unless it is delete-marked.
+fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+    rec: usize,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    let p = frame_mut(io, page)?;
+    if !rec_get_deleted_flag(p, rec, index.comp) {
+        let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+        btr_cur_unmark_extern_fields(p, rec, &offsets)?;
+    }
     Ok(())
 }

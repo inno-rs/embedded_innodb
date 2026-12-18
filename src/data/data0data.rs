@@ -4,8 +4,8 @@ use tracing::error;
 
 use crate::{
     data::data0types::{
-        BigRec, DATA_CHAR, DATA_CLIENT, DATA_INT, DATA_NOT_NULL, DATA_VARCHAR,
-        DField, DFieldBuilder, DTYPE_VARCHAR, DTuple, DTupleBuilder, DType,
+        DATA_CHAR, DATA_CLIENT, DATA_INT, DATA_NOT_NULL, DATA_VARCHAR, DField,
+        DFieldBuilder, DTYPE_VARCHAR, DTuple, DTupleBuilder, DType,
         UNIV_SMALLEST_REC_DATA,
     },
     innodb::innodb0types::UNIV_SQL_NULL,
@@ -240,10 +240,6 @@ impl DTuple {
     pub fn dtuple_validate(&self) -> bool {
         ut_a!(self.dtuple_type_checked());
         true
-    }
-
-    pub fn dtuple_convert_big_rec(&mut self, n_ext: usize) -> Option<BigRec> {
-        Some(BigRec { n_fields: 0, fields: vec![] })
     }
 
     /// Checks if the dtuple is typed.
