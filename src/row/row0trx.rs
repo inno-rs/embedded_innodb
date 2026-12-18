@@ -1,0 +1,304 @@
+//! The transaction side of B-tree modifications made by the row layer:
+//! record locks through the lock system and undo logging through the
+//! transaction (`btr_cur_ins_lock_and_undo`, `btr_cur_upd_lock_and_undo`,
+//! `trx_undo_report_row_operation` in 1.0.6).
+//!
+//! [`RowTrx`] implements [`BtrTrx`]. A lock request that has to wait is
+//! kept in [`RowTrx::wait`] and the B-tree call fails with
+//! [`DbErr::LockWait`]; the row operation then commits its
+//! mini-transaction, waits for the lock outside of any latch and retries
+//! (`ib_*_with_lock_retry` / `ib_handle_errors` of the API layer).
+
+use std::sync::Arc;
+
+use crate::{
+    btr::{
+        btr0blob::RbCtx,
+        btr0cur::BtrTrx,
+        btr0upd::{RollPtr, Upd, row_upd_index_entry_sys_field},
+    },
+    data::data0types::{DATA_ROLL_PTR, DTuple},
+    innodb::innodb0types::{DbErr, TrxId},
+    lock::{
+        lock0lock::{LockStatus, LockSys, LockWait},
+        lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+        lock0types::{LockIndex, PageRef},
+    },
+    rem::{
+        rem0rec::{RecOffsets, rec_get_info_bits, rec_get_nth_field},
+        rem0types::IndexDef,
+    },
+    row::{
+        row0row::{entry_ref_undo_fields, mach_read_be, undo_field_of},
+        row0types::RowTable,
+    },
+    trx::{
+        trx0rec::{ExtPrefix, ModifyOp, ModifyRec},
+        trx0sys::TrxSys,
+        trx0trx::Trx,
+    },
+};
+
+/// A lock-system handle on a transaction known only by its id: the
+/// owner of an implicit lock found in a record's `DB_TRX_ID`. The lock
+/// system keys its state by id, so this stands for the transaction.
+#[derive(Debug)]
+pub struct TrxById(pub u64);
+
+impl LockTrx for TrxById {
+    fn id(&self) -> TrxId {
+        TrxId(self.0)
+    }
+
+    fn undo_no(&self) -> u64 {
+        0
+    }
+}
+
+/// The lock-system handle of `trx`.
+pub fn trx_handle(trx: &Arc<Trx>) -> TrxHandle {
+    trx.clone()
+}
+
+/// `lock_clust_rec_some_has_impl`: the active transaction whose id is the
+/// record's `DB_TRX_ID`, if any (it holds an implicit X lock on the
+/// record).
+pub fn impl_lock_holder(
+    sys: &TrxSys,
+    me: &Arc<Trx>,
+    rec_trx_id: u64,
+) -> Option<TrxHandle> {
+    if !sys.trx_is_active(rec_trx_id) {
+        return None;
+    }
+    if rec_trx_id == me.id() {
+        Some(trx_handle(me))
+    } else {
+        Some(Arc::new(TrxById(rec_trx_id)))
+    }
+}
+
+/// Turns a lock request status into a result, keeping a wait.
+pub fn lock_status(
+    status: LockStatus,
+    wait: &mut Option<LockWait>,
+) -> Result<(), DbErr> {
+    match status {
+        LockStatus::Granted => Ok(()),
+        LockStatus::Waiting(w) => {
+            *wait = Some(w);
+            Err(DbErr::LockWait)
+        }
+    }
+}
+
+/// Prefixes of externally stored ordering columns, fetched before a
+/// B-tree modification (the undo log needs them while the page is
+/// latched).
+#[derive(Default, Debug, Clone)]
+pub struct ExtPrefixes(pub Vec<(Vec<u8>, Vec<u8>)>);
+
+impl ExtPrefix for ExtPrefixes {
+    fn prefix(&mut self, local: &[u8]) -> Result<Vec<u8>, DbErr> {
+        self.0
+            .iter()
+            .find(|(l, _)| l == local)
+            .map(|(_, p)| p.clone())
+            .filter(|p| !p.is_empty())
+            .ok_or(DbErr::Corruption)
+    }
+}
+
+/// The [`BtrTrx`] of a row operation of `trx` on `table`.
+pub struct RowTrx<'a> {
+    /// The transaction.
+    pub trx: &'a Arc<Trx>,
+    /// The transaction system (for implicit locks).
+    pub sys: &'a TrxSys,
+    /// The lock system.
+    pub lock_sys: &'a LockSys,
+    /// The table the modified records belong to.
+    pub table: &'a RowTable,
+    /// A lock request that has to wait, set with [`DbErr::LockWait`].
+    pub wait: Option<LockWait>,
+    /// Prefixes of externally stored ordering columns for the undo log.
+    pub ext: ExtPrefixes,
+}
+
+impl<'a> RowTrx<'a> {
+    /// Hooks for `trx` on `table`.
+    pub fn new(
+        trx: &'a Arc<Trx>,
+        sys: &'a TrxSys,
+        lock_sys: &'a LockSys,
+        table: &'a RowTable,
+    ) -> Self {
+        RowTrx {
+            trx,
+            sys,
+            lock_sys,
+            table,
+            wait: None,
+            ext: ExtPrefixes::default(),
+        }
+    }
+
+    fn lock_index(index: &IndexDef) -> LockIndex {
+        LockIndex { table_id: index.table_id, index_id: index.id }
+    }
+}
+
+impl BtrTrx for RowTrx<'_> {
+    fn insert_check_and_lock(
+        &mut self,
+        flags: usize,
+        index: &IndexDef,
+        page: PageRef,
+        next_heap_no: usize,
+    ) -> Result<bool, DbErr> {
+        let check = self.lock_sys.rec_insert_check_and_lock(
+            flags,
+            &trx_handle(self.trx),
+            page,
+            next_heap_no,
+            Self::lock_index(index),
+        )?;
+        let inherit = check.inherit;
+        lock_status(check.status, &mut self.wait)?;
+        Ok(inherit)
+    }
+
+    fn undo_insert(
+        &mut self,
+        flags: usize,
+        index: &IndexDef,
+        entry: &mut DTuple,
+    ) -> Result<(), DbErr> {
+        let roll_ptr = {
+            let key = entry_ref_undo_fields(entry, index.n_unique());
+            self.trx.report_insert(index.table_id, &key)?
+        };
+        if flags & crate::btr::btr0types::BTR_KEEP_SYS_FLAG == 0 {
+            row_upd_index_entry_sys_field(
+                entry,
+                index,
+                DATA_ROLL_PTR,
+                roll_ptr.to_u64(),
+            );
+        }
+        Ok(())
+    }
+
+    fn trx_id(&self) -> TrxId {
+        TrxId(self.trx.id())
+    }
+
+    fn rb_ctx(&self) -> RbCtx {
+        if self.trx.lock_inner().is_recovered {
+            RbCtx::Recovery
+        } else {
+            RbCtx::Normal
+        }
+    }
+
+    fn modify_check_and_lock(
+        &mut self,
+        flags: usize,
+        index: &IndexDef,
+        page: PageRef,
+        heap_no: usize,
+        rec_trx_id: Option<TrxId>,
+    ) -> Result<(), DbErr> {
+        let me = trx_handle(self.trx);
+        let status = if index.is_clust() {
+            let holder = rec_trx_id
+                .and_then(|id| impl_lock_holder(self.sys, self.trx, id.0));
+            self.lock_sys.clust_rec_modify_check_and_lock(
+                flags,
+                &me,
+                page,
+                heap_no,
+                Self::lock_index(index),
+                holder.as_ref(),
+            )?
+        } else {
+            self.lock_sys.sec_rec_modify_check_and_lock(
+                flags,
+                &me,
+                page,
+                heap_no,
+                Self::lock_index(index),
+            )?
+        };
+        lock_status(status, &mut self.wait)
+    }
+
+    fn undo_modify(
+        &mut self,
+        _flags: usize,
+        index: &IndexDef,
+        update: Option<&Upd>,
+        cmpl_info: usize,
+        b: &[u8],
+        rec: usize,
+        offsets: &RecOffsets,
+    ) -> Result<RollPtr, DbErr> {
+        let table = self.table;
+        let clust = table.clust();
+        let n = offsets.n_fields();
+        let fields = (0..n)
+            .map(|i| {
+                undo_field_of(
+                    rec_get_nth_field(b, rec, offsets, i),
+                    offsets.nth_extern(i),
+                )
+            })
+            .collect::<Vec<_>>();
+        let trx_id_pos = table
+            .clust_sys_pos(crate::data::data0types::DATA_TRX_ID)
+            .ok_or(DbErr::Corruption)?;
+        let field_u64 = |i: usize| {
+            rec_get_nth_field(b, rec, offsets, i).map_or(0, mach_read_be)
+        };
+        let ord_part = (0..n)
+            .map(|i| table.dict.cols[clust.col_no(i)].ord_part)
+            .collect();
+        let ord_fields = table
+            .dict
+            .cols
+            .iter()
+            .filter(|c| c.ord_part)
+            .filter_map(|c| clust.col_pos(c.ind))
+            .collect();
+        let mrec = ModifyRec {
+            fields,
+            n_unique: index.n_unique(),
+            info_bits: rec_get_info_bits(b, rec, index.comp),
+            trx_id: field_u64(trx_id_pos),
+            roll_ptr: field_u64(trx_id_pos + 1),
+            ord_part,
+            ord_fields,
+        };
+        let positions: Vec<usize>;
+        let op = match update {
+            None => ModifyOp::DelMark,
+            Some(u) => {
+                positions = u.fields.iter().map(|f| f.field_no).collect();
+                ModifyOp::Update(&positions)
+            }
+        };
+        let roll_ptr = self.trx.report_modify(
+            index.table_id,
+            &mrec,
+            op,
+            cmpl_info as u8,
+            &mut self.ext,
+        )?;
+        Ok(roll_ptr.to_u64())
+    }
+}
+
+/// `trx->isolation_level` as the row layer sees it.
+pub fn isolation(trx: &Trx) -> IsolationLevel {
+    trx.isolation_level()
+}

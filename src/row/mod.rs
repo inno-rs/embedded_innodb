@@ -1,1 +1,19 @@
-pub(crate) mod row0ins;
+//! The row layer (`row/` of Embedded InnoDB 1.0.6): row operations on
+//! top of the B-tree, the transaction system and the lock system.
+//!
+//! * [`row0types`]: owned record copies, the row layer's table and index
+//!   descriptors.
+//! * [`row0row`]: building index entries and rows, row references, the
+//!   system columns, row ids.
+//! * [`row0ext`]: prefixes of externally stored columns.
+//! * [`row0upd`]: update vectors.
+//! * [`row0trx`]: the transaction side of B-tree modifications (record
+//!   locks and undo logging).
+pub mod row0ext;
+pub mod row0row;
+mod row0row_tests;
+#[cfg(test)]
+pub(crate) mod row0test;
+pub mod row0trx;
+pub mod row0types;
+pub mod row0upd;
