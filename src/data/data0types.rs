@@ -157,7 +157,7 @@ pub struct DType {
 }
 
 /// Structure for an SQL data tuple of fields (logical record).
-#[derive(Builder, Debug)]
+#[derive(Builder, Clone, Debug)]
 pub struct DTuple {
     /// Info bits of an index record: the default is 0;
     /// this field is used if an index record is built from a data tuple.

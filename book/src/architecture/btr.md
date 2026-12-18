@@ -67,7 +67,15 @@ same inserts followed by updates that change record sizes, in both row
 formats, in ascending, descending and random order, for trees of two and three
 levels.
 
-Not yet ported: the persistent cursor; externally
+`src/btr/btr0pcur.rs` is the persistent cursor: open (by search or at either
+end), moves within a page and across pages in both directions with the 1.0.6
+latch coupling (the backward move stores the position, commits and restores
+with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` to latch left to right), and
+`store_position`/`restore_position`, which restores without a search when the
+page's modify clock is unchanged and otherwise searches for the stored ordering
+prefix.
+
+Not yet ported: externally
 stored columns (records too big for a page are refused with
 `DB_TOO_BIG_RECORD`); the insert buffer; redo logging of tree changes.
 
