@@ -52,3 +52,8 @@ jobs:
     # their records through the Rust log writer must give the same blocks.
     - name: Redo log cross-check (C log files vs Rust log format)
       run: cargo test -p harness --features c-oracle --test redo_oracle -- --nocapture
+
+    # Undo logs written by the C library, read with the Rust undo views
+    # and re-encoded byte for byte by the Rust undo record writers.
+    - name: Undo logs (C oracle)
+      run: cargo test -p harness --features c-oracle --test c_oracle_undo

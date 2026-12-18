@@ -144,3 +144,145 @@ pub fn trx_rseg_header_create<IO: FspIo + ?Sized>(
     trx_sysf_rseg_set(io, slot, RsegSlot { space, page_no })?;
     Ok(Some((slot, page_no)))
 }
+
+// ---------------------------------------------------------------------------
+// The memory object.
+
+/// A rollback segment memory object (`trx_rseg_t`). The trx system keeps
+/// it behind a mutex (the reference's `rseg->mutex`).
+///
+/// The undo log objects of active transactions are owned by the
+/// transactions; the rollback segment counts them (`insert_undo_list` and
+/// `update_undo_list` hold their slot ids, most recent first) and owns the
+/// cached ones.
+#[derive(Debug)]
+pub struct TrxRseg {
+    /// Id, the slot of the trx sys header that points to it.
+    pub id: usize,
+    /// Space of the header page.
+    pub space: SpaceId,
+    /// Header page.
+    pub page_no: PageNo,
+    /// `TRX_RSEG_MAX_SIZE`: maximum size in pages.
+    pub max_size: u32,
+    /// Current size in pages (header page, undo segments and history).
+    pub curr_size: u32,
+    /// Slot ids of the update undo logs of active transactions.
+    pub update_undo_list: Vec<usize>,
+    /// Cached update undo segments, most recently cached first.
+    pub update_undo_cached: Vec<crate::trx::trx0undo::TrxUndo>,
+    /// Slot ids of the insert undo logs of active transactions.
+    pub insert_undo_list: Vec<usize>,
+    /// Cached insert undo segments, most recently cached first.
+    pub insert_undo_cached: Vec<crate::trx::trx0undo::TrxUndo>,
+    /// Page of the last not yet purged log header in the history list,
+    /// `FIL_NULL` if all of it is purged.
+    pub last_page_no: PageNo,
+    /// Offset of that log header.
+    pub last_offset: usize,
+    /// Its transaction number.
+    pub last_trx_no: u64,
+    /// Its `TRX_UNDO_DEL_MARKS`.
+    pub last_del_marks: bool,
+}
+
+impl TrxRseg {
+    /// A rollback segment object with no undo logs and an empty history,
+    /// for a header page created with [`trx_rseg_header_create`].
+    pub fn new(
+        id: usize,
+        space: SpaceId,
+        page_no: PageNo,
+        max_size: u32,
+    ) -> Self {
+        TrxRseg {
+            id,
+            space,
+            page_no,
+            max_size,
+            curr_size: 1,
+            update_undo_list: Vec::new(),
+            update_undo_cached: Vec::new(),
+            insert_undo_list: Vec::new(),
+            insert_undo_cached: Vec::new(),
+            last_page_no: FILL_NULL,
+            last_offset: 0,
+            last_trx_no: 0,
+            last_del_marks: false,
+        }
+    }
+}
+
+/// The undo logs found in the slots of a rollback segment at startup that
+/// were not cached: they belong to transactions to recover (or to segments
+/// being freed or purged).
+#[derive(Debug, Default)]
+pub struct RecoveredUndo {
+    /// Insert undo logs not in state `CACHED`.
+    pub insert: Vec<crate::trx::trx0undo::TrxUndo>,
+    /// Update undo logs not in state `CACHED`.
+    pub update: Vec<crate::trx::trx0undo::TrxUndo>,
+}
+
+/// `trx_rseg_mem_create` with `trx_undo_lists_init`: builds the memory
+/// object of rollback segment `id` from its header page. Returns the object,
+/// the undo logs that are not cached, and the history list length.
+pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    id: usize,
+    space: SpaceId,
+    page_no: PageNo,
+) -> Result<(TrxRseg, RecoveredUndo, u32), DbErr> {
+    use crate::trx::trx0undo::{
+        TRX_UNDO_DEL_MARKS, TRX_UNDO_HISTORY_NODE, TRX_UNDO_TRX_NO,
+        TrxUndoState, TrxUndoType, trx_undo_mem_create_at_db_start,
+    };
+    let (max_size, history_size, slots, hist_len, hist_last) = {
+        let h = RsegHeader::new_checked(io.page(space, page_no)?)?;
+        let slots: Vec<(usize, PageNo)> = (0..TRX_RSEG_N_SLOTS)
+            .map(|i| (i, h.undo_slot(i)))
+            .filter(|&(_, p)| p != FILL_NULL)
+            .collect();
+        (
+            h.max_size(),
+            h.history_size(),
+            slots,
+            h.history().len(),
+            h.history().last(),
+        )
+    };
+    let mut rseg = TrxRseg::new(id, space, page_no, max_size);
+    let mut recovered = RecoveredUndo::default();
+    let mut sum_of_undo_sizes = 0;
+    for (slot, undo_page_no) in slots {
+        let undo =
+            trx_undo_mem_create_at_db_start(io, &rseg, slot, undo_page_no)?;
+        sum_of_undo_sizes += undo.size;
+        match (undo.undo_type, undo.state == TrxUndoState::Cached) {
+            (TrxUndoType::Insert, true) => rseg.insert_undo_cached.push(undo),
+            (TrxUndoType::Update, true) => rseg.update_undo_cached.push(undo),
+            (TrxUndoType::Insert, false) => {
+                rseg.insert_undo_list.push(undo.id);
+                recovered.insert.push(undo);
+            }
+            (TrxUndoType::Update, false) => {
+                rseg.update_undo_list.push(undo.id);
+                recovered.update.push(undo);
+            }
+        }
+    }
+    rseg.curr_size = history_size + 1 + sum_of_undo_sizes;
+    if hist_len > 0 {
+        // trx_purge_get_log_from_hist
+        let off = hist_last
+            .off()
+            .checked_sub(TRX_UNDO_HISTORY_NODE)
+            .ok_or(DbErr::Corruption)?;
+        rseg.last_page_no = hist_last.page_no;
+        rseg.last_offset = off;
+        let p = io.page(space, hist_last.page_no)?;
+        rseg.last_trx_no = be::u64_at(p, off + TRX_UNDO_TRX_NO)?;
+        rseg.last_del_marks = be::u16_at(p, off + TRX_UNDO_DEL_MARKS)? != 0;
+    }
+    Ok((rseg, recovered, hist_len))
+}
