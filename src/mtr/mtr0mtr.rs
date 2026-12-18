@@ -9,8 +9,8 @@ use crate::{
     mtr::{
         mtr0log::MLog,
         mtr0types::{
-            LatchHandle, LockMode, MemoSlot, MlogType, MtrLogMode, MtrState,
-            OtherResource, Savepoint,
+            LatchHandle, LockMode, MLOG_SINGLE_REC_FLAG, MemoSlot, MlogType,
+            MtrLogMode, MtrState, OtherResource, Savepoint,
         },
     },
     page::page0types::Page,
@@ -661,6 +661,13 @@ impl Mtr {
         self.log_buffer.mlog_catenate_u64_compressed(val, self.log_mode)
     }
 
+    /// Appends a compressed 32-bit value to the log buffer.
+    ///
+    /// ref: include/mtr0log.ic `mlog_catenate_ulint_compressed`.
+    pub fn catenate_ulint_compressed(&mut self, val: u32) {
+        self.log_buffer.mlog_catenate_ulint_compressed(val, self.log_mode)
+    }
+
     /// Writes a byte string to the log buffer.
     ///
     /// # Arguments
@@ -692,7 +699,7 @@ impl Mtr {
         len: usize,
     ) {
         self.log_buffer.mlog_catenate_string(
-            &page.as_bytes()[offset..],
+            page.as_bytes(),
             offset,
             len,
             self.log_mode,
@@ -751,8 +758,18 @@ impl Mtr {
         mlog_type: MlogType,
         log_mode: MtrLogMode,
     ) {
-        self.log_buffer
-            .mlog_write_initial_log_record(page, mlog_type, log_mode, false)
+        let before = self.log_buffer.buf.len();
+        self.log_buffer.mlog_write_initial_log_record(
+            page,
+            mlog_type,
+            log_mode,
+            self.dblwr_create_in_progress,
+        );
+        if self.log_buffer.buf.len() != before {
+            // ref: include/mtr0log.ic `mlog_write_initial_log_record_fast`
+            // counts every record header.
+            self.inc_n_log_records();
+        }
     }
 
     /// Marks the end of a multi-record log entry.
@@ -760,8 +777,23 @@ impl Mtr {
     /// This method is called to finalize a sequence of related log records
     /// that should be treated as a single atomic operation.
     pub fn multi_record_end(&mut self) {
+        // Not a record of its own: n_log_recs is not incremented.
         self.log_buffer.mlog_multi_rec_end();
-        self.inc_n_log_records();
+    }
+
+    /// Close this mtr's record group as `mtr_commit` does and return the
+    /// bytes to append to the redo log: with more than one record,
+    /// `MLOG_MULTI_REC_END` is appended; with exactly one,
+    /// `MLOG_SINGLE_REC_FLAG` is OR-ed into its type byte.
+    ///
+    /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
+    pub fn close_log_group(&mut self) -> &[u8] {
+        if self.n_log_records > 1 {
+            self.log_buffer.mlog_multi_rec_end();
+        } else if let Some(b) = self.log_buffer.buf.first_mut() {
+            *b |= MLOG_SINGLE_REC_FLAG;
+        }
+        &self.log_buffer.buf
     }
 
     pub fn get_mtr_state(&self) -> MtrState {

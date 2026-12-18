@@ -4,4 +4,6 @@ mod log0flusher_loop;
 pub mod log0group;
 pub mod log0log;
 mod log0log_tests;
+pub mod log0recv;
+mod log0recv_tests;
 pub mod log0types;

@@ -56,16 +56,16 @@ mod tests {
         let (space, n1) = mach_parse_compressed(&buf[1..]).unwrap();
         let (pageno, n2) = mach_parse_compressed(&buf[1 + n1..]).unwrap();
         assert_eq!(space, 0);
-        assert_eq!(pageno, 0); // Still failing here
+        assert_eq!(pageno, 0);
 
         let pos = 1 + n1 + n2;
         let got_off = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-        let got_val =
-            u32::from_be_bytes(buf[pos + 2..pos + 6].try_into().unwrap());
+        // The value is compressed (ref: mlog_write_ulint).
+        let (got_val, n) = mach_parse_compressed(&buf[pos + 2..]).unwrap();
 
         assert_eq!(got_off, offset);
         assert_eq!(got_val, val);
-        assert_eq!(buf.len(), pos + 6);
+        assert_eq!(buf.len(), pos + 2 + n);
     }
 
     #[test]
@@ -116,8 +116,8 @@ mod tests {
             let pos = 1 + n1 + n2;
             let got_off =
                 u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-            let got_val =
-                u32::from_be_bytes(buf[pos + 2..pos + 6].try_into().unwrap());
+            let (got_val, n) = mach_parse_compressed(&buf[pos + 2..]).unwrap();
+            assert_eq!(buf.len(), pos + 2 + n);
             assert_eq!(got_off, offset);
             assert_eq!(got_val, val);
         }
@@ -270,5 +270,68 @@ mod tests {
         // If we do it again, it concatenates again
         mlog.mlog_catenate_string(&page, 2, 2, MtrLogMode::MtrLogModeAll);
         assert_eq!(mlog.buf, vec![20u8, 30, 40, 30, 40]);
+    }
+
+    /// Every writer's bytes parse back with the redo parser, and the page
+    /// number (not the space id) is in the header (ON_DISK.md section 10
+    /// row 13).
+    #[test]
+    fn writers_emit_parseable_records_with_page_no() {
+        use crate::log::log0recv::{MlogBody, recv_parse_log_rec};
+        let mut backing = vec![0u8; UNIV_PAGE_SIZE];
+        mach_write_to_4(&mut backing[FIL_PAGE_SPACE_ID..], 7);
+        mach_write_to_4(&mut backing[FIL_PAGE_OFFSET..], 300);
+        let mut page = Page::new_checked(backing).unwrap();
+        let mut mlog = MLog::new();
+        let all = MtrLogMode::MtrLogModeAll;
+        mlog.mlog_write_u32(
+            &mut page,
+            100,
+            0xFFFF_FFFF,
+            MlogType::MLog4Bytes,
+            all,
+        );
+        mlog.mlog_write_uint64(&mut page, 200, 1 << 40, all);
+        mlog.mlog_write_string(&mut page, 300, b"xyz", all);
+        let mut pos = 0;
+        let mut bodies = Vec::new();
+        while pos < mlog.buf.len() {
+            let (r, len) = recv_parse_log_rec(&mlog.buf[pos..]).unwrap();
+            assert_eq!((r.space, r.page_no), (7, 300));
+            bodies.push(r.body);
+            pos += len;
+        }
+        assert_eq!(
+            bodies,
+            [
+                MlogBody::NBytes { offset: 100, value: 0xFFFF_FFFF },
+                MlogBody::EightBytes { offset: 200, value: 1 << 40 },
+                MlogBody::WriteString { offset: 300, data: b"xyz".to_vec() },
+            ]
+        );
+    }
+
+    /// ref: mtr_log_reserve_and_write: one record gets the single-record
+    /// flag, several get MLOG_MULTI_REC_END (ON_DISK.md section 10 row 15).
+    #[test]
+    fn commit_closes_record_group_like_reference() {
+        use crate::log::log0recv::recv_parse_mtr_group;
+        let (_, _, mut page) = setup();
+        let mut mtr = Mtr::new();
+        mtr.start();
+        mtr.write_u32(&mut page, 40, 9, MlogType::MLog4Bytes);
+        let g = recv_parse_mtr_group(mtr.close_log_group()).unwrap();
+        assert_eq!(g.records.len(), 1);
+        assert!(g.records[0].single_rec);
+
+        let mut mtr = Mtr::new();
+        mtr.start();
+        mtr.write_u32(&mut page, 40, 9, MlogType::MLog4Bytes);
+        mtr.write_u32(&mut page, 44, 10, MlogType::MLog2Bytes);
+        let bytes = mtr.close_log_group().to_vec();
+        assert_eq!(*bytes.last().unwrap(), MlogType::MLogMultiRecEnd as u8);
+        let g = recv_parse_mtr_group(&bytes).unwrap();
+        assert_eq!(g.records.len(), 3);
+        assert_eq!(g.len, bytes.len());
     }
 }
