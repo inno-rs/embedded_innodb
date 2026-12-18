@@ -28,6 +28,8 @@ pub mod preflush;
 pub mod runtime;
 pub mod store;
 pub(crate) mod sync;
+pub mod vm_ops;
+pub mod vm_space;
 pub mod wal;
 pub mod word;
 
