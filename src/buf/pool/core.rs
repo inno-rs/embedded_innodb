@@ -4,7 +4,7 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     ptr::NonNull,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use tokio::sync::Notify;
@@ -13,7 +13,7 @@ use super::{
     api::LatchMode,
     meta::{DescId, FrameMeta},
     park::{LatchFuture, ParkingLot},
-    word::PageWord,
+    word::{PageWord, TryLock},
 };
 use crate::innodb::innodb0types::UNIV_PAGE_SIZE;
 
@@ -102,12 +102,27 @@ impl Counters {
     }
 }
 
+/// Where descriptor `b`'s state word and frame live.
+#[derive(Debug)]
+enum FrameLayout {
+    /// `HashPool`: word `b` and frame `b` are owned by the core.
+    Dense { words: Box<[PageWord]>, frames: FrameArray },
+    /// `VmPool`: words and frames live in the pool's address space and are
+    /// bound to a descriptor while the page is resident (design 5.4).
+    External {
+        words: Box<[AtomicPtr<PageWord>]>,
+        frames: Box<[AtomicPtr<u8>]>,
+        /// Returned by `word(b)` for an unbound descriptor: always
+        /// `EVICTED` (never claimed).
+        unbound: PageWord,
+    },
+}
+
 /// The shared core of a pool.
 #[derive(Debug)]
 pub struct PoolCore {
     pub(crate) lot: ParkingLot,
-    words: Box<[PageWord]>,
-    frames: FrameArray,
+    layout: FrameLayout,
     meta: Box<[FrameMeta]>,
     /// Tasks waiting in `ensure_free`; guard drops notify only while > 0.
     pub(crate) free_waiters: AtomicUsize,
@@ -127,8 +142,10 @@ impl PoolCore {
             } else {
                 ParkingLot::new(lot_buckets)
             },
-            words: (0..n).map(|_| PageWord::new()).collect(),
-            frames: FrameArray::new(n),
+            layout: FrameLayout::Dense {
+                words: (0..n).map(|_| PageWord::new()).collect(),
+                frames: FrameArray::new(n),
+            },
             meta: (0..n).map(|_| FrameMeta::default()).collect(),
             free_waiters: AtomicUsize::new(0),
             free_notify: Notify::new(),
@@ -138,9 +155,82 @@ impl PoolCore {
         }
     }
 
-    /// Number of frames.
+    /// A core with `n` descriptors whose words and frames live elsewhere
+    /// (`VmPool`): they are attached with [`PoolCore::bind`].
+    ///
+    /// # Safety
+    ///
+    /// Every word and frame later bound must stay valid (mapped, never
+    /// freed) for as long as this core is alive (U7).
+    pub(crate) unsafe fn new_external(n: usize, lot_buckets: usize) -> Self {
+        Self {
+            lot: if lot_buckets == 0 {
+                ParkingLot::for_host()
+            } else {
+                ParkingLot::new(lot_buckets)
+            },
+            layout: FrameLayout::External {
+                words: (0..n)
+                    .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                    .collect(),
+                frames: (0..n)
+                    .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                    .collect(),
+                unbound: PageWord::new(),
+            },
+            meta: (0..n).map(|_| FrameMeta::default()).collect(),
+            free_waiters: AtomicUsize::new(0),
+            free_notify: Notify::new(),
+            counters: Counters::default(),
+            #[cfg(debug_assertions)]
+            held: HeldLatches::default(),
+        }
+    }
+
+    /// Attach `word` and `frame` to descriptor `b` (External layout).
+    ///
+    /// # Safety
+    ///
+    /// The caller holds X on `word`, and both satisfy the contract of
+    /// [`PoolCore::new_external`].
+    pub(crate) unsafe fn bind(
+        &self,
+        b: DescId,
+        word: &PageWord,
+        frame: NonNull<u8>,
+    ) {
+        let FrameLayout::External { words, frames, .. } = &self.layout else {
+            panic!("bind on a dense pool core");
+        };
+        frames[b as usize].store(frame.as_ptr(), Ordering::Release);
+        words[b as usize].store(
+            word as *const PageWord as *mut PageWord,
+            Ordering::Release,
+        );
+    }
+
+    /// Detach descriptor `b` (External layout; X held on its word).
+    pub(crate) fn unbind(&self, b: DescId) {
+        let FrameLayout::External { words, frames, .. } = &self.layout else {
+            panic!("unbind on a dense pool core");
+        };
+        words[b as usize].store(std::ptr::null_mut(), Ordering::Release);
+        frames[b as usize].store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    /// True if descriptor `b` has a word (always true for a dense core).
+    pub(crate) fn is_bound(&self, b: DescId) -> bool {
+        match &self.layout {
+            FrameLayout::Dense { .. } => true,
+            FrameLayout::External { words, .. } => {
+                !words[b as usize].load(Ordering::Acquire).is_null()
+            }
+        }
+    }
+
+    /// Number of frames (descriptors).
     pub fn len(&self) -> usize {
-        self.frames.len()
+        self.meta.len()
     }
 
     /// True if the pool has no frames.
@@ -148,9 +238,36 @@ impl PoolCore {
         self.len() == 0
     }
 
-    /// State word of frame `b`.
+    /// State word of frame `b`. For an External core this is the word
+    /// currently bound to `b` (an always-`EVICTED` word if none); the
+    /// binding is stable only while a latch on that word is held.
     pub fn word(&self, b: DescId) -> &PageWord {
-        &self.words[b as usize]
+        match &self.layout {
+            FrameLayout::Dense { words, .. } => &words[b as usize],
+            FrameLayout::External { words, unbound, .. } => {
+                let p = words[b as usize].load(Ordering::Acquire);
+                // SAFETY: U7: a bound word stays valid while the core lives
+                // (contract of `new_external`/`bind`).
+                unsafe { p.as_ref() }.unwrap_or(unbound)
+            }
+        }
+    }
+
+    /// Try to latch descriptor `b` in `mode` without waiting. For an
+    /// External core the binding is re-checked after the CAS, so a latch
+    /// is only reported for the page `b` describes (a descriptor rebound
+    /// between the load and the CAS gives `Busy`).
+    pub(crate) fn try_lock(&self, b: DescId, mode: LatchMode) -> TryLock {
+        let w = self.word(b);
+        let r = if mode.is_x() { w.try_lock_x() } else { w.try_lock_s() };
+        if r == TryLock::Acquired
+            && let FrameLayout::External { words, .. } = &self.layout
+            && !std::ptr::eq(words[b as usize].load(Ordering::Acquire), w)
+        {
+            self.release_word(w, mode);
+            return TryLock::Busy;
+        }
+        r
     }
 
     /// Descriptor of frame `b`.
@@ -158,9 +275,16 @@ impl PoolCore {
         &self.meta[b as usize]
     }
 
-    /// Address of frame `b`.
+    /// Address of frame `b` (External: the frame bound to `b`; panics if
+    /// none).
     pub(crate) fn frame_ptr(&self, b: DescId) -> NonNull<u8> {
-        self.frames.frame(b)
+        match &self.layout {
+            FrameLayout::Dense { frames, .. } => frames.frame(b),
+            FrameLayout::External { frames, .. } => {
+                NonNull::new(frames[b as usize].load(Ordering::Acquire))
+                    .unwrap_or_else(|| panic!("descriptor {b} is not bound"))
+            }
+        }
     }
 
     /// Frame `b` as a shared slice.
@@ -205,7 +329,11 @@ impl PoolCore {
     /// Release a latch held in `mode` on frame `b`, waking waiters and any
     /// task waiting for a free frame.
     pub(crate) fn release(&self, b: DescId, mode: LatchMode) {
-        let word = self.word(b);
+        self.release_word(self.word(b), mode);
+    }
+
+    /// Release a latch held in `mode` on `word` (a word of this pool).
+    pub(crate) fn release_word(&self, word: &PageWord, mode: LatchMode) {
         let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
         if old.waiters() {
             // An S release unparks only when it frees the word (X waiters
@@ -225,7 +353,11 @@ impl PoolCore {
 
     /// Evict frame `b` (X held): `EVICTED`, version + 1, wake everyone.
     pub(crate) fn evict_word(&self, b: DescId) {
-        let word = self.word(b);
+        self.evict_word_at(self.word(b));
+    }
+
+    /// Evict `word` (X held): `EVICTED`, version + 1, wake everyone.
+    pub(crate) fn evict_word_at(&self, word: &PageWord) {
         let old = word.evict();
         if old.waiters() {
             self.lot.unpark_all(word);

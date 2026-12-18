@@ -6,7 +6,7 @@
 //! ref: log/log0log.c `log_preflush_pool_modified_pages`,
 //! `buf_pool_get_oldest_modification`, `fil_flush_file_spaces`.
 
-use super::{api::BufferPool, dispatch::BufPool, hash::HashPool};
+use super::{api::BufferPool, dispatch::BufPool, hash::HashPool, vm::VmPool};
 use crate::{
     fil::fil0types::FilType,
     innodb::innodb0types::Lsn,
@@ -41,6 +41,28 @@ impl Preflush for HashPool {
     }
 }
 
+impl Preflush for VmPool {
+    fn oldest_modification(&self) -> Option<Lsn> {
+        BufferPool::oldest_modification(self)
+    }
+
+    /// As for `HashPool`: one pass in the caller's task.
+    fn flush_list(
+        &self,
+        lsn_limit: Lsn,
+        _sync: bool,
+    ) -> PreflushFuture<'_, bool> {
+        Box::pin(async move {
+            self.preflush(lsn_limit).await?;
+            Ok(true)
+        })
+    }
+
+    fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
+        Box::pin(self.fil().flush_file_spaces(FilType::FilTablespace))
+    }
+}
+
 impl Preflush for BufPool {
     fn oldest_modification(&self) -> Option<Lsn> {
         BufferPool::oldest_modification(self)
@@ -53,12 +75,14 @@ impl Preflush for BufPool {
     ) -> PreflushFuture<'_, bool> {
         match self {
             BufPool::Hash(p) => Preflush::flush_list(p, lsn_limit, sync),
+            BufPool::Vm(p) => Preflush::flush_list(p, lsn_limit, sync),
         }
     }
 
     fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
         match self {
             BufPool::Hash(p) => p.sync_data_files(),
+            BufPool::Vm(p) => p.sync_data_files(),
         }
     }
 }

@@ -50,9 +50,9 @@ pub(crate) const SPACE: u32 = 1;
 /// Pages in the data space.
 pub(crate) const SPACE_PAGES: u32 = 256;
 /// Offset of the test payload (after the FIL header).
-const PAYLOAD: usize = 38;
+pub(crate) const PAYLOAD: usize = 38;
 /// Offset of the per-page modification counter used by stress tests.
-const COUNTER: usize = 200;
+pub(crate) const COUNTER: usize = 200;
 
 pub(crate) fn pid(n: u32) -> PageId {
     PageId { space_id: SPACE, page_no: n }

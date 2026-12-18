@@ -207,7 +207,9 @@ impl FlushCtx {
         // 1. Copy under a try-S latch; release S right after (D19).
         for &b in cands {
             let m = core.meta(b);
-            if core.word(b).try_lock_s() != TryLock::Acquired {
+            if core.try_lock(b, super::api::LatchMode::Shared)
+                != TryLock::Acquired
+            {
                 report.pages_skipped += 1;
                 continue;
             }
