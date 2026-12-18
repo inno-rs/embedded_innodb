@@ -339,6 +339,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     *modify = cur.low_match >= index.n_unique_in_tree()
         && !page_rec_is_infimum(cur.rec);
     let trx_id = rt.trx_id();
+    let n_ext = entry.fields.iter().filter(|f| f.ext).count();
     let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
     if *modify {
         let rec = rec_at(io, index, cur.page, cur.rec)?;
@@ -373,14 +374,14 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     }
     let rec = if mode == BTR_MODIFY_LEAF {
         match btr_cur_optimistic_insert(
-            io, 0, &mut cur, def, entry, 0, &mut thr, big,
+            io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
         )? {
             InsertResult::Inserted(rec) => rec,
             InsertResult::Fail => return Ok(false),
         }
     } else {
         btr_cur_pessimistic_insert(
-            io, 0, &mut cur, def, entry, 0, &mut thr, big,
+            io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
         )?
     };
     let _ = rec;
