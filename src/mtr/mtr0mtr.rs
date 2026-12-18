@@ -690,6 +690,8 @@ impl Mtr {
     /// # Arguments
     /// * `page` - The page being modified
     /// * `mlog_type` - The type of log record to create
+    /// * `index` - The index description, for a record on a compact page
+    ///   ([`mlog_index_desc`](crate::log::log0apply::mlog_index_desc))
     /// * `size` - The size of the payload to reserve
     ///
     /// # Returns
@@ -698,11 +700,13 @@ impl Mtr {
         &mut self,
         page: &Page<impl AsRef<[u8]>>,
         mlog_type: MlogType,
+        index: Option<&crate::log::log0recv::IndexDesc>,
         size: usize,
     ) -> Option<&mut [u8]> {
         let payload = self.log_buffer.mlog_open_and_write_index(
             page,
             mlog_type,
+            index,
             size,
             self.log_mode(),
         );

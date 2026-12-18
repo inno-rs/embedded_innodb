@@ -200,6 +200,7 @@ mod tests {
             .mlog_open_and_write_index(
                 &page,
                 MlogType::MLogWriteString,
+                None,
                 size,
                 MtrLogMode::MtrLogModeAll,
             )
@@ -226,6 +227,34 @@ mod tests {
         // payload should appear immediately after header
         assert_eq!(&buf[start..start + size], &[1, 2, 3, 4, 5]);
         assert_eq!(buf.len(), start + size);
+    }
+
+    /// A compact record carries the index description; the bytes parse
+    /// back as the same record.
+    #[test]
+    fn test_open_and_write_index_compact() {
+        use crate::log::log0recv::{IndexDesc, MlogBody, recv_parse_log_rec};
+        let (mut mlog, _backing, page) = setup();
+        let desc = IndexDesc {
+            n_uniq: 1,
+            fields: vec![0x8004, 0x8006, 0x8007, 0x7FFF],
+        };
+        let body = mlog
+            .mlog_open_and_write_index(
+                &page,
+                MlogType::MLogCompRecDelete,
+                Some(&desc),
+                2,
+                MtrLogMode::MtrLogModeAll,
+            )
+            .expect("logging on");
+        body.copy_from_slice(&120u16.to_be_bytes());
+        let (rec, len) = recv_parse_log_rec(&mlog.buf).unwrap();
+        assert_eq!(len, mlog.buf.len());
+        assert_eq!(
+            rec.body,
+            MlogBody::RecDelete { index: Some(desc), offset: 120 }
+        );
     }
 
     #[test]

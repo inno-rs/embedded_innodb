@@ -1,4 +1,6 @@
 //! Redo log: block and file format, the log writer, and record parsing.
+pub mod log0apply;
+mod log0apply_tests;
 pub mod log0block;
 pub mod log0group;
 pub mod log0log;
