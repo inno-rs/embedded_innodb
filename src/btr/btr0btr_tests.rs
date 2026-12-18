@@ -11,6 +11,7 @@ pub(crate) mod tests {
             btr0cur::*,
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
             btr0types::*,
+            btr0upd::{Upd, UpdField},
         },
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{fsp_header_init, fsp_validate},
@@ -98,6 +99,85 @@ pub(crate) mod tests {
         );
         io.commit();
         r.map(|_| ())
+    }
+
+    /// Positions a cursor on `key` with `latch_mode`; returns whether the
+    /// key exists.
+    fn position(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+        latch_mode: usize,
+        cur: &mut BtrCur,
+    ) -> bool {
+        btr_cur_search_to_nth_level(
+            io,
+            index,
+            0,
+            &kv_key(index, key),
+            PAGE_CUR_LE,
+            latch_mode,
+            cur,
+        )
+        .unwrap();
+        let p = io.page(SPACE, cur.page.page_no).unwrap().to_vec();
+        crate::page::page0page::page_rec_is_user_rec(cur.rec)
+            && kv_rec_key(&p, index, cur.rec) == key
+    }
+
+    /// `row_purge_remove_clust_if_poss`: an optimistic delete under
+    /// `BTR_MODIFY_LEAF`, else a pessimistic one under `BTR_MODIFY_TREE`.
+    pub(crate) fn tree_delete(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+    ) -> Result<bool, DbErr> {
+        let mut cur = BtrCur::for_index(index);
+        if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur) {
+            io.commit();
+            return Ok(false);
+        }
+        let r = btr_cur_optimistic_delete(io, &mut cur, index);
+        io.commit();
+        if r? {
+            return Ok(true);
+        }
+        assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
+        let r = btr_cur_pessimistic_delete(io, false, &mut cur, index);
+        io.commit();
+        r.map(|_| true)
+    }
+
+    /// `row_upd_clust_rec`: an optimistic update under `BTR_MODIFY_LEAF`,
+    /// else a pessimistic one under `BTR_MODIFY_TREE`.
+    pub(crate) fn tree_update(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+        val: Option<&[u8]>,
+    ) -> Result<(), DbErr> {
+        let update = Upd {
+            info_bits: 0,
+            fields: vec![UpdField {
+                field_no: 1,
+                new_val: kv_tuple(index, key, val).fields[1].clone(),
+            }],
+        };
+        let mut cur = BtrCur::for_index(index);
+        assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
+        let r = btr_cur_optimistic_update(
+            io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+        );
+        io.commit();
+        if r? == UpdateResult::Success {
+            return Ok(());
+        }
+        assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
+        let r = btr_cur_pessimistic_update(
+            io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+        );
+        io.commit();
+        r
     }
 
     pub(crate) fn validate(io: &mut MemBtr, index: &IndexDef) {
@@ -705,6 +785,419 @@ pub(crate) mod tests {
         io.commit();
     }
 
+    /// Deleting every record in ascending, descending or random order
+    /// merges, discards and lifts pages until only the empty root is
+    /// left, and returns all pages to the file segments.
+    #[rstest]
+    fn delete_everything(
+        #[values(false, true)] comp: bool,
+        #[values(0, 1, 2)] order: u32,
+    ) {
+        let (mut io, index) = new_tree(comp);
+        let n = 3000u32;
+        for k in 0..n {
+            tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
+        }
+        assert!(height(&mut io, &index) >= 2);
+        let pages_full = btr_get_size(&mut io, &index, false).unwrap();
+        let mut keys: Vec<u32> = (0..n).collect();
+        match order {
+            1 => keys.reverse(),
+            2 => {
+                use rand::{SeedableRng, seq::SliceRandom};
+                keys.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(11));
+            }
+            _ => {}
+        }
+        let mut model: BTreeMap<u32, Option<Vec<u8>>> =
+            (0..n).map(|k| (k, Some(val(k, 60)))).collect();
+        for (i, &k) in keys.iter().enumerate() {
+            assert!(tree_delete(&mut io, &index, k).unwrap());
+            model.remove(&k);
+            if i % 300 == 0 {
+                validate(&mut io, &index);
+                assert_eq!(
+                    scan(&mut io, &index),
+                    model.clone().into_iter().collect::<Vec<_>>()
+                );
+            }
+        }
+        validate(&mut io, &index);
+        assert_eq!(height(&mut io, &index), 1);
+        assert_eq!(page_get_n_recs(io.page(SPACE, index.page).unwrap()), 0);
+        assert!(!tree_delete(&mut io, &index, 5).unwrap());
+        // All pages but the root went back to the segments' free lists
+        // (fragment pages are returned to the space).
+        let used = btr_get_size(&mut io, &index, true).unwrap();
+        assert!(used <= 1, "{used} leaf pages still used (of {pages_full})");
+        fsp_validate(&mut io, SPACE).unwrap();
+        // The tree is usable again.
+        for k in 0..500 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
+        }
+        validate(&mut io, &index);
+    }
+
+    /// Updates in place (same size), by delete and insert on the page,
+    /// and with a page split (the record grows beyond the free space).
+    #[rstest]
+    fn updates(#[values(false, true)] comp: bool) {
+        let (mut io, index) = new_tree(comp);
+        for k in 0..1000 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
+        }
+        let clock = |io: &mut MemBtr, k: u32| {
+            let mut cur = BtrCur::for_index(&index);
+            assert!(position(io, &index, k, BTR_SEARCH_LEAF, &mut cur));
+            io.commit();
+            (cur.page, io.modify_clock(cur.page))
+        };
+        // Same size: in place, the modify clock does not move.
+        let (page, c0) = clock(&mut io, 500);
+        tree_update(&mut io, &index, 500, Some(&[7u8; 100])).unwrap();
+        assert_eq!(clock(&mut io, 500), (page, c0));
+        // Smaller and larger values: delete + insert.
+        tree_update(&mut io, &index, 501, Some(&[8u8; 10])).unwrap();
+        tree_update(&mut io, &index, 502, Some(&[9u8; 150])).unwrap();
+        // SQL NULL, and back.
+        tree_update(&mut io, &index, 503, None).unwrap();
+        tree_update(&mut io, &index, 504, Some(&[])).unwrap();
+        // Grow many records on one page until it must split.
+        for k in 600..640 {
+            tree_update(&mut io, &index, k, Some(&[k as u8; 390])).unwrap();
+        }
+        validate(&mut io, &index);
+        let got = scan(&mut io, &index);
+        assert_eq!(got.len(), 1000);
+        let m: BTreeMap<u32, Option<Vec<u8>>> = got.into_iter().collect();
+        assert_eq!(m[&500], Some(vec![7u8; 100]));
+        assert_eq!(m[&501], Some(vec![8u8; 10]));
+        assert_eq!(m[&502], Some(vec![9u8; 150]));
+        assert_eq!(m[&503], None);
+        assert_eq!(m[&504], Some(vec![]));
+        assert_eq!(m[&620], Some(vec![620u32 as u8; 390]));
+        // Shrink them all again: pages merge.
+        for k in 0..1000 {
+            tree_update(&mut io, &index, k, Some(&[1])).unwrap();
+        }
+        validate(&mut io, &index);
+        assert!(
+            scan(&mut io, &index)
+                .iter()
+                .all(|(_, v)| v.as_deref() == Some(&[1u8][..]))
+        );
+    }
+
+    /// Delete marking sets the flag and (without `BTR_KEEP_SYS_FLAG`)
+    /// the transaction id of a clustered index record.
+    #[rstest]
+    fn delete_mark(#[values(false, true)] comp: bool) {
+        use std::sync::Arc;
+
+        use crate::{
+            data::data0types::{
+                DATA_NOT_NULL, DATA_ROLL_PTR, DATA_SYS, DATA_TRX_ID,
+            },
+            innodb::innodb0types::TrxId,
+            lock::{
+                lock0lock::LockSys,
+                lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+                lock0types::LockMode,
+            },
+            rem::{
+                rem0rec::rec_get_deleted_flag,
+                rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef},
+            },
+        };
+        struct T(TrxId);
+        impl LockTrx for T {
+            fn id(&self) -> TrxId {
+                self.0
+            }
+            fn undo_no(&self) -> u64 {
+                0
+            }
+            fn isolation_level(&self) -> IsolationLevel {
+                IsolationLevel::RepeatableRead
+            }
+        }
+        // A clustered index with system columns: k, DB_TRX_ID, DB_ROLL_PTR.
+        let (mut io, base) = new_tree(comp);
+        let mut index = IndexDef::new(
+            base.id,
+            base.space,
+            base.page,
+            comp,
+            DICT_CLUSTERED | DICT_UNIQUE,
+            1,
+            vec![
+                base.fields[0].clone(),
+                FieldDef::new(
+                    DATA_SYS as u16,
+                    (DATA_TRX_ID | DATA_NOT_NULL) as u32,
+                    6,
+                    comp,
+                ),
+                FieldDef::new(
+                    DATA_SYS as u16,
+                    (DATA_ROLL_PTR | DATA_NOT_NULL) as u32,
+                    7,
+                    comp,
+                ),
+            ],
+        );
+        index.table_id = 3;
+        let entry = |k: u32| {
+            let mut t = crate::data::data0types::DTuple::new(3);
+            let data = [k.to_be_bytes().to_vec(), vec![0; 6], vec![0; 7]];
+            for (i, d) in data.into_iter().enumerate() {
+                t.fields[i] =
+                    crate::data::data0types::DFieldBuilder::default()
+                        .len(d.len())
+                        .data(d)
+                        .dtype(index.fields[i].dtype())
+                        .build()
+                        .unwrap();
+            }
+            t
+        };
+        for k in 0..10 {
+            let mut e = entry(k);
+            let mut cur = BtrCur::for_index(&index);
+            btr_cur_search_to_nth_level(
+                &mut io,
+                &index,
+                0,
+                &e,
+                PAGE_CUR_LE,
+                BTR_MODIFY_LEAF,
+                &mut cur,
+            )
+            .unwrap();
+            btr_cur_optimistic_insert(
+                &mut io, NO_LOG, &mut cur, &index, &mut e, 0, &mut None,
+            )
+            .unwrap();
+            io.commit();
+        }
+        let sys = LockSys::with_lock_wait_timeout(None);
+        let t1: TrxHandle = Arc::new(T(TrxId(0x0012_3456_789a)));
+        let t2: TrxHandle = Arc::new(T(TrxId(77)));
+        for t in [&t1, &t2] {
+            assert!(
+                sys.lock_table(0, t, index.table_id, LockMode::IX)
+                    .unwrap()
+                    .is_granted()
+            );
+        }
+        let mark = |io: &mut MemBtr, t: &TrxHandle, k: u32, flags: usize| {
+            let mut thr =
+                LockOnlyTrx { lock_sys: sys.clone(), trx: t.clone() };
+            let mut cur = BtrCur::for_index(&index);
+            btr_cur_search_to_nth_level(
+                io,
+                &index,
+                0,
+                &entry(k),
+                PAGE_CUR_LE,
+                BTR_MODIFY_LEAF,
+                &mut cur,
+            )
+            .unwrap();
+            let r = btr_cur_del_mark_set_clust_rec(
+                io,
+                flags,
+                &cur,
+                &index,
+                true,
+                &mut Some(&mut thr as &mut dyn BtrTrx),
+            );
+            let p = io.page(SPACE, cur.page.page_no).unwrap().to_vec();
+            io.commit();
+            r.map(|()| (p, cur.rec))
+        };
+        let (p, rec) = mark(&mut io, &t1, 4, BTR_NO_UNDO_LOG_FLAG).unwrap();
+        assert!(rec_get_deleted_flag(&p, rec, comp));
+        let offsets = rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
+        assert_eq!(
+            rec_get_nth_field(&p, rec, &offsets, 1).unwrap(),
+            &[0, 0x12, 0x34, 0x56, 0x78, 0x9a]
+        );
+        // A modification relies on the implicit lock of the record's
+        // DB_TRX_ID and creates no lock; an explicit lock of another
+        // transaction makes it wait.
+        {
+            let mut cur = BtrCur::for_index(&index);
+            btr_cur_search_to_nth_level(
+                &mut io,
+                &index,
+                0,
+                &entry(6),
+                PAGE_CUR_LE,
+                BTR_SEARCH_LEAF,
+                &mut cur,
+            )
+            .unwrap();
+            let p = io.page(SPACE, cur.page.page_no).unwrap().to_vec();
+            let pref = crate::lock::lock0types::PageRef::new(
+                cur.page,
+                crate::page::page0page::page_dir_get_n_heap(&p),
+            );
+            let lidx = crate::lock::lock0types::LockIndex {
+                table_id: index.table_id,
+                index_id: index.id,
+            };
+            assert!(
+                sys.rec_lock(
+                    false,
+                    LockMode::S.bits(),
+                    pref,
+                    page_rec_get_heap_no(&p, cur.rec),
+                    lidx,
+                    &t1
+                )
+                .unwrap()
+                .is_granted()
+            );
+            io.commit();
+        }
+        assert_eq!(
+            mark(&mut io, &t2, 6, BTR_NO_UNDO_LOG_FLAG).err(),
+            Some(DbErr::LockWait)
+        );
+        // With BTR_KEEP_SYS_FLAG the system columns stay.
+        let (p, rec) =
+            mark(&mut io, &t2, 5, BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG)
+                .unwrap();
+        let offsets = rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
+        assert!(rec_get_deleted_flag(&p, rec, comp));
+        assert_eq!(rec_get_nth_field(&p, rec, &offsets, 1).unwrap(), &[0; 6]);
+    }
+
+    /// Merges and discards move record locks to the page that keeps the
+    /// records, and leave no locks on freed pages.
+    #[rstest]
+    fn merges_keep_record_locks(#[values(false, true)] comp: bool) {
+        use std::sync::Arc;
+
+        use crate::{
+            innodb::innodb0types::TrxId,
+            lock::{
+                lock0lock::LockSys,
+                lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+                lock0types::{LOCK_REC_NOT_GAP, LockIndex, LockMode, PageRef},
+            },
+            page::page0page::{page_dir_get_n_heap, page_heap_nos},
+        };
+        struct T(TrxId);
+        impl LockTrx for T {
+            fn id(&self) -> TrxId {
+                self.0
+            }
+            fn undo_no(&self) -> u64 {
+                0
+            }
+            fn isolation_level(&self) -> IsolationLevel {
+                IsolationLevel::RepeatableRead
+            }
+        }
+        let (mut io, index) = new_tree(comp);
+        let sys = LockSys::with_lock_wait_timeout(None);
+        io.set_lock_sys(Some(sys.clone()));
+        let trx: TrxHandle = Arc::new(T(TrxId(5)));
+        let lidx = LockIndex { table_id: index.table_id, index_id: index.id };
+        for k in 0..2000u32 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
+        }
+        let keep: Vec<u32> = (0..2000).filter(|k| k % 97 == 0).collect();
+        for &k in &keep {
+            let mut cur = BtrCur::for_index(&index);
+            assert!(position(&mut io, &index, k, BTR_SEARCH_LEAF, &mut cur));
+            let p = io.page(SPACE, cur.page.page_no).unwrap().to_vec();
+            let pref = PageRef::new(cur.page, page_dir_get_n_heap(&p));
+            assert!(
+                sys.rec_lock(
+                    false,
+                    LockMode::X.bits() | LOCK_REC_NOT_GAP,
+                    pref,
+                    page_rec_get_heap_no(&p, cur.rec),
+                    lidx,
+                    &trx
+                )
+                .unwrap()
+                .is_granted()
+            );
+            io.commit();
+        }
+        for k in (0..2000u32).filter(|k| k % 97 != 0) {
+            assert!(tree_delete(&mut io, &index, k).unwrap());
+        }
+        validate(&mut io, &index);
+        sys.validate().unwrap();
+        for &k in &keep {
+            let mut cur = BtrCur::for_index(&index);
+            assert!(position(&mut io, &index, k, BTR_SEARCH_LEAF, &mut cur));
+            let heap_no = page_rec_get_heap_no(
+                io.page(SPACE, cur.page.page_no).unwrap(),
+                cur.rec,
+            );
+            io.commit();
+            let locks = sys.rec_locks(cur.page);
+            assert!(
+                locks.iter().any(|l| l.type_mode & LOCK_REC_NOT_GAP != 0
+                    && l.heap_nos.contains(&heap_no)),
+                "key {k} lost its lock"
+            );
+        }
+        let live = leaf_pages(&mut io, &index);
+        for page_no in 0..64u32 {
+            let page = PageId { space_id: SPACE, page_no };
+            let locks = sys.rec_locks(page);
+            if live.contains(&page_no) {
+                let heaps =
+                    page_heap_nos(io.page(SPACE, page_no).unwrap()).unwrap();
+                for l in locks {
+                    assert!(
+                        l.heap_nos.iter().all(|h| heaps.contains(h)),
+                        "page {page_no}: {l:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    locks.is_empty(),
+                    "locks left on freed page {page_no}: {locks:?}"
+                );
+            }
+        }
+    }
+
+    /// A three-level tree whose middle level shrinks to one page and
+    /// whose leaves then shrink to one page: the leaf is lifted into its
+    /// father while the root stays two levels up.
+    #[test]
+    fn lift_page_up_below_root() {
+        let (mut io, mut index) = new_tree(true);
+        // A non-unique index on both fields has node pointers as big as
+        // its records, so a few thousand keys give a three-level tree.
+        index.n_uniq = 2;
+        index.type_ = 0;
+        let n = 3000u32;
+        for k in 0..n {
+            tree_insert(&mut io, &index, k, Some(&val(k, 390))).unwrap();
+        }
+        assert!(height(&mut io, &index) >= 3, "{}", height(&mut io, &index));
+        for k in 0..n - 3 {
+            assert!(tree_delete(&mut io, &index, k).unwrap());
+            if k % 100 == 0 {
+                validate(&mut io, &index);
+            }
+        }
+        validate(&mut io, &index);
+        let got: Vec<u32> =
+            scan(&mut io, &index).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(got, vec![n - 3, n - 2, n - 1]);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
@@ -728,6 +1221,43 @@ pub(crate) mod tests {
             }
             let got = scan(&mut io, &index);
             prop_assert_eq!(got, model.into_iter().collect::<Vec<_>>());
+            fsp_validate(&mut io, SPACE).unwrap();
+        }
+        /// Random inserts, deletes and updates keep the tree valid and
+        /// equal to a model.
+        #[test]
+        fn random_ops_keep_tree_valid(
+            comp in any::<bool>(),
+            ops in proptest::collection::vec((0u8..3, 0u32..3000, 0usize..400), 1..2500),
+        ) {
+            let (mut io, index) = new_tree(comp);
+            let mut model = BTreeMap::new();
+            for (i, (op, k, len)) in ops.into_iter().enumerate() {
+                match (op, model.contains_key(&k)) {
+                    (0, false) | (2, false) => {
+                        tree_insert(&mut io, &index, k, Some(&val(k, len))).unwrap();
+                        model.insert(k, Some(val(k, len)));
+                    }
+                    (1, present) => {
+                        prop_assert_eq!(tree_delete(&mut io, &index, k).unwrap(), present);
+                        model.remove(&k);
+                    }
+                    (_, true) => {
+                        tree_update(&mut io, &index, k, Some(&val(k + 1, len))).unwrap();
+                        model.insert(k, Some(val(k + 1, len)));
+                    }
+                    _ => unreachable!(),
+                }
+                if i % 500 == 0
+                    && let Err(e) = btr_validate_index(&mut io, &index)
+                {
+                    prop_assert!(false, "{}", e);
+                }
+            }
+            if let Err(e) = btr_validate_index(&mut io, &index) {
+                prop_assert!(false, "{}", e);
+            }
+            prop_assert_eq!(scan(&mut io, &index), model.into_iter().collect::<Vec<_>>());
             fsp_validate(&mut io, SPACE).unwrap();
         }
     }

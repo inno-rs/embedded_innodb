@@ -23,11 +23,13 @@ use innodb::{
     btr::{
         btr0btr::{btr_create, btr_page_get_next, btr_validate_index},
         btr0cur::{
-            BtrCur, InsertResult, btr_cur_optimistic_insert,
-            btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
+            BtrCur, InsertResult, UpdateResult, btr_cur_optimistic_insert,
+            btr_cur_optimistic_update, btr_cur_pessimistic_insert,
+            btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
         },
         btr0io::{BtrIo, MemBtr},
         btr0types::*,
+        btr0upd::{Upd, UpdField},
     },
     data::data0types::{
         DATA_BINARY, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR,
@@ -48,7 +50,9 @@ use innodb::{
         rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef, IndexDef},
     },
 };
-use innodb_oracle::{ColAttr, ColType, Oracle, TableFormat, TrxLevel};
+use innodb_oracle::{
+    ColAttr, ColType, LockMode, Oracle, SearchMode, TableFormat, TrxLevel,
+};
 
 const N: u32 = 2500;
 /// Rows of the wide-key tables: enough for three levels.
@@ -136,6 +140,26 @@ fn value(k: u32, wide: bool) -> Vec<u8> {
     (0..len).map(|i| (k as usize + i) as u8).collect()
 }
 
+/// Every fifth row is updated after the inserts, to a value of another
+/// length: in place, on the page, or with a page split.
+fn updated(k: u32) -> bool {
+    k % 10 == 0
+}
+
+fn new_value(k: u32, wide: bool) -> Vec<u8> {
+    let len = if wide {
+        5 + (k as usize * 13) % 200
+    } else {
+        10 + (k as usize * 13) % 390
+    };
+    (0..len).map(|i| (k as usize * 3 + i) as u8).collect()
+}
+
+/// The final value of row `k`.
+fn final_value(k: u32, wide: bool) -> Vec<u8> {
+    if updated(k) { new_value(k, wide) } else { value(k, wide) }
+}
+
 fn table(sc: Scenario) -> String {
     format!(
         "{DB}/t_{}_{}_{:?}",
@@ -189,6 +213,33 @@ fn c_child() {
             }
             tpl.set_bytes(1, &value(k, sc.wide)).unwrap();
             crsr.insert_row(&tpl).unwrap();
+        }
+        drop(crsr);
+        trx.commit().unwrap();
+        // The updates, as `ib_cursor_update_row` (row_upd_clust_rec:
+        // optimistic, else pessimistic update).
+        let trx = o.begin(TrxLevel::RepeatableRead);
+        let crsr = trx.open_table(&name).unwrap();
+        crsr.set_lock_mode(LockMode::Exclusive).unwrap();
+        for k in keys(sc.order, sc.wide).into_iter().filter(|&k| updated(k)) {
+            let mut key = crsr.clust_search_tuple();
+            if sc.wide {
+                key.set_bytes(0, &key_bytes(k, true)).unwrap();
+            } else {
+                key.write_u32(0, k).unwrap();
+            }
+            assert_eq!(crsr.moveto(&key, SearchMode::Ge).unwrap(), 0);
+            drop(key);
+            let mut old = crsr.clust_read_tuple();
+            crsr.read_row(&mut old).unwrap();
+            let mut new = crsr.clust_read_tuple();
+            if sc.wide {
+                new.set_bytes(0, &key_bytes(k, true)).unwrap();
+            } else {
+                new.write_u32(0, k).unwrap();
+            }
+            new.set_bytes(1, &new_value(k, sc.wide)).unwrap();
+            crsr.update_row(&old, &new).unwrap();
         }
         drop(crsr);
         trx.commit().unwrap();
@@ -387,6 +438,48 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
             io.commit();
         }
     }
+    for k in keys(sc.order, sc.wide).into_iter().filter(|&k| updated(k)) {
+        let key = tuple(&index, k, sc.wide);
+        let mut new_val = key.fields[3].clone();
+        new_val.data = new_value(k, sc.wide);
+        new_val.len = new_val.data.len();
+        let update = Upd {
+            info_bits: 0,
+            fields: vec![UpdField { field_no: 3, new_val }],
+        };
+        let mut cur = BtrCur::for_index(&index);
+        for (pass, latch) in
+            [BTR_MODIFY_LEAF, BTR_MODIFY_TREE].into_iter().enumerate()
+        {
+            btr_cur_search_to_nth_level(
+                &mut io,
+                &index,
+                0,
+                &key,
+                PAGE_CUR_LE,
+                latch,
+                &mut cur,
+            )
+            .unwrap();
+            let done = if pass == 0 {
+                btr_cur_optimistic_update(
+                    &mut io, flags, &mut cur, &index, &update, 0, &mut None,
+                )
+                .unwrap()
+                    == UpdateResult::Success
+            } else {
+                btr_cur_pessimistic_update(
+                    &mut io, flags, &mut cur, &index, &update, 0, &mut None,
+                )
+                .unwrap();
+                true
+            };
+            io.commit();
+            if done {
+                break;
+            }
+        }
+    }
     (io, index)
 }
 
@@ -428,7 +521,9 @@ fn btr_matches_c_oracle() {
     for sc in scenarios() {
         {
             let want: Vec<(Vec<u8>, Vec<u8>)> = (0..n_rows(sc.wide))
-                .map(|i| (key_bytes(i * 2, sc.wide), value(i * 2, sc.wide)))
+                .map(|i| {
+                    (key_bytes(i * 2, sc.wide), final_value(i * 2, sc.wide))
+                })
                 .collect();
             let name = table(sc);
             let file = dir.join(format!(

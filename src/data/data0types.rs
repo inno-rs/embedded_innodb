@@ -75,6 +75,10 @@ pub const DATA_ROLL_PTR_LEN: usize = 7;
 /// Number of sys columns
 pub const DATA_SYS_COLS: usize = 3;
 
+/// AND with this mask to extract the client (or system column) type from
+/// the precise type.
+pub const DATA_CLIENT_TYPE_MASK: usize = 255;
+
 /* Flags ORed to the precise data type */
 
 /** This is ORed to the precise type when the column is declared as NOT nullptr. */
