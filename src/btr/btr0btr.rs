@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use crate::{
     btr::{
+        btr0blob::RbCtx,
         btr0cur::{
             BtrCur, btr_cur_compress_if_useful, btr_cur_pessimistic_delete,
             btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
@@ -829,6 +830,7 @@ pub fn btr_insert_on_non_leaf_level<IO: BtrIo + ?Sized>(
         tuple,
         0,
         &mut None,
+        &mut None,
     )?;
     Ok(())
 }
@@ -1197,7 +1199,8 @@ pub fn btr_node_ptr_delete<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
     let (mut cursor, _) = btr_page_get_father_block(io, index, page)?;
-    let compressed = btr_cur_pessimistic_delete(io, true, &mut cursor, index)?;
+    let compressed =
+        btr_cur_pessimistic_delete(io, true, &mut cursor, index, RbCtx::None)?;
     if !compressed {
         btr_cur_compress_if_useful(io, &mut cursor, index)?;
     }

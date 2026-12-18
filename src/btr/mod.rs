@@ -1,4 +1,6 @@
 //! The B-tree index layer (`btr/`).
+pub mod btr0blob;
+mod btr0blob_tests;
 pub mod btr0btr;
 mod btr0btr_tests;
 pub mod btr0cur;

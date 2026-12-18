@@ -30,6 +30,9 @@ pub struct UpdField {
     pub field_no: usize,
     /// `new_val`.
     pub new_val: DField,
+    /// `orig_len`: the original length of the locally stored part of an
+    /// externally stored column, or 0.
+    pub orig_len: usize,
 }
 
 /// `upd_t`: an update vector, with field numbers that are positions in

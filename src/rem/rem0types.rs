@@ -188,6 +188,10 @@ pub struct IndexDef {
     pub n_nullable: usize,
     /// `index->cmp_ctx` / `ib_client_compare`: compares client types.
     pub cmp: ClientCmp,
+    /// `dict_table_get_format(index->table) >= DICT_TF_FORMAT_ZIP`
+    /// (`ROW_FORMAT=DYNAMIC` or `COMPRESSED`): externally stored columns
+    /// keep no local prefix. Otherwise 768 bytes stay in the record.
+    pub format_zip: bool,
 }
 
 impl IndexDef {
@@ -214,6 +218,7 @@ impl IndexDef {
             fields,
             n_nullable,
             cmp: default_client_cmp,
+            format_zip: false,
         }
     }
 

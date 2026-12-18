@@ -75,9 +75,21 @@ with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` to latch left to right), and
 page's modify clock is unchanged and otherwise searches for the stored ordering
 prefix.
 
-Not yet ported: externally
-stored columns (records too big for a page are refused with
-`DB_TOO_BIG_RECORD`); the insert buffer; redo logging of tree changes.
+`src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
+index records that would take more than half a page: `dtuple_convert_big_rec`
+moves the longest variable-length columns out, leaving a 768-byte local prefix
+(REDUNDANT and COMPACT; none for the newer formats) and a 20-byte field
+reference (space, first page, offset, owner/inherited flags and length). The
+optimistic and pessimistic inserts and the pessimistic update hand the moved
+columns back to the caller, which writes them with
+`btr_store_big_rec_extern_fields` to a chain of `FIL_PAGE_TYPE_BLOB` pages from
+the leaf segment. Deletes free the chains the record owns; updates without undo
+(rollback) free the replaced ones, unless inherited. The `btr_oracle` test also
+reads the BLOB chains of C-built tables back with this code and checks that our
+trees have the same shape and the same local record bytes.
+
+Not yet ported: the insert buffer; redo logging of tree changes and BLOB pages;
+compressed BLOB pages (`ROW_FORMAT=COMPRESSED`).
 
 ## Target design
 
