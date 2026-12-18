@@ -43,3 +43,8 @@ jobs:
       env:
         PROPTEST_CASES: "512"
       run: cargo test -p harness --features c-oracle --test c_oracle
+    # Golden cross-check of the redo log format: the C library's
+    # ib_logfile* files must parse with the Rust log code, and replaying
+    # their records through the Rust log writer must give the same blocks.
+    - name: Redo log cross-check (C log files vs Rust log format)
+      run: cargo test -p harness --features c-oracle --test redo_oracle -- --nocapture

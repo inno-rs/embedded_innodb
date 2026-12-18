@@ -147,6 +147,11 @@ impl COracleEngine {
         }
     }
 
+    /// The C engine's data directory (`ibdata1`, `ib_logfile*`).
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.oracle.data_dir()
+    }
+
     fn c_name(&self, table: &str) -> String {
         let t = table.split_once('/').map_or(table, |(_, t)| t);
         self.oracle.table_name(t)

@@ -2,259 +2,287 @@
 mod tests {
     use std::sync::Arc;
 
-    use rstest::{fixture, rstest};
+    use proptest::prelude::*;
 
     use crate::{
         fil::fil0fil::Fil,
-        innodb::innodb0types::{IB_FILE_BLOCK_SIZE, Lsn, UNIV_PAGE_SIZE},
+        innodb::innodb0types::Lsn,
         log::{
-            log0log::Log,
+            log0block::{
+                log_block_get_checkpoint_no, log_block_get_data_len,
+                log_block_get_first_rec_group, log_block_get_hdr_no,
+            },
+            log0group::{
+                LogFileHeader, LogGroupGeometry, recv_find_max_checkpoint,
+            },
+            log0log::{Log, LogState, LogWaitMode},
+            log0recv::{
+                MlogBody, MlogRecord, ScannedLog, encode_mtr_group,
+                recv_calc_lsn_on_data_add, recv_scan_log,
+            },
             log0types::{
-                LOG_BLOCK_HDR_SIZE, LOG_BLOCK_TRL_SIZE, LOG_START_LSN,
+                LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_FILE_HDR_SIZE,
+                LOG_START_LSN,
             },
         },
+        mtr::mtr0types::MlogType,
+        os::os0io::default_backend,
     };
 
-    #[fixture]
-    fn log() -> Log {
-        let fil = Arc::new(Fil::new(100));
-
-        Log::new(UNIV_PAGE_SIZE * 10, fil, Default::default())
+    /// An mtr group of `n` records writing `len` bytes each.
+    fn group(seed: u32, n: usize, len: usize) -> Vec<u8> {
+        let recs: Vec<_> = (0..n)
+            .map(|i| {
+                MlogRecord::new(
+                    MlogType::MLogWriteString,
+                    seed % 7,
+                    seed.wrapping_mul(31) % 1000 + i as u32,
+                    MlogBody::WriteString {
+                        offset: 38,
+                        data: (0..len)
+                            .map(|b| (b as u32 + seed) as u8)
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        encode_mtr_group(&recs)
     }
 
-    #[rstest]
-    fn test_block_convert_lsn_to_no(log: Log) {
-        // It should never be 0.
-        {
-            let lsn = 5;
-            let block_no = Log::block_convert_lsn_to_no(lsn);
+    fn geometry(file_size: u64) -> LogGroupGeometry {
+        LogGroupGeometry::new(2, file_size)
+    }
 
-            // Check if the conversion is correct
-            assert_eq!(block_no, 1);
+    async fn read_files(dir: &std::path::Path, n: usize) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                std::fs::read(dir.join(format!("ib_logfile{i}"))).unwrap()
+            })
+            .collect()
+    }
+
+    fn scan_from_start(files: &[Vec<u8>], g: &LogGroupGeometry) -> ScannedLog {
+        let f: Vec<&[u8]> = files.iter().map(|v| v.as_slice()).collect();
+        recv_scan_log(
+            &f,
+            g,
+            LOG_START_LSN,
+            LOG_FILE_HDR_SIZE as u64,
+            LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn,
+        )
+        .unwrap()
+    }
+
+    proptest! {
+        /// The LSN advances by the record bytes plus 16 bytes per block
+        /// boundary crossed (ref: recv_calc_lsn_on_data_add), whichever
+        /// append path is taken.
+        #[test]
+        fn lsn_accounting(sizes in proptest::collection::vec((1usize..4, 0usize..700), 1..60)) {
+            let mut st = LogState::new(1 << 20, geometry(1 << 22));
+            let mut lsn = LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn;
+            prop_assert_eq!(st.lsn, lsn);
+            for (i, (n, len)) in sizes.into_iter().enumerate() {
+                let g = group(i as u32, n, len);
+                let r = st.append(&g).unwrap();
+                prop_assert_eq!(r.start_lsn, lsn);
+                lsn = recv_calc_lsn_on_data_add(lsn, g.len() as u64);
+                prop_assert_eq!(r.end_lsn, lsn);
+                prop_assert_eq!(st.lsn % LOG_BLOCK_SIZE as Lsn >= LOG_BLOCK_HDR_SIZE as Lsn, true);
+            }
+        }
+    }
+
+    /// Appended groups come back from the files byte for byte, with block
+    /// numbers, checksums, data lengths and first-record-group offsets as
+    /// the reference writes them.
+    #[tokio::test]
+    async fn written_log_scans_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(256 * 1024);
+        let log = Log::create(&*default_backend(), dir.path(), g, 64 * 1024)
+            .await
+            .unwrap();
+        let mut appended = Vec::new();
+        for i in 0..300u32 {
+            let bytes =
+                group(i, 1 + (i as usize % 3), (i as usize * 37) % 900);
+            let start = log.get_lsn();
+            let end = log.append(&bytes).await.unwrap();
+            appended.push((start, end, bytes));
+            if i % 17 == 0 {
+                log.flush_up_to(end).await.unwrap();
+                assert!(log.flushed_to_disk_lsn() >= end);
+            }
+        }
+        let end = log.get_lsn();
+        log.flush_up_to(end).await.unwrap();
+
+        let files = read_files(dir.path(), 2).await;
+        let hdr = LogFileHeader::parse(&files[0]);
+        assert_eq!((hdr.group_id, hdr.start_lsn), (0, LOG_START_LSN));
+        assert_eq!(&hdr.created_by[..4], b"    ");
+
+        let scanned = scan_from_start(&files, &g);
+        assert_eq!(scanned.recovered_lsn, end);
+        assert_eq!(scanned.groups.len(), appended.len());
+        for (s, (start, end, bytes)) in scanned.groups.iter().zip(&appended) {
+            assert_eq!((s.start_lsn, s.end_lsn), (*start, *end));
+            assert_eq!(&s.bytes, bytes);
         }
 
-        {
-            let lsn = 512 + 5;
-            let block_no = Log::block_convert_lsn_to_no(lsn);
-
-            // Check if the conversion is correct
-            assert_eq!(block_no, 2);
+        // Every FIRST_REC_GROUP points at a group start in its block.
+        let starts: std::collections::HashSet<Lsn> =
+            appended.iter().map(|a| a.0).chain([end]).collect();
+        let mut block_lsn = LOG_START_LSN;
+        while block_lsn < end {
+            let off = g.calc_lsn_offset(block_lsn, LOG_START_LSN, 2048);
+            let (f, o) = g.file_and_offset(off);
+            let b = &files[f as usize][o as usize..o as usize + 512];
+            assert_eq!(
+                log_block_get_hdr_no(b),
+                crate::log::log0block::log_block_convert_lsn_to_no(block_lsn)
+            );
+            let frg = log_block_get_first_rec_group(b);
+            if frg != 0 {
+                assert!(
+                    starts.contains(&(block_lsn + frg as Lsn)),
+                    "block {block_lsn}"
+                );
+            }
+            if block_lsn + 512 <= end {
+                assert_eq!(log_block_get_data_len(b), 512);
+            }
+            block_lsn += 512;
         }
     }
 
-    #[rstest]
-    fn test_block_store_checksum(mut log: Log) {
-        let block_offset = 0;
-        let checksum = log.block_calc_checksum(block_offset);
-
-        log.block_store_checksum(block_offset);
-
-        let retrieved_checksum = log.block_get_checksum(block_offset);
-
-        // Check if the checksum is stored correctly
-        assert_eq!(checksum, retrieved_checksum);
-    }
-
-    #[rstest]
-    fn test_block_set_flush_bit(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-
-        {
-            log.block_set_flush_bit(block_offset, true);
-
-            // Check if the flush bit is set correctly
-            assert!(log.block_get_flush_bit(block_offset));
+    /// Writing past the end of file 0 writes file 1's header with the LSN
+    /// of its first data byte; wrapping around reuses file 0. A checkpoint
+    /// lets a scan start mid-log.
+    #[tokio::test]
+    async fn wraps_across_files_and_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_size = (LOG_FILE_HDR_SIZE + 16 * LOG_BLOCK_SIZE) as u64;
+        let g = geometry(file_size);
+        let log = Log::create(&*default_backend(), dir.path(), g, 16 * 1024)
+            .await
+            .unwrap();
+        let mut appended = Vec::new();
+        for i in 0..100u32 {
+            let bytes = group(i, 1, 200);
+            let start = log.get_lsn();
+            let end = log.append(&bytes).await.unwrap();
+            appended.push((start, end, bytes));
+            log.flush_up_to(end).await.unwrap();
+            if i == 70 {
+                assert!(log.checkpoint(None, true).await.unwrap());
+            }
         }
+        assert!(log.get_lsn() - LOG_START_LSN > g.capacity());
+        let files = read_files(dir.path(), 2).await;
 
-        {
-            log.block_set_flush_bit(block_offset, false);
+        let h1 = LogFileHeader::parse(&files[1]);
+        let data_per_file = file_size - LOG_FILE_HDR_SIZE as u64;
+        assert_eq!((h1.start_lsn - LOG_START_LSN) % data_per_file, 0);
+        assert_eq!(((h1.start_lsn - LOG_START_LSN) / data_per_file) % 2, 1);
 
-            // Check if the flush bit is set correctly
-            assert!(!log.block_get_flush_bit(block_offset));
+        let (cp, slot) = recv_find_max_checkpoint(&files[0]).unwrap();
+        assert_eq!(cp.no, 0);
+        assert_eq!(slot, 512);
+        assert_eq!(cp.lsn, appended[70].1);
+        assert_eq!(log.last_checkpoint_lsn(), cp.lsn);
+        assert_eq!(cp.archived_lsn, u64::MAX);
+        let f: Vec<&[u8]> = files.iter().map(|v| v.as_slice()).collect();
+        let scanned =
+            recv_scan_log(&f, &g, cp.lsn, cp.offset as u64, cp.lsn).unwrap();
+        let tail = &appended[71..];
+        assert_eq!(scanned.groups.len(), tail.len());
+        for (s, (start, _, bytes)) in scanned.groups.iter().zip(tail) {
+            assert_eq!((s.start_lsn, &s.bytes), (*start, bytes));
         }
-    }
-
-    #[rstest]
-    fn test_block_set_header_no(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-        let hdr_no = 89;
-
-        log.block_set_hdr_no(block_offset, hdr_no);
-
-        // Check if the header number is set correctly
-        assert_eq!(log.block_get_hdr_no(block_offset), hdr_no);
-    }
-
-    #[rstest]
-    fn test_block_set_data_length(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-        let data_length = 100;
-
-        log.block_set_data_length(block_offset, data_length);
-
-        // Check if the data length is set correctly
-        assert_eq!(log.block_get_data_length(block_offset), data_length);
-    }
-
-    #[rstest]
-    fn test_block_set_first_rec_group(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-        let first_rec_group = 200;
-
-        log.block_set_first_rec_group(block_offset, first_rec_group);
-
-        // Check if the first record group is set correctly
+        // The block checkpoint number of blocks written after the
+        // checkpoint is 1.
+        let off = g.calc_lsn_offset(appended[99].0, cp.lsn, cp.offset as u64);
+        let (fi, o) = g.file_and_offset(off - off % 512);
         assert_eq!(
-            log.block_get_first_rec_group(block_offset),
-            first_rec_group
+            log_block_get_checkpoint_no(&files[fi as usize][o as usize..]),
+            1
         );
+
+        // A second checkpoint goes to the other slot; an unneeded one is
+        // skipped.
+        assert!(log.checkpoint(None, false).await.unwrap());
+        assert!(!log.checkpoint(None, false).await.unwrap());
+        let files = read_files(dir.path(), 1).await;
+        let (cp2, slot2) = recv_find_max_checkpoint(&files[0]).unwrap();
+        assert_eq!((cp2.no, slot2, cp2.lsn), (1, 1536, log.get_lsn()));
     }
 
-    #[rstest]
-    fn test_block_set_checkpoint_no(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-        let checkpoint_no = 300;
-
-        log.block_set_checkpoint_number(block_offset, checkpoint_no);
-
-        // Check if the checkpoint number is set correctly
-        assert_eq!(
-            log.block_get_checkpoint_number(block_offset),
-            checkpoint_no
+    /// Many concurrent committers: every flush_up_to returns with the log
+    /// durable past its own LSN, and all groups are in the files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let log = Arc::new(
+            Log::create(&*default_backend(), dir.path(), g, 64 * 1024)
+                .await
+                .unwrap(),
         );
-    }
-
-    #[rstest]
-    fn test_block_init(mut log: Log) {
-        let block_offset = IB_FILE_BLOCK_SIZE;
-        let lsn = (IB_FILE_BLOCK_SIZE + 34) as Lsn;
-        let block_no = Log::block_convert_lsn_to_no(lsn);
-
-        log.block_init(block_offset, lsn);
-
-        // Check if the block is initialized correctly
-        assert_eq!(log.block_get_hdr_no(block_offset), block_no);
-        assert_eq!(
-            log.block_get_data_length(block_offset),
-            LOG_BLOCK_HDR_SIZE
-        );
-        assert_eq!(log.block_get_first_rec_group(block_offset), 0);
-        assert_eq!(log.block_get_checkpoint_number(block_offset), 0);
-    }
-
-    #[rstest]
-    fn test_reserve_and_write_fast_small_data(mut log: Log) {
-        let input1 = b"hello world!";
-        let input2 = b"bye bye world!";
-        {
-            let ret = log.reserve_and_write_fast(input1.as_ref());
-            assert!(ret.is_ok());
-
-            let log_write_result = ret.unwrap();
-            assert_eq!(log_write_result.start_lsn, LOG_START_LSN);
-            assert_eq!(
-                log_write_result.end_lsn,
-                LOG_START_LSN + input1.to_vec().len() as u64
-            );
+        let mut rx = log.subscribe_flushed();
+        let tasks: Vec<_> = (0..64u32)
+            .map(|i| {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let end = log.append(&group(i, 2, 50)).await.unwrap();
+                    log.flush_up_to(end).await.unwrap();
+                    assert!(log.flushed_to_disk_lsn() >= end);
+                    end
+                })
+            })
+            .collect();
+        let mut max_end = 0;
+        for t in tasks {
+            max_end = max_end.max(t.await.unwrap());
         }
+        rx.wait_for(|&l| l >= max_end).await.unwrap();
+        let files = read_files(dir.path(), 2).await;
+        assert_eq!(scan_from_start(&files, &g).groups.len(), 64);
+    }
 
-        {
-            let ret = log.reserve_and_write_fast(input2.as_ref());
-            assert!(ret.is_ok());
-
-            let log_write_result = ret.unwrap();
-            assert_eq!(
-                log_write_result.start_lsn,
-                LOG_START_LSN + input1.len() as Lsn
-            );
-            assert_eq!(
-                log_write_result.end_lsn,
-                input1.to_vec().len() as Lsn
-                    + input2.to_vec().len() as Lsn
-                    + LOG_START_LSN
-            );
+    /// A small buffer forces writes from append itself.
+    #[tokio::test]
+    async fn full_buffer_is_written_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let log = Log::create(&*default_backend(), dir.path(), g, 8 * 1024)
+            .await
+            .unwrap();
+        let mut n = 0;
+        while log.get_lsn() < LOG_START_LSN + 200 * 1024 {
+            log.append(&group(n, 1, 1000)).await.unwrap();
+            n += 1;
         }
+        let end = log.get_lsn();
+        log.flush_up_to(end).await.unwrap();
+        let files = read_files(dir.path(), 2).await;
+        let s = scan_from_start(&files, &g);
+        assert_eq!((s.groups.len(), s.recovered_lsn), (n as usize, end));
     }
 
-    #[rstest]
-    fn test_write_log(mut log: Log) {
-        let mut input1 = b"hello world!".to_vec();
-        input1.resize(IB_FILE_BLOCK_SIZE, b'a');
-        let mut input2 = b"bye bye world!".to_vec();
-        input2.resize(IB_FILE_BLOCK_SIZE, b'a');
-
-        {
-            let ret = log.write_low(&input1);
-            assert!(ret.is_ok());
-
-            let log_write_result = ret.unwrap();
-            assert_eq!(log_write_result.start_lsn, LOG_START_LSN);
-            assert_eq!(
-                log_write_result.end_lsn,
-                LOG_START_LSN as Lsn
-                    + input1.to_vec().len() as Lsn
-                    + LOG_BLOCK_HDR_SIZE as Lsn
-                    + LOG_BLOCK_TRL_SIZE as Lsn
-            );
-        }
-
-        {
-            let ret = log.write_low(input2.as_ref());
-            assert!(ret.is_ok());
-
-            let log_write_result = ret.unwrap();
-            assert_eq!(
-                log_write_result.start_lsn,
-                LOG_START_LSN
-                    + input1.to_vec().len() as Lsn
-                    + LOG_BLOCK_HDR_SIZE as Lsn
-                    + LOG_BLOCK_TRL_SIZE as Lsn
-            );
-            assert_eq!(
-                log_write_result.end_lsn,
-                input1.to_vec().len() as Lsn
-                    + input2.to_vec().len() as Lsn
-                    + (LOG_BLOCK_HDR_SIZE + LOG_BLOCK_TRL_SIZE) as Lsn * 2
-                    + LOG_START_LSN as Lsn
-            );
-        }
-    }
-
-    #[rstest]
-    fn test_reserve_and_write_fast_big_data(mut log: Log) {
-        let mut data = b"hello world!".to_vec();
-        data.resize(IB_FILE_BLOCK_SIZE, 0u8);
-        let ret = log.reserve_and_write_fast(&data);
-        assert!(ret.is_err());
-    }
-
-    #[rstest]
-    fn test_group_get_capacity(log: Log) {
-        let capacity = log.group_get_capacity();
-        assert_eq!(capacity, 6_549_504);
-    }
-
-    #[rstest]
-    fn test_group_calc_size_offset(log: Log) {
-        // ref: log_group_calc_size_offset: offset - 2048 * (1 + offset /
-        // file_size). The fixture's files are 200 pages (3,276,800 bytes).
-        assert_eq!(log.group_calc_size_offset(2048), 0);
-        assert_eq!(log.group_calc_size_offset(3000), 952);
-        assert_eq!(log.group_calc_size_offset(3_276_800 + 2048), 3_274_752);
-    }
-
-    #[rstest]
-    fn test_group_calc_real_offset(log: Log) {
-        let val = log.group_calc_real_offset(0);
-        assert_eq!(val, 2048);
-
-        let val = log.group_calc_real_offset(100);
-        assert_eq!(val, 2148);
-
-        let val = log.group_calc_real_offset(10000);
-        assert_eq!(val, 12048);
-
-        let val = log.group_calc_real_offset(2453235235);
-        assert_eq!(val, 2454771235);
+    /// The detached log used by the legacy buffer pool.
+    #[test]
+    fn detached_log_bookkeeping() {
+        let mut log =
+            Log::new(16 * 1024, Arc::new(Fil::new(1)), Default::default());
+        assert_eq!(log.get_lsn(), LOG_START_LSN + 12);
+        let r = log.try_append(&group(1, 2, 10)).unwrap();
+        assert_eq!(r.start_lsn, LOG_START_LSN + 12);
+        log.write_up_to(r.end_lsn, LogWaitMode::LogWait, true);
+        assert_eq!(log.flushed_to_disk_lsn(), r.end_lsn);
+        log.with_state_locked(|st| {
+            assert_eq!(st.written_to_all_lsn, r.end_lsn)
+        });
     }
 }
