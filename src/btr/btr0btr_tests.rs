@@ -259,7 +259,7 @@ mod tests {
 
         let page = BlockPage::of(&buf_block);
         assert!(page.page_validate());
-        assert_eq!(page.page_get_data_size(), 15818);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         fixture
     }
@@ -563,7 +563,8 @@ mod tests {
             for (n, dtuple) in dtuples.iter_mut().enumerate() {
                 let ret = btr_cur.optimistic_insert(0, dtuple, 0, &mut mtr);
 
-                if i < 724 {
+                // PAGE_DATA = 94 (1.0.6): 726 records fit.
+                if i < 726 {
                     assert!(ret.is_ok());
                 } else {
                     assert!(ret.is_err());
@@ -1052,7 +1053,7 @@ mod tests {
         let buf_block = some_or_panic!(buf_block);
 
         let page = BlockPage::of(&buf_block);
-        assert_eq!(page.page_get_data_size(), 15818);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1116,7 +1117,7 @@ mod tests {
         // let buf_block = some_or_panic!(buf_block);
 
         let page = BlockPage::of(&buf_block);
-        assert_eq!(page.page_get_data_size(), 15818);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1174,7 +1175,7 @@ mod tests {
         let buf_block = some_or_panic!(buf_block);
 
         let page = BlockPage::of(&buf_block);
-        assert_eq!(page.page_get_data_size(), 15818);
+        assert_eq!(page.page_get_data_size(), 15884);
 
         let mut btr_cur = BTreeCursor::new(
             btree.clone(),
@@ -1357,7 +1358,7 @@ mod tests {
             .map(|rec| root_page.rec_data(rec, 0))
             .collect::<Vec<_>>();
 
-        assert_eq!(root_n_recs, 719);
+        assert_eq!(root_n_recs, 722);
         assert!(root_recs.is_sorted());
 
         let mut btr_cur = BTreeCursor::new(
@@ -1408,7 +1409,7 @@ mod tests {
             .map(|rec| left_page.rec_data(rec, 0))
             .collect();
 
-        assert_eq!(left_page.page_get_n_recs(), 349);
+        assert_eq!(left_page.page_get_n_recs(), 351);
         assert!(left_page_recs.is_sorted());
 
         let right_block = buf_pool.get(Request {
@@ -1426,7 +1427,7 @@ mod tests {
             .map(|rec| right_page.rec_data(rec, 0))
             .collect::<Vec<_>>();
 
-        assert_eq!(right_page.page_get_n_recs(), 370);
+        assert_eq!(right_page.page_get_n_recs(), 371);
         assert!(right_page_recs.is_sorted());
 
         assert_eq!(
@@ -1482,13 +1483,13 @@ mod tests {
         let page = BlockPage::of(&buf_block);
         assert_eq!(page.page_get_n_recs(), 144);
 
-        assert_eq!(page.page_get_max_insert_size(1), 20);
+        assert_eq!(page.page_get_max_insert_size(1), 76);
 
         let success = btree.page_reorganize(buf_block, &mut mtr);
         assert!(success);
 
         // We should have a good amount of space after re-organization.
-        assert_eq!(page.page_get_max_insert_size(1), 8338);
+        assert_eq!(page.page_get_max_insert_size(1), 8394);
     }
 
     #[rstest]
@@ -1517,15 +1518,15 @@ mod tests {
             FixMode::Exclusive,
         ));
 
-        assert_eq!(page.page_get_n_recs(), 719);
+        assert_eq!(page.page_get_n_recs(), 722);
 
-        assert_eq!(page.page_get_max_insert_size(1), 13);
+        assert_eq!(page.page_get_max_insert_size(1), 1);
 
         let success = btree.page_reorganize(buf_block, &mut mtr);
         assert_eq!(success, false);
 
         // After re-organize, we should see the same available space.
-        assert_eq!(page.page_get_max_insert_size(1), 13);
+        assert_eq!(page.page_get_max_insert_size(1), 1);
     }
 
     /// Golden bytes: the node-pointer child page number is a 4-byte

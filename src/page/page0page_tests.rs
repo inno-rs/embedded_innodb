@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn test_page_get_free_space_of_empty() {
-        assert_eq!(16191, page_get_free_space_of_empty());
+        assert_eq!(16247, page_get_free_space_of_empty());
     }
 
     #[test]
@@ -256,7 +256,7 @@ mod tests {
 
     #[rstest]
     fn test_page_get_max_insert_size(page_fixture: PageFixture) {
-        assert_eq!(page_fixture.page().page_get_max_insert_size(1), 16190);
+        assert_eq!(page_fixture.page().page_get_max_insert_size(1), 16246);
     }
 
     #[test]
@@ -688,5 +688,23 @@ mod tests {
             assert_eq!(page.page_dir_get_n_owned(slot).unwrap(), 5);
             page.page_dir_set_n_owned(slot, initial_n_owned).unwrap();
         }
+    }
+
+    /// ON_DISK.md section 10 row 1: the REDUNDANT system records sit at
+    /// the 1.0.6 offsets (PAGE_DATA = 94, infimum origin 101, supremum
+    /// origin 116, heap top 125).
+    #[test]
+    fn test_page_layout_offsets_match_1_0_6() {
+        assert_eq!(PAGE_DATA, 94);
+        assert_eq!(PAGE_INFIMUM, 101);
+        assert_eq!(PAGE_SUPREMUM, 116);
+        assert_eq!(PAGE_SUPREMUM_END, 125);
+
+        let fixture = PageFixture::new();
+        let b = &fixture.buf;
+        // Infimum next pointer (absolute, big-endian) -> supremum.
+        assert_eq!(&b[PAGE_INFIMUM - 2..PAGE_INFIMUM], &[0x00, 116]);
+        let heap_top = PAGE_HEADER + PAGE_HEAP_TOP;
+        assert_eq!(&b[heap_top..heap_top + 2], &[0x00, 125]);
     }
 }

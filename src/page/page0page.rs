@@ -4,7 +4,7 @@ use crate::{
     const_assert,
     data::data0types::{DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DTuple},
     dict::dict0types::Index,
-    fil::fil0types::{FIL_PAGE_DATA_END, FSEG_PAGE_DATA},
+    fil::fil0types::{FIL_PAGE_DATA_END, FSEG_HEADER_SIZE, FSEG_PAGE_DATA},
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
     },
@@ -91,8 +91,9 @@ pub const PAGE_INDEX_ID: usize = 28;
 It is defined only on the root page of the BTree. */
 pub const PAGE_BTR_SEG_LEAF: usize = 36;
 
-/** Start of data on the page */
-pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_PAGE_DATA;
+/** Start of data on the page: the 36-byte header plus the two file
+segment headers of the root (`include/page0page.h:100`): 38 + 36 + 20 = 94. */
+pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_HEADER_SIZE;
 
 /** Offset of the page Infimum record on a page */
 pub const PAGE_INFIMUM: usize = PAGE_DATA + 1 + REC_N_EXTRA_BYTES;
@@ -144,7 +145,7 @@ pub const PAGE_DIR_SLOT_SIZE: usize = 2;
 pub fn page_get_free_space_of_empty() -> usize {
     const_assert!(
         UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
-            == 16191
+            == 16247
     );
     UNIV_PAGE_SIZE - PAGE_SUPREMUM_END - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
 }
