@@ -37,11 +37,22 @@
 //! advance the bookkeeping. It stands in for the redo log in tests of the
 //! legacy buffer pool and needs no runtime.
 //!
-//! Not yet ported: opening an existing log (recovery), the checkpoint and
-//! buffer-pool flush margins (`log_check_margins`), archiving, and more
-//! than one log group.
+//! An existing log is opened by recovery
+//! ([`recv_recovery_from_checkpoint_start`](crate::log::log0recovery::recv_recovery_from_checkpoint_start)),
+//! which returns the `Log` positioned after the last complete mtr group.
+//!
+//! # Free space
+//!
+//! [`Log::free_check`] (`log_free_check`) keeps the group from overwriting
+//! log that no checkpoint covers yet: with the ages of
+//! [`log_calc_max_ages`], it writes the log buffer, asks the buffer pool to
+//! flush old pages through [`Preflush`], and checkpoints.
+//! [`LogBackgroundTask`] does the master thread's periodic log sync and
+//! checkpoint.
+//!
+//! Not yet ported: archiving, and more than one log group.
 
-use std::{path::Path, sync::Arc};
+use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -89,6 +100,109 @@ pub struct LogWriteResult {
     pub end_lsn: Lsn,
 }
 
+/// `LOG_CHECKPOINT_FREE_PER_THREAD`.
+pub const LOG_CHECKPOINT_FREE_PER_THREAD: u64 = 4 * UNIV_PAGE_SIZE as u64;
+/// `LOG_CHECKPOINT_EXTRA_FREE`.
+pub const LOG_CHECKPOINT_EXTRA_FREE: u64 = 8 * UNIV_PAGE_SIZE as u64;
+/// `LOG_POOL_CHECKPOINT_RATIO_ASYNC`.
+pub const LOG_POOL_CHECKPOINT_RATIO_ASYNC: u64 = 32;
+/// `LOG_POOL_PREFLUSH_RATIO_SYNC`.
+pub const LOG_POOL_PREFLUSH_RATIO_SYNC: u64 = 16;
+/// `LOG_POOL_PREFLUSH_RATIO_ASYNC`.
+pub const LOG_POOL_PREFLUSH_RATIO_ASYNC: u64 = 8;
+
+/// The free-space thresholds of the log (the `log_sys` fields set by
+/// `log_calc_max_ages`). Ages are LSN distances from the current LSN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogAges {
+    /// `log_group_capacity`: the group's capacity less 10%.
+    pub log_group_capacity: u64,
+    /// Above this modification age, flush pages in the background.
+    pub max_modified_age_async: u64,
+    /// Above this modification age, flush pages before continuing.
+    pub max_modified_age_sync: u64,
+    /// Above this checkpoint age, checkpoint in the background.
+    pub max_checkpoint_age_async: u64,
+    /// Above this checkpoint age, checkpoint before continuing.
+    pub max_checkpoint_age: u64,
+}
+
+/// The thresholds for a group of `geometry`, or `None` if the log is too
+/// small for them ("ib_logfiles are too small"; 1.0.6 refuses to start).
+///
+/// ref: log/log0log.c `log_calc_max_ages`.
+pub fn log_calc_max_ages(geometry: &LogGroupGeometry) -> Option<LogAges> {
+    let capacity = geometry.capacity();
+    let smallest_capacity = capacity - capacity / 10;
+    let free = LOG_CHECKPOINT_FREE_PER_THREAD * 10 + LOG_CHECKPOINT_EXTRA_FREE;
+    if free >= smallest_capacity / 2 {
+        return None;
+    }
+    // adm_checkpoint_interval is ULINT_MAX: no further limit.
+    let margin = smallest_capacity - free;
+    let margin = margin - margin / 10;
+    Some(LogAges {
+        log_group_capacity: smallest_capacity,
+        max_modified_age_async: margin
+            - margin / LOG_POOL_PREFLUSH_RATIO_ASYNC,
+        max_modified_age_sync: margin - margin / LOG_POOL_PREFLUSH_RATIO_SYNC,
+        max_checkpoint_age_async: margin
+            - margin / LOG_POOL_CHECKPOINT_RATIO_ASYNC,
+        max_checkpoint_age: margin,
+    })
+}
+
+/// A boxed future returned by [`Preflush`] methods.
+pub type PreflushFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, DbErr>> + Send + 'a>>;
+
+/// What the log needs from the buffer pool to keep free space in the log
+/// group and to place checkpoints. The buffer pool's flusher implements
+/// it; [`NoPreflush`] stands for a pool with no dirty pages.
+pub trait Preflush: Send + Sync {
+    /// The oldest modification LSN of any dirty page, `None` if no page
+    /// is dirty (`buf_pool_get_oldest_modification`).
+    fn oldest_modification(&self) -> Option<Lsn>;
+
+    /// Write every dirty page whose oldest modification is below
+    /// `lsn_limit` (`buf_flush_batch(BUF_FLUSH_LIST, ULINT_MAX,
+    /// lsn_limit)`), and if `sync` wait until the batch is written
+    /// (`buf_flush_wait_batch_end`). `Ok(false)` if a flush-list batch was
+    /// already running, so none was started. Pages are written only after
+    /// the log is flushed up to their newest modification (see
+    /// [`Log::flush_up_to`]).
+    fn flush_list(
+        &self,
+        lsn_limit: Lsn,
+        sync: bool,
+    ) -> PreflushFuture<'_, bool>;
+
+    /// Sync the data files (`fil_flush_file_spaces(FIL_TABLESPACE)`).
+    fn sync_data_files(&self) -> PreflushFuture<'_, ()>;
+}
+
+/// A [`Preflush`] for a buffer pool that is always clean.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoPreflush;
+
+impl Preflush for NoPreflush {
+    fn oldest_modification(&self) -> Option<Lsn> {
+        None
+    }
+
+    fn flush_list(
+        &self,
+        _lsn_limit: Lsn,
+        _sync: bool,
+    ) -> PreflushFuture<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// The `log_sys` fields of 1.0.6 that this port uses, for the single log
 /// group. All methods are synchronous and do no I/O.
 pub(crate) struct LogState {
@@ -127,7 +241,7 @@ pub(crate) struct LogState {
     /// Value for `LOG_CHECKPOINT_FSP_FREE_LIMIT` (MB).
     fsp_free_limit: u32,
     /// Checkpoint block buffer (zeroed once, like the reference's).
-    checkpoint_buf: [u8; LOG_BLOCK_SIZE],
+    pub(crate) checkpoint_buf: [u8; LOG_BLOCK_SIZE],
     /// The group's geometry.
     pub(crate) geometry: LogGroupGeometry,
     /// `group->lsn`: an LSN whose group offset is known.
@@ -136,6 +250,11 @@ pub(crate) struct LogState {
     group_lsn_offset: u64,
     /// First block of each file's header (zeroed once).
     file_header_bufs: Vec<[u8; LOG_BLOCK_SIZE]>,
+    /// Free-space thresholds; `None` if the group is too small for them
+    /// (then no margins are kept).
+    pub(crate) ages: Option<LogAges>,
+    /// The checkpoint-age warning was printed.
+    printed_checkpoint_warning: bool,
 }
 
 /// One positional write to a log file.
@@ -186,11 +305,47 @@ impl LogState {
                 [0; LOG_BLOCK_SIZE];
                 geometry.n_files as usize
             ],
+            ages: log_calc_max_ages(&geometry),
+            printed_checkpoint_warning: false,
         };
         log_block_init(&mut st.buf, st.lsn);
         log_block_set_first_rec_group(&mut st.buf, LOG_BLOCK_HDR_SIZE);
         st.buf_free = LOG_BLOCK_HDR_SIZE;
         st.lsn = LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn;
+        st
+    }
+
+    /// The state after recovery: the log continues at `lsn`, in the last
+    /// block read back from the files (`last_block`, the block containing
+    /// `lsn`); `checkpoint_lsn` is the checkpoint recovery started from.
+    ///
+    /// ref: log/log0recv.c `recv_recovery_from_checkpoint_start_func`
+    /// (after `recv_synchronize_groups`), `log_group_set_fields`.
+    pub(crate) fn recovered(
+        buf_size: usize,
+        geometry: LogGroupGeometry,
+        lsn: Lsn,
+        last_block: &[u8],
+        checkpoint_lsn: Lsn,
+        next_checkpoint_no: u64,
+        group_lsn_offset: u64,
+    ) -> Self {
+        let mut st = Self::new(buf_size, geometry);
+        st.buf.fill(0);
+        st.buf[..LOG_BLOCK_SIZE]
+            .copy_from_slice(&last_block[..LOG_BLOCK_SIZE]);
+        st.lsn = lsn;
+        st.buf_free = (lsn % LOG_BLOCK_SIZE as Lsn) as usize;
+        st.buf_next_to_write = st.buf_free;
+        st.written_to_all_lsn = lsn;
+        // The log up to `lsn` is in the files: nothing to fsync for it.
+        st.flushed_to_disk_lsn = lsn;
+        st.write_lsn = lsn;
+        st.current_flush_lsn = lsn;
+        st.last_checkpoint_lsn = checkpoint_lsn;
+        st.next_checkpoint_no = next_checkpoint_no;
+        st.group_lsn = lsn;
+        st.group_lsn_offset = group_lsn_offset;
         st
     }
 
@@ -293,7 +448,48 @@ impl LogState {
         if self.buf_free > self.max_buf_free {
             self.check_flush_or_checkpoint = true;
         }
+        if let Some(ages) = self.ages {
+            let checkpoint_age = self.lsn - self.last_checkpoint_lsn;
+            if checkpoint_age >= ages.log_group_capacity
+                && !self.printed_checkpoint_warning
+            {
+                self.printed_checkpoint_warning = true;
+                error!(
+                    "the age of the last checkpoint is {checkpoint_age}, \
+                     which exceeds the log group capacity {}",
+                    ages.log_group_capacity
+                );
+            }
+            // 1.0.6 also asks the buffer pool for its oldest modification
+            // here and sets the flag only if a flush or checkpoint is due;
+            // the log does not reach into the pool under its mutex, so the
+            // flag is set whenever one may be due and log_check_margins
+            // clears it if not.
+            if checkpoint_age > ages.max_modified_age_async {
+                self.check_flush_or_checkpoint = true;
+            }
+        }
         self.lsn
+    }
+
+    /// Restart the log at `lsn` rounded up to a block boundary, as after
+    /// creating log files for existing data files. The caller then makes
+    /// two checkpoints.
+    ///
+    /// ref: log/log0recv.c `recv_reset_logs` (new logs created).
+    pub(crate) fn reset(&mut self, lsn: Lsn) {
+        let lsn = lsn.next_multiple_of(LOG_BLOCK_SIZE as Lsn);
+        self.lsn = lsn;
+        self.group_lsn = lsn;
+        self.group_lsn_offset = LOG_FILE_HDR_SIZE as u64;
+        self.buf_next_to_write = 0;
+        self.written_to_all_lsn = lsn;
+        self.next_checkpoint_no = 0;
+        self.last_checkpoint_lsn = 0;
+        log_block_init(&mut self.buf, lsn);
+        log_block_set_first_rec_group(&mut self.buf, LOG_BLOCK_HDR_SIZE);
+        self.buf_free = LOG_BLOCK_HDR_SIZE;
+        self.lsn += LOG_BLOCK_HDR_SIZE as Lsn;
     }
 
     /// Whether a write (`flush == false`) or write + fsync (`true`) up to
@@ -472,6 +668,17 @@ pub struct Log {
     shared: Arc<Shared>,
 }
 
+impl std::fmt::Debug for Log {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.shared.state.lock();
+        f.debug_struct("Log")
+            .field("lsn", &st.lsn)
+            .field("flushed_to_disk_lsn", &st.flushed_to_disk_lsn)
+            .field("last_checkpoint_lsn", &st.last_checkpoint_lsn)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Log {
     /// A detached log (no files) with a `buffer_size`-byte buffer, for the
     /// legacy buffer pool and tests. Writes only advance the bookkeeping.
@@ -521,7 +728,46 @@ impl Log {
             f.set_len(geometry.file_size).await?;
             files.push(f);
         }
-        Ok(Self::with_state(LogState::new(buf_size, geometry), Some(files)))
+        Ok(Self::with_files(files, geometry, buf_size))
+    }
+
+    /// A new log at `LOG_START_LSN` writing to `files` (just created, of
+    /// `geometry.file_size` bytes each).
+    pub fn with_files(
+        files: Vec<Arc<dyn IoFile>>,
+        geometry: LogGroupGeometry,
+        buf_size: usize,
+    ) -> Self {
+        assert_eq!(files.len() as u64, geometry.n_files);
+        Self::with_state(LogState::new(buf_size, geometry), Some(files))
+    }
+
+    /// A log for log files created for existing data files whose flushed
+    /// LSN is `lsn`: the log restarts at `lsn` (rounded up to a block)
+    /// and two checkpoints are written.
+    ///
+    /// ref: log/log0recv.c `recv_reset_logs`.
+    pub async fn reset_logs(
+        files: Vec<Arc<dyn IoFile>>,
+        geometry: LogGroupGeometry,
+        buf_size: usize,
+        lsn: Lsn,
+    ) -> Result<Self, DbErr> {
+        let mut state = LogState::new(buf_size, geometry);
+        state.reset(lsn);
+        let log = Self::with_state(state, Some(files));
+        log.make_checkpoint_at(&NoPreflush, None, true).await?;
+        log.make_checkpoint_at(&NoPreflush, None, true).await?;
+        Ok(log)
+    }
+
+    /// The log after recovery, writing to `files` (opened by
+    /// [`LogFiles::open`](crate::log::log0recovery::LogFiles::open)).
+    pub(crate) fn from_recovered(
+        state: LogState,
+        files: Vec<Arc<dyn IoFile>>,
+    ) -> Self {
+        Self::with_state(state, Some(files))
     }
 
     /// [`create`](Self::create) with the default (std) I/O backend.
@@ -687,6 +933,185 @@ impl Log {
         self.write_up_to_sync(lsn, wait, flush)
     }
 
+    /// The free-space thresholds (`None` if the group is too small).
+    pub fn ages(&self) -> Option<LogAges> {
+        self.shared.state.lock().ages
+    }
+
+    /// Whether [`free_check`](Self::free_check) has work to do
+    /// (`log_sys->check_flush_or_checkpoint`).
+    pub fn check_flush_or_checkpoint(&self) -> bool {
+        self.shared.state.lock().check_flush_or_checkpoint
+    }
+
+    /// Make room in the log before an mtr: if the log buffer is too full,
+    /// the buffer pool has too old modifications or the last checkpoint is
+    /// too old, write the log, flush pages and checkpoint. Call it before
+    /// starting an mtr, holding no page latches.
+    ///
+    /// ref: include/log0log.ic `log_free_check`.
+    pub async fn free_check<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+    ) -> Result<(), DbErr> {
+        if self.check_flush_or_checkpoint() {
+            self.check_margins(pool).await?;
+        }
+        Ok(())
+    }
+
+    /// ref: log/log0log.c `log_check_margins`.
+    pub async fn check_margins<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+    ) -> Result<(), DbErr> {
+        loop {
+            self.flush_margin();
+            self.checkpoint_margin(pool).await?;
+            if !self.check_flush_or_checkpoint() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Start writing the log buffer if it is too full (without waiting).
+    ///
+    /// ref: log/log0log.c `log_flush_margin`.
+    fn flush_margin(&self) {
+        let lsn = {
+            let st = self.shared.state.lock();
+            if st.buf_free <= st.max_buf_free || st.n_pending_writes > 0 {
+                return;
+            }
+            st.lsn
+        };
+        if self.shared.files.is_none() {
+            self.shared.write_detached(lsn, false);
+            return;
+        }
+        let shared = self.shared.clone();
+        // LOG_NO_WAIT: a failed write is recorded in `failed`.
+        tokio::spawn(async move { shared.write_up_to_task(lsn, false).await });
+    }
+
+    /// Flush pages and checkpoint as the ages demand.
+    ///
+    /// ref: log/log0log.c `log_checkpoint_margin`.
+    async fn checkpoint_margin<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+    ) -> Result<(), DbErr> {
+        loop {
+            let (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync) = {
+                let mut st = self.shared.state.lock();
+                if !st.check_flush_or_checkpoint {
+                    return Ok(());
+                }
+                let Some(ages) = st.ages else {
+                    st.check_flush_or_checkpoint = false;
+                    return Ok(());
+                };
+                let oldest_lsn = pool.oldest_modification().unwrap_or(st.lsn);
+                let age = st.lsn.saturating_sub(oldest_lsn);
+                let (sync, advance) = if age > ages.max_modified_age_sync {
+                    (true, 2 * (age - ages.max_modified_age_sync))
+                } else if age > ages.max_modified_age_async {
+                    (false, age - ages.max_modified_age_async)
+                } else {
+                    (false, 0)
+                };
+                let checkpoint_age = st.lsn - st.last_checkpoint_lsn;
+                let (do_checkpoint, checkpoint_sync) =
+                    if checkpoint_age > ages.max_checkpoint_age {
+                        (true, true)
+                    } else if checkpoint_age > ages.max_checkpoint_age_async {
+                        st.check_flush_or_checkpoint = false;
+                        (true, false)
+                    } else {
+                        st.check_flush_or_checkpoint = false;
+                        (false, false)
+                    };
+                (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync)
+            };
+            if advance > 0 {
+                let ok = pool.flush_list(oldest_lsn + advance, sync).await?;
+                if sync && !ok {
+                    // Another thread was flushing: start again.
+                    self.shared.state.lock().check_flush_or_checkpoint = true;
+                    continue;
+                }
+            }
+            if do_checkpoint {
+                self.checkpoint_at_oldest(pool, checkpoint_sync, false)
+                    .await?;
+                if checkpoint_sync {
+                    continue;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    /// Write a checkpoint at the buffer pool's oldest modification (or the
+    /// current LSN if the pool is clean): the data files are synced and
+    /// the log flushed up to that LSN first. Returns `false` if another
+    /// checkpoint write was running (if `sync`, after it finished).
+    ///
+    /// ref: log/log0log.c `log_checkpoint`.
+    pub async fn checkpoint_at_oldest<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+        sync: bool,
+        write_always: bool,
+    ) -> Result<bool, DbErr> {
+        pool.sync_data_files().await?;
+        let oldest =
+            pool.oldest_modification().unwrap_or_else(|| self.get_lsn());
+        self.flush_up_to(oldest).await?;
+        if !write_always && self.last_checkpoint_lsn() >= oldest {
+            return Ok(true);
+        }
+        let Ok(guard) = self.shared.checkpointer.try_lock() else {
+            if sync {
+                drop(self.shared.checkpointer.lock().await);
+            }
+            return Ok(false);
+        };
+        drop(guard);
+        self.checkpoint(Some(oldest), write_always).await?;
+        Ok(true)
+    }
+
+    /// Flush the buffer pool up to `lsn` (`None`: everything) and write a
+    /// checkpoint, retrying until both succeed.
+    ///
+    /// ref: log/log0log.c `log_make_checkpoint_at`.
+    pub async fn make_checkpoint_at<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+        lsn: Option<Lsn>,
+        write_always: bool,
+    ) -> Result<(), DbErr> {
+        while !pool.flush_list(lsn.unwrap_or(Lsn::MAX), true).await? {}
+        while !self.checkpoint_at_oldest(pool, true, write_always).await? {}
+        Ok(())
+    }
+
+    /// Set the system tablespace free limit (MB) and checkpoint.
+    ///
+    /// ref: log/log0log.c `log_fsp_current_free_limit_set_and_checkpoint`.
+    pub async fn fsp_current_free_limit_set_and_checkpoint<
+        P: Preflush + ?Sized,
+    >(
+        &self,
+        limit_mb: u32,
+        pool: &P,
+    ) -> Result<(), DbErr> {
+        self.set_fsp_free_limit(limit_mb);
+        while !self.checkpoint_at_oldest(pool, true, true).await? {}
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn with_state_locked<R>(
         &self,
@@ -701,7 +1126,7 @@ impl Shared {
         let mut st = self.state.lock();
         let _ops = st.prepare_write(flush);
         st.complete_write(flush);
-        let _ = self.flushed_tx.send(st.flushed_to_disk_lsn);
+        self.flushed_tx.send_replace(st.flushed_to_disk_lsn);
     }
 
     async fn write_up_to_task(
@@ -748,7 +1173,60 @@ impl Shared {
             st.complete_write(flush);
             st.flushed_to_disk_lsn
         };
-        let _ = self.flushed_tx.send(flushed);
+        self.flushed_tx.send_replace(flushed);
         Ok(())
+    }
+}
+
+/// The log duties of 1.0.6's master thread, as a background task: write
+/// and sync the log buffer about once a second
+/// (`srv_sync_log_buffer_in_background`) and checkpoint about every ten
+/// seconds (`log_checkpoint(TRUE, FALSE)`), keeping the margins
+/// (`log_free_check`) in between.
+pub struct LogBackgroundTask {
+    stop: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<Result<(), DbErr>>,
+}
+
+impl LogBackgroundTask {
+    /// Start the task with the given periods.
+    pub fn spawn<P: Preflush + ?Sized + 'static>(
+        log: Arc<Log>,
+        pool: Arc<P>,
+        sync_period: Duration,
+        checkpoint_period: Duration,
+    ) -> Self {
+        let (stop, mut stopped) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let mut sync = tokio::time::interval(sync_period);
+            let mut checkpoint = tokio::time::interval(checkpoint_period);
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => return Ok(()),
+                    _ = sync.tick() => {
+                        log.flush_up_to(log.get_lsn()).await?;
+                        log.free_check(&*pool).await?;
+                    }
+                    _ = checkpoint.tick() => {
+                        log.checkpoint_at_oldest(&*pool, true, false).await?;
+                    }
+                }
+            }
+        });
+        Self { stop, handle }
+    }
+
+    /// Start the task with 1.0.6's periods (1 s and 10 s).
+    pub fn spawn_default<P: Preflush + ?Sized + 'static>(
+        log: Arc<Log>,
+        pool: Arc<P>,
+    ) -> Self {
+        Self::spawn(log, pool, Duration::from_secs(1), Duration::from_secs(10))
+    }
+
+    /// Stop the task and wait for it; returns its first error, if any.
+    pub async fn stop(self) -> Result<(), DbErr> {
+        let _ = self.stop.send(true);
+        self.handle.await.map_err(|_| DbErr::Panic)?
     }
 }

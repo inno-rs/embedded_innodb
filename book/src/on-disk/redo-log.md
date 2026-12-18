@@ -167,5 +167,15 @@ The exact body of every type is listed in
   every record must parse and validate. Replaying the parsed mtr groups through
   the Rust writer must then produce the same block bytes, apart from the flush
   bit, the checkpoint number and the checksum.
+- `src/log/log0recovery.rs` recovers from the newest checkpoint as 1.0.6 does.
+  The scan stops at the first block whose number or checksum does not match its
+  position, at a block whose checkpoint number is more than 2^31 behind the
+  previous block's (left over from before an earlier recovery), or after a block
+  with `DATA_LEN < 512`. An mtr group that does not end inside the scanned log
+  (a multi-record group without `MLOG_MULTI_REC_END`) is not applied, and the
+  log continues where the last complete group ends. Each applied record stamps
+  `start_lsn + body length` as the page LSN; the page is then written with the
+  end LSN of its last mtr group. After the scan the checkpoint is written again
+  with the next checkpoint number, and the next checkpoint reuses that number.
 
 See [mtr and log](../architecture/mtr-log.md) for what is still missing.
