@@ -490,7 +490,7 @@ async fn workload<P: BufferPool>(
         let r = next();
         let n = (r >> 8) as u32 % 40;
         match r % 8 {
-            0 | 1 | 2 => {
+            0..=2 => {
                 match p.get(pid(n), LatchMode::Shared, GetMode::Always).await {
                     Ok(g) => {
                         let g = g.unwrap();
@@ -543,8 +543,10 @@ async fn workload<P: BufferPool>(
                 } else {
                     // try_get never waits and never reads: residency is
                     // policy-dependent, so only check it is consistent.
-                    let ok = p.try_get(pid(n), LatchMode::Shared).is_some();
-                    out.push(Obs::Try(ok && p.peek(pid(n)) || !ok));
+                    let g = p.try_get(pid(n), LatchMode::Shared);
+                    let ok = g.is_none() || p.peek(pid(n));
+                    drop(g);
+                    out.push(Obs::Try(ok));
                 }
             }
         }
