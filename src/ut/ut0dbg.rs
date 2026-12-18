@@ -6,6 +6,7 @@
 pub(crate) use core::assert as ut_a;
 use std::sync::Once;
 
+#[cfg(not(miri))]
 use ctor::ctor;
 /// Alias for the standard `debug_assert` macro, used for assertions that should only be checked in debug builds.
 ///
@@ -100,7 +101,7 @@ static INIT: Once = Once::new();
 /// This function sets up the tracing subscriber with a test writer and TRACE level logging.
 /// It uses the `Once` guard to ensure that initialization happens only once, regardless
 /// of how many times this function is called.
-#[ctor]
+#[cfg_attr(not(miri), ctor)]
 fn init_tracing() {
     INIT.call_once(|| {
         tracing_subscriber::fmt()
