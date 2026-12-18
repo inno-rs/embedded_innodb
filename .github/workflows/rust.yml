@@ -72,7 +72,7 @@ jobs:
       run: cargo test -p innodb-capi-abi -p innodb-capi-ctest -- --nocapture
     - name: Link a C program against libinnodb (static and dynamic)
       run: |
-        LIBS=$(cargo rustc -q -p innodb-capi --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/.*native-static-libs: //p')
+        LIBS=$(cargo rustc -q --color never -p innodb-capi --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/.*native-static-libs: //p')
         echo "native-static-libs: $LIBS"
         cargo build -p innodb-capi
         cc -Wall -Werror -I capi/include capi/ctest/c/link_check.c target/debug/libinnodb.a $LIBS -o link_check_static
