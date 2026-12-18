@@ -434,6 +434,66 @@ fn start_engine() -> Mutex<Engine> {
 /// never calls [`Oracle::acquire`]. It panics if the shared engine was
 /// already started in this process.
 pub fn create_database_files(dir: &Path, data_file_path: &str) {
+    start_files_engine(dir, data_file_path);
+    // SAFETY: the engine is started; no handle is open when it is shut
+    // down.
+    unsafe {
+        IbErr::check(sys::ib_shutdown(sys::IB_SHUTDOWN_NORMAL))
+            .expect("ib_shutdown");
+    }
+}
+
+/// How [`with_database_files`] shuts the engine down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// `IB_SHUTDOWN_NORMAL`: full purge and insert buffer merge, then a
+    /// buffer pool flush.
+    Normal,
+    /// `IB_SHUTDOWN_NO_IBUFMERGE_PURGE`: no purge or merge (the history
+    /// list is left as it is), but the buffer pool is flushed.
+    NoIbufMergePurge,
+}
+
+/// The engine behind [`with_database_files`] sessions.
+static FILES_ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
+
+/// As [`create_database_files`], but runs `f` on a session (with its own
+/// database, see [`Oracle::acquire`]) before shutting the engine down with
+/// `shutdown`, so the files in `dir` hold what `f` did. The session's
+/// database is dropped when `f` returns, before the shutdown.
+///
+/// The same once-per-process rules as [`create_database_files`] apply.
+pub fn with_database_files<R>(
+    dir: &Path,
+    data_file_path: &str,
+    shutdown: Shutdown,
+    f: impl FnOnce(&Oracle) -> R,
+) -> R {
+    start_files_engine(dir, data_file_path);
+    let engine = FILES_ENGINE
+        .get_or_init(|| Mutex::new(Engine { data_dir: dir.to_owned() }));
+    let r = {
+        let guard = engine.lock().unwrap_or_else(|p| p.into_inner());
+        let db = format!("files_{}", std::process::id());
+        let oracle = Oracle { data_dir: dir.to_owned(), db, _guard: guard };
+        assert!(oracle.create_database(&oracle.db), "ib_database_create");
+        f(&oracle)
+    };
+    let how = match shutdown {
+        Shutdown::Normal => sys::IB_SHUTDOWN_NORMAL,
+        Shutdown::NoIbufMergePurge => sys::IB_SHUTDOWN_NO_IBUFMERGE_PURGE,
+    };
+    // SAFETY: the engine is started and the session (and with it every
+    // handle) is gone.
+    unsafe {
+        IbErr::check(sys::ib_shutdown(how)).expect("ib_shutdown");
+    }
+    r
+}
+
+/// Starts the C engine on database files in `dir` (creating them if
+/// needed), once per process.
+fn start_files_engine(dir: &Path, data_file_path: &str) {
     assert!(
         ENGINE.get().is_none(),
         "the shared oracle engine is already running in this process"
@@ -442,7 +502,7 @@ pub fn create_database_files(dir: &Path, data_file_path: &str) {
         std::sync::atomic::AtomicBool::new(false);
     assert!(
         !STARTED.swap(true, Ordering::SeqCst),
-        "create_database_files may be called once per process"
+        "the C engine may be started once per process"
     );
     let mut home = dir.to_str().expect("utf-8 dir").to_owned();
     if !home.ends_with('/') {
@@ -461,17 +521,15 @@ pub fn create_database_files(dir: &Path, data_file_path: &str) {
     cfg_set_ulint("log_buffer_size", 384 * 1024);
     cfg_set_ulint("buffer_pool_size", 16 * 1024 * 1024);
     cfg_set_ulint("additional_mem_pool_size", 4 * 1024 * 1024);
+    cfg_set_ulint("lock_wait_timeout", LOCK_WAIT_TIMEOUT_SECS);
     cfg_set_ulint("file_per_table", sys::IB_TRUE as u64);
     cfg_set_ulint("doublewrite", sys::IB_TRUE as u64);
     cfg_set_ulint("checksums", sys::IB_TRUE as u64);
     cfg_set_ulint("print_verbose_log", sys::IB_FALSE as u64);
     let fmt = cstr("barracuda");
-    // SAFETY: ib_init succeeded and the configuration is set; no handle is
-    // open when the engine is shut down.
+    // SAFETY: ib_init succeeded and the configuration is set.
     unsafe {
         IbErr::check(sys::ib_startup(fmt.as_ptr())).expect("ib_startup");
-        IbErr::check(sys::ib_shutdown(sys::IB_SHUTDOWN_NORMAL))
-            .expect("ib_shutdown");
     }
 }
 

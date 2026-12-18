@@ -1,0 +1,306 @@
+//! Dirty tracking, the flush list and the batch write path (design 3.4,
+//! 3.5; D8, D9, D19). Shared by every pool implementation: it works on a
+//! [`PoolCore`] and descriptor ids.
+//!
+//! Write path of one batch (at most 64 pages):
+//!
+//! 1. for each candidate: *try* S (never wait); claim `BEING_WRITTEN`
+//!    (at most one write per page in flight); copy the frame into the
+//!    staging buffer; remember `copied_newest`; release S right away (D19);
+//! 2. WAL: `wal.flush_up_to(max copied_newest)` once;
+//! 3. stamp each copy (`buf_flush_init_for_writing`: LSN, new and old
+//!    checksums) - never the shared frame (D9);
+//! 4. doublewrite (if configured): one block write + fsync of space 0;
+//! 5. home writes, then an fsync of every touched space;
+//! 6. completion: a page whose `newest_modification` still equals
+//!    `copied_newest` becomes clean and leaves the flush list; a page
+//!    re-dirtied meanwhile stays dirty with its old `oldest_modification`
+//!    (a conservative bound).
+//!
+//! No pool-structure lock is held across any `.await` (L-IO).
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, atomic::Ordering},
+};
+
+use super::{
+    core::{Counters, PoolCore},
+    dblwr::DoubleWrite,
+    meta::{DescId, F_BEING_WRITTEN, F_IN_FLUSH_LIST},
+    sync::{LockLevel, OrderToken},
+    wal::WalFlush,
+    word::TryLock,
+};
+use crate::{
+    buf::{buf0checksum::buf_flush_init_for_writing, pool::api::FlushReport},
+    fil::{fil0fil::Fil, fil0types::FIL_PAGE_LSN},
+    innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+};
+
+/// The flush list: dirty pages ordered by `oldest_modification` (D8).
+///
+/// Kept as an ordered set of `(oldest_modification, desc)` rather than the
+/// 1.0.6 intrusive list. The intrusive list is sorted only because
+/// commits append under the log mutex in LSN order; the set is sorted by
+/// construction, so it stays correct while the interim LSN source (and
+/// tests) note modifications from many tasks without a log mutex.
+#[derive(Debug, Default)]
+pub struct FlushList {
+    // Not the loom-switchable mutex: only the latch core is model-checked.
+    set: parking_lot::Mutex<BTreeSet<(Lsn, DescId)>>,
+}
+
+impl FlushList {
+    fn lock(
+        &self,
+    ) -> (
+        OrderToken,
+        impl std::ops::DerefMut<Target = BTreeSet<(Lsn, DescId)>> + '_,
+    ) {
+        let t = OrderToken::new(LockLevel::FlushList);
+        (t, self.set.lock())
+    }
+
+    /// Number of dirty pages.
+    pub fn len(&self) -> usize {
+        self.lock().1.len()
+    }
+
+    /// True if no page is dirty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Smallest `oldest_modification`.
+    pub fn oldest(&self) -> Option<Lsn> {
+        self.lock().1.first().map(|&(l, _)| l)
+    }
+
+    /// `buf_flush_note_modification`. The caller holds X on `b`.
+    pub fn note(&self, core: &PoolCore, b: DescId, start: Lsn, end: Lsn) {
+        let m = core.meta(b);
+        let (_t, mut set) = self.lock();
+        let newest = m.newest().max(end);
+        m.newest_modification.store(newest, Ordering::Release);
+        if m.oldest() == 0 {
+            m.oldest_modification.store(start, Ordering::Release);
+            m.set_flag(F_IN_FLUSH_LIST);
+            set.insert((start, b));
+        }
+    }
+
+    /// Up to `n` dirty pages with `oldest_modification < lsn`, oldest
+    /// first, skipping pages already being written.
+    pub fn candidates(
+        &self,
+        core: &PoolCore,
+        lsn: Lsn,
+        n: usize,
+    ) -> Vec<DescId> {
+        let (_t, set) = self.lock();
+        set.iter()
+            .take_while(|&&(l, _)| l < lsn)
+            .filter(|&&(_, b)| !core.meta(b).has_flag(F_BEING_WRITTEN))
+            .take(n)
+            .map(|&(_, b)| b)
+            .collect()
+    }
+
+    /// Completion of a write of `b` taken at `copied_newest`.
+    fn complete(
+        &self,
+        core: &PoolCore,
+        b: DescId,
+        copied_newest: Lsn,
+    ) -> bool {
+        let m = core.meta(b);
+        let clean = {
+            let (_t, mut set) = self.lock();
+            if m.newest() == copied_newest && m.oldest() != 0 {
+                set.remove(&(m.oldest(), b));
+                m.oldest_modification.store(0, Ordering::Release);
+                m.clear_flag(F_IN_FLUSH_LIST);
+                true
+            } else {
+                false
+            }
+        };
+        m.clear_flag(F_BEING_WRITTEN);
+        clean
+    }
+
+    /// Remove `b` without writing it (`drop_space`, `NoFlush` shutdown).
+    /// The caller holds X on `b`.
+    pub fn discard(&self, core: &PoolCore, b: DescId) {
+        let m = core.meta(b);
+        let (_t, mut set) = self.lock();
+        if m.oldest() != 0 {
+            set.remove(&(m.oldest(), b));
+            m.oldest_modification.store(0, Ordering::Release);
+            m.clear_flag(F_IN_FLUSH_LIST);
+        }
+    }
+}
+
+/// Everything the write path needs besides the core.
+pub struct FlushCtx {
+    /// The flush list.
+    pub list: FlushList,
+    /// Data files.
+    pub fil: Arc<Fil>,
+    /// The log.
+    pub wal: Arc<dyn WalFlush>,
+    /// Doublewrite area, if in use.
+    pub dblwr: Option<DoubleWrite>,
+    /// Write 1.0.6 checksums.
+    pub use_checksums: bool,
+}
+
+impl std::fmt::Debug for FlushCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlushCtx")
+            .field("list", &self.list)
+            .field("wal", &self.wal)
+            .field("dblwr", &self.dblwr)
+            .field("use_checksums", &self.use_checksums)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Staged {
+    b: DescId,
+    id: PageId,
+    newest: Lsn,
+}
+
+/// Clears `BEING_WRITTEN` of every staged page not completed, so a failed
+/// or cancelled batch leaves its pages dirty and selectable again.
+struct StagedGuard<'a> {
+    core: &'a PoolCore,
+    pages: Vec<Staged>,
+}
+
+impl Drop for StagedGuard<'_> {
+    fn drop(&mut self) {
+        for s in &self.pages {
+            self.core.meta(s.b).clear_flag(F_BEING_WRITTEN);
+        }
+    }
+}
+
+impl FlushCtx {
+    /// Write one batch of at most 64 candidate pages (module docs).
+    /// Candidates that are latched X, already being written, clean or
+    /// evicted are skipped.
+    pub async fn write_batch(
+        &self,
+        core: &PoolCore,
+        cands: &[DescId],
+    ) -> Result<FlushReport, DbErr> {
+        let cands = &cands[..cands.len().min(super::dblwr::DBLWR_BLOCK_SIZE)];
+        let mut report = FlushReport::default();
+        let mut staging = vec![0u8; cands.len() * UNIV_PAGE_SIZE];
+        let mut guard =
+            StagedGuard { core, pages: Vec::with_capacity(cands.len()) };
+
+        // 1. Copy under a try-S latch; release S right after (D19).
+        for &b in cands {
+            let m = core.meta(b);
+            if core.word(b).try_lock_s() != TryLock::Acquired {
+                report.pages_skipped += 1;
+                continue;
+            }
+            let id = m.page_id();
+            let claimed = m.flags.fetch_or(F_BEING_WRITTEN, Ordering::AcqRel)
+                & F_BEING_WRITTEN
+                == 0;
+            match id {
+                Some(id) if claimed && m.oldest() != 0 => {
+                    let i = guard.pages.len();
+                    // SAFETY: U2/U5: S is held on `b` for the copy.
+                    let frame = unsafe { core.frame(b) };
+                    staging[i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE]
+                        .copy_from_slice(frame);
+                    guard.pages.push(Staged { b, id, newest: m.newest() });
+                }
+                _ => {
+                    if claimed {
+                        m.clear_flag(F_BEING_WRITTEN);
+                    }
+                    report.pages_skipped += 1;
+                }
+            }
+            core.release(b, super::api::LatchMode::Shared);
+        }
+        let n = guard.pages.len();
+        if n == 0 {
+            return Ok(report);
+        }
+        staging.truncate(n * UNIV_PAGE_SIZE);
+
+        // 2. WAL rule: the log covers every page image before it is written.
+        let max_newest =
+            guard.pages.iter().map(|s| s.newest).max().unwrap_or(0);
+        self.wal.flush_up_to(max_newest).await?;
+        debug_assert!(
+            guard.pages.iter().all(|s| s.newest <= self.wal.flushed_lsn()),
+            "WAL rule violated: page newer than the durable log"
+        );
+
+        // 3. Stamp the copies (D9).
+        for (i, s) in guard.pages.iter().enumerate() {
+            let page: &mut [u8; UNIV_PAGE_SIZE] = (&mut staging
+                [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE])
+                .try_into()
+                .expect("page sized");
+            debug_assert!(
+                crate::mach::mach0data::mach_read_from_8(
+                    &page[FIL_PAGE_LSN..]
+                ) <= s.newest
+            );
+            buf_flush_init_for_writing(page, s.newest, self.use_checksums);
+        }
+
+        // 4. Doublewrite.
+        let slot = match &self.dblwr {
+            Some(d) => {
+                let slot = d.write_block(&self.fil, &staging).await?;
+                report.dblwr_pages += n;
+                report.dblwr_writes += 1;
+                Counters::add(&core.counters.dblwr_pages, n as u64);
+                Counters::inc(&core.counters.dblwr_writes);
+                Some(slot)
+            }
+            None => None,
+        };
+
+        // 5. Home writes, then fsync every touched space.
+        let mut spaces: HashMap<u32, ()> = HashMap::new();
+        for (i, s) in guard.pages.iter().enumerate() {
+            self.fil
+                .write(
+                    s.id.space_id,
+                    s.id.page_no,
+                    0,
+                    &staging[i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE],
+                )
+                .await?;
+            spaces.insert(s.id.space_id, ());
+        }
+        for &space in spaces.keys() {
+            self.fil.flush(space).await?;
+        }
+        drop(slot);
+
+        // 6. Completion.
+        for s in std::mem::take(&mut guard.pages) {
+            if !self.list.complete(core, s.b, s.newest) {
+                report.pages_redirtied += 1;
+            }
+            report.pages_written += 1;
+        }
+        Counters::add(&core.counters.written, n as u64);
+        Ok(report)
+    }
+}

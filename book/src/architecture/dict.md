@@ -4,16 +4,45 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
 
 ## Current state
 
-- `dict0types.rs` — `Index` (id, root page id, owning table, type, `n_uniq`, fields),
-  `IndexId`, `Column`, and helpers to build node-pointer and search tuples.
-- `dict0table.rs` — `Table` and `TableId`: columns, finding columns by name or
-  position, and `add_system_columns` (`DB_ROW_ID`, `DB_TRX_ID`, `DB_ROLL_PTR`).
-- `dict0dict.rs` — `Dict`, an in-memory cache with `tables` (by name) and
-  `tables_by_id` maps behind a mutex.
-- `dict0store.rs` — an empty placeholder.
+- `dict0mem.rs`: the 1.0.6 objects. `DictTable` (`dict_table_t`), `DictCol`,
+  `DictIndex` (`dict_index_t`), `DictField` and `DictForeign`, the
+  `DICT_CLUSTERED`/`DICT_UNIQUE`/`DICT_TF_*` flags and the type size helpers.
+  An index is built twice, as in 1.0.6. First comes a *prototype* with only the
+  user fields (`DictIndex::new_proto`, `dict_mem_index_create`). Then comes the
+  *internal representation* that the cache keeps
+  (`dict_index_build_internal_clust` / `_non_clust`):
+  - A clustered index gets `DB_ROW_ID` (only if it is not unique), `DB_TRX_ID`
+    and `DB_ROLL_PTR` after the user fields, then the remaining columns.
+  - A secondary index gets the clustered key fields it does not yet contain.
 
-Nothing is persisted: there is no dictionary header, no `SYS_*` tables, no
-bootstrap and no loading of tables at startup.
+  `n_uniq`, `trx_id_offset`, `fixed_len`, `n_nullable` and `ord_part` are
+  computed as in 1.0.6. The system columns are the *last* three columns of a
+  table. They are added when the table enters the cache
+  (`dict_table_add_system_columns`).
+- `dict0dict.rs`: `DictSys` (`dict_sys_t`), the cache. It keeps a name hash, an
+  id hash, an LRU order and the foreign key constraints. Cached objects are
+  immutable `Arc` snapshots. A change (add or remove an index, rename, new id)
+  publishes a new snapshot. The open-handle count, the foreign key check count
+  and the statistics live in `TableShared`, which every snapshot of a table
+  shares. Latches:
+  - an internal short mutex for the hash tables, never held across `.await`;
+  - `mutex_enter` (`dict_sys->mutex`), an async mutex that serializes loading
+    and DDL;
+  - `lock_data_dictionary` / `freeze_data_dictionary` (`dict_operation_lock`
+    in X / S mode).
+
+  Adding a duplicate table fails with `DB_DUPLICATE_KEY` and leaves the cached
+  table untouched.
+- `dict0err.rs`: `DictErr`, the `db_err` codes the dictionary returns, with
+  their `ib_err_t` values.
+- `dict0boot.rs`: the dictionary header page (page 7) and its id counters.
+- `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
+  the interim `Dict` cache that the B-tree, page and record code still uses.
+  The integration step moves those users to `DictIndex` and `DictSys` and then
+  removes them. (`Table` still puts the system columns first, unlike 1.0.6.)
+
+1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
+has no autoinc field, and the embedded API has no autoinc calls.
 
 ## Target design
 

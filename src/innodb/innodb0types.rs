@@ -153,6 +153,9 @@ pub enum DbErr {
     Fail(String),
     /// The operating system returned a out of file space error.
     OutOfFileSpace,
+    /// No free buffer-pool frame became available in time
+    /// (`DB_OUT_OF_MEMORY`).
+    OutOfMemory,
     /// A page failed its checksum or consistency check (`DB_CORRUPTION`).
     Corruption,
     /// A lock request by a transaction resulted in a deadlock. The transaction was rolled back.
@@ -163,6 +166,12 @@ pub enum DbErr {
     /// A lock wait lasted longer than `lock_wait_timeout`
     /// (`DB_LOCK_WAIT_TIMEOUT`); the waiting request was removed.
     LockWaitTimeout,
+    /// No free undo log slot in the rollback segment
+    /// (`DB_TOO_MANY_CONCURRENT_TRXS`).
+    TooManyConcurrentTrxs,
+    /// The undo log needed for an old version has been purged
+    /// (`DB_MISSING_HISTORY`).
+    MissingHistory,
 }
 
 /// Defines the search modes used when positioning a cursor in the B-tree.

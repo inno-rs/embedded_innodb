@@ -1,493 +1,1474 @@
-use std::sync::Arc;
+//! Undo log pages, segments and logs (`trx/trx0undo.c`,
+//! `include/trx0undo.h`, `include/trx0undo.ic`), byte-compatible with
+//! Embedded InnoDB 1.0.6 (ON_DISK.md section 8).
+//!
+//! # On-disk structure
+//!
+//! An undo log segment is a file segment whose first page (the header
+//! page) carries, after the FIL header:
+//!
+//! * the undo page header (`TRX_UNDO_PAGE_HDR = 38`, on every page):
+//!   type, start and free offsets, and the node in the segment page list;
+//! * the undo segment header (`TRX_UNDO_SEG_HDR = 56`): state, offset of
+//!   the last log header, the fseg header and the page list base node;
+//! * one or more undo log headers (from offset 86), each followed by its
+//!   records. An insert undo segment holds one log; an update undo
+//!   segment that is reused from the cache gets a new log header after the
+//!   previous one on its single page.
+//!
+//! # Interface
+//!
+//! [`UndoPage`] and [`UndoLogHeader`] are typed views of a page frame. The
+//! functions taking an [`FspIo`] are the multi-page algorithms of
+//! `trx0undo.c`; they run on any page source, like `fsp`. [`TrxUndo`] is
+//! the memory object (`trx_undo_t`).
+//!
+//! INTERIM(P4): every write is a raw, unlogged write through the page
+//! frame (resolved Q14). The redo records 1.0.6 writes for them
+//! (`MLOG_UNDO_INIT`, `MLOG_UNDO_HDR_CREATE`, `MLOG_UNDO_HDR_REUSE`,
+//! `MLOG_UNDO_HDR_DISCARD`, `MLOG_UNDO_INSERT`, `MLOG_UNDO_ERASE_END`, and
+//! `MLOG_2BYTES`/`MLOG_4BYTES` for the field writes) come with `MtrPage`.
 
-use strum_macros::Display;
-
-/// # Transaction Undo Log Management
-///
-/// This module implements the transaction undo log functionality for the embedded InnoDB database.
-/// Undo logs are used to store information about database modifications that allow the system to:
-///
-/// - Roll back transactions that are explicitly rolled back by the user
-/// - Maintain ACID properties by providing atomicity and durability
-/// - Support multi-version concurrency control (MVCC) by maintaining old versions of records
-///
-/// The undo log is organized as a set of pages that contain undo records. Each undo record
-/// contains information about a specific modification (insert, update, or delete) that can
-/// be used to reverse the operation if needed.
-///
-/// There are two types of undo logs:
-/// - Insert undo logs: Used for rolling back inserts
-/// - Update undo logs: Used for rolling back updates and deletes
-///
-/// The undo log pages are managed within rollback segments, which are allocated from tablespaces.
-use crate::fil::fil0types::{FSEG_PAGE_DATA, FilPageType};
 use crate::{
-    data::data0types::DTuple,
-    dict::dict0types::Index,
-    fsp::fsp0fsp::FLST_NODE_SIZE,
-    innodb::innodb0types::{PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE},
-    mach::mach0data::{
-        mach_dulint_write_much_compressed, mach_write_compressed,
-        mach_write_to_2,
-    },
-    mtr::{
-        mtr0mtr::Mtr,
-        mtr0types::{
-            MlogType::{MLogUndoInit, MLogUndoInsert},
-            MtrLogMode::{MtrLogModeAll, MtrLogShortInserts},
+    fil::fil0types::{FIL_PAGE_OFFSET, FIL_PAGE_TYPE, FILL_NULL, FilPageType},
+    fsp::{
+        fsp0fsp::{
+            FsegHeaderRef, fseg_alloc_free_page_general, fseg_create_general,
+            fseg_free_page, fseg_free_step, fsp_reserve_free_extents,
         },
+        fsp0io::FspIo,
+        fsp0types::{AllocType, Direction, FSEG_HEADER_SIZE},
     },
-    page::page0types::{Page, be},
-    trx::{trx0rec::TRX_UNDO_INSERT_REC, trx0trx::Trx, trx0types::UndoRecord},
-    ut::ut0dbg::ut_ad,
+    fut::fut0lst::{
+        FLST_BASE_NODE_SIZE, FLST_NODE_SIZE, FilAddr, FlstBase, FlstNode,
+        flst_add_last, flst_get_first, flst_get_last, flst_get_len,
+        flst_get_next_addr, flst_init, flst_remove,
+    },
+    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    page::page0types::be,
+    trx::{
+        trx0rec::{
+            RollPtr, trx_undo_erase_page_end, trx_undo_rec_get_undo_no,
+        },
+        trx0rseg::{RsegHeader, TRX_RSEG_N_SLOTS, TrxRseg},
+    },
 };
 
-/// Type of undo log segment
-/// Undo entries for insert.
-const TRX_UNDO_INSERT: usize = 1;
+// ---------------------------------------------------------------------------
+// Constants.
 
-/// Undo entries for updates and deletion markings.
-const TRX_UNDO_UPDATE: usize = 2;
+/// Undo log segment type: insert undo.
+pub const TRX_UNDO_INSERT: u16 = 1;
+/// Undo log segment type: update (and delete mark) undo.
+pub const TRX_UNDO_UPDATE: u16 = 2;
 
-/// States of UndoLogSegment
-/// Contains an undo log of an active transaction.
-const TRX_UNDO_ACTIVE: usize = 1;
+/// Segment state: holds the undo log of an active transaction.
+pub const TRX_UNDO_ACTIVE: u16 = 1;
+/// Segment state: cached for quick reuse.
+pub const TRX_UNDO_CACHED: u16 = 2;
+/// Segment state: an insert undo segment that can be freed.
+pub const TRX_UNDO_TO_FREE: u16 = 3;
+/// Segment state: an update undo segment that will not be reused; purge
+/// frees it once all its undo data is purged.
+pub const TRX_UNDO_TO_PURGE: u16 = 4;
+/// Segment state: holds the undo log of a prepared transaction.
+pub const TRX_UNDO_PREPARED: u16 = 5;
 
-/// Cached for quick reuse.
-const TRX_UNDO_CACHED: usize = 2;
-
-/// Insert undo segment can be freed.
-const TRX_UNDO_TO_FREE: usize = 3;
-
-/// Update undo segment will not be reused. It can be freed in purge when all undo data in it has been removed.
-const TRX_UNDO_TO_PURGE: usize = 4;
-
-/// Contains an undo log segment of a prepared transaction.
-const TRX_UNDO_PREPARED: usize = 5;
-
-/// The offset of the undo log on pages of the undo log.
-const TRX_UNDO_PAGE_HDR: usize = FSEG_PAGE_DATA;
-
-/// Transaction undo log page headers.
-/// TRX_UNDO_INSERT or TRX_UNDO_UPDATE
+/// `TRX_UNDO_PAGE_HDR`: the undo page header follows the FIL header.
+pub const TRX_UNDO_PAGE_HDR: usize = 38;
+/// `TRX_UNDO_PAGE_TYPE`: `TRX_UNDO_INSERT` or `TRX_UNDO_UPDATE`.
 pub const TRX_UNDO_PAGE_TYPE: usize = 0;
-
-/// Byte offset where the undo log records for the latest transaction start on this page. The first page for undo update log can contain several undo logs.
+/// `TRX_UNDO_PAGE_START`: offset of the first record of the latest log on
+/// this page.
 pub const TRX_UNDO_PAGE_START: usize = 2;
-
-/// Byte offset of the first free byte on each undo log page.
+/// `TRX_UNDO_PAGE_FREE`: first free byte on the page.
 pub const TRX_UNDO_PAGE_FREE: usize = 4;
-
-/// The file list node in the chain of undo log pages.
+/// `TRX_UNDO_PAGE_NODE`: node in the segment page list.
 pub const TRX_UNDO_PAGE_NODE: usize = 6;
-
-/// Size of the Transaction Undo log header size in bytes.
+/// `TRX_UNDO_PAGE_HDR_SIZE`.
 pub const TRX_UNDO_PAGE_HDR_SIZE: usize = 6 + FLST_NODE_SIZE;
+/// `TRX_UNDO_PAGE_REUSE_LIMIT`: a single-page log whose free offset is
+/// below this is cached for reuse.
+pub const TRX_UNDO_PAGE_REUSE_LIMIT: usize = 3 * UNIV_PAGE_SIZE / 4;
 
-/// Undo log header
-/// Transaction Id
+/// `TRX_UNDO_SEG_HDR`: the segment header (header page only).
+pub const TRX_UNDO_SEG_HDR: usize = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE;
+/// `TRX_UNDO_STATE`.
+pub const TRX_UNDO_STATE: usize = 0;
+/// `TRX_UNDO_LAST_LOG`: offset of the last undo log header, 0 if none.
+pub const TRX_UNDO_LAST_LOG: usize = 2;
+/// `TRX_UNDO_FSEG_HEADER`.
+pub const TRX_UNDO_FSEG_HEADER: usize = 4;
+/// `TRX_UNDO_PAGE_LIST`: base node of the segment page list.
+pub const TRX_UNDO_PAGE_LIST: usize = 4 + FSEG_HEADER_SIZE;
+/// `TRX_UNDO_SEG_HDR_SIZE`.
+pub const TRX_UNDO_SEG_HDR_SIZE: usize =
+    4 + FSEG_HEADER_SIZE + FLST_BASE_NODE_SIZE;
+
+/// `TRX_UNDO_TRX_ID`.
 pub const TRX_UNDO_TRX_ID: usize = 0;
-
-/// Transaction number of the transaction. It is only defined if the log in a history list.
+/// `TRX_UNDO_TRX_NO`: defined once the log is in the history list.
 pub const TRX_UNDO_TRX_NO: usize = 8;
-
-/// True if the transaction may have done some delete markings of the records, and thus a purge is necessary. This is only defined in the update log.
+/// `TRX_UNDO_DEL_MARKS`: purge must look at the log.
 pub const TRX_UNDO_DEL_MARKS: usize = 16;
-
-/// Offset of the first undo log record of the header page. Purge operation may remove undo log record from the log start, and therefore this is not necessarily the same as this log header end offset.
+/// `TRX_UNDO_LOG_START`: offset of the first record of the log on the
+/// header page.
 pub const TRX_UNDO_LOG_START: usize = 18;
-
-/// True if undo log header includes X/Open XA transaction idenitifier.
+/// `TRX_UNDO_XID_EXISTS`.
 pub const TRX_UNDO_XID_EXISTS: usize = 20;
-
-/// Identifier of the table if the preceding field is true.
+/// `TRX_UNDO_DICT_TRANS`: the log is of a dictionary operation.
+pub const TRX_UNDO_DICT_TRANS: usize = 21;
+/// `TRX_UNDO_TABLE_ID`.
 pub const TRX_UNDO_TABLE_ID: usize = 22;
-
-/// Offset of the next undo log header on the page. 0, if none.
+/// `TRX_UNDO_NEXT_LOG`: offset of the next log header on the page, 0 if
+/// none.
 pub const TRX_UNDO_NEXT_LOG: usize = 30;
-
-/// Offset of the prev undo log header on the page. 0, if none.
+/// `TRX_UNDO_PREV_LOG`.
 pub const TRX_UNDO_PREV_LOG: usize = 32;
-
-/// If the log is put to the history list, the file list node is here.
+/// `TRX_UNDO_HISTORY_NODE`: node in the rollback segment history list.
 pub const TRX_UNDO_HISTORY_NODE: usize = 34;
+/// `TRX_UNDO_LOG_OLD_HDR_SIZE`: header size without the XA fields.
+pub const TRX_UNDO_LOG_OLD_HDR_SIZE: usize = 34 + FLST_NODE_SIZE;
+/// `TRX_UNDO_XA_FORMAT`.
+pub const TRX_UNDO_XA_FORMAT: usize = TRX_UNDO_LOG_OLD_HDR_SIZE;
+/// `TRX_UNDO_XA_TRID_LEN`.
+pub const TRX_UNDO_XA_TRID_LEN: usize = TRX_UNDO_XA_FORMAT + 4;
+/// `TRX_UNDO_XA_BQUAL_LEN`.
+pub const TRX_UNDO_XA_BQUAL_LEN: usize = TRX_UNDO_XA_TRID_LEN + 4;
+/// `TRX_UNDO_XA_XID`.
+pub const TRX_UNDO_XA_XID: usize = TRX_UNDO_XA_BQUAL_LEN + 4;
+/// `XIDDATASIZE`.
+pub const XIDDATASIZE: usize = 128;
+/// `TRX_UNDO_LOG_XA_HDR_SIZE`.
+pub const TRX_UNDO_LOG_XA_HDR_SIZE: usize = TRX_UNDO_XA_XID + XIDDATASIZE;
 
-/// A typed view of an undo log page (`FIL_PAGE_UNDO_LOG`).
-///
-/// `B` is the whole page; reads work on any `B: AsRef<[u8]>`, writes need
-/// `B: AsMut<[u8]>`.
-pub struct UndoPage<B> {
-    page: Page<B>,
+/// First record offset on a page that is not the log header page.
+const PAGE_DATA_START: usize = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE;
+
+/// Undo log segment type (`TRX_UNDO_INSERT` / `TRX_UNDO_UPDATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrxUndoType {
+    /// Insert undo.
+    Insert,
+    /// Update undo.
+    Update,
 }
 
-impl<B: AsRef<[u8]>> UndoPage<B> {
-    /// Wraps a page view.
-    pub fn new(page: Page<B>) -> Self {
-        Self { page }
-    }
-
-    /// The page number in the FIL header.
-    pub fn page_get_page_no(&self) -> PageNo {
-        self.page.page_no()
-    }
-
-    /// The page bytes.
-    pub fn page_bytes(&self) -> &[u8] {
-        self.page.as_bytes()
-    }
-
-    /// `TRX_UNDO_PAGE_TYPE`.
-    pub fn page_get_undo_type(&self) -> TrxUndoType {
-        let val = self
-            .page
-            .u16_at(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE)
-            .expect("constant offset inside the page");
-        match val as usize {
-            TRX_UNDO_INSERT => TrxUndoType::UndoInsert,
-            TRX_UNDO_UPDATE => TrxUndoType::UndoUpdate,
-            _ => TrxUndoType::Unknown,
+impl TrxUndoType {
+    /// The on-disk value.
+    pub fn raw(self) -> u16 {
+        match self {
+            TrxUndoType::Insert => TRX_UNDO_INSERT,
+            TrxUndoType::Update => TRX_UNDO_UPDATE,
         }
     }
 
+    /// From the on-disk value.
+    pub fn from_raw(v: u16) -> Result<Self, DbErr> {
+        match v {
+            TRX_UNDO_INSERT => Ok(TrxUndoType::Insert),
+            TRX_UNDO_UPDATE => Ok(TrxUndoType::Update),
+            _ => Err(DbErr::Corruption),
+        }
+    }
+}
+
+/// Undo segment state (`TRX_UNDO_STATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrxUndoState {
+    /// `TRX_UNDO_ACTIVE`.
+    Active,
+    /// `TRX_UNDO_CACHED`.
+    Cached,
+    /// `TRX_UNDO_TO_FREE`.
+    ToFree,
+    /// `TRX_UNDO_TO_PURGE`.
+    ToPurge,
+    /// `TRX_UNDO_PREPARED`.
+    Prepared,
+}
+
+impl TrxUndoState {
+    /// The on-disk value.
+    pub fn raw(self) -> u16 {
+        match self {
+            TrxUndoState::Active => TRX_UNDO_ACTIVE,
+            TrxUndoState::Cached => TRX_UNDO_CACHED,
+            TrxUndoState::ToFree => TRX_UNDO_TO_FREE,
+            TrxUndoState::ToPurge => TRX_UNDO_TO_PURGE,
+            TrxUndoState::Prepared => TRX_UNDO_PREPARED,
+        }
+    }
+
+    /// From the on-disk value.
+    pub fn from_raw(v: u16) -> Result<Self, DbErr> {
+        match v {
+            TRX_UNDO_ACTIVE => Ok(TrxUndoState::Active),
+            TRX_UNDO_CACHED => Ok(TrxUndoState::Cached),
+            TRX_UNDO_TO_FREE => Ok(TrxUndoState::ToFree),
+            TRX_UNDO_TO_PURGE => Ok(TrxUndoState::ToPurge),
+            TRX_UNDO_PREPARED => Ok(TrxUndoState::Prepared),
+            _ => Err(DbErr::Corruption),
+        }
+    }
+}
+
+/// An X/Open XA transaction identifier (`XID`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Xid {
+    /// `formatID`; -1 means a null XID.
+    pub format_id: i32,
+    /// `gtrid_length`.
+    pub gtrid_length: i32,
+    /// `bqual_length`.
+    pub bqual_length: i32,
+    /// `data`.
+    pub data: [u8; XIDDATASIZE],
+}
+
+impl Xid {
+    /// The null XID (`formatID == -1`, as `trx_create` sets it).
+    pub const NULL: Xid = Xid {
+        format_id: -1,
+        gtrid_length: 0,
+        bqual_length: 0,
+        data: [0; XIDDATASIZE],
+    };
+
+    /// True for the null XID.
+    pub fn is_null(&self) -> bool {
+        self.format_id == -1
+    }
+}
+
+impl Default for Xid {
+    fn default() -> Self {
+        Xid::NULL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Views.
+
+/// A typed view of an undo log page frame (`FIL_PAGE_UNDO_LOG`). The
+/// segment header accessors are meaningful on the header page only.
+pub struct UndoPage<B> {
+    page: B,
+}
+
+impl<B: AsRef<[u8]>> UndoPage<B> {
+    /// Wraps a whole page.
+    pub fn new_checked(page: B) -> Result<Self, DbErr> {
+        if page.as_ref().len() != UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(UndoPage { page })
+    }
+
+    /// The page bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.page.as_ref()
+    }
+
+    fn u16(&self, off: usize) -> u16 {
+        be::u16_at(self.page.as_ref(), off).expect("sized")
+    }
+
+    /// `FIL_PAGE_OFFSET`.
+    pub fn page_no(&self) -> PageNo {
+        be::u32_at(self.page.as_ref(), FIL_PAGE_OFFSET).expect("sized")
+    }
+
+    /// `TRX_UNDO_PAGE_TYPE` (raw).
+    pub fn undo_type_raw(&self) -> u16 {
+        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE)
+    }
+
+    /// `TRX_UNDO_PAGE_TYPE`.
+    pub fn undo_type(&self) -> Result<TrxUndoType, DbErr> {
+        TrxUndoType::from_raw(self.undo_type_raw())
+    }
+
+    /// `TRX_UNDO_PAGE_START`.
+    pub fn page_start(&self) -> usize {
+        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START) as usize
+    }
+
     /// `TRX_UNDO_PAGE_FREE`.
-    pub fn page_get_first_free(&self) -> usize {
-        self.page
-            .u16_at(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)
-            .expect("constant offset inside the page") as usize
+    pub fn page_free(&self) -> usize {
+        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE) as usize
+    }
+
+    /// `TRX_UNDO_PAGE_NODE`.
+    pub fn page_node(&self) -> FlstNode<&[u8]> {
+        let s = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_NODE;
+        FlstNode::new_checked(&self.page.as_ref()[s..s + FLST_NODE_SIZE])
+            .expect("sized")
+    }
+
+    /// `TRX_UNDO_STATE` (raw).
+    pub fn seg_state_raw(&self) -> u16 {
+        self.u16(TRX_UNDO_SEG_HDR + TRX_UNDO_STATE)
+    }
+
+    /// `TRX_UNDO_STATE`.
+    pub fn seg_state(&self) -> Result<TrxUndoState, DbErr> {
+        TrxUndoState::from_raw(self.seg_state_raw())
+    }
+
+    /// `TRX_UNDO_LAST_LOG`.
+    pub fn last_log(&self) -> usize {
+        self.u16(TRX_UNDO_SEG_HDR + TRX_UNDO_LAST_LOG) as usize
+    }
+
+    /// `TRX_UNDO_PAGE_LIST`.
+    pub fn page_list(&self) -> FlstBase<&[u8]> {
+        let s = TRX_UNDO_SEG_HDR + TRX_UNDO_PAGE_LIST;
+        FlstBase::new_checked(&self.page.as_ref()[s..s + FLST_BASE_NODE_SIZE])
+            .expect("sized")
+    }
+
+    /// The undo log header at `offset`.
+    pub fn log_header(
+        &self,
+        offset: usize,
+    ) -> Result<UndoLogHeader<&[u8]>, DbErr> {
+        UndoLogHeader::new_checked(
+            self.page.as_ref().get(offset..).ok_or(DbErr::Corruption)?,
+        )
+    }
+
+    /// `trx_undo_page_get_start`: start offset of the records of the log
+    /// whose header is at `(page_no, offset)`, on this page.
+    pub fn get_start(
+        &self,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<usize, DbErr> {
+        if page_no == self.page_no() {
+            Ok(be::u16_at(self.page.as_ref(), offset + TRX_UNDO_LOG_START)?
+                as usize)
+        } else {
+            Ok(PAGE_DATA_START)
+        }
+    }
+
+    /// `trx_undo_page_get_end`.
+    pub fn get_end(
+        &self,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<usize, DbErr> {
+        if page_no == self.page_no() {
+            let end =
+                be::u16_at(self.page.as_ref(), offset + TRX_UNDO_NEXT_LOG)?;
+            if end != 0 {
+                return Ok(end as usize);
+            }
+        }
+        Ok(self.page_free())
+    }
+
+    /// `trx_undo_page_get_first_rec`.
+    pub fn first_rec(
+        &self,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<Option<usize>, DbErr> {
+        let start = self.get_start(page_no, offset)?;
+        let end = self.get_end(page_no, offset)?;
+        Ok((start != end).then_some(start))
+    }
+
+    /// `trx_undo_page_get_last_rec`.
+    pub fn last_rec(
+        &self,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<Option<usize>, DbErr> {
+        let start = self.get_start(page_no, offset)?;
+        let end = self.get_end(page_no, offset)?;
+        if start == end {
+            return Ok(None);
+        }
+        let end = end.checked_sub(2).ok_or(DbErr::Corruption)?;
+        Ok(Some(be::u16_at(self.page.as_ref(), end)? as usize))
+    }
+
+    /// `trx_undo_page_get_next_rec`.
+    pub fn next_rec(
+        &self,
+        rec: usize,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<Option<usize>, DbErr> {
+        let end = self.get_end(page_no, offset)?;
+        let next = be::u16_at(self.page.as_ref(), rec)? as usize;
+        Ok((next != end).then_some(next))
+    }
+
+    /// `trx_undo_page_get_prev_rec`.
+    pub fn prev_rec(
+        &self,
+        rec: usize,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Result<Option<usize>, DbErr> {
+        let start = self.get_start(page_no, offset)?;
+        if start == rec {
+            return Ok(None);
+        }
+        let p = rec.checked_sub(2).ok_or(DbErr::Corruption)?;
+        Ok(Some(be::u16_at(self.page.as_ref(), p)? as usize))
+    }
+
+    /// The bytes of the record at `rec`: `[rec, next)`.
+    pub fn rec(&self, rec: usize) -> Result<&[u8], DbErr> {
+        let next = be::u16_at(self.page.as_ref(), rec)? as usize;
+        if next <= rec + 4 {
+            return Err(DbErr::Corruption);
+        }
+        self.page.as_ref().get(rec..next).ok_or(DbErr::Corruption)
     }
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> UndoPage<B> {
-    /// The page bytes, mutably. INTERIM(P4): raw access.
-    pub(crate) fn page_bytes_mut(&mut self) -> &mut [u8] {
-        self.page.as_bytes_mut()
+    // INTERIM(P4): raw, unlogged setters.
+
+    fn set_u16(&mut self, off: usize, v: usize) {
+        be::set_u16(self.page.as_mut(), off, v as u16).expect("sized")
     }
 
-    /// Sets `TRX_UNDO_PAGE_FREE`. INTERIM(P4): unlogged.
-    pub fn page_set_first_free(&mut self, val: usize) {
-        self.page
-            .write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, val as u16)
-            .expect("constant offset inside the page");
+    /// The page bytes, mutably.
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.page.as_mut()
     }
 
-    pub fn trx_undo_page_init(
+    pub(crate) fn set_page_start(&mut self, v: usize) {
+        self.set_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START, v)
+    }
+
+    pub(crate) fn set_page_free(&mut self, v: usize) {
+        self.set_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, v)
+    }
+
+    pub(crate) fn set_seg_state(&mut self, s: TrxUndoState) {
+        self.set_u16(TRX_UNDO_SEG_HDR + TRX_UNDO_STATE, s.raw() as usize)
+    }
+
+    pub(crate) fn set_last_log(&mut self, v: usize) {
+        self.set_u16(TRX_UNDO_SEG_HDR + TRX_UNDO_LAST_LOG, v)
+    }
+
+    /// The undo log header at `offset`, mutably.
+    pub(crate) fn log_header_mut(
         &mut self,
-        undo_type: TrxUndoType,
-        mtr: &mut Mtr,
-    ) {
-        let hdr_end = (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) as u16;
-        let page = &mut self.page;
-        // Constant offsets inside the page: these writes cannot fail.
-        // Set the undo page type (insert or update)
-        let _ = page.write_u16(
+        offset: usize,
+    ) -> Result<UndoLogHeader<&mut [u8]>, DbErr> {
+        UndoLogHeader::new_checked(
+            self.page.as_mut().get_mut(offset..).ok_or(DbErr::Corruption)?,
+        )
+    }
+
+    /// `trx_undo_page_init`: initializes the undo page header (type, start
+    /// and free right after it) and sets the FIL page type.
+    pub(crate) fn init(&mut self, undo_type: TrxUndoType) {
+        self.set_u16(
             TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE,
-            undo_type.clone() as u16,
+            undo_type.raw() as usize,
         );
-        // Initialize the start and free pointers to point after the header
-        let _ =
-            page.write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START, hdr_end);
-        let _ =
-            page.write_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, hdr_end);
-        // Set the page type to UndoLog
-        page.set_page_type(FilPageType::UndoLog as u16);
-
-        // Log the initialization in the mini-transaction log
-        mtr.write_initial_log_record(&self.page, MLogUndoInit, MtrLogModeAll);
-
-        // Log the undo type
-        // ref: trx/trx0undo.c `trx_undo_page_init_log`.
-        mtr.catenate_ulint_compressed(undo_type as u32);
+        self.set_page_start(PAGE_DATA_START);
+        self.set_page_free(PAGE_DATA_START);
+        self.set_u16(FIL_PAGE_TYPE, FilPageType::UndoLog as usize);
     }
 
-    pub fn trx_undo_page_report_insert(
+    /// `trx_undo_header_create`: creates a new undo log header at
+    /// `TRX_UNDO_PAGE_FREE` (old-style size, without XA space) and links it
+    /// after the previous last log. Returns its offset.
+    pub(crate) fn header_create(
         &mut self,
-        trx: Arc<Trx>,
-        index: Arc<Index>,
-        dtuple: &DTuple,
-        mtr: &mut Mtr,
-    ) {
-        ut_ad!(index.is_clustered());
-        ut_ad!(self.page_get_undo_type() == TrxUndoType::UndoInsert);
-
-        let free_location = self.page_get_first_free();
-        ut_ad!(free_location < UNIV_PAGE_SIZE);
-
-        // The record is written into rec[..]; a free pointer read from a
-        // corrupt page that leaves no room is reported, not a panic.
-        let Some(rec) = self.page.as_bytes_mut().get_mut(free_location..)
-        else {
-            tracing::error!(
-                "undo page free pointer {free_location} is corrupt"
-            );
-            return;
-        };
-        let written = write_insert_undo_rec(rec, &trx, &index, dtuple);
-        let Some(next_free_location) = written else {
-            tracing::error!("undo record does not fit on the page");
-            return;
-        };
-
-        // 6. Update the value of the free location.
-        self.page_set_first_free(next_free_location);
-
-        // 7. Write the log entry to the log.
-        self.trx_undo_page_add_undo_rec_log(
-            free_location,
-            next_free_location,
-            mtr,
-        );
-    }
-
-    pub fn trx_undo_page_add_undo_rec_log(
-        &mut self,
-        old_free: usize,
-        new_free: usize,
-        mtr: &mut Mtr,
-    ) {
-        mtr.write_initial_log_record(
-            &self.page,
-            MLogUndoInsert,
-            MtrLogShortInserts,
-        );
-
-        // Write the newly created page contents to the log.
-        mtr.catenate_string(&self.page, old_free + 2, new_free - old_free - 4);
-    }
-}
-
-/// Writes an insert undo record at the start of `rec` and returns the
-/// value the port stores as the next free offset (the record length; see
-/// ON_DISK.md section 10 row 31), or `None` if it does not fit.
-fn write_insert_undo_rec(
-    rec: &mut [u8],
-    trx: &Trx,
-    index: &Index,
-    dtuple: &DTuple,
-) -> Option<usize> {
-    // Worst-case encodings: compressed u32 5 bytes, much-compressed u64 11
-    // bytes.
-    let mut offset = 0usize;
-    // 0. Leave 2 bytes for storing the offset to the next log record.
-    // It can only be calculated if we know the size of the current record.
-    offset += 2;
-
-    // 1. Write general parameters of the undo record.
-    *rec.get_mut(offset)? = TRX_UNDO_INSERT_REC as u8;
-    offset += 1;
-
-    // 2. Write undo no
-    // ref: trx/trx0rec.c `trx_undo_page_report_insert`.
-    offset += mach_dulint_write_much_compressed(
-        rec.get_mut(offset..offset + 11)?,
-        trx.get_undo_no(),
-    );
-
-    // 3. Write table id.
-    let table_id = index.get_table().get_id();
-    offset += mach_dulint_write_much_compressed(
-        rec.get_mut(offset..offset + 11)?,
-        table_id.0,
-    );
-
-    // 4. Store the fields required to uniquely determine the record to be
-    // inserted in the clustered index.
-    for i in 0..index.get_n_unique_in_tree() {
-        let dfield = dtuple.dtuple_get_nth_field(i);
-        let field_length = dfield.dfield_get_len();
-
-        let field_length_val = match dfield.dfield_is_null() {
-            true => u32::MAX,
-            false => field_length as u32,
-        };
-
-        offset += mach_write_compressed(
-            rec.get_mut(offset..offset + 5)?,
-            field_length_val,
-        );
-
-        // Write the data.
-        if !dfield.dfield_is_null() {
-            let data = dfield.dfield_get_data();
-            rec.get_mut(offset..offset + data.len())?.copy_from_slice(data);
-            offset += data.len();
+        trx_id: u64,
+    ) -> Result<usize, DbErr> {
+        let free = self.page_free();
+        if free + TRX_UNDO_LOG_XA_HDR_SIZE >= UNIV_PAGE_SIZE - 100 {
+            return Err(DbErr::Corruption);
         }
+        let new_free = free + TRX_UNDO_LOG_OLD_HDR_SIZE;
+        self.set_page_start(new_free);
+        self.set_page_free(new_free);
+        self.set_seg_state(TrxUndoState::Active);
+        let prev_log = self.last_log();
+        if prev_log != 0 {
+            self.log_header_mut(prev_log)?.set_next_log(free);
+        }
+        self.set_last_log(free);
+        let mut h = self.log_header_mut(free)?;
+        h.set_del_marks(true);
+        h.set_trx_id(trx_id);
+        h.set_log_start(new_free);
+        h.set_xid_exists(false);
+        h.set_dict_trans(false);
+        h.set_next_log(0);
+        h.set_prev_log(prev_log);
+        Ok(free)
     }
 
-    // 5. Set the previous ptr for the next log record.
-    mach_write_to_2(rec.get_mut(..2)?, offset as u16);
-    Some(offset)
+    /// `trx_undo_insert_header_reuse`: reinitializes a cached insert undo
+    /// header page for a new transaction. Returns the header offset.
+    pub(crate) fn insert_header_reuse(
+        &mut self,
+        trx_id: u64,
+    ) -> Result<usize, DbErr> {
+        if self.undo_type_raw() != TRX_UNDO_INSERT {
+            return Err(DbErr::Corruption);
+        }
+        let free = TRX_UNDO_SEG_HDR + TRX_UNDO_SEG_HDR_SIZE;
+        let new_free = free + TRX_UNDO_LOG_OLD_HDR_SIZE;
+        self.set_page_start(new_free);
+        self.set_page_free(new_free);
+        self.set_seg_state(TrxUndoState::Active);
+        let mut h = self.log_header_mut(free)?;
+        h.set_trx_id(trx_id);
+        h.set_log_start(new_free);
+        h.set_xid_exists(false);
+        h.set_dict_trans(false);
+        Ok(free)
+    }
+
+    /// `trx_undo_header_add_space_for_xid`: moves the record start past the
+    /// XA fields of the header at `offset` (only for `trx->support_xa`,
+    /// which the 1.0.6 embedded API never sets).
+    pub(crate) fn header_add_space_for_xid(
+        &mut self,
+        offset: usize,
+    ) -> Result<(), DbErr> {
+        let free = self.page_free();
+        if free != offset + TRX_UNDO_LOG_OLD_HDR_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        let new_free =
+            free + (TRX_UNDO_LOG_XA_HDR_SIZE - TRX_UNDO_LOG_OLD_HDR_SIZE);
+        self.set_page_start(new_free);
+        self.set_page_free(new_free);
+        self.log_header_mut(offset)?.set_log_start(new_free);
+        Ok(())
+    }
+
+    /// `trx_undo_discard_latest_update_undo`: drops the last (empty) log of
+    /// a single-page update undo segment and marks the segment cached.
+    pub(crate) fn discard_latest_update_undo(&mut self) -> Result<(), DbErr> {
+        let free = self.last_log();
+        let prev = self.log_header(free)?.prev_log();
+        if prev != 0 {
+            let start = self.log_header(prev)?.log_start();
+            self.set_page_start(start);
+            self.log_header_mut(prev)?.set_next_log(0);
+        }
+        self.set_page_free(free);
+        self.set_seg_state(TrxUndoState::Cached);
+        self.set_last_log(prev);
+        Ok(())
+    }
 }
 
-#[repr(u16)]
-#[derive(Display, Clone, Debug, Eq, PartialEq)]
-pub enum TrxUndoType {
-    /// Undo log for insert operations
-    UndoInsert = TRX_UNDO_INSERT as u16,
-    /// Undo log for update and delete operations
-    UndoUpdate = TRX_UNDO_UPDATE as u16,
-    /// Unknown type of undo type.
-    Unknown = u16::MAX,
+/// A typed view of an undo log header: a slice starting at the header, at
+/// least `TRX_UNDO_LOG_OLD_HDR_SIZE` bytes (the XA accessors need
+/// `TRX_UNDO_LOG_XA_HDR_SIZE`).
+pub struct UndoLogHeader<B> {
+    buf: B,
 }
 
-/// Represents the state of an undo log.
-///
-/// The undo log can be in different states depending on the transaction's
-/// progress and the system's management of undo logs.
-#[repr(u16)]
-#[derive(Display)]
-// Variant names mirror the original InnoDB constants.
-#[allow(clippy::enum_variant_names)]
-pub enum TrxUndoState {
-    /// The undo log is being used by an active transaction
-    UndoActive = TRX_UNDO_ACTIVE as u16,
-    /// The undo log is cached for quick reuse
-    UndoCached = TRX_UNDO_CACHED as u16,
-    /// The insert undo log can be freed
-    UndoToFree = TRX_UNDO_TO_FREE as u16,
-    /// The update undo log will not be reused and can be purged when all data is removed
-    UndoToPurge = TRX_UNDO_TO_PURGE as u16,
-    /// The undo log belongs to a prepared transaction (in two-phase commit)
-    UndoPrepared = TRX_UNDO_PREPARED as u16,
+impl<B: AsRef<[u8]>> UndoLogHeader<B> {
+    /// Wraps a slice that starts at the header.
+    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
+        if buf.as_ref().len() < TRX_UNDO_LOG_OLD_HDR_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        Ok(UndoLogHeader { buf })
+    }
+
+    fn b(&self) -> &[u8] {
+        self.buf.as_ref()
+    }
+
+    /// `TRX_UNDO_TRX_ID`.
+    pub fn trx_id(&self) -> u64 {
+        be::u64_at(self.b(), TRX_UNDO_TRX_ID).expect("sized")
+    }
+
+    /// `TRX_UNDO_TRX_NO`.
+    pub fn trx_no(&self) -> u64 {
+        be::u64_at(self.b(), TRX_UNDO_TRX_NO).expect("sized")
+    }
+
+    /// `TRX_UNDO_DEL_MARKS`.
+    pub fn del_marks(&self) -> bool {
+        be::u16_at(self.b(), TRX_UNDO_DEL_MARKS).expect("sized") != 0
+    }
+
+    /// `TRX_UNDO_LOG_START`.
+    pub fn log_start(&self) -> usize {
+        be::u16_at(self.b(), TRX_UNDO_LOG_START).expect("sized") as usize
+    }
+
+    /// `TRX_UNDO_XID_EXISTS`.
+    pub fn xid_exists(&self) -> bool {
+        self.b()[TRX_UNDO_XID_EXISTS] != 0
+    }
+
+    /// `TRX_UNDO_DICT_TRANS`.
+    pub fn dict_trans(&self) -> bool {
+        self.b()[TRX_UNDO_DICT_TRANS] != 0
+    }
+
+    /// `TRX_UNDO_TABLE_ID`.
+    pub fn table_id(&self) -> u64 {
+        be::u64_at(self.b(), TRX_UNDO_TABLE_ID).expect("sized")
+    }
+
+    /// `TRX_UNDO_NEXT_LOG`.
+    pub fn next_log(&self) -> usize {
+        be::u16_at(self.b(), TRX_UNDO_NEXT_LOG).expect("sized") as usize
+    }
+
+    /// `TRX_UNDO_PREV_LOG`.
+    pub fn prev_log(&self) -> usize {
+        be::u16_at(self.b(), TRX_UNDO_PREV_LOG).expect("sized") as usize
+    }
+
+    /// `TRX_UNDO_HISTORY_NODE`.
+    pub fn history_node(&self) -> FlstNode<&[u8]> {
+        FlstNode::new_checked(
+            &self.b()[TRX_UNDO_HISTORY_NODE
+                ..TRX_UNDO_HISTORY_NODE + FLST_NODE_SIZE],
+        )
+        .expect("sized")
+    }
+
+    /// `trx_undo_read_xid`.
+    pub fn xid(&self) -> Result<Xid, DbErr> {
+        let b = self.b();
+        let mut data = [0u8; XIDDATASIZE];
+        data.copy_from_slice(
+            b.get(TRX_UNDO_XA_XID..TRX_UNDO_XA_XID + XIDDATASIZE)
+                .ok_or(DbErr::Corruption)?,
+        );
+        Ok(Xid {
+            format_id: be::u32_at(b, TRX_UNDO_XA_FORMAT)? as i32,
+            gtrid_length: be::u32_at(b, TRX_UNDO_XA_TRID_LEN)? as i32,
+            bqual_length: be::u32_at(b, TRX_UNDO_XA_BQUAL_LEN)? as i32,
+            data,
+        })
+    }
 }
 
-/// Represents a transaction undo log.
-///
-/// An undo log is a sequence of undo records that describe how to undo
-/// the changes made by a transaction. Each transaction has its own undo log,
-/// which is used for rollback operations and for maintaining MVCC.
-pub struct TrxUndo {
-    /// Undo log slot number within a rollback segment.
-    id: usize,
+impl<B: AsRef<[u8]> + AsMut<[u8]>> UndoLogHeader<B> {
+    // INTERIM(P4): raw, unlogged setters.
 
-    /// Transaction undo type (insert or update).
-    undo_type: TrxUndoType,
+    fn bm(&mut self) -> &mut [u8] {
+        self.buf.as_mut()
+    }
 
-    /// State of the undo log (active, cached, to free, etc.).
-    undo_state: TrxUndoState,
+    pub(crate) fn set_trx_id(&mut self, v: u64) {
+        be::set_u64(self.bm(), TRX_UNDO_TRX_ID, v).expect("sized")
+    }
 
-    /// Relevant only in the undo update log. This is true if the transaction may have deleted records because of a delete of a row or update of an indexed field. Purge is necessary. This is also true if the transaction has updated an externally stored field.
-    del_marks: bool,
+    pub(crate) fn set_trx_no(&mut self, v: u64) {
+        be::set_u64(self.bm(), TRX_UNDO_TRX_NO, v).expect("sized")
+    }
 
-    /// Id of the transaction assigned to the undo log.
-    trx_id: TrxId,
+    pub(crate) fn set_del_marks(&mut self, v: bool) {
+        be::set_u16(self.bm(), TRX_UNDO_DEL_MARKS, v as u16).expect("sized")
+    }
 
-    /// SpaceId of the undo log.
-    space_id: SpaceId,
+    pub(crate) fn set_log_start(&mut self, v: usize) {
+        be::set_u16(self.bm(), TRX_UNDO_LOG_START, v as u16).expect("sized")
+    }
 
-    /// Page number of the header page in the undo log.
+    pub(crate) fn set_xid_exists(&mut self, v: bool) {
+        self.bm()[TRX_UNDO_XID_EXISTS] = v as u8;
+    }
+
+    pub(crate) fn set_dict_trans(&mut self, v: bool) {
+        self.bm()[TRX_UNDO_DICT_TRANS] = v as u8;
+    }
+
+    pub(crate) fn set_table_id(&mut self, v: u64) {
+        be::set_u64(self.bm(), TRX_UNDO_TABLE_ID, v).expect("sized")
+    }
+
+    pub(crate) fn set_next_log(&mut self, v: usize) {
+        be::set_u16(self.bm(), TRX_UNDO_NEXT_LOG, v as u16).expect("sized")
+    }
+
+    pub(crate) fn set_prev_log(&mut self, v: usize) {
+        be::set_u16(self.bm(), TRX_UNDO_PREV_LOG, v as u16).expect("sized")
+    }
+
+    /// `trx_undo_write_xid`.
+    pub(crate) fn write_xid(&mut self, xid: &Xid) -> Result<(), DbErr> {
+        let b = self.bm();
+        be::set_u32(b, TRX_UNDO_XA_FORMAT, xid.format_id as u32)?;
+        be::set_u32(b, TRX_UNDO_XA_TRID_LEN, xid.gtrid_length as u32)?;
+        be::set_u32(b, TRX_UNDO_XA_BQUAL_LEN, xid.bqual_length as u32)?;
+        b.get_mut(TRX_UNDO_XA_XID..TRX_UNDO_XA_XID + XIDDATASIZE)
+            .ok_or(DbErr::Corruption)?
+            .copy_from_slice(&xid.data);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Page access.
+
+/// `trx_undo_page_get`: the undo page `page_no` of `space`.
+pub fn undo_page<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    page_no: PageNo,
+) -> Result<UndoPage<&[u8]>, DbErr> {
+    UndoPage::new_checked(io.page(space, page_no)?)
+}
+
+/// The undo page `page_no` of `space`, for modification.
+pub fn undo_page_mut<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    page_no: PageNo,
+) -> Result<UndoPage<&mut [u8]>, DbErr> {
+    UndoPage::new_checked(io.page_mut(space, page_no)?)
+}
+
+/// The file address of the segment page list base on header page
+/// `hdr_page_no`.
+fn page_list_addr(hdr_page_no: PageNo) -> FilAddr {
+    FilAddr::new(hdr_page_no, TRX_UNDO_SEG_HDR + TRX_UNDO_PAGE_LIST)
+}
+
+/// The file address of the page list node of page `page_no`.
+fn page_node_addr(page_no: PageNo) -> FilAddr {
+    FilAddr::new(page_no, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_NODE)
+}
+
+/// The segment's fseg header on header page `hdr_page_no`.
+fn fseg_hdr(hdr_page_no: PageNo) -> FsegHeaderRef {
+    FsegHeaderRef {
+        page_no: hdr_page_no,
+        off: TRX_UNDO_SEG_HDR + TRX_UNDO_FSEG_HEADER,
+    }
+}
+
+/// An undo record position: page number and byte offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UndoRecPos {
+    /// Page number.
+    pub page_no: PageNo,
+    /// Byte offset of the record on the page.
+    pub offset: usize,
+}
+
+/// `trx_undo_get_prev_rec`: the record before `rec` in the log whose header
+/// is at `(hdr_page_no, hdr_offset)`, possibly on the previous page.
+pub fn trx_undo_get_prev_rec<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    rec: UndoRecPos,
     hdr_page_no: PageNo,
+    hdr_offset: usize,
+) -> Result<Option<UndoRecPos>, DbErr> {
+    let p = undo_page(io, space, rec.page_no)?;
+    if let Some(off) = p.prev_rec(rec.offset, hdr_page_no, hdr_offset)? {
+        return Ok(Some(UndoRecPos { page_no: rec.page_no, offset: off }));
+    }
+    let prev = p.page_node().prev().page_no;
+    if prev == FILL_NULL {
+        return Ok(None);
+    }
+    let p = undo_page(io, space, prev)?;
+    Ok(p.last_rec(hdr_page_no, hdr_offset)?
+        .map(|offset| UndoRecPos { page_no: prev, offset }))
+}
+
+/// `trx_undo_get_next_rec_from_next_page`.
+fn next_rec_from_next_page<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    page_no: PageNo,
+    hdr_page_no: PageNo,
+    hdr_offset: usize,
+) -> Result<Option<UndoRecPos>, DbErr> {
+    let p = undo_page(io, space, page_no)?;
+    if hdr_page_no == page_no && p.log_header(hdr_offset)?.next_log() != 0 {
+        return Ok(None);
+    }
+    let next = p.page_node().next().page_no;
+    if next == FILL_NULL {
+        return Ok(None);
+    }
+    let p = undo_page(io, space, next)?;
+    Ok(p.first_rec(hdr_page_no, hdr_offset)?
+        .map(|offset| UndoRecPos { page_no: next, offset }))
+}
+
+/// `trx_undo_get_next_rec`.
+pub fn trx_undo_get_next_rec<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    rec: UndoRecPos,
+    hdr_page_no: PageNo,
+    hdr_offset: usize,
+) -> Result<Option<UndoRecPos>, DbErr> {
+    let p = undo_page(io, space, rec.page_no)?;
+    if let Some(off) = p.next_rec(rec.offset, hdr_page_no, hdr_offset)? {
+        return Ok(Some(UndoRecPos { page_no: rec.page_no, offset: off }));
+    }
+    next_rec_from_next_page(io, space, rec.page_no, hdr_page_no, hdr_offset)
+}
+
+/// `trx_undo_get_first_rec`.
+pub fn trx_undo_get_first_rec<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hdr_page_no: PageNo,
+    hdr_offset: usize,
+) -> Result<Option<UndoRecPos>, DbErr> {
+    let p = undo_page(io, space, hdr_page_no)?;
+    if let Some(offset) = p.first_rec(hdr_page_no, hdr_offset)? {
+        return Ok(Some(UndoRecPos { page_no: hdr_page_no, offset }));
+    }
+    next_rec_from_next_page(io, space, hdr_page_no, hdr_page_no, hdr_offset)
+}
+
+/// A copy of the record at `pos` (`trx_undo_rec_copy`).
+pub fn trx_undo_rec_copy<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    pos: UndoRecPos,
+) -> Result<Vec<u8>, DbErr> {
+    Ok(undo_page(io, space, pos.page_no)?.rec(pos.offset)?.to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// The memory object.
+
+/// An undo log memory object (`trx_undo_t`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrxUndo {
+    /// Slot index within the rollback segment.
+    pub id: usize,
+    /// Insert or update.
+    pub undo_type: TrxUndoType,
+    /// State of the segment.
+    pub state: TrxUndoState,
+    /// Update undo: the transaction may have delete marked records or
+    /// updated an externally stored field, so purge must look at it.
+    pub del_marks: bool,
+    /// The transaction the log belongs to.
+    pub trx_id: u64,
+    /// XA identifier.
+    pub xid: Xid,
+    /// The log is of a dictionary operation.
+    pub dict_operation: bool,
+    /// Table id of a dictionary operation (`TRX_DICT_OP_TABLE`).
+    pub table_id: u64,
+    /// Rollback segment id.
+    pub rseg_id: usize,
+    /// Space of the segment.
+    pub space: SpaceId,
+    /// Header page.
+    pub hdr_page_no: PageNo,
+    /// Header offset on the header page.
+    pub hdr_offset: usize,
+    /// Last page of the segment.
+    pub last_page_no: PageNo,
+    /// Pages in the segment.
+    pub size: u32,
+    /// No records written yet (or all were rolled back / truncated).
+    pub empty: bool,
+    /// Page of the latest record.
+    pub top_page_no: PageNo,
+    /// Offset of the latest record.
+    pub top_offset: usize,
+    /// Undo number of the latest record.
+    pub top_undo_no: u64,
 }
 
 impl TrxUndo {
-    /// Creates a new transaction undo log with default values.
-    ///
-    /// # Returns
-    ///
-    /// A new TrxUndo instance initialized with default values
-    pub fn new() -> Self {
-        Self {
-            id: 0,
-            undo_type: TrxUndoType::UndoInsert,
-            undo_state: TrxUndoState::UndoActive,
+    /// `trx_undo_mem_create`.
+    pub fn new(
+        rseg: &TrxRseg,
+        id: usize,
+        undo_type: TrxUndoType,
+        trx_id: u64,
+        xid: Xid,
+        page_no: PageNo,
+        offset: usize,
+    ) -> Self {
+        assert!(id < TRX_RSEG_N_SLOTS, "undo->id is {id}");
+        TrxUndo {
+            id,
+            undo_type,
+            state: TrxUndoState::Active,
             del_marks: false,
-            trx_id: TrxId(0),
-            space_id: 0,
-            hdr_page_no: 0,
+            trx_id,
+            xid,
+            dict_operation: false,
+            table_id: 0,
+            rseg_id: rseg.id,
+            space: rseg.space,
+            hdr_page_no: page_no,
+            hdr_offset: offset,
+            last_page_no: page_no,
+            size: 1,
+            empty: true,
+            top_page_no: page_no,
+            top_offset: 0,
+            top_undo_no: 0,
         }
     }
 
-    /// Get the next record in the undo log.
-    ///
-    /// This method retrieves the next undo record in the sequence from the current one.
-    ///
-    /// # Arguments
-    ///
-    /// * `rec` - The current undo record
-    /// * `page_no` - The page number where the record is located
-    /// * `offset` - The offset within the page
-    /// * `mtr` - The mini-transaction for logging
-    ///
-    /// # Returns
-    ///
-    /// The next undo record in the sequence
-    pub fn get_next_rec(
-        &self,
-        rec: &UndoRecord,
-        page_no: PageNo,
-        offset: usize,
-        mtr: &mut Mtr,
-    ) -> UndoRecord {
-        UndoRecord {}
+    /// `trx_undo_mem_init_for_reuse`.
+    pub fn init_for_reuse(&mut self, trx_id: u64, xid: Xid, offset: usize) {
+        self.state = TrxUndoState::Active;
+        self.del_marks = false;
+        self.trx_id = trx_id;
+        self.xid = xid;
+        self.dict_operation = false;
+        self.hdr_offset = offset;
+        self.empty = true;
     }
 
-    /// Return the end offset of the undo log record of the specified undo log on the page.
-    ///
-    /// This method determines where an undo record ends on a page, which is necessary
-    /// for traversing the undo log.
-    ///
-    /// # Arguments
-    ///
-    /// * `undo_page` - The undo page containing the record
-    /// * `page_no` - The page number to check
-    /// * `offset` - The offset of the undo record
-    ///
-    /// # Returns
-    ///
-    /// The end offset of the undo record on the page
-    pub fn trx_undo_page_get_end(
-        &self,
-        undo_page: &UndoPage<impl AsRef<[u8]>>,
-        page_no: PageNo,
-        offset: usize,
-    ) -> usize {
-        if page_no == undo_page.page_get_page_no() {
-            let end = match be::u16_at(undo_page.page_bytes(), offset) {
-                Ok(end) => end,
-                Err(_) => return undo_page.page_get_first_free(),
-            };
-            if end == 0 {
-                // If the end offset is 0, use the free space pointer
-                undo_page.page_get_first_free()
-            } else {
-                end as usize
+    /// The roll pointer of the record at `(page_no, offset)` of this log.
+    pub fn roll_ptr(&self, page_no: PageNo, offset: usize) -> RollPtr {
+        RollPtr::new(
+            self.undo_type == TrxUndoType::Insert,
+            self.rseg_id as u8,
+            page_no,
+            offset as u16,
+        )
+    }
+}
+
+/// `trx_undo_mem_create_at_db_start`: builds the memory object of the
+/// segment in slot `id` (header page `page_no`) from the file.
+pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &TrxRseg,
+    id: usize,
+    page_no: PageNo,
+) -> Result<TrxUndo, DbErr> {
+    if id >= TRX_RSEG_N_SLOTS {
+        return Err(DbErr::Corruption);
+    }
+    let space = rseg.space;
+    let (
+        undo_type,
+        state,
+        offset,
+        trx_id,
+        xid,
+        dict_trans,
+        table_id,
+        size,
+        last_addr,
+    ) = {
+        let p = undo_page(io, space, page_no)?;
+        let undo_type = p.undo_type()?;
+        let state = p.seg_state()?;
+        let offset = p.last_log();
+        let h = p.log_header(offset)?;
+        let xid = if h.xid_exists() { h.xid()? } else { Xid::NULL };
+        (
+            undo_type,
+            state,
+            offset,
+            h.trx_id(),
+            xid,
+            h.dict_trans(),
+            h.table_id(),
+            p.page_list().len(),
+            p.page_list().last(),
+        )
+    };
+    let mut undo =
+        TrxUndo::new(rseg, id, undo_type, trx_id, xid, page_no, offset);
+    undo.dict_operation = dict_trans;
+    undo.table_id = table_id;
+    undo.state = state;
+    undo.size = size;
+    // A segment being freed has an inconsistent page list.
+    if state != TrxUndoState::ToFree {
+        undo.last_page_no = last_addr.page_no;
+        undo.top_page_no = last_addr.page_no;
+        let last = undo_page(io, space, undo.last_page_no)?;
+        match last.last_rec(page_no, offset)? {
+            None => undo.empty = true,
+            Some(rec) => {
+                undo.empty = false;
+                undo.top_offset = rec;
+                undo.top_undo_no = trx_undo_rec_get_undo_no(last.rec(rec)?)?;
             }
-        } else {
-            // If we're checking a different page, use the free space pointer
-            undo_page.page_get_first_free()
         }
     }
+    Ok(undo)
+}
 
-    /// Get the start offset of the undo log records of the specified undo log on the page.
-    ///
-    /// This method determines where undo records start on a page, which is necessary
-    /// for traversing the undo log.
-    ///
-    /// # Arguments
-    ///
-    /// * `undo_page` - The undo page to check
-    /// * `page_no` - The page number to check
-    /// * `offset` - The offset within the page
-    ///
-    /// # Returns
-    ///
-    /// The start offset of the undo records on the page
-    pub fn trx_undo_page_get_start(
-        &self,
-        undo_page: &UndoPage<impl AsRef<[u8]>>,
-        page_no: PageNo,
-        offset: usize,
-    ) -> usize {
-        if page_no == undo_page.page_get_page_no() {
-            // If we're checking the same page, read the start offset from the header
-            offset
-                .checked_add(TRX_UNDO_LOG_START)
-                .and_then(|o| be::u16_at(undo_page.page_bytes(), o).ok())
-                .map_or(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE, |v| {
-                    v as usize
-                })
+// ---------------------------------------------------------------------------
+// Creation, reuse, growth and freeing.
+
+/// `trx_undo_seg_create`: creates a new undo log segment in a free slot of
+/// the rollback segment, with its header page initialized (page header,
+/// segment header, page list holding the header page) but no log header
+/// yet. Returns `(slot, header page)`.
+pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &TrxRseg,
+    undo_type: TrxUndoType,
+) -> Result<(usize, PageNo), DbErr> {
+    let space = rseg.space;
+    let slot = {
+        let h = RsegHeader::new_checked(io.page(space, rseg.page_no)?)?;
+        (0..TRX_RSEG_N_SLOTS).find(|&i| h.undo_slot(i) == FILL_NULL)
+    };
+    let Some(slot) = slot else {
+        tracing::warn!(
+            "cannot find a free slot for an undo log; too many active \
+             transactions running concurrently?"
+        );
+        return Err(DbErr::TooManyConcurrentTrxs);
+    };
+    let (ok, n_reserved) =
+        fsp_reserve_free_extents(io, space, 2, AllocType::Undo)?;
+    if !ok {
+        return Err(DbErr::OutOfFileSpace);
+    }
+    let res = fseg_create_general(
+        io,
+        space,
+        0,
+        TRX_UNDO_SEG_HDR + TRX_UNDO_FSEG_HEADER,
+        true,
+    );
+    io.release_free_extents(space, n_reserved);
+    let Some(page_no) = res? else {
+        return Err(DbErr::OutOfFileSpace);
+    };
+    {
+        let mut p = undo_page_mut(io, space, page_no)?;
+        p.init(undo_type);
+        p.set_page_free(TRX_UNDO_SEG_HDR + TRX_UNDO_SEG_HDR_SIZE);
+        p.set_last_log(0);
+    }
+    flst_init(io, space, page_list_addr(page_no))?;
+    flst_add_last(
+        io,
+        space,
+        page_list_addr(page_no),
+        page_node_addr(page_no),
+    )?;
+    RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?
+        .set_undo_slot(slot, page_no);
+    Ok((slot, page_no))
+}
+
+/// `trx_undo_add_page`: adds a page to the segment of `undo`. Returns the
+/// page number, or `FIL_NULL` if the rollback segment is at its maximum
+/// size or the space is full.
+pub fn trx_undo_add_page<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo: &mut TrxUndo,
+) -> Result<PageNo, DbErr> {
+    if rseg.curr_size == rseg.max_size {
+        return Ok(FILL_NULL);
+    }
+    let space = undo.space;
+    let (ok, n_reserved) =
+        fsp_reserve_free_extents(io, space, 1, AllocType::Undo)?;
+    if !ok {
+        return Ok(FILL_NULL);
+    }
+    let res = fseg_alloc_free_page_general(
+        io,
+        space,
+        fseg_hdr(undo.hdr_page_no),
+        undo.top_page_no + 1,
+        Direction::FspUp,
+        true,
+    );
+    io.release_free_extents(space, n_reserved);
+    let page_no = res?;
+    if page_no == FILL_NULL {
+        return Ok(FILL_NULL);
+    }
+    undo.last_page_no = page_no;
+    undo_page_mut(io, space, page_no)?.init(undo.undo_type);
+    flst_add_last(
+        io,
+        space,
+        page_list_addr(undo.hdr_page_no),
+        page_node_addr(page_no),
+    )?;
+    undo.size += 1;
+    rseg.curr_size += 1;
+    Ok(page_no)
+}
+
+/// `trx_undo_free_page`: frees `page_no` (not the header page) of the
+/// segment whose header page is `hdr_page_no`. If the log is in the
+/// history list, the history size of the rollback segment is decremented.
+/// Returns the last page of the remaining page list.
+pub fn trx_undo_free_page<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    in_history: bool,
+    hdr_page_no: PageNo,
+    page_no: PageNo,
+) -> Result<PageNo, DbErr> {
+    if hdr_page_no == page_no {
+        return Err(DbErr::Corruption);
+    }
+    let space = rseg.space;
+    flst_remove(
+        io,
+        space,
+        page_list_addr(hdr_page_no),
+        page_node_addr(page_no),
+    )?;
+    fseg_free_page(io, space, fseg_hdr(hdr_page_no), page_no)?;
+    let last = flst_get_last(io, space, page_list_addr(hdr_page_no))?;
+    rseg.curr_size -= 1;
+    if in_history {
+        let mut h =
+            RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?;
+        let n = h.history_size();
+        if n == 0 {
+            return Err(DbErr::Corruption);
+        }
+        h.set_history_size(n - 1);
+    }
+    Ok(last.page_no)
+}
+
+/// `trx_undo_free_page_in_rollback`.
+fn free_page_in_rollback<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo: &mut TrxUndo,
+    page_no: PageNo,
+) -> Result<(), DbErr> {
+    undo.last_page_no =
+        trx_undo_free_page(io, rseg, false, undo.hdr_page_no, page_no)?;
+    undo.size -= 1;
+    Ok(())
+}
+
+/// `trx_undo_truncate_end`: removes the records with undo number `>=
+/// limit` from the end of the log (rollback), freeing emptied pages.
+pub fn trx_undo_truncate_end<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo: &mut TrxUndo,
+    limit: u64,
+) -> Result<(), DbErr> {
+    let space = undo.space;
+    loop {
+        let last_page_no = undo.last_page_no;
+        let mut trunc_here = None;
+        let p = undo_page(io, space, last_page_no)?;
+        let mut rec = p.last_rec(undo.hdr_page_no, undo.hdr_offset)?;
+        let free_page = loop {
+            let Some(r) = rec else {
+                if last_page_no == undo.hdr_page_no {
+                    break false;
+                }
+                break true;
+            };
+            if trx_undo_rec_get_undo_no(p.rec(r)?)? >= limit {
+                trunc_here = Some(r);
+            } else {
+                break false;
+            }
+            rec = p.prev_rec(r, undo.hdr_page_no, undo.hdr_offset)?;
+        };
+        if free_page {
+            free_page_in_rollback(io, rseg, undo, last_page_no)?;
+            continue;
+        }
+        if let Some(t) = trunc_here {
+            undo_page_mut(io, space, last_page_no)?.set_page_free(t);
+        }
+        return Ok(());
+    }
+}
+
+/// `trx_undo_truncate_start`: frees the pages at the start of the log
+/// (purge) whose records all have undo numbers `< limit`. The header page
+/// is not freed but emptied of this log's records.
+pub fn trx_undo_truncate_start<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    hdr_page_no: PageNo,
+    hdr_offset: usize,
+    limit: u64,
+) -> Result<(), DbErr> {
+    if limit == 0 {
+        return Ok(());
+    }
+    let space = rseg.space;
+    loop {
+        let Some(rec) =
+            trx_undo_get_first_rec(io, space, hdr_page_no, hdr_offset)?
+        else {
+            return Ok(());
+        };
+        let p = undo_page(io, space, rec.page_no)?;
+        let last =
+            p.last_rec(hdr_page_no, hdr_offset)?.ok_or(DbErr::Corruption)?;
+        if trx_undo_rec_get_undo_no(p.rec(last)?)? >= limit {
+            return Ok(());
+        }
+        if rec.page_no == hdr_page_no {
+            // trx_undo_empty_header_page
+            let end = p.get_end(hdr_page_no, hdr_offset)?;
+            undo_page_mut(io, space, hdr_page_no)?
+                .log_header_mut(hdr_offset)?
+                .set_log_start(end);
         } else {
-            // If we're checking a different page, use the default start position
-            TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE
+            trx_undo_free_page(io, rseg, true, hdr_page_no, rec.page_no)?;
         }
     }
+}
+
+/// `trx_undo_seg_free`: frees an undo log segment that is not in the
+/// history list, step by step, and clears its rollback segment slot.
+pub fn trx_undo_seg_free<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &TrxRseg,
+    undo: &TrxUndo,
+) -> Result<(), DbErr> {
+    loop {
+        if fseg_free_step(io, undo.space, fseg_hdr(undo.hdr_page_no))? {
+            RsegHeader::new_checked(io.page_mut(rseg.space, rseg.page_no)?)?
+                .set_undo_slot(undo.id, FILL_NULL);
+            return Ok(());
+        }
+    }
+}
+
+/// `trx_undo_create`: creates a new undo log segment with one log for
+/// `trx_id`.
+pub fn trx_undo_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo_type: TrxUndoType,
+    trx_id: u64,
+    xid: Xid,
+    support_xa: bool,
+) -> Result<TrxUndo, DbErr> {
+    if rseg.curr_size == rseg.max_size {
+        return Err(DbErr::OutOfFileSpace);
+    }
+    rseg.curr_size += 1;
+    let (id, page_no) = match trx_undo_seg_create(io, rseg, undo_type) {
+        Ok(v) => v,
+        Err(e) => {
+            rseg.curr_size -= 1;
+            return Err(e);
+        }
+    };
+    let offset = {
+        let mut p = undo_page_mut(io, rseg.space, page_no)?;
+        let offset = p.header_create(trx_id)?;
+        if support_xa {
+            p.header_add_space_for_xid(offset)?;
+        }
+        offset
+    };
+    Ok(TrxUndo::new(rseg, id, undo_type, trx_id, xid, page_no, offset))
+}
+
+/// `trx_undo_reuse_cached`: takes a cached segment of `undo_type` from the
+/// rollback segment and starts a new log in it, or returns `None` if there
+/// is none.
+pub fn trx_undo_reuse_cached<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo_type: TrxUndoType,
+    trx_id: u64,
+    xid: Xid,
+    support_xa: bool,
+) -> Result<Option<TrxUndo>, DbErr> {
+    let cached = match undo_type {
+        TrxUndoType::Insert => &mut rseg.insert_undo_cached,
+        TrxUndoType::Update => &mut rseg.update_undo_cached,
+    };
+    if cached.is_empty() {
+        return Ok(None);
+    }
+    let mut undo = cached.remove(0);
+    if undo.size != 1 || undo.id >= TRX_RSEG_N_SLOTS {
+        return Err(DbErr::Corruption);
+    }
+    let offset = {
+        let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
+        let offset = match undo_type {
+            TrxUndoType::Insert => p.insert_header_reuse(trx_id)?,
+            TrxUndoType::Update => {
+                if p.undo_type_raw() != TRX_UNDO_UPDATE {
+                    return Err(DbErr::Corruption);
+                }
+                p.header_create(trx_id)?
+            }
+        };
+        if support_xa {
+            p.header_add_space_for_xid(offset)?;
+        }
+        offset
+    };
+    undo.init_for_reuse(trx_id, xid, offset);
+    Ok(Some(undo))
+}
+
+/// `trx_undo_mark_as_dict_operation`: marks the log header as a dictionary
+/// operation; `table_id` is 0 for index operations (the table is not
+/// dropped on recovery).
+pub fn trx_undo_mark_as_dict_operation<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    undo: &mut TrxUndo,
+    table_id: u64,
+) -> Result<(), DbErr> {
+    undo.table_id = table_id;
+    let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
+    let mut h = p.log_header_mut(undo.hdr_offset)?;
+    h.set_dict_trans(true);
+    h.set_table_id(table_id);
+    undo.dict_operation = true;
+    Ok(())
+}
+
+/// `trx_undo_set_state_at_finish`: sets the segment state at commit or
+/// rollback: a small single-page log is cached (while fewer than 500 logs
+/// of each kind are in use), otherwise insert undo becomes `TO_FREE` and
+/// update undo `TO_PURGE`. Returns the new state.
+pub fn trx_undo_set_state_at_finish<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    rseg: &TrxRseg,
+    undo: &mut TrxUndo,
+) -> Result<TrxUndoState, DbErr> {
+    if undo.id >= TRX_RSEG_N_SLOTS {
+        return Err(DbErr::Corruption);
+    }
+    let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
+    let state = if undo.size == 1 && p.page_free() < TRX_UNDO_PAGE_REUSE_LIMIT
+    {
+        if rseg.update_undo_list.len() < 500
+            && rseg.insert_undo_list.len() < 500
+        {
+            TrxUndoState::Cached
+        } else {
+            TrxUndoState::ToFree
+        }
+    } else if undo.undo_type == TrxUndoType::Insert {
+        TrxUndoState::ToFree
+    } else {
+        TrxUndoState::ToPurge
+    };
+    undo.state = state;
+    p.set_seg_state(state);
+    Ok(state)
+}
+
+/// `trx_undo_set_state_at_prepare`: marks the segment prepared and writes
+/// the XID into the last log header. Like 1.0.6, the XID is written even if
+/// the header has no XA space (`support_xa` off), over the first record
+/// bytes.
+pub fn trx_undo_set_state_at_prepare<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    undo: &mut TrxUndo,
+    xid: Xid,
+) -> Result<(), DbErr> {
+    if undo.id >= TRX_RSEG_N_SLOTS {
+        return Err(DbErr::Corruption);
+    }
+    undo.state = TrxUndoState::Prepared;
+    undo.xid = xid;
+    let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
+    p.set_seg_state(TrxUndoState::Prepared);
+    let offset = p.last_log();
+    let mut h = UndoLogHeader::new_checked(
+        p.as_bytes_mut().get_mut(offset..).ok_or(DbErr::Corruption)?,
+    )?;
+    h.set_xid_exists(true);
+    h.write_xid(&xid)
+}
+
+/// The core of `trx_undo_report_row_operation`: writes one undo record
+/// into `undo` with `write`, adding pages to the log until it fits, and
+/// assigns it undo number `*undo_no`, which is then incremented. `write`
+/// is called with the page frame and the undo number and returns the
+/// record offset, or `None` if the record does not fit (the page end is
+/// then erased, as in 1.0.6). Returns the roll pointer of the record.
+pub fn trx_undo_report<IO, W>(
+    io: &mut IO,
+    rseg: &mut TrxRseg,
+    undo: &mut TrxUndo,
+    undo_no: &mut u64,
+    mut write: W,
+) -> Result<RollPtr, DbErr>
+where
+    IO: FspIo + ?Sized,
+    W: FnMut(&mut [u8], u64) -> Result<Option<usize>, DbErr>,
+{
+    let mut page_no = undo.last_page_no;
+    loop {
+        let frame = io.page_mut(undo.space, page_no)?;
+        match write(frame, *undo_no)? {
+            Some(offset) => {
+                undo.empty = false;
+                undo.top_page_no = page_no;
+                undo.top_offset = offset;
+                undo.top_undo_no = *undo_no;
+                *undo_no += 1;
+                return Ok(undo.roll_ptr(page_no, offset));
+            }
+            None => trx_undo_erase_page_end(frame)?,
+        }
+        if page_no != undo.last_page_no {
+            return Err(DbErr::Corruption);
+        }
+        page_no = trx_undo_add_page(io, rseg, undo)?;
+        if page_no == FILL_NULL {
+            return Err(DbErr::OutOfFileSpace);
+        }
+    }
+}
+
+/// Number of pages in the segment page list of header page `hdr_page_no`.
+pub fn trx_undo_seg_n_pages<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hdr_page_no: PageNo,
+) -> Result<u32, DbErr> {
+    flst_get_len(io, space, page_list_addr(hdr_page_no))
+}
+
+/// The pages of the segment page list of header page `hdr_page_no`, in
+/// list order.
+pub fn trx_undo_seg_pages<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hdr_page_no: PageNo,
+) -> Result<Vec<PageNo>, DbErr> {
+    let n = flst_get_len(io, space, page_list_addr(hdr_page_no))?;
+    let mut out = Vec::with_capacity(n as usize);
+    let mut addr = flst_get_first(io, space, page_list_addr(hdr_page_no))?;
+    while !addr.is_null() {
+        if out.len() > n as usize {
+            return Err(DbErr::Corruption);
+        }
+        out.push(addr.page_no);
+        addr = flst_get_next_addr(io, space, addr)?;
+    }
+    Ok(out)
 }

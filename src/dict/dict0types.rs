@@ -30,18 +30,20 @@ pub struct Field {
     pub fixed_length: usize,
 }
 
-/// Type of index.
-#[derive(Copy, Clone)]
+/// Type of index (a subset of the 1.0.6 `DICT_CLUSTERED | DICT_UNIQUE`
+/// combinations; see `dict0mem::DictIndex::type_` for the full flags).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 // Variant names mirror the original InnoDB constants.
 #[allow(clippy::enum_variant_names)]
 pub enum IndexType {
-    /// Clustered Index.
+    /// Clustered index with unique entries (`DICT_CLUSTERED | DICT_UNIQUE`).
     DictClusteredUnique,
-    /// Unique Index.
+    /// Clustered index whose entries are made unique by `DB_ROW_ID`
+    /// (`DICT_CLUSTERED`).
     DictClusteredNonUnique,
-    /// Universal Index with unique entries.
+    /// Secondary index with unique entries (`DICT_UNIQUE`).
     DictUniversalUnique,
-    /// Universal Index with non-unique entries.
+    /// Secondary index with non-unique entries.
     DictUniversalNonUnique,
 }
 
@@ -275,9 +277,15 @@ impl Index {
     /// # Arguments
     /// * `field` - The field to add to the index
     pub fn add_field(&self, field: Field) {
+        // dict_index_add_col: a column without DATA_NOT_NULL is nullable.
+        let nullable =
+            field.col.lock().unwrap().dtype.pr_type & DATA_NOT_NULL == 0;
         let mut inner = self.inner.lock().unwrap();
         inner.fields.push(field);
         inner.n_defined += 1;
+        if nullable {
+            inner.n_nullable += 1;
+        }
     }
 
     /// Determines if this index is a clustered index.
@@ -295,15 +303,20 @@ impl Index {
         )
     }
 
-    /// Determines if this index is a unique index.
+    /// Determines if this index is a unique index (`dict_index_is_unique`).
     ///
     /// # Returns
-    /// `true` if this is a clustered index, `false` otherwise
+    /// `true` if the index type has `DICT_UNIQUE`, `false` otherwise
     pub fn is_unique(&self) -> bool {
         matches!(
             self.inner.lock().unwrap().index_type,
-            IndexType::DictClusteredNonUnique | IndexType::DictUniversalUnique
+            IndexType::DictClusteredUnique | IndexType::DictUniversalUnique
         )
+    }
+
+    /// Sets the type of this index.
+    pub fn set_index_type(&self, index_type: IndexType) {
+        self.inner.lock().unwrap().index_type = index_type;
     }
 
     /// Get the number of columns that uniquely identify the record.

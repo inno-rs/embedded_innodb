@@ -1,316 +1,620 @@
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use rstest::{fixture, rstest};
 
     use crate::{
-        fil::fil0types::{FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilPageType},
-        innodb::innodb0types::UNIV_PAGE_SIZE,
-        mach::mach0data::{mach_read_from_2, mach_write_to_2},
-        mtr::mtr0mtr::Mtr,
-        page::page0types::Page,
-        trx::trx0undo::{
-            TRX_UNDO_LOG_START, TRX_UNDO_PAGE_FREE, TRX_UNDO_PAGE_HDR_SIZE,
-            TRX_UNDO_PAGE_START, TRX_UNDO_PAGE_TYPE, TrxUndo, TrxUndoType,
-            UndoPage,
+        fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilPageType},
+        fsp::{
+            fsp0fsp::fsp_validate, fsp0io::MemSpaces,
+            fsp0sys::create_system_tablespace,
+        },
+        fut::fut0fut::FilePages,
+        innodb::innodb0types::{DbErr, PageNo},
+        page::page0types::be,
+        trx::{
+            trx0rec::{
+                RollPtr, UndoField, trx_undo_page_report_insert,
+                trx_undo_rec_get_undo_no, trx_undo_rec_parse,
+            },
+            trx0rseg::{RsegHeader, TrxRseg, trx_rseg_mem_create},
+            trx0undo::*,
         },
     };
 
-    // Define private constants from trx0undo.rs
-    const TRX_UNDO_PAGE_HDR: usize = FSEG_PAGE_DATA;
+    const RSEG_PAGE: PageNo = 6;
 
-    struct UndoPageFixture {
-        undo_page: UndoPage<Vec<u8>>,
-        page_no: u32,
+    fn sys() -> (MemSpaces, TrxRseg) {
+        let mut io = MemSpaces::new();
+        io.create_space(0, 640);
+        create_system_tablespace(&mut io, 640).unwrap();
+        let (rseg, rec, hist) =
+            trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).unwrap();
+        assert!(rec.insert.is_empty() && rec.update.is_empty());
+        assert_eq!(hist, 0);
+        assert_eq!(rseg.curr_size, 1);
+        assert_eq!(rseg.max_size, 0xFFFF_FFFE);
+        (io, rseg)
     }
 
-    impl UndoPageFixture {
-        fn new(page_no: u32) -> Self {
-            let mut page = Page::new_checked(vec![0u8; UNIV_PAGE_SIZE])
-                .expect("page-sized buffer");
-            page.set_page_no(page_no);
-            let undo_page = UndoPage::new(page);
+    fn slot(io: &mut MemSpaces, n: usize) -> PageNo {
+        RsegHeader::new_checked(io.page(0, RSEG_PAGE).unwrap())
+            .unwrap()
+            .undo_slot(n)
+    }
 
-            UndoPageFixture { undo_page, page_no }
+    /// Writes an insert undo record of a `len`-byte key.
+    fn report_insert(
+        io: &mut MemSpaces,
+        rseg: &mut TrxRseg,
+        undo: &mut TrxUndo,
+        undo_no: &mut u64,
+        len: usize,
+    ) -> RollPtr {
+        let key = vec![(*undo_no % 251) as u8; len];
+        trx_undo_report(io, rseg, undo, undo_no, |page, no| {
+            trx_undo_page_report_insert(page, no, 42, &[UndoField::new(&key)])
+        })
+        .unwrap()
+    }
+
+    /// All records of a log, first to last.
+    fn walk(io: &mut MemSpaces, undo: &TrxUndo) -> Vec<(UndoRecPos, u64)> {
+        let mut out = Vec::new();
+        let mut cur =
+            trx_undo_get_first_rec(io, 0, undo.hdr_page_no, undo.hdr_offset)
+                .unwrap();
+        while let Some(pos) = cur {
+            let rec = trx_undo_rec_copy(io, 0, pos).unwrap();
+            out.push((pos, trx_undo_rec_get_undo_no(&rec).unwrap()));
+            cur = trx_undo_get_next_rec(
+                io,
+                0,
+                pos,
+                undo.hdr_page_no,
+                undo.hdr_offset,
+            )
+            .unwrap();
         }
+        out
     }
 
-    #[fixture]
-    fn undo_page_fixture() -> UndoPageFixture {
-        UndoPageFixture::new(1)
+    fn walk_back(io: &mut MemSpaces, undo: &TrxUndo) -> Vec<u64> {
+        let mut out = Vec::new();
+        let p = undo_page(io, 0, undo.last_page_no).unwrap();
+        let mut cur = p
+            .last_rec(undo.hdr_page_no, undo.hdr_offset)
+            .unwrap()
+            .map(|offset| UndoRecPos { page_no: undo.last_page_no, offset });
+        while let Some(pos) = cur {
+            let rec = trx_undo_rec_copy(io, 0, pos).unwrap();
+            out.push(trx_undo_rec_get_undo_no(&rec).unwrap());
+            cur = trx_undo_get_prev_rec(
+                io,
+                0,
+                pos,
+                undo.hdr_page_no,
+                undo.hdr_offset,
+            )
+            .unwrap();
+        }
+        out
     }
 
-    #[fixture]
-    fn trx_undo() -> TrxUndo {
-        TrxUndo::new()
-    }
-
-    #[rstest]
-    fn test_trx_undo_page_get_start_same_page(
-        mut undo_page_fixture: UndoPageFixture,
-        trx_undo: TrxUndo,
-    ) {
-        // Setup: Set a start offset in the undo page header
-        let expected_start = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE + 10; // Some arbitrary offset after the header
-        let offset = TRX_UNDO_PAGE_HDR; // Offset to the undo log header
-
-        // Write the start offset to the undo log header
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()
-                [offset + TRX_UNDO_LOG_START..],
-            expected_start as u16,
+    #[test]
+    fn new_insert_undo_segment_layout() {
+        let (mut io, mut rseg) = sys();
+        let undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            0x1234,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        assert_eq!(undo.id, 0);
+        assert_eq!(undo.hdr_offset, 86);
+        assert_eq!(undo.size, 1);
+        assert!(undo.empty);
+        assert_eq!(rseg.curr_size, 2);
+        assert_eq!(slot(&mut io, 0), undo.hdr_page_no);
+        let p = undo_page(&mut io, 0, undo.hdr_page_no).unwrap();
+        let b = p.as_bytes();
+        assert_eq!(
+            be::u16_at(b, FIL_PAGE_TYPE).unwrap(),
+            FilPageType::UndoLog as u16
         );
-
-        // Action: Call the function with the same page number
-        let result = trx_undo.trx_undo_page_get_start(
-            &undo_page_fixture.undo_page,
-            undo_page_fixture.page_no,
-            offset,
+        assert_eq!(p.undo_type().unwrap(), TrxUndoType::Insert);
+        // 86 + TRX_UNDO_LOG_OLD_HDR_SIZE (no XA space: support_xa is off).
+        assert_eq!(p.page_start(), 132);
+        assert_eq!(p.page_free(), 132);
+        assert_eq!(p.seg_state().unwrap(), TrxUndoState::Active);
+        assert_eq!(p.last_log(), 86);
+        assert_eq!(p.page_list().len(), 1);
+        assert_eq!(p.page_list().first().page_no, undo.hdr_page_no);
+        assert_eq!(
+            p.page_list().first().off(),
+            TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_NODE
         );
+        let h = p.log_header(86).unwrap();
+        assert_eq!(h.trx_id(), 0x1234);
+        assert!(h.del_marks());
+        assert_eq!(h.log_start(), 132);
+        assert!(!h.xid_exists());
+        assert!(!h.dict_trans());
+        assert_eq!(h.next_log(), 0);
+        assert_eq!(h.prev_log(), 0);
+        fsp_validate(&mut io, 0).unwrap();
 
-        // Assert: The result should be the expected start offset
-        assert_eq!(result, expected_start);
+        // With XA, the records start after the XID.
+        let u2 = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Update,
+            7,
+            Xid::NULL,
+            true,
+        )
+        .unwrap();
+        assert_eq!(u2.id, 1);
+        let p = undo_page(&mut io, 0, u2.hdr_page_no).unwrap();
+        assert_eq!(p.page_free(), 86 + TRX_UNDO_LOG_XA_HDR_SIZE);
+        assert_eq!(p.log_header(86).unwrap().log_start(), 272);
     }
 
-    #[rstest]
-    fn test_trx_undo_page_get_start_different_page(
-        undo_page_fixture: UndoPageFixture,
-        trx_undo: TrxUndo,
-    ) {
-        // Setup: Use a different page number than the fixture's page number
-        let different_page_no = undo_page_fixture.page_no + 1;
-        let offset = TRX_UNDO_PAGE_HDR; // Offset to the undo log header
-
-        // Action: Call the function with a different page number
-        let result = trx_undo.trx_undo_page_get_start(
-            &undo_page_fixture.undo_page,
-            different_page_no,
-            offset,
+    /// Regression: `undo_no` was never incremented. Records also span
+    /// pages, and the chain reads back in both directions.
+    #[test]
+    fn report_assigns_undo_numbers_and_adds_pages() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let mut undo_no = 0;
+        let mut ptrs = Vec::new();
+        for _ in 0..200 {
+            ptrs.push(report_insert(
+                &mut io,
+                &mut rseg,
+                &mut undo,
+                &mut undo_no,
+                300,
+            ));
+        }
+        assert_eq!(undo_no, 200);
+        assert_eq!(undo.top_undo_no, 199);
+        assert!(undo.size > 1);
+        assert_eq!(rseg.curr_size, 1 + undo.size);
+        assert_eq!(
+            trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).unwrap(),
+            undo.size
         );
-
-        // Assert: The result should be the default start position
-        assert_eq!(result, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE);
+        let pages = trx_undo_seg_pages(&mut io, 0, undo.hdr_page_no).unwrap();
+        assert_eq!(*pages.last().unwrap(), undo.last_page_no);
+        // Roll pointers point at the records.
+        for (i, rp) in ptrs.iter().enumerate() {
+            assert!(rp.is_insert);
+            assert_eq!(rp.rseg_id, 0);
+            let rec = trx_undo_rec_copy(
+                &mut io,
+                0,
+                UndoRecPos { page_no: rp.page_no, offset: rp.offset as usize },
+            )
+            .unwrap();
+            let r = trx_undo_rec_parse(&rec, 1).unwrap();
+            assert_eq!(r.pars.undo_no, i as u64);
+            assert_eq!(
+                r.row_ref[0].data.unwrap(),
+                &vec![(i % 251) as u8; 300][..]
+            );
+        }
+        let fwd = walk(&mut io, &undo);
+        assert_eq!(
+            fwd.iter().map(|x| x.1).collect::<Vec<_>>(),
+            (0..200).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            walk_back(&mut io, &undo),
+            (0..200).rev().collect::<Vec<_>>()
+        );
+        // Every page but the last one had its unused end erased.
+        for &pg in &pages[..pages.len() - 1] {
+            let p = undo_page(&mut io, 0, pg).unwrap();
+            let f = p.page_free();
+            assert!(p.as_bytes()[f..16384 - 8].iter().all(|&b| b == 0xFF));
+        }
+        // The memory object rebuilt from the file is the same.
+        let again = trx_undo_mem_create_at_db_start(
+            &mut io,
+            &rseg,
+            undo.id,
+            undo.hdr_page_no,
+        )
+        .unwrap();
+        assert_eq!(again.last_page_no, undo.last_page_no);
+        assert_eq!(again.top_page_no, undo.top_page_no);
+        assert_eq!(again.top_offset, undo.top_offset);
+        assert_eq!(again.top_undo_no, undo.top_undo_no);
+        assert_eq!(again.size, undo.size);
+        assert!(!again.empty);
+        fsp_validate(&mut io, 0).unwrap();
     }
 
-    #[rstest]
-    fn test_trx_undo_page_get_end_same_page_non_zero(
-        mut undo_page_fixture: UndoPageFixture,
-        trx_undo: TrxUndo,
-    ) {
-        // Setup: Set a non-zero end offset in the undo page
-        let expected_end = 500; // Some arbitrary offset
-        let offset = 100; // Offset to check
-
-        // Write the end offset to the page at the specified offset
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[offset..],
-            expected_end as u16,
-        );
-
-        // Action: Call the function with the same page number
-        let result = trx_undo.trx_undo_page_get_end(
-            &undo_page_fixture.undo_page,
-            undo_page_fixture.page_no,
-            offset,
-        );
-
-        // Assert: The result should be the expected end offset
-        assert_eq!(result, expected_end);
+    #[test]
+    fn truncate_end_frees_pages_and_records() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let mut undo_no = 0;
+        for _ in 0..150 {
+            report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300);
+        }
+        let size_before = undo.size;
+        trx_undo_truncate_end(&mut io, &mut rseg, &mut undo, 20).unwrap();
+        assert!(undo.size < size_before);
+        assert_eq!(rseg.curr_size, 1 + undo.size);
+        let left: Vec<u64> =
+            walk(&mut io, &undo).iter().map(|x| x.1).collect();
+        assert_eq!(left, (0..20).collect::<Vec<_>>());
+        // New records continue after the truncation point.
+        undo_no = 20;
+        report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 10);
+        let left: Vec<u64> =
+            walk(&mut io, &undo).iter().map(|x| x.1).collect();
+        assert_eq!(left, (0..21).collect::<Vec<_>>());
+        trx_undo_truncate_end(&mut io, &mut rseg, &mut undo, 0).unwrap();
+        assert!(walk(&mut io, &undo).is_empty());
+        assert_eq!(undo.size, 1);
+        assert_eq!(undo.last_page_no, undo.hdr_page_no);
+        fsp_validate(&mut io, 0).unwrap();
     }
 
-    #[rstest]
-    fn test_trx_undo_page_get_end_same_page_zero(
-        mut undo_page_fixture: UndoPageFixture,
-        trx_undo: TrxUndo,
-    ) {
-        // Setup: Set a zero end offset in the undo page
-        let offset = 100; // Offset to check
-        let free_space = 800; // Some arbitrary free space offset
+    #[test]
+    fn insert_undo_cache_and_reuse() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let mut undo_no = 0;
+        report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 10);
+        let st =
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap();
+        assert_eq!(st, TrxUndoState::Cached);
+        assert_eq!(
+            undo_page(&mut io, 0, undo.hdr_page_no)
+                .unwrap()
+                .seg_state()
+                .unwrap(),
+            TrxUndoState::Cached
+        );
+        let hdr = undo.hdr_page_no;
+        rseg.insert_undo_cached.insert(0, undo);
+        let u = trx_undo_reuse_cached(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            9,
+            Xid::NULL,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(u.hdr_page_no, hdr);
+        assert_eq!(u.hdr_offset, 86);
+        assert_eq!(u.trx_id, 9);
+        assert!(u.empty);
+        let p = undo_page(&mut io, 0, hdr).unwrap();
+        assert_eq!(p.page_free(), 132);
+        assert_eq!(p.seg_state().unwrap(), TrxUndoState::Active);
+        assert_eq!(p.log_header(86).unwrap().trx_id(), 9);
+        assert!(
+            trx_undo_reuse_cached(
+                &mut io,
+                &mut rseg,
+                TrxUndoType::Insert,
+                9,
+                Xid::NULL,
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 
-        // Write zero to the end offset
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[offset..],
+    #[test]
+    fn large_insert_undo_is_freed() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let mut undo_no = 0;
+        for _ in 0..100 {
+            report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300);
+        }
+        let st =
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap();
+        assert_eq!(st, TrxUndoState::ToFree);
+        trx_undo_seg_free(&mut io, &rseg, &undo).unwrap();
+        assert_eq!(slot(&mut io, undo.id), FILL_NULL);
+        fsp_validate(&mut io, 0).unwrap();
+        // The slot is reused.
+        let u = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Update,
+            6,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        assert_eq!(u.id, undo.id);
+    }
+
+    #[test]
+    fn update_undo_reuse_appends_log_headers() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Update,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let hdr = undo.hdr_page_no;
+        // An update undo record via the raw page: a delete mark.
+        let mut undo_no = 0;
+        let rec_ = crate::trx::trx0rec::ModifyRec {
+            fields: vec![
+                UndoField::new(b"k"),
+                UndoField::new(&[0; 6]),
+                UndoField::new(&[0; 7]),
+            ],
+            n_unique: 1,
+            info_bits: 0,
+            trx_id: 1,
+            roll_ptr: 0,
+            ord_part: vec![true, false, false],
+            ord_fields: vec![0],
+        };
+        trx_undo_report(
+            &mut io,
+            &mut rseg,
+            &mut undo,
+            &mut undo_no,
+            |p, no| {
+                Ok(crate::trx::trx0rec::trx_undo_page_report_modify(
+                    p,
+                    5,
+                    no,
+                    3,
+                    &rec_,
+                    crate::trx::trx0rec::ModifyOp::DelMark,
+                    0,
+                    &mut crate::trx::trx0rec::NoExtern,
+                )?
+                .map(|r| r.offset))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap(),
+            TrxUndoState::Cached
+        );
+        let first_end = undo_page(&mut io, 0, hdr).unwrap().page_free();
+        rseg.update_undo_cached.insert(0, undo.clone());
+        let u2 = trx_undo_reuse_cached(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Update,
+            8,
+            Xid::NULL,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(u2.hdr_offset, first_end);
+        {
+            let p = undo_page(&mut io, 0, hdr).unwrap();
+            assert_eq!(p.last_log(), first_end);
+            let h1 = p.log_header(86).unwrap();
+            assert_eq!(h1.next_log(), first_end);
+            let h2 = p.log_header(first_end).unwrap();
+            assert_eq!(h2.prev_log(), 86);
+            assert_eq!(h2.trx_id(), 8);
+            assert_eq!(p.page_start(), first_end + TRX_UNDO_LOG_OLD_HDR_SIZE);
+            // The first log ends where the second header starts.
+            assert_eq!(p.get_end(hdr, 86).unwrap(), first_end);
+            assert_eq!(p.first_rec(hdr, first_end).unwrap(), None);
+        }
+        // The old log's record is still readable through its header.
+        assert_eq!(walk(&mut io, &undo).len(), 1);
+        // Discarding the new, empty log restores the page.
+        undo_page_mut(&mut io, 0, hdr)
+            .unwrap()
+            .discard_latest_update_undo()
+            .unwrap();
+        let p = undo_page(&mut io, 0, hdr).unwrap();
+        assert_eq!(p.last_log(), 86);
+        assert_eq!(p.page_free(), first_end);
+        assert_eq!(p.page_start(), 132);
+        assert_eq!(p.seg_state().unwrap(), TrxUndoState::Cached);
+        assert_eq!(p.log_header(86).unwrap().next_log(), 0);
+    }
+
+    #[test]
+    fn truncate_start_frees_purged_pages() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        let mut undo_no = 0;
+        for _ in 0..150 {
+            report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300);
+        }
+        // Pretend the log is in the history list.
+        let size = undo.size;
+        RsegHeader::new_checked(io.page_mut(0, RSEG_PAGE).unwrap())
+            .unwrap()
+            .set_history_size(size);
+        let all = walk(&mut io, &undo);
+        // Records < limit on whole pages go; the header page is emptied.
+        let limit = 120;
+        let keep_page = all.iter().find(|x| x.1 == limit).unwrap().0.page_no;
+        trx_undo_truncate_start(
+            &mut io,
+            &mut rseg,
+            undo.hdr_page_no,
+            undo.hdr_offset,
+            limit,
+        )
+        .unwrap();
+        let left = walk(&mut io, &undo);
+        let expect: Vec<_> = all
+            .iter()
+            .skip_while(|x| x.0.page_no != keep_page)
+            .copied()
+            .collect();
+        assert_eq!(left, expect);
+        assert!(left.first().unwrap().1 < limit);
+        assert_ne!(keep_page, undo.hdr_page_no);
+        assert_eq!(left.last().unwrap().1, 149);
+        let freed =
+            size - trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).unwrap();
+        assert!(freed > 0);
+        let hist = RsegHeader::new_checked(io.page(0, RSEG_PAGE).unwrap())
+            .unwrap()
+            .history_size();
+        assert_eq!(hist, size - freed);
+        // limit 0 does nothing.
+        trx_undo_truncate_start(
+            &mut io,
+            &mut rseg,
+            undo.hdr_page_no,
+            undo.hdr_offset,
             0,
-        );
-
-        // Mock the free space pointer
-        let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
-            free_space as u16,
-        );
-
-        // Action: Call the function with the same page number
-        let result = trx_undo.trx_undo_page_get_end(
-            &undo_page_fixture.undo_page,
-            undo_page_fixture.page_no,
-            offset,
-        );
-
-        // Assert: The result should be the free space pointer
-        assert_eq!(result, free_space);
+        )
+        .unwrap();
+        assert_eq!(walk(&mut io, &undo), left);
+        fsp_validate(&mut io, 0).unwrap();
     }
 
-    #[rstest]
-    fn test_trx_undo_page_get_end_different_page(
-        mut undo_page_fixture: UndoPageFixture,
-        trx_undo: TrxUndo,
-    ) {
-        // Setup: Use a different page number than the fixture's page number
-        let different_page_no = undo_page_fixture.page_no + 1;
-        let offset = 100; // Offset to check
-        let free_space = 800; // Some arbitrary free space offset
-
-        // Mock the free space pointer
-        let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
-            free_space as u16,
-        );
-
-        // Action: Call the function with a different page number
-        let result = trx_undo.trx_undo_page_get_end(
-            &undo_page_fixture.undo_page,
-            different_page_no,
-            offset,
-        );
-
-        // Assert: The result should be the free space pointer
-        assert_eq!(result, free_space);
+    #[test]
+    fn prepare_writes_xid_and_restart_reads_it() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            true,
+        )
+        .unwrap();
+        let mut xid = Xid {
+            format_id: 1,
+            gtrid_length: 3,
+            bqual_length: 2,
+            ..Xid::NULL
+        };
+        xid.data[..5].copy_from_slice(b"abcde");
+        trx_undo_set_state_at_prepare(&mut io, &mut undo, xid).unwrap();
+        let (r, rec, _) =
+            trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).unwrap();
+        assert_eq!(rec.insert.len(), 1);
+        assert_eq!(rec.insert[0].state, TrxUndoState::Prepared);
+        assert_eq!(rec.insert[0].xid, xid);
+        assert_eq!(r.insert_undo_list, vec![undo.id]);
+        assert_eq!(r.curr_size, 2);
     }
 
-    #[rstest]
-    fn test_undo_page_get_first_free(mut undo_page_fixture: UndoPageFixture) {
-        // Setup: Set a specific free space offset in the undo page header
-        let expected_free_offset = 500; // Some arbitrary offset
-        let free_offset = TRX_UNDO_PAGE_HDR + 4; // TRX_UNDO_PAGE_FREE offset
-
-        // Write the free space offset to the header
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[free_offset..],
-            expected_free_offset as u16,
-        );
-
-        // Action: Call page_get_first_free
-        let result = undo_page_fixture.undo_page.page_get_first_free();
-
-        // Assert: The result should match the expected free offset
-        assert_eq!(result, expected_free_offset);
+    #[test]
+    fn mark_as_dict_operation() {
+        let (mut io, mut rseg) = sys();
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .unwrap();
+        trx_undo_mark_as_dict_operation(&mut io, &mut undo, 0x77).unwrap();
+        let p = undo_page(&mut io, 0, undo.hdr_page_no).unwrap();
+        let h = p.log_header(undo.hdr_offset).unwrap();
+        assert!(h.dict_trans());
+        assert_eq!(h.table_id(), 0x77);
     }
 
-    #[rstest]
-    fn test_undo_page_set_first_free(mut undo_page_fixture: UndoPageFixture) {
-        // Setup: Define a new free space offset to set
-        let new_free_offset = 600; // Some arbitrary offset
-
-        // Action: Call page_set_first_free
-        undo_page_fixture.undo_page.page_set_first_free(new_free_offset);
-
-        // Verify: The free space offset in the header should be updated
-        let result = undo_page_fixture.undo_page.page_get_first_free();
-
-        // Assert: The result should match the new free offset we set
-        assert_eq!(result, new_free_offset);
-    }
-
-    #[rstest]
-    fn test_undo_page_get_undo_type(mut undo_page_fixture: UndoPageFixture) {
-        // Setup: Set the undo type in the page header
-        let type_offset = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE;
-
-        // Test for UndoInsert type
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
-            TrxUndoType::UndoInsert as u16,
-        );
-
-        // Action: Get the undo type
-        let result = undo_page_fixture.undo_page.page_get_undo_type();
-
-        // Assert: Should be UndoInsert
-        assert_eq!(result, TrxUndoType::UndoInsert);
-
-        // Test for UndoUpdate type
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
-            TrxUndoType::UndoUpdate as u16,
-        );
-
-        // Action: Get the undo type again
-        let result = undo_page_fixture.undo_page.page_get_undo_type();
-
-        // Assert: Should be UndoUpdate
-        assert_eq!(result, TrxUndoType::UndoUpdate);
-
-        // Test for unknown type
-        mach_write_to_2(
-            &mut undo_page_fixture.undo_page.page_bytes_mut()[type_offset..],
-            999,
-        ); // Some invalid value
-
-        // Action: Get the undo type again
-        let result = undo_page_fixture.undo_page.page_get_undo_type();
-
-        // Assert: Should be Unknown
-        assert_eq!(result, TrxUndoType::Unknown);
-    }
-
-    #[rstest]
-    fn test_trx_undo_page_init(mut undo_page_fixture: UndoPageFixture) {
-        // Setup: Create a mini-transaction for logging
-        let mut mtr = Mtr::new();
-
-        // Action: Initialize the undo page with UndoInsert type
-        undo_page_fixture
-            .undo_page
-            .trx_undo_page_init(TrxUndoType::UndoInsert, &mut mtr);
-
-        // Verify: Check that the page was initialized correctly
-
-        // 1. Check the undo page type
-        let type_val = mach_read_from_2(
-            &undo_page_fixture.undo_page.page_bytes_mut()
-                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
-        );
-        assert_eq!(type_val, TrxUndoType::UndoInsert as u16);
-
-        // 2. Check the start pointer
-        let start_val = mach_read_from_2(
-            &undo_page_fixture.undo_page.page_bytes_mut()
-                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START..],
-        );
+    #[test]
+    fn rseg_full_and_out_of_slots() {
+        let (mut io, mut rseg) = sys();
+        rseg.max_size = rseg.curr_size;
         assert_eq!(
-            start_val as usize,
-            TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE
+            trx_undo_create(
+                &mut io,
+                &mut rseg,
+                TrxUndoType::Insert,
+                5,
+                Xid::NULL,
+                false
+            ),
+            Err(DbErr::OutOfFileSpace)
         );
-
-        // 3. Check the free pointer
-        let free_val = mach_read_from_2(
-            &undo_page_fixture.undo_page.page_bytes_mut()
-                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE..],
-        );
+        rseg.max_size = u32::MAX;
+        {
+            let mut h =
+                RsegHeader::new_checked(io.page_mut(0, RSEG_PAGE).unwrap())
+                    .unwrap();
+            for i in 0..crate::trx::trx0rseg::TRX_RSEG_N_SLOTS {
+                h.set_undo_slot(i, 1);
+            }
+        }
+        let before = rseg.curr_size;
         assert_eq!(
-            free_val as usize,
-            TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE
+            trx_undo_create(
+                &mut io,
+                &mut rseg,
+                TrxUndoType::Insert,
+                5,
+                Xid::NULL,
+                false
+            ),
+            Err(DbErr::TooManyConcurrentTrxs)
         );
-
-        // 4. Check the page type
-        let page_type = mach_read_from_2(
-            &undo_page_fixture.undo_page.page_bytes_mut()[FIL_PAGE_TYPE..],
-        );
-        assert_eq!(page_type, FilPageType::UndoLog as u16);
-
-        // 5. Repeat with UndoUpdate type
-        let mut undo_page_fixture2 = UndoPageFixture::new(2);
-        let mut mtr2 = Mtr::new();
-
-        undo_page_fixture2
-            .undo_page
-            .trx_undo_page_init(TrxUndoType::UndoUpdate, &mut mtr2);
-        let type_val2 = mach_read_from_2(
-            &undo_page_fixture2.undo_page.page_bytes_mut()
-                [TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE..],
-        );
-        assert_eq!(type_val2, TrxUndoType::UndoUpdate as u16);
+        assert_eq!(rseg.curr_size, before);
     }
 }

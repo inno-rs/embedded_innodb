@@ -57,3 +57,8 @@ jobs:
     # exactly the same shape for the same inserts.
     - name: B-tree cross-check (C index pages vs Rust B-tree)
       run: cargo test -p harness --features c-oracle --test btr_oracle -- --nocapture
+
+    # Undo logs written by the C library, read with the Rust undo views
+    # and re-encoded byte for byte by the Rust undo record writers.
+    - name: Undo logs (C oracle)
+      run: cargo test -p harness --features c-oracle --test c_oracle_undo

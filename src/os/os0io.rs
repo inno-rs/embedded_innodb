@@ -229,6 +229,15 @@ impl RawIoFuture {
     }
 }
 
+#[cfg(test)]
+impl RawIoFuture {
+    /// Test backends: a raw future that touches the caller's memory only
+    /// while it is being polled (so dropping it needs no wait).
+    pub(crate) fn from_polled(inner: IoFuture<'static, ()>) -> Self {
+        Self::new(inner, None)
+    }
+}
+
 impl Future for RawIoFuture {
     type Output = OsResult<()>;
 
