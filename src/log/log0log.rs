@@ -37,9 +37,12 @@
 //! advance the bookkeeping. It stands in for the redo log in tests of the
 //! legacy buffer pool and needs no runtime.
 //!
-//! Not yet ported: opening an existing log (recovery), the checkpoint and
-//! buffer-pool flush margins (`log_check_margins`), archiving, and more
-//! than one log group.
+//! An existing log is opened by recovery
+//! ([`recv_recovery_from_checkpoint_start`](crate::log::log0recovery::recv_recovery_from_checkpoint_start)),
+//! which returns the `Log` positioned after the last complete mtr group.
+//!
+//! Not yet ported: the checkpoint and buffer-pool flush margins
+//! (`log_check_margins`), archiving, and more than one log group.
 
 use std::{path::Path, sync::Arc};
 
@@ -127,7 +130,7 @@ pub(crate) struct LogState {
     /// Value for `LOG_CHECKPOINT_FSP_FREE_LIMIT` (MB).
     fsp_free_limit: u32,
     /// Checkpoint block buffer (zeroed once, like the reference's).
-    checkpoint_buf: [u8; LOG_BLOCK_SIZE],
+    pub(crate) checkpoint_buf: [u8; LOG_BLOCK_SIZE],
     /// The group's geometry.
     pub(crate) geometry: LogGroupGeometry,
     /// `group->lsn`: an LSN whose group offset is known.
@@ -191,6 +194,40 @@ impl LogState {
         log_block_set_first_rec_group(&mut st.buf, LOG_BLOCK_HDR_SIZE);
         st.buf_free = LOG_BLOCK_HDR_SIZE;
         st.lsn = LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn;
+        st
+    }
+
+    /// The state after recovery: the log continues at `lsn`, in the last
+    /// block read back from the files (`last_block`, the block containing
+    /// `lsn`); `checkpoint_lsn` is the checkpoint recovery started from.
+    ///
+    /// ref: log/log0recv.c `recv_recovery_from_checkpoint_start_func`
+    /// (after `recv_synchronize_groups`), `log_group_set_fields`.
+    pub(crate) fn recovered(
+        buf_size: usize,
+        geometry: LogGroupGeometry,
+        lsn: Lsn,
+        last_block: &[u8],
+        checkpoint_lsn: Lsn,
+        next_checkpoint_no: u64,
+        group_lsn_offset: u64,
+    ) -> Self {
+        let mut st = Self::new(buf_size, geometry);
+        st.buf.fill(0);
+        st.buf[..LOG_BLOCK_SIZE]
+            .copy_from_slice(&last_block[..LOG_BLOCK_SIZE]);
+        st.lsn = lsn;
+        st.buf_free = (lsn % LOG_BLOCK_SIZE as Lsn) as usize;
+        st.buf_next_to_write = st.buf_free;
+        st.written_to_all_lsn = lsn;
+        // The log up to `lsn` is in the files: nothing to fsync for it.
+        st.flushed_to_disk_lsn = lsn;
+        st.write_lsn = lsn;
+        st.current_flush_lsn = lsn;
+        st.last_checkpoint_lsn = checkpoint_lsn;
+        st.next_checkpoint_no = next_checkpoint_no;
+        st.group_lsn = lsn;
+        st.group_lsn_offset = group_lsn_offset;
         st
     }
 
@@ -472,6 +509,17 @@ pub struct Log {
     shared: Arc<Shared>,
 }
 
+impl std::fmt::Debug for Log {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.shared.state.lock();
+        f.debug_struct("Log")
+            .field("lsn", &st.lsn)
+            .field("flushed_to_disk_lsn", &st.flushed_to_disk_lsn)
+            .field("last_checkpoint_lsn", &st.last_checkpoint_lsn)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Log {
     /// A detached log (no files) with a `buffer_size`-byte buffer, for the
     /// legacy buffer pool and tests. Writes only advance the bookkeeping.
@@ -522,6 +570,15 @@ impl Log {
             files.push(f);
         }
         Ok(Self::with_state(LogState::new(buf_size, geometry), Some(files)))
+    }
+
+    /// The log after recovery, writing to `files` (opened by
+    /// [`LogFiles::open`](crate::log::log0recovery::LogFiles::open)).
+    pub(crate) fn from_recovered(
+        state: LogState,
+        files: Vec<Arc<dyn IoFile>>,
+    ) -> Self {
+        Self::with_state(state, Some(files))
     }
 
     /// [`create`](Self::create) with the default (std) I/O backend.
