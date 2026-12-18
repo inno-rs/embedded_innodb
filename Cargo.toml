@@ -18,8 +18,8 @@ publish = false
 # root only builds `embedded_innodb` and `harness` (the differential test
 # harness) and needs neither the submodule nor the C build. The harness
 # uses the oracle only with `--features c-oracle`.
-members = [".", "harness", "oracle/innodb-oracle-sys", "oracle/innodb-oracle"]
-default-members = [".", "harness"]
+members = [".", "harness", "capi", "capi/abi", "capi/ctest", "oracle/innodb-oracle-sys", "oracle/innodb-oracle"]
+default-members = [".", "harness", "capi", "capi/abi", "capi/ctest"]
 resolver = "3"
 
 [dev-dependencies]

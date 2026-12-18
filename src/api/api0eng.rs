@@ -242,6 +242,20 @@ impl Engine {
         }
     }
 
+    /// An engine handle with **no storage behind it**: calls validate
+    /// their arguments as usual and return `DB_UNSUPPORTED` wherever they
+    /// would need storage. The C ABI (`innodb-capi`) delegates to one
+    /// before `ib_startup` has succeeded. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn detached(config: Config) -> Engine {
+        Engine {
+            inner: Arc::new(EngineInner {
+                config: Mutex::new(config),
+                client_compare: Mutex::new(default_compare),
+            }),
+        }
+    }
+
     /// `ib_shutdown`.
     pub async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
         let _ = mode;

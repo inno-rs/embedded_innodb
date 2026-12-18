@@ -609,6 +609,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "innodb-capi"
+version = "0.1.0"
+dependencies = [
+ "innodb-capi-abi",
+]
+
+[[package]]
+name = "innodb-capi-abi"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "embedded_innodb",
+ "parking_lot",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "innodb-capi-ctest"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "innodb-capi-abi",
+]
+
+[[package]]
 name = "innodb-oracle"
 version = "0.1.0"
 dependencies = [

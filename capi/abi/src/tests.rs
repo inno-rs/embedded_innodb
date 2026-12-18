@@ -1,0 +1,731 @@
+//! Rust tests of the C ABI: they call the exported `extern "C"`
+//! functions exactly as C would.
+//!
+//! Tests that touch the process-wide state (`ib_init`, configuration,
+//! logger, `ib_shutdown`) take [`SERIAL`]; the others only use their own
+//! handles and run in parallel.
+
+use std::{
+    ffi::{CStr, c_char, c_int, c_ulong, c_void},
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use innodb::api::{Cursor, DbErr, Engine, TableId};
+use parking_lot::Mutex;
+
+use crate::{misc, state, *};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+unsafe extern "C" {
+    // The variadic prototypes of the naked trampolines (variadic.rs).
+    #[link_name = "ib_cfg_set"]
+    fn cfg_set(name: *const c_char, ...) -> ib_err_t;
+    #[link_name = "ib_exec_sql"]
+    fn exec_sql(sql: *const c_char, n_args: ib_ulint_t, ...) -> ib_err_t;
+    #[link_name = "ib_exec_ddl_sql"]
+    fn exec_ddl_sql(sql: *const c_char, n_args: ib_ulint_t, ...) -> ib_err_t;
+}
+
+const SUCCESS: ib_err_t = DbErr::Success as i32;
+
+fn code(e: DbErr) -> ib_err_t {
+    e.as_i32()
+}
+
+#[test]
+fn all_111_functions_are_exported() {
+    // Taking the address of every entry point: this fails to compile if
+    // one is missing. 107 from innodb.h, 4 from api0api.h.
+    let fns: [usize; 111] = [
+        ib_api_version as usize,
+        ib_init as usize,
+        ib_startup as usize,
+        ib_shutdown as usize,
+        ib_cfg_var_get_type as usize,
+        ib_cfg_set as usize,
+        ib_cfg_get as usize,
+        ib_cfg_get_all as usize,
+        ib_cfg_init as usize,
+        ib_cfg_shutdown as usize,
+        ib_trx_begin as usize,
+        ib_trx_start as usize,
+        ib_trx_state as usize,
+        ib_trx_release as usize,
+        ib_trx_commit as usize,
+        ib_trx_rollback as usize,
+        ib_savepoint_take as usize,
+        ib_savepoint_release as usize,
+        ib_savepoint_rollback as usize,
+        ib_table_lock as usize,
+        ib_table_schema_create as usize,
+        ib_table_schema_add_col as usize,
+        ib_table_schema_add_index as usize,
+        ib_table_schema_delete as usize,
+        ib_index_schema_create as usize,
+        ib_index_schema_add_col as usize,
+        ib_index_schema_set_clustered as usize,
+        ib_index_schema_set_unique as usize,
+        ib_index_schema_delete as usize,
+        ib_table_create as usize,
+        ib_table_rename as usize,
+        ib_table_drop as usize,
+        ib_table_truncate as usize,
+        ib_table_get_id as usize,
+        ib_index_create as usize,
+        ib_index_drop as usize,
+        ib_index_get_id as usize,
+        ib_database_create as usize,
+        ib_database_drop as usize,
+        ib_schema_lock_shared as usize,
+        ib_schema_lock_exclusive as usize,
+        ib_schema_lock_is_exclusive as usize,
+        ib_schema_lock_is_shared as usize,
+        ib_schema_unlock as usize,
+        ib_table_schema_visit as usize,
+        ib_schema_tables_iterate as usize,
+        ib_cursor_open_table as usize,
+        ib_cursor_open_table_using_id as usize,
+        ib_cursor_open_index_using_id as usize,
+        ib_cursor_open_index_using_name as usize,
+        ib_cursor_reset as usize,
+        ib_cursor_close as usize,
+        ib_cursor_insert_row as usize,
+        ib_cursor_update_row as usize,
+        ib_cursor_delete_row as usize,
+        ib_cursor_read_row as usize,
+        ib_cursor_prev as usize,
+        ib_cursor_next as usize,
+        ib_cursor_first as usize,
+        ib_cursor_last as usize,
+        ib_cursor_moveto as usize,
+        ib_cursor_attach_trx as usize,
+        ib_cursor_set_match_mode as usize,
+        ib_cursor_set_simple_select as usize,
+        ib_cursor_truncate as usize,
+        ib_cursor_is_positioned as usize,
+        ib_cursor_lock as usize,
+        ib_cursor_set_lock_mode as usize,
+        ib_cursor_set_cluster_access as usize,
+        ib_cursor_stmt_begin as usize,
+        ib_col_set_value as usize,
+        ib_col_get_len as usize,
+        ib_col_copy_value as usize,
+        ib_col_get_value as usize,
+        ib_col_get_meta as usize,
+        ib_tuple_read_i8 as usize,
+        ib_tuple_read_u8 as usize,
+        ib_tuple_read_i16 as usize,
+        ib_tuple_read_u16 as usize,
+        ib_tuple_read_i32 as usize,
+        ib_tuple_read_u32 as usize,
+        ib_tuple_read_i64 as usize,
+        ib_tuple_read_u64 as usize,
+        ib_tuple_read_float as usize,
+        ib_tuple_read_double as usize,
+        ib_tuple_write_i8 as usize,
+        ib_tuple_write_i16 as usize,
+        ib_tuple_write_i32 as usize,
+        ib_tuple_write_i64 as usize,
+        ib_tuple_write_u8 as usize,
+        ib_tuple_write_u16 as usize,
+        ib_tuple_write_u32 as usize,
+        ib_tuple_write_u64 as usize,
+        ib_tuple_write_float as usize,
+        ib_tuple_write_double as usize,
+        ib_tuple_clear as usize,
+        ib_tuple_get_cluster_key as usize,
+        ib_tuple_copy as usize,
+        ib_sec_search_tuple_create as usize,
+        ib_sec_read_tuple_create as usize,
+        ib_clust_search_tuple_create as usize,
+        ib_clust_read_tuple_create as usize,
+        ib_tuple_get_n_user_cols as usize,
+        ib_tuple_get_n_cols as usize,
+        ib_tuple_delete as usize,
+        ib_set_client_compare as usize,
+        ib_logger_set as usize,
+        ib_strerror as usize,
+        ib_status_get_i64 as usize,
+        ib_exec_sql as usize,
+        ib_exec_ddl_sql as usize,
+    ];
+    let mut sorted = fns.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 111);
+}
+
+#[test]
+fn version_and_strerror() {
+    assert_eq!(ib_api_version(), 3 << 32);
+    for e in DbErr::ALL {
+        // SAFETY: ib_strerror returns a static C string.
+        let s = unsafe { CStr::from_ptr(ib_strerror(e.as_i32())) };
+        assert_eq!(s.to_str().unwrap(), e.message());
+    }
+    // SAFETY: as above.
+    let s = unsafe { CStr::from_ptr(ib_strerror(-7)) };
+    assert_eq!(s.to_bytes(), b"Unknown error");
+}
+
+#[test]
+fn panics_do_not_unwind_into_c() {
+    let r = state::guard("test", 5, || -> i32 { panic!("boom") });
+    assert_eq!(r, 5);
+    let r = state::err_guard("test", || panic!("boom"));
+    assert_eq!(r, code(DbErr::Error));
+}
+
+static LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+// Stable Rust cannot define a variadic function; this logger ignores its
+// arguments, so it is installed through a cast of its pointer.
+unsafe extern "C" fn count_logger(
+    _stream: ib_msg_stream_t,
+    _fmt: *const c_char,
+) -> c_int {
+    LOGGED.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+fn count_logger_ptr() -> ib_msg_log_t {
+    let f: unsafe extern "C" fn(ib_msg_stream_t, *const c_char) -> c_int =
+        count_logger;
+    // SAFETY: the callee reads only its two named arguments.
+    Some(unsafe {
+        std::mem::transmute::<
+            unsafe extern "C" fn(ib_msg_stream_t, *const c_char) -> c_int,
+            unsafe extern "C" fn(ib_msg_stream_t, *const c_char, ...) -> c_int,
+        >(f)
+    })
+}
+
+#[test]
+fn config_lifecycle() {
+    let _g = SERIAL.lock();
+    // SAFETY: every call below passes valid C strings and out-pointers of
+    // the variable's C type.
+    unsafe {
+        // Before ib_init the configuration does not exist.
+        assert_eq!(ib_shutdown(0), SUCCESS);
+        assert_eq!(
+            cfg_set(c"buffer_pool_size".as_ptr(), 1 << 24),
+            code(DbErr::Error)
+        );
+
+        assert_eq!(ib_init(), SUCCESS);
+        let mut t: ib_cfg_type_t = 99;
+        assert_eq!(
+            ib_cfg_var_get_type(c"log_group_home_dir".as_ptr(), &mut t),
+            SUCCESS
+        );
+        assert_eq!(t, 3);
+        assert_eq!(
+            ib_cfg_var_get_type(c"nope".as_ptr(), &mut t),
+            code(DbErr::NotFound)
+        );
+        assert_eq!(
+            ib_cfg_var_get_type(null(), &mut t),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_cfg_var_get_type(c"version".as_ptr(), null_mut()),
+            code(DbErr::InvalidInput)
+        );
+
+        // ulint
+        let big: ib_ulint_t = 64 << 20;
+        assert_eq!(cfg_set(c"buffer_pool_size".as_ptr(), big), SUCCESS);
+        let mut v: c_ulong = 0;
+        assert_eq!(
+            ib_cfg_get(c"BUFFER_POOL_SIZE".as_ptr(), (&raw mut v).cast()),
+            SUCCESS
+        );
+        assert_eq!(v, big);
+        // ulong range
+        assert_eq!(
+            cfg_set(c"io_capacity".as_ptr(), 5 as c_ulong),
+            code(DbErr::InvalidInput)
+        );
+        // bool
+        assert_eq!(cfg_set(c"doublewrite".as_ptr(), IB_FALSE), SUCCESS);
+        let mut b: ib_bool_t = 7;
+        assert_eq!(
+            ib_cfg_get(c"doublewrite".as_ptr(), (&raw mut b).cast()),
+            SUCCESS
+        );
+        assert_eq!(b, IB_FALSE);
+        // text: the pointer is stable while the value does not change
+        assert_eq!(
+            cfg_set(c"file_format".as_ptr(), c"Barracuda".as_ptr()),
+            SUCCESS
+        );
+        let mut p1: *const c_char = null();
+        let mut p2: *const c_char = null();
+        assert_eq!(
+            ib_cfg_get(c"file_format".as_ptr(), (&raw mut p1).cast()),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_cfg_get(c"file_format".as_ptr(), (&raw mut p2).cast()),
+            SUCCESS
+        );
+        assert_eq!(p1, p2);
+        assert_eq!(CStr::from_ptr(p1).to_bytes(), b"Barracuda");
+        assert_eq!(
+            cfg_set(c"file_format".as_ptr(), null::<c_char>()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            cfg_set(c"file_format".as_ptr(), c"Zebra".as_ptr()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_cfg_get(c"version".as_ptr(), null_mut()),
+            code(DbErr::InvalidInput)
+        );
+        // callback
+        unsafe extern "C" fn hook() {}
+        let f: unsafe extern "C" fn() = hook;
+        assert_eq!(cfg_set(c"pre_rollback_hook".as_ptr(), f), SUCCESS);
+        let mut cb: ib_cb_t = None;
+        assert_eq!(
+            ib_cfg_get(c"pre_rollback_hook".as_ptr(), (&raw mut cb).cast()),
+            SUCCESS
+        );
+        assert_eq!(cb.map(|f| f as usize), Some(hook as usize));
+        assert_eq!(
+            cfg_set(c"pre_rollback_hook".as_ptr(), null::<c_void>()),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_cfg_get(c"pre_rollback_hook".as_ptr(), (&raw mut cb).cast()),
+            SUCCESS
+        );
+        assert!(cb.is_none());
+
+        let mut names: *mut *const c_char = null_mut();
+        let mut n = 0u32;
+        assert_eq!(ib_cfg_get_all(&mut names, &mut n), SUCCESS);
+        assert_eq!(n, 36);
+        assert_eq!(CStr::from_ptr(*names.add(9)).to_bytes(), b"file_format");
+        libc_free(names.cast());
+
+        // ib_cfg_init resets to the defaults.
+        assert_eq!(ib_cfg_init(), SUCCESS);
+        assert_eq!(
+            ib_cfg_get(c"buffer_pool_size".as_ptr(), (&raw mut v).cast()),
+            SUCCESS
+        );
+        assert_eq!(v, 8 << 20);
+
+        // Startup: an unknown format is DB_UNSUPPORTED and logged.
+        LOGGED.store(0, Ordering::SeqCst);
+        ib_logger_set(count_logger_ptr(), null_mut());
+        assert_eq!(ib_startup(c"Zebra".as_ptr()), code(DbErr::Unsupported));
+        assert!(LOGGED.load(Ordering::SeqCst) >= 1);
+        // TEMPORARY: startup is not implemented yet.
+        assert_eq!(ib_startup(null()), code(DbErr::Unsupported));
+        assert!(ib_trx_begin(2).is_null());
+        assert_eq!(ib_trx_begin(17), null_mut());
+        assert_eq!(exec_sql(c"x".as_ptr(), 0), code(DbErr::Unsupported));
+        assert_eq!(
+            exec_ddl_sql(c"x".as_ptr(), 2, 1 as c_int, 2 as c_int),
+            code(DbErr::Unsupported)
+        );
+        assert_eq!(exec_sql(null(), 0), code(DbErr::InvalidInput));
+        let mut i = 0i64;
+        assert_eq!(
+            ib_status_get_i64(c"nope".as_ptr(), &mut i),
+            code(DbErr::NotFound)
+        );
+        assert_eq!(
+            ib_status_get_i64(c"page_size".as_ptr(), &mut i),
+            code(DbErr::Unsupported)
+        );
+        assert_eq!(ib_database_create(c"a/b".as_ptr()), IB_FALSE);
+        assert_eq!(ib_database_drop(c"".as_ptr()), code(DbErr::InvalidInput));
+        let mut id: ib_id_t = 9;
+        assert_eq!(
+            ib_table_truncate(c"x".as_ptr(), &mut id),
+            code(DbErr::DataMismatch)
+        );
+        assert_eq!(id, 0);
+        assert_eq!(
+            ib_table_get_id(c"db/t".as_ptr(), &mut id),
+            code(DbErr::Unsupported)
+        );
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"db/t".as_ptr(), null_mut(), &mut crsr),
+            code(DbErr::Unsupported)
+        );
+        assert!(crsr.is_null());
+
+        ib_logger_set(None, null_mut());
+        assert_eq!(ib_shutdown(7), code(DbErr::InvalidInput));
+        assert_eq!(ib_shutdown(0), SUCCESS);
+        assert_eq!(
+            cfg_set(c"buffer_pool_size".as_ptr(), big),
+            code(DbErr::Error)
+        );
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "free"]
+    fn libc_free(p: *mut c_void);
+}
+
+unsafe extern "C" fn reverse_compare(
+    _m: *const ib_col_meta_t,
+    p1: *const ib_byte_t,
+    l1: ib_ulint_t,
+    p2: *const ib_byte_t,
+    l2: ib_ulint_t,
+) -> c_int {
+    // SAFETY: valid buffers from the trampoline.
+    let (a, b) = unsafe {
+        (
+            std::slice::from_raw_parts(p1, l1 as usize),
+            std::slice::from_raw_parts(p2, l2 as usize),
+        )
+    };
+    b.cmp(a) as c_int
+}
+
+#[test]
+fn client_compare_hook() {
+    let _g = SERIAL.lock();
+    let meta = innodb::api::ColMeta {
+        col_type: innodb::api::ColType::Blob,
+        attr: innodb::api::ColAttr::NONE,
+        type_len: 0,
+        client_type: 0,
+    };
+    use std::cmp::Ordering::*;
+    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Less);
+    assert_eq!(misc::compare_trampoline(&meta, b"ab", b"a"), Greater);
+    // SAFETY: installing a valid comparison function.
+    unsafe { ib_set_client_compare(Some(reverse_compare)) };
+    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Greater);
+    // SAFETY: restoring the default.
+    unsafe { ib_set_client_compare(None) };
+    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Less);
+}
+
+/// A schema `test/t1 (c1 u32 PK, c2 varchar(10), c3 int8, c4 float)` with
+/// a secondary index on c2, and a detached cursor on it.
+unsafe fn fixture() -> (ib_tbl_sch_t, ib_crsr_t) {
+    // SAFETY: valid arguments throughout.
+    unsafe {
+        let mut sch: ib_tbl_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_create(c"test/t1".as_ptr(), &mut sch, 1, 0),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"c1".as_ptr(), 6, 2, 0, 4),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"c2".as_ptr(), 1, 0, 0, 10),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"c3".as_ptr(), 6, 0, 0, 1),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"c4".as_ptr(), 9, 0, 0, 4),
+            SUCCESS
+        );
+        let mut pk: ib_idx_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_add_index(sch, c"PRIMARY".as_ptr(), &mut pk),
+            SUCCESS
+        );
+        assert_eq!(ib_index_schema_add_col(pk, c"c1".as_ptr(), 0), SUCCESS);
+        assert_eq!(ib_index_schema_set_clustered(pk), SUCCESS);
+        let mut sec: ib_idx_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_add_index(sch, c"sec".as_ptr(), &mut sec),
+            SUCCESS
+        );
+        assert_eq!(ib_index_schema_add_col(sec, c"c2".as_ptr(), 0), SUCCESS);
+        assert_eq!(ib_index_schema_set_unique(sec), SUCCESS);
+        let cur = Cursor::detached(
+            &Engine::detached(Default::default()),
+            TableId(5),
+            (*sch).schema.clone(),
+        );
+        let crsr = Box::into_raw(Box::new(ib_crsr_struct { cur }));
+        (sch, crsr)
+    }
+}
+
+#[test]
+fn schema_errors() {
+    // SAFETY: valid or deliberately NULL arguments.
+    unsafe {
+        let mut sch: ib_tbl_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_create(c"t".as_ptr(), &mut sch, 1, 0),
+            code(DbErr::DataMismatch)
+        );
+        assert!(sch.is_null());
+        assert_eq!(
+            ib_table_schema_create(c"d/t".as_ptr(), &mut sch, 3, 8),
+            code(DbErr::Unsupported)
+        );
+        assert_eq!(
+            ib_table_schema_create(c"d/t".as_ptr(), &mut sch, 9, 0),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_table_schema_create(null(), &mut sch, 1, 0),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_table_schema_create(c"d/t".as_ptr(), null_mut(), 1, 0),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_table_schema_add_col(null_mut(), c"c".as_ptr(), 6, 0, 0, 4),
+            code(DbErr::InvalidInput)
+        );
+
+        let (sch, crsr) = fixture();
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"C2".as_ptr(), 1, 0, 0, 3),
+            code(DbErr::DuplicateKey)
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"x".as_ptr(), 9, 0, 0, 8),
+            code(DbErr::Error)
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"x".as_ptr(), 77, 0, 0, 8),
+            code(DbErr::InvalidInput)
+        );
+        let mut idx: ib_idx_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_add_index(
+                sch,
+                c"gen_clust_index".as_ptr(),
+                &mut idx
+            ),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_table_schema_add_index(sch, c"x".as_ptr(), &mut idx),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_index_schema_add_col(idx, c"c3".as_ptr(), 2),
+            code(DbErr::SchemaError)
+        );
+        assert_eq!(
+            ib_index_schema_add_col(idx, c"zz".as_ptr(), 0),
+            code(DbErr::NotFound)
+        );
+        // An index of a table schema: delete is a no-op, create has no
+        // transaction.
+        ib_index_schema_delete(idx);
+        let mut iid: ib_id_t = 0;
+        assert_eq!(
+            ib_index_create(idx, &mut iid),
+            code(DbErr::SchemaNotLocked)
+        );
+        assert_eq!(ib_index_schema_add_col(idx, c"c2".as_ptr(), 0), SUCCESS);
+        assert_eq!(
+            ib_index_schema_set_clustered(null_mut()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_table_create(null_mut(), sch, &mut iid),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        ib_table_schema_delete(sch);
+        ib_table_schema_delete(null_mut());
+    }
+}
+
+#[test]
+fn tuples() {
+    // SAFETY: handles from the fixture; buffers sized as passed.
+    unsafe {
+        let (sch, crsr) = fixture();
+        let row = ib_clust_read_tuple_create(crsr);
+        assert_eq!(ib_tuple_get_n_user_cols(row), 4);
+        assert_eq!(ib_tuple_get_n_cols(row), 7);
+
+        assert_eq!(ib_tuple_write_u32(row, 0, 0xFFFF_FFFF), SUCCESS);
+        let mut u = 0u32;
+        assert_eq!(ib_tuple_read_u32(row, 0, &mut u), SUCCESS);
+        assert_eq!(u, 0xFFFF_FFFF);
+        assert_eq!(ib_tuple_write_u32(row, -1, 1), code(DbErr::InvalidInput));
+        assert_eq!(ib_tuple_write_u32(row, 99, 1), code(DbErr::InvalidInput));
+        assert_eq!(ib_tuple_write_i8(row, 2, -3), SUCCESS);
+        let mut i = 0i8;
+        assert_eq!(ib_tuple_read_i8(row, 2, &mut i), SUCCESS);
+        assert_eq!(i, -3);
+        assert_eq!(
+            ib_tuple_read_u8(row, 2, null_mut()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(ib_tuple_write_float(row, 3, 1.25), SUCCESS);
+        let mut f = 0f32;
+        assert_eq!(ib_tuple_read_float(row, 3, &mut f), SUCCESS);
+        assert_eq!(f, 1.25);
+        let mut d = 0f64;
+        assert_eq!(
+            ib_tuple_read_double(row, 3, &mut d),
+            code(DbErr::DataMismatch)
+        );
+
+        // INT in host order through ib_col_set_value; the stored bytes are
+        // big-endian with the sign bit flipped for UNSIGNED.
+        let v: u32 = 1;
+        assert_eq!(
+            ib_col_set_value(row, 0, (&raw const v).cast(), 4),
+            SUCCESS
+        );
+        let p = ib_col_get_value(row, 0).cast::<u8>();
+        assert_eq!(std::slice::from_raw_parts(p, 4), &[0x80, 0, 0, 1]);
+        assert_eq!(
+            ib_col_set_value(row, 0, (&raw const v).cast(), 2),
+            code(DbErr::DataMismatch)
+        );
+        let mut out = 0u32;
+        assert_eq!(ib_col_copy_value(row, 0, (&raw mut out).cast(), 4), 4);
+        assert_eq!(out, 1);
+        assert_eq!(ib_col_copy_value(row, 0, (&raw mut out).cast(), 2), 0);
+        assert_eq!(
+            ib_col_set_value(row, 1, null(), 3),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(ib_col_set_value(row, 1, c"".as_ptr().cast(), 0), SUCCESS);
+        assert_eq!(ib_col_get_len(row, 1), 0);
+        assert_eq!(ib_col_get_len(row, 99), IB_SQL_NULL);
+        assert!(ib_col_get_value(row, 99).is_null());
+
+        let mut m = std::mem::zeroed::<ib_col_meta_t>();
+        assert_eq!(ib_col_get_meta(row, 1, &mut m), 0);
+        assert_eq!((m.type_, m.type_len), (1, 10));
+        assert_eq!(ib_col_get_meta(row, 4, &mut m), IB_SQL_NULL);
+        assert_eq!((m.type_, m.attr, m.type_len), (8, 1, 6));
+        assert!(m.charset.is_null());
+
+        let same = ib_tuple_clear(row);
+        assert_eq!(same, row);
+        assert_eq!(ib_col_get_len(row, 0), IB_SQL_NULL);
+        assert!(ib_tuple_clear(null_mut()).is_null());
+
+        // Secondary unique index on c2: search tuple holds c2 only.
+        let mut sec: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_index_using_name(crsr, c"SEC".as_ptr(), &mut sec),
+            SUCCESS
+        );
+        let skey = ib_sec_search_tuple_create(sec);
+        assert_eq!(ib_tuple_get_n_cols(skey), 1);
+        let srow = ib_sec_read_tuple_create(sec);
+        assert_eq!(ib_tuple_get_n_cols(srow), 2);
+        let mut ckey: ib_tpl_t = null_mut();
+        // The clustered key cannot come from a clustered tuple.
+        let ckey_src = ib_clust_search_tuple_create(crsr);
+        assert_eq!(
+            ib_tuple_get_cluster_key(crsr, &mut ckey, ckey_src),
+            code(DbErr::Error)
+        );
+        assert_eq!(ib_tuple_get_cluster_key(crsr, &mut ckey, skey), SUCCESS);
+        assert_eq!(ib_tuple_get_n_cols(ckey), 1);
+        assert_eq!(ib_tuple_copy(ckey, ckey_src), SUCCESS);
+        assert_eq!(ib_tuple_copy(ckey, skey), code(DbErr::DataMismatch));
+        assert_eq!(ib_tuple_copy(ckey, ckey), SUCCESS);
+
+        // Cursor state and row operations.
+        assert_eq!(ib_cursor_is_positioned(crsr), IB_FALSE);
+        assert_eq!(ib_cursor_is_positioned(null_mut()), IB_FALSE);
+        ib_cursor_set_match_mode(crsr, 2);
+        ib_cursor_set_match_mode(crsr, 42);
+        ib_cursor_set_simple_select(crsr);
+        ib_cursor_set_cluster_access(sec);
+        ib_cursor_stmt_begin(null_mut());
+        assert_eq!(ib_cursor_insert_row(crsr, row), code(DbErr::Error));
+        assert_eq!(ib_cursor_update_row(sec, srow, srow), code(DbErr::Error));
+        assert_eq!(ib_cursor_reset(crsr), SUCCESS);
+        // TEMPORARY: row operations need storage.
+        assert_eq!(ib_cursor_next(crsr), code(DbErr::Unsupported));
+        let mut res: c_int = 0;
+        assert_eq!(
+            ib_cursor_moveto(crsr, row, 2, &mut res),
+            code(DbErr::DataMismatch)
+        );
+        assert_eq!(
+            ib_cursor_moveto(crsr, ckey_src, 2, &mut res),
+            code(DbErr::Unsupported)
+        );
+        assert_eq!(
+            ib_cursor_moveto(crsr, ckey_src, 9, &mut res),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(ib_cursor_lock(crsr, 1), code(DbErr::Error));
+        let mut tid: ib_id_t = 1;
+        let mut tmp = sec;
+        assert_eq!(ib_cursor_truncate(&mut tmp, &mut tid), code(DbErr::Error));
+        assert!(tmp.is_null());
+        assert_eq!(tid, 0);
+
+        for t in [row, skey, srow, ckey, ckey_src] {
+            ib_tuple_delete(t);
+        }
+        ib_tuple_delete(null_mut());
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        ib_table_schema_delete(sch);
+    }
+}
+
+#[test]
+fn null_handles() {
+    // SAFETY: NULL handles are accepted everywhere.
+    unsafe {
+        assert_eq!(ib_trx_state(null_mut()), 0);
+        assert_eq!(ib_trx_release(null_mut()), code(DbErr::InvalidInput));
+        assert_eq!(ib_trx_rollback(null_mut()), code(DbErr::InvalidInput));
+        assert_eq!(ib_trx_start(null_mut(), 0), code(DbErr::InvalidInput));
+        assert_eq!(ib_schema_lock_is_shared(null_mut()), IB_FALSE);
+        assert_eq!(ib_schema_lock_is_exclusive(null_mut()), IB_FALSE);
+        assert_eq!(ib_schema_unlock(null_mut()), code(DbErr::InvalidInput));
+        assert_eq!(ib_table_lock(null_mut(), 1, 0), code(DbErr::InvalidInput));
+        assert_eq!(
+            ib_savepoint_release(null_mut(), null(), 0),
+            code(DbErr::InvalidInput)
+        );
+        ib_savepoint_take(null_mut(), null(), 0);
+        ib_cursor_attach_trx(null_mut(), null_mut());
+        assert_eq!(
+            ib_table_drop(null_mut(), c"a/b".as_ptr()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(
+            ib_schema_tables_iterate(null_mut(), None, null_mut()),
+            code(DbErr::InvalidInput)
+        );
+        assert!(ib_sec_read_tuple_create(null_mut()).is_null());
+        assert_eq!(
+            ib_tuple_read_u64(null_mut(), 0, null_mut()),
+            code(DbErr::InvalidInput)
+        );
+        assert_eq!(ib_col_copy_value(null_mut(), 0, null_mut(), 0), 0);
+        let mut c: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_truncate(&mut c, null_mut()),
+            code(DbErr::InvalidInput)
+        );
+    }
+}
