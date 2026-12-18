@@ -4,7 +4,10 @@ use crate::{
     const_assert,
     data::data0types::{DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DTuple},
     dict::dict0types::Index,
-    fil::fil0types::{FIL_PAGE_DATA_END, FSEG_HEADER_SIZE, FSEG_PAGE_DATA},
+    fil::fil0types::{
+        FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
+        FilPageType,
+    },
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE,
     },
@@ -120,11 +123,18 @@ pub const PAGE_HEAP_NO_SUPREMUM: usize = 1;
 pub const PAGE_HEAP_NO_USER_LOW: usize = 2;
 
 /* Directions of cursor movement */
-pub const PAGE_LEFT: usize = 0;
-pub const PAGE_RIGHT: usize = 1;
-pub const PAGE_SAME_REC: usize = 2;
-pub const PAGE_SAME_PAGE: usize = 3;
-pub const PAGE_NO_DIRECTION: usize = 4;
+/* Values 1..5 as in include/page0page.h:132-136. */
+pub const PAGE_LEFT: usize = 1;
+pub const PAGE_RIGHT: usize = 2;
+pub const PAGE_SAME_REC: usize = 3;
+pub const PAGE_SAME_PAGE: usize = 4;
+pub const PAGE_NO_DIRECTION: usize = 5;
+
+/// Data of the REDUNDANT infimum record (`infimum_supremum_redundant`,
+/// page/page0page.c).
+pub const INFIMUM_DATA: &[u8; 8] = b"infimum\0";
+/// Data of the REDUNDANT supremum record.
+pub const SUPREMUM_DATA: &[u8; 9] = b"supremum\0";
 
 /// The maximum and the minimum number of records owned by a directory slot.
 /// The number may drop below the minimum in the first and last slot in the directory.
@@ -557,10 +567,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
     pub fn page_create(page: Page<B>, index: &Index) -> Result<Self, DbErr> {
         let mut page = IndexPage { page };
 
+        // page_create_low (page/page0page.c:364,451-456): the page type,
+        // a zeroed header (up to PAGE_LEVEL, which btr sets) and a zeroed
+        // area between the system records and the directory.
+        page.page.write_u16(FIL_PAGE_TYPE, FilPageType::Index as u16)?;
+        page.page.slice_mut(PAGE_HEADER, PAGE_LEVEL)?.fill(0);
+        page.page
+            .slice_mut(
+                PAGE_SUPREMUM_END,
+                UNIV_PAGE_SIZE - PAGE_DIR - PAGE_SUPREMUM_END,
+            )?
+            .fill(0);
+
         let mut infimum_d_tuple = DTuple::new(1);
         infimum_d_tuple.dtuple_set_info_bits(REC_STATUS_INFIMUM);
         let infimum_field = infimum_d_tuple.dtuple_get_nth_field_mut(0);
-        infimum_field.dfield_set_data("infimumr".as_bytes().to_vec(), 8);
+        infimum_field.dfield_set_data(INFIMUM_DATA.to_vec(), 8);
         infimum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 8);
 
         {
@@ -574,7 +596,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
         let mut supremum_tuple = DTuple::new(1);
         supremum_tuple.dtuple_set_info_bits(REC_STATUS_SUPREMUM);
         let supremum_field = supremum_tuple.dtuple_get_nth_field_mut(0);
-        supremum_field.dfield_set_data("supremumr".as_bytes().to_vec(), 9);
+        supremum_field.dfield_set_data(SUPREMUM_DATA.to_vec(), 9);
         supremum_field.set_type(DATA_VARCHAR, DATA_ENGLISH | DATA_NOT_NULL, 9);
 
         {
@@ -590,7 +612,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
         page.page_dir_set_n_heap(PAGE_HEAP_NO_USER_LOW);
         page.page_header_set_field(PAGE_FREE, 0);
         page.page_header_set_field(PAGE_GARBAGE, 0);
-        page.page_header_set_field(PAGE_LAST_INSERT, u16::MAX as usize);
+        page.page_header_set_field(PAGE_LAST_INSERT, 0);
         page.page_header_set_field(PAGE_DIRECTION, PAGE_NO_DIRECTION);
         page.page_header_set_field(PAGE_N_DIRECTION, 0);
         page.page_header_set_field(PAGE_N_RECS, 0);

@@ -407,7 +407,7 @@ mod tests {
 
     #[rstest]
     // First element
-    #[case(0, PAGE_CUR_L, "infimumr")]
+    #[case(0, PAGE_CUR_L, "infimum\0")]
     #[case(0, PAGE_CUR_LE, "hello world 1")]
     #[case(0, PAGE_CUR_GE, "hello world 1")]
     #[case(0, PAGE_CUR_G, "hello world 2")]
@@ -435,7 +435,7 @@ mod tests {
     #[case(8, PAGE_CUR_L, "hello world 8")]
     #[case(8, PAGE_CUR_LE, "hello world 9")]
     #[case(8, PAGE_CUR_GE, "hello world 9")]
-    #[case(8, PAGE_CUR_G, "supremumr")]
+    #[case(8, PAGE_CUR_G, "supremum\0")]
     fn test_search_in_btree_page(
         fixture: BTreeFixture,
         #[case] dtuple_to_find: usize,

@@ -73,9 +73,9 @@ mod tests {
             }
         };
 
-        assert_eq!(extract_data(infimum_rec), "infimumr");
+        assert_eq!(extract_data(infimum_rec), "infimum\0");
         info!("{:?}", page.rec(supremum_rec).unwrap().rec_get_n_fields());
-        assert_eq!(extract_data(supremum_rec), "supremumr");
+        assert_eq!(extract_data(supremum_rec), "supremum\0");
 
         assert_eq!(page.page_header_get_field(PAGE_N_DIR_SLOTS), 2);
         assert_eq!(
@@ -85,10 +85,7 @@ mod tests {
         assert_eq!(page.page_dir_get_n_heap(), PAGE_HEAP_NO_USER_LOW);
         assert_eq!(page.page_header_get_field(PAGE_FREE), 0);
         assert_eq!(page.page_header_get_field(PAGE_GARBAGE), 0);
-        assert_eq!(
-            page.page_header_get_field(PAGE_LAST_INSERT),
-            u16::MAX as usize
-        );
+        assert_eq!(page.page_header_get_field(PAGE_LAST_INSERT), 0);
         assert_eq!(
             page.page_header_get_field(PAGE_DIRECTION),
             PAGE_NO_DIRECTION
@@ -706,5 +703,38 @@ mod tests {
         assert_eq!(&b[PAGE_INFIMUM - 2..PAGE_INFIMUM], &[0x00, 116]);
         let heap_top = PAGE_HEADER + PAGE_HEAP_TOP;
         assert_eq!(&b[heap_top..heap_top + 2], &[0x00, 125]);
+    }
+
+    /// ON_DISK.md section 10 rows 23-26: page_create writes the 1.0.6
+    /// page type, system record data, direction and last-insert values.
+    #[test]
+    fn test_page_create_matches_1_0_6() {
+        use crate::fil::fil0types::{FIL_PAGE_TYPE, FilPageType};
+
+        // Dirty frame: page_create must zero what 1.0.6 zeroes.
+        let index = Index::new(PageId::dummy());
+        let mut buf = vec![0xAAu8; UNIV_PAGE_SIZE];
+        IndexPage::page_create(
+            Page::new_checked(&mut buf[..]).unwrap(),
+            &index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            &buf[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2],
+            &(FilPageType::Index as u16).to_be_bytes()
+        );
+        assert_eq!(&buf[PAGE_INFIMUM..PAGE_INFIMUM + 8], b"infimum\0");
+        assert_eq!(&buf[PAGE_SUPREMUM..PAGE_SUPREMUM + 9], b"supremum\0");
+
+        let h = |f: usize| &buf[PAGE_HEADER + f..PAGE_HEADER + f + 2];
+        assert_eq!(h(PAGE_LAST_INSERT), &[0, 0]);
+        assert_eq!(h(PAGE_DIRECTION), &[0, 5]);
+        assert_eq!(h(PAGE_N_DIRECTION), &[0, 0]);
+        assert_eq!((PAGE_LEFT, PAGE_NO_DIRECTION), (1, 5));
+
+        // The heap between the supremum and the directory is zeroed.
+        let dir_start = UNIV_PAGE_SIZE - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE;
+        assert!(buf[PAGE_SUPREMUM_END..dir_start].iter().all(|&b| b == 0));
     }
 }
