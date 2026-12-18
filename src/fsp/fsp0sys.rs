@@ -166,3 +166,25 @@ pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
     )?;
     index_root_page_init(io, space, root, DICT_IBUF_ID_MIN + u64::from(space))
 }
+
+/// Creates the system tablespace of a new database in `io`, as 1.0.6
+/// `innobase_start_or_create` does with `create_new_db` (srv0start.c):
+/// `fsp_header_init(0, size)` with the insert buffer tree (pages 0..=4),
+/// `trx_sys_create` (trx sys header page 5, first rollback segment page 6),
+/// `dict_create` (dictionary header page 7, system index roots 8..=12) and
+/// `trx_sys_create_doublewrite_buf` (32 fragment pages 13..=44 and the
+/// doublewrite blocks 64..=191).
+///
+/// Space 0 must exist in `io` with at least `size` pages. 1.0.6 then also
+/// creates SYS_FOREIGN and SYS_FOREIGN_COLS through internal SQL; that needs
+/// B-tree inserts and is not done here.
+pub fn create_system_tablespace<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    size: u32,
+) -> Result<(), DbErr> {
+    crate::fsp::fsp0fsp::fsp_header_init(io, 0, size, 0)?;
+    ibuf_tree_create(io)?;
+    crate::trx::trx0sys::trx_sysf_create(io)?;
+    crate::dict::dict0boot::dict_hdr_create(io)?;
+    crate::trx::trx0sys::trx_sys_create_doublewrite_buf(io)
+}

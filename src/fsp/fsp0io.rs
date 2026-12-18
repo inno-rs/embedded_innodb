@@ -142,6 +142,20 @@ impl MemSpaces {
         self.spaces.get(&space).map_or(0, |s| s.n_reserved_extents)
     }
 
+    /// Creates `space` from a file image (whole pages; a trailing partial
+    /// page is ignored), for example an `ibdata1` written by 1.0.6.
+    pub fn load_space(&mut self, space: SpaceId, image: &[u8]) {
+        let pages = image
+            .chunks_exact(UNIV_PAGE_SIZE)
+            .enumerate()
+            .filter(|(_, p)| p.iter().any(|&b| b != 0))
+            .map(|(no, p)| (no as PageNo, Box::<[u8]>::from(p)))
+            .collect();
+        let size = (image.len() / UNIV_PAGE_SIZE) as u32;
+        self.spaces
+            .insert(space, MemSpace { size, pages, ..MemSpace::default() });
+    }
+
     /// The file image of `space`: `size` pages, untouched pages zero.
     pub fn image(&self, space: SpaceId) -> Option<Vec<u8>> {
         let s = self.spaces.get(&space)?;

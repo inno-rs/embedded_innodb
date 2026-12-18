@@ -54,3 +54,16 @@ makes them logged without touching the algorithms.
   reserved pages are free, even if its current extent is not full.
 - Freeing a page of a free extent, or a page already marked free in a
   fragment extent, is tolerated (logged, no change).
+
+## The system tablespace of a new database
+
+`fsp0sys::create_system_tablespace` lays out a new `ibdata1` like 1.0.6 does:
+
+1. the FSP header and the insert buffer tree (pages 0..4);
+2. the trx sys header, with the first rollback segment (`trx0sys`, `trx0rseg`; pages 5 and 6);
+3. the dictionary header and the empty roots of the SYS_* indexes (`dict0boot`; pages 7..12);
+4. the doublewrite buffer (pages 13..44 and 64..191).
+
+`TrxSysHeader`, `DoublewriteHeader`, `RsegHeader` and `DictHeader` are the typed views for these pages.
+
+The `c-oracle` test `harness/tests/c_oracle_system_space.rs` compares the result with a database created by the C library. Apart from checksums and LSNs, every page is byte-identical except the ones listed in ON_DISK.md section 7 ("System tablespace of a new database"): the system table records, the undo log, the stored trx id and the doublewrite copies.

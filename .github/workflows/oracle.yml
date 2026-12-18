@@ -43,3 +43,7 @@ jobs:
       env:
         PROPTEST_CASES: "512"
       run: cargo test -p harness --features c-oracle --test c_oracle
+    # The system tablespace built by the Rust fsp/trx-sys/dict-boot code
+    # against an ibdata1 created by the C library, page by page.
+    - name: System tablespace (Rust vs C oracle)
+      run: cargo test -p harness --features c-oracle --test c_oracle_system_space

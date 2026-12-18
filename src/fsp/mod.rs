@@ -9,4 +9,5 @@ pub mod fsp0fsp;
 mod fsp0fsp_tests;
 pub mod fsp0io;
 pub mod fsp0sys;
+mod fsp0sys_tests;
 pub mod fsp0types;
