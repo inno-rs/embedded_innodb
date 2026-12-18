@@ -221,9 +221,10 @@ mod tests {
 
     #[test]
     fn test_rec_field_external_2byte_format() {
+        // 128 data bytes: one more than REC_1BYTE_OFFS_LIMIT.
         let owning_page = create_records(
             10,
-            vec![FieldType::String(Some(random_string_with_seed(127, 42)))],
+            vec![FieldType::String(Some(random_string_with_seed(128, 42)))],
         );
         for_each_rec(&owning_page, |rec| {
             assert!(!rec.rec_get_1byte_offs_flag())
@@ -838,5 +839,51 @@ mod tests {
         assert_eq!(&buf[f0..f0 + 2], &[0x00, 0x03]);
         assert_eq!(&buf[f1..f1 + 2], &[0x01, 0x2F]);
         assert_eq!(rec.rec_get_nth_field_offs(1), (3, 300));
+    }
+
+    /// ON_DISK.md section 10 row 28: a record with exactly
+    /// REC_1BYTE_OFFS_LIMIT data bytes uses 1-byte offsets, matching the
+    /// size rec_get_converted_extra_size reserves for it.
+    #[test]
+    fn test_rec_1byte_offs_limit_is_inclusive() {
+        let index = Index::new(PageId::dummy());
+        for (len, one_byte) in
+            [(REC_1BYTE_OFFS_LIMIT, true), (REC_1BYTE_OFFS_LIMIT + 1, false)]
+        {
+            let dtuple = create_dtuples(
+                1,
+                vec![FieldType::String(Some(random_string_with_seed(len, 3)))],
+            )
+            .remove(0);
+            let orphan =
+                OrphanRecord::from_dtuple(&index, &dtuple, 0).unwrap();
+            let rec = orphan.record().unwrap();
+            assert_eq!(rec.rec_get_1byte_offs_flag(), one_byte, "len {len}");
+            assert_eq!(
+                rec.rec_get_extra_size(),
+                rec_get_converted_extra_size(len, 1, 0)
+            );
+        }
+    }
+
+    /// ON_DISK.md section 10 row 27: status bits in the tuple's info bits
+    /// do not leak into n_owned.
+    #[test]
+    fn test_rec_convert_masks_status_bits() {
+        let mut dtuple = create_dtuples(
+            1,
+            vec![FieldType::String(Some("abc".to_string()))],
+        )
+        .remove(0);
+        dtuple
+            .dtuple_set_info_bits(REC_STATUS_NODE_PTR | REC_INFO_DELETED_FLAG);
+
+        let index = Index::new(PageId::dummy());
+        let orphan = OrphanRecord::from_dtuple(&index, &dtuple, 0).unwrap();
+        let rec = orphan.record().unwrap();
+        assert_eq!(rec.rec_get_n_owned(), 0);
+        assert_eq!(rec.rec_get_info_bits(), REC_INFO_DELETED_FLAG);
+        // Golden byte: info bits high nibble, n_owned low nibble.
+        assert_eq!(rec.buf()[orphan.origin() - REC_INFO_BITS], 0x20);
     }
 }

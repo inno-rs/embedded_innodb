@@ -677,7 +677,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Record<B> {
 
         let n_fields = dtuple.dtuple_get_n_fields();
         let data_size = dtuple.dtuple_get_data_size();
-        let one_byte = n_ext == 0 && data_size < REC_1BYTE_OFFS_LIMIT;
+        // Same rule as rec_get_converted_extra_size (rem0rec.c:962).
+        let one_byte = n_ext == 0 && data_size <= REC_1BYTE_OFFS_LIMIT;
         let extra =
             REC_N_EXTRA_BYTES + n_fields * if one_byte { 1 } else { 2 };
         if n_fields == 0
@@ -689,7 +690,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Record<B> {
         }
 
         self.rec_set_n_fields(n_fields);
-        self.rec_set_info_bits(dtuple.dtuple_get_info_bits());
+        // Old-style records keep no status bits: only the info bits are
+        // stored (rem0rec.c:955).
+        self.rec_set_info_bits(
+            dtuple.dtuple_get_info_bits() & REC_INFO_BITS_MASK,
+        );
         self.rec_set_1byte_offs_flag(one_byte);
 
         let origin = self.origin;
