@@ -211,6 +211,11 @@ impl HashPool {
         Ok(Self { inner })
     }
 
+    /// The data files the pool reads and writes.
+    pub fn fil(&self) -> &Arc<Fil> {
+        &self.inner.flush.fil
+    }
+
     /// The doublewrite area in use, if any.
     pub fn doublewrite(&self) -> Option<&DoubleWrite> {
         self.inner.flush.dblwr.as_ref()
@@ -225,6 +230,17 @@ impl HashPool {
     /// Wait until no detached read-in is in flight.
     pub async fn wait_io_idle(&self) {
         self.inner.wait_in_flight().await;
+    }
+
+    /// Start a flush-list batch up to `lsn` on the pool's runtime without
+    /// waiting for it (`buf_flush_batch` without `buf_flush_wait_batch_end`).
+    pub(crate) fn spawn_flush(&self, lsn: Lsn) {
+        let inner = self.inner.clone();
+        self.inner.rt.spawn(Box::pin(async move {
+            if let Err(e) = inner.flush_list_up_to(lsn, usize::MAX).await {
+                warn!("background flush-list batch failed: {e}");
+            }
+        }));
     }
 
     /// Wake the background flusher now.

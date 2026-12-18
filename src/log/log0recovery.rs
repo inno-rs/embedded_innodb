@@ -32,6 +32,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     buf::buf0checksum::{buf_flush_init_for_writing, buf_page_is_corrupted},
+    buf::pool::dblwr::{DblwrArea, trx_sys_doublewrite_init_or_restore_pages},
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
         log0apply::{RecvRecord, recv_recover_page},
@@ -40,10 +41,6 @@ use crate::{
             log_block_convert_lsn_to_no, log_block_get_checkpoint_no,
             log_block_get_data_len, log_block_get_first_rec_group,
             log_block_get_flush_bit, log_block_get_hdr_no,
-        },
-        log0dblwr::{
-            Doublewrite, TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
-            trx_sys_doublewrite_init_or_restore_pages,
         },
         log0group::{Checkpoint, LogGroupGeometry, recv_find_max_checkpoint},
         log0log::{Log, LogState},
@@ -62,6 +59,7 @@ use crate::{
         os0file::CreateMode,
         os0io::{IoBackend, IoFile},
     },
+    trx::trx0sys::TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
 };
 
 /// `RECV_PARSING_BUF_SIZE`: size of the parsing buffer.
@@ -516,7 +514,7 @@ impl RecvSys {
     pub async fn apply_hashed_log_recs<S: PageStore>(
         &mut self,
         store: &S,
-        dblwr: Option<Doublewrite>,
+        dblwr: Option<DblwrArea>,
         use_checksums: bool,
     ) -> Result<usize, DbErr> {
         let addrs = std::mem::take(&mut self.addrs);
@@ -565,7 +563,7 @@ impl RecvSys {
 
 async fn write_batch<S: PageStore>(
     store: &S,
-    dblwr: Option<Doublewrite>,
+    dblwr: Option<DblwrArea>,
     batch: &mut Vec<(u32, u32, PageBuf)>,
 ) -> Result<usize, DbErr> {
     let n = batch.len();
@@ -594,7 +592,7 @@ pub struct Recovery {
     /// The recovery system with the hashed records.
     pub recv_sys: RecvSys,
     /// The doublewrite buffer, if the database has one.
-    pub doublewrite: Option<Doublewrite>,
+    pub doublewrite: Option<DblwrArea>,
     /// The checkpoint recovery started from.
     pub checkpoint: Checkpoint,
     /// LSN up to which valid log blocks were found.

@@ -45,7 +45,7 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     log::{
-        log0log::Log,
+        log0log::{Log, Preflush},
         log0recv::{MlogBody, MlogRecord},
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
@@ -66,10 +66,15 @@ pub trait MtrLogSink: Send + Sync {
     ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a;
 
     /// `log_free_check()`: called before an mtr that will modify pages
-    /// starts, holding no latches, so the log can make room (flush, or
-    /// checkpoint) before the mtr needs it. The redo layer does not have
-    /// log margins yet; the default does nothing.
-    fn log_free_check(&self) -> BoxFuture<'_, Result<(), DbErr>> {
+    /// starts, holding no latches, so the log can make room before the mtr
+    /// needs it: write the log buffer, flush the pool's oldest pages
+    /// through `pool` ([`Preflush`]) and checkpoint at the pool's oldest
+    /// modification. The default (sinks without margins) does nothing.
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        let _ = pool;
         Box::pin(async { Ok(()) })
     }
 }
@@ -82,6 +87,13 @@ impl MtrLogSink for Log {
     ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
         self.append_with(group, move |r| f(r.start_lsn, r.end_lsn))
     }
+
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        Box::pin(self.free_check(pool))
+    }
 }
 
 impl MtrLogSink for RedoWal {
@@ -91,6 +103,13 @@ impl MtrLogSink for RedoWal {
         f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
     ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
         self.0.append_group(group, f)
+    }
+
+    fn log_free_check<'a>(
+        &'a self,
+        pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        self.0.log_free_check(pool)
     }
 }
 
@@ -187,8 +206,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> PoolMtr<'p, P, L> {
     }
 
     /// `log_free_check(); mtr_start()`: for mtrs that will modify pages.
-    pub async fn start(pool: &'p P, log: &'p L) -> Result<Self, DbErr> {
-        log.log_free_check().await?;
+    /// The log's margins are kept through the pool's [`Preflush`]
+    /// (`HashPool` and `BufPool` implement it).
+    pub async fn start(pool: &'p P, log: &'p L) -> Result<Self, DbErr>
+    where
+        P: Preflush,
+    {
+        log.log_free_check(pool).await?;
         Ok(Self::new(pool, log))
     }
 

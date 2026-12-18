@@ -4,4 +4,5 @@ pub(crate) mod conformance;
 mod guard_tests;
 mod hash_tests;
 mod park_tests;
+mod preflush_tests;
 mod word_tests;

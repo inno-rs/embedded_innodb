@@ -20,7 +20,7 @@ use crate::{
     log::{
         log0apply::{RecvRecord, recv_recover_page},
         log0group::LogGroupGeometry,
-        log0log::Log,
+        log0log::{Log, Preflush},
         log0recv::{
             MlogBody, MlogRecord, encode_mtr_group, recv_calc_lsn_on_data_add,
             recv_parse_log_rec, recv_scan_log,
@@ -73,7 +73,10 @@ impl MtrLogSink for Recorder {
         Ok(f(s, e))
     }
 
-    fn log_free_check(&self) -> BoxFuture<'_, Result<(), DbErr>> {
+    fn log_free_check<'a>(
+        &'a self,
+        _pool: &'a dyn Preflush,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
         self.free_checks.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -196,7 +199,7 @@ async fn single_record_group_is_byte_exact() {
     let g = p.try_get(pid(3), LatchMode::Shared).unwrap();
     assert_eq!(&g.as_ref()[300..304], &0xDEAD_BEEFu32.to_be_bytes());
     assert_eq!(g.page_id(), pid(3));
-    assert_eq!(p.oldest_modification(), Some(start));
+    assert_eq!(BufferPool::oldest_modification(&p), Some(start));
 }
 
 #[tokio::test]

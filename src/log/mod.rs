@@ -2,7 +2,6 @@
 pub mod log0apply;
 mod log0apply_tests;
 pub mod log0block;
-pub mod log0dblwr;
 pub mod log0group;
 pub mod log0log;
 mod log0log_tests;
