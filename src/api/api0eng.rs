@@ -289,6 +289,7 @@ impl Engine {
                 "database name contains a path separator",
             ));
         }
+        // INTEGRATION(dict): DictDdl::create_database (dict0crea) with a DdlFil.
         not_yet("ib_database_create: fil layer")
     }
 
@@ -298,6 +299,7 @@ impl Engine {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
+        // INTEGRATION(dict): DictDdl::drop_database (dict0ddl).
         not_yet("ib_database_drop: dictionary and DDL")
     }
 
@@ -305,6 +307,7 @@ impl Engine {
     /// returns the new table id.
     pub async fn table_truncate(&self, name: &str) -> Result<TableId> {
         table_name_check(name)?;
+        // INTEGRATION(dict): DictDdl::truncate_table (dict0ddl).
         not_yet("ib_table_truncate: DDL")
     }
 

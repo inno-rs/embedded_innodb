@@ -238,6 +238,9 @@ pub struct DictSys {
     /// `dict_sys->row_id`: the next row id for tables without a primary
     /// key. An async mutex, as the header flush is I/O.
     row_id: AsyncMutex<u64>,
+    /// `ddl_drop_list`: tables whose DROP waits for their handles to
+    /// close.
+    drop_list: Mutex<Vec<DictName>>,
 }
 
 /// `dict_sys->mutex` held across `.await` points.
@@ -260,6 +263,14 @@ impl DictLatch {
     pub fn is_exclusive(&self) -> bool {
         matches!(self, DictLatch::Exclusive(..))
     }
+
+    /// The dictionary mutex guard of the X latch.
+    pub fn mutex_guard(&self) -> Option<&DictMutexGuard> {
+        match self {
+            DictLatch::Exclusive(_, m) => Some(m),
+            DictLatch::Shared(_) => None,
+        }
+    }
 }
 
 impl Default for DictSys {
@@ -276,6 +287,7 @@ impl DictSys {
             mutex: Arc::new(AsyncMutex::new(())),
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
+            drop_list: Mutex::new(Vec::new()),
         }
     }
 
@@ -321,6 +333,64 @@ impl DictSys {
         }
         *row_id += 1;
         Ok(id)
+    }
+
+    /// `ddl_add_table_to_background_drop_list`: false if the table is
+    /// already in the list.
+    pub fn add_to_background_drop_list(&self, name: &DictName) -> bool {
+        let mut l = self.drop_list.lock().unwrap_or_else(|p| p.into_inner());
+        if l.contains(name) {
+            return false;
+        }
+        l.push(name.clone());
+        true
+    }
+
+    /// The tables waiting to be dropped in the background.
+    pub fn background_drop_list(&self) -> Vec<DictName> {
+        self.drop_list.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Removes `name` from the background drop list.
+    pub fn remove_from_background_drop_list(&self, name: &DictName) {
+        self.drop_list
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|n| n != name);
+    }
+
+    /// `dict_table_replace_index_in_foreign_list`: the constraints of
+    /// table `table_id` that use index `index_name` switch to another
+    /// index of the table with the same leading columns, or to none.
+    pub fn table_replace_index_in_foreign_list(
+        &self,
+        table_id: u64,
+        index_name: &DictName,
+    ) {
+        let mut c = self.cache();
+        let Some(t) = c.tables.get(&table_id).cloned() else { return };
+        for id in &t.foreign_list {
+            let Some(f) = c.foreigns.get_mut(id) else { continue };
+            if f.foreign_index.as_ref() != Some(index_name) {
+                continue;
+            }
+            let cols = &f.foreign_col_names[..f.n_fields];
+            f.foreign_index = t
+                .indexes
+                .iter()
+                .filter(|i| i.name != *index_name)
+                .find(|i| {
+                    i.n_fields >= cols.len()
+                        && cols.iter().enumerate().all(|(k, n)| {
+                            i.fields[k].prefix_len == 0
+                                && i.fields[k]
+                                    .name
+                                    .as_bytes()
+                                    .eq_ignore_ascii_case(n.as_bytes())
+                        })
+                })
+                .map(|i| i.name.clone());
+        }
     }
 
     /// `dict_col_name_is_reserved`: `DB_ROW_ID`, `DB_TRX_ID` or

@@ -168,6 +168,7 @@ impl Trx {
     /// `ib_schema_lock_shared`: always succeeds in 1.0.6, even when the
     /// exclusive latch is held (it then does nothing).
     pub async fn schema_lock_shared(&self) -> Result<()> {
+        // INTEGRATION(dict): DictSys::freeze_data_dictionary (dict0dict).
         not_yet("ib_schema_lock_shared: dictionary latch")
     }
 
@@ -177,6 +178,7 @@ impl Trx {
         if self.inner.lock().schema_latch == SchemaLatch::Shared {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
+        // INTEGRATION(dict): DictSys::lock_data_dictionary (dict0dict).
         not_yet("ib_schema_lock_exclusive: dictionary latch")
     }
 
@@ -195,6 +197,7 @@ impl Trx {
         if self.inner.lock().schema_latch == SchemaLatch::None {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
+        // INTEGRATION(dict): drop the DictLatch held by the transaction.
         not_yet("ib_schema_unlock: dictionary latch")
     }
 
@@ -218,6 +221,7 @@ impl Trx {
         {
             return Err(Error::new(DbErr::SchemaError));
         }
+        // INTEGRATION(dict): DictDdl::create_table, then DictDdl::create_index per index (dict0crea).
         not_yet("ib_table_create: dictionary, fsp and btr layers")
     }
 
@@ -229,6 +233,7 @@ impl Trx {
     ) -> Result<()> {
         table_name_check(old_name)?;
         table_name_check(new_name)?;
+        // INTEGRATION(dict): DictDdl::rename_table (dict0ddl).
         not_yet("ib_table_rename: DDL")
     }
 
@@ -237,6 +242,7 @@ impl Trx {
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         self.require_exclusive()?;
         let _ = name;
+        // INTEGRATION(dict): DictDdl::drop_table (dict0ddl).
         not_yet("ib_table_drop: DDL")
     }
 
@@ -259,6 +265,7 @@ impl Trx {
     pub async fn index_create(&self, schema: &IndexSchema) -> Result<IndexId> {
         self.require_exclusive()?;
         let _ = schema;
+        // INTEGRATION(dict): DictDdl::create_index (dict0crea); filling it needs row merge.
         not_yet("ib_index_create: row merge / DDL")
     }
 
@@ -266,6 +273,7 @@ impl Trx {
     pub async fn index_drop(&self, index_id: IndexId) -> Result<()> {
         self.require_exclusive()?;
         let _ = index_id;
+        // INTEGRATION(dict): DictDdl::drop_index (dict0ddl).
         not_yet("ib_index_drop: DDL")
     }
 

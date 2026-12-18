@@ -71,6 +71,39 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   `ib_table_get_id`, `ib_table_schema_visit` and `ib_index_get_id`. The rows
   that `dict0crea` would write for each table must equal the C rows, and every
   system record must re-encode to the same bytes.
+- `dict0crea.rs` / `dict0ddl.rs`: native DDL without the internal SQL parser.
+  `DictDdl` writes the same system table rows as the 1.0.6 SQL procedures:
+  - `create_table` and `create_index` (`ddl_create_table`, `ddl_create_index`,
+    `dict_create_index_tree_step`);
+  - `create_or_check_foreign_constraint_tables`, which creates SYS_FOREIGN and
+    SYS_FOREIGN_COLS at first startup. A unit test checks that their rows equal
+    the records of a C-created `ibdata1`, including the ids and roots 46 to 49;
+  - `add_foreigns_to_dictionary`;
+  - `drop_table`, `drop_index`, `rename_table` (which also renames constraint
+    ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (new roots and a
+    new table id);
+  - `drop_database`, `create_database` and the background drop list.
+
+  Every operation runs in the caller's transaction and needs the X latch
+  (otherwise `DB_SCHEMA_NOT_LOCKED`). As in 1.0.6, freeing a tree is not
+  undoable: rolling back a DROP restores rows whose `PAGE_NO` is `FIL_NULL`.
+  Rolling back a CREATE frees the new trees (`row0uins`), and
+  `cleanup_after_rollback` then removes the table from the cache, as recovery
+  does for a `TRX_DICT_OP_TABLE` transaction.
+
+  The DDL code reaches the rest of the engine through these traits, which the
+  integration step implements:
+  - `SysTableWriter`: row insert, delete-mark and update with undo, plus the
+    in-place `PAGE_NO` write;
+  - `BtreeOps`: tree create and free. `BtrBtreeOps` implements it over the
+    B-tree code;
+  - `DictTrx`: the transaction;
+  - `DdlFil` / `DictFil`: single-table tablespaces;
+  - `DictHeaderOps`: id allocation. `FspDictHeader` implements it.
+
+  `MemSysTables` (with a per-transaction undo journal), `MemDictTrx` and
+  `MemFil` implement the traits in memory for the tests. The API stubs carry
+  `INTEGRATION(dict)` markers that name the call each stub becomes.
 - `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
   the interim `Dict` cache that the B-tree, page and record code still uses.
   The integration step moves those users to `DictIndex` and `DictSys` and then

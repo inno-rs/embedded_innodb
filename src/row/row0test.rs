@@ -7,7 +7,12 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::{
-    btr::{btr0btr::btr_create, btr0io::BtrIo, btr0io::MemBtr},
+    btr::{
+        btr0btr::{btr_create, btr_validate_index},
+        btr0io::{BtrIo, MemBtr},
+        btr0pcur::BtrPcur,
+        btr0types::BTR_SEARCH_LEAF,
+    },
     data::data0types::{
         DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
         DField, DTuple,
@@ -21,8 +26,12 @@ use crate::{
     },
     lock::lock0lock::LockSys,
     row::{
+        row0env::RowEnv,
         row0row::RowIdAlloc,
-        row0types::{RowTable, col_dtype, data_field, null_field},
+        row0types::{
+            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
+        },
+        row0vers::pcur_user_rec,
     },
     trx::trx0sys::{TrxSys, shared_io},
 };
@@ -129,6 +138,21 @@ impl Env {
     }
 }
 
+impl Env {
+    /// The row environment over these trees, with `tables` registered.
+    pub fn row_env(&self, tables: &[&Arc<RowTable>]) -> RowEnv<MemBtr> {
+        let env = RowEnv::new(
+            self.io.clone(),
+            self.sys.clone(),
+            self.row_ids.clone(),
+        );
+        for t in tables {
+            env.add_table((*t).clone());
+        }
+        env
+    }
+}
+
 impl Default for Env {
     fn default() -> Self {
         Self::new()
@@ -158,4 +182,37 @@ pub fn key1(table: &RowTable, col: usize, data: Option<&[u8]>) -> DTuple {
     let f: DField = data
         .map_or_else(|| null_field(ty.clone()), |d| data_field(ty.clone(), d));
     crate::row::row0types::tuple_of(vec![f])
+}
+
+/// All records of `index` in order.
+pub fn scan(io: &mut MemBtr, index: &RowIndex) -> Vec<RecCopy> {
+    let mut pcur = BtrPcur::new(&index.def);
+    pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF).unwrap();
+    let mut out = Vec::new();
+    while pcur.move_to_next(io).unwrap() {
+        if let Some(r) = pcur_user_rec(io, index, &pcur).unwrap() {
+            out.push(r);
+        }
+    }
+    io.commit();
+    out
+}
+
+/// `(first field, deleted)` of the records of `index`.
+pub fn keys(
+    io: &mut MemBtr,
+    index: &RowIndex,
+) -> Vec<(Option<Vec<u8>>, bool)> {
+    scan(io, index)
+        .iter()
+        .map(|r| (r.field(0).map(<[u8]>::to_vec), r.is_deleted()))
+        .collect()
+}
+
+/// Validates all trees of `t`.
+pub fn validate(io: &mut MemBtr, t: &RowTable) {
+    for i in &t.indexes {
+        btr_validate_index(io, &i.def).unwrap();
+        io.commit();
+    }
 }

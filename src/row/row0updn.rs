@@ -1,0 +1,608 @@
+//! Updating and deleting rows: the update node of `row/row0upd.c`
+//! (`row_upd_step` and below), driven as `ib_cursor_update_row` /
+//! `ib_cursor_delete_row` of `api/api0api.c` drive it.
+//!
+//! The cursor is positioned on the clustered index record (the client
+//! cursor's stored position). A delete only delete-marks the clustered
+//! record and the secondary entries; purge removes them later. An update
+//! that changes no ordering field of the clustered index updates the
+//! record in place (optimistic, then pessimistic, storing new long
+//! columns externally); one that does delete-marks the record and
+//! inserts the new version. Secondary index entries whose ordering
+//! fields change are delete-marked and the new entries inserted.
+
+use std::sync::Arc;
+
+use crate::{
+    btr::{
+        btr0blob::{
+            btr_cur_mark_dtuple_inherited_extern,
+            btr_cur_mark_extern_inherited_fields,
+            btr_cur_unmark_dtuple_extern_fields,
+            btr_store_big_rec_extern_fields,
+        },
+        btr0btr::{frame_mut, page_ref},
+        btr0cur::{
+            BtrTrx, UpdateResult, btr_cur_del_mark_set_clust_rec,
+            btr_cur_del_mark_set_sec_rec, btr_cur_optimistic_update,
+            btr_cur_pessimistic_update, btr_cur_update_in_place,
+        },
+        btr0io::BtrIo,
+        btr0pcur::{BtrPcur, RelPos},
+        btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_NO_LOCKING_FLAG},
+        btr0upd::row_upd_index_entry_sys_field,
+    },
+    data::data0types::{DATA_TRX_ID, DTuple},
+    innodb::innodb0types::{DbErr, TrxId},
+    lock::{lock0lock::LockWait, lock0types::LockMode},
+    page::page0page::page_rec_get_heap_no,
+    rem::rem0rec::rec_get_offsets,
+    row::{
+        row0env::RowEnv,
+        row0ext::{BtrExtern, RowExt},
+        row0ins::row_ins_index_entry,
+        row0row::{
+            row_build, row_build_index_entry, row_get_rec_trx_id,
+            row_search_index_entry,
+        },
+        row0trx::{RowTrx, lock_status, trx_handle},
+        row0types::{RowIndex, RowTable},
+        row0upd::{Upd, row_upd_changes_ord_field_binary, row_upd_replace},
+        row0vers::pcur_user_rec,
+    },
+    trx::{
+        trx0rec::{UPD_NODE_NO_ORD_CHANGE, UPD_NODE_NO_SIZE_CHANGE},
+        trx0trx::Trx,
+    },
+};
+
+/// `upd_node_t::state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdState {
+    /// `UPD_NODE_UPDATE_CLUSTERED`.
+    UpdateClustered,
+    /// `UPD_NODE_INSERT_CLUSTERED`: the old clustered record is
+    /// delete-marked, the new one is still to be inserted.
+    InsertClustered,
+    /// `UPD_NODE_UPDATE_ALL_SEC`.
+    UpdateAllSec,
+    /// `UPD_NODE_UPDATE_SOME_SEC`.
+    UpdateSomeSec,
+}
+
+/// `upd_node_t` as `row_create_update_node` makes it for the client
+/// interface.
+#[derive(Debug)]
+pub struct UpdNode {
+    /// The table.
+    pub table: Arc<RowTable>,
+    /// A delete (delete-mark) instead of an update.
+    pub is_delete: bool,
+    /// The new values, with clustered index field positions.
+    pub update: Upd,
+    /// `UPD_NODE_NO_ORD_CHANGE`, `UPD_NODE_NO_SIZE_CHANGE`.
+    pub cmpl_info: u8,
+    /// The caller holds an X lock on the clustered record (always so in
+    /// the client interface: the read that positioned the cursor locked
+    /// it, or the transaction owns it).
+    pub has_clust_rec_x_lock: bool,
+    /// The stored position of the clustered index record.
+    pub pcur: BtrPcur,
+    /// The step.
+    pub state: UpdState,
+    /// The next index to handle (position in the table's indexes).
+    pub index_pos: usize,
+    trx_id: u64,
+    row: Option<DTuple>,
+    ext: Option<RowExt>,
+    upd_row: Option<DTuple>,
+    upd_ext: Option<RowExt>,
+}
+
+impl UpdNode {
+    /// `row_create_update_node`.
+    pub fn new(table: Arc<RowTable>) -> Self {
+        let pcur = BtrPcur::new(&table.clust().def);
+        UpdNode {
+            table,
+            is_delete: false,
+            update: Upd::default(),
+            cmpl_info: 0,
+            has_clust_rec_x_lock: true,
+            pcur,
+            state: UpdState::UpdateClustered,
+            index_pos: 0,
+            trx_id: 0,
+            row: None,
+            ext: None,
+            upd_row: None,
+            upd_ext: None,
+        }
+    }
+
+    /// `btr_pcur_copy_stored_position`: the record to update is the one
+    /// `pcur` (on the clustered index, with a stored position) is on.
+    pub fn set_position(&mut self, pcur: &BtrPcur) -> Result<(), DbErr> {
+        if pcur.rel_pos() != Some(RelPos::On) {
+            return Err(DbErr::Error);
+        }
+        self.pcur = pcur.clone();
+        Ok(())
+    }
+
+    /// Positions the node on the clustered index record with the
+    /// reference `r`; `false` if there is none.
+    pub fn position_on_ref<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        r: &DTuple,
+    ) -> Result<bool, DbErr> {
+        let def = &self.table.clust().def;
+        let mut pcur = BtrPcur::new(def);
+        let found = row_search_index_entry(
+            io,
+            def,
+            r,
+            crate::btr::btr0types::BTR_SEARCH_LEAF,
+            &mut pcur,
+        )
+        .and_then(|f| {
+            if f {
+                pcur.store_position(io, def)?;
+            }
+            Ok(f)
+        });
+        io.commit();
+        if found? {
+            self.pcur = pcur;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// `row_upd_changes_some_index_ord_field_binary`.
+pub fn row_upd_changes_some_index_ord_field_binary(
+    table: &RowTable,
+    update: &Upd,
+) -> bool {
+    let clust = table.clust();
+    update
+        .fields
+        .iter()
+        .any(|uf| table.dict.cols[clust.col_no(uf.field_no)].ord_part)
+}
+
+/// `row_upd_store_row`.
+fn store_row<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    let table = node.table.clone();
+    let clust = table.clust();
+    let rec =
+        pcur_user_rec(io, clust, &node.pcur)?.ok_or(DbErr::Corruption)?;
+    let mut x = BtrExtern { io: &mut *io, index: &clust.def };
+    let (row, ext) = row_build(&table, &rec, Some(&mut x))?;
+    if node.is_delete {
+        node.upd_row = None;
+        node.upd_ext = None;
+    } else {
+        let mut upd_row = row.clone();
+        node.upd_ext =
+            row_upd_replace(&table, &mut upd_row, &node.update, Some(&mut x))?;
+        node.upd_row = Some(upd_row);
+    }
+    node.row = Some(row);
+    node.ext = ext;
+    Ok(())
+}
+
+/// `row_upd_clust_rec`: an update that keeps the ordering fields of the
+/// clustered index. Commits the mini-transaction.
+fn clust_rec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    let clust = node.table.clust();
+    let def = &clust.def;
+    let cmpl = node.cmpl_info as usize;
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
+        if node.cmpl_info & UPD_NODE_NO_SIZE_CHANGE != 0 {
+            btr_cur_update_in_place(
+                io,
+                BTR_NO_LOCKING_FLAG,
+                &node.pcur.btr_cur,
+                def,
+                &node.update,
+                cmpl,
+                &mut thr,
+            )
+            .map(|()| true)
+        } else {
+            btr_cur_optimistic_update(
+                io,
+                BTR_NO_LOCKING_FLAG,
+                &mut node.pcur.btr_cur,
+                def,
+                &node.update,
+                cmpl,
+                &mut thr,
+            )
+            .map(|r| r == UpdateResult::Success)
+        }
+    };
+    io.commit();
+    if r? {
+        return Ok(());
+    }
+    let mut big = None;
+    let r = (|| -> Result<(), DbErr> {
+        if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE)? {
+            return Err(DbErr::Corruption);
+        }
+        let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
+        btr_cur_pessimistic_update(
+            io,
+            BTR_NO_LOCKING_FLAG,
+            &mut node.pcur.btr_cur,
+            def,
+            &node.update,
+            cmpl,
+            &mut thr,
+            &mut big,
+        )
+    })();
+    io.commit();
+    r?;
+    if let Some(big) = big {
+        let r = (|| -> Result<(), DbErr> {
+            if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE)? {
+                return Err(DbErr::Corruption);
+            }
+            let (page, rec) = (node.pcur.page(), node.pcur.rec());
+            let offsets = {
+                let p = io.page(page.space_id, page.page_no)?;
+                rec_get_offsets(p, rec, def, usize::MAX)?
+            };
+            btr_store_big_rec_extern_fields(io, def, page, rec, &offsets, &big)
+        })();
+        io.commit();
+        r?;
+    }
+    Ok(())
+}
+
+/// `row_upd_clust_rec_by_insert`: delete-marks the clustered record
+/// (unless done before a lock wait) and inserts the new version.
+fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    trx: &Trx,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    let table = node.table.clone();
+    let clust = table.clust();
+    let def = &clust.def;
+    if node.state != UpdState::InsertClustered {
+        let r = (|| -> Result<(), DbErr> {
+            let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
+            btr_cur_del_mark_set_clust_rec(
+                io,
+                BTR_NO_LOCKING_FLAG,
+                &node.pcur.btr_cur,
+                def,
+                true,
+                &mut thr,
+            )?;
+            // The new version inherits the externally stored fields the
+            // update does not change: purge of the delete-marked record
+            // must not free them.
+            let (page, rec) = (node.pcur.page(), node.pcur.rec());
+            let offsets = {
+                let p = io.page(page.space_id, page.page_no)?;
+                rec_get_offsets(p, rec, def, usize::MAX)?
+            };
+            btr_cur_mark_extern_inherited_fields(
+                frame_mut(io, page)?,
+                rec,
+                &offsets,
+                Some(&node.update),
+            )
+        })();
+        io.commit();
+        r?;
+    }
+    node.state = UpdState::InsertClustered;
+    let upd_row = node.upd_row.as_ref().ok_or(DbErr::Corruption)?;
+    let mut entry =
+        row_build_index_entry(upd_row, node.upd_ext.as_ref(), clust)
+            .ok_or(DbErr::Corruption)?;
+    row_upd_index_entry_sys_field(&mut entry, def, DATA_TRX_ID, trx.id());
+    if node.upd_ext.is_some() {
+        // The fields were marked as not owned above: the new record owns
+        // them, but they are inherited so that a rollback keeps them.
+        btr_cur_unmark_dtuple_extern_fields(&mut entry);
+        btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
+    }
+    row_ins_index_entry(io, rt, clust, &mut entry)
+}
+
+/// `row_upd_clust_step`.
+fn clust_step<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    trx: &Trx,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    let table = node.table.clone();
+    let clust = table.clust();
+    let def = &clust.def;
+    let r = (|| -> Result<bool, DbErr> {
+        if !node.pcur.restore_position(io, def, BTR_MODIFY_LEAF)? {
+            return Ok(false);
+        }
+        if !node.has_clust_rec_x_lock {
+            let (page, rec) = (node.pcur.page(), node.pcur.rec());
+            let r = pcur_user_rec(io, clust, &node.pcur)?
+                .ok_or(DbErr::Corruption)?;
+            let rec_trx_id = row_get_rec_trx_id(&table, &r)?;
+            let heap_no = page_rec_get_heap_no(
+                io.page(page.space_id, page.page_no)?,
+                rec,
+            );
+            let pref = page_ref(io, page)?;
+            rt.modify_check_and_lock(
+                0,
+                def,
+                pref,
+                heap_no,
+                Some(TrxId(rec_trx_id)),
+            )?;
+        }
+        Ok(true)
+    })();
+    let found = match r {
+        Ok(f) => f,
+        Err(e) => {
+            io.commit();
+            return Err(e);
+        }
+    };
+    if !found {
+        io.commit();
+        return Err(DbErr::RecordNotFound);
+    }
+    if node.is_delete {
+        let r = store_row(io, node).and_then(|()| {
+            let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
+            btr_cur_del_mark_set_clust_rec(
+                io,
+                BTR_NO_LOCKING_FLAG,
+                &node.pcur.btr_cur,
+                def,
+                true,
+                &mut thr,
+            )
+        });
+        io.commit();
+        r?;
+        node.state = UpdState::UpdateAllSec;
+        node.index_pos = 1;
+        return Ok(());
+    }
+    if node.cmpl_info & UPD_NODE_NO_ORD_CHANGE != 0 {
+        return clust_rec(io, rt, node);
+    }
+    if let Err(e) = store_row(io, node) {
+        io.commit();
+        return Err(e);
+    }
+    if row_upd_changes_ord_field_binary(
+        &table,
+        node.row.as_ref(),
+        clust,
+        &node.update,
+    ) {
+        clust_rec_by_insert(io, rt, trx, node)?;
+        node.state = UpdState::UpdateAllSec;
+    } else {
+        clust_rec(io, rt, node)?;
+        node.state = UpdState::UpdateSomeSec;
+    }
+    node.index_pos = 1;
+    Ok(())
+}
+
+/// `row_upd_sec_index_entry`: delete-marks the entry of the old row and
+/// (for an update) inserts the entry of the new one.
+fn sec_index_entry<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    node: &UpdNode,
+    index: &RowIndex,
+) -> Result<(), DbErr> {
+    let row = node.row.as_ref().ok_or(DbErr::Corruption)?;
+    let entry = row_build_index_entry(row, node.ext.as_ref(), index)
+        .ok_or(DbErr::Corruption)?;
+    let mut pcur = BtrPcur::new(&index.def);
+    let r = (|| -> Result<(), DbErr> {
+        if !row_search_index_entry(
+            io,
+            &index.def,
+            &entry,
+            BTR_MODIFY_LEAF,
+            &mut pcur,
+        )? {
+            tracing::error!(
+                index = %index.dict.name,
+                "row_upd_sec_index_entry: secondary index entry not found"
+            );
+            return Ok(());
+        }
+        let rec = pcur_user_rec(io, index, &pcur)?.ok_or(DbErr::Corruption)?;
+        // It may be delete-marked already if we come back after a lock
+        // wait in the insert below.
+        if !rec.is_deleted() {
+            let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
+            btr_cur_del_mark_set_sec_rec(
+                io,
+                0,
+                &pcur.btr_cur,
+                &index.def,
+                true,
+                &mut thr,
+            )?;
+        }
+        Ok(())
+    })();
+    io.commit();
+    r?;
+    if node.is_delete {
+        return Ok(());
+    }
+    let upd_row = node.upd_row.as_ref().ok_or(DbErr::Corruption)?;
+    let mut entry =
+        row_build_index_entry(upd_row, node.upd_ext.as_ref(), index)
+            .ok_or(DbErr::Corruption)?;
+    row_ins_index_entry(io, rt, index, &mut entry)
+}
+
+/// `row_upd` (one attempt).
+fn row_upd<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    trx: &Trx,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    node.cmpl_info = if node.is_delete
+        || row_upd_changes_some_index_ord_field_binary(
+            &node.table,
+            &node.update,
+        ) {
+        0
+    } else {
+        UPD_NODE_NO_ORD_CHANGE
+    };
+    if matches!(
+        node.state,
+        UpdState::UpdateClustered | UpdState::InsertClustered
+    ) {
+        clust_step(io, rt, trx, node)?;
+    }
+    if node.is_delete || node.cmpl_info & UPD_NODE_NO_ORD_CHANGE == 0 {
+        let table = node.table.clone();
+        while node.index_pos < table.indexes.len() {
+            let index = &table.indexes[node.index_pos];
+            if node.state == UpdState::UpdateAllSec
+                || row_upd_changes_ord_field_binary(
+                    &table,
+                    node.row.as_ref(),
+                    index,
+                    &node.update,
+                )
+            {
+                sec_index_entry(io, rt, node, index)?;
+            }
+            node.index_pos += 1;
+        }
+    }
+    node.row = None;
+    node.ext = None;
+    node.upd_row = None;
+    node.upd_ext = None;
+    node.state = UpdState::UpdateClustered;
+    Ok(())
+}
+
+/// `row_upd_step` (one attempt): the table IX lock, then [`row_upd`].
+/// Returns the lock request to wait for after `DB_LOCK_WAIT`.
+pub fn row_upd_step<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    env: &RowEnv<IO>,
+    trx: &Arc<Trx>,
+    node: &mut UpdNode,
+) -> (Result<(), DbErr>, Option<LockWait>) {
+    let table = node.table.clone();
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    let r = (|| {
+        trx.start_if_not_started()?;
+        // The client interface sets the IX lock when the cursor is
+        // opened for a modifying read; take it here if it is missing
+        // (the lock system requires it for record modify checks).
+        if node.trx_id != trx.id() {
+            let st = env.sys.lock_sys().lock_table(
+                0,
+                &trx_handle(trx),
+                table.id(),
+                LockMode::IX,
+            )?;
+            lock_status(st, &mut rt.wait)?;
+            node.trx_id = trx.id();
+        }
+        row_upd(io, &mut rt, trx, node)
+    })();
+    io.commit();
+    (r, rt.wait.take())
+}
+
+/// `ib_execute_update_query_graph`: updates or deletes the row the node
+/// is positioned on, as one statement, retrying after lock waits. On an
+/// error the statement (or the transaction) is rolled back as by
+/// `ib_handle_errors`; `DB_RECORD_NOT_FOUND` (the record is gone) is
+/// returned without a rollback.
+pub async fn row_update_for_client<IO: BtrIo + Send + ?Sized + 'static>(
+    env: &RowEnv<IO>,
+    trx: &Arc<Trx>,
+    node: &mut UpdNode,
+) -> Result<(), DbErr> {
+    if node.table.has_foreign_keys() {
+        // INTERIM(dict-fk): row_upd_check_references_constraints.
+        return Err(DbErr::Unsupported);
+    }
+    trx.start_if_not_started()?;
+    let savept = trx.savept_take();
+    node.state = UpdState::UpdateClustered;
+    loop {
+        let (r, wait) = {
+            let mut io = env.io.lock();
+            row_upd_step(&mut *io, env, trx, node)
+        };
+        match r {
+            Ok(()) => return Ok(()),
+            Err(DbErr::RecordNotFound) => return Err(DbErr::RecordNotFound),
+            Err(DbErr::LockWait) => {
+                if let Err(e) = RowEnv::<IO>::wait_lock(wait).await {
+                    return Err(env.handle_error(trx, e, Some(savept)).await);
+                }
+            }
+            Err(e) => {
+                return Err(env.handle_error(trx, e, Some(savept)).await);
+            }
+        }
+    }
+}
+
+/// `ib_calc_diff` (without the NOT NULL check, which the API does): the
+/// update vector that turns the row `old` into `new` (both full rows by
+/// column number; system columns are skipped).
+pub fn row_upd_calc_diff(table: &RowTable, old: &DTuple, new: &DTuple) -> Upd {
+    use crate::row::row0upd::{UpdField, dfield_datas_are_binary_equal};
+    let mut upd = Upd::default();
+    for col_no in 0..table.n_user_cols() {
+        let (o, n) = (&old.fields[col_no], &new.fields[col_no]);
+        if !dfield_datas_are_binary_equal(o, n)
+            && let Some(pos) = table.clust_pos(col_no)
+        {
+            upd.fields.push(UpdField {
+                field_no: pos,
+                new_val: n.clone(),
+                orig_len: 0,
+            });
+        }
+    }
+    upd
+}
