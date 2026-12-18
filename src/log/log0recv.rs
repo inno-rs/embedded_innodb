@@ -17,7 +17,19 @@
 //! `*_parse_*` function of each record type cited below.
 
 use crate::{
-    innodb::innodb0types::UNIV_PAGE_SIZE,
+    innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
+    log::{
+        log0block::{
+            log_block_checksum_is_ok_or_old_format,
+            log_block_convert_lsn_to_no, log_block_get_data_len,
+            log_block_get_hdr_no,
+        },
+        log0group::LogGroupGeometry,
+        log0types::{
+            LOG_BLOCK_DATA_SIZE, LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE,
+            LOG_BLOCK_TRL_SIZE,
+        },
+    },
     mach::mach0data::{
         mach_dulint_parse_compressed, mach_parse_compressed,
         mach_push_compressed, mach_push_dulint_compressed, mach_read_from_2,
@@ -828,4 +840,147 @@ pub fn encode_mtr_group(records: &[MlogRecord]) -> Vec<u8> {
         *b |= MLOG_SINGLE_REC_FLAG;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Scanning log blocks.
+
+/// LSN after adding `len` record bytes at `lsn`, block headers and trailers
+/// included.
+///
+/// ref: log/log0recv.c `recv_calc_lsn_on_data_add`.
+pub fn recv_calc_lsn_on_data_add(lsn: Lsn, len: u64) -> Lsn {
+    let frag_len = (lsn % LOG_BLOCK_SIZE as Lsn) - LOG_BLOCK_HDR_SIZE as Lsn;
+    debug_assert!(frag_len < LOG_BLOCK_DATA_SIZE as Lsn);
+    let lsn_len = len
+        + (len + frag_len) / LOG_BLOCK_DATA_SIZE as u64
+            * (LOG_BLOCK_HDR_SIZE + LOG_BLOCK_TRL_SIZE) as u64;
+    lsn + lsn_len
+}
+
+/// An mtr group found by [`recv_scan_log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedGroup {
+    /// LSN of the group's first byte.
+    pub start_lsn: Lsn,
+    /// LSN just past the group.
+    pub end_lsn: Lsn,
+    /// The group's records.
+    pub group: MtrGroup,
+    /// The group's encoded bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The result of scanning a log group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedLog {
+    /// The LSN parsing started at.
+    pub start_lsn: Lsn,
+    /// The LSN up to which valid blocks were found (`recv_sys->scanned_lsn`).
+    pub scanned_lsn: Lsn,
+    /// LSN after the last complete mtr group
+    /// (`recv_sys->recovered_lsn`).
+    pub recovered_lsn: Lsn,
+    /// Number of blocks read.
+    pub n_blocks: usize,
+    /// The complete mtr groups, in log order.
+    pub groups: Vec<ScannedGroup>,
+}
+
+/// Why a scan stopped with an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanError {
+    /// `start_lsn` points into a block header or trailer.
+    BadStartLsn(Lsn),
+    /// A record at this LSN is corrupt or unsupported.
+    Record { lsn: Lsn, error: ParseError },
+}
+
+/// Scan the log group whose file contents are `files`, starting at
+/// `start_lsn` (an mtr group boundary, e.g. a checkpoint LSN), with
+/// `anchor_lsn` at group offset `anchor_offset` (e.g. a checkpoint's
+/// `lsn` and `offset`). Reading stops at the first block whose number or
+/// checksum does not match its position, or whose `DATA_LEN` is below 512;
+/// an incomplete mtr group at the end is ignored, as in recovery.
+///
+/// ref: log/log0recv.c `recv_scan_log_recs`, `recv_sys_add_to_parsing_buf`,
+/// `recv_parse_log_recs`. Not ported: the checkpoint-number plausibility
+/// check of `recv_scan_log_recs` and the `recv_sys` buffer limits.
+pub fn recv_scan_log(
+    files: &[&[u8]],
+    geometry: &LogGroupGeometry,
+    anchor_lsn: Lsn,
+    anchor_offset: u64,
+    start_lsn: Lsn,
+) -> Result<ScannedLog, ScanError> {
+    let in_block = (start_lsn % LOG_BLOCK_SIZE as Lsn) as usize;
+    if !(LOG_BLOCK_HDR_SIZE..LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE)
+        .contains(&in_block)
+    {
+        return Err(ScanError::BadStartLsn(start_lsn));
+    }
+    let mut stream = Vec::new();
+    let mut block_lsn = start_lsn - in_block as Lsn;
+    let mut scanned_lsn = start_lsn;
+    let mut n_blocks = 0;
+    loop {
+        let off =
+            geometry.calc_lsn_offset(block_lsn, anchor_lsn, anchor_offset);
+        let (file, in_file) = geometry.file_and_offset(off);
+        let Some(block) = files.get(file as usize).and_then(|f| {
+            f.get(in_file as usize..in_file as usize + LOG_BLOCK_SIZE)
+        }) else {
+            break;
+        };
+        if log_block_get_hdr_no(block)
+            != log_block_convert_lsn_to_no(block_lsn)
+            || !log_block_checksum_is_ok_or_old_format(block)
+        {
+            break;
+        }
+        n_blocks += 1;
+        let data_len = log_block_get_data_len(block);
+        let from = if n_blocks == 1 { in_block } else { LOG_BLOCK_HDR_SIZE };
+        let to = data_len.min(LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE);
+        if from < to {
+            stream.extend_from_slice(&block[from..to]);
+        }
+        scanned_lsn = scanned_lsn.max(block_lsn + data_len as Lsn);
+        if data_len < LOG_BLOCK_SIZE {
+            break;
+        }
+        block_lsn += LOG_BLOCK_SIZE as Lsn;
+    }
+
+    let mut groups = Vec::new();
+    let mut pos = 0;
+    let mut lsn = start_lsn;
+    while pos < stream.len() {
+        match recv_parse_mtr_group(&stream[pos..]) {
+            Ok(group) => {
+                let end_lsn = recv_calc_lsn_on_data_add(lsn, group.len as u64);
+                if end_lsn > scanned_lsn {
+                    break;
+                }
+                let bytes = stream[pos..pos + group.len].to_vec();
+                pos += group.len;
+                groups.push(ScannedGroup {
+                    start_lsn: lsn,
+                    end_lsn,
+                    group,
+                    bytes,
+                });
+                lsn = end_lsn;
+            }
+            Err(ParseError::Incomplete) => break,
+            Err(error) => return Err(ScanError::Record { lsn, error }),
+        }
+    }
+    Ok(ScannedLog {
+        start_lsn,
+        scanned_lsn,
+        recovered_lsn: lsn,
+        n_blocks,
+        groups,
+    })
 }

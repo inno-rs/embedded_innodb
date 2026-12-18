@@ -1,858 +1,739 @@
-use std::sync::{Arc, Condvar};
+//! The redo log writer.
+//!
+//! [`Log`] appends mini-transaction record groups to a log buffer of
+//! 512-byte blocks, writes the buffer to the log files of one log group and
+//! writes checkpoints, producing the same bytes as 1.0.6:
+//!
+//! * **LSN accounting.** The LSN counts every byte of the block stream,
+//!   headers and trailers included: appending `n` record bytes advances the
+//!   LSN by `n` plus 16 for every block boundary crossed. A new log starts at
+//!   `LOG_START_LSN + LOG_BLOCK_HDR_SIZE` (8204).
+//! * **Block headers** are maintained as in `log_write_low` /
+//!   `log_close`: a block that fills up gets `DATA_LEN = 512` and the
+//!   current checkpoint number, and `FIRST_REC_GROUP` of the block where an
+//!   mtr group ends points at where the next group will start.
+//! * **Writes** follow `log_write_up_to` / `log_group_write_buf`: the flush
+//!   bit is set on the first block of each write, the last (partial) block
+//!   is copied one block up so appends can continue during the I/O, block
+//!   checksums are stored just before writing, the write is split at file
+//!   boundaries, and the file header is written when a write starts at the
+//!   beginning of a file's data.
+//! * **Checkpoints** follow `log_checkpoint` / `log_group_checkpoint`.
+//!
+//! # Concurrency
+//!
+//! The log state (buffer, LSNs) sits behind a short synchronous mutex that
+//! is never held across an `.await` (the 1.0.6 log mutex). File writes are
+//! serialized by an async mutex: a task that needs the log durable up to
+//! some LSN ([`Log::flush_up_to`]) takes it, and then either finds that a
+//! write that finished meanwhile already covered its LSN, or writes and
+//! fsyncs everything appended so far. That is group commit: one write and
+//! one fsync serve every waiter queued behind it. The writing itself runs
+//! in a spawned task, so dropping a `flush_up_to` future never leaves a
+//! half-finished write behind. [`Log::subscribe_flushed`] exposes the
+//! flushed LSN as a `watch` channel.
+//!
+//! A log created with [`Log::new`] has no files ("detached"): writes only
+//! advance the bookkeeping. It stands in for the redo log in tests of the
+//! legacy buffer pool and needs no runtime.
+//!
+//! Not yet ported: opening an existing log (recovery), the checkpoint and
+//! buffer-pool flush margins (`log_check_margins`), archiving, and more
+//! than one log group.
 
+use std::{path::Path, sync::Arc};
+
+use parking_lot::Mutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::error;
 
 use crate::{
     fil::fil0fil::Fil,
-    innodb::innodb0types::{
-        IB_FILE_BLOCK_SIZE, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
+    log::log0block::log_block_get_first_rec_group,
     log::{
         log0block::{
-            log_block_calc_checksum, log_block_convert_lsn_to_no,
-            log_block_get_checkpoint_no, log_block_get_checksum,
-            log_block_get_data_len, log_block_get_first_rec_group,
-            log_block_get_flush_bit, log_block_get_hdr_no, log_block_init,
-            log_block_set_checkpoint_no, log_block_set_data_len,
-            log_block_set_first_rec_group, log_block_set_flush_bit,
-            log_block_set_hdr_no, log_block_store_checksum,
+            log_block_init, log_block_set_checkpoint_no,
+            log_block_set_data_len, log_block_set_first_rec_group,
+            log_block_set_flush_bit, log_block_store_checksum,
         },
-        log0group::{Checkpoint, LogGroupGeometry},
+        log0group::{Checkpoint, LogGroupGeometry, log_file_header_write},
         log0types::{
-            LOG_BLOCK_HDR_SIZE, LOG_BLOCK_TRL_SIZE, LOG_FILE_HDR_SIZE,
-            LOG_START_LSN,
+            LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
+            LOG_BUF_FLUSH_MARGIN, LOG_BUF_FLUSH_RATIO, LOG_BUF_WRITE_MARGIN,
+            LOG_FILE_HDR_SIZE, LOG_START_LSN,
         },
     },
-    os::os0file::IORequest,
+    os::{
+        os0file::CreateMode,
+        os0io::{IoBackend, IoFile},
+    },
     srv::srv0srv::Config,
-    ut::{ut0dbg::ut_ad, ut0math::ut_align_down},
 };
 
 pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
 
-#[repr(align(512))]
-pub struct CheckpointBuf<const SIZE: usize>(pub [u8; SIZE]);
-
-pub enum LogGroupState {
-    Ok,
-    Corrupted,
-}
-
-/// LogGroup consists of a number of log files, each of which is of the same size.
-pub struct LogGroup {
-    /// Log group id.
-    pub id: usize,
-    /// Number of files in the log group.
-    pub n_files: usize,
-    /// Size of the individual file in bytes. This also includes the file header.
-    pub file_size: usize,
-    /// File space id.
-    pub space_id: SpaceId,
-    /// State of the log group.
-    pub state: LogGroupState,
-    /// Lsn used to fix coordinates within the log group.
-    pub lsn: Lsn,
-    /// The offset of the above lsn.
-    pub lsn_offset: u64,
-    /// Number of pending flush-writes to this log group.
-    pub n_pending_writes: usize,
-    /// Buffer to keep checkpoint information.
-    pub checkpoint_buf: Box<CheckpointBuf<IB_FILE_BLOCK_SIZE>>,
-}
-
+/// How long a legacy caller waits (kept for the legacy buffer pool's
+/// signature; the detached log ignores it).
 pub enum LogWaitMode {
     LogNoWait,
     LogWait,
 }
 
-/// Database log
-pub struct Log {
-    config: Arc<Config>,
-    /// Reference to fil.
-    fil: Arc<Fil>,
-    /// True when the log is flushed.
-    flushed: bool,
-    /// Condition variable to signal when the log is flushed.
-    flushed_event: Arc<Condvar>,
-    /// The log sequence number.
-    lsn: Lsn,
-    /// First free offset in the log buffer.
-    buf_free: usize,
-    /// The log buffer.
-    buf: Vec<u8>,
-    /// Log buffer size in bytes.
-    buf_size: usize,
-    /// Recommended maximum value of buf_free.
-    max_buf_free: usize,
-    /// Log group associated with log.
-    group: LogGroup,
-    /// First offset in the log buffer to write to.
-    buf_next_to_write: usize,
-    /// End Lsn of the current running write.
-    write_lsn: Lsn,
-    /// Number of i/o initiated so far.
-    n_log_ios: usize,
-    /// The data in the buffer has been written to this offset
-    /// when the current write operation is finished.
-    write_end_offset: Lsn,
-    /// End lsn of the current running write and flush operation.
-    current_flush_lsn: Lsn,
-    /// All the logs before this LSN are flushed to disk.
-    flushed_to_disk_lsn: Lsn,
-    /// Number of currently pending flushes or writes.
-    n_pending_writes: usize,
-    /// The next checkpoint number.
-    next_checkpoint_number: usize,
-    /// Latest checkpoint LSN.
-    last_checkpoint_lsn: Lsn,
-    /// Next checkpoint LSN.
-    next_checkpoint_lsn: Lsn,
-    /// Number of pending checkpoints writes.
-    n_pending_checkpoint_writes: usize,
-}
-
+/// LSN range of an appended mtr record group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogWriteResult {
+    /// LSN of the first byte of the group.
     pub start_lsn: Lsn,
+    /// LSN just past the last byte of the group.
     pub end_lsn: Lsn,
 }
 
-impl Log {
-    pub fn new(
-        buffer_size: usize,
-        fil: Arc<Fil>,
-        config: Arc<Config>,
-    ) -> Self {
-        ut_ad!(buffer_size != 0 && buffer_size % IB_FILE_BLOCK_SIZE == 0);
-        let n_log_files = config.n_log_files;
-        let total_size = config.log_file_size * UNIV_PAGE_SIZE;
+/// The `log_sys` fields of 1.0.6 that this port uses, for the single log
+/// group. All methods are synchronous and do no I/O.
+pub(crate) struct LogState {
+    /// The log buffer (`buf_size` plus slack for the copied-up block).
+    pub(crate) buf: Vec<u8>,
+    /// Log buffer size as configured (written to checkpoints).
+    pub(crate) buf_size: usize,
+    /// First free offset in `buf`.
+    pub(crate) buf_free: usize,
+    /// Recommended maximum of `buf_free`.
+    max_buf_free: usize,
+    /// First offset in `buf` not yet written to the files.
+    pub(crate) buf_next_to_write: usize,
+    /// `buf_free` after the copy-up of the running write.
+    write_end_offset: usize,
+    /// Current LSN.
+    pub(crate) lsn: Lsn,
+    /// End LSN of the running (or last) write.
+    write_lsn: Lsn,
+    /// End LSN of the running (or last) write that also fsyncs.
+    current_flush_lsn: Lsn,
+    /// Log is durable up to here.
+    pub(crate) flushed_to_disk_lsn: Lsn,
+    /// Log is written (not necessarily synced) up to here.
+    pub(crate) written_to_all_lsn: Lsn,
+    /// Number of writes in progress (0 or 1).
+    n_pending_writes: usize,
+    /// Set when `buf_free > max_buf_free` after an append.
+    pub(crate) check_flush_or_checkpoint: bool,
+    /// Next checkpoint number.
+    pub(crate) next_checkpoint_no: u64,
+    /// LSN of the last completed checkpoint.
+    pub(crate) last_checkpoint_lsn: Lsn,
+    /// LSN of the checkpoint being written.
+    next_checkpoint_lsn: Lsn,
+    /// Value for `LOG_CHECKPOINT_FSP_FREE_LIMIT` (MB).
+    fsp_free_limit: u32,
+    /// Checkpoint block buffer (zeroed once, like the reference's).
+    checkpoint_buf: [u8; LOG_BLOCK_SIZE],
+    /// The group's geometry.
+    pub(crate) geometry: LogGroupGeometry,
+    /// `group->lsn`: an LSN whose group offset is known.
+    group_lsn: Lsn,
+    /// `group->lsn_offset`.
+    group_lsn_offset: u64,
+    /// First block of each file's header (zeroed once).
+    file_header_bufs: Vec<[u8; LOG_BLOCK_SIZE]>,
+}
 
-        Log {
-            config,
-            fil,
-            flushed: false,
-            flushed_event: Default::default(),
-            lsn: LOG_START_LSN as Lsn,
-            buf_free: LOG_BLOCK_HDR_SIZE,
-            buf: vec![0; buffer_size], // Initialize with a buffer of size 1024
-            buf_size: buffer_size,
-            max_buf_free: 0,
-            group: LogGroup {
-                id: 0,
-                n_files: n_log_files,
-                file_size: total_size,
-                space_id: 0,
-                state: LogGroupState::Ok,
-                lsn: LOG_START_LSN,
-                lsn_offset: LOG_FILE_HDR_SIZE as u64,
-                n_pending_writes: 0,
-                checkpoint_buf: Box::new(CheckpointBuf(
-                    [0; IB_FILE_BLOCK_SIZE],
-                )),
-            },
+/// One positional write to a log file.
+#[derive(Debug)]
+pub(crate) struct IoOp {
+    pub(crate) file: usize,
+    pub(crate) offset: u64,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// What [`LogState::append`] needs before it can append.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AppendBlocked {
+    /// The log buffer must be written out first.
+    BufferFull,
+}
+
+impl LogState {
+    /// ref: log/log0log.c `innobase_log_init` + `log_group_init`.
+    pub(crate) fn new(buf_size: usize, geometry: LogGroupGeometry) -> Self {
+        assert!(
+            buf_size >= 4 * LOG_BLOCK_SIZE && buf_size % LOG_BLOCK_SIZE == 0
+        );
+        let mut st = Self {
+            buf: vec![0; buf_size + 2 * LOG_BLOCK_SIZE],
+            buf_size,
+            buf_free: 0,
+            max_buf_free: (buf_size / LOG_BUF_FLUSH_RATIO)
+                .saturating_sub(LOG_BUF_FLUSH_MARGIN),
             buf_next_to_write: 0,
-            write_lsn: 0,
-            n_log_ios: 0,
             write_end_offset: 0,
+            lsn: LOG_START_LSN,
+            write_lsn: 0,
             current_flush_lsn: 0,
             flushed_to_disk_lsn: 0,
+            written_to_all_lsn: LOG_START_LSN,
             n_pending_writes: 0,
-            next_checkpoint_number: 0,
-            last_checkpoint_lsn: 0,
+            check_flush_or_checkpoint: true,
+            next_checkpoint_no: 0,
+            last_checkpoint_lsn: LOG_START_LSN,
             next_checkpoint_lsn: 0,
-            n_pending_checkpoint_writes: 0,
-        }
+            fsp_free_limit: 0,
+            checkpoint_buf: [0; LOG_BLOCK_SIZE],
+            geometry,
+            group_lsn: LOG_START_LSN,
+            group_lsn_offset: LOG_FILE_HDR_SIZE as u64,
+            file_header_bufs: vec![
+                [0; LOG_BLOCK_SIZE];
+                geometry.n_files as usize
+            ],
+        };
+        log_block_init(&mut st.buf, st.lsn);
+        log_block_set_first_rec_group(&mut st.buf, LOG_BLOCK_HDR_SIZE);
+        st.buf_free = LOG_BLOCK_HDR_SIZE;
+        st.lsn = LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn;
+        st
     }
 
-    /// The group's file layout.
-    pub fn geometry(&self) -> LogGroupGeometry {
-        LogGroupGeometry::new(
-            self.group.n_files as u64,
-            self.group.file_size as u64,
-        )
+    fn block_start(&self) -> usize {
+        self.buf_free - self.buf_free % LOG_BLOCK_SIZE
     }
 
-    /// Calculate the offset within the group excluding the log file headers.
-    /// Since the offset keeps on increasing,
-    /// and we are writing logs in a circular fashion between the two log files,
-    /// this function helps calculate where the offset will fall.
+    /// Append a closed mtr record group. Returns its LSN range.
     ///
-    /// # Arguments
-    ///
-    /// `offset`: The real offset within the group.
-    ///
-    /// # Returns
-    ///
-    /// The offset within the log group.
-    pub fn group_calc_size_offset(&self, offset: u64) -> u64 {
-        self.geometry().calc_size_offset(offset)
-    }
-
-    /// Calculates the offset within a log group when the log file headers are included.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - The offset within the log group excluding headers.
-    ///
-    /// # Returns
-    ///
-    /// * The real offset within the log group including headers.
-    ///
-    pub fn group_calc_real_offset(&self, offset: u64) -> u64 {
-        self.geometry().calc_real_offset(offset)
-    }
-
-    /// Total capacity of the log group. Log file headers are not included.
-    pub fn group_get_capacity(&self) -> u64 {
-        self.geometry().capacity()
-    }
-
-    /// Calculates an offset of the lsn within the group.
-    pub fn group_calc_lsn_offset(&self) -> u64 {
-        self.geometry().calc_lsn_offset(
-            self.lsn,
-            self.group.lsn,
-            self.group.lsn_offset,
-        )
-    }
-
-    /// Gets the flush bit from the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The flush bit from the block header.
-    pub fn block_get_flush_bit(&self, block_offset: usize) -> bool {
-        log_block_get_flush_bit(&self.buf[block_offset..])
-    }
-
-    /// Sets the flush bit in the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    /// * `flush_bit` - The flush bit to set.
-    ///
-    /// # Returns
-    ///
-    /// * None
-    pub fn block_set_flush_bit(
-        &mut self,
-        block_offset: usize,
-        flush_bit: bool,
-    ) {
-        log_block_set_flush_bit(&mut self.buf[block_offset..], flush_bit);
-    }
-
-    /// Gets the block number from the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The block number from the header.
-    ///
-    pub fn block_get_hdr_no(&self, block_offset: usize) -> usize {
-        log_block_get_hdr_no(&self.buf[block_offset..]) as usize
-    }
-
-    /// Sets the block number in the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    /// * `log_block_number` - The block number to set.
-    ///
-    /// # Returns
-    ///
-    /// * None
-    pub fn block_set_hdr_no(
-        &mut self,
-        block_offset: usize,
-        log_block_number: usize,
-    ) {
-        log_block_set_hdr_no(
-            &mut self.buf[block_offset..],
-            log_block_number as u32,
-        );
-    }
-
-    /// Gets the data length of the log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The data length of the block.
-    ///
-    pub fn block_get_data_length(&self, block_offset: usize) -> usize {
-        log_block_get_data_len(&self.buf[block_offset..])
-    }
-
-    /// Set the data length of the log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block` - The log block to set the data length for.
-    /// * `data_len` - The length of the data to set.
-    ///
-    /// # Returns
-    ///
-    /// * None
-    pub fn block_set_data_length(
-        &mut self,
-        block_offset: usize,
-        data_len: usize,
-    ) {
-        log_block_set_data_len(&mut self.buf[block_offset..], data_len);
-    }
-
-    /// Gets the offset of the first mtr log record in a log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The offset of the first mtr log record in the block.
-    ///
-    pub fn block_get_first_rec_group(&self, block_offset: usize) -> usize {
-        log_block_get_first_rec_group(&self.buf[block_offset..])
-    }
-
-    /// Sets the offset of the first mtr log record in a log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    /// * `rec_offset` - The offset of the first mtr log record to set.
-    ///
-    /// # Returns
-    ///
-    /// * None
-    pub fn block_set_first_rec_group(
-        &mut self,
-        block_offset: usize,
-        rec_offset: usize,
-    ) {
-        log_block_set_first_rec_group(
-            &mut self.buf[block_offset..],
-            rec_offset,
-        );
-    }
-
-    /// Gets the checkpoint number from the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The checkpoint number from the block header.
-    pub fn block_get_checkpoint_number(&self, block_offset: usize) -> usize {
-        log_block_get_checkpoint_no(&self.buf[block_offset..]) as usize
-    }
-
-    /// Set the checkpoint number fields of the log block header.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    /// * `checkpoint_number` - The checkpoint number to set.
-    ///
-    /// # Returns
-    ///
-    /// * None
-    pub fn block_set_checkpoint_number(
-        &mut self,
-        block_offset: usize,
-        checkpoint_number: usize,
-    ) {
-        log_block_set_checkpoint_no(
-            &mut self.buf[block_offset..],
-            checkpoint_number as u64,
-        );
-    }
-
-    /// Converts a log sequence number (LSN) to a block number.
-    ///
-    /// # Arguments
-    ///
-    /// * `lsn` - The log sequence number to convert.
-    ///
-    /// # Returns
-    ///
-    /// * The block number corresponding to the given LSN. It is > 0 and <= 1G.
-    ///
-    pub fn block_convert_lsn_to_no(lsn: Lsn) -> usize {
-        log_block_convert_lsn_to_no(lsn) as usize
-    }
-
-    /// Calculates the checksum for a log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The checksum for the block.
-    pub fn block_calc_checksum(&self, block_offset: usize) -> u32 {
-        log_block_calc_checksum(&self.buf[block_offset..])
-    }
-
-    /// Retrieve the checksum from the trailer checksum field of the log block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * The checksum for the block.
-    pub fn block_get_checksum(&self, block_offset: usize) -> u32 {
-        log_block_get_checksum(&self.buf[block_offset..])
-    }
-
-    /// Store a 4-byte checksum in the trailer checksum field of the log block
-    /// before writing it to a log file.
-    /// This checksum is used during recovery to check the consistency of the log block.
-    pub fn block_store_checksum(&mut self, block_offset: usize) {
-        log_block_store_checksum(&mut self.buf[block_offset..]);
-    }
-
-    /// Initializes a log block with the given LSN.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset of the block in the log buffer.
-    /// * `lsn` - The log sequence number to set.
-    ///
-    pub fn block_init(&mut self, block_offset: usize, lsn: Lsn) {
-        log_block_init(&mut self.buf[block_offset..], lsn);
-    }
-
-    /// Reserves space in the log buffer and writes the data to it.
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - The data to write to the log buffer.
-    ///
-    /// # Returns
-    ///
-    /// * A result containing the start and end LSN of the written data.
-    pub fn reserve_and_write_fast(
+    /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
+    pub(crate) fn append(
         &mut self,
         data: &[u8],
-    ) -> Result<LogWriteResult, String> {
-        let len = data.len();
-
-        let data_len = len + self.buf_free % IB_FILE_BLOCK_SIZE;
-
-        if data_len > IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE {
-            /* The string does not within fit within the current block. */
-            return Err("Data length exceeds block size".to_string());
+    ) -> Result<LogWriteResult, AppendBlocked> {
+        assert!(data.len() < self.buf_size / 2, "mtr log too big");
+        // ref: log_reserve_and_open. The reference relies on
+        // log_free_check() for the fast path; checking here as well keeps
+        // the buffer in bounds without changing any byte that is written.
+        let len_upper_limit = LOG_BUF_WRITE_MARGIN + (5 * data.len()) / 4;
+        if self.buf_free + len_upper_limit > self.buf_size {
+            return Err(AppendBlocked::BufferFull);
         }
-
+        if let Some(r) = self.reserve_and_write_fast(data) {
+            return Ok(r);
+        }
         let start_lsn = self.lsn;
-
-        // Copy the data into the buffer
-        let range = self.buf_free..self.buf_free + len;
-        self.buf[range].copy_from_slice(data);
-
-        let log_block =
-            (self.buf_free / IB_FILE_BLOCK_SIZE) * IB_FILE_BLOCK_SIZE;
-        self.block_set_data_length(log_block, len);
-
-        self.buf_free += len;
-        self.lsn += len as Lsn;
-
-        Ok(LogWriteResult { start_lsn, end_lsn: self.lsn })
+        self.write_low(data);
+        let end_lsn = self.close();
+        Ok(LogWriteResult { start_lsn, end_lsn })
     }
 
-    /// Write the given data to the log buffer.
-    ///
-    /// # Arguments
-    ///
-    /// `data`: The data to write.
-    ///
-    /// # Returns
-    ///
-    /// `Result<LogWriteResult, String>` containing the result of the operation.
-    /// If successful, the result contains the start lsn and the end lsn.
-    /// Otherwise, error string.
-    pub fn write_low(
+    /// ref: include/log0log.ic `log_reserve_and_write_fast`.
+    fn reserve_and_write_fast(
         &mut self,
         data: &[u8],
-    ) -> Result<LogWriteResult, String> {
+    ) -> Option<LogWriteResult> {
+        let data_len = data.len() + self.buf_free % LOG_BLOCK_SIZE;
+        if data_len >= LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE {
+            return None;
+        }
         let start_lsn = self.lsn;
-        let mut str_len = data.len();
-        let mut dest_offset: usize = 0;
-        while str_len > 0 {
-            let mut data_len = (self.buf_free % IB_FILE_BLOCK_SIZE) + str_len;
+        self.buf[self.buf_free..self.buf_free + data.len()]
+            .copy_from_slice(data);
+        let block = self.block_start();
+        log_block_set_data_len(&mut self.buf[block..], data_len);
+        self.buf_free += data.len();
+        self.lsn += data.len() as Lsn;
+        Some(LogWriteResult { start_lsn, end_lsn: self.lsn })
+    }
 
-            let mut len = if data_len < IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE
+    /// ref: log/log0log.c `log_write_low`.
+    fn write_low(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let in_block = self.buf_free % LOG_BLOCK_SIZE;
+            let (len, data_len) = if in_block + data.len()
+                <= LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE
             {
-                // Data fits in the current block.
-                str_len
+                (data.len(), in_block + data.len())
             } else {
-                data_len = IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE;
-                IB_FILE_BLOCK_SIZE
-                    - (self.buf_free % IB_FILE_BLOCK_SIZE)
-                    - LOG_BLOCK_TRL_SIZE
+                (
+                    LOG_BLOCK_SIZE - in_block - LOG_BLOCK_TRL_SIZE,
+                    LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE,
+                )
             };
-
-            // copy len amount of data to log buffer.
-            let src_range = self.buf_free..self.buf_free + len;
-            let dest_range = dest_offset..dest_offset + len;
-            self.buf[src_range].copy_from_slice(&data[dest_range]);
-
-            str_len -= len;
-            dest_offset += len;
-
-            let block_offset = self.buf_free / IB_FILE_BLOCK_SIZE;
-            self.block_set_data_length(block_offset, len);
-
-            if data_len == IB_FILE_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE {
-                // This block is full.
-                // When the block is full, we put the data length to be the size of the whole block.
-                // Otherwise, just the amount of actual data without header and trailer.
-                // Verify this behavior when reading logs.
-                self.block_set_data_length(block_offset, IB_FILE_BLOCK_SIZE);
-                self.block_set_checkpoint_number(
-                    block_offset,
-                    self.next_checkpoint_number,
+            self.buf[self.buf_free..self.buf_free + len]
+                .copy_from_slice(&data[..len]);
+            data = &data[len..];
+            let block = self.block_start();
+            log_block_set_data_len(&mut self.buf[block..], data_len);
+            let advance = if data_len == LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE {
+                // This block became full.
+                log_block_set_data_len(&mut self.buf[block..], LOG_BLOCK_SIZE);
+                log_block_set_checkpoint_no(
+                    &mut self.buf[block..],
+                    self.next_checkpoint_no,
                 );
-                len += LOG_BLOCK_HDR_SIZE + LOG_BLOCK_TRL_SIZE;
-
-                self.lsn += len as Lsn;
-
-                // Initialize a new block.
-                self.block_init(block_offset + 1, self.lsn);
+                let advance = len + LOG_BLOCK_HDR_SIZE + LOG_BLOCK_TRL_SIZE;
+                self.lsn += advance as Lsn;
+                let lsn = self.lsn;
+                log_block_init(&mut self.buf[block + LOG_BLOCK_SIZE..], lsn);
+                advance
             } else {
                 self.lsn += len as Lsn;
-            }
-
-            self.buf_free += len;
-
-            ut_ad!(self.buf_free < self.buf_size);
+                len
+            };
+            self.buf_free += advance;
         }
-
-        Ok(LogWriteResult { start_lsn, end_lsn: self.lsn })
     }
 
-    /// Gets the current lsn.
-    ///
-    /// # Returns
-    ///
-    /// * The current log sequence number.
-    pub fn get_lsn(&self) -> Lsn {
+    /// ref: log/log0log.c `log_close` (the free-space bookkeeping part).
+    fn close(&mut self) -> Lsn {
+        let block = self.block_start();
+        if log_block_get_first_rec_group(&self.buf[block..]) == 0 {
+            // The next mtr group will start in this block at data_len.
+            let data_len = crate::log::log0block::log_block_get_data_len(
+                &self.buf[block..],
+            );
+            log_block_set_first_rec_group(&mut self.buf[block..], data_len);
+        }
+        if self.buf_free > self.max_buf_free {
+            self.check_flush_or_checkpoint = true;
+        }
         self.lsn
     }
 
-    /// Tries to establish a big enough margin of free space in the log buffer
-    /// such that new log entries can be concatenated without the need for a flush.
-    pub fn flush_margin(&mut self) {
-        let lsn = if self.buf_free > self.max_buf_free {
-            if self.n_pending_writes > 0 {
-                // A flush is already running. Hopefully, it will provide the necessary free space.
-                0
-            } else {
-                self.lsn
-            }
+    /// Whether a write (`flush == false`) or write + fsync (`true`) up to
+    /// `lsn` is already done.
+    pub(crate) fn is_written(&self, lsn: Lsn, flush: bool) -> bool {
+        if flush {
+            self.flushed_to_disk_lsn >= lsn
         } else {
-            0
-        };
-
-        if lsn > 0 {
-            self.write_up_to(lsn, LogWaitMode::LogNoWait, false);
+            self.written_to_all_lsn >= lsn
+                || self.buf_free == self.buf_next_to_write
         }
     }
 
-    /// Writes a portion of the log buffer to disk.
+    /// Start a write of everything appended so far. Returns the file
+    /// writes to perform, in order.
     ///
-    /// This function calculates checksums for each log block in the specified range,
-    /// increments the I/O counter, and initiates an asynchronous write operation
-    /// to persist the log data to disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_offset` - The offset in the log buffer where the write should start.
-    /// * `len` - The length of data to write, must be a multiple of the block size.
-    /// * `start_lsn` - The LSN corresponding to the start of the write.
-    ///
-    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
-    pub fn group_write_buf(
-        &mut self,
-        block_offset: usize,
-        len: usize,
-        start_lsn: Lsn,
-    ) {
-        ut_ad!(start_lsn % IB_FILE_BLOCK_SIZE as u64 == 0);
-        ut_ad!(len % IB_FILE_BLOCK_SIZE == 0);
-
-        for i in 0..(len / IB_FILE_BLOCK_SIZE) {
-            self.block_store_checksum(block_offset + i * IB_FILE_BLOCK_SIZE)
-        }
-
-        self.n_log_ios += 1;
-
-        let fil = &self.fil;
-        let io_result = crate::os::os0io::legacy_block_on(fil.io(
-            IORequest::AsyncLogWrite,
-            false,
-            LOG_SPACE_FIRST_ID as SpaceId,
-            block_offset as PageNo,
-            0,
-            self.buf.as_mut_slice(),
-            len,
-        ));
-
-        match io_result {
-            Ok(r) => {}
-            Err(e) => {
-                error!("io error: {}", e);
-            }
-        }
-    }
-
-    /// Ensures the log is written up to the given LSN.
-    ///
-    /// This function checks if the log has been written up to the specified LSN.
-    /// If not, it initiates a write operation to ensure the log is written up to that point.
-    /// Depending on the parameters,
-    /// it may also wait for the write to complete and/or flush to disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `lsn` - The log sequence number up to which log should be written.
-    /// * `log_wait` - The log wait mode (LogWait or LogNoWait).
-    /// * `flush_to_disk` - Whether to flush the log to disk.
-    ///
-    /// # Returns
-    ///
-    /// This function does not return a value
-    /// but ensures the log is written up to the specified LSN.
-    ///
-    pub fn write_up_to(
-        &mut self,
-        target_lsn: Lsn,
-        wait: LogWaitMode,
-        flush_to_disk: bool,
-    ) {
-        if flush_to_disk && self.flushed_to_disk_lsn >= target_lsn {
-            return;
-        }
-        if !flush_to_disk && self.write_lsn >= target_lsn {
-            return;
-        }
-
-        if self.n_pending_writes > 0 {
-            if flush_to_disk && self.current_flush_lsn >= target_lsn {
-                return; // would be os_event wait in C++
-            }
-            if !flush_to_disk && self.write_lsn >= target_lsn {
-                return; // ditto
-            }
-            // fallthrough: start our own write below if there’s pending redo
-        }
-
-        if self.buf_free <= self.buf_next_to_write {
-            return;
-        }
-
+    /// ref: log/log0log.c `log_write_up_to` (up to the group writes),
+    /// `log_group_write_buf`, `log_group_set_fields`.
+    pub(crate) fn prepare_write(&mut self, flush: bool) -> Vec<IoOp> {
+        assert_eq!(self.n_pending_writes, 0);
         self.n_pending_writes += 1;
-
         let start_offset = self.buf_next_to_write;
         let end_offset = self.buf_free;
-
-        let area_start = ut_align_down(start_offset, IB_FILE_BLOCK_SIZE);
-        let area_end = ut_align_down(end_offset, IB_FILE_BLOCK_SIZE);
-
-        if area_end <= area_start {
-            // Nothing to write; bail cleanly (prevents asserts on empty span)
-            self.n_pending_writes -= 1;
-            return;
-        }
-
+        let area_start = start_offset - start_offset % LOG_BLOCK_SIZE;
+        let area_end = end_offset.next_multiple_of(LOG_BLOCK_SIZE);
+        debug_assert!(area_end > area_start);
         self.write_lsn = self.lsn;
-        if flush_to_disk {
+        if flush {
             self.current_flush_lsn = self.lsn;
         }
+        log_block_set_flush_bit(&mut self.buf[area_start..], true);
+        log_block_set_checkpoint_no(
+            &mut self.buf[area_end - LOG_BLOCK_SIZE..],
+            self.next_checkpoint_no,
+        );
+        // Copy the last, incomplete block one block up so that appends can
+        // continue while the area is being written.
+        self.buf.copy_within(area_end - LOG_BLOCK_SIZE..area_end, area_end);
+        self.buf_free += LOG_BLOCK_SIZE;
+        self.write_end_offset = self.buf_free;
 
-        // InnoDB also sets flush bits + checkpoint no in the log blocks and
-        // copies the last partial block upward. Those are optional here.
-        // TODO: block_set_flush_bit(..); block_set_checkpoint_no(..);
-        // TODO: copy last incomplete log block up one block if you maintain a raw log buffer.
-
-        self.buf_free = self.buf_free.saturating_add(IB_FILE_BLOCK_SIZE);
-        self.write_end_offset = self.buf_free as Lsn;
-
-        let lsn_aligned_down: Lsn =
-            ut_align_down(self.write_lsn, IB_FILE_BLOCK_SIZE as Lsn);
-
-        self.group_write_buf(area_start, area_end, lsn_aligned_down);
-
-        // Advance the “written” frontier to the end we just flushed.
-        self.buf_next_to_write = area_end;
-
-        // If fsync requested, mark durable up to write_lsn.
-        if flush_to_disk {
-            // (C++ would call srv_fil->flush(...) here; your FS layer may do that elsewhere.)
-            self.flushed_to_disk_lsn = self.write_lsn;
-        }
-
-        // Done
-        self.n_pending_writes -= 1;
-
-        // Note: C++ then enters a section that checks group flush completion,
-        // updates counters, and signals events. In this single-threaded port,
-        // there’s nothing more to do here.
-        let _ = wait; // avoid unused param warning for now
+        let start_lsn = self.written_to_all_lsn
+            - self.written_to_all_lsn % LOG_BLOCK_SIZE as Lsn;
+        let ops = self.group_write_buf(
+            area_start,
+            area_end - area_start,
+            start_lsn,
+            start_offset - area_start,
+        );
+        // ref: log_group_set_fields.
+        let write_lsn = self.write_lsn;
+        self.group_lsn_offset = self.calc_lsn_offset(write_lsn);
+        self.group_lsn = write_lsn;
+        ops
     }
 
-    /// Checks if a flush operation is completed and performs the necessary cleanup.
-    ///
-    /// This function verifies if there are no pending writes, and if so, it may
-    /// move log content to the beginning of the buffer to optimize space usage.
-    /// This is particularly useful when a significant portion of the buffer has been
-    /// written and can be reused.
-    ///
-    pub fn sys_check_flush_completion(&mut self) {
-        if self.n_pending_writes == 0
-            && self.write_end_offset > (self.max_buf_free / 2) as u64
-        {
-            // Move the log content to the beginning of the buffer.
-            let move_start = (self.write_end_offset as usize
-                / IB_FILE_BLOCK_SIZE)
-                * IB_FILE_BLOCK_SIZE;
-            let move_end = (self.buf_free / IB_FILE_BLOCK_SIZE)
-                * (IB_FILE_BLOCK_SIZE + 1);
+    fn calc_lsn_offset(&self, lsn: Lsn) -> u64 {
+        self.geometry.calc_lsn_offset(
+            lsn,
+            self.group_lsn,
+            self.group_lsn_offset,
+        )
+    }
 
+    /// ref: log/log0log.c `log_group_write_buf`.
+    fn group_write_buf(
+        &mut self,
+        mut buf_off: usize,
+        mut len: usize,
+        mut start_lsn: Lsn,
+        new_data_offset: usize,
+    ) -> Vec<IoOp> {
+        let file_size = self.geometry.file_size;
+        let mut write_header = new_data_offset == 0;
+        let mut ops = Vec::new();
+        while len > 0 {
+            let next_offset = self.calc_lsn_offset(start_lsn);
+            let (file, in_file) = self.geometry.file_and_offset(next_offset);
+            if in_file == LOG_FILE_HDR_SIZE as u64 && write_header {
+                // ref: log_group_file_header_flush.
+                let hdr = &mut self.file_header_bufs[file as usize];
+                log_file_header_write(hdr, 0, start_lsn);
+                ops.push(IoOp {
+                    file: file as usize,
+                    offset: 0,
+                    bytes: hdr.to_vec(),
+                });
+            }
+            let write_len = len.min((file_size - in_file) as usize);
+            for b in (buf_off..buf_off + write_len).step_by(LOG_BLOCK_SIZE) {
+                log_block_store_checksum(&mut self.buf[b..]);
+            }
+            ops.push(IoOp {
+                file: file as usize,
+                offset: in_file,
+                bytes: self.buf[buf_off..buf_off + write_len].to_vec(),
+            });
+            start_lsn += write_len as Lsn;
+            len -= write_len;
+            buf_off += write_len;
+            write_header = true;
+        }
+        ops
+    }
+
+    /// Finish the write started by [`prepare_write`](Self::prepare_write).
+    ///
+    /// ref: log/log0log.c `log_write_up_to` (after the I/O),
+    /// `log_sys_check_flush_completion`.
+    pub(crate) fn complete_write(&mut self, flush: bool) {
+        assert_eq!(self.n_pending_writes, 1);
+        if flush {
+            self.flushed_to_disk_lsn = self.write_lsn;
+        }
+        self.n_pending_writes -= 1;
+        self.written_to_all_lsn = self.write_lsn;
+        self.buf_next_to_write = self.write_end_offset;
+        if self.write_end_offset > self.max_buf_free / 2 {
+            // Move the unwritten tail to the start of the buffer.
+            let move_start =
+                self.write_end_offset - self.write_end_offset % LOG_BLOCK_SIZE;
+            let move_end = self.buf_free.next_multiple_of(LOG_BLOCK_SIZE);
             self.buf.copy_within(move_start..move_end, 0);
             self.buf_free -= move_start;
             self.buf_next_to_write -= move_start;
         }
     }
 
-    /// Advances the LSN to the least LSN greater than the given LSN and flushes modified pages.
+    /// Start a checkpoint at `oldest_lsn`; `None` if not needed. Returns
+    /// the block and the offset in file 0 to write it to.
     ///
-    /// This function ensures that all modified pages with LSNs up to the specified value
-    /// are flushed to disk. It's an important part of the checkpoint mechanism to ensure
-    /// data durability.
-    ///
-    /// # Arguments
-    ///
-    /// * `lsn` - The log sequence number to advance to.
-    /// * `write_always` - If true, forces the operation even if it might not be necessary.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the LSN was advanced and all pages were flushed, `false` otherwise.
-    pub fn preflush_pool_modified_page(
+    /// ref: log/log0log.c `log_checkpoint`, `log_group_checkpoint`.
+    pub(crate) fn prepare_checkpoint(
         &mut self,
-        lsn: Lsn,
+        oldest_lsn: Lsn,
         write_always: bool,
-    ) -> bool {
-        false
-    }
-
-    /// Creates a checkpoint in the log.
-    ///
-    /// A checkpoint is a point in the log sequence where all modified pages up to that point
-    /// have been written to disk. This allows the database to recover from that point in case
-    /// of a crash, without having to replay the entire log.
-    ///
-    /// # Arguments
-    ///
-    /// * `sync` - If true, synchronously waits for the checkpoint to be written to disk.
-    /// * `write_always` - If true, forces writing the checkpoint even if it might not be necessary
-    ///   based on LSN comparison with the previous checkpoint.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the checkpoint was successfully initiated, `false` if a checkpoint operation
-    ///   was already in progress.
-    ///
-    pub fn checkpoint(&mut self, sync: bool, write_always: bool) -> bool {
-        false
-    }
-
-    /// Writes the checkpoint block for `next_checkpoint_lsn` to the
-    /// alternating checkpoint slot of the first log file.
-    ///
-    /// ref: log/log0log.c `log_group_checkpoint`.
-    #[allow(deprecated)] // legacy_block_on: transitional, see its docs
-    pub fn group_checkpoint(&mut self) {
-        let offset = self.geometry().calc_lsn_offset(
-            self.next_checkpoint_lsn,
-            self.group.lsn,
-            self.group.lsn_offset,
-        );
+    ) -> Option<(usize, [u8; LOG_BLOCK_SIZE])> {
+        if !write_always && self.last_checkpoint_lsn >= oldest_lsn {
+            return None;
+        }
+        self.next_checkpoint_lsn = oldest_lsn;
         let cp = Checkpoint::new(
-            self.next_checkpoint_number as u64,
-            self.next_checkpoint_lsn,
-            offset as u32,
+            self.next_checkpoint_no,
+            oldest_lsn,
+            self.calc_lsn_offset(oldest_lsn) as u32,
             self.buf_size as u32,
-            0,
+            self.fsp_free_limit,
         );
-        cp.write(&mut self.group.checkpoint_buf.0);
-        let write_offset = cp.slot_offset();
-
-        // Checkpoint information is written to the first log file only.
-        let write_result = crate::os::os0io::legacy_block_on(self.fil.io(
-            IORequest::AsyncLogWrite,
-            false,
-            self.group.space_id,
-            (write_offset / UNIV_PAGE_SIZE) as PageNo,
-            write_offset % UNIV_PAGE_SIZE,
-            &mut self.group.checkpoint_buf.0,
-            IB_FILE_BLOCK_SIZE,
-        ));
-
-        ut_ad!(write_result.is_ok());
+        cp.write(&mut self.checkpoint_buf);
+        Some((cp.slot_offset(), self.checkpoint_buf))
     }
 
-    /// Makes a checkpoint at the given LSN or later.
-    ///
-    /// # Arguments
-    ///
-    /// * `lsn` - The log sequence number to make the checkpoint at or later lsn.
-    /// * `write_always` - Controls whether to force writing the checkpoint.
-    ///   This function usually checks if the new checkpoint is done at a later lsn than the current one.
-    ///   If `write_always` is true, it will always write the checkpoint regardless of LSN comparison.
-    pub fn make_checkpoint_at(&mut self, lsn: Lsn, write_always: bool) {
-        while !self.preflush_pool_modified_page(lsn, true) {}
-        while !self.checkpoint(false, write_always) {}
-    }
-
-    /// Completes the checkpoint.
-    pub fn complete_checkpoint(&mut self) {
-        self.next_checkpoint_number += 1;
+    /// ref: log/log0log.c `log_complete_checkpoint`.
+    pub(crate) fn complete_checkpoint(&mut self) {
+        self.next_checkpoint_no += 1;
         self.last_checkpoint_lsn = self.next_checkpoint_lsn;
     }
+}
 
-    /// Completes an asynchronous checkpoint.
-    pub fn io_complete_checkpoint(&mut self) {
-        debug_assert!(self.n_pending_checkpoint_writes > 0);
+struct Shared {
+    state: Mutex<LogState>,
+    /// Log files, `None` for a detached log.
+    files: Option<Vec<Arc<dyn IoFile>>>,
+    /// Serializes file writes (the reference allows one at a time).
+    writer: AsyncMutex<()>,
+    /// Serializes checkpoint writes.
+    checkpointer: AsyncMutex<()>,
+    /// Broadcasts `flushed_to_disk_lsn`.
+    flushed_tx: watch::Sender<Lsn>,
+    /// Set after a failed write; every later write fails.
+    failed: Mutex<bool>,
+}
 
-        self.n_pending_checkpoint_writes -= 1;
+/// The redo log of one log group.
+pub struct Log {
+    shared: Arc<Shared>,
+}
 
-        if self.n_pending_checkpoint_writes == 0 {
-            self.complete_checkpoint();
+impl Log {
+    /// A detached log (no files) with a `buffer_size`-byte buffer, for the
+    /// legacy buffer pool and tests. Writes only advance the bookkeeping.
+    /// The geometry comes from `config` (sizes in pages).
+    pub fn new(
+        buffer_size: usize,
+        _fil: Arc<Fil>,
+        config: Arc<Config>,
+    ) -> Self {
+        let geometry = LogGroupGeometry::new(
+            config.n_log_files as u64,
+            (config.log_file_size * UNIV_PAGE_SIZE) as u64,
+        );
+        Self::with_state(LogState::new(buffer_size, geometry), None)
+    }
+
+    fn with_state(
+        state: LogState,
+        files: Option<Vec<Arc<dyn IoFile>>>,
+    ) -> Self {
+        let (flushed_tx, _) = watch::channel(state.flushed_to_disk_lsn);
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(state),
+                files,
+                writer: AsyncMutex::new(()),
+                checkpointer: AsyncMutex::new(()),
+                flushed_tx,
+                failed: Mutex::new(false),
+            }),
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub fn get_log_buffer(&mut self) -> &Vec<u8> {
-        &self.buf
+    /// Create the log files `ib_logfile0 .. ib_logfile{n-1}` of `geometry`
+    /// in `dir` (they must not exist) and start a new log at
+    /// `LOG_START_LSN`, as 1.0.6 does when it creates a database.
+    pub async fn create(
+        backend: &dyn IoBackend,
+        dir: &Path,
+        geometry: LogGroupGeometry,
+        buf_size: usize,
+    ) -> Result<Self, DbErr> {
+        let mut files = Vec::new();
+        for i in 0..geometry.n_files {
+            let path = dir.join(format!("ib_logfile{i}"));
+            let f = backend.open(path, CreateMode::OsFileCreate).await?;
+            f.set_len(geometry.file_size).await?;
+            files.push(f);
+        }
+        Ok(Self::with_state(LogState::new(buf_size, geometry), Some(files)))
+    }
+
+    /// The current LSN.
+    pub fn get_lsn(&self) -> Lsn {
+        self.shared.state.lock().lsn
+    }
+
+    /// The log is durable up to this LSN.
+    pub fn flushed_to_disk_lsn(&self) -> Lsn {
+        self.shared.state.lock().flushed_to_disk_lsn
+    }
+
+    /// LSN of the last completed checkpoint.
+    pub fn last_checkpoint_lsn(&self) -> Lsn {
+        self.shared.state.lock().last_checkpoint_lsn
+    }
+
+    /// The group geometry.
+    pub fn geometry(&self) -> LogGroupGeometry {
+        self.shared.state.lock().geometry
+    }
+
+    /// A receiver of `flushed_to_disk_lsn` updates.
+    pub fn subscribe_flushed(&self) -> watch::Receiver<Lsn> {
+        self.shared.flushed_tx.subscribe()
+    }
+
+    /// Set the system tablespace free limit (MB) for the next checkpoint.
+    ///
+    /// ref: log/log0log.c `log_fsp_current_free_limit_set_and_checkpoint`.
+    pub fn set_fsp_free_limit(&self, limit_mb: u32) {
+        self.shared.state.lock().fsp_free_limit = limit_mb;
+    }
+
+    /// Append a closed mtr record group (see
+    /// [`Mtr::close_log_group`](crate::mtr::mtr0mtr::Mtr::close_log_group))
+    /// and return the LSN just past it. If the log buffer is too full, the
+    /// buffer is written out first.
+    pub async fn append(&self, group: &[u8]) -> Result<Lsn, DbErr> {
+        Ok(self.append_with(group, |r| r).await?.end_lsn)
+    }
+
+    /// Append like [`append`](Self::append) and, still holding the log
+    /// mutex, call `f` with the group's LSN range. `Mtr::commit` uses this
+    /// to put dirty pages on the flush list in LSN order.
+    pub async fn append_with<R>(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(LogWriteResult) -> R,
+    ) -> Result<R, DbErr> {
+        let mut f = Some(f);
+        loop {
+            {
+                let mut st = self.shared.state.lock();
+                if let Ok(r) = st.append(group) {
+                    return Ok((f.take().expect("called once"))(r));
+                }
+            }
+            let lsn = self.get_lsn();
+            // ref: log_buffer_flush_to_disk.
+            self.write_to(lsn, true).await?;
+        }
+    }
+
+    /// Append without waiting: `None` if the buffer must be written out
+    /// first (call [`flush_up_to`](Self::flush_up_to) and retry).
+    pub fn try_append(&self, group: &[u8]) -> Option<LogWriteResult> {
+        self.shared.state.lock().append(group).ok()
+    }
+
+    /// Make the log durable up to `lsn` (write and fsync; one write serves
+    /// all concurrent callers). This is the write-ahead-logging hook: a page
+    /// whose newest modification is `lsn` may be written once this returns.
+    pub async fn flush_up_to(&self, lsn: Lsn) -> Result<(), DbErr> {
+        self.write_to(lsn, true).await
+    }
+
+    /// Write the log up to `lsn` to the files, with fsync if `flush`.
+    ///
+    /// ref: log/log0log.c `log_write_up_to`.
+    pub async fn write_to(&self, lsn: Lsn, flush: bool) -> Result<(), DbErr> {
+        if self.shared.state.lock().is_written(lsn, flush) {
+            return Ok(());
+        }
+        if self.shared.files.is_none() {
+            self.shared.write_detached(lsn, flush);
+            return Ok(());
+        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move { shared.write_up_to_task(lsn, flush).await })
+            .await
+            .map_err(|_| DbErr::Panic)?
+    }
+
+    /// Write a checkpoint at `oldest_modification` (the buffer pool's oldest
+    /// dirty page LSN), or at the current LSN if there is none: the log is
+    /// flushed up to that LSN, then the checkpoint block is written to the
+    /// alternating slot in `ib_logfile0` and synced. Returns `false` if no
+    /// checkpoint was needed (`write_always` forces one).
+    ///
+    /// ref: log/log0log.c `log_checkpoint`.
+    pub async fn checkpoint(
+        &self,
+        oldest_modification: Option<Lsn>,
+        write_always: bool,
+    ) -> Result<bool, DbErr> {
+        let oldest = oldest_modification.unwrap_or_else(|| self.get_lsn());
+        self.flush_up_to(oldest).await?;
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let _g = shared.checkpointer.lock().await;
+            let Some((slot, block)) =
+                shared.state.lock().prepare_checkpoint(oldest, write_always)
+            else {
+                return Ok(false);
+            };
+            if let Some(files) = &shared.files {
+                files[0].write_all_at(block.to_vec(), slot as u64).await?;
+                files[0].fsync().await?;
+            }
+            shared.state.lock().complete_checkpoint();
+            Ok(true)
+        })
+        .await
+        .map_err(|_| DbErr::Panic)?
+    }
+
+    /// Legacy synchronous `log_write_up_to` for the old buffer pool. Only a
+    /// detached log ([`Log::new`]) can be written synchronously; for a log
+    /// with files this logs an error and does nothing (use
+    /// [`flush_up_to`](Self::flush_up_to)). INTERIM: removed with the old
+    /// buffer pool (docs/design/buffer-pool.md, P5).
+    pub fn write_up_to_sync(&self, lsn: Lsn, _wait: LogWaitMode, flush: bool) {
+        if self.shared.state.lock().is_written(lsn, flush) {
+            return;
+        }
+        if self.shared.files.is_some() {
+            error!(
+                "synchronous log write on a log with files; use flush_up_to"
+            );
+            return;
+        }
+        self.shared.write_detached(lsn, flush);
+    }
+
+    /// Legacy name of [`write_up_to_sync`](Self::write_up_to_sync).
+    pub fn write_up_to(&mut self, lsn: Lsn, wait: LogWaitMode, flush: bool) {
+        self.write_up_to_sync(lsn, wait, flush)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_state_locked<R>(
+        &self,
+        f: impl FnOnce(&mut LogState) -> R,
+    ) -> R {
+        f(&mut self.shared.state.lock())
+    }
+}
+
+impl Shared {
+    fn write_detached(&self, _lsn: Lsn, flush: bool) {
+        let mut st = self.state.lock();
+        let _ops = st.prepare_write(flush);
+        st.complete_write(flush);
+        let _ = self.flushed_tx.send(st.flushed_to_disk_lsn);
+    }
+
+    async fn write_up_to_task(
+        &self,
+        lsn: Lsn,
+        flush: bool,
+    ) -> Result<(), DbErr> {
+        let _w = self.writer.lock().await;
+        if *self.failed.lock() {
+            return Err(DbErr::IoError);
+        }
+        let ops = {
+            let mut st = self.state.lock();
+            if st.is_written(lsn, flush) {
+                return Ok(());
+            }
+            st.prepare_write(flush)
+        };
+        let files = self.files.as_ref().expect("log with files");
+        let result = async {
+            let mut touched = vec![false; files.len()];
+            for op in ops {
+                touched[op.file] = true;
+                files[op.file].write_all_at(op.bytes, op.offset).await?;
+            }
+            if flush {
+                for (f, t) in files.iter().zip(touched) {
+                    if t {
+                        f.fsync().await?;
+                    }
+                }
+            }
+            Ok::<(), DbErr>(())
+        }
+        .await;
+        if let Err(e) = result {
+            // The reference treats a failed log write as fatal.
+            error!("redo log write failed: {e}");
+            *self.failed.lock() = true;
+            return Err(e);
+        }
+        let flushed = {
+            let mut st = self.state.lock();
+            st.complete_write(flush);
+            st.flushed_to_disk_lsn
+        };
+        let _ = self.flushed_tx.send(flushed);
+        Ok(())
     }
 }

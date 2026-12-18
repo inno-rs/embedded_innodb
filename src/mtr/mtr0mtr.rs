@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 
 use crate::{
     buf::buf0types::BufBlock,
-    log::log0log::Log,
+    log::log0log::{Log, LogWriteResult},
     mach::mach0data::{mach_read_from_1, mach_read_from_2, mach_read_from_4},
     mtr::{
         mtr0log::MLog,
@@ -563,45 +563,21 @@ impl Mtr {
         self.dblwr_create_in_progress
     }
 
-    /// Reserves space in the log buffer and writes the mini-transaction's log records to it.
+    /// Closes this mtr's record group and appends it to `log` without
+    /// waiting. Returns the group's LSN range, or an error if the log buffer
+    /// must be written out first (async callers use [`Log::append_with`],
+    /// which does that).
     ///
-    /// This method attempts to write the mini-transaction's log buffer to the shared redo log.
-    /// It first tries a fast path to fit the data in the current log block. If that fails,
-    /// it falls back to a more comprehensive write operation.
-    ///
-    /// # Arguments
-    /// * `recovery` - A recovery flag used by the log system
-    /// * `log` - A thread-safe reference to the log system
-    ///
-    /// # Returns
-    /// * `Ok(())` if the write operation was successful
-    /// * `Err(String)` with an error message if the write operation failed
-    ///
+    /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
     pub fn log_reserve_and_write(
         &mut self,
-        recovery: u32,
+        _recovery: u32,
         log: Arc<Mutex<Log>>,
-    ) -> Result<(), String> {
-        let data = &self.log_buffer.buf;
-
-        // Fast‐path: try to fit in the current block.
-        if let Ok(res) = log.lock().reserve_and_write_fast(data) {
-            // self.m_end_lsn = res.end_lsn;
-            return Ok(());
-        }
-
-        // Fallback: write it all via write_low, which does the open/reserve internally.
-        let res = log
-            .lock()
-            .write_low(data)
-            .map_err(|e| format!("write_low failed: {}", e))?;
-        // self.m_end_lsn = res.end_lsn;
-
-        // Finally close/flush the log if your Log API requires it.
-        /*   self.m_end_lsn = log.close(recovery)
-        .map_err(|e| format!("close failed: {}", e))?;*/
-
-        Ok(())
+    ) -> Result<LogWriteResult, String> {
+        let data = self.close_log_group().to_vec();
+        log.lock()
+            .try_append(&data)
+            .ok_or_else(|| "log buffer full: flush the log first".to_string())
     }
 
     // mlog calling methods
