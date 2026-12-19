@@ -23,7 +23,7 @@ use crate::{
         },
     },
     rem::rem0types::IndexDef,
-    tests::test0utils::{block, kv_index, kv_key, kv_rec_key, kv_tuple},
+    tests::test0utils::{block, kv_index, kv_rec_key, kv_tuple},
 };
 
 #[test]
@@ -157,14 +157,25 @@ fn insert(io: &mut MemBtr, index: &IndexDef, k: u32, len: usize) {
     block(io.commit()).unwrap();
 }
 
-fn delete(io: &mut MemBtr, index: &IndexDef, k: u32) -> Result<(), DbErr> {
+/// Deletes the entry `(k, 'v' * len)`. A secondary index orders by the
+/// whole entry, so the search uses all of it: a search by the key prefix
+/// alone can descend through a node pointer `(k, v_old)` left by an
+/// earlier entry of the same key into the wrong leaf.
+fn delete(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    k: u32,
+    len: usize,
+) -> Result<(), DbErr> {
+    let v = vec![b'v'; len];
+    let entry = kv_tuple(index, k, Some(&v));
     let mut cur = BtrCur::for_index(index);
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
-            &kv_key(index, k),
+            &entry,
             PAGE_CUR_LE,
             mode,
             &mut cur,
@@ -245,7 +256,7 @@ fn splits_set_both_halves_and_deletes_update() {
             assert!(b <= free, "{id}: bits {b} > free {free}");
         }
         for k in (0..200).step_by(3) {
-            delete(&mut io, &index, k).unwrap();
+            delete(&mut io, &index, k, 150).unwrap();
         }
         for &(id, b, free) in &leaves(&mut io, &index) {
             assert!(b <= free, "{id}: bits {b} > free {free}");
@@ -265,14 +276,16 @@ proptest! {
         comp in any::<bool>(),
     ) {
         let (mut io, index) = sec_tree(comp);
-        let mut present = std::collections::BTreeSet::new();
+        let mut present = std::collections::BTreeMap::new();
         for (k, len, del) in ops {
-            if del && present.contains(&k) {
-                delete(&mut io, &index, k).unwrap();
+            if del && let Some(&old) = present.get(&k) {
+                delete(&mut io, &index, k, old).unwrap();
                 present.remove(&k);
-            } else if !present.contains(&k) {
+            } else if let std::collections::btree_map::Entry::Vacant(e) =
+                present.entry(k)
+            {
                 insert(&mut io, &index, k, len);
-                present.insert(k);
+                e.insert(len);
             }
         }
         for (id, b, free) in leaves(&mut io, &index) {
