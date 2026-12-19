@@ -270,6 +270,7 @@ impl Engine {
     /// `ib_cfg_set` on a running engine: variables that are read-only
     /// after startup give `DB_READONLY`.
     pub fn cfg_set(&self, name: &str, value: super::CfgValue) -> Result<()> {
+        // INTEGRATION(purge-lag): "max_purge_lag" (at startup and here) -> TrxSys::set_max_purge_lag.
         self.inner.config.lock().set(name, value)
     }
 

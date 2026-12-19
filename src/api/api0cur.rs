@@ -144,6 +144,7 @@ impl<'t> Cursor<'t> {
     /// `DB_DUPLICATE_KEY` and lock errors.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
         self.require_trx()?;
+        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_insert_query_graph).
         let _ = row;
         not_yet("ib_cursor_insert_row: row insert")
     }
@@ -157,6 +158,7 @@ impl<'t> Cursor<'t> {
     ) -> Result<()> {
         self.require_trx()?;
         self.require_clustered_access()?;
+        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_update_query_graph).
         let _ = (old, new);
         not_yet("ib_cursor_update_row: row update")
     }
@@ -166,6 +168,7 @@ impl<'t> Cursor<'t> {
     pub async fn delete_row(&mut self) -> Result<()> {
         self.require_trx()?;
         self.require_clustered_access()?;
+        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_update_query_graph).
         not_yet("ib_cursor_delete_row: row update")
     }
 
@@ -183,6 +186,7 @@ impl<'t> Cursor<'t> {
     /// `DB_RECORD_NOT_FOUND` if the cursor is not positioned.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         self.require_trx()?;
+        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_insert_query_graph).
         let _ = row;
         not_yet("ib_cursor_read_row: row select")
     }
