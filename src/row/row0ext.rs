@@ -92,6 +92,8 @@ pub fn ext_ref_is_zero(local: &[u8]) -> bool {
             .all(|&b| b == 0)
 }
 
+use crate::rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE;
+
 impl RowExt {
     /// `row_ext_create`: fetches the prefixes of the columns `cols` of
     /// `row` (which must be externally stored in `row`).
@@ -104,10 +106,26 @@ impl RowExt {
         for &c in cols {
             let f = &row.fields[c];
             debug_assert!(f.ext);
-            let local = dfield_bytes(f).ok_or(DbErr::Corruption)?;
+            let local = dfield_bytes(f).ok_or_else(|| {
+                eprintln!("CORRUPT {}:{}", file!(), line!());
+                DbErr::Corruption
+            })?;
             // row_ext_cache_fill
             if ext_ref_is_zero(local) {
-                bufs.push(None);
+                // The BLOB pointer is not set: the record was written and
+                // the server crashed before its BLOB pages were (the
+                // update and the BLOB writes are separate
+                // mini-transactions), and the rollback of the recovered
+                // transaction builds its index entries. A REDUNDANT or
+                // COMPACT record holds a local prefix of
+                // REC_MAX_INDEX_COL_LEN bytes, enough for any column
+                // prefix index: use it (InnoDB 5.5 builds no cache for
+                // these formats; 1.0.6 fails `ut_a(entry)` in
+                // `row_undo_mod_upd_exist_sec`).
+                let n = local.len() - BTR_EXTERN_FIELD_REF_SIZE;
+                bufs.push(
+                    (n >= REC_MAX_INDEX_COL_LEN).then(|| local[..n].to_vec()),
+                );
                 continue;
             }
             let p = reader.ext_prefix(local, REC_MAX_INDEX_COL_LEN).await?;

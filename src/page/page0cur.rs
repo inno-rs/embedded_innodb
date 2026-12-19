@@ -191,6 +191,70 @@ pub fn page_cur_move_to_prev(p: &[u8], rec: usize) -> Result<usize, DbErr> {
     crate::page::page0page::page_rec_get_prev(p, rec)
 }
 
+/// `LCG_a` of `page_cur_lcg_prng`.
+const LCG_A: u64 = 1_103_515_245;
+/// `LCG_c` of `page_cur_lcg_prng`.
+const LCG_C: u64 = 12_345;
+
+/// The state of `page_cur_lcg_prng`; `None` until the first call seeds it.
+static LCG_CURRENT: std::sync::Mutex<Option<u64>> =
+    std::sync::Mutex::new(None);
+
+/// One step of the linear congruential generator of `page_cur_lcg_prng`
+/// (`a * x + c` modulo 2^64).
+pub fn page_cur_lcg_next(x: u64) -> u64 {
+    LCG_A.wrapping_mul(x).wrapping_add(LCG_C)
+}
+
+/// `page_cur_lcg_prng`: a process-wide linear congruential generator,
+/// seeded on first use with the current time in microseconds
+/// (`ut_time_us`).
+// ref: page/page0cur.c page_cur_lcg_prng
+pub fn page_cur_lcg_prng() -> u64 {
+    let mut cur = LCG_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let x = cur.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64)
+    });
+    let next = page_cur_lcg_next(x);
+    *cur = Some(next);
+    next
+}
+
+/// The body of `page_cur_open_on_rnd_user_rec` for the random value
+/// `rnd`: the infimum if the page has no user records, otherwise the
+/// user record number `rnd % n_recs` (counted from 0).
+pub fn page_cur_open_on_nth_rnd_user_rec(
+    p: &[u8],
+    rnd: u64,
+) -> Result<usize, DbErr> {
+    let mut rec = page_get_infimum_rec(p);
+    let n_recs = page_get_n_recs(p) as u64;
+    if n_recs == 0 {
+        return Ok(rec);
+    }
+    let mut n = rnd % n_recs;
+    loop {
+        rec = page_cur_move_to_next(p, rec)?;
+        if n == 0 {
+            return Ok(rec);
+        }
+        n -= 1;
+    }
+}
+
+/// `page_cur_open_on_rnd_user_rec`: a randomly chosen user record of the
+/// page, or the infimum if it has none.
+// ref: page/page0cur.c page_cur_open_on_rnd_user_rec
+pub fn page_cur_open_on_rnd_user_rec(p: &[u8]) -> Result<usize, DbErr> {
+    if page_get_n_recs(p) == 0 {
+        // 1.0.6 returns before drawing a number.
+        return Ok(page_get_infimum_rec(p));
+    }
+    page_cur_open_on_nth_rnd_user_rec(p, page_cur_lcg_prng())
+}
+
 /// `page_cur_insert_rec_low`: inserts a copy of the record `rec` of `src`
 /// (with `offsets`) after `current_rec` on `p`. Returns the new record,
 /// or `None` if it does not fit. The cursor stays on `current_rec`.
