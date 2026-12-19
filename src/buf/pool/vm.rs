@@ -215,6 +215,11 @@ impl VmPool {
         Ok(Self { inner })
     }
 
+    /// The shared latch and frame core.
+    pub(crate) fn core(&self) -> &PoolCore {
+        &self.inner.core
+    }
+
     /// The data files the pool reads and writes.
     pub fn fil(&self) -> &Arc<crate::fil::fil0fil::Fil> {
         &self.inner.flush.fil
@@ -998,7 +1003,21 @@ async fn read_in(
         core.meta(b).clear_flag(F_READ_IN);
         Counters::inc(&core.counters.reads);
         let word = core.word(b);
-        core.release(b, LatchMode::Exclusive);
+        match core.read_hook_for(id) {
+            Some(hook) => {
+                let owner: Arc<dyn CoreOwner> = inner.clone();
+                let g = PageWriteGuard::from_raw(RawGuard::new_at(
+                    PoolRef::Owned(owner),
+                    b,
+                    id,
+                    LatchMode::Exclusive,
+                    word,
+                    core.frame_ptr(b),
+                ));
+                hook.on_read(g).await;
+            }
+            None => core.release(b, LatchMode::Exclusive),
+        }
         if tx.is_none() {
             // Read-ahead is inserted marked (D10): a first access unmarks.
             word.mark();

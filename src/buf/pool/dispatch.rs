@@ -108,6 +108,18 @@ impl BufPool {
         }
     }
 
+    /// Installs (or with `None` removes) the hook run on every page read
+    /// from disk ([`ReadHook`](super::core::ReadHook)).
+    pub fn set_read_hook(
+        &self,
+        hook: Option<std::sync::Arc<dyn super::core::ReadHook>>,
+    ) {
+        match self {
+            BufPool::Hash(p) => p.core().set_read_hook(hook),
+            BufPool::Vm(p) => p.core().set_read_hook(hook),
+        }
+    }
+
     /// The data files the pool reads and writes.
     pub fn fil(&self) -> &std::sync::Arc<crate::fil::fil0fil::Fil> {
         match self {

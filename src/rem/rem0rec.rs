@@ -957,9 +957,20 @@ pub fn rec_copy_prefix_to_dtuple(
     }
     let mut tuple = DTuple::new(n_fields);
     tuple.info_bits = rec_get_info_bits(b, rec, index.comp) as usize;
+    // dict_index_copy_types: a universal index (the insert buffer tree)
+    // has every field typed DATA_BINARY (dtuple_set_types_binary).
+    let universal = index.type_ & crate::rem::rem0types::DICT_UNIVERSAL != 0;
     for i in 0..n_fields {
         let f = &mut tuple.fields[i];
-        if let Some(fd) = index.fields.get(i) {
+        if universal {
+            f.dtype = crate::data::data0types::DType {
+                m_type: crate::data::data0types::DATA_BINARY as u16,
+                len: 0,
+                pr_type: 0,
+                mb_min_len: 0,
+                mb_max_len: 0,
+            };
+        } else if let Some(fd) = index.fields.get(i) {
             f.dtype = fd.dtype();
         }
         match rec_get_nth_field(b, rec, &offsets, i) {

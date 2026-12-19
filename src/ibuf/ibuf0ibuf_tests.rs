@@ -38,10 +38,10 @@ use crate::{
     },
 };
 
-const SP: u32 = 7;
+pub(crate) const SP: u32 = 7;
 const TRX: TrxId = TrxId(77);
 
-fn val(k: u32, len: usize) -> Vec<u8> {
+pub(crate) fn val(k: u32, len: usize) -> Vec<u8> {
     (0..len).map(|i| (k as usize * 7 + i) as u8).collect()
 }
 
@@ -140,8 +140,18 @@ pub(crate) async fn cold_db(
     n: u32,
     frames: usize,
 ) -> (PoolFixture, IndexDef) {
+    cold_db_with(imp, sec_index(comp), n, frames).await
+}
+
+/// [`cold_db`] with the index `index` (of [`sec_index`]'s shape).
+pub(crate) async fn cold_db_with(
+    imp: PoolImpl,
+    mut index: IndexDef,
+    n: u32,
+    frames: usize,
+) -> (PoolFixture, IndexDef) {
+    let comp = index.comp;
     let fx = PoolFixture::new(imp, &[(0, 640), (SP, 640)], 256, None).await;
-    let mut index = sec_index(comp);
     {
         let mut mtr = fx.stack.mtr().await.unwrap();
         create_system_tablespace(&mut mtr, 640).await.unwrap();
@@ -171,7 +181,7 @@ pub(crate) async fn cold_db(
 
 /// The ibuf tree records as `(space, page, entry key)`, with the max trx
 /// id of each leaf.
-async fn ibuf_contents(
+pub(crate) async fn ibuf_contents(
     stack: &PoolStack,
     ibuf: &Ibuf,
 ) -> (Vec<(PageId, u32, usize)>, Vec<TrxId>) {
@@ -212,14 +222,14 @@ async fn ibuf_contents(
     (out, trx_ids)
 }
 
-async fn bits(stack: &PoolStack, page: PageId, bit: usize) -> u8 {
+pub(crate) async fn bits(stack: &PoolStack, page: PageId, bit: usize) -> u8 {
     let mut mtr = mtr_on(stack);
     let b = ibuf_bitmap_get_bits(&mut mtr, page, bit).await.unwrap().unwrap();
     mtr.commit().await.unwrap();
     b
 }
 
-async fn check_sizes(stack: &PoolStack, ibuf: &Ibuf) -> IbufData {
+pub(crate) async fn check_sizes(stack: &PoolStack, ibuf: &Ibuf) -> IbufData {
     let d = ibuf.data();
     let mut mtr = mtr_on(stack);
     let used = read_seg_used(&mut mtr).await.unwrap() as usize;
@@ -243,12 +253,17 @@ async fn inserts_for_cold_leaves_are_buffered() {
         );
         assert_eq!(d.max_size, 512 / 2);
 
-        // Without the hooks nothing is buffered.
+        // Without the hooks nothing is buffered, nor with merges off.
         assert!(!sec_insert(&stack, &index, 1, 120, true).await);
         ibuf.install().unwrap();
+        assert!(!sec_insert(&stack, &index, 3, 120, true).await);
+        ibuf.set_merge_enabled(true);
+        // The leaves read by the normal inserts below merge their
+        // entries; keep the merges out of this test.
+        ibuf.set_hold_merges(true);
         let mut buffered = BTreeMap::new();
         for i in 0..2000u32 {
-            let k = (i * 7919 % 2000) * 3 + 1;
+            let k = (i * 7919 % 2000) * 3 + 5;
             if sec_insert(&stack, &index, k, 200, true).await {
                 buffered.insert(k, ());
             }
@@ -365,12 +380,14 @@ async fn unique_and_clustered_indexes_are_not_buffered() {
     let stack = fx.stack.clone();
     let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
     ibuf.install().unwrap();
+    ibuf.set_merge_enabled(true);
     index.type_ = crate::rem::rem0types::DICT_UNIQUE;
     assert!(!sec_insert(&stack, &index, 1, 50, true).await);
     index.type_ = 0;
     assert!(sec_insert(&stack, &index, 1197, 50, true).await);
     let none = Ibuf::init_at_db_start(&stack, IbufUse::None).await.unwrap();
     none.install().unwrap();
+    none.set_merge_enabled(true);
     assert!(!sec_insert(&stack, &index, 601, 50, true).await);
     none.uninstall();
     drop(ibuf);

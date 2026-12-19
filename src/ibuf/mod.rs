@@ -5,6 +5,35 @@
 //! ibuf tree, root page 4, header page 3) and merged into the leaf when
 //! it is next read. Bitmap pages track, per page, its free space, whether
 //! entries are buffered for it and whether it belongs to the ibuf tree.
+//!
+//! # Wiring it into the engine
+//!
+//! The engine starts and stops the insert buffer like this (1.0.6:
+//! `innobase_start_or_create`, `srv_master_thread`,
+//! `logs_empty_and_mark_files_at_shutdown`):
+//!
+//! 1. After the system tablespace exists (and after `fsp_header_init` on
+//!    a new database), before crash recovery applies the log:
+//!    [`Ibuf::init_at_db_start`]`(&stack, IbufUse::Insert)` (`IbufUse::None`
+//!    for `insert_buffer=none`), [`Ibuf::set_force_recovery`], then
+//!    [`Ibuf::install`]. Install sets the B-tree / fsp hooks in the stack's
+//!    `MtrEnv` and the buffer pool's read hook.
+//! 2. Once the redo log is applied and the transaction system and the
+//!    dictionary are up (`recv_no_ibuf_operations = FALSE`):
+//!    [`Ibuf::update_max_tablespace_id`], then
+//!    [`Ibuf::set_merge_enabled`]`(true)`. Before that nothing is buffered
+//!    or merged.
+//! 3. [`Ibuf::spawn_background`]`(io_capacity)` starts the master-thread
+//!    merge. Keep the returned
+//!    [`IbufBackground`](ibuf0merge::IbufBackground).
+//! 4. To drop or discard a tablespace: [`Ibuf::drop_space`]`(space)`. It
+//!    waits for pending merges of the space and deletes its entries
+//!    (`ibuf_delete_for_discarded_space`).
+//! 5. At shutdown: stop the background task
+//!    ([`IbufBackground::stop`](ibuf0merge::IbufBackground::stop)). Unless
+//!    the mode is `IB_SHUTDOWN_NO_IBUFMERGE_PURGE`, call
+//!    [`Ibuf::shutdown_merge`]`(io_capacity)` while the pool is still up.
+//!    Then call [`Ibuf::uninstall`], before the pool shuts down.
 
 pub mod ibuf0bitmap;
 pub mod ibuf0rec;
@@ -15,9 +44,12 @@ mod ibuf0bitmap_tests;
 #[cfg(test)]
 mod ibuf0ibuf_tests;
 #[cfg(test)]
+mod ibuf0merge_tests;
+#[cfg(test)]
 mod ibuf0rec_tests;
 
 pub mod ibuf0ibuf;
+pub mod ibuf0merge;
 
 use std::sync::Arc;
 
@@ -50,5 +82,13 @@ pub trait IbufHooks: Send + Sync {
     /// `ibuf_free_excess_pages`.
     fn free_excess_pages(
         self: Arc<Self>,
+    ) -> BoxFuture<'static, Result<(), DbErr>>;
+
+    /// The part of `buf_page_create` that deletes the entries left for
+    /// `page` (of a dropped index) before it is reused. The creating
+    /// mini-transaction does not hold the page's bitmap page.
+    fn page_created(
+        self: Arc<Self>,
+        page: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>>;
 }
