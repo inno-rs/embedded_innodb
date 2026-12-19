@@ -18,10 +18,7 @@ use crate::{
             DICT_TF_FORMAT_ZIP, DICT_UNIQUE, DictIndex, DictTable,
         },
     },
-    srv::{
-        Srv,
-        srv0dict::{BtrSysReader, SrvFil},
-    },
+    srv::Srv,
 };
 
 /// `GEN_CLUST_INDEX`.
@@ -84,9 +81,7 @@ async fn load(
             &own
         }
     };
-    let reader = BtrSysReader { srv };
-    let fil = SrvFil { srv };
-    let l = srv.loader(&reader, &fil);
+    let l = srv.loader();
     let r = match key {
         Lookup::Name(n) => l.table_get(g, n.as_bytes(), false).await,
         Lookup::Id(id) => l.table_get_on_id(g, id).await,

@@ -26,7 +26,7 @@ use crate::{
     row::row0trx::trx_handle,
     srv::{
         Srv,
-        srv0dict::{BtrSysReader, SrvDdl, SrvFil, build_index},
+        srv0dict::{SrvDdl, build_index},
     },
     trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
 };
@@ -619,10 +619,8 @@ impl Trx {
         self.require_exclusive()?;
         let srv = self.engine.srv()?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let reader = BtrSysReader { srv };
-        let fil = SrvFil { srv };
         let r = srv
-            .loader(&reader, &fil)
+            .loader()
             .table_names(latch.mutex_guard().expect("exclusive"))
             .await;
         self.restore_latch(latch);

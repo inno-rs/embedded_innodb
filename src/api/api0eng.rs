@@ -20,7 +20,7 @@ use crate::{
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
         DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
-        srv0dict::{SrvDdl, SrvFil},
+        srv0dict::SrvDdl,
     },
 };
 
@@ -473,7 +473,7 @@ impl Engine {
             ));
         }
         let srv = self.inner.srv()?;
-        let fil = SrvFil { srv };
+        let fil = &srv.adapters;
         let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
         if !per_table || fil.mkdir(name).await {
             Ok(())

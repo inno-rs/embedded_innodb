@@ -36,6 +36,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
+
+use crate::{
+    dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,
+};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -222,6 +226,8 @@ pub struct Srv {
     /// The row layer (its `rollback_on_timeout` is the startup value; use
     /// [`Srv::row_env`]).
     row: RowEnv,
+    /// The dictionary's system table reader and tablespace operations.
+    pub adapters: Arc<DictAdapters>,
     /// Purge.
     pub purge: TrxPurge,
     /// Whether the database was created by this startup.
@@ -489,6 +495,7 @@ impl Srv {
                 );
                 continue;
             }
+            fil.set_max_space_id_if_bigger(space);
             if fil.space_create(&p, space, 0, FilType::FilTablespace)
                 && fil.node_create(&p, pages, space, false)
             {
@@ -564,15 +571,21 @@ impl Srv {
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
         dict_boot(&dict, &hdr).await.map_err(dict_err)?;
         let row_start = dict_boot_row_id(hdr.row_id);
-        let mut row = RowEnv::new(
+        let base = RowEnv::new(
             io.clone(),
             trx_sys.clone(),
             Arc::new(RowIdAlloc::new(row_start, None)),
-        )
-        // Foreign key checks look up the other table in the cache.
-        // INTEGRATION(dict-fk): plug the dictionary loader in as the
-        // `RowDict` `TableLoader`, for referenced tables not yet cached.
-        .with_dict(crate::row::row0env::RowDict::new(dict.clone()));
+        );
+        let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
+        // Foreign key checks look up the other table in the cache, else
+        // load it.
+        let mut row = base.with_dict(crate::row::row0env::RowDict {
+            sys: dict.clone(),
+            loader: Some(Arc::new(AdapterTableLoader {
+                sys: dict.clone(),
+                adapters: adapters.clone(),
+            })),
+        });
         row.rollback_on_timeout = s.rollback_on_timeout;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
@@ -599,6 +612,7 @@ impl Srv {
             dict,
             dict_hdr,
             row,
+            adapters,
             purge,
             created: data.create_new_db,
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),

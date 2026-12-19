@@ -1,18 +1,17 @@
-//! The dictionary's integration points over the engine: the system
-//! tables read and written through the B-trees and the row layer, the
-//! transaction of a DDL operation, and the single-table tablespaces.
+//! The dictionary's integration points over the engine that
+//! [`DictAdapters`] (system table reads, tablespaces) does not cover:
 //!
-//! * [`BtrSysReader`]: [`SysTableReader`] scanning the system table
-//!   indexes in the buffer pool;
 //! * [`RowSysWriter`]: [`SysTableWriter`] with the row layer's insert and
 //!   update (undo-logged and locked in the DDL transaction, so a rollback
 //!   undoes them as 1.0.6's internal SQL does);
 //! * [`SrvDictTrx`]: [`DictTrx`] over a transaction of the transaction
 //!   system;
-//! * [`SrvFil`]: [`DictFil`] / [`DdlFil`] over [`crate::fil::fil0fil::Fil`]
-//!   and the buffer pool.
+//! * [`SrvDdl`]: [`DictDdl`] over these and the adapters;
+//! * [`AdapterTableLoader`]: the row layer's [`TableLoader`] for foreign
+//!   key checks;
+//! * [`build_index`]: filling a new secondary index.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use tracing::warn;
 
@@ -21,29 +20,28 @@ use crate::{
         btr0pcur::BtrPcur,
         btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
     },
-    buf::pool::api::BufferPool,
     data::data0types::DTuple,
     dict::{
-        dict0crea::{BtrBtreeOps, DdlFil, DictDdl, DictTrx, SysTableWriter},
+        dict0adapt::DictAdapters,
+        dict0crea::{BtrBtreeOps, DictDdl, DictTrx, SysTableWriter},
+        dict0dict::DictSys,
         dict0err::{DictErr, DictResult},
-        dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
-        dict0mem::{DictIndex, DictName, DictTable},
+        dict0load::{DictLoader, SysKey, SysTableReader},
+        dict0mem::{DictIndex, DictTable},
         dict0rec::SysRec,
     },
-    fil::{fil0fil::Fil, fil0types::FIL_IBD_FILE_INITIAL_SIZE},
-    fsp::fsp0fsp::fsp_header_init,
     fut::fut0fut::FilePages,
-    innodb::innodb0types::{DbErr, PageNo, SpaceId},
-    page::{page0cur::PAGE_CUR_GE, page0types::PageWrite},
+    innodb::innodb0types::{DbErr, PageNo},
+    page::page0types::PageWrite,
     rem::rem0rec::rec_get_offsets,
     row::{
+        row0env::TableLoader,
         row0ext::BtrExtern,
         row0ins::{InsNode, row_ins_index_entry, row_insert_for_client},
         row0row::{row_build, row_build_index_entry, row_search_index_entry},
         row0trx::RowTrx,
         row0types::{
-            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
-            tuple_of,
+            RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         row0vers::pcur_user_rec,
@@ -52,83 +50,12 @@ use crate::{
     trx::{trx0trx::Trx, trx0types::TrxDictOp},
 };
 
-/// [`SysTableReader`] over the B-trees of the buffer pool: the records of
-/// an index from the first one whose first field is at least the key,
-/// in order, delete-marked ones included.
-pub struct BtrSysReader<'a> {
-    /// The engine.
-    pub srv: &'a Srv,
-}
-
 fn sys_rec(r: &RecCopy) -> SysRec {
     SysRec {
         deleted: r.is_deleted(),
         fields: (0..r.n_fields())
             .map(|i| r.field(i).map(<[u8]>::to_vec))
             .collect(),
-    }
-}
-
-impl SysTableReader for BtrSysReader<'_> {
-    async fn scan(
-        &self,
-        table: &DictTable,
-        index: &DictIndex,
-        key: &SysKey,
-    ) -> DictResult<Vec<SysRec>> {
-        let ri = RowIndex::new(table, Arc::new(index.clone()));
-        let prefix = match key {
-            SysKey::Eq(k) | SysKey::Prefix(k) => k.clone(),
-        };
-        let mut io = self.srv.io.mtr().await?;
-        let mut pcur = BtrPcur::new(&ri.def);
-        let mut out = Vec::new();
-        let r: Result<(), DbErr> = async {
-            if prefix.is_empty() {
-                pcur.open_at_index_side(
-                    &mut io,
-                    true,
-                    &ri.def,
-                    BTR_SEARCH_LEAF,
-                )
-                .await?;
-                if !pcur.move_to_next(&mut io).await? {
-                    return Ok(());
-                }
-            } else {
-                // The first record whose first field is >= the prefix.
-                let ty = col_dtype(index.fields[0].col());
-                let t = tuple_of(vec![data_field(ty, &prefix)]);
-                pcur.open(&mut io, &ri.def, &t, PAGE_CUR_GE, BTR_SEARCH_LEAF)
-                    .await?;
-            }
-            loop {
-                if let Some(rec) = pcur_user_rec(&mut io, &ri, &pcur).await? {
-                    let first = rec.field(0);
-                    let past = match (key, first) {
-                        (_, None) => false,
-                        (SysKey::Eq(k), Some(f)) => f > k.as_slice(),
-                        (SysKey::Prefix(k), Some(f)) => {
-                            !f.starts_with(k) && f > k.as_slice()
-                        }
-                    };
-                    if past {
-                        break;
-                    }
-                    if key.matches(first) {
-                        out.push(sys_rec(&rec));
-                    }
-                }
-                if !pcur.move_to_next(&mut io).await? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        io.commit().await?;
-        r?;
-        Ok(out)
     }
 }
 
@@ -238,7 +165,7 @@ impl SysTableReader for RowSysWriter<'_> {
         index: &DictIndex,
         key: &SysKey,
     ) -> DictResult<Vec<SysRec>> {
-        BtrSysReader { srv: self.srv }.scan(table, index, key).await
+        self.srv.adapters.scan(table, index, key).await
     }
 }
 
@@ -378,174 +305,12 @@ impl DictTrx for SrvDictTrx<'_> {
     }
 }
 
-/// [`DictFil`] / [`DdlFil`]: `.ibd` files of single-table tablespaces,
-/// named `<data_home><db>/<table>.ibd` as 1.0.6 names them.
-pub struct SrvFil<'a> {
-    /// The engine.
-    pub srv: &'a Srv,
-}
-
-impl SrvFil<'_> {
-    fn fil(&self) -> &Fil {
-        &self.srv.fil
-    }
-
-    fn path_of(&self, name: &DictName) -> String {
-        self.fil().make_ibd_filename(&name.to_string())
-    }
-
-    /// The file of space `space`, if it has one node.
-    fn file_of(&self, space: SpaceId) -> Option<String> {
-        let s = self.fil().space_get_by_id(space)?;
-        let n = s.nodes();
-        n.nodes.first().map(|n| n.name.clone())
-    }
-
-    /// Drops the space's pages from the buffer pool and the space from
-    /// the file system registry; the file stays.
-    async fn forget_space(&self, space: SpaceId) -> bool {
-        if let Err(e) = self.srv.stack.pool.drop_space(space).await {
-            warn!("drop_space {space}: {e:?}");
-        }
-        self.fil().space_free(space)
-    }
-}
-
-impl DictFil for SrvFil<'_> {
-    async fn space_for_table_exists(
-        &self,
-        space: SpaceId,
-        _name: &DictName,
-        _temporary: bool,
-    ) -> bool {
-        space == 0 || self.fil().space_get_by_id(space).is_some()
-    }
-}
-
-impl DdlFil for SrvFil<'_> {
-    async fn create_tablespace(
-        &self,
-        name: &DictName,
-        flags: u32,
-    ) -> DictResult<SpaceId> {
-        let path = self.path_of(name);
-        if std::path::Path::new(&path).exists() {
-            warn!("tablespace file {path} already exists");
-            return Err(DictErr::Error);
-        }
-        let space = self
-            .fil()
-            .create_new_single_table_space(
-                0,
-                &name.to_string(),
-                0,
-                FIL_IBD_FILE_INITIAL_SIZE,
-            )
-            .await?;
-        self.srv
-            .stack
-            .pool
-            .space_added(space, FIL_IBD_FILE_INITIAL_SIZE as u32)?;
-        let mut m = self.srv.io.mtr().await?;
-        let r = fsp_header_init(
-            &mut m,
-            space,
-            FIL_IBD_FILE_INITIAL_SIZE as u32,
-            flags,
-        )
-        .await;
-        m.commit().await?;
-        r?;
-        Ok(space)
-    }
-
-    async fn delete_tablespace(&self, space: SpaceId) -> bool {
-        let Some(file) = self.file_of(space) else { return false };
-        if !self.forget_space(space).await {
-            return false;
-        }
-        match std::fs::remove_file(&file) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("cannot delete {file}: {e}");
-                false
-            }
-        }
-    }
-
-    async fn rename_tablespace(
-        &self,
-        space: SpaceId,
-        _old: &DictName,
-        new: &DictName,
-    ) -> bool {
-        let Some(file) = self.file_of(space) else { return false };
-        let new_path = self.path_of(new);
-        let size =
-            self.fil().space_get_by_id(space).map_or(0, |s| s.size_in_pages());
-        // Write the space's pages first: the files are renamed under the
-        // pool, which keys pages by space id only.
-        if let Err(e) = self.srv.stack.pool.flush_all().await {
-            warn!("flush before rename: {e:?}");
-        }
-        if !self.fil().space_free(space) {
-            return false;
-        }
-        let ok = std::fs::rename(&file, &new_path).is_ok();
-        let path = if ok { &new_path } else { &file };
-        let created = self.fil().space_create(
-            path,
-            space,
-            0,
-            crate::fil::fil0types::FilType::FilTablespace,
-        ) && self.fil().node_create(path, size, space, false);
-        ok && created
-    }
-
-    async fn recreate_tablespace(
-        &self,
-        space: SpaceId,
-        name: &DictName,
-    ) -> DictResult<Option<SpaceId>> {
-        let flags = {
-            let mut m = self.srv.io.mtr().await?;
-            let r = match m.page(space, 0).await {
-                Ok(p) => crate::fsp::fsp0fsp::fsp_header_get_flags(p),
-                Err(_) => None,
-            };
-            m.commit().await?;
-            match r {
-                Some(f) => f,
-                None => return Ok(None),
-            }
-        };
-        if !self.delete_tablespace(space).await {
-            return Ok(None);
-        }
-        Ok(Some(self.create_tablespace(name, flags).await?))
-    }
-
-    async fn mkdir(&self, db: &str) -> bool {
-        let dir = PathBuf::from(&self.srv.cfg.data_home).join(db);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
-            Err(e) => {
-                warn!("cannot create {}: {e}", dir.display());
-                false
-            }
-        }
-    }
-}
-
 /// The dictionary operations of the engine, in transaction `trx`.
 pub struct SrvDdl<'a> {
     /// The system table writer.
     pub writer: RowSysWriter<'a>,
     /// Index trees.
     pub btr: BtrBtreeOps,
-    /// Tablespaces.
-    pub fil: SrvFil<'a>,
     /// The DDL transaction.
     pub dtrx: SrvDictTrx<'a>,
 }
@@ -556,7 +321,6 @@ impl<'a> SrvDdl<'a> {
         SrvDdl {
             writer: RowSysWriter { srv, trx },
             btr: BtrBtreeOps::new(srv.io.clone()),
-            fil: SrvFil { srv },
             dtrx: SrvDictTrx { srv, trx },
         }
     }
@@ -569,7 +333,7 @@ impl<'a> SrvDdl<'a> {
         RowSysWriter<'a>,
         BtrBtreeOps,
         crate::dict::dict0boot::FspDictHeader,
-        SrvFil<'a>,
+        DictAdapters,
     > {
         let srv = self.writer.srv;
         DictDdl {
@@ -577,7 +341,7 @@ impl<'a> SrvDdl<'a> {
             store: &self.writer,
             btr: &self.btr,
             hdr: &srv.dict_hdr,
-            fil: &self.fil,
+            fil: &srv.adapters,
             file_per_table: srv
                 .vars
                 .file_per_table
@@ -588,12 +352,8 @@ impl<'a> SrvDdl<'a> {
 
 impl Srv {
     /// The dictionary loader over the B-trees.
-    pub fn loader<'a>(
-        &'a self,
-        reader: &'a BtrSysReader<'a>,
-        fil: &'a SrvFil<'a>,
-    ) -> DictLoader<'a, BtrSysReader<'a>, SrvFil<'a>> {
-        let mut l = DictLoader::new(&self.dict, reader, fil);
+    pub fn loader(&self) -> DictLoader<'_, DictAdapters, DictAdapters> {
+        let mut l = self.adapters.loader(&self.dict);
         l.force_recovery = self.cfg.force_recovery > 0;
         l
     }
@@ -647,7 +407,8 @@ pub async fn build_index(
         let mut io = srv.io.mtr().await?;
         let mut rtx = RowTrx::new(trx, &srv.trx_sys, &srv.lock_sys, rt);
         let r =
-            row_ins_index_entry(&mut io, &mut rtx, index, &mut entry).await;
+            row_ins_index_entry(&mut io, &mut rtx, index, &mut entry, None)
+                .await;
         io.commit().await?;
         r?;
     }
@@ -661,13 +422,12 @@ impl Srv {
     /// demand; its rollback and purge then load them by id.)
     pub async fn load_dictionary(&self) -> Result<(), DbErr> {
         let g = self.dict.mutex_enter().await;
-        let reader = BtrSysReader { srv: self };
-        let fil = SrvFil { srv: self };
-        let l = self.loader(&reader, &fil);
+        let l = self.loader();
         let names = l.table_names(&g).await.map_err(crate::srv::dict_err)?;
         for name in names {
             match l.table_get(&g, name.as_bytes(), false).await {
                 Ok(Some(t)) => {
+                    self.fil.set_max_space_id_if_bigger(t.space);
                     self.refresh_row_table(t.id);
                 }
                 Ok(None) => {}
@@ -699,5 +459,28 @@ impl Srv {
             self.refresh_row_table(t.id);
         }
         Ok(())
+    }
+}
+
+/// [`TableLoader`] of the row layer (foreign key checks): loads a table
+/// that is not cached under the dictionary mutex, as `dict_table_get`.
+pub struct AdapterTableLoader {
+    /// The dictionary cache.
+    pub sys: Arc<DictSys>,
+    /// The system tables and tablespaces.
+    pub adapters: Arc<DictAdapters>,
+}
+
+impl TableLoader for AdapterTableLoader {
+    fn load<'a>(
+        &'a self,
+        name: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let g = self.sys.mutex_enter().await;
+            let l = self.adapters.loader(&self.sys);
+            l.table_get(&g, name, false).await.ok().flatten()
+        })
     }
 }
