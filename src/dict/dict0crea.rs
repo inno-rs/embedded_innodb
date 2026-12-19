@@ -13,7 +13,7 @@
 //!   the implementation over the B-tree code (`btr_create`,
 //!   `btr_free_but_not_root`, `btr_free_root`).
 //! * [`DictTrx`]: the transaction of the DDL operation.
-//! * [`DdlFil`]: single-table tablespaces (INTEGRATION(fil)).
+//! * [`DdlFil`]: single-table tablespaces.
 //! * [`DictHeaderOps`]: table and index ids.
 
 use std::{future::Future, sync::Arc};
@@ -180,7 +180,9 @@ pub trait DictTrx: Send + Sync {
     fn rollback(&self) -> impl Future<Output = DictResult<()>> + Send;
 }
 
-/// Single-table tablespaces. INTEGRATION(fil).
+/// Single-table tablespaces.
+/// [`crate::dict::dict0adapt::DictAdapters`] implements it over the
+/// tablespace registry, with the `MLOG_FILE_*` redo records.
 pub trait DdlFil: DictFil {
     /// `fil_create_new_single_table_tablespace` (`FIL_IBD_FILE_INITIAL_SIZE`
     /// pages) and `fsp_header_init`: returns the new space id.

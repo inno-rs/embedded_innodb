@@ -16,10 +16,15 @@
 //!   [`dict0crea::DdlFil`].
 //! * [`dict0sysmem`]: an in-memory system table store and a reader of
 //!   system table index pages.
+//! * [`dict0adapt`]: the integration traits over the real engine
+//!   ([`dict0adapt::DictAdapters`]: B-tree scans of the system tables,
+//!   single-table tablespaces).
 //! * [`dict0err`]: the dictionary error codes.
 //! * `dict0types` / `dict0table`: the legacy `Index`/`Table` descriptors
 //!   the B-tree code uses until the integration step moves it to
 //!   [`dict0mem::DictIndex`].
+pub mod dict0adapt;
+mod dict0adapt_tests;
 pub mod dict0boot;
 pub mod dict0crea;
 pub mod dict0ddl;
