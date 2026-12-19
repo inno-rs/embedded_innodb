@@ -3,17 +3,60 @@
 //! handling of a failed row operation (`ib_handle_errors` of
 //! `api/api0misc.c`).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use parking_lot::RwLock;
 
 use crate::{
+    dict::{dict0dict::DictSys, dict0mem::DictTable},
     innodb::innodb0types::DbErr,
     lock::lock0lock::{LockSys, LockWait},
     mtr::mtr0env::PageEnv,
     row::{row0row::RowIdAlloc, row0types::RowTable, row0undo::RowUndoer},
     trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxSavept},
 };
+
+/// `dict_table_get`: loads a table definition that is not in the
+/// dictionary cache (the foreign key checks look up the other table of a
+/// constraint by name). INTEGRATION(dict): the engine implements it with
+/// `DictLoader::load_table` under the dictionary mutex.
+pub trait TableLoader: Send + Sync {
+    /// The table called `name`, loaded into the cache, or `None`.
+    fn load<'a>(
+        &'a self,
+        name: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>;
+}
+
+/// The dictionary as the row layer sees it: the cache (with the foreign
+/// key constraints and the dictionary latch) and a loader for tables
+/// that are not cached.
+#[derive(Clone)]
+pub struct RowDict {
+    /// The dictionary cache.
+    pub sys: Arc<DictSys>,
+    /// Loads uncached tables; without one, only cached tables are found.
+    pub loader: Option<Arc<dyn TableLoader>>,
+}
+
+impl RowDict {
+    /// The cache only.
+    pub fn new(sys: Arc<DictSys>) -> Self {
+        RowDict { sys, loader: None }
+    }
+
+    /// `dict_table_get(name, FALSE)`: the cached table, else the loaded
+    /// one.
+    pub async fn table_get(&self, name: &[u8]) -> Option<Arc<DictTable>> {
+        if let Some(t) = self.sys.table_check_if_in_cache(name) {
+            return Some(t);
+        }
+        match &self.loader {
+            Some(l) => l.load(name).await,
+            None => None,
+        }
+    }
+}
 
 /// The shared state of the row layer.
 pub struct RowEnv {
@@ -31,6 +74,9 @@ pub struct RowEnv {
     /// `ses_rollback_on_timeout`: a lock wait timeout rolls back the
     /// whole transaction instead of the statement.
     pub rollback_on_timeout: bool,
+    /// The dictionary, for foreign key constraints. Without it, a table
+    /// with constraints cannot be modified (`DB_ERROR`).
+    pub dict: Option<RowDict>,
 }
 
 impl Clone for RowEnv {
@@ -41,6 +87,7 @@ impl Clone for RowEnv {
             row_ids: self.row_ids.clone(),
             tables: self.tables.clone(),
             rollback_on_timeout: self.rollback_on_timeout,
+            dict: self.dict.clone(),
         }
     }
 }
@@ -58,7 +105,49 @@ impl RowEnv {
             row_ids,
             tables: Arc::new(RwLock::new(HashMap::new())),
             rollback_on_timeout: false,
+            dict: None,
         }
+    }
+
+    /// With the dictionary `dict` (foreign key constraints).
+    pub fn with_dict(mut self, dict: RowDict) -> Self {
+        self.dict = Some(dict);
+        self
+    }
+
+    /// The row layer's descriptors of dictionary table `t`: the registered
+    /// ones if they describe this very snapshot of the table, else new
+    /// ones (registered in their place).
+    pub fn row_table(&self, t: &Arc<DictTable>) -> Arc<RowTable> {
+        if let Some(rt) = self.table(t.id)
+            && Arc::ptr_eq(&rt.dict, t)
+        {
+            return rt;
+        }
+        let rt = Arc::new(RowTable::new(t.clone()));
+        self.add_table(rt.clone());
+        rt
+    }
+
+    /// `srv_suspend_user_thread`: waits for the lock request `wait`
+    /// (`Ok`: retry), releasing the dictionary latch `trx` holds for the
+    /// duration of the wait and taking it again afterwards.
+    pub async fn suspend(
+        &self,
+        trx: &Trx,
+        wait: Option<LockWait>,
+    ) -> Result<(), DbErr> {
+        let had = trx.set_dict_latch(None).map(|l| l.is_exclusive());
+        let r = Self::wait_lock(wait).await;
+        if let (Some(x), Some(d)) = (had, &self.dict) {
+            let l = if x {
+                d.sys.lock_data_dictionary().await
+            } else {
+                d.sys.freeze_data_dictionary().await
+            };
+            trx.set_dict_latch(Some(l));
+        }
+        r
     }
 
     /// The lock system.
@@ -104,13 +193,19 @@ impl RowEnv {
             }
             DbErr::LockWaitTimeout
             | DbErr::DuplicateKey
+            | DbErr::ForeignDuplicateKey
+            | DbErr::RowIsReferenced
+            | DbErr::NoReferencedRow
+            | DbErr::CannotAddConstraint
             | DbErr::TooBigRecord
             | DbErr::TooManyConcurrentTrxs
             | DbErr::OutOfFileSpace => match savept {
                 Some(s) => trx.general_rollback(Some(s), &mut undo).await,
                 None => Ok(()),
             },
-            DbErr::Deadlock => trx.general_rollback(None, &mut undo).await,
+            DbErr::Deadlock | DbErr::LockTableFull => {
+                trx.general_rollback(None, &mut undo).await
+            }
             _ => Ok(()),
         };
         match r {

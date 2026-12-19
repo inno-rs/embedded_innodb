@@ -416,6 +416,11 @@ impl From<crate::innodb::innodb0types::DbErr> for Error {
             E::RecordNotFound => DbErr::RecordNotFound,
             E::EndOfIndex => DbErr::EndOfIndex,
             E::Unsupported => DbErr::Unsupported,
+            E::NoReferencedRow => DbErr::NoReferencedRow,
+            E::RowIsReferenced => DbErr::RowIsReferenced,
+            E::ForeignDuplicateKey => DbErr::ForeignDuplicateKey,
+            E::CannotAddConstraint => DbErr::CannotAddConstraint,
+            E::LockTableFull => DbErr::LockTableFull,
         };
         match e {
             E::IoError => Error::with_context(code, "I/O error"),

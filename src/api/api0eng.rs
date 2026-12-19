@@ -16,16 +16,21 @@ use parking_lot::Mutex;
 
 use crate::{
     buf::pool::{PoolImpl, api::BufferPool},
+    dict::dict0crea::DdlFil,
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
         DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
+        srv0dict::SrvDdl,
     },
 };
 
 use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
     IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
-    TrxLevel, api0cfg::file_format_id, api0sch::table_name_check,
+    TrxLevel,
+    api0cfg::file_format_id,
+    api0ddl::{Lookup, ddl_err, lookup_table, pack_index_id},
+    api0sch::table_name_check,
 };
 
 /// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
@@ -329,6 +334,7 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         flush_log_at_trx_commit: int(c, "flush_log_at_trx_commit")?,
         file_per_table: boolean(c, "file_per_table")?,
         rollback_on_timeout: boolean(c, "rollback_on_timeout")?,
+        max_purge_lag: int(c, "max_purge_lag")?,
     })
 }
 
@@ -442,6 +448,9 @@ impl Engine {
                     boolean(&c, "rollback_on_timeout")?,
                     Ordering::Relaxed,
                 ),
+                "max_purge_lag" => {
+                    srv.trx_sys.set_max_purge_lag(int(&c, "max_purge_lag")?)
+                }
                 _ => {}
             }
         }
@@ -450,8 +459,7 @@ impl Engine {
 
     /// `ib_trx_begin`: starts a transaction at the given isolation level.
     pub async fn trx_begin(&self, level: TrxLevel) -> Result<Trx> {
-        let _ = level;
-        not_yet("ib_trx_begin: trx/undo layer")
+        Trx::begin(self.inner.clone(), level).await
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name
@@ -464,8 +472,17 @@ impl Engine {
                 "database name contains a path separator",
             ));
         }
-        // INTEGRATION(dict): DictDdl::create_database (dict0crea) with a DdlFil.
-        not_yet("ib_database_create: fil layer")
+        let srv = self.inner.srv()?;
+        let fil = &srv.adapters;
+        let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
+        if !per_table || fil.mkdir(name).await {
+            Ok(())
+        } else {
+            Err(Error::with_context(
+                DbErr::Error,
+                "cannot create the database directory",
+            ))
+        }
     }
 
     /// `ib_database_drop`: drops every table of the database, each in its
@@ -474,22 +491,65 @@ impl Engine {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
-        // INTEGRATION(dict): DictDdl::drop_database (dict0ddl).
-        not_yet("ib_database_drop: dictionary and DDL")
+        let srv = self.inner.srv()?.clone();
+        let trx = self.trx_begin(TrxLevel::Serializable).await?;
+        let mut db = name.to_owned();
+        if !db.ends_with('/') {
+            db.push('/');
+        }
+        let t = trx.itrx()?.clone();
+        let ops = SrvDdl::new(&srv, &t);
+        let r = ops.ddl().drop_database(&ops.dtrx, db.as_bytes()).await;
+        if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
+            let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
+            let _ = std::fs::remove_dir(dir);
+        }
+        for t in srv.dict.tables_lru() {
+            srv.refresh_row_table(t.id);
+        }
+        match r {
+            Ok(()) => trx.commit().await,
+            Err(e) => {
+                trx.rollback().await?;
+                Err(ddl_err(e))
+            }
+        }
     }
 
     /// `ib_table_truncate`: truncates in an internal transaction and
     /// returns the new table id.
     pub async fn table_truncate(&self, name: &str) -> Result<TableId> {
         table_name_check(name)?;
-        // INTEGRATION(dict): DictDdl::truncate_table (dict0ddl).
-        not_yet("ib_table_truncate: DDL")
+        let srv = self.inner.srv()?.clone();
+        let trx = self.trx_begin(TrxLevel::Serializable).await?;
+        let found = lookup_table(&srv, None, Lookup::Name(name))
+            .await?
+            .filter(|t| !t.indexes.is_empty());
+        let Some(table) = found else {
+            trx.rollback().await?;
+            return Err(Error::new(DbErr::TableNotFound));
+        };
+        trx.schema_lock_exclusive().await?;
+        let r = trx.truncate_low(&table).await;
+        match r {
+            Ok(id) => {
+                trx.release().await?;
+                Ok(id)
+            }
+            Err(e) => {
+                trx.rollback().await?;
+                Err(e)
+            }
+        }
     }
 
     /// `ib_table_get_id`. `DB_TABLE_NOT_FOUND` if the table is unknown.
     pub async fn table_get_id(&self, name: &str) -> Result<TableId> {
-        let _ = name;
-        not_yet("ib_table_get_id: dictionary")
+        let srv = self.inner.srv()?;
+        match lookup_table(srv, None, Lookup::Name(name)).await? {
+            Some(t) => Ok(TableId(t.id)),
+            None => Err(Error::new(DbErr::TableNotFound)),
+        }
     }
 
     /// `ib_index_get_id`: the packed id of `index_name` on `table_name`.
@@ -498,8 +558,16 @@ impl Engine {
         table_name: &str,
         index_name: &str,
     ) -> Result<IndexId> {
-        let _ = (table_name, index_name);
-        not_yet("ib_index_get_id: dictionary")
+        let srv = self.inner.srv()?;
+        let Some(t) =
+            lookup_table(srv, None, Lookup::Name(table_name)).await?
+        else {
+            return Err(Error::new(DbErr::TableNotFound));
+        };
+        match t.index_on_name(index_name.as_bytes()) {
+            Some(i) => Ok(IndexId(pack_index_id(t.id, i.id)?)),
+            None => Err(Error::new(DbErr::TableNotFound)),
+        }
     }
 
     /// `ib_cursor_open_table`: a cursor on the clustered index. `trx` may

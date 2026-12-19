@@ -313,9 +313,13 @@ capi_c_smoke(const char* dir)
 		  DB_SUCCESS);
 	CHECK_ERR(ib_startup("Barracuda"), DB_SUCCESS);
 	CHECK_ERR(ib_startup("Barracuda"), DB_ERROR);
-	/* TEMPORARY: transactions are not wired to the engine yet. */
 	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
-	CHECK(trx == NULL);
+	CHECK(trx != NULL);
+	CHECK(ib_trx_state(trx) == IB_TRX_ACTIVE);
+	CHECK_ERR(ib_schema_unlock(trx), DB_SCHEMA_NOT_LOCKED);
+	CHECK_ERR(ib_schema_lock_exclusive(trx), DB_SUCCESS);
+	CHECK(ib_schema_lock_is_exclusive(trx) == IB_TRUE);
+	CHECK_ERR(ib_trx_commit(trx), DB_SUCCESS);
 	CHECK(ib_trx_state(NULL) == IB_TRX_NOT_STARTED);
 	CHECK_ERR(ib_trx_commit(NULL), DB_INVALID_INPUT);
 
@@ -326,8 +330,9 @@ capi_c_smoke(const char* dir)
 	CHECK_ERR(ib_status_get_i64("page_size", &val), DB_SUCCESS);
 	CHECK(val == 16384);
 	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_SUCCESS);
-	/* TEMPORARY: databases need the dictionary DDL. */
-	CHECK(ib_database_create("test") == IB_FALSE);
+	CHECK(ib_database_create("test") == IB_TRUE);
+	CHECK_ERR(ib_table_get_id("test/none", (ib_id_t*) &val),
+		  DB_TABLE_NOT_FOUND);
 	/* No SQL parser, by decision. */
 	CHECK_ERR(ib_exec_sql("PROCEDURE P() IS BEGIN NULL; END;", 0),
 		  DB_UNSUPPORTED);

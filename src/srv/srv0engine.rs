@@ -36,6 +36,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
+
+use crate::{
+    dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,
+};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -161,6 +165,8 @@ pub struct SrvStartup {
     pub file_per_table: bool,
     /// `ses_rollback_on_timeout`.
     pub rollback_on_timeout: bool,
+    /// `srv_max_purge_lag` (0: no limit).
+    pub max_purge_lag: u64,
 }
 
 /// Background tasks stopped at shutdown.
@@ -220,6 +226,8 @@ pub struct Srv {
     /// The row layer (its `rollback_on_timeout` is the startup value; use
     /// [`Srv::row_env`]).
     row: RowEnv,
+    /// The dictionary's system table reader and tablespace operations.
+    pub adapters: Arc<DictAdapters>,
     /// Purge.
     pub purge: TrxPurge,
     /// Whether the database was created by this startup.
@@ -355,7 +363,7 @@ async fn open_or_create_data_files(
 async fn find_single_table_spaces(
     backend: &dyn IoBackend,
     data_dir: &std::path::Path,
-) -> Vec<(PathBuf, SpaceId)> {
+) -> Vec<(PathBuf, SpaceId, usize)> {
     let mut paths = Vec::new();
     let Ok(dbs) = std::fs::read_dir(data_dir) else { return Vec::new() };
     for db in dbs.flatten() {
@@ -388,7 +396,10 @@ async fn find_single_table_spaces(
             warn!("{} has an invalid space id {space}; ignored", p.display());
             continue;
         }
-        out.push((p, space));
+        let pages = std::fs::metadata(&p)
+            .map_or(0, |m| m.len() / UNIV_PAGE_SIZE as u64)
+            as usize;
+        out.push((p, space, pages));
     }
     out
 }
@@ -473,7 +484,8 @@ impl Srv {
             }
             sys_size += size;
         }
-        for (path, space) in
+        let mut ibd_spaces = Vec::new();
+        for (path, space, pages) in
             find_single_table_spaces(&*backend, &data_dir).await
         {
             let p = path.display().to_string();
@@ -483,8 +495,11 @@ impl Srv {
                 );
                 continue;
             }
-            if fil.space_create(&p, space, 0, FilType::FilTablespace) {
-                fil.node_create(&p, 0, space, false);
+            fil.set_max_space_id_if_bigger(space);
+            if fil.space_create(&p, space, 0, FilType::FilTablespace)
+                && fil.node_create(&p, pages, space, false)
+            {
+                ibd_spaces.push((space, pages));
             }
         }
         let doublewrite = if !cfg.doublewrite {
@@ -508,6 +523,9 @@ impl Srv {
             background_flusher: true,
         };
         let pool = BufPool::new(pcfg, deps)?;
+        for (space, pages) in ibd_spaces {
+            pool.space_added(space, pages as u32)?;
+        }
         let last_size = data.files.last().map_or(0, |f| f.1);
         let autoextend = cfg.data_files.autoextend.then_some(SysAutoExtend {
             increment: cfg.autoextend_increment,
@@ -547,16 +565,27 @@ impl Srv {
         // 5. Transactions, dictionary, rows.
         let (trx_sys, recovered) =
             TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        trx_sys.set_max_purge_lag(s.max_purge_lag);
         let dict = Arc::new(DictSys::new());
         let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
         dict_boot(&dict, &hdr).await.map_err(dict_err)?;
         let row_start = dict_boot_row_id(hdr.row_id);
-        let mut row = RowEnv::new(
+        let base = RowEnv::new(
             io.clone(),
             trx_sys.clone(),
             Arc::new(RowIdAlloc::new(row_start, None)),
         );
+        let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
+        // Foreign key checks look up the other table in the cache, else
+        // load it.
+        let mut row = base.with_dict(crate::row::row0env::RowDict {
+            sys: dict.clone(),
+            loader: Some(Arc::new(AdapterTableLoader {
+                sys: dict.clone(),
+                adapters: adapters.clone(),
+            })),
+        });
         row.rollback_on_timeout = s.rollback_on_timeout;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
@@ -583,12 +612,16 @@ impl Srv {
             dict,
             dict_hdr,
             row,
+            adapters,
             purge,
             created: data.create_new_db,
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
             tasks: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         });
+
+        // The tables, for the rollback of recovered transactions and purge.
+        srv.load_dictionary().await?;
 
         // 6. Background work.
         let rollback = if recovered.is_empty() {
@@ -614,6 +647,8 @@ impl Srv {
             purge: Some(purge_task),
             rollback,
         });
+        // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
+        srv.create_foreign_tables().await?;
         Ok(srv)
     }
 
@@ -648,6 +683,29 @@ impl Srv {
         table: Arc<crate::dict::dict0mem::DictTable>,
     ) {
         self.row.add_table(Arc::new(RowTable::new(table)));
+    }
+
+    /// Registers a row-layer descriptor.
+    pub fn register_row_table(&self, table: Arc<RowTable>) {
+        self.row.add_table(table);
+    }
+
+    /// Brings the row-layer descriptor of table `id` in line with the
+    /// dictionary cache: a new descriptor when the cached table changed
+    /// (indexes added or dropped, renamed), none when it is gone.
+    pub fn refresh_row_table(&self, id: u64) -> Option<Arc<RowTable>> {
+        let Some(dict) = self.dict.table_get_on_id_in_cache(id) else {
+            self.unregister_table(id);
+            return None;
+        };
+        if let Some(rt) = self.row.table(id)
+            && Arc::ptr_eq(&rt.dict, &dict)
+        {
+            return Some(rt);
+        }
+        let rt = Arc::new(RowTable::new(dict));
+        self.row.add_table(rt.clone());
+        Some(rt)
     }
 
     /// Forgets the row-layer descriptor of a dropped table.

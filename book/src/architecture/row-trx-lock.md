@@ -52,7 +52,31 @@ held across an `.await`.
 ### `row` and `que`
 
 `row0ins.rs` has the skeleton of `row_ins_index_entry_low`. `que` has only types.
-Update, delete, select and purge do not exist yet.
+
+Foreign key constraints are enforced as in 1.0.6 `row0ins.c` / `row0upd.c`.
+`row_ins_check_foreign_constraints` runs before every index entry insert.
+`row_upd_check_references_constraints` runs after the delete-mark of a
+referenced clustered or secondary record.
+
+The check (`row_ins_check_foreign_constraint`) S-locks what it finds in the
+other table, as 1.0.6 does:
+- a matching record: `LOCK_REC_NOT_GAP`;
+- a delete-marked match or the supremum: `LOCK_ORDINARY`;
+- the first greater record: `LOCK_GAP`.
+
+It waits for locks itself (`RowEnv::suspend` releases and re-takes the
+dictionary latch, like `srv_suspend_user_thread`). The `ON DELETE` /
+`ON UPDATE` actions build a cascaded `UpdNode` that runs as the child of the
+node that started it. As in 1.0.6, the limits are:
+- a cascade more than 15 nodes deep is refused;
+- a cascaded update of a table that an ancestor node updates is refused;
+- a duplicate key in a cascade is `DB_FOREIGN_DUPLICATE_KEY`.
+
+The futures on that recursive path are boxed where they are created, so a
+deep cascade does not need a large stack. The checks need the dictionary
+cache: a `RowEnv` built `with_dict`. Without it, a table with constraints
+cannot be modified (`DB_ERROR`). `Trx::set_check_foreigns(false)` turns the
+checks off (`trx->check_foreigns`).
 
 ## Target design
 

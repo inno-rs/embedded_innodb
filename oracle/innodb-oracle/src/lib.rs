@@ -730,6 +730,32 @@ impl Oracle {
         Ok(id)
     }
 
+    /// `ib_exec_ddl_sql()` with no arguments: runs the internal SQL
+    /// procedure `sql` (values inline) in a background transaction under
+    /// the exclusive dictionary latch. This is how 1.0.6 embedded writes
+    /// rows of the constraint tables (`SYS_FOREIGN`, `SYS_FOREIGN_COLS`).
+    ///
+    /// The C library asserts that the procedure succeeds: a failing
+    /// statement aborts the process.
+    pub fn exec_ddl_sql(&self, sql: &str) -> IbResult<()> {
+        let s = cstr(sql);
+        // SAFETY: the engine is running and no argument is passed.
+        IbErr::check(unsafe { sys::ib_exec_ddl_sql(s.as_ptr(), 0) })
+    }
+
+    /// Convenience: rename a table in its own transaction.
+    pub fn rename_table(&self, old: &str, new: &str) -> IbResult<()> {
+        let trx = self.begin(TrxLevel::RepeatableRead);
+        trx.schema_lock_exclusive()?;
+        match trx.rename_table(old, new) {
+            Ok(()) => trx.commit(),
+            Err(e) => {
+                trx.rollback()?;
+                Err(e)
+            }
+        }
+    }
+
     /// `ib_table_truncate()`: removes every row (a new table id; the
     /// schema is kept). Returns the new table id.
     pub fn truncate_table(&self, name: &str) -> IbResult<u64> {
@@ -1164,6 +1190,17 @@ impl<'o> Trx<'o> {
         let n = cstr(name);
         // SAFETY: valid trx.
         IbErr::check(unsafe { sys::ib_table_drop(self.ptr, n.as_ptr()) })
+    }
+
+    /// `ib_table_rename()`. Needs [`Trx::schema_lock_exclusive`] first.
+    /// In 1.0.6 this also loads the table's foreign key constraints from
+    /// `SYS_FOREIGN` into the cache (`dict_load_foreigns`).
+    pub fn rename_table(&self, old: &str, new: &str) -> IbResult<()> {
+        let (o, n) = (cstr(old), cstr(new));
+        // SAFETY: valid trx.
+        IbErr::check(unsafe {
+            sys::ib_table_rename(self.ptr, o.as_ptr(), n.as_ptr())
+        })
     }
 
     /// `ib_index_schema_create()`: a secondary index on an existing table;

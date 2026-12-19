@@ -20,6 +20,7 @@ mod tests {
             flush_log_at_trx_commit: 1,
             file_per_table: true,
             rollback_on_timeout: true,
+            max_purge_lag: 0,
         }
     }
 
