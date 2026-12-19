@@ -15,7 +15,9 @@
 //! [`run_case`] runs one case on two engines, and proptest shrinks a
 //! failing case to a minimal sequence; the failure message is the
 //! [`runner::Divergence`] report. [`scenarios`] holds hand-written flows
-//! ported from the 1.0.6 test programs.
+//! ported from the 1.0.6 test programs; `tests/conformance` ports the rest,
+//! using the DDL operations of [`Engine`] and, for the multithreaded
+//! programs, [`SharedEngine`] (one connection per worker thread).
 //!
 //! See the book chapter "Differential testing" and
 //! `docs/compat/CONFORMANCE.md` for how to run it.
@@ -30,10 +32,11 @@ pub mod runner;
 pub mod scenarios;
 
 #[cfg(feature = "c-oracle")]
-pub use c_oracle::COracleEngine;
+pub use c_oracle::{COracleEngine, COracleShared};
 pub use engine::{
-    DbErr, Direction, Engine, Key, OpResult, Row, ScanSpec, SrchMode,
-    TableSchema, TrxLevel, Value,
+    ColAttr, ColSpec, ColType, DbErr, Direction, Engine, IndexDef, Key,
+    OpResult, Row, ScanSpec, SchemaSpec, SharedEngine, SrchMode, TableSchema,
+    TblFmt, TrxLevel, Value,
 };
 pub use innodb_engine::InnodbEngine;
 pub use model::{Bug, ModelEngine};

@@ -377,9 +377,12 @@ they affect encoding, in `innodb::api`):
 
 **Scope limits of the model** (not compared yet): concurrency, locks and lock
 waits, MVCC across connections, non-binary collation cases (generator uses
-`[a-z]` only), CHAR padding, FLOAT/DOUBLE/DECIMAL/BLOB columns, implicit
-`GEN_CLUST_INDEX`, DDL other than create table. Extending the model and the
-generator is the way to bring each of these under differential test.
+`[a-z]` only), CHAR padding, numeric FLOAT/DOUBLE/DECIMAL semantics (they are
+carried as bytes), COMPRESSED tables, update/delete on implicit
+`GEN_CLUST_INDEX` tables (insert and scan are modelled), transactional DDL.
+Extending the model and the generator is the way to bring each of these under
+differential test. The full list of what the original programs use and the
+harness does not cover is in §8.
 
 ---
 
@@ -459,4 +462,74 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 `inventory_is_consistent` (not ignored, fast) checks that all 24 programs built against both
 libraries (except the two barrier programs on macOS) and that `EXPECTED_FAIL` names only known
 programs.
+
+---
+
+## 8. Rust scenario ports of the original programs, and coverage gaps
+
+`harness/tests/conformance/` (one module per program, behavioural re-implementations; no C copied)
+runs the logic of each program on the `Engine` / `SharedEngine` traits, so the same flow runs on
+the reference model, on the original C library and on `innodb::api`:
+
+```sh
+cargo test -p harness --test conformance                        # model (+ ib_tablename on ours)
+cargo test -p harness --features c-oracle --test conformance    # + the C library
+cargo test -p harness --test conformance on_innodb -- --ignored # ours (fails until integration)
+```
+
+The runs on `innodb::api` are `#[ignore]`d ("until integration") except `ib_tablename`, which needs
+no startup; `innodb_engine_cannot_start_yet` fails as soon as our engine starts, as a reminder to
+un-ignore them. Where the original only prints or only asserts "no crash", the port checks more:
+contents against the committed changes (`ib_test2`, `ib_test5`), index order after an online index
+build (`ib_ddl`), the committed winner's rows after a deadlock (`ib_deadlock`), secondary indexes
+equal to the clustered index after the stress run (`ib_mt_stress`), `upd_run >= ins_run` after
+`ib_mt_drv`. Randomised ports are seeded (`INNODB_TEST_SEED`) and scaled down.
+
+| Program | Port | Model | C library | Ours |
+|---|---|---|---|---|
+| `ib_test1`, `ib_cursor` | `harness::scenarios` | pass | pass | ignored |
+| `ib_search` | partial-key `get` / `GE` scans instead of match modes | pass | pass | ignored |
+| `ib_update` | clustered-key update `c1 = c1 / 2` | pass | pass | ignored |
+| `ib_types` | all column types, NOT NULL → `DB_DATA_MISMATCH` | pass | pass | ignored |
+| `ib_test3` | 8/16/32/64-bit signed + unsigned round trip, implicit row id | pass | pass | ignored |
+| `ib_index` | prefix rules (`DB_SCHEMA_ERROR`), prefix uniqueness | pass | pass | ignored |
+| `ib_test2`, `ib_test5` | scaled (4 × 4 trx × 40 ops; 6 × 60 rows) | pass | pass | ignored |
+| `ib_drop`, `ib_dict` | databases, implicit-key tables, `ib_schema_tables_iterate` | pass | pass | ignored |
+| `ib_ddl` | online secondary index build incl. BLOB prefix | pass | pass | ignored |
+| `ib_tablename` | `ib_table_schema_create` name rules | pass | pass | **pass** |
+| `ib_zip` | compressed 4K table, two rounds | skip (no COMPRESSED) | pass | ignored |
+| `ib_compressed` | page sizes 0/1/2/4/8/16 vs others | n/a | pass | ignored |
+| `ib_perf1` | 1 worker on one connection; 3 concurrent workers | pass (1 worker) | pass | ignored |
+| `ib_deadlock` | 2 workers + barrier, opposite lock order | n/a (one connection) | pass | ignored |
+| `ib_mt_drv` | 4 DML + 1 DDL worker (truncate, drop, re-create) | n/a | pass | ignored |
+| `ib_mt_stress` | 6 workers on `blobt3` with 4 prefix secondary indexes | n/a | pass | ignored |
+| `ib_cfg` | `src/api/api0_tests.rs` on `innodb::api::Config` | n/a | native runner | pass |
+| `ib_shutdown`, `ib_logger`, `ib_status`, `ib_recover` | not ported (process lifecycle) | n/a | native runner | native runner |
+
+Concurrent ports run their workers as OS threads (`std::thread::scope`), one connection each,
+rather than as Tokio tasks: the `Engine` calls block (lock waits), and a C-library transaction
+handle is not `Send`, so each must stay on the thread that created it, as with the C programs'
+pthreads.
+
+**Engine trait additions** (additive; default implementations return `DB_UNSUPPORTED`, or use
+`innodb::api`'s schema builder): `define_table(SchemaSpec)` (the whole `ib_table_schema_*` /
+`ib_index_schema_*` sequence, so schema-building errors are compared), `check_table_schema`,
+`drop_table`, `truncate_table`, `create_index`, `create_database`, `drop_database`, `list_tables`,
+and the `SharedEngine` trait (several connections to one database). The oracle wrapper gained
+`Oracle::truncate_table`, `Trx::tables` and `Trx::release`.
+
+**Coverage gaps: what the original programs use that the harness does not compare** (each is
+still exercised end to end by the native runner, §7):
+
+| Area | Not covered by `Engine` / `ModelEngine` | Used by |
+|---|---|---|
+| Lifecycle | `ib_init`/`ib_startup`/`ib_shutdown` repeated in one process, shutdown modes, `ib_logger_set`, `ib_status_get_i64` counters, `ib_api_version`, `ib_strerror` text | `ib_shutdown`, `ib_logger`, `ib_status`, all (`OK()`) |
+| Configuration | `ib_cfg_*` (only on `innodb::api::Config`, not differential); `ib_cfg_set` after startup (`file_per_table`) | `ib_cfg`, `ib_compressed`, all (`test_configure`) |
+| Recovery | crash without shutdown + restart (no `Engine::restart`; the C library cannot restart in-process) | `ib_recover` |
+| Cursor | `ib_cursor_set_match_mode` and `ib_cursor_moveto`'s result value; explicit `ib_cursor_lock` / `ib_table_lock` (IX, IS, X); `ib_cursor_attach_trx`, `ib_cursor_reset`, cursor reuse across transactions; `ib_cursor_open_*_using_id`; `ib_cursor_prev` only through backward scans | `ib_search`, `ib_cursor`, `ib_deadlock`, `ib_mt_*` |
+| Transactions | `ib_trx_state` (hidden inside `rollback`, which releases a trx InnoDB already rolled back); isolation levels other than REPEATABLE READ (the model treats all alike; `ib_dict` uses SERIALIZABLE) | `ib_deadlock`, `ib_mt_stress`, `ib_dict` |
+| Tuples / columns | `ib_col_get_meta` (type, attr, length), `ib_tuple_get_n_cols`, `ib_tuple_copy`, `ib_tuple_clear`, `ib_col_copy_value`; typed `ib_tuple_read/write_*` errors on the wrong type or width; numeric FLOAT/DOUBLE (carried as bytes) | `ib_test1`, `ib_test3`, `ib_types`, `print_tuple` |
+| Dictionary | `ib_table_schema_visit` with column/index visitors (only table names are listed); `SYS_*` tables; `DB_SCHEMA_NOT_LOCKED` without the schema lock; `ib_table_get_id` / `ib_index_get_id`; explicit `ib_schema_lock_shared` / `ib_schema_unlock` | `ib_dict` |
+| Files | `.ibd` files and database directories removed by drops (only the dictionary effect is checked) | `ib_drop`, `ib_test2`, `ib_test5` |
+| Model only | concurrency and locks; COMPRESSED; collations (bytes only); update/delete on implicit-key tables; DDL is not transactional; schema validation comes from `innodb::api`'s builder, not an independent model; database existence | `ib_deadlock`, `ib_mt_*`, `ib_compressed`, `ib_zip` |
 

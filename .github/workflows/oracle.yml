@@ -44,6 +44,10 @@ jobs:
     # the C library, on random schemas and operation sequences, plus the
     # scenarios ported from the 1.0.6 test programs. This validates the
     # model that the Rust engine is compared with.
+    # The original programs' logic ported to harness scenarios, on the model
+    # and on the C library (including the multithreaded ports).
+    - name: Conformance ports (model and C oracle)
+      run: cargo test -p harness --features c-oracle --test conformance
     - name: Differential test (model vs C oracle)
       env:
         PROPTEST_CASES: "512"
