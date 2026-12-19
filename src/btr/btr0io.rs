@@ -71,6 +71,28 @@ pub trait BtrIo: FspIo {
     /// The lock system whose record locks follow the records the tree
     /// moves, if any.
     fn lock_sys(&self) -> Option<LockSys>;
+
+    /// `ibuf_set_free_bits` (`ibuf/ibuf0ibuf.c`): sets the ibuf bitmap
+    /// free bits of the leaf `page` (latched by this mini-transaction) to
+    /// `val` in a separate mini-transaction, committed before this one.
+    /// The default writes the bitmap page in this mini-transaction (the
+    /// in-memory spaces have no separate mini-transactions).
+    fn ibuf_set_free_bits_separately(
+        &mut self,
+        page: PageId,
+        val: u8,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        async move {
+            crate::ibuf::ibuf0bitmap::ibuf_bitmap_set_bits(
+                self,
+                page,
+                crate::ibuf::ibuf0types::IBUF_BITMAP_FREE,
+                val,
+            )
+            .await
+            .map(|_| ())
+        }
+    }
 }
 
 /// An in-memory [`BtrIo`]: [`MemSpaces`] plus a latch memo and modify
@@ -317,5 +339,47 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn lock_sys(&self) -> Option<LockSys> {
         self.env().and_then(|e| e.lock_sys.clone())
+    }
+
+    /// A nested mini-transaction writes the bitmap page and commits
+    /// first, unless this one already latches the bitmap page: then it
+    /// is written here if X-latched (the bits change atomically with the
+    /// page), and left alone if S-latched (a nested X latch would wait
+    /// for this mini-transaction).
+    async fn ibuf_set_free_bits_separately(
+        &mut self,
+        page: PageId,
+        val: u8,
+    ) -> Result<(), DbErr> {
+        use crate::{
+            buf::pool::LatchMode,
+            ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE},
+        };
+        let bm = ibuf0bitmap::ibuf_bitmap_page_id(page);
+        match self.latch_of(bm) {
+            Some(LatchMode::Exclusive) => {
+                ibuf0bitmap::ibuf_bitmap_set_bits(
+                    self,
+                    page,
+                    IBUF_BITMAP_FREE,
+                    val,
+                )
+                .await?;
+                Ok(())
+            }
+            Some(LatchMode::Shared) => Ok(()),
+            None => {
+                let mut m = self.nested();
+                ibuf0bitmap::ibuf_bitmap_set_bits(
+                    &mut m,
+                    page,
+                    IBUF_BITMAP_FREE,
+                    val,
+                )
+                .await?;
+                m.commit().await?;
+                Ok(())
+            }
+        }
     }
 }

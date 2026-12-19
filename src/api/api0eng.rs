@@ -334,6 +334,7 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         flush_log_at_trx_commit: int(c, "flush_log_at_trx_commit")?,
         file_per_table: boolean(c, "file_per_table")?,
         rollback_on_timeout: boolean(c, "rollback_on_timeout")?,
+        max_purge_lag: int(c, "max_purge_lag")?,
     })
 }
 
@@ -447,6 +448,9 @@ impl Engine {
                     boolean(&c, "rollback_on_timeout")?,
                     Ordering::Relaxed,
                 ),
+                "max_purge_lag" => {
+                    srv.trx_sys.set_max_purge_lag(int(&c, "max_purge_lag")?)
+                }
                 _ => {}
             }
         }

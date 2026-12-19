@@ -447,6 +447,10 @@ async fn startup_and_shutdown() {
         e.srv().unwrap().lock_sys.lock_wait_timeout(),
         Some(std::time::Duration::from_secs(3))
     );
+    // max_purge_lag reaches the purge (srv_max_purge_lag).
+    assert_eq!(e.srv().unwrap().trx_sys.max_purge_lag(), 0);
+    e.cfg_set("max_purge_lag", CfgValue::Ulong(1000)).unwrap();
+    assert_eq!(e.srv().unwrap().trx_sys.max_purge_lag(), 1000);
     for name in STATUS_VARIABLES {
         e.status_get_i64(name).unwrap();
     }

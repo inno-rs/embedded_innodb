@@ -43,6 +43,10 @@ use crate::{
         },
         fsp0types::{Direction, FSEG_HDR_OFFSET, FSEG_HDR_SPACE},
     },
+    ibuf::ibuf0bitmap::{
+        ibuf_reset_free_bits, ibuf_update_free_bits_for_two_pages_low,
+        ibuf_update_free_bits_if_full,
+    },
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -460,7 +464,10 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     }
     io.modify_clock_inc(page);
     if type_ & DICT_CLUSTERED == 0 {
-        // TODO(ibuf): ibuf_reset_free_bits.
+        // Reset in a separate mini-transaction, so that several trees
+        // can be created in one: a bitmap latch would prevent it because
+        // of the latching order.
+        ibuf_reset_free_bits(io, page).await?;
     }
     Ok(Some(page_no))
 }
@@ -704,7 +711,10 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
         })?
         .ok_or(DbErr::Corruption)?;
     }
-    // TODO(ibuf): ibuf_reset_free_bits(new).await for secondary indexes.
+    // Play safe and reset the free bits of the new page.
+    if !index.is_clust() {
+        ibuf_reset_free_bits(io, new).await?;
+    }
     let np = frame(io, new).await?;
     cursor.page = new;
     cursor.rec = page_cur_search(np, index, tuple, PAGE_CUR_LE)?;
@@ -1143,6 +1153,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         if let Some(rec) = frame_mut(io, insert_page).await?.redo(|p, r| {
             page_cur_tuple_insert_logged(p, cur, index, tuple, n_ext, r)
         })? {
+            split_update_free_bits(io, index, level, left, right).await?;
             debug_split_validate(io, left, right, index).await;
             return Ok(rec);
         }
@@ -1162,12 +1173,16 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                     )
                 })?
             {
+                split_update_free_bits(io, index, level, left, right).await?;
                 debug_split_validate(io, left, right, index).await;
                 return Ok(rec);
             }
         }
-        // Split the half again.
-        // TODO(ibuf): ibuf_reset_free_bits(new).await for secondary indexes.
+        // Split the half again; play safe and reset the free bits of the
+        // new page.
+        if !index.is_clust() {
+            ibuf_reset_free_bits(io, new).await?;
+        }
         n_iterations += 1;
         debug_assert!(n_iterations < 2);
         debug_assert!(!insert_will_fit);
@@ -1175,6 +1190,22 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             return Err(DbErr::Corruption);
         }
     }
+}
+
+/// The end of `btr_page_split_and_insert`: the insert fit, so the free
+/// bits of both halves of a secondary leaf are set in this
+/// mini-transaction.
+async fn split_update_free_bits<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+    left: PageId,
+    right: PageId,
+) -> Result<(), DbErr> {
+    if !index.is_clust() && level == 0 {
+        ibuf_update_free_bits_for_two_pages_low(io, left, right).await?;
+    }
+    Ok(())
 }
 
 async fn debug_split_validate<IO: BtrIo + ?Sized>(
@@ -1373,7 +1404,10 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
         });
     }
     btr_page_free(io, index, page).await?;
-    // TODO(ibuf): ibuf_reset_free_bits(father).await for secondary indexes.
+    // Play safe and reset the free bits of the father.
+    if !index.is_clust() {
+        ibuf_reset_free_bits(io, father).await?;
+    }
     debug_assert!(page_validate(frame(io, father).await?, index).is_ok());
     Ok(())
 }
@@ -1498,8 +1532,13 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
             sys.update_merge_right(mref, succ_heap_no, pref);
         }
     }
-    // TODO(ibuf): ibuf_update_free_bits_if_full(merge) for secondary
-    // leaves.
+    // On uncompressed pages the free bits never increase here, so they
+    // can be written accurately in a separate mini-transaction (not in
+    // this one: btr_compress may recurse, and no B-tree page may be
+    // latched after a bitmap page).
+    if !index.is_clust() && page_is_leaf(frame(io, merge).await?) {
+        ibuf_update_free_bits_if_full(io, merge, UNIV_PAGE_SIZE, None).await?;
+    }
     debug_assert!(page_validate(frame(io, merge).await?, index).is_ok());
     btr_page_free(io, index, page).await?;
     Ok(true)
@@ -1540,7 +1579,8 @@ async fn btr_discard_only_page_on_level<IO: BtrIo + ?Sized>(
     }
     btr_page_empty(io, page, index, 0).await?;
     if !index.is_clust() {
-        // TODO(ibuf): ibuf_reset_free_bits(root).await.
+        // Play safe and reset the free bits of the root.
+        ibuf_reset_free_bits(io, page).await?;
         frame_mut(io, page).await?.redo(|p, r| {
             if page_is_leaf(p) {
                 page_set_max_trx_id_logged(p, max_trx_id, r);

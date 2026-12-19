@@ -330,4 +330,12 @@ impl BtrIo for EnvMtr<'_> {
     fn lock_sys(&self) -> Option<LockSys> {
         each_ref!(self, m => BtrIo::lock_sys(m))
     }
+
+    async fn ibuf_set_free_bits_separately(
+        &mut self,
+        page: PageId,
+        val: u8,
+    ) -> Result<(), DbErr> {
+        each!(self, m => BtrIo::ibuf_set_free_bits_separately(m, page, val).await)
+    }
 }
