@@ -37,14 +37,14 @@ use crate::{
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
 /// hook sees them.
-struct Recorder {
+pub(crate) struct Recorder {
     lsn: Arc<LsnSource>,
-    groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
+    pub(crate) groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
     free_checks: AtomicUsize,
 }
 
 impl Recorder {
-    fn new(env: &Env) -> Self {
+    pub(crate) fn new(env: &Env) -> Self {
         Self {
             lsn: env.wal.lsn.clone(),
             groups: Mutex::default(),

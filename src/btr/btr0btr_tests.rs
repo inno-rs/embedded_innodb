@@ -32,14 +32,16 @@ pub(crate) mod tests {
             rem0rec::{rec_get_nth_field, rec_get_offsets},
             rem0types::IndexDef,
         },
-        tests::test0utils::{kv_index, kv_key, kv_rec_key, kv_tuple},
+        tests::test0utils::{
+            kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+        },
     };
 
     pub(crate) const SPACE: u32 = 5;
     const NO_LOG: usize =
         BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
 
-    /// A tablespace with an empty tree of [`kv_index`].
+    /// A tablespace with an empty tree of [`kv_index_sys`].
     pub(crate) fn new_tree(comp: bool) -> (MemBtr, IndexDef) {
         new_tree_sized(comp, 64)
     }
@@ -62,7 +64,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         io.commit_now().unwrap();
-        let mut index = kv_index(comp);
+        let mut index = kv_index_sys(comp);
         index.space = SPACE;
         index.page = root;
         (io, index)
@@ -219,8 +221,9 @@ pub(crate) mod tests {
         let update = Upd {
             info_bits: 0,
             fields: vec![UpdField {
-                field_no: 1,
-                new_val: kv_tuple(index, key, val).fields[1].clone(),
+                field_no: kv_val_field(index),
+                new_val: kv_tuple(index, key, val).fields[kv_val_field(index)]
+                    .clone(),
                 orig_len: 0,
             }],
         };
@@ -280,7 +283,8 @@ pub(crate) mod tests {
                 let offsets =
                     rec_get_offsets(&p, r, index, usize::MAX).unwrap();
                 let v =
-                    rec_get_nth_field(&p, r, &offsets, 1).map(<[u8]>::to_vec);
+                    rec_get_nth_field(&p, r, &offsets, kv_val_field(index))
+                        .map(<[u8]>::to_vec);
                 out.push((kv_rec_key(&p, index, r), v));
             }
             let next = btr_page_get_next(&p);
@@ -431,7 +435,7 @@ pub(crate) mod tests {
         // every split happens at the insert point and leaves the left
         // page full but for the 1/16 reserve of clustered indexes.
         let full = counts[1..counts.len() - 1].iter().min().copied().unwrap();
-        assert!(full >= 130, "{counts:?}");
+        assert!(full >= 115, "{counts:?}");
         assert!(counts[0] < full, "{counts:?}");
         // Pages are allocated upwards for upward splits.
         assert!(leaves.windows(2).all(|w| w[0] < w[1]), "{leaves:?}");

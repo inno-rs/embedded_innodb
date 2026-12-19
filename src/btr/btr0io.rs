@@ -7,10 +7,10 @@
 //! an [`MtrEnv`](crate::mtr::mtr0mtr::MtrEnv)) and by [`MemBtr`], which
 //! keeps the pages in memory ([`MemSpaces`]) and records the latches of
 //! the current mini-transaction so tests can check that every
-//! modification is made under the latch 1.0.6 holds.
-//!
-//! INTERIM(P5b2): B-tree page modifications are not redo-logged yet; they
-//! go through [`MtrPage::into_raw`](crate::mtr::mtr0mtr::MtrPage::into_raw).
+//! modification is made under the latch 1.0.6 holds. [`MemBtr`] follows
+//! the rules of the buffer-pool mtr: a page or index latch held S cannot
+//! be upgraded to X in the same mini-transaction, and a page accessed
+//! without a latch is X-latched.
 
 use std::{collections::HashMap, future::Future};
 
@@ -114,12 +114,19 @@ impl FilePages for MemBtr {
     ) -> Result<(), DbErr> {
         // Make sure the page exists in the space.
         self.spaces.frame(page.space_id, page.page_no)?;
-        // INTERIM(P5b2): the descent takes S where 1.0.6 buffer-fixes
-        // (RW_NO_LATCH) and may then X-latch the same page; the memo only
-        // records it. The buffer-pool mtr refuses S -> X, so the descent
-        // must pick the final latch up front (stage 2).
-        self.memo.push(Memo::Page(page, latch));
-        Ok(())
+        match self.page_latch(page) {
+            Some(PageLatch::X) => Ok(()),
+            Some(PageLatch::S) if latch == PageLatch::S => Ok(()),
+            Some(PageLatch::S) => {
+                // Mtr::get_x refuses the upgrade (it would deadlock).
+                debug_assert!(false, "S -> X upgrade of {page} in one mtr");
+                Err(DbErr::Error)
+            }
+            None => {
+                self.memo.push(Memo::Page(page, latch));
+                Ok(())
+            }
+        }
     }
 
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
@@ -141,6 +148,11 @@ impl FilePages for MemBtr {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<&[u8], DbErr> {
+        let id = PageId { space_id: space, page_no };
+        if self.page_latch(id).is_none() {
+            // Like Mtr: an unlatched page is X-latched.
+            self.latch_page(id, PageLatch::X).await?;
+        }
         self.spaces.frame(space, page_no)
     }
 
@@ -149,6 +161,8 @@ impl FilePages for MemBtr {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
+        self.latch_page(PageId { space_id: space, page_no }, PageLatch::X)
+            .await?;
         self.spaces.page_mut(space, page_no).await
     }
 
@@ -172,6 +186,14 @@ impl FspIo for MemBtr {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
+        let id = PageId { space_id: space, page_no };
+        if self.page_latch(id) == Some(PageLatch::S) {
+            debug_assert!(false, "create of {id}, S-latched by this mtr");
+            return Err(DbErr::Error);
+        }
+        if self.page_latch(id).is_none() {
+            self.memo.push(Memo::Page(id, PageLatch::X));
+        }
         self.spaces.page_create(space, page_no).await
     }
 
@@ -211,6 +233,15 @@ impl BtrIo for MemBtr {
         root: PageId,
         exclusive: bool,
     ) -> Result<(), DbErr> {
+        match self.index_latch(root) {
+            Some(true) => return Ok(()),
+            Some(false) if !exclusive => return Ok(()),
+            Some(false) => {
+                debug_assert!(false, "index latch S -> X upgrade");
+                return Err(DbErr::Error);
+            }
+            None => {}
+        }
         self.memo.push(if exclusive {
             Memo::IndexX(root)
         } else {

@@ -45,7 +45,6 @@ use crate::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
         page0page::{
             page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
-            page_update_max_trx_id,
         },
     },
     rem::{
@@ -389,7 +388,9 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
-        page_update_max_trx_id(ready(frame_mut(io, cur.page))?, trx_id);
+        ready(frame_mut(io, cur.page))?.redo(|p, r| {
+            crate::page::page0page::page_update_max_trx_id_logged(p, trx_id, r)
+        });
     }
     Ok(true)
 }

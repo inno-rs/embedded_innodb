@@ -38,7 +38,7 @@ mod tests {
     fn blob_tree(comp: bool, format_zip: bool) -> (MemBtr, IndexDef) {
         // Room for the BLOB pages.
         let (io, mut index) = new_tree_sized(comp, 1024);
-        index.fields[1] = FieldDef::new(DATA_BLOB as u16, 0, 0, comp);
+        index.fields[3] = FieldDef::new(DATA_BLOB as u16, 0, 0, comp);
         index.format_zip = format_zip;
         (io, index)
     }
@@ -69,10 +69,10 @@ mod tests {
             for r in page_get_user_recs(&p).unwrap() {
                 let offsets =
                     rec_get_offsets(&p, r, index, usize::MAX).unwrap();
-                let (_, len) = offsets.nth(1);
+                let (_, len) = offsets.nth(3);
                 let v = len.map(|_| {
                     ready(btr_rec_copy_externally_stored_field(
-                        io, index, page, r, &offsets, 1,
+                        io, index, page, r, &offsets, 3,
                     ))
                     .unwrap()
                 });
@@ -80,7 +80,7 @@ mod tests {
                     kv_rec_key(&p, index, r),
                     v,
                     len.unwrap_or(0),
-                    offsets.nth_extern(1),
+                    offsets.nth_extern(3),
                 ));
             }
             let next = btr_page_get_next(&p);
@@ -153,7 +153,7 @@ mod tests {
         let root = io.page_now(SPACE, index.page).unwrap().to_vec();
         let r = page_get_user_recs(&root).unwrap()[0];
         let offsets = rec_get_offsets(&root, r, &index, usize::MAX).unwrap();
-        let fref = btr_rec_field_ref_offset(r, &offsets, 1).unwrap();
+        let fref = btr_rec_field_ref_offset(r, &offsets, 3).unwrap();
         let be = |b: &[u8], o: usize| {
             u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
         };
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(n, 3);
         // Prefix reads stop early.
         let data = root[fref + BTR_EXTERN_FIELD_REF_SIZE
-            - offsets.nth(1).1.unwrap()
+            - offsets.nth(3).1.unwrap()
             ..fref + BTR_EXTERN_FIELD_REF_SIZE]
             .to_vec();
         let pre = ready(btr_copy_externally_stored_field_prefix(
@@ -261,7 +261,7 @@ mod tests {
             let r = page_get_user_recs(p).unwrap()[0];
             (r, rec_get_offsets(p, r, &index, usize::MAX).unwrap())
         };
-        let fref = btr_rec_field_ref_offset(r, &offsets, 1).unwrap();
+        let fref = btr_rec_field_ref_offset(r, &offsets, 3).unwrap();
         let used = |io: &mut MemBtr| {
             ready(crate::fsp::fsp0fsp::fseg_n_reserved_pages(
                 io,
@@ -278,7 +278,7 @@ mod tests {
         let before = used(&mut io);
         // Not the owner: nothing is freed.
         btr_cur_mark_extern_inherited_fields(
-            io.page_raw(SPACE, root.page_no).unwrap(),
+            &mut ready(io.page_mut(SPACE, root.page_no)).unwrap(),
             r,
             &offsets,
             None,
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(used(&mut io), before);
         // The owner again, but inherited: a rollback keeps it, purge frees.
         btr_cur_unmark_extern_fields(
-            io.page_raw(SPACE, root.page_no).unwrap(),
+            &mut ready(io.page_mut(SPACE, root.page_no)).unwrap(),
             r,
             &offsets,
         )
@@ -364,7 +364,9 @@ mod tests {
     /// the tuple.
     #[test]
     fn convert_big_rec() {
-        let (_, mut index) = blob_tree(true, false);
+        let mut index = crate::tests::test0utils::kv_index(true);
+        index.fields[1] = FieldDef::new(DATA_BLOB as u16, 0, 0, true);
+        index.format_zip = false;
         index.fields.push(FieldDef::new(DATA_BLOB as u16, 0, 0, true));
         index.fields.push(FieldDef::new(
             crate::data::data0types::DATA_FIXBINARY as u16,
@@ -425,7 +427,8 @@ mod tests {
     /// externally and restores their original local part.
     #[test]
     fn push_update_extern_fields() {
-        let (_, index) = blob_tree(true, false);
+        let mut index = crate::tests::test0utils::kv_index(true);
+        index.fields[1] = FieldDef::new(DATA_BLOB as u16, 0, 0, true);
         let mut t = kv_tuple(&index, 1, Some(&val(1, 900)));
         let mut new_val = t.fields[1].clone();
         new_val.ext = true;

@@ -9,8 +9,12 @@
 //! [`BtrIo::lock_sys`] at the points 1.0.6 calls the `lock_update_*` and
 //! `lock_move_*` hooks.
 //!
-//! INTERIM(P5b2): modifications are not redo-logged (they go through
-//! `frame_mut`, which exempts the page from the redo self-check).
+//! Every modification goes through the mini-transaction's logged page
+//! access ([`frame_mut`] returns an [`MtrPage`]) and writes the records
+//! 1.0.6 writes: `MLOG_(COMP_)PAGE_CREATE`, `REC_INSERT`,
+//! `LIST_END_COPY_CREATED`, `LIST_{END,START}_DELETE`,
+//! `PAGE_REORGANIZE`, `REC_MIN_MARK` and `MLOG_nBYTES` for the header
+//! fields and the FIL links.
 
 use std::fmt::Write as _;
 
@@ -43,9 +47,14 @@ use crate::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
     lock::lock0types::PageRef,
+    log::{log0apply::mlog_index_desc, log0recv::MlogBody},
+    mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::{
-        page0cur::{PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert},
+        page0cur::{
+            PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert_logged,
+        },
         page0page::*,
+        page0types::{PageRedo, PageWrite},
     },
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
@@ -90,21 +99,18 @@ pub(crate) async fn frame<IO: BtrIo + ?Sized>(
     io.page(page.space_id, page.page_no).await
 }
 
-/// The frame of `page` for modification; the mini-transaction must hold
-/// an X-latch on it.
-///
-/// INTERIM(P5b2): the frame is written without redo (and exempt from the
-/// redo self-check) until the page/btr records are logged.
+/// Logged write access to `page`; the mini-transaction must hold an
+/// X-latch on it.
 pub(crate) async fn frame_mut<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
-) -> Result<&mut [u8], DbErr> {
+) -> Result<MtrPage<'_>, DbErr> {
     debug_assert_eq!(
         io.page_latch(page),
         Some(PageLatch::X),
         "{page} modified without an X-latch"
     );
-    Ok(io.page_mut(page.space_id, page.page_no).await?.into_raw())
+    io.page_mut(page.space_id, page.page_no).await
 }
 
 /// `btr_block_get`: latches `page` and returns nothing; use [`frame`].
@@ -141,14 +147,14 @@ pub fn btr_page_get_next(p: &[u8]) -> PageNo {
     )
 }
 
-/// `btr_page_set_prev`.
-pub fn btr_page_set_prev(p: &mut [u8], prev: PageNo) {
-    p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].copy_from_slice(&prev.to_be_bytes());
+/// `btr_page_set_prev` (`MLOG_4BYTES`).
+pub fn btr_page_set_prev(p: &mut impl PageWrite, prev: PageNo) {
+    p.write_u32(FIL_PAGE_PREV, prev);
 }
 
-/// `btr_page_set_next`.
-pub fn btr_page_set_next(p: &mut [u8], next: PageNo) {
-    p[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].copy_from_slice(&next.to_be_bytes());
+/// `btr_page_set_next` (`MLOG_4BYTES`).
+pub fn btr_page_set_next(p: &mut impl PageWrite, next: PageNo) {
+    p.write_u32(FIL_PAGE_NEXT, next);
 }
 
 fn seg_leaf(root: PageNo) -> FsegHeaderRef {
@@ -220,17 +226,16 @@ pub fn btr_node_ptr_get_child_page_no(
     Ok(page_no)
 }
 
-/// `btr_node_ptr_set_child_page_no`.
+/// `btr_node_ptr_set_child_page_no` (`MLOG_4BYTES`).
 pub fn btr_node_ptr_set_child_page_no(
-    b: &mut [u8],
+    b: &mut impl PageWrite,
     rec: usize,
     offsets: &RecOffsets,
     page_no: PageNo,
 ) {
     let (start, len) = offsets.nth(offsets.n_fields() - 1);
     debug_assert_eq!(len, Some(4));
-    b[rec + start..rec + start + 4]
-        .copy_from_slice(&node_ptr_encode_page_no(page_no));
+    b.write_bytes(rec + start, &node_ptr_encode_page_no(page_no));
 }
 
 /// `dict_index_build_node_ptr`: the node pointer to the page whose first
@@ -342,10 +347,12 @@ pub async fn btr_page_create<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     level: usize,
 ) -> Result<(), DbErr> {
-    let p = frame_mut(io, page).await?;
-    page_create(p, index.comp)?;
-    page_set_level(p, level);
-    page_set_index_id(p, index.id);
+    frame_mut(io, page).await?.redo(|p, r| {
+        page_create_logged(p, index.comp, r)?;
+        page_set_level_logged(p, level, r);
+        page_set_index_id_logged(p, index.id, r);
+        Ok::<_, DbErr>(())
+    })?;
     io.modify_clock_inc(page);
     Ok(())
 }
@@ -440,12 +447,17 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     }
     let page = PageId { space_id: space, page_no };
     io.latch_page(page, PageLatch::X).await?;
-    let p = frame_mut(io, page).await?;
-    page_create(p, comp)?;
-    page_set_level(p, 0);
-    page_set_index_id(p, index_id);
-    btr_page_set_next(p, FILL_NULL);
-    btr_page_set_prev(p, FILL_NULL);
+    {
+        let mut p = frame_mut(io, page).await?;
+        p.redo(|p, r| {
+            page_create_logged(p, comp, r)?;
+            page_set_level_logged(p, 0, r);
+            page_set_index_id_logged(p, index_id, r);
+            Ok::<_, DbErr>(())
+        })?;
+        btr_page_set_next(&mut p, FILL_NULL);
+        btr_page_set_prev(&mut p, FILL_NULL);
+    }
     io.modify_clock_inc(page);
     if type_ & DICT_CLUSTERED == 0 {
         // TODO(ibuf): ibuf_reset_free_bits.
@@ -545,21 +557,35 @@ pub async fn btr_page_reorganize_low<IO: BtrIo + ?Sized>(
     let temp = frame(io, page).await?.to_vec();
     let data_size1 = page_get_data_size(&temp);
     let max_ins_size1 = page_get_max_insert_size_after_reorganize(&temp, 1);
-    let p = frame_mut(io, page).await?;
-    page_create(p, index.comp)?;
-    // 1.0.6 calls page_create, which leaves the level in place.
-    page_copy_rec_list_end_no_locks(
-        p,
-        &temp,
-        page_get_infimum_rec(&temp),
-        index,
-    )?;
-    if index.is_sec_or_ibuf() && page_is_leaf(p) {
-        page_set_max_trx_id(p, page_get_max_trx_id(&temp));
-    }
-    let data_size2 = page_get_data_size(p);
-    let max_ins_size2 = page_get_max_insert_size_after_reorganize(p, 1);
-    let new_heap_nos = page_heap_nos(p)?;
+    // One MLOG_(COMP_)PAGE_REORGANIZE; the rebuild itself runs with
+    // MTR_LOG_NONE in 1.0.6 (recovery redoes it with the same code).
+    let (data_size2, max_ins_size2, new_heap_nos) =
+        frame_mut(io, page).await?.redo(|p, r| {
+            r.log(
+                if index.comp {
+                    MlogType::MLogCompPageReorganize
+                } else {
+                    MlogType::MLogPageReorganize
+                },
+                MlogBody::PageReorganize { index: mlog_index_desc(index) },
+            );
+            // 1.0.6 calls page_create, which leaves the level in place.
+            page_create(p, index.comp)?;
+            page_copy_rec_list_end_no_locks(
+                p,
+                &temp,
+                page_get_infimum_rec(&temp),
+                index,
+            )?;
+            if index.is_sec_or_ibuf() && page_is_leaf(p) {
+                page_set_max_trx_id(p, page_get_max_trx_id(&temp));
+            }
+            Ok::<_, DbErr>((
+                page_get_data_size(p),
+                page_get_max_insert_size_after_reorganize(p, 1),
+                page_heap_nos(p)?,
+            ))
+        })?;
     io.modify_clock_inc(page);
     if !recovery && let Some(sys) = io.lock_sys() {
         let old = page_heap_nos(&temp)?;
@@ -597,9 +623,11 @@ pub async fn btr_page_empty<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     level: usize,
 ) -> Result<(), DbErr> {
-    let p = frame_mut(io, page).await?;
-    page_create(p, index.comp)?;
-    page_set_level(p, level);
+    frame_mut(io, page).await?.redo(|p, r| {
+        page_create_logged(p, index.comp, r)?;
+        page_set_level_logged(p, level, r);
+        Ok::<_, DbErr>(())
+    })?;
     io.modify_clock_inc(page);
     Ok(())
 }
@@ -637,15 +665,18 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
         .ok_or(DbErr::OutOfFileSpace)?;
     btr_page_create(io, new, index, level).await?;
     let moved = {
-        let np = frame_mut(io, new).await?;
-        btr_page_set_next(np, FILL_NULL);
-        btr_page_set_prev(np, FILL_NULL);
-        page_copy_rec_list_end(
-            np,
-            &root_copy,
-            page_get_infimum_rec(&root_copy),
-            index,
-        )?
+        let mut np = frame_mut(io, new).await?;
+        btr_page_set_next(&mut np, FILL_NULL);
+        btr_page_set_prev(&mut np, FILL_NULL);
+        np.redo(|p, r| {
+            page_copy_rec_list_end_logged(
+                p,
+                &root_copy,
+                page_get_infimum_rec(&root_copy),
+                index,
+                r,
+            )
+        })?
         .1
     };
     if let Some(sys) = io.lock_sys() {
@@ -663,12 +694,16 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
         t
     };
     btr_page_empty(io, root, index, level + 1).await?;
-    let rp = frame_mut(io, root).await?;
-    btr_page_set_next(rp, FILL_NULL);
-    btr_page_set_prev(rp, FILL_NULL);
-    let inf = page_get_infimum_rec(rp);
-    page_cur_tuple_insert(rp, inf, index, &node_ptr, 0)?
+    {
+        let mut rp = frame_mut(io, root).await?;
+        btr_page_set_next(&mut rp, FILL_NULL);
+        btr_page_set_prev(&mut rp, FILL_NULL);
+        rp.redo(|p, r| {
+            let inf = page_get_infimum_rec(p);
+            page_cur_tuple_insert_logged(p, inf, index, &node_ptr, 0, r)
+        })?
         .ok_or(DbErr::Corruption)?;
+    }
     // TODO(ibuf): ibuf_reset_free_bits(new).await for secondary indexes.
     let np = frame(io, new).await?;
     cursor.page = new;
@@ -874,8 +909,13 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
         // pointer to it.
         let (cur, offsets) =
             btr_page_get_father_block(io, index, page).await?;
-        let fp = frame_mut(io, cur.page).await?;
-        btr_node_ptr_set_child_page_no(fp, cur.rec, &offsets, new.page_no);
+        let mut fp = frame_mut(io, cur.page).await?;
+        btr_node_ptr_set_child_page_no(
+            &mut fp,
+            cur.rec,
+            &offsets,
+            new.page_no,
+        );
         (new, page)
     } else {
         (page, new)
@@ -900,23 +940,23 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
     if prev != FILL_NULL {
         let pp = PageId { space_id: space, page_no: prev };
         io.latch_page(pp, PageLatch::X).await?;
-        let f = frame_mut(io, pp).await?;
-        debug_assert_eq!(btr_page_get_next(f), page.page_no);
-        btr_page_set_next(f, lower.page_no);
+        let mut f = frame_mut(io, pp).await?;
+        debug_assert_eq!(btr_page_get_next(f.bytes()), page.page_no);
+        btr_page_set_next(&mut f, lower.page_no);
     }
     if next != FILL_NULL {
         let np = PageId { space_id: space, page_no: next };
         io.latch_page(np, PageLatch::X).await?;
-        let f = frame_mut(io, np).await?;
-        debug_assert_eq!(btr_page_get_prev(f), page.page_no);
-        btr_page_set_prev(f, upper.page_no);
+        let mut f = frame_mut(io, np).await?;
+        debug_assert_eq!(btr_page_get_prev(f.bytes()), page.page_no);
+        btr_page_set_prev(&mut f, upper.page_no);
     }
-    let lp = frame_mut(io, lower).await?;
-    btr_page_set_prev(lp, prev);
-    btr_page_set_next(lp, upper.page_no);
-    let up = frame_mut(io, upper).await?;
-    btr_page_set_prev(up, lower.page_no);
-    btr_page_set_next(up, next);
+    let mut lp = frame_mut(io, lower).await?;
+    btr_page_set_prev(&mut lp, prev);
+    btr_page_set_next(&mut lp, upper.page_no);
+    let mut up = frame_mut(io, upper).await?;
+    btr_page_set_prev(&mut up, lower.page_no);
+    btr_page_set_next(&mut up, next);
     Ok(())
 }
 
@@ -1029,14 +1069,14 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         // 5. Move the records.
         let (left, right);
         if direction == Direction::FspDown {
-            let mut src = frame(io, page).await?.to_vec();
-            let moved = page_move_rec_list_start(
-                frame_mut(io, new).await?,
-                &mut src,
-                move_limit,
-                index,
-            )?;
-            frame_mut(io, page).await?.copy_from_slice(&src);
+            // page_move_rec_list_start.
+            let src = frame(io, page).await?.to_vec();
+            let (_, moved) = frame_mut(io, new).await?.redo(|p, r| {
+                page_copy_rec_list_start_logged(p, &src, move_limit, index, r)
+            })?;
+            frame_mut(io, page).await?.redo(|p, r| {
+                page_delete_rec_list_start_logged(p, move_limit, index, r)
+            })?;
             io.modify_clock_inc(page);
             left = new;
             right = page;
@@ -1052,14 +1092,28 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 );
             }
         } else {
-            let mut src = frame(io, page).await?.to_vec();
-            let moved = page_move_rec_list_end(
-                frame_mut(io, new).await?,
-                &mut src,
-                move_limit,
-                index,
-            )?;
-            frame_mut(io, page).await?.copy_from_slice(&src);
+            // page_move_rec_list_end.
+            let src = frame(io, page).await?.to_vec();
+            let (old_size, old_n) = {
+                let n = frame(io, new).await?;
+                (page_get_data_size(n), page_get_n_recs(n))
+            };
+            let (_, moved) = frame_mut(io, new).await?.redo(|p, r| {
+                page_copy_rec_list_end_logged(p, &src, move_limit, index, r)
+            })?;
+            let (new_size, new_n) = {
+                let n = frame(io, new).await?;
+                (page_get_data_size(n), page_get_n_recs(n))
+            };
+            frame_mut(io, page).await?.redo(|p, r| {
+                page_delete_rec_list_end_logged(
+                    p,
+                    move_limit,
+                    index,
+                    Some((new_n - old_n, new_size - old_size)),
+                    r,
+                )
+            })?;
             io.modify_clock_inc(page);
             left = page;
             right = new;
@@ -1079,22 +1133,34 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         // 6./7. Insert on the half the tuple belongs to.
         let insert_page = if insert_left { left } else { right };
         cursor.page = insert_page;
-        {
-            let ip = frame_mut(io, insert_page).await?;
-            cursor.rec = page_cur_search(ip, index, tuple, PAGE_CUR_LE)?;
-            if let Some(rec) =
-                page_cur_tuple_insert(ip, cursor.rec, index, tuple, n_ext)?
-            {
-                debug_split_validate(io, left, right, index).await;
-                return Ok(rec);
-            }
+        cursor.rec = page_cur_search(
+            frame(io, insert_page).await?,
+            index,
+            tuple,
+            PAGE_CUR_LE,
+        )?;
+        let cur = cursor.rec;
+        if let Some(rec) = frame_mut(io, insert_page).await?.redo(|p, r| {
+            page_cur_tuple_insert_logged(p, cur, index, tuple, n_ext, r)
+        })? {
+            debug_split_validate(io, left, right, index).await;
+            return Ok(rec);
         }
         // 8. Reorganize and retry.
         if btr_page_reorganize(io, insert_page, index).await? {
-            let ip = frame_mut(io, insert_page).await?;
-            cursor.rec = page_cur_search(ip, index, tuple, PAGE_CUR_LE)?;
+            cursor.rec = page_cur_search(
+                frame(io, insert_page).await?,
+                index,
+                tuple,
+                PAGE_CUR_LE,
+            )?;
+            let cur = cursor.rec;
             if let Some(rec) =
-                page_cur_tuple_insert(ip, cursor.rec, index, tuple, n_ext)?
+                frame_mut(io, insert_page).await?.redo(|p, r| {
+                    page_cur_tuple_insert_logged(
+                        p, cur, index, tuple, n_ext, r,
+                    )
+                })?
             {
                 debug_split_validate(io, left, right, index).await;
                 return Ok(rec);
@@ -1140,26 +1206,35 @@ pub async fn btr_level_list_remove<IO: BtrIo + ?Sized>(
     if prev != FILL_NULL {
         let pp = PageId { space_id: page.space_id, page_no: prev };
         io.latch_page(pp, PageLatch::X).await?;
-        let f = frame_mut(io, pp).await?;
-        debug_assert_eq!(btr_page_get_next(f), page.page_no);
-        btr_page_set_next(f, next);
+        let mut f = frame_mut(io, pp).await?;
+        debug_assert_eq!(btr_page_get_next(f.bytes()), page.page_no);
+        btr_page_set_next(&mut f, next);
     }
     if next != FILL_NULL {
         let np = PageId { space_id: page.space_id, page_no: next };
         io.latch_page(np, PageLatch::X).await?;
-        let f = frame_mut(io, np).await?;
-        debug_assert_eq!(btr_page_get_prev(f), page.page_no);
-        btr_page_set_prev(f, prev);
+        let mut f = frame_mut(io, np).await?;
+        debug_assert_eq!(btr_page_get_prev(f.bytes()), page.page_no);
+        btr_page_set_prev(&mut f, prev);
     }
     Ok(())
 }
 
 /// `btr_set_min_rec_mark`: marks `rec` as the predefined minimum record
-/// (the first record of the leftmost page of a non-leaf level).
-pub fn btr_set_min_rec_mark(p: &mut [u8], rec: usize) {
+/// (the first record of the leftmost page of a non-leaf level) and logs
+/// `MLOG_(COMP_)REC_MIN_MARK`.
+pub fn btr_set_min_rec_mark(p: &mut [u8], rec: usize, r: &mut dyn PageRedo) {
     let comp = page_is_comp(p);
     let bits = rec_get_info_bits(p, rec, comp);
     rec_set_info_bits(p, rec, comp, bits | REC_INFO_MIN_REC_FLAG);
+    r.log(
+        if comp {
+            MlogType::MLogCompRecMinMark
+        } else {
+            MlogType::MLogRecMinMark
+        },
+        MlogBody::MinMark { offset: rec as u16 },
+    );
 }
 
 /// `btr_get_prev_user_rec`: the user record before `rec` on its leaf
@@ -1268,13 +1343,18 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
         ancestors.push(b);
     }
     btr_page_empty(io, father, index, page_level).await?;
-    let moved = page_copy_rec_list_end(
-        frame_mut(io, father).await?,
-        &src,
-        page_get_infimum_rec(&src),
-        index,
-    )?
-    .1;
+    let moved = frame_mut(io, father)
+        .await?
+        .redo(|p, r| {
+            page_copy_rec_list_end_logged(
+                p,
+                &src,
+                page_get_infimum_rec(&src),
+                index,
+                r,
+            )
+        })?
+        .1;
     if let Some(sys) = io.lock_sys() {
         let (fref, pref) =
             (page_ref(io, father).await?, page_ref(io, page).await?);
@@ -1286,10 +1366,11 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
     // the father; we give every ancestor its old level minus one, which
     // is what its own debug assertion expects.)
     for a in ancestors {
-        let p = frame_mut(io, a).await?;
-        let level = page_get_level(p);
-        debug_assert!(level >= page_level + 2);
-        page_set_level(p, level - 1);
+        frame_mut(io, a).await?.redo(|p, r| {
+            let level = page_get_level(p);
+            debug_assert!(level >= page_level + 2);
+            page_set_level_logged(p, level - 1, r);
+        });
     }
     btr_page_free(io, index, page).await?;
     // TODO(ibuf): ibuf_reset_free_bits(father).await for secondary indexes.
@@ -1357,12 +1438,16 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         }
     }
     if is_left {
-        let (orig_pred, moved) = page_copy_rec_list_start(
-            frame_mut(io, merge).await?,
-            &src,
-            page_get_supremum_rec(&src),
-            index,
-        )?;
+        let (orig_pred, moved) =
+            frame_mut(io, merge).await?.redo(|p, r| {
+                page_copy_rec_list_start_logged(
+                    p,
+                    &src,
+                    page_get_supremum_rec(&src),
+                    index,
+                    r,
+                )
+            })?;
         if let Some(sys) = io.lock_sys() {
             let (mref, pref) =
                 (page_ref(io, merge).await?, page_ref(io, page).await?);
@@ -1380,12 +1465,16 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
             sys.update_merge_left(mref, next_heap_no, pref);
         }
     } else {
-        let (orig_succ, moved) = page_copy_rec_list_end(
-            frame_mut(io, merge).await?,
-            &src,
-            page_get_infimum_rec(&src),
-            index,
-        )?;
+        let (orig_succ, moved) =
+            frame_mut(io, merge).await?.redo(|p, r| {
+                page_copy_rec_list_end_logged(
+                    p,
+                    &src,
+                    page_get_infimum_rec(&src),
+                    index,
+                    r,
+                )
+            })?;
         if let Some(sys) = io.lock_sys() {
             let (mref, pref) =
                 (page_ref(io, merge).await?, page_ref(io, page).await?);
@@ -1395,7 +1484,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         // The father's node pointer to the page now points to the merge
         // page; the merge page's own node pointer goes.
         btr_node_ptr_set_child_page_no(
-            frame_mut(io, father_cur.page).await?,
+            &mut frame_mut(io, father_cur.page).await?,
             father_cur.rec,
             &father_offsets,
             right_no,
@@ -1452,10 +1541,11 @@ async fn btr_discard_only_page_on_level<IO: BtrIo + ?Sized>(
     btr_page_empty(io, page, index, 0).await?;
     if !index.is_clust() {
         // TODO(ibuf): ibuf_reset_free_bits(root).await.
-        let p = frame_mut(io, page).await?;
-        if page_is_leaf(p) {
-            page_set_max_trx_id(p, max_trx_id);
-        }
+        frame_mut(io, page).await?.redo(|p, r| {
+            if page_is_leaf(p) {
+                page_set_max_trx_id_logged(p, max_trx_id, r);
+            }
+        });
     }
     Ok(())
 }
@@ -1491,9 +1581,11 @@ pub async fn btr_discard_page<IO: BtrIo + ?Sized>(
     if left_no == FILL_NULL && !leaf {
         // The right sibling's first node pointer becomes the leftmost of
         // the level.
-        let m = frame_mut(io, merge).await?;
-        let node_ptr = page_rec_get_next(m, page_get_infimum_rec(m))?;
-        btr_set_min_rec_mark(m, node_ptr);
+        frame_mut(io, merge).await?.redo(|m, r| {
+            let node_ptr = page_rec_get_next(m, page_get_infimum_rec(m))?;
+            btr_set_min_rec_mark(m, node_ptr, r);
+            Ok::<_, DbErr>(())
+        })?;
     }
     btr_node_ptr_delete(io, index, page).await?;
     btr_level_list_remove(io, page).await?;

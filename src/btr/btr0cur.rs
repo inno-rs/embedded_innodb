@@ -16,7 +16,8 @@ use crate::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
         row_upd_changes_field_size_or_external, row_upd_index_entry_sys_field,
         row_upd_index_replace_new_col_vals_index_pos, row_upd_rec_in_place,
-        row_upd_rec_sys_fields,
+        row_upd_rec_sys_fields, upd_log_vector, upd_sys_vals,
+        upd_sys_vals_dummy,
     },
     btr::{
         btr0btr::{
@@ -37,11 +38,14 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{fsp0fsp::fsp_reserve_free_extents, fsp0types::AllocType},
     innodb::innodb0types::{DbErr, PageId, TrxId},
+    log::{log0apply::mlog_index_desc, log0recv::MlogBody},
+    mtr::mtr0types::MlogType,
     page::{
         page0cur::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
-            page_cur_delete_rec, page_cur_move_to_prev, page_cur_search,
-            page_cur_search_with_match, page_cur_tuple_insert,
+            page_cur_delete_rec_logged, page_cur_move_to_prev,
+            page_cur_search, page_cur_search_with_match,
+            page_cur_tuple_insert_logged,
         },
         page0page::{
             PAGE_DIR_SLOT_SIZE, page_get_data_size,
@@ -50,7 +54,8 @@ use crate::{
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_get_supremum_rec, page_is_comp, page_is_leaf,
             page_rec_get_heap_no, page_rec_get_next, page_rec_get_prev,
-            page_rec_is_infimum, page_rec_needs_ext, page_update_max_trx_id,
+            page_rec_is_infimum, page_rec_needs_ext,
+            page_update_max_trx_id_logged,
         },
     },
     rem::{
@@ -266,8 +271,14 @@ impl BtrTrx for LockOnlyTrx {
     }
 }
 
-/// `btr_cur_latch_leaves`: latches the leaf `page_no` (and siblings) as
-/// `latch_mode` requires.
+/// `btr_cur_latch_leaves`: latches the leaf `page` (and siblings) as
+/// `latch_mode` requires, left to right. The index latch must be held
+/// (S or X), so the sibling links cannot change; 1.0.6 reads the left
+/// sibling's number from the buffer-fixed, unlatched page. Here a page
+/// that this mtr does not hold is S-latched for that read and released
+/// before the left sibling is latched (never wait for a left sibling while
+/// holding the page: a forward scan holds the left page and waits for
+/// this one).
 pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
@@ -280,7 +291,7 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
             io.latch_page(page, PageLatch::from_rw(latch_mode)).await?;
         }
         BTR_MODIFY_TREE => {
-            let left = btr_page_get_prev(frame(io, page).await?);
+            let left = left_sibling(io, page).await?;
             if left != FILL_NULL {
                 let lp = PageId { space_id: space, page_no: left };
                 io.latch_page(lp, PageLatch::X).await?;
@@ -289,6 +300,9 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
                 }
             }
             io.latch_page(page, PageLatch::X).await?;
+            if btr_page_get_prev(frame(io, page).await?) != left {
+                return Err(DbErr::Corruption);
+            }
             let right = btr_page_get_next(frame(io, page).await?);
             if right != FILL_NULL {
                 let rp = PageId { space_id: space, page_no: right };
@@ -304,7 +318,7 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
             } else {
                 PageLatch::X
             };
-            let left = btr_page_get_prev(frame(io, page).await?);
+            let left = left_sibling(io, page).await?;
             cursor.left_page = None;
             if left != FILL_NULL {
                 let lp = PageId { space_id: space, page_no: left };
@@ -315,11 +329,129 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
                 }
             }
             io.latch_page(page, latch).await?;
+            if btr_page_get_prev(frame(io, page).await?) != left {
+                return Err(DbErr::Corruption);
+            }
         }
         BTR_NO_LATCHES => {}
         _ => return Err(DbErr::Error),
     }
     Ok(())
+}
+
+/// The left sibling of the leaf `page`, read under the latch this mtr
+/// holds on it or under a short S latch.
+async fn left_sibling<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<crate::innodb::innodb0types::PageNo, DbErr> {
+    if io.page_latch(page).is_some() {
+        return Ok(btr_page_get_prev(frame(io, page).await?));
+    }
+    io.latch_page(page, PageLatch::S).await?;
+    let left = btr_page_get_prev(frame(io, page).await?);
+    io.release_page(page);
+    Ok(left)
+}
+
+/// The latches of a descent (design D7, Q1). 1.0.6 buffer-fixes the
+/// non-leaf pages without a latch (`RW_NO_LATCH`), relying on the index
+/// latch: only a tree modification, under the index X latch, changes
+/// them. There is no fix-only access here, so:
+///
+/// * under `BTR_MODIFY_TREE` / `BTR_CONT_MODIFY_TREE` (index X held) the
+///   non-leaf pages are X-latched and kept: the modification writes the
+///   father pages later, and no other mtr can be on them;
+/// * otherwise (index S held) they are S-latched with latch coupling: the
+///   father is released once the child is latched.
+///
+/// The leaf gets the mode's latch directly when the descent knows it is
+/// a leaf (`SEARCH_LEAF` S, `MODIFY_LEAF` X), else through
+/// [`btr_cur_latch_leaves`] (left to right), after giving back the latch
+/// the descent took on it if that is too weak or the left sibling must be
+/// latched first. A latch held before the descent is never given back.
+struct Descent {
+    modify_tree: bool,
+    latch_mode: usize,
+    /// The father, S-latched by this descent, to release once the child
+    /// is latched.
+    coupled: Option<PageId>,
+}
+
+impl Descent {
+    fn new(latch_mode: usize) -> Self {
+        Descent {
+            modify_tree: matches!(
+                latch_mode,
+                BTR_MODIFY_TREE | BTR_CONT_MODIFY_TREE
+            ),
+            latch_mode,
+            coupled: None,
+        }
+    }
+
+    /// Latches `page` at `height` (`None`: the root, level unknown).
+    /// Returns whether this descent took the latch.
+    async fn enter<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        page: PageId,
+        height: Option<usize>,
+    ) -> Result<bool, DbErr> {
+        let latch = match (height, self.latch_mode) {
+            (Some(0), BTR_SEARCH_LEAF) | (Some(0), BTR_NO_LATCHES) => {
+                PageLatch::S
+            }
+            (Some(0), BTR_MODIFY_LEAF) => PageLatch::X,
+            // The leaf of a mode that latches siblings: read it under S,
+            // then btr_cur_latch_leaves.
+            (Some(0), _) => PageLatch::S,
+            _ if self.modify_tree => PageLatch::X,
+            _ => PageLatch::S,
+        };
+        let taken = io.page_latch(page).is_none();
+        io.latch_page(page, latch).await?;
+        if let Some(f) = self.coupled.take() {
+            io.release_page(f);
+        }
+        Ok(taken)
+    }
+
+    /// After [`Descent::enter`] found `page` to be a non-leaf page on the
+    /// way down.
+    fn leave(&mut self, page: PageId, taken: bool) {
+        if taken && !self.modify_tree {
+            self.coupled = Some(page);
+        }
+    }
+
+    /// `page` is the leaf: latch it (and its siblings) for the mode.
+    async fn leaf<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        page: PageId,
+        taken: bool,
+        cursor: &mut BtrCur,
+    ) -> Result<(), DbErr> {
+        let need = match self.latch_mode {
+            BTR_NO_LATCHES => return Ok(()),
+            BTR_SEARCH_LEAF | BTR_SEARCH_PREV => PageLatch::S,
+            _ => PageLatch::X,
+        };
+        let siblings = matches!(
+            self.latch_mode,
+            BTR_MODIFY_TREE | BTR_SEARCH_PREV | BTR_MODIFY_PREV
+        );
+        if taken {
+            let weak = io.page_latch(page) < Some(need);
+            let left = siblings
+                && btr_page_get_prev(frame(io, page).await?) != FILL_NULL;
+            if weak || left {
+                io.release_page(page);
+            }
+        }
+        btr_cur_latch_leaves(io, page, self.latch_mode, cursor).await
+    }
 }
 
 /// `btr_cur_search_to_nth_level`: positions `cursor` on `level` of the
@@ -328,6 +460,7 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
 /// mapped so the descent ends in the right child: `GE` searches with `L`
 /// and `G` with `LE`. `latch_mode` is `BTR_SEARCH_LEAF`, ... possibly
 /// OR-ed with `BTR_INSERT` / `BTR_ESTIMATE` / `BTR_IGNORE_SEC_UNIQUE`.
+/// The latches are those of [`Descent`].
 pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -340,6 +473,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let latch_mode =
         latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
     debug_assert!(level == 0 || mode == PAGE_CUR_LE);
+    debug_assert!(level == 0 || latch_mode == BTR_CONT_MODIFY_TREE);
     cursor.up_match = MATCH_UNDEFINED;
     cursor.low_match = MATCH_UNDEFINED;
     cursor.flag = BtrCurFlag::Binary;
@@ -363,19 +497,10 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let mut m = MatchCache::default();
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
+    let mut d = Descent::new(latch_mode);
     loop {
         let page = PageId { space_id: index.space, page_no };
-        let leaf_latch =
-            matches!(height, Some(0)) && latch_mode <= BTR_MODIFY_LEAF;
-        io.latch_page(
-            page,
-            if leaf_latch {
-                PageLatch::from_rw(latch_mode)
-            } else {
-                PageLatch::S
-            },
-        )
-        .await?;
+        let taken = d.enter(io, page, height).await?;
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
             return Err(DbErr::Corruption);
@@ -392,12 +517,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             return Err(DbErr::Corruption);
         }
         if h == 0 {
-            if !leaf_latch {
-                btr_cur_latch_leaves(io, page, latch_mode, cursor).await?;
-            }
-            if latch_mode != BTR_MODIFY_TREE
-                && latch_mode != BTR_CONT_MODIFY_TREE
-            {
+            d.leaf(io, page, taken, cursor).await?;
+            if !d.modify_tree {
                 io.release_index(root);
             }
             page_mode = mode;
@@ -409,7 +530,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         cursor.rec = rec;
         if level == h {
             if level > 0 {
-                io.latch_page(page, PageLatch::X).await?;
+                // X under the index X latch already (Descent).
+                debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
             }
             break;
         }
@@ -419,6 +541,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         height = Some(h - 1);
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        d.leave(page, taken);
     }
     if level == 0 {
         cursor.low_match = m.low_fields;
@@ -430,7 +553,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_cur_open_at_index_side`: positions `cursor` before the first
-/// (`from_left`) or after the last record of the index.
+/// (`from_left`) or after the last record of the index, with the latches
+/// of [`Descent`].
 pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     io: &mut IO,
     from_left: bool,
@@ -448,9 +572,10 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     cursor.left_page = None;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
+    let mut d = Descent::new(latch_mode);
     loop {
         let page = PageId { space_id: index.space, page_no };
-        io.latch_page(page, PageLatch::S).await?;
+        let taken = d.enter(io, page, height).await?;
         let h = match height {
             Some(h) => h,
             None => {
@@ -460,10 +585,8 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
             }
         };
         if h == 0 {
-            btr_cur_latch_leaves(io, page, latch_mode, cursor).await?;
-            if latch_mode != BTR_MODIFY_TREE
-                && latch_mode != BTR_CONT_MODIFY_TREE
-            {
+            d.leaf(io, page, taken, cursor).await?;
+            if !d.modify_tree {
                 io.release_index(root);
             }
         }
@@ -485,6 +608,7 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
         height = Some(h - 1);
+        d.leave(page, taken);
     }
     Ok(())
 }
@@ -507,18 +631,34 @@ pub(crate) async fn btr_cur_insert_if_possible<IO: BtrIo + ?Sized>(
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
-    let p = frame_mut(io, cursor.page).await?;
-    if let Some(rec) =
-        page_cur_tuple_insert(p, cursor.rec, index, tuple, n_ext)?
-    {
+    if let Some(rec) = tuple_insert(io, cursor, index, tuple, n_ext).await? {
         return Ok(Some(rec));
     }
     if btr_page_reorganize(io, cursor.page, index).await? {
-        let p = frame_mut(io, cursor.page).await?;
-        cursor.rec = page_cur_search(p, index, tuple, PAGE_CUR_LE)?;
-        return page_cur_tuple_insert(p, cursor.rec, index, tuple, n_ext);
+        cursor.rec = page_cur_search(
+            frame(io, cursor.page).await?,
+            index,
+            tuple,
+            PAGE_CUR_LE,
+        )?;
+        return tuple_insert(io, cursor, index, tuple, n_ext).await;
     }
     Ok(None)
+}
+
+/// `page_cur_tuple_insert` after the cursor record, logged
+/// (`MLOG_(COMP_)REC_INSERT`).
+async fn tuple_insert<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+) -> Result<Option<usize>, DbErr> {
+    let cur = cursor.rec;
+    frame_mut(io, cursor.page).await?.redo(|p, r| {
+        page_cur_tuple_insert_logged(p, cur, index, tuple, n_ext, r)
+    })
 }
 
 /// `btr_cur_ins_lock_and_undo`: checks the locks and writes the undo
@@ -664,17 +804,19 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)
             .await?;
     let n_ext = *n_ext;
-    let p = frame_mut(io, cursor.page).await?;
-    let rec = match page_cur_tuple_insert(p, cursor.rec, index, entry, n_ext)?
-    {
+    let rec = match tuple_insert(io, cursor, index, entry, n_ext).await? {
         Some(rec) => rec,
         None => {
             if !btr_page_reorganize(io, cursor.page, index).await? {
                 return Err(DbErr::Corruption);
             }
-            let p = frame_mut(io, cursor.page).await?;
-            cursor.rec = page_cur_search(p, index, entry, PAGE_CUR_LE)?;
-            match page_cur_tuple_insert(p, cursor.rec, index, entry, n_ext)? {
+            cursor.rec = page_cur_search(
+                frame(io, cursor.page).await?,
+                index,
+                entry,
+                PAGE_CUR_LE,
+            )?;
+            match tuple_insert(io, cursor, index, entry, n_ext).await? {
                 Some(rec) => rec,
                 None => {
                     tracing::error!(
@@ -826,7 +968,9 @@ async fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
     thr.modify_check_and_lock(flags, index, pref, heap_no, trx_id)?;
     if !index.is_clust() {
         let id = thr.trx_id();
-        page_update_max_trx_id(frame_mut(io, cursor.page).await?, id);
+        frame_mut(io, cursor.page)
+            .await?
+            .redo(|p, r| page_update_max_trx_id_logged(p, id, r));
     }
     Ok(())
 }
@@ -855,17 +999,36 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
             t.undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)?;
     }
     let trx_id = thr.as_deref().map(|t| t.trx_id());
-    let p = frame_mut(io, cursor.page).await?;
-    rec_set_deleted_flag(p, cursor.rec, index.comp, val);
-    if flags & BTR_KEEP_SYS_FLAG == 0
-        && let Some(trx_id) = trx_id
-    {
-        let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        row_upd_rec_sys_fields(
-            p, cursor.rec, index, &offsets, trx_id, roll_ptr,
-        )?;
-    }
-    Ok(())
+    let rec = cursor.rec;
+    frame_mut(io, cursor.page).await?.redo(|p, r| {
+        rec_set_deleted_flag(p, rec, index.comp, val);
+        let mut log_flags = flags as u8;
+        if flags & BTR_KEEP_SYS_FLAG == 0
+            && let Some(trx_id) = trx_id
+        {
+            let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+            row_upd_rec_sys_fields(p, rec, index, &offsets, trx_id, roll_ptr)?;
+        } else {
+            // No system fields were written: recovery must not write any.
+            log_flags |= BTR_KEEP_SYS_FLAG as u8;
+        }
+        // btr_cur_del_mark_set_clust_rec_write_log.
+        r.log(
+            if index.comp {
+                MlogType::MLogCompRecClustDeleteMark
+            } else {
+                MlogType::MLogRecClustDeleteMark
+            },
+            MlogBody::ClustDeleteMark {
+                index: mlog_index_desc(index),
+                flags: log_flags,
+                val: val as u8,
+                sys: upd_sys_vals(index, trx_id.unwrap_or(TrxId(0)), roll_ptr),
+                offset: rec as u16,
+            },
+        );
+        Ok::<_, DbErr>(())
+    })
 }
 
 /// `btr_cur_del_mark_set_sec_rec`.
@@ -878,8 +1041,20 @@ pub async fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
     thr: &mut Option<&mut dyn BtrTrx>,
 ) -> Result<(), DbErr> {
     rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
-    let p = frame_mut(io, cursor.page).await?;
-    rec_set_deleted_flag(p, cursor.rec, index.comp, val);
+    let rec = cursor.rec;
+    frame_mut(io, cursor.page).await?.redo(|p, r| {
+        rec_set_deleted_flag(p, rec, index.comp, val);
+        // btr_cur_del_mark_set_sec_rec_write_log: always the old type,
+        // without an index description.
+        r.log(
+            MlogType::MLogRecSecDeleteMark,
+            MlogBody::SecDeleteMark {
+                index: None,
+                val: val as u8,
+                offset: rec as u16,
+            },
+        );
+    });
     Ok(())
 }
 
@@ -963,8 +1138,10 @@ async fn cursor_delete_rec<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     offsets: &RecOffsets,
 ) -> Result<(), DbErr> {
-    let p = frame_mut(io, cursor.page).await?;
-    cursor.rec = page_cur_delete_rec(p, cursor.rec, index, offsets)?;
+    let rec = cursor.rec;
+    cursor.rec = frame_mut(io, cursor.page)
+        .await?
+        .redo(|p, r| page_cur_delete_rec_logged(p, rec, index, offsets, r))?;
     io.modify_clock_inc(cursor.page);
     Ok(())
 }
@@ -1075,7 +1252,9 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         if prev == FILL_NULL {
             // The new leftmost node pointer of the level becomes the
             // minimum record.
-            btr_set_min_rec_mark(frame_mut(io, page).await?, next_rec);
+            frame_mut(io, page)
+                .await?
+                .redo(|p, r| btr_set_min_rec_mark(p, next_rec, r));
         } else {
             // The father's node pointer must equal the page's new first
             // node pointer.
@@ -1160,21 +1339,51 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     )
     .await?;
     let trx_id = thr.as_deref().map(|t| t.trx_id());
-    let p = frame_mut(io, cursor.page).await?;
-    let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-    if flags & BTR_KEEP_SYS_FLAG == 0
-        && index.is_clust()
-        && let Some(trx_id) = trx_id
+    let rec = cursor.rec;
+    let mut mp = frame_mut(io, cursor.page).await?;
+    let (offsets, was_delete_marked) = mp.redo(|p, r| {
+        let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+        let mut log_flags = flags as u8;
+        let sys = if flags & BTR_KEEP_SYS_FLAG == 0
+            && index.is_clust()
+            && let Some(trx_id) = trx_id
+        {
+            row_upd_rec_sys_fields(p, rec, index, &offsets, trx_id, roll_ptr)?;
+            upd_sys_vals(index, trx_id, roll_ptr)
+        } else {
+            // Nothing written: recovery must not write the system
+            // fields either (1.0.6 logs dummy values for secondary
+            // indexes).
+            log_flags |= BTR_KEEP_SYS_FLAG as u8;
+            if index.is_clust() {
+                upd_sys_vals(index, trx_id.unwrap_or(TrxId(0)), roll_ptr)
+            } else {
+                upd_sys_vals_dummy()
+            }
+        };
+        let was_delete_marked = rec_get_deleted_flag(p, rec, index.comp);
+        row_upd_rec_in_place(p, rec, index, &offsets, update)?;
+        // btr_cur_update_in_place_log.
+        r.log(
+            if index.comp {
+                MlogType::MLogCompRecUpdateInPlace
+            } else {
+                MlogType::MLogRecUpdateInPlace
+            },
+            MlogBody::UpdateInPlace {
+                index: mlog_index_desc(index),
+                flags: log_flags,
+                sys,
+                offset: rec as u16,
+                update: upd_log_vector(update),
+            },
+        );
+        Ok::<_, DbErr>((offsets, was_delete_marked))
+    })?;
+    if was_delete_marked && !rec_get_deleted_flag(mp.bytes(), rec, index.comp)
     {
-        row_upd_rec_sys_fields(
-            p, cursor.rec, index, &offsets, trx_id, roll_ptr,
-        )?;
-    }
-    let was_delete_marked = rec_get_deleted_flag(p, cursor.rec, index.comp);
-    row_upd_rec_in_place(p, cursor.rec, index, &offsets, update)?;
-    if was_delete_marked && !rec_get_deleted_flag(p, cursor.rec, index.comp) {
         // The record owns its externally stored fields again.
-        btr_cur_unmark_extern_fields(p, cursor.rec, &offsets)?;
+        btr_cur_unmark_extern_fields(&mut mp, rec, &offsets)?;
     }
     Ok(())
 }
@@ -1496,7 +1705,9 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     if index.is_sec_or_ibuf()
         && let Some(trx_id) = trx_id
     {
-        page_update_max_trx_id(frame_mut(io, cursor.page).await?, trx_id);
+        frame_mut(io, cursor.page)
+            .await?
+            .redo(|p, r| page_update_max_trx_id_logged(p, trx_id, r));
     }
     unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
     lock_restore_from_infimum(io, cursor.page, rec, page).await?;
@@ -1516,10 +1727,12 @@ async fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
     rec: usize,
     index: &IndexDef,
 ) -> Result<(), DbErr> {
-    let p = frame_mut(io, page).await?;
-    if !rec_get_deleted_flag(p, rec, index.comp) {
-        let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
-        btr_cur_unmark_extern_fields(p, rec, &offsets)?;
+    let mut p = frame_mut(io, page).await?;
+    if !rec_get_deleted_flag(p.bytes(), rec, index.comp) {
+        let offsets = rec_get_offsets(p.bytes(), rec, index, usize::MAX)?;
+        if offsets.any_extern() {
+            btr_cur_unmark_extern_fields(&mut p, rec, &offsets)?;
+        }
     }
     Ok(())
 }

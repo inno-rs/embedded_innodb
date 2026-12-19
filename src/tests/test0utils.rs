@@ -520,21 +520,78 @@ pub fn kv_index(comp: bool) -> IndexDef {
     )
 }
 
-/// A tuple for [`kv_index`].
+/// [`kv_index`] as a real clustered index: `key, DB_TRX_ID,
+/// DB_ROLL_PTR, value` (redo records of clustered index pages describe
+/// the system columns, so B-tree tests whose changes are logged use
+/// this).
+pub fn kv_index_sys(comp: bool) -> IndexDef {
+    use crate::data::data0types::{
+        DATA_NOT_NULL, DATA_ROLL_PTR, DATA_SYS, DATA_TRX_ID,
+    };
+    let mut index = kv_index(comp);
+    let val = index.fields.pop().expect("two fields");
+    index.fields.push(FieldDef::new(
+        DATA_SYS as u16,
+        (DATA_TRX_ID | DATA_NOT_NULL) as u32,
+        6,
+        comp,
+    ));
+    index.fields.push(FieldDef::new(
+        DATA_SYS as u16,
+        (DATA_ROLL_PTR | DATA_NOT_NULL) as u32,
+        7,
+        comp,
+    ));
+    index.fields.push(val);
+    index
+}
+
+/// Position of the value field of a [`kv_index`] or [`kv_index_sys`].
+pub fn kv_val_field(index: &IndexDef) -> usize {
+    if index
+        .fields
+        .get(1)
+        .is_some_and(|f| f.mtype as usize == crate::data::data0types::DATA_SYS)
+    {
+        3
+    } else {
+        1
+    }
+}
+
+/// A tuple for [`kv_index`] or [`kv_index_sys`] (system columns zero).
 pub fn kv_tuple(index: &IndexDef, key: u32, val: Option<&[u8]>) -> DTuple {
-    let mut t = DTuple::new(2);
+    let sys = index.fields.get(1).is_some_and(|f| {
+        f.mtype as usize == crate::data::data0types::DATA_SYS
+    });
+    let n = if sys { 4 } else { 2 };
+    let mut t = DTuple::new(n);
     t.fields[0] = DFieldBuilder::default()
         .data(key.to_be_bytes().to_vec())
         .len(4)
         .dtype(index.fields[0].dtype())
         .build()
         .expect("all fields set");
-    t.fields[1] = DFieldBuilder::default()
+    for i in 1..n - 1 {
+        let len = index.fields[i].col_len as usize;
+        t.fields[i] = DFieldBuilder::default()
+            .data(vec![0; len])
+            .len(len)
+            .dtype(index.fields[i].dtype())
+            .build()
+            .expect("all fields set");
+    }
+    t.fields[n - 1] = DFieldBuilder::default()
         .data(val.map(<[u8]>::to_vec).unwrap_or_default())
         .len(val.map_or(UNIV_SQL_NULL, <[u8]>::len))
-        .dtype(index.fields[1].dtype())
+        .dtype(index.fields[n - 1].dtype())
         .build()
         .expect("all fields set");
+    if sys {
+        // row_build_index_entry: an index entry compares on the fields
+        // that are unique in the tree (node pointers have only those).
+        t.n_fields_cmp = index.n_unique_in_tree().min(n);
+    }
     t
 }
 
