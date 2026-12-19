@@ -40,28 +40,8 @@ use innodb_capi_ctest::refprogs;
 /// Integration shrinks this list to empty; a listed program that matches
 /// makes its test fail, so that it is removed.
 const EXPECTED_FAIL: &[&str] = &[
-    // ib_startup returns DB_UNSUPPORTED (no storage stack yet).
-    "ib_compressed",
-    "ib_cursor",
-    "ib_ddl",
-    "ib_deadlock",
-    "ib_dict",
-    "ib_drop",
-    "ib_index",
-    "ib_logger",
-    "ib_mt_drv",
-    "ib_mt_stress",
-    "ib_perf1",
-    "ib_recover",
-    "ib_search",
-    "ib_status",
-    "ib_tablename",
-    "ib_test1",
-    "ib_test2",
-    "ib_test3",
-    "ib_test5",
-    "ib_types",
-    "ib_update",
+    // Compressed tables are DB_UNSUPPORTED by decision (page0zip is not
+    // ported); the program asserts on its first compressed table.
     "ib_zip",
 ];
 
@@ -298,8 +278,55 @@ fn is_engine_log(line: &str) -> bool {
         || iso
 }
 
+/// Lines of a long semaphore wait report (`sync_array_print_long_waits`)
+/// that do not start with `InnoDB:`. The C library prints them, and then
+/// an InnoDB Monitor block, when a latch wait exceeds 240 s, which
+/// happens to the concurrent programs on a loaded machine.
+fn is_wait_report(line: &str) -> bool {
+    [
+        "--Thread ",
+        "X-lock on RW-latch",
+        "S-lock on RW-latch",
+        "X-lock (wait_ex) on RW-latch",
+        "Mutex at ",
+        "a writer (thread id",
+        "number of readers ",
+        "Last time read locked",
+        "Last time write locked",
+        "Last time reserved in file",
+        "waiters flag ",
+    ]
+    .iter()
+    .any(|p| line.starts_with(p))
+}
+
+/// The program's own lines of `s`: engine log lines, long semaphore wait
+/// reports and InnoDB Monitor blocks (`INNODB MONITOR OUTPUT` up to
+/// `END OF INNODB MONITOR OUTPUT` and its closing rule) are dropped.
 fn program_lines(s: &str) -> impl Iterator<Item = &str> {
-    s.lines().filter(|l| !is_engine_log(l))
+    let mut lines = s.lines().peekable();
+    let mut out = Vec::new();
+    while let Some(l) = lines.next() {
+        if l.starts_with("=====")
+            && lines
+                .peek()
+                .is_some_and(|n| n.ends_with("INNODB MONITOR OUTPUT"))
+        {
+            for m in lines.by_ref() {
+                if m.starts_with("END OF INNODB MONITOR OUTPUT") {
+                    break;
+                }
+            }
+            if lines.peek().is_some_and(|n| n.starts_with("=====")) {
+                lines.next();
+            }
+            continue;
+        }
+        if !is_engine_log(l) && !is_wait_report(l) {
+            out.push(l);
+        }
+    }
+    out.into_iter()
 }
 
 fn mask_numbers(l: &str) -> String {
@@ -490,10 +517,20 @@ fn conformance(name: &str) {
     );
 
     // (b) Ours.
+    // The long-running programs skip the redo self-check of debug builds
+    // (it replays every mini-transaction's log on a copy of its pages).
+    let redo_verify = if matches!(
+        name,
+        "ib_test5" | "ib_mt_drv" | "ib_mt_stress" | "ib_perf1"
+    ) {
+        "0"
+    } else {
+        "1"
+    };
     let ours = run(
         &spec,
         Path::new(env!("CARGO_BIN_EXE_refprogs")),
-        &[("REFPROG", name)],
+        &[("REFPROG", name), ("INNODB_REDO_VERIFY", redo_verify)],
     );
     let ours_norm = normalize(spec.norm, &ours);
     keep(name, "ours", &ours, &ours_norm);
@@ -557,6 +594,18 @@ fn engine_log_filter() {
     assert!(is_engine_log("2026-12-18T10:00:00.000Z  INFO innodb: x"));
     assert!(!is_engine_log("ib_database_create(DBNAME): Unknown error"));
     assert!(!is_engine_log("test.conf: No such file or directory"));
+    let monitor = "ok\n--Thread 1 has waited at x.c line 1 for 303.00 seconds the semaphore:\n\
+                   X-lock on RW-latch at 0x1 created in file buf0buf.c line 726\n\
+                   number of readers 0, waiters flag 0, lock_word: 100000\n\
+                   =====================================\n\
+                   261219  6:29:57 INNODB MONITOR OUTPUT\n\
+                   =====================================\n\
+                   SEMAPHORES\n\
+                   ----------------------------\n\
+                   END OF INNODB MONITOR OUTPUT\n\
+                   ============================\n\
+                   done";
+    assert_eq!(program_lines(monitor).collect::<Vec<_>>(), ["ok", "done"]);
     assert_eq!(mask_numbers("a 12 b3 x"), "a # b# x");
 }
 

@@ -43,7 +43,9 @@ use crate::{
             BTR_SEARCH_LEAF,
         },
     },
-    data::data0types::{BigRec, DATA_ROW_ID, DATA_TRX_ID, DTuple},
+    data::data0types::{
+        BigRec, DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DTuple,
+    },
     dict::{
         dict0mem::{
             DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_DELETE_SET_NULL,
@@ -471,6 +473,10 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     let r = async {
         trx.start_if_not_started().await?;
         row_set_sys_col(&table, &mut node.row, DATA_TRX_ID, trx.id());
+        // row_ins_alloc_sys_fields: DB_ROLL_PTR has its 7 bytes from the
+        // start (the undo log fills them in), so the size the B-tree
+        // checks before the insert is the size of the record it inserts.
+        row_set_sys_col(&table, &mut node.row, DATA_ROLL_PTR, 0);
         if node.state == InsState::SetIxLock {
             if node.trx_id != trx.id() {
                 let st = env.sys.lock_sys().lock_table(

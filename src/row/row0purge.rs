@@ -402,6 +402,12 @@ impl RowPurge for RowPurger {
     ) -> Result<(), DbErr> {
         // The purge view is the transaction system's (`purge_sys->view`),
         // which the version building consults.
-        self.purge_rec(rec).await
+        match self.purge_rec(rec).await {
+            // The table was dropped or truncated after the record was
+            // written: 1.0.6 finds no table (or `ibd_file_missing`) in
+            // `row_purge_parse_undo_rec` and skips the record.
+            Err(DbErr::TablespaceDeleted) => Ok(()),
+            r => r,
+        }
     }
 }

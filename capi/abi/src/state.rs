@@ -171,9 +171,74 @@ pub(crate) fn shutdown_runtime() {
     }
 }
 
-/// Runs a future of the async API to completion on the calling thread.
-pub(crate) fn block_on<F: Future>(f: F) -> Result<F::Output> {
-    Ok(runtime()?.block_on(f))
+/// Stack of the threads that run the API's futures: debug builds of the
+/// engine need more than the 512 KiB a secondary pthread gets on macOS.
+const BLOCK_ON_STACK: usize = 32 << 20;
+
+thread_local! {
+    /// Whether this thread was made by [`block_on`] (its stack is big).
+    static BIG_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a future of the async API to completion and returns its output.
+///
+/// The future runs on a helper thread with a [`BLOCK_ON_STACK`] stack
+/// (the calling thread is an application thread of unknown, possibly
+/// small, stack size); the caller waits for it. A C callback calling
+/// back into the API from inside a call (a schema visitor) runs its call
+/// on the helper thread it is on, outside the outer runtime context.
+pub(crate) fn block_on<F>(f: F) -> Result<F::Output>
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    let rt = runtime()?;
+    if BIG_STACK.with(|b| b.get()) {
+        return Ok(if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| rt.block_on(f))
+        } else {
+            rt.block_on(f)
+        });
+    }
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new()
+            .name("innodb-capi-call".into())
+            .stack_size(BLOCK_ON_STACK)
+            .spawn_scoped(s, || {
+                BIG_STACK.with(|b| b.set(true));
+                rt.block_on(f)
+            })
+            .map_err(|e| {
+                Error::with_context(DbErr::Error, format!("thread: {e}"))
+            })?;
+        match h.join() {
+            Ok(v) => Ok(v),
+            // err_guard turns the panic into DB_ERROR on the caller's side.
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    })
+}
+
+/// A future that calls C callbacks (schema visitors) declared `Send`
+/// for [`block_on`]: the calling thread waits while the helper thread
+/// runs it, so the callbacks and their argument are used by one thread
+/// at a time, as with a direct call.
+pub(crate) struct CallbackFuture<F>(pub F);
+
+// SAFETY: see the type's docs; the C thread is blocked in `block_on`
+// while the future runs.
+unsafe impl<F> Send for CallbackFuture<F> {}
+
+impl<F: Future> Future for CallbackFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        // SAFETY: structural pinning of the only field.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+    }
 }
 
 /// The started engine, or a detached one (no storage) built from the

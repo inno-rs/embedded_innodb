@@ -53,6 +53,14 @@ pub trait LockTrx: Send + Sync + 'static {
     fn edits_nontrans_tables(&self) -> bool {
         false
     }
+
+    /// Whether the transaction is still active (`trx_is_active`), asked
+    /// under the lock system mutex before an implicit lock is made
+    /// explicit: a transaction that committed after its record was read
+    /// has released its locks and must not get a new one.
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// Shared handle on a transaction, as stored by the lock system.

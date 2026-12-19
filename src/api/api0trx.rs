@@ -101,7 +101,9 @@ pub trait SchemaVisitor {
         ControlFlow::Continue(())
     }
 
-    /// One index.
+    /// One index. As in 1.0.6, `clustered` carries whether the index is
+    /// unique and `unique` whether it is clustered (`ib_table_schema_visit`
+    /// passes them swapped).
     fn index(
         &mut self,
         name: &str,
@@ -677,10 +679,13 @@ fn visit(table: &DictTable, v: &mut dyn SchemaVisitor) -> ControlFlow<()> {
         if n == 0 {
             continue;
         }
+        // 1.0.6 passes the unique flag as `clustered` and the clustered
+        // flag as `unique` (the arguments are swapped in api0api.c);
+        // programs depend on it, so this does the same.
         v.index(
             &index.name.to_string(),
-            index.is_clust(),
             index.is_unique(),
+            index.is_clust(),
             n,
         )?;
         if version >= SchemaVisitorVersion::TableAndIndexCol {

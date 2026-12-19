@@ -57,6 +57,27 @@ impl LockTrx for TrxById {
     }
 }
 
+/// The holder of an implicit lock on a record, by id: active while the
+/// transaction system says so ([`LockTrx::is_active`]).
+struct ImplHolder {
+    id: u64,
+    sys: TrxSys,
+}
+
+impl LockTrx for ImplHolder {
+    fn id(&self) -> TrxId {
+        TrxId(self.id)
+    }
+
+    fn undo_no(&self) -> u64 {
+        0
+    }
+
+    fn is_active(&self) -> bool {
+        self.sys.trx_is_active(self.id)
+    }
+}
+
 /// The lock-system handle of `trx`.
 pub fn trx_handle(trx: &Arc<Trx>) -> TrxHandle {
     trx.clone()
@@ -76,7 +97,7 @@ pub fn impl_lock_holder(
     if rec_trx_id == me.id() {
         Some(trx_handle(me))
     } else {
-        Some(Arc::new(TrxById(rec_trx_id)))
+        Some(Arc::new(ImplHolder { id: rec_trx_id, sys: sys.clone() }))
     }
 }
 
