@@ -161,6 +161,8 @@ pub struct SrvStartup {
     pub file_per_table: bool,
     /// `ses_rollback_on_timeout`.
     pub rollback_on_timeout: bool,
+    /// `srv_max_purge_lag` (0: no limit).
+    pub max_purge_lag: u64,
 }
 
 /// Background tasks stopped at shutdown.
@@ -547,6 +549,7 @@ impl Srv {
         // 5. Transactions, dictionary, rows.
         let (trx_sys, recovered) =
             TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        trx_sys.set_max_purge_lag(s.max_purge_lag);
         let dict = Arc::new(DictSys::new());
         let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;

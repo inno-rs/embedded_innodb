@@ -11,6 +11,7 @@ pub mod dict;
 pub mod fil;
 pub mod fsp;
 pub mod fut;
+pub mod ibuf;
 pub mod innodb;
 pub mod lock;
 pub mod log;
