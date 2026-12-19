@@ -597,8 +597,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     fn push(&mut self, g: PageGuard<'p>) -> Slot {
         let e = match g {
             PageGuard::Read(g) => MemoEntry::S(g),
-            PageGuard::Write(g) => {
-                MemoEntry::X { g, st: PageState::default() }
+            PageGuard::Write(mut g) => {
+                let mut st = PageState::default();
+                st.snapshot(g.bytes_mut_internal());
+                MemoEntry::X { g, st }
             }
         };
         self.memo.push(e);
@@ -880,12 +882,33 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// `None` if nothing was modified or logged (no log write, latches
     /// released). The mtr is empty afterwards and may be used again.
     pub async fn commit(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        self.commit_low(None).await.map(|(l, _)| l)
+    }
+
+    /// `mtr_commit`, keeping the X latch on `id` (if this mtr holds one):
+    /// the page is noted as modified like the others and its guard is
+    /// returned, to be [adopted](Self::adopt) by the next mini-transaction
+    /// (1.0.6 re-latches a block it holds recursively in a new mtr, as
+    /// `ibuf_merge_or_delete_for_page` does with the page being read).
+    pub async fn commit_keep(
+        &mut self,
+        id: PageId,
+    ) -> Result<Option<PageWriteGuard<'p>>, DbErr> {
+        let keep = self.find(id).map(|s| s.0);
+        self.commit_low(keep).await.map(|(_, g)| g)
+    }
+
+    async fn commit_low(
+        &mut self,
+        keep: Option<usize>,
+    ) -> Result<(Option<(Lsn, Lsn)>, Option<PageWriteGuard<'p>>), DbErr> {
         let modified = self.has_modifications();
         let logged = self.buf.n_recs > 0;
         if !modified && !logged {
+            let kept = self.take_kept(keep);
             self.release_all();
             self.buf = MtrLog::new();
-            return Ok(None);
+            return Ok((None, kept));
         }
         let verifiable = self.buf.verifiable();
         let group = self.buf.take_group();
@@ -931,8 +954,23 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 return Err(e);
             }
         };
+        let kept = self.take_kept(keep);
         self.release_all();
-        Ok(Some(lsns))
+        Ok((Some(lsns), kept))
+    }
+
+    fn take_kept(
+        &mut self,
+        keep: Option<usize>,
+    ) -> Option<PageWriteGuard<'p>> {
+        let i = keep?;
+        match std::mem::replace(&mut self.memo[i], MemoEntry::Released) {
+            MemoEntry::X { g, .. } => Some(g),
+            other => {
+                self.memo[i] = other;
+                None
+            }
+        }
     }
 
     /// Release every latch, last acquired first.

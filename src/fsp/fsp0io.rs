@@ -453,7 +453,18 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
-        let s = self.create(PageId { space_id: space, page_no }).await?;
+        let id = PageId { space_id: space, page_no };
+        // buf_page_create: delete the entries a dropped index may have
+        // left buffered for the page.
+        if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
+            let bitmap = crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(id);
+            if bitmap != id && self.slot_of(bitmap).is_none() {
+                h.page_created(id).await?;
+            }
+            // Otherwise this mtr holds the bitmap page: fsp_fill_free_list
+            // has just initialized it, so nothing is buffered for the page.
+        }
+        let s = self.create(id).await?;
         Ok(self.page_mut(s))
     }
 
