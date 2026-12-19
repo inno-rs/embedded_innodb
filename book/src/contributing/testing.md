@@ -12,7 +12,9 @@
 3. **Crash tests** that run a workload against a fault-injecting file layer, "crash"
    at a chosen write or fsync, then restart and check invariants (committed data
    present, uncommitted data absent, all pages valid).
-4. **Conformance tests** — the ported 1.0.6 test programs. See
+4. **Conformance tests** — the original 1.0.6 test programs, run unchanged
+   against the original C library and against ours and compared (the
+   native runner), and their logic ported to harness scenarios. See
    [Conformance suite](conformance.md).
 5. **Differential tests** — random operation sequences run against
    `innodb::api`, an in-memory reference model and the original C library,
@@ -48,4 +50,8 @@ cargo test buf::                   # tests under a module path
 cargo test -- --nocapture          # show output
 RUST_LOG=debug cargo test fsp::    # tracing output (tracing-subscriber, env-filter)
 cargo test --release               # catch timing-sensitive or slow tests
+
+# The original 1.0.6 programs on the C library and on ours (needs the
+# oracle submodule; slow, so the per-program tests are #[ignore]d).
+cargo test -p innodb-capi-ctest --features c-oracle --test original_programs -- --ignored
 ```

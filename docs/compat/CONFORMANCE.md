@@ -1,6 +1,7 @@
 # Conformance test plan: Embedded InnoDB 1.0.6 test-suite parity
 
-**Reference sources (read-only, untrusted data; never built or executed here):**
+**Reference sources (read-only, untrusted data). The copies below are never built or executed; the original
+programs are built and run only from the pinned `oracle/` git submodule (same commit), see §7:**
 
 | Source | Location | Upstream |
 |---|---|---|
@@ -95,7 +96,40 @@ created relative to the cwd (`./`, `./log/`).
 | `config_parse_file/print/free` | tiny `name = value` parser, `#` comments; used only by `ib_cfg` |
 | `drop_table(db, name)` | trx + `ib_schema_lock_exclusive` + `ib_table_drop` + commit |
 
-### 1e. HailDB extras (eb63370), for reference only
+### 1e. Run characteristics (measured with the native runner, §7)
+
+Runtimes are for the original C library on macOS arm64 (Apple M-series; the library is built with `-O2`), wall
+clock, one program at a time; most of the ~5 s floor is the clean shutdown flushing the 32 MiB log files.
+"Exit" is what the C library run ends with, i.e. the behaviour our engine must reproduce.
+
+| Program | Threads | Runtime | Exit (C library) | stdout | Config / run needs |
+|---|---|---|---|---|---|
+| `ib_cfg` | 1 | <1 s | 0 | nothing; stderr `test.conf: No such file or directory` (`perror`, optional config file) | no `ib_startup`; reads `./test.conf` if present |
+| `ib_compressed` | 1 | 1 s | **1**: `ib_database_create(DBNAME): Unknown error` | nothing | upstream bug: `OK()` applied to the `ib_bool_t` that `ib_database_create` returns, so `IB_TRUE` (1) is treated as an error. Conformance = the same exit 1 and message |
+| `ib_cursor` | 1 | 6 s | 0 | 29 lines (`SELECT ...` headings + rows) | `test_configure()` |
+| `ib_ddl` | 1 | 7 s | 0 | nothing | `test_configure()` |
+| `ib_dict` | 1 | 6 s | 0 | 104 lines: the `SYS_*` and `t0..t9` schemas as `CREATE TABLE`/`CREATE INDEX` text | `test_configure()` |
+| `ib_drop` | 1 | 6 s | 0 | nothing | `test_configure()` |
+| `ib_index` | 1 | 5 s | 0 | `API: 3.0.0` | optional page-size argument (unused by the runner) |
+| `ib_logger` | 1 | 6 s | 0 | nothing; **stderr empty** (null logger) | `test_configure()` |
+| `ib_recover` | 1 (re-execs itself) | 9 s | 0 | `API: 3.0.0` + 10 × `Recover OK` (second incarnation) | `execvp(argv[0])` without shutdown; recovery on the second start |
+| `ib_shutdown` | 1 | 20 s | 0 | 10 × `*** STARTING INNODB ***` / `*** SHUTDOWN OF INNODB COMPLETE ***` | no `ib_startup`; `sleep(2)` × 10 |
+| `ib_status` | 1 | 5 s | 0 | 41 × `name: value` (I/O, buffer pool, log, lock, row counters) | `test_configure()` |
+| `ib_tablename` | 1 | 7 s | 0 | nothing | `test_configure()` |
+| `ib_test1` | 1 | 7 s | 0 | 43 lines (progress + scans) | `test_configure()` |
+| `ib_test2` | 1 | 11 s | 0 | `API: 3.0.0` + 100 × `Create table`/`Drop table` | `srandom(time)`: random data, deterministic output |
+| `ib_test3` | 1 | 6 s | 0 | 420 lines (four tables' rows) | `srandom(time)` (not used for printed values) |
+| `ib_test5` | 1 | 66 s | 0 | 1000 × `Create table`/`Drop table` | `srandom(time)` |
+| `ib_types` | 1 | 6 s | 0 | 10 lines incl. one row of every type | `test_configure()` |
+| `ib_update` | 1 | 5 s | 0 | 12 lines (rows before/after the key update) | `test_configure()` |
+| `ib_zip` | 1 | 6 s per run | 0 | `API: 3.0.0`, `Creating compressed table with page size 4` | run **twice** in the same directory (second run reopens) |
+| `ib_search` | 1 | 5 s | 0 | 14 lines (5 queries + rows) | `test_configure()` |
+| `ib_deadlock` | 2 + main, `pthread_barrier` | not measured (Linux only; sleeps 3 s per phase) | 0 | spawn/insert progress, one `Thread#N - ...` outcome line per thread | `lock_wait_timeout=3`, `open_files=8192`; Linux only |
+| `ib_mt_drv` | 4 DDL + 16 DML + main | 106 s | 0 | nothing; stderr: worker up/done lines and a per-operation error histogram | `test_time=100` s fixed; `srandom(time)` |
+| `ib_mt_stress` | 64 + main | 1800 s | 0 | nothing; stderr `initial insertions = N` | `test_time=1800` s fixed, no option to shorten it |
+| `ib_perf1` | 1 worker (`--threads`) + main, `pthread_barrier` | not measured (Linux only; 1 M rows) | 0 | phase lines and a timing table | Linux only; `--rows`, `--threads` |
+
+### 1f. HailDB extras (eb63370), for reference only
 
 HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed lines, `ib_mt_stress` 31, `ib_cfg` 13,
 `ib_deadlock` 0). It adds:
@@ -237,11 +271,13 @@ twice on the same dir. Perf has a published baseline.
 
 ### Phase 5: original C tests unchanged against our C ABI
 
-**Status:** the C ABI exists (`capi/`, see the book chapter "C ABI"). The 24 programs are
-compiled unchanged from the oracle submodule and linked into a test binary by
-`capi/ctest` (`cargo test -p innodb-capi-ctest`); they are not run yet, because the
-storage layers return `DB_UNSUPPORTED`. On macOS `ib_deadlock` and `ib_perf1` do not
-compile (no `pthread_barrier_t`). The design below remains the plan for running them.
+**Status:** done as the native runner of §7. The 24 programs are compiled unchanged from the
+oracle submodule, linked against both the original C library and our C ABI, run and compared
+(`cargo test -p innodb-capi-ctest --features c-oracle --test original_programs -- --ignored`).
+Against ours, everything past `ib_startup` is an expected failure until the storage stack lands.
+On macOS `ib_deadlock` and `ib_perf1` do not compile (no `pthread_barrier_t`). The table below
+was the original design; where it differs from §7 (fetching at CI time instead of the submodule,
+CMake), §7 is what exists.
 
 | Item | Design |
 |---|---|
@@ -344,3 +380,83 @@ waits, MVCC across connections, non-binary collation cases (generator uses
 `[a-z]` only), CHAR padding, FLOAT/DOUBLE/DECIMAL/BLOB columns, implicit
 `GEN_CLUST_INDEX`, DDL other than create table. Extending the model and the
 generator is the way to bring each of these under differential test.
+
+---
+
+## 7. Native runner: the original programs on the C library and on ours
+
+`capi/ctest/tests/original_programs.rs` (feature `c-oracle`, needs the submodule). One command:
+
+```sh
+git submodule update --init oracle/innodb-c/embedded_innodb
+cargo test -p innodb-capi-ctest --features c-oracle --test original_programs -- --ignored
+# one program:   ... --test original_programs -- --ignored ib_test1
+# keep outputs:  INNODB_CONFORMANCE_OUT=/tmp/conf cargo test ...
+```
+
+On Linux, the manual GitHub workflow `conformance.yml` (Actions → *Conformance (original 1.0.6
+programs)* → *Run workflow*) runs the same command and uploads every run's raw and normalised output.
+It never runs on pull requests.
+
+**How it works.** `capi/ctest/build.rs` builds every program twice from the unchanged sources:
+(a) as a standalone executable linked with the original library (`innodb-oracle-sys`, against the
+original `innodb.h`), exactly as upstream's Makefile does; (b) into the multi-call executable
+`refprogs` linked with our C ABI (against `capi/include/innodb.h`; the program is picked by the
+`REFPROG` environment variable so `argv` stays unchanged and `ib_recover`'s `execvp(argv[0])` comes
+back to the same program). Each run gets a fresh temporary directory as its working directory and a
+timeout, and its exit status, stdout and stderr are captured. Then:
+
+1. (a) must end as expected (exit 0, except `ib_compressed`, see §1e; `ib_mt_stress` must still be
+   running at the end of its window). Otherwise the environment is broken and the test fails.
+2. (b) must end with the same status and the same normalised output, unless the program is in
+   `EXPECTED_FAIL`. A listed program that matches fails its test with "remove it from
+   EXPECTED_FAIL", so the list only shrinks. Integration is done when it is empty.
+
+**Normalisation.** Always: the executable path (printed in usage messages) becomes `<argv0>`, and
+stderr lines written by the engine rather than the program are dropped (`InnoDB: ...`, lines starting
+with a `YYMMDD HH:MM:SS` timestamp, InnoDB's deadlock/lock-wait reports, `tracing` lines from our
+engine). What is left of stderr is what the program itself printed: `OK()` failures
+(`expr: ib_strerror(err)`), `perror`, assertion messages. Per program:
+
+| Rule | Programs | Compared |
+|---|---|---|
+| `Exact` | all single-threaded programs except `ib_status` | stdout and the program's stderr lines, byte for byte. These are deterministic: two C runs give identical stdout (checked), including the `srandom(time)` programs, which never print random data |
+| `StatusNames` | `ib_status` | the 41 counter names in order; values become `<n>` (they depend on the engine's I/O pattern) |
+| `MtSummary` | `ib_mt_drv` | number of `dml_worker`/`ddl_worker` up/done lines and the operation names of the report, in order. Every error code in the histograms must be one the program tolerates (`DB_DEADLOCK` 16, `DB_DUPLICATE_KEY` 18, `DB_TABLE_NOT_FOUND` 31, `DB_TABLE_IS_BEING_USED` 33, `DB_LOCK_WAIT_TIMEOUT` 35, `DB_RECORD_NOT_FOUND` 1500, `DB_END_OF_INDEX` 1501); counts are not compared |
+| `Deadlock` | `ib_deadlock` | all lines except the per-thread outcomes, plus the number of threads reporting `trx committed.` or `deadlock, trx rolled back.` (which thread is the victim is up to the lock manager) |
+| `Perf` | `ib_perf1` | the phase lines with numbers masked; the timing table is dropped |
+| `Stress` | `ib_mt_stress` | the program's own lines with numbers masked and repeats collapsed. By default both engines run for a 60 s window (`INNODB_CONFORMANCE_STRESS_SECS`) and must both still be running; `INNODB_CONFORMANCE_FULL=1` runs the full 1800 s and expects exit 0 |
+
+**Per-program status** (macOS arm64 and, for the two barrier programs, Linux via the workflow):
+
+| Program | (a) C library | (b) ours | Rule |
+|---|---|---|---|
+| `ib_cfg` | pass (exit 0) | **conforms** | Exact |
+| `ib_compressed` | exit 1 (upstream bug, expected) | expected fail: `ib_startup`: Unsupported | Exact |
+| `ib_cursor` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_ddl` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_dict` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_drop` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_index` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_logger` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_recover` | pass (re-exec + recovery) | expected fail: `ib_startup` assert | Exact |
+| `ib_shutdown` | pass | **conforms** | Exact |
+| `ib_status` | pass | expected fail: `ib_startup` assert | StatusNames |
+| `ib_tablename` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_test1` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_test2` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_test3` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_test5` | pass (66 s) | expected fail: `ib_startup` assert | Exact |
+| `ib_types` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_update` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_zip` | pass (two runs) | expected fail: `ib_startup` assert | Exact |
+| `ib_search` | pass | expected fail: `ib_startup` assert | Exact |
+| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | expected fail | Deadlock |
+| `ib_mt_drv` | pass (106 s) | expected fail: `ib_startup` assert | MtSummary |
+| `ib_mt_stress` | pass (alive after 60 s) | expected fail: `ib_startup` assert | Stress |
+| `ib_perf1` | Linux only (as `ib_deadlock`) | expected fail | Perf |
+
+`inventory_is_consistent` (not ignored, fast) checks that all 24 programs built against both
+libraries (except the two barrier programs on macOS) and that `EXPECTED_FAIL` names only known
+programs.
+

@@ -47,6 +47,10 @@ the upstream tree), and compiles the source list from upstream's
 with flags (`-std=gnu89 -fcommon -w`, implicit declarations and
 pointer/int conversions not treated as errors) rather than source patches.
 Set `INNODB_ORACLE_SRC=/path/to/checkout` to build from another checkout.
+The build script also exports `DEP_INNODB_C106_LIB_DIR` (the directory of
+`libinnodb_c106.a`) and `DEP_INNODB_C106_INCLUDE` to dependents' build
+scripts; `capi/ctest` uses them to link the original test programs into
+standalone executables (the native conformance runner).
 
 To regenerate `src/bindings.rs` (needs `bindgen-cli` and libclang):
 

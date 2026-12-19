@@ -14,6 +14,15 @@
 //!    provided by our library: a compile and link check, the programs are
 //!    not run.
 //!
+//!    The same objects back the `refprogs` executable (`src/bin`), which
+//!    runs one program, chosen by the `REFPROG` environment variable,
+//!    against our library.
+//! 3. With the `c-oracle` feature: every original program again, as a
+//!    standalone executable linked with the ORIGINAL 1.0.6 C library
+//!    (`innodb-oracle-sys`) against the original `innodb.h`, the way
+//!    upstream's Makefile builds them. `tests/original_programs.rs` runs
+//!    both builds and compares them.
+//!
 //! The reference programs are GPLv2 code compiled from the submodule into
 //! test binaries only, never into a published artifact. Without the
 //! submodule they are skipped (cfg `refprogs_missing`).
@@ -97,6 +106,7 @@ fn first_error(
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(refprogs_missing)");
+    println!("cargo:rerun-if-env-changed=DEP_INNODB_C106_LIB_DIR");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let include = manifest.join("../include");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -176,6 +186,12 @@ fn main() {
         }
     }
 
+    writeln!(
+        code,
+        "/// The signature of a renamed program `main`.\n\
+         pub type RefMain = unsafe extern \"C\" fn(std::ffi::c_int, *mut *mut std::ffi::c_char) -> std::ffi::c_int;"
+    )
+    .unwrap();
     writeln!(code, "unsafe extern \"C\" {{").unwrap();
     for n in &linked {
         writeln!(
@@ -203,5 +219,123 @@ fn main() {
         writeln!(code, "    ({n:?}, {e:?}),").unwrap();
     }
     writeln!(code, "];").unwrap();
+    writeln!(
+        code,
+        "/// The `main` of a program that compiled, by name.\n\
+         pub fn main_of(name: &str) -> Option<RefMain> {{ match name {{"
+    )
+    .unwrap();
+    for n in &linked {
+        writeln!(code, "    {n:?} => Some(refprog_{n}_main),").unwrap();
+    }
+    writeln!(code, "    _ => None, }} }}").unwrap();
+
+    // 3. The programs against the original C library.
+    let oracle = if env::var_os("CARGO_FEATURE_C_ORACLE").is_some()
+        && tests.join("test0aux.c").exists()
+    {
+        oracle_programs(&tests, &out)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    writeln!(
+        code,
+        "/// With feature `c-oracle`: (program, path of its executable built \
+         against the original C library).\n\
+         pub const ORACLE_EXES: &[(&str, &str)] = &["
+    )
+    .unwrap();
+    for (n, p) in &oracle.0 {
+        writeln!(code, "    ({n:?}, {:?}),", p.display()).unwrap();
+    }
+    writeln!(code, "];").unwrap();
+    writeln!(
+        code,
+        "/// With feature `c-oracle`: programs that did not build against \
+         the original C library, with the first error.\n\
+         pub const ORACLE_FAILED: &[(&str, &str)] = &["
+    )
+    .unwrap();
+    for (n, e) in &oracle.1 {
+        writeln!(code, "    ({n:?}, {e:?}),").unwrap();
+    }
+    writeln!(code, "];").unwrap();
     fs::write(out.join("refprogs.rs"), code).unwrap();
+}
+
+/// Builds each original program as an executable linked with the original
+/// C library, exactly as upstream does (`cc <program>.c test0aux.c
+/// -linnodb`), and returns the executables and the programs that failed.
+#[allow(clippy::type_complexity)]
+fn oracle_programs(
+    tests: &Path,
+    out: &Path,
+) -> (Vec<(&'static str, PathBuf)>, Vec<(&'static str, String)>) {
+    let lib_dir = PathBuf::from(
+        env::var("DEP_INNODB_C106_LIB_DIR")
+            .expect("innodb-oracle-sys exports lib_dir"),
+    );
+    // The original public header lives at the root of the source tree.
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir.join("libinnodb_c106.a").display()
+    );
+    let header_dir = tests.parent().unwrap().to_path_buf();
+    let exe_dir = out.join("oracle-progs");
+    fs::create_dir_all(&exe_dir).unwrap();
+    let linux = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    let compiler = cc::Build::new()
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .get_compiler();
+    let (mut ok, mut failed) = (Vec::new(), Vec::new());
+    for (name, srcs) in PROGRAMS {
+        let exe = exe_dir.join(name);
+        let mut cmd = compiler.to_command();
+        cmd.args(["-std=gnu89", "-fcommon", "-w", "-g", "-O1"])
+            .arg("-I")
+            .arg(&header_dir)
+            .arg("-I")
+            .arg(tests)
+            .arg("-o")
+            .arg(&exe);
+        for s in *srcs {
+            cmd.arg(tests.join(s));
+        }
+        cmd.arg(tests.join("test0aux.c"))
+            .arg(lib_dir.join("libinnodb_c106.a"));
+        if let Some(root) = env::var_os("DEP_Z_ROOT") {
+            cmd.arg(format!("-L{}/lib", Path::new(&root).display()));
+        }
+        cmd.arg("-lz").arg("-lpthread").arg("-lm");
+        if linux {
+            cmd.arg("-ldl");
+        }
+        match cmd.output() {
+            Ok(o) if o.status.success() => ok.push((*name, exe)),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let first = err
+                    .lines()
+                    .find(|l| l.contains("error"))
+                    .unwrap_or("link error");
+                let first = first
+                    .rsplit_once("tests/")
+                    .map_or(first, |(_, r)| r)
+                    .to_owned();
+                let expected = env::var("CARGO_CFG_TARGET_OS")
+                    .is_ok_and(|os| os == "macos")
+                    && first.contains("pthread_barrier");
+                if !expected {
+                    println!(
+                        "cargo:warning=1.0.6 test program {name} did not \
+                         build against the C library: {first}"
+                    );
+                }
+                failed.push((*name, first));
+            }
+            Err(e) => panic!("running the C compiler: {e}"),
+        }
+    }
+    (ok, failed)
 }

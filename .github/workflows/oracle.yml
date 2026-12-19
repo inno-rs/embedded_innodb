@@ -35,6 +35,11 @@ jobs:
       run: cargo build -p innodb-oracle --all-targets
     - name: Test the C oracle
       run: cargo test -p innodb-oracle -p innodb-oracle-sys
+    # The original 1.0.6 programs build against the C library and against
+    # ours (fast checks only; the runs themselves are #[ignore]d and run by
+    # the manual conformance.yml workflow).
+    - name: Native conformance runner (inventory)
+      run: cargo test -p innodb-capi-ctest --features c-oracle --test original_programs
     # Differential test: the reference model (harness::ModelEngine) against
     # the C library, on random schemas and operation sequences, plus the
     # scenarios ported from the 1.0.6 test programs. This validates the

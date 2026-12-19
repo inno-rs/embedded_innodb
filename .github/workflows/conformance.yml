@@ -1,0 +1,58 @@
+name: Conformance (original 1.0.6 programs)
+
+# The 24 original Embedded InnoDB 1.0.6 test programs, unchanged, built
+# against the original C library and against ours, run and compared
+# (capi/ctest/tests/original_programs.rs, docs/compat/CONFORMANCE.md
+# section 7). Long-running (ib_mt_drv runs 100 s, ib_test5 about a minute,
+# ib_perf1 inserts a million rows), so manual only: Actions -> this
+# workflow -> Run workflow. Linux, because ib_deadlock and ib_perf1 need
+# POSIX barriers.
+
+on:
+  workflow_dispatch:
+    inputs:
+      programs:
+        description: "Test-name filter (e.g. ib_test1); empty runs all 24"
+        required: false
+        default: ""
+      stress_full:
+        description: "Run ib_mt_stress for its full 30 minutes (default: 60 s liveness window)"
+        type: boolean
+        required: false
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# The toolchain version must match rust-toolchain.toml.
+jobs:
+  original-programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: conformance
+    - name: Build the programs (C library and ours)
+      run: cargo test -p innodb-capi-ctest --features c-oracle --test original_programs --no-run
+    - name: Run and compare
+      env:
+        INNODB_CONFORMANCE_OUT: ${{ runner.temp }}/conformance
+        STRESS_FULL: ${{ inputs.stress_full }}
+        PROGRAMS: ${{ inputs.programs }}
+      run: |
+        if [ "$STRESS_FULL" = "true" ]; then export INNODB_CONFORMANCE_FULL=1; fi
+        cargo test -p innodb-capi-ctest --features c-oracle --test original_programs \
+          -- --include-ignored --nocapture ${PROGRAMS:+"$PROGRAMS"}
+    - name: Keep the outputs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: conformance-outputs
+        path: ${{ runner.temp }}/conformance
+        if-no-files-found: ignore
