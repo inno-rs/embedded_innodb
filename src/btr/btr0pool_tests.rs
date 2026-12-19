@@ -1,0 +1,616 @@
+//! B-tree workloads on the buffer-pool mini-transaction (`Mtr` over a
+//! `HashPool` with an `MtrEnv`), not the in-memory double: every commit
+//! runs the redo self-check, the trees are validated, the committed redo
+//! replayed from zero pages reproduces the pool's pages, and concurrent
+//! tasks share one index under the 1.0.6 latch protocol.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+
+use crate::{
+    btr::{
+        btr0blob::{RbCtx, btr_store_big_rec_extern_fields},
+        btr0btr::{btr_create, btr_validate_index},
+        btr0cur::{
+            BtrCur, InsertResult, UpdateResult,
+            btr_cur_del_mark_set_clust_rec, btr_cur_del_mark_set_sec_rec,
+            btr_cur_optimistic_delete, btr_cur_optimistic_insert,
+            btr_cur_optimistic_update, btr_cur_pessimistic_delete,
+            btr_cur_pessimistic_insert, btr_cur_pessimistic_update,
+            btr_cur_search_to_nth_level,
+        },
+        btr0io::BtrIo,
+        btr0types::*,
+        btr0upd::{Upd, UpdField},
+    },
+    buf::pool::{BufPoolConfig, HashPool, tests::conformance::Env},
+    data::data0types::{BigRec, DATA_BLOB},
+    fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
+    fsp::{
+        fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp0io::SysAutoExtend,
+    },
+    innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
+    log::{log0apply::recv_apply_log_rec_body, log0recv::recv_parse_log_rec},
+    mtr::{
+        mtr0mtr::{Mtr, MtrEnv, redo_verified_pages},
+        mtr0mtr_tests::Recorder,
+        mtr0types::MlogType,
+    },
+    page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_user_rec},
+    rem::{
+        rem0rec::{rec_get_nth_field, rec_get_offsets},
+        rem0types::{FieldDef, IndexDef},
+    },
+    tests::test0utils::{
+        kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+    },
+};
+
+const SP: u32 = 0;
+const NO_LOG: usize =
+    BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+
+fn val(k: u32, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (k as usize * 31 + i / 5) as u8).collect()
+}
+
+struct Fixture {
+    _env: Env,
+    pool: HashPool,
+    log: Recorder,
+    menv: MtrEnv,
+}
+
+impl Fixture {
+    fn new(frames: usize) -> Self {
+        let env = Env::new();
+        let pool =
+            HashPool::new(BufPoolConfig::with_frames(frames), env.deps())
+                .unwrap();
+        let log = Recorder::new(&env);
+        let menv = MtrEnv::new(
+            env.fil.clone(),
+            Some(SysAutoExtend::default_for(256)),
+            None,
+        );
+        Fixture { _env: env, pool, log, menv }
+    }
+
+    fn mtr(&self) -> Mtr<'_, HashPool, Recorder> {
+        Mtr::with_env(&self.pool, &self.log, &self.menv)
+    }
+}
+
+/// Space 0 and an empty tree of `index` (the root is set).
+async fn create_tree<IO: BtrIo>(
+    io: &mut IO,
+    index: &mut IndexDef,
+    init_space: bool,
+) {
+    if init_space {
+        fsp_header_init(io, SP, 256, 0).await.unwrap();
+        io.commit().await.unwrap();
+    }
+    index.space = SP;
+    index.page = btr_create(io, index.type_, SP, index.id, index.comp)
+        .await
+        .unwrap()
+        .unwrap();
+    io.commit().await.unwrap();
+}
+
+/// A clustered `kv_index_sys` whose value column is a BLOB.
+fn blob_index(comp: bool) -> IndexDef {
+    let mut index = kv_index_sys(comp);
+    index.fields[3] = FieldDef::new(DATA_BLOB as u16, 0, 0, comp);
+    index.format_zip = false;
+    index
+}
+
+async fn position<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    latch_mode: usize,
+    cur: &mut BtrCur,
+) -> bool {
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        0,
+        &kv_key(index, key),
+        PAGE_CUR_LE,
+        latch_mode,
+        cur,
+    )
+    .await
+    .unwrap();
+    let p = io.page(cur.page.space_id, cur.page.page_no).await.unwrap();
+    page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key
+}
+
+async fn store_big_rec<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    big_rec: Option<BigRec>,
+) -> Result<(), DbErr> {
+    let Some(big_rec) = big_rec else { return Ok(()) };
+    let mut cur = BtrCur::for_index(index);
+    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
+    let offsets = {
+        let p = io.page(SP, cur.page.page_no).await?;
+        rec_get_offsets(p, cur.rec, index, usize::MAX)?
+    };
+    let r = btr_store_big_rec_extern_fields(
+        io, index, cur.page, cur.rec, &offsets, &big_rec,
+    )
+    .await;
+    io.commit().await?;
+    r
+}
+
+/// `row_ins_index_entry_low`: optimistic under `BTR_MODIFY_LEAF`, else
+/// pessimistic under `BTR_MODIFY_TREE`.
+async fn insert<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    v: &[u8],
+) -> Result<(), DbErr> {
+    let mut entry = kv_tuple(index, key, Some(v));
+    let mut cur = BtrCur::for_index(index);
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        0,
+        &entry,
+        PAGE_CUR_LE,
+        BTR_MODIFY_LEAF,
+        &mut cur,
+    )
+    .await?;
+    let mut big_rec = None;
+    let r = btr_cur_optimistic_insert(
+        io,
+        NO_LOG,
+        &mut cur,
+        index,
+        &mut entry,
+        0,
+        &mut None,
+        &mut big_rec,
+    )
+    .await;
+    io.commit().await?;
+    if let InsertResult::Inserted(_) = r? {
+        return store_big_rec(io, index, key, big_rec).await;
+    }
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        0,
+        &entry,
+        PAGE_CUR_LE,
+        BTR_MODIFY_TREE,
+        &mut cur,
+    )
+    .await?;
+    let r = btr_cur_pessimistic_insert(
+        io,
+        NO_LOG,
+        &mut cur,
+        index,
+        &mut entry,
+        0,
+        &mut None,
+        &mut big_rec,
+    )
+    .await;
+    io.commit().await?;
+    r?;
+    store_big_rec(io, index, key, big_rec).await
+}
+
+async fn delete<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+) -> Result<bool, DbErr> {
+    let mut cur = BtrCur::for_index(index);
+    if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await {
+        io.commit().await?;
+        return Ok(false);
+    }
+    let r = btr_cur_optimistic_delete(io, &mut cur, index).await;
+    io.commit().await?;
+    if r? {
+        return Ok(true);
+    }
+    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
+    let r =
+        btr_cur_pessimistic_delete(io, false, &mut cur, index, RbCtx::None)
+            .await;
+    io.commit().await?;
+    r.map(|_| true)
+}
+
+async fn update<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    v: &[u8],
+) -> Result<(), DbErr> {
+    let f = kv_val_field(index);
+    let update = Upd {
+        info_bits: 0,
+        fields: vec![UpdField {
+            field_no: f,
+            new_val: kv_tuple(index, key, Some(v)).fields[f].clone(),
+            orig_len: 0,
+        }],
+    };
+    let mut cur = BtrCur::for_index(index);
+    assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
+    let r = btr_cur_optimistic_update(
+        io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+    )
+    .await;
+    io.commit().await?;
+    if r? == UpdateResult::Success {
+        return Ok(());
+    }
+    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
+    let mut big_rec = None;
+    let r = btr_cur_pessimistic_update(
+        io,
+        NO_LOG,
+        &mut cur,
+        index,
+        &update,
+        0,
+        &mut None,
+        &mut big_rec,
+    )
+    .await;
+    io.commit().await?;
+    r?;
+    store_big_rec(io, index, key, big_rec).await
+}
+
+/// The value of `key`, if present (a `BTR_SEARCH_LEAF` read).
+async fn get<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+) -> Option<Vec<u8>> {
+    get_ext(io, index, key, true).await
+}
+
+/// [`get`]; with `blobs == false` an externally stored value is returned
+/// as its local part. Without transactions a reader can see a record
+/// between its insert and the mtr that writes its BLOB (zero field
+/// reference), which 1.0.6 hides behind the inserter's implicit lock.
+async fn get_ext<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    blobs: bool,
+) -> Option<Vec<u8>> {
+    let mut cur = BtrCur::for_index(index);
+    let found = position(io, index, key, BTR_SEARCH_LEAF, &mut cur).await;
+    let out = if found {
+        let p = io.page(SP, cur.page.page_no).await.unwrap();
+        let offsets = rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap();
+        if blobs && offsets.nth_extern(kv_val_field(index)) {
+            Some(
+                crate::btr::btr0blob::btr_rec_copy_externally_stored_field(
+                    io,
+                    index,
+                    cur.page,
+                    cur.rec,
+                    &offsets,
+                    kv_val_field(index),
+                )
+                .await
+                .unwrap(),
+            )
+        } else {
+            rec_get_nth_field(p, cur.rec, &offsets, kv_val_field(index))
+                .map(<[u8]>::to_vec)
+        }
+    } else {
+        None
+    };
+    io.commit().await.unwrap();
+    out
+}
+
+async fn validate<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
+    if let Err(e) = btr_validate_index(io, index).await {
+        panic!("btr_validate_index: {e}");
+    }
+    io.commit().await.unwrap();
+}
+
+/// Applies every committed group on zero pages (a page is zeroed at its
+/// `MLOG_INIT_FILE_PAGE`, as the pool creates it); returns the page
+/// images and the record types seen.
+fn replay(log: &Recorder) -> (HashMap<PageId, Vec<u8>>, BTreeSet<String>) {
+    let mut imgs: HashMap<PageId, Vec<u8>> = HashMap::new();
+    let mut types = BTreeSet::new();
+    for (_, _, group) in log.groups.lock().iter() {
+        let mut pos = 0;
+        while pos < group.len() {
+            let (r, len) = recv_parse_log_rec(&group[pos..]).unwrap();
+            pos += len;
+            if matches!(
+                r.ty,
+                MlogType::MLogMultiRecEnd | MlogType::MLogDummyRecord
+            ) {
+                continue;
+            }
+            types.insert(format!("{:?}", r.ty));
+            let id = PageId { space_id: r.space, page_no: r.page_no };
+            let img =
+                imgs.entry(id).or_insert_with(|| vec![0u8; UNIV_PAGE_SIZE]);
+            if r.ty == MlogType::MLogInitFilePage {
+                // The pool's create zeroes the frame (design 10, a
+                // deviation in bytes no structure reads); 1.0.6 and its
+                // recovery leave the previous contents of a re-allocated
+                // page in place.
+                img.fill(0);
+            }
+            recv_apply_log_rec_body(&r, img)
+                .unwrap_or_else(|e| panic!("{:?} on {id}: {e:?}", r.ty));
+        }
+    }
+    (imgs, types)
+}
+
+/// Inserts (ascending, descending and random, some with BLOBs), updates
+/// that keep and change the size, deletes down to a few records, delete
+/// marks on a clustered and a secondary tree: on the pool with the redo
+/// self-check, validated, and reproduced by replaying the redo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn btr_workload_on_the_pool_replays_from_redo() {
+    for comp in [true, false] {
+        let f = Fixture::new(256);
+        let verified = redo_verified_pages();
+        let mut m = f.mtr();
+        let mut index = blob_index(comp);
+        create_tree(&mut m, &mut index, true).await;
+        let mut sec = kv_index_sys(comp);
+        sec.id = 8;
+        sec.type_ = 0;
+        create_tree(&mut m, &mut sec, false).await;
+
+        let mut model: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut rng = 0x9e37_79b9_u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        // Ascending (splits to the right), descending (to the left),
+        // random.
+        let mut keys: Vec<u32> = (0..400).map(|k| k * 10).collect();
+        keys.extend((0..400).rev().map(|k| 5000 + k * 10));
+        keys.extend((0..600).map(|_| next() % 20_000));
+        for (i, k) in keys.into_iter().enumerate() {
+            if model.contains_key(&k) {
+                continue;
+            }
+            let len = if i % 97 == 0 {
+                20_000 + (next() % 20_000) as usize
+            } else {
+                (next() % 300) as usize
+            };
+            let v = val(k, len);
+            insert(&mut m, &index, k, &v).await.unwrap();
+            model.insert(k, v);
+            if k % 3 == 0 {
+                insert(&mut m, &sec, k, &val(k, 20)).await.unwrap();
+            }
+        }
+        validate(&mut m, &index).await;
+        validate(&mut m, &sec).await;
+        // Updates: same size (in place), other sizes (delete + insert,
+        // reorganize).
+        let keys: Vec<u32> = model.keys().copied().collect();
+        for (i, &k) in keys.iter().enumerate().step_by(3) {
+            let len = model[&k].len();
+            let len = match i % 4 {
+                0 => len,
+                1 => len / 2,
+                2 => len + 150,
+                _ => 9000,
+            };
+            let v = val(k + 1, len);
+            update(&mut m, &index, k, &v).await.unwrap();
+            model.insert(k, v);
+        }
+        validate(&mut m, &index).await;
+        // Delete marks.
+        for &k in keys.iter().step_by(11) {
+            let mut cur = BtrCur::for_index(&index);
+            assert!(
+                position(&mut m, &index, k, BTR_MODIFY_LEAF, &mut cur).await
+            );
+            // No transaction: the record keeps its system columns
+            // (logged with BTR_KEEP_SYS_FLAG).
+            btr_cur_del_mark_set_clust_rec(
+                &mut m,
+                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
+                &cur,
+                &index,
+                true,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            m.commit().await.unwrap();
+            let mut cur = BtrCur::for_index(&sec);
+            if position(&mut m, &sec, k, BTR_MODIFY_LEAF, &mut cur).await {
+                btr_cur_del_mark_set_sec_rec(
+                    &mut m,
+                    BTR_NO_LOCKING_FLAG,
+                    &cur,
+                    &sec,
+                    true,
+                    &mut None,
+                )
+                .await
+                .unwrap();
+            }
+            m.commit().await.unwrap();
+        }
+        // Deletes (merges, discards, lifts).
+        for &k in keys.iter() {
+            if next() % 8 != 0 {
+                assert!(delete(&mut m, &index, k).await.unwrap());
+                model.remove(&k);
+            }
+        }
+        for &k in keys.iter().filter(|k| *k % 3 == 0) {
+            delete(&mut m, &sec, k).await.unwrap();
+        }
+        validate(&mut m, &index).await;
+        validate(&mut m, &sec).await;
+        fsp_validate(&mut m, SP).await.unwrap();
+        m.commit().await.unwrap();
+        for (k, v) in &model {
+            assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
+        }
+        assert!(redo_verified_pages() > verified);
+
+        let (imgs, types) = replay(&f.log);
+        let c = if comp { "Comp" } else { "" };
+        let mut want = vec![
+            "MLog1Byte".to_string(),
+            "MLog2Bytes".into(),
+            "MLog4Bytes".into(),
+            "MLog8Bytes".into(),
+            "MLogWriteString".into(),
+            "MLogInitFilePage".into(),
+            "MLogRecSecDeleteMark".into(),
+        ];
+        for t in [
+            "RecInsert",
+            "RecDelete",
+            "PageCreate",
+            "ListEndCopyCreated",
+            "ListEndDelete",
+            "ListStartDelete",
+            "PageReorganize",
+            "RecMinMark",
+            "RecClustDeleteMark",
+            "RecUpdateInPlace",
+        ] {
+            want.push(format!("MLog{c}{t}"));
+        }
+        for t in &want {
+            assert!(types.contains(t), "{t} not emitted: {types:?}");
+        }
+        eprintln!("comp={comp}: {types:?}");
+        for (id, img) in &imgs {
+            let s = m.get_s(*id).await.unwrap();
+            let frame = m.bytes(s);
+            let range = FIL_PAGE_DATA..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END;
+            if let Some(i) = range.clone().find(|&i| img[i] != frame[i]) {
+                panic!(
+                    "page {id} differs from its redo at {i}: redo {:?} \
+                     frame {:?} (type redo {:?} frame {:?})",
+                    &img[i..(i + 16).min(UNIV_PAGE_SIZE)],
+                    &frame[i..(i + 16).min(UNIV_PAGE_SIZE)],
+                    &img[24..26],
+                    &frame[24..26],
+                );
+            }
+            m.release_s(s);
+        }
+        m.commit().await.unwrap();
+    }
+}
+
+/// Several tasks insert, update, delete and read on one index of the
+/// pool at the same time (splits and merges under the index X latch,
+/// leaf operations under S with latch coupling). Every operation has a
+/// timeout, so a latch-order bug fails instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_tasks_share_an_index() {
+    const TASKS: u32 = 6;
+    const PER_TASK: u32 = 300;
+    let f = Arc::new(Fixture::new(512));
+    let mut index = blob_index(true);
+    {
+        let mut m = f.mtr();
+        create_tree(&mut m, &mut index, true).await;
+    }
+    let index = Arc::new(index);
+    let limit = Duration::from_secs(60);
+    let mut tasks = Vec::new();
+    for t in 0..TASKS {
+        let f = f.clone();
+        let index = index.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut m = f.mtr();
+            let mut mine = BTreeMap::new();
+            for i in 0..PER_TASK {
+                let k = i * TASKS + t;
+                let len =
+                    if i % 50 == 7 { 12_000 } else { (k % 200) as usize };
+                let v = val(k, len);
+                tokio::time::timeout(limit, insert(&mut m, &index, k, &v))
+                    .await
+                    .expect("insert hung")
+                    .unwrap();
+                mine.insert(k, v);
+                // Read a neighbour's key (present or not).
+                let other = k.wrapping_sub(1);
+                tokio::time::timeout(
+                    limit,
+                    get_ext(&mut m, &index, other, false),
+                )
+                .await
+                .expect("search hung");
+                if i % 5 == 4 {
+                    let k = (i - 2) * TASKS + t;
+                    let v = val(k + 7, (k % 333) as usize);
+                    tokio::time::timeout(limit, update(&mut m, &index, k, &v))
+                        .await
+                        .expect("update hung")
+                        .unwrap();
+                    mine.insert(k, v);
+                }
+                if i % 7 == 6 {
+                    let k = (i - 3) * TASKS + t;
+                    let gone =
+                        tokio::time::timeout(limit, delete(&mut m, &index, k))
+                            .await
+                            .expect("delete hung")
+                            .unwrap();
+                    assert!(gone);
+                    mine.remove(&k);
+                }
+            }
+            mine
+        }));
+    }
+    let mut model = BTreeMap::new();
+    for t in tasks {
+        model.extend(t.await.unwrap());
+    }
+    let mut m = f.mtr();
+    validate(&mut m, &index).await;
+    fsp_validate(&mut m, SP).await.unwrap();
+    m.commit().await.unwrap();
+    for (k, v) in &model {
+        assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
+    }
+}

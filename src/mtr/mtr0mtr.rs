@@ -1023,6 +1023,23 @@ impl<'m> MtrPage<'m> {
         Ok(r)
     }
 
+    /// A compound page operation that writes its own records: `f`
+    /// changes the page and puts the records describing the change into
+    /// the [`PageRedo`](crate::page::page0types::PageRedo) it is given
+    /// (they are appended for this page, also when `f` fails half-way).
+    pub fn redo<R>(
+        &mut self,
+        f: impl FnOnce(&mut [u8], &mut dyn crate::page::page0types::PageRedo) -> R,
+    ) -> R {
+        let mut recs: Vec<(MlogType, MlogBody)> = Vec::new();
+        let r = f(self.bytes, &mut recs);
+        self.st.modified = true;
+        for (ty, body) in recs {
+            self.record(ty, body);
+        }
+        r
+    }
+
     /// Raw, *unlogged* access for the cases 2.5 allows (redo apply,
     /// tests). Marks the page modified and exempts it from the redo
     /// self-check.

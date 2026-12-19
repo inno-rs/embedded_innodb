@@ -239,3 +239,47 @@ pub fn row_upd_index_entry_sys_field(
         trx_write_roll_ptr(&mut f.data, val);
     }
 }
+
+/// `row_upd_write_sys_vals_to_log`: the system column values of a
+/// clustered index change as logged (position of `DB_TRX_ID`, roll
+/// pointer, trx id).
+pub fn upd_sys_vals(
+    index: &IndexDef,
+    trx_id: TrxId,
+    roll_ptr: RollPtr,
+) -> crate::log::log0recv::SysVals {
+    let mut rp = [0u8; DATA_ROLL_PTR_LEN];
+    trx_write_roll_ptr(&mut rp, roll_ptr);
+    crate::log::log0recv::SysVals {
+        pos: dict_index_get_sys_col_pos(index, DATA_TRX_ID).unwrap_or(0)
+            as u32,
+        roll_ptr: rp,
+        trx_id: trx_id.0,
+    }
+}
+
+/// The dummy system values 1.0.6 logs for secondary index updates
+/// (`btr_cur_update_in_place_log`).
+pub fn upd_sys_vals_dummy() -> crate::log::log0recv::SysVals {
+    crate::log::log0recv::SysVals {
+        pos: 0,
+        roll_ptr: [0; DATA_ROLL_PTR_LEN],
+        trx_id: 0,
+    }
+}
+
+/// `row_upd_index_write_log`: the update vector as logged.
+pub fn upd_log_vector(update: &Upd) -> crate::log::log0recv::UpdVector {
+    crate::log::log0recv::UpdVector {
+        info_bits: update.info_bits as u8,
+        fields: update
+            .fields
+            .iter()
+            .map(|uf| crate::log::log0recv::UpdField {
+                field_no: uf.field_no as u32,
+                data: (uf.new_val.len != UNIV_SQL_NULL)
+                    .then(|| uf.new_val.data[..uf.new_val.len].to_vec()),
+            })
+            .collect(),
+    }
+}

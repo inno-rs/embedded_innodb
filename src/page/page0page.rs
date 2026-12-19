@@ -36,7 +36,11 @@ use crate::{
         FilPageType,
     },
     innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE},
-    page::page0types::Page,
+    log::{log0apply::mlog_index_desc, log0recv::MlogBody},
+    mtr::mtr0types::MlogType,
+    page::page0types::{
+        NoLog, Page, PageRedo, mlog_write_u16, mlog_write_u64,
+    },
     rem::{
         rem0cmp::cmp_rec_rec,
         rem0rec::{
@@ -277,6 +281,41 @@ pub fn page_update_max_trx_id(p: &mut [u8], id: TrxId) {
     if page_get_max_trx_id(p) < id {
         page_set_max_trx_id(p, id);
     }
+}
+
+/// `page_set_max_trx_id` with an mtr (`mlog_write_dulint`,
+/// `MLOG_8BYTES`).
+pub fn page_set_max_trx_id_logged(
+    p: &mut [u8],
+    id: TrxId,
+    r: &mut dyn PageRedo,
+) {
+    mlog_write_u64(p, r, PAGE_HEADER + PAGE_MAX_TRX_ID, id.0);
+}
+
+/// `page_update_max_trx_id` with an mtr.
+pub fn page_update_max_trx_id_logged(
+    p: &mut [u8],
+    id: TrxId,
+    r: &mut dyn PageRedo,
+) {
+    if page_get_max_trx_id(p) < id {
+        page_set_max_trx_id_logged(p, id, r);
+    }
+}
+
+/// `btr_page_set_level` with an mtr (`MLOG_2BYTES`).
+pub fn page_set_level_logged(
+    p: &mut [u8],
+    level: usize,
+    r: &mut dyn PageRedo,
+) {
+    mlog_write_u16(p, r, PAGE_HEADER + PAGE_LEVEL, level as u16);
+}
+
+/// `btr_page_set_index_id` with an mtr (`MLOG_8BYTES`).
+pub fn page_set_index_id_logged(p: &mut [u8], id: u64, r: &mut dyn PageRedo) {
+    mlog_write_u64(p, r, PAGE_HEADER + PAGE_INDEX_ID, id);
 }
 
 /// `page_header_reset_last_insert`.
@@ -612,6 +651,24 @@ pub fn page_mem_free(p: &mut [u8], rec: usize, offsets: &RecOffsets) {
 // ---------------------------------------------------------------------------
 // Creation.
 
+/// `page_create`: `page_create_write_log` (`MLOG_(COMP_)PAGE_CREATE`)
+/// and [`page_create`].
+pub fn page_create_logged(
+    p: &mut [u8],
+    comp: bool,
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    r.log(
+        if comp {
+            MlogType::MLogCompPageCreate
+        } else {
+            MlogType::MLogPageCreate
+        },
+        MlogBody::Empty,
+    );
+    page_create(p, comp)
+}
+
 /// `page_create_low`: formats `p` as an empty index page of the given
 /// format. Like 1.0.6 it sets `FIL_PAGE_TYPE` and the page header but not
 /// `PAGE_LEVEL`, `PAGE_INDEX_ID`, the segment headers or the FIL
@@ -820,6 +877,18 @@ pub fn page_copy_rec_list_end_no_locks(
     rec: usize,
     index: &IndexDef,
 ) -> Result<MovedRecs, DbErr> {
+    page_copy_rec_list_end_no_locks_logged(dst, src, rec, index, &mut NoLog)
+}
+
+/// [`page_copy_rec_list_end_no_locks`] with one
+/// `MLOG_(COMP_)REC_INSERT` per copied record.
+pub fn page_copy_rec_list_end_no_locks_logged(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<MovedRecs, DbErr> {
     let comp = page_is_comp(src);
     let mut cur1 = rec;
     if page_rec_is_infimum(cur1) {
@@ -829,8 +898,8 @@ pub fn page_copy_rec_list_end_no_locks(
     let mut moved = Vec::new();
     while !page_rec_is_supremum(cur1) {
         let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
-        let ins = crate::page::page0cur::page_cur_insert_rec_low(
-            dst, cur2, index, src, cur1, &offsets,
+        let ins = crate::page::page0cur::page_cur_insert_rec_logged(
+            dst, cur2, index, src, cur1, &offsets, r,
         )?
         .ok_or(DbErr::Corruption)?;
         moved.push((
@@ -855,16 +924,29 @@ pub fn page_copy_rec_list_end(
     rec: usize,
     index: &IndexDef,
 ) -> Result<(usize, MovedRecs), DbErr> {
+    page_copy_rec_list_end_logged(dst, src, rec, index, &mut NoLog)
+}
+
+/// [`page_copy_rec_list_end`] with its records:
+/// `MLOG_(COMP_)LIST_END_COPY_CREATED` or one `MLOG_(COMP_)REC_INSERT`
+/// per record, and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
+pub fn page_copy_rec_list_end_logged(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<(usize, MovedRecs), DbErr> {
     let ret = page_rec_get_next(dst, page_get_infimum_rec(dst))?;
     let moved = if page_dir_get_n_heap(dst) == PAGE_HEAP_NO_USER_LOW {
-        crate::page::page0cur::page_copy_rec_list_end_to_created_page(
-            dst, src, rec, index,
+        crate::page::page0cur::page_copy_rec_list_end_to_created_page_logged(
+            dst, src, rec, index, r,
         )?
     } else {
-        page_copy_rec_list_end_no_locks(dst, src, rec, index)?
+        page_copy_rec_list_end_no_locks_logged(dst, src, rec, index, r)?
     };
     if index.is_sec_or_ibuf() && page_is_leaf(src) {
-        page_update_max_trx_id(dst, page_get_max_trx_id(src));
+        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), r);
     }
     // `ret` was the successor of the infimum; records were inserted
     // before it, so it is still at the same offset.
@@ -880,6 +962,18 @@ pub fn page_copy_rec_list_start(
     rec: usize,
     index: &IndexDef,
 ) -> Result<(usize, MovedRecs), DbErr> {
+    page_copy_rec_list_start_logged(dst, src, rec, index, &mut NoLog)
+}
+
+/// [`page_copy_rec_list_start`] with one `MLOG_(COMP_)REC_INSERT` per
+/// record and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
+pub fn page_copy_rec_list_start_logged(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<(usize, MovedRecs), DbErr> {
     let comp = page_is_comp(src);
     let ret = page_rec_get_prev(dst, page_get_supremum_rec(dst))?;
     let mut moved = Vec::new();
@@ -893,8 +987,8 @@ pub fn page_copy_rec_list_start(
             return corrupt("copy_rec_list_start: rec not found");
         }
         let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
-        let ins = crate::page::page0cur::page_cur_insert_rec_low(
-            dst, cur2, index, src, cur1, &offsets,
+        let ins = crate::page::page0cur::page_cur_insert_rec_logged(
+            dst, cur2, index, src, cur1, &offsets, r,
         )?
         .ok_or(DbErr::Corruption)?;
         moved.push((
@@ -905,7 +999,7 @@ pub fn page_copy_rec_list_start(
         cur1 = page_rec_get_next(src, cur1)?;
     }
     if index.is_sec_or_ibuf() && page_is_leaf(src) {
-        page_update_max_trx_id(dst, page_get_max_trx_id(src));
+        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), r);
     }
     Ok((ret, moved))
 }
@@ -967,6 +1061,61 @@ pub fn page_delete_rec_list_end(
     let n = page_get_n_recs(p);
     page_header_set_field(p, PAGE_N_RECS, n - n_recs);
     Ok(())
+}
+
+/// [`page_delete_rec_list_end`] preceded by
+/// `page_delete_rec_list_write_log` (`MLOG_(COMP_)LIST_END_DELETE`).
+pub fn page_delete_rec_list_end_logged(
+    p: &mut [u8],
+    mut rec: usize,
+    index: &IndexDef,
+    known: Option<(usize, usize)>,
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    if page_rec_is_infimum(rec) {
+        rec = page_rec_get_next(p, rec)?;
+    }
+    if page_rec_is_supremum(rec) {
+        return Ok(());
+    }
+    r.log(
+        if index.comp {
+            MlogType::MLogCompListEndDelete
+        } else {
+            MlogType::MLogListEndDelete
+        },
+        MlogBody::ListDelete {
+            index: mlog_index_desc(index),
+            offset: rec as u16,
+        },
+    );
+    page_delete_rec_list_end(p, rec, index, known)
+}
+
+/// [`page_delete_rec_list_start`] preceded by
+/// `page_delete_rec_list_write_log` (`MLOG_(COMP_)LIST_START_DELETE`);
+/// the individual deletes are not logged.
+pub fn page_delete_rec_list_start_logged(
+    p: &mut [u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    if page_rec_is_infimum(rec) {
+        return Ok(());
+    }
+    r.log(
+        if index.comp {
+            MlogType::MLogCompListStartDelete
+        } else {
+            MlogType::MLogListStartDelete
+        },
+        MlogBody::ListDelete {
+            index: mlog_index_desc(index),
+            offset: rec as u16,
+        },
+    );
+    page_delete_rec_list_start(p, rec, index)
 }
 
 /// `page_delete_rec_list_start`: deletes the records before `rec`.

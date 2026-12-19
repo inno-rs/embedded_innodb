@@ -310,7 +310,7 @@ fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
                 rec_get_offsets(p, rec, def, usize::MAX)?
             };
             btr_cur_mark_extern_inherited_fields(
-                ready(frame_mut(io, page))?,
+                &mut ready(frame_mut(io, page))?,
                 rec,
                 &offsets,
                 Some(&node.update),

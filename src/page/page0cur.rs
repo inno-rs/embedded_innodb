@@ -46,6 +46,28 @@ use crate::{
         rem0types::IndexDef,
     },
 };
+use crate::{
+    log::{
+        log0apply::{mlog_index_desc, page_cur_insert_rec_write_log},
+        log0recv::{InsertRec, MlogBody},
+    },
+    mtr::mtr0types::MlogType,
+    page::page0types::{NoLog, PageRedo},
+};
+
+/// The body of `MLOG_(COMP_)REC_INSERT` / one short insert of
+/// `MLOG_(COMP_)LIST_END_COPY_CREATED` for `insert_rec` after
+/// `cursor_rec` (`page_cur_insert_rec_write_log`).
+fn insert_log(
+    p: &[u8],
+    insert_rec: usize,
+    cursor_rec: usize,
+    index: &IndexDef,
+    short: bool,
+) -> Result<InsertRec, DbErr> {
+    page_cur_insert_rec_write_log(p, insert_rec, cursor_rec, index, short)
+        .map_err(|_| DbErr::Corruption)
+}
 
 /// `PAGE_CUR_UNSUPP`.
 pub const PAGE_CUR_UNSUPP: usize = IbCurrUnSupp as usize;
@@ -252,6 +274,36 @@ pub fn page_cur_insert_rec_low(
     Ok(Some(insert_rec))
 }
 
+/// [`page_cur_insert_rec_low`] followed by
+/// `page_cur_insert_rec_write_log`: the insert is described to `r` by an
+/// `MLOG_(COMP_)REC_INSERT` record.
+pub fn page_cur_insert_rec_logged(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    r: &mut dyn PageRedo,
+) -> Result<Option<usize>, DbErr> {
+    let ins =
+        page_cur_insert_rec_low(p, current_rec, index, src, rec, offsets)?;
+    if let Some(ins) = ins
+        && r.enabled()
+    {
+        let body = insert_log(p, ins, current_rec, index, false)?;
+        r.log(
+            if index.comp {
+                MlogType::MLogCompRecInsert
+            } else {
+                MlogType::MLogRecInsert
+            },
+            MlogBody::RecInsert { index: mlog_index_desc(index), rec: body },
+        );
+    }
+    Ok(ins)
+}
+
 /// `page_cur_tuple_insert`: converts `tuple` to a record and inserts it
 /// after `current_rec`. Returns the new record, or `None` if it does not
 /// fit.
@@ -262,9 +314,28 @@ pub fn page_cur_tuple_insert(
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
+    page_cur_tuple_insert_logged(
+        p,
+        current_rec,
+        index,
+        tuple,
+        n_ext,
+        &mut NoLog,
+    )
+}
+
+/// [`page_cur_tuple_insert`] with the insert described to `r`.
+pub fn page_cur_tuple_insert_logged(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+    r: &mut dyn PageRedo,
+) -> Result<Option<usize>, DbErr> {
     let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
     let offsets = rec_get_offsets(&buf, rec, index, usize::MAX)?;
-    page_cur_insert_rec_low(p, current_rec, index, &buf, rec, &offsets)
+    page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
 }
 
 /// `page_cur_rec_insert`: inserts a copy of a record of another buffer.
@@ -285,9 +356,26 @@ pub fn page_cur_rec_insert(
 pub fn page_copy_rec_list_end_to_created_page(
     dst: &mut [u8],
     src: &[u8],
-    mut rec: usize,
+    rec: usize,
     index: &IndexDef,
 ) -> Result<MovedRecs, DbErr> {
+    page_copy_rec_list_end_to_created_page_logged(
+        dst, src, rec, index, &mut NoLog,
+    )
+}
+
+/// [`page_copy_rec_list_end_to_created_page`] described to `r` by one
+/// `MLOG_(COMP_)LIST_END_COPY_CREATED` record holding a short insert
+/// record per copied record (written in the same state of the page as
+/// 1.0.6 writes them).
+pub fn page_copy_rec_list_end_to_created_page_logged(
+    dst: &mut [u8],
+    src: &[u8],
+    mut rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<MovedRecs, DbErr> {
+    let mut recs = Vec::new();
     let comp = page_is_comp(dst);
     if page_rec_is_infimum(rec) {
         rec = page_rec_get_next(src, rec)?;
@@ -326,6 +414,9 @@ pub fn page_copy_rec_list_end_to_created_page(
         if heap_top >= dst.len() {
             return Err(DbErr::Corruption);
         }
+        if r.enabled() {
+            recs.push(insert_log(dst, insert_rec, prev_rec, index, true)?);
+        }
         prev_rec = insert_rec;
         rec = page_rec_get_next(src, rec)?;
         if page_rec_is_supremum(rec) {
@@ -349,7 +440,45 @@ pub fn page_copy_rec_list_end_to_created_page(
     page_header_set_field(dst, PAGE_LAST_INSERT, 0);
     page_header_set_field(dst, PAGE_DIRECTION, PAGE_NO_DIRECTION);
     page_header_set_field(dst, PAGE_N_DIRECTION, 0);
+    if r.enabled() {
+        r.log(
+            if index.comp {
+                MlogType::MLogCompListEndCopyCreated
+            } else {
+                MlogType::MLogListEndCopyCreated
+            },
+            MlogBody::ListEndCopyCreated {
+                index: mlog_index_desc(index),
+                recs,
+            },
+        );
+    }
     Ok(moved)
+}
+
+/// [`page_cur_delete_rec`] preceded by `page_cur_delete_rec_write_log`
+/// (`MLOG_(COMP_)REC_DELETE`).
+pub fn page_cur_delete_rec_logged(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    offsets: &RecOffsets,
+    r: &mut dyn PageRedo,
+) -> Result<usize, DbErr> {
+    if r.enabled() {
+        r.log(
+            if index.comp {
+                MlogType::MLogCompRecDelete
+            } else {
+                MlogType::MLogRecDelete
+            },
+            MlogBody::RecDelete {
+                index: mlog_index_desc(index),
+                offset: current_rec as u16,
+            },
+        );
+    }
+    page_cur_delete_rec(p, current_rec, index, offsets)
 }
 
 /// `page_cur_delete_rec`: deletes the user record `current_rec` and
