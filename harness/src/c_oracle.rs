@@ -2,10 +2,14 @@
 //! Embedded InnoDB 1.0.6 C library (`oracle/innodb-oracle`). Built only
 //! with the `c-oracle` feature.
 //!
-//! Each engine holds one [`Oracle`] session (the process-wide C engine,
-//! exclusive while the session lives, with a fresh database), so engines
-//! in one test binary run one at a time. Harness table names `"db/t"` are
-//! mapped to `"<session db>/t"`.
+//! Each [`COracleShared`] holds one [`Oracle`] session (the process-wide
+//! C engine, exclusive while the session lives, with a fresh database), so
+//! engines in one test binary run one at a time. A [`COracleEngine`] is one
+//! connection with its own session; [`COracleShared`] hands out several
+//! connections ([`SharedEngine`]) for multithreaded tests. Harness table
+//! names `"test/t"` are mapped to `"<session db>/t"`, and `"db/t"` for any
+//! other database to `"<session db>_db/t"`. DDL runs in its own
+//! transaction with the exclusive schema lock.
 //!
 //! Every operation is the `ib_*` call sequence a C client would use:
 //!
@@ -19,7 +23,7 @@
 //!   `ib_cursor_set_cluster_access`, `ib_cursor_first` / `last` /
 //!   `moveto`, then `ib_cursor_read_row` and `ib_cursor_next` / `prev`.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Mutex};
 
 use innodb::api::{ColType, ColumnDef};
 use innodb_oracle::{
@@ -27,8 +31,8 @@ use innodb_oracle::{
 };
 
 use crate::engine::{
-    DbErr, Direction, Engine, Key, OpResult, Row, ScanSpec, SrchMode,
-    TableSchema, TrxLevel, Value,
+    ColSpec, DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
+    SchemaSpec, SharedEngine, SrchMode, TableSchema, TblFmt, TrxLevel, Value,
 };
 
 fn err(e: IbErr) -> DbErr {
@@ -128,22 +132,22 @@ fn get(t: &ora::Tuple<'_>, i: usize, c: &ColumnDef) -> OpResult<Value> {
     Ok(v)
 }
 
-/// [`Engine`] over the original C library. See the module docs.
-pub struct COracleEngine {
-    // Declared before `oracle`, so it is dropped (rolled back) first.
-    trx: Option<Trx<'static>>,
-    tables: HashMap<String, TableSchema>,
-    oracle: Box<Oracle>,
+/// The C engine's database shared by connections: the oracle session and
+/// the schemas of the tables created through any connection. Implements
+/// [`SharedEngine`] (one connection per worker thread); [`COracleEngine`]
+/// is one connection that owns its `COracleShared`.
+pub struct COracleShared {
+    oracle: Oracle,
+    tables: Mutex<HashMap<String, TableSchema>>,
 }
 
-impl COracleEngine {
+impl COracleShared {
     /// Acquires an oracle session (blocks while another engine in this
     /// process holds one).
-    pub fn new() -> COracleEngine {
-        COracleEngine {
-            trx: None,
-            tables: HashMap::new(),
-            oracle: Box::new(Oracle::acquire()),
+    pub fn new() -> COracleShared {
+        COracleShared {
+            oracle: Oracle::acquire(),
+            tables: Mutex::new(HashMap::new()),
         }
     }
 
@@ -152,18 +156,95 @@ impl COracleEngine {
         self.oracle.data_dir()
     }
 
-    fn c_name(&self, table: &str) -> String {
-        let t = table.split_once('/').map_or(table, |(_, t)| t);
-        self.oracle.table_name(t)
+    /// The C database for harness database `db`: `test` is the session's
+    /// own database, any other is `<session db>_<db>` (created with
+    /// [`Engine::create_database`]).
+    fn c_db(&self, db: &str) -> String {
+        if db == "test" {
+            self.oracle.db().to_owned()
+        } else {
+            format!("{}_{db}", self.oracle.db())
+        }
     }
 
-    fn ctx(
+    /// The C name of harness table `db/t`.
+    fn c_name(&self, table: &str) -> String {
+        match table.split_once('/') {
+            Some((db, t)) => format!("{}/{t}", self.c_db(db)),
+            None => self.oracle.table_name(table),
+        }
+    }
+
+    fn schema(&self, table: &str) -> OpResult<TableSchema> {
+        let tables = self.tables.lock().unwrap();
+        tables.get(table).cloned().ok_or(DbErr::TableNotFound)
+    }
+
+    /// Runs `f` in a DDL transaction holding the exclusive schema lock;
+    /// commits on success, rolls back on error.
+    fn ddl<T>(
         &self,
-        table: &str,
-    ) -> OpResult<(&Trx<'static>, &TableSchema, String)> {
-        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
-        let schema = self.tables.get(table).ok_or(DbErr::TableNotFound)?;
-        Ok((trx, schema, self.c_name(table)))
+        f: impl FnOnce(&Trx<'_>) -> Result<T, IbErr>,
+    ) -> OpResult<T> {
+        let trx = self.oracle.begin(ora::TrxLevel::RepeatableRead);
+        trx.schema_lock_exclusive().map_err(err)?;
+        match f(&trx) {
+            Ok(v) => trx.commit().map(|()| v).map_err(err),
+            Err(e) => {
+                let _ = trx.rollback();
+                Err(err(e))
+            }
+        }
+    }
+}
+
+impl Default for COracleShared {
+    fn default() -> Self {
+        COracleShared::new()
+    }
+}
+
+impl SharedEngine for COracleShared {
+    fn name(&self) -> String {
+        "c-oracle".into()
+    }
+
+    fn connect(&self) -> Box<dyn Engine + '_> {
+        Box::new(COracleConn { trx: None, shared: self })
+    }
+}
+
+/// One connection to a [`COracleShared`]: at most one open transaction.
+pub struct COracleConn<'a> {
+    trx: Option<Trx<'a>>,
+    shared: &'a COracleShared,
+}
+
+/// [`Engine`] over the original C library: one connection with its own
+/// [`COracleShared`]. See the module docs.
+pub struct COracleEngine {
+    // Declared before `shared`, so it is dropped (rolled back) first.
+    conn: COracleConn<'static>,
+    shared: Box<COracleShared>,
+}
+
+impl COracleEngine {
+    /// Acquires an oracle session (blocks while another engine in this
+    /// process holds one).
+    pub fn new() -> COracleEngine {
+        let shared = Box::new(COracleShared::new());
+        // SAFETY: `conn` borrows the boxed `COracleShared`, whose address
+        // is stable and which outlives it: `conn` is declared before
+        // `shared`, so it is dropped first, and `shared` is never moved
+        // out or replaced.
+        let r: &'static COracleShared =
+            unsafe { &*(shared.as_ref() as *const COracleShared) };
+        COracleEngine { conn: COracleConn { trx: None, shared: r }, shared }
+    }
+
+    /// The C engine's data directory (`ibdata1`, `ib_logfile*`).
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.shared.data_dir()
     }
 }
 
@@ -235,7 +316,9 @@ fn read_rows(
     };
     let c = sec.as_ref().unwrap_or(&cur);
     let index_cols: Vec<usize> = match &spec.index {
-        None => schema.clustered_index().ok_or(DbErr::Unsupported)?.columns(),
+        // A table without a clustered index (implicit GEN_CLUST_INDEX)
+        // can be scanned, but not positioned on a key.
+        None => schema.clustered_index().map_or(&[][..], |i| i.columns()),
         Some(i) => schema
             .indexes()
             .iter()
@@ -298,61 +381,274 @@ fn read_rows(
     Ok(rows)
 }
 
+impl<'a> COracleConn<'a> {
+    fn ctx(&self, table: &str) -> OpResult<(&Trx<'a>, TableSchema, String)> {
+        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
+        let schema = self.shared.schema(table)?;
+        Ok((trx, schema, self.shared.c_name(table)))
+    }
+
+    /// The C `ib_table_schema_*` / `ib_index_schema_*` sequence for
+    /// `spec`, named `name`, then `ib_table_create`.
+    fn create_c_table(&self, name: &str, spec: &SchemaSpec) -> OpResult<()> {
+        let fmt = match spec.format {
+            TblFmt::Redundant => TableFormat::Redundant,
+            TblFmt::Compact => TableFormat::Compact,
+            TblFmt::Dynamic => TableFormat::Dynamic,
+            TblFmt::Compressed => TableFormat::Compressed,
+        };
+        let oracle = &self.shared.oracle;
+        let mut s = oracle
+            .table_schema(name, fmt, spec.page_size as u64)
+            .map_err(err)?;
+        for c in &spec.cols {
+            s.add_col_ext(
+                &c.name,
+                col_type(c.col_type),
+                ora::ColAttr(c.attr.bits()),
+                0,
+                c.len as u64,
+            )
+            .map_err(err)?;
+        }
+        for i in &spec.indexes {
+            let mut idx = s.add_index(&i.name).map_err(err)?;
+            for (c, p) in &i.cols {
+                idx.add_col(c, *p as u64).map_err(err)?;
+            }
+            if i.clustered {
+                idx.set_clustered().map_err(err)?;
+            }
+            if i.unique {
+                idx.set_unique().map_err(err)?;
+            }
+        }
+        oracle.create_table(&s).map_err(err)?;
+        Ok(())
+    }
+}
+
+/// The [`SchemaSpec`] a built schema came from.
+fn spec_of(schema: &TableSchema) -> SchemaSpec {
+    SchemaSpec {
+        name: schema.name().to_owned(),
+        format: schema.format(),
+        page_size: schema.page_size(),
+        cols: schema
+            .columns()
+            .iter()
+            .map(|c| ColSpec::new(&c.name, c.col_type, c.attr, c.len))
+            .collect(),
+        indexes: schema
+            .indexes()
+            .iter()
+            .map(|i| IndexDef {
+                name: i.name().to_owned(),
+                cols: i
+                    .columns()
+                    .iter()
+                    .map(|c| (c.name.clone(), c.prefix_len))
+                    .collect(),
+                clustered: i.is_clustered(),
+                unique: i.is_unique(),
+            })
+            .collect(),
+    }
+}
+
 impl Engine for COracleEngine {
+    fn name(&self) -> String {
+        self.conn.name()
+    }
+    fn create_table(&mut self, schema: &TableSchema) -> OpResult<()> {
+        self.conn.create_table(schema)
+    }
+    fn begin(&mut self, l: TrxLevel) -> OpResult<()> {
+        self.conn.begin(l)
+    }
+    fn commit(&mut self) -> OpResult<()> {
+        self.conn.commit()
+    }
+    fn rollback(&mut self) -> OpResult<()> {
+        self.conn.rollback()
+    }
+    fn savepoint(&mut self, name: &[u8]) -> OpResult<()> {
+        self.conn.savepoint(name)
+    }
+    fn rollback_to_savepoint(&mut self, name: &[u8]) -> OpResult<()> {
+        self.conn.rollback_to_savepoint(name)
+    }
+    fn insert(&mut self, table: &str, row: &Row) -> OpResult<()> {
+        self.conn.insert(table, row)
+    }
+    fn update(&mut self, table: &str, pk: &Key, row: &Row) -> OpResult<()> {
+        self.conn.update(table, pk, row)
+    }
+    fn delete(&mut self, table: &str, pk: &Key) -> OpResult<()> {
+        self.conn.delete(table, pk)
+    }
+    fn get(
+        &mut self,
+        table: &str,
+        index: Option<&str>,
+        key: &Key,
+    ) -> OpResult<Vec<Row>> {
+        self.conn.get(table, index, key)
+    }
+    fn scan(&mut self, table: &str, spec: &ScanSpec) -> OpResult<Vec<Row>> {
+        self.conn.scan(table, spec)
+    }
+    fn define_table(&mut self, spec: &SchemaSpec) -> OpResult<()> {
+        self.conn.define_table(spec)
+    }
+    fn check_table_schema(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+    ) -> OpResult<()> {
+        self.conn.check_table_schema(name, format, page_size)
+    }
+    fn drop_table(&mut self, table: &str) -> OpResult<()> {
+        self.conn.drop_table(table)
+    }
+    fn truncate_table(&mut self, table: &str) -> OpResult<()> {
+        self.conn.truncate_table(table)
+    }
+    fn create_index(&mut self, table: &str, index: &IndexDef) -> OpResult<()> {
+        self.conn.create_index(table, index)
+    }
+    fn create_database(&mut self, name: &str) -> OpResult<()> {
+        self.conn.create_database(name)
+    }
+    fn drop_database(&mut self, name: &str) -> OpResult<()> {
+        self.conn.drop_database(name)
+    }
+    fn list_tables(&mut self, db: &str) -> OpResult<Vec<String>> {
+        self.conn.list_tables(db)
+    }
+}
+
+impl<'a> Engine for COracleConn<'a> {
     fn name(&self) -> String {
         "c-oracle".into()
     }
 
     fn create_table(&mut self, schema: &TableSchema) -> OpResult<()> {
-        let name = self.c_name(schema.name());
-        let fmt = match schema.format() {
-            innodb::api::TblFmt::Redundant => TableFormat::Redundant,
-            innodb::api::TblFmt::Compact => TableFormat::Compact,
-            innodb::api::TblFmt::Dynamic => TableFormat::Dynamic,
-            innodb::api::TblFmt::Compressed => TableFormat::Compressed,
-        };
-        let mut s = self
-            .oracle
-            .table_schema(&name, fmt, schema.page_size() as u64)
-            .map_err(err)?;
-        for c in schema.columns() {
-            s.add_col_ext(
-                &c.name,
-                col_type(c.col_type),
-                ora::ColAttr(c.attr.bits()),
-                c.client_type,
-                c.len as u64,
+        self.define_table(&spec_of(schema))
+    }
+
+    fn define_table(&mut self, spec: &SchemaSpec) -> OpResult<()> {
+        let name = self.shared.c_name(&spec.name);
+        self.create_c_table(&name, spec)?;
+        // The row codec needs the columns; describe the table to it as
+        // COMPACT (the format does not change how rows are written).
+        let schema = spec.build_as(TblFmt::Compact, 0).unwrap_or_else(|e| {
+            panic!(
+                "the C library accepted {spec:?}, which innodb::api's \
+                 schema builder rejects with {e:?}"
             )
-            .map_err(err)?;
-        }
-        for i in schema.indexes() {
-            let mut idx = s.add_index(i.name()).map_err(err)?;
-            for ic in i.columns() {
-                idx.add_col(&ic.name, ic.prefix_len as u64).map_err(err)?;
-            }
-            if i.is_clustered() {
-                idx.set_clustered().map_err(err)?;
-            }
-            if i.is_unique() {
-                idx.set_unique().map_err(err)?;
-            }
-        }
-        self.oracle.create_table(&s).map_err(err)?;
-        self.tables.insert(schema.name().to_owned(), schema.clone());
+        });
+        self.shared.tables.lock().unwrap().insert(spec.name.clone(), schema);
         Ok(())
+    }
+
+    fn check_table_schema(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+    ) -> OpResult<()> {
+        let fmt = match format {
+            TblFmt::Redundant => TableFormat::Redundant,
+            TblFmt::Compact => TableFormat::Compact,
+            TblFmt::Dynamic => TableFormat::Dynamic,
+            TblFmt::Compressed => TableFormat::Compressed,
+        };
+        // The name is passed as given: this checks the name itself.
+        self.shared
+            .oracle
+            .table_schema(name, fmt, page_size as u64)
+            .map(drop)
+            .map_err(err)
+    }
+
+    fn drop_table(&mut self, table: &str) -> OpResult<()> {
+        let name = self.shared.c_name(table);
+        self.shared.ddl(|trx| trx.drop_table(&name))?;
+        self.shared.tables.lock().unwrap().remove(table);
+        Ok(())
+    }
+
+    fn truncate_table(&mut self, table: &str) -> OpResult<()> {
+        let name = self.shared.c_name(table);
+        self.shared.oracle.truncate_table(&name).map(drop).map_err(err)
+    }
+
+    fn create_index(&mut self, table: &str, index: &IndexDef) -> OpResult<()> {
+        let name = self.shared.c_name(table);
+        self.shared.ddl(|trx| {
+            let mut idx = trx.index_schema(&index.name, &name)?;
+            for (c, p) in &index.cols {
+                idx.add_col(c, *p as u64)?;
+            }
+            if index.clustered {
+                idx.set_clustered()?;
+            }
+            if index.unique {
+                idx.set_unique()?;
+            }
+            idx.create().map(drop)
+        })?;
+        let mut tables = self.shared.tables.lock().unwrap();
+        let schema = tables.get(table).ok_or(DbErr::TableNotFound)?;
+        let mut spec = spec_of(schema);
+        spec.indexes.push(index.clone());
+        let schema = spec.build_as(TblFmt::Compact, 0)?;
+        tables.insert(table.to_owned(), schema);
+        Ok(())
+    }
+
+    fn create_database(&mut self, name: &str) -> OpResult<()> {
+        let db = self.shared.c_db(name);
+        if self.shared.oracle.create_database(&db) {
+            Ok(())
+        } else {
+            Err(DbErr::Error)
+        }
+    }
+
+    fn drop_database(&mut self, name: &str) -> OpResult<()> {
+        let db = self.shared.c_db(name);
+        self.shared.oracle.drop_database(&db).map_err(err)?;
+        let prefix = format!("{name}/");
+        self.shared
+            .tables
+            .lock()
+            .unwrap()
+            .retain(|t, _| !t.starts_with(&prefix));
+        // Upstream's fil_rmdir() removes the directory relative to the
+        // current directory, not the data directory (see Oracle's Drop).
+        let _ = std::fs::remove_dir(self.shared.data_dir().join(&db));
+        Ok(())
+    }
+
+    fn list_tables(&mut self, db: &str) -> OpResult<Vec<String>> {
+        let c_prefix = format!("{}/", self.shared.c_db(db));
+        let names = self.shared.ddl(|trx| trx.tables())?;
+        Ok(names
+            .into_iter()
+            .filter_map(|n| {
+                n.strip_prefix(&c_prefix).map(|t| format!("{db}/{t}"))
+            })
+            .collect())
     }
 
     fn begin(&mut self, l: TrxLevel) -> OpResult<()> {
         if self.trx.is_some() {
             return Err(DbErr::Error);
         }
-        let trx = self.oracle.begin(level(l));
-        // SAFETY: `trx` borrows the boxed `Oracle`, whose address is stable
-        // and which outlives it: `trx` is declared before `oracle` in the
-        // struct, so it is dropped first, and it is never moved out.
-        let trx: Trx<'static> =
-            unsafe { std::mem::transmute::<Trx<'_>, Trx<'static>>(trx) };
-        self.trx = Some(trx);
+        self.trx = Some(self.shared.oracle.begin(level(l)));
         Ok(())
     }
 
@@ -360,8 +656,16 @@ impl Engine for COracleEngine {
         self.trx.take().ok_or(DbErr::Error)?.commit().map_err(err)
     }
 
+    /// Rolls back; a transaction InnoDB already rolled back (after
+    /// `DB_DEADLOCK`, or `DB_LOCK_WAIT_TIMEOUT` with `rollback_on_timeout`)
+    /// is released instead, as `ib_deadlock` does.
     fn rollback(&mut self) -> OpResult<()> {
-        self.trx.take().ok_or(DbErr::Error)?.rollback().map_err(err)
+        let trx = self.trx.take().ok_or(DbErr::Error)?;
+        if trx.state() == ora::TrxState::Active {
+            trx.rollback().map_err(err)
+        } else {
+            trx.release().map_err(err)
+        }
     }
 
     fn savepoint(&mut self, name: &[u8]) -> OpResult<()> {
@@ -381,7 +685,7 @@ impl Engine for COracleEngine {
         let (trx, schema, name) = self.ctx(table)?;
         let cur = trx.open_table(&name).map_err(err)?;
         let mut t = cur.clust_read_tuple();
-        fill_row(&mut t, schema, row)?;
+        fill_row(&mut t, &schema, row)?;
         cur.insert_row(&t).map_err(err)
     }
 
@@ -389,11 +693,11 @@ impl Engine for COracleEngine {
         let (trx, schema, name) = self.ctx(table)?;
         let cur = trx.open_table(&name).map_err(err)?;
         cur.set_lock_mode(LockMode::Exclusive).map_err(err)?;
-        seek_pk(&cur, schema, pk)?;
+        seek_pk(&cur, &schema, pk)?;
         let mut old = cur.clust_read_tuple();
         cur.read_row(&mut old).map_err(err)?;
         let mut new = cur.clust_read_tuple();
-        fill_row(&mut new, schema, row)?;
+        fill_row(&mut new, &schema, row)?;
         cur.update_row(&old, &new).map_err(err)
     }
 
@@ -401,7 +705,7 @@ impl Engine for COracleEngine {
         let (trx, schema, name) = self.ctx(table)?;
         let cur = trx.open_table(&name).map_err(err)?;
         cur.set_lock_mode(LockMode::Exclusive).map_err(err)?;
-        seek_pk(&cur, schema, pk)?;
+        seek_pk(&cur, &schema, pk)?;
         cur.delete_row().map_err(err)
     }
 
@@ -418,12 +722,12 @@ impl Engine for COracleEngine {
             direction: Direction::Forward,
             limit: None,
         };
-        let matcher = crate::KeyMatcher::new(schema, index, key)?;
-        read_rows(trx, schema, &name, &spec, &|row| !matcher.matches(row))
+        let matcher = crate::KeyMatcher::new(&schema, index, key)?;
+        read_rows(trx, &schema, &name, &spec, &|row| !matcher.matches(row))
     }
 
     fn scan(&mut self, table: &str, spec: &ScanSpec) -> OpResult<Vec<Row>> {
         let (trx, schema, name) = self.ctx(table)?;
-        read_rows(trx, schema, &name, spec, &|_| false)
+        read_rows(trx, &schema, &name, spec, &|_| false)
     }
 }

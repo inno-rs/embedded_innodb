@@ -38,7 +38,17 @@
 //!   orders agree.
 //! * CHAR padding, FLOAT/DOUBLE/DECIMAL columns, BLOB prefix semantics
 //!   beyond plain truncation, implicit `GEN_CLUST_INDEX` tables.
-//! * DDL other than `create_table`, and DDL inside a transaction.
+//! * Tables without an explicit clustered index (InnoDB's implicit
+//!   `GEN_CLUST_INDEX` on a hidden row id) are modelled for inserts and
+//!   scans (rows in insertion order); `update`, `delete` and clustered
+//!   `get` on them report `DB_UNSUPPORTED` (the harness addresses rows by
+//!   their clustered key, which these tables do not expose).
+//! * COMPRESSED tables: the schema builder the model relies on
+//!   ([`crate::SchemaSpec::build`], `innodb::api`) rejects them.
+//! * Transactional DDL: `drop_table`, `truncate_table` and `create_index`
+//!   take effect at once (the C library runs them in their own
+//!   transaction); undo entries of an open transaction for a dropped or
+//!   truncated table are discarded.
 
 use std::{
     cmp::Ordering,
@@ -48,8 +58,8 @@ use std::{
 use innodb::api::ColType;
 
 use crate::engine::{
-    DbErr, Direction, Engine, Key, OpResult, Row, ScanSpec, SrchMode,
-    TableSchema, TrxLevel, Value,
+    DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
+    SrchMode, TableSchema, TrxLevel, Value,
 };
 
 /// A deliberate defect, used to prove that the harness detects divergence.
@@ -84,6 +94,11 @@ struct IndexInfo {
 #[derive(Clone, Debug)]
 struct Table {
     cols: Vec<ColumnInfo>,
+    /// Column names, in column order.
+    col_names: Vec<String>,
+    /// For a table without a clustered index: the next hidden row id
+    /// (the clustered key is `[UInt(row id)]`).
+    next_row_id: Option<u64>,
     /// `indexes[0]` is the clustered index.
     indexes: Vec<IndexInfo>,
     rows: BTreeMap<Key, Row>,
@@ -166,16 +181,31 @@ impl Table {
                 .collect(),
             unique: i.is_unique(),
         };
-        // The harness only uses tables with an explicit clustered index.
-        let Some(clustered) = schema.clustered_index() else {
-            return Err(DbErr::Unsupported);
+        let (mut indexes, next_row_id) = match schema.clustered_index() {
+            Some(clustered) => (vec![info(clustered)], None),
+            None => (
+                vec![IndexInfo {
+                    name: "GEN_CLUST_INDEX".into(),
+                    cols: Vec::new(),
+                    unique: true,
+                }],
+                Some(0),
+            ),
         };
-        let mut indexes = vec![info(clustered)];
         indexes.extend(
             schema.indexes().iter().filter(|i| !i.is_clustered()).map(info),
         );
         let secondary = vec![BTreeSet::new(); indexes.len() - 1];
-        Ok(Table { cols, indexes, rows: BTreeMap::new(), secondary })
+        let col_names =
+            schema.columns().iter().map(|c| c.name.clone()).collect();
+        Ok(Table {
+            cols,
+            col_names,
+            next_row_id,
+            indexes,
+            rows: BTreeMap::new(),
+            secondary,
+        })
     }
 
     /// Validates the types and NULLs of a row and applies VARCHAR
@@ -245,6 +275,10 @@ impl Table {
 
     fn put(&mut self, row: Row) {
         let pk = self.pk(&row);
+        self.put_at(pk, row);
+    }
+
+    fn put_at(&mut self, pk: Key, row: Row) {
         for i in 1..self.indexes.len() {
             let sk = self.index_key(i, &row);
             self.secondary[i - 1].insert((sk, pk.clone()));
@@ -272,7 +306,10 @@ impl Table {
         bug: Bug,
     ) -> OpResult<()> {
         let pk = self.pk(row);
-        if Some(&pk) != ignore && self.rows.contains_key(&pk) {
+        if self.next_row_id.is_none()
+            && Some(&pk) != ignore
+            && self.rows.contains_key(&pk)
+        {
             return Err(DbErr::DuplicateKey);
         }
         if bug == Bug::IgnoreUniqueSecondary {
@@ -331,6 +368,18 @@ impl ModelEngine {
     /// A model with a deliberate defect (for harness self-tests).
     pub fn with_bug(bug: Bug) -> ModelEngine {
         ModelEngine { tables: BTreeMap::new(), trx: None, bug }
+    }
+
+    /// Discards the open transaction's undo entries for `table` (DDL on
+    /// it is not transactional in the model).
+    fn forget_undo(&mut self, table: &str) {
+        if let Some(trx) = self.trx.as_mut() {
+            trx.undo.retain(|u| u.table != table);
+            let n = trx.undo.len();
+            for sp in &mut trx.savepoints {
+                sp.1 = sp.1.min(n);
+            }
+        }
     }
 
     fn table(&mut self, name: &str) -> OpResult<&mut Table> {
@@ -429,8 +478,14 @@ impl Engine for ModelEngine {
         let t = self.table(table)?;
         let row = t.normalize(row)?;
         t.check_unique(&row, None, bug)?;
-        let pk = t.pk(&row);
-        t.put(row);
+        let pk = match t.next_row_id.as_mut() {
+            Some(id) => {
+                *id += 1;
+                vec![Value::UInt(*id)]
+            }
+            None => t.pk(&row),
+        };
+        t.put_at(pk.clone(), row);
         self.log(Undo {
             table: table.to_owned(),
             added: Some(pk),
@@ -443,6 +498,9 @@ impl Engine for ModelEngine {
         self.trx()?;
         let bug = self.bug;
         let t = self.table(table)?;
+        if t.next_row_id.is_some() {
+            return Err(DbErr::Unsupported);
+        }
         let pk = t.search_key(0, pk);
         if pk.len() != t.indexes[0].cols.len() || !t.rows.contains_key(&pk) {
             return Err(DbErr::RecordNotFound);
@@ -463,6 +521,9 @@ impl Engine for ModelEngine {
     fn delete(&mut self, table: &str, pk: &Key) -> OpResult<()> {
         self.trx()?;
         let t = self.table(table)?;
+        if t.next_row_id.is_some() {
+            return Err(DbErr::Unsupported);
+        }
         let pk = t.search_key(0, pk);
         if pk.len() != t.indexes[0].cols.len() || !t.rows.contains_key(&pk) {
             return Err(DbErr::RecordNotFound);
@@ -485,6 +546,9 @@ impl Engine for ModelEngine {
         self.trx()?;
         let t = self.table(table)?;
         let i = t.index_no(index)?;
+        if i == 0 && t.next_row_id.is_some() {
+            return Err(DbErr::Unsupported);
+        }
         let key = t.search_key(i, key);
         Ok(t.entries(i)
             .into_iter()
@@ -540,10 +604,96 @@ impl Engine for ModelEngine {
         Ok(rows)
     }
 
+    fn drop_table(&mut self, table: &str) -> OpResult<()> {
+        self.tables.remove(table).ok_or(DbErr::TableNotFound)?;
+        self.forget_undo(table);
+        Ok(())
+    }
+
+    fn truncate_table(&mut self, table: &str) -> OpResult<()> {
+        let t = self.table(table)?;
+        t.rows.clear();
+        t.secondary.iter_mut().for_each(BTreeSet::clear);
+        self.forget_undo(table);
+        Ok(())
+    }
+
+    fn create_index(&mut self, table: &str, index: &IndexDef) -> OpResult<()> {
+        let t = self.table(table)?;
+        if index.clustered {
+            return Err(DbErr::Unsupported);
+        }
+        if t.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&index.name)) {
+            return Err(DbErr::DuplicateKey);
+        }
+        let mut cols = Vec::new();
+        for (name, prefix) in &index.cols {
+            let c =
+                t.col_names.iter().position(|n| n.eq_ignore_ascii_case(name));
+            let c = c.ok_or(DbErr::NotFound)?;
+            if *prefix > 0 && !t.cols[c].col_type.allows_prefix() {
+                return Err(DbErr::SchemaError);
+            }
+            cols.push((c, *prefix));
+        }
+        t.indexes.push(IndexInfo {
+            name: index.name.clone(),
+            cols,
+            unique: index.unique,
+        });
+        let i = t.indexes.len() - 1;
+        let set: BTreeSet<(Key, Key)> = t
+            .rows
+            .iter()
+            .map(|(pk, r)| (t.index_key(i, r), pk.clone()))
+            .collect();
+        if index.unique {
+            let keys: Vec<&Key> = set
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|k| !k.contains(&Value::Null))
+                .collect();
+            if keys.windows(2).any(|w| w[0] == w[1]) {
+                t.indexes.pop();
+                return Err(DbErr::DuplicateKey);
+            }
+        }
+        t.secondary.push(set);
+        Ok(())
+    }
+
+    fn create_database(&mut self, _name: &str) -> OpResult<()> {
+        Ok(())
+    }
+
+    fn drop_database(&mut self, name: &str) -> OpResult<()> {
+        let prefix = format!("{name}/");
+        let doomed: Vec<String> = self
+            .tables
+            .keys()
+            .filter(|t| t.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for t in doomed {
+            self.drop_table(&t)?;
+        }
+        Ok(())
+    }
+
+    fn list_tables(&mut self, db: &str) -> OpResult<Vec<String>> {
+        let prefix = format!("{db}/");
+        Ok(self
+            .tables
+            .keys()
+            .filter(|t| t.starts_with(&prefix))
+            .cloned()
+            .collect())
+    }
+
     fn check_invariants(&self) -> Result<(), String> {
         for (name, t) in &self.tables {
             for (pk, row) in &t.rows {
-                if &t.pk(row) != pk {
+                if t.next_row_id.is_none() && &t.pk(row) != pk {
                     return Err(format!(
                         "{name}: row {row:?} stored under {pk:?}"
                     ));

@@ -106,3 +106,18 @@ partial-key cursor walk, delete, rescan), `ib_cursor` search modes, `ib_index`
 prefix uniqueness, integer ordering, and rollback with savepoints. They run on
 every engine: on the model and the C library in CI, and on `innodb::api` once
 it can start.
+
+`harness/tests/conformance/` ports the logic of every original program this
+way (one module per program), including the multithreaded ones, which use
+`SharedEngine` to open one connection per worker thread (on the C library
+only: the model has a single connection):
+
+```sh
+cargo test -p harness --features c-oracle --test conformance
+```
+
+The `Engine` trait has DDL and dictionary operations for these ports
+(`define_table` with a `SchemaSpec`, `drop_table`, `truncate_table`,
+`create_index`, databases, `list_tables`), with default implementations, so
+an engine implements what it supports. What the programs use that the trait
+or the model still do not cover is listed in `docs/compat/CONFORMANCE.md` §8.

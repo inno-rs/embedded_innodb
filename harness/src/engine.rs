@@ -38,10 +38,24 @@
 //!   savepoint of the same name; `rollback_to_savepoint` undoes the changes
 //!   made after it, keeps it, discards later savepoints, and fails with
 //!   `DB_NO_SAVEPOINT` for an unknown name.
+//!
+//! The DDL and dictionary operations below the row operations
+//! ([`Engine::define_table`], [`Engine::drop_table`],
+//! [`Engine::truncate_table`], [`Engine::create_index`],
+//! [`Engine::check_table_schema`], databases, [`Engine::list_tables`]) were
+//! added for the ports of the 1.0.6 programs (`harness/tests/conformance`).
+//! They have default implementations (mostly `DB_UNSUPPORTED`), so an
+//! engine implements what it supports. Each runs in its own DDL
+//! transaction, with no user transaction open.
+//!
+//! [`SharedEngine`] gives several connections to one database, for the
+//! multithreaded programs.
 
 use std::fmt;
 
-pub use innodb::api::{DbErr, SrchMode, TableSchema, TrxLevel};
+pub use innodb::api::{
+    ColAttr, ColType, DbErr, SrchMode, TableSchema, TblFmt, TrxLevel,
+};
 
 /// A column value as the harness sees it. Within one column every non-NULL
 /// value has the same variant, so the derived order (NULL first, then by
@@ -131,6 +145,137 @@ impl ScanSpec {
     }
 }
 
+/// A column of a [`SchemaSpec`] (`ib_table_schema_add_col` arguments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColSpec {
+    pub name: String,
+    pub col_type: ColType,
+    pub attr: ColAttr,
+    pub len: u32,
+}
+
+impl ColSpec {
+    pub fn new(
+        name: &str,
+        col_type: ColType,
+        attr: ColAttr,
+        len: u32,
+    ) -> Self {
+        ColSpec { name: name.to_owned(), col_type, attr, len }
+    }
+}
+
+/// An index of a [`SchemaSpec`], or a secondary index for
+/// [`Engine::create_index`]: columns with their prefix length (0 = whole
+/// column).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDef {
+    pub name: String,
+    pub cols: Vec<(String, u32)>,
+    pub clustered: bool,
+    pub unique: bool,
+}
+
+impl IndexDef {
+    /// A non-unique secondary index on whole columns.
+    pub fn secondary(name: &str, cols: &[&str]) -> Self {
+        IndexDef {
+            name: name.to_owned(),
+            cols: cols.iter().map(|c| ((*c).to_owned(), 0)).collect(),
+            clustered: false,
+            unique: false,
+        }
+    }
+
+    /// The clustered (primary) index on whole columns.
+    pub fn primary(cols: &[&str]) -> Self {
+        IndexDef {
+            clustered: true,
+            unique: true,
+            ..IndexDef::secondary("PRIMARY", cols)
+        }
+    }
+}
+
+/// A table definition as the sequence of `ib_table_schema_*` /
+/// `ib_index_schema_*` calls a C client makes. Unlike a built
+/// [`TableSchema`], it can describe invalid tables, so the schema-building
+/// errors themselves can be compared ([`Engine::define_table`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaSpec {
+    pub name: String,
+    pub format: TblFmt,
+    pub page_size: u32,
+    pub cols: Vec<ColSpec>,
+    pub indexes: Vec<IndexDef>,
+}
+
+impl SchemaSpec {
+    /// A COMPACT table without columns.
+    pub fn new(name: &str) -> Self {
+        SchemaSpec {
+            name: name.to_owned(),
+            format: TblFmt::Compact,
+            page_size: 0,
+            cols: Vec::new(),
+            indexes: Vec::new(),
+        }
+    }
+
+    /// Adds a column.
+    pub fn col(
+        mut self,
+        name: &str,
+        col_type: ColType,
+        attr: ColAttr,
+        len: u32,
+    ) -> Self {
+        self.cols.push(ColSpec::new(name, col_type, attr, len));
+        self
+    }
+
+    /// Adds an index.
+    pub fn index(mut self, index: IndexDef) -> Self {
+        self.indexes.push(index);
+        self
+    }
+
+    /// Builds the [`TableSchema`] with `innodb::api`'s schema builder,
+    /// which implements the 1.0.6 validation rules; the first failing
+    /// call's code is the error. `format` overrides the spec's (for
+    /// engines that only need the columns).
+    pub fn build_as(
+        &self,
+        format: TblFmt,
+        page_size: u32,
+    ) -> OpResult<TableSchema> {
+        let e = |e: innodb::api::Error| e.code();
+        let mut s =
+            TableSchema::new(&self.name, format, page_size).map_err(e)?;
+        for c in &self.cols {
+            s.add_col(&c.name, c.col_type, c.attr, 0, c.len).map_err(e)?;
+        }
+        for i in &self.indexes {
+            let mut b = s.add_index(&i.name).map_err(e)?;
+            for (c, p) in &i.cols {
+                b.add_col(c, *p).map_err(e)?;
+            }
+            if i.clustered {
+                b.set_clustered();
+            }
+            if i.unique {
+                b.set_unique();
+            }
+        }
+        Ok(s)
+    }
+
+    /// [`SchemaSpec::build_as`] with the spec's own format.
+    pub fn build(&self) -> OpResult<TableSchema> {
+        self.build_as(self.format, self.page_size)
+    }
+}
+
 /// An engine under differential test. See the module docs for the
 /// contract every implementation follows.
 pub trait Engine {
@@ -183,4 +328,78 @@ pub trait Engine {
     fn check_invariants(&self) -> Result<(), String> {
         Ok(())
     }
+
+    /// The whole schema-building sequence for `spec`
+    /// (`ib_table_schema_create`, `_add_col`, `_add_index`,
+    /// `ib_index_schema_add_col`, `_set_clustered`, `_set_unique`) and then
+    /// [`Engine::create_table`]; the first failing call's code. The default
+    /// builds the schema with `innodb::api`'s builder.
+    fn define_table(&mut self, spec: &SchemaSpec) -> OpResult<()> {
+        let schema = spec.build()?;
+        self.create_table(&schema)
+    }
+
+    /// `ib_table_schema_create(name, format, page_size)` alone: the name
+    /// and page-size checks (`ib_tablename`, `ib_compressed`). Creates
+    /// nothing. The default uses `innodb::api`'s builder.
+    fn check_table_schema(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+    ) -> OpResult<()> {
+        TableSchema::new(name, format, page_size)
+            .map(drop)
+            .map_err(|e| e.code())
+    }
+
+    /// `ib_table_drop` (with `ib_schema_lock_exclusive`).
+    /// `DB_TABLE_NOT_FOUND` for an unknown table.
+    fn drop_table(&mut self, _table: &str) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_table_truncate`: removes every row, keeps the table.
+    fn truncate_table(&mut self, _table: &str) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_index_schema_create` + `ib_index_schema_add_col` + `ib_index_create`
+    /// on an existing (possibly populated) table. `DB_DUPLICATE_KEY` if a
+    /// unique index would have duplicates.
+    fn create_index(
+        &mut self,
+        _table: &str,
+        _index: &IndexDef,
+    ) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_database_create`; `DB_ERROR` if it returns `IB_FALSE`.
+    fn create_database(&mut self, _name: &str) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_database_drop`: drops the database and all its tables.
+    fn drop_database(&mut self, _name: &str) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_schema_tables_iterate`: the tables of database `db`
+    /// (`"db/table"`), in dictionary (name) order.
+    fn list_tables(&mut self, _db: &str) -> OpResult<Vec<String>> {
+        Err(DbErr::Unsupported)
+    }
+}
+
+/// Several connections to one database, for the multithreaded programs.
+/// Each worker thread opens its own connection with [`SharedEngine::connect`]
+/// and uses it as an [`Engine`] (its own transaction); tables created on one
+/// connection are visible to all.
+pub trait SharedEngine: Sync {
+    /// Short name for reports.
+    fn name(&self) -> String;
+
+    /// A new connection, used by one thread.
+    fn connect(&self) -> Box<dyn Engine + '_>;
 }

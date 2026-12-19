@@ -19,3 +19,7 @@ innodb-oracle = { path = "../oracle/innodb-oracle", optional = true }
 proptest = { version = "1.7.0" }
 tempfile = { version = "3.20.0" }
 tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+rand = { version = "0.9.1" }
+rand_chacha = { version = "0.9.0" }

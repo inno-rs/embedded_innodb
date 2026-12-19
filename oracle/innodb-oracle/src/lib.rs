@@ -730,6 +730,16 @@ impl Oracle {
         Ok(id)
     }
 
+    /// `ib_table_truncate()`: removes every row (a new table id; the
+    /// schema is kept). Returns the new table id.
+    pub fn truncate_table(&self, name: &str) -> IbResult<u64> {
+        let n = cstr(name);
+        let mut id = 0;
+        // SAFETY: as above; out-parameter.
+        IbErr::check(unsafe { sys::ib_table_truncate(n.as_ptr(), &mut id) })?;
+        Ok(id)
+    }
+
     /// `ib_cfg_set()` for an integer/boolean variable (escape hatch; the
     /// configuration is process-global).
     pub fn cfg_set_int(&self, name: &str, value: u64) -> IbResult<()> {
@@ -1090,6 +1100,52 @@ impl<'o> Trx<'o> {
             )
         })?;
         Ok(out)
+    }
+
+    /// `ib_schema_tables_iterate()`: the names (`db/table`) of every
+    /// table in the data dictionary, in dictionary order. Needs
+    /// [`Trx::schema_lock_exclusive`] first (`DB_SCHEMA_NOT_LOCKED`
+    /// otherwise, even with the shared lock).
+    pub fn tables(&self) -> IbResult<Vec<String>> {
+        unsafe extern "C" fn collect(
+            arg: *mut c_void,
+            name: *const std::ffi::c_char,
+            len: std::ffi::c_int,
+        ) -> std::ffi::c_int {
+            // SAFETY: `arg` is the Vec below; `name` points to `len` bytes.
+            unsafe {
+                let out = &mut *(arg as *mut Vec<String>);
+                let b = std::slice::from_raw_parts(
+                    name as *const u8,
+                    len as usize,
+                );
+                out.push(String::from_utf8_lossy(b).into_owned());
+            }
+            0
+        }
+        let mut out = Vec::<String>::new();
+        // SAFETY: valid trx; the callback only appends to `out`, which
+        // outlives the call.
+        IbErr::check(unsafe {
+            sys::ib_schema_tables_iterate(
+                self.ptr,
+                Some(collect),
+                &mut out as *mut Vec<String> as *mut c_void,
+            )
+        })?;
+        Ok(out)
+    }
+
+    /// `ib_trx_release()`: frees a transaction that InnoDB has already
+    /// rolled back (after `DB_DEADLOCK`, or `DB_LOCK_WAIT_TIMEOUT` with
+    /// `rollback_on_timeout`), as `ib_deadlock` does: its state is then
+    /// no longer [`TrxState::Active`]. Use [`Trx::rollback`] for an active
+    /// transaction (InnoDB asserts on releasing one).
+    pub fn release(self) -> IbResult<()> {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        // SAFETY: valid trx; ownership passes to InnoDB, which frees it.
+        IbErr::check(unsafe { sys::ib_trx_release(ptr) })
     }
 
     /// `ib_table_create()`. Needs [`Trx::schema_lock_exclusive`] first.
