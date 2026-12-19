@@ -21,9 +21,8 @@
 //! | `ib_cfg` | `src/api/api0_tests.rs` (`innodb::api::Config`) | ours; C vs ours by the native runner |
 //! | `ib_shutdown`, `ib_logger`, `ib_status`, `ib_recover` | not ported: process lifecycle (repeated init/shutdown, logger, status counters, crash + restart) is outside the `Engine` trait | native runner |
 //!
-//! Runs on `innodb::api` are `#[ignore]`d until our engine can start
-//! (`innodb_engine_cannot_start_yet` fails when it can, as a reminder to
-//! un-ignore them), except `ib_tablename`, which needs no startup.
+//! Every port also runs on `innodb::api`, except `ib_compressed`
+//! (compressed tables are `DB_UNSUPPORTED`: `page0zip` is not ported).
 
 mod common;
 mod ib_compressed;
@@ -56,16 +55,8 @@ fn ib_cursor(e: &mut dyn Engine) {
     scenarios::ib_cursor_search_modes(e);
 }
 
-/// Until-integration reason for the runs on our engine.
-macro_rules! until_integration {
-    () => {
-        "until integration: innodb::api::Engine::startup returns DB_UNSUPPORTED \
-         (innodb_engine_cannot_start_yet tracks it)"
-    };
-}
-
 /// Tests of a single-connection port: `model`, `c-oracle` and `innodb`
-/// (ignored) variants.
+/// variants.
 macro_rules! single {
     ($run:path => $model:ident, $c:ident, $ours:ident) => {
         #[test]
@@ -81,14 +72,13 @@ macro_rules! single {
             $run(&mut COracleEngine::new());
         }
         #[test]
-        #[ignore = until_integration!()]
         fn $ours() {
             $run(&mut InnodbEngine::new());
         }
     };
 }
 
-/// Tests of a concurrent port: `c-oracle` and `innodb` (ignored).
+/// Tests of a concurrent port: `c-oracle` and `innodb`.
 macro_rules! shared {
     ($run:path => $c:ident, $ours:ident) => {
         #[cfg(feature = "c-oracle")]
@@ -97,9 +87,8 @@ macro_rules! shared {
             $run(&COracleShared::new());
         }
         #[test]
-        #[ignore = until_integration!()]
         fn $ours() {
-            $run(&common::InnodbShared);
+            $run(&harness::InnodbShared::new());
         }
     };
 }
@@ -117,7 +106,20 @@ single!(ib_drop::run => ib_drop_on_model, ib_drop_on_c_oracle, ib_drop_on_innodb
 single!(ib_ddl::run => ib_ddl_on_model, ib_ddl_on_c_oracle, ib_ddl_on_innodb);
 single!(ib_dict::run => ib_dict_on_model, ib_dict_on_c_oracle, ib_dict_on_innodb);
 single!(ib_zip::run => ib_zip_on_model, ib_zip_on_c_oracle, ib_zip_on_innodb);
-single!(ib_compressed::run => ib_compressed_on_c_oracle, ib_compressed_on_innodb);
+#[cfg(feature = "c-oracle")]
+#[test]
+fn ib_compressed_on_c_oracle() {
+    ib_compressed::run(&mut COracleEngine::new());
+}
+
+/// Compressed tables need `page0zip`, which is not ported: our engine
+/// refuses `IB_TBL_COMPRESSED` with `DB_UNSUPPORTED` (as a 1.0.6 build
+/// without zlib support would).
+#[test]
+#[ignore = "IB_TBL_COMPRESSED is DB_UNSUPPORTED: page0zip is not ported"]
+fn ib_compressed_on_innodb() {
+    ib_compressed::run(&mut InnodbEngine::new());
+}
 single!(ib_perf1::run => ib_perf1_on_model, ib_perf1_on_c_oracle, ib_perf1_on_innodb);
 shared!(ib_perf1::run_shared => ib_perf1_threads_on_c_oracle, ib_perf1_threads_on_innodb);
 shared!(ib_deadlock::run => ib_deadlock_on_c_oracle, ib_deadlock_on_innodb);

@@ -16,9 +16,9 @@
 //! The API surface is complete. [`Engine::startup`] starts the engine
 //! (`srv::Srv`: data files, redo log and recovery, buffer pool,
 //! transactions, dictionary, background tasks) and [`Engine::shutdown`]
-//! stops it; the calls on tables, rows and transactions that are still
-//! marked *unsupported* below return `DB_UNSUPPORTED`. Calls that
-//! are pure in 1.0.6 (schema building and validation, tuples and typed
+//! stops it. Every call works with 1.0.6 semantics except those marked
+//! *unsupported* below, which return `DB_UNSUPPORTED`. Calls that are
+//! pure in 1.0.6 (schema building and validation, tuples and typed
 //! column access, configuration, error strings, enum conversions) are
 //! fully implemented. Below, *real* marks an implemented call and
 //! *unsupported* one that currently returns `DB_UNSUPPORTED` after doing
@@ -74,28 +74,28 @@
 //! | 44 | `ib_schema_unlock` | [`Trx::schema_unlock`] | real |
 //! | 45 | `ib_table_schema_visit` | [`Trx::table_schema_visit`] ([`SchemaVisitor`]) | real |
 //! | 46 | `ib_schema_tables_iterate` | [`Trx::schema_tables_iterate`] | real |
-//! | 47 | `ib_cursor_open_table` | [`Engine::open_table`] | unsupported |
-//! | 48 | `ib_cursor_open_table_using_id` | [`Engine::open_table_using_id`] | unsupported |
-//! | 49 | `ib_cursor_open_index_using_id` | [`Engine::open_index_using_id`] | unsupported |
+//! | 47 | `ib_cursor_open_table` | [`Engine::open_table`] | real |
+//! | 48 | `ib_cursor_open_table_using_id` | [`Engine::open_table_using_id`] | real |
+//! | 49 | `ib_cursor_open_index_using_id` | [`Engine::open_index_using_id`] | real |
 //! | 50 | `ib_cursor_open_index_using_name` | [`Cursor::open_index_using_name`] | real |
 //! | 51 | `ib_cursor_reset` | [`Cursor::reset`] | real |
 //! | 52 | `ib_cursor_close` | [`Cursor::close`], `Drop` | real |
-//! | 53 | `ib_cursor_insert_row` | [`Cursor::insert_row`] | unsupported |
-//! | 54 | `ib_cursor_update_row` | [`Cursor::update_row`] | unsupported |
-//! | 55 | `ib_cursor_delete_row` | [`Cursor::delete_row`] | unsupported |
-//! | 56 | `ib_cursor_read_row` | [`Cursor::read_row`] | unsupported |
-//! | 57 | `ib_cursor_prev` | [`Cursor::prev`] | unsupported |
-//! | 58 | `ib_cursor_next` | [`Cursor::next`] | unsupported |
-//! | 59 | `ib_cursor_first` | [`Cursor::first`] | unsupported |
-//! | 60 | `ib_cursor_last` | [`Cursor::last`] | unsupported |
-//! | 61 | `ib_cursor_moveto` | [`Cursor::moveto`] | unsupported |
+//! | 53 | `ib_cursor_insert_row` | [`Cursor::insert_row`] | real |
+//! | 54 | `ib_cursor_update_row` | [`Cursor::update_row`] | real |
+//! | 55 | `ib_cursor_delete_row` | [`Cursor::delete_row`] | real |
+//! | 56 | `ib_cursor_read_row` | [`Cursor::read_row`] | real |
+//! | 57 | `ib_cursor_prev` | [`Cursor::prev`] | real |
+//! | 58 | `ib_cursor_next` | [`Cursor::next`] | real |
+//! | 59 | `ib_cursor_first` | [`Cursor::first`] | real |
+//! | 60 | `ib_cursor_last` | [`Cursor::last`] | real |
+//! | 61 | `ib_cursor_moveto` | [`Cursor::moveto`] | real |
 //! | 62 | `ib_cursor_attach_trx` | [`Cursor::attach_trx`] | real |
 //! | 63 | `ib_cursor_set_match_mode` | [`Cursor::set_match_mode`] | real |
 //! | 64 | `ib_cursor_set_simple_select` | [`Cursor::set_simple_select`] | real |
-//! | 65 | `ib_cursor_truncate` | [`Cursor::truncate`] | unsupported |
+//! | 65 | `ib_cursor_truncate` | [`Cursor::truncate`] | real |
 //! | 66 | `ib_cursor_is_positioned` | [`Cursor::is_positioned`] | real |
-//! | 67 | `ib_cursor_lock` | [`Cursor::lock`] | unsupported |
-//! | 68 | `ib_cursor_set_lock_mode` | [`Cursor::set_lock_mode`] | unsupported |
+//! | 67 | `ib_cursor_lock` | [`Cursor::lock`] | real |
+//! | 68 | `ib_cursor_set_lock_mode` | [`Cursor::set_lock_mode`] | real |
 //! | 69 | `ib_cursor_set_cluster_access` | [`Cursor::set_cluster_access`] | real |
 //! | 70 | `ib_cursor_stmt_begin` | [`Cursor::stmt_begin`] | real |
 //! | 71 | `ib_col_set_value` | [`Tuple::col_set_value`] | real |
@@ -125,9 +125,6 @@
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
 //! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP) |
 //! | 111 | `ib_exec_ddl_sql` | [`Engine::exec_ddl_sql`] | unsupported (deferred) |
-//!
-//! Cursors exist only once a table can be opened, so the cursor and tuple
-//! constructors marked *real* are reachable today only from unit tests.
 
 mod api0cfg;
 mod api0cur;

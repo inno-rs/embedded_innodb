@@ -403,3 +403,31 @@ pub trait SharedEngine: Sync {
     /// A new connection, used by one thread.
     fn connect(&self) -> Box<dyn Engine + '_>;
 }
+
+/// The [`SchemaSpec`] a built schema came from.
+pub fn spec_of(schema: &TableSchema) -> SchemaSpec {
+    SchemaSpec {
+        name: schema.name().to_owned(),
+        format: schema.format(),
+        page_size: schema.page_size(),
+        cols: schema
+            .columns()
+            .iter()
+            .map(|c| ColSpec::new(&c.name, c.col_type, c.attr, c.len))
+            .collect(),
+        indexes: schema
+            .indexes()
+            .iter()
+            .map(|i| IndexDef {
+                name: i.name().to_owned(),
+                cols: i
+                    .columns()
+                    .iter()
+                    .map(|c| (c.name.clone(), c.prefix_len))
+                    .collect(),
+                clustered: i.is_clustered(),
+                unique: i.is_unique(),
+            })
+            .collect(),
+    }
+}

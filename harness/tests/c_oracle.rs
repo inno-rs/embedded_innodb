@@ -1,5 +1,6 @@
 //! The model against the original Embedded InnoDB 1.0.6 C library. This
-//! validates the model (and the harness) against the real thing; it needs
+//! validates the model (and the harness) against the real thing, and our
+//! engine (`innodb::api`) against it directly; it needs
 //! `--features c-oracle` and the `oracle/` git submodule.
 //!
 //! ```sh
@@ -9,7 +10,8 @@
 #![cfg(feature = "c-oracle")]
 
 use harness::{
-    COracleEngine, ModelEngine, opgen, run_case, runner::report, scenarios,
+    COracleEngine, InnodbEngine, ModelEngine, opgen, run_case, runner::report,
+    scenarios,
 };
 use proptest::{prelude::*, test_runner::Config};
 
@@ -27,6 +29,16 @@ proptest! {
         let mut model = ModelEngine::new();
         let mut c = COracleEngine::new();
         if let Err(d) = run_case(&case, &mut model, &mut c) {
+            return Err(TestCaseError::fail(report(&d)));
+        }
+    }
+
+    /// Our engine against the 1.0.6 C library, directly.
+    #[test]
+    fn innodb_vs_c_oracle(case in opgen::case(30)) {
+        let mut ours = InnodbEngine::new();
+        let mut c = COracleEngine::new();
+        if let Err(d) = run_case(&case, &mut ours, &mut c) {
             return Err(TestCaseError::fail(report(&d)));
         }
     }

@@ -31,8 +31,9 @@ use innodb_oracle::{
 };
 
 use crate::engine::{
-    ColSpec, DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
+    DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
     SchemaSpec, SharedEngine, SrchMode, TableSchema, TblFmt, TrxLevel, Value,
+    spec_of,
 };
 
 fn err(e: IbErr) -> DbErr {
@@ -425,34 +426,6 @@ impl<'a> COracleConn<'a> {
         }
         oracle.create_table(&s).map_err(err)?;
         Ok(())
-    }
-}
-
-/// The [`SchemaSpec`] a built schema came from.
-fn spec_of(schema: &TableSchema) -> SchemaSpec {
-    SchemaSpec {
-        name: schema.name().to_owned(),
-        format: schema.format(),
-        page_size: schema.page_size(),
-        cols: schema
-            .columns()
-            .iter()
-            .map(|c| ColSpec::new(&c.name, c.col_type, c.attr, c.len))
-            .collect(),
-        indexes: schema
-            .indexes()
-            .iter()
-            .map(|i| IndexDef {
-                name: i.name().to_owned(),
-                cols: i
-                    .columns()
-                    .iter()
-                    .map(|c| (c.name.clone(), c.prefix_len))
-                    .collect(),
-                clustered: i.is_clustered(),
-                unique: i.is_unique(),
-            })
-            .collect(),
     }
 }
 
