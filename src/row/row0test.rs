@@ -27,6 +27,7 @@ use crate::{
         fsp0sys::create_system_tablespace,
     },
     fut::fut0fut::FilePages,
+    innodb::innodb0types::DbErr,
     lock::lock0lock::LockSys,
     mtr::mtr0env::PageEnv,
     row::{
@@ -37,8 +38,8 @@ use crate::{
         },
         row0vers::pcur_user_rec,
     },
-    tests::test0pool::PoolFixture,
-    trx::trx0sys::TrxSys,
+    tests::test0pool::{PoolFixture, PoolOpts},
+    trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
 
 /// The tablespace of the test tables.
@@ -97,12 +98,17 @@ impl Env {
     /// and trees share it), with the redo log and the commit-time redo
     /// self-check.
     pub async fn new_pool(imp: PoolImpl) -> Self {
+        Self::new_pool_with(PoolOpts::new(imp, 512)).await
+    }
+
+    /// [`new_pool`](Self::new_pool) with the pool, log and I/O backend of
+    /// `opts` (its lock system is replaced).
+    pub async fn new_pool_with(mut opts: PoolOpts) -> Self {
         let lock_sys = LockSys::new();
-        let fx = PoolFixture::new(
-            imp,
+        opts.lock_sys = Some(lock_sys.clone());
+        let fx = PoolFixture::create(
+            &opts,
             &[(0, SYS_PAGES), (SPACE, SPACE_PAGES)],
-            512,
-            Some(lock_sys.clone()),
         )
         .await;
         let io = fx.env();
@@ -123,6 +129,59 @@ impl Env {
             pool: Some(fx),
             next_index_id: 100,
         }
+    }
+
+    /// Shut the pool-backed environment down normally
+    /// ([`PoolFixture::shutdown`]); returns the directory of its files.
+    pub async fn shutdown(self) -> tempfile::TempDir {
+        let Env { sys, io, pool, .. } = self;
+        drop(sys);
+        drop(io);
+        pool.expect("a pool-backed environment").shutdown().await.0
+    }
+
+    /// Simulate a crash: drop everything without writing anything back.
+    /// Returns the directory of the files.
+    pub fn crash(self) -> tempfile::TempDir {
+        let Env { sys, io, pool, .. } = self;
+        drop(sys);
+        drop(io);
+        let fx = pool.expect("a pool-backed environment");
+        let PoolFixture { dir, stack, .. } = fx;
+        drop(stack);
+        dir
+    }
+
+    /// Open the files in `dir` after a [`shutdown`](Self::shutdown) or a
+    /// [`crash`](Self::crash): crash recovery ([`PoolFixture::open`]),
+    /// then the transaction system. Returns the environment, the
+    /// recovery report and the transactions recovered from the undo logs
+    /// (to roll back or clean up).
+    pub async fn open(
+        dir: tempfile::TempDir,
+        mut opts: PoolOpts,
+    ) -> Result<
+        (Self, crate::log::log0recovery::RecoveryReport, Vec<Arc<Trx>>),
+        DbErr,
+    > {
+        let lock_sys = LockSys::new();
+        opts.lock_sys = Some(lock_sys.clone());
+        let (fx, report) = PoolFixture::open(dir, &[0, SPACE], &opts).await?;
+        let io = fx.env();
+        let (sys, recovered) =
+            TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        Ok((
+            Env {
+                sys,
+                lock_sys,
+                io,
+                row_ids: Arc::new(RowIdAlloc::new(512, None)),
+                pool: Some(fx),
+                next_index_id: 1000,
+            },
+            report,
+            recovered,
+        ))
     }
 
     /// Creates `table` with indexes `(name, type, [(column, prefix)])`

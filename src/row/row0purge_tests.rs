@@ -86,7 +86,13 @@ mod tests {
     }
 
     async fn setup(n: u32) -> (Env, Arc<RowTable>, RowEnv, TrxPurge) {
-        let mut e = Env::new().await;
+        setup_in(Env::new().await, n).await
+    }
+
+    async fn setup_in(
+        mut e: Env,
+        n: u32,
+    ) -> (Env, Arc<RowTable>, RowEnv, TrxPurge) {
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let purge = TrxPurge::new(&e.sys);
@@ -261,5 +267,59 @@ mod tests {
         assert_eq!(got, big2);
         // The two pages of the first BLOB are freed.
         assert_eq!(used(&mut io).await, used_before - 2);
+    }
+
+    /// Purges every record twice, as a purge repeated after a crash does
+    /// (an undo log stays in the history until it is truncated).
+    struct Twice(crate::row::row0purge::RowPurger);
+
+    impl crate::trx::trx0purge::RowPurge for Twice {
+        async fn purge(
+            &mut self,
+            rec: &crate::trx::trx0purge::PurgeRec,
+            view: &crate::read::read0read::ReadView,
+        ) -> Result<(), crate::innodb::innodb0types::DbErr> {
+            self.0.purge(rec, view).await?;
+            self.0.purge(rec, view).await
+        }
+    }
+
+    /// `row_purge_upd_exist_or_extern` advances the BLOB reference in the
+    /// undo record as it frees the pages (`MLOG_4BYTES`), so purging the
+    /// record again frees nothing twice.
+    async fn purge_of_a_replaced_blob_is_idempotent(e: Env) {
+        let (e, t, env, purge) = setup_in(e, 3).await;
+        let big1 = vec![1u8; 40_000];
+        let big2 = vec![2u8; 40_000];
+        for (old, new) in [(&b"v0002"[..], &big1[..]), (&big1, &big2)] {
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            update(&e, &env, &trx, &t, (2, b"k0002", old), (2, b"k0002", new))
+                .await;
+            trx.commit().await.unwrap();
+        }
+        purge.run_until_idle(&mut Twice(env.purger())).await.unwrap();
+        e.validate(&t).await;
+        let mut io = e.io.mtr().await.unwrap();
+        let recs = scan(&mut io, t.clust()).await;
+        let got = BtrExtern { io: &mut io, index: &t.clust().def }
+            .ext_full(recs[1].field(4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(got, big2);
+        io.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_of_a_replaced_blob_is_idempotent_in_memory() {
+        purge_of_a_replaced_blob_is_idempotent(Env::new().await).await;
+    }
+
+    #[tokio::test]
+    async fn purge_of_a_replaced_blob_is_idempotent_on_the_pool() {
+        purge_of_a_replaced_blob_is_idempotent(
+            Env::new_pool(crate::buf::pool::PoolImpl::Hash).await,
+        )
+        .await;
     }
 }

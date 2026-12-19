@@ -31,10 +31,11 @@ writes is the 1.0.6 sequence and the bytes are the 1.0.6 bytes.
 
 ## Writes and redo
 
-Writes are raw and unlogged for now (resolved question Q14 of the buffer pool
-design). They all go through `FilePages::page_mut` and the `pub(crate)` view
-setters marked `INTERIM(P4)`; implementing `FspIo` on the mini-transaction
-makes them logged without touching the algorithms.
+Every write goes through `FilePages` on the mini-transaction, which `Mtr`
+implements: the view setters write through `PageWrite`, and `MtrPage` logs
+each one with the record 1.0.6 writes (`MLOG_1BYTE`..`MLOG_8BYTES`,
+`MLOG_WRITE_STRING`, `MLOG_INIT_FILE_PAGE`). The redo self-check verifies at
+every commit that the records reproduce the page.
 
 ## Not ported yet
 

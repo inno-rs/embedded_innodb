@@ -121,10 +121,6 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     discarded from the pool first (`buf_LRU_invalidate_tablespace`).
     `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
     data directory at startup.
-- `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
-  the interim `Dict` cache that the B-tree, page and record code still uses.
-  The integration step moves those users to `DictIndex` and `DictSys` and then
-  removes them. (`Table` still puts the system columns first, unlike 1.0.6.)
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

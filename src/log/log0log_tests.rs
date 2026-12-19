@@ -15,7 +15,7 @@ mod tests {
             log0group::{
                 LogFileHeader, LogGroupGeometry, recv_find_max_checkpoint,
             },
-            log0log::{Log, LogState, LogWaitMode},
+            log0log::{Log, LogState},
             log0recv::{
                 MlogBody, MlogRecord, ScannedLog, encode_mtr_group,
                 recv_calc_lsn_on_data_add, recv_scan_log,
@@ -271,15 +271,15 @@ mod tests {
         assert_eq!((s.groups.len(), s.recovered_lsn), (n as usize, end));
     }
 
-    /// The detached log used by the legacy buffer pool.
-    #[test]
-    fn detached_log_bookkeeping() {
-        let mut log =
+    /// A detached log (no files): appends and writes are bookkeeping only.
+    #[tokio::test]
+    async fn detached_log_bookkeeping() {
+        let log =
             Log::new(16 * 1024, Arc::new(Fil::new(1)), Default::default());
         assert_eq!(log.get_lsn(), LOG_START_LSN + 12);
         let r = log.try_append(&group(1, 2, 10)).unwrap();
         assert_eq!(r.start_lsn, LOG_START_LSN + 12);
-        log.write_up_to(r.end_lsn, LogWaitMode::LogWait, true);
+        log.write_to(r.end_lsn, true).await.unwrap();
         assert_eq!(log.flushed_to_disk_lsn(), r.end_lsn);
         log.with_state_locked(|st| {
             assert_eq!(st.written_to_all_lsn, r.end_lsn)

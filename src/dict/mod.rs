@@ -3,8 +3,7 @@
 //! * [`dict0mem`]: the in-memory table, column, index, field and foreign
 //!   key objects (`dict_table_t`, ...).
 //! * [`dict0dict`]: the dictionary cache [`dict0dict::DictSys`]
-//!   (`dict_sys_t`) and its latches; also the interim `Dict` cache of the
-//!   legacy B-tree descriptors.
+//!   (`dict_sys_t`) and its latches.
 //! * [`dict0boot`]: the dictionary header page, its id counters
 //!   ([`dict0boot::DictHeaderOps`]) and the hard-coded boot tables.
 //! * [`dict0rec`]: the records of the system tables.
@@ -20,9 +19,10 @@
 //!   ([`dict0adapt::DictAdapters`]: B-tree scans of the system tables,
 //!   single-table tablespaces).
 //! * [`dict0err`]: the dictionary error codes.
-//! * `dict0types` / `dict0table`: the legacy `Index`/`Table` descriptors
-//!   the B-tree code uses until the integration step moves it to
-//!   [`dict0mem::DictIndex`].
+//!
+//! Columns are ordered as in 1.0.6: the user columns first, then the
+//! system columns `DB_ROW_ID`, `DB_TRX_ID`, `DB_ROLL_PTR`
+//! (`dict_table_add_system_columns`).
 pub mod dict0adapt;
 mod dict0adapt_tests;
 pub mod dict0boot;
@@ -30,7 +30,6 @@ pub mod dict0crea;
 pub mod dict0ddl;
 mod dict0ddl_tests;
 pub mod dict0dict;
-mod dict0dict_tests;
 pub mod dict0err;
 pub mod dict0load;
 mod dict0load_tests;
@@ -39,5 +38,3 @@ mod dict0mem_tests;
 pub mod dict0rec;
 mod dict0rec_tests;
 pub mod dict0sysmem;
-pub(crate) mod dict0table;
-pub(crate) mod dict0types;

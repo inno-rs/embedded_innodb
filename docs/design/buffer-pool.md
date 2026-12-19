@@ -1075,6 +1075,8 @@ normative and is reflected in the body text above.
 | P7 benchmarks | this section | `benches/buf_pool.rs` |
 | P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged (#218) | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
 | P5 step 2: async `FilePages`/`FspIo`/`BtrIo` (Mtr implements all three), `fut`/`fsp` logged | merged | `src/fut/fut0fut.rs`, `src/fsp/{fsp0io,fsp0fsp,fsp0sys}.rs`, `src/btr/btr0io.rs` |
+| P5 stage 3: trx, row, dict on the pool (`PageEnv`) | merged (#220, #223) | `src/mtr/mtr0env.rs`, `src/trx`, `src/row`, `src/dict` |
+| P5 stage 4: end-to-end crash tests, concurrency test | merged | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1160,10 +1162,55 @@ Deviations from the text above, all compatible with the on-disk format:
   with `btr_validate_index`, `fsp_validate` and a model.
 - **Recovery over the pool**: `store::PoolPageStore` is a `PageStore` that reads through the pool
   and writes through to the files (for a pool without dirty pages, as during recovery);
-  `store::FilStore` is the uncached one. Startup ordering is unchanged.
-- **Deferred to P5**: `get_with_hint`,
-  vectored read-ahead, per-core sharded counters, the `ib_status` wiring of `BufPoolStats` (P6),
-  C-oracle verification of pages flushed by the new pool.
+  `store::FilStore` is the uncached one. Startup ordering is unchanged. A page whose checksum
+  fails in the pool (a torn write) is read raw from the file instead, so the doublewrite restore
+  and the redo apply see it as 1.0.6's recovery does (`buf_page_io_complete` skips the checksum
+  check while `recv_recovery_on`).
+- **End-to-end crash tests** (P5 stage 4): `tests::test0crash::CrashIo` is an `IoBackend` that
+  counts writes and, at a seeded point, "crashes": the write in progress keeps a random prefix of
+  whole 512-byte sectors (a torn page), and every later write, `set_len` and fsync goes to a
+  volatile overlay that reads still see but that is dropped with the backend. Fil and the redo
+  log both run on it. `row::row0pool_tests::crash_recovery_on_the_{hash,vm}_pool` create a
+  database (512 frames), reopen it with 32 frames and a 2 x 1 MiB log (so eviction, preflush
+  and checkpoints all happen), and run a transactional workload (inserts, updates to and from
+  BLOBs, deletes, rollbacks, purge, with a model) until one of three crashes:
+  - **Lost**: everything after a random operation is lost (log flushed, some pages written,
+    then the crash; no torn write);
+  - **Torn**: the crash hits a random data-file write: a doublewrite block or a home page is
+    torn;
+  - **Checkpoint**: the crash hits a write of the flush-and-checkpoint sequence.
+
+  Each kind runs with seeds 1..=6 on both pools. Recovery is the real startup path: the
+  `recv_recovery_from_checkpoint_start` / `finish` driver over `PoolPageStore` (doublewrite
+  restore first), then `TrxSys::open`, `rollback_or_clean_recovered` and purge. The test checks
+  that no page fails its checksum, that an open transaction was recovered and rolled back,
+  `btr_validate_index` and `fsp_validate`, that the rows and secondary keys are exactly the
+  committed ones (a commit in flight at the crash may be either way), that a new transaction
+  works, and that a clean shutdown and reopen needs no recovery. An off-line sweep of 96 runs
+  (seeds 1..=12, torn budgets of 60 and 150 writes) passed on both pools before the seeds were
+  fixed.
+- **Concurrency test**: `row0pool_tests::concurrent_transactions_on_the_{hash,vm}_pool` run on a
+  multi-thread runtime: a forced deadlock (one victim, rolled back whole), a forced lock wait
+  timeout (statement rolled back), then 6 tasks x 30 transactions updating overlapping rows in
+  random order. Every wait is under `tokio::time::timeout`; at the end purge runs, the trees and
+  `fsp` validate, and every row has the value of its last committed writer.
+- **Bugs found by these tests** (each fixed; the crash tests fail without the fix, and bug 2 also has `row0purge_tests::purge_of_a_replaced_blob_is_idempotent_*`):
+  1. Commit did not force the log (`flush_log_at_trx_commit = 1`): `Trx::commit` now flushes the
+     redo log up to the commit LSN after releasing the locks.
+  2. Purge freed the BLOB pages of an updated row without updating the BLOB reference in the
+     undo record, so a purge repeated after a crash freed them twice (fsp corruption). It now
+     frees one page per mtr and logs the new reference (`MLOG_4BYTES`), as
+     `btr_free_externally_stored_field` does on the undo page in 1.0.6.
+  3. `PoolPageStore` failed on a torn page (see above), so the doublewrite restore never ran over
+     the pool.
+  4. Rolling back a recovered transaction whose update crashed between the clustered record
+     update and the BLOB writes (1.0.6 commits the record with zero BLOB references first)
+     failed: `row_build_index_entry` now uses the local prefix of an unwritten BLOB column (as
+     InnoDB 5.5 does; 1.0.6 asserts), and the rollback passes `RB_RECOVERY` to the B-tree for a
+     recovered transaction, which makes `btr_free_externally_stored_field` skip the zero
+     reference.
+- **Deferred**: `get_with_hint`, vectored read-ahead, per-core sharded counters, the `ib_status`
+  wiring of `BufPoolStats` (P6).
 
 ### 10.1 `VmPool` (P7) notes and deviations
 

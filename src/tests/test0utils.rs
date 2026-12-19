@@ -1,15 +1,11 @@
-use std::{
-    mem::discriminant,
-    sync::{Arc, Mutex},
-};
+use std::{mem::discriminant, sync::Arc};
 
 use crate::{
     data::data0types::{
         DATA_NOT_NULL, DField, DFieldBuilder, DTYPE_DECIMAL, DTYPE_DOUBLE,
         DTYPE_FLOAT, DTYPE_INT, DTYPE_INT_UNSIGNED, DTYPE_VARCHAR, DTuple,
-        DTupleBuilder, DType,
+        DTupleBuilder,
     },
-    dict::dict0types::{Column, Field},
     innodb::innodb0types::{UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     mach::mach0data::mach_write_to_4,
     page::page0types::NoLog,
@@ -443,40 +439,6 @@ pub fn create_dfield(field_type: &FieldType) -> DField {
                 .unwrap()
         }
     }
-}
-
-/// Create new fields for index.
-///
-/// # Arguments
-///
-/// `n`: The total number of fields.
-///
-/// # Returns
-///
-/// `Vec<Field>` containing all the newly created fields.
-pub fn create_new_fields(n: usize) -> Vec<Field> {
-    let mut fields = Vec::<Field>::new();
-    for i in 0..n {
-        fields.push(Field {
-            col: Arc::new(Mutex::new(Column {
-                name: "".to_string(),
-                index: 0,
-                ord_part: 0,
-                dtype: DType {
-                    m_type: 0,
-                    len: 0,
-                    pr_type: 0,
-                    mb_min_len: 0,
-                    mb_max_len: 0,
-                },
-            })),
-            name: "".to_string(),
-            prefix_length: 0,
-            fixed_length: 0,
-        });
-    }
-
-    fields
 }
 
 /// Creates a fresh, per-test temporary directory and a server `Config`
