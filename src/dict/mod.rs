@@ -15,11 +15,16 @@
 //!   [`dict0crea::DdlFil`].
 //! * [`dict0sysmem`]: an in-memory system table store and a reader of
 //!   system table index pages.
+//! * [`dict0adapt`]: the integration traits over the real engine
+//!   ([`dict0adapt::DictAdapters`]: B-tree scans of the system tables,
+//!   single-table tablespaces).
 //! * [`dict0err`]: the dictionary error codes.
 //!
 //! Columns are ordered as in 1.0.6: the user columns first, then the
 //! system columns `DB_ROW_ID`, `DB_TRX_ID`, `DB_ROLL_PTR`
 //! (`dict_table_add_system_columns`).
+pub mod dict0adapt;
+mod dict0adapt_tests;
 pub mod dict0boot;
 pub mod dict0crea;
 pub mod dict0ddl;
