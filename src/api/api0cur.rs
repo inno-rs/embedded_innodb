@@ -491,7 +491,7 @@ impl<'t> Cursor<'t> {
                     | crate::innodb::innodb0types::DbErr::EndOfIndex
             ) {
                 // The cursor is left unpositioned after a failed search.
-                self.reset_prebuilt();
+                self.clear_prebuilt();
             }
             return Err(self.op_err(&srv, e));
         }
@@ -500,7 +500,9 @@ impl<'t> Cursor<'t> {
     }
 
     /// `row_prebuilt_reset`, keeping the lock mode and cluster access.
-    fn reset_prebuilt(&mut self) {
+    /// A fresh prebuilt that keeps only the cluster access and the lock
+    /// mode: the cursor is unpositioned.
+    fn clear_prebuilt(&mut self) {
         let index = self.index;
         if let Some(l) = &mut self.live {
             let need = l.pb.need_to_access_clustered;
@@ -508,6 +510,25 @@ impl<'t> Cursor<'t> {
             l.pb = Prebuilt::new(l.rt.clone(), index);
             l.pb.need_to_access_clustered = need;
             l.pb.select_lock_type = lock;
+        }
+    }
+
+    /// `row_prebuilt_reset`: a fresh statement state that keeps the
+    /// cursor's position. As in 1.0.6 the persistent cursors and the row
+    /// cache survive, so a cursor reset between two transactions reads on
+    /// from where it was (`ib_perf1` copies a table in batches that way).
+    fn reset_prebuilt(&mut self) {
+        let index = self.index;
+        if let Some(l) = &mut self.live {
+            let mut pb = Prebuilt::new(l.rt.clone(), index);
+            pb.need_to_access_clustered = l.pb.need_to_access_clustered;
+            pb.select_lock_type = l.pb.select_lock_type;
+            std::mem::swap(&mut pb.pcur, &mut l.pb.pcur);
+            std::mem::swap(&mut pb.clust_pcur, &mut l.pb.clust_pcur);
+            std::mem::swap(&mut pb.row_cache, &mut l.pb.row_cache);
+            std::mem::swap(&mut pb.search_tuple, &mut l.pb.search_tuple);
+            pb.result = l.pb.result;
+            l.pb = pb;
         }
     }
 
