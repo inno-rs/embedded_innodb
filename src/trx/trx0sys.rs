@@ -468,6 +468,12 @@ pub(crate) struct TrxSysShared {
     pub(crate) rsegs: Vec<Option<RsegMutex>>,
     /// Ids of the rollback segments in creation order (`rseg_list`).
     pub(crate) rseg_list: Vec<usize>,
+    /// `srv_max_purge_lag` (`ib_cfg` `max_purge_lag`): history list
+    /// length beyond which DML is delayed; 0 means no limit.
+    pub(crate) max_purge_lag: std::sync::atomic::AtomicU64,
+    /// `srv_dml_needed_delay`: microseconds each insert, update and delete
+    /// sleeps before it starts, set by every purge batch.
+    pub(crate) dml_needed_delay: std::sync::atomic::AtomicU64,
 }
 
 /// The transaction system (`trx_sys`): transaction ids and numbers, the
@@ -545,6 +551,8 @@ impl TrxSys {
                 }),
                 rsegs,
                 rseg_list,
+                max_purge_lag: std::sync::atomic::AtomicU64::new(0),
+                dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
             }),
         };
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(
@@ -662,6 +670,66 @@ impl TrxSys {
     /// `trx_sys->rseg_history_len`.
     pub fn history_len(&self) -> u64 {
         self.state().rseg_history_len
+    }
+
+    /// Sets `srv_max_purge_lag` (`ib_cfg` `max_purge_lag`, settable at
+    /// any time): the history list length beyond which purge asks DML to
+    /// slow down; 0 (the default) means no limit. Takes effect at the
+    /// next purge batch.
+    pub fn set_max_purge_lag(&self, lag: u64) {
+        self.shared
+            .max_purge_lag
+            .store(lag, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `srv_max_purge_lag`.
+    pub fn max_purge_lag(&self) -> u64 {
+        self.shared.max_purge_lag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `srv_dml_needed_delay`: the delay in microseconds the last purge
+    /// batch asked of each DML statement.
+    pub fn dml_needed_delay(&self) -> u64 {
+        self.shared.dml_needed_delay.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The part of `trx_purge` that determines `srv_dml_needed_delay`,
+    /// run with the trx system mutex held after the old purge view is
+    /// closed and before the new one is opened. No delay unless
+    /// `srv_max_purge_lag > 0` and no read view is open (an old consistent
+    /// read would keep the purge view from advancing, so delaying DML
+    /// would not help); then, with `ratio = rseg_history_len /
+    /// srv_max_purge_lag` (a `float`, as in 1.0.6), `(ratio - 0.5) *
+    /// 10000` microseconds once `ratio > 1`, and `ULINT_MAX` if `ratio >
+    /// ULINT_MAX / 10000`.
+    pub(crate) fn compute_dml_needed_delay(&self, st: &TrxSysState) {
+        let lag = self.max_purge_lag();
+        let mut delay = 0u64;
+        if lag > 0 && st.view_list.is_empty() {
+            let ratio = st.rseg_history_len as f32 / lag as f32;
+            if ratio > (u64::MAX / 10000) as f32 {
+                delay = u64::MAX;
+            } else if ratio > 1.0 {
+                // `(ratio - .5) * 10000`: the float ratio is promoted to
+                // double by the double literal.
+                delay = ((f64::from(ratio) - 0.5) * 10000.0) as u64;
+            }
+        }
+        self.shared
+            .dml_needed_delay
+            .store(delay, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `ib_delay_dml_if_needed`: sleeps for `srv_dml_needed_delay`
+    /// microseconds, if purge lags. The API calls it at the start of
+    /// every insert, update and delete (`ib_execute_insert_query_graph`,
+    /// `ib_execute_update_query_graph`), before the statement takes any
+    /// latch or lock.
+    pub async fn delay_dml_if_needed(&self) {
+        let d = self.dml_needed_delay();
+        if d > 0 {
+            tokio::time::sleep(std::time::Duration::from_micros(d)).await;
+        }
     }
 
     /// `trx_sys->max_trx_id`.
