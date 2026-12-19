@@ -54,4 +54,8 @@ pub enum BtrCurFlag {
     Binary,
     /// `BTR_CUR_HASH`: by the adaptive hash index (not ported).
     Hash,
+    /// `BTR_CUR_INSERT_TO_IBUF`: a `BTR_INSERT` search found the leaf
+    /// absent from the buffer pool and the entry was buffered in the
+    /// insert buffer instead; the cursor is not positioned.
+    InsertToIbuf,
 }
