@@ -140,8 +140,18 @@ pub(crate) async fn cold_db(
     n: u32,
     frames: usize,
 ) -> (PoolFixture, IndexDef) {
+    cold_db_with(imp, sec_index(comp), n, frames).await
+}
+
+/// [`cold_db`] with the index `index` (of [`sec_index`]'s shape).
+pub(crate) async fn cold_db_with(
+    imp: PoolImpl,
+    mut index: IndexDef,
+    n: u32,
+    frames: usize,
+) -> (PoolFixture, IndexDef) {
+    let comp = index.comp;
     let fx = PoolFixture::new(imp, &[(0, 640), (SP, 640)], 256, None).await;
-    let mut index = sec_index(comp);
     {
         let mut mtr = fx.stack.mtr().await.unwrap();
         create_system_tablespace(&mut mtr, 640).await.unwrap();

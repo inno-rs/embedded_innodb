@@ -82,6 +82,15 @@ pub fn dtype_new_store_for_order_and_null_size(
 /// `dtype_new_read_for_order_and_null_size` as compiled in 1.0.6: string
 /// types get `prtype = 1`; `mbminlen = mbmaxlen = 0` (the embedded
 /// build has no charsets).
+///
+/// Deviation: 1.0.6's hack also drops `DATA_NOT_NULL` of a string type.
+/// The dummy index of a merge then counts a NOT NULL string column of a
+/// COMPACT table as nullable: it misreads the page's records while
+/// searching and writes the merged record with a null bitmap the real
+/// index does not have, which corrupts the page (the C library fails an
+/// assertion in `btr_page_reorganize`). We keep `DATA_NOT_NULL`. The
+/// records the insert buffer stores are unchanged, and so are merges
+/// into REDUNDANT pages and of nullable columns.
 pub fn dtype_new_read_for_order_and_null_size(buf: &[u8]) -> DType {
     let mtype = u16::from(buf[0] & 63);
     let mut prtype = usize::from(buf[1]);
@@ -93,8 +102,8 @@ pub fn dtype_new_read_for_order_and_null_size(buf: &[u8]) -> DType {
     }
     let len = u16::from_be_bytes([buf[2], buf[3]]);
     if dtype_is_string_type(u32::from(mtype)) {
-        // FIXME in 1.0.6: "Hack for testing."
-        prtype = 1;
+        // FIXME in 1.0.6: "Hack for testing." (NOT NULL kept, see above.)
+        prtype = 1 | (prtype & DATA_NOT_NULL);
     }
     DType { m_type: mtype, len, pr_type: prtype, mb_min_len: 0, mb_max_len: 0 }
 }

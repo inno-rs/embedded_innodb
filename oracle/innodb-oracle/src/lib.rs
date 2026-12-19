@@ -449,7 +449,7 @@ fn start_engine() -> Mutex<Engine> {
 /// never calls [`Oracle::acquire`]. It panics if the shared engine was
 /// already started in this process.
 pub fn create_database_files(dir: &Path, data_file_path: &str) {
-    start_files_engine(dir, data_file_path);
+    start_files_engine(dir, data_file_path, FILES_BUFFER_POOL_SIZE);
     // SAFETY: the engine is started; no handle is open when it is shut
     // down.
     unsafe {
@@ -506,6 +506,32 @@ pub fn build_database_files<R>(
     )
 }
 
+/// As [`build_database_files`] (the database `"oracle"` is kept), with
+/// the given `shutdown` and `buffer_pool_size` in bytes (at least 5 MiB).
+/// It also opens existing files: with [`Shutdown::NoIbufMergePurge`] and
+/// a small pool, the files keep unmerged insert buffer records, which a
+/// second session on a copy of them merges at its `Shutdown::Normal`.
+pub fn build_database_files_with<R>(
+    dir: &Path,
+    data_file_path: &str,
+    shutdown: Shutdown,
+    buffer_pool_size: u64,
+    f: impl FnOnce(&Oracle) -> R,
+) -> R {
+    files_session_with(
+        dir,
+        data_file_path,
+        shutdown,
+        "oracle".into(),
+        true,
+        buffer_pool_size,
+        f,
+    )
+}
+
+/// The buffer pool of the files engine.
+const FILES_BUFFER_POOL_SIZE: u64 = 16 * 1024 * 1024;
+
 fn files_session<R>(
     dir: &Path,
     data_file_path: &str,
@@ -514,7 +540,27 @@ fn files_session<R>(
     keep_db: bool,
     f: impl FnOnce(&Oracle) -> R,
 ) -> R {
-    start_files_engine(dir, data_file_path);
+    files_session_with(
+        dir,
+        data_file_path,
+        shutdown,
+        db,
+        keep_db,
+        FILES_BUFFER_POOL_SIZE,
+        f,
+    )
+}
+
+fn files_session_with<R>(
+    dir: &Path,
+    data_file_path: &str,
+    shutdown: Shutdown,
+    db: String,
+    keep_db: bool,
+    buffer_pool_size: u64,
+    f: impl FnOnce(&Oracle) -> R,
+) -> R {
+    start_files_engine(dir, data_file_path, buffer_pool_size);
     let engine = FILES_ENGINE
         .get_or_init(|| Mutex::new(Engine { data_dir: dir.to_owned() }));
     let r = {
@@ -538,7 +584,11 @@ fn files_session<R>(
 
 /// Starts the C engine on database files in `dir` (creating them if
 /// needed), once per process.
-fn start_files_engine(dir: &Path, data_file_path: &str) {
+fn start_files_engine(
+    dir: &Path,
+    data_file_path: &str,
+    buffer_pool_size: u64,
+) {
     assert!(
         ENGINE.get().is_none(),
         "the shared oracle engine is already running in this process"
@@ -564,7 +614,7 @@ fn start_files_engine(dir: &Path, data_file_path: &str) {
     cfg_set_ulint("log_files_in_group", 2);
     cfg_set_ulint("log_file_size", 4 * 1024 * 1024);
     cfg_set_ulint("log_buffer_size", 384 * 1024);
-    cfg_set_ulint("buffer_pool_size", 16 * 1024 * 1024);
+    cfg_set_ulint("buffer_pool_size", buffer_pool_size);
     cfg_set_ulint("additional_mem_pool_size", 4 * 1024 * 1024);
     cfg_set_ulint("lock_wait_timeout", LOCK_WAIT_TIMEOUT_SECS);
     cfg_set_ulint("file_per_table", sys::IB_TRUE as u64);
