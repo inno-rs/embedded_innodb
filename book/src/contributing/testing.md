@@ -34,6 +34,16 @@
     signal or LSN.
 - **Deterministic randomness.** Randomised tests take a seed (print it on failure)
   and use `rand_chacha` so failures can be reproduced.
+- **Commit proptest regressions.** When a `proptest!` test fails, proptest
+  writes the shrunk failing seed to `proptest-regressions/<module path>.txt`
+  next to the crate's `Cargo.toml` (for the `innodb` crate, the repository
+  root's `proptest-regressions/`). These files are source: commit them in the
+  PR that fixes the failure, never delete or edit them by hand, and never add
+  them to `.gitignore` (the root `.gitignore` explicitly un-ignores them).
+  proptest replays every saved seed before generating new cases, so a fixed
+  bug stays covered. A regression file whose test was renamed or removed is
+  moved or deleted together with that test. Prefer also turning an
+  interesting seed into a named deterministic test.
 - **No hidden I/O.** A unit test for `page` or `rem` should not touch the file
   system; build a frame in memory.
 - **Assert on bytes for format code.** For anything written to disk, assert the
