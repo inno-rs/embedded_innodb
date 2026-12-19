@@ -233,6 +233,22 @@ impl TableSchema {
         })
     }
 
+    /// The schema of a table of the dictionary (no name checks).
+    pub(crate) fn from_dict(
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+        cols: Vec<ColumnDef>,
+    ) -> TableSchema {
+        TableSchema {
+            name: name.to_owned(),
+            format,
+            page_size,
+            cols,
+            indexes: Vec::new(),
+        }
+    }
+
     /// Table name (`"db/table"`).
     pub fn name(&self) -> &str {
         &self.name

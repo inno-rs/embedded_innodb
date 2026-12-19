@@ -4,7 +4,7 @@
 use std::sync::Barrier;
 
 use harness::{
-    DbErr, Engine, InnodbEngine, OpResult, Row, ScanSpec, SharedEngine, Value,
+    DbErr, Engine, OpResult, Row, ScanSpec, SharedEngine, Value,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -89,19 +89,3 @@ pub fn workers(
     });
 }
 
-/// [`SharedEngine`] for `innodb::api`, for the (ignored) runs of the
-/// multithreaded ports on our engine. `InnodbEngine` is one connection to
-/// its own instance, so each connection is a separate database here; this
-/// is replaced by real connections to one instance when the Rust engine
-/// can start (until then every connection fails at startup anyway).
-pub struct InnodbShared;
-
-impl SharedEngine for InnodbShared {
-    fn name(&self) -> String {
-        "innodb".into()
-    }
-
-    fn connect(&self) -> Box<dyn Engine + '_> {
-        Box::new(InnodbEngine::new())
-    }
-}

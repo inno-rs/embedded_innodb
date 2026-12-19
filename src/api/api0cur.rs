@@ -5,13 +5,40 @@
 //! either end is `Err(DB_END_OF_INDEX)`, a failed search is
 //! `Err(DB_RECORD_NOT_FOUND)`.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use super::{
     DbErr, Engine, Error, LckMode, MatchMode, Result, SrchMode, TableId,
-    TableSchema, Trx, Tuple, TupleKind,
+    TableSchema, Trx, Tuple, TupleKind, ColAttr, ColType,
     api0eng::{EngineInner, TableMeta, not_yet},
+    api0trx::lock_mode,
 };
+use crate::{
+    btr::{
+        btr0blob::btr_copy_externally_stored_field,
+        btr0pcur::{BtrPcur, PosState},
+        btr0types::BTR_SEARCH_LEAF,
+    },
+    row::{
+        row0ins::{InsNode, row_insert_for_client},
+        row0sel::{
+            CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
+            row_search_for_client,
+        },
+        row0types::{
+            RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
+        },
+        row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+        row0vers::pcur_user_rec,
+    },
+    srv::Srv,
+};
+
+/// The storage side of a cursor on a table of the engine.
+pub(crate) struct Live {
+    pub(crate) rt: Arc<RowTable>,
+    pub(crate) pb: Prebuilt,
+}
 
 /// `ib_crsr_t`: a cursor on one index of one table, optionally attached
 /// to a transaction it borrows. Dropping it is `ib_cursor_close`.
@@ -26,6 +53,8 @@ pub struct Cursor<'t> {
     pub(crate) cluster_access: bool,
     pub(crate) simple_select: bool,
     pub(crate) positioned: bool,
+    /// `None` for a detached cursor (no storage).
+    pub(crate) live: Option<Live>,
 }
 
 impl Cursor<'static> {
@@ -46,6 +75,29 @@ impl Cursor<'static> {
     }
 }
 
+fn row_srch(mode: SrchMode) -> RowSrch {
+    match mode {
+        SrchMode::G => RowSrch::G,
+        SrchMode::Ge => RowSrch::Ge,
+        SrchMode::L => RowSrch::L,
+        SrchMode::Le => RowSrch::Le,
+    }
+}
+
+fn row_match(mode: MatchMode) -> RowMatch {
+    match mode {
+        MatchMode::Closest => RowMatch::Default,
+        MatchMode::Exact => RowMatch::Exact,
+        MatchMode::ExactPrefix => RowMatch::ExactPrefix,
+    }
+}
+
+/// `ib_btr_cursor_is_positioned`.
+fn pcur_is_positioned(p: &BtrPcur) -> bool {
+    p.is_stored()
+        && matches!(p.pos_state, PosState::IsPositioned | PosState::WasPositioned)
+}
+
 impl<'t> Cursor<'t> {
     pub(crate) fn new(
         engine: Arc<EngineInner>,
@@ -63,6 +115,34 @@ impl<'t> Cursor<'t> {
             cluster_access: false,
             simple_select: false,
             positioned: false,
+            live: None,
+        }
+    }
+
+    /// `ib_create_cursor`: a cursor on index `index` of the engine's
+    /// table `rt`.
+    pub(crate) fn open(
+        engine: Arc<EngineInner>,
+        trx: Option<&'t Trx>,
+        rt: Arc<RowTable>,
+        index: usize,
+    ) -> Result<Cursor<'t>> {
+        let meta = Arc::new(TableMeta::from_dict(&rt.dict)?);
+        // dict_table_increment_handle_count: a DROP TABLE waits in the
+        // background drop list until the cursor is closed.
+        rt.dict.shared.inc_handles();
+        let mut c = Cursor::new(engine, trx, meta, index);
+        c.live = Some(Live { pb: Prebuilt::new(rt.clone(), index), rt });
+        if let Some(t) = trx {
+            c.assign_read_view(t);
+        }
+        Ok(c)
+    }
+
+    /// `trx_assign_read_view` of an attached transaction.
+    fn assign_read_view(&self, trx: &Trx) {
+        if let Ok(t) = trx.itrx() {
+            let _ = t.assign_read_view();
         }
     }
 
@@ -83,34 +163,54 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_open_index_using_name`: a cursor on another index of the
     /// same table sharing this cursor's transaction. `DB_TABLE_NOT_FOUND`
-    /// if the table has no index with that name.
+    /// if the table has no index with that name (compared exactly, as
+    /// 1.0.6 does; a detached cursor ignores case).
     pub async fn open_index_using_name(
         &self,
         name: &str,
     ) -> Result<Cursor<'t>> {
+        let live = self.live.is_some();
         let index = self
             .table
             .indexes
             .iter()
-            .position(|i| i.name.eq_ignore_ascii_case(name))
+            .position(|i| {
+                if live {
+                    i.name == name
+                } else {
+                    i.name.eq_ignore_ascii_case(name)
+                }
+            })
             .ok_or_else(|| {
                 Error::with_context(
                     DbErr::TableNotFound,
                     format!("no index {name:?}"),
                 )
             })?;
-        Ok(Cursor::new(
-            self.engine.clone(),
-            self.trx,
-            self.table.clone(),
-            index,
-        ))
+        match &self.live {
+            Some(l) => {
+                Cursor::open(self.engine.clone(), self.trx, l.rt.clone(), index)
+            }
+            None => Ok(Cursor::new(
+                self.engine.clone(),
+                self.trx,
+                self.table.clone(),
+                index,
+            )),
+        }
     }
 
     /// `ib_cursor_reset`: drops cached state and detaches the transaction.
     pub async fn reset(&mut self) -> Result<()> {
         self.trx = None;
         self.positioned = false;
+        if let Some(l) = &mut self.live {
+            let need = l.pb.need_to_access_clustered;
+            let lock = l.pb.select_lock_type;
+            l.pb = Prebuilt::new(l.rt.clone(), self.index);
+            l.pb.need_to_access_clustered = need;
+            l.pb.select_lock_type = lock;
+        }
         Ok(())
     }
 
@@ -129,6 +229,10 @@ impl<'t> Cursor<'t> {
             ));
         }
         self.trx = Some(trx);
+        if let Some(l) = &mut self.live {
+            l.pb.sql_stat_start = true;
+            self.assign_read_view(trx);
+        }
         Ok(())
     }
 
@@ -139,14 +243,90 @@ impl<'t> Cursor<'t> {
         })
     }
 
+    fn srv(&self) -> Result<Arc<Srv>> {
+        self.engine.srv().cloned()
+    }
+
+    /// Whether the table changed under the cursor (dropped, truncated or
+    /// rebuilt by DDL after the cursor was opened).
+    fn is_stale(&self, srv: &Srv) -> bool {
+        let Some(l) = &self.live else { return false };
+        match srv.row_table(l.rt.id()) {
+            Some(rt) => !Arc::ptr_eq(&rt.dict, &l.rt.dict),
+            None => srv.dict.table_get_on_id_in_cache(l.rt.id()).is_none(),
+        }
+    }
+
+    /// An error of a row operation: one caused by DDL on the table after
+    /// the cursor was opened (its old tablespace is gone, possibly while
+    /// the DDL is still running) is `DB_TABLE_NOT_FOUND`, as for a table
+    /// that does not exist.
+    fn op_err(&self, srv: &Srv, e: crate::innodb::innodb0types::DbErr) -> Error {
+        let e = Error::from(e);
+        if e.code() == DbErr::TablespaceDeleted
+            || (e.code() == DbErr::Error && self.is_stale(srv))
+        {
+            return Error::new(DbErr::TableNotFound);
+        }
+        e
+    }
+
+    fn live(&mut self) -> Result<&mut Live> {
+        self.live.as_mut().ok_or_else(|| {
+            Error::unsupported("no storage: the cursor is detached")
+        })
+    }
+
     /// `ib_cursor_insert_row`: inserts a row tuple.
     /// Errors include `DB_DATA_MISMATCH` (NULL in a NOT NULL column),
     /// `DB_DUPLICATE_KEY` and lock errors.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
-        self.require_trx()?;
-        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_insert_query_graph).
-        let _ = row;
-        not_yet("ib_cursor_insert_row: row insert")
+        let trx = self.require_trx()?;
+        let rt = self.live()?.rt.clone();
+        let srv = self.srv()?;
+        let mut node = InsNode::new(rt.clone());
+        for i in 0..row.n_cols().min(rt.n_user_cols()) {
+            let m = row.col_get_meta(i)?;
+            if m.col_type == ColType::Sys {
+                continue;
+            }
+            let v = row.col_get_value(i)?;
+            if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
+                return Err(Error::new(DbErr::DataMismatch));
+            }
+            node.row.fields[i] = field_of(&rt, i, v);
+        }
+        srv.trx_sys.delay_dml_if_needed().await;
+        let t = trx.itrx()?;
+        if !rt.clust().is_unique() {
+            srv.reserve_row_id().await?;
+        }
+        if self.is_stale(&srv) {
+            return Err(Error::new(DbErr::TableNotFound));
+        }
+        row_insert_for_client(&srv.row_env(), t, &mut node)
+            .await
+            .map_err(|e| self.op_err(&srv, e))?;
+        srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The persistent cursor on the clustered record the cursor is on:
+    /// its own on the clustered index, the clustered one with cluster
+    /// access, else `DB_ERROR`.
+    fn clust_pcur(&mut self) -> Result<BtrPcur> {
+        let index = self.index;
+        let l = self.live()?;
+        if index == 0 {
+            Ok(l.pb.pcur.clone())
+        } else if l.pb.need_to_access_clustered {
+            Ok(l.pb.clust_pcur.clone())
+        } else {
+            Err(Error::with_context(
+                DbErr::Error,
+                "secondary cursor without cluster access",
+            ))
+        }
     }
 
     /// `ib_cursor_update_row`: updates the row the cursor is on from `old`
@@ -156,24 +336,79 @@ impl<'t> Cursor<'t> {
         old: &Tuple,
         new: &Tuple,
     ) -> Result<()> {
-        self.require_trx()?;
-        self.require_clustered_access()?;
-        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_update_query_graph).
-        let _ = (old, new);
-        not_yet("ib_cursor_update_row: row update")
+        let trx = self.require_trx()?;
+        let pcur = self.clust_pcur()?;
+        let rt = self.live()?.rt.clone();
+        if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
+            return Err(Error::new(DbErr::DataMismatch));
+        }
+        let n = rt.n_user_cols();
+        let (mut o, mut nw) = (rt.row_template(), rt.row_template());
+        for i in 0..n.min(new.n_cols()) {
+            let m = new.col_get_meta(i)?;
+            if m.col_type == ColType::Sys {
+                continue;
+            }
+            let v = new.col_get_value(i)?;
+            if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
+                return Err(Error::new(DbErr::DataMismatch));
+            }
+            nw.fields[i] = field_of(&rt, i, v);
+            o.fields[i] = field_of(&rt, i, old.col_get_value(i)?);
+        }
+        let mut node = UpdNode::new(rt.clone());
+        node.update = row_upd_calc_diff(&rt, &o, &nw);
+        node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
+        let srv = self.srv()?;
+        srv.trx_sys.delay_dml_if_needed().await;
+        row_update_for_client(&srv.row_env(), trx.itrx()?, &mut node)
+            .await
+            .map_err(|e| self.op_err(&srv, e))?;
+        srv.stats.rows_updated.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// `ib_cursor_delete_row`: delete-marks the row the cursor is on.
     /// `DB_RECORD_NOT_FOUND` if not positioned.
     pub async fn delete_row(&mut self) -> Result<()> {
-        self.require_trx()?;
-        self.require_clustered_access()?;
-        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_update_query_graph).
-        not_yet("ib_cursor_delete_row: row update")
+        let trx = self.require_trx()?;
+        let pcur = self.clust_pcur()?;
+        if !pcur_is_positioned(&pcur) {
+            return Err(Error::new(DbErr::RecordNotFound));
+        }
+        let srv = self.srv()?;
+        let l = self.live()?;
+        let rt = l.rt.clone();
+        let deleted = match l.pb.row_cache.get() {
+            Some(rec) => rec.is_deleted(),
+            None => {
+                let mut p = pcur.clone();
+                match read_at(&srv, &rt, 0, &mut p).await? {
+                    Some(rec) => rec.is_deleted(),
+                    None => true,
+                }
+            }
+        };
+        if deleted {
+            return Err(Error::new(DbErr::RecordNotFound));
+        }
+        let mut node = UpdNode::new(rt);
+        node.is_delete = true;
+        node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
+        srv.trx_sys.delay_dml_if_needed().await;
+        row_update_for_client(&srv.row_env(), trx.itrx()?, &mut node)
+            .await
+            .map_err(|e| self.op_err(&srv, e))?;
+        srv.stats.rows_deleted.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn require_clustered_access(&self) -> Result<()> {
-        if self.index != 0 && !self.cluster_access {
+        let need = self
+            .live
+            .as_ref()
+            .map_or(self.cluster_access, |l| l.pb.need_to_access_clustered);
+        if self.index != 0 && !need {
             return Err(Error::with_context(
                 DbErr::Error,
                 "secondary cursor without cluster access",
@@ -186,29 +421,106 @@ impl<'t> Cursor<'t> {
     /// `DB_RECORD_NOT_FOUND` if the cursor is not positioned.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         self.require_trx()?;
-        let _ = row;
-        not_yet("ib_cursor_read_row: row select")
+        let srv = self.srv()?;
+        let index = self.index;
+        let l = self.live()?;
+        let rt = l.rt.clone();
+        let rec = if let Some(rec) = l.pb.row_cache.get() {
+            Some(rec.clone())
+        } else if !pcur_is_positioned(&l.pb.pcur) {
+            None
+        } else {
+            let clust = l.pb.need_to_access_clustered
+                && row.kind() == TupleKind::Row
+                && row.is_clustered();
+            let (ix, p) = if clust {
+                (0, &mut l.pb.clust_pcur)
+            } else {
+                (index, &mut l.pb.pcur)
+            };
+            match read_at(&srv, &rt, ix, p).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let stale = e.code() == DbErr::TablespaceDeleted
+                        || self.is_stale(&srv);
+                    return Err(if stale {
+                        Error::new(DbErr::TableNotFound)
+                    } else {
+                        e
+                    });
+                }
+            }
+        };
+        match rec {
+            Some(rec) if !rec.is_deleted() => {
+                let from = if row.is_clustered() { 0 } else { index };
+                read_tuple(&srv, &rt, from, &rec, row).await
+            }
+            _ => Err(Error::new(DbErr::RecordNotFound)),
+        }
+    }
+
+    async fn search(
+        &mut self,
+        mode: RowSrch,
+        match_mode: RowMatch,
+        dir: CurOp,
+    ) -> Result<i32> {
+        let trx = self.require_trx()?;
+        let srv = self.srv()?;
+        let l = self.live()?;
+        let r = row_search_for_client(
+            &srv.row_env(),
+            trx.itrx()?,
+            &mut l.pb,
+            mode,
+            match_mode,
+            dir,
+        )
+        .await;
+        let result = l.pb.result;
+        if let Err(e) = r {
+            return Err(self.op_err(&srv, e));
+        }
+        srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    fn empty_search_tuple(&mut self) -> Result<()> {
+        let l = self.live()?;
+        l.pb.search_tuple = tuple_of(Vec::new());
+        Ok(())
     }
 
     /// `ib_cursor_prev`. `DB_END_OF_INDEX` at the start of the index.
     pub async fn prev(&mut self) -> Result<()> {
-        not_yet("ib_cursor_prev: row select")
+        self.empty_search_tuple()?;
+        self.live()?.pb.row_cache.next();
+        self.search(RowSrch::L, RowMatch::Default, CurOp::Prev).await?;
+        Ok(())
     }
 
     /// `ib_cursor_next`. `DB_END_OF_INDEX` at the end of the index.
     pub async fn next(&mut self) -> Result<()> {
-        not_yet("ib_cursor_next: row select")
+        self.empty_search_tuple()?;
+        self.live()?.pb.row_cache.next();
+        self.search(RowSrch::G, RowMatch::Default, CurOp::Next).await?;
+        Ok(())
     }
 
     /// `ib_cursor_first`. `DB_END_OF_INDEX` (or `DB_RECORD_NOT_FOUND`) on
     /// an empty index.
     pub async fn first(&mut self) -> Result<()> {
-        not_yet("ib_cursor_first: row select")
+        self.empty_search_tuple()?;
+        self.search(RowSrch::G, RowMatch::Default, CurOp::MoveTo).await?;
+        Ok(())
     }
 
     /// `ib_cursor_last`.
     pub async fn last(&mut self) -> Result<()> {
-        not_yet("ib_cursor_last: row select")
+        self.empty_search_tuple()?;
+        self.search(RowSrch::L, RowMatch::Default, CurOp::MoveTo).await?;
+        Ok(())
     }
 
     /// `ib_cursor_moveto`: positions on `key` with `mode` and the cursor's
@@ -226,8 +538,23 @@ impl<'t> Cursor<'t> {
                 "moveto needs a key tuple",
             ));
         }
-        let _ = mode;
-        not_yet("ib_cursor_moveto: row select")
+        let match_mode = row_match(self.match_mode);
+        let index = self.index;
+        let l = self.live()?;
+        let ri = &l.rt.indexes[index];
+        let n = ri.dict.n_user_defined_cols;
+        let mut fields = Vec::with_capacity(n);
+        for i in 0..n {
+            let ty = col_dtype(ri.dict.fields[i].col());
+            fields.push(match key.col_get_value(i)? {
+                Some(v) => data_field(ty, v),
+                None => null_field(ty),
+            });
+        }
+        let mut t = tuple_of(fields);
+        t.n_fields_cmp = n;
+        l.pb.search_tuple = t;
+        self.search(row_srch(mode), match_mode, CurOp::MoveTo).await
     }
 
     /// `ib_cursor_set_match_mode`.
@@ -247,38 +574,54 @@ impl<'t> Cursor<'t> {
         if !trx.schema_lock_is_exclusive() {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
-        // INTEGRATION(dict): DictDdl::truncate_table (dict0ddl).
-        not_yet("ib_cursor_truncate: DDL")
+        let Some(l) = &self.live else {
+            return not_yet("ib_cursor_truncate: detached cursor");
+        };
+        let dict = l.rt.dict.clone();
+        drop(self);
+        trx.truncate_low(&dict).await
     }
 
     /// `ib_cursor_is_positioned`.
     pub fn is_positioned(&self) -> bool {
-        self.positioned
+        match &self.live {
+            Some(l) => pcur_is_positioned(&l.pb.pcur),
+            None => self.positioned,
+        }
     }
 
     /// `ib_cursor_lock`: table lock in `mode`, retried on lock waits.
     pub async fn lock(&mut self, mode: LckMode) -> Result<()> {
-        self.require_trx()?;
-        let _ = mode;
-        not_yet("ib_cursor_lock: lock layer")
+        let trx = self.require_trx()?;
+        self.live()?;
+        trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await
     }
 
     /// `ib_cursor_set_lock_mode`: takes IX (for `IB_LOCK_X`) or IS on the
     /// table and sets the row lock mode used by reads.
     pub async fn set_lock_mode(&mut self, mode: LckMode) -> Result<()> {
-        self.require_trx()?;
-        let _ = mode;
-        not_yet("ib_cursor_set_lock_mode: lock layer")
+        let intention = if mode == LckMode::X { LckMode::Ix } else { LckMode::Is };
+        self.lock(intention).await?;
+        self.lock_mode = mode;
+        self.live()?.pb.select_lock_type = lock_mode(mode);
+        Ok(())
     }
 
     /// `ib_cursor_set_cluster_access`: reads on a secondary index also
     /// fetch the clustered row.
     pub fn set_cluster_access(&mut self) {
         self.cluster_access = true;
+        if let Some(l) = &mut self.live {
+            l.pb.need_to_access_clustered = true;
+        }
     }
 
     /// `ib_cursor_stmt_begin`: marks the start of a new statement.
-    pub fn stmt_begin(&mut self) {}
+    pub fn stmt_begin(&mut self) {
+        if let Some(l) = &mut self.live {
+            l.pb.sql_stat_start = true;
+        }
+    }
 
     fn tuple(
         &self,
@@ -348,5 +691,96 @@ impl<'t> Cursor<'t> {
             }
         }
         Ok(dst)
+    }
+}
+
+/// The row field of column `col` of `rt` with value `v`.
+fn field_of(
+    rt: &RowTable,
+    col: usize,
+    v: Option<&[u8]>,
+) -> crate::data::data0types::DField {
+    let ty = col_dtype(&rt.dict.cols[col]);
+    match v {
+        Some(v) => data_field(ty, v),
+        None => null_field(ty),
+    }
+}
+
+/// `btr_pcur_restore_position` + the record: the record of index `ix`
+/// the persistent cursor `p` is on, `None` if it is gone.
+async fn read_at(
+    srv: &Srv,
+    rt: &RowTable,
+    ix: usize,
+    p: &mut BtrPcur,
+) -> Result<Option<RecCopy>> {
+    let ri = &rt.indexes[ix];
+    let mut io = srv.io.mtr().await?;
+    let r = async {
+        if !p.restore_position(&mut io, &ri.def, BTR_SEARCH_LEAF).await? {
+            return Ok(None);
+        }
+        pcur_user_rec(&mut io, ri, p).await
+    }
+    .await;
+    io.commit().await?;
+    Ok(r?)
+}
+
+/// `ib_read_tuple`: copies the fields of `rec` (a record of index `ix`)
+/// into `tuple`, fetching externally stored columns. A clustered row
+/// tuple is filled by column number, any other tuple by field position.
+async fn read_tuple(
+    srv: &Srv,
+    rt: &RowTable,
+    ix: usize,
+    rec: &RecCopy,
+    tuple: &mut Tuple,
+) -> Result<()> {
+    let ri = &rt.indexes[ix];
+    let by_col = tuple.kind() == TupleKind::Row && tuple.is_clustered();
+    let n = rec.n_fields();
+    let mut ext_io = None;
+    for i in 0..n {
+        let dst = if by_col { ri.col_no(i) } else { i };
+        if dst >= tuple.n_cols() {
+            continue;
+        }
+        let v = match rec.field(i) {
+            Some(d) if rec.is_ext(i) => {
+                if ext_io.is_none() {
+                    ext_io = Some(srv.io.mtr().await?);
+                }
+                let io = ext_io.as_mut().expect("set");
+                Some(btr_copy_externally_stored_field(io, &ri.def, d).await?)
+            }
+            Some(d) => Some(d.to_vec()),
+            None => None,
+        };
+        tuple.set_raw(dst, v);
+    }
+    if let Some(mut io) = ext_io {
+        io.commit().await?;
+    }
+    Ok(())
+}
+
+
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        let Some(l) = self.live.take() else { return };
+        l.rt.dict.shared.dec_handles();
+        let Ok(srv) = self.engine.srv().cloned() else { return };
+        if l.rt.dict.shared.n_handles_opened() == 0
+            && !srv.dict.background_drop_list().is_empty()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            h.spawn(async move {
+                if let Err(e) = srv.drop_tables_in_background().await {
+                    tracing::warn!("background drop: {e:?}");
+                }
+            });
+        }
     }
 }

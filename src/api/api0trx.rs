@@ -490,7 +490,16 @@ impl Trx {
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         self.require_exclusive()?;
         let (srv, t) = self.ddl_ctx().await?;
-        let id = self.lookup(name).await?.map(|t| t.id);
+        let table = self.lookup(name).await?;
+        let id = table.as_ref().map(|t| t.id);
+        // Other transactions' undo records and purge skip a dropped
+        // table (1.0.6 finds it gone from the cache): stop them reaching
+        // it before its tablespace goes.
+        if let Some(t) = &table
+            && t.shared.n_handles_opened() == 0
+        {
+            srv.unregister_table(t.id);
+        }
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t);
         let r = ops

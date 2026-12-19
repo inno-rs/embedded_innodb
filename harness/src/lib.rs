@@ -38,7 +38,7 @@ pub use engine::{
     OpResult, Row, ScanSpec, SchemaSpec, SharedEngine, SrchMode, TableSchema,
     TblFmt, TrxLevel, Value,
 };
-pub use innodb_engine::InnodbEngine;
+pub use innodb_engine::{InnodbEngine, InnodbShared};
 pub use model::{Bug, ModelEngine};
 pub use runner::{Divergence, run_case};
 

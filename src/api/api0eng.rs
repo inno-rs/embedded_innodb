@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use crate::{
     buf::pool::{PoolImpl, api::BufferPool},
-    dict::dict0crea::DdlFil,
+    dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
         DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
@@ -29,7 +29,9 @@ use super::{
     IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
     TrxLevel,
     api0cfg::file_format_id,
-    api0ddl::{Lookup, ddl_err, lookup_table, pack_index_id},
+    api0ddl::{
+        Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
+    },
     api0sch::table_name_check,
 };
 
@@ -156,6 +158,12 @@ pub(crate) struct IndexMeta {
     /// `>= n_user_cols` is a system column (`DB_ROW_ID` for
     /// `GEN_CLUST_INDEX`).
     pub(crate) key_fields: Vec<usize>,
+    /// Every field of an index record (`dict_index_t::fields`), when
+    /// known from the dictionary.
+    pub(crate) all_fields: Option<Vec<usize>>,
+    /// `dict_index_get_n_unique_in_tree`, when known from the
+    /// dictionary.
+    pub(crate) n_unique_in_tree: Option<usize>,
 }
 
 /// API-level description of an open table.
@@ -180,6 +188,8 @@ impl TableMeta {
             clustered: s.is_clustered(),
             unique: s.is_unique(),
             key_fields: s.columns().iter().map(|c| field(&c.name)).collect(),
+            all_fields: None,
+            n_unique_in_tree: None,
         };
         let mut indexes = Vec::new();
         match schema.clustered_index() {
@@ -190,6 +200,8 @@ impl TableMeta {
                 clustered: true,
                 unique: true,
                 key_fields: vec![n_user + SYS_ROW_ID],
+                all_fields: None,
+                n_unique_in_tree: None,
             }),
         }
         let secondary = schema.indexes().iter().filter(|i| !i.is_clustered());
@@ -197,6 +209,49 @@ impl TableMeta {
             indexes.push(to_meta(n as u32 + 1, s));
         }
         TableMeta { id, schema, indexes }
+    }
+
+    /// The layout of a table of the dictionary: its columns (system
+    /// columns excluded) and its indexes as the dictionary has them.
+    pub(crate) fn from_dict(t: &DictTable) -> Result<TableMeta> {
+        let n_user = t.n_user_cols();
+        let cols = (0..n_user)
+            .map(|i| {
+                let c = &t.cols[i];
+                super::ColumnDef {
+                    name: t.col_names[i].to_string(),
+                    col_type: ColType::try_from(c.mtype)
+                        .unwrap_or(ColType::Sys),
+                    attr: col_attr(c.prtype),
+                    client_type: (c.prtype & 0xFF) as u16,
+                    len: c.len,
+                }
+            })
+            .collect();
+        let (fmt, page_size) = table_format(t);
+        let schema =
+            TableSchema::from_dict(&t.name.to_string(), fmt, page_size, cols);
+        let mut indexes = Vec::new();
+        for i in &t.indexes {
+            let all: Vec<usize> = i.fields.iter().map(|f| f.col().ind).collect();
+            let n_user_def = i.n_user_defined_cols;
+            let key_fields = if n_user_def == 0 {
+                vec![n_user + SYS_ROW_ID]
+            } else {
+                all[..n_user_def].to_vec()
+            };
+            let n_unique = if i.is_clust() { i.n_uniq } else { all.len() };
+            indexes.push(IndexMeta {
+                id: IndexId(pack_index_id(t.id, i.id)?),
+                name: i.name.to_string(),
+                clustered: i.is_clust(),
+                unique: i.is_unique(),
+                key_fields,
+                all_fields: Some(all),
+                n_unique_in_tree: Some(n_unique),
+            });
+        }
+        Ok(TableMeta { id: TableId(t.id), schema, indexes })
     }
 
     pub(crate) fn n_user_cols(&self) -> usize {
@@ -229,6 +284,9 @@ impl TableMeta {
     /// Fields stored in an index record, in order: the key fields, then
     /// (secondary indexes) the clustered key fields not already present.
     pub(crate) fn index_fields(&self, index: usize) -> Vec<usize> {
+        if let Some(f) = &self.indexes[index].all_fields {
+            return f.clone();
+        }
         let mut f = self.indexes[index].key_fields.clone();
         if index != 0 {
             for k in &self.indexes[0].key_fields {
@@ -244,6 +302,12 @@ impl TableMeta {
     /// (`n_unique_in_tree`): the key fields of a unique index, otherwise
     /// all of [`Self::index_fields`].
     pub(crate) fn unique_fields(&self, index: usize) -> Vec<usize> {
+        if let (Some(f), Some(n)) = (
+            &self.indexes[index].all_fields,
+            self.indexes[index].n_unique_in_tree,
+        ) {
+            return f[..n.min(f.len())].to_vec();
+        }
         if self.indexes[index].unique {
             self.indexes[index].key_fields.clone()
         } else {
@@ -577,8 +641,13 @@ impl Engine {
         name: &str,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (name, trx);
-        not_yet("ib_cursor_open_table: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Name(name))
+            .await?
+            .filter(|t| !t.indexes.is_empty())
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        Cursor::open(self.inner.clone(), trx, rt, 0)
     }
 
     /// `ib_cursor_open_table_using_id`.
@@ -587,8 +656,13 @@ impl Engine {
         id: TableId,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (id, trx);
-        not_yet("ib_cursor_open_table_using_id: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Id(id.0))
+            .await?
+            .filter(|t| !t.indexes.is_empty())
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        Cursor::open(self.inner.clone(), trx, rt, 0)
     }
 
     /// `ib_cursor_open_index_using_id`: the packed id selects table and
@@ -598,8 +672,18 @@ impl Engine {
         id: IndexId,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (id, trx);
-        not_yet("ib_cursor_open_index_using_id: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Id(id.0 >> 32))
+            .await?
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        let ix = id.0 & 0xFFFF_FFFF;
+        let pos = rt
+            .indexes
+            .iter()
+            .position(|i| i.def.id == ix)
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        Cursor::open(self.inner.clone(), trx, rt, pos)
     }
 
     /// `ib_table_lock` without a cursor; see [`Trx::table_lock`].

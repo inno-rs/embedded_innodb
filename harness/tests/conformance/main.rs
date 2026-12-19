@@ -99,7 +99,7 @@ macro_rules! shared {
         #[test]
         #[ignore = until_integration!()]
         fn $ours() {
-            $run(&common::InnodbShared);
+            $run(&harness::InnodbShared::new());
         }
     };
 }

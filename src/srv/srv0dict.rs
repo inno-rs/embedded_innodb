@@ -484,3 +484,45 @@ impl TableLoader for AdapterTableLoader {
         })
     }
 }
+
+impl Srv {
+    /// `ddl_drop_tables_in_background`: drops the tables of the background
+    /// drop list (tables dropped while cursors had them open) whose
+    /// handles are now closed, each in a transaction of its own. Returns
+    /// the number of tables still waiting.
+    pub async fn drop_tables_in_background(&self) -> Result<usize, DbErr> {
+        for name in self.dict.background_drop_list() {
+            let latch = self.dict.lock_data_dictionary().await;
+            let g = latch.mutex_guard().expect("exclusive");
+            let t = self
+                .loader()
+                .table_get_low(g, name.as_bytes())
+                .await
+                .map_err(crate::srv::dict_err)?;
+            let Some(t) = t else {
+                self.dict.remove_from_background_drop_list(&name);
+                continue;
+            };
+            if t.shared.n_handles_opened() > 0 {
+                continue;
+            }
+            self.unregister_table(t.id);
+            let trx = self.trx_sys.trx_allocate();
+            trx.start().await?;
+            let ops = SrvDdl::new(self, &trx);
+            let r = ops
+                .ddl()
+                .drop_table(&latch, &ops.dtrx, name.as_bytes(), false)
+                .await;
+            trx.commit().await?;
+            self.commit_log_write().await?;
+            drop(latch);
+            self.refresh_row_table(t.id);
+            match r {
+                Ok(()) => self.dict.remove_from_background_drop_list(&name),
+                Err(e) => warn!("background drop of {name} failed: {e:?}"),
+            }
+        }
+        Ok(self.dict.background_drop_list().len())
+    }
+}
