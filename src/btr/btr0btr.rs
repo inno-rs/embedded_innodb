@@ -43,6 +43,7 @@ use crate::{
         },
         fsp0types::{Direction, FSEG_HDR_OFFSET, FSEG_HDR_SPACE},
     },
+    fut::fut0lst::{FilAddr, flst_add_first, flst_get_first, flst_remove},
     ibuf::ibuf0bitmap::{
         ibuf_reset_free_bits, ibuf_update_free_bits_for_two_pages_low,
         ibuf_update_free_bits_if_full,
@@ -372,8 +373,7 @@ pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
     level: usize,
 ) -> Result<Option<PageId>, DbErr> {
     if index.is_ibuf() {
-        // TODO(ibuf): btr_page_alloc_for_ibuf (the ibuf free list).
-        return Err(DbErr::Error);
+        return btr_page_alloc_for_ibuf(io, index).await.map(Some);
     }
     btr_root_block_get(io, index).await?;
     let seg =
@@ -395,6 +395,53 @@ pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
     Ok(Some(page))
 }
 
+/// The free list of the insert buffer tree, on its root.
+fn ibuf_free_list(index: &IndexDef) -> FilAddr {
+    FilAddr::new(index.page, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST)
+}
+
+/// `btr_page_alloc_for_ibuf`: takes the first page of the insert buffer
+/// free list (which the insert buffer keeps long enough) and X-latches
+/// it.
+async fn btr_page_alloc_for_ibuf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+) -> Result<PageId, DbErr> {
+    btr_root_block_get(io, index).await?;
+    let base = ibuf_free_list(index);
+    let node = flst_get_first(io, index.space, base).await?;
+    if node.is_null() {
+        return Err(DbErr::Corruption);
+    }
+    let page = PageId { space_id: index.space, page_no: node.page_no };
+    io.latch_page(page, PageLatch::X).await?;
+    flst_remove(
+        io,
+        index.space,
+        base,
+        FilAddr::new(node.page_no, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST_NODE),
+    )
+    .await?;
+    Ok(page)
+}
+
+/// `btr_page_free_for_ibuf`: puts `page` (X-latched) first in the insert
+/// buffer free list.
+async fn btr_page_free_for_ibuf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<(), DbErr> {
+    btr_root_block_get(io, index).await?;
+    flst_add_first(
+        io,
+        index.space,
+        ibuf_free_list(index),
+        FilAddr::new(page.page_no, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST_NODE),
+    )
+    .await
+}
+
 /// `btr_page_free_low`: returns `page` (X-latched) at `level` to its
 /// segment.
 pub async fn btr_page_free_low<IO: BtrIo + ?Sized>(
@@ -405,7 +452,7 @@ pub async fn btr_page_free_low<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     io.modify_clock_inc(page);
     if index.is_ibuf() {
-        return Err(DbErr::Error);
+        return btr_page_free_for_ibuf(io, index, page).await;
     }
     btr_root_block_get(io, index).await?;
     let seg =

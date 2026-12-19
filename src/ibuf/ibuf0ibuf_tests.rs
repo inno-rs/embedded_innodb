@@ -1,0 +1,378 @@
+//! The insert path of the insert buffer on a real pool: entries for
+//! leaves that are not in the buffer pool go to the ibuf tree.
+
+use std::collections::BTreeMap;
+
+use crate::{
+    btr::{
+        btr0btr::{btr_create, btr_validate_index, frame},
+        btr0cur::{
+            BtrCur, InsertResult, btr_cur_optimistic_insert,
+            btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
+        },
+        btr0pcur::BtrPcur,
+        btr0types::*,
+    },
+    buf::pool::PoolImpl,
+    fsp::{fsp0fsp::fsp_header_init, fsp0sys::create_system_tablespace},
+    fut::fut0fut::FilePages,
+    ibuf::{
+        Ibuf,
+        ibuf0bitmap::{
+            ibuf_bitmap_get_bits, ibuf_index_page_calc_free_from_bits,
+        },
+        ibuf0ibuf::{IbufData, mtr_on, read_seg_used},
+        ibuf0rec::IbufRec,
+        ibuf0types::*,
+    },
+    innodb::innodb0types::{PageId, TrxId},
+    mtr::mtr0env::PoolStack,
+    page::{
+        page0cur::PAGE_CUR_LE,
+        page0page::{page_get_max_trx_id, page_rec_is_supremum},
+    },
+    rem::rem0types::IndexDef,
+    tests::{
+        test0pool::{PoolFixture, PoolOpts},
+        test0utils::{kv_index, kv_tuple},
+    },
+};
+
+const SP: u32 = 7;
+const TRX: TrxId = TrxId(77);
+
+fn val(k: u32, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (k as usize * 7 + i) as u8).collect()
+}
+
+/// Inserts `(k, val)` into the secondary `index`; with `ibuf`, through
+/// a `BTR_INSERT` search that may buffer it. Returns whether it was
+/// buffered.
+pub(crate) async fn sec_insert(
+    stack: &PoolStack,
+    index: &IndexDef,
+    k: u32,
+    len: usize,
+    ibuf: bool,
+) -> bool {
+    let v = val(k, len);
+    let mut entry = kv_tuple(index, k, Some(&v));
+    let mut mtr = stack.mtr().await.unwrap();
+    let mut cur = BtrCur::for_index(index);
+    if ibuf {
+        cur.thr_trx_id = Some(TRX);
+    }
+    btr_cur_search_to_nth_level(
+        &mut mtr,
+        index,
+        0,
+        &entry,
+        PAGE_CUR_LE,
+        BTR_MODIFY_LEAF | BTR_INSERT,
+        &mut cur,
+    )
+    .await
+    .unwrap();
+    if cur.flag == BtrCurFlag::InsertToIbuf {
+        mtr.commit().await.unwrap();
+        return true;
+    }
+    let r = btr_cur_optimistic_insert(
+        &mut mtr,
+        BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
+        &mut cur,
+        index,
+        &mut entry,
+        0,
+        &mut None,
+        &mut None,
+    )
+    .await
+    .unwrap();
+    mtr.commit().await.unwrap();
+    if matches!(r, InsertResult::Inserted(_)) {
+        return false;
+    }
+    let mut mtr = stack.mtr().await.unwrap();
+    btr_cur_search_to_nth_level(
+        &mut mtr,
+        index,
+        0,
+        &entry,
+        PAGE_CUR_LE,
+        BTR_MODIFY_TREE,
+        &mut cur,
+    )
+    .await
+    .unwrap();
+    btr_cur_pessimistic_insert(
+        &mut mtr,
+        BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
+        &mut cur,
+        index,
+        &mut entry,
+        0,
+        &mut None,
+        &mut None,
+    )
+    .await
+    .unwrap();
+    mtr.commit().await.unwrap();
+    false
+}
+
+/// A secondary index on (INT, VARCHAR) in space `SP`.
+pub(crate) fn sec_index(comp: bool) -> IndexDef {
+    let mut index = kv_index(comp);
+    index.id = 31;
+    index.type_ = 0;
+    index.n_uniq = 2;
+    index.space = SP;
+    index
+}
+
+/// A database with the system tablespace and space `SP` holding a
+/// secondary index of `n` entries (even keys), shut down and opened
+/// again with `frames` frames: no leaf is in the buffer pool.
+pub(crate) async fn cold_db(
+    imp: PoolImpl,
+    comp: bool,
+    n: u32,
+    frames: usize,
+) -> (PoolFixture, IndexDef) {
+    let fx = PoolFixture::new(imp, &[(0, 640), (SP, 640)], 256, None).await;
+    let mut index = sec_index(comp);
+    {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        create_system_tablespace(&mut mtr, 640).await.unwrap();
+        mtr.commit().await.unwrap();
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        fsp_header_init(&mut mtr, SP, 640, 0).await.unwrap();
+        mtr.commit().await.unwrap();
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        index.page = btr_create(&mut mtr, 0, SP, index.id, comp)
+            .await
+            .unwrap()
+            .unwrap();
+        mtr.commit().await.unwrap();
+    }
+    for i in 0..n {
+        assert!(
+            !sec_insert(&fx.stack, &index, (i * 7919 % n) * 2, 120, false)
+                .await
+        );
+    }
+    let (dir, spaces, _) = fx.shutdown().await;
+    let (fx, _) = PoolFixture::open(dir, &spaces, &PoolOpts::new(imp, frames))
+        .await
+        .unwrap();
+    (fx, index)
+}
+
+/// The ibuf tree records as `(space, page, entry key)`, with the max trx
+/// id of each leaf.
+async fn ibuf_contents(
+    stack: &PoolStack,
+    ibuf: &Ibuf,
+) -> (Vec<(PageId, u32, usize)>, Vec<TrxId>) {
+    let index = ibuf.index().clone();
+    let mut mtr = mtr_on(stack);
+    let mut pcur = BtrPcur::new(&index);
+    pcur.open_at_index_side(&mut mtr, true, &index, BTR_SEARCH_LEAF)
+        .await
+        .unwrap();
+    let mut out = vec![];
+    let mut trx_ids = vec![];
+    let mut last_page = None;
+    loop {
+        if !pcur.move_to_next(&mut mtr).await.unwrap() {
+            break;
+        }
+        let p = frame(&mut mtr, pcur.page()).await.unwrap().to_vec();
+        if last_page != Some(pcur.page()) {
+            last_page = Some(pcur.page());
+            trx_ids.push(page_get_max_trx_id(&p));
+        }
+        if page_rec_is_supremum(pcur.rec())
+            || crate::page::page0page::page_rec_is_infimum(pcur.rec())
+        {
+            continue;
+        }
+        let r = IbufRec::new(&p, pcur.rec()).unwrap();
+        let (space, page_no) = r.space_page().unwrap();
+        let (e, _) = r.build_entry().unwrap();
+        let k = u32::from_be_bytes(e.fields[0].data[..4].try_into().unwrap());
+        out.push((
+            PageId { space_id: space, page_no },
+            k,
+            r.volume().unwrap(),
+        ));
+    }
+    mtr.commit().await.unwrap();
+    (out, trx_ids)
+}
+
+async fn bits(stack: &PoolStack, page: PageId, bit: usize) -> u8 {
+    let mut mtr = mtr_on(stack);
+    let b = ibuf_bitmap_get_bits(&mut mtr, page, bit).await.unwrap().unwrap();
+    mtr.commit().await.unwrap();
+    b
+}
+
+async fn check_sizes(stack: &PoolStack, ibuf: &Ibuf) -> IbufData {
+    let d = ibuf.data();
+    let mut mtr = mtr_on(stack);
+    let used = read_seg_used(&mut mtr).await.unwrap() as usize;
+    mtr.commit().await.unwrap();
+    assert_eq!(d.seg_size, used);
+    assert_eq!(d.size, d.seg_size - 1 - d.free_list_len);
+    d
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserts_for_cold_leaves_are_buffered() {
+    for (imp, comp) in [(PoolImpl::Hash, true), (PoolImpl::VmCache, false)] {
+        let (fx, index) = cold_db(imp, comp, 3000, 512).await;
+        let stack = fx.stack.clone();
+        let ibuf =
+            Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
+        let d = check_sizes(&stack, &ibuf).await;
+        assert_eq!(
+            (d.seg_size, d.size, d.free_list_len, d.height, d.empty),
+            (2, 1, 0, 1, true)
+        );
+        assert_eq!(d.max_size, 512 / 2);
+
+        // Without the hooks nothing is buffered.
+        assert!(!sec_insert(&stack, &index, 1, 120, true).await);
+        ibuf.install().unwrap();
+        let mut buffered = BTreeMap::new();
+        for i in 0..2000u32 {
+            let k = (i * 7919 % 2000) * 3 + 1;
+            if sec_insert(&stack, &index, k, 200, true).await {
+                buffered.insert(k, ());
+            }
+        }
+        assert!(buffered.len() > 200, "{} buffered", buffered.len());
+
+        let (recs, trx_ids) = ibuf_contents(&stack, &ibuf).await;
+        assert_eq!(recs.len(), buffered.len());
+        assert!(trx_ids.iter().all(|t| *t == TRX));
+        let mut per_page: BTreeMap<u32, usize> = BTreeMap::new();
+        for (page, k, vol) in &recs {
+            assert_eq!(page.space_id, SP);
+            assert!(buffered.contains_key(k));
+            *per_page.entry(page.page_no).or_default() += vol;
+        }
+        // Every page with entries has its BUFFERED bit, and the entries
+        // fit in the free space its bits promise.
+        for (&page_no, vol) in &per_page {
+            let page = PageId { space_id: SP, page_no };
+            assert_eq!(bits(&stack, page, IBUF_BITMAP_BUFFERED).await, 1);
+            let free = bits(&stack, page, IBUF_BITMAP_FREE).await;
+            assert!(*vol <= ibuf_index_page_calc_free_from_bits(free));
+        }
+        let d = check_sizes(&stack, &ibuf).await;
+        assert!(!d.empty);
+        assert_eq!(d.n_inserts as usize, buffered.len());
+        assert!(d.size > 1, "the ibuf tree grew: {d:?}");
+        // The tree is valid, and its free list pages carry the IBUF bit.
+        let mut mtr = mtr_on(&stack);
+        btr_validate_index(&mut mtr, ibuf.index()).await.unwrap();
+        mtr.commit().await.unwrap();
+        ibuf.uninstall();
+        fx.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn free_list_grows_and_excess_is_freed() {
+    let (fx, index) = cold_db(PoolImpl::Hash, true, 50, 256).await;
+    let stack = fx.stack.clone();
+    let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
+    let mut added = vec![];
+    for _ in 0..10 {
+        assert!(ibuf.add_free_page().await.unwrap());
+        let d = check_sizes(&stack, &ibuf).await;
+        added.push(d.free_list_len);
+    }
+    assert_eq!(added, (1..=10).collect::<Vec<_>>());
+    // The free list pages are typed and marked in the bitmap.
+    let mut mtr = mtr_on(&stack);
+    let mut node = crate::fut::fut0lst::flst_get_first(
+        &mut mtr,
+        0,
+        crate::ibuf::ibuf0ibuf::free_list_base(),
+    )
+    .await
+    .unwrap();
+    let mut n = 0;
+    let mut pages = vec![];
+    while !node.is_null() {
+        pages.push(node.page_no);
+        let p = FilePages::page(&mut mtr, 0, node.page_no).await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes([
+                p[crate::fil::fil0types::FIL_PAGE_TYPE],
+                p[crate::fil::fil0types::FIL_PAGE_TYPE + 1]
+            ]),
+            crate::fil::fil0types::FilPageType::IbufFreeList as u16
+        );
+        node = crate::fut::fut0lst::flst_get_next_addr(&mut mtr, 0, node)
+            .await
+            .unwrap();
+        n += 1;
+    }
+    mtr.commit().await.unwrap();
+    assert_eq!(n, 10);
+    for &no in &pages {
+        let id = PageId { space_id: 0, page_no: no };
+        assert_eq!(bits(&stack, id, IBUF_BITMAP_IBUF).await, 1);
+    }
+    // size 1, height 1: more than 3 + 0 + 3 free pages is too many; at
+    // most 4 go per call.
+    ibuf.free_excess_pages().await.unwrap();
+    assert_eq!(check_sizes(&stack, &ibuf).await.free_list_len, 6);
+    ibuf.free_excess_pages().await.unwrap();
+    assert_eq!(check_sizes(&stack, &ibuf).await.free_list_len, 5);
+    for &no in &pages[5..] {
+        let id = PageId { space_id: 0, page_no: no };
+        assert_eq!(bits(&stack, id, IBUF_BITMAP_IBUF).await, 0);
+    }
+    // A segment operation on space 0 frees excess pages through the hook.
+    for _ in 0..5 {
+        ibuf.add_free_page().await.unwrap();
+    }
+    assert_eq!(ibuf.data().free_list_len, 10);
+    ibuf.install().unwrap();
+    {
+        let mut mtr = stack.mtr().await.unwrap();
+        crate::fsp::fsp0fsp::fseg_create(&mut mtr, 0, 0, 38)
+            .await
+            .unwrap()
+            .unwrap();
+        mtr.commit().await.unwrap();
+    }
+    assert_eq!(ibuf.data().free_list_len, 6);
+    ibuf.uninstall();
+    let _ = index;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unique_and_clustered_indexes_are_not_buffered() {
+    let (fx, mut index) = cold_db(PoolImpl::Hash, false, 600, 256).await;
+    let stack = fx.stack.clone();
+    let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
+    ibuf.install().unwrap();
+    index.type_ = crate::rem::rem0types::DICT_UNIQUE;
+    assert!(!sec_insert(&stack, &index, 1, 50, true).await);
+    index.type_ = 0;
+    assert!(sec_insert(&stack, &index, 1197, 50, true).await);
+    let none = Ibuf::init_at_db_start(&stack, IbufUse::None).await.unwrap();
+    none.install().unwrap();
+    assert!(!sec_insert(&stack, &index, 601, 50, true).await);
+    none.uninstall();
+    drop(ibuf);
+    fx.shutdown().await;
+}

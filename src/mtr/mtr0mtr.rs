@@ -261,6 +261,8 @@ pub struct MtrEnv {
     pub index_latches: IndexLatches,
     /// The lock system whose record locks follow records the B-tree moves.
     pub lock_sys: Option<LockSys>,
+    /// The insert buffer, once it is started (`ibuf::Ibuf::start`).
+    ibuf: parking_lot::RwLock<Option<Arc<dyn crate::ibuf::IbufHooks>>>,
 }
 
 impl MtrEnv {
@@ -276,7 +278,22 @@ impl MtrEnv {
             autoextend: parking_lot::Mutex::new(autoextend),
             index_latches: IndexLatches::default(),
             lock_sys,
+            ibuf: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// Installs (or with `None` removes) the insert buffer the B-tree
+    /// and the file space layer call.
+    pub fn set_ibuf_hooks(
+        &self,
+        hooks: Option<Arc<dyn crate::ibuf::IbufHooks>>,
+    ) {
+        *self.ibuf.write() = hooks;
+    }
+
+    /// The insert buffer, if started.
+    pub fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {
+        self.ibuf.read().clone()
     }
 
     /// `fil_space_reserve_free_extents`.
