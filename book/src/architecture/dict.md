@@ -115,6 +115,24 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     opens on the first record `>=` the key (`btr_pcur_open_on_user_rec`) and
     stops at the first record past it in the collation order of the column.
     It reads the newest version without record locks, as `dict0load.c` does.
+  - `SysTableWriter`: `row_insert_for_client` / `row_update_for_client` on
+    the system tables in the DDL transaction, with undo logging and record
+    locks. An update whose clustered key changes (RENAME, TRUNCATE's new
+    table id) is a delete-mark plus insert, as `row_upd_clust_rec_by_insert`
+    does. The `PAGE_NO` write is in place (`MLOG_4BYTES`, no undo). When the
+    row layer rolls back the insert of a SYS_INDEXES row, it calls
+    `dict_drop_index_tree`, as `row_undo_ins_remove_clust_rec` does. This
+    frees the tree and writes `PAGE_NO = FIL_NULL`, the root free and the
+    write in one mini-transaction.
+  - `DictTrx`: `EngineDictTrx` (`ad.dict_trx(trx)` / `ad.new_dict_trx()`)
+    wraps a real `Trx`. It sets `trx->dict_operation` / `table_id`, which go
+    into the undo log header. Commit is `trx_commit`; rollback is
+    `trx_general_rollback` with `RowEnv::undoer`. The writer finds the
+    transaction by the id it had when the wrapper was made. After a commit
+    inside a DDL operation, the row layer restarts it at the next row
+    operation.
+  - `register_sys_tables` registers the `SYS_*` tables with the row
+    environment. Call it before recovered transactions are rolled back.
   - `DictFil` / `DdlFil`: `.ibd` files through `Fil`
     (`create_new_single_table_space`, `delete_tablespace`,
     `rename_tablespace`, `open_single_table_tablespace`), each with its
