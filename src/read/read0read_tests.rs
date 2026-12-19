@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
@@ -30,7 +32,7 @@ mod tests {
     fn sys() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).unwrap();
+        ready(create_system_tablespace(&mut io, 640)).unwrap();
         TrxSys::open(shared_io(io), LockSys::new()).unwrap().0
     }
 

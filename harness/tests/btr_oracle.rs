@@ -27,6 +27,8 @@
 
 use std::{path::PathBuf, process::Command};
 
+#[allow(unused_imports)]
+use innodb::fut::fut0fut::{SyncPages, ready};
 use innodb::{
     btr::{
         btr0blob::{
@@ -40,7 +42,7 @@ use innodb::{
             btr_cur_optimistic_update, btr_cur_pessimistic_insert,
             btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
         },
-        btr0io::{BtrIo, MemBtr},
+        btr0io::MemBtr,
         btr0types::*,
         btr0upd::{Upd, UpdField},
     },
@@ -50,7 +52,6 @@ use innodb::{
         DATA_TRX_ID_LEN, DATA_UNSIGNED, DFieldBuilder, DTuple,
     },
     fsp::fsp0fsp::fsp_header_init,
-    fut::fut0fut::FilePages,
     page::{
         page0cur::PAGE_CUR_LE,
         page0page::{
@@ -320,7 +321,7 @@ fn shape(io: &mut MemBtr, index: &IndexDef) -> Vec<Vec<usize>> {
         let mut lvl = 0;
         let mut next_first = None;
         while page_no != FILL_NULL {
-            let p = io.page(index.space, page_no).unwrap().to_vec();
+            let p = io.page_now(index.space, page_no).unwrap().to_vec();
             lvl = page_get_level(&p);
             level.push(page_get_n_recs(&p));
             if next_first.is_none() && lvl > 0 {
@@ -345,7 +346,7 @@ fn leaf_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut page_no = index.page;
     // Descend along the leftmost node pointers.
     loop {
-        let p = io.page(index.space, page_no).unwrap().to_vec();
+        let p = io.page_now(index.space, page_no).unwrap().to_vec();
         if page_get_level(&p) == 0 {
             break;
         }
@@ -356,7 +357,7 @@ fn leaf_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<(Vec<u8>, Vec<u8>)> {
     }
     let mut out = vec![];
     while page_no != FILL_NULL {
-        let p = io.page(index.space, page_no).unwrap().to_vec();
+        let p = io.page_now(index.space, page_no).unwrap().to_vec();
         for r in page_get_user_recs(&p).unwrap() {
             let offsets = rec_get_offsets(&p, r, index, usize::MAX).unwrap();
             let k = rec_get_nth_field(&p, r, &offsets, 0).unwrap();
@@ -377,11 +378,11 @@ fn load_c_tree(path: &PathBuf, sc: Scenario) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space(space, (image.len() / PAGE) as u32);
     for (no, page) in image.chunks(PAGE).enumerate() {
-        io.page_mut(space, no as u32).unwrap().copy_from_slice(page);
+        io.page_raw(space, no as u32).unwrap().copy_from_slice(page);
     }
     // The first index of a file-per-table space has its root on page 3.
     let root = 3;
-    let id = page_get_index_id(io.page(space, root).unwrap());
+    let id = page_get_index_id(io.page_now(space, root).unwrap());
     (io, clust_index(sc, space, root, id))
 }
 
@@ -413,17 +414,22 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 4096);
-    fsp_header_init(&mut io, SPACE, 4096, 0).unwrap();
-    let root =
-        btr_create(&mut io, DICT_CLUSTERED | DICT_UNIQUE, SPACE, 77, sc.comp)
-            .unwrap()
-            .unwrap();
-    io.commit();
+    ready(fsp_header_init(&mut io, SPACE, 4096, 0)).unwrap();
+    let root = ready(btr_create(
+        &mut io,
+        DICT_CLUSTERED | DICT_UNIQUE,
+        SPACE,
+        77,
+        sc.comp,
+    ))
+    .unwrap()
+    .unwrap();
+    io.commit_now().unwrap();
     let index = clust_index(sc, SPACE, root, 77);
     for k in keys(sc.order, sc.wide) {
         let mut entry = tuple(&index, k, sc.wide);
         let mut cur = BtrCur::for_index(&index);
-        btr_cur_search_to_nth_level(
+        ready(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -431,16 +437,16 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
             PAGE_CUR_LE,
             BTR_MODIFY_LEAF,
             &mut cur,
-        )
+        ))
         .unwrap();
-        let r = btr_cur_optimistic_insert(
+        let r = ready(btr_cur_optimistic_insert(
             &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
             &mut None,
-        )
+        ))
         .unwrap();
-        io.commit();
+        io.commit_now().unwrap();
         if let InsertResult::Fail = r {
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -448,14 +454,14 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
                 PAGE_CUR_LE,
                 BTR_MODIFY_TREE,
                 &mut cur,
-            )
+            ))
             .unwrap();
-            btr_cur_pessimistic_insert(
+            ready(btr_cur_pessimistic_insert(
                 &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
                 &mut None,
-            )
+            ))
             .unwrap();
-            io.commit();
+            io.commit_now().unwrap();
         }
     }
     for k in keys(sc.order, sc.wide).into_iter().filter(|&k| updated(k)) {
@@ -471,7 +477,7 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
         for (pass, latch) in
             [BTR_MODIFY_LEAF, BTR_MODIFY_TREE].into_iter().enumerate()
         {
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -479,23 +485,23 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
                 PAGE_CUR_LE,
                 latch,
                 &mut cur,
-            )
+            ))
             .unwrap();
             let done = if pass == 0 {
-                btr_cur_optimistic_update(
+                ready(btr_cur_optimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
-                )
+                ))
                 .unwrap()
                     == UpdateResult::Success
             } else {
-                btr_cur_pessimistic_update(
+                ready(btr_cur_pessimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
                     &mut None,
-                )
+                ))
                 .unwrap();
                 true
             };
-            io.commit();
+            io.commit_now().unwrap();
             if done {
                 break;
             }
@@ -552,16 +558,16 @@ fn btr_matches_c_oracle() {
                 name.trim_start_matches(&format!("{DB}/"))
             ));
             let (mut c_io, c_index) = load_c_tree(&file, sc);
-            btr_validate_index(&mut c_io, &c_index).unwrap_or_else(|e| {
-                panic!("{name}: C tree fails our validator: {e}")
-            });
+            ready(btr_validate_index(&mut c_io, &c_index)).unwrap_or_else(
+                |e| panic!("{name}: C tree fails our validator: {e}"),
+            );
             assert_eq!(leaf_rows(&mut c_io, &c_index), want, "{name}: C rows");
             let c_shape = shape(&mut c_io, &c_index);
 
             let (mut r_io, r_index) = build_rust_tree(sc);
-            btr_validate_index(&mut r_io, &r_index).unwrap_or_else(|e| {
-                panic!("{name}: our tree fails validation: {e}")
-            });
+            ready(btr_validate_index(&mut r_io, &r_index)).unwrap_or_else(
+                |e| panic!("{name}: our tree fails validation: {e}"),
+            );
             assert_eq!(
                 leaf_rows(&mut r_io, &r_index),
                 want,
@@ -703,7 +709,7 @@ type BlobRow = (Vec<u8>, Vec<u8>, Vec<u8>);
 fn blob_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<BlobRow> {
     let mut page_no = index.page;
     loop {
-        let p = io.page(index.space, page_no).unwrap().to_vec();
+        let p = io.page_now(index.space, page_no).unwrap().to_vec();
         if page_get_level(&p) == 0 {
             break;
         }
@@ -714,7 +720,7 @@ fn blob_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<BlobRow> {
     }
     let mut out = vec![];
     while page_no != FILL_NULL {
-        let p = io.page(index.space, page_no).unwrap().to_vec();
+        let p = io.page_now(index.space, page_no).unwrap().to_vec();
         for r in page_get_user_recs(&p).unwrap() {
             let offsets = rec_get_offsets(&p, r, index, usize::MAX).unwrap();
             let k = rec_get_nth_field(&p, r, &offsets, 0).unwrap().to_vec();
@@ -728,7 +734,7 @@ fn blob_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<BlobRow> {
                         .try_into()
                         .unwrap(),
                 );
-                let bp = io.page(index.space, first).unwrap();
+                let bp = io.page_now(index.space, first).unwrap();
                 assert_eq!(
                     u16::from_be_bytes([bp[24], bp[25]]),
                     FIL_PAGE_TYPE_BLOB
@@ -742,11 +748,12 @@ fn blob_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<BlobRow> {
             }
             let field = rec_get_nth_field(&p, r, &offsets, 3).unwrap();
             let v = if offsets.nth_extern(3) {
-                btr_copy_externally_stored_field(io, index, field).unwrap()
+                ready(btr_copy_externally_stored_field(io, index, field))
+                    .unwrap()
             } else {
                 field.to_vec()
             };
-            io.commit();
+            io.commit_now().unwrap();
             out.push((k, v, local));
         }
         page_no = btr_page_get_next(&p);
@@ -758,7 +765,7 @@ fn blob_rows(io: &mut MemBtr, index: &IndexDef) -> Vec<BlobRow> {
 /// the externally stored fields of the record with key `entry`.
 fn store_blob(io: &mut MemBtr, index: &IndexDef, entry: &DTuple, v: BigRec) {
     let mut cur = BtrCur::for_index(index);
-    btr_cur_search_to_nth_level(
+    ready(btr_cur_search_to_nth_level(
         io,
         index,
         0,
@@ -766,20 +773,20 @@ fn store_blob(io: &mut MemBtr, index: &IndexDef, entry: &DTuple, v: BigRec) {
         PAGE_CUR_LE,
         BTR_MODIFY_TREE,
         &mut cur,
-    )
+    ))
     .unwrap();
     let offsets = rec_get_offsets(
-        io.page(index.space, cur.page.page_no).unwrap(),
+        io.page_now(index.space, cur.page.page_no).unwrap(),
         cur.rec,
         index,
         usize::MAX,
     )
     .unwrap();
-    btr_store_big_rec_extern_fields(
+    ready(btr_store_big_rec_extern_fields(
         io, index, cur.page, cur.rec, &offsets, &v,
-    )
+    ))
     .unwrap();
-    io.commit();
+    io.commit_now().unwrap();
 }
 
 fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
@@ -787,12 +794,17 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 4096);
-    fsp_header_init(&mut io, SPACE, 4096, 0).unwrap();
-    let root =
-        btr_create(&mut io, DICT_CLUSTERED | DICT_UNIQUE, SPACE, 77, comp)
-            .unwrap()
-            .unwrap();
-    io.commit();
+    ready(fsp_header_init(&mut io, SPACE, 4096, 0)).unwrap();
+    let root = ready(btr_create(
+        &mut io,
+        DICT_CLUSTERED | DICT_UNIQUE,
+        SPACE,
+        77,
+        comp,
+    ))
+    .unwrap()
+    .unwrap();
+    io.commit_now().unwrap();
     let index = blob_index(comp, SPACE, root, 77);
     let entry_of = |k: u32, v: Vec<u8>| {
         let sc = Scenario { comp, order: Order::Random, wide: false };
@@ -809,7 +821,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
         let mut entry = entry_of(k, blob_value(k));
         let mut big_rec = None;
         let mut cur = BtrCur::for_index(&index);
-        btr_cur_search_to_nth_level(
+        ready(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -817,9 +829,9 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
             PAGE_CUR_LE,
             BTR_MODIFY_LEAF,
             &mut cur,
-        )
+        ))
         .unwrap();
-        let r = btr_cur_optimistic_insert(
+        let r = ready(btr_cur_optimistic_insert(
             &mut io,
             flags,
             &mut cur,
@@ -828,11 +840,11 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
             0,
             &mut None,
             &mut big_rec,
-        )
+        ))
         .unwrap();
-        io.commit();
+        io.commit_now().unwrap();
         if let InsertResult::Fail = r {
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -840,9 +852,9 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                 PAGE_CUR_LE,
                 BTR_MODIFY_TREE,
                 &mut cur,
-            )
+            ))
             .unwrap();
-            btr_cur_pessimistic_insert(
+            ready(btr_cur_pessimistic_insert(
                 &mut io,
                 flags,
                 &mut cur,
@@ -851,9 +863,9 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                 0,
                 &mut None,
                 &mut big_rec,
-            )
+            ))
             .unwrap();
-            io.commit();
+            io.commit_now().unwrap();
         }
         if let Some(v) = big_rec {
             store_blob(&mut io, &index, &entry, v);
@@ -870,7 +882,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
         for (pass, latch) in
             [BTR_MODIFY_LEAF, BTR_MODIFY_TREE].into_iter().enumerate()
         {
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -878,17 +890,17 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                 PAGE_CUR_LE,
                 latch,
                 &mut cur,
-            )
+            ))
             .unwrap();
             let mut big_rec = None;
             let done = if pass == 0 {
-                btr_cur_optimistic_update(
+                ready(btr_cur_optimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
-                )
+                ))
                 .unwrap()
                     == UpdateResult::Success
             } else {
-                btr_cur_pessimistic_update(
+                ready(btr_cur_pessimistic_update(
                     &mut io,
                     flags,
                     &mut cur,
@@ -897,11 +909,11 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                     0,
                     &mut None,
                     &mut big_rec,
-                )
+                ))
                 .unwrap();
                 true
             };
-            io.commit();
+            io.commit_now().unwrap();
             if let Some(v) = big_rec {
                 store_blob(&mut io, &index, &key, v);
             }
@@ -931,11 +943,11 @@ fn check_blob_tables(dir: &std::path::Path, failures: &mut Vec<String>) {
         let mut c_io = MemBtr::new();
         c_io.spaces.create_space(space, (image.len() / PAGE) as u32);
         for (no, page) in image.chunks(PAGE).enumerate() {
-            c_io.page_mut(space, no as u32).unwrap().copy_from_slice(page);
+            c_io.page_raw(space, no as u32).unwrap().copy_from_slice(page);
         }
-        let id = page_get_index_id(c_io.page(space, 3).unwrap());
+        let id = page_get_index_id(c_io.page_now(space, 3).unwrap());
         let c_index = blob_index(comp, space, 3, id);
-        btr_validate_index(&mut c_io, &c_index).unwrap_or_else(|e| {
+        ready(btr_validate_index(&mut c_io, &c_index)).unwrap_or_else(|e| {
             panic!("{name}: C tree fails our validator: {e}")
         });
         let c_rows = blob_rows(&mut c_io, &c_index);
@@ -947,7 +959,7 @@ fn check_blob_tables(dir: &std::path::Path, failures: &mut Vec<String>) {
         let c_shape = shape(&mut c_io, &c_index);
 
         let (mut r_io, r_index) = build_rust_blob_tree(comp);
-        btr_validate_index(&mut r_io, &r_index).unwrap_or_else(|e| {
+        ready(btr_validate_index(&mut r_io, &r_index)).unwrap_or_else(|e| {
             panic!("{name}: our tree fails validation: {e}")
         });
         let r_rows = blob_rows(&mut r_io, &r_index);

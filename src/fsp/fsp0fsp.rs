@@ -19,9 +19,17 @@
 //! functions of the same name and run on any [`FspIo`]; they produce the
 //! same bytes as 1.0.6 for the same sequence of calls.
 //!
-//! INTERIM(P4): every modification is a raw, unlogged write through
-//! [`FilePages::page_mut`] and the `pub(crate)` setters of the views
-//! (resolved Q14). They become logged `MtrPage` writes when redo lands.
+//! Every modification is a logged write through [`FilePages::page_mut`]
+//! (an [`MtrPage`](crate::mtr::mtr0mtr::MtrPage)) with the records 1.0.6
+//! writes: `MLOG_1BYTE` for descriptor bitmap bytes, `MLOG_2BYTES` /
+//! `MLOG_4BYTES` for header fields and list nodes, `MLOG_8BYTES` for
+//! segment and extent ids, `MLOG_INIT_FILE_PAGE` for a new page and
+//! `MLOG_IBUF_BITMAP_INIT` for an insert buffer bitmap page.
+//!
+//! Every entry point X-latches the space header page first. That stands in
+//! for the space latch of 1.0.6 (`mtr_x_lock(fil_space_get_latch(space))`):
+//! it serializes the file-space operations of a space, so their page
+//! latches never deadlock among themselves.
 //!
 //! Not ported (no counterpart yet): `ibuf_free_excess_pages` before an
 //! allocation in space 0, `btr_search_drop_page_hash_when_freed`, and the
@@ -31,8 +39,8 @@ use tracing::error;
 
 use crate::{
     fil::fil0types::{
-        FIL_PAGE_DATA, FIL_PAGE_LSN, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID,
-        FIL_PAGE_TYPE, FILL_NULL, FilPageType,
+        FIL_PAGE_DATA, FIL_PAGE_SPACE_ID, FIL_PAGE_TYPE, FILL_NULL,
+        FilPageType,
     },
     fsp::{
         fsp0io::FspIo,
@@ -43,14 +51,19 @@ use crate::{
         },
     },
     fut::{
-        fut0fut::FilePages,
+        fut0fut::{FilePages, PageLatch},
         fut0lst::{
             FilAddr, FlstBase, FlstNode, flst_add_last, flst_collect,
             flst_get_first, flst_get_len, flst_remove, flst_validate,
         },
     },
-    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    page::page0types::{be, checked_range},
+    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    log::{
+        log0apply,
+        log0recv::{MlogBody, MlogRecord},
+    },
+    mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
+    page::page0types::{PageWrite, Sub, be, checked_range},
 };
 
 pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
@@ -178,10 +191,7 @@ pub const XDES_PER_PAGE: usize = UNIV_PAGE_SIZE / FSP_EXTENT_SIZE;
 // ---------------------------------------------------------------------------
 // Insert buffer bitmap page (initialized by fsp_fill_free_list).
 
-/// `IBUF_BITMAP`: the bitmap starts at `PAGE_DATA`.
-pub const IBUF_BITMAP: usize = crate::page::page0page::PAGE_DATA;
-/// `IBUF_BITS_PER_PAGE`.
-pub const IBUF_BITS_PER_PAGE: usize = 4;
+pub use crate::log::log0apply::{IBUF_BITMAP, IBUF_BITS_PER_PAGE};
 
 /// The space-header lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,11 +242,6 @@ impl FsegList {
 
 fn sub(b: &[u8], off: usize, len: usize) -> Result<&[u8], DbErr> {
     Ok(&b[checked_range(b.len(), off, len)?])
-}
-
-fn sub_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8], DbErr> {
-    let r = checked_range(b.len(), off, len)?;
-    Ok(&mut b[r])
 }
 
 /// `dict_table_flags_to_zip_size(flags) != 0`: compressed tablespaces are
@@ -327,53 +332,46 @@ impl<B: AsRef<[u8]>> FspHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> FspHeader<B> {
-    // INTERIM(P4): raw, unlogged setters (MLOG_4BYTES / MLOG_8BYTES).
-
+impl<B: PageWrite> FspHeader<B> {
     fn set_field(&mut self, off: usize, v: u32) {
-        be::set_u32(self.page.as_mut(), FSP_HEADER_OFFSET + off, v)
-            .expect("space header fields lie inside the page")
+        self.page.write_u32(FSP_HEADER_OFFSET + off, v)
     }
 
-    pub(crate) fn set_space_id(&mut self, v: SpaceId) {
+    pub fn set_space_id(&mut self, v: SpaceId) {
         self.set_field(FSP_SPACE_ID, v)
     }
 
-    pub(crate) fn set_not_used(&mut self, v: u32) {
+    pub fn set_not_used(&mut self, v: u32) {
         self.set_field(FSP_NOT_USED, v)
     }
 
-    pub(crate) fn set_size(&mut self, v: u32) {
+    pub fn set_size(&mut self, v: u32) {
         self.set_field(FSP_SIZE, v)
     }
 
-    pub(crate) fn set_free_limit(&mut self, v: u32) {
+    pub fn set_free_limit(&mut self, v: u32) {
         self.set_field(FSP_FREE_LIMIT, v)
     }
 
-    pub(crate) fn set_space_flags(&mut self, v: u32) {
+    pub fn set_space_flags(&mut self, v: u32) {
         self.set_field(FSP_SPACE_FLAGS, v)
     }
 
-    pub(crate) fn set_frag_n_used(&mut self, v: u32) {
+    pub fn set_frag_n_used(&mut self, v: u32) {
         self.set_field(FSP_FRAG_N_USED, v)
     }
 
-    pub(crate) fn set_seg_id(&mut self, v: u64) {
-        be::set_u64(self.page.as_mut(), FSP_HEADER_OFFSET + FSP_SEG_ID, v)
-            .expect("space header fields lie inside the page")
+    pub fn set_seg_id(&mut self, v: u64) {
+        self.page.write_u64(FSP_HEADER_OFFSET + FSP_SEG_ID, v)
     }
 
     /// The base node of `list`, mutably.
-    pub(crate) fn list_mut(&mut self, list: FspList) -> FlstBase<&mut [u8]> {
-        FlstBase::new_checked(
-            sub_mut(
-                self.page.as_mut(),
-                FSP_HEADER_OFFSET + list.offset(),
-                FLST_BASE_NODE_SIZE,
-            )
-            .expect("space header lists lie inside the page"),
-        )
+    pub fn list_mut(&mut self, list: FspList) -> FlstBase<Sub<&mut B>> {
+        FlstBase::new_checked(Sub::new(
+            &mut self.page,
+            FSP_HEADER_OFFSET + list.offset(),
+            FLST_BASE_NODE_SIZE,
+        ))
         .expect("sized above")
     }
 }
@@ -467,33 +465,40 @@ impl<B: AsRef<[u8]>> Xdes<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> Xdes<B> {
-    // INTERIM(P4): raw, unlogged setters.
-
-    pub(crate) fn set_id(&mut self, id: u64) {
-        be::set_u64(self.buf.as_mut(), XDES_ID, id).expect("sized")
+impl<B: PageWrite> Xdes<B> {
+    /// `XDES_ID` (`MLOG_8BYTES`).
+    pub fn set_id(&mut self, id: u64) {
+        self.buf.write_u64(XDES_ID, id)
     }
 
-    pub(crate) fn set_state(&mut self, state: u32) {
+    /// `xdes_set_state` (`MLOG_4BYTES`).
+    pub fn set_state(&mut self, state: u32) {
         debug_assert!((XDES_FREE..=XDES_FSEG).contains(&state));
-        be::set_u32(self.buf.as_mut(), XDES_STATE, state).expect("sized")
+        self.buf.write_u32(XDES_STATE, state)
     }
 
-    /// `xdes_set_bit`.
-    pub(crate) fn set_bit(&mut self, bit: usize, offset: usize, val: bool) {
+    /// `xdes_set_bit`: rewrites the bitmap byte (`MLOG_1BYTE`).
+    pub fn set_bit(&mut self, bit: usize, offset: usize, val: bool) {
         debug_assert!(bit <= XDES_CLEAN_BIT && offset < FSP_EXTENT_SIZE);
         let index = bit + XDES_BITS_PER_PAGE * offset;
-        let b = &mut self.buf.as_mut()[XDES_BITMAP + index / 8];
+        let at = XDES_BITMAP + index / 8;
+        let mut b = self.buf.as_ref()[at];
         if val {
-            *b |= 1 << (index % 8);
+            b |= 1 << (index % 8);
         } else {
-            *b &= !(1 << (index % 8));
+            b &= !(1 << (index % 8));
         }
+        self.buf.write_u8(at, b)
     }
 
-    /// `xdes_init`: every page free and clean, state `XDES_FREE`.
-    pub(crate) fn init(&mut self) {
-        self.buf.as_mut()[XDES_BITMAP..XDES_SIZE].fill(0xff);
+    /// `xdes_init`: every page free and clean (the bitmap as
+    /// `MLOG_4BYTES` writes of all-ones, as 1.0.6), state `XDES_FREE`.
+    pub fn init(&mut self) {
+        let mut i = XDES_BITMAP;
+        while i < XDES_SIZE {
+            self.buf.write_u32(i, 0xFFFF_FFFF);
+            i += 4;
+        }
         self.set_state(XDES_FREE);
     }
 }
@@ -568,34 +573,35 @@ impl<B: AsRef<[u8]>> Inode<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> Inode<B> {
-    // INTERIM(P4): raw, unlogged setters.
-
-    pub(crate) fn set_id(&mut self, id: u64) {
-        be::set_u64(self.buf.as_mut(), FSEG_ID, id).expect("sized")
+impl<B: PageWrite> Inode<B> {
+    /// `FSEG_ID` (`MLOG_8BYTES`).
+    pub fn set_id(&mut self, id: u64) {
+        self.buf.write_u64(FSEG_ID, id)
     }
 
-    pub(crate) fn set_not_full_n_used(&mut self, v: u32) {
-        be::set_u32(self.buf.as_mut(), FSEG_NOT_FULL_N_USED, v).expect("sized")
+    /// `FSEG_NOT_FULL_N_USED` (`MLOG_4BYTES`).
+    pub fn set_not_full_n_used(&mut self, v: u32) {
+        self.buf.write_u32(FSEG_NOT_FULL_N_USED, v)
     }
 
-    pub(crate) fn set_magic(&mut self, v: u32) {
-        be::set_u32(self.buf.as_mut(), FSEG_MAGIC_N, v).expect("sized")
+    /// `FSEG_MAGIC_N` (`MLOG_4BYTES`).
+    pub fn set_magic(&mut self, v: u32) {
+        self.buf.write_u32(FSEG_MAGIC_N, v)
     }
 
-    /// `fseg_set_nth_frag_page_no`.
-    pub(crate) fn set_frag_page(&mut self, n: usize, page_no: PageNo) {
-        be::set_u32(
-            self.buf.as_mut(),
-            FSEG_FRAG_ARR + n * FSEG_FRAG_SLOT_SIZE,
-            page_no,
-        )
+    /// `fseg_set_nth_frag_page_no` (`MLOG_4BYTES`).
+    pub fn set_frag_page(&mut self, n: usize, page_no: PageNo) {
+        self.buf.write_u32(FSEG_FRAG_ARR + n * FSEG_FRAG_SLOT_SIZE, page_no)
+    }
+
+    /// The base node of `list`, mutably.
+    pub fn list_mut(&mut self, list: FsegList) -> FlstBase<Sub<&mut B>> {
+        FlstBase::new_checked(Sub::new(
+            &mut self.buf,
+            list.offset(),
+            FLST_BASE_NODE_SIZE,
+        ))
         .expect("sized")
-    }
-
-    pub(crate) fn list_mut(&mut self, list: FsegList) -> FlstBase<&mut [u8]> {
-        FlstBase::new_checked(&mut self.buf.as_mut()[list.offset()..])
-            .expect("sized")
     }
 }
 
@@ -644,20 +650,20 @@ impl<B: AsRef<[u8]>> InodePage<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> InodePage<B> {
+impl<B: PageWrite> InodePage<B> {
     /// Inode `i`, mutably.
-    pub(crate) fn inode_mut(
+    pub fn inode_mut(
         &mut self,
         i: usize,
-    ) -> Result<Inode<&mut [u8]>, DbErr> {
+    ) -> Result<Inode<Sub<&mut B>>, DbErr> {
         if i >= FSP_SEG_INODES_PER_PAGE {
             return Err(DbErr::Corruption);
         }
-        Inode::new_checked(sub_mut(
-            self.page.as_mut(),
+        Inode::new_checked(Sub::new(
+            &mut self.page,
             FSEG_ARR_OFFSET + i * FSEG_INODE_SIZE,
             FSEG_INODE_SIZE,
-        )?)
+        ))
     }
 }
 
@@ -696,13 +702,13 @@ impl<B: AsRef<[u8]>> FsegHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> FsegHeader<B> {
-    /// INTERIM(P4): unlogged.
-    pub(crate) fn set(&mut self, space: SpaceId, inode: InodeRef) {
-        let b = self.buf.as_mut();
-        be::set_u16(b, FSEG_HDR_OFFSET, inode.off as u16).expect("sized");
-        be::set_u32(b, FSEG_HDR_PAGE_NO, inode.page_no).expect("sized");
-        be::set_u32(b, FSEG_HDR_SPACE, space).expect("sized");
+impl<B: PageWrite> FsegHeader<B> {
+    /// Points the header at `inode` (`MLOG_2BYTES` offset, `MLOG_4BYTES`
+    /// page and space, in the order of `fseg_create_general`).
+    pub fn set(&mut self, space: SpaceId, inode: InodeRef) {
+        self.buf.write_u16(FSEG_HDR_OFFSET, inode.off as u16);
+        self.buf.write_u32(FSEG_HDR_PAGE_NO, inode.page_no);
+        self.buf.write_u32(FSEG_HDR_SPACE, space);
     }
 }
 
@@ -779,22 +785,22 @@ pub struct FsegHeaderRef {
 // ---------------------------------------------------------------------------
 // Page access helpers.
 
-fn header<IO: FspIo + ?Sized>(
+async fn header<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<FspHeader<&[u8]>, DbErr> {
-    let h = FspHeader::new_checked(io.page(space, 0)?)?;
+    let h = FspHeader::new_checked(io.page(space, 0).await?)?;
     if h.space_id() != space {
         return Err(DbErr::Corruption);
     }
     Ok(h)
 }
 
-fn header_mut<IO: FspIo + ?Sized>(
+async fn header_mut<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
-) -> Result<FspHeader<&mut [u8]>, DbErr> {
-    let h = FspHeader::new_checked(io.page_mut(space, 0)?)?;
+) -> Result<FspHeader<MtrPage<'_>>, DbErr> {
+    let h = FspHeader::new_checked(io.page_mut(space, 0).await?)?;
     if h.space_id() != space {
         return Err(DbErr::Corruption);
     }
@@ -802,91 +808,100 @@ fn header_mut<IO: FspIo + ?Sized>(
 }
 
 /// The descriptor at `x`.
-pub fn xdes_at<IO: FilePages + ?Sized>(
+pub async fn xdes_at<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     x: XdesRef,
 ) -> Result<Xdes<&[u8]>, DbErr> {
-    let p = io.page(space, x.page_no)?;
+    let p = io.page(space, x.page_no).await?;
     Xdes::new_checked(sub(p, x.off, XDES_SIZE)?)
 }
 
-fn xdes_mut<IO: FilePages + ?Sized>(
+async fn xdes_mut<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     x: XdesRef,
-) -> Result<Xdes<&mut [u8]>, DbErr> {
-    let p = io.page_mut(space, x.page_no)?;
-    let r = checked_range(p.len(), x.off, XDES_SIZE)?;
-    Xdes::new_checked(&mut p[r])
+) -> Result<Xdes<Sub<MtrPage<'_>>>, DbErr> {
+    let p = io.page_mut(space, x.page_no).await?;
+    checked_range(UNIV_PAGE_SIZE, x.off, XDES_SIZE)?;
+    Xdes::new_checked(Sub::new(p, x.off, XDES_SIZE))
 }
 
 /// The inode at `i`.
-pub fn inode_at<IO: FilePages + ?Sized>(
+pub async fn inode_at<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     i: InodeRef,
 ) -> Result<Inode<&[u8]>, DbErr> {
-    let p = io.page(space, i.page_no)?;
+    let p = io.page(space, i.page_no).await?;
     Inode::new_checked(sub(p, i.off, FSEG_INODE_SIZE)?)
 }
 
-fn inode_mut<IO: FilePages + ?Sized>(
+async fn inode_mut<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     i: InodeRef,
-) -> Result<Inode<&mut [u8]>, DbErr> {
-    let p = io.page_mut(space, i.page_no)?;
-    let r = checked_range(p.len(), i.off, FSEG_INODE_SIZE)?;
-    Inode::new_checked(&mut p[r])
+) -> Result<Inode<Sub<MtrPage<'_>>>, DbErr> {
+    let p = io.page_mut(space, i.page_no).await?;
+    checked_range(UNIV_PAGE_SIZE, i.off, FSEG_INODE_SIZE)?;
+    Inode::new_checked(Sub::new(p, i.off, FSEG_INODE_SIZE))
 }
 
-fn set_page_type<IO: FilePages + ?Sized>(
+async fn set_page_type<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page_no: PageNo,
     ty: FilPageType,
 ) -> Result<(), DbErr> {
-    be::set_u16(io.page_mut(space, page_no)?, FIL_PAGE_TYPE, ty as u16)
+    io.page_mut(space, page_no).await?.write_u16(FIL_PAGE_TYPE, ty as u16);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Page initialization.
 
-/// `fsp_init_file_page_low`: stamps the page number and space id, zeroes
-/// the LSN and the trailer. 1.0.6 does not clear the rest of the frame.
-pub fn fsp_init_file_page_low(
-    page: &mut [u8],
-    space: SpaceId,
-    page_no: PageNo,
-) {
-    // INTERIM(P4): MLOG_INIT_FILE_PAGE.
-    be::set_u32(page, FIL_PAGE_OFFSET, page_no).expect("page sized");
-    page[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
-    be::set_u32(page, FIL_PAGE_SPACE_ID, space).expect("page sized");
-    let n = page.len();
-    page[n - 8..].fill(0);
+pub use crate::log::log0apply::fsp_init_file_page_low;
+
+/// `fsp_init_file_page`: [`fsp_init_file_page_low`] (page number, space id,
+/// LSN fields), logged as `MLOG_INIT_FILE_PAGE`.
+pub fn fsp_init_file_page(p: &mut MtrPage<'_>) {
+    let id = p.page_id();
+    p.logged(
+        MlogRecord::new(
+            MlogType::MLogInitFilePage,
+            id.space_id,
+            id.page_no,
+            MlogBody::Empty,
+        ),
+        |b| fsp_init_file_page_low(b, id.space_id, id.page_no),
+    )
 }
 
 /// `buf_page_create` + `fsp_init_file_page`.
-fn create_and_init_page<IO: FspIo + ?Sized>(
+async fn create_and_init_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<(), DbErr> {
-    let p = io.page_create(space, page_no)?;
-    fsp_init_file_page_low(p, space, page_no);
+    let mut p = io.page_create(space, page_no).await?;
+    fsp_init_file_page(&mut p);
     Ok(())
 }
 
 /// `ibuf_bitmap_page_init`: page type `IBUF_BITMAP` and a zeroed bitmap
-/// (4 bits per page of the group). The rest of the page is left as is.
-pub fn ibuf_bitmap_page_init(page: &mut [u8]) {
-    // INTERIM(P4): MLOG_IBUF_BITMAP_INIT.
-    be::set_u16(page, FIL_PAGE_TYPE, FilPageType::IbufBitmap as u16)
-        .expect("page sized");
-    let n = (UNIV_PAGE_SIZE * IBUF_BITS_PER_PAGE).div_ceil(8);
-    page[IBUF_BITMAP..IBUF_BITMAP + n].fill(0);
+/// (4 bits per page of the group), logged as `MLOG_IBUF_BITMAP_INIT`. The
+/// rest of the page is left as is.
+pub fn ibuf_bitmap_page_init(p: &mut MtrPage<'_>) {
+    let id = p.page_id();
+    p.logged(
+        MlogRecord::new(
+            MlogType::MLogIbufBitmapInit,
+            id.space_id,
+            id.page_no,
+            MlogBody::Empty,
+        ),
+        log0apply::ibuf_bitmap_page_init,
+    )
 }
 
 /// `fsp_header_init_fields`: writes only the space id and flags (used past
@@ -920,19 +935,20 @@ pub fn fsp_header_get_flags(page: &[u8]) -> Option<u32> {
 /// space up to `FSP_FREE_ADD` more extents are added to the free list.
 ///
 /// For the system space 1.0.6 then creates the insert buffer tree
-/// (`btr_create(DICT_IBUF)`); that is [`super::fsp0sys::ibuf_tree_create`],
+/// (`btr_create(DICT_IBUF).await`); that is [`super::fsp0sys::ibuf_tree_create`],
 /// which the system tablespace creation calls right after this.
-pub fn fsp_header_init<IO: FspIo + ?Sized>(
+pub async fn fsp_header_init<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     size: u32,
     flags: u32,
 ) -> Result<(), DbErr> {
     check_uncompressed(flags)?;
-    create_and_init_page(io, space, 0)?;
+    create_and_init_page(io, space, 0).await?;
     {
-        let mut h = FspHeader::new_checked(io.page_mut(space, 0)?)?;
-        be::set_u16(&mut *h.page, FIL_PAGE_TYPE, FilPageType::FspHdr as u16)?;
+        let mut p = io.page_mut(space, 0).await?;
+        p.write_u16(FIL_PAGE_TYPE, FilPageType::FspHdr as u16);
+        let mut h = FspHeader::new_checked(p)?;
         h.set_space_id(space);
         h.set_not_used(0);
         h.set_size(size);
@@ -950,38 +966,38 @@ pub fn fsp_header_init<IO: FspIo + ?Sized>(
         }
         h.set_seg_id(1);
     }
-    fsp_fill_free_list(io, space != 0, space)
+    fsp_fill_free_list(io, space != 0, space).await
 }
 
 /// `fsp_header_inc_size`.
-pub fn fsp_header_inc_size<IO: FspIo + ?Sized>(
+pub async fn fsp_header_inc_size<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     size_inc: u32,
 ) -> Result<(), DbErr> {
-    let mut h = header_mut(io, space)?;
+    let mut h = header_mut(io, space).await?;
     let size = h.size();
     h.set_size(size + size_inc);
     Ok(())
 }
 
 /// `fsp_header_get_free_limit` for space 0: the free limit in MiB.
-pub fn fsp_header_get_free_limit<IO: FspIo + ?Sized>(
+pub async fn fsp_header_get_free_limit<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<u32, DbErr> {
-    Ok(header(io, 0)?.free_limit() / (1024 * 1024 / PAGE))
+    Ok(header(io, 0).await?.free_limit() / (1024 * 1024 / PAGE))
 }
 
 /// `fsp_header_get_tablespace_size` for space 0.
-pub fn fsp_header_get_tablespace_size<IO: FspIo + ?Sized>(
+pub async fn fsp_header_get_tablespace_size<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<u32, DbErr> {
-    Ok(header(io, 0)?.size())
+    Ok(header(io, 0).await?.size())
 }
 
 /// `fsp_try_extend_data_file_with_pages`: extends a single-table space so
 /// that `page_no` fits.
-fn fsp_try_extend_data_file_with_pages<IO: FspIo + ?Sized>(
+async fn fsp_try_extend_data_file_with_pages<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page_no: PageNo,
@@ -989,19 +1005,19 @@ fn fsp_try_extend_data_file_with_pages<IO: FspIo + ?Sized>(
     if space == 0 {
         return Err(DbErr::Corruption);
     }
-    let size = header(io, space)?.size();
+    let size = header(io, space).await?.size();
     if page_no < size {
         return Err(DbErr::Corruption);
     }
-    let (success, actual) = io.extend_space(space, page_no + 1)?;
-    header_mut(io, space)?.set_size(actual);
+    let (success, actual) = io.extend_space(space, page_no + 1).await?;
+    header_mut(io, space).await?.set_size(actual);
     Ok(success)
 }
 
 /// `fsp_try_extend_data_file`: extends the space (for space 0, its last,
 /// auto-extending file). Returns `(false, _)` if the space cannot be
 /// extended at all, else `(true, pages added)` as measured by the header.
-pub fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
+pub async fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<(bool, u32), DbErr> {
@@ -1012,7 +1028,7 @@ pub fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
         );
         return Ok((false, 0));
     }
-    let mut size = header(io, space)?.size();
+    let mut size = header(io, space).await?.size();
     let old_size = size;
     let size_increase = if let (0, Some(a)) = (space, autoextend) {
         if a.last_file_size_max == 0 {
@@ -1032,8 +1048,10 @@ pub fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
         }
     } else {
         if size < EXTENT {
-            if !fsp_try_extend_data_file_with_pages(io, space, EXTENT - 1)? {
-                let new_size = header(io, space)?.size();
+            if !fsp_try_extend_data_file_with_pages(io, space, EXTENT - 1)
+                .await?
+            {
+                let new_size = header(io, space).await?.size();
                 return Ok((false, new_size.saturating_sub(old_size)));
             }
             size = EXTENT;
@@ -1043,10 +1061,10 @@ pub fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
     if size_increase == 0 {
         return Ok((true, 0));
     }
-    let (_, actual) = io.extend_space(space, size + size_increase)?;
+    let (_, actual) = io.extend_space(space, size + size_increase).await?;
     // Fragments of a whole megabyte are ignored in the header.
     let new_size = actual / (1024 * 1024 / PAGE) * (1024 * 1024 / PAGE);
-    header_mut(io, space)?.set_size(new_size);
+    header_mut(io, space).await?.set_size(new_size);
     Ok((true, new_size.saturating_sub(old_size)))
 }
 
@@ -1054,13 +1072,13 @@ pub fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
 /// lists (at most `FSP_FREE_ADD` to `FSP_FREE`). An extent that holds a
 /// descriptor page goes to `FSP_FREE_FRAG` with its first two pages (the
 /// descriptor page and the ibuf bitmap page) marked used.
-pub fn fsp_fill_free_list<IO: FspIo + ?Sized>(
+pub async fn fsp_fill_free_list<IO: FspIo + ?Sized>(
     io: &mut IO,
     init_space: bool,
     space: SpaceId,
 ) -> Result<(), DbErr> {
     let (mut size, limit, flags) = {
-        let h = header(io, space)?;
+        let h = header(io, space).await?;
         (h.size(), h.free_limit(), h.space_flags())
     };
     check_uncompressed(flags)?;
@@ -1069,12 +1087,12 @@ pub fn fsp_fill_free_list<IO: FspIo + ?Sized>(
         && io.sys_autoextend().is_some()
         && size < limit + EXTENT * FSP_FREE_ADD
     {
-        fsp_try_extend_data_file(io, space)?;
-        size = header(io, space)?.size();
+        fsp_try_extend_data_file(io, space).await?;
+        size = header(io, space).await?.size();
     }
     if space != 0 && !init_space && size < limit + EXTENT * FSP_FREE_ADD {
-        fsp_try_extend_data_file(io, space)?;
-        size = header(io, space)?.size();
+        fsp_try_extend_data_file(io, space).await?;
+        size = header(io, space).await?.size();
     }
 
     let mut i = limit;
@@ -1082,25 +1100,26 @@ pub fn fsp_fill_free_list<IO: FspIo + ?Sized>(
     while (init_space && i < 1) || (i + EXTENT <= size && count < FSP_FREE_ADD)
     {
         let init_xdes = i % PAGE == 0;
-        header_mut(io, space)?.set_free_limit(i + EXTENT);
+        header_mut(io, space).await?.set_free_limit(i + EXTENT);
 
         if init_xdes {
             if i > 0 {
-                create_and_init_page(io, space, i)?;
-                set_page_type(io, space, i, FilPageType::Xdes)?;
+                create_and_init_page(io, space, i).await?;
+                set_page_type(io, space, i, FilPageType::Xdes).await?;
             }
             let bitmap = i + FSP_IBUF_BITMAP_OFFSET;
-            create_and_init_page(io, space, bitmap)?;
-            ibuf_bitmap_page_init(io.page_mut(space, bitmap)?);
+            create_and_init_page(io, space, bitmap).await?;
+            ibuf_bitmap_page_init(&mut io.page_mut(space, bitmap).await?);
         }
 
-        let descr = xdes_get_descriptor_with_space_hdr(io, space, i)?
+        let descr = xdes_get_descriptor_with_space_hdr(io, space, i)
+            .await?
             .ok_or(DbErr::Corruption)?;
-        xdes_mut(io, space, descr)?.init();
+        xdes_mut(io, space, descr).await?.init();
 
         if init_xdes {
             {
-                let mut x = xdes_mut(io, space, descr)?;
+                let mut x = xdes_mut(io, space, descr).await?;
                 x.set_bit(XDES_FREE_BIT, 0, false);
                 x.set_bit(
                     XDES_FREE_BIT,
@@ -1109,12 +1128,14 @@ pub fn fsp_fill_free_list<IO: FspIo + ?Sized>(
                 );
                 x.set_state(XDES_FREE_FRAG);
             }
-            flst_add_last(io, space, FspList::FreeFrag.base(), descr.node())?;
-            let mut h = header_mut(io, space)?;
+            flst_add_last(io, space, FspList::FreeFrag.base(), descr.node())
+                .await?;
+            let mut h = header_mut(io, space).await?;
             let n = h.frag_n_used();
             h.set_frag_n_used(n + 2);
         } else {
-            flst_add_last(io, space, FspList::Free.base(), descr.node())?;
+            flst_add_last(io, space, FspList::Free.base(), descr.node())
+                .await?;
             count += 1;
         }
         i += EXTENT;
@@ -1136,35 +1157,50 @@ pub const fn xdes_calc_descriptor_index(offset: PageNo) -> usize {
 /// descriptor of the extent of page `offset`, or `None` if the page is past
 /// the space size or above the free limit. If `offset` equals the free
 /// limit, the free list is filled first.
-pub fn xdes_get_descriptor_with_space_hdr<IO: FspIo + ?Sized>(
-    io: &mut IO,
+// Boxed: fsp_fill_free_list looks descriptors up through here (async
+// recursion).
+pub fn xdes_get_descriptor_with_space_hdr<'a, IO: FspIo + ?Sized>(
+    io: &'a mut IO,
     space: SpaceId,
     offset: PageNo,
-) -> Result<Option<XdesRef>, DbErr> {
-    let (limit, size, flags) = {
-        let h = header(io, space)?;
-        (h.free_limit(), h.size(), h.space_flags())
-    };
-    check_uncompressed(flags)?;
-    if offset >= size || offset > limit {
-        return Ok(None);
-    }
-    if offset == limit {
-        fsp_fill_free_list(io, false, space)?;
-    }
-    Ok(Some(XdesRef {
-        page_no: xdes_calc_descriptor_page(offset),
-        off: XDES_ARR_OFFSET + XDES_SIZE * xdes_calc_descriptor_index(offset),
-    }))
+) -> crate::buf::pool::runtime::BoxFuture<'a, Result<Option<XdesRef>, DbErr>> {
+    Box::pin(async move {
+        let (limit, size, flags) = {
+            let h = header(io, space).await?;
+            (h.free_limit(), h.size(), h.space_flags())
+        };
+        check_uncompressed(flags)?;
+        if offset >= size || offset > limit {
+            return Ok(None);
+        }
+        if offset == limit {
+            fsp_fill_free_list(io, false, space).await?;
+        }
+        Ok(Some(XdesRef {
+            page_no: xdes_calc_descriptor_page(offset),
+            off: XDES_ARR_OFFSET
+                + XDES_SIZE * xdes_calc_descriptor_index(offset),
+        }))
+    })
 }
 
 /// `xdes_get_descriptor`.
-pub fn xdes_get_descriptor<IO: FspIo + ?Sized>(
+pub async fn xdes_get_descriptor<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     offset: PageNo,
 ) -> Result<Option<XdesRef>, DbErr> {
-    xdes_get_descriptor_with_space_hdr(io, space, offset)
+    xdes_get_descriptor_with_space_hdr(io, space, offset).await
+}
+
+/// `mtr_x_lock(fil_space_get_latch(space), mtr)`: X-latches the space
+/// header page, which serializes the file-space operations of `space`
+/// (module docs).
+pub async fn fsp_lock_space<IO: FilePages + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+) -> Result<(), DbErr> {
+    io.latch_page(PageId { space_id: space, page_no: 0 }, PageLatch::X).await
 }
 
 fn must<T>(v: Option<T>) -> Result<T, DbErr> {
@@ -1176,19 +1212,21 @@ fn must<T>(v: Option<T>) -> Result<T, DbErr> {
 
 /// `fsp_alloc_free_extent`: takes a free extent off `FSP_FREE`, preferably
 /// the one of `hint`.
-pub fn fsp_alloc_free_extent<IO: FspIo + ?Sized>(
+pub async fn fsp_alloc_free_extent<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hint: PageNo,
 ) -> Result<Option<XdesRef>, DbErr> {
-    let hinted = xdes_get_descriptor_with_space_hdr(io, space, hint)?;
+    let hinted = xdes_get_descriptor_with_space_hdr(io, space, hint).await?;
     let descr = match hinted {
-        Some(d) if xdes_at(io, space, d)?.state() == XDES_FREE => d,
+        Some(d) if xdes_at(io, space, d).await?.state() == XDES_FREE => d,
         _ => {
-            let mut first = flst_get_first(io, space, FspList::Free.base())?;
+            let mut first =
+                flst_get_first(io, space, FspList::Free.base()).await?;
             if first.is_null() {
-                fsp_fill_free_list(io, false, space)?;
-                first = flst_get_first(io, space, FspList::Free.base())?;
+                fsp_fill_free_list(io, false, space).await?;
+                first =
+                    flst_get_first(io, space, FspList::Free.base()).await?;
             }
             if first.is_null() {
                 return Ok(None);
@@ -1196,30 +1234,33 @@ pub fn fsp_alloc_free_extent<IO: FspIo + ?Sized>(
             XdesRef::from_node(first)?
         }
     };
-    flst_remove(io, space, FspList::Free.base(), descr.node())?;
+    flst_remove(io, space, FspList::Free.base(), descr.node()).await?;
     Ok(Some(descr))
 }
 
 /// `fsp_alloc_free_page`: allocates a single fragment page, preferably
 /// `hint`. Returns `FIL_NULL` if the space is full.
-pub fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
+pub async fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     mut hint: PageNo,
 ) -> Result<PageNo, DbErr> {
-    let hinted = xdes_get_descriptor_with_space_hdr(io, space, hint)?;
+    let hinted = xdes_get_descriptor_with_space_hdr(io, space, hint).await?;
     let descr = match hinted {
-        Some(d) if xdes_at(io, space, d)?.state() == XDES_FREE_FRAG => d,
+        Some(d) if xdes_at(io, space, d).await?.state() == XDES_FREE_FRAG => d,
         _ => {
-            let first = flst_get_first(io, space, FspList::FreeFrag.base())?;
+            let first =
+                flst_get_first(io, space, FspList::FreeFrag.base()).await?;
             let d = if first.is_null() {
                 // Take a free extent; the allocation may as a side effect
                 // add an extent holding a descriptor page to FREE_FRAG.
-                let Some(d) = fsp_alloc_free_extent(io, space, hint)? else {
+                let Some(d) = fsp_alloc_free_extent(io, space, hint).await?
+                else {
                     return Ok(FILL_NULL);
                 };
-                xdes_mut(io, space, d)?.set_state(XDES_FREE_FRAG);
-                flst_add_last(io, space, FspList::FreeFrag.base(), d.node())?;
+                xdes_mut(io, space, d).await?.set_state(XDES_FREE_FRAG);
+                flst_add_last(io, space, FspList::FreeFrag.base(), d.node())
+                    .await?;
                 d
             } else {
                 XdesRef::from_node(first)?
@@ -1229,7 +1270,7 @@ pub fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
         }
     };
 
-    let Some(free) = xdes_at(io, space, descr)?.find_bit(
+    let Some(free) = xdes_at(io, space, descr).await?.find_bit(
         XDES_FREE_BIT,
         true,
         (hint % EXTENT) as usize,
@@ -1239,7 +1280,7 @@ pub fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
     };
     let page_no = descr.first_page() + free as u32;
 
-    let space_size = header(io, space)?.size();
+    let space_size = header(io, space).await?.size();
     if space_size <= page_no {
         // A single-table space whose size is still < 64 pages.
         if space == 0 {
@@ -1252,37 +1293,39 @@ pub fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
             );
             return Ok(FILL_NULL);
         }
-        if !fsp_try_extend_data_file_with_pages(io, space, page_no)? {
+        if !fsp_try_extend_data_file_with_pages(io, space, page_no).await? {
             return Ok(FILL_NULL);
         }
     }
 
-    xdes_mut(io, space, descr)?.set_bit(XDES_FREE_BIT, free, false);
+    xdes_mut(io, space, descr).await?.set_bit(XDES_FREE_BIT, free, false);
     let frag_n_used = {
-        let mut h = header_mut(io, space)?;
+        let mut h = header_mut(io, space).await?;
         let n = h.frag_n_used() + 1;
         h.set_frag_n_used(n);
         n
     };
-    if xdes_at(io, space, descr)?.is_full() {
-        flst_remove(io, space, FspList::FreeFrag.base(), descr.node())?;
-        xdes_mut(io, space, descr)?.set_state(XDES_FULL_FRAG);
-        flst_add_last(io, space, FspList::FullFrag.base(), descr.node())?;
-        header_mut(io, space)?.set_frag_n_used(frag_n_used - EXTENT);
+    if xdes_at(io, space, descr).await?.is_full() {
+        flst_remove(io, space, FspList::FreeFrag.base(), descr.node()).await?;
+        xdes_mut(io, space, descr).await?.set_state(XDES_FULL_FRAG);
+        flst_add_last(io, space, FspList::FullFrag.base(), descr.node())
+            .await?;
+        header_mut(io, space).await?.set_frag_n_used(frag_n_used - EXTENT);
     }
 
-    create_and_init_page(io, space, page_no)?;
+    create_and_init_page(io, space, page_no).await?;
     Ok(page_no)
 }
 
 /// `fsp_free_page`: frees a fragment page.
-pub fn fsp_free_page<IO: FspIo + ?Sized>(
+pub async fn fsp_free_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let descr = must(xdes_get_descriptor_with_space_hdr(io, space, page)?)?;
-    let state = xdes_at(io, space, descr)?.state();
+    let descr =
+        must(xdes_get_descriptor_with_space_hdr(io, space, page).await?)?;
+    let state = xdes_at(io, space, descr).await?.state();
     if state != XDES_FREE_FRAG && state != XDES_FULL_FRAG {
         error!("extent descriptor of page {page} has state {state}");
         // 1.0.6 tolerates freeing a page of a free extent.
@@ -1293,63 +1336,65 @@ pub fn fsp_free_page<IO: FspIo + ?Sized>(
         };
     }
     let bit = (page % EXTENT) as usize;
-    if xdes_at(io, space, descr)?.bit(XDES_FREE_BIT, bit) {
+    if xdes_at(io, space, descr).await?.bit(XDES_FREE_BIT, bit) {
         error!("extent descriptor of page {page} says it is free");
         return Ok(());
     }
     {
-        let mut x = xdes_mut(io, space, descr)?;
+        let mut x = xdes_mut(io, space, descr).await?;
         x.set_bit(XDES_FREE_BIT, bit, true);
         x.set_bit(XDES_CLEAN_BIT, bit, true);
     }
-    let frag_n_used = header(io, space)?.frag_n_used();
+    let frag_n_used = header(io, space).await?.frag_n_used();
     if state == XDES_FULL_FRAG {
-        flst_remove(io, space, FspList::FullFrag.base(), descr.node())?;
-        xdes_mut(io, space, descr)?.set_state(XDES_FREE_FRAG);
-        flst_add_last(io, space, FspList::FreeFrag.base(), descr.node())?;
-        header_mut(io, space)?.set_frag_n_used(frag_n_used + EXTENT - 1);
+        flst_remove(io, space, FspList::FullFrag.base(), descr.node()).await?;
+        xdes_mut(io, space, descr).await?.set_state(XDES_FREE_FRAG);
+        flst_add_last(io, space, FspList::FreeFrag.base(), descr.node())
+            .await?;
+        header_mut(io, space).await?.set_frag_n_used(frag_n_used + EXTENT - 1);
     } else {
         if frag_n_used == 0 {
             return Err(DbErr::Corruption);
         }
-        header_mut(io, space)?.set_frag_n_used(frag_n_used - 1);
+        header_mut(io, space).await?.set_frag_n_used(frag_n_used - 1);
     }
-    if xdes_at(io, space, descr)?.is_free() {
-        flst_remove(io, space, FspList::FreeFrag.base(), descr.node())?;
-        fsp_free_extent(io, space, page)?;
+    if xdes_at(io, space, descr).await?.is_free() {
+        flst_remove(io, space, FspList::FreeFrag.base(), descr.node()).await?;
+        fsp_free_extent(io, space, page).await?;
     }
     Ok(())
 }
 
 /// `fsp_free_extent`: returns the extent of `page` to `FSP_FREE`.
-pub fn fsp_free_extent<IO: FspIo + ?Sized>(
+pub async fn fsp_free_extent<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let descr = must(xdes_get_descriptor_with_space_hdr(io, space, page)?)?;
-    if xdes_at(io, space, descr)?.state() == XDES_FREE {
+    let descr =
+        must(xdes_get_descriptor_with_space_hdr(io, space, page).await?)?;
+    if xdes_at(io, space, descr).await?.state() == XDES_FREE {
         return Err(DbErr::Corruption);
     }
-    xdes_mut(io, space, descr)?.init();
-    flst_add_last(io, space, FspList::Free.base(), descr.node())
+    xdes_mut(io, space, descr).await?.init();
+    flst_add_last(io, space, FspList::Free.base(), descr.node()).await
 }
 
 // ---------------------------------------------------------------------------
 // Segment inodes.
 
 /// `fsp_alloc_seg_inode_page`: allocates a new inode page.
-fn fsp_alloc_seg_inode_page<IO: FspIo + ?Sized>(
+async fn fsp_alloc_seg_inode_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<bool, DbErr> {
-    let page_no = fsp_alloc_free_page(io, space, 0)?;
+    let page_no = fsp_alloc_free_page(io, space, 0).await?;
     if page_no == FILL_NULL {
         return Ok(false);
     }
     {
-        let p = io.page_mut(space, page_no)?;
-        be::set_u16(p, FIL_PAGE_TYPE, FilPageType::Inode as u16)?;
+        let mut p = io.page_mut(space, page_no).await?;
+        p.write_u16(FIL_PAGE_TYPE, FilPageType::Inode as u16);
         let mut ip = InodePage::new_checked(p)?;
         for i in 0..FSP_SEG_INODES_PER_PAGE {
             ip.inode_mut(i)?.set_id(0);
@@ -1360,85 +1405,89 @@ fn fsp_alloc_seg_inode_page<IO: FspIo + ?Sized>(
         space,
         FspList::SegInodesFree.base(),
         FilAddr::new(page_no, FSEG_INODE_PAGE_NODE),
-    )?;
+    )
+    .await?;
     Ok(true)
 }
 
 /// `fsp_alloc_seg_inode`: takes a free inode slot, allocating an inode
 /// page if needed.
-fn fsp_alloc_seg_inode<IO: FspIo + ?Sized>(
+async fn fsp_alloc_seg_inode<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<Option<InodeRef>, DbErr> {
-    if flst_get_len(io, space, FspList::SegInodesFree.base())? == 0
-        && !fsp_alloc_seg_inode_page(io, space)?
+    if flst_get_len(io, space, FspList::SegInodesFree.base()).await? == 0
+        && !fsp_alloc_seg_inode_page(io, space).await?
     {
         return Ok(None);
     }
-    let page_no =
-        flst_get_first(io, space, FspList::SegInodesFree.base())?.page_no;
+    let page_no = flst_get_first(io, space, FspList::SegInodesFree.base())
+        .await?
+        .page_no;
     let (n, more) = {
-        let ip = InodePage::new_checked(io.page(space, page_no)?)?;
+        let ip = InodePage::new_checked(io.page(space, page_no).await?)?;
         let n = must(ip.find_free(0))?;
         (n, ip.find_free(n + 1).is_some())
     };
     let node = FilAddr::new(page_no, FSEG_INODE_PAGE_NODE);
     if !more {
-        flst_remove(io, space, FspList::SegInodesFree.base(), node)?;
-        flst_add_last(io, space, FspList::SegInodesFull.base(), node)?;
+        flst_remove(io, space, FspList::SegInodesFree.base(), node).await?;
+        flst_add_last(io, space, FspList::SegInodesFull.base(), node).await?;
     }
     Ok(Some(InodeRef { page_no, off: FSEG_ARR_OFFSET + n * FSEG_INODE_SIZE }))
 }
 
 /// `fsp_free_seg_inode`.
-fn fsp_free_seg_inode<IO: FspIo + ?Sized>(
+async fn fsp_free_seg_inode<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
 ) -> Result<(), DbErr> {
     let node = FilAddr::new(inode.page_no, FSEG_INODE_PAGE_NODE);
-    let had_free = InodePage::new_checked(io.page(space, inode.page_no)?)?
-        .find_free(0)
-        .is_some();
+    let had_free =
+        InodePage::new_checked(io.page(space, inode.page_no).await?)?
+            .find_free(0)
+            .is_some();
     if !had_free {
-        flst_remove(io, space, FspList::SegInodesFull.base(), node)?;
-        flst_add_last(io, space, FspList::SegInodesFree.base(), node)?;
+        flst_remove(io, space, FspList::SegInodesFull.base(), node).await?;
+        flst_add_last(io, space, FspList::SegInodesFree.base(), node).await?;
     }
     {
-        let mut i = inode_mut(io, space, inode)?;
+        let mut i = inode_mut(io, space, inode).await?;
         i.set_id(0);
         i.set_magic(FSEG_MAGIC_N_FREED);
     }
-    let any_used = InodePage::new_checked(io.page(space, inode.page_no)?)?
-        .find_used()
-        .is_some();
+    let any_used =
+        InodePage::new_checked(io.page(space, inode.page_no).await?)?
+            .find_used()
+            .is_some();
     if !any_used {
-        flst_remove(io, space, FspList::SegInodesFree.base(), node)?;
-        fsp_free_page(io, space, inode.page_no)?;
+        flst_remove(io, space, FspList::SegInodesFree.base(), node).await?;
+        fsp_free_page(io, space, inode.page_no).await?;
     }
     Ok(())
 }
 
 /// The segment header at `hdr`.
-pub fn fseg_header_at<IO: FilePages + ?Sized>(
+pub async fn fseg_header_at<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<FsegHeader<&[u8]>, DbErr> {
-    let p = io.page(space, hdr.page_no)?;
+    let p = io.page(space, hdr.page_no).await?;
     FsegHeader::new_checked(sub(p, hdr.off, FSEG_HEADER_SIZE)?)
 }
 
 /// `fseg_inode_try_get`: the inode of the segment whose header is at
 /// `hdr`, or `None` if it has been freed.
-pub fn fseg_inode_try_get<IO: FilePages + ?Sized>(
+pub async fn fseg_inode_try_get<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<Option<InodeRef>, DbErr> {
-    let addr = fseg_header_at(io, space, hdr)?.inode_addr();
+    let addr = fseg_header_at(io, space, hdr).await?.inode_addr();
     addr.slot()?;
-    let i = inode_at(io, space, addr)?;
+    let i = inode_at(io, space, addr).await?;
     if i.id() == 0 {
         return Ok(None);
     }
@@ -1449,12 +1498,12 @@ pub fn fseg_inode_try_get<IO: FilePages + ?Sized>(
 }
 
 /// `fseg_inode_get`.
-pub fn fseg_inode_get<IO: FilePages + ?Sized>(
+pub async fn fseg_inode_get<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<InodeRef, DbErr> {
-    must(fseg_inode_try_get(io, space, hdr)?)
+    must(fseg_inode_try_get(io, space, hdr).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,49 +1513,50 @@ pub fn fseg_inode_get<IO: FilePages + ?Sized>(
 /// `byte_offset` of `page`; if `page` is 0, a new page is allocated to the
 /// segment for the header (and gets page type `SYS`). Returns the page of
 /// the header, or `None` if there was no space.
-pub fn fseg_create_general<IO: FspIo + ?Sized>(
+pub async fn fseg_create_general<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page: PageNo,
     byte_offset: usize,
     has_done_reservation: bool,
 ) -> Result<Option<PageNo>, DbErr> {
+    fsp_lock_space(io, space).await?;
     if byte_offset + FSEG_HEADER_SIZE > UNIV_PAGE_SIZE - 8 {
         return Err(DbErr::Corruption);
     }
     let mut n_reserved = 0;
     if !has_done_reservation {
         let (ok, n) =
-            fsp_reserve_free_extents(io, space, 2, AllocType::Normal)?;
+            fsp_reserve_free_extents(io, space, 2, AllocType::Normal).await?;
         if !ok {
             return Ok(None);
         }
         n_reserved = n;
     }
-    let res = fseg_create_low(io, space, page, byte_offset);
+    let res = fseg_create_low(io, space, page, byte_offset).await;
     if !has_done_reservation {
         io.release_free_extents(space, n_reserved);
     }
     res
 }
 
-fn fseg_create_low<IO: FspIo + ?Sized>(
+async fn fseg_create_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     mut page: PageNo,
     byte_offset: usize,
 ) -> Result<Option<PageNo>, DbErr> {
-    let Some(inode) = fsp_alloc_seg_inode(io, space)? else {
+    let Some(inode) = fsp_alloc_seg_inode(io, space).await? else {
         return Ok(None);
     };
     let seg_id = {
-        let mut h = header_mut(io, space)?;
+        let mut h = header_mut(io, space).await?;
         let id = h.seg_id();
         h.set_seg_id(id + 1);
         id
     };
     {
-        let mut i = inode_mut(io, space, inode)?;
+        let mut i = inode_mut(io, space, inode).await?;
         i.set_id(seg_id);
         i.set_not_full_n_used(0);
         i.list_mut(FsegList::Free).init();
@@ -1518,37 +1568,38 @@ fn fseg_create_low<IO: FspIo + ?Sized>(
         }
     }
     if page == 0 {
-        page =
-            fseg_alloc_free_page_low(io, space, inode, 0, Direction::FspUp)?;
+        page = fseg_alloc_free_page_low(io, space, inode, 0, Direction::FspUp)
+            .await?;
         if page == FILL_NULL {
-            fsp_free_seg_inode(io, space, inode)?;
+            fsp_free_seg_inode(io, space, inode).await?;
             return Ok(None);
         }
-        set_page_type(io, space, page, FilPageType::Sys)?;
+        set_page_type(io, space, page, FilPageType::Sys).await?;
     }
-    let p = io.page_mut(space, page)?;
-    let r = checked_range(p.len(), byte_offset, FSEG_HEADER_SIZE)?;
-    FsegHeader::new_checked(&mut p[r])?.set(space, inode);
+    let p = io.page_mut(space, page).await?;
+    checked_range(UNIV_PAGE_SIZE, byte_offset, FSEG_HEADER_SIZE)?;
+    FsegHeader::new_checked(Sub::new(p, byte_offset, FSEG_HEADER_SIZE))?
+        .set(space, inode);
     Ok(Some(page))
 }
 
 /// `fseg_create`.
-pub fn fseg_create<IO: FspIo + ?Sized>(
+pub async fn fseg_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page: PageNo,
     byte_offset: usize,
 ) -> Result<Option<PageNo>, DbErr> {
-    fseg_create_general(io, space, page, byte_offset, false)
+    fseg_create_general(io, space, page, byte_offset, false).await
 }
 
 /// `fseg_n_reserved_pages_low`: `(reserved, used)` pages of the segment.
-pub fn fseg_n_reserved_pages_low<IO: FilePages + ?Sized>(
+pub async fn fseg_n_reserved_pages_low<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
 ) -> Result<(u32, u32), DbErr> {
-    let i = inode_at(io, space, inode)?;
+    let i = inode_at(io, space, inode).await?;
     let frag = i.n_frag_pages();
     let free = i.list(FsegList::Free).len();
     let not_full = i.list(FsegList::NotFull).len();
@@ -1559,44 +1610,44 @@ pub fn fseg_n_reserved_pages_low<IO: FilePages + ?Sized>(
 }
 
 /// `fseg_n_reserved_pages`: `(reserved, used)` of the segment at `hdr`.
-pub fn fseg_n_reserved_pages<IO: FilePages + ?Sized>(
+pub async fn fseg_n_reserved_pages<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<(u32, u32), DbErr> {
-    let inode = fseg_inode_get(io, space, hdr)?;
-    fseg_n_reserved_pages_low(io, space, inode)
+    let inode = fseg_inode_get(io, space, hdr).await?;
+    fseg_n_reserved_pages_low(io, space, inode).await
 }
 
 /// `fseg_fill_free_list`: puts up to `FSEG_FREE_LIST_MAX_LEN` consecutive
 /// free extents from `hint` on the segment free list, if the segment is big
 /// enough and its free list is empty.
-fn fseg_fill_free_list<IO: FspIo + ?Sized>(
+async fn fseg_fill_free_list<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
     mut hint: PageNo,
 ) -> Result<(), DbErr> {
-    let (reserved, _) = fseg_n_reserved_pages_low(io, space, inode)?;
+    let (reserved, _) = fseg_n_reserved_pages_low(io, space, inode).await?;
     if reserved < FSEG_FREE_LIST_LIMIT * EXTENT {
         return Ok(());
     }
-    if flst_get_len(io, space, inode.list(FsegList::Free))? > 0 {
+    if flst_get_len(io, space, inode.list(FsegList::Free)).await? > 0 {
         return Ok(());
     }
-    let seg_id = inode_at(io, space, inode)?.id();
+    let seg_id = inode_at(io, space, inode).await?.id();
     for _ in 0..FSEG_FREE_LIST_MAX_LEN {
-        match xdes_get_descriptor(io, space, hint)? {
-            Some(d) if xdes_at(io, space, d)?.state() == XDES_FREE => {}
+        match xdes_get_descriptor(io, space, hint).await? {
+            Some(d) if xdes_at(io, space, d).await?.state() == XDES_FREE => {}
             _ => return Ok(()),
         }
-        let d = must(fsp_alloc_free_extent(io, space, hint)?)?;
+        let d = must(fsp_alloc_free_extent(io, space, hint).await?)?;
         {
-            let mut x = xdes_mut(io, space, d)?;
+            let mut x = xdes_mut(io, space, d).await?;
             x.set_state(XDES_FSEG);
             x.set_id(seg_id);
         }
-        flst_add_last(io, space, inode.list(FsegList::Free), d.node())?;
+        flst_add_last(io, space, inode.list(FsegList::Free), d.node()).await?;
         hint += EXTENT;
     }
     Ok(())
@@ -1604,26 +1655,27 @@ fn fseg_fill_free_list<IO: FspIo + ?Sized>(
 
 /// `fseg_alloc_free_extent`: an extent for the segment, from its free list
 /// or else from the space. The extent stays on the segment free list.
-fn fseg_alloc_free_extent<IO: FspIo + ?Sized>(
+async fn fseg_alloc_free_extent<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
 ) -> Result<Option<XdesRef>, DbErr> {
-    if flst_get_len(io, space, inode.list(FsegList::Free))? > 0 {
-        let first = flst_get_first(io, space, inode.list(FsegList::Free))?;
+    if flst_get_len(io, space, inode.list(FsegList::Free)).await? > 0 {
+        let first =
+            flst_get_first(io, space, inode.list(FsegList::Free)).await?;
         return Ok(Some(XdesRef::from_node(first)?));
     }
-    let Some(d) = fsp_alloc_free_extent(io, space, 0)? else {
+    let Some(d) = fsp_alloc_free_extent(io, space, 0).await? else {
         return Ok(None);
     };
-    let seg_id = inode_at(io, space, inode)?.id();
+    let seg_id = inode_at(io, space, inode).await?.id();
     {
-        let mut x = xdes_mut(io, space, d)?;
+        let mut x = xdes_mut(io, space, d).await?;
         x.set_state(XDES_FSEG);
         x.set_id(seg_id);
     }
-    flst_add_last(io, space, inode.list(FsegList::Free), d.node())?;
-    fseg_fill_free_list(io, space, inode, d.first_page() + EXTENT)?;
+    flst_add_last(io, space, inode.list(FsegList::Free), d.node()).await?;
+    fseg_fill_free_list(io, space, inode, d.first_page() + EXTENT).await?;
     Ok(Some(d))
 }
 
@@ -1632,7 +1684,7 @@ fn fseg_alloc_free_extent<IO: FspIo + ?Sized>(
 /// direction; same extent as the hint; any free page of the segment; a
 /// fragment page while fewer than 32 pages are used; else a new extent).
 /// Returns `FIL_NULL` if no page could be allocated.
-pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
+pub async fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
@@ -1640,23 +1692,24 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
     direction: Direction,
 ) -> Result<PageNo, DbErr> {
     let seg_id = {
-        let i = inode_at(io, space, inode)?;
+        let i = inode_at(io, space, inode).await?;
         if i.magic() != FSEG_MAGIC_N_VALUE {
             return Err(DbErr::Corruption);
         }
         i.id()
     };
-    let (reserved, used) = fseg_n_reserved_pages_low(io, space, inode)?;
-    let descr = match xdes_get_descriptor_with_space_hdr(io, space, hint)? {
-        Some(d) => d,
-        None => {
-            // Hint outside the space or too far above the free limit.
-            hint = 0;
-            must(xdes_get_descriptor(io, space, hint)?)?
-        }
-    };
+    let (reserved, used) = fseg_n_reserved_pages_low(io, space, inode).await?;
+    let descr =
+        match xdes_get_descriptor_with_space_hdr(io, space, hint).await? {
+            Some(d) => d,
+            None => {
+                // Hint outside the space or too far above the free limit.
+                hint = 0;
+                must(xdes_get_descriptor(io, space, hint).await?)?
+            }
+        };
     let (d_state, d_id, d_hint_free, d_full) = {
-        let x = xdes_at(io, space, descr)?;
+        let x = xdes_at(io, space, descr).await?;
         (
             x.state(),
             x.id(),
@@ -1677,21 +1730,21 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
         ret_page = hint;
     } else if d_state == XDES_FREE && fill_ok {
         // 2. Allocate the free extent of the hint and take the hinted page.
-        let d = must(fsp_alloc_free_extent(io, space, hint)?)?;
+        let d = must(fsp_alloc_free_extent(io, space, hint).await?)?;
         if d != descr {
             return Err(DbErr::Corruption);
         }
         {
-            let mut x = xdes_mut(io, space, d)?;
+            let mut x = xdes_mut(io, space, d).await?;
             x.set_state(XDES_FSEG);
             x.set_id(seg_id);
         }
-        flst_add_last(io, space, inode.list(FsegList::Free), d.node())?;
-        fseg_fill_free_list(io, space, inode, hint + EXTENT)?;
+        flst_add_last(io, space, inode.list(FsegList::Free), d.node()).await?;
+        fseg_fill_free_list(io, space, inode, hint + EXTENT).await?;
         ret_descr = Some(d);
         ret_page = hint;
     } else if let Some(d) = if direction != Direction::FspNoDir && fill_ok {
-        fseg_alloc_free_extent(io, space, inode)?
+        fseg_alloc_free_extent(io, space, inode).await?
     } else {
         None
     } {
@@ -1701,7 +1754,7 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
             + if direction == Direction::FspDown { EXTENT - 1 } else { 0 };
     } else if d_state == XDES_FSEG && d_id == seg_id && !d_full {
         // 4. A page of the hinted extent, which belongs to the segment.
-        let free = must(xdes_at(io, space, descr)?.find_bit(
+        let free = must(xdes_at(io, space, descr).await?.find_bit(
             XDES_FREE_BIT,
             true,
             (hint % EXTENT) as usize,
@@ -1710,32 +1763,38 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
         ret_page = descr.first_page() + free as u32;
     } else if reserved - used > 0 {
         // 5. Any unused page of the segment.
-        let first = if flst_get_len(io, space, inode.list(FsegList::NotFull))?
+        let first = if flst_get_len(io, space, inode.list(FsegList::NotFull))
+            .await?
             > 0
         {
-            flst_get_first(io, space, inode.list(FsegList::NotFull))?
-        } else if flst_get_len(io, space, inode.list(FsegList::Free))? > 0 {
-            flst_get_first(io, space, inode.list(FsegList::Free))?
+            flst_get_first(io, space, inode.list(FsegList::NotFull)).await?
+        } else if flst_get_len(io, space, inode.list(FsegList::Free)).await?
+            > 0
+        {
+            flst_get_first(io, space, inode.list(FsegList::Free)).await?
         } else {
             return Err(DbErr::Corruption);
         };
         let d = XdesRef::from_node(first)?;
-        let free =
-            must(xdes_at(io, space, d)?.find_bit(XDES_FREE_BIT, true, 0))?;
+        let free = must(xdes_at(io, space, d).await?.find_bit(
+            XDES_FREE_BIT,
+            true,
+            0,
+        ))?;
         ret_descr = Some(d);
         ret_page = d.first_page() + free as u32;
     } else if used < FSEG_FRAG_LIMIT {
         // 6. A fragment page from the space.
-        ret_page = fsp_alloc_free_page(io, space, hint)?;
+        ret_page = fsp_alloc_free_page(io, space, hint).await?;
         frag_page_allocated = true;
         if ret_page != FILL_NULL {
-            let mut i = inode_mut(io, space, inode)?;
+            let mut i = inode_mut(io, space, inode).await?;
             let n = must(i.find_free_frag_slot())?;
             i.set_frag_page(n, ret_page);
         }
     } else {
         // 7. A new extent; its first page.
-        match fseg_alloc_free_extent(io, space, inode)? {
+        match fseg_alloc_free_extent(io, space, inode).await? {
             Some(d) => {
                 ret_descr = Some(d);
                 ret_page = d.first_page();
@@ -1749,7 +1808,7 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
     }
 
     if space != 0 {
-        let space_size = io.space_size(space)?;
+        let space_size = io.space_size(space).await?;
         if space_size <= ret_page {
             // A single-table space whose size is still < 64 pages.
             if ret_page >= EXTENT {
@@ -1760,22 +1819,25 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
                 );
                 return Ok(FILL_NULL);
             }
-            if !fsp_try_extend_data_file_with_pages(io, space, ret_page)? {
+            if !fsp_try_extend_data_file_with_pages(io, space, ret_page)
+                .await?
+            {
                 return Ok(FILL_NULL);
             }
         }
     }
 
     if !frag_page_allocated {
-        create_and_init_page(io, space, ret_page)?;
+        create_and_init_page(io, space, ret_page).await?;
         let d = must(ret_descr)?;
-        if must(xdes_get_descriptor(io, space, ret_page)?)? != d
-            || !xdes_at(io, space, d)?
+        if must(xdes_get_descriptor(io, space, ret_page).await?)? != d
+            || !xdes_at(io, space, d)
+                .await?
                 .bit(XDES_FREE_BIT, (ret_page % EXTENT) as usize)
         {
             return Err(DbErr::Corruption);
         }
-        fseg_mark_page_used(io, space, inode, ret_page)?;
+        fseg_mark_page_used(io, space, inode, ret_page).await?;
     }
     Ok(ret_page)
 }
@@ -1784,7 +1846,7 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
 /// header is at `hdr`. Unless the caller has already reserved extents
 /// (`has_done_reservation`), 2 extents are reserved for the operation.
 /// Returns `FIL_NULL` if no page could be allocated.
-pub fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
+pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
@@ -1792,17 +1854,19 @@ pub fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
     direction: Direction,
     has_done_reservation: bool,
 ) -> Result<PageNo, DbErr> {
-    let inode = fseg_inode_get(io, space, hdr)?;
+    fsp_lock_space(io, space).await?;
+    let inode = fseg_inode_get(io, space, hdr).await?;
     let mut n_reserved = 0;
     if !has_done_reservation {
         let (ok, n) =
-            fsp_reserve_free_extents(io, space, 2, AllocType::Normal)?;
+            fsp_reserve_free_extents(io, space, 2, AllocType::Normal).await?;
         if !ok {
             return Ok(FILL_NULL);
         }
         n_reserved = n;
     }
-    let res = fseg_alloc_free_page_low(io, space, inode, hint, direction);
+    let res =
+        fseg_alloc_free_page_low(io, space, inode, hint, direction).await;
     if !has_done_reservation {
         io.release_free_extents(space, n_reserved);
     }
@@ -1810,19 +1874,19 @@ pub fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
 }
 
 /// `fseg_alloc_free_page`.
-pub fn fseg_alloc_free_page<IO: FspIo + ?Sized>(
+pub async fn fseg_alloc_free_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
     hint: PageNo,
     direction: Direction,
 ) -> Result<PageNo, DbErr> {
-    fseg_alloc_free_page_general(io, space, hdr, hint, direction, false)
+    fseg_alloc_free_page_general(io, space, hdr, hint, direction, false).await
 }
 
 /// `fsp_reserve_free_pages`: for a single-table space of fewer than 32
 /// pages, makes sure 2 more pages fit in the first extent.
-fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
+async fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     size: u32,
@@ -1830,15 +1894,15 @@ fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
     if space == 0 || size >= EXTENT / 2 {
         return Err(DbErr::Corruption);
     }
-    let descr = must(xdes_get_descriptor_with_space_hdr(io, space, 0)?)?;
-    let n_used = xdes_at(io, space, descr)?.n_used();
+    let descr = must(xdes_get_descriptor_with_space_hdr(io, space, 0).await?)?;
+    let n_used = xdes_at(io, space, descr).await?.n_used();
     if n_used > size {
         return Err(DbErr::Corruption);
     }
     if size >= n_used + 2 {
         return Ok(true);
     }
-    fsp_try_extend_data_file_with_pages(io, space, n_used + 1)
+    fsp_try_extend_data_file_with_pages(io, space, n_used + 1).await
 }
 
 /// Free extents counted for reservations: the free list plus the extents
@@ -1859,7 +1923,7 @@ fn n_free_extents(size: u32, free_limit: u32, n_free_list_ext: u32) -> u32 {
 /// Returns whether the reservation succeeded and the number of extents to
 /// release with [`FspIo::release_free_extents`] (0 for spaces of fewer than
 /// 32 pages).
-pub fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
+pub async fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     n_ext: u32,
@@ -1867,14 +1931,15 @@ pub fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
 ) -> Result<(bool, u32), DbErr> {
     loop {
         let (size, free_limit, flags) = {
-            let h = header(io, space)?;
+            let h = header(io, space).await?;
             (h.size(), h.free_limit(), h.space_flags())
         };
         check_uncompressed(flags)?;
         if size < EXTENT / 2 {
-            return Ok((fsp_reserve_free_pages(io, space, size)?, 0));
+            return Ok((fsp_reserve_free_pages(io, space, size).await?, 0));
         }
-        let n_free_list_ext = flst_get_len(io, space, FspList::Free.base())?;
+        let n_free_list_ext =
+            flst_get_len(io, space, FspList::Free.base()).await?;
         let n_free = n_free_extents(size, free_limit, n_free_list_ext);
         let enough = match alloc_type {
             AllocType::Normal => {
@@ -1886,7 +1951,7 @@ pub fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
         if enough && io.reserve_free_extents(space, n_free, n_ext) {
             return Ok((true, n_ext));
         }
-        let (success, added) = fsp_try_extend_data_file(io, space)?;
+        let (success, added) = fsp_try_extend_data_file(io, space).await?;
         if !(success && added > 0) {
             return Ok((false, n_ext));
         }
@@ -1895,15 +1960,16 @@ pub fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
 
 /// `fsp_get_available_space_in_free_extents`: kilobytes that can still be
 /// used in free extents, after the `FSP_NORMAL` safety margin.
-pub fn fsp_get_available_space_in_free_extents<IO: FspIo + ?Sized>(
+pub async fn fsp_get_available_space_in_free_extents<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<u64, DbErr> {
     let (size, free_limit) = {
-        let h = header(io, space)?;
+        let h = header(io, space).await?;
         (h.size(), h.free_limit())
     };
-    let n_free_list_ext = flst_get_len(io, space, FspList::Free.base())?;
+    let n_free_list_ext =
+        flst_get_len(io, space, FspList::Free.base()).await?;
     if size < EXTENT {
         return Ok(0);
     }
@@ -1919,43 +1985,47 @@ pub fn fsp_get_available_space_in_free_extents<IO: FspIo + ?Sized>(
 
 /// `fseg_mark_page_used`: marks a page of an extent of the segment used,
 /// moving the extent between the segment lists as needed.
-fn fseg_mark_page_used<IO: FspIo + ?Sized>(
+async fn fseg_mark_page_used<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let descr = must(xdes_get_descriptor(io, space, page)?)?;
-    if xdes_at(io, space, descr)?.is_free() {
-        flst_remove(io, space, inode.list(FsegList::Free), descr.node())?;
-        flst_add_last(io, space, inode.list(FsegList::NotFull), descr.node())?;
+    let descr = must(xdes_get_descriptor(io, space, page).await?)?;
+    if xdes_at(io, space, descr).await?.is_free() {
+        flst_remove(io, space, inode.list(FsegList::Free), descr.node())
+            .await?;
+        flst_add_last(io, space, inode.list(FsegList::NotFull), descr.node())
+            .await?;
     }
-    xdes_mut(io, space, descr)?.set_bit(
+    xdes_mut(io, space, descr).await?.set_bit(
         XDES_FREE_BIT,
         (page % EXTENT) as usize,
         false,
     );
-    let n = inode_at(io, space, inode)?.not_full_n_used() + 1;
-    inode_mut(io, space, inode)?.set_not_full_n_used(n);
-    if xdes_at(io, space, descr)?.is_full() {
-        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())?;
-        flst_add_last(io, space, inode.list(FsegList::Full), descr.node())?;
-        inode_mut(io, space, inode)?.set_not_full_n_used(n - EXTENT);
+    let n = inode_at(io, space, inode).await?.not_full_n_used() + 1;
+    inode_mut(io, space, inode).await?.set_not_full_n_used(n);
+    if xdes_at(io, space, descr).await?.is_full() {
+        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())
+            .await?;
+        flst_add_last(io, space, inode.list(FsegList::Full), descr.node())
+            .await?;
+        inode_mut(io, space, inode).await?.set_not_full_n_used(n - EXTENT);
     }
     Ok(())
 }
 
 /// `fseg_free_page_low`.
-fn fseg_free_page_low<IO: FspIo + ?Sized>(
+async fn fseg_free_page_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let descr = must(xdes_get_descriptor(io, space, page)?)?;
+    let descr = must(xdes_get_descriptor(io, space, page).await?)?;
     let bit = (page % EXTENT) as usize;
     let (state, descr_id) = {
-        let x = xdes_at(io, space, descr)?;
+        let x = xdes_at(io, space, descr).await?;
         if x.bit(XDES_FREE_BIT, bit) {
             error!(
                 "trying to free page {page} of space {space} though it is \
@@ -1967,14 +2037,14 @@ fn fseg_free_page_low<IO: FspIo + ?Sized>(
     };
     if state != XDES_FSEG {
         // A fragment page of the segment.
-        let mut i = inode_mut(io, space, inode)?;
+        let mut i = inode_mut(io, space, inode).await?;
         let slot = must(
             (0..FSEG_FRAG_ARR_N_SLOTS).find(|&n| i.frag_page(n) == page),
         )?;
         i.set_frag_page(slot, FILL_NULL);
-        return fsp_free_page(io, space, page);
+        return fsp_free_page(io, space, page).await;
     }
-    let seg_id = inode_at(io, space, inode)?.id();
+    let seg_id = inode_at(io, space, inode).await?.id();
     if descr_id != seg_id {
         error!(
             "trying to free page {page} of space {space}, which belongs to \
@@ -1982,81 +2052,88 @@ fn fseg_free_page_low<IO: FspIo + ?Sized>(
         );
         return Err(DbErr::Corruption);
     }
-    let n = inode_at(io, space, inode)?.not_full_n_used();
-    if xdes_at(io, space, descr)?.is_full() {
-        flst_remove(io, space, inode.list(FsegList::Full), descr.node())?;
-        flst_add_last(io, space, inode.list(FsegList::NotFull), descr.node())?;
-        inode_mut(io, space, inode)?.set_not_full_n_used(n + EXTENT - 1);
+    let n = inode_at(io, space, inode).await?.not_full_n_used();
+    if xdes_at(io, space, descr).await?.is_full() {
+        flst_remove(io, space, inode.list(FsegList::Full), descr.node())
+            .await?;
+        flst_add_last(io, space, inode.list(FsegList::NotFull), descr.node())
+            .await?;
+        inode_mut(io, space, inode).await?.set_not_full_n_used(n + EXTENT - 1);
     } else {
         if n == 0 {
             return Err(DbErr::Corruption);
         }
-        inode_mut(io, space, inode)?.set_not_full_n_used(n - 1);
+        inode_mut(io, space, inode).await?.set_not_full_n_used(n - 1);
     }
     {
-        let mut x = xdes_mut(io, space, descr)?;
+        let mut x = xdes_mut(io, space, descr).await?;
         x.set_bit(XDES_FREE_BIT, bit, true);
         x.set_bit(XDES_CLEAN_BIT, bit, true);
     }
-    if xdes_at(io, space, descr)?.is_free() {
-        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())?;
-        fsp_free_extent(io, space, page)?;
+    if xdes_at(io, space, descr).await?.is_free() {
+        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())
+            .await?;
+        fsp_free_extent(io, space, page).await?;
     }
     Ok(())
 }
 
 /// `fseg_free_page`: frees a page of the segment whose header is at `hdr`.
-pub fn fseg_free_page<IO: FspIo + ?Sized>(
+pub async fn fseg_free_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let inode = fseg_inode_get(io, space, hdr)?;
-    fseg_free_page_low(io, space, inode, page)
+    fsp_lock_space(io, space).await?;
+    let inode = fseg_inode_get(io, space, hdr).await?;
+    fseg_free_page_low(io, space, inode, page).await
 }
 
 /// `fseg_free_extent`: frees a whole extent of the segment.
-fn fseg_free_extent<IO: FspIo + ?Sized>(
+async fn fseg_free_extent<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
     page: PageNo,
 ) -> Result<(), DbErr> {
-    let descr = must(xdes_get_descriptor(io, space, page)?)?;
-    let seg_id = inode_at(io, space, inode)?.id();
+    let descr = must(xdes_get_descriptor(io, space, page).await?)?;
+    let seg_id = inode_at(io, space, inode).await?.id();
     let (full, free, n_used) = {
-        let x = xdes_at(io, space, descr)?;
+        let x = xdes_at(io, space, descr).await?;
         if x.state() != XDES_FSEG || x.id() != seg_id {
             return Err(DbErr::Corruption);
         }
         (x.is_full(), x.is_free(), x.n_used())
     };
     if full {
-        flst_remove(io, space, inode.list(FsegList::Full), descr.node())?;
+        flst_remove(io, space, inode.list(FsegList::Full), descr.node())
+            .await?;
     } else if free {
-        flst_remove(io, space, inode.list(FsegList::Free), descr.node())?;
+        flst_remove(io, space, inode.list(FsegList::Free), descr.node())
+            .await?;
     } else {
-        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())?;
-        let n = inode_at(io, space, inode)?.not_full_n_used();
+        flst_remove(io, space, inode.list(FsegList::NotFull), descr.node())
+            .await?;
+        let n = inode_at(io, space, inode).await?.not_full_n_used();
         if n < n_used {
             return Err(DbErr::Corruption);
         }
-        inode_mut(io, space, inode)?.set_not_full_n_used(n - n_used);
+        inode_mut(io, space, inode).await?.set_not_full_n_used(n - n_used);
     }
-    fsp_free_extent(io, space, page)
+    fsp_free_extent(io, space, page).await
 }
 
 /// `fseg_get_first_extent`: the first extent of the segment, taking the
 /// lists in the order `FSEG_FULL`, `FSEG_NOT_FULL`, `FSEG_FREE`.
-fn fseg_get_first_extent<IO: FspIo + ?Sized>(
+async fn fseg_get_first_extent<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
 ) -> Result<Option<XdesRef>, DbErr> {
     for l in [FsegList::Full, FsegList::NotFull, FsegList::Free] {
-        if flst_get_len(io, space, inode.list(l))? > 0 {
-            let first = flst_get_first(io, space, inode.list(l))?;
+        if flst_get_len(io, space, inode.list(l)).await? > 0 {
+            let first = flst_get_first(io, space, inode.list(l)).await?;
             return Ok(Some(XdesRef::from_node(first)?));
         }
     }
@@ -2067,38 +2144,40 @@ fn fseg_get_first_extent<IO: FspIo + ?Sized>(
 /// fragment pages). Call repeatedly, each time in a new mini-transaction,
 /// until it returns `true`; the last step frees the inode. The header page
 /// itself, if it is a fragment page of the segment, is freed last.
-pub fn fseg_free_step<IO: FspIo + ?Sized>(
+pub async fn fseg_free_step<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<bool, DbErr> {
-    let descr = must(xdes_get_descriptor(io, space, hdr.page_no)?)?;
-    if xdes_at(io, space, descr)?
+    fsp_lock_space(io, space).await?;
+    let descr = must(xdes_get_descriptor(io, space, hdr.page_no).await?)?;
+    if xdes_at(io, space, descr)
+        .await?
         .bit(XDES_FREE_BIT, (hdr.page_no % EXTENT) as usize)
     {
         // The header page has been freed already.
         return Err(DbErr::Corruption);
     }
-    let Some(inode) = fseg_inode_try_get(io, space, hdr)? else {
+    let Some(inode) = fseg_inode_try_get(io, space, hdr).await? else {
         error!(
             "double free of inode from space {space}, page {}",
             hdr.page_no
         );
         return Ok(true);
     };
-    if let Some(d) = fseg_get_first_extent(io, space, inode)? {
-        fseg_free_extent(io, space, inode, d.first_page())?;
+    if let Some(d) = fseg_get_first_extent(io, space, inode).await? {
+        fseg_free_extent(io, space, inode, d.first_page()).await?;
         return Ok(false);
     }
-    let Some(n) = inode_at(io, space, inode)?.find_last_used_frag_slot()
+    let Some(n) = inode_at(io, space, inode).await?.find_last_used_frag_slot()
     else {
-        fsp_free_seg_inode(io, space, inode)?;
+        fsp_free_seg_inode(io, space, inode).await?;
         return Ok(true);
     };
-    let page = inode_at(io, space, inode)?.frag_page(n);
-    fseg_free_page_low(io, space, inode, page)?;
-    if inode_at(io, space, inode)?.find_last_used_frag_slot().is_none() {
-        fsp_free_seg_inode(io, space, inode)?;
+    let page = inode_at(io, space, inode).await?.frag_page(n);
+    fseg_free_page_low(io, space, inode, page).await?;
+    if inode_at(io, space, inode).await?.find_last_used_frag_slot().is_none() {
+        fsp_free_seg_inode(io, space, inode).await?;
         return Ok(true);
     }
     Ok(false)
@@ -2107,33 +2186,35 @@ pub fn fseg_free_step<IO: FspIo + ?Sized>(
 /// `fseg_free_step_not_header`: as [`fseg_free_step`], but leaves the
 /// header page (which must be the segment's first fragment page). Returns
 /// `true` when only the header page is left.
-pub fn fseg_free_step_not_header<IO: FspIo + ?Sized>(
+pub async fn fseg_free_step_not_header<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<bool, DbErr> {
-    let inode = fseg_inode_get(io, space, hdr)?;
-    if let Some(d) = fseg_get_first_extent(io, space, inode)? {
-        fseg_free_extent(io, space, inode, d.first_page())?;
+    fsp_lock_space(io, space).await?;
+    let inode = fseg_inode_get(io, space, hdr).await?;
+    if let Some(d) = fseg_get_first_extent(io, space, inode).await? {
+        fseg_free_extent(io, space, inode, d.first_page()).await?;
         return Ok(false);
     }
-    let n = must(inode_at(io, space, inode)?.find_last_used_frag_slot())?;
-    let page_no = inode_at(io, space, inode)?.frag_page(n);
+    let n =
+        must(inode_at(io, space, inode).await?.find_last_used_frag_slot())?;
+    let page_no = inode_at(io, space, inode).await?.frag_page(n);
     if page_no == hdr.page_no {
         return Ok(true);
     }
-    fseg_free_page_low(io, space, inode, page_no)?;
+    fseg_free_page_low(io, space, inode, page_no).await?;
     Ok(false)
 }
 
 /// Frees a whole segment with [`fseg_free_step`] (each step would be its
 /// own mini-transaction in 1.0.6).
-pub fn fseg_free<IO: FspIo + ?Sized>(
+pub async fn fseg_free<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
 ) -> Result<(), DbErr> {
-    while !fseg_free_step(io, space, hdr)? {}
+    while !fseg_free_step(io, space, hdr).await? {}
     Ok(())
 }
 
@@ -2147,13 +2228,13 @@ fn verr(msg: String) -> DbErr {
 
 /// `fseg_validate_low`: the segment's lists are consistent with the
 /// descriptors and `FSEG_NOT_FULL_N_USED`.
-pub fn fseg_validate<IO: FspIo + ?Sized>(
+pub async fn fseg_validate<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     inode: InodeRef,
 ) -> Result<(), DbErr> {
     let (seg_id, not_full_n_used) = {
-        let i = inode_at(io, space, inode)?;
+        let i = inode_at(io, space, inode).await?;
         if i.magic() != FSEG_MAGIC_N_VALUE {
             return Err(verr(format!("bad magic in inode {inode:?}")));
         }
@@ -2161,12 +2242,12 @@ pub fn fseg_validate<IO: FspIo + ?Sized>(
     };
     let mut n_used2 = 0;
     for l in [FsegList::Free, FsegList::NotFull, FsegList::Full] {
-        if !flst_validate(io, space, inode.list(l))? {
+        if !flst_validate(io, space, inode.list(l)).await? {
             return Err(verr(format!("segment {seg_id} list {l:?} broken")));
         }
-        for node in flst_collect(io, space, inode.list(l))? {
+        for node in flst_collect(io, space, inode.list(l)).await? {
             let d = XdesRef::from_node(node)?;
-            let x = xdes_at(io, space, d)?;
+            let x = xdes_at(io, space, d).await?;
             let n = x.n_used();
             let ok = x.state() == XDES_FSEG
                 && x.id() == seg_id
@@ -2200,12 +2281,12 @@ pub fn fseg_validate<IO: FspIo + ?Sized>(
 /// `fsp_validate`: checks the space lists against the descriptors, the
 /// segment lists of every used inode, `FSP_FRAG_N_USED`, and that every
 /// extent below the free limit is on exactly one list.
-pub fn fsp_validate<IO: FspIo + ?Sized>(
+pub async fn fsp_validate<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<(), DbErr> {
     let (size, free_limit, frag_n_used) = {
-        let h = header(io, space)?;
+        let h = header(io, space).await?;
         (h.size(), h.free_limit(), h.frag_n_used())
     };
     if free_limit > size.max(1).next_multiple_of(EXTENT) {
@@ -2229,13 +2310,13 @@ pub fn fsp_validate<IO: FspIo + ?Sized>(
         (FspList::FreeFrag, XDES_FREE_FRAG),
         (FspList::FullFrag, XDES_FULL_FRAG),
     ] {
-        if !flst_validate(io, space, l.base())? {
+        if !flst_validate(io, space, l.base()).await? {
             return Err(verr(format!("space list {l:?} broken")));
         }
-        for node in flst_collect(io, space, l.base())? {
+        for node in flst_collect(io, space, l.base()).await? {
             let d = XdesRef::from_node(node)?;
             mark(d)?;
-            let x = xdes_at(io, space, d)?;
+            let x = xdes_at(io, space, d).await?;
             let n = x.n_used();
             let ok = x.state() == state
                 && match l {
@@ -2262,13 +2343,14 @@ pub fn fsp_validate<IO: FspIo + ?Sized>(
     }
 
     for l in [FspList::SegInodesFull, FspList::SegInodesFree] {
-        if !flst_validate(io, space, l.base())? {
+        if !flst_validate(io, space, l.base()).await? {
             return Err(verr(format!("space list {l:?} broken")));
         }
-        for node in flst_collect(io, space, l.base())? {
+        for node in flst_collect(io, space, l.base()).await? {
             let used: Vec<usize> = {
-                let ip =
-                    InodePage::new_checked(io.page(space, node.page_no)?)?;
+                let ip = InodePage::new_checked(
+                    io.page(space, node.page_no).await?,
+                )?;
                 let has_free = ip.find_free(0).is_some();
                 if has_free != (l == FspList::SegInodesFree) {
                     return Err(verr(format!(
@@ -2287,9 +2369,9 @@ pub fn fsp_validate<IO: FspIo + ?Sized>(
                     page_no: node.page_no,
                     off: FSEG_ARR_OFFSET + i * FSEG_INODE_SIZE,
                 };
-                fseg_validate(io, space, inode)?;
+                fseg_validate(io, space, inode).await?;
                 for l in [FsegList::Free, FsegList::NotFull, FsegList::Full] {
-                    for n in flst_collect(io, space, inode.list(l))? {
+                    for n in flst_collect(io, space, inode.list(l)).await? {
                         mark(XdesRef::from_node(n)?)?;
                     }
                 }

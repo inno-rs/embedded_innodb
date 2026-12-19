@@ -5,6 +5,7 @@
 //! `REC_MAX_INDEX_COL_LEN` bytes of the column. [`RowExt`] fetches them
 //! once per row.
 
+use crate::fut::fut0fut::ready;
 use crate::{
     btr::{
         btr0blob::{
@@ -52,13 +53,13 @@ impl<IO: BtrIo + ?Sized> ExternRead for BtrExtern<'_, IO> {
         if ext_ref_is_zero(local) {
             return Ok(Vec::new());
         }
-        btr_copy_externally_stored_field_prefix(
+        ready(btr_copy_externally_stored_field_prefix(
             self.io, self.index, len, local,
-        )
+        ))
     }
 
     fn ext_full(&mut self, local: &[u8]) -> Result<Vec<u8>, DbErr> {
-        btr_copy_externally_stored_field(self.io, self.index, local)
+        ready(btr_copy_externally_stored_field(self.io, self.index, local))
     }
 }
 

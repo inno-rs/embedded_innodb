@@ -8,6 +8,8 @@
 //! ```
 #![cfg(feature = "c-oracle")]
 
+#[allow(unused_imports)]
+use innodb::fut::fut0fut::{SyncPages, ready};
 use innodb::{
     dict::dict0boot::{
         DictHdrId, DictHdrRoot, DictHeader, dict_hdr_get_new_id,
@@ -39,12 +41,13 @@ const SIZE: u32 = 1024; // ibdata1:16M:autoextend
 /// trees of SYS_FOREIGN and SYS_FOREIGN_COLS (pages 46..=49), with the
 /// table and index ids they take.
 fn replay_sys_foreign(m: &mut MemSpaces) {
-    // trx_undo_seg_create: fseg_create_general(0, 0, TRX_UNDO_SEG_HDR +
-    // TRX_UNDO_FSEG_HEADER) under an FSP_UNDO reservation of 2 extents.
-    let (ok, n) = fsp_reserve_free_extents(m, 0, 2, AllocType::Undo).unwrap();
+    // trx_undo_seg_create: ready(fseg_create_general(0, 0, TRX_UNDO_SEG_HDR +
+    // TRX_UNDO_FSEG_HEADER)) under an FSP_UNDO reservation of 2 extents.
+    let (ok, n) =
+        ready(fsp_reserve_free_extents(m, 0, 2, AllocType::Undo)).unwrap();
     assert!(ok);
     assert_eq!(
-        fseg_create_general(m, 0, 0, 38 + 18 + 4, true).unwrap(),
+        ready(fseg_create_general(m, 0, 0, 38 + 18 + 4, true)).unwrap(),
         Some(45)
     );
     m.release_free_extents(0, n);
@@ -57,7 +60,7 @@ fn replay_sys_foreign(m: &mut MemSpaces) {
         dict_hdr_get_new_id(m, DictHdrId::Table).unwrap();
         for &tree in indexes {
             let id = dict_hdr_get_new_id(m, DictHdrId::Index).unwrap();
-            btr_create(m, 0, id, tree).unwrap().unwrap();
+            ready(btr_create(m, 0, id, tree)).unwrap().unwrap();
         }
     }
 }
@@ -103,15 +106,15 @@ fn system_tablespace_matches_c() {
     assert_eq!((d.id(DictHdrId::Table), d.id(DictHdrId::Index)), (12, 14));
     let mut cm = MemSpaces::new();
     cm.load_space(0, &c);
-    fsp_validate(&mut cm, 0).unwrap();
+    ready(fsp_validate(&mut cm, 0)).unwrap();
 
     // The same database built by the Rust code.
     let mut m = MemSpaces::new();
     m.create_space(0, SIZE);
     m.set_sys_autoextend(Some(SysAutoExtend::default_for(SIZE)));
-    create_system_tablespace(&mut m, SIZE).unwrap();
+    ready(create_system_tablespace(&mut m, SIZE)).unwrap();
     replay_sys_foreign(&mut m);
-    fsp_validate(&mut m, 0).unwrap();
+    ready(fsp_validate(&mut m, 0)).unwrap();
     let rust = m.image(0).unwrap();
     assert_eq!(rust.len(), c.len());
 

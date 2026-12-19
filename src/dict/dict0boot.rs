@@ -9,6 +9,7 @@
 //! [`DictHeaderOps`] is how the dictionary reaches the header page at run
 //! time; [`FspDictHeader`] implements it over an [`FspIo`].
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     data::data0types::{DATA_BINARY, DATA_INT},
     dict::{
@@ -173,7 +174,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> DictHeader<B> {
 fn dict_hdr<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<DictHeader<&mut [u8]>, DbErr> {
-    DictHeader::new_checked(io.page_mut(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?)
+    DictHeader::new_checked(io.page_raw(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?)
 }
 
 /// `dict_hdr_create`: the dictionary header page (7) in a new segment, the
@@ -181,9 +182,13 @@ fn dict_hdr<IO: FspIo + ?Sized>(
 /// SYS_TABLES.CLUST_IND (8), SYS_TABLES.ID_IND (9), SYS_COLUMNS (10),
 /// SYS_INDEXES (11) and SYS_FIELDS (12) in a fresh system tablespace.
 pub fn dict_hdr_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
-    let page =
-        fseg_create(io, DICT_HDR_SPACE, 0, DICT_HDR + DICT_HDR_FSEG_HEADER)?
-            .ok_or(DbErr::OutOfFileSpace)?;
+    let page = ready(fseg_create(
+        io,
+        DICT_HDR_SPACE,
+        0,
+        DICT_HDR + DICT_HDR_FSEG_HEADER,
+    ))?
+    .ok_or(DbErr::OutOfFileSpace)?;
     if page != DICT_HDR_PAGE_NO {
         return Err(DbErr::Corruption);
     }
@@ -199,7 +204,7 @@ pub fn dict_hdr_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
         }
     }
     for (root, index_id, tree) in DictHdrRoot::ALL {
-        let page_no = btr_create(io, DICT_HDR_SPACE, index_id, tree)?
+        let page_no = ready(btr_create(io, DICT_HDR_SPACE, index_id, tree))?
             .ok_or(DbErr::OutOfFileSpace)?;
         dict_hdr(io)?.set_root(root, page_no);
     }
@@ -310,7 +315,7 @@ impl<IO> FspDictHeader<IO> {
 impl<IO: FspIo + Send> DictHeaderOps for FspDictHeader<IO> {
     async fn read_header(&self) -> DictResult<DictHdrSnapshot> {
         let mut io = self.io.lock().await;
-        let page = io.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?;
+        let page = io.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?;
         Ok(DictHeader::new_checked(page)?.snapshot())
     }
 

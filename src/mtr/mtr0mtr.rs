@@ -42,7 +42,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -81,6 +81,21 @@ pub fn redo_verify() -> bool {
     REDO_VERIFY.load(Ordering::Relaxed)
 }
 
+static REDO_VERIFIED_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many page images the redo self-check has replayed and compared
+/// since the process started (tests check that it ran).
+pub fn redo_verified_pages() -> u64 {
+    REDO_VERIFIED_PAGES.load(Ordering::Relaxed)
+}
+
+/// The callback [`MtrLogSink::append_group`] runs with the group's start
+/// and end LSN while the append is still serialized. Boxed: a closure type
+/// that borrows the mtr memo would otherwise make `Send` unprovable for the
+/// commit future behind the generic page-source traits
+/// (rust-lang/rust#100013).
+pub type NoteFn<'a> = Box<dyn FnOnce(Lsn, Lsn) + Send + 'a>;
+
 /// Where a committed mtr's record group goes.
 pub trait MtrLogSink: Send + Sync {
     /// Append `group` (a closed mtr record group, possibly empty for
@@ -88,11 +103,11 @@ pub trait MtrLogSink: Send + Sync {
     /// still serialized against other appends and checkpoints (the 1.0.6
     /// log mutex), so the flush list never misses a modification that a
     /// checkpoint could skip.
-    fn append_group<'a, R: Send + 'a>(
+    fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a;
+        f: NoteFn<'a>,
+    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a;
 
     /// `log_free_check()`: called before an mtr that will modify pages
     /// starts, holding no latches, so the log can make room before the mtr
@@ -109,12 +124,15 @@ pub trait MtrLogSink: Send + Sync {
 }
 
 impl MtrLogSink for Log {
-    fn append_group<'a, R: Send + 'a>(
+    fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
-        self.append_with(group, move |r| f(r.start_lsn, r.end_lsn))
+        f: NoteFn<'a>,
+    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
+        self.append_with(group, move |r| {
+            f(r.start_lsn, r.end_lsn);
+            (r.start_lsn, r.end_lsn)
+        })
     }
 
     fn log_free_check<'a>(
@@ -126,11 +144,11 @@ impl MtrLogSink for Log {
 }
 
 impl MtrLogSink for RedoWal {
-    fn append_group<'a, R: Send + 'a>(
+    fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
+        f: NoteFn<'a>,
+    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
         self.0.append_group(group, f)
     }
 
@@ -145,19 +163,19 @@ impl MtrLogSink for RedoWal {
 /// Interim sink without redo (design 3.4): LSNs come from the in-memory
 /// [`LsnSource`]; the bytes are dropped.
 impl MtrLogSink for LsnSource {
-    fn append_group<'a, R: Send + 'a>(
+    fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> impl Future<Output = Result<R, DbErr>> + Send + 'a {
+        f: NoteFn<'a>,
+    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
         let (s, e) = if group.is_empty() {
             let c = self.current();
             (c, c)
         } else {
             self.alloc(group.len() as u64)
         };
-        let r = f(s, e);
-        async move { Ok(r) }
+        f(s, e);
+        async move { Ok((s, e)) }
     }
 }
 
@@ -171,11 +189,11 @@ pub enum LogSink {
 }
 
 impl MtrLogSink for LogSink {
-    async fn append_group<'a, R: Send + 'a>(
+    async fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> Result<R, DbErr> {
+        f: NoteFn<'a>,
+    ) -> Result<(Lsn, Lsn), DbErr> {
         match self {
             LogSink::Redo(l) => l.append_group(group, f).await,
             LogSink::NoRedo(l) => l.append_group(group, f).await,
@@ -423,6 +441,7 @@ pub fn verify_redo_group<'a>(
                 panic!("redo self-check: applying {:?} to {id}: {e:?}", r.ty);
             }
         }
+        REDO_VERIFIED_PAGES.fetch_add(1, Ordering::Relaxed);
         if let Some(i) = img.iter().zip(frame).position(|(a, b)| a != b) {
             let types: Vec<_> = recs
                 .iter()
@@ -621,9 +640,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             };
             let f = g.bytes_mut_internal();
             crate::buf::pool::init_created_frame(f);
+            // buf_page_create is not logged (1.0.6 resets FIL_PAGE_TYPE and
+            // the list pointers without redo, and recovery does not redo
+            // it): the records this mtr wrote for the page before the
+            // re-create no longer describe the frame, so the redo
+            // self-check cannot cover it. Exempt it if it was changed.
+            if st.modified {
+                st.raw = true;
+            }
             st.modified = true;
-            // The redo self-check cannot replay buf_page_create; restart it
-            // from the created frame.
             st.before = None;
             st.snapshot(f);
             return Ok(s);
@@ -834,21 +859,18 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
         let pool = self.pool;
         let memo = &mut self.memo;
-        let lsns = self
-            .log
-            .append_group(&group, move |start, end| {
-                // Still serialized with other appends: note every modified
-                // page (buf_flush_note_modification under the log mutex).
-                for e in memo.iter_mut() {
-                    if let MemoEntry::X { g, st } = e
-                        && st.modified
-                    {
-                        pool.note_modification(g, start, end);
-                    }
+        let note: NoteFn<'_> = Box::new(move |start, end| {
+            // Still serialized with other appends: note every modified
+            // page (buf_flush_note_modification under the log mutex).
+            for e in memo.iter_mut() {
+                if let MemoEntry::X { g, st } = e
+                    && st.modified
+                {
+                    pool.note_modification(g, start, end);
                 }
-                (start, end)
-            })
-            .await;
+            }
+        });
+        let lsns = self.log.append_group(&group, note).await;
         let lsns = match lsns {
             Ok(l) => l,
             Err(e) => {
@@ -1005,6 +1027,14 @@ impl<'m> MtrPage<'m> {
     /// tests). Marks the page modified and exempts it from the redo
     /// self-check.
     pub fn raw_mut(&mut self) -> &mut [u8] {
+        self.st.modified = true;
+        self.st.raw = true;
+        self.bytes
+    }
+
+    /// [`MtrPage::raw_mut`] for the whole borrow: unlogged write access
+    /// that exempts the page from the redo self-check.
+    pub fn into_raw(self) -> &'m mut [u8] {
         self.st.modified = true;
         self.st.raw = true;
         self.bytes

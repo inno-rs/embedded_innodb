@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::{sync::Arc, time::Duration};
 
     use pretty_assertions::assert_eq;
@@ -12,7 +14,7 @@ mod tests {
                 BtrCur, BtrTrx, btr_cur_del_mark_set_clust_rec,
                 btr_cur_del_mark_set_sec_rec,
             },
-            btr0io::{BtrIo, MemBtr},
+            btr0io::MemBtr,
             btr0pcur::BtrPcur,
             btr0types::BTR_MODIFY_LEAF,
         },
@@ -263,16 +265,16 @@ mod tests {
             .unwrap()
         );
         let rec = pcur_user_rec(io, clust, &pcur).unwrap().unwrap();
-        btr_cur_del_mark_set_clust_rec(
+        ready(btr_cur_del_mark_set_clust_rec(
             io,
             0,
             &pcur.btr_cur,
             &clust.def,
             true,
             &mut Some(&mut rt as &mut dyn BtrTrx),
-        )
+        ))
         .unwrap();
-        io.commit();
+        io.commit_now().unwrap();
         let (row, ext) = {
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
             crate::row::row0row::row_build(t, &rec, Some(&mut x)).unwrap()
@@ -292,16 +294,16 @@ mod tests {
                 .unwrap()
             );
             let cur: &BtrCur = &pcur.btr_cur;
-            btr_cur_del_mark_set_sec_rec(
+            ready(btr_cur_del_mark_set_sec_rec(
                 io,
                 0,
                 cur,
                 &index.def,
                 true,
                 &mut Some(&mut rt as &mut dyn BtrTrx),
-            )
+            ))
             .unwrap();
-            io.commit();
+            io.commit_now().unwrap();
         }
         assert!(rt.wait.is_none());
     }

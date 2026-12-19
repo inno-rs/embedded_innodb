@@ -29,6 +29,7 @@
 //! `MLOG_UNDO_HDR_DISCARD`, `MLOG_UNDO_INSERT`, `MLOG_UNDO_ERASE_END`, and
 //! `MLOG_2BYTES`/`MLOG_4BYTES` for the field writes) come with `MtrPage`.
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::{FIL_PAGE_OFFSET, FIL_PAGE_TYPE, FILL_NULL, FilPageType},
     fsp::{
@@ -727,7 +728,7 @@ pub fn undo_page<IO: FspIo + ?Sized>(
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<UndoPage<&[u8]>, DbErr> {
-    UndoPage::new_checked(io.page(space, page_no)?)
+    UndoPage::new_checked(io.page_now(space, page_no)?)
 }
 
 /// The undo page `page_no` of `space`, for modification.
@@ -736,7 +737,7 @@ pub fn undo_page_mut<IO: FspIo + ?Sized>(
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<UndoPage<&mut [u8]>, DbErr> {
-    UndoPage::new_checked(io.page_mut(space, page_no)?)
+    UndoPage::new_checked(io.page_raw(space, page_no)?)
 }
 
 /// The file address of the segment page list base on header page
@@ -1027,7 +1028,7 @@ pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
 ) -> Result<(usize, PageNo), DbErr> {
     let space = rseg.space;
     let slot = {
-        let h = RsegHeader::new_checked(io.page(space, rseg.page_no)?)?;
+        let h = RsegHeader::new_checked(io.page_now(space, rseg.page_no)?)?;
         (0..TRX_RSEG_N_SLOTS).find(|&i| h.undo_slot(i) == FILL_NULL)
     };
     let Some(slot) = slot else {
@@ -1038,17 +1039,17 @@ pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
         return Err(DbErr::TooManyConcurrentTrxs);
     };
     let (ok, n_reserved) =
-        fsp_reserve_free_extents(io, space, 2, AllocType::Undo)?;
+        ready(fsp_reserve_free_extents(io, space, 2, AllocType::Undo))?;
     if !ok {
         return Err(DbErr::OutOfFileSpace);
     }
-    let res = fseg_create_general(
+    let res = ready(fseg_create_general(
         io,
         space,
         0,
         TRX_UNDO_SEG_HDR + TRX_UNDO_FSEG_HEADER,
         true,
-    );
+    ));
     io.release_free_extents(space, n_reserved);
     let Some(page_no) = res? else {
         return Err(DbErr::OutOfFileSpace);
@@ -1059,14 +1060,14 @@ pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
         p.set_page_free(TRX_UNDO_SEG_HDR + TRX_UNDO_SEG_HDR_SIZE);
         p.set_last_log(0);
     }
-    flst_init(io, space, page_list_addr(page_no))?;
-    flst_add_last(
+    ready(flst_init(io, space, page_list_addr(page_no)))?;
+    ready(flst_add_last(
         io,
         space,
         page_list_addr(page_no),
         page_node_addr(page_no),
-    )?;
-    RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?
+    ))?;
+    RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?
         .set_undo_slot(slot, page_no);
     Ok((slot, page_no))
 }
@@ -1084,18 +1085,18 @@ pub fn trx_undo_add_page<IO: FspIo + ?Sized>(
     }
     let space = undo.space;
     let (ok, n_reserved) =
-        fsp_reserve_free_extents(io, space, 1, AllocType::Undo)?;
+        ready(fsp_reserve_free_extents(io, space, 1, AllocType::Undo))?;
     if !ok {
         return Ok(FILL_NULL);
     }
-    let res = fseg_alloc_free_page_general(
+    let res = ready(fseg_alloc_free_page_general(
         io,
         space,
         fseg_hdr(undo.hdr_page_no),
         undo.top_page_no + 1,
         Direction::FspUp,
         true,
-    );
+    ));
     io.release_free_extents(space, n_reserved);
     let page_no = res?;
     if page_no == FILL_NULL {
@@ -1103,12 +1104,12 @@ pub fn trx_undo_add_page<IO: FspIo + ?Sized>(
     }
     undo.last_page_no = page_no;
     undo_page_mut(io, space, page_no)?.init(undo.undo_type);
-    flst_add_last(
+    ready(flst_add_last(
         io,
         space,
         page_list_addr(undo.hdr_page_no),
         page_node_addr(page_no),
-    )?;
+    ))?;
     undo.size += 1;
     rseg.curr_size += 1;
     Ok(page_no)
@@ -1129,18 +1130,18 @@ pub fn trx_undo_free_page<IO: FspIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     let space = rseg.space;
-    flst_remove(
+    ready(flst_remove(
         io,
         space,
         page_list_addr(hdr_page_no),
         page_node_addr(page_no),
-    )?;
-    fseg_free_page(io, space, fseg_hdr(hdr_page_no), page_no)?;
-    let last = flst_get_last(io, space, page_list_addr(hdr_page_no))?;
+    ))?;
+    ready(fseg_free_page(io, space, fseg_hdr(hdr_page_no), page_no))?;
+    let last = ready(flst_get_last(io, space, page_list_addr(hdr_page_no)))?;
     rseg.curr_size -= 1;
     if in_history {
         let mut h =
-            RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?;
+            RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?;
         let n = h.history_size();
         if n == 0 {
             return Err(DbErr::Corruption);
@@ -1248,8 +1249,8 @@ pub fn trx_undo_seg_free<IO: FspIo + ?Sized>(
     undo: &TrxUndo,
 ) -> Result<(), DbErr> {
     loop {
-        if fseg_free_step(io, undo.space, fseg_hdr(undo.hdr_page_no))? {
-            RsegHeader::new_checked(io.page_mut(rseg.space, rseg.page_no)?)?
+        if ready(fseg_free_step(io, undo.space, fseg_hdr(undo.hdr_page_no)))? {
+            RsegHeader::new_checked(io.page_raw(rseg.space, rseg.page_no)?)?
                 .set_undo_slot(undo.id, FILL_NULL);
             return Ok(());
         }
@@ -1422,7 +1423,7 @@ where
 {
     let mut page_no = undo.last_page_no;
     loop {
-        let frame = io.page_mut(undo.space, page_no)?;
+        let frame = io.page_raw(undo.space, page_no)?;
         match write(frame, *undo_no)? {
             Some(offset) => {
                 undo.empty = false;
@@ -1450,7 +1451,7 @@ pub fn trx_undo_seg_n_pages<IO: FspIo + ?Sized>(
     space: SpaceId,
     hdr_page_no: PageNo,
 ) -> Result<u32, DbErr> {
-    flst_get_len(io, space, page_list_addr(hdr_page_no))
+    ready(flst_get_len(io, space, page_list_addr(hdr_page_no)))
 }
 
 /// The pages of the segment page list of header page `hdr_page_no`, in
@@ -1460,15 +1461,16 @@ pub fn trx_undo_seg_pages<IO: FspIo + ?Sized>(
     space: SpaceId,
     hdr_page_no: PageNo,
 ) -> Result<Vec<PageNo>, DbErr> {
-    let n = flst_get_len(io, space, page_list_addr(hdr_page_no))?;
+    let n = ready(flst_get_len(io, space, page_list_addr(hdr_page_no)))?;
     let mut out = Vec::with_capacity(n as usize);
-    let mut addr = flst_get_first(io, space, page_list_addr(hdr_page_no))?;
+    let mut addr =
+        ready(flst_get_first(io, space, page_list_addr(hdr_page_no)))?;
     while !addr.is_null() {
         if out.len() > n as usize {
             return Err(DbErr::Corruption);
         }
         out.push(addr.page_no);
-        addr = flst_get_next_addr(io, space, addr)?;
+        addr = ready(flst_get_next_addr(io, space, addr))?;
     }
     Ok(out)
 }

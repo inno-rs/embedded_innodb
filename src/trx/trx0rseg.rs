@@ -3,6 +3,7 @@
 //!
 //! INTERIM(P4): raw, unlogged writes through [`FspIo`] (resolved Q14).
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
     fsp::{
@@ -125,18 +126,22 @@ pub fn trx_rseg_header_create<IO: FspIo + ?Sized>(
         return Ok(None);
     };
     let Some(page_no) =
-        fseg_create(io, space, 0, TRX_RSEG + TRX_RSEG_FSEG_HEADER)?
+        ready(fseg_create(io, space, 0, TRX_RSEG + TRX_RSEG_FSEG_HEADER))?
     else {
         return Ok(None);
     };
     {
-        let mut h = RsegHeader::new_checked(io.page_mut(space, page_no)?)?;
+        let mut h = RsegHeader::new_checked(io.page_raw(space, page_no)?)?;
         h.set_max_size(max_size);
         h.set_history_size(0);
     }
-    flst_init(io, space, FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY))?;
+    ready(flst_init(
+        io,
+        space,
+        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY),
+    ))?;
     {
-        let mut h = RsegHeader::new_checked(io.page_mut(space, page_no)?)?;
+        let mut h = RsegHeader::new_checked(io.page_raw(space, page_no)?)?;
         for n in 0..TRX_RSEG_N_SLOTS {
             h.set_undo_slot(n, FILL_NULL);
         }
@@ -238,7 +243,7 @@ pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
         TrxUndoState, TrxUndoType, trx_undo_mem_create_at_db_start,
     };
     let (max_size, history_size, slots, hist_len, hist_last) = {
-        let h = RsegHeader::new_checked(io.page(space, page_no)?)?;
+        let h = RsegHeader::new_checked(io.page_now(space, page_no)?)?;
         let slots: Vec<(usize, PageNo)> = (0..TRX_RSEG_N_SLOTS)
             .map(|i| (i, h.undo_slot(i)))
             .filter(|&(_, p)| p != FILL_NULL)
@@ -280,7 +285,7 @@ pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             .ok_or(DbErr::Corruption)?;
         rseg.last_page_no = hist_last.page_no;
         rseg.last_offset = off;
-        let p = io.page(space, hist_last.page_no)?;
+        let p = io.page_now(space, hist_last.page_no)?;
         rseg.last_trx_no = be::u64_at(p, off + TRX_UNDO_TRX_NO)?;
         rseg.last_del_marks = be::u16_at(p, off + TRX_UNDO_DEL_MARKS)? != 0;
     }

@@ -136,16 +136,18 @@ impl<IO: BtrIo + Send> BtreeOps for BtrBtreeOps<IO> {
         comp: bool,
     ) -> DictResult<Option<PageNo>> {
         let mut io = self.io.lock().await;
-        let r = btr_create(&mut *io, type_, space, index_id, comp);
-        io.commit();
+        let r = btr_create(&mut *io, type_, space, index_id, comp).await;
+        io.commit().await?;
         Ok(r?)
     }
 
     async fn free_tree(&self, space: SpaceId, root: PageNo) -> DictResult<()> {
         let mut io = self.io.lock().await;
-        let r = btr_free_but_not_root(&mut *io, space, root)
-            .and_then(|()| btr_free_root(&mut *io, space, root));
-        io.commit();
+        let mut r = btr_free_but_not_root(&mut *io, space, root).await;
+        if r.is_ok() {
+            r = btr_free_root(&mut *io, space, root).await;
+        }
+        io.commit().await?;
         Ok(r?)
     }
 }

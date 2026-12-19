@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
@@ -43,7 +45,7 @@ mod tests {
     fn fresh_io() -> MemSpaces {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).unwrap();
+        ready(create_system_tablespace(&mut io, 640)).unwrap();
         io
     }
 
@@ -58,7 +60,7 @@ mod tests {
         let n = 640;
         let mut out = Vec::with_capacity(n * 16384);
         for p in 0..n as u32 {
-            out.extend_from_slice(g.page(0, p).unwrap());
+            out.extend_from_slice(g.page_now(0, p).unwrap());
         }
         out
     }
@@ -149,19 +151,19 @@ mod tests {
     }
 
     fn history_len_on_disk(sys: &TrxSys) -> u32 {
-        flst_get_len(
+        ready(flst_get_len(
             &mut *sys.io().lock(),
             0,
             crate::fut::fut0lst::FilAddr::new(
                 RSEG_PAGE,
                 TRX_RSEG + TRX_RSEG_HISTORY,
             ),
-        )
+        ))
         .unwrap()
     }
 
     fn check_space(sys: &TrxSys) {
-        fsp_validate(&mut *sys.io().lock(), 0).unwrap();
+        ready(fsp_validate(&mut *sys.io().lock(), 0)).unwrap();
     }
 
     #[test]
@@ -179,7 +181,7 @@ mod tests {
         let (sys, _) = open(shared_io(fresh_io()));
         let stored = |sys: &TrxSys| {
             TrxSysHeader::new_checked(
-                sys.io().lock().page(0, TRX_SYS_PAGE_NO).unwrap(),
+                sys.io().lock().page_now(0, TRX_SYS_PAGE_NO).unwrap(),
             )
             .unwrap()
             .trx_id_store()
@@ -345,8 +347,8 @@ mod tests {
         assert!(size > 1);
         t.commit().unwrap();
         let mut g = sys.io().lock();
-        let h =
-            RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap()).unwrap();
+        let h = RsegHeader::new_checked(g.page_now(0, RSEG_PAGE).unwrap())
+            .unwrap();
         assert_eq!(h.undo_slot(id), FILL_NULL);
         assert_eq!(h.history_size(), size);
         drop(g);
@@ -659,8 +661,8 @@ mod tests {
         .unwrap();
         assert!(sys2.trx_list().is_empty());
         let mut g = sys2.io().lock();
-        let h =
-            RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap()).unwrap();
+        let h = RsegHeader::new_checked(g.page_now(0, RSEG_PAGE).unwrap())
+            .unwrap();
         assert!((0..1024).all(|n| h.undo_slot(n) == FILL_NULL));
         drop(g);
         check_space(&sys2);

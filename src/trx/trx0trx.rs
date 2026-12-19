@@ -299,7 +299,7 @@ impl Trx {
         &self,
         inner: &mut TrxInner,
         rseg: &mut TrxRseg,
-        io: &mut (dyn crate::fsp::fsp0io::FspIo + Send),
+        io: &mut crate::fsp::fsp0io::Pages,
         undo_type: TrxUndoType,
     ) -> Result<(), DbErr> {
         let trx_id = self.id();
@@ -367,7 +367,7 @@ impl Trx {
             TrxUndoType::Update => inner.update_undo.is_none(),
         };
         if slot {
-            self.assign_undo(&mut inner, &mut rseg, &mut *io, undo_type)?;
+            self.assign_undo(&mut inner, &mut rseg, &mut io, undo_type)?;
         }
         let inner = &mut *inner;
         let mut undo_no = inner.undo_no;

@@ -2,12 +2,14 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
 
     use crate::{
-        btr::btr0io::{BtrIo, MemBtr},
+        btr::btr0io::MemBtr,
         lock::lock0trx::IsolationLevel,
         row::{
             row0env::RowEnv,
@@ -215,10 +217,13 @@ mod tests {
         .await;
         trx.commit().unwrap();
         let used = |io: &mut MemBtr| {
-            let n =
-                crate::btr::btr0btr::btr_get_size(io, &t.clust().def, true)
-                    .unwrap();
-            io.commit();
+            let n = ready(crate::btr::btr0btr::btr_get_size(
+                io,
+                &t.clust().def,
+                true,
+            ))
+            .unwrap();
+            io.commit_now().unwrap();
             n
         };
         let used_before = {

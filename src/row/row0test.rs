@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0btr::{btr_create, btr_validate_index},
-        btr0io::{BtrIo, MemBtr},
+        btr0io::MemBtr,
         btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
     },
@@ -60,13 +61,13 @@ impl Env {
     pub fn new() -> Self {
         let mut sp = MemSpaces::new();
         sp.create_space(0, 640);
-        create_system_tablespace(&mut sp, 640).unwrap();
+        ready(create_system_tablespace(&mut sp, 640)).unwrap();
         let lock_sys = LockSys::new();
         let (sys, _) = TrxSys::open(shared_io(sp), lock_sys.clone()).unwrap();
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, 2048);
-        fsp_header_init(&mut io, SPACE, 2048, 0).unwrap();
-        io.commit();
+        ready(fsp_header_init(&mut io, SPACE, 2048, 0)).unwrap();
+        io.commit_now().unwrap();
         io.set_lock_sys(Some(lock_sys.clone()));
         Env {
             sys,
@@ -99,11 +100,16 @@ impl Env {
             self.next_index_id += 1;
             p.id = self.next_index_id;
             let mut io = self.io.lock();
-            let root =
-                btr_create(&mut *io, *type_, SPACE, p.id, table.is_comp())
-                    .unwrap()
-                    .unwrap();
-            io.commit();
+            let root = ready(btr_create(
+                &mut *io,
+                *type_,
+                SPACE,
+                p.id,
+                table.is_comp(),
+            ))
+            .unwrap()
+            .unwrap();
+            io.commit_now().unwrap();
             table.add_index(p, root, false).unwrap();
         }
         RowTable::new(Arc::new(table))
@@ -187,14 +193,15 @@ pub fn key1(table: &RowTable, col: usize, data: Option<&[u8]>) -> DTuple {
 /// All records of `index` in order.
 pub fn scan(io: &mut MemBtr, index: &RowIndex) -> Vec<RecCopy> {
     let mut pcur = BtrPcur::new(&index.def);
-    pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF).unwrap();
+    ready(pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF))
+        .unwrap();
     let mut out = Vec::new();
-    while pcur.move_to_next(io).unwrap() {
+    while ready(pcur.move_to_next(io)).unwrap() {
         if let Some(r) = pcur_user_rec(io, index, &pcur).unwrap() {
             out.push(r);
         }
     }
-    io.commit();
+    io.commit_now().unwrap();
     out
 }
 
@@ -212,7 +219,7 @@ pub fn keys(
 /// Validates all trees of `t`.
 pub fn validate(io: &mut MemBtr, t: &RowTable) {
     for i in &t.indexes {
-        btr_validate_index(io, &i.def).unwrap();
-        io.commit();
+        ready(btr_validate_index(io, &i.def)).unwrap();
+        io.commit_now().unwrap();
     }
 }

@@ -2,6 +2,7 @@
 //! `row/row0umod.c`): [`RowUndoer`] implements the transaction system's
 //! [`RowUndo`].
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -115,10 +116,10 @@ fn search_clust<IO: BtrIo + ?Sized>(
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
             row_build(table, &rec, Some(&mut x))?
         };
-        pcur.store_position(io, &clust.def)?;
+        ready(pcur.store_position(io, &clust.def))?;
         Ok(Some(Found { pcur: pcur.clone(), rec, row, ext }))
     })();
-    io.commit();
+    io.commit_now()?;
     res
 }
 
@@ -136,19 +137,23 @@ fn remove_sec<IO: BtrIo + ?Sized>(
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+                ready(btr_cur_optimistic_delete(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                ))
             } else {
-                btr_cur_pessimistic_delete(
+                ready(btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut pcur.btr_cur,
                     &index.def,
                     RbCtx::Normal,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        io.commit();
+        io.commit_now()?;
         if r? {
             return Ok(());
         }
@@ -166,25 +171,29 @@ fn remove_clust<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let r = (|| -> Result<bool, DbErr> {
-            if !pcur.restore_position(io, &clust.def, mode)?
+            if !ready(pcur.restore_position(io, &clust.def, mode))?
                 || !check(io, pcur)?
             {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &clust.def)
+                ready(btr_cur_optimistic_delete(
+                    io,
+                    &mut pcur.btr_cur,
+                    &clust.def,
+                ))
             } else {
-                btr_cur_pessimistic_delete(
+                ready(btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut pcur.btr_cur,
                     &clust.def,
                     rb_ctx,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        pcur.commit_specify_mtr(io);
+        ready(pcur.commit_specify_mtr(io))?;
         if r? {
             return Ok(());
         }
@@ -213,30 +222,34 @@ fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
             if row_vers_old_has_index_entry(
                 &mut *io, false, sys, table, clust_rec, index, entry,
             )? {
-                btr_cur_del_mark_set_sec_rec(
+                ready(btr_cur_del_mark_set_sec_rec(
                     io,
                     BTR_NO_LOCKING_FLAG,
                     &pcur.btr_cur,
                     &index.def,
                     true,
                     &mut None,
-                )?;
+                ))?;
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+                ready(btr_cur_optimistic_delete(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                ))
             } else {
-                btr_cur_pessimistic_delete(
+                ready(btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut pcur.btr_cur,
                     &index.def,
                     RbCtx::Normal,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        io.commit();
+        io.commit_now()?;
         if r? {
             return Ok(());
         }
@@ -260,14 +273,14 @@ fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
                 // The reference logs the missing entry and goes on.
                 return Ok(true);
             }
-            btr_cur_del_mark_set_sec_rec(
+            ready(btr_cur_del_mark_set_sec_rec(
                 io,
                 BTR_NO_LOCKING_FLAG,
                 &pcur.btr_cur,
                 &index.def,
                 false,
                 &mut None,
-            )?;
+            ))?;
             let rec =
                 pcur_user_rec(io, index, &pcur)?.ok_or(DbErr::Corruption)?;
             let upd = row_upd_build_sec_rec_difference_binary(entry, &rec);
@@ -276,7 +289,7 @@ fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
             }
             let flags = BTR_KEEP_SYS_FLAG | BTR_NO_LOCKING_FLAG;
             if mode == BTR_MODIFY_LEAF {
-                let r = btr_cur_optimistic_update(
+                let r = ready(btr_cur_optimistic_update(
                     io,
                     flags,
                     &mut pcur.btr_cur,
@@ -284,10 +297,10 @@ fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
                     &upd,
                     0,
                     &mut None,
-                )?;
+                ))?;
                 Ok(r == UpdateResult::Success)
             } else {
-                btr_cur_pessimistic_update(
+                ready(btr_cur_pessimistic_update(
                     io,
                     flags,
                     &mut pcur.btr_cur,
@@ -296,11 +309,11 @@ fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
                     0,
                     &mut None,
                     &mut None,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        io.commit();
+        io.commit_now()?;
         if r? {
             return Ok(());
         }
@@ -320,11 +333,11 @@ fn undo_clust_update<IO: BtrIo + ?Sized>(
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let r = (|| -> Result<bool, DbErr> {
-            if !pcur.restore_position(io, &clust.def, mode)? {
+            if !ready(pcur.restore_position(io, &clust.def, mode))? {
                 return Err(DbErr::Corruption);
             }
             if mode == BTR_MODIFY_LEAF {
-                let r = btr_cur_optimistic_update(
+                let r = ready(btr_cur_optimistic_update(
                     io,
                     flags,
                     &mut pcur.btr_cur,
@@ -332,11 +345,11 @@ fn undo_clust_update<IO: BtrIo + ?Sized>(
                     upd,
                     cmpl_info,
                     &mut None,
-                )?;
+                ))?;
                 Ok(r == UpdateResult::Success)
             } else {
                 let mut big = None;
-                btr_cur_pessimistic_update(
+                ready(btr_cur_pessimistic_update(
                     io,
                     flags,
                     &mut pcur.btr_cur,
@@ -345,12 +358,12 @@ fn undo_clust_update<IO: BtrIo + ?Sized>(
                     cmpl_info,
                     &mut None,
                     &mut big,
-                )?;
+                ))?;
                 debug_assert!(big.is_none());
                 Ok(true)
             }
         })();
-        pcur.commit_specify_mtr(io);
+        ready(pcur.commit_specify_mtr(io))?;
         if r? {
             return Ok(());
         }

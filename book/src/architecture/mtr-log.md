@@ -6,41 +6,34 @@ See [Mini-transactions, WAL and redo](../concepts/mtr-wal.md) for the concepts.
 
 ### `mtr`
 
-`src/mtr/mtr0mtr.rs` defines:
+`src/mtr/mtr0mtr.rs` defines the mini-transaction over the buffer pool
+(`Mtr<'p, P: BufferPool, L: MtrLogSink>`); the legacy `Mtr` and `mtr0log.rs`
+were deleted in P5. The memo owns the page guards (`get_s`, `get_x`,
+`create`) and the index tree latches (`lock_index`, async rw-latches in
+`MtrEnv::index_latches`). `page_mut(slot)` returns an `MtrPage` whose writes
+go through the `PageWrite` trait and are logged with the record 1.0.6 writes
+(`MLOG_1BYTE`..`MLOG_8BYTES`, `MLOG_WRITE_STRING`, and compound records
+through `MtrPage::logged` / `logged_with`). `commit` closes the record group
+(single-record flag or `MLOG_MULTI_REC_END`), appends it to the log, notes the
+modification LSNs on the pages while the append is serialized, and releases
+the memo; the mtr can then be reused.
 
-```rust,ignore
-pub struct Mtr {
-    mtr_state: MtrState,          // Undefined | Active | Committing | Committed
-    log_mode: MtrLogMode,         // All | None | ShortInserts
-    modifications: bool,
-    n_log_records: usize,
-    memo: Vec<MemoSlot>,          // PageFix(PageId, FixMode) | PageDirty(PageId) | Latch(..) | Other(..)
-    log_buffer: MLog,             // the mtr's private redo bytes
-    savepoints: Vec<Savepoint>,   // memo stack depths
-    dblwr_create_in_progress: bool,
-    magic_n: u32,
-}
-```
+The algorithm layers reach pages through traits the mtr implements:
+`FilePages` (`fut`), `FspIo` (`fsp`, through an `MtrEnv` holding `fil`, the
+extent reservations and the system tablespace auto-extend settings) and
+`BtrIo` (`btr`: index latch, modify clocks, lock system). They are async
+(`impl Future + Send`). `MemSpaces` / `MemBtr` are in-memory implementations
+for tests that log and check like the mtr.
 
-`start`, `memo_push`, `memo_contains`, savepoints and `rollback_to_savepoint`
-manage the memo *stack* correctly. `src/mtr/mtr0log.rs` (`MLog`) writes redo
-records in the 1.0.6 format through `log::log0recv::MlogRecord`. The format is
-described in [Redo log](../on-disk/redo-log.md). `Mtr::close_log_group` closes
-the record group the way `mtr_commit` does: it sets the single-record flag or
-appends `MLOG_MULTI_REC_END`.
+In debug builds every commit runs a **redo self-check**: each modified page
+is copied before its first write, and at commit the group is parsed and
+applied to the copy with the recovery code; the result must equal the
+frame. Pages written through `MtrPage::raw_mut` / `into_raw` are exempt.
 
-What is missing is the part that makes an mtr an mtr:
-
-- `Mtr::commit` neither appends the group to the redo log nor releases memo
-  entries (the loop body is a placeholder), and `memo_slot_release` is a set of
-  TODOs. Commit never marks pages dirty with an LSN or adds them to the flush
-  list.
-- Memo entries are *descriptions* (`PageFix(PageId, FixMode)`), not owned
-  resources, so even a completed release routine would have to look the block up
-  again.
-- `mlog_open_and_write_index` writes no index description, so the compact
-  (36–46) record-level records cannot be produced yet. Records for compressed
-  pages (`MLOG_ZIP_*`) are not supported.
+P5 status: `fut` and `fsp` (headers, descriptors, inodes, segment and file
+lists, `MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`) are logged. B-tree and
+index page writes are still raw (stage 2), and `trx`/`row`/`dict` still run
+synchronously over an in-memory page source (stage 3).
 
 ### `log`
 
@@ -57,8 +50,7 @@ What is missing is the part that makes an mtr an mtr:
 
 The log state is behind a short `parking_lot` mutex that is never held across an
 `.await`, and the I/O runs in a spawned task, so a cancelled caller cannot leave
-a write half-done. `Log::new` builds a log with no files for the legacy buffer
-pool, which calls the synchronous `write_up_to`.
+a write half-done. `Log::new` builds a log with no files (tests).
 
 `src/log/log0recv.rs` parses records and mtr groups and scans a log group from
 an LSN (`recv_scan_log`).

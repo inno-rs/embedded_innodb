@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::{sync::Arc, time::Duration};
 
     use parking_lot::Mutex;
@@ -39,7 +41,7 @@ mod tests {
     fn sys() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 1280);
-        create_system_tablespace(&mut io, 1280).unwrap();
+        ready(create_system_tablespace(&mut io, 1280)).unwrap();
         sys_from(io)
     }
 
@@ -47,7 +49,7 @@ mod tests {
         let mut g = sys.io().lock();
         let mut img = Vec::new();
         for p in 0..1280 {
-            img.extend_from_slice(g.page(0, p).unwrap());
+            img.extend_from_slice(g.page_now(0, p).unwrap());
         }
         drop(g);
         let mut io = MemSpaces::new();
@@ -130,20 +132,20 @@ mod tests {
 
     fn history_on_disk(sys: &TrxSys) -> (u32, u32) {
         let mut g = sys.io().lock();
-        let len = flst_get_len(
+        let len = ready(flst_get_len(
             &mut *g,
             0,
             FilAddr::new(RSEG_PAGE, TRX_RSEG + TRX_RSEG_HISTORY),
-        )
+        ))
         .unwrap();
-        let size = RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap())
+        let size = RsegHeader::new_checked(g.page_now(0, RSEG_PAGE).unwrap())
             .unwrap()
             .history_size();
         (len, size)
     }
 
     fn check_space(sys: &TrxSys) {
-        fsp_validate(&mut *sys.io().lock(), 0).unwrap();
+        ready(fsp_validate(&mut *sys.io().lock(), 0)).unwrap();
     }
 
     fn commit_mods(sys: &TrxSys, mods: &[(&[u8], Kind)]) -> Arc<Trx> {
@@ -301,8 +303,8 @@ mod tests {
         assert_eq!(rseg.curr_size, curr - total);
         drop(rseg);
         let mut g = sys.io().lock();
-        let h =
-            RsegHeader::new_checked(g.page(0, RSEG_PAGE).unwrap()).unwrap();
+        let h = RsegHeader::new_checked(g.page_now(0, RSEG_PAGE).unwrap())
+            .unwrap();
         assert!((0..1024).all(|n| h.undo_slot(n) == FILL_NULL));
         drop(g);
         check_space(&sys);

@@ -9,7 +9,7 @@
 //! chain of `FIL_PAGE_TYPE_BLOB` pages allocated from the tree's leaf
 //! segment; each page has an 8-byte header (part length, next page).
 //!
-//! INTERIM(P4): BLOB page writes are not redo-logged; compressed BLOB
+//! INTERIM(P5b2): BLOB page writes are not redo-logged; compressed BLOB
 //! pages (`ROW_FORMAT=COMPRESSED`) are not supported.
 
 use crate::{
@@ -314,7 +314,7 @@ pub fn dtuple_convert_back_big_rec(entry: &mut DTuple, vector: BigRec) {
 /// BLOB pages allocated from the leaf segment and their references into
 /// the record `rec` of `rec_page` (whose extern flags are already set).
 /// The tree and `rec_page` must be X-latched.
-pub fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
+pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
@@ -343,15 +343,16 @@ pub fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
                 prev_page_no + 1
             };
             let Some(page) =
-                btr_page_alloc(io, index, hint, Direction::FspNoDir, 0)?
+                btr_page_alloc(io, index, hint, Direction::FspNoDir, 0)
+                    .await?
             else {
                 return Err(DbErr::OutOfFileSpace);
             };
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
-                io.latch_page(prev, PageLatch::X)?;
+                io.latch_page(prev, PageLatch::X).await?;
                 set_be32(
-                    frame_mut(io, prev)?,
+                    frame_mut(io, prev).await?,
                     FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
                     page.page_no,
                 );
@@ -359,7 +360,7 @@ pub fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             let store_len = extern_len.min(BLOB_PART_MAX);
             let start = field.len - extern_len;
             {
-                let p = frame_mut(io, page)?;
+                let p = frame_mut(io, page).await?;
                 p[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
                     .copy_from_slice(&FIL_PAGE_TYPE_BLOB.to_be_bytes());
                 let d = FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE;
@@ -377,7 +378,7 @@ pub fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
                 );
             }
             extern_len -= store_len;
-            let rp = frame_mut(io, rec_page)?;
+            let rp = frame_mut(io, rec_page).await?;
             set_be32(rp, field_ref + BTR_EXTERN_LEN, 0);
             set_be32(
                 rp,
@@ -427,7 +428,7 @@ fn btr_check_blob_fil_page_type(
 /// whose reference is at `field_ref` in `rec_page`, if the record owns
 /// them (and, in a rollback, did not inherit them). The tree and
 /// `rec_page` must be X-latched.
-pub fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
+pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
@@ -436,7 +437,7 @@ pub fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     {
-        let p = frame(io, rec_page)?;
+        let p = frame(io, rec_page).await?;
         if p[field_ref..field_ref + BTR_EXTERN_FIELD_REF_SIZE]
             .iter()
             .all(|&b| b == 0)
@@ -448,10 +449,11 @@ pub fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             return Ok(());
         }
     }
-    let space_id = be32(frame(io, rec_page)?, field_ref + BTR_EXTERN_SPACE_ID);
+    let space_id =
+        be32(frame(io, rec_page).await?, field_ref + BTR_EXTERN_SPACE_ID);
     loop {
         let (page_no, flags) = {
-            let p = frame(io, rec_page)?;
+            let p = frame(io, rec_page).await?;
             (
                 be32(p, field_ref + BTR_EXTERN_PAGE_NO),
                 p[field_ref + BTR_EXTERN_LEN],
@@ -465,14 +467,14 @@ pub fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             return Ok(());
         }
         let ext = PageId { space_id, page_no };
-        io.latch_page(ext, PageLatch::X)?;
+        io.latch_page(ext, PageLatch::X).await?;
         let next_page_no = {
-            let p = frame(io, ext)?;
+            let p = frame(io, ext).await?;
             btr_check_blob_fil_page_type(space_id, page_no, p, index)?;
             be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO)
         };
-        btr_page_free_low(io, index, ext, 0)?;
-        let rp = frame_mut(io, rec_page)?;
+        btr_page_free_low(io, index, ext, 0).await?;
+        let rp = frame_mut(io, rec_page).await?;
         set_be32(rp, field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
         // Zero the length so that a half-freed BLOB is never read.
         set_be32(rp, field_ref + BTR_EXTERN_LEN + 4, 0);
@@ -482,7 +484,7 @@ pub fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
 
 /// `btr_rec_free_externally_stored_fields`: frees all externally stored
 /// fields of a record.
-pub fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
+pub async fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
@@ -493,7 +495,8 @@ pub fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
     for i in 0..offsets.n_fields() {
         if offsets.nth_extern(i) {
             let r = btr_rec_field_ref_offset(rec, offsets, i)?;
-            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)?;
+            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)
+                .await?;
         }
     }
     Ok(())
@@ -501,7 +504,7 @@ pub fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
 
 /// `btr_rec_free_updated_extern_fields`: frees the externally stored
 /// fields of a record that `update` changes.
-pub fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
+pub async fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
@@ -513,7 +516,8 @@ pub fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
     for uf in &update.fields {
         if offsets.nth_extern(uf.field_no) {
             let r = btr_rec_field_ref_offset(rec, offsets, uf.field_no)?;
-            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)?;
+            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)
+                .await?;
         }
     }
     Ok(())
@@ -521,7 +525,7 @@ pub fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
 
 /// `btr_copy_blob_prefix`: up to `len` bytes of the BLOB chain starting
 /// at `page_no`, `offset`.
-fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
+async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     len: usize,
@@ -534,10 +538,10 @@ fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
         let page = PageId { space_id, page_no };
         let held = io.page_latch(page).is_some();
         if !held {
-            io.latch_page(page, PageLatch::S)?;
+            io.latch_page(page, PageLatch::S).await?;
         }
         let (part_len, copy_len, next) = {
-            let p = frame(io, page)?;
+            let p = frame(io, page).await?;
             btr_check_blob_fil_page_type(space_id, page_no, p, index)?;
             let part_len = be32(p, offset + BTR_BLOB_HDR_PART_LEN) as usize;
             let copy_len = part_len.min(len - out.len());
@@ -562,7 +566,7 @@ fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
 /// `btr_copy_externally_stored_field_prefix`: up to `len` bytes of an
 /// externally stored field whose local part (with the reference) is
 /// `data`. An empty result means the BLOB is being or has been freed.
-pub fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
+pub async fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     len: usize,
@@ -590,14 +594,15 @@ pub fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
         be32(r, BTR_EXTERN_SPACE_ID),
         be32(r, BTR_EXTERN_PAGE_NO),
         be32(r, BTR_EXTERN_OFFSET) as usize,
-    )?;
+    )
+    .await?;
     out.extend_from_slice(&rest);
     Ok(out)
 }
 
 /// `btr_copy_externally_stored_field`: the whole field whose local part
 /// (with the reference) is `data`.
-pub fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
+pub async fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     data: &[u8],
@@ -616,7 +621,8 @@ pub fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
         be32(r, BTR_EXTERN_SPACE_ID),
         be32(r, BTR_EXTERN_PAGE_NO),
         be32(r, BTR_EXTERN_OFFSET) as usize,
-    )?;
+    )
+    .await?;
     if rest.len() != extern_len {
         return Err(DbErr::Corruption);
     }
@@ -626,7 +632,7 @@ pub fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
 
 /// `btr_rec_copy_externally_stored_field`: field `no` of `rec` (in
 /// `page`), with its externally stored part.
-pub fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
+pub async fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,
@@ -637,7 +643,7 @@ pub fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     let data = {
         let (start, len) = offsets.nth(no);
         let len = len.ok_or(DbErr::Corruption)?;
-        frame(io, page)?[rec + start..rec + start + len].to_vec()
+        frame(io, page).await?[rec + start..rec + start + len].to_vec()
     };
     if !offsets.nth_extern(no) {
         return Ok(data);
@@ -647,5 +653,5 @@ pub fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     if data[data.len() - BTR_EXTERN_FIELD_REF_SIZE..].iter().all(|&b| b == 0) {
         return Err(DbErr::Corruption);
     }
-    btr_copy_externally_stored_field(io, index, &data)
+    btr_copy_externally_stored_field(io, index, &data).await
 }

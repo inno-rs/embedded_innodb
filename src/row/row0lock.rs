@@ -4,6 +4,7 @@
 //! `lock_clust_rec_read_check_and_lock` and
 //! `lock_sec_rec_read_check_and_lock`.
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{btr0btr::page_ref, btr0io::BtrIo},
     innodb::innodb0types::{DbErr, PageId},
@@ -32,15 +33,15 @@ pub fn set_rec_lock<IO: BtrIo + ?Sized>(
     mode: LockMode,
     gap_mode: TypeMode,
 ) -> Result<(), DbErr> {
-    let pref = page_ref(io, page)?;
+    let pref = ready(page_ref(io, page))?;
     let (heap_no, max_trx_id) = {
-        let p = io.page(page.space_id, page.page_no)?;
+        let p = io.page_now(page.space_id, page.page_no)?;
         (page_rec_get_heap_no(p, rec), page_get_max_trx_id(p).0)
     };
     let mut holder = None;
     if !page_rec_is_supremum(rec) {
         let r = {
-            let p = io.page(page.space_id, page.page_no)?;
+            let p = io.page_now(page.space_id, page.page_no)?;
             RecCopy::from_buf(p, rec, &index.def)?
         };
         let holder_id = if index.is_clust() {

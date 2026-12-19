@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::Arc;
 
     use crate::{
@@ -169,7 +171,7 @@ mod tests {
         // Row id: 300 rounded up to 512, plus 256.
         let mut spaces = MemSpaces::new();
         spaces.create_space(0, 1024);
-        create_system_tablespace(&mut spaces, 1024).unwrap();
+        ready(create_system_tablespace(&mut spaces, 1024)).unwrap();
         let h = FspDictHeader::new(Arc::new(tokio::sync::Mutex::new(spaces)));
         assert_eq!(sys.get_new_row_id(&h).await.unwrap(), 768);
         // 768 is a multiple of the margin: it was written to the header.

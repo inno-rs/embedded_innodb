@@ -1073,7 +1073,8 @@ normative and is reflected in the body text above.
 | P7 `VmOps` + address space | merged (#214) | `src/buf/pool/{vm_ops,vm_space}.rs` |
 | P7 `VmPool`, `BufPool::Vm`, `PoolImpl` | merged (#216) | `src/buf/pool/vm.rs`, `tests/vm_tests.rs` |
 | P7 benchmarks | this section | `benches/buf_pool.rs` |
-| P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
+| P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged (#218) | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
+| P5 step 2: async `FilePages`/`FspIo`/`BtrIo` (Mtr implements all three), `fut`/`fsp` logged | merged | `src/fut/fut0fut.rs`, `src/fsp/{fsp0io,fsp0fsp,fsp0sys}.rs`, `src/btr/btr0io.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1120,6 +1121,19 @@ Deviations from the text above, all compatible with the on-disk format:
   / `logged_with` carry compound records. `Mtr::commit` takes `&mut self` (commit + restart).
 - **Index latches** (P5): `MtrEnv::index_latches` holds one async rw-latch per index (keyed by the
   root page); `Mtr::lock_index` keeps its guard in the memo until commit.
+- **Async page-source traits** (P5 step 2): `FilePages` (latch, read, logged write, commit),
+  `FspIo` (create, size, extend, reservations) and `BtrIo` (index latch, modify clock, lock
+  system) return `impl Future + Send`; `Mtr` implements all three. `NO_LATCH` accesses take S.
+  `MtrLogSink::append_group` takes a boxed `NoteFn` so the commit future is provably `Send`
+  through the generic traits (rust-lang/rust#100013); the recursive fsp and B-tree paths
+  (`xdes_get_descriptor_with_space_hdr`, `btr_cur_pessimistic_insert/delete`,
+  `btr_cur_compress_if_useful`) return `BoxFuture`.
+- **Re-created pages and the self-check**: `buf_page_create` resets the list pointers and
+  `FIL_PAGE_TYPE` without redo (1.0.6 too; recovery does not redo it), so a page freed and
+  re-created in the same mtr after logged changes is exempt from the self-check.
+- **Interim** (P5 stages 2 and 3): B-tree/index page writes go through `MtrPage::into_raw`
+  (unlogged, exempt); `trx`, `row` and `dict` are still synchronous over `Pages::Mem` behind a
+  `parking_lot` mutex and use `SyncPages` / `fut0fut::ready` (valid only for in-memory sources).
 - **Recovery over the pool**: `store::PoolPageStore` is a `PageStore` that reads through the pool
   and writes through to the files (for a pool without dirty pages, as during recovery);
   `store::FilStore` is the uncached one. Startup ordering is unchanged.

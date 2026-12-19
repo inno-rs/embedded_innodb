@@ -1,5 +1,5 @@
 //! Creation of empty index trees on file segments: the insert buffer tree
-//! of the system tablespace (`btr_create(DICT_IBUF)`, called from
+//! of the system tablespace (`btr_create(DICT_IBUF).await`, called from
 //! `fsp_header_init` for space 0) and the empty B-trees whose roots the
 //! dictionary header points to (`btr_create` in `dict_hdr_create`).
 //!
@@ -28,7 +28,7 @@ use crate::{
             IndexPage, PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER,
             PAGE_INDEX_ID, PAGE_LEVEL,
         },
-        page0types::{Page, be},
+        page0types::{Page, PageWrite, be},
     },
 };
 
@@ -65,7 +65,7 @@ pub enum TreeType {
 
 /// `page_create` + `btr_page_set_level(0)` + `btr_page_set_index_id` +
 /// `btr_page_set_next/prev(FIL_NULL)`: an empty REDUNDANT leaf root.
-fn index_root_page_init<IO: FspIo + ?Sized>(
+async fn index_root_page_init<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page_no: PageNo,
@@ -74,7 +74,9 @@ fn index_root_page_init<IO: FspIo + ?Sized>(
     // The system tables and the ibuf tree are REDUNDANT
     // (dict_ind_redundant); `Index::new` describes such an index.
     let index = Index::new(PageId { space_id: space, page_no });
-    let frame = io.page_mut(space, page_no)?;
+    // INTERIM(P5b2): page_create and the B-tree page header writes are
+    // not logged yet (MLOG_PAGE_CREATE, MLOG_2BYTES, ...).
+    let frame = io.page_mut(space, page_no).await?.into_raw();
     let mut ip =
         IndexPage::page_create(Page::new_checked(&mut *frame)?, &index)?;
     let p = ip.page_mut();
@@ -86,8 +88,8 @@ fn index_root_page_init<IO: FspIo + ?Sized>(
 }
 
 /// `ibuf_reset_free_bits`: sets the ibuf bitmap free bits of a leaf page to
-/// 0. INTERIM(P4): unlogged.
-fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
+/// 0 (`MLOG_1BYTE`, as `ibuf_bitmap_page_set_bits`).
+async fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page_no: PageNo,
@@ -95,29 +97,31 @@ fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
     let bitmap = xdes_calc_descriptor_page(page_no) + FSP_IBUF_BITMAP_OFFSET;
     let bit = (page_no as usize % UNIV_PAGE_SIZE) * IBUF_BITS_PER_PAGE
         + IBUF_BITMAP_FREE;
-    let p = io.page_mut(space, bitmap)?;
+    let mut p = io.page_mut(space, bitmap).await?;
     let off = PAGE_DATA + bit / 8;
-    let mut b = be::u8_at(p, off)?;
+    let mut b = be::u8_at(p.as_ref(), off)?;
     b &= !(0b11 << (bit % 8));
-    be::set_u8(p, off, b)
+    p.write_u8(off, b);
+    Ok(())
 }
 
 /// `btr_create` for an ordinary (non-ibuf) tree: a segment for the
 /// non-leaf pages whose first page is the root, a segment for the leaf
 /// pages with its header on the root, and an empty root page. Returns the
 /// root page number, or `None` if the space is full.
-pub fn btr_create<IO: FspIo + ?Sized>(
+pub async fn btr_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     index_id: u64,
     tree: TreeType,
 ) -> Result<Option<PageNo>, DbErr> {
     let Some(page_no) =
-        fseg_create(io, space, 0, PAGE_HEADER + PAGE_BTR_SEG_TOP)?
+        fseg_create(io, space, 0, PAGE_HEADER + PAGE_BTR_SEG_TOP).await?
     else {
         return Ok(None);
     };
-    if fseg_create(io, space, page_no, PAGE_HEADER + PAGE_BTR_SEG_LEAF)?
+    if fseg_create(io, space, page_no, PAGE_HEADER + PAGE_BTR_SEG_LEAF)
+        .await?
         .is_none()
     {
         // btr_free_root: free the non-leaf segment again.
@@ -125,23 +129,27 @@ pub fn btr_create<IO: FspIo + ?Sized>(
             io,
             space,
             FsegHeaderRef { page_no, off: PAGE_HEADER + PAGE_BTR_SEG_TOP },
-        )?;
+        )
+        .await?;
         return Ok(None);
     }
-    index_root_page_init(io, space, page_no, index_id)?;
+    index_root_page_init(io, space, page_no, index_id).await?;
     if tree == TreeType::Secondary {
-        ibuf_reset_free_bits(io, space, page_no)?;
+        ibuf_reset_free_bits(io, space, page_no).await?;
     }
     Ok(Some(page_no))
 }
 
-/// `btr_create(DICT_CLUSTERED | DICT_UNIVERSAL | DICT_IBUF)` for space 0:
+/// `btr_create(DICT_CLUSTERED | DICT_UNIVERSAL | DICT_IBUF).await` for space 0:
 /// the ibuf header page (3) holding the ibuf tree segment, and the empty
 /// ibuf tree root (4) with an empty ibuf free list.
-pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
+pub async fn ibuf_tree_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+) -> Result<(), DbErr> {
     let space = 0;
     let hdr_page =
-        fseg_create(io, space, 0, IBUF_HEADER + IBUF_TREE_SEG_HEADER)?
+        fseg_create(io, space, 0, IBUF_HEADER + IBUF_TREE_SEG_HEADER)
+            .await?
             .ok_or(DbErr::OutOfFileSpace)?;
     if hdr_page != FSP_IBUF_HEADER_PAGE_NO {
         return Err(DbErr::Corruption);
@@ -155,7 +163,8 @@ pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
         },
         FSP_IBUF_TREE_ROOT_PAGE_NO,
         Direction::FspUp,
-    )?;
+    )
+    .await?;
     if root != FSP_IBUF_TREE_ROOT_PAGE_NO {
         return Err(DbErr::Corruption);
     }
@@ -163,13 +172,15 @@ pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
         io,
         space,
         FilAddr::new(root, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST),
-    )?;
+    )
+    .await?;
     index_root_page_init(io, space, root, DICT_IBUF_ID_MIN + u64::from(space))
+        .await
 }
 
 /// Creates the system tablespace of a new database in `io`, as 1.0.6
 /// `innobase_start_or_create` does with `create_new_db` (srv0start.c):
-/// `fsp_header_init(0, size)` with the insert buffer tree (pages 0..=4),
+/// `fsp_header_init(0, size).await` with the insert buffer tree (pages 0..=4),
 /// `trx_sys_create` (trx sys header page 5, first rollback segment page 6),
 /// `dict_create` (dictionary header page 7, system index roots 8..=12) and
 /// `trx_sys_create_doublewrite_buf` (32 fragment pages 13..=44 and the
@@ -178,12 +189,12 @@ pub fn ibuf_tree_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
 /// Space 0 must exist in `io` with at least `size` pages. 1.0.6 then also
 /// creates SYS_FOREIGN and SYS_FOREIGN_COLS through internal SQL; that needs
 /// B-tree inserts and is not done here.
-pub fn create_system_tablespace<IO: FspIo + ?Sized>(
+pub async fn create_system_tablespace<IO: FspIo + ?Sized>(
     io: &mut IO,
     size: u32,
 ) -> Result<(), DbErr> {
-    crate::fsp::fsp0fsp::fsp_header_init(io, 0, size, 0)?;
-    ibuf_tree_create(io)?;
+    crate::fsp::fsp0fsp::fsp_header_init(io, 0, size, 0).await?;
+    ibuf_tree_create(io).await?;
     crate::trx::trx0sys::trx_sysf_create(io)?;
     crate::dict::dict0boot::dict_hdr_create(io)?;
     crate::trx::trx0sys::trx_sys_create_doublewrite_buf(io)

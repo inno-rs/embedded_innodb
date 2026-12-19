@@ -8,8 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::fut::fut0fut::FilePages;
 use crate::{
-    btr::btr0io::{BtrIo, MemBtr},
+    btr::btr0io::MemBtr,
     dict::{
         dict0boot::SYS_INDEXES,
         dict0crea::{BtreeOps, DdlFil, DictTrx, SysTableWriter, key_of},
@@ -482,8 +483,9 @@ impl MemFil {
                 id,
                 FIL_IBD_FILE_INITIAL_SIZE as u32,
                 flags,
-            )?;
-            io.commit();
+            )
+            .await?;
+            io.commit().await?;
         }
         self.st().1.insert(id, (name.clone(), flags));
         Ok(id)
