@@ -238,6 +238,122 @@ impl PageWrite for Unlogged<'_> {
     }
 }
 
+/// Where a compound page operation (record insert, delete, list copy,
+/// page create, ...) puts the redo records that describe it, as 1.0.6
+/// writes them into `mtr->log`. The records are for the page being
+/// modified; the caller adds its space id and page number
+/// ([`crate::mtr::mtr0mtr::MtrPage::redo`]).
+pub trait PageRedo {
+    /// Whether records are wanted; [`NoLog`] (redo apply, scratch pages,
+    /// `MTR_LOG_NONE` sections) says no, so they need not be built.
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// Appends one record.
+    fn log(
+        &mut self,
+        ty: crate::mtr::mtr0types::MlogType,
+        body: crate::log::log0recv::MlogBody,
+    );
+}
+
+/// A [`PageRedo`] that drops everything: redo apply (1.0.6 applies in an
+/// `MTR_LOG_NONE` mtr), the parts of an operation 1.0.6 runs with
+/// `MTR_LOG_NONE`, scratch pages and tests.
+pub struct NoLog;
+
+impl PageRedo for NoLog {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn log(
+        &mut self,
+        _: crate::mtr::mtr0types::MlogType,
+        _: crate::log::log0recv::MlogBody,
+    ) {
+    }
+}
+
+impl PageRedo
+    for Vec<(crate::mtr::mtr0types::MlogType, crate::log::log0recv::MlogBody)>
+{
+    fn log(
+        &mut self,
+        ty: crate::mtr::mtr0types::MlogType,
+        body: crate::log::log0recv::MlogBody,
+    ) {
+        self.push((ty, body));
+    }
+}
+
+/// `mlog_write_ulint(.., MLOG_1BYTE)` on a page whose records go to `r`.
+pub fn mlog_write_u8(p: &mut [u8], r: &mut dyn PageRedo, off: usize, v: u8) {
+    p[off] = v;
+    r.log(
+        crate::mtr::mtr0types::MlogType::MLog1Byte,
+        crate::log::log0recv::MlogBody::NBytes {
+            offset: off as u16,
+            value: v.into(),
+        },
+    );
+}
+
+/// `mlog_write_ulint(.., MLOG_2BYTES)` on a page whose records go to `r`.
+pub fn mlog_write_u16(p: &mut [u8], r: &mut dyn PageRedo, off: usize, v: u16) {
+    p[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    r.log(
+        crate::mtr::mtr0types::MlogType::MLog2Bytes,
+        crate::log::log0recv::MlogBody::NBytes {
+            offset: off as u16,
+            value: v.into(),
+        },
+    );
+}
+
+/// `mlog_write_ulint(.., MLOG_4BYTES)` on a page whose records go to `r`.
+pub fn mlog_write_u32(p: &mut [u8], r: &mut dyn PageRedo, off: usize, v: u32) {
+    p[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    r.log(
+        crate::mtr::mtr0types::MlogType::MLog4Bytes,
+        crate::log::log0recv::MlogBody::NBytes {
+            offset: off as u16,
+            value: v,
+        },
+    );
+}
+
+/// `mlog_write_dulint` (`MLOG_8BYTES`) on a page whose records go to `r`.
+pub fn mlog_write_u64(p: &mut [u8], r: &mut dyn PageRedo, off: usize, v: u64) {
+    p[off..off + 8].copy_from_slice(&v.to_be_bytes());
+    r.log(
+        crate::mtr::mtr0types::MlogType::MLog8Bytes,
+        crate::log::log0recv::MlogBody::EightBytes {
+            offset: off as u16,
+            value: v,
+        },
+    );
+}
+
+/// `mlog_write_string` (`MLOG_WRITE_STRING`) on a page whose records go
+/// to `r`.
+pub fn mlog_write_string(
+    p: &mut [u8],
+    r: &mut dyn PageRedo,
+    off: usize,
+    data: &[u8],
+) {
+    p[off..off + data.len()].copy_from_slice(data);
+    r.log(
+        crate::mtr::mtr0types::MlogType::MLogWriteString,
+        crate::log::log0recv::MlogBody::WriteString {
+            offset: off as u16,
+            data: data.to_vec(),
+        },
+    );
+}
+
 /// Offset of the trailer's low 32 bits of the page LSN.
 pub const FIL_PAGE_END_LSN_LOW: usize = UNIV_PAGE_SIZE - 4;
 

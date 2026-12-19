@@ -8,8 +8,7 @@
 //! B-tree layer (L5) creates its trees on segments itself.
 
 use crate::{
-    dict::dict0types::Index,
-    fil::fil0types::FILL_NULL,
+    fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_PREV, FILL_NULL},
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page, fseg_create, fseg_free,
@@ -22,13 +21,13 @@ use crate::{
         },
     },
     fut::fut0lst::{FilAddr, flst_init},
-    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::{
         page0page::{
-            IndexPage, PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER,
-            PAGE_INDEX_ID, PAGE_LEVEL,
+            PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER, page_create_logged,
+            page_set_index_id_logged, page_set_level_logged,
         },
-        page0types::{Page, PageWrite, be},
+        page0types::{PageWrite, be},
     },
 };
 
@@ -72,18 +71,18 @@ async fn index_root_page_init<IO: FspIo + ?Sized>(
     index_id: u64,
 ) -> Result<(), DbErr> {
     // The system tables and the ibuf tree are REDUNDANT
-    // (dict_ind_redundant); `Index::new` describes such an index.
-    let index = Index::new(PageId { space_id: space, page_no });
-    // INTERIM(P5b2): page_create and the B-tree page header writes are
-    // not logged yet (MLOG_PAGE_CREATE, MLOG_2BYTES, ...).
-    let frame = io.page_mut(space, page_no).await?.into_raw();
-    let mut ip =
-        IndexPage::page_create(Page::new_checked(&mut *frame)?, &index)?;
-    let p = ip.page_mut();
-    p.write_u16(PAGE_HEADER + PAGE_LEVEL, 0)?;
-    p.write_u64(PAGE_HEADER + PAGE_INDEX_ID, index_id)?;
-    p.set_next(FILL_NULL);
-    p.set_prev(FILL_NULL);
+    // (dict_ind_redundant). Logged as btr_create logs it:
+    // MLOG_PAGE_CREATE, MLOG_2BYTES (level), MLOG_8BYTES (index id),
+    // MLOG_4BYTES (next, prev).
+    let mut p = io.page_mut(space, page_no).await?;
+    p.redo(|f, r| {
+        page_create_logged(f, false, r)?;
+        page_set_level_logged(f, 0, r);
+        page_set_index_id_logged(f, index_id, r);
+        Ok::<_, DbErr>(())
+    })?;
+    p.write_u32(FIL_PAGE_NEXT, FILL_NULL);
+    p.write_u32(FIL_PAGE_PREV, FILL_NULL);
     Ok(())
 }
 

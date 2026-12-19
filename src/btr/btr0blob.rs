@@ -9,8 +9,10 @@
 //! chain of `FIL_PAGE_TYPE_BLOB` pages allocated from the tree's leaf
 //! segment; each page has an 8-byte header (part length, next page).
 //!
-//! INTERIM(P5b2): BLOB page writes are not redo-logged; compressed BLOB
-//! pages (`ROW_FORMAT=COMPRESSED`) are not supported.
+//! BLOB pages are written as 1.0.6 writes them: `MLOG_2BYTES` for the
+//! page type, `MLOG_WRITE_STRING` for the data and `MLOG_4BYTES` for the
+//! headers and the field reference; ownership flags are `MLOG_1BYTE`.
+//! Compressed BLOB pages (`ROW_FORMAT=COMPRESSED`) are not supported.
 
 use crate::{
     btr::{
@@ -27,7 +29,7 @@ use crate::{
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
-    page::page0page::page_rec_needs_ext,
+    page::{page0page::page_rec_needs_ext, page0types::PageWrite},
     rem::{
         rem0rec::{
             BTR_EXTERN_FIELD_REF_SIZE, RecOffsets, rec_get_converted_size,
@@ -118,21 +120,22 @@ pub fn btr_rec_get_externally_stored_len(
     Ok(total / UNIV_PAGE_SIZE)
 }
 
-/// `btr_cur_set_ownership_of_extern_field`.
-fn set_ownership(b: &mut [u8], field_ref: usize, own: bool) {
-    let byte = &mut b[field_ref + BTR_EXTERN_LEN];
-    if own {
-        *byte &= !BTR_EXTERN_OWNER_FLAG;
+/// `btr_cur_set_ownership_of_extern_field` (`MLOG_1BYTE`).
+fn set_ownership(b: &mut impl PageWrite, field_ref: usize, own: bool) {
+    let byte = b.as_ref()[field_ref + BTR_EXTERN_LEN];
+    let byte = if own {
+        byte & !BTR_EXTERN_OWNER_FLAG
     } else {
-        *byte |= BTR_EXTERN_OWNER_FLAG;
-    }
+        byte | BTR_EXTERN_OWNER_FLAG
+    };
+    b.write_u8(field_ref + BTR_EXTERN_LEN, byte);
 }
 
 /// `btr_cur_mark_extern_inherited_fields`: the externally stored fields
 /// not in `update` no longer belong to this record (their ownership goes
 /// to the updated version inserted elsewhere).
 pub fn btr_cur_mark_extern_inherited_fields(
-    b: &mut [u8],
+    b: &mut impl PageWrite,
     rec: usize,
     offsets: &RecOffsets,
     update: Option<&Upd>,
@@ -163,7 +166,7 @@ pub fn btr_cur_mark_dtuple_inherited_extern(entry: &mut DTuple, update: &Upd) {
 /// `btr_cur_unmark_extern_fields`: the record owns all its externally
 /// stored fields (a record that is not delete-marked always does).
 pub fn btr_cur_unmark_extern_fields(
-    b: &mut [u8],
+    b: &mut impl PageWrite,
     rec: usize,
     offsets: &RecOffsets,
 ) -> Result<(), DbErr> {
@@ -351,8 +354,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
-                set_be32(
-                    frame_mut(io, prev).await?,
+                frame_mut(io, prev).await?.write_u32(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
                     page.page_no,
                 );
@@ -360,36 +362,32 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             let store_len = extern_len.min(BLOB_PART_MAX);
             let start = field.len - extern_len;
             {
-                let p = frame_mut(io, page).await?;
-                p[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
-                    .copy_from_slice(&FIL_PAGE_TYPE_BLOB.to_be_bytes());
-                let d = FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE;
-                p[d..d + store_len]
-                    .copy_from_slice(&field.data[start..start + store_len]);
-                set_be32(
-                    p,
+                let mut p = frame_mut(io, page).await?;
+                p.write_u16(FIL_PAGE_TYPE, FIL_PAGE_TYPE_BLOB);
+                p.write_bytes(
+                    FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE,
+                    &field.data[start..start + store_len],
+                );
+                p.write_u32(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_PART_LEN,
                     store_len as u32,
                 );
-                set_be32(
-                    p,
+                p.write_u32(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
                     FILL_NULL,
                 );
             }
             extern_len -= store_len;
-            let rp = frame_mut(io, rec_page).await?;
-            set_be32(rp, field_ref + BTR_EXTERN_LEN, 0);
-            set_be32(
-                rp,
+            let mut rp = frame_mut(io, rec_page).await?;
+            rp.write_u32(field_ref + BTR_EXTERN_LEN, 0);
+            rp.write_u32(
                 field_ref + BTR_EXTERN_LEN + 4,
                 (field.len - extern_len) as u32,
             );
             if prev_page_no == FILL_NULL {
-                set_be32(rp, field_ref + BTR_EXTERN_SPACE_ID, space_id);
-                set_be32(rp, field_ref + BTR_EXTERN_PAGE_NO, page.page_no);
-                set_be32(
-                    rp,
+                rp.write_u32(field_ref + BTR_EXTERN_SPACE_ID, space_id);
+                rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, page.page_no);
+                rp.write_u32(
                     field_ref + BTR_EXTERN_OFFSET,
                     FIL_PAGE_DATA as u32,
                 );
@@ -474,10 +472,10 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO)
         };
         btr_page_free_low(io, index, ext, 0).await?;
-        let rp = frame_mut(io, rec_page).await?;
-        set_be32(rp, field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+        let mut rp = frame_mut(io, rec_page).await?;
+        rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
         // Zero the length so that a half-freed BLOB is never read.
-        set_be32(rp, field_ref + BTR_EXTERN_LEN + 4, 0);
+        rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
         io.release_page(ext);
     }
 }
