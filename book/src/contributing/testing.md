@@ -3,9 +3,9 @@
 ## Layers of tests
 
 1. **Unit tests** next to the code (`xxx0yyy_tests.rs`), testing one module with
-   in-memory or temporary-file fixtures. `src/tests/test0fixture.rs` provides a
-   `CommonFixture` that wires up a runtime, `Fil`, buffer pool, LRU, flusher,
-   doublewrite buffer, redo log, `Fsp` and `Dict` for tests that need a stack.
+   in-memory or temporary-file fixtures. `src/tests/test0utils.rs` builds
+   in-memory pages, tuples and records, and `src/tests/test0pool.rs` a buffer
+   pool stack for tests that need one.
 2. **Format tests** that build pages, records and log blocks and compare them
    byte-for-byte with golden images produced by Embedded InnoDB 1.0.6, and that
    parse 1.0.6-produced files.
