@@ -420,6 +420,50 @@ mod tests {
         assert_eq!(page_free_space_of_empty(true), 16252);
     }
 
+    /// `cmp_cols_are_equal`: which column types a constraint may pair.
+    #[test]
+    fn foreign_key_column_types() {
+        use crate::{
+            data::data0types::{
+                DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_FIXBINARY,
+                DATA_INT, DATA_UNSIGNED, DATA_VARCHAR,
+            },
+            dict::dict0dict::cmp_cols_are_equal,
+        };
+        let col = |mtype: usize, prtype: usize, len: u32| DictCol {
+            mtype: mtype as u32,
+            prtype: prtype as u32,
+            len,
+            mbminlen: 0,
+            mbmaxlen: 0,
+            ind: 0,
+            ord_part: false,
+        };
+        let latin1 = 8 << 16;
+        let utf8 = 33 << 16;
+        let vc = |cs| col(DATA_VARCHAR, cs, 10);
+        assert!(cmp_cols_are_equal(&vc(latin1), &vc(latin1), true));
+        assert!(!cmp_cols_are_equal(&vc(latin1), &vc(utf8), true));
+        assert!(cmp_cols_are_equal(&vc(latin1), &vc(utf8), false));
+        // Text BLOB and VARCHAR are both non-binary strings.
+        assert!(cmp_cols_are_equal(&col(DATA_BLOB, 0, 0), &vc(0), true));
+        // Binary strings of any kind.
+        let bin_blob = col(DATA_BLOB, DATA_BINARY_TYPE, 0);
+        assert!(cmp_cols_are_equal(
+            &col(DATA_FIXBINARY, 0, 4),
+            &col(DATA_BINARY, 0, 9),
+            true
+        ));
+        assert!(cmp_cols_are_equal(&bin_blob, &col(DATA_BINARY, 0, 9), true));
+        assert!(!cmp_cols_are_equal(&bin_blob, &vc(0), true));
+        // Integers: same signedness and length.
+        let int = |p, l| col(DATA_INT, p, l);
+        assert!(cmp_cols_are_equal(&int(0, 4), &int(0, 4), true));
+        assert!(!cmp_cols_are_equal(&int(DATA_UNSIGNED, 4), &int(0, 4), true));
+        assert!(!cmp_cols_are_equal(&int(0, 4), &int(0, 8), true));
+        assert!(!cmp_cols_are_equal(&int(0, 4), &vc(0), true));
+    }
+
     #[test]
     fn foreign_keys_in_cache() {
         let sys = DictSys::new();
@@ -463,7 +507,7 @@ mod tests {
             foreign_index: None,
             referenced_index: None,
         };
-        sys.foreign_add_to_cache(f).unwrap();
+        sys.foreign_add_to_cache(f, true).unwrap();
         let f = sys.foreign_get(b"db/child_ibfk_1").unwrap();
         assert_eq!(f.foreign_index.unwrap(), "fk");
         assert_eq!(f.referenced_index.unwrap(), "PRIMARY");
@@ -476,7 +520,10 @@ mod tests {
         assert!(sys.table_referenced_by_other(&parent, true).is_none());
         let child = sys.table_check_if_in_cache(b"db/child").unwrap();
         assert_eq!(child.foreign_list.len(), 1);
-        assert!(dict_foreign_find_index(&child, &["c3".into()]).is_some());
+        assert!(
+            dict_foreign_find_index(&child, &["c3".into()], None, true, false)
+                .is_some()
+        );
 
         // Renaming the child renames the generated constraint id.
         sys.table_rename_in_cache(12, b"db2/kid", true).unwrap();
