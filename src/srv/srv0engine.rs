@@ -559,7 +559,11 @@ impl Srv {
             io.clone(),
             trx_sys.clone(),
             Arc::new(RowIdAlloc::new(row_start, None)),
-        );
+        )
+        // Foreign key checks look up the other table in the cache.
+        // INTEGRATION(dict-fk): plug the dictionary loader in as the
+        // `RowDict` `TableLoader`, for referenced tables not yet cached.
+        .with_dict(crate::row::row0env::RowDict::new(dict.clone()));
         row.rollback_on_timeout = s.rollback_on_timeout;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
