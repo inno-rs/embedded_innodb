@@ -5,7 +5,9 @@
 //! * [`FilStore`]: straight to the [`Fil`] tablespaces, no caching (the
 //!   doublewrite restore pass uses it).
 //! * [`PoolPageStore`]: reads through the new buffer pool (so the pages
-//!   recovery touches are cached for what follows) and writes through to
+//!   recovery touches are cached for what follows; a page that fails the
+//!   checksum test is read from the file uncached, so the doublewrite
+//!   restore can replace it) and writes through to
 //!   the files, keeping a resident frame in step. Writes bypass the flush
 //!   list, so it is for a pool that has no dirty pages yet, which is the
 //!   case while recovery runs (1.0.6 applies the log before any mtr).
@@ -153,11 +155,27 @@ impl<P: BufferPool> PageStore for PoolPageStore<'_, P> {
                 return Ok(page_buf_zeroed());
             }
             let id = PageId { space_id: space, page_no };
-            let g = self
+            let g = match self
                 .pool
                 .get(id, LatchMode::Shared, GetMode::Always)
-                .await?
-                .ok_or(DbErr::Error)?;
+                .await
+            {
+                Ok(g) => g.ok_or(DbErr::Error)?,
+                // A page that fails the checksum test (torn by a crash) is
+                // not cached; recovery gets the file's bytes, as 1.0.6's
+                // doublewrite restore and `recv_recover_page` read them
+                // with `fil_io`, and decides.
+                Err(DbErr::Corruption) => {
+                    return fil_read(
+                        &self.files.fil,
+                        Some(size),
+                        space,
+                        page_no,
+                    )
+                    .await;
+                }
+                Err(e) => return Err(e),
+            };
             let mut out = page_buf_zeroed();
             out.copy_from_slice(g.as_ref());
             Ok(out)

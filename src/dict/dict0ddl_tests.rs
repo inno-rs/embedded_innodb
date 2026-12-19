@@ -495,7 +495,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs[0].id, DictName::from("db/c_ibfk_1"));
         let g = latch.mutex_guard().unwrap();
-        env.loader().load_foreigns(g, b"db/c").await.unwrap();
+        env.loader().load_foreigns(g, b"db/c", true).await.unwrap();
         assert!(env.sys.foreign_get(b"db/c_ibfk_1").is_some());
         (p, c)
     }
@@ -703,5 +703,166 @@ mod tests {
             assert_eq!(a, b, "{name}");
         }
         let _ = g;
+    }
+
+    /// `ALTER TABLE ... ADD FOREIGN KEY` through
+    /// [`DictDdl::add_foreign_constraints`]: ids, rows, cache links, the
+    /// numbering after the highest generated id, and reloading.
+    #[tokio::test]
+    async fn add_foreign_constraints_api() {
+        use crate::dict::dict0crea::{FkAction, ForeignKeySpec};
+        let env = Env::new().await;
+        env.foreign_tables().await;
+        let p = env.create(0x400, "db/p", false).await;
+        let c = env.create(0x401, "db/c", false).await;
+        let latch = env.sys.lock_data_dictionary().await;
+        let ddl = env.ddl(false);
+        let trx = env.trx(0x402);
+        let mut s = ForeignKeySpec::new(&["C"], "p", &["A"]);
+        s.on_delete = FkAction::Cascade;
+        s.on_update = FkAction::SetNull;
+        let ids = ddl
+            .add_foreign_constraints(&latch, &trx, b"db/c", &[s.clone()])
+            .await
+            .unwrap();
+        assert_eq!(ids, [DictName::from("db/c_ibfk_1")]);
+        let mut named = ForeignKeySpec::new(&["c"], "db/p", &["a"]);
+        named.name = Some("fk_n".into());
+        let ids = ddl
+            .add_foreign_constraints(
+                &latch,
+                &trx,
+                b"db/c",
+                &[s, named.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            [DictName::from("db/c_ibfk_2"), DictName::from("db/fk_n")]
+        );
+        trx.commit().await.unwrap();
+        let f = env.sys.foreign_get(b"db/c_ibfk_1").unwrap();
+        assert_eq!(f.foreign_col_names, [DictName::from("c")]);
+        assert_eq!(f.referenced_col_names, [DictName::from("a")]);
+        assert_eq!(
+            f.type_,
+            DICT_FOREIGN_ON_DELETE_CASCADE | DICT_FOREIGN_ON_UPDATE_SET_NULL
+        );
+        assert_eq!(f.foreign_index.as_ref().unwrap(), "k");
+        assert_eq!(f.referenced_index.as_ref().unwrap(), "PRIMARY");
+        let pt = env.sys.table_get_on_id_in_cache(p.id).unwrap();
+        let ct = env.sys.table_get_on_id_in_cache(c.id).unwrap();
+        assert_eq!(pt.referenced_list.len(), 3);
+        assert_eq!(ct.foreign_list.len(), 3);
+        let rows: Vec<_> = env
+            .rows(SYS_FOREIGN)
+            .await
+            .iter()
+            .map(|r| SysForeignRow::from_rec(r).unwrap())
+            .map(|f| (f.id.to_string(), f.n_cols))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("db/c_ibfk_1".to_string(), 1 | (9 << 24)),
+                ("db/c_ibfk_2".to_string(), 1 | (9 << 24)),
+                ("db/fk_n".to_string(), 1),
+            ]
+        );
+        assert_eq!(env.rows(SYS_FOREIGN_COLS).await.len(), 3);
+        // A duplicate constraint name.
+        let trx = env.trx(0x403);
+        assert_eq!(
+            ddl.add_foreign_constraints(&latch, &trx, b"db/c", &[named])
+                .await
+                .unwrap_err(),
+            DictErr::DuplicateKey
+        );
+        trx.rollback().await.unwrap();
+        drop(latch);
+        // Reloading the child links the constraints again.
+        let g = env.sys.mutex_enter().await;
+        env.sys.table_remove_from_cache(c.id).unwrap();
+        assert!(env.sys.foreign_get(b"db/c_ibfk_1").is_none());
+        let pt = env.sys.table_get_on_id_in_cache(p.id).unwrap();
+        assert!(pt.referenced_list.is_empty());
+        let l = env.loader().load_table(&g, b"db/c").await.unwrap().unwrap();
+        assert_eq!(l.foreign_list.len(), 3);
+        let pt = env.sys.table_get_on_id_in_cache(p.id).unwrap();
+        assert_eq!(pt.referenced_list.len(), 3);
+        assert_eq!(
+            env.sys.foreign_get(b"db/fk_n").unwrap().referenced_index,
+            Some("PRIMARY".into())
+        );
+    }
+
+    /// The checks of `dict_create_foreign_constraints_low`.
+    #[tokio::test]
+    async fn add_foreign_constraints_errors() {
+        use crate::dict::dict0crea::{FkAction, ForeignKeySpec};
+        let env = Env::new().await;
+        env.foreign_tables().await;
+        env.create(0x400, "db/p", false).await;
+        env.create(0x401, "db/c", false).await;
+        let latch = env.sys.lock_data_dictionary().await;
+        let ddl = env.ddl(false);
+        let mut trx = env.trx(0x402);
+        let err = async |trx: &Trx<'_>, name: &[u8], s: ForeignKeySpec| {
+            ddl.add_foreign_constraints(&latch, trx, name, &[s])
+                .await
+                .unwrap_err()
+        };
+        let cant = DictErr::CannotAddConstraint;
+        // An unknown column.
+        let s = ForeignKeySpec::new(&["x"], "p", &["a"]);
+        assert_eq!(err(&trx, b"db/c", s).await, cant);
+        // No index starts with b.
+        let s = ForeignKeySpec::new(&["b"], "p", &["a"]);
+        assert_eq!(err(&trx, b"db/c", s).await, cant);
+        // No index of the parent starts with c.
+        let s = ForeignKeySpec::new(&["c"], "p", &["c", "a"]);
+        assert_eq!(err(&trx, b"db/c", s).await, cant);
+        // Types: INT c against VARCHAR b (the parent has no index on b
+        // either), INT NOT NULL a against INT a is fine.
+        let s = ForeignKeySpec::new(&["c"], "p", &["b"]);
+        assert_eq!(err(&trx, b"db/c", s).await, cant);
+        // SET NULL on a NOT NULL column.
+        let mut s = ForeignKeySpec::new(&["a"], "p", &["a"]);
+        s.on_delete = FkAction::SetNull;
+        assert_eq!(err(&trx, b"db/c", s).await, cant);
+        // A missing parent, unless foreign keys are not checked.
+        let s = ForeignKeySpec::new(&["c"], "none", &["a"]);
+        assert_eq!(err(&trx, b"db/c", s.clone()).await, cant);
+        // A missing table.
+        assert_eq!(err(&trx, b"db/none", s.clone()).await, DictErr::Error);
+        assert!(env.rows(SYS_FOREIGN).await.is_empty());
+        trx.check_foreigns = false;
+        let ids = ddl
+            .add_foreign_constraints(&latch, &trx, b"db/c", &[s])
+            .await
+            .unwrap();
+        trx.commit().await.unwrap();
+        let f = env.sys.foreign_get(ids[0].as_bytes()).unwrap();
+        assert_eq!(f.foreign_index.as_ref().unwrap(), "k");
+        assert_eq!(f.referenced_index, None);
+        // A self-referencing constraint uses another index for each side.
+        let trx = env.trx(0x403);
+        let ids = ddl
+            .add_foreign_constraints(
+                &latch,
+                &trx,
+                b"db/p",
+                &[ForeignKeySpec::new(&["c"], "p", &["a"])],
+            )
+            .await
+            .unwrap();
+        let f = env.sys.foreign_get(ids[0].as_bytes()).unwrap();
+        assert_eq!(f.foreign_index.as_ref().unwrap(), "k");
+        assert_eq!(f.referenced_index.as_ref().unwrap(), "PRIMARY");
+        // A key on (a) referencing (a) of the same table cannot use the
+        // same index for both sides.
+        let s = ForeignKeySpec::new(&["a"], "p", &["a"]);
+        assert_eq!(err(&trx, b"db/p", s).await, cant);
     }
 }

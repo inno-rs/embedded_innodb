@@ -32,7 +32,11 @@ mini-transaction on it (`PageEnv::mtr()`, which runs `log_free_check` first).
 `PageEnv::Mem` is the in-memory page source tests use. `tests::test0pool`
 builds a pool-backed environment with real files and redo log for either
 implementation; the row and dictionary workloads in `row::row0pool_tests`
-run on both.
+run on both. The same module has the end-to-end crash tests (a 32-frame pool,
+so eviction and preflush run, crashed by the fault-injecting `CrashIo`
+backend with lost or torn writes and recovered through `PoolPageStore`) and
+a multi-thread concurrency test with deadlocks and lock wait timeouts; see
+[Testing](../contributing/testing.md).
 
 The rest of this page is the original target design; the guards it
 describes are `buf::pool::{PageReadGuard, PageWriteGuard}`.

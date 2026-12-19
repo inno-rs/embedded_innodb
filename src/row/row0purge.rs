@@ -239,32 +239,60 @@ fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> DTuple {
 }
 
 /// `btr_free_externally_stored_field` for a reference that is in an undo
-/// record: frees the BLOB pages unless the reference does not own them.
+/// record (`row_purge_upd_exist_or_extern`): the reference is on the undo
+/// page `undo_page_no` of the system tablespace at `ref_off`. Each BLOB
+/// page is freed in a mini-transaction of its own that also advances the
+/// reference on the undo page to the next page and zeroes its length
+/// (`MLOG_4BYTES` twice), so a purge repeated after a crash (the undo log
+/// stays in the history until it is truncated) frees nothing twice.
 ///
-/// INTERIM(trx-undo-write): the reference in the undo page is not
-/// updated as the pages are freed (the undo log pages belong to the
-/// transaction system's file IO); purge handles each record once.
+/// The undo page is latched in the same mini-transaction as the BLOB
+/// pages when the undo logs and the trees share a page environment (the
+/// buffer pool); the in-memory test environments keep them apart, and
+/// there the reference is updated in a mini-transaction of its own.
 async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
     io: &mut IO,
+    undo_env: Option<&crate::mtr::mtr0env::PageEnv>,
     table: &RowTable,
-    field_ref: &[u8],
+    undo_page_no: u32,
+    ref_off: usize,
 ) -> Result<(), DbErr> {
+    use crate::{
+        fut::fut0fut::FilePages, page::page0types::PageWrite,
+        trx::trx0sys::TRX_SYS_SPACE,
+    };
     let def = &table.clust().def;
     let be32 = |b: &[u8], o: usize| {
         u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
     };
-    if field_ref.iter().all(|&b| b == 0)
-        || field_ref[BTR_EXTERN_LEN] & BTR_EXTERN_OWNER_FLAG != 0
-    {
-        return Ok(());
-    }
-    let space_id = be32(field_ref, BTR_EXTERN_SPACE_ID);
-    let mut page_no = be32(field_ref, BTR_EXTERN_PAGE_NO);
+    let undo_space = TRX_SYS_SPACE as u32;
     let root = def.root_page_id();
-    let r = async {
-        io.lock_index(root, true).await?;
-        io.latch_page(root, PageLatch::X).await?;
-        while page_no != FILL_NULL {
+    loop {
+        let mut sep = match undo_env {
+            Some(e) => Some(e.mtr_nested().await?),
+            None => None,
+        };
+        let r = async {
+            io.lock_index(root, true).await?;
+            io.latch_page(root, PageLatch::X).await?;
+            let field_ref: [u8; BTR_EXTERN_FIELD_REF_SIZE] = {
+                let p = match sep.as_mut() {
+                    Some(u) => u.page(undo_space, undo_page_no).await?,
+                    None => io.page(undo_space, undo_page_no).await?,
+                };
+                p.get(ref_off..ref_off + BTR_EXTERN_FIELD_REF_SIZE)
+                    .ok_or(DbErr::Corruption)?
+                    .try_into()
+                    .unwrap()
+            };
+            let page_no = be32(&field_ref, BTR_EXTERN_PAGE_NO);
+            if field_ref.iter().all(|&b| b == 0)
+                || page_no == FILL_NULL
+                || field_ref[BTR_EXTERN_LEN] & BTR_EXTERN_OWNER_FLAG != 0
+            {
+                return Ok(true);
+            }
+            let space_id = be32(&field_ref, BTR_EXTERN_SPACE_ID);
             let ext = PageId { space_id, page_no };
             io.latch_page(ext, PageLatch::X).await?;
             let next = be32(
@@ -272,14 +300,23 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
                 FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
             );
             btr_page_free_low(io, def, ext, 0).await?;
-            io.release_page(ext);
-            page_no = next;
+            let mut p = match sep.as_mut() {
+                Some(u) => u.page_mut(undo_space, undo_page_no).await?,
+                None => io.page_mut(undo_space, undo_page_no).await?,
+            };
+            p.write_u32(ref_off + BTR_EXTERN_PAGE_NO, next);
+            p.write_u32(ref_off + BTR_EXTERN_LEN + 4, 0);
+            Ok::<_, DbErr>(false)
         }
-        Ok(())
+        .await;
+        io.commit().await?;
+        if let Some(u) = sep.as_mut() {
+            u.commit().await?;
+        }
+        if r? {
+            return Ok(());
+        }
     }
-    .await;
-    io.commit().await?;
-    r
 }
 
 impl RowPurger {
@@ -331,15 +368,24 @@ impl RowPurger {
                     }
                 }
             }
-            for uf in upd.fields.iter().filter(|uf| uf.new_val.ext) {
-                let d = &uf.new_val.data[..uf.new_val.len];
+            // The references are read from the undo page itself: their
+            // offsets there are the record's offset (the roll pointer)
+            // plus their offsets in the record.
+            let undo_env = (!self.env.io.same_as(sys.io())).then(|| sys.io());
+            let base = rec.rec.as_ptr() as usize;
+            for (_, f) in undo.update.iter().filter(|(_, f)| f.ext) {
+                let d = f.data.ok_or(DbErr::Corruption)?;
                 if d.len() < BTR_EXTERN_FIELD_REF_SIZE {
                     return Err(DbErr::Corruption);
                 }
+                let in_rec = d.as_ptr() as usize - base + d.len()
+                    - BTR_EXTERN_FIELD_REF_SIZE;
                 free_extern_from_undo(
                     io,
+                    undo_env,
                     &table,
-                    &d[d.len() - BTR_EXTERN_FIELD_REF_SIZE..],
+                    rec.roll_ptr.page_no,
+                    usize::from(rec.roll_ptr.offset) + in_rec,
                 )
                 .await?;
             }

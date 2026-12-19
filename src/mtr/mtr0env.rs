@@ -131,6 +131,26 @@ impl PageEnv {
     }
 
     /// The in-memory pages, if this is [`PageEnv::Mem`] (tests).
+    /// Make every mini-transaction committed so far durable (the log
+    /// write and flush of a transaction commit). The in-memory pages have
+    /// no log.
+    pub async fn flush_log(&self) -> Result<(), DbErr> {
+        match self {
+            PageEnv::Mem(_) => Ok(()),
+            PageEnv::Pool(s) => s.log.flush_to_end().await,
+        }
+    }
+
+    /// Whether `other` is the same page environment (the same pool, or
+    /// the same in-memory pages).
+    pub fn same_as(&self, other: &PageEnv) -> bool {
+        match (self, other) {
+            (PageEnv::Mem(a), PageEnv::Mem(b)) => Arc::ptr_eq(a, b),
+            (PageEnv::Pool(a), PageEnv::Pool(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub fn mem_pages(&self) -> Option<&Arc<tokio::sync::Mutex<MemBtr>>> {
         match self {
             PageEnv::Mem(m) => Some(m),

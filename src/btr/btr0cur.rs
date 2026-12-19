@@ -45,8 +45,8 @@ use crate::{
         page0cur::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
             page_cur_delete_rec_logged, page_cur_move_to_prev,
-            page_cur_search, page_cur_search_with_match,
-            page_cur_tuple_insert_logged,
+            page_cur_open_on_rnd_user_rec, page_cur_search,
+            page_cur_search_with_match, page_cur_tuple_insert_logged,
         },
         page0page::{
             PAGE_DIR_SLOT_SIZE, page_get_data_size,
@@ -608,6 +608,58 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
         };
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        height = Some(h - 1);
+        d.leave(page, taken);
+    }
+    Ok(())
+}
+
+/// `btr_cur_open_at_rnd_pos`: positions `cursor` on a randomly chosen
+/// record of the index: on every level a random user record of the page
+/// ([`page_cur_open_on_rnd_user_rec`]) and, above the leaf, its child.
+/// On an empty tree the cursor is on the infimum of the root. The tree
+/// latch (X for `BTR_MODIFY_TREE`, S otherwise) is kept until the
+/// mini-transaction commits, as in 1.0.6; the leaf is latched by
+/// `btr_cur_latch_leaves` for `latch_mode`.
+// ref: btr/btr0cur.c btr_cur_open_at_rnd_pos_func
+pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    latch_mode: usize,
+    cursor: &mut BtrCur,
+) -> Result<(), DbErr> {
+    let root = index.root_page_id();
+    io.lock_index(root, latch_mode == BTR_MODIFY_TREE).await?;
+    cursor.left_page = None;
+    let mut page_no = index.page;
+    let mut height: Option<usize> = None;
+    let mut d = Descent::new(latch_mode);
+    loop {
+        let page = PageId { space_id: index.space, page_no };
+        let taken = d.enter(io, page, height).await?;
+        let h = match height {
+            Some(h) => h,
+            None => {
+                let h = page_get_level(frame(io, page).await?);
+                cursor.tree_height = h + 1;
+                h
+            }
+        };
+        if h == 0 {
+            d.leaf(io, page, taken, cursor).await?;
+        }
+        let p = frame(io, page).await?;
+        cursor.page = page;
+        cursor.rec = page_cur_open_on_rnd_user_rec(p)?;
+        if h == 0 {
+            break;
+        }
+        if page_rec_is_infimum(cursor.rec) {
+            // A non-leaf page always has a node pointer.
+            return Err(DbErr::Corruption);
+        }
+        let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
+        page_no = btr_node_ptr_get_child_page_no(p, cursor.rec, &offsets)?;
         height = Some(h - 1);
         d.leave(page, taken);
     }

@@ -1,191 +1,26 @@
+//! The 1.0.6 dictionary cache (`dict_sys_t`) of the objects of
+//! `dict0mem.rs` (`dict/dict0dict.c`).
+
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
-
-use crate::{
-    const_assert,
-    data::data0types::DATA_N_SYS_COLS,
-    dict::{
-        dict0err::{DictErr, DictResult},
-        dict0table::{Table, TableId},
-        dict0types::{Index, IndexId},
-    },
-};
-
-/// The size of a big row in InnoDB.
-const BIG_ROW_SIZE: usize = 1024;
-
-/// The `Dict` struct represents a dictionary in the InnoDB storage engine.
-/// It is responsible for managing the metadata of tables and indexes.
-pub struct Dict {
-    /// Inner dictionary structure containing tables.
-    inner: Arc<Mutex<DictInner>>,
-}
-
-/// Inner structure for the dictionary that holds the tables.
-/// This structure is wrapped in a Mutex to allow safe concurrent access.
-/// It contains two hashmaps:
-/// - `tables`: Maps table names to their corresponding `Arc<Table>`.
-/// - `tables_by_id`: Maps table IDs to their corresponding `Arc<Table>`.
-///   This allows for efficient retrieval of tables by both name and ID.
-///
-pub struct DictInner {
-    /// Hashmap of tables based on table name.
-    tables: HashMap<String, Arc<Table>>,
-    /// Hashmap of tables based on table id.
-    tables_by_id: HashMap<TableId, Arc<Table>>,
-}
-
-/// Implementation of the Dict struct, which provides methods to manage the dictionary of tables.
-/// This includes adding tables to the cache, retrieving tables by name or ID,
-/// and checking if a column name is reserved in InnoDB.
-///
-impl Default for Dict {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Dict {
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(DictInner {
-                tables: Default::default(),
-                tables_by_id: Default::default(),
-            })),
-        }
-    }
-
-    /// Determines if a table name is reserved in InnoDB.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the table to check.
-    ///
-    /// /// # Returns
-    ///
-    /// A boolean indicating whether the table name is reserved.
-    ///
-    pub fn col_name_is_reserved(name: &str) -> bool {
-        // Check if the column name is reserved in InnoDB.
-        const_assert!(DATA_N_SYS_COLS == 3, "error DATA_N_SYS_COLS must be 3");
-        matches!(name, "DB_ROW_ID" | "DB_TRX_ID" | "DB_ROLL_PTR")
-    }
-
-    /// Adds a table to the cache.
-    ///
-    /// Fails with `DuplicateKey` and leaves the cache unchanged if a table
-    /// with the same name or id is already cached (1.0.6 asserts this with
-    /// `ut_a` in `dict_table_add_to_cache`; the check used to be debug
-    /// only, so release builds silently replaced the cached table).
-    ///
-    /// # Arguments
-    ///
-    /// * `table` - An `Arc<Table>` representing the table to add.
-    ///
-    pub fn table_add_to_cache(&self, table: Arc<Table>) -> DictResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let table_name = table.get_name().to_string();
-        let table_id = table.get_id();
-
-        if inner.tables.contains_key(&table_name)
-            || inner.tables_by_id.contains_key(&table_id)
-        {
-            return Err(DictErr::DuplicateKey);
-        }
-
-        inner.tables.insert(table_name, table.clone());
-        inner.tables_by_id.insert(table_id, table.clone());
-
-        table.set_cached();
-
-        let row_len = table
-            .get_cols()
-            .iter()
-            .map(|col| col.get_max_size())
-            .sum::<usize>();
-
-        if row_len > BIG_ROW_SIZE {
-            table.set_big_rows();
-        }
-        Ok(())
-    }
-
-    /// Retrieves a table by its ID from the cache.
-    ///
-    /// # Arguments
-    ///
-    /// * `table_id` - The ID of the table to retrieve.
-    ///
-    /// # Returns
-    ///
-    /// An `Option<Arc<Table>>` containing the table if found, or `None` if not found.
-    ///
-    pub fn table_find_by_id(&self, table_id: TableId) -> Option<Arc<Table>> {
-        let inner = self.inner.lock().unwrap();
-        inner.tables_by_id.get(&table_id).cloned()
-    }
-
-    /// Retrieves a table by its name from the cache.
-    ///
-    /// # Arguments
-    ///
-    /// * `table_name` - The name of the table to retrieve.
-    ///
-    /// # Returns
-    ///
-    /// An `Option<Arc<Table>>` containing the table if found, or `None` if not found.
-    ///
-    pub fn table_find_by_name(
-        &self,
-        table_name: &String,
-    ) -> Option<Arc<Table>> {
-        let inner = self.inner.lock().unwrap();
-        inner.tables.get(table_name).cloned()
-    }
-
-    /// Retrieves an index by its name from the cache.
-    ///
-    /// # Arguments
-    ///
-    /// * `index_name` - The name of the index to retrieve.
-    ///
-    /// # Returns
-    ///
-    /// An `Option<Arc<Index>>` containing the table that has the index or `None` if not found.
-    ///
-    pub fn index_find_by_id(&self, index_id: IndexId) -> Option<Arc<Index>> {
-        let inner = self.inner.lock().unwrap();
-        for table in inner.tables_by_id.values() {
-            for index in table.get_indexes() {
-                if index.get_id() == index_id {
-                    return Some(index.clone());
-                }
-            }
-        }
-
-        None
-    }
-}
-
-// ===========================================================================
-// The 1.0.6 dictionary cache (`dict_sys_t`).
-//
-// `Dict` above is the interim cache of the legacy `Table`/`Index` types the
-// B-tree code still uses. `DictSys` is the cache of the 1.0.6 objects of
-// `dict0mem.rs`; INTEGRATION(btr, row, api): the integration step moves
-// every user to `DictSys` and removes `Dict`.
-
-use std::collections::{BTreeMap, VecDeque};
 
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard,
     OwnedRwLockWriteGuard, RwLock as AsyncRwLock,
 };
 
+use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
 use crate::dict::dict0mem::{
+    DICT_FOREIGN_ON_DELETE_SET_NULL, DICT_FOREIGN_ON_UPDATE_SET_NULL, DictCol,
     DictForeign, DictIndex, DictName, DictTable, dict_tables_have_same_db,
+    dtype_is_binary_string_type, dtype_is_non_binary_string_type,
+};
+use crate::{
+    const_assert,
+    data::data0types::DATA_N_SYS_COLS,
+    dict::dict0err::{DictErr, DictResult},
 };
 use crate::{
     dict::dict0boot::{DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps},
@@ -738,14 +573,19 @@ impl DictSys {
     }
 
     /// `dict_foreign_add_to_cache`: links the constraint to the cached
-    /// foreign and referenced tables (finding the indexes whose first
-    /// fields are the constraint columns, `dict_foreign_find_index`) and
-    /// stores it. If the constraint is already cached, only the missing
-    /// links are added. Fails with `CannotAddConstraint` if neither table
-    /// is cached or no matching index exists.
+    /// referenced table and then to the cached foreign table, finding in
+    /// each the index whose first fields are the constraint columns
+    /// ([`dict_foreign_find_index`]; the column types must match those of
+    /// the index already found on the other side, with the charsets if
+    /// `check_charsets`, and for an `ON ... SET NULL` constraint no foreign
+    /// column may be NOT NULL), and stores it. If the constraint is already
+    /// cached, only the missing links are added. Fails with
+    /// `CannotAddConstraint` if no matching index exists (nothing is
+    /// changed then). Panics (`ut_a`) if neither table is cached.
     pub fn foreign_add_to_cache(
         &self,
         foreign: DictForeign,
+        check_charsets: bool,
     ) -> DictResult<()> {
         let mut c = self.cache();
         let mut f = c.foreigns.get(&foreign.id).cloned().unwrap_or(foreign);
@@ -754,18 +594,28 @@ impl DictSys {
         if ref_id.is_none() && for_id.is_none() {
             return Err(DictErr::CannotAddConstraint);
         }
-        let mut updates = Vec::new();
+        let n = f.n_fields;
+        let mut updates: Vec<DictTable> = Vec::new();
         if let Some(rid) = ref_id
             && f.referenced_index.is_none()
         {
-            let rt = &c.tables[&rid];
+            let rt = (*c.tables[&rid]).clone();
+            let types_idx = match (&f.foreign_index, for_id) {
+                (Some(name), Some(fid)) => {
+                    c.tables[&fid].index_on_name(name.as_bytes()).cloned()
+                }
+                _ => None,
+            };
             let index = dict_foreign_find_index(
-                rt,
-                &f.referenced_col_names[..f.n_fields],
+                &rt,
+                &f.referenced_col_names[..n],
+                types_idx.as_deref(),
+                check_charsets,
+                false,
             )
             .ok_or(DictErr::CannotAddConstraint)?;
             f.referenced_index = Some(index.name.clone());
-            let mut rt = (**rt).clone();
+            let mut rt = rt;
             if !rt.referenced_list.contains(&f.id) {
                 rt.referenced_list.push(f.id.clone());
             }
@@ -779,9 +629,25 @@ impl DictSys {
                 .find(|t| t.id == fid)
                 .cloned()
                 .unwrap_or_else(|| (*c.tables[&fid]).clone());
+            let types_idx = match (&f.referenced_index, ref_id) {
+                (Some(name), Some(rid)) => updates
+                    .iter()
+                    .find(|t| t.id == rid)
+                    .and_then(|t| t.index_on_name(name.as_bytes()).cloned())
+                    .or_else(|| {
+                        c.tables[&rid].index_on_name(name.as_bytes()).cloned()
+                    }),
+                _ => None,
+            };
             let index = dict_foreign_find_index(
                 &ft,
-                &f.foreign_col_names[..f.n_fields],
+                &f.foreign_col_names[..n],
+                types_idx.as_deref(),
+                check_charsets,
+                f.type_
+                    & (DICT_FOREIGN_ON_DELETE_SET_NULL
+                        | DICT_FOREIGN_ON_UPDATE_SET_NULL)
+                    != 0,
             )
             .ok_or(DictErr::CannotAddConstraint)?;
             f.foreign_index = Some(index.name.clone());
@@ -797,6 +663,41 @@ impl DictSys {
         }
         c.foreigns.insert(f.id.clone(), f);
         Ok(())
+    }
+
+    /// `dict_table_get_highest_foreign_id`: the highest `<n>` of the
+    /// generated constraint ids `<table>_ibfk_<n>` of cached table `table`
+    /// (0 if none).
+    pub fn table_get_highest_foreign_id(&self, table: &DictTable) -> u64 {
+        let c = self.cache();
+        let name = table.name.as_bytes();
+        table
+            .foreign_list
+            .iter()
+            .filter_map(|id| {
+                let id = c.foreigns.get(id)?.id.as_bytes();
+                let rest = id.strip_prefix(name)?.strip_prefix(DICT_IBFK)?;
+                // strtoul up to the end of the string.
+                if rest.is_empty() || !rest.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                std::str::from_utf8(rest).ok()?.parse::<u64>().ok()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The cached constraints of `table` (`foreign_list`) and those
+    /// referring to it (`referenced_list`), in list order.
+    pub fn table_foreigns(
+        &self,
+        table: &DictTable,
+    ) -> (Vec<DictForeign>, Vec<DictForeign>) {
+        let c = self.cache();
+        let get = |ids: &[DictName]| {
+            ids.iter().filter_map(|id| c.foreigns.get(id).cloned()).collect()
+        };
+        (get(&table.foreign_list), get(&table.referenced_list))
     }
 
     /// Whether table `table` is referenced by a constraint of another
@@ -826,19 +727,89 @@ impl DictSys {
     }
 }
 
-/// `dict_foreign_find_index`: the first index of `table` whose first
-/// `columns.len()` fields are whole columns with these names (compared
-/// case-insensitively, as `innobase_strcasecmp`).
+/// `dict_foreign_find_index`: the first index of `table` (other than
+/// `types_idx` and indexes to be dropped) whose first `columns.len()`
+/// fields are whole columns with these names (compared
+/// case-insensitively, as `ib_utf8_strcasecmp`) and, if `types_idx` is
+/// given, of types comparable with its first fields
+/// ([`cmp_cols_are_equal`]). With `check_null`, the search fails as soon
+/// as a matching column is declared NOT NULL.
 pub fn dict_foreign_find_index<'t>(
     table: &'t DictTable,
     columns: &[DictName],
+    types_idx: Option<&DictIndex>,
+    check_charsets: bool,
+    check_null: bool,
 ) -> Option<&'t Arc<DictIndex>> {
-    table.indexes.iter().find(|index| {
-        index.n_fields >= columns.len()
-            && columns.iter().enumerate().all(|(i, name)| {
-                let f = &index.fields[i];
-                f.prefix_len == 0
-                    && f.name.as_bytes().eq_ignore_ascii_case(name.as_bytes())
+    for index in &table.indexes {
+        if index.to_be_dropped
+            || types_idx.is_some_and(|t| {
+                t.id == index.id && t.table_id == index.table_id
             })
-    })
+            || index.n_fields < columns.len()
+        {
+            continue;
+        }
+        let mut matched = true;
+        for (i, name) in columns.iter().enumerate() {
+            let field = &index.fields[i];
+            let col_name = table.col_name(field.col().ind);
+            if field.prefix_len != 0
+                || !col_name.as_bytes().eq_ignore_ascii_case(name.as_bytes())
+            {
+                matched = false;
+                break;
+            }
+            if check_null && field.col().is_not_null() {
+                return None;
+            }
+            if let Some(t) = types_idx
+                && !cmp_cols_are_equal(
+                    field.col(),
+                    t.fields[i].col(),
+                    check_charsets,
+                )
+            {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// `cmp_cols_are_equal` (`rem/rem0cmp.c`): whether values of the two
+/// columns can be compared: non-binary strings with the same
+/// charset-collation (if `check_charsets`), binary strings, or the same
+/// main type (integers also with the same signedness and length).
+pub fn cmp_cols_are_equal(
+    col1: &DictCol,
+    col2: &DictCol,
+    check_charsets: bool,
+) -> bool {
+    if dtype_is_non_binary_string_type(col1.mtype, col1.prtype)
+        && dtype_is_non_binary_string_type(col2.mtype, col2.prtype)
+    {
+        return !check_charsets
+            || (col1.prtype >> 16) & 0xFF == (col2.prtype >> 16) & 0xFF;
+    }
+    if dtype_is_binary_string_type(col1.mtype, col1.prtype)
+        && dtype_is_binary_string_type(col2.mtype, col2.prtype)
+    {
+        return true;
+    }
+    if col1.mtype != col2.mtype {
+        return false;
+    }
+    let int = col1.mtype as usize == DATA_INT;
+    if int
+        && (col1.prtype as usize & DATA_UNSIGNED)
+            != (col2.prtype as usize & DATA_UNSIGNED)
+    {
+        return false;
+    }
+    !int || col1.len == col2.len
 }

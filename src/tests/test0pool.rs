@@ -4,28 +4,97 @@
 //! either implementation can be selected) and an [`MtrEnv`], bundled as a
 //! [`PoolStack`] / [`PageEnv`].
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use crate::{
     buf::pool::{
-        BufPool, BufPoolConfig, PoolDeps, PoolImpl, api::VmConfig,
-        runtime::TokioRuntime, vm_ops::VmOpsKind, vm_space::VmSpaceConfig,
-        wal::RedoWal,
+        BufPool, BufPoolConfig, BufferPool, PoolDeps, PoolImpl, ShutdownFlush,
+        api::VmConfig,
+        dblwr::DoubleWrite,
+        runtime::TokioRuntime,
+        store::PoolPageStore,
+        vm_ops::VmOpsKind,
+        vm_space::VmSpaceConfig,
+        wal::{LsnSource, NoRedo, RedoWal},
     },
     fil::{fil0fil::Fil, fil0types::FilType},
     fsp::fsp0io::SysAutoExtend,
-    innodb::innodb0types::{SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, Lsn, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
-    log::{log0group::LogGroupGeometry, log0log::Log},
+    log::{
+        log0group::LogGroupGeometry,
+        log0log::Log,
+        log0recovery::{
+            LogFiles, RecoveryConfig, RecoveryReport,
+            recv_recovery_from_checkpoint_start,
+        },
+    },
     mtr::{
         mtr0env::{PageEnv, PoolStack},
         mtr0mtr::{LogSink, MtrEnv},
     },
-    os::os0file::{CreateMode, OsFile},
+    os::{
+        os0file::{CreateMode, OsFile},
+        os0io::{IoBackend, default_backend},
+    },
 };
 
 /// The pool implementations every pool-backed test runs under.
 pub const POOL_IMPLS: [PoolImpl; 2] = [PoolImpl::Hash, PoolImpl::VmCache];
+
+/// `FIL_PAGE_FILE_FLUSH_LSN`.
+const FLUSH_LSN: usize = 26;
+
+/// Log buffer size of the fixtures.
+const LOG_BUF: usize = 256 * 1024;
+
+/// How a [`PoolFixture`] is built.
+#[derive(Clone)]
+pub struct PoolOpts {
+    /// The pool implementation.
+    pub imp: PoolImpl,
+    /// Pool frames.
+    pub frames: usize,
+    /// Size of each of the two log files.
+    pub log_file_size: u64,
+    /// The lock system whose record locks follow the records the B-tree
+    /// moves.
+    pub lock_sys: Option<LockSys>,
+    /// The I/O backend of the data and log files (default: std).
+    pub backend: Option<Arc<dyn IoBackend>>,
+}
+
+impl PoolOpts {
+    /// `frames` frames of kind `imp`, 2 x 4 MiB of log, std I/O.
+    pub fn new(imp: PoolImpl, frames: usize) -> Self {
+        PoolOpts {
+            imp,
+            frames,
+            log_file_size: 4 << 20,
+            lock_sys: None,
+            backend: None,
+        }
+    }
+
+    fn backend(&self) -> Arc<dyn IoBackend> {
+        self.backend.clone().unwrap_or_else(default_backend)
+    }
+
+    fn config(&self) -> BufPoolConfig {
+        let mut cfg = BufPoolConfig::with_frames(self.frames);
+        cfg.pool_impl = self.imp;
+        if self.imp == PoolImpl::VmCache {
+            cfg.vm = VmConfig {
+                space: VmSpaceConfig {
+                    arena_bytes: 16 << 20,
+                    reserve_bytes: 256 << 20,
+                },
+                ops: VmOpsKind::HeapMock,
+            };
+        }
+        cfg
+    }
+}
 
 /// A pool-backed page environment and what it owns.
 pub struct PoolFixture {
@@ -37,6 +106,36 @@ pub struct PoolFixture {
     pub log: Arc<Log>,
     /// Pool, log sink and mini-transaction environment.
     pub stack: Arc<PoolStack>,
+    /// The tablespaces, in creation order.
+    pub spaces: Vec<SpaceId>,
+}
+
+fn space_path(dir: &Path, id: SpaceId) -> String {
+    dir.join(format!("space{id}.ibd")).to_str().unwrap().to_owned()
+}
+
+fn build_stack(
+    opts: &PoolOpts,
+    fil: &Arc<Fil>,
+    log: &Arc<Log>,
+    doublewrite: Option<[u32; 2]>,
+    sys_size: u32,
+) -> Arc<PoolStack> {
+    let deps = PoolDeps {
+        fil: fil.clone(),
+        wal: Arc::new(RedoWal(log.clone())),
+        doublewrite,
+        runtime: TokioRuntime::current(),
+        background_flusher: false,
+    };
+    let pool = BufPool::new(opts.config(), deps).unwrap();
+    assert_eq!(pool.is_vm(), opts.imp == PoolImpl::VmCache);
+    let menv = MtrEnv::new(
+        fil.clone(),
+        (sys_size > 0).then(|| SysAutoExtend::default_for(sys_size)),
+        opts.lock_sys.clone(),
+    );
+    Arc::new(PoolStack::new(pool, LogSink::Redo(log.clone()), menv))
 }
 
 impl PoolFixture {
@@ -50,16 +149,27 @@ impl PoolFixture {
         frames: usize,
         lock_sys: Option<LockSys>,
     ) -> Self {
+        let mut opts = PoolOpts::new(imp, frames);
+        opts.lock_sys = lock_sys;
+        Self::create(&opts, spaces).await
+    }
+
+    /// A new database: the files of `spaces` (as [`new`](Self::new)) and
+    /// the log in a new directory, through `opts.backend`. Doublewrite is
+    /// off until the database is reopened ([`open`](Self::open)), as
+    /// before `trx_sys_create_doublewrite_buf`.
+    pub async fn create(opts: &PoolOpts, spaces: &[(SpaceId, u32)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let fil = Arc::new(Fil::new(100));
+        let backend = opts.backend();
+        let fil = Arc::new(Fil::with_backend(
+            100,
+            Arc::new(crate::srv::srv0srv::Config::default()),
+            backend.clone(),
+        ));
         let mut sys_size = 0;
         for &(id, pages) in spaces {
-            let path = dir.path().join(format!("space{id}.ibd"));
-            let f = OsFile::create(
-                path.to_str().unwrap(),
-                CreateMode::OsFileCreate,
-            )
-            .unwrap();
+            let path = space_path(dir.path(), id);
+            let f = OsFile::create(&path, CreateMode::OsFileCreate).unwrap();
             f.set_size(u64::from(pages) * UNIV_PAGE_SIZE as u64).unwrap();
             assert!(fil.space_create(
                 &format!("space{id}"),
@@ -67,58 +177,133 @@ impl PoolFixture {
                 0,
                 FilType::FilTablespace
             ));
-            assert!(fil.node_create(
-                path.to_str().unwrap(),
-                pages as usize,
-                id,
-                false
-            ));
+            assert!(fil.node_create(&path, pages as usize, id, false));
             if id == 0 {
                 sys_size = pages;
             }
         }
         let log = Arc::new(
-            Log::create_in_dir(
+            Log::create(
+                &*backend,
                 dir.path(),
-                LogGroupGeometry::new(2, 4 << 20),
-                256 * 1024,
+                LogGroupGeometry::new(2, opts.log_file_size),
+                LOG_BUF,
             )
             .await
             .unwrap(),
         );
-        let mut cfg = BufPoolConfig::with_frames(frames);
-        cfg.pool_impl = imp;
-        if imp == PoolImpl::VmCache {
-            cfg.vm = VmConfig {
-                space: VmSpaceConfig {
-                    arena_bytes: 16 << 20,
-                    reserve_bytes: 256 << 20,
-                },
-                ops: VmOpsKind::HeapMock,
-            };
+        // 1.0.6 refuses to start with log files too small for the
+        // checkpoint margins (`log_calc_max_ages`).
+        assert!(log.ages().is_some(), "log files too small");
+        let stack = build_stack(opts, &fil, &log, None, sys_size);
+        log.make_checkpoint_at(&stack.pool, None, true).await.unwrap();
+        PoolFixture {
+            dir,
+            fil,
+            log,
+            stack,
+            spaces: spaces.iter().map(|s| s.0).collect(),
         }
-        let deps = PoolDeps {
-            fil: fil.clone(),
-            wal: Arc::new(RedoWal(log.clone())),
-            doublewrite: None,
-            runtime: TokioRuntime::current(),
-            background_flusher: false,
-        };
-        let pool = BufPool::new(cfg, deps).unwrap();
-        assert_eq!(pool.is_vm(), imp == PoolImpl::VmCache);
-        log.make_checkpoint_at(&pool, None, true).await.unwrap();
-        let menv = MtrEnv::new(
-            fil.clone(),
-            (sys_size > 0).then(|| SysAutoExtend::default_for(sys_size)),
-            lock_sys,
-        );
-        let stack =
-            Arc::new(PoolStack::new(pool, LogSink::Redo(log.clone()), menv));
-        PoolFixture { dir, fil, log, stack }
     }
 
     /// The page environment.
     pub fn env(&self) -> PageEnv {
         PageEnv::Pool(self.stack.clone())
+    }
+
+    /// A normal shutdown: write the log and every dirty page, make a
+    /// checkpoint and stamp `FIL_PAGE_FILE_FLUSH_LSN` on page 0 of the
+    /// system tablespace (`logs_empty_and_mark_files_at_shutdown`).
+    /// Returns the directory and the files' space list.
+    pub async fn shutdown(self) -> (tempfile::TempDir, Vec<SpaceId>, Lsn) {
+        let PoolFixture { dir, fil, log, stack, spaces } = self;
+        log.flush_up_to(log.get_lsn()).await.unwrap();
+        stack.pool.shutdown(ShutdownFlush::Normal).await.unwrap();
+        crate::log::log0log::Preflush::sync_data_files(&stack.pool)
+            .await
+            .unwrap();
+        log.make_checkpoint_at(&stack.pool, None, true).await.unwrap();
+        let lsn = log.get_lsn();
+        assert_eq!(log.last_checkpoint_lsn(), lsn);
+        if spaces.contains(&0) {
+            let mut p = fil.read(0, 0, 0, UNIV_PAGE_SIZE).await.unwrap();
+            p[FLUSH_LSN..FLUSH_LSN + 8].copy_from_slice(&lsn.to_be_bytes());
+            fil.write(0, 0, 0, &p).await.unwrap();
+            fil.flush_file_spaces(FilType::FilTablespace).await.unwrap();
+        }
+        drop(stack);
+        (dir, spaces, lsn)
+    }
+
+    /// Open the database in `dir` (files of `spaces`, as left by
+    /// [`shutdown`](Self::shutdown) or a crash): crash recovery if the
+    /// log has records after the checkpoint (doublewrite restore, redo
+    /// applied through a buffer pool with [`PoolPageStore`]), then a pool
+    /// of `opts` with the redo log and the doublewrite area of the trx-sys
+    /// header. Returns the recovery report.
+    pub async fn open(
+        dir: tempfile::TempDir,
+        spaces: &[SpaceId],
+        opts: &PoolOpts,
+    ) -> Result<(Self, RecoveryReport), DbErr> {
+        let backend = opts.backend();
+        let fil = Arc::new(Fil::with_backend(
+            100,
+            Arc::new(crate::srv::srv0srv::Config::default()),
+            backend.clone(),
+        ));
+        let mut sys_size = 0;
+        for &id in spaces {
+            let path = space_path(dir.path(), id);
+            let len = std::fs::metadata(&path).unwrap().len();
+            let pages = (len / UNIV_PAGE_SIZE as u64) as u32;
+            assert!(fil.space_create(
+                &format!("space{id}"),
+                id,
+                0,
+                FilType::FilTablespace
+            ));
+            assert!(fil.node_create(&path, pages as usize, id, false));
+            if id == 0 {
+                sys_size = pages;
+            }
+        }
+        let flushed = if spaces.contains(&0) {
+            let p = fil.read(0, 0, 0, UNIV_PAGE_SIZE).await?;
+            u64::from_be_bytes(p[FLUSH_LSN..FLUSH_LSN + 8].try_into().unwrap())
+        } else {
+            0
+        };
+        // Recovery through a pool of its own (no redo of its own: the
+        // store writes the recovered pages through to the files).
+        let report = {
+            let deps = PoolDeps {
+                fil: fil.clone(),
+                wal: Arc::new(NoRedo::new(Arc::new(LsnSource::default()))),
+                doublewrite: None,
+                runtime: TokioRuntime::current(),
+                background_flusher: false,
+            };
+            let rpool = BufPool::new(opts.config(), deps)?;
+            let store = PoolPageStore::new(&rpool, fil.clone());
+            let files = LogFiles::open(&*backend, dir.path(), 2).await?;
+            let mut cfg = RecoveryConfig::new(LOG_BUF, flushed);
+            cfg.min_flushed_lsn = flushed;
+            let recovery =
+                recv_recovery_from_checkpoint_start(files, &store, &cfg)
+                    .await?;
+            let (log, report) = recovery.finish(&store).await?;
+            rpool.debug_check_quiescent();
+            (log, report)
+        };
+        let (log, report) = report;
+        let log = Arc::new(log);
+        let doublewrite =
+            DoubleWrite::from_trx_sys(&fil).await?.map(|d| d.blocks());
+        let stack = build_stack(opts, &fil, &log, doublewrite, sys_size);
+        Ok((
+            PoolFixture { dir, fil, log, stack, spaces: spaces.to_vec() },
+            report,
+        ))
     }
 }

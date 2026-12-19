@@ -188,6 +188,18 @@ pub enum LogSink {
     NoRedo(Arc<LsnSource>),
 }
 
+impl LogSink {
+    /// Write and flush the log up to its current end (`log_write_up_to`
+    /// with flush; a transaction commit with
+    /// `innodb_flush_log_at_trx_commit = 1`). Nothing to do without redo.
+    pub async fn flush_to_end(&self) -> Result<(), DbErr> {
+        match self {
+            LogSink::Redo(l) => l.flush_up_to(l.get_lsn()).await,
+            LogSink::NoRedo(_) => Ok(()),
+        }
+    }
+}
+
 impl MtrLogSink for LogSink {
     async fn append_group<'a>(
         &'a self,
