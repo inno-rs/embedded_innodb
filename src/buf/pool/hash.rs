@@ -210,6 +210,11 @@ impl HashPool {
         Ok(Self { inner })
     }
 
+    /// The shared latch and frame core.
+    pub(crate) fn core(&self) -> &PoolCore {
+        &self.inner.core
+    }
+
     /// The data files the pool reads and writes.
     pub fn fil(&self) -> &Arc<Fil> {
         &self.inner.flush.fil
@@ -958,7 +963,19 @@ async fn read_in(
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
         Counters::inc(&core.counters.reads);
-        core.release(b, LatchMode::Exclusive);
+        match core.read_hook_for(id) {
+            Some(hook) => {
+                let owner: Arc<dyn CoreOwner> = inner.clone();
+                let g = PageWriteGuard::from_raw(RawGuard::new(
+                    PoolRef::Owned(owner),
+                    b,
+                    id,
+                    LatchMode::Exclusive,
+                ));
+                hook.on_read(g).await;
+            }
+            None => core.release(b, LatchMode::Exclusive),
+        }
         inner.in_flight_dec();
     }
     drop(undo);

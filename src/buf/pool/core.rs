@@ -4,7 +4,10 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use tokio::sync::Notify;
@@ -15,7 +18,8 @@ use super::{
     park::{LatchFuture, ParkingLot},
     word::{PageWord, TryLock},
 };
-use crate::innodb::innodb0types::UNIV_PAGE_SIZE;
+use super::{guard::PageWriteGuard, runtime::BoxFuture};
+use crate::innodb::innodb0types::{PageId, UNIV_PAGE_SIZE};
 
 /// One allocation of `n` page frames, each `UNIV_PAGE_SIZE`-aligned and
 /// zero-initialized. Frame memory is only reached through raw pointers
@@ -122,6 +126,9 @@ enum FrameLayout {
 #[derive(Debug)]
 pub struct PoolCore {
     pub(crate) lot: ParkingLot,
+    /// Runs when a page has been read in (`ibuf_merge_or_delete_for_page`
+    /// in `buf_page_io_complete`).
+    read_hook: parking_lot::RwLock<Option<Arc<dyn ReadHook>>>,
     layout: FrameLayout,
     meta: Box<[FrameMeta]>,
     /// Tasks waiting in `ensure_free`; guard drops notify only while > 0.
@@ -132,7 +139,35 @@ pub struct PoolCore {
     held: HeldLatches,
 }
 
+/// Work done on a page just read from disk, before anyone else can latch
+/// it: 1.0.6 merges the insert buffer in `buf_page_io_complete`, in the
+/// thread that completed the read, with the page still X-latched.
+pub trait ReadHook: Send + Sync + std::fmt::Debug + 'static {
+    /// Whether [`on_read`](Self::on_read) should run for `id`. Cheap; no
+    /// latches.
+    fn wants(&self, id: PageId) -> bool;
+    /// Runs in the reading task with the page X-latched; dropping the
+    /// guard releases the latch, and only then do waiters get the page.
+    /// It may read other pages, but must not wait for a latch on this
+    /// one, nor for anything a task waiting for this page holds.
+    fn on_read(&self, page: PageWriteGuard<'static>)
+    -> BoxFuture<'static, ()>;
+}
+
 impl PoolCore {
+    /// Installs (or with `None` removes) the read hook.
+    pub fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {
+        *self.read_hook.write() = hook;
+    }
+
+    /// The read hook, if one is installed and wants `id`.
+    pub(crate) fn read_hook_for(
+        &self,
+        id: PageId,
+    ) -> Option<Arc<dyn ReadHook>> {
+        self.read_hook.read().as_ref().filter(|h| h.wants(id)).cloned()
+    }
+
     /// A core with `n` evicted frames and a parking lot of `lot_buckets`
     /// buckets (0 = sized for the host).
     pub fn new(n: usize, lot_buckets: usize) -> Self {
@@ -142,6 +177,7 @@ impl PoolCore {
             } else {
                 ParkingLot::new(lot_buckets)
             },
+            read_hook: parking_lot::RwLock::new(None),
             layout: FrameLayout::Dense {
                 words: (0..n).map(|_| PageWord::new()).collect(),
                 frames: FrameArray::new(n),
@@ -169,6 +205,7 @@ impl PoolCore {
             } else {
                 ParkingLot::new(lot_buckets)
             },
+            read_hook: parking_lot::RwLock::new(None),
             layout: FrameLayout::External {
                 words: (0..n)
                     .map(|_| AtomicPtr::new(std::ptr::null_mut()))

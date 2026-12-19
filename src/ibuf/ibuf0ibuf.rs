@@ -38,7 +38,9 @@ use crate::{
             BTR_NO_UNDO_LOG_FLAG, BTR_SEARCH_LEAF,
         },
     },
-    buf::pool::{BufPool, BufferPool, GetMode, LatchMode, runtime::BoxFuture},
+    buf::pool::{
+        BufPool, BufferPool, GetMode, LatchMode, PageGuard, runtime::BoxFuture,
+    },
     data::data0types::DTuple,
     fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilPageType},
     fsp::{
@@ -137,13 +139,20 @@ enum InsertLow {
 /// The insert buffer (`ibuf_t` and its mutexes).
 pub struct Ibuf {
     stack: Weak<PoolStack>,
-    index: IndexDef,
+    pub(crate) index: IndexDef,
     use_: IbufUse,
     /// `ibuf_mutex`.
-    mutex: tokio::sync::Mutex<()>,
+    pub(crate) mutex: tokio::sync::Mutex<()>,
     /// `ibuf_pessimistic_insert_mutex`.
     pess_mutex: tokio::sync::Mutex<()>,
-    data: parking_lot::Mutex<IbufData>,
+    pub(crate) data: parking_lot::Mutex<IbufData>,
+    /// `fil_space_t::n_pending_ibuf_merges`, and the spaces being dropped.
+    pub(crate) pending:
+        parking_lot::Mutex<crate::ibuf::ibuf0merge::PendingMerges>,
+    /// `srv_force_recovery`.
+    force_recovery: AtomicUsize,
+    /// Tests: merges held back.
+    hold_merges: AtomicBool,
     /// `ibuf_flush_count`.
     flush_count: AtomicU64,
     /// Merges are allowed (after recovery, trx and dict are ready).
@@ -177,6 +186,9 @@ impl Ibuf {
                 max_size: pool_pages / IBUF_POOL_SIZE_PER_MAX_SIZE,
                 ..IbufData::default()
             }),
+            pending: Default::default(),
+            force_recovery: AtomicUsize::new(0),
+            hold_merges: AtomicBool::new(false),
             flush_count: AtomicU64::new(0),
             merge_enabled: AtomicBool::new(false),
             pool_pages: AtomicUsize::new(pool_pages),
@@ -202,16 +214,24 @@ impl Ibuf {
     /// environment: from now on `BTR_INSERT` searches buffer inserts and
     /// segment operations on the system tablespace free excess ibuf
     /// pages.
+    /// It also installs the pool's read hook, which merges buffered
+    /// entries into a page read from disk once merges are
+    /// [enabled](Self::set_merge_enabled).
     pub fn install(self: &Arc<Self>) -> Result<(), DbErr> {
         let stack = self.stack()?;
         stack.env.set_ibuf_hooks(Some(self.clone() as Arc<dyn IbufHooks>));
+        stack.pool.set_read_hook(Some(Arc::new(
+            crate::ibuf::ibuf0merge::IbufReadHook(Arc::downgrade(self)),
+        )));
         Ok(())
     }
 
-    /// Removes the insert buffer from the stack's environment.
+    /// Removes the insert buffer from the stack's environment and the
+    /// pool's read hook.
     pub fn uninstall(&self) {
         if let Some(stack) = self.stack.upgrade() {
             stack.env.set_ibuf_hooks(None);
+            stack.pool.set_read_hook(None);
         }
     }
 
@@ -230,10 +250,40 @@ impl Ibuf {
         &self.index
     }
 
-    /// Allows or forbids merges (1.0.6 merges only after recovery, once
-    /// the transaction system and the dictionary are up).
+    /// Allows or forbids merges and buffering (`!recv_no_ibuf_operations`:
+    /// 1.0.6 has no insert buffer operations before the redo log is
+    /// applied; the engine enables them once the transaction system and
+    /// the dictionary are up).
     pub fn set_merge_enabled(&self, on: bool) {
         self.merge_enabled.store(on, Ordering::Release);
+    }
+
+    /// Sets `srv_force_recovery`: from
+    /// [`RECOVERY_NO_IBUF_MERGE`](crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE)
+    /// on, nothing is merged.
+    pub fn set_force_recovery(&self, level: usize) {
+        self.force_recovery.store(level, Ordering::Release);
+    }
+
+    /// `srv_force_recovery`.
+    pub fn force_recovery(&self) -> usize {
+        self.force_recovery.load(Ordering::Acquire)
+    }
+
+    /// Tests: holds merges back while buffering stays on.
+    #[cfg(test)]
+    pub(crate) fn set_hold_merges(&self, on: bool) {
+        self.hold_merges.store(on, Ordering::Release);
+    }
+
+    /// Whether buffered entries may be merged now: merges enabled and
+    /// `force_recovery` below
+    /// [`RECOVERY_NO_IBUF_MERGE`](crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE).
+    pub fn merges_allowed(&self) -> bool {
+        self.merge_enabled()
+            && self.force_recovery()
+                < crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
+            && !self.hold_merges.load(Ordering::Acquire)
     }
 
     /// Whether merges are allowed.
@@ -248,7 +298,7 @@ impl Ibuf {
     /// `ibuf_size_update`: re-reads the free list length, height and
     /// emptiness from the root (X-latched by `mtr`). The caller holds
     /// `ibuf_mutex`.
-    async fn size_update<IO: BtrIo + ?Sized>(
+    pub(crate) async fn size_update<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -275,7 +325,14 @@ impl Ibuf {
         index: &IndexDef,
         ignore_sec_unique: bool,
     ) -> bool {
+        // ibuf_insert must not run while recv_no_ibuf_operations is set
+        // (merges disabled), nor (unlike 1.0.6) with force_recovery >= 4:
+        // a page read unmerged and then changed may no longer be the
+        // right place for its buffered entries.
         if self.use_ != IbufUse::None
+            && self.merge_enabled()
+            && self.force_recovery()
+                < crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
             && !index.is_clust()
             && !index.is_ibuf()
             && (ignore_sec_unique || !index.is_unique())
@@ -689,6 +746,9 @@ impl Ibuf {
         &self,
         sync: bool,
     ) -> Result<(usize, usize), DbErr> {
+        if !self.merges_allowed() {
+            return Ok((0, 0));
+        }
         let stack = self.stack()?;
         let g = self.mutex.lock().await;
         if self.data.lock().empty {
@@ -782,11 +842,27 @@ impl Ibuf {
         pages: &[PageId],
     ) -> Result<(), DbErr> {
         let stack = self.stack()?;
-        let live: Vec<PageId> = pages
-            .iter()
-            .copied()
-            .filter(|p| stack.env.fil.space_get_by_id(p.space_id).is_some())
-            .collect();
+        let mut live = Vec::with_capacity(pages.len());
+        for &p in pages {
+            if stack.env.fil.space_get_by_id(p.space_id).is_none() {
+                // buf_read_ibuf_merge_pages: the tablespace was deleted;
+                // remove the page's entries.
+                self.merge_or_delete_for_page(None, p, false).await?;
+            } else if sync && self.merges_allowed() && stack.pool.peek(p) {
+                // Resident already (1.0.6 skips it; the entries would
+                // wait for its next read): merge now. Only without
+                // latches, which the synchronous contraction holds.
+                if let Some(PageGuard::Write(g)) = stack
+                    .pool
+                    .get_owned(p, LatchMode::Exclusive, GetMode::IfInPool)
+                    .await?
+                {
+                    self.merge_or_delete_for_page(Some(g), p, true).await?;
+                }
+            } else {
+                live.push(p);
+            }
+        }
         let Some((last, rest)) = live.split_last() else {
             return Ok(());
         };
@@ -825,6 +901,22 @@ impl IbufHooks for Ibuf {
         self: Arc<Self>,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
         Box::pin(async move { Ibuf::free_excess_pages(&self).await })
+    }
+
+    fn page_created(
+        self: Arc<Self>,
+        page: PageId,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        Box::pin(async move {
+            if self.force_recovery()
+                >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
+                || trx_sys_hdr_page(page.space_id, page.page_no)
+                || ibuf_page_never_buffered(page.space_id, page.page_no)
+            {
+                return Ok(());
+            }
+            self.merge_or_delete_for_page(None, page, true).await
+        })
     }
 }
 
