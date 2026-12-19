@@ -18,7 +18,7 @@ results are reported).
 |---|---|---|
 | `ModelEngine` | An obviously-correct in-memory model: a `BTreeMap` per clustered index, an ordered set per secondary index, unique checks, an undo log for rollback and savepoints. Lives in the harness, never in the engine. | always |
 | `COracleEngine` | The original Embedded InnoDB 1.0.6 C library (`oracle/`), called through the `innodb-oracle` wrapper with the same `ib_*` sequences a C client uses. | feature `c-oracle` (needs the git submodule and a C compiler) |
-| `InnodbEngine` | This crate's public API, `innodb::api`. | always; returns `DB_UNSUPPORTED` until the storage layers land |
+| `InnodbEngine` | This crate's public API, `innodb::api`, on a real engine in a temporary directory (`InnodbShared` for the concurrent ports). | always |
 
 The two oracles check each other: **model vs C** validates the model against
 the real library, and **model vs `innodb::api`** then checks our engine without
@@ -64,8 +64,11 @@ cargo test -p harness --features c-oracle --test c_oracle
 # More cases, or a different maximum shrink effort:
 PROPTEST_CASES=5000 cargo test -p harness --features c-oracle --test c_oracle
 
-# Our engine against the model (expected to fail until the vertical slice):
-cargo test -p harness --test differential -- --ignored
+# Our engine against the model, and the scenarios on our engine:
+cargo test -p harness --test differential
+
+# Our engine against the original C library, directly:
+cargo test -p harness --features c-oracle --test c_oracle innodb_vs_c_oracle
 ```
 
 The self-tests run the harness against deliberately broken models

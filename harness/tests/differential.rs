@@ -1,7 +1,7 @@
 //! Differential tests that need no C library: the model against itself,
 //! against deliberately buggy models (to prove the harness catches
-//! divergence and shrinks it), the ported scenarios, and the (ignored)
-//! comparison of `innodb::api` with the model.
+//! divergence and shrinks it), the ported scenarios, and the comparison
+//! of `innodb::api` with the model.
 
 use harness::{
     Bug, DbErr, Engine, InnodbEngine, ModelEngine, opgen, run_case,
@@ -147,28 +147,11 @@ fn model_unique_secondary_allows_nulls() {
     m.check_invariants().unwrap();
 }
 
-/// Tracks the current state of `innodb::api`: it cannot start yet. When
-/// this fails, the vertical slice has landed: un-ignore the two tests
-/// below and delete this one.
-#[test]
-fn innodb_engine_reports_unsupported_until_vertical_slice() {
-    let mut e = InnodbEngine::new();
-    assert_eq!(e.startup_error(), Some(DbErr::Unsupported));
-    let mut s =
-        harness::TableSchema::new("test/t", innodb::api::TblFmt::Compact, 0)
-            .unwrap();
-    s.add_u32_col("c").unwrap();
-    assert_eq!(e.create_table(&s), Err(DbErr::Unsupported));
-}
-
 proptest! {
     #![proptest_config(Config { failure_persistence: None, cases: 64, ..Config::default() })]
 
     /// Our engine against the model.
     #[test]
-    #[ignore = "expected to fail: innodb::api::Engine::startup returns DB_UNSUPPORTED until the \
-                L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) lands; \
-                see docs/compat/CONFORMANCE.md section 6"]
     fn innodb_vs_model(case in opgen::case(MAX_OPS)) {
         let (mut a, mut b) = (ModelEngine::new(), InnodbEngine::new());
         if let Err(d) = run_case(&case, &mut a, &mut b) {
@@ -178,8 +161,6 @@ proptest! {
 }
 
 #[test]
-#[ignore = "expected to fail: innodb::api::Engine::startup returns DB_UNSUPPORTED until the \
-            L1-L8 vertical slice lands; see docs/compat/CONFORMANCE.md section 6"]
 fn scenarios_on_innodb() {
     scenarios::all(&mut InnodbEngine::new());
 }

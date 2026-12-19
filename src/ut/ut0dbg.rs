@@ -4,15 +4,17 @@
 /// including release builds. Use this for conditions that, if false, would lead to data corruption
 /// or other serious issues.
 pub(crate) use core::assert as ut_a;
+#[cfg(test)]
 use std::sync::Once;
 
-#[cfg(not(miri))]
+#[cfg(all(test, not(miri)))]
 use ctor::ctor;
 /// Alias for the standard `debug_assert` macro, used for assertions that should only be checked in debug builds.
 ///
 /// This is used for assertions that are important for debugging but might impact performance
 /// in release builds. These assertions are only checked in debug builds and are no-ops in release builds.
 pub(crate) use debug_assert as ut_ad;
+#[cfg(test)]
 use tracing_subscriber::EnvFilter;
 
 /// Macro for triggering a panic with a custom error message.
@@ -94,6 +96,7 @@ macro_rules! const_assert {
 /// This uses the `Once` type from the standard library to ensure that the tracing
 /// initialization code is executed exactly once, even if `init_tracing` is called
 /// multiple times from different parts of the code.
+#[cfg(test)]
 static INIT: Once = Once::new();
 
 /// Initializes the tracing system for logging and diagnostics.
@@ -101,6 +104,11 @@ static INIT: Once = Once::new();
 /// This function sets up the tracing subscriber with a test writer and TRACE level logging.
 /// It uses the `Once` guard to ensure that initialization happens only once, regardless
 /// of how many times this function is called.
+///
+/// Only in this crate's unit tests: a library must not install a global
+/// subscriber (the C ABI bridges `tracing` to the `ib_logger_set`
+/// callback, and applications choose their own).
+#[cfg(test)]
 #[cfg_attr(not(miri), ctor)]
 fn init_tracing() {
     INIT.call_once(|| {

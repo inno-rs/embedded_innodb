@@ -4,12 +4,10 @@
  * capi_c_smoke() returns 0 when every check passes, otherwise the line
  * number of the first failed check. It covers the calls that work today
  * (version, error strings, configuration of every type, logger, table and
- * index schemas, tuples) and pins the calls that need storage to their
- * current result.
- *
- * TEMPORARY: the checks marked "TEMPORARY" expect DB_UNSUPPORTED (or a NULL
- * handle) because the storage layers are not ported yet. Change them when
- * ib_startup() starts working.
+ * index schemas, tuples), starts the engine in `dir` and checks
+ * transactions and DDL on it. The tuple checks use a test-hook cursor on a
+ * schema-only table, which has no storage: its row operations are
+ * DB_UNSUPPORTED.
  */
 
 #include <stdarg.h>
@@ -24,7 +22,7 @@ functions before tables can be opened. */
 ib_err_t innodb_capi_test_cursor_from_schema(
 	ib_tbl_sch_t ib_tbl_sch, ib_id_t table_id, ib_crsr_t* ib_crsr);
 
-int capi_c_smoke(void);
+int capi_c_smoke(const char* dir);
 
 #define CHECK(expr) do { if (!(expr)) { return(__LINE__); } } while (0)
 #define CHECK_ERR(expr, err) CHECK((expr) == (err))
@@ -260,7 +258,7 @@ check_schema_and_tuples(void)
 	ib_cursor_stmt_begin(crsr);
 	/* No transaction attached (1.0.6 asserts). */
 	CHECK_ERR(ib_cursor_insert_row(crsr, row), DB_ERROR);
-	/* TEMPORARY: row operations need storage. */
+	/* A test-hook cursor has no storage behind it. */
 	CHECK_ERR(ib_cursor_first(crsr), DB_UNSUPPORTED);
 
 	/* NULL handles. */
@@ -282,7 +280,7 @@ check_schema_and_tuples(void)
 }
 
 int
-capi_c_smoke(void)
+capi_c_smoke(const char* dir)
 {
 	int		line;
 	ib_trx_t	trx;
@@ -305,11 +303,21 @@ capi_c_smoke(void)
 	CHECK(n_logged > 0);
 	CHECK(strstr(last_log, "NoSuchFormat") != NULL);
 
-	/* TEMPORARY: startup is not implemented yet. */
-	CHECK_ERR(ib_startup("Barracuda"), DB_UNSUPPORTED);
-	/* TEMPORARY: no engine, so no transactions. */
+	/* The data and log files go to the test's directory. */
+	CHECK_ERR(ib_cfg_set_text("data_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("log_group_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("flush_method", "fsync"), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_int("log_file_size", 4 * 1024 * 1024),
+		  DB_SUCCESS);
+	CHECK_ERR(ib_startup("Barracuda"), DB_SUCCESS);
+	CHECK_ERR(ib_startup("Barracuda"), DB_ERROR);
 	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
-	CHECK(trx == NULL);
+	CHECK(trx != NULL);
+	CHECK(ib_trx_state(trx) == IB_TRX_ACTIVE);
+	CHECK_ERR(ib_schema_unlock(trx), DB_SCHEMA_NOT_LOCKED);
+	CHECK_ERR(ib_schema_lock_exclusive(trx), DB_SUCCESS);
+	CHECK(ib_schema_lock_is_exclusive(trx) == IB_TRUE);
+	CHECK_ERR(ib_trx_commit(trx), DB_SUCCESS);
 	CHECK(ib_trx_state(NULL) == IB_TRX_NOT_STARTED);
 	CHECK_ERR(ib_trx_commit(NULL), DB_INVALID_INPUT);
 
@@ -317,9 +325,13 @@ capi_c_smoke(void)
 	CHECK(ib_database_create("a/b") == IB_FALSE);
 	CHECK_ERR(ib_status_get_i64("no_such_status", &val), DB_NOT_FOUND);
 	CHECK_ERR(ib_table_truncate("bad", (ib_id_t*) &val), DB_DATA_MISMATCH);
-	/* TEMPORARY: these need storage. */
-	CHECK(ib_database_create("test") == IB_FALSE);
-	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_UNSUPPORTED);
+	CHECK_ERR(ib_status_get_i64("page_size", &val), DB_SUCCESS);
+	CHECK(val == 16384);
+	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_SUCCESS);
+	CHECK(ib_database_create("test") == IB_TRUE);
+	CHECK_ERR(ib_table_get_id("test/none", (ib_id_t*) &val),
+		  DB_TABLE_NOT_FOUND);
+	/* No SQL parser, by decision. */
 	CHECK_ERR(ib_exec_sql("PROCEDURE P() IS BEGIN NULL; END;", 0),
 		  DB_UNSUPPORTED);
 	CHECK_ERR(ib_exec_ddl_sql("x", 1, 42), DB_UNSUPPORTED);
@@ -328,7 +340,9 @@ capi_c_smoke(void)
 		return(line);
 	}
 
+	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
 	/* No engine started: shutdown is DB_SUCCESS, as in 1.0.6. */
+	CHECK_ERR(ib_init(), DB_SUCCESS);
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
 	/* Configuration is gone after shutdown. */
 	CHECK_ERR(ib_cfg_set_int("buffer_pool_size", 16 * 1024 * 1024),

@@ -11,12 +11,18 @@
 //! a pessimistic one under `BTR_MODIFY_TREE`. A clustered index record
 //! too big for a page gets its longest columns stored externally.
 //!
-//! Foreign keys: the 1.0.6 embedded API has no way to create them, and
-//! the dictionary does not expose the constraint objects to the row
-//! layer; a table with foreign keys is rejected with
-//! [`DbErr::Unsupported`].
+//! Foreign keys (`row_ins_check_foreign_constraint`): before an entry of
+//! the foreign index of a constraint is inserted, the referenced index
+//! must hold a matching row ([`DbErr::NoReferencedRow`] otherwise); when
+//! an update or delete removes a referenced value (see `row0updn`), the
+//! child rows block it ([`DbErr::RowIsReferenced`]) or get the `ON
+//! DELETE` / `ON UPDATE` action (`CASCADE`, `SET NULL`) through a
+//! cascaded update node, to a depth of 15. The checks set shared locks on
+//! the records found (or the gap where a referenced row is missing) and
+//! wait for locks themselves; they take the constraints from the
+//! dictionary of the environment ([`RowEnv::dict`]).
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use crate::{
     btr::{
@@ -37,9 +43,19 @@ use crate::{
             BTR_SEARCH_LEAF,
         },
     },
-    data::data0types::{BigRec, DATA_ROW_ID, DATA_TRX_ID, DTuple},
+    data::data0types::{
+        BigRec, DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DTuple,
+    },
+    dict::{
+        dict0mem::{
+            DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_DELETE_SET_NULL,
+            DICT_FOREIGN_ON_UPDATE_CASCADE, DICT_FOREIGN_ON_UPDATE_SET_NULL,
+            DictForeign, DictName, DictTable, TableShared,
+        },
+        dict0rec::DATA_CLIENT_BINARY_CHARSET_COLL,
+    },
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
-    lock::lock0types::{LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode},
+    lock::lock0types::{LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode},
     page::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
         page0page::{
@@ -47,19 +63,26 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::{cmp_dtuple_rec, cmp_dtuple_rec_with_match},
+        rem0cmp::{
+            cmp_dtuple_rec, cmp_dtuple_rec_with_match, dtype_get_charset_coll,
+        },
         rem0rec::rec_get_offsets,
     },
     row::{
-        row0env::RowEnv,
+        row0env::{RowDict, RowEnv},
         row0lock::set_rec_lock,
-        row0row::{row_build_index_entry, row_set_sys_col},
+        row0row::{
+            dtype_get_at_most_n_mbchars, row_build_index_entry,
+            row_build_row_ref, row_rec_to_index_entry, row_set_sys_col,
+        },
         row0trx::{RowTrx, lock_status, trx_handle},
-        row0types::{RecCopy, RowIndex, RowTable},
+        row0types::{RecCopy, RowIndex, RowTable, col_dtype, null_field},
         row0upd::{
+            Upd, UpdField, dfield_datas_are_binary_equal,
             row_upd_build_difference_binary,
             row_upd_build_sec_rec_difference_binary,
         },
+        row0updn::UpdNode,
     },
     trx::trx0trx::Trx,
 };
@@ -313,6 +336,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
+    cur.thr_trx_id = Some(rt.trx_id());
     btr_cur_search_to_nth_level(
         io,
         def,
@@ -323,6 +347,10 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         &mut cur,
     )
     .await?;
+    if cur.flag == crate::btr::btr0types::BtrCurFlag::InsertToIbuf {
+        // Buffered in the insert buffer: merged when the leaf is read.
+        return Ok(true);
+    }
     let n_unique = index.n_unique();
     if index.is_unique()
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
@@ -409,13 +437,19 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     Ok(true)
 }
 
-/// `row_ins_index_entry`: optimistic, then pessimistic.
+/// `row_ins_index_entry`: the foreign key constraints of the index (with
+/// `fk`), then an optimistic and a pessimistic insert.
 pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &mut DTuple,
+    fk: Option<&FkCtx<'_>>,
 ) -> Result<(), DbErr> {
+    if let Some(ctx) = fk {
+        row_ins_check_foreign_constraints(io, ctx, rt.table, index, entry)
+            .await?;
+    }
     if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF).await? {
         return Ok(());
     }
@@ -439,6 +473,10 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     let r = async {
         trx.start_if_not_started().await?;
         row_set_sys_col(&table, &mut node.row, DATA_TRX_ID, trx.id());
+        // row_ins_alloc_sys_fields: DB_ROLL_PTR has its 7 bytes from the
+        // start (the undo log fills them in), so the size the B-tree
+        // checks before the insert is the size of the record it inserts.
+        row_set_sys_col(&table, &mut node.row, DATA_ROLL_PTR, 0);
         if node.state == InsState::SetIxLock {
             if node.trx_id != trx.id() {
                 let st = env.sys.lock_sys().lock_table(
@@ -464,7 +502,9 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
             let index = &table.indexes[node.index_pos];
             let mut entry = row_build_index_entry(&node.row, None, index)
                 .ok_or(DbErr::Corruption)?;
-            row_ins_index_entry(io, &mut rt, index, &mut entry).await?;
+            let ctx = FkCtx { env, trx, node: None };
+            row_ins_index_entry(io, &mut rt, index, &mut entry, Some(&ctx))
+                .await?;
             node.index_pos += 1;
         }
         node.state = InsState::AllocRowId;
@@ -484,10 +524,6 @@ pub async fn row_insert_for_client(
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> Result<(), DbErr> {
-    if node.table.has_foreign_keys() {
-        // INTERIM(dict-fk): row_ins_check_foreign_constraints.
-        return Err(DbErr::Unsupported);
-    }
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;
@@ -499,7 +535,7 @@ pub async fn row_insert_for_client(
         match r {
             Ok(()) => return Ok(()),
             Err(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::wait_lock(wait).await {
+                if let Err(e) = env.suspend(trx, wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
                 }
             }
@@ -508,4 +544,870 @@ pub async fn row_insert_for_client(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Foreign key constraints (`row_ins_check_foreign_constraint` and its
+// callers, `row_upd_check_references_constraints` of `row0upd.c`).
+
+/// `upd_node_t` as the foreign key code sees it: the update node that is
+/// running (`thr->run_node`) and, for a cascaded operation, the update
+/// node whose constraint check started it (`que_node_get_parent`).
+#[derive(Clone, Copy)]
+pub struct FkNode<'a> {
+    /// The update node.
+    pub node: &'a UpdNode,
+    /// The parent update node of a cascade node.
+    pub parent: Option<&'a FkNode<'a>>,
+}
+
+/// What a row operation needs for foreign key checks: the environment
+/// (with the dictionary), the transaction and, for an update or delete,
+/// the update node (`None`: an insert node).
+#[derive(Clone, Copy)]
+pub struct FkCtx<'a> {
+    /// The row environment.
+    pub env: &'a RowEnv,
+    /// The transaction.
+    pub trx: &'a Arc<Trx>,
+    /// The update node running, if the operation is an update.
+    pub node: Option<FkNode<'a>>,
+}
+
+/// `row_ins_cascade_n_ancestors` + 1 for a node whose parent is `node`:
+/// the number of update nodes from `node` up.
+fn fk_n_ancestors(node: Option<&FkNode<'_>>) -> usize {
+    std::iter::successors(node, |n| n.parent).count()
+}
+
+/// `row_ins_cascade_ancestor_updates_table` for a cascade node whose
+/// parent is `node`: an update node from `node` up updates (not deletes
+/// from) table `table_id`.
+fn fk_ancestor_updates_table(
+    node: Option<&FkNode<'_>>,
+    table_id: u64,
+) -> bool {
+    std::iter::successors(node, |n| n.parent)
+        .any(|n| n.node.table.id() == table_id && !n.node.is_delete)
+}
+
+/// Keeps `n_foreign_key_checks_running` of a table raised while a check
+/// on it runs (it stops the table from being dropped).
+struct FkCheckRunning(Arc<TableShared>);
+
+impl FkCheckRunning {
+    fn new(t: &DictTable) -> Self {
+        t.shared.inc_foreign_key_checks();
+        FkCheckRunning(t.shared.clone())
+    }
+}
+
+impl Drop for FkCheckRunning {
+    fn drop(&mut self) {
+        self.0.dec_foreign_key_checks();
+    }
+}
+
+/// `dict_freeze_data_dictionary` if the transaction holds no dictionary
+/// latch (`trx->dict_operation_lock_mode == 0`); `true` if it was frozen
+/// here (to be undone with [`fk_unfreeze`]).
+async fn fk_freeze(dict: &RowDict, trx: &Trx) -> bool {
+    if trx.dict_operation_lock_mode().is_some() {
+        return false;
+    }
+    let l = dict.sys.freeze_data_dictionary().await;
+    trx.set_dict_latch(Some(l));
+    true
+}
+
+/// `dict_unfreeze_data_dictionary` after [`fk_freeze`].
+fn fk_unfreeze(trx: &Trx, frozen: bool) {
+    if frozen {
+        trx.set_dict_latch(None);
+    }
+}
+
+/// The dictionary and the current dictionary object of `table`, if the
+/// table may take part in foreign key constraints. A table with
+/// constraints in an environment without a dictionary is an error.
+fn fk_dict<'e>(
+    env: &'e RowEnv,
+    table: &RowTable,
+) -> Result<Option<(&'e RowDict, Arc<DictTable>)>, DbErr> {
+    match &env.dict {
+        Some(d) => {
+            let t = d
+                .sys
+                .table_get_on_id_in_cache(table.id())
+                .unwrap_or_else(|| table.dict.clone());
+            if t.foreign_list.is_empty() && t.referenced_list.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((d, t)))
+            }
+        }
+        None if table.has_foreign_keys() => {
+            tracing::error!(
+                table = %table.dict.name,
+                "a table with foreign keys needs the dictionary (RowEnv::dict)"
+            );
+            Err(DbErr::Error)
+        }
+        None => Ok(None),
+    }
+}
+
+/// The cached table called `name` and its row descriptors; `None` if it
+/// does not exist or its tablespace is missing.
+async fn fk_table(
+    env: &RowEnv,
+    dict: &RowDict,
+    name: &DictName,
+) -> Option<(Arc<DictTable>, Arc<RowTable>)> {
+    let t = dict.table_get(name.as_bytes()).await?;
+    if t.ibd_file_missing {
+        return None;
+    }
+    let rt = env.row_table(&t);
+    Some((t, rt))
+}
+
+/// `row_ins_check_foreign_constraints`: the constraints of `table`
+/// whose foreign index is `index` must find a referenced row for `entry`
+/// (an entry of `index`). Shared locks on the referenced records (or the
+/// gap where one is missing) keep the result valid.
+pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ctx: &FkCtx<'_>,
+    table: &RowTable,
+    index: &RowIndex,
+    entry: &mut DTuple,
+) -> Result<(), DbErr> {
+    let Some((dict, t)) = fk_dict(ctx.env, table)? else { return Ok(()) };
+    if t.foreign_list.is_empty() {
+        return Ok(());
+    }
+    let (foreigns, _) = dict.sys.table_foreigns(&t);
+    for f in foreigns {
+        if f.foreign_index.as_ref() != Some(&index.dict.name) {
+            continue;
+        }
+        let mut f = f;
+        if f.referenced_index.is_none() {
+            // dict_table_get(referenced_table_name): loading the table
+            // links the constraint.
+            dict.table_get(f.referenced_table_name.as_bytes()).await;
+            if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
+                f = g;
+            }
+        }
+        let frozen = fk_freeze(dict, ctx.trx).await;
+        let running = dict
+            .sys
+            .table_check_if_in_cache(f.referenced_table_name.as_bytes())
+            .map(|rt| FkCheckRunning::new(&rt));
+        let r =
+            check_foreign_constraint_boxed(io, ctx, true, &f, table, entry)
+                .await;
+        drop(running);
+        fk_unfreeze(ctx.trx, frozen);
+        r?;
+    }
+    Ok(())
+}
+
+/// `row_upd_index_is_referenced`: `index` of `table` is the referenced
+/// index of a constraint.
+pub fn row_upd_index_is_referenced(
+    env: &RowEnv,
+    table: &RowTable,
+    index: &RowIndex,
+) -> Result<bool, DbErr> {
+    let Some((dict, t)) = fk_dict(env, table)? else { return Ok(false) };
+    let (_, referenced) = dict.sys.table_foreigns(&t);
+    Ok(referenced
+        .iter()
+        .any(|f| f.referenced_index.as_ref() == Some(&index.dict.name)))
+}
+
+/// `row_upd_changes_first_fields_binary`: the update changes one of the
+/// first `n` fields of `entry` (an entry of `index`, without column
+/// prefixes in those fields).
+fn row_upd_changes_first_fields_binary(
+    table: &RowTable,
+    entry: &DTuple,
+    index: &RowIndex,
+    update: &Upd,
+    n: usize,
+) -> bool {
+    (0..n).any(|i| {
+        let col_pos = table.clust_pos(index.col_no(i));
+        update.fields.iter().any(|u| {
+            Some(u.field_no) == col_pos
+                && !dfield_datas_are_binary_equal(&entry.fields[i], &u.new_val)
+        })
+    })
+}
+
+/// `row_upd_check_references_constraints`: after the record `rec` of
+/// `index` (the referenced index of constraints) was delete-marked by
+/// the update node of `ctx`, the constraints whose referenced columns the
+/// operation removes or changes must find no child row, or act on the
+/// child rows (`ON DELETE` / `ON UPDATE`). The caller has committed the
+/// mini-transaction.
+pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ctx: &FkCtx<'_>,
+    table: &RowTable,
+    index: &RowIndex,
+    rec: &RecCopy,
+) -> Result<(), DbErr> {
+    let Some((dict, t)) = fk_dict(ctx.env, table)? else { return Ok(()) };
+    let node = ctx.node.ok_or(DbErr::Error)?.node;
+    let (mut entry, _) = row_rec_to_index_entry(rec, index);
+    let frozen = fk_freeze(dict, ctx.trx).await;
+    let r = async {
+        let (_, referenced) = dict.sys.table_foreigns(&t);
+        for f in referenced {
+            if f.referenced_index.as_ref() != Some(&index.dict.name)
+                || !(node.is_delete
+                    || row_upd_changes_first_fields_binary(
+                        table,
+                        &entry,
+                        index,
+                        &node.update,
+                        f.n_fields,
+                    ))
+            {
+                continue;
+            }
+            let mut f = f;
+            if f.foreign_index.is_none() {
+                dict.table_get(f.foreign_table_name.as_bytes()).await;
+                if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
+                    f = g;
+                }
+            }
+            let running = dict
+                .sys
+                .table_check_if_in_cache(f.foreign_table_name.as_bytes())
+                .map(|ft| FkCheckRunning::new(&ft));
+            let r = check_foreign_constraint_boxed(
+                io, ctx, false, &f, table, &mut entry,
+            )
+            .await;
+            drop(running);
+            r?;
+        }
+        Ok(())
+    }
+    .await;
+    fk_unfreeze(ctx.trx, frozen);
+    r
+}
+
+/// Takes a table lock for a foreign key check; a wait is left in `wait`.
+fn fk_lock_table(
+    ctx: &FkCtx<'_>,
+    table_id: u64,
+    mode: LockMode,
+    wait: &mut Option<crate::lock::lock0lock::LockWait>,
+) -> Result<(), DbErr> {
+    let st = ctx.env.sys.lock_sys().lock_table(
+        0,
+        &trx_handle(ctx.trx),
+        table_id,
+        mode,
+    )?;
+    lock_status(st, wait)
+}
+
+/// `row_ins_check_foreign_constraint`: with `check_ref`, a row matching
+/// the first `n_fields` fields of `entry` (an entry of the foreign index,
+/// of `table`) must exist in the referenced index; otherwise (`entry` is
+/// an entry of the referenced index of `table` being removed or
+/// changed) no child row may match, or the `ON DELETE` / `ON UPDATE`
+/// action of the constraint is applied to each one. Sets shared locks
+/// that keep the result valid, waiting (and retrying) for them here.
+/// Returns `DB_NO_REFERENCED_ROW`, `DB_ROW_IS_REFERENCED` or the error of
+/// a cascaded operation (`DB_FOREIGN_DUPLICATE_KEY` for a duplicate key
+/// there).
+pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ctx: &FkCtx<'_>,
+    check_ref: bool,
+    foreign: &DictForeign,
+    table: &RowTable,
+    entry: &mut DTuple,
+) -> Result<(), DbErr> {
+    let env = ctx.env;
+    let dict = env.dict.as_ref().ok_or(DbErr::Error)?;
+    loop {
+        if !ctx.trx.check_foreigns() {
+            return Ok(());
+        }
+        // A NULL in the key: no check (as Oracle does).
+        if entry.fields[..foreign.n_fields]
+            .iter()
+            .any(|f| f.len == UNIV_SQL_NULL)
+        {
+            return Ok(());
+        }
+        // The child row of an ON UPDATE CASCADE is updated before its
+        // parent row: its own constraint is not checked.
+        if let Some(n) = &ctx.node
+            && !n.node.is_delete
+            && n.node.foreign.as_ref() == Some(&foreign.id)
+        {
+            return Ok(());
+        }
+        let (name, index_name) = if check_ref {
+            (&foreign.referenced_table_name, &foreign.referenced_index)
+        } else {
+            (&foreign.foreign_table_name, &foreign.foreign_index)
+        };
+        let found = match fk_table(env, dict, name).await {
+            Some((_, rt)) => index_name
+                .as_ref()
+                .and_then(|n| {
+                    rt.indexes.iter().position(|i| i.dict.name == *n)
+                })
+                .map(|pos| (rt, pos)),
+            None => None,
+        };
+        let Some((check_table, pos)) = found else {
+            if check_ref {
+                tracing::warn!(
+                    constraint = %foreign.id.to_string_lossy(),
+                    "foreign key constraint fails: the parent table or \
+                     its .ibd file does not exist"
+                );
+                return Err(DbErr::NoReferencedRow);
+            }
+            return Ok(());
+        };
+        let check_index = &check_table.indexes[pos];
+        let mut wait = None;
+        let r = async {
+            if check_table.id() != table.id() {
+                fk_lock_table(ctx, check_table.id(), LockMode::IS, &mut wait)?;
+            }
+            let saved = entry.n_fields_cmp;
+            entry.n_fields_cmp = foreign.n_fields;
+            let r = fk_scan_boxed(
+                io,
+                ctx,
+                check_ref,
+                foreign,
+                &check_table,
+                check_index,
+                entry,
+                &mut wait,
+            )
+            .await;
+            io.commit().await?;
+            entry.n_fields_cmp = saved;
+            r
+        }
+        .await;
+        match r {
+            Err(DbErr::LockWait) => env.suspend(ctx.trx, wait).await?,
+            r => return r,
+        }
+    }
+}
+
+/// The scan of [`row_ins_check_foreign_constraint`] over `check_index`.
+#[allow(clippy::too_many_arguments)]
+async fn fk_scan<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ctx: &FkCtx<'_>,
+    check_ref: bool,
+    foreign: &DictForeign,
+    check_table: &Arc<RowTable>,
+    check_index: &RowIndex,
+    entry: &DTuple,
+    wait: &mut Option<crate::lock::lock0lock::LockWait>,
+) -> Result<(), DbErr> {
+    let env = ctx.env;
+    let mut rt =
+        RowTrx::new(ctx.trx, &env.sys, env.sys.lock_sys(), check_table);
+    let mut pcur = BtrPcur::new(&check_index.def);
+    pcur.open(io, &check_index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF)
+        .await?;
+    let r = async {
+        loop {
+            let (page, rec) = (pcur.page(), pcur.rec());
+            if !page_rec_is_infimum(rec) {
+                // What the record is: the supremum, a record after the
+                // key (`cmp < 0`), a delete-marked match or a match.
+                let r = if page_rec_is_supremum(rec) {
+                    None
+                } else {
+                    let r = rec_at(io, check_index, page, rec).await?;
+                    let cmp = cmp_dtuple_rec(
+                        check_index.def.cmp,
+                        entry,
+                        &r.buf,
+                        r.origin,
+                        &r.offsets,
+                    );
+                    Some((cmp, r))
+                };
+                let gap_mode = match &r {
+                    None => LOCK_ORDINARY,
+                    Some((c, _)) if *c < 0 => LOCK_GAP,
+                    Some((_, r)) if r.is_deleted() => LOCK_ORDINARY,
+                    // A matching record: lock only the record, so that
+                    // inserts into the gaps stay possible.
+                    Some(_) => LOCK_REC_NOT_GAP,
+                };
+                set_rec_lock(
+                    io,
+                    &mut rt,
+                    check_index,
+                    page,
+                    rec,
+                    LockMode::S,
+                    gap_mode,
+                )
+                .await?;
+                match r {
+                    Some((cmp, _)) if cmp < 0 => {
+                        if check_ref {
+                            tracing::warn!(
+                                constraint = %foreign.id.to_string_lossy(),
+                                "foreign key constraint fails: no parent row"
+                            );
+                            return Err(DbErr::NoReferencedRow);
+                        }
+                        return Ok(());
+                    }
+                    Some((_, r)) if !r.is_deleted() => {
+                        if check_ref {
+                            return Ok(());
+                        }
+                        if foreign.type_ == 0 {
+                            tracing::warn!(
+                                constraint = %foreign.id.to_string_lossy(),
+                                "foreign key constraint fails: trying to \
+                                 delete or update a referenced row"
+                            );
+                            return Err(DbErr::RowIsReferenced);
+                        }
+                        let r = on_constraint_boxed(
+                            io,
+                            ctx,
+                            foreign,
+                            &mut pcur,
+                            check_table,
+                            check_index,
+                            &mut rt,
+                            &r,
+                        )
+                        .await;
+                        match r {
+                            Ok(()) => {}
+                            Err(DbErr::DuplicateKey) => {
+                                return Err(DbErr::ForeignDuplicateKey);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !pcur.move_to_next(io).await? {
+                if check_ref {
+                    tracing::warn!(
+                        constraint = %foreign.id.to_string_lossy(),
+                        "foreign key constraint fails: no parent row"
+                    );
+                    return Err(DbErr::NoReferencedRow);
+                }
+                return Ok(());
+            }
+        }
+    }
+    .await;
+    if let Some(w) = rt.wait.take() {
+        *wait = Some(w);
+    }
+    r
+}
+
+/// A boxed future, `'a` and `Send`.
+pub(crate) type BoxFut<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// The futures of a cascade nest: an update node checks a constraint,
+// whose action runs a cascaded update node, and so on, 15 deep. Their
+// frames would need several MiB of stack, more than a Tokio worker
+// thread has. These functions box the futures on the recursion path when
+// they are created (inside a plain function, so the future is never a
+// temporary of the caller's poll frame).
+
+#[allow(clippy::too_many_arguments)]
+fn check_foreign_constraint_boxed<'a, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    check_ref: bool,
+    foreign: &'a DictForeign,
+    table: &'a RowTable,
+    entry: &'a mut DTuple,
+) -> BoxFut<'a, Result<(), DbErr>> {
+    Box::pin(row_ins_check_foreign_constraint(
+        io, ctx, check_ref, foreign, table, entry,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fk_scan_boxed<'a, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    check_ref: bool,
+    foreign: &'a DictForeign,
+    check_table: &'a Arc<RowTable>,
+    check_index: &'a RowIndex,
+    entry: &'a DTuple,
+    wait: &'a mut Option<crate::lock::lock0lock::LockWait>,
+) -> BoxFut<'a, Result<(), DbErr>> {
+    Box::pin(fk_scan(
+        io,
+        ctx,
+        check_ref,
+        foreign,
+        check_table,
+        check_index,
+        entry,
+        wait,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_constraint_boxed<'a, 'r, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    foreign: &'a DictForeign,
+    pcur: &'a mut BtrPcur,
+    child: &'a Arc<RowTable>,
+    index: &'a RowIndex,
+    rt: &'a mut RowTrx<'r>,
+    rec: &'a RecCopy,
+) -> BoxFut<'a, Result<(), DbErr>>
+where
+    'r: 'a,
+{
+    Box::pin(row_ins_foreign_check_on_constraint(
+        io, ctx, foreign, pcur, child, index, rt, rec,
+    ))
+}
+
+/// `row_ins_cascade_calc_update_vec`: the update of the child row of
+/// `foreign` (in its clustered index positions) that gives its foreign
+/// key columns the new values the update of `node` (on the parent
+/// table) gives the referenced columns. `None` (`ULINT_UNDEFINED`) if a
+/// value does not fit the child column or is NULL for a NOT NULL one.
+fn row_ins_cascade_calc_update_vec(
+    node: &UpdNode,
+    foreign: &DictForeign,
+    child: &RowTable,
+    index: &RowIndex,
+) -> Result<Option<Upd>, DbErr> {
+    let parent = &node.table;
+    let parent_index = foreign
+        .referenced_index
+        .as_ref()
+        .and_then(|n| parent.indexes.iter().find(|i| i.dict.name == *n))
+        .ok_or(DbErr::Error)?;
+    let mut update = Upd::default();
+    for i in 0..foreign.n_fields {
+        let parent_field_no = parent.clust_pos(parent_index.col_no(i));
+        for pu in &node.update.fields {
+            if Some(pu.field_no) != parent_field_no {
+                continue;
+            }
+            let col = index.dict.fields[i].col();
+            let field_no =
+                child.clust_pos(col.ind).ok_or(DbErr::Corruption)?;
+            let mut new_val = pu.new_val.clone();
+            // The external storage flag is cleared.
+            new_val.ext = false;
+            let len = new_val.len;
+            if len == UNIV_SQL_NULL {
+                if col.is_not_null() {
+                    return Ok(None);
+                }
+            } else {
+                if dtype_get_at_most_n_mbchars(
+                    col.prtype,
+                    col.mbminlen,
+                    col.mbmaxlen,
+                    col.len as usize,
+                    len,
+                    &new_val.data[..len],
+                ) < len
+                {
+                    return Ok(None);
+                }
+                // A shorter value for a fixed-length child column is
+                // padded with spaces.
+                let min_size = col.min_size();
+                if min_size > len {
+                    match col.mbminlen {
+                        1 => {
+                            if dtype_get_charset_coll(col.prtype)
+                                == DATA_CLIENT_BINARY_CHARSET_COLL
+                            {
+                                return Ok(None);
+                            }
+                            new_val.data.truncate(len);
+                            new_val.data.resize(min_size, 0x20);
+                        }
+                        2 => {
+                            new_val.data.truncate(len);
+                            while new_val.data.len() < min_size {
+                                new_val.data.extend_from_slice(&[0, 0x20]);
+                            }
+                        }
+                        _ => {
+                            // 1.0.6: ut_error. The embedded build has
+                            // mbminlen == 0 for every column (no charset
+                            // information), so this aborts the server
+                            // there; the port reports DB_ERROR instead.
+                            tracing::error!(
+                                constraint = %foreign.id.to_string_lossy(),
+                                "cascaded update needs padding of a column \
+                                 without a character set width"
+                            );
+                            return Err(DbErr::Error);
+                        }
+                    }
+                    new_val.len = min_size;
+                }
+            }
+            update.fields.push(UpdField { field_no, new_val, orig_len: 0 });
+        }
+    }
+    Ok(Some(update))
+}
+
+/// `row_ins_foreign_check_on_constraint`: the child record `rec` under
+/// `pcur` (of `index`, the foreign index of `foreign` in `child`)
+/// matches the parent row that the update node of `ctx` deletes or
+/// updates: run the `ON DELETE` / `ON UPDATE` action of the constraint
+/// as a cascaded update node (`CASCADE` or `SET NULL`), or fail with
+/// `DB_ROW_IS_REFERENCED`. The cursor is restored on return.
+#[allow(clippy::too_many_arguments)]
+async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ctx: &FkCtx<'_>,
+    foreign: &DictForeign,
+    pcur: &mut BtrPcur,
+    child: &Arc<RowTable>,
+    index: &RowIndex,
+    rt: &mut RowTrx<'_>,
+    rec: &RecCopy,
+) -> Result<(), DbErr> {
+    let fk = ctx.node.ok_or(DbErr::Error)?;
+    let node = fk.node;
+    let t = foreign.type_;
+    if node.is_delete
+        && t & (DICT_FOREIGN_ON_DELETE_CASCADE
+            | DICT_FOREIGN_ON_DELETE_SET_NULL)
+            == 0
+    {
+        tracing::warn!(
+            constraint = %foreign.id.to_string_lossy(),
+            "foreign key constraint fails: trying to delete a referenced row"
+        );
+        return Err(DbErr::RowIsReferenced);
+    }
+    if !node.is_delete
+        && t & (DICT_FOREIGN_ON_UPDATE_CASCADE
+            | DICT_FOREIGN_ON_UPDATE_SET_NULL)
+            == 0
+    {
+        tracing::warn!(
+            constraint = %foreign.id.to_string_lossy(),
+            "foreign key constraint fails: trying to update a referenced row"
+        );
+        return Err(DbErr::RowIsReferenced);
+    }
+    let cascade_is_delete =
+        node.is_delete && t & DICT_FOREIGN_ON_DELETE_CASCADE != 0;
+    let def = &index.def;
+    let r = async {
+        // No cyclic cascaded updates of a table (a delete may cycle):
+        // this could loop forever, and the indexes of a parent table in
+        // the chain may be half updated.
+        if !cascade_is_delete
+            && fk_ancestor_updates_table(Some(&fk), child.id())
+        {
+            tracing::warn!(
+                constraint = %foreign.id.to_string_lossy(),
+                "foreign key constraint fails: a cyclic cascaded update"
+            );
+            return Err(DbErr::RowIsReferenced);
+        }
+        if fk_n_ancestors(Some(&fk)) >= 15 {
+            tracing::warn!(
+                constraint = %foreign.id.to_string_lossy(),
+                "foreign key constraint fails: too deep a cascaded delete \
+                 or update"
+            );
+            return Err(DbErr::RowIsReferenced);
+        }
+        let clust = child.clust();
+        let mut cpcur = BtrPcur::new(&clust.def);
+        let (clust_page, clust_rec) = if index.is_clust() {
+            (pcur.page(), pcur.rec())
+        } else {
+            let r = row_build_row_ref(child, index, rec)?;
+            cpcur
+                .open_with_no_init(
+                    io,
+                    &clust.def,
+                    &r,
+                    PAGE_CUR_LE,
+                    BTR_SEARCH_LEAF,
+                )
+                .await?;
+            if !crate::page::page0page::page_rec_is_user_rec(cpcur.rec())
+                || cpcur.low_match() < clust.n_unique()
+            {
+                tracing::error!(
+                    index = %index.dict.name,
+                    "error in cascade of a foreign key op: no clustered \
+                     index record"
+                );
+                return Ok(None);
+            }
+            (cpcur.page(), cpcur.rec())
+        };
+        // An X lock on the child row (a record lock suffices: the search
+        // already S-locked the gap if the key was not unique).
+        let mut wait = None;
+        let r = fk_lock_table(ctx, child.id(), LockMode::IX, &mut wait);
+        if let Err(e) = r {
+            rt.wait = wait;
+            return Err(e);
+        }
+        set_rec_lock(
+            io,
+            rt,
+            clust,
+            clust_page,
+            clust_rec,
+            LockMode::X,
+            LOCK_REC_NOT_GAP,
+        )
+        .await?;
+        if rec_at(io, clust, clust_page, clust_rec).await?.is_deleted() {
+            // A circular reference of rows: this row is already being
+            // deleted by the cascade.
+            return Ok(None);
+        }
+        let mut cascade = UpdNode::new(child.clone());
+        cascade.is_delete = cascade_is_delete;
+        cascade.foreign = Some(foreign.id.clone());
+        let set_null = if node.is_delete {
+            t & DICT_FOREIGN_ON_DELETE_SET_NULL != 0
+        } else {
+            t & DICT_FOREIGN_ON_UPDATE_SET_NULL != 0
+        };
+        if set_null {
+            for i in 0..foreign.n_fields {
+                let col = index.dict.fields[i].col();
+                cascade.update.fields.push(UpdField {
+                    field_no: child
+                        .clust_pos(col.ind)
+                        .ok_or(DbErr::Corruption)?,
+                    new_val: null_field(col_dtype(col)),
+                    orig_len: 0,
+                });
+            }
+        }
+        if !node.is_delete && t & DICT_FOREIGN_ON_UPDATE_CASCADE != 0 {
+            let Some(u) =
+                row_ins_cascade_calc_update_vec(node, foreign, child, index)?
+            else {
+                tracing::warn!(
+                    constraint = %foreign.id.to_string_lossy(),
+                    "foreign key constraint fails: the cascaded value does \
+                     not fit the child column, or is NULL for a NOT NULL \
+                     column"
+                );
+                return Err(DbErr::RowIsReferenced);
+            };
+            if u.fields.is_empty() {
+                // The update does not change the referenced columns.
+                return Ok(None);
+            }
+            cascade.update = u;
+        }
+        pcur.store_position(io, def).await?;
+        if index.is_clust() {
+            cascade.pcur = pcur.clone();
+        } else {
+            cpcur.store_position(io, &clust.def).await?;
+            cascade.pcur = cpcur;
+        }
+        Ok(Some(cascade))
+    }
+    .await;
+    let cascade = match r {
+        Ok(Some(c)) => c,
+        r => {
+            // nonstandard_exit_func
+            let r = r.map(|_| ());
+            if pcur.is_stored() || pcur.store_position(io, def).await.is_ok() {
+                io.commit().await?;
+                pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;
+            }
+            return r;
+        }
+    };
+    io.commit().await?;
+    let r = row_update_cascade_client(io, ctx, fk, cascade).await;
+    // Let other threads at the dictionary latch for a while in a long
+    // cascade; n_foreign_key_checks_running keeps the tables alive.
+    if ctx.trx.dict_operation_lock_mode() == Some(false)
+        && let Some(d) = &ctx.env.dict
+    {
+        ctx.trx.set_dict_latch(None);
+        let l = d.sys.freeze_data_dictionary().await;
+        ctx.trx.set_dict_latch(Some(l));
+    }
+    pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;
+    r
+}
+
+/// `row_update_cascade_client`: runs the cascaded update node (a child
+/// of `parent`) to completion, waiting for locks here; errors go to the
+/// parent node.
+fn row_update_cascade_client<'a, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    parent: FkNode<'a>,
+    mut cascade: UpdNode,
+) -> BoxFut<'a, Result<(), DbErr>> {
+    Box::pin(async move {
+        loop {
+            let (r, wait) = crate::row::row0updn::row_upd_step_low(
+                io,
+                ctx.env,
+                ctx.trx,
+                &mut cascade,
+                Some(&parent),
+            )
+            .await;
+            match r {
+                Err(DbErr::LockWait) => {
+                    ctx.env.suspend(ctx.trx, wait).await?;
+                }
+                r => return r,
+            }
+        }
+    })
 }

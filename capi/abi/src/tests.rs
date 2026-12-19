@@ -326,8 +326,6 @@ fn config_lifecycle() {
         ib_logger_set(count_logger_ptr(), null_mut());
         assert_eq!(ib_startup(c"Zebra".as_ptr()), code(DbErr::Unsupported));
         assert!(LOGGED.load(Ordering::SeqCst) >= 1);
-        // TEMPORARY: startup is not implemented yet.
-        assert_eq!(ib_startup(null()), code(DbErr::Unsupported));
         assert!(ib_trx_begin(2).is_null());
         assert_eq!(ib_trx_begin(17), null_mut());
         assert_eq!(exec_sql(c"x".as_ptr(), 0), code(DbErr::Unsupported));
@@ -363,6 +361,24 @@ fn config_lifecycle() {
             code(DbErr::Unsupported)
         );
         assert!(crsr.is_null());
+
+        // Startup on files in a temporary directory.
+        let dir = tempfile::tempdir().unwrap();
+        let home =
+            std::ffi::CString::new(format!("{}/", dir.path().display()))
+                .unwrap();
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), home.as_ptr()), SUCCESS);
+        }
+        assert_eq!(
+            cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
+            SUCCESS
+        );
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(ib_startup(null()), code(DbErr::Error));
+        assert_eq!(ib_status_get_i64(c"page_size".as_ptr(), &mut i), SUCCESS);
+        assert_eq!(i, 16384);
+        assert!(dir.path().join("ibdata1").exists());
 
         ib_logger_set(None, null_mut());
         assert_eq!(ib_shutdown(7), code(DbErr::InvalidInput));
@@ -659,7 +675,7 @@ fn tuples() {
         assert_eq!(ib_cursor_insert_row(crsr, row), code(DbErr::Error));
         assert_eq!(ib_cursor_update_row(sec, srow, srow), code(DbErr::Error));
         assert_eq!(ib_cursor_reset(crsr), SUCCESS);
-        // TEMPORARY: row operations need storage.
+        // A test-hook cursor has no storage behind it.
         assert_eq!(ib_cursor_next(crsr), code(DbErr::Unsupported));
         let mut res: c_int = 0;
         assert_eq!(
@@ -727,5 +743,112 @@ fn null_handles() {
             ib_cursor_truncate(&mut c, null_mut()),
             code(DbErr::InvalidInput)
         );
+    }
+}
+
+/// `ib_cursor_reset` keeps the cursor's position, as 1.0.6's
+/// `row_prebuilt_reset` does: `ib_perf1` copies a table in batches, one
+/// transaction each, with a cursor that it resets and re-attaches between
+/// batches and never repositions.
+#[test]
+fn cursor_reset_keeps_position() {
+    const ROWS: u32 = 250;
+    const BATCH: u32 = 100;
+    let _serial = SERIAL.lock();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        assert_eq!(ib_init(), SUCCESS);
+        let dir = tempfile::tempdir().unwrap();
+        let home =
+            std::ffi::CString::new(format!("{}/", dir.path().display()))
+                .unwrap();
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), home.as_ptr()), SUCCESS);
+        }
+        assert_eq!(
+            cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
+            SUCCESS
+        );
+        assert_eq!(ib_startup(c"Barracuda".as_ptr()), SUCCESS);
+        assert_eq!(ib_database_create(c"test".as_ptr()), IB_TRUE);
+
+        // CREATE TABLE test/t (c1 INT UNSIGNED PRIMARY KEY).
+        let mut sch: ib_tbl_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_create(c"test/t".as_ptr(), &mut sch, 1, 0),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_table_schema_add_col(sch, c"c1".as_ptr(), 6, 2, 0, 4),
+            SUCCESS
+        );
+        let mut pk: ib_idx_sch_t = null_mut();
+        assert_eq!(
+            ib_table_schema_add_index(sch, c"PRIMARY".as_ptr(), &mut pk),
+            SUCCESS
+        );
+        assert_eq!(ib_index_schema_add_col(pk, c"c1".as_ptr(), 0), SUCCESS);
+        assert_eq!(ib_index_schema_set_clustered(pk), SUCCESS);
+        let trx = ib_trx_begin(2);
+        assert!(!trx.is_null());
+        assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+        let mut id: ib_id_t = 0;
+        assert_eq!(ib_table_create(trx, sch, &mut id), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        ib_table_schema_delete(sch);
+
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"test/t".as_ptr(), trx, &mut crsr),
+            SUCCESS
+        );
+        assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        for i in 0..ROWS {
+            assert_eq!(ib_tuple_write_u32(tpl, 0, i), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        }
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+
+        // Read it back in batches, as ib_perf1's copy_table does.
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"test/t".as_ptr(), null_mut(), &mut crsr),
+            SUCCESS
+        );
+        let tpl = ib_clust_read_tuple_create(crsr);
+        let mut seen = Vec::new();
+        let mut positioned = false;
+        let mut done = false;
+        while !done {
+            let trx = ib_trx_begin(2);
+            ib_cursor_attach_trx(crsr, trx);
+            assert_eq!(ib_cursor_lock(crsr, 0), SUCCESS);
+            if !positioned {
+                assert_eq!(ib_cursor_first(crsr), SUCCESS);
+                positioned = true;
+            }
+            for _ in 0..BATCH {
+                assert_eq!(ib_cursor_read_row(crsr, tpl), SUCCESS);
+                let mut v = 0u32;
+                assert_eq!(ib_tuple_read_u32(tpl, 0, &mut v), SUCCESS);
+                seen.push(v);
+                let err = ib_cursor_next(crsr);
+                if err == code(DbErr::EndOfIndex) {
+                    done = true;
+                    break;
+                }
+                assert_eq!(err, SUCCESS);
+            }
+            assert_eq!(ib_cursor_reset(crsr), SUCCESS);
+            assert_eq!(ib_trx_commit(trx), SUCCESS);
+        }
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(seen, (0..ROWS).collect::<Vec<_>>());
+        assert_eq!(ib_shutdown(0), SUCCESS);
     }
 }

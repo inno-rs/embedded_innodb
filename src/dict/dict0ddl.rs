@@ -320,7 +320,9 @@ where
             trx.rollback().await?;
             return Err(e);
         }
-        if let Err(e) = self.loader().load_foreigns(g, new).await {
+        if let Err(e) =
+            self.loader().load_foreigns(g, new, trx.check_foreigns()).await
+        {
             self.sys.table_rename_in_cache(table.id, old, false)?;
             trx.rollback().await?;
             return Err(e);

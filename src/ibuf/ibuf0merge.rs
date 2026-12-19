@@ -1,0 +1,663 @@
+//! Merging buffered entries into index pages (`ibuf_merge_or_delete_for_page`
+//! and friends, `ibuf/ibuf0ibuf.c`), the read hook that runs it when a
+//! page is read into the buffer pool, and the background merge.
+//!
+//! # The read hook
+//!
+//! 1.0.6 merges in `buf_page_io_complete`, in the I/O handler thread that
+//! holds the X latch of the page it just read: no other thread can see
+//! the page before its buffered entries are in it. The pools call
+//! [`IbufReadHook`] from the task that read the page, with the page still
+//! X-latched by that task, before any waiter gets the latch. The merge
+//! then carries the latch through its mini-transactions
+//! ([`Mtr::commit_keep`]), as 1.0.6 re-latches the block recursively in
+//! each one.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use crate::{
+    btr::{
+        btr0blob::RbCtx,
+        btr0btr::{btr_page_reorganize, btr_root_block_get, frame, frame_mut},
+        btr0cur::{
+            BtrCur, btr_cur_del_mark_set_sec_rec, btr_cur_optimistic_delete,
+            btr_cur_pessimistic_delete,
+        },
+        btr0pcur::BtrPcur,
+        btr0types::{
+            BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_NO_LOCKING_FLAG,
+            BTR_SEARCH_LEAF,
+        },
+    },
+    buf::pool::{PageGuard, PageWriteGuard, ReadHook, runtime::BoxFuture},
+    data::data0types::DTuple,
+    fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
+    ibuf::{
+        ibuf0bitmap::{
+            ibuf_bitmap_get_bits, ibuf_bitmap_set_bits,
+            ibuf_index_page_calc_free,
+        },
+        ibuf0ibuf::{Ibuf, IbufMtr, ibuf_page_never_buffered, mtr_on},
+        ibuf0rec::{IbufRec, ibuf_new_search_tuple_build},
+        ibuf0types::*,
+    },
+    innodb::innodb0types::{DbErr, PageId, SpaceId, UNIV_PAGE_SIZE},
+    mtr::mtr0env::PoolStack,
+    page::{
+        page0cur::{
+            MatchCache, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search_with_match,
+            page_cur_tuple_insert_logged,
+        },
+        page0page::{
+            PAGE_HEADER, PAGE_LAST_INSERT, page_dir_calc_reserved_space,
+            page_get_infimum_rec, page_get_max_trx_id, page_is_comp,
+            page_is_leaf, page_rec_get_next, page_rec_is_supremum,
+            page_update_max_trx_id_logged,
+        },
+        page0types::PageWrite,
+    },
+    rem::{
+        rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
+        rem0types::IndexDef,
+    },
+};
+
+/// `IB_RECOVERY_NO_IBUF_MERGE`: from this `force_recovery` on, nothing
+/// is merged.
+pub const RECOVERY_NO_IBUF_MERGE: usize = 4;
+
+/// What a buffered entry did to its page.
+enum Applied {
+    Inserted,
+    Skipped,
+}
+
+impl Ibuf {
+    /// `ibuf_merge_or_delete_for_page`: applies the entries buffered for
+    /// `page` to it (`block`: the page, X-latched, just read) and deletes
+    /// them from the insert buffer; without a block only deletes them
+    /// (the page is being created for another use, or its tablespace is
+    /// gone). With `update_bitmap`, clears the BUFFERED bit and sets the
+    /// free bits of the merged page.
+    pub async fn merge_or_delete_for_page(
+        &self,
+        block: Option<PageWriteGuard<'static>>,
+        page: PageId,
+        mut update_bitmap: bool,
+    ) -> Result<(), DbErr> {
+        if self.force_recovery() >= RECOVERY_NO_IBUF_MERGE
+            || trx_sys_hdr_page(page.space_id, page.page_no)
+            || ibuf_page_never_buffered(page.space_id, page.page_no)
+        {
+            return Ok(());
+        }
+        let stack = self.stack()?;
+        let mut block = block;
+        let mut pending = None;
+        if update_bitmap {
+            match self.pending_merges_inc(&stack, page.space_id) {
+                None => {
+                    // The tablespace is being dropped: do not read its
+                    // bitmap; just delete the entries.
+                    block = None;
+                    update_bitmap = false;
+                }
+                Some(p) => {
+                    pending = Some(p);
+                    let mut mtr = mtr_on(&stack);
+                    let bit = ibuf_bitmap_get_bits(
+                        &mut mtr,
+                        page,
+                        IBUF_BITMAP_BUFFERED,
+                    )
+                    .await;
+                    mtr.commit().await?;
+                    if bit? != Some(1) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let r =
+            self.merge_or_delete_low(&stack, block, page, update_bitmap).await;
+        drop(pending);
+        r
+    }
+
+    async fn merge_or_delete_low<'s>(
+        &self,
+        stack: &'s PoolStack,
+        mut block: Option<PageWriteGuard<'s>>,
+        page: PageId,
+        update_bitmap: bool,
+    ) -> Result<(), DbErr> {
+        let search = ibuf_new_search_tuple_build(page.space_id, page.page_no);
+        let mut corruption = false;
+        if let Some(g) = &block {
+            let b: &[u8] = g.as_ref();
+            let ty =
+                u16::from_be_bytes([b[FIL_PAGE_TYPE], b[FIL_PAGE_TYPE + 1]]);
+            if ty != FilPageType::Index as u16 || !page_is_leaf(b) {
+                corruption = true;
+                tracing::error!(
+                    %page,
+                    page_type = ty,
+                    "corruption in the tablespace: the ibuf bitmap shows \
+                     buffered entries for a page that is not an index \
+                     leaf; discarding them (run CHECK TABLE)"
+                );
+            }
+        }
+        let mut n_inserts = 0u64;
+        let mut volume = 0usize;
+        'outer: loop {
+            let mut mtr = mtr_on(stack);
+            if let Some(g) = block.take() {
+                mtr.adopt(PageGuard::Write(g));
+            }
+            let mut pcur = BtrPcur::new(&self.index);
+            let r = pcur
+                .open_on_user_rec(
+                    &mut mtr,
+                    &self.index,
+                    &search,
+                    PAGE_CUR_GE,
+                    BTR_MODIFY_LEAF,
+                )
+                .await;
+            if let Err(e) = r {
+                block = mtr.commit_keep(page).await?;
+                drop(block);
+                return Err(e);
+            }
+            loop {
+                if !pcur.is_on_user_rec() {
+                    break;
+                }
+                let ip = frame(&mut mtr, pcur.page()).await?.to_vec();
+                let rec = IbufRec::new(&ip, pcur.rec())?;
+                if rec.space_page()? != (page.space_id, page.page_no) {
+                    if mtr.slot_of(page).is_some() {
+                        // page_header_reset_last_insert.
+                        frame_mut(&mut mtr, page)
+                            .await?
+                            .write_u16(PAGE_HEADER + PAGE_LAST_INSERT, 0);
+                    }
+                    break;
+                }
+                if corruption {
+                    tracing::warn!(%page, "discarding a record from the insert buffer");
+                } else if mtr.slot_of(page).is_some() {
+                    let max_trx_id = page_get_max_trx_id(&ip);
+                    frame_mut(&mut mtr, page).await?.redo(|p, r| {
+                        page_update_max_trx_id_logged(p, max_trx_id, r)
+                    });
+                    let (entry, dummy) = rec.build_entry()?;
+                    volume += rec_get_converted_size(&dummy, &entry, 0)?
+                        + page_dir_calc_reserved_space(1);
+                    if volume
+                        > 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE
+                    {
+                        tracing::error!(%page, volume, "buffered entries exceed the free space limit");
+                    }
+                    insert_to_index_page(&mut mtr, page, &entry, &dummy)
+                        .await?;
+                }
+                n_inserts += 1;
+                // ibuf_delete_rec.
+                if btr_cur_optimistic_delete(
+                    &mut mtr,
+                    &mut pcur.btr_cur,
+                    &self.index,
+                )
+                .await?
+                {
+                    if pcur.is_after_last_on_page() {
+                        block = mtr.commit_keep(page).await?;
+                        continue 'outer;
+                    }
+                    continue;
+                }
+                // A pessimistic delete: store the position, commit, and
+                // restore under the tree latch and ibuf_mutex.
+                pcur.store_position(&mut mtr, &self.index).await?;
+                block = mtr.commit_keep(page).await?;
+                self.delete_rec_pessimistic(stack, &mut pcur, page.space_id)
+                    .await?;
+                continue 'outer;
+            }
+            // reset_bit:
+            if update_bitmap {
+                ibuf_bitmap_set_bits(&mut mtr, page, IBUF_BITMAP_BUFFERED, 0)
+                    .await?;
+                if mtr.slot_of(page).is_some() {
+                    let old =
+                        ibuf_bitmap_get_bits(&mut mtr, page, IBUF_BITMAP_FREE)
+                            .await?;
+                    let new = ibuf_index_page_calc_free(
+                        frame(&mut mtr, page).await?,
+                    );
+                    if old != Some(new) {
+                        ibuf_bitmap_set_bits(
+                            &mut mtr,
+                            page,
+                            IBUF_BITMAP_FREE,
+                            new,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            mtr.commit().await?;
+            break;
+        }
+        let _g = self.mutex.lock().await;
+        let mut d = self.data.lock();
+        d.n_merges += 1;
+        d.n_merged_recs += n_inserts;
+        Ok(())
+    }
+
+    /// The pessimistic half of `ibuf_delete_rec`: restores `pcur` with
+    /// `BTR_MODIFY_TREE` under `ibuf_mutex` in a mini-transaction of its
+    /// own and deletes the record.
+    async fn delete_rec_pessimistic(
+        &self,
+        stack: &PoolStack,
+        pcur: &mut BtrPcur,
+        space: SpaceId,
+    ) -> Result<(), DbErr> {
+        let _g = self.mutex.lock().await;
+        let mut mtr = mtr_on(stack);
+        let r = async {
+            if !pcur
+                .restore_position(&mut mtr, &self.index, BTR_MODIFY_TREE)
+                .await?
+            {
+                if stack.env.fil.space_get_by_id(space).is_none() {
+                    // The tablespace was dropped; another thread may have
+                    // deleted the entry.
+                    return Ok(());
+                }
+                tracing::error!(space, "ibuf cursor restoration fails");
+                return Err(DbErr::Corruption);
+            }
+            btr_root_block_get(&mut mtr, &self.index).await?;
+            btr_cur_pessimistic_delete(
+                &mut mtr,
+                true,
+                &mut pcur.btr_cur,
+                &self.index,
+                RbCtx::None,
+            )
+            .await?;
+            self.size_update(&mut mtr).await
+        }
+        .await;
+        mtr.commit().await?;
+        pcur.close();
+        r
+    }
+
+    /// `ibuf_delete_for_discarded_space`: deletes every entry buffered
+    /// for `space` (dropped or discarded), without touching its bitmap.
+    pub async fn delete_for_discarded_space(
+        &self,
+        space: SpaceId,
+    ) -> Result<(), DbErr> {
+        let stack = self.stack()?;
+        let search = ibuf_new_search_tuple_build(space, 0);
+        let mut n = 0u64;
+        'outer: loop {
+            let mut mtr = mtr_on(&stack);
+            let mut pcur = BtrPcur::new(&self.index);
+            pcur.open_on_user_rec(
+                &mut mtr,
+                &self.index,
+                &search,
+                PAGE_CUR_GE,
+                BTR_MODIFY_LEAF,
+            )
+            .await?;
+            loop {
+                if !pcur.is_on_user_rec() {
+                    break;
+                }
+                let ip = frame(&mut mtr, pcur.page()).await?.to_vec();
+                if IbufRec::new(&ip, pcur.rec())?.space()? != space {
+                    break;
+                }
+                n += 1;
+                if btr_cur_optimistic_delete(
+                    &mut mtr,
+                    &mut pcur.btr_cur,
+                    &self.index,
+                )
+                .await?
+                {
+                    if pcur.is_after_last_on_page() {
+                        mtr.commit().await?;
+                        continue 'outer;
+                    }
+                    continue;
+                }
+                pcur.store_position(&mut mtr, &self.index).await?;
+                mtr.commit().await?;
+                self.delete_rec_pessimistic(&stack, &mut pcur, space).await?;
+                continue 'outer;
+            }
+            mtr.commit().await?;
+            break;
+        }
+        let _g = self.mutex.lock().await;
+        let mut d = self.data.lock();
+        d.n_merges += 1;
+        d.n_merged_recs += n;
+        Ok(())
+    }
+
+    /// `ibuf_update_max_tablespace_id`: the largest space id with
+    /// buffered entries (0 if none); the caller makes new tablespaces get
+    /// larger ids (`fil_set_max_space_id_if_bigger`).
+    pub async fn max_tablespace_id(&self) -> Result<SpaceId, DbErr> {
+        let stack = self.stack()?;
+        let mut mtr = mtr_on(&stack);
+        let r = async {
+            let mut pcur = BtrPcur::new(&self.index);
+            pcur.open_at_index_side(
+                &mut mtr,
+                false,
+                &self.index,
+                BTR_SEARCH_LEAF,
+            )
+            .await?;
+            pcur.move_to_prev(&mut mtr, &self.index).await?;
+            if pcur.is_before_first_on_page() {
+                return Ok(0);
+            }
+            let ip = frame(&mut mtr, pcur.page()).await?;
+            IbufRec::new(ip, pcur.rec())?.space()
+        }
+        .await;
+        mtr.commit().await?;
+        r
+    }
+
+    /// `fil_inc_pending_ibuf_merges`: `None` if the tablespace is gone or
+    /// being dropped; otherwise a token that keeps a merge counted until
+    /// dropped.
+    fn pending_merges_inc(
+        &self,
+        stack: &PoolStack,
+        space: SpaceId,
+    ) -> Option<PendingMerge<'_>> {
+        stack.env.fil.space_get_by_id(space)?;
+        let mut m = self.pending.lock();
+        if m.dropping.contains(&space) {
+            return None;
+        }
+        *m.count.entry(space).or_default() += 1;
+        Some(PendingMerge { ibuf: self, space })
+    }
+
+    /// Marks `space` as being dropped (no new merges read its bitmap) and
+    /// waits until its pending merges are done (`fil_delete_tablespace`
+    /// waits for `n_pending_ibuf_merges`). Then deletes its entries.
+    pub async fn drop_space(&self, space: SpaceId) -> Result<(), DbErr> {
+        self.pending.lock().dropping.insert(space);
+        loop {
+            if self.pending.lock().count.get(&space).copied().unwrap_or(0) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let r = self.delete_for_discarded_space(space).await;
+        self.pending.lock().dropping.remove(&space);
+        r
+    }
+}
+
+/// Pending merge counts per space (`fil_space_t::n_pending_ibuf_merges`).
+#[derive(Default)]
+pub(crate) struct PendingMerges {
+    count: HashMap<SpaceId, usize>,
+    dropping: std::collections::HashSet<SpaceId>,
+}
+
+struct PendingMerge<'a> {
+    ibuf: &'a Ibuf,
+    space: SpaceId,
+}
+
+impl Drop for PendingMerge<'_> {
+    fn drop(&mut self) {
+        let mut m = self.ibuf.pending.lock();
+        if let Some(c) = m.count.get_mut(&self.space) {
+            *c -= 1;
+            if *c == 0 {
+                m.count.remove(&self.space);
+            }
+        }
+    }
+}
+
+/// `ibuf_insert_to_index_page`: inserts `entry` (described by `dummy`) into
+/// the leaf `page` X-latched by `mtr`, or delete-unmarks an equal record.
+async fn insert_to_index_page(
+    mtr: &mut IbufMtr<'_>,
+    page: PageId,
+    entry: &DTuple,
+    dummy: &IndexDef,
+) -> Result<(), DbErr> {
+    let (comp, first_n) = {
+        let p = frame(mtr, page).await?;
+        let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
+        let n = if !dummy.comp {
+            rec_get_n_fields_old(p, first)
+        } else if page_rec_is_supremum(first) {
+            1
+        } else {
+            dummy.fields.len()
+        };
+        (page_is_comp(p), n)
+    };
+    if comp != dummy.comp {
+        tracing::error!(%page, "insert buffer entry: the compact flag does not match the page; the table is probably corrupt");
+        return Ok(());
+    }
+    if first_n != entry.n_fields {
+        tracing::error!(%page, "insert buffer entry: the number of fields does not match the page; the table is probably corrupt");
+        return Ok(());
+    }
+    let (rec, low_match) = {
+        let p = frame(mtr, page).await?;
+        let mut m = MatchCache::default();
+        let rec =
+            page_cur_search_with_match(p, dummy, entry, PAGE_CUR_LE, &mut m)?;
+        (rec, m.low_fields)
+    };
+    if low_match == entry.n_fields {
+        // btr_cur_del_unmark_for_ibuf.
+        let cur = BtrCur::new(page, rec);
+        btr_cur_del_mark_set_sec_rec(
+            mtr,
+            BTR_NO_LOCKING_FLAG,
+            &cur,
+            dummy,
+            false,
+            &mut None,
+        )
+        .await?;
+        return Ok(());
+    }
+    if tuple_insert(mtr, page, rec, entry, dummy).await? {
+        return Ok(());
+    }
+    // It did not fit: reorganize and retry; this time it must fit.
+    btr_page_reorganize(mtr, page, dummy).await?;
+    let rec = {
+        let p = frame(mtr, page).await?;
+        page_cur_search_with_match(
+            p,
+            dummy,
+            entry,
+            PAGE_CUR_LE,
+            &mut MatchCache::default(),
+        )?
+    };
+    if !tuple_insert(mtr, page, rec, entry, dummy).await? {
+        let bits = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
+        tracing::error!(
+            %page,
+            ?bits,
+            "insert buffer insert fails: the page does not have the space \
+             the bitmap promised"
+        );
+    }
+    Ok(())
+}
+
+async fn tuple_insert(
+    mtr: &mut IbufMtr<'_>,
+    page: PageId,
+    rec: usize,
+    entry: &DTuple,
+    dummy: &IndexDef,
+) -> Result<bool, DbErr> {
+    Ok(frame_mut(mtr, page)
+        .await?
+        .redo(|p, r| page_cur_tuple_insert_logged(p, rec, dummy, entry, 0, r))?
+        .is_some())
+}
+
+/// The read hook the insert buffer installs in the buffer pool.
+#[derive(Debug)]
+pub struct IbufReadHook(pub Weak<Ibuf>);
+
+impl ReadHook for IbufReadHook {
+    fn wants(&self, id: PageId) -> bool {
+        let Some(ibuf) = self.0.upgrade() else { return false };
+        ibuf.merges_allowed()
+            && !trx_sys_hdr_page(id.space_id, id.page_no)
+            && !ibuf_page_never_buffered(id.space_id, id.page_no)
+    }
+
+    fn on_read(
+        &self,
+        page: PageWriteGuard<'static>,
+    ) -> BoxFuture<'static, ()> {
+        let ibuf = self.0.clone();
+        Box::pin(async move {
+            let Some(ibuf) = ibuf.upgrade() else { return };
+            let id = page.page_id();
+            if let Err(e) =
+                ibuf.merge_or_delete_for_page(Some(page), id, true).await
+            {
+                tracing::error!(%id, ?e, "insert buffer merge failed");
+            }
+        })
+    }
+}
+
+/// `PCT_IO(p)`: `p` percent of the I/O capacity, in pages.
+pub fn pct_io(io_capacity: usize, p: usize) -> usize {
+    io_capacity * p / 100
+}
+
+impl Ibuf {
+    /// `ibuf_update_max_tablespace_id`: new tablespaces get ids above
+    /// every space id with buffered entries.
+    pub async fn update_max_tablespace_id(&self) -> Result<(), DbErr> {
+        let id = self.max_tablespace_id().await?;
+        self.stack()?.env.fil.set_max_space_id_if_bigger(id);
+        Ok(())
+    }
+
+    /// The insert buffer merge of a slow shutdown (`srv_master_thread`
+    /// with `srv_fast_shutdown == 0`): contracts by `PCT_IO(100)` pages
+    /// until nothing is left. The caller skips it for
+    /// `IB_SHUTDOWN_NO_IBUFMERGE_PURGE`. Returns the bytes merged.
+    pub async fn shutdown_merge(
+        &self,
+        io_capacity: usize,
+    ) -> Result<usize, DbErr> {
+        if !self.merges_allowed() {
+            return Ok(0);
+        }
+        let n = pct_io(io_capacity, 100).max(1);
+        let mut total = 0;
+        // Bounded: a page that cannot be read keeps its entries.
+        for _ in 0..1_000_000 {
+            let bytes = self.contract_for_n_pages(true, n).await?;
+            if bytes == 0 {
+                break;
+            }
+            total += bytes;
+        }
+        Ok(total)
+    }
+
+    /// Starts the background merge of `srv_master_thread`: every second
+    /// `ibuf_contract_for_n_pages(TRUE, PCT_IO(5))`, or `PCT_IO(100)` when
+    /// the insert buffer is over half its maximum size (1.0.6 does that
+    /// when the server is idle). Stops when the handle is dropped or
+    /// [stopped](IbufBackground::stop), or when the insert buffer is gone.
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        io_capacity: usize,
+    ) -> IbufBackground {
+        let weak = Arc::downgrade(self);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop2 = stop.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop2.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let Some(ibuf) = weak.upgrade() else { return };
+                if !ibuf.merges_allowed() {
+                    continue;
+                }
+                let d = ibuf.data();
+                let pct = if d.size > d.max_size / 2 { 100 } else { 5 };
+                let n = pct_io(io_capacity, pct).max(1);
+                if let Err(e) = ibuf.contract_for_n_pages(true, n).await {
+                    tracing::warn!(
+                        ?e,
+                        "background insert buffer merge failed"
+                    );
+                }
+            }
+        });
+        IbufBackground { stop, task: Some(task) }
+    }
+}
+
+/// The background merge task ([`Ibuf::spawn_background`]).
+#[derive(Debug)]
+pub struct IbufBackground {
+    stop: Arc<tokio::sync::Notify>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl IbufBackground {
+    /// Stops the task and waits for it (a merge in progress completes).
+    pub async fn stop(mut self) {
+        self.stop.notify_one();
+        if let Some(t) = self.task.take() {
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for IbufBackground {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+    }
+}

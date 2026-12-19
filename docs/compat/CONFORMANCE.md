@@ -152,7 +152,7 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 |---|---|
 | Location | Unit tests only: `src/<mod>/<file>_tests.rs` / `_test.rs` (24 files) as `#[cfg(test)]` modules. 31 files contain `cfg(test)`. **No `tests/` integration dir**, no C tests. |
 | Volume | about 406 `#[test]`/`#[rstest]` annotations, 11 `#[ignore]`. Heaviest: `lock0lock` (71), `rem0rec` (39), `buf0buf` (29), `fsp0fsp` (33), `dict0dict` (23). |
-| Harness | `rstest` fixtures; `src/tests/test0fixture.rs::CommonFixture` wires Runtime→OsIo→Fil→DoubleWrite→Log→BufFlush→BufRea/LRU→BufPool→Fsp→Dict; `src/tests/test0utils.rs` (`cfg(debug_assertions)`) builds in-memory pages/dtuples/B-trees. `pretty_assertions`, `criterion` (bench `fold_buffer`). |
+| Harness | `rstest` fixtures; `src/tests/test0pool.rs` builds a buffer pool stack; `src/tests/test0utils.rs` (`cfg(debug_assertions)`) builds in-memory pages/dtuples/B-trees. `pretty_assertions`, `criterion` (bench `fold_buffer`). |
 | Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
 | Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
 | Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
@@ -353,7 +353,34 @@ oracles*.
 | `differential::harness_catches_*` | model vs deliberately buggy model; asserts detection and a shrunk case of at most 2-3 operations | runs |
 | `differential::scenarios_on_model` | ported scenarios on the model | runs |
 | `c_oracle::model_vs_c_oracle`, `c_oracle::scenarios_on_c_oracle` | model vs C library; scenarios on C | runs in `oracle.yml` |
+| `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | runs in `oracle.yml` (see below) |
 | `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
+
+**Foreign keys** (`harness/tests/c_oracle_fk.rs`). 1.0.6 embedded creates a
+constraint only by writing `SYS_FOREIGN` / `SYS_FOREIGN_COLS` rows with the
+internal SQL parser (`ib_exec_ddl_sql`). `ib_table_rename` then loads the
+constraint into the cache (`dict_load_foreigns`). The test does this in C for a
+RESTRICT, a CASCADE and a SET NULL child of one parent, and runs a statement
+scenario. The statement outcomes (`DB_NO_REFERENCED_ROW`,
+`DB_ROW_IS_REFERENCED`, cascaded deletes and updates, SET NULL, NULL keys) and
+the final table contents must equal what `row0fk_tests::c_oracle_scenario`
+expects of the Rust row layer. The Rust engine does not run over C files yet,
+so the scenario is compared through these shared expectations. Then the Rust
+loader reads the constraints from the C `ibdata1`:
+- the cache links must be as in 1.0.6: loading a child does not load its
+  parent; loading the parent loads every child;
+- the rows that `DictDdl::add_foreign_constraints` writes must equal the C
+  records byte for byte.
+
+Known differences from 1.0.6 in the foreign key code:
+- In 1.0.6 embedded every column has `mbminlen = mbmaxlen = 0`
+  (`ib_ucode_get_charset` returns NULL). So a cascaded update that has to pad
+  a fixed-length CHAR value hits `ut_error` in `row_ins_cascade_calc_update_vec`
+  and aborts the process. The port returns `DB_ERROR` there instead.
+- 1.0.6 can only create a constraint through SQL text. The port, which has no
+  SQL parser, has `DictDdl::add_foreign_constraints` (the checks of
+  `dict_create_foreign_constraints_low`). Neither has a way to drop a single
+  constraint: `ALTER TABLE ... DROP FOREIGN KEY` is MySQL-only.
 
 **Ported scenarios** (`harness/src/scenarios.rs`, behavioural re-implementations
 of §1a, no C copied): `ib_test1` (all its flows: create, insert, ordered scan,
@@ -413,7 +440,12 @@ timeout, and its exit status, stdout and stderr are captured. Then:
    running at the end of its window). Otherwise the environment is broken and the test fails.
 2. (b) must end with the same status and the same normalised output, unless the program is in
    `EXPECTED_FAIL`. A listed program that matches fails its test with "remove it from
-   EXPECTED_FAIL", so the list only shrinks. Integration is done when it is empty.
+   EXPECTED_FAIL", so the list only shrinks. It now holds only `ib_zip`: compressed tables are
+   `DB_UNSUPPORTED` by decision (page0zip is not ported).
+
+Our runs of `ib_test5`, `ib_mt_drv`, `ib_mt_stress` and `ib_perf1` set `INNODB_REDO_VERIFY=0`,
+which turns off the redo self-check of debug builds (it replays each mini-transaction's log on a
+copy of its pages and would multiply their runtime).
 
 **Normalisation.** Always: the executable path (printed in usage messages) becomes `<argv0>`, and
 stderr lines written by the engine rather than the program are dropped (`InnoDB: ...`, lines starting
@@ -435,29 +467,29 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 | Program | (a) C library | (b) ours | Rule |
 |---|---|---|---|
 | `ib_cfg` | pass (exit 0) | **conforms** | Exact |
-| `ib_compressed` | exit 1 (upstream bug, expected) | expected fail: `ib_startup`: Unsupported | Exact |
-| `ib_cursor` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_ddl` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_dict` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_drop` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_index` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_logger` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_recover` | pass (re-exec + recovery) | expected fail: `ib_startup` assert | Exact |
+| `ib_compressed` | exit 1 (upstream bug, expected) | **conforms** | Exact |
+| `ib_cursor` | pass | **conforms** | Exact |
+| `ib_ddl` | pass | **conforms** | Exact |
+| `ib_dict` | pass | **conforms** | Exact |
+| `ib_drop` | pass | **conforms** | Exact |
+| `ib_index` | pass | **conforms** | Exact |
+| `ib_logger` | pass | **conforms** | Exact |
+| `ib_recover` | pass (re-exec + recovery) | **conforms** | Exact |
 | `ib_shutdown` | pass | **conforms** | Exact |
-| `ib_status` | pass | expected fail: `ib_startup` assert | StatusNames |
-| `ib_tablename` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test1` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test2` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test3` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test5` | pass (66 s) | expected fail: `ib_startup` assert | Exact |
-| `ib_types` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_update` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_zip` | pass (two runs) | expected fail: `ib_startup` assert | Exact |
-| `ib_search` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | expected fail | Deadlock |
-| `ib_mt_drv` | pass (106 s) | expected fail: `ib_startup` assert | MtSummary |
-| `ib_mt_stress` | pass (alive after 60 s) | expected fail: `ib_startup` assert | Stress |
-| `ib_perf1` | Linux only (as `ib_deadlock`) | expected fail | Perf |
+| `ib_status` | pass | **conforms** | StatusNames |
+| `ib_tablename` | pass | **conforms** | Exact |
+| `ib_test1` | pass | **conforms** | Exact |
+| `ib_test2` | pass | **conforms** | Exact |
+| `ib_test3` | pass | **conforms** | Exact |
+| `ib_test5` | pass (66 s) | **conforms** (about 10 min in a debug build, redo self-check off: `F_FULLFSYNC` per commit) | Exact |
+| `ib_types` | pass | **conforms** | Exact |
+| `ib_update` | pass | **conforms** | Exact |
+| `ib_zip` | pass (two runs) | expected fail: compressed tables are `DB_UNSUPPORTED` by decision (`open_table` asserts) | Exact |
+| `ib_search` | pass | **conforms** | Exact |
+| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | **conforms** (Linux, Conformance workflow) | Deadlock |
+| `ib_mt_drv` | pass (106 s) | **conforms** | MtSummary |
+| `ib_mt_stress` | pass (alive after 60 s) | **conforms** (alive after 60 s) | Stress |
+| `ib_perf1` | Linux only (as `ib_deadlock`) | **conforms** (Linux, Conformance workflow, about 18 min) | Perf |
 
 `inventory_is_consistent` (not ignored, fast) checks that all 24 programs built against both
 libraries (except the two barrier programs on macOS) and that `EXPECTED_FAIL` names only known

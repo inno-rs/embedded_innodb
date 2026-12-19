@@ -624,6 +624,7 @@ dependencies = [
  "cc",
  "embedded_innodb",
  "parking_lot",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -2,30 +2,46 @@
 //! database and table DDL that does not take a user transaction, cursor
 //! opening, status variables and miscellany.
 //!
-//! **Status.** `Engine::startup` returns `DB_UNSUPPORTED` until the boot
-//! layers exist (L1-L6 of `docs/compat/ROADMAP.md`: data files, redo log,
-//! fsp, B-trees and the SYS_* dictionary). Every method of [`Engine`],
-//! [`crate::api::Trx`] and [`crate::api::Cursor`] that needs storage
-//! likewise returns `DB_UNSUPPORTED`. The validation that 1.0.6 performs
-//! before touching storage (names, enum ranges, config rules) is real.
+//! `Engine::startup` runs `srv::Srv::startup` (1.0.6's
+//! `innobase_start_or_create`) with the `ib_cfg_*` variables; a
+//! *detached* engine (the C ABI before `ib_startup`) has no storage and
+//! returns `DB_UNSUPPORTED` from every call that needs it.
 
-use std::{cmp::Ordering, sync::Arc};
+use std::{
+    cmp::Ordering as CmpOrdering,
+    sync::{Arc, atomic::Ordering},
+};
 
 use parking_lot::Mutex;
 
+use crate::{
+    buf::pool::{PoolImpl, api::BufferPool},
+    dict::{dict0crea::DdlFil, dict0mem::DictTable},
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+    srv::{
+        DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
+        srv0dict::SrvDdl,
+    },
+};
+
 use super::{
-    ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error, IndexId, LckMode,
-    Result, ShutdownMode, TableId, TableSchema, Trx, TrxLevel,
-    api0cfg::file_format_id, api0sch::table_name_check,
+    CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
+    IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
+    TrxLevel,
+    api0cfg::file_format_id,
+    api0ddl::{
+        Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
+    },
+    api0sch::table_name_check,
 };
 
 /// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
 /// installed with `ib_set_client_compare`. Returns the ordering of `a`
 /// relative to `b`.
-pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> Ordering;
+pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering;
 
 /// `ib_default_compare`: memcmp on the common prefix, then length.
-pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> Ordering {
+pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering {
     a.cmp(b)
 }
 
@@ -74,6 +90,51 @@ pub const STATUS_VARIABLES: [&str; 41] = [
     "have_atomic_builtins",
 ];
 
+/// The value of status variable `name` (one of [`STATUS_VARIABLES`]).
+fn status_value(srv: &Srv, name: &str) -> i64 {
+    let p = srv.stack.pool.stats();
+    let st = &srv.stats;
+    let ld =
+        |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as i64;
+    let page = UNIV_PAGE_SIZE as i64;
+    let written = (p.pages_written + p.dblwr_writes) as i64;
+    match name {
+        "write_req_done" => written,
+        "read_req_done" => p.reads as i64,
+        "fsync_req_done" | "log_write_flush_count" | "log_fsync_req_done" => {
+            ld(&st.log_flushes)
+        }
+        "bytes_total_written" => written * page,
+        "bytes_total_read" => p.reads as i64 * page,
+        "buffer_pool_current_size" | "buffer_pool_total_pages" => {
+            p.pages_total as i64
+        }
+        "buffer_pool_data_pages" => p.pages_data as i64,
+        "buffer_pool_dirty_pages" => p.pages_dirty as i64,
+        "buffer_pool_misc_pages" => {
+            p.pages_total.saturating_sub(p.pages_free + p.pages_data) as i64
+        }
+        "buffer_pool_free_pages" => p.pages_free as i64,
+        "buffer_pool_read_reqs" => p.read_requests as i64,
+        "buffer_pool_reads" | "buffer_pool_pages_read" => p.reads as i64,
+        "buffer_pool_waited_for_free" => p.waited_for_free as i64,
+        "buffer_pool_pages_flushed"
+        | "buffer_pool_write_reqs"
+        | "buffer_pool_pages_written" => p.pages_written as i64,
+        "double_write_pages_written" => p.dblwr_pages_written as i64,
+        "double_write_invoked" => p.dblwr_writes as i64,
+        "log_write_reqs" => ld(&st.log_write_reqs),
+        "log_bytes_written" => srv.log.flushed_to_disk_lsn() as i64,
+        "row_total_read" => ld(&st.rows_read),
+        "row_total_inserted" => ld(&st.rows_inserted),
+        "row_total_updated" => ld(&st.rows_updated),
+        "row_total_deleted" => ld(&st.rows_deleted),
+        "page_size" => page,
+        "have_atomic_builtins" => 1,
+        _ => 0,
+    }
+}
+
 /// `DB_UNSUPPORTED` for an entry point whose storage layers are missing.
 pub(crate) fn not_yet<T>(what: &str) -> Result<T> {
     Err(Error::unsupported(what))
@@ -97,6 +158,12 @@ pub(crate) struct IndexMeta {
     /// `>= n_user_cols` is a system column (`DB_ROW_ID` for
     /// `GEN_CLUST_INDEX`).
     pub(crate) key_fields: Vec<usize>,
+    /// Every field of an index record (`dict_index_t::fields`), when
+    /// known from the dictionary.
+    pub(crate) all_fields: Option<Vec<usize>>,
+    /// `dict_index_get_n_unique_in_tree`, when known from the
+    /// dictionary.
+    pub(crate) n_unique_in_tree: Option<usize>,
 }
 
 /// API-level description of an open table.
@@ -121,6 +188,8 @@ impl TableMeta {
             clustered: s.is_clustered(),
             unique: s.is_unique(),
             key_fields: s.columns().iter().map(|c| field(&c.name)).collect(),
+            all_fields: None,
+            n_unique_in_tree: None,
         };
         let mut indexes = Vec::new();
         match schema.clustered_index() {
@@ -131,6 +200,8 @@ impl TableMeta {
                 clustered: true,
                 unique: true,
                 key_fields: vec![n_user + SYS_ROW_ID],
+                all_fields: None,
+                n_unique_in_tree: None,
             }),
         }
         let secondary = schema.indexes().iter().filter(|i| !i.is_clustered());
@@ -138,6 +209,50 @@ impl TableMeta {
             indexes.push(to_meta(n as u32 + 1, s));
         }
         TableMeta { id, schema, indexes }
+    }
+
+    /// The layout of a table of the dictionary: its columns (system
+    /// columns excluded) and its indexes as the dictionary has them.
+    pub(crate) fn from_dict(t: &DictTable) -> Result<TableMeta> {
+        let n_user = t.n_user_cols();
+        let cols = (0..n_user)
+            .map(|i| {
+                let c = &t.cols[i];
+                super::ColumnDef {
+                    name: t.col_names[i].to_string(),
+                    col_type: ColType::try_from(c.mtype)
+                        .unwrap_or(ColType::Sys),
+                    attr: col_attr(c.prtype),
+                    client_type: (c.prtype & 0xFF) as u16,
+                    len: c.len,
+                }
+            })
+            .collect();
+        let (fmt, page_size) = table_format(t);
+        let schema =
+            TableSchema::from_dict(&t.name.to_string(), fmt, page_size, cols);
+        let mut indexes = Vec::new();
+        for i in &t.indexes {
+            let all: Vec<usize> =
+                i.fields.iter().map(|f| f.col().ind).collect();
+            let n_user_def = i.n_user_defined_cols;
+            let key_fields = if n_user_def == 0 {
+                vec![n_user + SYS_ROW_ID]
+            } else {
+                all[..n_user_def].to_vec()
+            };
+            let n_unique = if i.is_clust() { i.n_uniq } else { all.len() };
+            indexes.push(IndexMeta {
+                id: IndexId(pack_index_id(t.id, i.id)?),
+                name: i.name.to_string(),
+                clustered: i.is_clust(),
+                unique: i.is_unique(),
+                key_fields,
+                all_fields: Some(all),
+                n_unique_in_tree: Some(n_unique),
+            });
+        }
+        Ok(TableMeta { id: TableId(t.id), schema, indexes })
     }
 
     pub(crate) fn n_user_cols(&self) -> usize {
@@ -170,6 +285,9 @@ impl TableMeta {
     /// Fields stored in an index record, in order: the key fields, then
     /// (secondary indexes) the clustered key fields not already present.
     pub(crate) fn index_fields(&self, index: usize) -> Vec<usize> {
+        if let Some(f) = &self.indexes[index].all_fields {
+            return f.clone();
+        }
         let mut f = self.indexes[index].key_fields.clone();
         if index != 0 {
             for k in &self.indexes[0].key_fields {
@@ -185,6 +303,12 @@ impl TableMeta {
     /// (`n_unique_in_tree`): the key fields of a unique index, otherwise
     /// all of [`Self::index_fields`].
     pub(crate) fn unique_fields(&self, index: usize) -> Vec<usize> {
+        if let (Some(f), Some(n)) = (
+            &self.indexes[index].all_fields,
+            self.indexes[index].n_unique_in_tree,
+        ) {
+            return f[..n.min(f.len())].to_vec();
+        }
         if self.indexes[index].unique {
             self.indexes[index].key_fields.clone()
         } else {
@@ -196,6 +320,88 @@ impl TableMeta {
 pub(crate) struct EngineInner {
     pub(crate) config: Mutex<Config>,
     pub(crate) client_compare: Mutex<ClientCompare>,
+    /// The started engine; `None` for a detached handle.
+    pub(crate) srv: Option<Arc<Srv>>,
+}
+
+impl EngineInner {
+    /// The started engine, or `DB_UNSUPPORTED` for a detached handle
+    /// (which has no storage).
+    pub(crate) fn srv(&self) -> Result<&Arc<Srv>> {
+        match &self.srv {
+            Some(s) if !s.is_shut_down() => Ok(s),
+            Some(_) => Err(Error::with_context(
+                DbErr::Error,
+                "the engine has been shut down",
+            )),
+            None => not_yet("no storage: the engine is not started"),
+        }
+    }
+}
+
+fn text(c: &Config, name: &str) -> Result<String> {
+    match c.get(name)? {
+        CfgValue::Text(t) => Ok(t),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+fn int(c: &Config, name: &str) -> Result<u64> {
+    match c.get(name)? {
+        CfgValue::Ulint(v) | CfgValue::Ulong(v) => Ok(v),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+fn boolean(c: &Config, name: &str) -> Result<bool> {
+    match c.get(name)? {
+        CfgValue::Bool(v) => Ok(v),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+/// The `srv_*` settings of `innobase_start_or_create` from the `ib_cfg_*`
+/// variables.
+fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
+    let bad = |what: &str| {
+        Error::with_context(DbErr::InvalidInput, format!("invalid {what}"))
+    };
+    let data_files = DataFilePath::parse(&text(c, "data_file_path")?)
+        .map_err(|_| bad("data_file_path"))?;
+    let flush_method = FlushMethod::parse(&text(c, "flush_method")?)
+        .ok_or_else(|| bad("flush_method"))?;
+    let cfg = SrvConfig {
+        data_home: text(c, "data_home_dir")?,
+        data_files,
+        autoextend_increment: int(c, "autoextend_increment")? as u32
+            * crate::srv::srv0conf::PAGES_PER_MB,
+        log_dir: std::path::PathBuf::from(text(c, "log_group_home_dir")?),
+        n_log_files: int(c, "log_files_in_group")?,
+        log_file_size: int(c, "log_file_size")?,
+        log_buffer_size: int(c, "log_buffer_size")? as usize,
+        buf_pool_size: int(c, "buffer_pool_size")?,
+        doublewrite: boolean(c, "doublewrite")?,
+        checksums: boolean(c, "checksums")?,
+        force_recovery: int(c, "force_recovery")? as u32,
+        io_capacity: int(c, "io_capacity")?,
+        file_format: format as u32,
+        flush_method,
+        open_files: int(c, "open_files")? as usize,
+        max_dirty_pages_pct: int(c, "max_dirty_pages_pct")? as usize,
+        pool_impl: match std::env::var("INNODB_POOL_IMPL").as_deref() {
+            Ok("hash") => PoolImpl::Hash,
+            Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
+            _ => PoolImpl::Auto,
+        },
+    };
+    Ok(SrvStartup {
+        cfg,
+        lock_wait_timeout: int(c, "lock_wait_timeout")?,
+        flush_log_at_trx_commit: int(c, "flush_log_at_trx_commit")?,
+        file_per_table: boolean(c, "file_per_table")?,
+        rollback_on_timeout: boolean(c, "rollback_on_timeout")?,
+        max_purge_lag: int(c, "max_purge_lag")?,
+    })
 }
 
 /// A started engine instance: the Rust form of the process-wide state that
@@ -212,12 +418,23 @@ impl Engine {
     ///
     /// `file_format` is a format name (`"Antelope"`, `"Barracuda"`,
     /// case-insensitive) or `None` for Antelope; an unknown name gives
-    /// `DB_UNSUPPORTED`, as in 1.0.6.
-    ///
-    /// **Not implemented yet:** always `DB_UNSUPPORTED` after validation.
+    /// `DB_UNSUPPORTED`, as in 1.0.6. The data files are created when the
+    /// first one does not exist (a new database), otherwise opened, and
+    /// crash recovery runs if the database was not shut down normally.
     pub async fn startup(
         config: Config,
         file_format: Option<&str>,
+    ) -> Result<Engine> {
+        Self::startup_with_pool(config, file_format, None).await
+    }
+
+    /// [`Engine::startup`] with a given buffer pool implementation
+    /// (otherwise `INNODB_POOL_IMPL` or the default). For tests.
+    #[doc(hidden)]
+    pub async fn startup_with_pool(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
@@ -227,19 +444,32 @@ impl Engine {
                 format!("unknown file format {f:?}"),
             ));
         }
-        let _ = config;
-        not_yet("ib_startup: boot (data files, redo, fsp, dictionary)")
-    }
-
-    #[allow(dead_code)]
-    fn started(mut config: Config) -> Engine {
+        let format = match file_format {
+            Some(f) => file_format_id(f).expect("checked"),
+            None => 0,
+        };
+        let mut startup = srv_startup(&config, format)?;
+        if let Some(p) = pool {
+            startup.cfg.pool_impl = p;
+        }
+        let srv = Srv::startup(startup).await.map_err(|e| {
+            Error::with_context(Error::from(e).code(), "ib_startup failed")
+        })?;
+        let mut config = config;
         config.mark_started();
-        Engine {
+        Ok(Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
                 client_compare: Mutex::new(default_compare),
+                srv: Some(srv),
             }),
-        }
+        })
+    }
+
+    /// The engine instance (`None` for a detached handle).
+    #[doc(hidden)]
+    pub fn srv(&self) -> Option<&Arc<Srv>> {
+        self.inner.srv.as_ref()
     }
 
     /// An engine handle with **no storage behind it**: calls validate
@@ -252,14 +482,23 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
                 client_compare: Mutex::new(default_compare),
+                srv: None,
             }),
         }
     }
 
-    /// `ib_shutdown`.
+    /// `ib_shutdown`: `IB_SHUTDOWN_NORMAL` purges and flushes every page,
+    /// `IB_SHUTDOWN_NO_IBUFMERGE_PURGE` only flushes,
+    /// `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` only writes the log (the next startup
+    /// runs crash recovery).
     pub async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
-        let _ = mode;
-        not_yet("ib_shutdown")
+        let srv = self.inner.srv()?.clone();
+        let mode = match mode {
+            ShutdownMode::Normal => SrvShutdown::Normal,
+            ShutdownMode::NoIbufmergePurge => SrvShutdown::NoIbufMergePurge,
+            ShutdownMode::NoBufpoolFlush => SrvShutdown::NoBufpoolFlush,
+        };
+        srv.shutdown(mode).await.map_err(Error::from)
     }
 
     /// `ib_cfg_get` on a running engine.
@@ -270,13 +509,40 @@ impl Engine {
     /// `ib_cfg_set` on a running engine: variables that are read-only
     /// after startup give `DB_READONLY`.
     pub fn cfg_set(&self, name: &str, value: super::CfgValue) -> Result<()> {
-        self.inner.config.lock().set(name, value)
+        let mut c = self.inner.config.lock();
+        c.set(name, value)?;
+        if let Some(srv) = &self.inner.srv {
+            let v = &srv.vars;
+            match name.to_ascii_lowercase().as_str() {
+                "lock_wait_timeout" => srv
+                    .lock_sys
+                    .set_lock_wait_timeout_secs(int(&c, "lock_wait_timeout")?),
+                "flush_log_at_trx_commit" => v.flush_log_at_trx_commit.store(
+                    int(&c, "flush_log_at_trx_commit")?,
+                    Ordering::Relaxed,
+                ),
+                "file_per_table" => v
+                    .file_per_table
+                    .store(boolean(&c, "file_per_table")?, Ordering::Relaxed),
+                "rollback_on_timeout" => v.rollback_on_timeout.store(
+                    boolean(&c, "rollback_on_timeout")?,
+                    Ordering::Relaxed,
+                ),
+                "io_capacity" => v
+                    .io_capacity
+                    .store(int(&c, "io_capacity")?, Ordering::Relaxed),
+                "max_purge_lag" => {
+                    srv.trx_sys.set_max_purge_lag(int(&c, "max_purge_lag")?)
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `ib_trx_begin`: starts a transaction at the given isolation level.
     pub async fn trx_begin(&self, level: TrxLevel) -> Result<Trx> {
-        let _ = level;
-        not_yet("ib_trx_begin: trx/undo layer")
+        Trx::begin(self.inner.clone(), level).await
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name
@@ -289,8 +555,17 @@ impl Engine {
                 "database name contains a path separator",
             ));
         }
-        // INTEGRATION(dict): DictDdl::create_database (dict0crea) with a DdlFil.
-        not_yet("ib_database_create: fil layer")
+        let srv = self.inner.srv()?;
+        let fil = &srv.adapters;
+        let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
+        if !per_table || fil.mkdir(name).await {
+            Ok(())
+        } else {
+            Err(Error::with_context(
+                DbErr::Error,
+                "cannot create the database directory",
+            ))
+        }
     }
 
     /// `ib_database_drop`: drops every table of the database, each in its
@@ -299,22 +574,65 @@ impl Engine {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
-        // INTEGRATION(dict): DictDdl::drop_database (dict0ddl).
-        not_yet("ib_database_drop: dictionary and DDL")
+        let srv = self.inner.srv()?.clone();
+        let trx = self.trx_begin(TrxLevel::Serializable).await?;
+        let mut db = name.to_owned();
+        if !db.ends_with('/') {
+            db.push('/');
+        }
+        let t = trx.itrx()?.clone();
+        let ops = SrvDdl::new(&srv, &t).await?;
+        let r = ops.ddl().drop_database(&ops.dtrx, db.as_bytes()).await;
+        if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
+            let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
+            let _ = std::fs::remove_dir(dir);
+        }
+        for t in srv.dict.tables_lru() {
+            srv.refresh_row_table(t.id);
+        }
+        match r {
+            Ok(()) => trx.commit().await,
+            Err(e) => {
+                trx.rollback().await?;
+                Err(ddl_err(e))
+            }
+        }
     }
 
     /// `ib_table_truncate`: truncates in an internal transaction and
     /// returns the new table id.
     pub async fn table_truncate(&self, name: &str) -> Result<TableId> {
         table_name_check(name)?;
-        // INTEGRATION(dict): DictDdl::truncate_table (dict0ddl).
-        not_yet("ib_table_truncate: DDL")
+        let srv = self.inner.srv()?.clone();
+        let trx = self.trx_begin(TrxLevel::Serializable).await?;
+        let found = lookup_table(&srv, None, Lookup::Name(name))
+            .await?
+            .filter(|t| !t.indexes.is_empty());
+        let Some(table) = found else {
+            trx.rollback().await?;
+            return Err(Error::new(DbErr::TableNotFound));
+        };
+        trx.schema_lock_exclusive().await?;
+        let r = trx.truncate_low(&table).await;
+        match r {
+            Ok(id) => {
+                trx.release().await?;
+                Ok(id)
+            }
+            Err(e) => {
+                trx.rollback().await?;
+                Err(e)
+            }
+        }
     }
 
     /// `ib_table_get_id`. `DB_TABLE_NOT_FOUND` if the table is unknown.
     pub async fn table_get_id(&self, name: &str) -> Result<TableId> {
-        let _ = name;
-        not_yet("ib_table_get_id: dictionary")
+        let srv = self.inner.srv()?;
+        match lookup_table(srv, None, Lookup::Name(name)).await? {
+            Some(t) => Ok(TableId(t.id)),
+            None => Err(Error::new(DbErr::TableNotFound)),
+        }
     }
 
     /// `ib_index_get_id`: the packed id of `index_name` on `table_name`.
@@ -323,8 +641,16 @@ impl Engine {
         table_name: &str,
         index_name: &str,
     ) -> Result<IndexId> {
-        let _ = (table_name, index_name);
-        not_yet("ib_index_get_id: dictionary")
+        let srv = self.inner.srv()?;
+        let Some(t) =
+            lookup_table(srv, None, Lookup::Name(table_name)).await?
+        else {
+            return Err(Error::new(DbErr::TableNotFound));
+        };
+        match t.index_on_name(index_name.as_bytes()) {
+            Some(i) => Ok(IndexId(pack_index_id(t.id, i.id)?)),
+            None => Err(Error::new(DbErr::TableNotFound)),
+        }
     }
 
     /// `ib_cursor_open_table`: a cursor on the clustered index. `trx` may
@@ -334,8 +660,13 @@ impl Engine {
         name: &str,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (name, trx);
-        not_yet("ib_cursor_open_table: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Name(name))
+            .await?
+            .filter(|t| !t.indexes.is_empty())
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        Cursor::open(self.inner.clone(), trx, rt, 0)
     }
 
     /// `ib_cursor_open_table_using_id`.
@@ -344,8 +675,13 @@ impl Engine {
         id: TableId,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (id, trx);
-        not_yet("ib_cursor_open_table_using_id: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Id(id.0))
+            .await?
+            .filter(|t| !t.indexes.is_empty())
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        Cursor::open(self.inner.clone(), trx, rt, 0)
     }
 
     /// `ib_cursor_open_index_using_id`: the packed id selects table and
@@ -355,8 +691,18 @@ impl Engine {
         id: IndexId,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
-        let _ = (id, trx);
-        not_yet("ib_cursor_open_index_using_id: dictionary and row layer")
+        let srv = self.inner.srv()?;
+        let t = lookup_table(srv, trx, Lookup::Id(id.0 >> 32))
+            .await?
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+        let ix = id.0 & 0xFFFF_FFFF;
+        let pos = rt
+            .indexes
+            .iter()
+            .position(|i| i.def.id == ix)
+            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+        Cursor::open(self.inner.clone(), trx, rt, pos)
     }
 
     /// `ib_table_lock` without a cursor; see [`Trx::table_lock`].
@@ -372,10 +718,13 @@ impl Engine {
     /// `ib_status_get_i64`. Lookup is case-insensitive; `DB_NOT_FOUND`
     /// for an unknown name.
     pub fn status_get_i64(&self, name: &str) -> Result<i64> {
-        if !STATUS_VARIABLES.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        let Some(name) =
+            STATUS_VARIABLES.iter().find(|s| s.eq_ignore_ascii_case(name))
+        else {
             return Err(Error::new(DbErr::NotFound));
-        }
-        not_yet("ib_status_get_i64: engine counters")
+        };
+        let srv = self.inner.srv()?;
+        Ok(status_value(srv, name))
     }
 
     /// `ib_set_client_compare`.

@@ -36,10 +36,11 @@ use std::{
 
 use crate::{
     data::data0types::{
-        DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT, DATA_DOUBLE,
-        DATA_FIXBINARY, DATA_FLOAT, DATA_INT, DATA_N_SYS_COLS, DATA_NOT_NULL,
-        DATA_ROLL_PTR, DATA_ROLL_PTR_LEN, DATA_ROW_ID, DATA_ROW_ID_LEN,
-        DATA_SYS, DATA_TRX_ID, DATA_TRX_ID_LEN, DATA_VARCLIENT,
+        DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT,
+        DATA_DOUBLE, DATA_FIXBINARY, DATA_FLOAT, DATA_INT, DATA_N_SYS_COLS,
+        DATA_NOT_NULL, DATA_ROLL_PTR, DATA_ROLL_PTR_LEN, DATA_ROW_ID,
+        DATA_ROW_ID_LEN, DATA_SYS, DATA_TRX_ID, DATA_TRX_ID_LEN,
+        DATA_VARCLIENT,
     },
     dict::dict0err::{DictErr, DictResult},
     fil::fil0types::FILL_NULL,
@@ -308,6 +309,20 @@ pub fn dtype_get_max_size_low(mtype: u32, len: u32) -> usize {
 pub fn dtype_is_string_type(mtype: u32) -> bool {
     let m = mtype as usize;
     m <= DATA_BLOB || m == DATA_CLIENT || m == DATA_VARCLIENT
+}
+
+/// `dtype_is_binary_string_type`: FIXBINARY, BINARY or a binary BLOB.
+pub fn dtype_is_binary_string_type(mtype: u32, prtype: u32) -> bool {
+    match mtype as usize {
+        DATA_FIXBINARY | DATA_BINARY => true,
+        DATA_BLOB => prtype as usize & DATA_BINARY_TYPE != 0,
+        _ => false,
+    }
+}
+
+/// `dtype_is_non_binary_string_type`.
+pub fn dtype_is_non_binary_string_type(mtype: u32, prtype: u32) -> bool {
+    dtype_is_string_type(mtype) && !dtype_is_binary_string_type(mtype, prtype)
 }
 
 /// `dtype_get_mblen` as the embedded build computes it: the charset

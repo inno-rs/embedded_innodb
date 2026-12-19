@@ -94,6 +94,10 @@ pub struct BtrCur {
     /// `left_block`: the left sibling latched by `BTR_SEARCH_PREV` /
     /// `BTR_MODIFY_PREV`.
     pub left_page: Option<PageId>,
+    /// The transaction of `cursor->thr`: a `BTR_INSERT` search buffers
+    /// the entry in the insert buffer (stamped with this id) only when it
+    /// is set.
+    pub thr_trx_id: Option<TrxId>,
 }
 
 impl BtrCur {
@@ -109,6 +113,7 @@ impl BtrCur {
             low_match: MATCH_UNDEFINED,
             low_bytes: 0,
             left_page: None,
+            thr_trx_id: None,
         }
     }
 
@@ -471,6 +476,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
+    let insert_planned = latch_mode & BTR_INSERT != 0;
+    let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
     let latch_mode =
         latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
     debug_assert!(level == 0 || mode == PAGE_CUR_LE);
@@ -501,6 +508,23 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let mut d = Descent::new(latch_mode);
     loop {
         let page = PageId { space_id: index.space, page_no };
+        if height == Some(0)
+            && level == 0
+            && insert_planned
+            && matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
+            && btr_cur_try_insert_to_ibuf(
+                io,
+                index,
+                tuple,
+                page,
+                ignore_sec_unique,
+                cursor,
+            )
+            .await?
+        {
+            io.release_index(root);
+            return Ok(());
+        }
         let taken = d.enter(io, page, height).await?;
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
@@ -551,6 +575,36 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         cursor.up_bytes = m.up_bytes;
     }
     Ok(())
+}
+
+/// The `BUF_GET_IF_IN_POOL` step of a `BTR_INSERT` search on the leaf
+/// level: if the insert buffer should be tried for `index` and the leaf
+/// `page` is not in the buffer pool, buffer `tuple` for it
+/// (`ibuf_insert`). Returns whether it was buffered
+/// (`BTR_CUR_INSERT_TO_IBUF`).
+async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    tuple: &DTuple,
+    page: PageId,
+    ignore_sec_unique: bool,
+    cursor: &mut BtrCur,
+) -> Result<bool, DbErr> {
+    let Some(trx_id) = cursor.thr_trx_id else {
+        return Ok(false);
+    };
+    let Some(ibuf) = io.ibuf_hooks() else {
+        return Ok(false);
+    };
+    if !ibuf.should_try(index, ignore_sec_unique) || io.page_resident(page) {
+        return Ok(false);
+    }
+    if !ibuf.insert(index.clone(), tuple.clone(), page, trx_id).await? {
+        return Ok(false);
+    }
+    cursor.flag = BtrCurFlag::InsertToIbuf;
+    cursor.page = page;
+    Ok(true)
 }
 
 /// `btr_cur_open_at_index_side`: positions `cursor` before the first
@@ -883,8 +937,17 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     if flags & BTR_NO_LOCKING_FLAG == 0 && inherit {
         lock_update_insert(io, cursor.page, rec).await?;
     }
-    // TODO(ibuf): ibuf_update_free_bits_if_full for secondary leaves.
-    let _ = PAGE_DIR_SLOT_SIZE;
+    if leaf && !index.is_clust() {
+        // Decrement the free bits in a separate mini-transaction: they
+        // must never exceed the free space of the page.
+        crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_if_full(
+            io,
+            cursor.page,
+            max_size,
+            Some(rec_size + PAGE_DIR_SLOT_SIZE),
+        )
+        .await?;
+    }
     Ok(InsertResult::Inserted(rec))
 }
 
@@ -1209,7 +1272,7 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<bool, DbErr> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
-    let (offsets, ok) = {
+    let (offsets, ok, leaf) = {
         let p = frame(io, cursor.page).await?;
         debug_assert!(page_is_leaf(p));
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
@@ -1220,12 +1283,24 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
                 index,
                 cursor.page.page_no,
             );
-        (offsets, ok)
+        (offsets, ok, page_is_leaf(p))
     };
     if ok {
         lock_update_delete(io, cursor.page, cursor.rec).await?;
+        let max_ins = page_get_max_insert_size_after_reorganize(
+            frame(io, cursor.page).await?,
+            1,
+        );
         cursor_delete_rec(io, cursor, index, &offsets).await?;
-        // TODO(ibuf): ibuf_update_free_bits_low for secondary leaves.
+        if !index.is_clust() && !index.is_ibuf() && leaf {
+            // The insert buffer only buffers inserts to secondary leaves.
+            crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_low(
+                io,
+                cursor.page,
+                max_ins,
+            )
+            .await?;
+        }
     }
     Ok(ok)
 }
@@ -1740,7 +1815,10 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         return Ok(());
     }
     debug_assert_ne!(optim, UpdateResult::Underflow);
-    // TODO(ibuf): ibuf_reset_free_bits for secondary leaves.
+    // Out of space: reset the free bits.
+    if !index.is_clust() {
+        crate::ibuf::ibuf0bitmap::ibuf_reset_free_bits(io, page).await?;
+    }
     let was_first = page_rec_is_infimum(cursor.rec);
     let mut dummy_big_rec = None;
     let rec = btr_cur_pessimistic_insert(

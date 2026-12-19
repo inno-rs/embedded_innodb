@@ -392,3 +392,47 @@ pub fn to_ib_err<T>(r: &Result<T>) -> i32 {
         Err(e) => e.code().as_i32(),
     }
 }
+
+impl From<crate::innodb::innodb0types::DbErr> for Error {
+    /// An engine-internal error as an API error.
+    fn from(e: crate::innodb::innodb0types::DbErr) -> Error {
+        use crate::innodb::innodb0types::DbErr as E;
+        let code = match &e {
+            E::Panic => DbErr::Fatal,
+            E::Error => DbErr::Error,
+            E::IoError => DbErr::Error,
+            E::TablespaceDeleted => DbErr::TablespaceDeleted,
+            E::TooBigRecord => DbErr::TooBigRecord,
+            E::Fail(_) => DbErr::Fail,
+            E::OutOfFileSpace => DbErr::OutOfFileSpace,
+            E::OutOfMemory => DbErr::OutOfMemory,
+            E::Corruption => DbErr::Corruption,
+            E::Deadlock => DbErr::Deadlock,
+            E::LockWait => DbErr::LockWait,
+            E::LockWaitTimeout => DbErr::LockWaitTimeout,
+            E::TooManyConcurrentTrxs => DbErr::TooManyConcurrentTrxs,
+            E::MissingHistory => DbErr::MissingHistory,
+            E::DuplicateKey => DbErr::DuplicateKey,
+            E::RecordNotFound => DbErr::RecordNotFound,
+            E::EndOfIndex => DbErr::EndOfIndex,
+            E::Unsupported => DbErr::Unsupported,
+            E::NoReferencedRow => DbErr::NoReferencedRow,
+            E::RowIsReferenced => DbErr::RowIsReferenced,
+            E::ForeignDuplicateKey => DbErr::ForeignDuplicateKey,
+            E::CannotAddConstraint => DbErr::CannotAddConstraint,
+            E::LockTableFull => DbErr::LockTableFull,
+        };
+        match e {
+            E::IoError => Error::with_context(code, "I/O error"),
+            E::Fail(m) => Error::with_context(code, m),
+            _ => Error::new(code),
+        }
+    }
+}
+
+impl From<crate::dict::dict0err::DictErr> for Error {
+    /// A dictionary error as an API error (same `ib_err_t` code).
+    fn from(e: crate::dict::dict0err::DictErr) -> Error {
+        Error::new(DbErr::from_i32(e.ib_err_code()).unwrap_or(DbErr::Error))
+    }
+}

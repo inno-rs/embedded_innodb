@@ -1203,6 +1203,23 @@ pub async fn fsp_lock_space<IO: FilePages + ?Sized>(
     io.latch_page(PageId { space_id: space, page_no: 0 }, PageLatch::X).await
 }
 
+/// 1.0.6 frees excess pages of the insert buffer free list when a segment
+/// operation takes the system tablespace latch for the first time in a
+/// mini-transaction (`rw_lock_get_x_lock_count(latch) == 1`). The latch
+/// is page 0 here, and the ibuf works in mini-transactions of its own
+/// that X-latch page 0, so this runs before it is taken.
+async fn ibuf_free_excess_pages_if_first<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+) -> Result<(), DbErr> {
+    if space == 0
+        && io.page_latch(PageId { space_id: 0, page_no: 0 }).is_none()
+    {
+        io.ibuf_free_excess_pages().await?;
+    }
+    Ok(())
+}
+
 fn must<T>(v: Option<T>) -> Result<T, DbErr> {
     v.ok_or(DbErr::Corruption)
 }
@@ -1520,6 +1537,7 @@ pub async fn fseg_create_general<IO: FspIo + ?Sized>(
     byte_offset: usize,
     has_done_reservation: bool,
 ) -> Result<Option<PageNo>, DbErr> {
+    ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
     if byte_offset + FSEG_HEADER_SIZE > UNIV_PAGE_SIZE - 8 {
         return Err(DbErr::Corruption);
@@ -1854,6 +1872,7 @@ pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
     direction: Direction,
     has_done_reservation: bool,
 ) -> Result<PageNo, DbErr> {
+    ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
     let inode = fseg_inode_get(io, space, hdr).await?;
     let mut n_reserved = 0;

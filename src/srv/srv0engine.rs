@@ -1,0 +1,883 @@
+//! The engine instance: everything `innobase_start_or_create` creates
+//! (`srv/srv0start.c`), owned by one value, [`Srv`], and its shutdown
+//! (`innobase_shutdown`).
+//!
+//! Startup follows 1.0.6's order:
+//!
+//! 1. the system tablespace files are opened, or created for a new
+//!    database (`open_or_create_data_files`), and their smallest and
+//!    largest flushed LSN read;
+//! 2. the log files are opened or created and the log started; for an
+//!    existing database, crash recovery runs (doublewrite restore, log
+//!    scan, apply). This port applies the log to the files before the
+//!    buffer pool exists ([`super::srv0start`]);
+//! 3. the file spaces ([`Fil`]: the system tablespace and the `.ibd`
+//!    files under the data home), the buffer pool with the redo log as
+//!    its WAL hook and doublewrite, and the mini-transaction environment;
+//! 4. a new database: the system tablespace (`fsp_header_init`, insert
+//!    buffer, trx sys, dictionary header, doublewrite) and a checkpoint;
+//! 5. the transaction system from the rollback segments
+//!    (`trx_sys_init_at_db_start`), the dictionary cache (`dict_boot`),
+//!    the row layer;
+//! 6. background work: the rollback of recovered transactions, purge and
+//!    the log duties of the master thread (log sync, checkpoints).
+//!
+//! The dictionary steps that write or read the system tables through the
+//! B-trees (SYS_FOREIGN creation, loading tables) need the row-layer
+//! adapters of the dictionary ([`super::srv0dict`]).
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use parking_lot::Mutex;
+
+use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
+use crate::{
+    dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,
+};
+use tracing::{error, info, warn};
+
+use crate::{
+    buf::pool::{
+        BufPool, BufPoolConfig, PoolDeps,
+        api::{BufferPool, ShutdownFlush},
+        dblwr::DoubleWrite,
+        runtime::TokioRuntime,
+        wal::RedoWal,
+    },
+    dict::{
+        dict0boot::{
+            DictHeaderOps, FspDictHeader, dict_boot, dict_boot_row_id,
+        },
+        dict0dict::DictSys,
+        dict0err::DictErr,
+    },
+    fil::{fil0fil::Fil, fil0types::FilType},
+    fsp::{fsp0io::SysAutoExtend, fsp0sys::create_system_tablespace},
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{DbErr, Lsn, SpaceId, UNIV_PAGE_SIZE},
+    lock::lock0lock::LockSys,
+    log::{
+        log0log::{Log, LogBackgroundTask, Preflush, PreflushFuture},
+        log0store::{FilePageStore, PageStore},
+    },
+    mach::mach0data::mach_read_from_4,
+    mtr::{
+        mtr0env::{PageEnv, PoolStack},
+        mtr0mtr::{LogSink, MtrEnv},
+    },
+    os::{
+        os0file::{CreateMode, OsErrorKind},
+        os0io::{IoBackend, default_backend},
+    },
+    row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
+    srv::{
+        srv0conf::{PAGES_PER_MB, SrvConfig},
+        srv0start::{SrvLogConfig, srv_start_log_and_recover},
+    },
+    trx::{
+        trx0purge::{PurgeTask, TrxPurge},
+        trx0sys::{TrxSys, TrxSysHeader, trx_sys_file_format_max_write},
+        trx0trx::Trx,
+    },
+};
+
+/// `FIL_PAGE_FILE_FLUSH_LSN`.
+const FIL_PAGE_FILE_FLUSH_LSN: usize = 26;
+/// `FSP_HEADER_OFFSET + FSP_SPACE_ID`.
+const FSP_SPACE_ID_OFFSET: usize = 38;
+/// The trx sys header page.
+const TRX_SYS_PAGE_NO: u32 = 5;
+/// Pages of the two doublewrite blocks of a new database.
+const NEW_DB_DOUBLEWRITE: [u32; 2] = [64, 128];
+
+/// A dictionary error as an engine error (the codes the internal
+/// [`DbErr`] has are kept; the others become `DB_ERROR`).
+pub fn dict_err(e: DictErr) -> DbErr {
+    match e {
+        DictErr::OutOfFileSpace | DictErr::MustGetMoreFileSpace => {
+            DbErr::OutOfFileSpace
+        }
+        DictErr::DuplicateKey => DbErr::DuplicateKey,
+        DictErr::TooBigRecord => DbErr::TooBigRecord,
+        DictErr::Corruption => DbErr::Corruption,
+        DictErr::TablespaceDeleted => DbErr::TablespaceDeleted,
+        DictErr::Unsupported => DbErr::Unsupported,
+        DictErr::RecordNotFound => DbErr::RecordNotFound,
+        _ => DbErr::Error,
+    }
+}
+
+/// The current `srv_io_capacity`.
+fn cfg_io_capacity(srv: &Srv) -> usize {
+    srv.vars.io_capacity.load(Ordering::Relaxed) as usize
+}
+
+/// `ib_shutdown_t` (`srv_fast_shutdown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrvShutdown {
+    /// 0: full purge (and insert buffer merge) and a full flush.
+    Normal,
+    /// 1: no purge or merge; full flush.
+    NoIbufMergePurge,
+    /// 2: only the log is flushed; recovery runs at the next start.
+    NoBufpoolFlush,
+}
+
+/// Variables that may change while the engine runs.
+#[derive(Debug)]
+pub struct SrvVars {
+    /// `srv_flush_log_at_trx_commit` (0, 1 or 2).
+    pub flush_log_at_trx_commit: AtomicU64,
+    /// `srv_file_per_table`.
+    pub file_per_table: AtomicBool,
+    /// `ses_rollback_on_timeout`.
+    pub rollback_on_timeout: AtomicBool,
+    /// `srv_io_capacity`.
+    pub io_capacity: AtomicU64,
+}
+
+/// Counters of the status variables that no layer keeps itself.
+#[derive(Debug, Default)]
+pub struct SrvStats {
+    /// `srv_n_rows_read`.
+    pub rows_read: AtomicU64,
+    /// `srv_n_rows_inserted`.
+    pub rows_inserted: AtomicU64,
+    /// `srv_n_rows_updated`.
+    pub rows_updated: AtomicU64,
+    /// `srv_n_rows_deleted`.
+    pub rows_deleted: AtomicU64,
+    /// Commits that wrote the log (`log_write_requests`).
+    pub log_write_reqs: AtomicU64,
+    /// Log flushes requested by commits.
+    pub log_flushes: AtomicU64,
+}
+
+/// The settings of [`Srv::startup`] beyond the files.
+#[derive(Debug, Clone)]
+pub struct SrvStartup {
+    /// Files, sizes and fixed settings.
+    pub cfg: SrvConfig,
+    /// `srv_lock_wait_timeout` in seconds.
+    pub lock_wait_timeout: u64,
+    /// `srv_flush_log_at_trx_commit`.
+    pub flush_log_at_trx_commit: u64,
+    /// `srv_file_per_table`.
+    pub file_per_table: bool,
+    /// `ses_rollback_on_timeout`.
+    pub rollback_on_timeout: bool,
+    /// `srv_max_purge_lag` (0: no limit).
+    pub max_purge_lag: u64,
+}
+
+/// Background tasks stopped at shutdown.
+struct Tasks {
+    log: Option<LogBackgroundTask>,
+    purge: Option<PurgeTask>,
+    rollback: Option<tokio::task::JoinHandle<Result<(), DbErr>>>,
+    ibuf: Option<IbufBackground>,
+}
+
+/// The [`Preflush`] of the engine's buffer pool, owned through the stack.
+struct StackPreflush(Arc<PoolStack>);
+
+impl Preflush for StackPreflush {
+    fn oldest_modification(&self) -> Option<Lsn> {
+        Preflush::oldest_modification(&self.0.pool)
+    }
+
+    fn flush_list(
+        &self,
+        lsn_limit: Lsn,
+        sync: bool,
+    ) -> PreflushFuture<'_, bool> {
+        self.0.pool.flush_list(lsn_limit, sync)
+    }
+
+    fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
+        self.0.pool.sync_data_files()
+    }
+}
+
+/// A started engine.
+pub struct Srv {
+    /// The startup configuration.
+    pub cfg: SrvConfig,
+    /// Variables changeable at run time.
+    pub vars: SrvVars,
+    /// Counters for `ib_status_get_i64`.
+    pub stats: SrvStats,
+    /// File I/O.
+    pub backend: Arc<dyn IoBackend>,
+    /// The file spaces.
+    pub fil: Arc<Fil>,
+    /// The redo log.
+    pub log: Arc<Log>,
+    /// Buffer pool, log sink and mini-transaction environment.
+    pub stack: Arc<PoolStack>,
+    /// The page environment of every layer.
+    pub io: PageEnv,
+    /// The lock system.
+    pub lock_sys: LockSys,
+    /// The transaction system.
+    pub trx_sys: TrxSys,
+    /// The dictionary cache and latches.
+    pub dict: Arc<DictSys>,
+    /// The dictionary header (ids).
+    pub dict_hdr: Arc<FspDictHeader>,
+    /// The row layer (its `rollback_on_timeout` is the startup value; use
+    /// [`Srv::row_env`]).
+    row: RowEnv,
+    /// The dictionary's system table reader and tablespace operations.
+    pub adapters: Arc<DictAdapters>,
+    /// The insert buffer.
+    pub ibuf: Arc<Ibuf>,
+    /// Purge.
+    pub purge: TrxPurge,
+    /// Whether the database was created by this startup.
+    pub created: bool,
+    /// The headroom kept for the row id counter (see
+    /// [`Srv::reserve_row_id`]).
+    row_id_flushed: tokio::sync::Mutex<u64>,
+    tasks: Mutex<Option<Tasks>>,
+    shut_down: AtomicBool,
+}
+
+impl std::fmt::Debug for Srv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Srv").field("data_home", &self.cfg.data_home).finish()
+    }
+}
+
+/// The system tablespace files after [`open_or_create_data_files`].
+struct DataFiles {
+    create_new_db: bool,
+    /// `(path, size in pages)`.
+    files: Vec<(PathBuf, u32)>,
+    flushed_lsn: (Lsn, Lsn),
+}
+
+/// `open_or_create_data_files`: opens the system tablespace files, or
+/// creates them for a new database, and reads their flushed LSNs.
+async fn open_or_create_data_files(
+    backend: &dyn IoBackend,
+    cfg: &SrvConfig,
+) -> Result<DataFiles, DbErr> {
+    let n = cfg.data_files.files.len();
+    let mut create_new_db = false;
+    let mut one_opened = false;
+    let mut files = Vec::with_capacity(n);
+    let (mut min_lsn, mut max_lsn) = (Lsn::MAX, 0);
+    for (i, spec) in cfg.data_files.files.iter().enumerate() {
+        let path = cfg.data_file(&spec.name);
+        let last = i + 1 == n;
+        match backend.open(path.clone(), CreateMode::OsFileCreate).await {
+            Ok(file) => {
+                if i == 0 {
+                    info!(
+                        "data file {} did not exist: new to be created",
+                        path.display()
+                    );
+                    create_new_db = true;
+                } else if one_opened {
+                    info!(
+                        "data file {} did not exist: new to be created \
+                         (added to the system tablespace)",
+                        path.display()
+                    );
+                }
+                info!(
+                    "setting file {} size to {} MB",
+                    path.display(),
+                    spec.size / PAGES_PER_MB
+                );
+                file.set_len(u64::from(spec.size) * UNIV_PAGE_SIZE as u64)
+                    .await?;
+                file.fsync().await?;
+                files.push((path, spec.size));
+            }
+            Err(e) if e.kind == OsErrorKind::AlreadyExists => {
+                if create_new_db {
+                    error!(
+                        "data file {} exists, but the first data file had to \
+                         be created: cannot create a new database over old \
+                         data files",
+                        path.display()
+                    );
+                    return Err(DbErr::Error);
+                }
+                let file =
+                    backend.open(path.clone(), CreateMode::OsFileOpen).await?;
+                let bytes = file.size().await?;
+                let pages = (bytes / UNIV_PAGE_SIZE as u64) as u32;
+                let size = if last && cfg.data_files.autoextend {
+                    let rounded = pages / PAGES_PER_MB * PAGES_PER_MB;
+                    if rounded < spec.size {
+                        error!(
+                            "auto-extending data file {} is of a smaller size \
+                             {} pages than specified ({} pages)",
+                            path.display(),
+                            rounded,
+                            spec.size
+                        );
+                        return Err(DbErr::Error);
+                    }
+                    rounded
+                } else {
+                    if pages != spec.size {
+                        error!(
+                            "data file {} is of a different size {} pages than \
+                             specified ({} pages)",
+                            path.display(),
+                            pages,
+                            spec.size
+                        );
+                        return Err(DbErr::Error);
+                    }
+                    pages
+                };
+                let page0 =
+                    file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await?;
+                let lsn = u64::from_be_bytes(
+                    page0
+                        [FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
+                        .try_into()
+                        .expect("8 bytes"),
+                );
+                min_lsn = min_lsn.min(lsn);
+                max_lsn = max_lsn.max(lsn);
+                one_opened = true;
+                files.push((path, size));
+            }
+            Err(e) => {
+                error!(
+                    "cannot open or create data file {}: {e}",
+                    path.display()
+                );
+                return Err(e.into());
+            }
+        }
+    }
+    let flushed_lsn = if one_opened { (min_lsn, max_lsn) } else { (0, 0) };
+    Ok(DataFiles { create_new_db, files, flushed_lsn })
+}
+
+/// The `.ibd` files directly under the subdirectories of `data_dir`, with
+/// their space ids (`fil_load_single_table_tablespaces`).
+async fn find_single_table_spaces(
+    backend: &dyn IoBackend,
+    data_dir: &std::path::Path,
+) -> Vec<(PathBuf, SpaceId, usize)> {
+    let mut paths = Vec::new();
+    let Ok(dbs) = std::fs::read_dir(data_dir) else { return Vec::new() };
+    for db in dbs.flatten() {
+        let db = db.path();
+        if !db.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&db) else { continue };
+        for f in entries.flatten() {
+            let p = f.path();
+            if p.extension().is_some_and(|e| e == "ibd") {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths {
+        let Ok(file) = backend.open(p.clone(), CreateMode::OsFileOpen).await
+        else {
+            continue;
+        };
+        let Ok(page) = file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await
+        else {
+            warn!("{} is too small to be a tablespace; ignored", p.display());
+            continue;
+        };
+        let space = mach_read_from_4(&page[FSP_SPACE_ID_OFFSET..]);
+        if space == 0 || space == u32::MAX {
+            warn!("{} has an invalid space id {space}; ignored", p.display());
+            continue;
+        }
+        let pages = std::fs::metadata(&p)
+            .map_or(0, |m| m.len() / UNIV_PAGE_SIZE as u64)
+            as usize;
+        out.push((p, space, pages));
+    }
+    out
+}
+
+impl Srv {
+    /// `innobase_start_or_create`.
+    pub async fn startup(s: SrvStartup) -> Result<Arc<Srv>, DbErr> {
+        let cfg = s.cfg;
+        let backend = default_backend();
+        let data_dir = cfg.data_dir();
+        if !data_dir.is_dir() {
+            error!(
+                "data home directory {} does not exist",
+                data_dir.display()
+            );
+            return Err(DbErr::Error);
+        }
+        // 1. The system tablespace files.
+        let data = open_or_create_data_files(&*backend, &cfg).await?;
+        // 2. The log, and crash recovery.
+        let log_cfg = SrvLogConfig {
+            log_dir: cfg.log_dir.clone(),
+            n_files: cfg.n_log_files,
+            file_size: cfg.log_file_size,
+            buf_size: cfg.log_buffer_size,
+            use_checksums: cfg.checksums,
+            recovery_memory: (cfg.buf_pool_size as usize).max(8 << 20),
+        };
+        let (log, report) = {
+            let store = if data.create_new_db {
+                FilePageStore::new()
+            } else {
+                let names: Vec<String> = data
+                    .files
+                    .iter()
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
+                let names: Vec<&str> =
+                    names.iter().map(|s| s.as_str()).collect();
+                FilePageStore::open_dir(&*backend, &data_dir, &names).await?
+            };
+            let r = srv_start_log_and_recover(
+                &*backend,
+                &log_cfg,
+                data.create_new_db,
+                &store,
+                data.flushed_lsn,
+            )
+            .await?;
+            store.flush().await?;
+            r
+        };
+        if let Some(r) = &report
+            && r.needed_recovery
+        {
+            info!(
+                "crash recovery from checkpoint {} to {}: {} pages applied",
+                r.checkpoint_lsn, r.recovered_lsn, r.n_pages_applied
+            );
+        }
+        let log = Arc::new(log);
+
+        // 3. File spaces, buffer pool, mini-transaction environment.
+        let fil_cfg = crate::srv::srv0srv::Config {
+            data_home: cfg.data_home.clone(),
+            ..Default::default()
+        };
+        let fil = Arc::new(Fil::with_backend(
+            cfg.open_files,
+            Arc::new(fil_cfg),
+            backend.clone(),
+        ));
+        let sys_name = data.files[0].0.display().to_string();
+        if !fil.space_create(&sys_name, 0, 0, FilType::FilTablespace) {
+            return Err(DbErr::Error);
+        }
+        let mut sys_size = 0u32;
+        for (path, size) in &data.files {
+            let p = path.display().to_string();
+            if !fil.node_create(&p, *size as usize, 0, false) {
+                return Err(DbErr::Error);
+            }
+            sys_size += size;
+        }
+        let mut ibd_spaces = Vec::new();
+        for (path, space, pages) in
+            find_single_table_spaces(&*backend, &data_dir).await
+        {
+            let p = path.display().to_string();
+            if fil.space_get_by_id(space).is_some() {
+                warn!(
+                    "{p} has the space id {space} of another tablespace; ignored"
+                );
+                continue;
+            }
+            fil.set_max_space_id_if_bigger(space);
+            if fil.space_create(&p, space, 0, FilType::FilTablespace)
+                && fil.node_create(&p, pages, space, false)
+            {
+                ibd_spaces.push((space, pages));
+            }
+        }
+        let doublewrite = if !cfg.doublewrite {
+            None
+        } else if data.create_new_db {
+            Some(NEW_DB_DOUBLEWRITE)
+        } else {
+            DoubleWrite::from_trx_sys(&fil).await?.map(|d| d.blocks())
+        };
+        let mut pcfg = BufPoolConfig::with_frames(
+            (cfg.buf_pool_size / UNIV_PAGE_SIZE as u64).max(64) as usize,
+        );
+        pcfg.use_checksums = cfg.checksums;
+        pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);
+        pcfg.pool_impl = cfg.pool_impl;
+        let deps = PoolDeps {
+            fil: fil.clone(),
+            wal: Arc::new(RedoWal(log.clone())),
+            doublewrite,
+            runtime: TokioRuntime::current(),
+            background_flusher: true,
+        };
+        let pool = BufPool::new(pcfg, deps)?;
+        for (space, pages) in ibd_spaces {
+            pool.space_added(space, pages as u32)?;
+        }
+        let last_size = data.files.last().map_or(0, |f| f.1);
+        let autoextend = cfg.data_files.autoextend.then_some(SysAutoExtend {
+            increment: cfg.autoextend_increment,
+            last_file_size_max: cfg.data_files.max_last,
+            last_file_size: last_size,
+        });
+        let lock_sys = LockSys::with_lock_wait_timeout(Some(
+            Duration::from_secs(s.lock_wait_timeout),
+        ));
+        let menv =
+            MtrEnv::new(fil.clone(), autoextend, Some(lock_sys.clone()));
+        let stack =
+            Arc::new(PoolStack::new(pool, LogSink::Redo(log.clone()), menv));
+        let io = PageEnv::Pool(stack.clone());
+
+        // 4. A new database: the system tablespace.
+        if data.create_new_db {
+            info!("creating the system tablespace ({sys_size} pages)");
+            let mut m = io.mtr().await?;
+            create_system_tablespace(&mut m, sys_size).await?;
+            m.commit().await?;
+            log.make_checkpoint_at(&stack.pool, None, true).await?;
+        }
+        // The insert buffer (`ibuf_init_at_db_start`): its tree exists
+        // now. Nothing is buffered or merged until merges are enabled
+        // below (`recv_no_ibuf_operations`).
+        let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?;
+        ibuf.set_force_recovery(cfg.force_recovery as usize);
+        ibuf.install()?;
+        // trx_sys_file_format_tag_init: an unset tag gets the minimum.
+        {
+            let mut m = io.mtr().await?;
+            let unset = {
+                let p = m.page(0, TRX_SYS_PAGE_NO).await?;
+                TrxSysHeader::new_checked(p)?.file_format_id().is_none()
+            };
+            if unset {
+                trx_sys_file_format_max_write(&mut m, 0).await?;
+            }
+            m.commit().await?;
+        }
+
+        // 5. Transactions, dictionary, rows.
+        let (trx_sys, recovered) =
+            TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        trx_sys.set_max_purge_lag(s.max_purge_lag);
+        let dict = Arc::new(DictSys::new());
+        let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
+        let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
+        dict_boot(&dict, &hdr).await.map_err(dict_err)?;
+        let row_start = dict_boot_row_id(hdr.row_id);
+        let base = RowEnv::new(
+            io.clone(),
+            trx_sys.clone(),
+            Arc::new(RowIdAlloc::new(row_start, None)),
+        );
+        let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
+        // Foreign key checks look up the other table in the cache, else
+        // load it.
+        let mut row = base.with_dict(crate::row::row0env::RowDict {
+            sys: dict.clone(),
+            loader: Some(Arc::new(AdapterTableLoader {
+                sys: dict.clone(),
+                adapters: adapters.clone(),
+            })),
+        });
+        row.rollback_on_timeout = s.rollback_on_timeout;
+        for t in dict.tables_lru() {
+            row.add_table(Arc::new(RowTable::new(t)));
+        }
+        let purge = TrxPurge::new(&trx_sys);
+
+        let io_capacity = cfg.io_capacity;
+        let srv = Arc::new(Srv {
+            cfg,
+            vars: SrvVars {
+                flush_log_at_trx_commit: AtomicU64::new(
+                    s.flush_log_at_trx_commit,
+                ),
+                file_per_table: AtomicBool::new(s.file_per_table),
+                rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
+                io_capacity: AtomicU64::new(io_capacity),
+            },
+            stats: SrvStats::default(),
+            backend,
+            fil,
+            log: log.clone(),
+            stack: stack.clone(),
+            io,
+            lock_sys,
+            trx_sys,
+            dict,
+            dict_hdr,
+            row,
+            adapters,
+            ibuf,
+            purge,
+            created: data.create_new_db,
+            row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
+            tasks: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
+        });
+
+        // The tables, for the rollback of recovered transactions and purge.
+        srv.load_dictionary().await?;
+        // Every tablespace is registered: the insert buffer may merge
+        // (it treats a missing space as dropped).
+        srv.ibuf.update_max_tablespace_id().await?;
+        srv.ibuf.set_merge_enabled(true);
+        srv.adapters.set_ibuf(&srv.ibuf);
+
+        // 6. Background work.
+        let rollback = if recovered.is_empty() {
+            None
+        } else {
+            info!(
+                "{} transaction(s) recovered from the undo logs",
+                recovered.len()
+            );
+            let srv2 = srv.clone();
+            Some(tokio::spawn(async move {
+                srv2.rollback_recovered(recovered).await
+            }))
+        };
+        let purge_task =
+            srv.purge.spawn(srv.row.purger(), Duration::from_secs(1));
+        let log_task = LogBackgroundTask::spawn_default(
+            log,
+            Arc::new(StackPreflush(stack)),
+        );
+        let ibuf_task = srv.ibuf.spawn_background(cfg_io_capacity(&srv));
+        *srv.tasks.lock() = Some(Tasks {
+            log: Some(log_task),
+            purge: Some(purge_task),
+            rollback,
+            ibuf: Some(ibuf_task),
+        });
+        // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
+        srv.create_foreign_tables().await?;
+        Ok(srv)
+    }
+
+    /// `trx_rollback_or_clean_all_recovered`.
+    async fn rollback_recovered(
+        &self,
+        recovered: Vec<Arc<Trx>>,
+    ) -> Result<(), DbErr> {
+        let mut undo = self.row.undoer();
+        let r = self
+            .trx_sys
+            .rollback_or_clean_recovered(&recovered, &mut undo)
+            .await;
+        if let Err(e) = &r {
+            error!("rollback of recovered transactions failed: {e:?}");
+        }
+        r
+    }
+
+    /// The row layer environment with the current `rollback_on_timeout`.
+    pub fn row_env(&self) -> RowEnv {
+        let mut env = self.row.clone();
+        env.rollback_on_timeout =
+            self.vars.rollback_on_timeout.load(Ordering::Relaxed);
+        env
+    }
+
+    /// Registers the row-layer descriptor of a cached table (after DDL or
+    /// a load), replacing an older one.
+    pub fn register_table(
+        &self,
+        table: Arc<crate::dict::dict0mem::DictTable>,
+    ) {
+        self.row.add_table(Arc::new(RowTable::new(table)));
+    }
+
+    /// Registers a row-layer descriptor.
+    pub fn register_row_table(&self, table: Arc<RowTable>) {
+        self.row.add_table(table);
+    }
+
+    /// Brings the row-layer descriptor of table `id` in line with the
+    /// dictionary cache: a new descriptor when the cached table changed
+    /// (indexes added or dropped, renamed), none when it is gone.
+    pub fn refresh_row_table(&self, id: u64) -> Option<Arc<RowTable>> {
+        let Some(dict) = self.dict.table_get_on_id_in_cache(id) else {
+            self.unregister_table(id);
+            return None;
+        };
+        if let Some(rt) = self.row.table(id)
+            && Arc::ptr_eq(&rt.dict, &dict)
+        {
+            return Some(rt);
+        }
+        let rt = Arc::new(RowTable::new(dict));
+        self.row.add_table(rt.clone());
+        Some(rt)
+    }
+
+    /// Forgets the row-layer descriptor of a dropped table.
+    pub fn unregister_table(&self, id: u64) {
+        self.row.tables.write().remove(&id);
+    }
+
+    /// The row-layer descriptor of table `id`.
+    pub fn row_table(&self, id: u64) -> Option<Arc<RowTable>> {
+        self.row.table(id)
+    }
+
+    /// Keeps the row id counter on disk ahead of the ids handed out: called
+    /// before an insert into a table with a generated clustered index.
+    /// After a crash, `dict_boot` starts from the stored value rounded up
+    /// plus `DICT_HDR_ROW_ID_WRITE_MARGIN`; the stored value is refreshed
+    /// whenever fewer than half a margin of ids are left, in a
+    /// mini-transaction logged before the insert's.
+    pub async fn reserve_row_id(&self) -> Result<(), DbErr> {
+        use crate::dict::dict0boot::DICT_HDR_ROW_ID_WRITE_MARGIN as M;
+        let mut stored = self.row_id_flushed.lock().await;
+        let next = self.row.row_ids.peek();
+        if next + M / 2 >= dict_boot_row_id(*stored) {
+            self.dict_hdr.flush_row_id(next).await.map_err(dict_err)?;
+            *stored = next;
+        }
+        Ok(())
+    }
+
+    /// The end of a transaction commit (`trx_commit_off_kernel`'s log
+    /// write): with `flush_log_at_trx_commit` 1 the log is written and
+    /// flushed up to the commit, with 2 only written, with 0 left to the
+    /// once-a-second background sync.
+    pub async fn commit_log_write(&self) -> Result<(), DbErr> {
+        let lsn = self.log.get_lsn();
+        self.stats.log_write_reqs.fetch_add(1, Ordering::Relaxed);
+        match self.vars.flush_log_at_trx_commit.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            2 => self.log.write_to(lsn, false).await,
+            _ => {
+                self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
+                self.log.flush_up_to(lsn).await
+            }
+        }
+    }
+
+    /// Wakes the purge task (after commits that added history).
+    pub fn wake_purge(&self) {
+        if let Some(t) = self.tasks.lock().as_ref()
+            && let Some(p) = &t.purge
+        {
+            p.wake();
+        }
+    }
+
+    /// Whether [`Srv::shutdown`] has run.
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::Acquire)
+    }
+
+    /// `innobase_shutdown` / `logs_empty_and_mark_files_at_shutdown`.
+    pub async fn shutdown(&self, mode: SrvShutdown) -> Result<(), DbErr> {
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let tasks = self.tasks.lock().take();
+        let mut first_err = Ok(());
+        let mut note = |r: Result<(), DbErr>| {
+            if let Err(e) = r {
+                error!("shutdown: {e:?}");
+                if first_err.is_ok() {
+                    first_err = Err(e);
+                }
+            }
+        };
+        if let Some(mut t) = tasks {
+            if let Some(h) = t.rollback.take() {
+                note(h.await.unwrap_or(Err(DbErr::Error)));
+            }
+            if let Some(p) = t.purge.take() {
+                note(p.shutdown().await);
+            }
+            if mode == SrvShutdown::Normal {
+                let mut purger = self.row.purger();
+                note(self.purge.run_until_idle(&mut purger).await);
+            }
+            if let Some(b) = t.ibuf.take() {
+                b.stop().await;
+            }
+            // srv_fast_shutdown 0 merges the whole insert buffer.
+            if mode == SrvShutdown::Normal {
+                note(
+                    self.ibuf
+                        .shutdown_merge(cfg_io_capacity(self))
+                        .await
+                        .map(|_| ()),
+                );
+            }
+            if let Some(l) = t.log.take() {
+                note(l.stop().await);
+            }
+        }
+        self.ibuf.uninstall();
+        match mode {
+            SrvShutdown::NoBufpoolFlush => {
+                note(self.log.flush_up_to(self.log.get_lsn()).await);
+                note(self.stack.pool.shutdown(ShutdownFlush::NoFlush).await);
+            }
+            _ => {
+                note(
+                    self.log
+                        .make_checkpoint_at(&self.stack.pool, None, true)
+                        .await,
+                );
+                note(self.stack.pool.shutdown(ShutdownFlush::Normal).await);
+                let lsn = self.log.last_checkpoint_lsn();
+                note(self.write_flushed_lsn_to_data_files(lsn).await);
+                info!("shutdown completed; log sequence number {lsn}");
+            }
+        }
+        note(self.fil.flush_file_spaces(FilType::FilTablespace).await);
+        first_err
+    }
+
+    /// `fil_write_flushed_lsn_to_data_files`: writes `lsn` to
+    /// `FIL_PAGE_FILE_FLUSH_LSN` of the first page of every system
+    /// tablespace file (outside the checksummed range, so the page
+    /// checksum stays valid).
+    async fn write_flushed_lsn_to_data_files(
+        &self,
+        lsn: Lsn,
+    ) -> Result<(), DbErr> {
+        let mut first_page = 0u32;
+        let sizes: Vec<usize> = {
+            let space = self.fil.space_get_by_id(0).ok_or(DbErr::Error)?;
+            space.nodes().nodes.iter().map(|n| n.size_in_pages).collect()
+        };
+        for size in sizes {
+            let mut page =
+                self.fil.read(0, first_page, 0, UNIV_PAGE_SIZE).await?;
+            page[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
+                .copy_from_slice(&lsn.to_be_bytes());
+            self.fil.write(0, first_page, 0, &page).await?;
+            first_page += size as u32;
+        }
+        self.fil.flush(0).await
+    }
+}

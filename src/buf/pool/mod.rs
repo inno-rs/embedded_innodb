@@ -47,6 +47,7 @@ pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
     PoolImpl, ShutdownFlush, VmConfig,
 };
+pub use core::ReadHook;
 pub use dblwr::DoubleWrite;
 pub use dispatch::BufPool;
 pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};

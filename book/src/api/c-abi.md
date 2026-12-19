@@ -1,12 +1,12 @@
 # C ABI
 
-> **Status: implemented as a surface.** All 111 `ib_*` functions are exported
-> with their 1.0.6 names, signatures and error codes, and the original 1.0.6
-> test programs compile and link against our header and library unchanged.
-> What the functions *do* is what [`innodb::api`](overview.md) does today:
-> configuration, schemas, tuples, error strings and the version are real;
-> everything that needs storage returns `DB_UNSUPPORTED` until the storage
-> layers land (see [the roadmap](../contributing/roadmap.md)).
+> **Status: implemented.** All 111 `ib_*` functions are exported with their
+> 1.0.6 names, signatures and error codes and run on the engine
+> ([`innodb::api`](overview.md)). The original 1.0.6 test programs compile
+> and link against our header and library unchanged, and the native
+> conformance runner compares their output with the C library's. By
+> decision, `IB_TBL_COMPRESSED` tables, `ib_exec_sql` and `ib_exec_ddl_sql`
+> return `DB_UNSUPPORTED`.
 
 ## Goals
 
@@ -99,15 +99,26 @@ may be.
   `DB_ERROR` (1.0.6 crashes). `ib_shutdown` without a started engine returns
   `DB_SUCCESS`, as in 1.0.6.
 
-## Before `ib_startup` succeeds
+## Before `ib_startup`
 
-`ib_startup` currently returns `DB_UNSUPPORTED`. Until an engine has started,
-calls that need one are delegated to `Engine::detached`, an engine handle with
-no storage: they validate their arguments exactly as `innodb::api` does
-(`ib_database_create("a/b")` is `IB_FALSE`, `ib_status_get_i64` of an unknown
-name is `DB_NOT_FOUND`, `ib_table_truncate` of a bad name is
-`DB_DATA_MISMATCH`) and then return `DB_UNSUPPORTED`. Once startup works,
-calls made before it should report "not started" instead.
+Until an engine has started, calls that need one are delegated to
+`Engine::detached`, an engine handle with no storage: they validate their
+arguments exactly as `innodb::api` does (`ib_database_create("a/b")` is
+`IB_FALSE`, `ib_status_get_i64` of an unknown name is `DB_NOT_FOUND`,
+`ib_table_truncate` of a bad name is `DB_DATA_MISMATCH`) and then return
+`DB_UNSUPPORTED`.
+
+## Threads and the runtime
+
+Each call runs the engine's future to completion on a helper thread with a
+32 MiB stack while the calling thread waits: application threads may have
+small stacks (512 KiB for a secondary pthread on macOS), and debug builds of
+the engine need more. A C callback that calls back into the library from
+inside a call (a schema visitor calling `ib_table_schema_visit`) runs its
+call on that helper thread. The library installs a `tracing` subscriber that
+forwards the engine's log to the `ib_logger_set` callback (`INNODB_LOG` sets
+the level, default `warn`). `INNODB_REDO_VERIFY=0` turns off the redo
+self-check of debug builds.
 
 ## Configuration and the variadic functions
 
@@ -153,17 +164,17 @@ the Rust configuration holds a trampoline that calls it.
 |---|---|---|
 | Version, errors | `ib_api_version`, `ib_strerror` | real |
 | Lifecycle | `ib_init`, `ib_shutdown`, `ib_cfg_init`, `ib_cfg_shutdown` | real |
-| | `ib_startup` | `DB_UNSUPPORTED` (an unknown format is `DB_UNSUPPORTED` and logged, as in 1.0.6) |
+| | `ib_startup` | real (an unknown format is `DB_UNSUPPORTED` and logged, as in 1.0.6) |
 | Configuration | `ib_cfg_var_get_type`, `ib_cfg_set` (all five types), `ib_cfg_get`, `ib_cfg_get_all` | real |
 | Logging, compare | `ib_logger_set`, `ib_set_client_compare` | real |
-| Table schemas | `ib_table_schema_create`, `_add_col`, `_add_index`, `_delete` | real (`IB_TBL_COMPRESSED` is `DB_UNSUPPORTED`) |
+| Table schemas | `ib_table_schema_create`, `_add_col`, `_add_index`, `_delete` | real (`IB_TBL_COMPRESSED` is `DB_UNSUPPORTED` by decision) |
 | Index schemas | `ib_index_schema_add_col`, `_set_clustered`, `_set_unique`, `_delete` | real |
-| Tuples | `ib_col_*` (5), `ib_tuple_read_*` / `ib_tuple_write_*` (20), `ib_tuple_clear`, `_copy`, `_get_n_cols`, `_get_n_user_cols`, `_delete` | real, but tuples come from cursors, which need an open table |
-| Cursor without storage | `ib_cursor_open_index_using_name`, `_reset`, `_close`, `_attach_trx`, `_set_match_mode`, `_set_simple_select`, `_set_cluster_access`, `_stmt_begin`, `_is_positioned`, the four `*_tuple_create`, `ib_tuple_get_cluster_key` | real, once a cursor exists |
-| Transactions | `ib_trx_begin` (NULL), `ib_trx_start`, `_commit`, `_rollback`, `_release`, savepoints, `ib_table_lock`, schema latch calls | `DB_UNSUPPORTED` after validation; `ib_trx_state`, `ib_schema_lock_is_*` are real |
-| DDL | `ib_table_create`, `_rename`, `_drop`, `_truncate`, `_get_id`, `ib_index_schema_create`, `ib_index_create`, `_drop`, `_get_id`, `ib_database_create`, `_drop`, `ib_table_schema_visit`, `ib_schema_tables_iterate` | `DB_UNSUPPORTED` after validation |
-| Opening and row access | `ib_cursor_open_table`, `_open_table_using_id`, `_open_index_using_id`, `_insert_row`, `_update_row`, `_delete_row`, `_read_row`, `_first`, `_last`, `_next`, `_prev`, `_moveto`, `_lock`, `_set_lock_mode`, `_truncate` | `DB_UNSUPPORTED` after validation |
-| Status | `ib_status_get_i64` | `DB_NOT_FOUND` for unknown names, else `DB_UNSUPPORTED` |
+| Tuples | `ib_col_*` (5), `ib_tuple_read_*` / `ib_tuple_write_*` (20), `ib_tuple_clear`, `_copy`, `_get_n_cols`, `_get_n_user_cols`, `_delete` | real |
+| Cursors | `ib_cursor_open_index_using_name`, `_reset`, `_close`, `_attach_trx`, `_set_match_mode`, `_set_simple_select`, `_set_cluster_access`, `_stmt_begin`, `_is_positioned`, the four `*_tuple_create`, `ib_tuple_get_cluster_key` | real |
+| Transactions | `ib_trx_begin`, `ib_trx_start`, `_commit`, `_rollback`, `_release`, `_state`, savepoints, `ib_table_lock`, schema latch calls | real |
+| DDL | `ib_table_create`, `_rename`, `_drop`, `_truncate`, `_get_id`, `ib_index_schema_create`, `ib_index_create`, `_drop`, `_get_id`, `ib_database_create`, `_drop`, `ib_table_schema_visit`, `ib_schema_tables_iterate` | real (`ib_index_create` of a clustered index on an existing table is `DB_UNSUPPORTED`) |
+| Opening and row access | `ib_cursor_open_table`, `_open_table_using_id`, `_open_index_using_id`, `_insert_row`, `_update_row`, `_delete_row`, `_read_row`, `_first`, `_last`, `_next`, `_prev`, `_moveto`, `_lock`, `_set_lock_mode`, `_truncate` | real |
+| Status | `ib_status_get_i64` | real (all 41 variables) |
 | Internal SQL | `ib_exec_sql`, `ib_exec_ddl_sql` | `DB_UNSUPPORTED` (deferred) |
 
 ## Tests
@@ -178,8 +189,9 @@ the Rust configuration holds a trampoline that calls it.
     type, the logger, schemas and tuples. To reach tuples before tables can be
     opened it uses a test-only entry point,
     `innodb_capi_test_cursor_from_schema` (feature `test-hooks` of
-    `innodb-capi-abi`, enabled only by this crate). Checks marked TEMPORARY
-    pin today's `DB_UNSUPPORTED` results and change when startup works.
+    `innodb-capi-abi`, enabled only by this crate); such a cursor has no
+    storage, so its row operations are `DB_UNSUPPORTED`. It then starts the
+    engine in a temporary directory and runs transactions and DDL.
   - `reference_programs`: the 24 original 1.0.6 test programs from the oracle
     submodule (`oracle/innodb-c/embedded_innodb/tests`), compiled unchanged
     (only `main`, and the `get_all` helper two of them define, are renamed by

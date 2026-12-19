@@ -6,7 +6,6 @@ use parking_lot::Mutex;
 
 use super::{
     api0eng::{EngineInner, TableMeta, default_compare},
-    api0trx::{SchemaLatch, TrxInner},
     *,
 };
 
@@ -351,6 +350,7 @@ fn test_engine() -> Arc<EngineInner> {
     Arc::new(EngineInner {
         config: Mutex::new(Config::new()),
         client_compare: Mutex::new(default_compare),
+        srv: None,
     })
 }
 
@@ -372,14 +372,7 @@ fn test_table() -> Arc<TableMeta> {
 #[tokio::test]
 async fn cursor_tuple_constructors() {
     let engine = test_engine();
-    let trx = Trx {
-        engine: engine.clone(),
-        inner: Mutex::new(TrxInner {
-            state: TrxState::Active,
-            level: TrxLevel::RepeatableRead,
-            schema_latch: SchemaLatch::None,
-        }),
-    };
+    let trx = Trx::detached(engine.clone());
     let mut cur = Cursor::new(engine, None, test_table(), 0);
     let row = cur.clust_read_tuple_create();
     assert_eq!((row.n_cols(), row.n_user_cols()), (6, 3));
@@ -427,13 +420,400 @@ async fn cursor_tuple_constructors() {
     );
 }
 
+/// A configuration with its files in `dir` and small logs.
+fn config_in(dir: &std::path::Path) -> Config {
+    let mut c = Config::new();
+    let home = format!("{}/", dir.display());
+    c.set_text("data_home_dir", &home).unwrap();
+    c.set_text("log_group_home_dir", &home).unwrap();
+    c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
+    c.set_int("log_file_size", 4 << 20).unwrap();
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    // Read-only after startup.
+    assert_eq!(
+        e.cfg_set("buffer_pool_size", CfgValue::Ulint(16 << 20)).unwrap_err(),
+        DbErr::Readonly
+    );
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(3)).unwrap();
+    assert_eq!(
+        e.srv().unwrap().lock_sys.lock_wait_timeout(),
+        Some(std::time::Duration::from_secs(3))
+    );
+    // max_purge_lag reaches the purge (srv_max_purge_lag).
+    assert_eq!(e.srv().unwrap().trx_sys.max_purge_lag(), 0);
+    e.cfg_set("max_purge_lag", CfgValue::Ulong(1000)).unwrap();
+    assert_eq!(e.srv().unwrap().trx_sys.max_purge_lag(), 1000);
+    for name in STATUS_VARIABLES {
+        e.status_get_i64(name).unwrap();
+    }
+    assert_eq!(e.status_get_i64("page_size").unwrap(), 16384);
+    assert_eq!(e.status_get_i64("nope").unwrap_err(), DbErr::NotFound);
+    let e2 = e.clone();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(e2.status_get_i64("page_size").unwrap_err(), DbErr::Error);
+    // Restart on the same files.
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+    assert!(dir.path().join("ibdata1").exists());
+}
+
 #[tokio::test]
-async fn startup_is_not_implemented_yet() {
-    let err =
-        Engine::startup(Config::new(), Some("Barracuda")).await.err().unwrap();
-    assert_eq!(err, DbErr::Unsupported);
+async fn startup_rejects_unknown_formats() {
     let err =
         Engine::startup(Config::new(), Some("Cheetah")).await.err().unwrap();
     assert_eq!(err, DbErr::Unsupported);
     assert!(err.context().unwrap().contains("unknown file format"));
+}
+
+struct Collect(Vec<String>);
+
+impl SchemaVisitor for Collect {
+    fn version(&self) -> SchemaVisitorVersion {
+        SchemaVisitorVersion::TableAndIndexCol
+    }
+    fn table(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+        n_cols: usize,
+        n_indexes: usize,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!(
+            "{name} {format:?} {page_size} {n_cols} {n_indexes}"
+        ));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn table_col(
+        &mut self,
+        name: &str,
+        col_type: ColType,
+        len: u32,
+        attr: ColAttr,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("col {name} {col_type:?} {len} {}", attr.bits()));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn index(
+        &mut self,
+        name: &str,
+        clustered: bool,
+        unique: bool,
+        n_cols: usize,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("index {name} {clustered} {unique} {n_cols}"));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn index_col(
+        &mut self,
+        name: &str,
+        prefix_len: u32,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("icol {name} {prefix_len}"));
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transactions_and_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.database_create("db").await.unwrap();
+    assert!(dir.path().join("db").is_dir());
+
+    // Schema latches.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    assert_eq!(trx.state(), TrxState::Active);
+    assert_eq!(trx.schema_unlock().await.unwrap_err(), DbErr::SchemaNotLocked);
+    trx.schema_lock_shared().await.unwrap();
+    assert!(trx.schema_lock_is_shared());
+    assert_eq!(
+        trx.schema_lock_exclusive().await.unwrap_err(),
+        DbErr::SchemaNotLocked
+    );
+    trx.schema_unlock().await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.schema_lock_shared().await.unwrap();
+    assert!(trx.schema_lock_is_exclusive());
+
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_col("c1", ColType::Int, ColAttr::UNSIGNED, 0, 4).unwrap();
+    s.add_varchar_col("c2", 10).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("c1", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_c2").unwrap().add_col("c2", 4).unwrap();
+    let id = trx.table_create(&s).await.unwrap();
+    assert_eq!(
+        trx.table_create(&s).await.unwrap_err(),
+        DbErr::TableIsBeingUsed
+    );
+    let mut v = Collect(Vec::new());
+    trx.table_schema_visit("db/t", &mut v).await.unwrap();
+    assert_eq!(
+        v.0,
+        [
+            "db/t Compact 0 5 2",
+            "col c1 Int 4 2",
+            "col c2 Varchar 10 0",
+            "col DB_ROW_ID Sys 6 1",
+            "col DB_TRX_ID Sys 6 1",
+            "col DB_ROLL_PTR Sys 7 1",
+            "index PRIMARY true true 1",
+            "icol c1 0",
+            "index by_c2 false false 1",
+            "icol c2 4",
+        ]
+    );
+    let mut names = Vec::new();
+    trx.schema_tables_iterate(&mut |n| {
+        names.push(n.to_owned());
+        std::ops::ControlFlow::Continue(())
+    })
+    .await
+    .unwrap();
+    assert!(names.contains(&"db/t".to_owned()), "{names:?}");
+    assert!(names.contains(&"SYS_FOREIGN".to_owned()), "{names:?}");
+    trx.commit().await.unwrap();
+
+    assert_eq!(e.table_get_id("db/t").await.unwrap(), id);
+    assert_eq!(
+        e.table_get_id("db/none").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    let ix = e.index_get_id("db/t", "by_c2").await.unwrap();
+    assert_eq!(ix.0 >> 32, id.0);
+
+    // Rename, drop the index, truncate; they survive a restart.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    assert!(trx.schema_lock_is_exclusive());
+    trx.index_drop(ix).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(
+        e.table_get_id("db/t").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    let new_id = e.table_truncate("db/u").await.unwrap();
+    assert_ne!(new_id, id);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    assert_eq!(e.table_get_id("db/u").await.unwrap(), new_id);
+    assert_eq!(
+        e.index_get_id("db/u", "by_c2").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    // A rolled back create leaves no table behind after a restart.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s2 = TableSchema::new("db/v", TblFmt::Redundant, 0).unwrap();
+    s2.add_u32_col("a").unwrap();
+    trx.table_create(&s2).await.unwrap();
+    trx.table_drop("db/u").await.unwrap();
+    trx.commit().await.unwrap();
+    e.database_drop("db").await.unwrap();
+    assert_eq!(
+        e.table_get_id("db/v").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The insert buffer through the engine: a table whose secondary index
+/// outgrows a small buffer pool buffers inserts into its leaves; they
+/// survive a shutdown without the merge (`IB_SHUTDOWN_NO_IBUFMERGE_PURGE`)
+/// and a restart, are merged when the leaves are read, and both trees
+/// stay valid. Then a normal shutdown merges what is left.
+async fn ibuf_survives_restart(pool: crate::buf::pool::api::PoolImpl) {
+    const N: u32 = 12_000;
+    // A permutation of 0..N: secondary keys arrive in random order.
+    let key = |i: u32| (i.wrapping_mul(7919) % N, i);
+    let pad = |k: u32| format!("{k:08}{}", "x".repeat(300));
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config_in(dir.path());
+    cfg.set_int("buffer_pool_size", 5 << 20).unwrap();
+    let start = |cfg: Config| {
+        Engine::startup_with_pool(cfg, Some("Barracuda"), Some(pool))
+    };
+    let e = start(cfg.clone()).await.unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_varchar_col("v", 400).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    for chunk in (0..N).collect::<Vec<_>>().chunks(1000) {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for &i in chunk {
+            let (k, id) = key(i);
+            row.clear();
+            row.write_u32(0, id).unwrap();
+            row.col_set_value(1, Some(pad(k).as_bytes())).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    let buffered = e.srv().unwrap().ibuf.data().n_inserts;
+    assert!(buffered > 0, "{pool:?}: nothing was buffered");
+    e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+
+    for mode in [ShutdownMode::Normal, ShutdownMode::Normal] {
+        let e = start(cfg.clone()).await.unwrap();
+        let srv = e.srv().unwrap().clone();
+        // Every row, in secondary key order.
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut sec = c.open_index_using_name("by_v").await.unwrap();
+        let mut t = sec.sec_read_tuple_create();
+        let mut n = 0u32;
+        let mut r = sec.first().await;
+        while r.is_ok() {
+            sec.read_row(&mut t).await.unwrap();
+            let v = t.col_get_value(0).unwrap().unwrap();
+            assert_eq!(&v[..8], format!("{n:08}").as_bytes(), "{pool:?}");
+            n += 1;
+            t.clear();
+            r = sec.next().await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        assert_eq!(n, N, "{pool:?}");
+        drop((sec, c));
+        trx.commit().await.unwrap();
+        let id = e.table_get_id("db/t").await.unwrap();
+        let rt = srv.adapters.row_env().table(id.0).unwrap();
+        for index in &rt.indexes {
+            let mut io = srv.io.mtr().await.unwrap();
+            crate::btr::btr0btr::btr_validate_index(&mut io, &index.def)
+                .await
+                .unwrap_or_else(|m| panic!("{pool:?}: {m}"));
+        }
+        e.shutdown(mode).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibuf_survives_restart_hash_pool() {
+    ibuf_survives_restart(crate::buf::pool::api::PoolImpl::Hash).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibuf_survives_restart_vmcache_pool() {
+    ibuf_survives_restart(crate::buf::pool::api::PoolImpl::VmCache).await;
+}
+
+/// Records whose size is within a few bytes of the free space of a page
+/// fit: the size the B-tree checks before an insert includes
+/// `DB_ROLL_PTR` (allocated with the row, as `row_ins_alloc_sys_fields`
+/// does), so it is the size of the record inserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserts_that_nearly_fill_a_page() {
+    const N: u32 = 6000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_varchar_col("k", 128).unwrap();
+    s.add_col("b", ColType::Blob, ColAttr::NONE, 0, 0).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("k", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..N {
+        let k = format!("{:06}", i.wrapping_mul(7919) % N);
+        let b = vec![b'x'; 500 + (i as usize * 613) % 3500];
+        row.clear();
+        row.col_set_value(0, Some(k.as_bytes())).unwrap();
+        row.col_set_value(1, Some(&b)).unwrap();
+        c.insert_row(&row)
+            .await
+            .unwrap_or_else(|e| panic!("row {i}, blob {}: {e:?}", b.len()));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Purge skips the undo records of a table truncated (or dropped) after
+/// they were written, as 1.0.6 does for a table it no longer finds: a
+/// normal shutdown, which purges everything, succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_after_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_b").unwrap().add_col("b", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..200u32 {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        row.write_u32(1, i % 7).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    // Delete them all: delete-mark undo records for purge.
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    while c.first().await.is_ok() {
+        c.delete_row().await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

@@ -1,11 +1,11 @@
 # Rust API design and ib_* mapping
 
-> **Status: surface defined, storage pending.** The `innodb::api` module
-> declares the Rust form of all 111 `ib_*` functions (its module docs map each
-> one). Pure calls — schema building and validation, tuples and typed column
-> access, configuration, error codes — work today. Calls that need storage,
-> starting with `Engine::startup`, return `DB_UNSUPPORTED` until the layers
-> below exist.
+> **Status: implemented.** The `innodb::api` module is the Rust form of all
+> 111 `ib_*` functions (its module docs map each one) and runs on the engine:
+> startup and shutdown, transactions, DDL, cursors and rows, status. By
+> decision, compressed tables, `exec_sql` and `exec_ddl_sql` return
+> `DB_UNSUPPORTED`, as does `index_create` of a clustered index on an
+> existing table.
 > The function-by-function contract, including argument validation and error
 > codes for each `ib_*` call, is specified in
 > [`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md).

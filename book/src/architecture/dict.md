@@ -78,7 +78,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   - `create_or_check_foreign_constraint_tables`, which creates SYS_FOREIGN and
     SYS_FOREIGN_COLS at first startup. A unit test checks that their rows equal
     the records of a C-created `ibdata1`, including the ids and roots 46 to 49;
-  - `add_foreigns_to_dictionary`;
+  - `add_foreigns_to_dictionary`, and `add_foreign_constraints`, the Rust
+    entry point for creating constraints. It runs the checks of
+    `dict_create_foreign_constraints_low`, writes the rows, then runs
+    `dict_load_foreigns`;
   - `drop_table`, `drop_index`, `rename_table` (which also renames constraint
     ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (new roots and a
     new table id);
@@ -104,10 +107,50 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   `MemSysTables` (with a per-transaction undo journal), `MemDictTrx` and
   `MemFil` implement the traits in memory for the tests. The API stubs carry
   `INTEGRATION(dict)` markers that name the call each stub becomes.
-- `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
-  the interim `Dict` cache that the B-tree, page and record code still uses.
-  The integration step moves those users to `DictIndex` and `DictSys` and then
-  removes them. (`Table` still puts the system columns first, unlike 1.0.6.)
+- `dict0adapt.rs`: `DictAdapters`, the integration traits over a real engine.
+  `DictAdapters::new(row_env, fil)` takes the row environment (its page
+  environment, the buffer pool with the redo log, holds the system tables)
+  and the tablespace registry of the pool.
+  - `SysTableReader`: a persistent cursor scan under `BTR_SEARCH_LEAF`. It
+    opens on the first record `>=` the key (`btr_pcur_open_on_user_rec`) and
+    stops at the first record past it in the collation order of the column.
+    It reads the newest version without record locks, as `dict0load.c` does.
+  - `SysTableWriter`: `row_insert_for_client` / `row_update_for_client` on
+    the system tables in the DDL transaction, with undo logging and record
+    locks. An update whose clustered key changes (RENAME, TRUNCATE's new
+    table id) is a delete-mark plus insert, as `row_upd_clust_rec_by_insert`
+    does. The `PAGE_NO` write is in place (`MLOG_4BYTES`, no undo). When the
+    row layer rolls back the insert of a SYS_INDEXES row, it calls
+    `dict_drop_index_tree`, as `row_undo_ins_remove_clust_rec` does. This
+    frees the tree and writes `PAGE_NO = FIL_NULL`, the root free and the
+    write in one mini-transaction.
+  - `DictTrx`: `EngineDictTrx` (`ad.dict_trx(trx)` / `ad.new_dict_trx()`)
+    wraps a real `Trx`. It sets `trx->dict_operation` / `table_id`, which go
+    into the undo log header. Commit is `trx_commit`; rollback is
+    `trx_general_rollback` with `RowEnv::undoer`. The writer finds the
+    transaction by the id it had when the wrapper was made. After a commit
+    inside a DDL operation, the row layer restarts it at the next row
+    operation.
+  - `register_sys_tables` registers the `SYS_*` tables with the row
+    environment. Call it before recovered transactions are rolled back.
+  - `DictFil` / `DdlFil`: `.ibd` files through `Fil`
+    (`create_new_single_table_space`, `delete_tablespace`,
+    `rename_tablespace`, `open_single_table_tablespace`), each with its
+    `MLOG_FILE_CREATE(2)` / `DELETE` / `RENAME` record in a mini-transaction of
+    its own, as `fil_op_write_log` writes them. A new space is announced to
+    the buffer pool and gets its header (`fsp_header_init`); a deleted one is
+    discarded from the pool first (`buf_LRU_invalidate_tablespace`).
+    `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
+    data directory at startup.
+  - Two harness tests check the adapters against the C library on one set of
+    files (`c_oracle_dict_ddl`). In the first, the C engine creates the
+    database. This engine then runs CREATE TABLE / INDEX, RENAME, TRUNCATE
+    and DROP through `DictDdl` over the adapters, inserts rows and shuts
+    down. The C engine then lists, describes and reads our tables, inserts
+    into them and runs DDL of its own on them. Finally this engine loads the
+    C engine's DDL. In the second, this engine crashes during CREATE TABLE.
+    The C engine recovers and rolls the DDL back, as it does its own; like
+    1.0.6, it leaves the `.ibd` file behind.
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

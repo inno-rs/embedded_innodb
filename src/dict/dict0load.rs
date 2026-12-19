@@ -1,9 +1,10 @@
 //! Loading table definitions from the system tables (`dict/dict0load.c`).
 //!
 //! The loader reads the system tables through [`SysTableReader`], a scan
-//! of one index of a system table by its first field. INTEGRATION(btr):
-//! the production reader is a B-tree cursor (`btr_pcur_open_on_user_rec`
-//! and `btr_pcur_move_to_next_user_rec`) under a mini-transaction.
+//! of one index of a system table by its first field. The production
+//! reader is [`crate::dict::dict0adapt::DictAdapters`], a B-tree cursor
+//! (`btr_pcur_open_on_user_rec` and `btr_pcur_move_to_next_user_rec`)
+//! under a mini-transaction.
 //! [`crate::dict::dict0sysmem::MemSysTables`] is an in-memory
 //! implementation and [`crate::dict::dict0sysmem::PageSysTableReader`]
 //! reads the index pages of a tablespace image.
@@ -72,7 +73,9 @@ pub trait SysTableReader: Send + Sync {
 
 /// Checks that the tablespace of a table is available
 /// (`fil_space_for_table_exists_in_mem`, then
-/// `fil_open_single_table_tablespace`). INTEGRATION(fil).
+/// `fil_open_single_table_tablespace`).
+/// [`crate::dict::dict0adapt::DictAdapters`] implements it over the
+/// tablespace registry.
 pub trait DictFil: Send + Sync {
     /// Whether space `space` of table `name` exists or could be opened.
     fn space_for_table_exists(
@@ -229,7 +232,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         let table = self.sys.table_add_to_cache(table)?;
         match self.load_indexes(g, &table).await {
             Ok(()) => {
-                let _ = self.load_foreigns(g, name).await;
+                let _ = self.load_foreigns(g, name, true).await;
             }
             Err(e) if !self.force_recovery => {
                 self.sys.table_remove_from_cache(table.id)?;
@@ -416,11 +419,13 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// `dict_load_foreigns`: loads the foreign key constraints in which
     /// table `table_name` is the foreign or the referenced table, through
     /// SYS_FOREIGN.FOR_IND and REF_IND. Fails with `DB_ERROR` if there is
-    /// no SYS_FOREIGN.
+    /// no SYS_FOREIGN. `check_charsets`: the charsets of the constraint
+    /// columns must match (see [`DictSys::foreign_add_to_cache`]).
     pub async fn load_foreigns(
         &self,
         g: &DictMutexGuard,
         table_name: &[u8],
+        check_charsets: bool,
     ) -> DictResult<()> {
         let Some(sys_foreign) =
             self.table_get_low(g, SYS_FOREIGN.as_bytes()).await?
@@ -440,7 +445,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
                     continue;
                 }
                 let id = rec.field(1)?.to_vec();
-                self.load_foreign(g, &id).await?;
+                self.load_foreign(g, &id, check_charsets).await?;
             }
         }
         Ok(())
@@ -452,6 +457,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         &self,
         g: &DictMutexGuard,
         id: &[u8],
+        check_charsets: bool,
     ) -> DictResult<()> {
         let sys_foreign = sys_table(self.sys, SYS_FOREIGN)?;
         let recs = self
@@ -475,8 +481,12 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             foreign_index: None,
             referenced_index: None,
         };
-        // dict_load_foreign_cols
-        let sys_cols = sys_table(self.sys, SYS_FOREIGN_COLS)?;
+        // dict_load_foreign_cols (`dict_table_get_low`: loaded if it is not
+        // in the cache yet).
+        let sys_cols = self
+            .table_get_low(g, SYS_FOREIGN_COLS.as_bytes())
+            .await?
+            .ok_or(DictErr::Corruption)?;
         let recs = self
             .reader
             .scan(&sys_cols, clust(&sys_cols)?, &SysKey::Eq(id.to_vec()))
@@ -497,6 +507,6 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         // its index.
         let for_name = foreign.foreign_table_name.as_bytes().to_vec();
         self.table_get_low(g, &for_name).await?;
-        self.sys.foreign_add_to_cache(foreign)
+        self.sys.foreign_add_to_cache(foreign, check_charsets)
     }
 }

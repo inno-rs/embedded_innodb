@@ -1,0 +1,520 @@
+//! Merging the insert buffer: on page read (the pool's read hook), by
+//! contraction (background and shutdown), on page creation and for a
+//! discarded tablespace; and across a crash. The secondary index after
+//! the merge holds what it would hold had nothing been buffered.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+
+use crate::{
+    btr::{
+        btr0btr::{btr_validate_index, frame},
+        btr0pcur::BtrPcur,
+        btr0types::*,
+    },
+    buf::pool::PoolImpl,
+    ibuf::{
+        Ibuf,
+        ibuf0bitmap::ibuf_index_page_calc_free,
+        ibuf0ibuf::mtr_on,
+        ibuf0ibuf_tests::{
+            SP, bits, check_sizes, cold_db, cold_db_with, ibuf_contents,
+            sec_insert, val,
+        },
+        ibuf0merge::RECOVERY_NO_IBUF_MERGE,
+        ibuf0types::*,
+    },
+    innodb::innodb0types::PageId,
+    mtr::mtr0env::PoolStack,
+    page::page0page::page_rec_is_user_rec,
+    rem::{
+        rem0rec::{rec_get_nth_field, rec_get_offsets},
+        rem0types::IndexDef,
+    },
+    tests::test0pool::{PoolFixture, PoolOpts},
+};
+
+/// The rows of the secondary index in order, and its leaves. Reading
+/// the leaves merges what is buffered for them.
+async fn scan(
+    stack: &PoolStack,
+    index: &IndexDef,
+) -> (Vec<(u32, Vec<u8>)>, Vec<PageId>) {
+    let mut mtr = stack.mtr().await.unwrap();
+    let mut pcur = BtrPcur::new(index);
+    pcur.open_at_index_side(&mut mtr, true, index, BTR_SEARCH_LEAF)
+        .await
+        .unwrap();
+    let mut rows = vec![];
+    let mut leaves = vec![pcur.page()];
+    while pcur.move_to_next(&mut mtr).await.unwrap() {
+        if *leaves.last().unwrap() != pcur.page() {
+            leaves.push(pcur.page());
+        }
+        if !page_rec_is_user_rec(pcur.rec()) {
+            continue;
+        }
+        let p = frame(&mut mtr, pcur.page()).await.unwrap();
+        let offs = rec_get_offsets(p, pcur.rec(), index, usize::MAX).unwrap();
+        let k = rec_get_nth_field(p, pcur.rec(), &offs, 0).unwrap();
+        let v = rec_get_nth_field(p, pcur.rec(), &offs, 1).unwrap();
+        rows.push((u32::from_be_bytes(k.try_into().unwrap()), v.to_vec()));
+    }
+    mtr.commit().await.unwrap();
+    (rows, leaves)
+}
+
+/// `rows == want`, reporting the difference briefly.
+fn assert_same(rows: &[(u32, Vec<u8>)], want: &[(u32, Vec<u8>)]) {
+    if rows == want {
+        return;
+    }
+    let brief = |r: &[(u32, Vec<u8>)]| -> BTreeSet<(u32, usize)> {
+        r.iter().map(|(k, v)| (*k, v.len())).collect()
+    };
+    let (a, b) = (brief(rows), brief(want));
+    let first = rows.iter().zip(want).position(|(x, y)| x != y);
+    panic!(
+        "rows {} want {}; extra {:?}; missing {:?}; first difference at {:?}: {:?} vs {:?}",
+        rows.len(),
+        want.len(),
+        a.difference(&b).collect::<Vec<_>>(),
+        b.difference(&a).collect::<Vec<_>>(),
+        first,
+        first.map(|i| (rows[i].0, rows[i].1.len())),
+        first.map(|i| (want[i].0, want[i].1.len())),
+    );
+}
+
+/// `rows` in byte order (the index orders the values by their
+/// collation).
+fn sorted(rows: &[(u32, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
+    let mut v = rows.to_vec();
+    v.sort();
+    v
+}
+
+/// The rows a cold database of `n` entries holds after `inserts`.
+fn expected(n: u32, inserts: &[(u32, usize)]) -> Vec<(u32, Vec<u8>)> {
+    let mut rows: Vec<(u32, Vec<u8>)> =
+        (0..n).map(|i| (i * 2, val(i * 2, 120))).collect();
+    rows.extend(inserts.iter().map(|&(k, len)| (k, val(k, len))));
+    rows.sort();
+    rows
+}
+
+/// Every leaf has a clear BUFFERED bit and FREE bits equal to its free
+/// space; the insert buffer is empty.
+async fn check_merged(
+    stack: &PoolStack,
+    ibuf: &Ibuf,
+    index: &IndexDef,
+    leaves: &[PageId],
+) {
+    for &leaf in leaves {
+        assert_eq!(bits(stack, leaf, IBUF_BITMAP_BUFFERED).await, 0, "{leaf}");
+        let mut mtr = mtr_on(stack);
+        crate::fut::fut0fut::FilePages::latch_page(
+            &mut mtr,
+            leaf,
+            crate::btr::btr0io::PageLatch::S,
+        )
+        .await
+        .unwrap();
+        let free =
+            ibuf_index_page_calc_free(frame(&mut mtr, leaf).await.unwrap());
+        mtr.commit().await.unwrap();
+        assert!(bits(stack, leaf, IBUF_BITMAP_FREE).await <= free, "{leaf}");
+    }
+    assert!(ibuf_contents(stack, ibuf).await.0.is_empty());
+    let mut mtr = mtr_on(stack);
+    btr_validate_index(&mut mtr, index).await.unwrap();
+    btr_validate_index(&mut mtr, ibuf.index()).await.unwrap();
+    mtr.commit().await.unwrap();
+    check_sizes(stack, ibuf).await;
+}
+
+async fn started(fx: &PoolFixture) -> std::sync::Arc<Ibuf> {
+    let ibuf =
+        Ibuf::init_at_db_start(&fx.stack, IbufUse::Insert).await.unwrap();
+    ibuf.install().unwrap();
+    ibuf.set_merge_enabled(true);
+    ibuf
+}
+
+/// Buffers `keys` (value length 200); returns those buffered.
+async fn buffer(
+    stack: &PoolStack,
+    index: &IndexDef,
+    keys: impl Iterator<Item = u32>,
+) -> Vec<u32> {
+    let mut out = vec![];
+    for k in keys {
+        if sec_insert(stack, index, k, 200, true).await {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Inserts `(k, val(k, 30))` only if the insert buffer takes it.
+async fn ibuf_only_insert(
+    stack: &PoolStack,
+    index: &IndexDef,
+    k: u32,
+) -> bool {
+    let v = val(k, 30);
+    let entry = crate::tests::test0utils::kv_tuple(index, k, Some(&v));
+    let mut mtr = stack.mtr().await.unwrap();
+    let mut cur = crate::btr::btr0cur::BtrCur::for_index(index);
+    cur.thr_trx_id = Some(crate::innodb::innodb0types::TrxId(5));
+    crate::btr::btr0cur::btr_cur_search_to_nth_level(
+        &mut mtr,
+        index,
+        0,
+        &entry,
+        crate::page::page0cur::PAGE_CUR_LE,
+        BTR_MODIFY_LEAF | BTR_INSERT,
+        &mut cur,
+    )
+    .await
+    .unwrap();
+    mtr.commit().await.unwrap();
+    cur.flag == BtrCurFlag::InsertToIbuf
+}
+
+/// Buffers small entries for `keys` with merges held back, never
+/// inserting into a leaf (those the searches read stay resident and
+/// unmerged), so that they stay in the insert buffer. Returns the keys
+/// buffered.
+async fn buffer_unmerged(
+    stack: &PoolStack,
+    ibuf: &Ibuf,
+    index: &IndexDef,
+    keys: impl Iterator<Item = u32>,
+) -> Vec<u32> {
+    ibuf.set_hold_merges(true);
+    let mut out = vec![];
+    for k in keys {
+        if ibuf_only_insert(stack, index, k).await {
+            out.push(k);
+        }
+    }
+    ibuf.set_hold_merges(false);
+    assert_eq!(ibuf_contents(stack, ibuf).await.0.len(), out.len());
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_a_page_merges_its_entries() {
+    for (imp, comp) in [(PoolImpl::Hash, false), (PoolImpl::VmCache, true)] {
+        let n = 3000;
+        let (fx, index) = cold_db(imp, comp, n, 256).await;
+        let ibuf = started(&fx).await;
+        let keys: Vec<u32> =
+            (0..1500u32).map(|i| (i * 7919 % 1500) * 4 + 1).collect();
+        let buffered = buffer(&fx.stack, &index, keys.iter().copied()).await;
+        assert!(buffered.len() > 100, "{}", buffered.len());
+        let before = ibuf.data();
+        assert!(!before.empty);
+        // A full scan reads every leaf; the read hook merges.
+        let (rows, leaves) = scan(&fx.stack, &index).await;
+        let inserts: Vec<(u32, usize)> =
+            keys.iter().map(|&k| (k, 200)).collect();
+        assert_eq!(sorted(&rows), expected(n, &inserts));
+        check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+        let after = ibuf.data();
+        assert_eq!(after.n_merged_recs, buffered.len() as u64);
+        assert!(after.n_merges > 0);
+        ibuf.uninstall();
+        fx.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_merge_and_background_empty_the_insert_buffer() {
+    let n = 3000;
+    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let keys: Vec<u32> =
+        (0..1200u32).map(|i| (i * 7919 % 1200) * 4 + 3).collect();
+    let held =
+        buffer_unmerged(&fx.stack, &ibuf, &index, keys.iter().copied()).await;
+    assert!(held.len() > 50, "{}", held.len());
+    // Merges disabled: the contraction does nothing.
+    ibuf.set_merge_enabled(false);
+    assert_eq!(ibuf.shutdown_merge(200).await.unwrap(), 0);
+    assert_eq!(ibuf_contents(&fx.stack, &ibuf).await.0.len(), held.len());
+    ibuf.set_merge_enabled(true);
+    let merged = ibuf.shutdown_merge(200).await.unwrap();
+    assert!(merged > 0);
+    assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
+    assert!(ibuf.data().empty);
+
+    // The background task merges what is buffered next.
+    let more: Vec<u32> =
+        (0..800u32).map(|i| (i * 7919 % 800) * 4 + 4801).collect();
+    let b2 = buffer(&fx.stack, &index, more.iter().copied()).await;
+    assert!(!b2.is_empty());
+    let bg = ibuf.spawn_background(200);
+    for _ in 0..600 {
+        if ibuf_contents(&fx.stack, &ibuf).await.0.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    bg.stop().await;
+    assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    let inserts: Vec<(u32, usize)> = held
+        .iter()
+        .map(|&k| (k, 30))
+        .chain(more.iter().map(|&k| (k, 200)))
+        .collect();
+    assert_eq!(sorted(&rows), expected(n, &inserts));
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_recovery_and_disabled_merges_leave_entries() {
+    let (fx, index) = cold_db(PoolImpl::Hash, false, 2000, 256).await;
+    let ibuf = started(&fx).await;
+    let c = buffer_unmerged(
+        &fx.stack,
+        &ibuf,
+        &index,
+        (0..600u32).map(|i| (i * 7919 % 600) * 4 + 1),
+    )
+    .await
+    .len();
+    assert!(c > 50, "{c}");
+    // Pages read with merges disabled, or with force_recovery >= 4, are
+    // not merged; the contraction does nothing.
+    ibuf.set_merge_enabled(false);
+    let (rows, _) = scan(&fx.stack, &index).await;
+    assert_eq!(rows.len(), 2000);
+    ibuf.set_merge_enabled(true);
+    ibuf.set_force_recovery(RECOVERY_NO_IBUF_MERGE);
+    let (rows, _) = scan(&fx.stack, &index).await;
+    assert_eq!(rows.len(), 2000);
+    assert_eq!(ibuf.shutdown_merge(200).await.unwrap(), 0);
+    assert_eq!(ibuf_contents(&fx.stack, &ibuf).await.0.len(), c);
+    // Then the contraction merges the resident pages too.
+    ibuf.set_force_recovery(0);
+    ibuf.shutdown_merge(200).await.unwrap();
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    assert_eq!(rows.len(), 2000 + c);
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discarded_space_entries_are_deleted() {
+    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let ibuf = started(&fx).await;
+    let c = buffer_unmerged(
+        &fx.stack,
+        &ibuf,
+        &index,
+        (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1),
+    )
+    .await
+    .len() as u64;
+    ibuf.set_merge_enabled(false);
+    assert!(c > 0);
+    let merged_before = ibuf.data().n_merged_recs;
+    assert_eq!(ibuf.max_tablespace_id().await.unwrap(), SP);
+    ibuf.drop_space(SP).await.unwrap();
+    assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
+    assert_eq!(ibuf.max_tablespace_id().await.unwrap(), 0);
+    assert_eq!(ibuf.data().n_merged_recs, merged_before + c);
+    check_sizes(&fx.stack, &ibuf).await;
+    let _ = index;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creating_a_page_deletes_stale_entries() {
+    let (fx, index) = cold_db(PoolImpl::Hash, false, 3000, 256).await;
+    let ibuf = started(&fx).await;
+    let c = buffer_unmerged(
+        &fx.stack,
+        &ibuf,
+        &index,
+        (0..800u32).map(|i| (i * 7919 % 800) * 4 + 1),
+    )
+    .await
+    .len();
+    assert!(c > 0);
+    ibuf.set_merge_enabled(false);
+    let (recs, _) = ibuf_contents(&fx.stack, &ibuf).await;
+    let page = recs[0].0;
+    let n_for_page = recs.iter().filter(|r| r.0 == page).count();
+    // As if the index were dropped and its leaf reused: buf_page_create.
+    {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        crate::fsp::fsp0io::FspIo::page_create(
+            &mut mtr,
+            page.space_id,
+            page.page_no,
+        )
+        .await
+        .unwrap();
+        mtr.commit().await.unwrap();
+    }
+    let (after, _) = ibuf_contents(&fx.stack, &ibuf).await;
+    assert_eq!(after.len(), recs.len() - n_for_page);
+    assert!(after.iter().all(|r| r.0 != page));
+    assert_eq!(bits(&fx.stack, page, IBUF_BITMAP_BUFFERED).await, 0);
+    let _ = index;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_entries_survive_a_crash() {
+    for (imp, comp) in [(PoolImpl::Hash, true), (PoolImpl::VmCache, false)] {
+        let n = 3000;
+        let (fx, index) = cold_db(imp, comp, n, 256).await;
+        let ibuf = started(&fx).await;
+        let keys: Vec<u32> =
+            (0..1500u32).map(|i| (i * 7919 % 1500) * 4 + 1).collect();
+        let buffered = buffer(&fx.stack, &index, keys.iter().copied()).await;
+        assert!(buffered.len() > 100);
+        // Merge part of it (a few leaves are read), then crash with the
+        // log written but no page flushed.
+        {
+            let mut mtr = fx.stack.mtr().await.unwrap();
+            let mut pcur = BtrPcur::new(&index);
+            pcur.open_at_index_side(&mut mtr, true, &index, BTR_SEARCH_LEAF)
+                .await
+                .unwrap();
+            for _ in 0..200 {
+                pcur.move_to_next(&mut mtr).await.unwrap();
+            }
+            mtr.commit().await.unwrap();
+        }
+        ibuf.uninstall();
+        drop(ibuf);
+        fx.log.flush_up_to(fx.log.get_lsn()).await.unwrap();
+        let PoolFixture { dir, stack, spaces, .. } = fx;
+        drop(stack);
+        let (fx, _) =
+            PoolFixture::open(dir, &spaces, &PoolOpts::new(imp, 256))
+                .await
+                .unwrap();
+        let ibuf = started(&fx).await;
+        check_sizes(&fx.stack, &ibuf).await;
+        let (rows, leaves) = scan(&fx.stack, &index).await;
+        let inserts: Vec<(u32, usize)> =
+            keys.iter().map(|&k| (k, 200)).collect();
+        assert_eq!(sorted(&rows), expected(n, &inserts));
+        check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+        ibuf.uninstall();
+        fx.shutdown().await;
+    }
+}
+
+/// One random workload: inserts into a cold index with the insert buffer
+/// on (a small pool), point reads in between, then a merge by
+/// contraction or by reads. The rows equal those of the same inserts
+/// done without the insert buffer.
+fn run_case(
+    imp: PoolImpl,
+    comp: bool,
+    not_null: bool,
+    ops: Vec<(u32, usize, bool)>,
+    by_contract: bool,
+) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let n = 1500;
+        let mut seen = BTreeSet::new();
+        // Secondary entries are unique (they end with the primary key):
+        // no entry twice, and none equal to a row of the cold index.
+        let ops: Vec<_> = ops
+            .into_iter()
+            .filter(|&(k, len, _)| !(k % 2 == 0 && k < 2 * n && len == 120))
+            .filter(|&(k, len, _)| seen.insert((k, len)))
+            .collect();
+        let inserts: Vec<(u32, usize)> =
+            ops.iter().map(|&(k, len, _)| (k, len)).collect();
+
+        // Without the insert buffer.
+        let mut index = crate::ibuf::ibuf0ibuf_tests::sec_index(comp);
+        if not_null {
+            index.fields[1].prtype |=
+                crate::data::data0types::DATA_NOT_NULL as u32;
+            index.n_nullable = 0;
+        }
+        let (fx, index) = cold_db_with(imp, index.clone(), n, 96).await;
+        for &(k, len) in &inserts {
+            assert!(!sec_insert(&fx.stack, &index, k, len, true).await);
+        }
+        let (plain, _) = scan(&fx.stack, &index).await;
+        fx.shutdown().await;
+        assert_eq!(sorted(&plain), expected(n, &inserts));
+
+        // With it.
+        let (fx, index) = cold_db_with(imp, index, n, 96).await;
+        let ibuf = started(&fx).await;
+        let mut read = BTreeMap::new();
+        for &(k, len, touch) in &ops {
+            sec_insert(&fx.stack, &index, k, len, true).await;
+            if touch {
+                // A point read of another key's leaf merges it.
+                let mut mtr = fx.stack.mtr().await.unwrap();
+                let mut cur = crate::btr::btr0cur::BtrCur::for_index(&index);
+                let key =
+                    crate::tests::test0utils::kv_key(&index, (k * 31) % 3000);
+                crate::btr::btr0cur::btr_cur_search_to_nth_level(
+                    &mut mtr,
+                    &index,
+                    0,
+                    &key,
+                    crate::page::page0cur::PAGE_CUR_LE,
+                    BTR_SEARCH_LEAF,
+                    &mut cur,
+                )
+                .await
+                .unwrap();
+                mtr.commit().await.unwrap();
+                *read.entry(cur.page.page_no).or_insert(0) += 1;
+            }
+        }
+        if by_contract {
+            ibuf.shutdown_merge(100).await.unwrap();
+            assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
+        }
+        let (rows, leaves) = scan(&fx.stack, &index).await;
+        assert_same(&rows, &plain);
+        check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+        ibuf.uninstall();
+        fx.shutdown().await;
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(6))]
+
+    #[test]
+    fn merged_index_equals_unbuffered_index(
+        ops in prop::collection::vec((0u32..3200, 1usize..300, prop::bool::weighted(0.05)), 1..700),
+        vm in any::<bool>(),
+        comp in any::<bool>(),
+        not_null in any::<bool>(),
+        by_contract in any::<bool>(),
+    ) {
+        let imp = if vm { PoolImpl::VmCache } else { PoolImpl::Hash };
+        run_case(imp, comp, not_null, ops, by_contract);
+    }
+}
