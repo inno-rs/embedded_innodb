@@ -8,3 +8,7 @@ pub(crate) mod test0utils;
 /// A buffer-pool page environment for tests.
 #[cfg(test)]
 pub(crate) mod test0pool;
+
+/// A crash-simulating I/O backend (torn and lost writes).
+#[cfg(test)]
+pub(crate) mod test0crash;
