@@ -23,24 +23,7 @@ use crate::{
     },
 };
 
-/// `dtype_get_at_most_n_mbchars`: the length of the longest prefix of
-/// `data` (of length `data_len`) that holds at most `prefix_len` bytes'
-/// worth of characters. Single-byte character sets (all 1.0.6 embedded
-/// types, whose `mbminlen == mbmaxlen`) simply cut at `prefix_len`.
-pub fn dtype_get_at_most_n_mbchars(
-    _prtype: u32,
-    mbminlen: u32,
-    mbmaxlen: u32,
-    prefix_len: usize,
-    data_len: usize,
-    _data: &[u8],
-) -> usize {
-    // INTERIM(charset): multi-byte character sets (mbminlen != mbmaxlen)
-    // go through ib_ucode_get_storage_size in 1.0.6; the dictionary does
-    // not produce such columns yet.
-    debug_assert_eq!(mbminlen, mbmaxlen);
-    prefix_len.min(data_len)
-}
+pub use crate::data::data0type::dtype_get_at_most_n_mbchars;
 
 /// `row_build_index_entry`: the entry of `index` for `row` (a tuple of
 /// all table columns, indexed by column number). Column prefixes are cut;

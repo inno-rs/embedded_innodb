@@ -6,6 +6,7 @@
 //! and writing the system columns.
 
 use crate::{
+    data::data0type::dtype_get_at_most_n_mbchars,
     data::data0types::{
         DATA_CLIENT_TYPE_MASK, DATA_ROLL_PTR, DATA_ROLL_PTR_LEN, DATA_SYS,
         DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
@@ -175,10 +176,16 @@ pub fn row_upd_index_replace_new_col_vals_index_pos(
         }
         let mut len = v.len;
         if field.prefix_len > 0 && !v.ext {
-            // `dtype_get_at_most_n_mbchars`: for single-byte character
-            // sets and binary types the prefix is a byte prefix.
-            // TODO(btr): multi-byte character prefixes need the charset.
-            len = len.min(field.prefix_len as usize);
+            // A byte prefix also for multi-byte charsets, as in the
+            // embedded 1.0.6 build (see `data0type`).
+            len = dtype_get_at_most_n_mbchars(
+                field.prtype,
+                field.mbminlen.into(),
+                field.mbmaxlen.into(),
+                field.prefix_len.into(),
+                len,
+                &v.data[..len],
+            );
         }
         dst.data = v.data[..len].to_vec();
         dst.len = len;
@@ -281,5 +288,89 @@ pub fn upd_log_vector(update: &Upd) -> crate::log::log0recv::UpdVector {
                     .then(|| uf.new_val.data[..uf.new_val.len].to_vec()),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        data::data0types::{DATA_VARCHAR, DATA_VARCLIENT},
+        rem::rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef},
+    };
+
+    fn dfield(d: &[u8]) -> DField {
+        let mut f = DField::new(d.to_vec());
+        f.len = d.len();
+        f
+    }
+
+    /// A column prefix field of the new entry gets the byte prefix of the
+    /// new value, for a single-byte and for a multi-byte (UTF-8,
+    /// mbminlen 1, mbmaxlen 3) column alike, as 1.0.6 embedded does
+    /// (`dtype_get_at_most_n_mbchars` -> `ib_ucode_get_storage_size`).
+    #[test]
+    fn prefix_fields_get_byte_prefixes() {
+        for comp in [false, true] {
+            let latin = FieldDef::new(DATA_VARCHAR as u16, 0, 30, comp)
+                .with_prefix(4, comp);
+            let utf8 =
+                FieldDef::new(DATA_VARCLIENT as u16, 33 << 16, 30, comp)
+                    .with_mb(1, 3, comp)
+                    .with_prefix(6, comp);
+            let index = IndexDef::new(
+                1,
+                0,
+                3,
+                comp,
+                DICT_CLUSTERED | DICT_UNIQUE,
+                2,
+                vec![latin, utf8],
+            );
+            let mut entry = DTuple {
+                info_bits: 0,
+                n_fields: 2,
+                n_fields_cmp: 2,
+                fields: vec![dfield(b"old"), dfield(b"old")],
+            };
+            let new = "é€€".as_bytes();
+            let update = Upd {
+                info_bits: 0,
+                fields: vec![
+                    UpdField {
+                        field_no: 0,
+                        new_val: dfield(b"abcdefgh"),
+                        orig_len: 0,
+                    },
+                    UpdField {
+                        field_no: 1,
+                        new_val: dfield(new),
+                        orig_len: 0,
+                    },
+                ],
+            };
+            row_upd_index_replace_new_col_vals_index_pos(
+                &mut entry, &index, &update,
+            );
+            assert_eq!(&entry.fields[0].data, b"abcd");
+            assert_eq!(entry.fields[0].len, 4);
+            // 6 bytes: "é" and "€" and the first byte of the second "€".
+            assert_eq!(&entry.fields[1].data, &new[..6]);
+            assert_eq!(entry.fields[1].len, 6);
+
+            // Shorter than the prefix: the whole value.
+            let update = Upd {
+                info_bits: 0,
+                fields: vec![UpdField {
+                    field_no: 1,
+                    new_val: dfield("é".as_bytes()),
+                    orig_len: 0,
+                }],
+            };
+            row_upd_index_replace_new_col_vals_index_pos(
+                &mut entry, &index, &update,
+            );
+            assert_eq!(entry.fields[1].data, "é".as_bytes());
+        }
     }
 }
