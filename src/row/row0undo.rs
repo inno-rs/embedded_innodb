@@ -486,6 +486,12 @@ impl RowUndoer {
                 remove_sec(io, index, &entry).await?;
             }
         }
+        if table.id() == crate::dict::dict0boot::DICT_INDEXES_ID {
+            // row_undo_ins_remove_clust_rec: drop the index tree of the
+            // SYS_INDEXES row (in mini-transactions of its own).
+            crate::dict::dict0adapt::dict_drop_index_tree(io, &table, &r)
+                .await?;
+        }
         let rb = if trx.lock_inner().is_recovered {
             RbCtx::Recovery
         } else {

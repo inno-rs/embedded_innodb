@@ -300,6 +300,10 @@ impl FspIo for EnvMtr<'_> {
     fn sys_autoextend(&self) -> Option<SysAutoExtend> {
         each_ref!(self, m => FspIo::sys_autoextend(m, ))
     }
+
+    async fn ibuf_free_excess_pages(&mut self) -> Result<(), DbErr> {
+        each!(self, m => FspIo::ibuf_free_excess_pages(m).await)
+    }
 }
 
 impl BtrIo for EnvMtr<'_> {
@@ -329,6 +333,14 @@ impl BtrIo for EnvMtr<'_> {
 
     fn lock_sys(&self) -> Option<LockSys> {
         each_ref!(self, m => BtrIo::lock_sys(m))
+    }
+
+    fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {
+        each_ref!(self, m => BtrIo::ibuf_hooks(m))
+    }
+
+    fn page_resident(&self, page: PageId) -> bool {
+        each_ref!(self, m => BtrIo::page_resident(m, page))
     }
 
     async fn ibuf_set_free_bits_separately(

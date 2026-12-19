@@ -6,9 +6,9 @@
 //! the integration points:
 //!
 //! * [`SysTableWriter`]: row operations on the system tables under a
-//!   transaction (INTEGRATION(row, trx): `row_ins` / `row_upd` with undo
-//!   logging; rolling back the insert of a SYS_INDEXES record frees its
-//!   tree, as `row0uins` does).
+//!   transaction (`row_ins` / `row_upd` with undo logging; rolling back
+//!   the insert of a SYS_INDEXES record frees its tree, as `row0uins`
+//!   does). [`crate::dict::dict0adapt::DictAdapters`] implements it.
 //! * [`BtreeOps`]: creating and freeing index trees. [`BtrBtreeOps`] is
 //!   the implementation over the B-tree code (`btr_create`,
 //!   `btr_free_but_not_root`, `btr_free_root`).
@@ -164,10 +164,10 @@ impl BtreeOps for BtrBtreeOps {
     }
 }
 
-/// The transaction of a DDL operation. INTEGRATION(trx, row): the
-/// production implementation wraps `trx_t` (`trx_set_dict_operation`,
-/// `trx_commit`, `trx_general_rollback` with the row undo of the system
-/// tables).
+/// The transaction of a DDL operation. The production implementation,
+/// [`crate::dict::dict0adapt::EngineDictTrx`], wraps `trx_t`
+/// (`trx_set_dict_operation`, `trx_commit`, `trx_general_rollback` with the
+/// row undo of the system tables).
 pub trait DictTrx: Send + Sync {
     /// `trx->id`.
     fn id(&self) -> u64;

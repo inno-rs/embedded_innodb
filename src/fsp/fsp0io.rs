@@ -103,6 +103,17 @@ pub trait FspIo: FilePages {
     /// The auto-extend settings of the system tablespace, or `None` if its
     /// last data file does not auto-extend.
     fn sys_autoextend(&self) -> Option<SysAutoExtend>;
+
+    /// `ibuf_free_excess_pages`: called before a segment operation
+    /// X-latches the system tablespace when this mini-transaction does not
+    /// hold that latch yet (1.0.6: `rw_lock_get_x_lock_count == 1`).
+    /// Frees surplus pages of the insert buffer free list in mini-
+    /// transactions of its own. Nothing without an insert buffer.
+    fn ibuf_free_excess_pages(
+        &mut self,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// One tablespace held in memory.
@@ -503,5 +514,12 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
 
     fn sys_autoextend(&self) -> Option<SysAutoExtend> {
         self.env().and_then(|e| e.sys_autoextend())
+    }
+
+    async fn ibuf_free_excess_pages(&mut self) -> Result<(), DbErr> {
+        match self.env().and_then(|e| e.ibuf_hooks()) {
+            Some(h) => h.free_excess_pages().await,
+            None => Ok(()),
+        }
     }
 }

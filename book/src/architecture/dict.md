@@ -115,6 +115,24 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     opens on the first record `>=` the key (`btr_pcur_open_on_user_rec`) and
     stops at the first record past it in the collation order of the column.
     It reads the newest version without record locks, as `dict0load.c` does.
+  - `SysTableWriter`: `row_insert_for_client` / `row_update_for_client` on
+    the system tables in the DDL transaction, with undo logging and record
+    locks. An update whose clustered key changes (RENAME, TRUNCATE's new
+    table id) is a delete-mark plus insert, as `row_upd_clust_rec_by_insert`
+    does. The `PAGE_NO` write is in place (`MLOG_4BYTES`, no undo). When the
+    row layer rolls back the insert of a SYS_INDEXES row, it calls
+    `dict_drop_index_tree`, as `row_undo_ins_remove_clust_rec` does. This
+    frees the tree and writes `PAGE_NO = FIL_NULL`, the root free and the
+    write in one mini-transaction.
+  - `DictTrx`: `EngineDictTrx` (`ad.dict_trx(trx)` / `ad.new_dict_trx()`)
+    wraps a real `Trx`. It sets `trx->dict_operation` / `table_id`, which go
+    into the undo log header. Commit is `trx_commit`; rollback is
+    `trx_general_rollback` with `RowEnv::undoer`. The writer finds the
+    transaction by the id it had when the wrapper was made. After a commit
+    inside a DDL operation, the row layer restarts it at the next row
+    operation.
+  - `register_sys_tables` registers the `SYS_*` tables with the row
+    environment. Call it before recovered transactions are rolled back.
   - `DictFil` / `DdlFil`: `.ibd` files through `Fil`
     (`create_new_single_table_space`, `delete_tablespace`,
     `rename_tablespace`, `open_single_table_tablespace`), each with its
@@ -124,6 +142,15 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     discarded from the pool first (`buf_LRU_invalidate_tablespace`).
     `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
     data directory at startup.
+  - Two harness tests check the adapters against the C library on one set of
+    files (`c_oracle_dict_ddl`). In the first, the C engine creates the
+    database. This engine then runs CREATE TABLE / INDEX, RENAME, TRUNCATE
+    and DROP through `DictDdl` over the adapters, inserts rows and shuts
+    down. The C engine then lists, describes and reads our tables, inserts
+    into them and runs DDL of its own on them. Finally this engine loads the
+    C engine's DDL. In the second, this engine crashes during CREATE TABLE.
+    The C engine recovers and rolls the DDL back, as it does its own; like
+    1.0.6, it leaves the `.ibd` file behind.
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

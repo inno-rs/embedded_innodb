@@ -334,6 +334,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
+    cur.thr_trx_id = Some(rt.trx_id());
     btr_cur_search_to_nth_level(
         io,
         def,
@@ -344,6 +345,10 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         &mut cur,
     )
     .await?;
+    if cur.flag == crate::btr::btr0types::BtrCurFlag::InsertToIbuf {
+        // Buffered in the insert buffer: merged when the leaf is read.
+        return Ok(true);
+    }
     let n_unique = index.n_unique();
     if index.is_unique()
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
