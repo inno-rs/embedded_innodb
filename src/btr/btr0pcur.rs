@@ -11,7 +11,8 @@ use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
         btr0cur::{
-            BtrCur, btr_cur_open_at_index_side, btr_cur_search_to_nth_level,
+            BtrCur, btr_cur_open_at_index_side, btr_cur_open_at_rnd_pos,
+            btr_cur_search_to_nth_level,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -194,6 +195,25 @@ impl BtrPcur {
             &mut self.btr_cur,
         )
         .await?;
+        self.pos_state = PosState::IsPositioned;
+        self.stored = None;
+        Ok(())
+    }
+
+    /// `btr_pcur_open_at_rnd_pos`: on a randomly chosen record of the
+    /// index (see [`btr_cur_open_at_rnd_pos`]); the search mode becomes
+    /// `PAGE_CUR_G` and no position is stored.
+    // ref: include/btr0pcur.ic btr_pcur_open_at_rnd_pos_func
+    pub async fn open_at_rnd_pos<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        latch_mode: usize,
+    ) -> Result<(), DbErr> {
+        self.latch_mode = latch_mode;
+        self.search_mode = PAGE_CUR_G;
+        btr_cur_open_at_rnd_pos(io, index, latch_mode, &mut self.btr_cur)
+            .await?;
         self.pos_state = PosState::IsPositioned;
         self.stored = None;
         Ok(())
