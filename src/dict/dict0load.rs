@@ -1,9 +1,10 @@
 //! Loading table definitions from the system tables (`dict/dict0load.c`).
 //!
 //! The loader reads the system tables through [`SysTableReader`], a scan
-//! of one index of a system table by its first field. INTEGRATION(btr):
-//! the production reader is a B-tree cursor (`btr_pcur_open_on_user_rec`
-//! and `btr_pcur_move_to_next_user_rec`) under a mini-transaction.
+//! of one index of a system table by its first field. The production
+//! reader is [`crate::dict::dict0adapt::DictAdapters`], a B-tree cursor
+//! (`btr_pcur_open_on_user_rec` and `btr_pcur_move_to_next_user_rec`)
+//! under a mini-transaction.
 //! [`crate::dict::dict0sysmem::MemSysTables`] is an in-memory
 //! implementation and [`crate::dict::dict0sysmem::PageSysTableReader`]
 //! reads the index pages of a tablespace image.
@@ -72,7 +73,9 @@ pub trait SysTableReader: Send + Sync {
 
 /// Checks that the tablespace of a table is available
 /// (`fil_space_for_table_exists_in_mem`, then
-/// `fil_open_single_table_tablespace`). INTEGRATION(fil).
+/// `fil_open_single_table_tablespace`).
+/// [`crate::dict::dict0adapt::DictAdapters`] implements it over the
+/// tablespace registry.
 pub trait DictFil: Send + Sync {
     /// Whether space `space` of table `name` exists or could be opened.
     fn space_for_table_exists(
@@ -478,8 +481,12 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             foreign_index: None,
             referenced_index: None,
         };
-        // dict_load_foreign_cols
-        let sys_cols = sys_table(self.sys, SYS_FOREIGN_COLS)?;
+        // dict_load_foreign_cols (`dict_table_get_low`: loaded if it is not
+        // in the cache yet).
+        let sys_cols = self
+            .table_get_low(g, SYS_FOREIGN_COLS.as_bytes())
+            .await?
+            .ok_or(DictErr::Corruption)?;
         let recs = self
             .reader
             .scan(&sys_cols, clust(&sys_cols)?, &SysKey::Eq(id.to_vec()))

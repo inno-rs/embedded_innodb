@@ -22,3 +22,20 @@ extern crate libz_sys;
 mod bindings;
 
 pub use bindings::*;
+
+unsafe extern "C" {
+    /// `ib_exec_ddl_sql()` (api0sql.c): runs a procedure of the internal
+    /// SQL parser in a background transaction under the exclusive
+    /// dictionary latch. Declared in `api0api.h` outside the public
+    /// `innodb.h` block, so it is not in `bindings.rs`. The variadic
+    /// arguments are `(ib_col_type_t, name, value...)` triples; with
+    /// `n_args == 0` every value is written inline in `sql`.
+    ///
+    /// 1.0.6 asserts (`ut_a`) that the procedure succeeds: a failing
+    /// statement aborts the process.
+    pub fn ib_exec_ddl_sql(
+        sql: *const ::core::ffi::c_char,
+        n_args: ib_ulint_t,
+        ...
+    ) -> ib_err_t;
+}

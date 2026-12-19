@@ -33,7 +33,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -141,6 +141,11 @@ pub struct Trx {
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
     undo: tokio::sync::Mutex<TrxUndoLogs>,
+    /// `trx->check_foreigns`.
+    check_foreigns: AtomicBool,
+    /// The dictionary latch the transaction holds
+    /// (`trx->dict_operation_lock_mode`).
+    dict_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -190,6 +195,8 @@ impl Trx {
                 ..TrxInner::default()
             }),
             undo: tokio::sync::Mutex::new(TrxUndoLogs::default()),
+            check_foreigns: AtomicBool::new(true),
+            dict_latch: Mutex::new(None),
         }
     }
 
@@ -253,6 +260,32 @@ impl Trx {
     /// Sets the isolation level (`ib_trx_begin` / `ib_trx_start`).
     pub fn set_isolation_level(&self, level: IsolationLevel) {
         self.isolation.store(iso_to_u8(level), Ordering::Relaxed);
+    }
+
+    /// `trx->check_foreigns`: foreign key constraints are checked (true
+    /// unless switched off, as `FOREIGN_KEY_CHECKS=0` does).
+    pub fn check_foreigns(&self) -> bool {
+        self.check_foreigns.load(Ordering::Relaxed)
+    }
+
+    /// Sets `trx->check_foreigns`.
+    pub fn set_check_foreigns(&self, on: bool) {
+        self.check_foreigns.store(on, Ordering::Relaxed);
+    }
+
+    /// `trx->dict_operation_lock_mode`: `None`, or whether the dictionary
+    /// latch the transaction holds is the X latch.
+    pub fn dict_operation_lock_mode(&self) -> Option<bool> {
+        self.dict_latch.lock().as_ref().map(|l| l.is_exclusive())
+    }
+
+    /// Hands the dictionary latch to the transaction (or takes it back
+    /// with `None`), returning the one it held.
+    pub fn set_dict_latch(
+        &self,
+        latch: Option<crate::dict::dict0dict::DictLatch>,
+    ) -> Option<crate::dict::dict0dict::DictLatch> {
+        std::mem::replace(&mut *self.dict_latch.lock(), latch)
     }
 
     /// `trx->support_xa`: reserve XID space in the undo log headers so
