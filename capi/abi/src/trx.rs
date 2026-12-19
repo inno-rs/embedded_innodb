@@ -13,7 +13,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        block_on, c_enum, cstr, engine, err_guard, guard, handle, invalid,
+        CallbackFuture, block_on, c_enum, cstr, engine, err_guard, guard,
+        handle, invalid,
     },
     types::*,
 };
@@ -301,6 +302,18 @@ struct CVisitor {
     v: ib_schema_visitor_t,
     version: SchemaVisitorVersion,
     arg: *mut c_void,
+    /// The names passed to the callbacks. In 1.0.6 they point into the
+    /// dictionary cache and stay valid for the whole visit (`ib_dict`
+    /// keeps the table name for its index callbacks), so they live as
+    /// long as the visitor.
+    names: Vec<CString>,
+}
+
+impl CVisitor {
+    fn name(&mut self, s: &str) -> *const c_char {
+        self.names.push(c_name(s));
+        self.names.last().expect("pushed").as_ptr()
+    }
 }
 
 fn flow(r: c_int) -> ControlFlow<()> {
@@ -325,12 +338,12 @@ impl SchemaVisitor for CVisitor {
         n_indexes: usize,
     ) -> ControlFlow<()> {
         let Some(f) = self.v.table else { return ControlFlow::Continue(()) };
-        let name = c_name(name);
+        let name = self.name(name);
         // SAFETY: calling the user's visitor with valid arguments.
         flow(unsafe {
             f(
                 self.arg,
-                name.as_ptr(),
+                name,
                 format.as_u32(),
                 page_size as ib_ulint_t,
                 n_cols as c_int,
@@ -349,12 +362,12 @@ impl SchemaVisitor for CVisitor {
         let Some(f) = self.v.table_col else {
             return ControlFlow::Continue(());
         };
-        let name = c_name(name);
+        let name = self.name(name);
         // SAFETY: calling the user's visitor with valid arguments.
         flow(unsafe {
             f(
                 self.arg,
-                name.as_ptr(),
+                name,
                 col_type.as_u32(),
                 len as ib_ulint_t,
                 attr.bits(),
@@ -370,17 +383,11 @@ impl SchemaVisitor for CVisitor {
         n_cols: usize,
     ) -> ControlFlow<()> {
         let Some(f) = self.v.index else { return ControlFlow::Continue(()) };
-        let name = c_name(name);
+        let name = self.name(name);
         let b = |x: bool| if x { IB_TRUE } else { IB_FALSE };
         // SAFETY: calling the user's visitor with valid arguments.
         flow(unsafe {
-            f(
-                self.arg,
-                name.as_ptr(),
-                b(clustered),
-                b(unique),
-                n_cols as c_int,
-            )
+            f(self.arg, name, b(clustered), b(unique), n_cols as c_int)
         })
     }
 
@@ -388,9 +395,9 @@ impl SchemaVisitor for CVisitor {
         let Some(f) = self.v.index_col else {
             return ControlFlow::Continue(());
         };
-        let name = c_name(name);
+        let name = self.name(name);
         // SAFETY: calling the user's visitor with valid arguments.
-        flow(unsafe { f(self.arg, name.as_ptr(), prefix_len as ib_ulint_t) })
+        flow(unsafe { f(self.arg, name, prefix_len as ib_ulint_t) })
     }
 }
 
@@ -412,8 +419,8 @@ pub unsafe extern "C" fn ib_table_schema_visit(
         let v = *unsafe { visitor.as_ref() }
             .ok_or_else(|| invalid("visitor is NULL"))?;
         let version = c_enum(v.version)?;
-        let mut cv = CVisitor { v, version, arg };
-        block_on(trx.trx.table_schema_visit(name, &mut cv))?
+        let mut cv = CVisitor { v, version, arg, names: Vec::new() };
+        block_on(CallbackFuture(trx.trx.table_schema_visit(name, &mut cv)))?
     })
 }
 
@@ -434,6 +441,6 @@ pub unsafe extern "C" fn ib_schema_tables_iterate(
             // SAFETY: calling the user's visitor with valid arguments.
             flow(unsafe { f(arg, c.as_ptr(), name.len() as c_int) })
         };
-        block_on(trx.trx.schema_tables_iterate(&mut call))?
+        block_on(CallbackFuture(trx.trx.schema_tables_iterate(&mut call)))?
     })
 }

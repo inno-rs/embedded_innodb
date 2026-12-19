@@ -440,7 +440,12 @@ timeout, and its exit status, stdout and stderr are captured. Then:
    running at the end of its window). Otherwise the environment is broken and the test fails.
 2. (b) must end with the same status and the same normalised output, unless the program is in
    `EXPECTED_FAIL`. A listed program that matches fails its test with "remove it from
-   EXPECTED_FAIL", so the list only shrinks. Integration is done when it is empty.
+   EXPECTED_FAIL", so the list only shrinks. It now holds only `ib_zip`: compressed tables are
+   `DB_UNSUPPORTED` by decision (page0zip is not ported).
+
+Our runs of `ib_test5`, `ib_mt_drv`, `ib_mt_stress` and `ib_perf1` set `INNODB_REDO_VERIFY=0`,
+which turns off the redo self-check of debug builds (it replays each mini-transaction's log on a
+copy of its pages and would multiply their runtime).
 
 **Normalisation.** Always: the executable path (printed in usage messages) becomes `<argv0>`, and
 stderr lines written by the engine rather than the program are dropped (`InnoDB: ...`, lines starting
@@ -462,29 +467,29 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 | Program | (a) C library | (b) ours | Rule |
 |---|---|---|---|
 | `ib_cfg` | pass (exit 0) | **conforms** | Exact |
-| `ib_compressed` | exit 1 (upstream bug, expected) | expected fail: `ib_startup`: Unsupported | Exact |
-| `ib_cursor` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_ddl` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_dict` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_drop` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_index` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_logger` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_recover` | pass (re-exec + recovery) | expected fail: `ib_startup` assert | Exact |
+| `ib_compressed` | exit 1 (upstream bug, expected) | **conforms** | Exact |
+| `ib_cursor` | pass | **conforms** | Exact |
+| `ib_ddl` | pass | **conforms** | Exact |
+| `ib_dict` | pass | **conforms** | Exact |
+| `ib_drop` | pass | **conforms** | Exact |
+| `ib_index` | pass | **conforms** | Exact |
+| `ib_logger` | pass | **conforms** | Exact |
+| `ib_recover` | pass (re-exec + recovery) | **conforms** | Exact |
 | `ib_shutdown` | pass | **conforms** | Exact |
-| `ib_status` | pass | expected fail: `ib_startup` assert | StatusNames |
-| `ib_tablename` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test1` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test2` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test3` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_test5` | pass (66 s) | expected fail: `ib_startup` assert | Exact |
-| `ib_types` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_update` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_zip` | pass (two runs) | expected fail: `ib_startup` assert | Exact |
-| `ib_search` | pass | expected fail: `ib_startup` assert | Exact |
-| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | expected fail | Deadlock |
-| `ib_mt_drv` | pass (106 s) | expected fail: `ib_startup` assert | MtSummary |
-| `ib_mt_stress` | pass (alive after 60 s) | expected fail: `ib_startup` assert | Stress |
-| `ib_perf1` | Linux only (as `ib_deadlock`) | expected fail | Perf |
+| `ib_status` | pass | **conforms** | StatusNames |
+| `ib_tablename` | pass | **conforms** | Exact |
+| `ib_test1` | pass | **conforms** | Exact |
+| `ib_test2` | pass | **conforms** | Exact |
+| `ib_test3` | pass | **conforms** | Exact |
+| `ib_test5` | pass (66 s) | **conforms** (about 10 min in a debug build, redo self-check off: `F_FULLFSYNC` per commit) | Exact |
+| `ib_types` | pass | **conforms** | Exact |
+| `ib_update` | pass | **conforms** | Exact |
+| `ib_zip` | pass (two runs) | expected fail: compressed tables are `DB_UNSUPPORTED` by decision (`open_table` asserts) | Exact |
+| `ib_search` | pass | **conforms** | Exact |
+| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | Linux only (not run on macOS) | Deadlock |
+| `ib_mt_drv` | pass (106 s) | **conforms** | MtSummary |
+| `ib_mt_stress` | pass (alive after 60 s) | **conforms** (alive after 60 s) | Stress |
+| `ib_perf1` | Linux only (as `ib_deadlock`) | Linux only (not run on macOS) | Perf |
 
 `inventory_is_consistent` (not ignored, fast) checks that all 24 programs built against both
 libraries (except the two barrier programs on macOS) and that `EXPECTED_FAIL` names only known

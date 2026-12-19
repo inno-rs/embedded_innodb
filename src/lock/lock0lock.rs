@@ -2042,6 +2042,12 @@ impl LockSys {
         impl_trx: &TrxHandle,
     ) {
         debug_assert!(heap_no >= 2, "implicit lock on a user record only");
+        // lock_rec_convert_impl_to_expl checks trx_is_active under the
+        // kernel mutex: the holder may have committed (and released its
+        // locks) since the caller read the record.
+        if !impl_trx.is_active() {
+            return;
+        }
         let impl_id = st.ensure_trx(impl_trx);
         if st
             .rec_has_expl(

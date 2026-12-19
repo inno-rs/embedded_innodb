@@ -729,3 +729,91 @@ async fn ibuf_survives_restart_hash_pool() {
 async fn ibuf_survives_restart_vmcache_pool() {
     ibuf_survives_restart(crate::buf::pool::api::PoolImpl::VmCache).await;
 }
+
+/// Records whose size is within a few bytes of the free space of a page
+/// fit: the size the B-tree checks before an insert includes
+/// `DB_ROLL_PTR` (allocated with the row, as `row_ins_alloc_sys_fields`
+/// does), so it is the size of the record inserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserts_that_nearly_fill_a_page() {
+    const N: u32 = 6000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_varchar_col("k", 128).unwrap();
+    s.add_col("b", ColType::Blob, ColAttr::NONE, 0, 0).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("k", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..N {
+        let k = format!("{:06}", i.wrapping_mul(7919) % N);
+        let b = vec![b'x'; 500 + (i as usize * 613) % 3500];
+        row.clear();
+        row.col_set_value(0, Some(k.as_bytes())).unwrap();
+        row.col_set_value(1, Some(&b)).unwrap();
+        c.insert_row(&row)
+            .await
+            .unwrap_or_else(|e| panic!("row {i}, blob {}: {e:?}", b.len()));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Purge skips the undo records of a table truncated (or dropped) after
+/// they were written, as 1.0.6 does for a table it no longer finds: a
+/// normal shutdown, which purges everything, succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_after_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_b").unwrap().add_col("b", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..200u32 {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        row.write_u32(1, i % 7).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    // Delete them all: delete-mark undo records for purge.
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    while c.first().await.is_ok() {
+        c.delete_row().await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

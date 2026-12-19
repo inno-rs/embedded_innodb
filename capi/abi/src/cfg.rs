@@ -34,6 +34,12 @@ pub unsafe extern "C" fn ib_init() -> ib_err_t {
     err_guard("ib_init", || {
         *LOGGER.lock() = Logger::Stderr;
         install_tracing_bridge();
+        // The redo self-check of debug builds replays every
+        // mini-transaction's log on a copy of its pages; long-running test
+        // programs turn it off with INNODB_REDO_VERIFY=0.
+        if let Ok(v) = std::env::var("INNODB_REDO_VERIFY") {
+            innodb::mtr::mtr0mtr::set_redo_verify(v != "0");
+        }
         runtime()?;
         let mut g = GLOBAL.lock();
         g.config = Some(Config::new());

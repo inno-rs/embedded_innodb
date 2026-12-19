@@ -4,12 +4,10 @@
  * capi_c_smoke() returns 0 when every check passes, otherwise the line
  * number of the first failed check. It covers the calls that work today
  * (version, error strings, configuration of every type, logger, table and
- * index schemas, tuples) and pins the calls that need storage to their
- * current result.
- *
- * TEMPORARY: the checks marked "TEMPORARY" expect DB_UNSUPPORTED (or a NULL
- * handle) because the storage layers are not ported yet. Change them when
- * ib_startup() starts working.
+ * index schemas, tuples), starts the engine in `dir` and checks
+ * transactions and DDL on it. The tuple checks use a test-hook cursor on a
+ * schema-only table, which has no storage: its row operations are
+ * DB_UNSUPPORTED.
  */
 
 #include <stdarg.h>
@@ -260,7 +258,7 @@ check_schema_and_tuples(void)
 	ib_cursor_stmt_begin(crsr);
 	/* No transaction attached (1.0.6 asserts). */
 	CHECK_ERR(ib_cursor_insert_row(crsr, row), DB_ERROR);
-	/* TEMPORARY: row operations need storage. */
+	/* A test-hook cursor has no storage behind it. */
 	CHECK_ERR(ib_cursor_first(crsr), DB_UNSUPPORTED);
 
 	/* NULL handles. */

@@ -30,8 +30,9 @@ engine in Rust, keeping compatibility with the original where it matters:
 3. **On-disk format.** Byte-compatible pages, records, checksums, redo log and
    system tablespace, in both directions.
 4. **Conformance.** Progress is measured by porting the original Embedded InnoDB
-   test programs (`ib_test1`, `ib_cursor`, `ib_ddl`, ...) and, later, running the C
-   originals against the C ABI.
+   test programs (`ib_test1`, `ib_cursor`, `ib_ddl`, ...) and running the C
+   originals against the C ABI: 21 of the 24 conform on macOS (`ib_deadlock` and
+   `ib_perf1` are Linux only; `ib_zip` needs compressed tables).
 
 ## Status
 
@@ -51,15 +52,15 @@ the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function st
 | Rows | `row` | Stub (`row0ins` does nothing). Planned |
 | Transactions, undo, MVCC | `trx` | Skeleton and partial undo; no read views. Planned |
 | Locking | `lock` | Exists (in-memory lock queues, deadlock detection), to be audited and integrated |
-| Crash recovery, server lifecycle | `log`, `srv` | Recovery (doublewrite restore, redo scan and apply) and the 1.0.6 startup order: data and log files created or opened, crash recovery, buffer pool, system tablespace, transaction system, dictionary boot, purge and log background tasks; the three shutdown modes (`srv::Srv`) |
-| `ib_*` Rust API | `api` | All 111 functions declared; `ib_startup` / `ib_shutdown`, configuration (also at run time), status variables, schema building, tuples and columns work; the storage calls are being wired to the engine |
-| C ABI and header | `capi` | All 111 `ib_*` functions exported with 1.0.6 names, types and error codes (`libinnodb.a`/`.so`, `capi/include/innodb.h`); the 24 original 1.0.6 test programs compile and link unchanged. Behaviour is that of `innodb::api`: storage calls return `DB_UNSUPPORTED` for now. See the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) |
+| Crash recovery, server lifecycle | `log`, `srv` | Recovery (doublewrite restore, redo scan and apply) and the 1.0.6 startup order: data and log files created or opened, crash recovery, buffer pool, system tablespace, transaction system, dictionary boot, purge and log background tasks, the dictionary load, the insert buffer (merges, background and shutdown merge), the background drop list; the three shutdown modes; all 36 configuration and 41 status variables (`srv::Srv`) |
+| `ib_*` Rust API | `api` | All 111 functions work on the engine with 1.0.6 semantics: startup and shutdown, transactions and savepoints, schema latches, DDL, cursors and rows, status. `DB_UNSUPPORTED` by decision: compressed tables, `ib_exec_sql` / `ib_exec_ddl_sql`, and `ib_index_create` of a clustered index on an existing table |
+| C ABI and header | `capi` | All 111 `ib_*` functions exported with 1.0.6 names, types and error codes (`libinnodb.a`/`.so`, `capi/include/innodb.h`), running on the engine. The 24 original 1.0.6 test programs compile and link unchanged; the native runner compares their output with the C library's (see [CONFORMANCE.md §7](docs/compat/CONFORMANCE.md)). See the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) |
 
 ## Architecture
 
 ```text
   capi      extern "C" ib_* ABI + innodb.h (sync, internal runtime)
-  api       async Rust API (Tokio)                                  (planned)
+  api       async Rust API (Tokio)
   ------------------------------------------------------------------
   row       insert / update / delete / select on tuples
   trx       transactions, undo, read views  |  lock  |  dict
@@ -216,10 +217,10 @@ In order, each layer finishing before the next starts (details in
 4. `fsp`, then `btr` (split/merge, persistent cursor, external fields).
 5. `dict` (`SYS_*` tables), `row`, then `trx`/undo/MVCC and `lock`.
 6. Crash recovery and server startup/shutdown.
-7. The async `ib_*` Rust API, then the synchronous C ABI; conformance tests ported and passing.
+7. The async `ib_*` Rust API, then the synchronous C ABI; conformance tests ported and passing. *(done)*
 
-Compressed tables, the internal SQL parser (`ib_exec_sql`), the adaptive hash index
-and insert-buffer merge are deferred.
+Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash index
+are deferred.
 
 ## Contributing
 

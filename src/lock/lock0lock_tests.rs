@@ -502,6 +502,59 @@ fn clust_modify_converts_implicit_lock_and_waits() {
     valid(&sys);
 }
 
+/// The holder of an implicit lock that committed (released its locks)
+/// after the caller read the record.
+struct CommittedTrx(TrxId);
+
+impl LockTrx for CommittedTrx {
+    fn id(&self) -> TrxId {
+        self.0
+    }
+
+    fn undo_no(&self) -> u64 {
+        0
+    }
+
+    fn is_active(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn implicit_lock_of_a_committed_trx_is_not_converted() {
+    let sys = sys();
+    let (b, c) = (trx(2), trx(3));
+    let a: TrxHandle = Arc::new(CommittedTrx(TrxId(1)));
+    granted(sys.lock_table(0, &b, TABLE, LockMode::IS));
+    granted(sys.lock_table(0, &c, TABLE, LockMode::IS));
+    // C holds S on heap 5; B's read finds A's trx id on the record, but A
+    // has committed since: no X lock is made for A (it would conflict
+    // with C's S lock and never be released).
+    granted(sys.clust_rec_read_check_and_lock(
+        0,
+        &c,
+        p(),
+        5,
+        IDX,
+        LockMode::S,
+        LOCK_REC_NOT_GAP,
+        None,
+    ));
+    granted(sys.clust_rec_read_check_and_lock(
+        0,
+        &b,
+        p(),
+        5,
+        IDX,
+        LockMode::S,
+        LOCK_REC_NOT_GAP,
+        Some(&a),
+    ));
+    let on = sys.rec_locks_on(p().page_id, 5);
+    assert!(on.iter().all(|l| l.trx_id != TrxId(1)), "{on:?}");
+    valid(&sys);
+}
+
 #[test]
 fn modify_of_own_implicit_lock_creates_nothing() {
     let sys = sys();

@@ -675,7 +675,7 @@ fn tuples() {
         assert_eq!(ib_cursor_insert_row(crsr, row), code(DbErr::Error));
         assert_eq!(ib_cursor_update_row(sec, srow, srow), code(DbErr::Error));
         assert_eq!(ib_cursor_reset(crsr), SUCCESS);
-        // TEMPORARY: row operations need storage.
+        // A test-hook cursor has no storage behind it.
         assert_eq!(ib_cursor_next(crsr), code(DbErr::Unsupported));
         let mut res: c_int = 0;
         assert_eq!(
