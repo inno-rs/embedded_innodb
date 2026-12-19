@@ -403,6 +403,11 @@ impl Fil {
             );
             return Err(DbErr::TablespaceDeleted);
         };
+        if space.size_in_pages() == 0 {
+            // A single-table space registered with an unknown size: open
+            // it to learn the size (fil_node_prepare_for_io).
+            self.space_get_size(space_id).await;
+        }
         let (idx, rel_page) = {
             let nodes = space.nodes();
             let Some((idx, rel_page)) = nodes.locate(page_no) else {

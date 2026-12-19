@@ -517,3 +517,540 @@ mod tests {
         db.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod ddl_tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::FilePages;
+    use std::sync::Arc;
+
+    use super::disk::DiskDb;
+    use crate::{
+        btr::btr0btr::btr_validate_index,
+        data::data0types::{DATA_INT, DATA_NOT_NULL, DATA_VARCHAR},
+        dict::{
+            dict0adapt::DictAdapters,
+            dict0boot::{
+                FspDictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN,
+                SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
+            },
+            dict0crea::{BtrBtreeOps, DictDdl, DictTrx, ForeignKeySpec},
+            dict0load::{SysKey, SysTableReader},
+            dict0mem::{
+                DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictIndex,
+                DictTable, FIL_NULL,
+            },
+            dict0rec::{SysIndexesRow, SysRec},
+        },
+        fsp::fsp0fsp::fsp_validate,
+        row::{
+            row0ins::{InsNode, row_insert_for_client},
+            row0types::{RowTable, col_dtype, data_field, null_field},
+        },
+        trx::trx0types::TrxDictOp,
+    };
+
+    const NN: u32 = DATA_NOT_NULL as u32;
+
+    type Ddl<'a> =
+        DictDdl<'a, DictAdapters, BtrBtreeOps, FspDictHeader, DictAdapters>;
+
+    fn ddl(db: &DiskDb, file_per_table: bool) -> Ddl<'_> {
+        DictDdl {
+            sys: &db.dict,
+            store: &db.ad,
+            btr: db.ad.btr(),
+            hdr: db.ad.hdr(),
+            fil: &db.ad,
+            file_per_table,
+        }
+    }
+
+    fn table(name: &str, comp: bool) -> DictTable {
+        let mut t =
+            DictTable::new(name, 0, 3, if comp { DICT_TF_COMPACT } else { 0 });
+        t.add_col("a", DATA_INT as u32, NN, 4);
+        t.add_col("b", DATA_VARCHAR as u32, 0, 20);
+        t.add_col("c", DATA_INT as u32, 0, 4);
+        t
+    }
+
+    fn indexes(name: &str) -> Vec<DictIndex> {
+        let mut p = DictIndex::new_proto(
+            name,
+            "PRIMARY",
+            0,
+            DICT_CLUSTERED | DICT_UNIQUE,
+            1,
+        );
+        p.add_field("a", 0);
+        let mut k = DictIndex::new_proto(name, "k", 0, 0, 1);
+        k.add_field("c", 0);
+        vec![p, k]
+    }
+
+    /// A summary of a cached table that a reload must reproduce.
+    fn summary(t: &DictTable) -> String {
+        let mut s = format!(
+            "{} id={} space={} flags={:#x} n_cols={}\n",
+            t.name,
+            t.id,
+            t.space,
+            t.flags,
+            t.n_cols()
+        );
+        for c in &t.cols {
+            s += &format!(
+                "  col {} {} {} {}\n",
+                c.mtype, c.prtype, c.len, c.ind
+            );
+        }
+        for i in 0..t.n_def() {
+            s += &format!("  name {}\n", t.col_name(i));
+        }
+        for i in &t.indexes {
+            s += &format!(
+                "  index {} id={} type={} page={} space={} n_uniq={} [{}]\n",
+                i.name,
+                i.id,
+                i.type_,
+                i.page,
+                i.space,
+                i.n_uniq,
+                i.fields
+                    .iter()
+                    .map(|f| format!("{}:{}", f.name, f.prefix_len))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        let mut f: Vec<_> =
+            t.foreign_list.iter().map(|f| f.to_string()).collect();
+        f.sort();
+        let mut r: Vec<_> =
+            t.referenced_list.iter().map(|f| f.to_string()).collect();
+        r.sort();
+        s += &format!("  foreign {f:?} referenced {r:?}\n");
+        s
+    }
+
+    async fn load(db: &DiskDb, name: &str) -> Option<Arc<DictTable>> {
+        let g = db.dict.mutex_enter().await;
+        db.ad
+            .loader(&db.dict)
+            .table_get_low(&g, name.as_bytes())
+            .await
+            .unwrap()
+    }
+
+    /// The undeleted rows of system table `name`.
+    async fn rows(db: &DiskDb, name: &str) -> Vec<SysRec> {
+        let t = db.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
+        db.ad
+            .scan(&t, &t.indexes[0], &SysKey::Prefix(vec![]))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| !r.deleted)
+            .collect()
+    }
+
+    /// Validates the trees of `t` and its tablespace.
+    async fn validate(db: &DiskDb, t: &DictTable) {
+        let rt = RowTable::new(Arc::new(t.clone()));
+        let io = db.io();
+        let mut m = io.mtr().await.unwrap();
+        for i in &rt.indexes {
+            btr_validate_index(&mut m, &i.def).await.unwrap();
+            m.commit().await.unwrap();
+        }
+        fsp_validate(&mut m, t.space).await.unwrap();
+        m.commit().await.unwrap();
+    }
+
+    /// Inserts `(a, b, c)` into `t` in a transaction of its own.
+    async fn insert_row(db: &DiskDb, t: &Arc<DictTable>, a: u32, c: u32) {
+        let rt = Arc::new(RowTable::new(t.clone()));
+        db.row.add_table(rt.clone());
+        let mut node = InsNode::new(rt.clone());
+        let ty = |i: usize| col_dtype(&t.cols[i]);
+        node.row.fields[0] = data_field(ty(0), &a.to_be_bytes());
+        node.row.fields[1] = data_field(ty(1), format!("row{a}").as_bytes());
+        node.row.fields[2] = if c == 0 {
+            null_field(ty(2))
+        } else {
+            data_field(ty(2), &c.to_be_bytes())
+        };
+        let trx = db.sys.trx_allocate();
+        row_insert_for_client(&db.row, &trx, &mut node).await.unwrap();
+        trx.commit().await.unwrap();
+    }
+
+    /// The first fields of the clustered records of `t`.
+    async fn keys(db: &DiskDb, t: &Arc<DictTable>) -> Vec<Vec<u8>> {
+        let rt = RowTable::new(t.clone());
+        let io = db.io();
+        let mut m = io.mtr().await.unwrap();
+        crate::row::row0test::keys(&mut m, rt.clust())
+            .await
+            .into_iter()
+            .filter(|(_, d)| !d)
+            .map(|(k, _)| k.unwrap())
+            .collect()
+    }
+
+    /// Creates `name` (PRIMARY(a), k(c)) and commits.
+    async fn create(
+        db: &DiskDb,
+        name: &str,
+        fpt: bool,
+        comp: bool,
+    ) -> Arc<DictTable> {
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let d = ddl(db, fpt);
+        let t = d.create_table(&latch, &trx, table(name, comp)).await.unwrap();
+        for i in indexes(name) {
+            d.create_index(&latch, &trx, i).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        db.dict.table_get_on_id_in_cache(t.id).unwrap()
+    }
+
+    /// A new database with SYS_FOREIGN and SYS_FOREIGN_COLS, as at the
+    /// first startup.
+    async fn new_db(dir: &std::path::Path) -> DiskDb {
+        let db = DiskDb::create(dir).await;
+        db.ad.register_sys_tables(&db.dict);
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        ddl(&db, false)
+            .create_or_check_foreign_constraint_tables(&trx)
+            .await
+            .unwrap();
+        drop(trx);
+        db.ad.register_sys_tables(&db.dict);
+        db
+    }
+
+    /// A restarted database: recovered transactions rolled back (and the
+    /// tables of interrupted CREATEs dropped from the cache), SYS_FOREIGN
+    /// loaded.
+    async fn reopen(dir: &std::path::Path) -> DiskDb {
+        let db = DiskDb::open(dir).await;
+        db.ad.register_sys_tables(&db.dict);
+        {
+            let g = db.dict.mutex_enter().await;
+            let l = db.ad.loader(&db.dict);
+            l.load_sys_table(&g, SYS_TABLES).await.unwrap();
+        }
+        // dict_create_or_check_foreign_constraint_tables at startup.
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        ddl(&db, false)
+            .create_or_check_foreign_constraint_tables(&trx)
+            .await
+            .unwrap();
+        drop(trx);
+        db.ad.register_sys_tables(&db.dict);
+        let mut undo = db.row.undoer();
+        db.sys
+            .rollback_or_clean_recovered(&db.recovered, &mut undo)
+            .await
+            .unwrap();
+        for t in &db.recovered {
+            let (op, id) = {
+                let i = t.lock_inner();
+                (i.dict_operation, i.table_id)
+            };
+            let latch = db.dict.lock_data_dictionary().await;
+            let trx = db.ad.new_dict_trx().await.unwrap();
+            ddl(&db, false)
+                .cleanup_after_rollback(&latch, &trx, op, id)
+                .await
+                .unwrap();
+            trx.commit().await.unwrap();
+        }
+        db
+    }
+
+    /// DDL through the adapters on a database on disk, then a restart:
+    /// every table loads back as it was cached, with its rows.
+    #[tokio::test]
+    async fn ddl_then_restart_loads_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        assert!(ddl(&db, true).create_database("db").await);
+        let t1 = create(&db, "db/t1", true, true).await;
+        let t2 = create(&db, "db/t2", false, false).await;
+        let t3 = create(&db, "db/t3", true, true).await;
+        let t4 = create(&db, "db/t4", true, false).await;
+        assert!(t1.space > 0 && t3.space > t1.space);
+        assert_eq!(t2.space, 0);
+        for (t, n) in [(&t1, 30), (&t2, 20), (&t3, 10), (&t4, 5)] {
+            for a in 1..=n {
+                insert_row(&db, t, a, a % 7).await;
+            }
+        }
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let d = ddl(&db, true);
+        // t3.c references t1.a.
+        let ids = d
+            .add_foreign_constraints(
+                &latch,
+                &trx,
+                b"db/t3",
+                &[ForeignKeySpec::new(&["c"], "t1", &["a"])],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        trx.commit().await.unwrap();
+        // RENAME t2 (system tablespace) and t4 (its own tablespace).
+        d.rename_table(&latch, &trx, b"db/t2", b"db/t2r").await.unwrap();
+        d.rename_table(&latch, &trx, b"db/t4", b"db/t4r").await.unwrap();
+        trx.commit().await.unwrap();
+        assert!(dir.path().join("db/t4r.ibd").exists());
+        assert!(!dir.path().join("db/t4.ibd").exists());
+        // DROP INDEX k of t2r.
+        let t2r = {
+            let g = latch.mutex_guard().unwrap();
+            let l = db.ad.loader(&db.dict);
+            l.table_get_low(g, b"db/t2r").await.unwrap().unwrap()
+        };
+        let k = t2r.indexes.iter().find(|i| i.name == "k").unwrap().clone();
+        assert_ne!(k.page, FIL_NULL);
+        d.drop_index(&latch, &trx, t2r.id, k.id).await.unwrap();
+        trx.commit().await.unwrap();
+        // TRUNCATE t1 is refused: t3 references it.
+        assert!(d.truncate_table(&latch, &trx, b"db/t1").await.is_err());
+        // TRUNCATE t3: a new table id and a new tablespace.
+        d.truncate_table(&latch, &trx, b"db/t3").await.unwrap();
+        trx.commit().await.unwrap();
+        // DROP t4r.
+        d.drop_table(&latch, &trx, b"db/t4r", false).await.unwrap();
+        trx.commit().await.unwrap();
+        assert!(!dir.path().join("db/t4r.ibd").exists());
+        drop(trx);
+        drop(latch);
+        assert!(load(&db, "db/t4r").await.is_none());
+        let names = ["db/t1", "db/t2r", "db/t3"];
+        let mut before = Vec::new();
+        for n in names {
+            let t = load(&db, n).await.unwrap();
+            validate(&db, &t).await;
+            before.push(summary(&t));
+        }
+        let t3n = load(&db, "db/t3").await.unwrap();
+        assert_ne!(t3n.id, t3.id);
+        assert_ne!(t3n.space, t3.space);
+        assert!(keys(&db, &t3n).await.is_empty());
+        assert!(
+            !dir.path().join("db/t3.ibd").exists() || t3n.space != t3.space
+        );
+        assert_eq!(
+            keys(&db, &load(&db, "db/t1").await.unwrap()).await.len(),
+            30
+        );
+        let mut sys_rows = Vec::new();
+        for s in [
+            SYS_TABLES,
+            SYS_COLUMNS,
+            SYS_INDEXES,
+            SYS_FIELDS,
+            SYS_FOREIGN,
+            SYS_FOREIGN_COLS,
+        ] {
+            sys_rows.push(rows(&db, s).await.len());
+        }
+        // SYS_FOREIGN, SYS_FOREIGN_COLS, t1, t2r, t3; one constraint.
+        assert_eq!(sys_rows[0], 5);
+        assert_eq!(sys_rows[4], 1);
+        assert_eq!(sys_rows[5], 1);
+        db.shutdown().await;
+
+        let db = reopen(dir.path()).await;
+        assert!(db.recovered.is_empty());
+        for (n, b) in names.iter().zip(&before) {
+            let t = load(&db, n).await.unwrap();
+            assert_eq!(&summary(&t), b, "{n}");
+            validate(&db, &t).await;
+        }
+        assert!(load(&db, "db/t2").await.is_none());
+        assert!(load(&db, "db/t4r").await.is_none());
+        let t2r = load(&db, "db/t2r").await.unwrap();
+        assert_eq!(keys(&db, &t2r).await.len(), 20);
+        let t3 = load(&db, "db/t3").await.unwrap();
+        assert!(keys(&db, &t3).await.is_empty());
+        for s in [
+            SYS_TABLES,
+            SYS_COLUMNS,
+            SYS_INDEXES,
+            SYS_FIELDS,
+            SYS_FOREIGN,
+            SYS_FOREIGN_COLS,
+        ]
+        .iter()
+        .zip(&sys_rows)
+        {
+            assert_eq!(rows(&db, s.0).await.len(), *s.1, "{}", s.0);
+        }
+        // The tables are usable: more rows.
+        // (t1 and t3 have a foreign key: the row layer does not insert
+        // into them until foreign key checks exist.)
+        insert_row(&db, &t2r, 21, 3).await;
+        assert_eq!(keys(&db, &t2r).await.len(), 21);
+        let t1 = load(&db, "db/t1").await.unwrap();
+        assert_eq!(keys(&db, &t1).await.len(), 30);
+
+        db.shutdown().await;
+    }
+
+    /// Rolling back CREATE TABLE + CREATE INDEX removes the rows and frees
+    /// the trees (the undo of the SYS_INDEXES inserts,
+    /// `dict_drop_index_tree`); the pages are reused by the next CREATE.
+    #[tokio::test]
+    async fn rollback_of_create_frees_the_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        let n_tables = rows(&db, SYS_TABLES).await.len();
+        let n_indexes = rows(&db, SYS_INDEXES).await.len();
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let d = ddl(&db, false);
+        let t =
+            d.create_table(&latch, &trx, table("db/r", true)).await.unwrap();
+        let mut pages = Vec::new();
+        for i in indexes("db/r") {
+            pages.push(d.create_index(&latch, &trx, i).await.unwrap().page);
+        }
+        assert_eq!(trx.dict_operation(), (TrxDictOp::Table, t.id));
+        assert_eq!(rows(&db, SYS_INDEXES).await.len(), n_indexes + 2);
+        trx.rollback().await.unwrap();
+        d.cleanup_after_rollback(&latch, &trx, TrxDictOp::Table, t.id)
+            .await
+            .unwrap();
+        drop(trx);
+        assert!(db.dict.table_get_on_id_in_cache(t.id).is_none());
+        assert_eq!(rows(&db, SYS_TABLES).await.len(), n_tables);
+        assert_eq!(rows(&db, SYS_INDEXES).await.len(), n_indexes);
+        {
+            let io = db.io();
+            let mut m = io.mtr().await.unwrap();
+            fsp_validate(&mut m, 0).await.unwrap();
+            m.commit().await.unwrap();
+        }
+        // The freed roots are allocated again.
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let t =
+            d.create_table(&latch, &trx, table("db/r", true)).await.unwrap();
+        let mut again = Vec::new();
+        for i in indexes("db/r") {
+            again.push(d.create_index(&latch, &trx, i).await.unwrap().page);
+        }
+        again.sort();
+        pages.sort();
+        assert_eq!(again, pages);
+        trx.commit().await.unwrap();
+        drop(trx);
+        drop(latch);
+        let t = load(&db, "db/r").await.unwrap();
+        validate(&db, &t).await;
+        db.shutdown().await;
+    }
+
+    /// A crash in the middle of CREATE TABLE (rows, trees and the `.ibd`
+    /// written, not committed): recovery rolls the transaction back, the
+    /// table is gone, and the other tables are intact.
+    #[tokio::test]
+    async fn crash_mid_create_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        assert!(ddl(&db, true).create_database("db").await);
+        let keep = create(&db, "db/keep", true, true).await;
+        insert_row(&db, &keep, 1, 1).await;
+        let before = summary(&load(&db, "db/keep").await.unwrap());
+        let n_tables = rows(&db, SYS_TABLES).await.len();
+        let n_indexes = rows(&db, SYS_INDEXES).await.len();
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let d = ddl(&db, true);
+        let t =
+            d.create_table(&latch, &trx, table("db/x", true)).await.unwrap();
+        for i in indexes("db/x") {
+            d.create_index(&latch, &trx, i).await.unwrap();
+        }
+        let t2 = d.create_table(&latch, &trx, table("db/y", false)).await;
+        assert!(t2.is_ok());
+        drop(trx);
+        drop(latch);
+        db.crash().await;
+
+        let db = reopen(dir.path()).await;
+        assert_eq!(db.recovered.len(), 1);
+        {
+            let i = db.recovered[0].lock_inner();
+            assert_eq!(
+                (i.dict_operation, i.table_id),
+                (TrxDictOp::Table, t.id)
+            );
+        }
+        assert!(load(&db, "db/x").await.is_none());
+        assert!(load(&db, "db/y").await.is_none());
+        assert_eq!(rows(&db, SYS_TABLES).await.len(), n_tables);
+        assert_eq!(rows(&db, SYS_INDEXES).await.len(), n_indexes);
+        let k = load(&db, "db/keep").await.unwrap();
+        assert_eq!(summary(&k), before);
+        assert_eq!(keys(&db, &k).await.len(), 1);
+        validate(&db, &k).await;
+        let io = db.io();
+        let mut m = io.mtr().await.unwrap();
+        fsp_validate(&mut m, 0).await.unwrap();
+        m.commit().await.unwrap();
+        drop(m);
+        // The SYS_INDEXES rows of the rolled-back indexes are gone, so the
+        // name can be used again.
+        let t = create(&db, "db/x", false, true).await;
+        validate(&db, &t).await;
+        let row: Vec<_> = rows(&db, SYS_INDEXES)
+            .await
+            .iter()
+            .map(|r| SysIndexesRow::from_rec(r).unwrap())
+            .filter(|r| r.table_id == t.id)
+            .collect();
+        assert_eq!(row.len(), 2);
+        db.shutdown().await;
+    }
+
+    /// A crash in the middle of RENAME TABLE (system tablespace): the
+    /// rename is rolled back and the table loads under its old name with
+    /// its rows.
+    #[tokio::test]
+    async fn crash_mid_rename_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        let s = create(&db, "db/s", false, true).await;
+        for a in 1..=5 {
+            insert_row(&db, &s, a, a).await;
+        }
+        let before = summary(&load(&db, "db/s").await.unwrap());
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        ddl(&db, false)
+            .rename_table(&latch, &trx, b"db/s", b"db/s2")
+            .await
+            .unwrap();
+        drop(trx);
+        drop(latch);
+        assert!(db.dict.table_check_if_in_cache(b"db/s2").is_some());
+        db.crash().await;
+
+        let db = reopen(dir.path()).await;
+        assert_eq!(db.recovered.len(), 1);
+        assert!(load(&db, "db/s2").await.is_none());
+        let s = load(&db, "db/s").await.unwrap();
+        assert_eq!(summary(&s), before);
+        assert_eq!(keys(&db, &s).await.len(), 5);
+        validate(&db, &s).await;
+        db.shutdown().await;
+    }
+}
