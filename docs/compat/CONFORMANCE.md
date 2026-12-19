@@ -152,7 +152,7 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 |---|---|
 | Location | Unit tests only: `src/<mod>/<file>_tests.rs` / `_test.rs` (24 files) as `#[cfg(test)]` modules. 31 files contain `cfg(test)`. **No `tests/` integration dir**, no C tests. |
 | Volume | about 406 `#[test]`/`#[rstest]` annotations, 11 `#[ignore]`. Heaviest: `lock0lock` (71), `rem0rec` (39), `buf0buf` (29), `fsp0fsp` (33), `dict0dict` (23). |
-| Harness | `rstest` fixtures; `src/tests/test0fixture.rs::CommonFixture` wires Runtime→OsIo→Fil→DoubleWrite→Log→BufFlush→BufRea/LRU→BufPool→Fsp→Dict; `src/tests/test0utils.rs` (`cfg(debug_assertions)`) builds in-memory pages/dtuples/B-trees. `pretty_assertions`, `criterion` (bench `fold_buffer`). |
+| Harness | `rstest` fixtures; `src/tests/test0pool.rs` builds a buffer pool stack; `src/tests/test0utils.rs` (`cfg(debug_assertions)`) builds in-memory pages/dtuples/B-trees. `pretty_assertions`, `criterion` (bench `fold_buffer`). |
 | Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
 | Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
 | Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
