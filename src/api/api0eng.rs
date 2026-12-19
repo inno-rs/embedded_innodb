@@ -383,6 +383,7 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         doublewrite: boolean(c, "doublewrite")?,
         checksums: boolean(c, "checksums")?,
         force_recovery: int(c, "force_recovery")? as u32,
+        io_capacity: int(c, "io_capacity")?,
         file_format: format as u32,
         flush_method,
         open_files: int(c, "open_files")? as usize,
@@ -424,6 +425,17 @@ impl Engine {
         config: Config,
         file_format: Option<&str>,
     ) -> Result<Engine> {
+        Self::startup_with_pool(config, file_format, None).await
+    }
+
+    /// [`Engine::startup`] with a given buffer pool implementation
+    /// (otherwise `INNODB_POOL_IMPL` or the default). For tests.
+    #[doc(hidden)]
+    pub async fn startup_with_pool(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
+    ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
         {
@@ -436,7 +448,10 @@ impl Engine {
             Some(f) => file_format_id(f).expect("checked"),
             None => 0,
         };
-        let startup = srv_startup(&config, format)?;
+        let mut startup = srv_startup(&config, format)?;
+        if let Some(p) = pool {
+            startup.cfg.pool_impl = p;
+        }
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")
         })?;
@@ -513,6 +528,9 @@ impl Engine {
                     boolean(&c, "rollback_on_timeout")?,
                     Ordering::Relaxed,
                 ),
+                "io_capacity" => v
+                    .io_capacity
+                    .store(int(&c, "io_capacity")?, Ordering::Relaxed),
                 "max_purge_lag" => {
                     srv.trx_sys.set_max_purge_lag(int(&c, "max_purge_lag")?)
                 }

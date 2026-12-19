@@ -143,6 +143,9 @@ pub struct SrvConfig {
     pub checksums: bool,
     /// `srv_force_recovery`.
     pub force_recovery: u32,
+    /// `srv_io_capacity`: pages per second of background I/O (the insert
+    /// buffer merge does `PCT_IO` of it).
+    pub io_capacity: u64,
     /// `srv_file_format`: 0 Antelope, 1 Barracuda.
     pub file_format: u32,
     /// `srv_unix_file_flush_method`.
@@ -176,6 +179,7 @@ impl SrvConfig {
             doublewrite: true,
             checksums: true,
             force_recovery: 0,
+            io_capacity: 200,
             file_format: 0,
             flush_method: FlushMethod::Fsync,
             open_files: 300,

@@ -37,6 +37,7 @@ use std::{
 
 use parking_lot::Mutex;
 
+use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
 use crate::{
     dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,
 };
@@ -113,6 +114,11 @@ pub fn dict_err(e: DictErr) -> DbErr {
     }
 }
 
+/// The current `srv_io_capacity`.
+fn cfg_io_capacity(srv: &Srv) -> usize {
+    srv.vars.io_capacity.load(Ordering::Relaxed) as usize
+}
+
 /// `ib_shutdown_t` (`srv_fast_shutdown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrvShutdown {
@@ -133,6 +139,8 @@ pub struct SrvVars {
     pub file_per_table: AtomicBool,
     /// `ses_rollback_on_timeout`.
     pub rollback_on_timeout: AtomicBool,
+    /// `srv_io_capacity`.
+    pub io_capacity: AtomicU64,
 }
 
 /// Counters of the status variables that no layer keeps itself.
@@ -174,6 +182,7 @@ struct Tasks {
     log: Option<LogBackgroundTask>,
     purge: Option<PurgeTask>,
     rollback: Option<tokio::task::JoinHandle<Result<(), DbErr>>>,
+    ibuf: Option<IbufBackground>,
 }
 
 /// The [`Preflush`] of the engine's buffer pool, owned through the stack.
@@ -228,6 +237,8 @@ pub struct Srv {
     row: RowEnv,
     /// The dictionary's system table reader and tablespace operations.
     pub adapters: Arc<DictAdapters>,
+    /// The insert buffer.
+    pub ibuf: Arc<Ibuf>,
     /// Purge.
     pub purge: TrxPurge,
     /// Whether the database was created by this startup.
@@ -549,6 +560,12 @@ impl Srv {
             m.commit().await?;
             log.make_checkpoint_at(&stack.pool, None, true).await?;
         }
+        // The insert buffer (`ibuf_init_at_db_start`): its tree exists
+        // now. Nothing is buffered or merged until merges are enabled
+        // below (`recv_no_ibuf_operations`).
+        let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?;
+        ibuf.set_force_recovery(cfg.force_recovery as usize);
+        ibuf.install()?;
         // trx_sys_file_format_tag_init: an unset tag gets the minimum.
         {
             let mut m = io.mtr().await?;
@@ -592,6 +609,7 @@ impl Srv {
         }
         let purge = TrxPurge::new(&trx_sys);
 
+        let io_capacity = cfg.io_capacity;
         let srv = Arc::new(Srv {
             cfg,
             vars: SrvVars {
@@ -600,6 +618,7 @@ impl Srv {
                 ),
                 file_per_table: AtomicBool::new(s.file_per_table),
                 rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
+                io_capacity: AtomicU64::new(io_capacity),
             },
             stats: SrvStats::default(),
             backend,
@@ -613,6 +632,7 @@ impl Srv {
             dict_hdr,
             row,
             adapters,
+            ibuf,
             purge,
             created: data.create_new_db,
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
@@ -622,6 +642,11 @@ impl Srv {
 
         // The tables, for the rollback of recovered transactions and purge.
         srv.load_dictionary().await?;
+        // Every tablespace is registered: the insert buffer may merge
+        // (it treats a missing space as dropped).
+        srv.ibuf.update_max_tablespace_id().await?;
+        srv.ibuf.set_merge_enabled(true);
+        srv.adapters.set_ibuf(&srv.ibuf);
 
         // 6. Background work.
         let rollback = if recovered.is_empty() {
@@ -642,10 +667,12 @@ impl Srv {
             log,
             Arc::new(StackPreflush(stack)),
         );
+        let ibuf_task = srv.ibuf.spawn_background(cfg_io_capacity(&srv));
         *srv.tasks.lock() = Some(Tasks {
             log: Some(log_task),
             purge: Some(purge_task),
             rollback,
+            ibuf: Some(ibuf_task),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
         srv.create_foreign_tables().await?;
@@ -792,10 +819,23 @@ impl Srv {
                 let mut purger = self.row.purger();
                 note(self.purge.run_until_idle(&mut purger).await);
             }
+            if let Some(b) = t.ibuf.take() {
+                b.stop().await;
+            }
+            // srv_fast_shutdown 0 merges the whole insert buffer.
+            if mode == SrvShutdown::Normal {
+                note(
+                    self.ibuf
+                        .shutdown_merge(cfg_io_capacity(self))
+                        .await
+                        .map(|_| ()),
+                );
+            }
             if let Some(l) = t.log.take() {
                 note(l.stop().await);
             }
         }
+        self.ibuf.uninstall();
         match mode {
             SrvShutdown::NoBufpoolFlush => {
                 note(self.log.flush_up_to(self.log.get_lsn()).await);

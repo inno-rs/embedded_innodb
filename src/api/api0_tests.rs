@@ -635,3 +635,97 @@ async fn transactions_and_ddl() {
     );
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The insert buffer through the engine: a table whose secondary index
+/// outgrows a small buffer pool buffers inserts into its leaves; they
+/// survive a shutdown without the merge (`IB_SHUTDOWN_NO_IBUFMERGE_PURGE`)
+/// and a restart, are merged when the leaves are read, and both trees
+/// stay valid. Then a normal shutdown merges what is left.
+async fn ibuf_survives_restart(pool: crate::buf::pool::api::PoolImpl) {
+    const N: u32 = 12_000;
+    // A permutation of 0..N: secondary keys arrive in random order.
+    let key = |i: u32| (i.wrapping_mul(7919) % N, i);
+    let pad = |k: u32| format!("{k:08}{}", "x".repeat(300));
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config_in(dir.path());
+    cfg.set_int("buffer_pool_size", 5 << 20).unwrap();
+    let start = |cfg: Config| {
+        Engine::startup_with_pool(cfg, Some("Barracuda"), Some(pool))
+    };
+    let e = start(cfg.clone()).await.unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_varchar_col("v", 400).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    for chunk in (0..N).collect::<Vec<_>>().chunks(1000) {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for &i in chunk {
+            let (k, id) = key(i);
+            row.clear();
+            row.write_u32(0, id).unwrap();
+            row.col_set_value(1, Some(pad(k).as_bytes())).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    let buffered = e.srv().unwrap().ibuf.data().n_inserts;
+    assert!(buffered > 0, "{pool:?}: nothing was buffered");
+    e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+
+    for mode in [ShutdownMode::Normal, ShutdownMode::Normal] {
+        let e = start(cfg.clone()).await.unwrap();
+        let srv = e.srv().unwrap().clone();
+        // Every row, in secondary key order.
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut sec = c.open_index_using_name("by_v").await.unwrap();
+        let mut t = sec.sec_read_tuple_create();
+        let mut n = 0u32;
+        let mut r = sec.first().await;
+        while r.is_ok() {
+            sec.read_row(&mut t).await.unwrap();
+            let v = t.col_get_value(0).unwrap().unwrap();
+            assert_eq!(&v[..8], format!("{n:08}").as_bytes(), "{pool:?}");
+            n += 1;
+            t.clear();
+            r = sec.next().await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        assert_eq!(n, N, "{pool:?}");
+        drop((sec, c));
+        trx.commit().await.unwrap();
+        let id = e.table_get_id("db/t").await.unwrap();
+        let rt = srv.adapters.row_env().table(id.0).unwrap();
+        for index in &rt.indexes {
+            let mut io = srv.io.mtr().await.unwrap();
+            crate::btr::btr0btr::btr_validate_index(&mut io, &index.def)
+                .await
+                .unwrap_or_else(|m| panic!("{pool:?}: {m}"));
+        }
+        e.shutdown(mode).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibuf_survives_restart_hash_pool() {
+    ibuf_survives_restart(crate::buf::pool::api::PoolImpl::Hash).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibuf_survives_restart_vmcache_pool() {
+    ibuf_survives_restart(crate::buf::pool::api::PoolImpl::VmCache).await;
+}

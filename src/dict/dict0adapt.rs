@@ -115,6 +115,9 @@ pub struct DictAdapters {
     /// The transactions of the live [`EngineDictTrx`]s, by
     /// [`DictTrx::id`].
     trxs: parking_lot::Mutex<HashMap<u64, Arc<Trx>>>,
+    /// The insert buffer, whose entries for a deleted tablespace go
+    /// with it ([`DictAdapters::set_ibuf`]).
+    ibuf: parking_lot::Mutex<std::sync::Weak<crate::ibuf::Ibuf>>,
 }
 
 impl DictAdapters {
@@ -128,7 +131,14 @@ impl DictAdapters {
             row,
             fil,
             trxs: parking_lot::Mutex::new(HashMap::new()),
+            ibuf: parking_lot::Mutex::new(std::sync::Weak::new()),
         }
+    }
+
+    /// The engine's insert buffer: deleting or discarding a tablespace
+    /// deletes its buffered entries (`ibuf_delete_for_discarded_space`).
+    pub fn set_ibuf(&self, ibuf: &Arc<crate::ibuf::Ibuf>) {
+        *self.ibuf.lock() = Arc::downgrade(ibuf);
     }
 
     /// The page environment.
@@ -251,6 +261,10 @@ impl DictAdapters {
     async fn delete_space(&self, space: SpaceId) -> DictResult<bool> {
         if !self.fil.space_exists_in_mem(space) {
             return Ok(false);
+        }
+        let ibuf = self.ibuf.lock().upgrade();
+        if let Some(ibuf) = ibuf {
+            ibuf.drop_space(space).await?;
         }
         if let Some(s) = self.io().pool_stack() {
             s.pool.drop_space(space).await?;
@@ -456,7 +470,8 @@ impl DdlFil for DictAdapters {
         else {
             return Ok(None);
         };
-        // INTEGRATION(ibuf): ibuf_delete_for_discarded_space(space).
+        // delete_space deletes the buffered entries of the space
+        // (ibuf_delete_for_discarded_space).
         if !self.delete_space(space).await? {
             return Ok(None);
         }
