@@ -49,7 +49,7 @@ compressed-integer helpers in `mach0data`. Do not use `to_le_bytes`,
 
 At the time of writing, little-endian encoding is still used for on-disk fields in
 `buf0flu.rs` (page LSN and checksum stamping), `fut0lst.rs` (file list nodes),
-`btr0btr.rs` and `dict0types.rs` (node pointer child page numbers),
+`btr0btr.rs` (node pointer child page numbers),
 `fil0fil.rs` (space id on tablespace creation) and `log0log.rs` (log block
 headers). These are compatibility bugs to fix during the respective rewrites;
 `grep -rn "_le_bytes" src/` is a quick audit.

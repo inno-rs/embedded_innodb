@@ -90,10 +90,12 @@ Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0dblwr.rs`,
   before anything is applied, rewrites the checkpoint and returns the `Log`
   positioned after the last complete group. `Recovery::finish` applies the
   records and writes the pages through the doublewrite area.
-- Pages are reached through the `PageStore` trait, not the buffer pool
-  (`FilePageStore` over the data files, `MemPageStore` for tests). 1.0.6 applies
-  records as pages are read into the buffer pool; here they are applied before
-  anything else reads pages.
+- Pages are reached through the `PageStore` trait (`buf::pool::store::PoolPageStore`
+  through a buffer pool, `FilStore` / `FilePageStore` over the data files,
+  `MemPageStore` for tests). 1.0.6 applies records as pages are read into the
+  buffer pool; here they are applied before anything else reads pages.
+  `PoolPageStore` reads a page that fails its checksum (a torn write) raw from
+  the file, so the doublewrite restore and the apply see it.
 - `srv/srv0start.rs` opens or creates the log files at startup and starts
   recovery, in the 1.0.6 order.
 
@@ -101,6 +103,15 @@ Margins: `Log::free_check` (`log_free_check`) keeps free space in the group
 before an mtr: it writes the log buffer, asks the buffer pool to flush old pages
 (`Preflush::flush_list`) and checkpoints, with the ages of `log_calc_max_ages`.
 `LogBackgroundTask` syncs the log every second and checkpoints every ten.
+
+Commit durability: a transaction that wrote undo flushes the redo log up to its
+commit record before `Trx::commit` returns (`flush_log_at_trx_commit = 1`), after
+it has released its locks.
+
+The crash tests in `row::row0pool_tests` (see [Testing](../contributing/testing.md))
+cover the whole path: a workload on the pool and the real log, a crash with lost
+or torn writes (also in the middle of a checkpoint), then recovery, the
+doublewrite restore, the rollback of the recovered transactions and purge.
 
 Gaps:
 
