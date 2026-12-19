@@ -637,6 +637,8 @@ impl TrxPurge {
             // Close the old view first so the copy is of a client view.
             let old_view = p.view.take();
             drop(old_view);
+            // How much DML must be delayed to reduce the purge lag.
+            self.sys.compute_dml_needed_delay(&self.sys.state());
             let view = self.sys.read_view_oldest_copy_or_open_new(0);
             let v = view.view().clone();
             self.sys.state().purge_view = Some(v.clone());

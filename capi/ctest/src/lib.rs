@@ -9,9 +9,10 @@ use std::ffi::c_int;
 pub use innodb_capi_abi as abi;
 
 unsafe extern "C" {
-    /// The C smoke test (`c/smoke.c`): 0 on success, otherwise the line
-    /// of the first failed check.
-    pub fn capi_c_smoke() -> c_int;
+    /// The C smoke test (`c/smoke.c`) with its data files in `dir` (a
+    /// directory path ending in `/`): 0 on success, otherwise the line of
+    /// the first failed check.
+    pub fn capi_c_smoke(dir: *const std::ffi::c_char) -> c_int;
 }
 
 /// The original 1.0.6 test programs: which compiled and linked, and which

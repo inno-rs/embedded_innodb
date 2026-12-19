@@ -462,4 +462,71 @@ mod tests {
         task.shutdown().await.unwrap();
         check_space(&sys).await;
     }
+
+    /// `srv_dml_needed_delay` as `trx_purge` computes it.
+    #[tokio::test]
+    async fn dml_delay_follows_the_purge_lag() {
+        let sys = sys().await;
+        let purge = TrxPurge::new(&sys);
+        let mut row = FakePurge::default();
+        for i in 0..6u8 {
+            commit_mods(&sys, &[(&[b'k', i], Kind::Plain)]).await;
+        }
+        assert_eq!(sys.history_len(), 6);
+        // max_purge_lag = 0 (the default): no limit.
+        purge.run_batch(&mut row).await.unwrap();
+        assert_eq!(sys.dml_needed_delay(), 0);
+        let hist = sys.history_len();
+        assert!(hist > 2);
+        sys.set_max_purge_lag(2);
+        assert_eq!(sys.max_purge_lag(), 2);
+        // An open read view: the purge view cannot advance, no delay.
+        let reader =
+            sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        reader.assign_read_view().unwrap();
+        purge.run_batch(&mut row).await.unwrap();
+        assert_eq!(sys.dml_needed_delay(), 0);
+        reader.commit().await.unwrap();
+        // Measured at the start of the batch, before it truncates.
+        let hist = sys.history_len();
+        purge.run_batch(&mut row).await.unwrap();
+        let want = ((f64::from(hist as f32 / 2.0) - 0.5) * 10000.0) as u64;
+        assert!(hist > 2);
+        assert_eq!(sys.dml_needed_delay(), want);
+        let t = std::time::Instant::now();
+        sys.delay_dml_if_needed().await;
+        assert!(t.elapsed() >= Duration::from_micros(want));
+        // Under the limit again: no delay.
+        sys.set_max_purge_lag(1000);
+        purge.run_batch(&mut row).await.unwrap();
+        assert_eq!(sys.dml_needed_delay(), 0);
+        let t = std::time::Instant::now();
+        sys.delay_dml_if_needed().await;
+        assert!(t.elapsed() < Duration::from_millis(5));
+    }
+
+    /// The formula's edges: `ratio > 1` strictly, `(ratio - .5) * 10000`
+    /// with a `float` ratio, `ULINT_MAX` past `ULINT_MAX / 10000`.
+    #[tokio::test]
+    async fn dml_delay_formula() {
+        use crate::trx::trx0sys::TrxSysState;
+        let sys = sys().await;
+        let delay = |lag: u64, hist: u64| {
+            sys.set_max_purge_lag(lag);
+            let st = TrxSysState {
+                rseg_history_len: hist,
+                ..TrxSysState::default()
+            };
+            sys.compute_dml_needed_delay(&st);
+            sys.dml_needed_delay()
+        };
+        assert_eq!(delay(0, 1 << 40), 0);
+        assert_eq!(delay(100, 100), 0);
+        // 101.0f / 100 is 1.00999999: truncated, as in 1.0.6.
+        assert_eq!(delay(100, 101), 5099);
+        assert_eq!(delay(100, 150), 10000);
+        assert_eq!(delay(2, 3), 10000);
+        assert_eq!(delay(1, 1000), 9_995_000);
+        assert_eq!(delay(1, u64::MAX), u64::MAX);
+    }
 }

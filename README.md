@@ -51,8 +51,8 @@ the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function st
 | Rows | `row` | Stub (`row0ins` does nothing). Planned |
 | Transactions, undo, MVCC | `trx` | Skeleton and partial undo; no read views. Planned |
 | Locking | `lock` | Exists (in-memory lock queues, deadlock detection), to be audited and integrated |
-| Crash recovery | `log`, `srv` | Not started. Planned |
-| `ib_*` Rust API | `api` | Not started (0 of 111 functions complete). Planned |
+| Crash recovery, server lifecycle | `log`, `srv` | Recovery (doublewrite restore, redo scan and apply) and the 1.0.6 startup order: data and log files created or opened, crash recovery, buffer pool, system tablespace, transaction system, dictionary boot, purge and log background tasks; the three shutdown modes (`srv::Srv`) |
+| `ib_*` Rust API | `api` | All 111 functions declared; `ib_startup` / `ib_shutdown`, configuration (also at run time), status variables, schema building, tuples and columns work; the storage calls are being wired to the engine |
 | C ABI and header | `capi` | All 111 `ib_*` functions exported with 1.0.6 names, types and error codes (`libinnodb.a`/`.so`, `capi/include/innodb.h`); the 24 original 1.0.6 test programs compile and link unchanged. Behaviour is that of `innodb::api`: storage calls return `DB_UNSUPPORTED` for now. See the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) |
 
 ## Architecture
