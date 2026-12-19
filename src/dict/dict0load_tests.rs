@@ -514,7 +514,7 @@ mod tests {
         let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
         // No SYS_FOREIGN: DB_ERROR, which load_table ignores.
         assert_eq!(
-            l.load_foreigns(&g, b"db/t1").await.unwrap_err(),
+            l.load_foreigns(&g, b"db/t1", true).await.unwrap_err(),
             DictErr::Error
         );
 
