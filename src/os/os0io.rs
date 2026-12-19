@@ -31,8 +31,7 @@ use std::{
     pin::Pin,
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex},
-    task::{Context, Poll, Wake, Waker},
-    thread::{self, Thread},
+    task::{Context, Poll},
 };
 
 use crate::os::os0file::{
@@ -418,39 +417,4 @@ impl IoBackend for StdIoBackend {
 /// The backend used when none is configured.
 pub fn default_backend() -> Arc<dyn IoBackend> {
     Arc::new(StdIoBackend)
-}
-
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// **Transitional.** Drive `fut` to completion on the current thread.
-///
-/// This exists only so that layers which are still synchronous (the legacy
-/// buffer pool in this PR, and the redo log until the L3 rewrite) can call
-/// the async `fil` API. It never touches a global runtime: with no Tokio
-/// runtime on the thread, [`StdIoBackend`] runs inline and the future is
-/// ready at once; inside a runtime the I/O runs on the blocking pool and this
-/// thread parks until it completes. Do not call it from async code.
-///
-/// Marked `#[deprecated]` so that new call sites fail the build (the crate
-/// denies warnings); the existing ones carry `#[allow(deprecated)]`. This
-/// stands in for the clippy `disallowed_methods` entry of
-/// docs/design/buffer-pool.md 1.3 (8), which clippy does not apply to a
-/// crate-private item. The buf users go in P5, the log users in L3.
-#[deprecated(note = "transitional; new code must use the async fil API")]
-pub fn legacy_block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = std::pin::pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-            return v;
-        }
-        thread::park();
-    }
 }

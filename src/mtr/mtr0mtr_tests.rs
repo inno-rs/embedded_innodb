@@ -1,4 +1,4 @@
-//! Tests of [`PoolMtr`](super::mtr0pool::PoolMtr): memo semantics, byte-exact
+//! Tests of [`Mtr`](super::mtr0mtr::Mtr): memo semantics, byte-exact
 //! record groups, the WAL rule with the real redo log, crash replay and
 //! cancellation.
 
@@ -29,9 +29,10 @@ use crate::{
     },
     mach::mach0data::mach_get_compressed_size,
     mtr::{
-        mtr0pool::{MtrLogSink, PoolMtr},
+        mtr0mtr::{Mtr, MtrLogSink},
         mtr0types::{MlogType, MtrLogMode},
     },
+    page::page0types::PageWrite,
 };
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
@@ -113,7 +114,7 @@ async fn get_s_reuses_slot_and_never_latches_twice() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let a = m.get_s(pid(3)).await.unwrap();
     let b = m.get_s(pid(3)).await.unwrap();
     assert_eq!(a, b);
@@ -139,7 +140,7 @@ async fn adopt_and_release_s() {
         .await
         .unwrap()
         .unwrap();
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let s = m.adopt(g);
     let s6 = m.get_s(pid(6)).await.unwrap();
     m.release_s(s6);
@@ -155,7 +156,7 @@ async fn page_mut_requires_x() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let s = m.get_s(pid(3)).await.unwrap();
     m.page_mut(s).write_u8(100, 1);
 }
@@ -165,9 +166,9 @@ async fn start_runs_log_free_check() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let m = PoolMtr::start(&p, &log).await.unwrap();
+    let m = Mtr::start(&p, &log).await.unwrap();
     drop(m);
-    let _ = PoolMtr::new(&p, &log);
+    let _ = Mtr::new(&p, &log);
     assert_eq!(log.free_checks.load(Ordering::SeqCst), 1);
 }
 
@@ -183,7 +184,7 @@ async fn single_record_group_is_byte_exact() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let s = m.get_x(pid(3)).await.unwrap();
     m.page_mut(s).write_u32(300, 0xDEAD_BEEF);
     let (start, end) = m.commit().await.unwrap().unwrap();
@@ -207,7 +208,7 @@ async fn multi_record_group_is_byte_exact() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let a = m.get_x(pid(3)).await.unwrap();
     let b = m.get_x(pid(200)).await.unwrap();
     {
@@ -259,7 +260,7 @@ async fn logged_records_and_log_mode_none() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let s = m.get_x(pid(7)).await.unwrap();
     let undo = MlogRecord::new(
         MlogType::MLogUndoHdrCreate,
@@ -267,10 +268,13 @@ async fn logged_records_and_log_mode_none() {
         7,
         MlogBody::UndoHdr { trx_id: 0x1234 },
     );
-    let r = m.page_mut(s).logged(undo.clone(), |f| {
-        f[1000] = 1;
-        42
-    });
+    // The change does not match the record: exempt the page from the redo
+    // self-check (raw access), then log.
+    let r = {
+        let mut pg = m.page_mut(s);
+        pg.raw_mut()[1000] = 1;
+        pg.logged(undo.clone(), |_| 42)
+    };
     assert_eq!(r, 42);
     let file_op = MlogRecord::new(
         MlogType::MLogFileCreate,
@@ -287,7 +291,7 @@ async fn logged_records_and_log_mode_none() {
     assert_eq!(log.last(), encode_mtr_group(&[undo, file_op]));
 
     // MTR_LOG_NONE: the page is changed and noted, nothing is logged.
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     assert_eq!(
         m.set_log_mode(MtrLogMode::MtrLogNone),
         MtrLogMode::MtrLogModeAll
@@ -322,7 +326,7 @@ async fn wal_rule_end_to_end() {
     deps.wal = Arc::new(RedoWal(log.clone()));
     let p = HashPool::new(BufPoolConfig::with_frames(16), deps).unwrap();
 
-    let mut m = PoolMtr::start(&p, &*log).await.unwrap();
+    let mut m = Mtr::start(&p, &*log).await.unwrap();
     let s = m.get_x(pid(3)).await.unwrap();
     m.page_mut(s).write_u32(300, 0xDEAD_BEEF);
     let (start, end) = m.commit().await.unwrap().unwrap();
@@ -375,7 +379,7 @@ async fn crash_after_log_flush_replays_to_same_pages() {
 
     let pages = [3u32, 4, 9];
     for round in 0..40u32 {
-        let mut m = PoolMtr::start(&p, &*log).await.unwrap();
+        let mut m = Mtr::start(&p, &*log).await.unwrap();
         for &n in &pages {
             let s = m.get_x(pid(n)).await.unwrap();
             let mut w = m.page_mut(s);
@@ -461,7 +465,7 @@ async fn dropping_unmodified_mtr_releases_everything() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     m.get_x(pid(3)).await.unwrap();
     m.get_s(pid(4)).await.unwrap();
     m.page_mut(m.slot_of(pid(3)).unwrap()); // no write: not modified
@@ -477,7 +481,7 @@ async fn dropping_modified_mtr_is_a_debug_error() {
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
-    let mut m = PoolMtr::new(&p, &log);
+    let mut m = Mtr::new(&p, &log);
     let s = m.get_x(pid(3)).await.unwrap();
     m.page_mut(s).write_u8(100, 1);
     drop(m);
@@ -499,7 +503,7 @@ async fn cancelled_mtr_releases_everything() {
     let task = tokio::spawn({
         let (p, log, held) = (p.clone(), log.clone(), held.clone());
         async move {
-            let mut m = PoolMtr::start(&*p, &*log).await.unwrap();
+            let mut m = Mtr::start(&*p, &*log).await.unwrap();
             m.get_x(pid(3)).await.unwrap();
             m.get_s(pid(4)).await.unwrap();
             held.notify_one();
@@ -517,4 +521,62 @@ async fn cancelled_mtr_releases_everything() {
     assert!(all_free(&p, &[5]));
     assert!(log.groups.lock().is_empty());
     p.debug_check_quiescent();
+}
+
+/// The redo self-check catches an unlogged write and a record that does
+/// not describe the change.
+#[tokio::test]
+async fn redo_self_check_catches_unlogged_writes() {
+    use crate::mtr::mtr0mtr::{PageState, verify_redo_group};
+    let id = pid(3);
+    let mut frame = vec![0u8; UNIV_PAGE_SIZE];
+    let mut st = PageState::default();
+    let mut log = crate::mtr::mtr0mtr::MtrLog::new();
+    st.before = Some(frame.clone().into());
+    {
+        let mut p = crate::mtr::mtr0mtr::MtrPage::new(
+            &mut frame, &mut log, &mut st, id,
+        );
+        p.write_u32(100, 0xdead_beef);
+        p.write_u64(200, 7);
+        p.write_bytes(300, b"abc");
+    }
+    let group = log.take_group();
+    verify_redo_group(&group, [(id, &st, &frame[..])]);
+    // An unlogged byte.
+    frame[5000] = 1;
+    let r = std::panic::catch_unwind(|| {
+        verify_redo_group(&group, [(id, &st, &frame[..])])
+    });
+    assert!(r.is_err());
+}
+
+/// An mtr with an environment takes index latches: S is shared, X waits
+/// for S holders, and both are released at commit.
+#[tokio::test]
+async fn index_latches_in_the_memo() {
+    use crate::mtr::mtr0mtr::MtrEnv;
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let menv = MtrEnv::new(env.fil.clone(), None, None);
+    let root = pid(3);
+    let mut a = Mtr::with_env(&p, &log, &menv);
+    let mut b = Mtr::with_env(&p, &log, &menv);
+    a.lock_index(root, false).await.unwrap();
+    b.lock_index(root, false).await.unwrap();
+    assert_eq!(a.index_latch(root), Some(false));
+    let mut c = Mtr::with_env(&p, &log, &menv);
+    let x = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        c.lock_index(root, true),
+    )
+    .await;
+    assert!(x.is_err(), "X must wait for the S holders");
+    a.commit().await.unwrap();
+    b.commit().await.unwrap();
+    c.lock_index(root, true).await.unwrap();
+    assert_eq!(c.index_latch(root), Some(true));
+    c.commit().await.unwrap();
+    assert_eq!(c.index_latch(root), None);
 }

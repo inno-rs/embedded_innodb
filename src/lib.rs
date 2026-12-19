@@ -23,7 +23,6 @@ pub mod read;
 pub mod rem;
 pub mod row;
 pub mod srv;
-pub mod sync;
 pub mod tests;
 pub mod trx;
 pub mod ut;

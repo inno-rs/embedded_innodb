@@ -106,6 +106,138 @@ pub mod be {
     }
 }
 
+/// Writes to a page, or to a part of one ([`Sub`]).
+///
+/// The mini-transaction's [`MtrPage`](crate::mtr::mtr0mtr::MtrPage) logs
+/// every write with the record `mlog_write_ulint` / `mlog_write_dulint` /
+/// `mlog_write_string` emit in 1.0.6 (`MLOG_1BYTE`, `MLOG_2BYTES`,
+/// `MLOG_4BYTES`, `MLOG_8BYTES`, `MLOG_WRITE_STRING`). [`Unlogged`] writes
+/// without logging; it is for page initialization whose record is logged
+/// separately, redo apply and tests (design 2.5). Offsets are relative to
+/// the start of the view; a write outside it panics (a programming error).
+pub trait PageWrite: AsRef<[u8]> {
+    /// A 1-byte write (`MLOG_1BYTE`).
+    fn write_u8(&mut self, off: usize, v: u8);
+    /// A 2-byte big-endian write (`MLOG_2BYTES`).
+    fn write_u16(&mut self, off: usize, v: u16);
+    /// A 4-byte big-endian write (`MLOG_4BYTES`).
+    fn write_u32(&mut self, off: usize, v: u32);
+    /// An 8-byte big-endian write (`MLOG_8BYTES`).
+    fn write_u64(&mut self, off: usize, v: u64);
+    /// A byte string (`MLOG_WRITE_STRING`).
+    fn write_bytes(&mut self, off: usize, b: &[u8]);
+
+    /// The part `off..off + len` of this view, as a view of its own.
+    fn sub(&mut self, off: usize, len: usize) -> Sub<&mut Self>
+    where
+        Self: Sized,
+    {
+        Sub::new(self, off, len)
+    }
+}
+
+impl<W: PageWrite + ?Sized> PageWrite for &mut W {
+    fn write_u8(&mut self, off: usize, v: u8) {
+        (**self).write_u8(off, v)
+    }
+    fn write_u16(&mut self, off: usize, v: u16) {
+        (**self).write_u16(off, v)
+    }
+    fn write_u32(&mut self, off: usize, v: u32) {
+        (**self).write_u32(off, v)
+    }
+    fn write_u64(&mut self, off: usize, v: u64) {
+        (**self).write_u64(off, v)
+    }
+    fn write_bytes(&mut self, off: usize, b: &[u8]) {
+        (**self).write_bytes(off, b)
+    }
+}
+
+/// The part `base..base + len` of a [`PageWrite`] view.
+pub struct Sub<W> {
+    w: W,
+    base: usize,
+    len: usize,
+}
+
+impl<W: PageWrite> Sub<W> {
+    /// The part `base..base + len` of `w`. Panics if it does not fit.
+    pub fn new(w: W, base: usize, len: usize) -> Self {
+        assert!(
+            base.checked_add(len).is_some_and(|e| e <= w.as_ref().len()),
+            "sub-view {base}+{len} outside the page"
+        );
+        Sub { w, base, len }
+    }
+
+    fn at(&self, off: usize, n: usize) -> usize {
+        assert!(
+            off.checked_add(n).is_some_and(|e| e <= self.len),
+            "write of {n} bytes at {off} outside a {}-byte view",
+            self.len
+        );
+        self.base + off
+    }
+}
+
+impl<W: PageWrite> AsRef<[u8]> for Sub<W> {
+    fn as_ref(&self) -> &[u8] {
+        &self.w.as_ref()[self.base..self.base + self.len]
+    }
+}
+
+impl<W: PageWrite> PageWrite for Sub<W> {
+    fn write_u8(&mut self, off: usize, v: u8) {
+        let o = self.at(off, 1);
+        self.w.write_u8(o, v)
+    }
+    fn write_u16(&mut self, off: usize, v: u16) {
+        let o = self.at(off, 2);
+        self.w.write_u16(o, v)
+    }
+    fn write_u32(&mut self, off: usize, v: u32) {
+        let o = self.at(off, 4);
+        self.w.write_u32(o, v)
+    }
+    fn write_u64(&mut self, off: usize, v: u64) {
+        let o = self.at(off, 8);
+        self.w.write_u64(o, v)
+    }
+    fn write_bytes(&mut self, off: usize, b: &[u8]) {
+        let o = self.at(off, b.len());
+        self.w.write_bytes(o, b)
+    }
+}
+
+/// Unlogged [`PageWrite`] over a byte slice: page initialization whose
+/// redo record is written separately, redo apply and tests only.
+pub struct Unlogged<'a>(pub &'a mut [u8]);
+
+impl AsRef<[u8]> for Unlogged<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+impl PageWrite for Unlogged<'_> {
+    fn write_u8(&mut self, off: usize, v: u8) {
+        self.0[off] = v;
+    }
+    fn write_u16(&mut self, off: usize, v: u16) {
+        self.0[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    fn write_u32(&mut self, off: usize, v: u32) {
+        self.0[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn write_u64(&mut self, off: usize, v: u64) {
+        self.0[off..off + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn write_bytes(&mut self, off: usize, b: &[u8]) {
+        self.0[off..off + b.len()].copy_from_slice(b);
+    }
+}
+
 /// Offset of the trailer's low 32 bits of the page LSN.
 pub const FIL_PAGE_END_LSN_LOW: usize = UNIV_PAGE_SIZE - 4;
 

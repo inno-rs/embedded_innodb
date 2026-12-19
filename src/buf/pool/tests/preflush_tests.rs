@@ -26,7 +26,8 @@ use crate::{
         },
         log0store::PageStore,
     },
-    mtr::mtr0pool::PoolMtr,
+    mtr::mtr0mtr::Mtr,
+    page::page0types::PageWrite,
     trx::trx0sys::{
         TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
         TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
@@ -42,7 +43,7 @@ async fn dirty<P: BufferPool + Preflush>(
     n: u32,
     v: u32,
 ) -> Lsn {
-    let mut m = PoolMtr::start(p, &*env.wal.lsn).await.unwrap();
+    let mut m = Mtr::start(p, &*env.wal.lsn).await.unwrap();
     let s = m.get_x(pid(n)).await.unwrap();
     m.page_mut(s).write_u32(200, v);
     m.commit().await.unwrap().unwrap().0
@@ -75,7 +76,7 @@ async fn preflush_flushes_pages_older_than_the_limit() {
     assert_eq!(be(&env.disk_page(SPACE, 5).await), 55);
 }
 
-/// Writing several times the log capacity through `PoolMtr::start` (which
+/// Writing several times the log capacity through `Mtr::start` (which
 /// runs `log_free_check` with the pool as `Preflush`) keeps the checkpoint
 /// age within the margins. After a crash, recovery over a fresh pool
 /// (`PoolPageStore`) rebuilds every page.
@@ -103,7 +104,7 @@ async fn log_margins_flush_the_pool_and_recovery_runs_over_it() {
         let len = rng.random_range(100..2000);
         let off = rng.random_range(38..UNIV_PAGE_SIZE - 8 - len);
         let data: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-        let mut m = PoolMtr::start(&p, &*log).await.unwrap();
+        let mut m = Mtr::start(&p, &*log).await.unwrap();
         let s = m.get_x(pid(n)).await.unwrap();
         m.page_mut(s).write_bytes(off, &data);
         m.commit().await.unwrap().unwrap();

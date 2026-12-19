@@ -1,7 +1,7 @@
 //! The new buffer pool (design `docs/design/buffer-pool.md`).
 //!
-//! Built alongside the old pool in `src/buf/buf0*.rs`, which callers keep
-//! using until P5 switches them over. This module holds the shared core
+//! The engine's only buffer pool (the old `src/buf/buf0*.rs` pool was
+//! removed in P5). This module holds the shared core
 //! (P2): the 64-bit page state word ([`word`]), the async parking lot
 //! ([`park`]), guards ([`guard`]), per-page metadata ([`meta`]), the
 //! [`BufferPool`] trait and its modes ([`api`]), and the runtime shim
@@ -53,3 +53,22 @@ pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};
 pub use hash::{HashPool, PoolDeps};
 pub use vm::{VmPool, VmPoolStats};
 pub use wal::{LsnSource, NoRedo, WalFlush};
+
+/// `buf_page_create`'s frame initialization: zero the frame, then FIL
+/// PREV/NEXT = FIL_NULL, type ALLOCATED, FLUSH_LSN 0 (ON_DISK.md section
+/// 2).
+pub fn init_created_frame(f: &mut [u8]) {
+    use crate::fil::fil0types::{
+        FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_NEXT, FIL_PAGE_PREV, FIL_PAGE_TYPE,
+        FILL_NULL as FIL_NULL, FilPageType,
+    };
+    const FIL_PAGE_TYPE_ALLOCATED: u16 = FilPageType::Allocated as u16;
+    f.fill(0);
+    f[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
+        .copy_from_slice(&FIL_NULL.to_be_bytes());
+    f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
+        .copy_from_slice(&FIL_NULL.to_be_bytes());
+    f[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+        .copy_from_slice(&FIL_PAGE_TYPE_ALLOCATED.to_be_bytes());
+    f[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+}

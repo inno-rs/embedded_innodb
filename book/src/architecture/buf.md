@@ -7,55 +7,24 @@ interface.
 
 ## Current state
 
-Files: `buf0buf.rs` (pool, page hash, get/create/free), `buf0types.rs` (`BufPage`,
-`BufBlock`, `BufChunk`, `Request`), `buf0lru.rs` (free and LRU lists with midpoint
-insertion and old-ratio maintenance), `buf0flu.rs` (flush list, batches,
-neighbour flushing), `buf0dblwr.rs` (doublewrite buffer), `buf0rea.rs` (page reads).
+The old pool (`buf0buf.rs`, `buf0types.rs`, `buf0lru.rs`, `buf0flu.rs`,
+`buf0dblwr.rs`, `buf0rea.rs`: `BufBlock`, `Request`, `Arc<RwLock<BufBlock>>`)
+was deleted in P5, together with the legacy mini-transaction and
+`legacy_block_on`. The engine has one buffer pool, `buf::pool::BufPool`, an
+enum over the implementations (`HashPool` today; `VmPool` once merged) that
+implements the `BufferPool` trait. Its design is in
+[Buffer pool redesign](buf-design.md) and `docs/design/buffer-pool.md`.
 
-The page access interface is:
+Pages are reached only through the mini-transaction ([mtr](mtr-log.md)):
+`Mtr::get_s` / `get_x` / `create` keep the page guards in the mtr memo, and
+`Mtr::page_mut(slot)` returns an `MtrPage` whose writes are redo-logged. At
+commit the mtr appends its record group to the log, notes the modification
+LSNs on the pages (dirty tracking, flush list) and releases the guards. The
+flusher enforces the WAL rule (`RedoWal`), and `Mtr::start` runs
+`log_free_check` with the pool as `Preflush`.
 
-```rust,ignore
-pub struct Request<'a> {
-    pub rw_latch: ReadWriteLatch,   // SLatch | XLatch | NoLatch
-    pub page_id: PageId,
-    pub mode: usize,                // BUF_GET_ALWAYS | BUF_GET_IF_IN_POOL | BUF_GET_NO_LATCH
-    pub mtr: &'a mut Mtr,
-}
-
-impl BufPool {
-    pub fn get(&self, request: Request) -> Option<Arc<RwLock<BufBlock>>>;
-}
-```
-
-`BufBlock` bundles the control data (`BufPage`), a raw `frame: *mut u8`, and a
-separate `parking_lot::RwLock<()>` used as the *page latch*. Observations that
-drive the rewrite:
-
-- **Two locks, one meaning unclear.** The block is wrapped in a
-  `std::sync::RwLock` *and* has a frame latch. Callers lock the outer `RwLock` to
-  reach metadata, but page contents are reached through
-  `BufBlock::get_page_frame(&self)`, which builds a `&mut [u8; PAGE]` from `&self` —
-  aliasing that the borrow checker cannot see.
-- **Latches are acquired but never released.** `get` calls
-  `frame_s_latch()`/`frame_x_latch()` via `raw().lock_shared()/lock_exclusive()`
-  and pushes `MemoSlot::PageFix(page_id, mode)` to the mtr, but
-  `Mtr::memo_slot_release` and `Mtr::commit` are TODO stubs, so nothing ever
-  unlocks the frame latch.
-- **The buffer fix is not taken.** `get` calls the `buf_page_io_fix_count()`
-  getter where an increment was intended; `fix_dec` exists but nothing pairs it.
-- **The miss path is broken.** On a page-hash miss the block returned by
-  `init_for_read` is read from disk, but the function continues with the original
-  (empty) hash lookup result and panics on it.
-- **Flush stamps a scratch page.** `BufFlush::write_block_low` forces the log up to
-  the page's newest LSN (good: WAL), but then calls `init_for_writing` on a fresh
-  `RawPage` instead of the block's frame, and `init_for_writing` writes the LSN and
-  checksum little-endian using CRC32 — neither matches 1.0.6.
-- Shared components are wired as `Arc<Mutex<...>>` (`BufLRU`, `BufFlush`, `BufRea`,
-  `Fil`), with `unsafe impl Send/Sync for BufPool`.
-
-The LRU list logic (midpoint insertion, old sublist ratio, "too old" checks) and
-the doublewrite batching are worth keeping; the access path and ownership model
-are rewritten.
+The rest of this page is the original target design; the guards it
+describes are `buf::pool::{PageReadGuard, PageWriteGuard}`.
 
 ## Target design: RAII page guards
 

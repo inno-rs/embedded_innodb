@@ -1073,6 +1073,7 @@ normative and is reflected in the body text above.
 | P7 `VmOps` + address space | merged (#214) | `src/buf/pool/{vm_ops,vm_space}.rs` |
 | P7 `VmPool`, `BufPool::Vm`, `PoolImpl` | merged (#216) | `src/buf/pool/vm.rs`, `tests/vm_tests.rs` |
 | P7 benchmarks | this section | `benches/buf_pool.rs` |
+| P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1099,14 +1100,26 @@ Deviations from the text above, all compatible with the on-disk format:
 - **Miri** runs on demand (`.github/workflows/miri.yml`, `workflow_dispatch`) on a Linux target
   (tokio's `kqueue` is unsupported on macOS under Miri); the state-word, parking-lot and guard
   tests pass.
-- **`PoolMtr`** lives next to the legacy `Mtr` until P5 renames it. It notes `(start, end)` on its
-  modified pages inside the log append (`Log::append_with`), and `PoolMtr::start` runs
+- **`Mtr`** (called `PoolMtr` until P5, when the legacy `Mtr`, `mtr0log.rs`, the old pool
+  `buf0*.rs` and `legacy_block_on` were deleted) notes `(start, end)` on its
+  modified pages inside the log append (`Log::append_with`), and `Mtr::start` runs
   `Log::free_check` with the pool as `Preflush`, so margins and checkpoints use the pool's real
   oldest modification.
 - **Doublewrite** has one implementation, `buf::pool::dblwr`: the pool's `DoubleWrite` (block
   locks, `write_block`) and recovery's `DblwrArea` (`write_pages`,
   `trx_sys_doublewrite_init_or_restore_pages`) share the restore loop; the header layout is read
-  through `trx::trx0sys::DoublewriteHeader`. The legacy `buf::buf0dblwr` goes with the old pool.
+  through `trx::trx0sys::DoublewriteHeader`.
+- **Redo self-check** (P5): with `mtr0mtr::set_redo_verify` (on in debug builds) every page an mtr
+  modifies is copied at its first write; at commit the record group is parsed back and applied
+  to the copy with the recovery code, and the result must equal the frame. It catches unlogged
+  writes and encoder/apply mismatches in every test that modifies pages. `MtrPage::raw_mut`
+  exempts a page (redo apply, tests).
+- **`MtrPage` and `PageWrite`** (P5): views (`FspHeader`, `Xdes`, `Inode`, `FlstBase`, ...) write
+  through the `PageWrite` trait; `MtrPage` logs every write (`MLOG_1BYTE`..`MLOG_8BYTES`,
+  `MLOG_WRITE_STRING`), `Unlogged` is for page init, redo apply and tests. `MtrPage::logged`
+  / `logged_with` carry compound records. `Mtr::commit` takes `&mut self` (commit + restart).
+- **Index latches** (P5): `MtrEnv::index_latches` holds one async rw-latch per index (keyed by the
+  root page); `Mtr::lock_index` keeps its guard in the memo until commit.
 - **Recovery over the pool**: `store::PoolPageStore` is a `PageStore` that reads through the pool
   and writes through to the files (for a pool without dirty pages, as during recovery);
   `store::FilStore` is the uncached one. Startup ordering is unchanged.

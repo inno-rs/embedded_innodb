@@ -1271,7 +1271,7 @@ fn move_without_locks_is_a_no_op() {
 mod blocks {
     use super::{IDX, TABLE, granted, sys, trx};
     use crate::{
-        innodb::innodb0types::UNIV_PAGE_SIZE,
+        innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
         lock::{
             lock0lock::LockStatus,
             lock0page::{
@@ -1279,30 +1279,24 @@ mod blocks {
             },
             lock0types::LockMode,
         },
-        some_or_panic,
-        tests::{
-            test0fixture::CommonFixture,
-            test0utils::{FieldType, create_records},
-        },
+        tests::test0utils::{FieldType, create_records},
     };
 
     /// Ported from the old test_rec_insert_check_and_lock and
     /// ..._with_conflict, which went through the block interface.
     #[test]
     fn insert_check_on_a_real_page() {
-        let fixture = CommonFixture::default();
-        let buf_pool = &fixture.buf_pool;
-        buf_pool.open(10 * UNIV_PAGE_SIZE);
-        let block = some_or_panic!(buf_pool.block_alloc());
         let page = create_records(
             20,
             vec![FieldType::String(Some("test".to_string()))],
         );
-        block.write().unwrap().bytes_mut().copy_from_slice(&page.frame);
+        let id = PageId { space_id: 0, page_no: 7 };
+        let block: &[u8] = &page.frame;
+        assert_eq!(block.len(), UNIV_PAGE_SIZE);
         let recs = page.user_records();
-        let heap_nos = block_heap_nos(&block).unwrap();
+        let heap_nos = block_heap_nos(block).unwrap();
         assert_eq!(heap_nos.len(), recs.len() + 2, "{heap_nos:?}");
-        let pref = block_page_ref(&block).unwrap();
+        let pref = block_page_ref(id, block).unwrap();
 
         let sys = sys();
         let (a, b) = (trx(1), trx(2));
@@ -1310,15 +1304,14 @@ mod blocks {
         granted(sys.lock_table(0, &b, TABLE, LockMode::IX));
         for rec in &recs {
             let c = sys
-                .rec_insert_check_and_lock_block(0, &a, &block, *rec, IDX)
+                .rec_insert_check_and_lock_block(0, &a, id, block, *rec, IDX)
                 .unwrap();
             assert!(c.status.is_granted());
         }
 
         // A takes a next-key X on the successor of recs[0]: B may not
         // insert right after recs[0], but may elsewhere.
-        let (_, heap_no) =
-            block_rec_and_next_heap_no(&block, recs[0]).unwrap();
+        let (_, heap_no) = block_rec_and_next_heap_no(block, recs[0]).unwrap();
         granted(sys.rec_lock(
             false,
             LockMode::X.bits(),
@@ -1328,7 +1321,7 @@ mod blocks {
             &a,
         ));
         let c = sys
-            .rec_insert_check_and_lock_block(0, &b, &block, recs[0], IDX)
+            .rec_insert_check_and_lock_block(0, &b, id, block, recs[0], IDX)
             .unwrap();
         assert!(matches!(c.status, LockStatus::Waiting(_)));
         drop(c);
@@ -1336,7 +1329,7 @@ mod blocks {
 
         // Reorganizing a page onto itself keeps every lock in place.
         let before = sys.rec_locks(pref.page_id);
-        sys.move_reorganize_page_blocks(&block, &block).unwrap();
+        sys.move_reorganize_page_blocks(id, block, block).unwrap();
         let after = sys.rec_locks(pref.page_id);
         let bits = |v: &Vec<crate::lock::lock0lock::LockInfo>| {
             let mut x: Vec<_> = v

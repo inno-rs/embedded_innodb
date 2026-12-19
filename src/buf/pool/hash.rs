@@ -66,20 +66,13 @@ use crate::{
     fil::{
         fil0fil::Fil,
         fil0types::{
-            FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_FILE_FLUSH_LSN,
-            FIL_PAGE_LSN, FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV,
-            FIL_PAGE_TYPE,
+            FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_LSN, FIL_PAGE_OFFSET,
         },
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     mach::mach0data::mach_read_from_4,
     os::os0io::RawBuf,
 };
-
-/// `FIL_NULL`.
-const FIL_NULL: u32 = 0xFFFF_FFFF;
-/// `FIL_PAGE_TYPE_ALLOCATED`.
-const FIL_PAGE_TYPE_ALLOCATED: u16 = 0;
 
 /// External dependencies of a pool.
 #[derive(Clone)]
@@ -643,14 +636,7 @@ impl HashInner {
         // SAFETY: U3: the caller holds X on frame `b` and no guard exists
         // yet.
         let f = unsafe { self.core.frame_mut(b) };
-        f.fill(0);
-        f[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
-            .copy_from_slice(&FIL_NULL.to_be_bytes());
-        f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
-            .copy_from_slice(&FIL_NULL.to_be_bytes());
-        f[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
-            .copy_from_slice(&FIL_PAGE_TYPE_ALLOCATED.to_be_bytes());
-        f[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+        super::init_created_frame(f);
     }
 
     fn try_get(&self, id: PageId, latch: LatchMode) -> Option<DescId> {
