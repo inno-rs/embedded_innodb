@@ -326,8 +326,6 @@ fn config_lifecycle() {
         ib_logger_set(count_logger_ptr(), null_mut());
         assert_eq!(ib_startup(c"Zebra".as_ptr()), code(DbErr::Unsupported));
         assert!(LOGGED.load(Ordering::SeqCst) >= 1);
-        // TEMPORARY: startup is not implemented yet.
-        assert_eq!(ib_startup(null()), code(DbErr::Unsupported));
         assert!(ib_trx_begin(2).is_null());
         assert_eq!(ib_trx_begin(17), null_mut());
         assert_eq!(exec_sql(c"x".as_ptr(), 0), code(DbErr::Unsupported));
@@ -363,6 +361,24 @@ fn config_lifecycle() {
             code(DbErr::Unsupported)
         );
         assert!(crsr.is_null());
+
+        // Startup on files in a temporary directory.
+        let dir = tempfile::tempdir().unwrap();
+        let home =
+            std::ffi::CString::new(format!("{}/", dir.path().display()))
+                .unwrap();
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), home.as_ptr()), SUCCESS);
+        }
+        assert_eq!(
+            cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
+            SUCCESS
+        );
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(ib_startup(null()), code(DbErr::Error));
+        assert_eq!(ib_status_get_i64(c"page_size".as_ptr(), &mut i), SUCCESS);
+        assert_eq!(i, 16384);
+        assert!(dir.path().join("ibdata1").exists());
 
         ib_logger_set(None, null_mut());
         assert_eq!(ib_shutdown(7), code(DbErr::InvalidInput));

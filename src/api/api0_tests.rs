@@ -351,6 +351,7 @@ fn test_engine() -> Arc<EngineInner> {
     Arc::new(EngineInner {
         config: Mutex::new(Config::new()),
         client_compare: Mutex::new(default_compare),
+        srv: None,
     })
 }
 
@@ -427,11 +428,51 @@ async fn cursor_tuple_constructors() {
     );
 }
 
+/// A configuration with its files in `dir` and small logs.
+fn config_in(dir: &std::path::Path) -> Config {
+    let mut c = Config::new();
+    let home = format!("{}/", dir.display());
+    c.set_text("data_home_dir", &home).unwrap();
+    c.set_text("log_group_home_dir", &home).unwrap();
+    c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
+    c.set_int("log_file_size", 4 << 20).unwrap();
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    // Read-only after startup.
+    assert_eq!(
+        e.cfg_set("buffer_pool_size", CfgValue::Ulint(16 << 20)).unwrap_err(),
+        DbErr::Readonly
+    );
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(3)).unwrap();
+    assert_eq!(
+        e.srv().unwrap().lock_sys.lock_wait_timeout(),
+        Some(std::time::Duration::from_secs(3))
+    );
+    for name in STATUS_VARIABLES {
+        e.status_get_i64(name).unwrap();
+    }
+    assert_eq!(e.status_get_i64("page_size").unwrap(), 16384);
+    assert_eq!(e.status_get_i64("nope").unwrap_err(), DbErr::NotFound);
+    let e2 = e.clone();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(e2.status_get_i64("page_size").unwrap_err(), DbErr::Error);
+    // Restart on the same files.
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+    assert!(dir.path().join("ibdata1").exists());
+}
+
 #[tokio::test]
-async fn startup_is_not_implemented_yet() {
-    let err =
-        Engine::startup(Config::new(), Some("Barracuda")).await.err().unwrap();
-    assert_eq!(err, DbErr::Unsupported);
+async fn startup_rejects_unknown_formats() {
     let err =
         Engine::startup(Config::new(), Some("Cheetah")).await.err().unwrap();
     assert_eq!(err, DbErr::Unsupported);
