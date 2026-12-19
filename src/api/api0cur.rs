@@ -8,8 +8,8 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{
-    DbErr, Engine, Error, LckMode, MatchMode, Result, SrchMode, TableId,
-    TableSchema, Trx, Tuple, TupleKind, ColAttr, ColType,
+    ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
+    SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -95,7 +95,10 @@ fn row_match(mode: MatchMode) -> RowMatch {
 /// `ib_btr_cursor_is_positioned`.
 fn pcur_is_positioned(p: &BtrPcur) -> bool {
     p.is_stored()
-        && matches!(p.pos_state, PosState::IsPositioned | PosState::WasPositioned)
+        && matches!(
+            p.pos_state,
+            PosState::IsPositioned | PosState::WasPositioned
+        )
 }
 
 impl<'t> Cursor<'t> {
@@ -188,9 +191,12 @@ impl<'t> Cursor<'t> {
                 )
             })?;
         match &self.live {
-            Some(l) => {
-                Cursor::open(self.engine.clone(), self.trx, l.rt.clone(), index)
-            }
+            Some(l) => Cursor::open(
+                self.engine.clone(),
+                self.trx,
+                l.rt.clone(),
+                index,
+            ),
             None => Ok(Cursor::new(
                 self.engine.clone(),
                 self.trx,
@@ -204,13 +210,7 @@ impl<'t> Cursor<'t> {
     pub async fn reset(&mut self) -> Result<()> {
         self.trx = None;
         self.positioned = false;
-        if let Some(l) = &mut self.live {
-            let need = l.pb.need_to_access_clustered;
-            let lock = l.pb.select_lock_type;
-            l.pb = Prebuilt::new(l.rt.clone(), self.index);
-            l.pb.need_to_access_clustered = need;
-            l.pb.select_lock_type = lock;
-        }
+        self.reset_prebuilt();
         Ok(())
     }
 
@@ -261,7 +261,11 @@ impl<'t> Cursor<'t> {
     /// the cursor was opened (its old tablespace is gone, possibly while
     /// the DDL is still running) is `DB_TABLE_NOT_FOUND`, as for a table
     /// that does not exist.
-    fn op_err(&self, srv: &Srv, e: crate::innodb::innodb0types::DbErr) -> Error {
+    fn op_err(
+        &self,
+        srv: &Srv,
+        e: crate::innodb::innodb0types::DbErr,
+    ) -> Error {
         let e = Error::from(e);
         if e.code() == DbErr::TablespaceDeleted
             || (e.code() == DbErr::Error && self.is_stale(srv))
@@ -315,6 +319,7 @@ impl<'t> Cursor<'t> {
     /// its own on the clustered index, the clustered one with cluster
     /// access, else `DB_ERROR`.
     fn clust_pcur(&mut self) -> Result<BtrPcur> {
+        self.require_clustered_access()?;
         let index = self.index;
         let l = self.live()?;
         if index == 0 {
@@ -480,10 +485,40 @@ impl<'t> Cursor<'t> {
         .await;
         let result = l.pb.result;
         if let Err(e) = r {
+            if !matches!(
+                e,
+                crate::innodb::innodb0types::DbErr::RecordNotFound
+                    | crate::innodb::innodb0types::DbErr::EndOfIndex
+            ) {
+                // The cursor is left unpositioned after a failed search.
+                self.reset_prebuilt();
+            }
             return Err(self.op_err(&srv, e));
         }
         srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
         Ok(result)
+    }
+
+    /// `row_prebuilt_reset`, keeping the lock mode and cluster access.
+    fn reset_prebuilt(&mut self) {
+        let index = self.index;
+        if let Some(l) = &mut self.live {
+            let need = l.pb.need_to_access_clustered;
+            let lock = l.pb.select_lock_type;
+            l.pb = Prebuilt::new(l.rt.clone(), index);
+            l.pb.need_to_access_clustered = need;
+            l.pb.select_lock_type = lock;
+        }
+    }
+
+    /// A move needs a positioned cursor (1.0.6 asserts).
+    fn require_positioned(&mut self) -> Result<()> {
+        let l = self.live()?;
+        if l.pb.row_cache.n_cached() > 1 || pcur_is_positioned(&l.pb.pcur) {
+            Ok(())
+        } else {
+            Err(Error::new(DbErr::RecordNotFound))
+        }
     }
 
     fn empty_search_tuple(&mut self) -> Result<()> {
@@ -494,6 +529,7 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_prev`. `DB_END_OF_INDEX` at the start of the index.
     pub async fn prev(&mut self) -> Result<()> {
+        self.require_positioned()?;
         self.empty_search_tuple()?;
         self.live()?.pb.row_cache.next();
         self.search(RowSrch::L, RowMatch::Default, CurOp::Prev).await?;
@@ -502,6 +538,7 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_next`. `DB_END_OF_INDEX` at the end of the index.
     pub async fn next(&mut self) -> Result<()> {
+        self.require_positioned()?;
         self.empty_search_tuple()?;
         self.live()?.pb.row_cache.next();
         self.search(RowSrch::G, RowMatch::Default, CurOp::Next).await?;
@@ -600,7 +637,8 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_set_lock_mode`: takes IX (for `IB_LOCK_X`) or IS on the
     /// table and sets the row lock mode used by reads.
     pub async fn set_lock_mode(&mut self, mode: LckMode) -> Result<()> {
-        let intention = if mode == LckMode::X { LckMode::Ix } else { LckMode::Is };
+        let intention =
+            if mode == LckMode::X { LckMode::Ix } else { LckMode::Is };
         self.lock(intention).await?;
         self.lock_mode = mode;
         self.live()?.pb.select_lock_type = lock_mode(mode);
@@ -765,7 +803,6 @@ async fn read_tuple(
     }
     Ok(())
 }
-
 
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {

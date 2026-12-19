@@ -233,7 +233,8 @@ impl TableMeta {
             TableSchema::from_dict(&t.name.to_string(), fmt, page_size, cols);
         let mut indexes = Vec::new();
         for i in &t.indexes {
-            let all: Vec<usize> = i.fields.iter().map(|f| f.col().ind).collect();
+            let all: Vec<usize> =
+                i.fields.iter().map(|f| f.col().ind).collect();
             let n_user_def = i.n_user_defined_cols;
             let key_fields = if n_user_def == 0 {
                 vec![n_user + SYS_ROW_ID]
@@ -562,7 +563,7 @@ impl Engine {
             db.push('/');
         }
         let t = trx.itrx()?.clone();
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let r = ops.ddl().drop_database(&ops.dtrx, db.as_bytes()).await;
         if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
             let dir = std::path::Path::new(&srv.cfg.data_home).join(name);

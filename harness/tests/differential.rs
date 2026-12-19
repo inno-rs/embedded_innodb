@@ -1,7 +1,7 @@
 //! Differential tests that need no C library: the model against itself,
 //! against deliberately buggy models (to prove the harness catches
-//! divergence and shrinks it), the ported scenarios, and the (ignored)
-//! comparison of `innodb::api` with the model.
+//! divergence and shrinks it), the ported scenarios, and the comparison
+//! of `innodb::api` with the model.
 
 use harness::{
     Bug, DbErr, Engine, InnodbEngine, ModelEngine, opgen, run_case,
@@ -152,9 +152,6 @@ proptest! {
 
     /// Our engine against the model.
     #[test]
-    #[ignore = "expected to fail: innodb::api::Engine::startup returns DB_UNSUPPORTED until the \
-                L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) lands; \
-                see docs/compat/CONFORMANCE.md section 6"]
     fn innodb_vs_model(case in opgen::case(MAX_OPS)) {
         let (mut a, mut b) = (ModelEngine::new(), InnodbEngine::new());
         if let Err(d) = run_case(&case, &mut a, &mut b) {
@@ -164,8 +161,6 @@ proptest! {
 }
 
 #[test]
-#[ignore = "expected to fail: innodb::api::Engine::startup returns DB_UNSUPPORTED until the \
-            L1-L8 vertical slice lands; see docs/compat/CONFORMANCE.md section 6"]
 fn scenarios_on_innodb() {
     scenarios::all(&mut InnodbEngine::new());
 }

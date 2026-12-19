@@ -472,9 +472,15 @@ impl RowUndoer {
         let r = row_ref_from_undo(&table, &undo.row_ref);
         let mut io = self.env.io.mtr().await?;
         let io = &mut io;
-        let Some(mut found) =
-            search_clust(io, &table, &r, rec.roll_ptr.to_u64()).await?
-        else {
+        // A table dropped (or truncated) while the transaction was active
+        // has no tablespace any more: nothing to undo, as 1.0.6 skips
+        // records of a missing table (`row_undo_search_clust_to_pcur`).
+        let found =
+            match search_clust(io, &table, &r, rec.roll_ptr.to_u64()).await {
+                Err(DbErr::TablespaceDeleted) => return Ok(()),
+                r => r?,
+            };
+        let Some(mut found) = found else {
             return Ok(());
         };
         for index in table.secondaries() {
@@ -517,9 +523,15 @@ impl RowUndoer {
         let r = row_ref_from_undo(&table, &undo.row_ref);
         let mut io = self.env.io.mtr().await?;
         let io = &mut io;
-        let Some(mut found) =
-            search_clust(io, &table, &r, rec.roll_ptr.to_u64()).await?
-        else {
+        // A table dropped (or truncated) while the transaction was active
+        // has no tablespace any more: nothing to undo, as 1.0.6 skips
+        // records of a missing table (`row_undo_search_clust_to_pcur`).
+        let found =
+            match search_clust(io, &table, &r, rec.roll_ptr.to_u64()).await {
+                Err(DbErr::TablespaceDeleted) => return Ok(()),
+                r => r?,
+            };
+        let Some(mut found) = found else {
             return Ok(());
         };
         let rec_type = rec.pars.rec_type;

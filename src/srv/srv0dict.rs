@@ -1,347 +1,71 @@
-//! The dictionary's integration points over the engine that
-//! [`DictAdapters`] (system table reads, tablespaces) does not cover:
+//! The engine's side of the dictionary, over [`DictAdapters`]:
 //!
-//! * [`RowSysWriter`]: [`SysTableWriter`] with the row layer's insert and
-//!   update (undo-logged and locked in the DDL transaction, so a rollback
-//!   undoes them as 1.0.6's internal SQL does);
-//! * [`SrvDictTrx`]: [`DictTrx`] over a transaction of the transaction
-//!   system;
-//! * [`SrvDdl`]: [`DictDdl`] over these and the adapters;
+//! * [`SrvDdl`]: [`DictDdl`] in a transaction of the engine;
 //! * [`AdapterTableLoader`]: the row layer's [`TableLoader`] for foreign
 //!   key checks;
-//! * [`build_index`]: filling a new secondary index.
+//! * [`build_index`]: filling a new secondary index;
+//! * dictionary loading at startup, SYS_FOREIGN creation and the
+//!   background drop list.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use tracing::warn;
 
 use crate::{
-    btr::{
-        btr0pcur::BtrPcur,
-        btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
-    },
-    data::data0types::DTuple,
+    btr::{btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     dict::{
-        dict0adapt::DictAdapters,
-        dict0crea::{BtrBtreeOps, DictDdl, DictTrx, SysTableWriter},
+        dict0adapt::{DictAdapters, EngineDictTrx},
+        dict0boot::FspDictHeader,
+        dict0crea::{BtrBtreeOps, DictDdl},
         dict0dict::DictSys,
-        dict0err::{DictErr, DictResult},
-        dict0load::{DictLoader, SysKey, SysTableReader},
-        dict0mem::{DictIndex, DictTable},
-        dict0rec::SysRec,
+        dict0load::DictLoader,
+        dict0mem::DictTable,
     },
-    fut::fut0fut::FilePages,
-    innodb::innodb0types::{DbErr, PageNo},
-    page::page0types::PageWrite,
-    rem::rem0rec::rec_get_offsets,
+    innodb::innodb0types::DbErr,
     row::{
         row0env::TableLoader,
         row0ext::BtrExtern,
-        row0ins::{InsNode, row_ins_index_entry, row_insert_for_client},
-        row0row::{row_build, row_build_index_entry, row_search_index_entry},
+        row0ins::row_ins_index_entry,
+        row0row::{row_build, row_build_index_entry},
         row0trx::RowTrx,
-        row0types::{
-            RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
-        },
-        row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+        row0types::RowTable,
         row0vers::pcur_user_rec,
     },
     srv::srv0engine::Srv,
-    trx::{trx0trx::Trx, trx0types::TrxDictOp},
+    trx::trx0trx::Trx,
 };
 
-fn sys_rec(r: &RecCopy) -> SysRec {
-    SysRec {
-        deleted: r.is_deleted(),
-        fields: (0..r.n_fields())
-            .map(|i| r.field(i).map(<[u8]>::to_vec))
-            .collect(),
-    }
-}
-
-/// [`SysTableWriter`] through the row layer, in transaction `trx`.
-pub struct RowSysWriter<'a> {
-    /// The engine.
-    pub srv: &'a Srv,
-    /// The DDL transaction.
-    pub trx: &'a Arc<Trx>,
-}
-
-impl RowSysWriter<'_> {
-    fn row_table(&self, table: &DictTable) -> Arc<RowTable> {
-        if let Some(t) = self.srv.row_table(table.id) {
-            return t;
-        }
-        let t = Arc::new(RowTable::new(Arc::new(table.clone())));
-        self.srv.register_row_table(t.clone());
-        t
-    }
-
-    /// The row (by column number) of clustered record fields `fields`.
-    fn row_of(rt: &RowTable, fields: &[Option<Vec<u8>>]) -> DTuple {
-        let mut row = rt.row_template();
-        let clust = rt.clust();
-        for (i, f) in fields.iter().enumerate().take(clust.n_fields()) {
-            let col_no = clust.col_no(i);
-            if col_no >= rt.n_user_cols() {
-                continue;
-            }
-            let ty = col_dtype(&rt.dict.cols[col_no]);
-            row.fields[col_no] = match f {
-                Some(b) => data_field(ty, b),
-                None => null_field(ty),
-            };
-        }
-        row
-    }
-
-    /// The clustered key tuple of `key` (the unique prefix).
-    fn key_tuple(rt: &RowTable, key: &[Option<Vec<u8>>]) -> DTuple {
-        let clust = rt.clust();
-        tuple_of(
-            key.iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let ty = col_dtype(&rt.dict.cols[clust.col_no(i)]);
-                    match f {
-                        Some(b) => data_field(ty, b),
-                        None => null_field(ty),
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    /// The undeleted record with clustered key `key`, positioned.
-    async fn find(
-        &self,
-        rt: &Arc<RowTable>,
-        key: &[Option<Vec<u8>>],
-    ) -> DictResult<(UpdNode, RecCopy)> {
-        let t = Self::key_tuple(rt, key);
-        let mut io = self.srv.io.mtr().await?;
-        let clust = rt.clust();
-        let mut pcur = BtrPcur::new(&clust.def);
-        let r = async {
-            if !row_search_index_entry(
-                &mut io,
-                &clust.def,
-                &t,
-                BTR_SEARCH_LEAF,
-                &mut pcur,
-            )
-            .await?
-            {
-                return Ok(None);
-            }
-            let rec = pcur_user_rec(&mut io, clust, &pcur).await?;
-            pcur.store_position(&mut io, &clust.def).await?;
-            Ok::<_, DbErr>(rec)
-        }
-        .await;
-        io.commit().await?;
-        let rec = match r? {
-            Some(rec) if !rec.is_deleted() => rec,
-            _ => return Err(DictErr::RecordNotFound),
-        };
-        let mut node = UpdNode::new(rt.clone());
-        node.has_clust_rec_x_lock = false;
-        node.set_position(&pcur)?;
-        Ok((node, rec))
-    }
-
-    async fn run_update(&self, node: &mut UpdNode) -> DictResult<()> {
-        let env = self.srv.row_env();
-        let r = row_update_for_client(&env, self.trx, node).await;
-        self.trx.mark_sql_stat_end();
-        Ok(r?)
-    }
-}
-
-impl SysTableReader for RowSysWriter<'_> {
-    async fn scan(
-        &self,
-        table: &DictTable,
-        index: &DictIndex,
-        key: &SysKey,
-    ) -> DictResult<Vec<SysRec>> {
-        self.srv.adapters.scan(table, index, key).await
-    }
-}
-
-impl SysTableWriter for RowSysWriter<'_> {
-    async fn insert(
-        &self,
-        _trx: u64,
-        table: &DictTable,
-        rec: SysRec,
-    ) -> DictResult<()> {
-        let rt = self.row_table(table);
-        let mut node = InsNode::new(rt.clone());
-        node.row = Self::row_of(&rt, &rec.fields);
-        let env = self.srv.row_env();
-        let r = row_insert_for_client(&env, self.trx, &mut node).await;
-        self.trx.mark_sql_stat_end();
-        Ok(r?)
-    }
-
-    async fn delete_mark(
-        &self,
-        _trx: u64,
-        table: &DictTable,
-        key: &[Option<Vec<u8>>],
-    ) -> DictResult<SysRec> {
-        let rt = self.row_table(table);
-        let (mut node, rec) = self.find(&rt, key).await?;
-        node.is_delete = true;
-        self.run_update(&mut node).await?;
-        Ok(sys_rec(&rec))
-    }
-
-    async fn update(
-        &self,
-        _trx: u64,
-        table: &DictTable,
-        key: &[Option<Vec<u8>>],
-        rec: SysRec,
-    ) -> DictResult<()> {
-        let rt = self.row_table(table);
-        let (mut node, old) = self.find(&rt, key).await?;
-        let old_fields: Vec<Option<Vec<u8>>> = sys_rec(&old).fields;
-        let old_row = Self::row_of(&rt, &old_fields);
-        let new_row = Self::row_of(&rt, &rec.fields);
-        node.update = row_upd_calc_diff(&rt, &old_row, &new_row);
-        if node.update.fields.is_empty() {
-            return Ok(());
-        }
-        self.run_update(&mut node).await
-    }
-
-    async fn write_index_page_no(
-        &self,
-        sys_indexes: &DictTable,
-        table_id: u64,
-        index_id: u64,
-        page_no: PageNo,
-    ) -> DictResult<()> {
-        use crate::dict::dict0rec::sys_indexes::PAGE_NO;
-        let rt = self.row_table(sys_indexes);
-        let clust = rt.clust();
-        let key = Self::key_tuple(
-            &rt,
-            &[
-                Some(table_id.to_be_bytes().to_vec()),
-                Some(index_id.to_be_bytes().to_vec()),
-            ],
-        );
-        let mut io = self.srv.io.mtr().await?;
-        let mut pcur = BtrPcur::new(&clust.def);
-        let r = async {
-            if !row_search_index_entry(
-                &mut io,
-                &clust.def,
-                &key,
-                BTR_MODIFY_LEAF,
-                &mut pcur,
-            )
-            .await?
-            {
-                return Err(DbErr::RecordNotFound);
-            }
-            let pid = pcur.page();
-            let rec = pcur.rec();
-            let off = {
-                let p = io.page(pid.space_id, pid.page_no).await?;
-                let offs = rec_get_offsets(p, rec, &clust.def, usize::MAX)?;
-                let (start, len) = offs.nth(PAGE_NO);
-                if len != Some(4) {
-                    return Err(DbErr::Corruption);
-                }
-                rec + start
-            };
-            let mut page = io.page_mut(pid.space_id, pid.page_no).await?;
-            page.write_u32(off, page_no);
-            Ok(())
-        }
-        .await;
-        io.commit().await?;
-        Ok(r?)
-    }
-}
-
-/// [`DictTrx`] over a transaction of the transaction system. A commit or
-/// rollback inside a DDL operation leaves the transaction not started, as
-/// `trx_commit_for_client` does; the next write starts it again.
-pub struct SrvDictTrx<'a> {
-    /// The engine.
-    pub srv: &'a Srv,
-    /// The transaction.
-    pub trx: &'a Arc<Trx>,
-}
-
-impl DictTrx for SrvDictTrx<'_> {
-    fn id(&self) -> u64 {
-        self.trx.id()
-    }
-
-    fn set_dict_operation(&self, op: TrxDictOp) {
-        self.trx.lock_inner().dict_operation = op;
-    }
-
-    fn set_table_id(&self, table_id: u64) {
-        self.trx.lock_inner().table_id = table_id;
-    }
-
-    async fn commit(&self) -> DictResult<()> {
-        self.trx.commit().await?;
-        self.srv.commit_log_write().await?;
-        Ok(())
-    }
-
-    async fn rollback(&self) -> DictResult<()> {
-        let mut undo = self.srv.row_env().undoer();
-        self.trx.rollback(&mut undo).await?;
-        Ok(())
-    }
-}
-
-/// The dictionary operations of the engine, in transaction `trx`.
+/// The dictionary operations of the engine in one transaction: a
+/// [`DictDdl`] over the [`DictAdapters`].
 pub struct SrvDdl<'a> {
-    /// The system table writer.
-    pub writer: RowSysWriter<'a>,
-    /// Index trees.
-    pub btr: BtrBtreeOps,
+    srv: &'a Srv,
     /// The DDL transaction.
-    pub dtrx: SrvDictTrx<'a>,
+    pub dtrx: EngineDictTrx<'a>,
 }
 
 impl<'a> SrvDdl<'a> {
-    /// The operations of `srv` in `trx`.
-    pub fn new(srv: &'a Srv, trx: &'a Arc<Trx>) -> Self {
-        SrvDdl {
-            writer: RowSysWriter { srv, trx },
-            btr: BtrBtreeOps::new(srv.io.clone()),
-            dtrx: SrvDictTrx { srv, trx },
-        }
+    /// The operations of `srv` in `trx` (started if it is not).
+    pub async fn new(srv: &'a Srv, trx: &Arc<Trx>) -> Result<Self, DbErr> {
+        let dtrx = srv
+            .adapters
+            .dict_trx(trx.clone())
+            .await
+            .map_err(crate::srv::dict_err)?;
+        Ok(SrvDdl { srv, dtrx })
     }
 
-    /// The [`DictDdl`] over these.
+    /// The [`DictDdl`] over the adapters.
     pub fn ddl(
         &self,
-    ) -> DictDdl<
-        '_,
-        RowSysWriter<'a>,
-        BtrBtreeOps,
-        crate::dict::dict0boot::FspDictHeader,
-        DictAdapters,
-    > {
-        let srv = self.writer.srv;
+    ) -> DictDdl<'_, DictAdapters, BtrBtreeOps, FspDictHeader, DictAdapters>
+    {
+        let srv = self.srv;
         DictDdl {
             sys: &srv.dict,
-            store: &self.writer,
-            btr: &self.btr,
-            hdr: &srv.dict_hdr,
-            fil: &srv.adapters,
+            store: &*srv.adapters,
+            btr: srv.adapters.btr(),
+            hdr: srv.adapters.hdr(),
+            fil: &*srv.adapters,
             file_per_table: srv
                 .vars
                 .file_per_table
@@ -442,7 +166,7 @@ impl Srv {
     pub async fn create_foreign_tables(&self) -> Result<(), DbErr> {
         let trx = self.trx_sys.trx_allocate();
         trx.start().await?;
-        let ops = SrvDdl::new(self, &trx);
+        let ops = SrvDdl::new(self, &trx).await?;
         let r = ops
             .ddl()
             .create_or_check_foreign_constraint_tables(&ops.dtrx)
@@ -509,7 +233,7 @@ impl Srv {
             self.unregister_table(t.id);
             let trx = self.trx_sys.trx_allocate();
             trx.start().await?;
-            let ops = SrvDdl::new(self, &trx);
+            let ops = SrvDdl::new(self, &trx).await?;
             let r = ops
                 .ddl()
                 .drop_table(&latch, &ops.dtrx, name.as_bytes(), false)

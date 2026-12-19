@@ -476,7 +476,11 @@ async fn search_low<IO: BtrIo + ?Sized>(
         Err(e) => {
             // lock_wait_or_error
             let def = &pb.table.indexes[pb.index].def;
-            let _ = pb.pcur.store_position(io, def).await;
+            // An error after the page latch was released (a failed page
+            // read, e.g. of a dropped tablespace) leaves nothing to store.
+            if io.page_latch(pb.pcur.page()).is_some() {
+                let _ = pb.pcur.store_position(io, def).await;
+            }
             Outcome::Error(e)
         }
     }

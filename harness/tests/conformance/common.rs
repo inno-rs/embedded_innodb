@@ -3,9 +3,7 @@
 
 use std::sync::Barrier;
 
-use harness::{
-    DbErr, Engine, OpResult, Row, ScanSpec, SharedEngine, Value,
-};
+use harness::{DbErr, Engine, OpResult, Row, ScanSpec, SharedEngine, Value};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -88,4 +86,3 @@ pub fn workers(
         }
     });
 }
-

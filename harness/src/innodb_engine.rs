@@ -378,7 +378,11 @@ impl Engine for InnodbEngine {
 
     fn truncate_table(&mut self, table: &str) -> OpResult<()> {
         let engine = self.db.engine()?;
-        self.db.rt.block_on(engine.table_truncate(table)).map(drop).map_err(code)
+        self.db
+            .rt
+            .block_on(engine.table_truncate(table))
+            .map(drop)
+            .map_err(code)
     }
 
     fn create_index(&mut self, table: &str, index: &IndexDef) -> OpResult<()> {
@@ -410,7 +414,11 @@ impl Engine for InnodbEngine {
     fn create_database(&mut self, name: &str) -> OpResult<()> {
         let engine = self.db.engine()?;
         self.db.rt.block_on(engine.database_create(name)).map_err(|e| {
-            if e.code() == DbErr::InvalidInput { DbErr::Error } else { e.code() }
+            if e.code() == DbErr::InvalidInput {
+                DbErr::Error
+            } else {
+                e.code()
+            }
         })
     }
 

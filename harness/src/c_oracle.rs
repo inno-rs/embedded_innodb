@@ -31,9 +31,9 @@ use innodb_oracle::{
 };
 
 use crate::engine::{
-    spec_of,
     DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
     SchemaSpec, SharedEngine, SrchMode, TableSchema, TblFmt, TrxLevel, Value,
+    spec_of,
 };
 
 fn err(e: IbErr) -> DbErr {
@@ -428,7 +428,6 @@ impl<'a> COracleConn<'a> {
         Ok(())
     }
 }
-
 
 impl Engine for COracleEngine {
     fn name(&self) -> String {

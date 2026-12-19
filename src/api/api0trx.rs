@@ -413,7 +413,7 @@ impl Trx {
         self.lock_table_wait(table.id, LockMode::X).await?;
         let name = table.name.to_string();
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let r =
             ops.ddl().truncate_table(&latch, &ops.dtrx, name.as_bytes()).await;
         self.restore_latch(latch);
@@ -468,7 +468,7 @@ impl Trx {
         let (srv, t) = self.ddl_ctx().await?;
         let id = self.lookup(old_name).await?.map(|t| t.id);
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let r = ops
             .ddl()
             .rename_table(
@@ -501,7 +501,7 @@ impl Trx {
             srv.unregister_table(t.id);
         }
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let r = ops
             .ddl()
             .drop_table(&latch, &ops.dtrx, name.as_bytes(), false)
@@ -559,7 +559,7 @@ impl Trx {
         // ib_create_secondary_index: S lock on the table, then the index.
         self.lock_table_wait(table.id, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let proto = index_proto(&table.name.to_string(), schema, false);
         let r = ops.ddl().create_index(&latch, &ops.dtrx, proto).await;
         self.restore_latch(latch);
@@ -569,7 +569,7 @@ impl Trx {
         if let Err(e) = build_index(&srv, &t, &rt, index.id).await {
             // row_merge_drop_indexes
             let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-            let ops = SrvDdl::new(&srv, &t);
+            let ops = SrvDdl::new(&srv, &t).await?;
             let _ = ops
                 .ddl()
                 .drop_index(&latch, &ops.dtrx, table.id, index.id)
@@ -595,7 +595,7 @@ impl Trx {
             return Err(Error::new(DbErr::TableNotFound));
         }
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t);
+        let ops = SrvDdl::new(&srv, &t).await?;
         let r = ops.ddl().drop_index(&latch, &ops.dtrx, table_id, id).await;
         self.restore_latch(latch);
         srv.refresh_row_table(table_id);
@@ -702,7 +702,7 @@ async fn create_table_low(
     latch: &DictLatch,
     schema: &TableSchema,
 ) -> Result<u64> {
-    let ops = SrvDdl::new(srv, t);
+    let ops = SrvDdl::new(srv, t).await?;
     let ddl = ops.ddl();
     let table = ddl
         .create_table(latch, &ops.dtrx, table_proto(schema))
