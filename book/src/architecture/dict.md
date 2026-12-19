@@ -142,6 +142,15 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     discarded from the pool first (`buf_LRU_invalidate_tablespace`).
     `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
     data directory at startup.
+  - Two harness tests check the adapters against the C library on one set of
+    files (`c_oracle_dict_ddl`). In the first, the C engine creates the
+    database. This engine then runs CREATE TABLE / INDEX, RENAME, TRUNCATE
+    and DROP through `DictDdl` over the adapters, inserts rows and shuts
+    down. The C engine then lists, describes and reads our tables, inserts
+    into them and runs DDL of its own on them. Finally this engine loads the
+    C engine's DDL. In the second, this engine crashes during CREATE TABLE.
+    The C engine recovers and rolls the DDL back, as it does its own; like
+    1.0.6, it leaves the `.ibd` file behind.
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.
