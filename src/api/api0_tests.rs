@@ -6,7 +6,6 @@ use parking_lot::Mutex;
 
 use super::{
     api0eng::{EngineInner, TableMeta, default_compare},
-    api0trx::{SchemaLatch, TrxInner},
     *,
 };
 
@@ -373,14 +372,7 @@ fn test_table() -> Arc<TableMeta> {
 #[tokio::test]
 async fn cursor_tuple_constructors() {
     let engine = test_engine();
-    let trx = Trx {
-        engine: engine.clone(),
-        inner: Mutex::new(TrxInner {
-            state: TrxState::Active,
-            level: TrxLevel::RepeatableRead,
-            schema_latch: SchemaLatch::None,
-        }),
-    };
+    let trx = Trx::detached(engine.clone());
     let mut cur = Cursor::new(engine, None, test_table(), 0);
     let row = cur.clust_read_tuple_create();
     assert_eq!((row.n_cols(), row.n_user_cols()), (6, 3));
@@ -481,4 +473,165 @@ async fn startup_rejects_unknown_formats() {
         Engine::startup(Config::new(), Some("Cheetah")).await.err().unwrap();
     assert_eq!(err, DbErr::Unsupported);
     assert!(err.context().unwrap().contains("unknown file format"));
+}
+
+struct Collect(Vec<String>);
+
+impl SchemaVisitor for Collect {
+    fn version(&self) -> SchemaVisitorVersion {
+        SchemaVisitorVersion::TableAndIndexCol
+    }
+    fn table(
+        &mut self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+        n_cols: usize,
+        n_indexes: usize,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!(
+            "{name} {format:?} {page_size} {n_cols} {n_indexes}"
+        ));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn table_col(
+        &mut self,
+        name: &str,
+        col_type: ColType,
+        len: u32,
+        attr: ColAttr,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("col {name} {col_type:?} {len} {}", attr.bits()));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn index(
+        &mut self,
+        name: &str,
+        clustered: bool,
+        unique: bool,
+        n_cols: usize,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("index {name} {clustered} {unique} {n_cols}"));
+        std::ops::ControlFlow::Continue(())
+    }
+    fn index_col(
+        &mut self,
+        name: &str,
+        prefix_len: u32,
+    ) -> std::ops::ControlFlow<()> {
+        self.0.push(format!("icol {name} {prefix_len}"));
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transactions_and_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.database_create("db").await.unwrap();
+    assert!(dir.path().join("db").is_dir());
+
+    // Schema latches.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    assert_eq!(trx.state(), TrxState::Active);
+    assert_eq!(trx.schema_unlock().await.unwrap_err(), DbErr::SchemaNotLocked);
+    trx.schema_lock_shared().await.unwrap();
+    assert!(trx.schema_lock_is_shared());
+    assert_eq!(
+        trx.schema_lock_exclusive().await.unwrap_err(),
+        DbErr::SchemaNotLocked
+    );
+    trx.schema_unlock().await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.schema_lock_shared().await.unwrap();
+    assert!(trx.schema_lock_is_exclusive());
+
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_col("c1", ColType::Int, ColAttr::UNSIGNED, 0, 4).unwrap();
+    s.add_varchar_col("c2", 10).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("c1", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_c2").unwrap().add_col("c2", 4).unwrap();
+    let id = trx.table_create(&s).await.unwrap();
+    assert_eq!(
+        trx.table_create(&s).await.unwrap_err(),
+        DbErr::TableIsBeingUsed
+    );
+    let mut v = Collect(Vec::new());
+    trx.table_schema_visit("db/t", &mut v).await.unwrap();
+    assert_eq!(
+        v.0,
+        [
+            "db/t Compact 0 5 2",
+            "col c1 Int 4 2",
+            "col c2 Varchar 10 0",
+            "col DB_ROW_ID Sys 6 1",
+            "col DB_TRX_ID Sys 6 1",
+            "col DB_ROLL_PTR Sys 7 1",
+            "index PRIMARY true true 1",
+            "icol c1 0",
+            "index by_c2 false false 1",
+            "icol c2 4",
+        ]
+    );
+    let mut names = Vec::new();
+    trx.schema_tables_iterate(&mut |n| {
+        names.push(n.to_owned());
+        std::ops::ControlFlow::Continue(())
+    })
+    .await
+    .unwrap();
+    assert!(names.contains(&"db/t".to_owned()), "{names:?}");
+    assert!(names.contains(&"SYS_FOREIGN".to_owned()), "{names:?}");
+    trx.commit().await.unwrap();
+
+    assert_eq!(e.table_get_id("db/t").await.unwrap(), id);
+    assert_eq!(
+        e.table_get_id("db/none").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    let ix = e.index_get_id("db/t", "by_c2").await.unwrap();
+    assert_eq!(ix.0 >> 32, id.0);
+
+    // Rename, drop the index, truncate; they survive a restart.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    assert!(trx.schema_lock_is_exclusive());
+    trx.index_drop(ix).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(
+        e.table_get_id("db/t").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    let new_id = e.table_truncate("db/u").await.unwrap();
+    assert_ne!(new_id, id);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    assert_eq!(e.table_get_id("db/u").await.unwrap(), new_id);
+    assert_eq!(
+        e.index_get_id("db/u", "by_c2").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    // A rolled back create leaves no table behind after a restart.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s2 = TableSchema::new("db/v", TblFmt::Redundant, 0).unwrap();
+    s2.add_u32_col("a").unwrap();
+    trx.table_create(&s2).await.unwrap();
+    trx.table_drop("db/u").await.unwrap();
+    trx.commit().await.unwrap();
+    e.database_drop("db").await.unwrap();
+    assert_eq!(
+        e.table_get_id("db/v").await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
