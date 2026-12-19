@@ -2,7 +2,7 @@
 //!
 //! 1. `c/smoke.c`, our own smoke test, compiled against
 //!    `capi/include/innodb.h` into `libcapi_smoke.a`; it exports
-//!    `capi_c_smoke()`.
+//!    `capi_c_smoke(dir)`.
 //! 2. The ORIGINAL Embedded InnoDB 1.0.6 test programs
 //!    (`oracle/innodb-c/embedded_innodb/tests/*.c`, from the git
 //!    submodule), unchanged, against the same header. Each program goes

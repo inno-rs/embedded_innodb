@@ -24,7 +24,7 @@ functions before tables can be opened. */
 ib_err_t innodb_capi_test_cursor_from_schema(
 	ib_tbl_sch_t ib_tbl_sch, ib_id_t table_id, ib_crsr_t* ib_crsr);
 
-int capi_c_smoke(void);
+int capi_c_smoke(const char* dir);
 
 #define CHECK(expr) do { if (!(expr)) { return(__LINE__); } } while (0)
 #define CHECK_ERR(expr, err) CHECK((expr) == (err))
@@ -282,7 +282,7 @@ check_schema_and_tuples(void)
 }
 
 int
-capi_c_smoke(void)
+capi_c_smoke(const char* dir)
 {
 	int		line;
 	ib_trx_t	trx;
@@ -305,9 +305,15 @@ capi_c_smoke(void)
 	CHECK(n_logged > 0);
 	CHECK(strstr(last_log, "NoSuchFormat") != NULL);
 
-	/* TEMPORARY: startup is not implemented yet. */
-	CHECK_ERR(ib_startup("Barracuda"), DB_UNSUPPORTED);
-	/* TEMPORARY: no engine, so no transactions. */
+	/* The data and log files go to the test's directory. */
+	CHECK_ERR(ib_cfg_set_text("data_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("log_group_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("flush_method", "fsync"), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_int("log_file_size", 4 * 1024 * 1024),
+		  DB_SUCCESS);
+	CHECK_ERR(ib_startup("Barracuda"), DB_SUCCESS);
+	CHECK_ERR(ib_startup("Barracuda"), DB_ERROR);
+	/* TEMPORARY: transactions are not wired to the engine yet. */
 	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
 	CHECK(trx == NULL);
 	CHECK(ib_trx_state(NULL) == IB_TRX_NOT_STARTED);
@@ -317,9 +323,12 @@ capi_c_smoke(void)
 	CHECK(ib_database_create("a/b") == IB_FALSE);
 	CHECK_ERR(ib_status_get_i64("no_such_status", &val), DB_NOT_FOUND);
 	CHECK_ERR(ib_table_truncate("bad", (ib_id_t*) &val), DB_DATA_MISMATCH);
-	/* TEMPORARY: these need storage. */
+	CHECK_ERR(ib_status_get_i64("page_size", &val), DB_SUCCESS);
+	CHECK(val == 16384);
+	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_SUCCESS);
+	/* TEMPORARY: databases need the dictionary DDL. */
 	CHECK(ib_database_create("test") == IB_FALSE);
-	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_UNSUPPORTED);
+	/* No SQL parser, by decision. */
 	CHECK_ERR(ib_exec_sql("PROCEDURE P() IS BEGIN NULL; END;", 0),
 		  DB_UNSUPPORTED);
 	CHECK_ERR(ib_exec_ddl_sql("x", 1, 42), DB_UNSUPPORTED);
@@ -328,7 +337,9 @@ capi_c_smoke(void)
 		return(line);
 	}
 
+	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
 	/* No engine started: shutdown is DB_SUCCESS, as in 1.0.6. */
+	CHECK_ERR(ib_init(), DB_SUCCESS);
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
 	/* Configuration is gone after shutdown. */
 	CHECK_ERR(ib_cfg_set_int("buffer_pool_size", 16 * 1024 * 1024),
