@@ -46,7 +46,7 @@ mod ib_zip;
 
 #[cfg(feature = "c-oracle")]
 use harness::{COracleEngine, COracleShared};
-use harness::{DbErr, Engine, InnodbEngine, ModelEngine, scenarios};
+use harness::{Engine, InnodbEngine, ModelEngine, scenarios};
 
 fn ib_test1(e: &mut dyn Engine) {
     scenarios::ib_test1(e);
@@ -139,18 +139,4 @@ fn ib_tablename_on_c_oracle() {
 #[test]
 fn ib_tablename_on_innodb() {
     ib_tablename::run(&mut InnodbEngine::new());
-}
-
-/// Tracks the state of `innodb::api`: it cannot start yet. When this
-/// fails, our engine starts: remove the `#[ignore]` from every
-/// `*_on_innodb` test in this file (the `until_integration!` reason) and
-/// delete this test.
-#[test]
-fn innodb_engine_cannot_start_yet() {
-    assert_eq!(
-        InnodbEngine::new().startup_error(),
-        Some(DbErr::Unsupported),
-        "innodb::api can start now: un-ignore the *_on_innodb tests in \
-         harness/tests/conformance/main.rs and delete this test"
-    );
 }

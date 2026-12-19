@@ -147,20 +147,6 @@ fn model_unique_secondary_allows_nulls() {
     m.check_invariants().unwrap();
 }
 
-/// Tracks the current state of `innodb::api`: it cannot start yet. When
-/// this fails, the vertical slice has landed: un-ignore the two tests
-/// below and delete this one.
-#[test]
-fn innodb_engine_reports_unsupported_until_vertical_slice() {
-    let mut e = InnodbEngine::new();
-    assert_eq!(e.startup_error(), Some(DbErr::Unsupported));
-    let mut s =
-        harness::TableSchema::new("test/t", innodb::api::TblFmt::Compact, 0)
-            .unwrap();
-    s.add_u32_col("c").unwrap();
-    assert_eq!(e.create_table(&s), Err(DbErr::Unsupported));
-}
-
 proptest! {
     #![proptest_config(Config { failure_persistence: None, cases: 64, ..Config::default() })]
 
