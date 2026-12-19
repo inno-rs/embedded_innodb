@@ -13,9 +13,11 @@
 //!
 //! # Status
 //!
-//! The API surface is complete; the storage underneath is not.
-//! [`Engine::startup`] returns `DB_UNSUPPORTED`, and so does every call
-//! that needs data files, the dictionary, rows, undo or locks. Calls that
+//! The API surface is complete. [`Engine::startup`] starts the engine
+//! (`srv::Srv`: data files, redo log and recovery, buffer pool,
+//! transactions, dictionary, background tasks) and [`Engine::shutdown`]
+//! stops it; the calls on tables, rows and transactions that are still
+//! marked *unsupported* below return `DB_UNSUPPORTED`. Calls that
 //! are pure in 1.0.6 (schema building and validation, tuples and typed
 //! column access, configuration, error strings, enum conversions) are
 //! fully implemented. Below, *real* marks an implemented call and
@@ -28,8 +30,8 @@
 //! |---|---|---|---|
 //! | 1 | `ib_api_version` | [`api_version`] | real |
 //! | 2 | `ib_init` | [`Config::new`] | real |
-//! | 3 | `ib_startup` | [`Engine::startup`] | unsupported |
-//! | 4 | `ib_shutdown` | [`Engine::shutdown`] | unsupported |
+//! | 3 | `ib_startup` | [`Engine::startup`] | real |
+//! | 4 | `ib_shutdown` | [`Engine::shutdown`] | real |
 //! | 5 | `ib_cfg_var_get_type` | [`Config::var_get_type`] | real |
 //! | 6 | `ib_cfg_set` (+ `ib_cfg_set_int/text/bool_on/bool_off/callback` macros) | [`Config::set`], [`Config::set_int`], …, [`Engine::cfg_set`] | real |
 //! | 7 | `ib_cfg_get` | [`Config::get`], [`Engine::cfg_get`] | real |
@@ -120,7 +122,7 @@
 //! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (not yet used by comparisons) |
 //! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing`; the C ABI bridges a `tracing` subscriber to the C callback | by design |
 //! | 108 | `ib_strerror` | [`strerror`], [`DbErr::message`] | real |
-//! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | unsupported (names validated) |
+//! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
 //! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP) |
 //! | 111 | `ib_exec_ddl_sql` | [`Engine::exec_ddl_sql`] | unsupported (deferred) |
 //!

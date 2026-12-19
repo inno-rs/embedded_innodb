@@ -2,30 +2,39 @@
 //! database and table DDL that does not take a user transaction, cursor
 //! opening, status variables and miscellany.
 //!
-//! **Status.** `Engine::startup` returns `DB_UNSUPPORTED` until the boot
-//! layers exist (L1-L6 of `docs/compat/ROADMAP.md`: data files, redo log,
-//! fsp, B-trees and the SYS_* dictionary). Every method of [`Engine`],
-//! [`crate::api::Trx`] and [`crate::api::Cursor`] that needs storage
-//! likewise returns `DB_UNSUPPORTED`. The validation that 1.0.6 performs
-//! before touching storage (names, enum ranges, config rules) is real.
+//! `Engine::startup` runs `srv::Srv::startup` (1.0.6's
+//! `innobase_start_or_create`) with the `ib_cfg_*` variables; a
+//! *detached* engine (the C ABI before `ib_startup`) has no storage and
+//! returns `DB_UNSUPPORTED` from every call that needs it.
 
-use std::{cmp::Ordering, sync::Arc};
+use std::{
+    cmp::Ordering as CmpOrdering,
+    sync::{Arc, atomic::Ordering},
+};
 
 use parking_lot::Mutex;
 
+use crate::{
+    buf::pool::{PoolImpl, api::BufferPool},
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+    srv::{
+        DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
+    },
+};
+
 use super::{
-    ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error, IndexId, LckMode,
-    Result, ShutdownMode, TableId, TableSchema, Trx, TrxLevel,
-    api0cfg::file_format_id, api0sch::table_name_check,
+    CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
+    IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
+    TrxLevel, api0cfg::file_format_id, api0sch::table_name_check,
 };
 
 /// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
 /// installed with `ib_set_client_compare`. Returns the ordering of `a`
 /// relative to `b`.
-pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> Ordering;
+pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering;
 
 /// `ib_default_compare`: memcmp on the common prefix, then length.
-pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> Ordering {
+pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering {
     a.cmp(b)
 }
 
@@ -73,6 +82,51 @@ pub const STATUS_VARIABLES: [&str; 41] = [
     "page_size",
     "have_atomic_builtins",
 ];
+
+/// The value of status variable `name` (one of [`STATUS_VARIABLES`]).
+fn status_value(srv: &Srv, name: &str) -> i64 {
+    let p = srv.stack.pool.stats();
+    let st = &srv.stats;
+    let ld =
+        |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as i64;
+    let page = UNIV_PAGE_SIZE as i64;
+    let written = (p.pages_written + p.dblwr_writes) as i64;
+    match name {
+        "write_req_done" => written,
+        "read_req_done" => p.reads as i64,
+        "fsync_req_done" | "log_write_flush_count" | "log_fsync_req_done" => {
+            ld(&st.log_flushes)
+        }
+        "bytes_total_written" => written * page,
+        "bytes_total_read" => p.reads as i64 * page,
+        "buffer_pool_current_size" | "buffer_pool_total_pages" => {
+            p.pages_total as i64
+        }
+        "buffer_pool_data_pages" => p.pages_data as i64,
+        "buffer_pool_dirty_pages" => p.pages_dirty as i64,
+        "buffer_pool_misc_pages" => {
+            p.pages_total.saturating_sub(p.pages_free + p.pages_data) as i64
+        }
+        "buffer_pool_free_pages" => p.pages_free as i64,
+        "buffer_pool_read_reqs" => p.read_requests as i64,
+        "buffer_pool_reads" | "buffer_pool_pages_read" => p.reads as i64,
+        "buffer_pool_waited_for_free" => p.waited_for_free as i64,
+        "buffer_pool_pages_flushed"
+        | "buffer_pool_write_reqs"
+        | "buffer_pool_pages_written" => p.pages_written as i64,
+        "double_write_pages_written" => p.dblwr_pages_written as i64,
+        "double_write_invoked" => p.dblwr_writes as i64,
+        "log_write_reqs" => ld(&st.log_write_reqs),
+        "log_bytes_written" => srv.log.flushed_to_disk_lsn() as i64,
+        "row_total_read" => ld(&st.rows_read),
+        "row_total_inserted" => ld(&st.rows_inserted),
+        "row_total_updated" => ld(&st.rows_updated),
+        "row_total_deleted" => ld(&st.rows_deleted),
+        "page_size" => page,
+        "have_atomic_builtins" => 1,
+        _ => 0,
+    }
+}
 
 /// `DB_UNSUPPORTED` for an entry point whose storage layers are missing.
 pub(crate) fn not_yet<T>(what: &str) -> Result<T> {
@@ -196,6 +250,86 @@ impl TableMeta {
 pub(crate) struct EngineInner {
     pub(crate) config: Mutex<Config>,
     pub(crate) client_compare: Mutex<ClientCompare>,
+    /// The started engine; `None` for a detached handle.
+    pub(crate) srv: Option<Arc<Srv>>,
+}
+
+impl EngineInner {
+    /// The started engine, or `DB_UNSUPPORTED` for a detached handle
+    /// (which has no storage).
+    pub(crate) fn srv(&self) -> Result<&Arc<Srv>> {
+        match &self.srv {
+            Some(s) if !s.is_shut_down() => Ok(s),
+            Some(_) => Err(Error::with_context(
+                DbErr::Error,
+                "the engine has been shut down",
+            )),
+            None => not_yet("no storage: the engine is not started"),
+        }
+    }
+}
+
+fn text(c: &Config, name: &str) -> Result<String> {
+    match c.get(name)? {
+        CfgValue::Text(t) => Ok(t),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+fn int(c: &Config, name: &str) -> Result<u64> {
+    match c.get(name)? {
+        CfgValue::Ulint(v) | CfgValue::Ulong(v) => Ok(v),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+fn boolean(c: &Config, name: &str) -> Result<bool> {
+    match c.get(name)? {
+        CfgValue::Bool(v) => Ok(v),
+        _ => Err(Error::new(DbErr::InvalidInput)),
+    }
+}
+
+/// The `srv_*` settings of `innobase_start_or_create` from the `ib_cfg_*`
+/// variables.
+fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
+    let bad = |what: &str| {
+        Error::with_context(DbErr::InvalidInput, format!("invalid {what}"))
+    };
+    let data_files = DataFilePath::parse(&text(c, "data_file_path")?)
+        .map_err(|_| bad("data_file_path"))?;
+    let flush_method = FlushMethod::parse(&text(c, "flush_method")?)
+        .ok_or_else(|| bad("flush_method"))?;
+    let cfg = SrvConfig {
+        data_home: text(c, "data_home_dir")?,
+        data_files,
+        autoextend_increment: int(c, "autoextend_increment")? as u32
+            * crate::srv::srv0conf::PAGES_PER_MB,
+        log_dir: std::path::PathBuf::from(text(c, "log_group_home_dir")?),
+        n_log_files: int(c, "log_files_in_group")?,
+        log_file_size: int(c, "log_file_size")?,
+        log_buffer_size: int(c, "log_buffer_size")? as usize,
+        buf_pool_size: int(c, "buffer_pool_size")?,
+        doublewrite: boolean(c, "doublewrite")?,
+        checksums: boolean(c, "checksums")?,
+        force_recovery: int(c, "force_recovery")? as u32,
+        file_format: format as u32,
+        flush_method,
+        open_files: int(c, "open_files")? as usize,
+        max_dirty_pages_pct: int(c, "max_dirty_pages_pct")? as usize,
+        pool_impl: match std::env::var("INNODB_POOL_IMPL").as_deref() {
+            Ok("hash") => PoolImpl::Hash,
+            Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
+            _ => PoolImpl::Auto,
+        },
+    };
+    Ok(SrvStartup {
+        cfg,
+        lock_wait_timeout: int(c, "lock_wait_timeout")?,
+        flush_log_at_trx_commit: int(c, "flush_log_at_trx_commit")?,
+        file_per_table: boolean(c, "file_per_table")?,
+        rollback_on_timeout: boolean(c, "rollback_on_timeout")?,
+    })
 }
 
 /// A started engine instance: the Rust form of the process-wide state that
@@ -212,9 +346,9 @@ impl Engine {
     ///
     /// `file_format` is a format name (`"Antelope"`, `"Barracuda"`,
     /// case-insensitive) or `None` for Antelope; an unknown name gives
-    /// `DB_UNSUPPORTED`, as in 1.0.6.
-    ///
-    /// **Not implemented yet:** always `DB_UNSUPPORTED` after validation.
+    /// `DB_UNSUPPORTED`, as in 1.0.6. The data files are created when the
+    /// first one does not exist (a new database), otherwise opened, and
+    /// crash recovery runs if the database was not shut down normally.
     pub async fn startup(
         config: Config,
         file_format: Option<&str>,
@@ -227,19 +361,29 @@ impl Engine {
                 format!("unknown file format {f:?}"),
             ));
         }
-        let _ = config;
-        not_yet("ib_startup: boot (data files, redo, fsp, dictionary)")
-    }
-
-    #[allow(dead_code)]
-    fn started(mut config: Config) -> Engine {
+        let format = match file_format {
+            Some(f) => file_format_id(f).expect("checked"),
+            None => 0,
+        };
+        let startup = srv_startup(&config, format)?;
+        let srv = Srv::startup(startup).await.map_err(|e| {
+            Error::with_context(Error::from(e).code(), "ib_startup failed")
+        })?;
+        let mut config = config;
         config.mark_started();
-        Engine {
+        Ok(Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
                 client_compare: Mutex::new(default_compare),
+                srv: Some(srv),
             }),
-        }
+        })
+    }
+
+    /// The engine instance (`None` for a detached handle).
+    #[doc(hidden)]
+    pub fn srv(&self) -> Option<&Arc<Srv>> {
+        self.inner.srv.as_ref()
     }
 
     /// An engine handle with **no storage behind it**: calls validate
@@ -252,14 +396,23 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
                 client_compare: Mutex::new(default_compare),
+                srv: None,
             }),
         }
     }
 
-    /// `ib_shutdown`.
+    /// `ib_shutdown`: `IB_SHUTDOWN_NORMAL` purges and flushes every page,
+    /// `IB_SHUTDOWN_NO_IBUFMERGE_PURGE` only flushes,
+    /// `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` only writes the log (the next startup
+    /// runs crash recovery).
     pub async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
-        let _ = mode;
-        not_yet("ib_shutdown")
+        let srv = self.inner.srv()?.clone();
+        let mode = match mode {
+            ShutdownMode::Normal => SrvShutdown::Normal,
+            ShutdownMode::NoIbufmergePurge => SrvShutdown::NoIbufMergePurge,
+            ShutdownMode::NoBufpoolFlush => SrvShutdown::NoBufpoolFlush,
+        };
+        srv.shutdown(mode).await.map_err(Error::from)
     }
 
     /// `ib_cfg_get` on a running engine.
@@ -270,7 +423,29 @@ impl Engine {
     /// `ib_cfg_set` on a running engine: variables that are read-only
     /// after startup give `DB_READONLY`.
     pub fn cfg_set(&self, name: &str, value: super::CfgValue) -> Result<()> {
-        self.inner.config.lock().set(name, value)
+        let mut c = self.inner.config.lock();
+        c.set(name, value)?;
+        if let Some(srv) = &self.inner.srv {
+            let v = &srv.vars;
+            match name.to_ascii_lowercase().as_str() {
+                "lock_wait_timeout" => srv
+                    .lock_sys
+                    .set_lock_wait_timeout_secs(int(&c, "lock_wait_timeout")?),
+                "flush_log_at_trx_commit" => v.flush_log_at_trx_commit.store(
+                    int(&c, "flush_log_at_trx_commit")?,
+                    Ordering::Relaxed,
+                ),
+                "file_per_table" => v
+                    .file_per_table
+                    .store(boolean(&c, "file_per_table")?, Ordering::Relaxed),
+                "rollback_on_timeout" => v.rollback_on_timeout.store(
+                    boolean(&c, "rollback_on_timeout")?,
+                    Ordering::Relaxed,
+                ),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `ib_trx_begin`: starts a transaction at the given isolation level.
@@ -372,10 +547,13 @@ impl Engine {
     /// `ib_status_get_i64`. Lookup is case-insensitive; `DB_NOT_FOUND`
     /// for an unknown name.
     pub fn status_get_i64(&self, name: &str) -> Result<i64> {
-        if !STATUS_VARIABLES.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        let Some(name) =
+            STATUS_VARIABLES.iter().find(|s| s.eq_ignore_ascii_case(name))
+        else {
             return Err(Error::new(DbErr::NotFound));
-        }
-        not_yet("ib_status_get_i64: engine counters")
+        };
+        let srv = self.inner.srv()?;
+        Ok(status_value(srv, name))
     }
 
     /// `ib_set_client_compare`.
