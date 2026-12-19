@@ -186,7 +186,6 @@ impl<'t> Cursor<'t> {
     /// `DB_RECORD_NOT_FOUND` if the cursor is not positioned.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         self.require_trx()?;
-        // INTEGRATION(purge-lag): TrxSys::delay_dml_if_needed().await first (ib_execute_insert_query_graph).
         let _ = row;
         not_yet("ib_cursor_read_row: row select")
     }
