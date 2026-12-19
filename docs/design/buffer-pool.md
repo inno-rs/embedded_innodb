@@ -1076,7 +1076,8 @@ normative and is reflected in the body text above.
 | P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged (#218) | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
 | P5 step 2: async `FilePages`/`FspIo`/`BtrIo` (Mtr implements all three), `fut`/`fsp` logged | merged | `src/fut/fut0fut.rs`, `src/fsp/{fsp0io,fsp0fsp,fsp0sys}.rs`, `src/btr/btr0io.rs` |
 | P5 stage 3: trx, row, dict on the pool (`PageEnv`) | merged (#220, #223) | `src/mtr/mtr0env.rs`, `src/trx`, `src/row`, `src/dict` |
-| P5 stage 4: end-to-end crash tests, concurrency test | merged | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: end-to-end crash tests, concurrency test | merged (#226) | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: C-oracle file round trip | merged | `harness/tests/c_oracle_roundtrip.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1194,6 +1195,12 @@ Deviations from the text above, all compatible with the on-disk format:
   timeout (statement rolled back), then 6 tasks x 30 transactions updating overlapping rows in
   random order. Every wait is under `tokio::time::timeout`; at the end purge runs, the trees and
   `fsp` validate, and every row has the value of its last committed writer.
+- **C-oracle round trip** (`harness/tests/c_oracle_roundtrip.rs`, both pools): a database the C
+  engine created and crashed with open transactions is recovered by our stack (`PoolPageStore`,
+  doublewrite restore, our rollback and purge), validated, modified by our row layer and shut
+  down; the C engine then reads every row through both indexes with a consistent read and
+  writes to it. The restore reads the doublewrite area with `PageStore::read_page_raw` (raw file
+  reads, as 1.0.6's `fil_io`), so the area's copies of other pages never enter the pool.
 - **Bugs found by these tests** (each fixed; the crash tests fail without the fix, and bug 2 also has `row0purge_tests::purge_of_a_replaced_blob_is_idempotent_*`):
   1. Commit did not force the log (`flush_log_at_trx_commit = 1`): `Trx::commit` now flushes the
      redo log up to the commit LSN after releasing the locks.

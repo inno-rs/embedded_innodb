@@ -116,6 +116,36 @@ only: the model has a single connection):
 cargo test -p harness --features c-oracle --test conformance
 ```
 
+## File round trip with the C library
+
+`harness/tests/c_oracle_roundtrip.rs` exchanges files with the C library in
+both directions, once per buffer pool implementation (`Hash`, `VmCache`):
+
+1. The C engine creates a COMPACT and a REDUNDANT table (an `INT UNSIGNED`
+   key, a `VARBINARY` with a prefix index, `BLOB`s up to several pages), runs
+   committed inserts, updates and deletes, leaves a transaction open and is
+   killed.
+2. Our stack opens a copy of the files: redo recovery over `PoolPageStore`
+   (doublewrite restore included), the dictionary loaded from `SYS_*`,
+   `TrxSys::open`, our rollback of the open C transactions and our purge.
+   `btr_validate_index`, `fsp_validate` and every row (BLOBs included) are
+   checked against a model of the C workload.
+3. Our row layer runs its own workload on the C tables (inserts, BLOB
+   updates, deletes, a rolled-back transaction, purge), validates, shuts down
+   cleanly and reopens without recovery.
+4. The C engine starts on our files, reads every row through the clustered
+   and the secondary index with a consistent read (so our transaction ids
+   must be below the C engine's), checks them against our model and commits
+   one more row.
+
+```sh
+cargo test -p harness --features c-oracle --test c_oracle_roundtrip -- --nocapture
+```
+
+Keys are written as the 1.0.6 client API writes them: on a little-endian
+host `mach_write_int_type` flips the top bit of an *unsigned* integer (not of
+a signed one), which `innodb::api` reproduces (`api0tpl.rs`).
+
 The `Engine` trait has DDL and dictionary operations for these ports
 (`define_table` with a `SchemaSpec`, `drop_table`, `truncate_table`,
 `create_index`, databases, `list_tables`), with default implementations, so

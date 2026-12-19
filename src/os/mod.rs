@@ -7,4 +7,4 @@
 //! Nothing in this layer creates a runtime or panics on an I/O error.
 pub(crate) mod os0file;
 mod os0file_tests;
-pub(crate) mod os0io;
+pub mod os0io;

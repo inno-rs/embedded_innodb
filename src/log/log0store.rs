@@ -57,6 +57,18 @@ pub trait PageStore: Send + Sync {
         page_no: u32,
     ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send;
 
+    /// Read page `page_no` of `space` from the file, bypassing any page
+    /// cache, as 1.0.6 reads the doublewrite area with `fil_io`: its pages
+    /// are copies of other pages and are never cached. The default is
+    /// [`read_page`](Self::read_page) (stores without a cache).
+    fn read_page_raw(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
+        self.read_page(space, page_no)
+    }
+
     /// Write page `page_no` of `space`, extending the space if needed.
     fn write_page(
         &self,

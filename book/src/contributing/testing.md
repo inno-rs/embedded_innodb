@@ -26,6 +26,10 @@
    `btr_validate_index`, `fsp_validate` and the rows against a model. Each run
    prints a summary line (writes, torn write, commits, rolled-back
    transactions, checkpoint and recovered LSN, pages recovered).
+   `harness/tests/c_oracle_roundtrip.rs` (feature `c-oracle`) recovers a
+   crashed C database with our stack, runs our workload on it, and has the
+   C library read and write the result (see
+   [Differential testing and oracles](differential.md)).
    A concurrency test in the same module runs conflicting transactions on a
    multi-thread runtime and checks deadlock victims, lock wait timeouts and the
    final state, with every wait bounded by `tokio::time::timeout`.
