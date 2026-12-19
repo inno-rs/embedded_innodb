@@ -180,6 +180,20 @@ pub enum DbErr {
     EndOfIndex,
     /// The operation is not supported (`DB_UNSUPPORTED`).
     Unsupported,
+    /// A foreign key constraint has no matching row in the referenced
+    /// table (`DB_NO_REFERENCED_ROW`).
+    NoReferencedRow,
+    /// A row is referenced by a foreign key constraint of a child row
+    /// (`DB_ROW_IS_REFERENCED`).
+    RowIsReferenced,
+    /// A cascaded foreign key operation hit a duplicate key
+    /// (`DB_FOREIGN_DUPLICATE_KEY`).
+    ForeignDuplicateKey,
+    /// A foreign key constraint cannot be added
+    /// (`DB_CANNOT_ADD_CONSTRAINT`).
+    CannotAddConstraint,
+    /// The lock table is full (`DB_LOCK_TABLE_FULL`).
+    LockTableFull,
 }
 
 /// Defines the search modes used when positioning a cursor in the B-tree.

@@ -33,6 +33,7 @@ use crate::{
         btr0upd::row_upd_index_entry_sys_field,
     },
     data::data0types::{DATA_TRX_ID, DTuple},
+    dict::dict0mem::DictName,
     innodb::innodb0types::{DbErr, TrxId},
     lock::{lock0lock::LockWait, lock0types::LockMode},
     page::page0page::page_rec_get_heap_no,
@@ -40,13 +41,16 @@ use crate::{
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
-        row0ins::row_ins_index_entry,
+        row0ins::{
+            FkCtx, FkNode, row_ins_index_entry,
+            row_upd_check_references_constraints, row_upd_index_is_referenced,
+        },
         row0row::{
             row_build, row_build_index_entry, row_get_rec_trx_id,
             row_search_index_entry,
         },
         row0trx::{RowTrx, lock_status, trx_handle},
-        row0types::{RowIndex, RowTable},
+        row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{Upd, row_upd_changes_ord_field_binary, row_upd_replace},
         row0vers::pcur_user_rec,
     },
@@ -92,6 +96,9 @@ pub struct UpdNode {
     pub state: UpdState,
     /// The next index to handle (position in the table's indexes).
     pub index_pos: usize,
+    /// `foreign`: for a cascaded update node, the constraint whose `ON
+    /// DELETE` / `ON UPDATE` action it runs.
+    pub foreign: Option<DictName>,
     trx_id: u64,
     row: Option<DTuple>,
     ext: Option<RowExt>,
@@ -112,6 +119,7 @@ impl UpdNode {
             pcur,
             state: UpdState::UpdateClustered,
             index_pos: 0,
+            foreign: None,
             trx_id: 0,
             row: None,
             ext: None,
@@ -157,6 +165,28 @@ impl UpdNode {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+}
+
+/// The environment of an update node for its foreign key checks.
+struct FkEnv<'a> {
+    env: &'a RowEnv,
+    trx: &'a Arc<Trx>,
+    /// The parent of a cascaded update node.
+    parent: Option<&'a FkNode<'a>>,
+}
+
+impl<'a> FkEnv<'a> {
+    /// The foreign key context of `node` running.
+    fn ctx<'b>(&'b self, node: &'b UpdNode) -> FkCtx<'b>
+    where
+        'a: 'b,
+    {
+        FkCtx {
+            env: self.env,
+            trx: self.trx,
+            node: Some(FkNode { node, parent: self.parent }),
         }
     }
 }
@@ -288,9 +318,11 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
 async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
-    trx: &Trx,
+    fx: &FkEnv<'_>,
     node: &mut UpdNode,
+    check_ref: bool,
 ) -> Result<(), DbErr> {
+    let trx = fx.trx;
     let table = node.table.clone();
     let clust = table.clust();
     let def = &clust.def;
@@ -319,11 +351,20 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
                 rec,
                 &offsets,
                 Some(&node.update),
-            )
+            )?;
+            if check_ref {
+                pcur_user_rec(io, clust, &node.pcur).await
+            } else {
+                Ok(None)
+            }
         }
         .await;
         io.commit().await?;
-        r?;
+        if let Some(rec) = r? {
+            let ctx = fx.ctx(node);
+            row_upd_check_references_constraints(io, &ctx, &table, clust, &rec)
+                .await?;
+        }
     }
     node.state = UpdState::InsertClustered;
     let upd_row = node.upd_row.as_ref().ok_or(DbErr::Corruption)?;
@@ -337,19 +378,21 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
         btr_cur_unmark_dtuple_extern_fields(&mut entry);
         btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
     }
-    row_ins_index_entry(io, rt, clust, &mut entry).await
+    let ctx = fx.ctx(node);
+    row_ins_index_entry(io, rt, clust, &mut entry, Some(&ctx)).await
 }
 
 /// `row_upd_clust_step`.
 async fn clust_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
-    trx: &Trx,
+    fx: &FkEnv<'_>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
     let table = node.table.clone();
     let clust = table.clust();
     let def = &clust.def;
+    let check_ref = row_upd_index_is_referenced(fx.env, &table, clust)?;
     let r = async {
         if !node.pcur.restore_position(io, def, BTR_MODIFY_LEAF).await? {
             return Ok(false);
@@ -399,11 +442,20 @@ async fn clust_step<IO: BtrIo + ?Sized>(
                 true,
                 &mut thr,
             )
-            .await
+            .await?;
+            if check_ref {
+                pcur_user_rec(io, clust, &node.pcur).await
+            } else {
+                Ok(None)
+            }
         }
         .await;
         io.commit().await?;
-        r?;
+        if let Some(rec) = r? {
+            let ctx = fx.ctx(node);
+            row_upd_check_references_constraints(io, &ctx, &table, clust, &rec)
+                .await?;
+        }
         node.state = UpdState::UpdateAllSec;
         node.index_pos = 1;
         return Ok(());
@@ -421,7 +473,7 @@ async fn clust_step<IO: BtrIo + ?Sized>(
         clust,
         &node.update,
     ) {
-        clust_rec_by_insert(io, rt, trx, node).await?;
+        clust_rec_by_insert(io, rt, fx, node, check_ref).await?;
         node.state = UpdState::UpdateAllSec;
     } else {
         clust_rec(io, rt, node).await?;
@@ -436,14 +488,16 @@ async fn clust_step<IO: BtrIo + ?Sized>(
 async fn sec_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
+    fx: &FkEnv<'_>,
     node: &UpdNode,
     index: &RowIndex,
 ) -> Result<(), DbErr> {
+    let check_ref = row_upd_index_is_referenced(fx.env, &node.table, index)?;
     let row = node.row.as_ref().ok_or(DbErr::Corruption)?;
     let entry = row_build_index_entry(row, node.ext.as_ref(), index)
         .ok_or(DbErr::Corruption)?;
     let mut pcur = BtrPcur::new(&index.def);
-    let r: Result<(), DbErr> = async {
+    let r: Result<Option<RecCopy>, DbErr> = async {
         if !row_search_index_entry(
             io,
             &index.def,
@@ -457,7 +511,7 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
                 index = %index.dict.name,
                 "row_upd_sec_index_entry: secondary index entry not found"
             );
-            return Ok(());
+            return Ok(None);
         }
         let rec =
             pcur_user_rec(io, index, &pcur).await?.ok_or(DbErr::Corruption)?;
@@ -474,12 +528,19 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
                 &mut thr,
             )
             .await?;
+            if check_ref {
+                return Ok(Some(rec));
+            }
         }
-        Ok(())
+        Ok(None)
     }
     .await;
     io.commit().await?;
-    r?;
+    let ctx = fx.ctx(node);
+    if let Some(rec) = r? {
+        row_upd_check_references_constraints(io, &ctx, &node.table, index, &rec)
+            .await?;
+    }
     if node.is_delete {
         return Ok(());
     }
@@ -487,14 +548,14 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
     let mut entry =
         row_build_index_entry(upd_row, node.upd_ext.as_ref(), index)
             .ok_or(DbErr::Corruption)?;
-    row_ins_index_entry(io, rt, index, &mut entry).await
+    row_ins_index_entry(io, rt, index, &mut entry, Some(&ctx)).await
 }
 
 /// `row_upd` (one attempt).
 async fn row_upd<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
-    trx: &Trx,
+    fx: &FkEnv<'_>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
     node.cmpl_info = if node.is_delete
@@ -510,7 +571,7 @@ async fn row_upd<IO: BtrIo + ?Sized>(
         node.state,
         UpdState::UpdateClustered | UpdState::InsertClustered
     ) {
-        clust_step(io, rt, trx, node).await?;
+        clust_step(io, rt, fx, node).await?;
     }
     if node.is_delete || node.cmpl_info & UPD_NODE_NO_ORD_CHANGE == 0 {
         let table = node.table.clone();
@@ -524,7 +585,7 @@ async fn row_upd<IO: BtrIo + ?Sized>(
                     &node.update,
                 )
             {
-                sec_index_entry(io, rt, node, index).await?;
+                sec_index_entry(io, rt, fx, node, index).await?;
             }
             node.index_pos += 1;
         }
@@ -545,6 +606,20 @@ pub async fn row_upd_step<IO: BtrIo + ?Sized>(
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> (Result<(), DbErr>, Option<LockWait>) {
+    row_upd_step_low(io, env, trx, node, None).await
+}
+
+/// [`row_upd_step`] of a node whose parent update node is `parent` (a
+/// cascaded update node runs as the child of the node whose constraint
+/// check started it).
+pub(crate) async fn row_upd_step_low<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    node: &mut UpdNode,
+    parent: Option<&FkNode<'_>>,
+) -> (Result<(), DbErr>, Option<LockWait>) {
+    let fx = FkEnv { env, trx, parent };
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
     let r = async {
@@ -562,7 +637,7 @@ pub async fn row_upd_step<IO: BtrIo + ?Sized>(
             lock_status(st, &mut rt.wait)?;
             node.trx_id = trx.id();
         }
-        row_upd(io, &mut rt, trx, node).await
+        row_upd(io, &mut rt, &fx, node).await
     }
     .await;
     let r = r.and(io.commit().await);
@@ -579,10 +654,6 @@ pub async fn row_update_for_client(
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
-    if node.table.has_foreign_keys() {
-        // INTERIM(dict-fk): row_upd_check_references_constraints.
-        return Err(DbErr::Unsupported);
-    }
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = UpdState::UpdateClustered;
@@ -595,7 +666,7 @@ pub async fn row_update_for_client(
             Ok(()) => return Ok(()),
             Err(DbErr::RecordNotFound) => return Err(DbErr::RecordNotFound),
             Err(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::wait_lock(wait).await {
+                if let Err(e) = env.suspend(trx, wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
                 }
             }
