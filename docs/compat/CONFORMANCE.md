@@ -489,7 +489,7 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 | `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | **conforms** (Linux, Conformance workflow) | Deadlock |
 | `ib_mt_drv` | pass (106 s) | **conforms** | MtSummary |
 | `ib_mt_stress` | pass (alive after 60 s) | **conforms** (alive after 60 s) | Stress |
-| `ib_perf1` | Linux only (as `ib_deadlock`) | Linux only (not run on macOS) | Perf |
+| `ib_perf1` | Linux only (as `ib_deadlock`) | **conforms** (Linux, Conformance workflow, about 18 min) | Perf |
 
 `inventory_is_consistent` (not ignored, fast) checks that all 24 programs built against both
 libraries (except the two barrier programs on macOS) and that `EXPECTED_FAIL` names only known

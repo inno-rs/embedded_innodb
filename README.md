@@ -31,8 +31,8 @@ engine in Rust, keeping compatibility with the original where it matters:
    system tablespace, in both directions.
 4. **Conformance.** Progress is measured by porting the original Embedded InnoDB
    test programs (`ib_test1`, `ib_cursor`, `ib_ddl`, ...) and running the C
-   originals against the C ABI: 21 of the 24 conform on macOS (`ib_deadlock` and
-   `ib_perf1` are Linux only; `ib_zip` needs compressed tables).
+   originals against the C ABI: 23 of the 24 conform (`ib_deadlock` and `ib_perf1`
+   on Linux only; `ib_zip` needs compressed tables, unsupported by decision).
 
 ## Status
 
