@@ -332,6 +332,73 @@ async fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
     Err(DbErr::OutOfFileSpace)
 }
 
+/// The transaction side of a B-tree update done by a rollback: no
+/// locks and no undo log (the flags say so), only the rollback context of
+/// the BLOB freeing (`trx_is_recv(trx) ? RB_RECOVERY : RB_NORMAL` in
+/// `btr_cur_pessimistic_update`), so that the rollback of a recovered
+/// transaction tolerates a BLOB that was never written.
+struct RollbackTrx {
+    trx_id: crate::innodb::innodb0types::TrxId,
+    rb_ctx: RbCtx,
+}
+
+impl crate::btr::btr0cur::BtrTrx for RollbackTrx {
+    fn insert_check_and_lock(
+        &mut self,
+        _: usize,
+        _: &crate::rem::rem0types::IndexDef,
+        _: crate::lock::lock0types::PageRef,
+        _: usize,
+    ) -> Result<bool, DbErr> {
+        Ok(false)
+    }
+
+    fn undo_insert<'a>(
+        &'a mut self,
+        _: usize,
+        _: &'a crate::rem::rem0types::IndexDef,
+        _: &'a mut DTuple,
+    ) -> crate::buf::pool::runtime::BoxFuture<'a, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn trx_id(&self) -> crate::innodb::innodb0types::TrxId {
+        self.trx_id
+    }
+
+    fn rb_ctx(&self) -> RbCtx {
+        self.rb_ctx
+    }
+
+    fn modify_check_and_lock(
+        &mut self,
+        _: usize,
+        _: &crate::rem::rem0types::IndexDef,
+        _: crate::lock::lock0types::PageRef,
+        _: usize,
+        _: Option<crate::innodb::innodb0types::TrxId>,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
+
+    fn undo_modify<'a>(
+        &'a mut self,
+        _: usize,
+        _: &'a crate::rem::rem0types::IndexDef,
+        _: Option<&'a Upd>,
+        _: usize,
+        _: &'a [u8],
+        _: usize,
+        _: &'a crate::rem::rem0rec::RecOffsets,
+    ) -> crate::buf::pool::runtime::BoxFuture<
+        'a,
+        Result<crate::btr::btr0upd::RollPtr, DbErr>,
+    > {
+        // The callers pass BTR_NO_UNDO_LOG_FLAG.
+        Box::pin(async { Err(DbErr::Error) })
+    }
+}
+
 /// `row_undo_mod_clust_low`: restores the old version of the clustered
 /// index record.
 async fn undo_clust_update<IO: BtrIo + ?Sized>(
@@ -340,6 +407,7 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
     pcur: &mut BtrPcur,
     upd: &Upd,
     cmpl_info: usize,
+    rb: &mut RollbackTrx,
 ) -> Result<(), DbErr> {
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
@@ -355,7 +423,9 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
                     &clust.def,
                     upd,
                     cmpl_info,
-                    &mut None,
+                    &mut Some(
+                        &mut *rb as &mut dyn crate::btr::btr0cur::BtrTrx,
+                    ),
                 )
                 .await?;
                 Ok(r == UpdateResult::Success)
@@ -368,7 +438,9 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
                     &clust.def,
                     upd,
                     cmpl_info,
-                    &mut None,
+                    &mut Some(
+                        &mut *rb as &mut dyn crate::btr::btr0cur::BtrTrx,
+                    ),
                     &mut big,
                 )
                 .await?;
@@ -506,12 +578,21 @@ impl RowUndoer {
                 _ => return Err(DbErr::Corruption),
             }
         }
+        let mut rb = RollbackTrx {
+            trx_id: crate::innodb::innodb0types::TrxId(trx.id()),
+            rb_ctx: if trx.lock_inner().is_recovered {
+                RbCtx::Recovery
+            } else {
+                RbCtx::Normal
+            },
+        };
         undo_clust_update(
             io,
             clust,
             &mut found.pcur,
             &upd,
             cmpl_info as usize,
+            &mut rb,
         )
         .await?;
         if rec_type == TRX_UNDO_UPD_DEL_REC {
