@@ -486,7 +486,7 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 | `ib_update` | pass | **conforms** | Exact |
 | `ib_zip` | pass (two runs) | expected fail: compressed tables are `DB_UNSUPPORTED` by decision (`open_table` asserts) | Exact |
 | `ib_search` | pass | **conforms** | Exact |
-| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | Linux only (not run on macOS) | Deadlock |
+| `ib_deadlock` | Linux only (no `pthread_barrier_t` on macOS: skipped there) | **conforms** (Linux, Conformance workflow) | Deadlock |
 | `ib_mt_drv` | pass (106 s) | **conforms** | MtSummary |
 | `ib_mt_stress` | pass (alive after 60 s) | **conforms** (alive after 60 s) | Stress |
 | `ib_perf1` | Linux only (as `ib_deadlock`) | Linux only (not run on macOS) | Perf |
