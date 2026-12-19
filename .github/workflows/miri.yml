@@ -10,7 +10,7 @@ on:
       filter:
         description: "Test filter(s) passed to the test harness"
         required: false
-        default: "buf::pool::tests::word_tests buf::pool::tests::park_tests buf::pool::tests::guard_tests"
+        default: "buf::pool::tests::word_tests buf::pool::tests::park_tests buf::pool::tests::guard_tests buf::pool::tests::vm_space_tests"
 
 env:
   CARGO_TERM_COLOR: always
