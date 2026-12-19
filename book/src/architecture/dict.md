@@ -107,6 +107,23 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   `MemSysTables` (with a per-transaction undo journal), `MemDictTrx` and
   `MemFil` implement the traits in memory for the tests. The API stubs carry
   `INTEGRATION(dict)` markers that name the call each stub becomes.
+- `dict0adapt.rs`: `DictAdapters`, the integration traits over a real engine.
+  `DictAdapters::new(row_env, fil)` takes the row environment (its page
+  environment, the buffer pool with the redo log, holds the system tables)
+  and the tablespace registry of the pool.
+  - `SysTableReader`: a persistent cursor scan under `BTR_SEARCH_LEAF`. It
+    opens on the first record `>=` the key (`btr_pcur_open_on_user_rec`) and
+    stops at the first record past it in the collation order of the column.
+    It reads the newest version without record locks, as `dict0load.c` does.
+  - `DictFil` / `DdlFil`: `.ibd` files through `Fil`
+    (`create_new_single_table_space`, `delete_tablespace`,
+    `rename_tablespace`, `open_single_table_tablespace`), each with its
+    `MLOG_FILE_CREATE(2)` / `DELETE` / `RENAME` record in a mini-transaction of
+    its own, as `fil_op_write_log` writes them. A new space is announced to
+    the buffer pool and gets its header (`fsp_header_init`); a deleted one is
+    discarded from the pool first (`buf_LRU_invalidate_tablespace`).
+    `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
+    data directory at startup.
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

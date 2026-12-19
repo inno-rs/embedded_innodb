@@ -710,7 +710,14 @@ impl Fil {
         flags: usize,
         size: usize,
     ) -> Result<SpaceId, DbErr> {
-        ut_a!(flags == 0);
+        // FSP_SPACE_FLAGS is 0 for REDUNDANT and COMPACT, else the table
+        // flags; compressed pages are not supported.
+        ut_a!(flags != 1); // DICT_TF_COMPACT
+        ut_a!(flags & !0x3f == 0); // DICT_TF_BITS
+        if flags & (15 << 1) != 0 {
+            // DICT_TF_ZSSIZE_MASK
+            return Err(DbErr::Unsupported);
+        }
         ut_a!(size >= FIL_IBD_FILE_INITIAL_SIZE);
 
         let path = self.make_ibd_filename(table_name);
@@ -838,6 +845,294 @@ impl Fil {
             nodes.size_in_pages = size_after_extend;
         }
         true
+    }
+}
+
+/// The single-table tablespace operations of DDL (`fil_delete_tablespace`,
+/// `fil_rename_tablespace`, `fil_open_single_table_tablespace`, ...). The
+/// redo log records of these operations (`MLOG_FILE_*`) and the buffer
+/// pool invalidation are the caller's: the registry knows neither the log
+/// nor the pool (see `dict::dict0adapt`).
+impl Fil {
+    /// `fil_set_max_space_id_if_bigger`: new spaces get ids above `max_id`.
+    pub fn set_max_space_id_if_bigger(&self, max_id: SpaceId) {
+        let mut st = lock(&self.state);
+        if max_id < SRV_LOG_SPACE_FIRST_ID && st.max_assigned_id < max_id {
+            st.max_assigned_id = max_id;
+        }
+    }
+
+    /// The largest space id assigned so far.
+    pub fn max_assigned_space_id(&self) -> SpaceId {
+        lock(&self.state).max_assigned_id
+    }
+
+    /// The data directory (`srv_data_home`) this registry puts `.ibd`
+    /// files in.
+    pub fn data_home(&self) -> &str {
+        &self.srv_config.data_home
+    }
+
+    /// `fil_space_for_table_exists_in_mem` (without the name check):
+    /// whether space `id` is in the registry.
+    pub fn space_exists_in_mem(&self, id: SpaceId) -> bool {
+        lock(&self.state).spaces.contains_key(&id)
+    }
+
+    /// `fil_delete_tablespace` (the file part): removes single-table space
+    /// `id` from the registry and deletes its file. Returns the file path
+    /// (the name the `MLOG_FILE_DELETE` record carries), or `None` if the
+    /// space is not in the registry or the file cannot be deleted. The
+    /// caller first discards the space's pages from the buffer pool
+    /// (`buf_LRU_invalidate_tablespace`).
+    pub async fn delete_tablespace(&self, id: SpaceId) -> Option<String> {
+        ut_a!(id != 0);
+        let path = match self.space_get_by_id(id) {
+            Some(space) => space.name.clone(),
+            None => {
+                error!(
+                    id,
+                    "cannot delete tablespace: not found in the tablespace \
+                     memory cache"
+                );
+                return None;
+            }
+        };
+        if !self.space_free(id) {
+            return None;
+        }
+        match self.backend.delete(path.clone().into()).await {
+            Ok(()) => Some(path),
+            Err(e) => {
+                // os_file_delete_if_exists
+                if std::fs::metadata(&path).is_err() {
+                    Some(path)
+                } else {
+                    error!("cannot delete {path}: {e}");
+                    None
+                }
+            }
+        }
+    }
+
+    /// `fil_rename_tablespace`: renames the file of single-table space
+    /// `id` from `<data_home><old_name>.ibd` to `<data_home><new_name>.ibd`
+    /// (`old_name == None`: whatever its file is called), closing it first.
+    /// Returns whether it succeeded; on failure the registry is unchanged.
+    /// The caller logs `MLOG_FILE_RENAME`.
+    pub async fn rename_tablespace(
+        &self,
+        old_name: Option<&str>,
+        id: SpaceId,
+        new_name: &str,
+    ) -> bool {
+        ut_a!(id != 0);
+        let Some(space) = self.space_get_by_id(id) else {
+            error!(id, "cannot find space id in the tablespace memory cache");
+            return false;
+        };
+        if let Err(e) = self.flush(id).await {
+            error!("rename: cannot flush space {id}: {e}");
+            return false;
+        }
+        let old_path = match old_name {
+            Some(n) => {
+                let p = self.make_ibd_filename(n);
+                if p != space.name {
+                    error!("rename: space {id} is {}, not {p}", space.name);
+                    return false;
+                }
+                p
+            }
+            None => space.name.clone(),
+        };
+        let path = self.make_ibd_filename(new_name);
+        if self.space_get_by_name(&path).is_some() {
+            return false;
+        }
+        // Close the file: some file systems cannot rename an open file.
+        {
+            let mut nodes = space.nodes();
+            if nodes.nodes.len() != 1 {
+                return false;
+            }
+            if nodes.nodes[0].file.take().is_some() {
+                self.n_open.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let (from, to) = (old_path.clone(), path.clone());
+        let renamed =
+            tokio::task::spawn_blocking(move || std::fs::rename(from, to))
+                .await;
+        if !matches!(renamed, Ok(Ok(()))) {
+            error!("cannot rename {old_path} to {path}: {renamed:?}");
+            return false;
+        }
+        // fil_rename_tablespace_in_mem: a new space object under the new
+        // name, with the node chain moved over.
+        let mut st = lock(&self.state);
+        let Some(old) = st.spaces.get(&id).cloned() else { return false };
+        let mut nodes = std::mem::take(&mut *old.nodes());
+        for n in nodes.nodes.iter_mut() {
+            n.name = path.clone();
+        }
+        let new = Arc::new(FilSpace {
+            name: path.clone(),
+            id,
+            fil_type: old.fil_type,
+            flags: old.flags,
+            tablespace_version: old.tablespace_version,
+            magic_n: old.magic_n,
+            nodes: Mutex::new(nodes),
+        });
+        st.by_name.remove(&old.name);
+        st.by_name.insert(path, id);
+        st.spaces.insert(id, new);
+        true
+    }
+
+    /// `fil_open_single_table_tablespace` (with `check_space_id`): opens
+    /// `<data_home><name>.ibd`, checks that its page 0 belongs to space
+    /// `id` and registers it with the flags stored there and the size of the file. `false` if the
+    /// file is missing or belongs to another space.
+    pub async fn open_single_table_tablespace(
+        &self,
+        id: SpaceId,
+        name: &str,
+    ) -> bool {
+        let path = self.make_ibd_filename(name);
+        self.open_ibd_file(&path, Some(id)).await.is_some()
+    }
+
+    /// Opens the `.ibd` file `path`, reads the space id and flags from its
+    /// page 0 and registers it with the size of the file. With
+    /// `expect`, a different space id is an error. Returns the space id.
+    async fn open_ibd_file(
+        &self,
+        path: &str,
+        expect: Option<SpaceId>,
+    ) -> Option<SpaceId> {
+        let file =
+            match self.backend.open(path.into(), CreateMode::OsFileOpen).await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!("cannot open tablespace {path}: {e}");
+                    return None;
+                }
+            };
+        let page = file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await;
+        let size = file.size().await.unwrap_or(0) / UNIV_PAGE_SIZE as u64;
+        drop(file);
+        let page = match page {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("cannot read {path}: {e}");
+                return None;
+            }
+        };
+        let id = crate::fsp::fsp0fsp::fsp_header_get_space_id(&page)?;
+        if expect.is_some_and(|e| e != id) || id == 0 {
+            error!(
+                "tablespace id {id} in file {path} is not as expected \
+                 ({expect:?})"
+            );
+            return None;
+        }
+        let flags = crate::fsp::fsp0fsp::fsp_header_get_flags(&page)?;
+        if !self.space_create(path, id, flags as usize, FilType::FilTablespace)
+        {
+            return None;
+        }
+        let created = self.node_create(path, size as usize, id, false);
+        ut_a!(created);
+        Some(id)
+    }
+
+    /// `fil_load_single_table_tablespaces`: registers every
+    /// `<data_home><db>/<table>.ibd` file that is not registered yet (crash
+    /// recovery needs them before the log is applied). Returns the number
+    /// of spaces registered.
+    pub async fn load_single_table_tablespaces(&self) -> usize {
+        let home = if self.srv_config.data_home.is_empty() {
+            "./".to_owned()
+        } else {
+            self.srv_config.data_home.clone()
+        };
+        let mut files = Vec::new();
+        if let Ok(dbs) = std::fs::read_dir(&home) {
+            for db in dbs.flatten() {
+                if !db.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Ok(tables) = std::fs::read_dir(db.path()) else {
+                    continue;
+                };
+                for t in tables.flatten() {
+                    let n = t.file_name();
+                    let n = n.to_string_lossy();
+                    if let Some(table) = n.strip_suffix(".ibd") {
+                        let db = db.file_name();
+                        files
+                            .push(format!("{}/{table}", db.to_string_lossy()));
+                    }
+                }
+            }
+        }
+        files.sort();
+        let mut n = 0;
+        for name in files {
+            let path = self.make_ibd_filename(&name);
+            if self.space_get_by_name(&path).is_some() {
+                continue;
+            }
+            if let Some(id) = self.open_ibd_file(&path, None).await {
+                self.set_max_space_id_if_bigger(id);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// `fil_write_flushed_lsn_to_data_files`: stamps `lsn` in
+    /// `FIL_PAGE_FILE_FLUSH_LSN` of the first page of every file of the
+    /// system tablespace and fsyncs them (at a clean shutdown, after the
+    /// last checkpoint). The field is outside the page checksums.
+    pub async fn write_flushed_lsn_to_data_files(
+        &self,
+        lsn: u64,
+    ) -> Result<(), DbErr> {
+        let Some(space) = self.space_get_by_id(0) else {
+            return Err(DbErr::TablespaceDeleted);
+        };
+        let n = space.nodes().nodes.len();
+        let off = crate::fil::fil0types::FIL_PAGE_FILE_FLUSH_LSN as u64;
+        for idx in 0..n {
+            let file = self.node_file(&space, idx).await?;
+            let mut page =
+                file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await?;
+            page[off as usize..off as usize + 8]
+                .copy_from_slice(&lsn.to_be_bytes());
+            file.write_all_at(page, 0).await?;
+            file.fsync().await?;
+        }
+        Ok(())
+    }
+
+    /// `fil_mkdir`: creates database directory `<data_home><db>`; an
+    /// existing one is fine.
+    pub async fn mkdir(&self, db: &str) -> bool {
+        let path = format!("{}{db}", self.srv_config.data_home);
+        tokio::task::spawn_blocking(move || match std::fs::create_dir(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(e) => {
+                error!("cannot create directory {path}: {e}");
+                false
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
