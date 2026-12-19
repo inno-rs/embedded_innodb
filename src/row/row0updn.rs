@@ -42,7 +42,7 @@ use crate::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
         row0ins::{
-            FkCtx, FkNode, row_ins_index_entry,
+            BoxFut, FkCtx, FkNode, row_ins_index_entry,
             row_upd_check_references_constraints, row_upd_index_is_referenced,
         },
         row0row::{
@@ -362,8 +362,10 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
         io.commit().await?;
         if let Some(rec) = r? {
             let ctx = fx.ctx(node);
-            row_upd_check_references_constraints(io, &ctx, &table, clust, &rec)
-                .await?;
+            row_upd_check_references_constraints(
+                io, &ctx, &table, clust, &rec,
+            )
+            .await?;
         }
     }
     node.state = UpdState::InsertClustered;
@@ -453,8 +455,10 @@ async fn clust_step<IO: BtrIo + ?Sized>(
         io.commit().await?;
         if let Some(rec) = r? {
             let ctx = fx.ctx(node);
-            row_upd_check_references_constraints(io, &ctx, &table, clust, &rec)
-                .await?;
+            row_upd_check_references_constraints(
+                io, &ctx, &table, clust, &rec,
+            )
+            .await?;
         }
         node.state = UpdState::UpdateAllSec;
         node.index_pos = 1;
@@ -538,8 +542,14 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
     io.commit().await?;
     let ctx = fx.ctx(node);
     if let Some(rec) = r? {
-        row_upd_check_references_constraints(io, &ctx, &node.table, index, &rec)
-            .await?;
+        row_upd_check_references_constraints(
+            io,
+            &ctx,
+            &node.table,
+            index,
+            &rec,
+        )
+        .await?;
     }
     if node.is_delete {
         return Ok(());
@@ -549,6 +559,46 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
         row_build_index_entry(upd_row, node.upd_ext.as_ref(), index)
             .ok_or(DbErr::Corruption)?;
     row_ins_index_entry(io, rt, index, &mut entry, Some(&ctx)).await
+}
+
+// Cascaded update nodes nest these futures (see `row0ins::BoxFut`): they
+// are boxed where they are created.
+
+fn row_upd_boxed<'a, 'r, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    rt: &'a mut RowTrx<'r>,
+    fx: &'a FkEnv<'a>,
+    node: &'a mut UpdNode,
+) -> BoxFut<'a, Result<(), DbErr>>
+where
+    'r: 'a,
+{
+    Box::pin(row_upd(io, rt, fx, node))
+}
+
+fn clust_step_boxed<'a, 'r, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    rt: &'a mut RowTrx<'r>,
+    fx: &'a FkEnv<'a>,
+    node: &'a mut UpdNode,
+) -> BoxFut<'a, Result<(), DbErr>>
+where
+    'r: 'a,
+{
+    Box::pin(clust_step(io, rt, fx, node))
+}
+
+fn sec_index_entry_boxed<'a, 'r, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    rt: &'a mut RowTrx<'r>,
+    fx: &'a FkEnv<'a>,
+    node: &'a UpdNode,
+    index: &'a RowIndex,
+) -> BoxFut<'a, Result<(), DbErr>>
+where
+    'r: 'a,
+{
+    Box::pin(sec_index_entry(io, rt, fx, node, index))
 }
 
 /// `row_upd` (one attempt).
@@ -571,7 +621,7 @@ async fn row_upd<IO: BtrIo + ?Sized>(
         node.state,
         UpdState::UpdateClustered | UpdState::InsertClustered
     ) {
-        clust_step(io, rt, fx, node).await?;
+        clust_step_boxed(io, rt, fx, node).await?;
     }
     if node.is_delete || node.cmpl_info & UPD_NODE_NO_ORD_CHANGE == 0 {
         let table = node.table.clone();
@@ -585,7 +635,7 @@ async fn row_upd<IO: BtrIo + ?Sized>(
                     &node.update,
                 )
             {
-                sec_index_entry(io, rt, fx, node, index).await?;
+                sec_index_entry_boxed(io, rt, fx, node, index).await?;
             }
             node.index_pos += 1;
         }
@@ -637,7 +687,7 @@ pub(crate) async fn row_upd_step_low<IO: BtrIo + ?Sized>(
             lock_status(st, &mut rt.wait)?;
             node.trx_id = trx.id();
         }
-        row_upd(io, &mut rt, &fx, node).await
+        row_upd_boxed(io, &mut rt, &fx, node).await
     }
     .await;
     let r = r.and(io.commit().await);

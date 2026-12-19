@@ -572,7 +572,10 @@ fn fk_n_ancestors(node: Option<&FkNode<'_>>) -> usize {
 /// `row_ins_cascade_ancestor_updates_table` for a cascade node whose
 /// parent is `node`: an update node from `node` up updates (not deletes
 /// from) table `table_id`.
-fn fk_ancestor_updates_table(node: Option<&FkNode<'_>>, table_id: u64) -> bool {
+fn fk_ancestor_updates_table(
+    node: Option<&FkNode<'_>>,
+    table_id: u64,
+) -> bool {
     std::iter::successors(node, |n| n.parent)
         .any(|n| n.node.table.id() == table_id && !n.node.is_delete)
 }
@@ -692,10 +695,9 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
             .sys
             .table_check_if_in_cache(f.referenced_table_name.as_bytes())
             .map(|rt| FkCheckRunning::new(&rt));
-        let r = row_ins_check_foreign_constraint(
-            io, ctx, true, &f, table, entry,
-        )
-        .await;
+        let r =
+            check_foreign_constraint_boxed(io, ctx, true, &f, table, entry)
+                .await;
         drop(running);
         fk_unfreeze(ctx.trx, frozen);
         r?;
@@ -779,7 +781,7 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
                 .sys
                 .table_check_if_in_cache(f.foreign_table_name.as_bytes())
                 .map(|ft| FkCheckRunning::new(&ft));
-            let r = row_ins_check_foreign_constraint(
+            let r = check_foreign_constraint_boxed(
                 io, ctx, false, &f, table, &mut entry,
             )
             .await;
@@ -881,7 +883,7 @@ pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
             }
             let saved = entry.n_fields_cmp;
             entry.n_fields_cmp = foreign.n_fields;
-            let r = fk_scan(
+            let r = fk_scan_boxed(
                 io,
                 ctx,
                 check_ref,
@@ -926,17 +928,10 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
         loop {
             let (page, rec) = (pcur.page(), pcur.rec());
             if !page_rec_is_infimum(rec) {
-                if page_rec_is_supremum(rec) {
-                    set_rec_lock(
-                        io,
-                        &mut rt,
-                        check_index,
-                        page,
-                        rec,
-                        LockMode::S,
-                        LOCK_ORDINARY,
-                    )
-                    .await?;
+                // What the record is: the supremum, a record after the
+                // key (`cmp < 0`), a delete-marked match or a match.
+                let r = if page_rec_is_supremum(rec) {
+                    None
                 } else {
                     let r = rec_at(io, check_index, page, rec).await?;
                     let cmp = cmp_dtuple_rec(
@@ -946,17 +941,28 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                         r.origin,
                         &r.offsets,
                     );
-                    if cmp < 0 {
-                        set_rec_lock(
-                            io,
-                            &mut rt,
-                            check_index,
-                            page,
-                            rec,
-                            LockMode::S,
-                            LOCK_GAP,
-                        )
-                        .await?;
+                    Some((cmp, r))
+                };
+                let gap_mode = match &r {
+                    None => LOCK_ORDINARY,
+                    Some((c, _)) if *c < 0 => LOCK_GAP,
+                    Some((_, r)) if r.is_deleted() => LOCK_ORDINARY,
+                    // A matching record: lock only the record, so that
+                    // inserts into the gaps stay possible.
+                    Some(_) => LOCK_REC_NOT_GAP,
+                };
+                set_rec_lock(
+                    io,
+                    &mut rt,
+                    check_index,
+                    page,
+                    rec,
+                    LockMode::S,
+                    gap_mode,
+                )
+                .await?;
+                match r {
+                    Some((cmp, _)) if cmp < 0 => {
                         if check_ref {
                             tracing::warn!(
                                 constraint = %foreign.id.to_string_lossy(),
@@ -966,30 +972,7 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                         }
                         return Ok(());
                     }
-                    if r.is_deleted() {
-                        set_rec_lock(
-                            io,
-                            &mut rt,
-                            check_index,
-                            page,
-                            rec,
-                            LockMode::S,
-                            LOCK_ORDINARY,
-                        )
-                        .await?;
-                    } else {
-                        // A matching record: lock only the record, so
-                        // that inserts into the gaps stay possible.
-                        set_rec_lock(
-                            io,
-                            &mut rt,
-                            check_index,
-                            page,
-                            rec,
-                            LockMode::S,
-                            LOCK_REC_NOT_GAP,
-                        )
-                        .await?;
+                    Some((_, r)) if !r.is_deleted() => {
                         if check_ref {
                             return Ok(());
                         }
@@ -1001,7 +984,7 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                             );
                             return Err(DbErr::RowIsReferenced);
                         }
-                        let r = row_ins_foreign_check_on_constraint(
+                        let r = on_constraint_boxed(
                             io,
                             ctx,
                             foreign,
@@ -1020,6 +1003,7 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                             Err(e) => return Err(e),
                         }
                     }
+                    _ => {}
                 }
             }
             if !pcur.move_to_next(io).await? {
@@ -1039,6 +1023,73 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
         *wait = Some(w);
     }
     r
+}
+
+/// A boxed future, `'a` and `Send`.
+pub(crate) type BoxFut<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// The futures of a cascade nest: an update node checks a constraint,
+// whose action runs a cascaded update node, and so on, 15 deep. Their
+// frames would need several MiB of stack, more than a Tokio worker
+// thread has. These functions box the futures on the recursion path when
+// they are created (inside a plain function, so the future is never a
+// temporary of the caller's poll frame).
+
+#[allow(clippy::too_many_arguments)]
+fn check_foreign_constraint_boxed<'a, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    check_ref: bool,
+    foreign: &'a DictForeign,
+    table: &'a RowTable,
+    entry: &'a mut DTuple,
+) -> BoxFut<'a, Result<(), DbErr>> {
+    Box::pin(row_ins_check_foreign_constraint(
+        io, ctx, check_ref, foreign, table, entry,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fk_scan_boxed<'a, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    check_ref: bool,
+    foreign: &'a DictForeign,
+    check_table: &'a Arc<RowTable>,
+    check_index: &'a RowIndex,
+    entry: &'a DTuple,
+    wait: &'a mut Option<crate::lock::lock0lock::LockWait>,
+) -> BoxFut<'a, Result<(), DbErr>> {
+    Box::pin(fk_scan(
+        io,
+        ctx,
+        check_ref,
+        foreign,
+        check_table,
+        check_index,
+        entry,
+        wait,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_constraint_boxed<'a, 'r, IO: BtrIo + ?Sized>(
+    io: &'a mut IO,
+    ctx: &'a FkCtx<'a>,
+    foreign: &'a DictForeign,
+    pcur: &'a mut BtrPcur,
+    child: &'a Arc<RowTable>,
+    index: &'a RowIndex,
+    rt: &'a mut RowTrx<'r>,
+    rec: &'a RecCopy,
+) -> BoxFut<'a, Result<(), DbErr>>
+where
+    'r: 'a,
+{
+    Box::pin(row_ins_foreign_check_on_constraint(
+        io, ctx, foreign, pcur, child, index, rt, rec,
+    ))
 }
 
 /// `row_ins_cascade_calc_update_vec`: the update of the child row of
@@ -1151,7 +1202,8 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
     let node = fk.node;
     let t = foreign.type_;
     if node.is_delete
-        && t & (DICT_FOREIGN_ON_DELETE_CASCADE | DICT_FOREIGN_ON_DELETE_SET_NULL)
+        && t & (DICT_FOREIGN_ON_DELETE_CASCADE
+            | DICT_FOREIGN_ON_DELETE_SET_NULL)
             == 0
     {
         tracing::warn!(
@@ -1161,7 +1213,8 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         return Err(DbErr::RowIsReferenced);
     }
     if !node.is_delete
-        && t & (DICT_FOREIGN_ON_UPDATE_CASCADE | DICT_FOREIGN_ON_UPDATE_SET_NULL)
+        && t & (DICT_FOREIGN_ON_UPDATE_CASCADE
+            | DICT_FOREIGN_ON_UPDATE_SET_NULL)
             == 0
     {
         tracing::warn!(
@@ -1177,7 +1230,8 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         // No cyclic cascaded updates of a table (a delete may cycle):
         // this could loop forever, and the indexes of a parent table in
         // the chain may be half updated.
-        if !cascade_is_delete && fk_ancestor_updates_table(Some(&fk), child.id())
+        if !cascade_is_delete
+            && fk_ancestor_updates_table(Some(&fk), child.id())
         {
             tracing::warn!(
                 constraint = %foreign.id.to_string_lossy(),
@@ -1326,7 +1380,7 @@ fn row_update_cascade_client<'a, IO: BtrIo + ?Sized>(
     ctx: &'a FkCtx<'a>,
     parent: FkNode<'a>,
     mut cascade: UpdNode,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>> {
+) -> BoxFut<'a, Result<(), DbErr>> {
     Box::pin(async move {
         loop {
             let (r, wait) = crate::row::row0updn::row_upd_step_low(
