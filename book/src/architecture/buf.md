@@ -11,7 +11,7 @@ The old pool (`buf0buf.rs`, `buf0types.rs`, `buf0lru.rs`, `buf0flu.rs`,
 `buf0dblwr.rs`, `buf0rea.rs`: `BufBlock`, `Request`, `Arc<RwLock<BufBlock>>`)
 was deleted in P5, together with the legacy mini-transaction and
 `legacy_block_on`. The engine has one buffer pool, `buf::pool::BufPool`, an
-enum over the implementations (`HashPool` today; `VmPool` once merged) that
+enum over the implementations (`HashPool` and `VmPool`) that
 implements the `BufferPool` trait. Its design is in
 [Buffer pool redesign](buf-design.md) and `docs/design/buffer-pool.md`.
 
@@ -22,6 +22,17 @@ commit the mtr appends its record group to the log, notes the modification
 LSNs on the pages (dirty tracking, flush list) and releases the guards. The
 flusher enforces the WAL rule (`RedoWal`), and `Mtr::start` runs
 `log_free_check` with the pool as `Preflush`.
+
+`BufPool::new(cfg, deps)` builds the pool the configuration selects
+(`pool_impl = Hash | VmCache | Auto`). Everything above the pool reaches it
+through a `PageEnv` (`mtr::mtr0env`): `PageEnv::Pool` bundles the `BufPool`,
+the log sink and the `MtrEnv` (a `PoolStack`), and each operation of the
+transaction system, the row layer and the dictionary opens its own
+mini-transaction on it (`PageEnv::mtr()`, which runs `log_free_check` first).
+`PageEnv::Mem` is the in-memory page source tests use. `tests::test0pool`
+builds a pool-backed environment with real files and redo log for either
+implementation; the row and dictionary workloads in `row::row0pool_tests`
+run on both.
 
 The rest of this page is the original target design; the guards it
 describes are `buf::pool::{PageReadGuard, PageWriteGuard}`.

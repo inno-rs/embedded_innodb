@@ -254,8 +254,8 @@ of transactions from undo logs), read views and version building, and purge (als
 over C-written history in the oracle test). The row side plugs in through hook traits:
 `trx0roll::RowUndo` (`row_undo_ins` / `row_undo_mod`), `trx0purge::RowPurge`
 (`row_purge`), `read::row0vers::VersionBuilder` (record versions for consistent reads)
-and `trx0rec::ExtPrefix` (BLOB prefixes in undo records). Page writes are raw
-(INTERIM(P4)) until mini-transactions land.
+and `trx0rec::ExtPrefix` (BLOB prefixes in undo records). Page writes are logged
+through mini-transactions (P5) and run over the buffer pool.
 
 ### L9: Locking
 

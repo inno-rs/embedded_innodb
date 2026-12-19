@@ -1076,6 +1076,22 @@ impl<'m> MtrPage<'m> {
     }
 }
 
+impl crate::page::page0types::PageLog for MtrPage<'_> {
+    fn compound_with<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut [u8],
+        ) -> Result<(R, Option<(MlogType, MlogBody)>), DbErr>,
+    ) -> Result<R, DbErr> {
+        let (r, rec) = f(self.bytes)?;
+        self.st.modified = true;
+        if let Some((ty, body)) = rec {
+            self.record(ty, body);
+        }
+        Ok(r)
+    }
+}
+
 impl AsRef<[u8]> for MtrPage<'_> {
     fn as_ref(&self) -> &[u8] {
         self.bytes

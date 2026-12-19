@@ -1058,7 +1058,7 @@ normative and is reflected in the body text above.
 | Q11 | Is the cost of atomic-store writes for optimistically read page kinds (U6) acceptable? | **Accepted; finalized in P8** (`ReadBytes`/`WriteBytes`, bench-gated). | It is the only sound way to mix optimistic readers with writers under the Rust memory model. |
 | Q12 | `'static` guards only via `get_owned` (one `Arc` refcount per access), with borrowed `'p` guards on the hot path? | **Accepted.** | `Page<PageReadGuard>` can still own its guard, and the hot path avoids a shared refcount cache line. |
 | Q13 | Slot-based `mtr.page_mut(slot)` rather than `mtr.page_mut(&mut guard)`? | **Accepted, with `mtr.adopt(guard)`.** | A dirty page can never be unlatched without an LSN. |
-| Q14 | May unlogged raw setters stay in use until the logged-write PR? | **Accepted**: crate-private and marked `// INTERIM(P4)`, denied after P5. | Redo does not exist yet, and P1 must not block on `MtrPage`. |
+| Q14 | May unlogged raw setters stay in use until the logged-write PR? | **Accepted**: crate-private and marked `// INTERIM(P4)`, denied after P5. Removed in P5 stage 3. | Redo does not exist yet, and P1 must not block on `MtrPage`. |
 
 ---
 
@@ -1131,9 +1131,33 @@ Deviations from the text above, all compatible with the on-disk format:
 - **Re-created pages and the self-check**: `buf_page_create` resets the list pointers and
   `FIL_PAGE_TYPE` without redo (1.0.6 too; recovery does not redo it), so a page freed and
   re-created in the same mtr after logged changes is exempt from the self-check.
-- **Interim** (P5 stages 2 and 3): B-tree/index page writes go through `MtrPage::into_raw`
-  (unlogged, exempt); `trx`, `row` and `dict` are still synchronous over `Pages::Mem` behind a
-  `parking_lot` mutex and use `SyncPages` / `fut0fut::ready` (valid only for in-memory sources).
+- **trx, row and dict on the pool** (P5 stage 3): the undo, rollback-segment, trx-sys,
+  doublewrite-header, purge, rollback and dictionary-header code is async and writes through
+  `MtrPage` / `PageWrite` with the records 1.0.6 writes: `MLOG_UNDO_INIT`,
+  `MLOG_UNDO_HDR_CREATE` / `_REUSE` / `_DISCARD`, `MLOG_UNDO_INSERT`, `MLOG_UNDO_ERASE_END` (as
+  compound records through `PageLog::compound`, whose physical operation is the `log0apply`
+  function recovery runs) and `MLOG_1BYTE`..`MLOG_8BYTES` / `MLOG_WRITE_STRING` for field
+  writes. No page in these layers is exempt from the redo self-check (`raw_mut` / `into_raw`
+  are used only by redo apply and tests). `SyncPages`, `fut0fut::ready`, the `Pages` enum and
+  the raw `Page` setters are gone; `Page::as_bytes_mut` is left for page creation only.
+- **`PageEnv`** (`mtr::mtr0env`): the source of mini-transactions the transaction system
+  (`TrxSys::io`), the row layer (`RowEnv::io`), `FspDictHeader` and `BtrBtreeOps` share:
+  `PageEnv::Pool(Arc<PoolStack>)` (one `BufPool` from `BufPool::new`, the `LogSink`, the
+  `MtrEnv`) or `PageEnv::Mem` (an in-memory `MemBtr` behind a tokio mutex, for tests and
+  image building). `PageEnv::mtr()` runs `log_free_check` and starts an mtr;
+  `PageEnv::mtr_nested()` skips the check for an mtr opened while this task holds latches of
+  another one (the undo record written in the middle of a B-tree change, the undo record read
+  during version building), as 1.0.6 does. Each operation commits its own mtr; no lock is held
+  across an `.await` other than tokio mutexes (the per-transaction undo-log mutex, the
+  rollback-segment mutexes, the dict-header flush lock), in the order trx undo → rseg → page
+  latches → `TrxInner` → trx-sys state. The row layer writes undo while it holds B-tree page
+  latches: the two are separate mtrs, never one lock.
+- **Tests on the pool**: `tests::test0pool::PoolFixture` builds data files, a `Fil`, the real
+  redo log (also the pool's WAL hook through `RedoWal`), a `BufPool` through `BufPool::new`
+  (`PoolImpl::Hash` or `PoolImpl::VmCache`) and an `MtrEnv`. `row::row0pool_tests` runs a
+  transactional workload (inserts, updates with BLOBs, deletes; commits and rollbacks; purge)
+  and the dictionary header / tree operations on both pools with the self-check on, validated
+  with `btr_validate_index`, `fsp_validate` and a model.
 - **Recovery over the pool**: `store::PoolPageStore` is a `PageStore` that reads through the pool
   and writes through to the files (for a pool without dirty pages, as during recovery);
   `store::FilStore` is the uncached one. Startup ordering is unchanged.

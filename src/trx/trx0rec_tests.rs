@@ -5,6 +5,7 @@ mod tests {
 
     use crate::{
         innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
+        page::page0types::Unlogged,
         trx::{
             trx0rec::*,
             trx0undo::{
@@ -16,7 +17,7 @@ mod tests {
     /// A fresh undo page of `undo_type` whose free pointer is `free`.
     fn page(undo_type: TrxUndoType, free: usize) -> Vec<u8> {
         let mut p = vec![0u8; UNIV_PAGE_SIZE];
-        let mut v = UndoPage::new_checked(&mut p[..]).unwrap();
+        let mut v = UndoPage::new_checked(Unlogged(&mut p[..])).unwrap();
         v.init(undo_type);
         v.set_page_free(free);
         p
@@ -34,8 +35,8 @@ mod tests {
         &p[off..next]
     }
 
-    #[test]
-    fn roll_ptr_golden_bytes() {
+    #[tokio::test]
+    async fn roll_ptr_golden_bytes() {
         let r = RollPtr::new(true, 5, 0x0102_0304, 0x0506);
         let mut b = [0u8; 7];
         r.write(&mut b);
@@ -71,8 +72,8 @@ mod tests {
     /// offset) as `TRX_UNDO_PAGE_FREE` and as the next pointer, so the
     /// second record overwrote the page header, and it had no trailing
     /// start offset; NULL was written as `u32::MAX` truncated.
-    #[test]
-    fn insert_record_golden_bytes_and_absolute_free_pointer() {
+    #[tokio::test]
+    async fn insert_record_golden_bytes_and_absolute_free_pointer() {
         let mut p = page(TrxUndoType::Insert, 132);
         let key = [UndoField::new(b"abc"), UndoField::null()];
         let off =
@@ -112,8 +113,8 @@ mod tests {
     }
 
     /// Regression: a record that does not fit returned a slice panic.
-    #[test]
-    fn insert_record_on_full_page_is_reported_not_panicking() {
+    #[tokio::test]
+    async fn insert_record_on_full_page_is_reported_not_panicking() {
         let start = UNIV_PAGE_SIZE - 60;
         let mut p = page(TrxUndoType::Insert, start);
         let big = vec![7u8; 100];
@@ -148,8 +149,8 @@ mod tests {
 
     /// The space checks are the reference's: a record ending exactly at
     /// the limit fits, one byte more does not.
-    #[test]
-    fn insert_record_fits_up_to_the_safety_margin() {
+    #[tokio::test]
+    async fn insert_record_fits_up_to_the_safety_margin() {
         // Header: 2 + 1 + 1 + 1 = 5, field: 2-byte len + n, trailer 2.
         // The data check is left >= n with left = 16384 - ptr - 18.
         let n = 200usize;
@@ -199,8 +200,8 @@ mod tests {
     const SYS_TRX: [u8; 6] = [0, 0, 0, 0, 1, 2];
     const SYS_ROLL: [u8; 7] = [0x80, 0, 0, 0, 6, 1, 0x10];
 
-    #[test]
-    fn update_record_golden_bytes() {
+    #[tokio::test]
+    async fn update_record_golden_bytes() {
         let mut p = page(TrxUndoType::Update, 132);
         let rec_ = modify_rec(vec![
             UndoField::new(b"k1"),
@@ -250,8 +251,8 @@ mod tests {
         assert_eq!(u.end, end - 132 - 2);
     }
 
-    #[test]
-    fn del_mark_record_golden_bytes() {
+    #[tokio::test]
+    async fn del_mark_record_golden_bytes() {
         let mut p = page(TrxUndoType::Update, 132);
         let mut rec_ = modify_rec(vec![
             UndoField::new(b"k1"),
@@ -302,8 +303,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extern_fields_store_prefix_for_ordering_columns() {
+    #[tokio::test]
+    async fn extern_fields_store_prefix_for_ordering_columns() {
         // Field 3 is an externally stored ordering column with a 10-byte
         // local prefix + 20-byte reference.
         let mut local = vec![b'L'; 10];
@@ -372,8 +373,8 @@ mod tests {
 
     /// Updating a delete-marked record of another transaction ignores the
     /// BLOB prefixes; of the same transaction it keeps them.
-    #[test]
-    fn upd_del_rec_ignore_prefix() {
+    #[tokio::test]
+    async fn upd_del_rec_ignore_prefix() {
         let mut local = vec![b'L'; 10];
         local.extend_from_slice(&[0xAB; 20]);
         for (rec_trx, expect_prefix) in [(0x102u64, true), (0x55, false)] {
@@ -406,8 +407,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn redo_apply_of_undo_insert_matches_the_write() {
+    #[tokio::test]
+    async fn redo_apply_of_undo_insert_matches_the_write() {
         let mut p = page(TrxUndoType::Insert, 132);
         let mut q = p.clone();
         let off = trx_undo_page_report_insert(
@@ -434,8 +435,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn erase_page_end() {
+    #[tokio::test]
+    async fn erase_page_end() {
         let mut p = page(TrxUndoType::Insert, 1000);
         trx_undo_erase_page_end(&mut p).unwrap();
         assert!(p[1000..UNIV_PAGE_SIZE - 8].iter().all(|&b| b == 0xFF));
@@ -443,8 +444,8 @@ mod tests {
         assert!(p[UNIV_PAGE_SIZE - 8..].iter().all(|&b| b == 0));
     }
 
-    #[test]
-    fn corrupt_records_are_errors() {
+    #[tokio::test]
+    async fn corrupt_records_are_errors() {
         assert_eq!(trx_undo_rec_parse(&[0, 0], 1), Err(DbErr::Corruption));
         // Unknown type.
         assert_eq!(

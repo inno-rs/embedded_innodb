@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::fut::fut0fut::FilePages;
     use std::sync::Arc;
 
     use crate::{
@@ -39,21 +39,16 @@ mod tests {
 
     const NN: u32 = DATA_NOT_NULL as u32;
 
-    type Ddl<'a> = DictDdl<
-        'a,
-        MemSysTables,
-        BtrBtreeOps<MemBtr>,
-        FspDictHeader<MemBtr>,
-        MemFil,
-    >;
-    type Trx<'a> = MemDictTrx<'a, BtrBtreeOps<MemBtr>>;
+    type Ddl<'a> =
+        DictDdl<'a, MemSysTables, BtrBtreeOps, FspDictHeader, MemFil>;
+    type Trx<'a> = MemDictTrx<'a, BtrBtreeOps>;
 
     struct Env {
         sys: DictSys,
         io: Arc<tokio::sync::Mutex<MemBtr>>,
         store: MemSysTables,
-        btr: BtrBtreeOps<MemBtr>,
-        hdr: FspDictHeader<MemBtr>,
+        btr: BtrBtreeOps,
+        hdr: FspDictHeader,
         fil: MemFil,
     }
 
@@ -63,13 +58,15 @@ mod tests {
         async fn new() -> Env {
             let mut m = MemBtr::new();
             m.spaces.create_space(0, 1024);
-            ready(create_system_tablespace(&mut m, 1024)).unwrap();
+            create_system_tablespace(&mut m, 1024).await.unwrap();
             let (ok, n) =
-                ready(fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Undo))
+                fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Undo)
+                    .await
                     .unwrap();
             assert!(ok);
             assert_eq!(
-                ready(fseg_create_general(&mut m, 0, 0, 38 + 18 + 4, true))
+                fseg_create_general(&mut m, 0, 0, 38 + 18 + 4, true)
+                    .await
                     .unwrap(),
                 Some(45)
             );
@@ -108,7 +105,7 @@ mod tests {
         }
 
         async fn validate(&self, space: u32) {
-            ready(fsp_validate(&mut *self.io.lock().await, space)).unwrap();
+            fsp_validate(&mut *self.io.lock().await, space).await.unwrap();
         }
 
         /// The undeleted records of system table `name`.
@@ -456,8 +453,8 @@ mod tests {
         assert_eq!(l.indexes.len(), 1);
     }
 
-    #[test]
-    fn constraint_ids_on_rename() {
+    #[tokio::test]
+    async fn constraint_ids_on_rename() {
         let r = |id: &str, o: &str, n: &str| {
             renamed_constraint_id(id.as_bytes(), o.as_bytes(), n.as_bytes())
                 .map(|v| String::from_utf8(v).unwrap())

@@ -8,7 +8,6 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::{
-        btr::btr0io::MemBtr,
         innodb::innodb0types::DbErr,
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         row::{
@@ -37,7 +36,7 @@ mod tests {
     }
 
     async fn insert(
-        env: &RowEnv<MemBtr>,
+        env: &RowEnv,
         trx: &Arc<Trx>,
         t: &Arc<RowTable>,
         c1: u32,
@@ -51,11 +50,12 @@ mod tests {
         r
     }
 
-    async fn setup(n: u32) -> (Env, Arc<RowTable>, RowEnv<MemBtr>) {
-        let mut e = Env::new();
-        let t = Arc::new(e.t1(true));
+    async fn setup(n: u32) -> (Env, Arc<RowTable>, RowEnv) {
+        let mut e = Env::new().await;
+        let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
-        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         for i in 1..=n {
             // c3 has two rows per 10-byte prefix.
             insert(
@@ -69,13 +69,13 @@ mod tests {
             .await
             .unwrap();
         }
-        trx.commit().unwrap();
+        trx.commit().await.unwrap();
         (e, t, env)
     }
 
     /// All rows from one end in `dir`, as `(c1, c2)`.
     async fn scan(
-        env: &RowEnv<MemBtr>,
+        env: &RowEnv,
         trx: &Arc<Trx>,
         pb: &mut Prebuilt,
         up: bool,
@@ -120,7 +120,8 @@ mod tests {
     #[tokio::test]
     async fn scans_both_ways() {
         let (e, t, env) = setup(500).await;
-        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
         assert_eq!(scan(&env, &trx, &mut pb, true).await, rows(1..=500));
         let mut pb = Prebuilt::new(t.clone(), 0);
@@ -132,14 +133,15 @@ mod tests {
         let mut pb = Prebuilt::new(t.clone(), 1);
         pb.need_to_access_clustered = true;
         assert_eq!(scan(&env, &trx, &mut pb, true).await, rows(1..=500));
-        trx.commit().unwrap();
+        trx.commit().await.unwrap();
     }
 
     #[tokio::test]
     async fn exact_and_prefix_matches() {
         let (e, t, env) = setup(50).await;
         for lock in [LockMode::None, LockMode::X] {
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             let mut pb = Prebuilt::new(t.clone(), 0);
             pb.select_lock_type = lock;
             // Twice: the second time a consistent read may take the
@@ -281,14 +283,15 @@ mod tests {
                 .await,
                 Err(DbErr::RecordNotFound)
             );
-            trx.commit().unwrap();
+            trx.commit().await.unwrap();
         }
     }
 
     #[tokio::test]
     async fn consistent_read_sees_its_snapshot() {
         let (e, t, env) = setup(20).await;
-        let reader = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let reader =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.search_tuple = key1(&t, 0, Some(&10u32.to_be_bytes()));
         row_search_for_client(
@@ -303,17 +306,18 @@ mod tests {
         .unwrap();
 
         // Another transaction changes rows and commits.
-        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         insert(&env, &w, &t, 55, b"new", b"new").await.unwrap();
         for (c1, c2) in [(30u32, "k0003"), (100, "k0010")] {
             let mut node = UpdNode::new(t.clone());
             {
-                let mut io = e.io.lock();
+                let mut io = e.io.mtr().await.unwrap();
                 assert!(
                     node.position_on_ref(
-                        &mut *io,
+                        &mut io,
                         &key1(&t, 0, Some(&c1.to_be_bytes()))
                     )
+                    .await
                     .unwrap()
                 );
             }
@@ -325,18 +329,19 @@ mod tests {
         }
         let mut node = UpdNode::new(t.clone());
         {
-            let mut io = e.io.lock();
+            let mut io = e.io.mtr().await.unwrap();
             assert!(
                 node.position_on_ref(
-                    &mut *io,
+                    &mut io,
                     &key1(&t, 0, Some(&150u32.to_be_bytes()))
                 )
+                .await
                 .unwrap()
             );
         }
         node.is_delete = true;
         row_update_for_client(&env, &w, &mut node).await.unwrap();
-        w.commit().unwrap();
+        w.commit().await.unwrap();
 
         // The reader still sees its snapshot, through either index.
         pb.sql_stat_start = false;
@@ -345,10 +350,11 @@ mod tests {
         pb.sql_stat_start = false;
         pb.need_to_access_clustered = true;
         assert_eq!(scan(&env, &reader, &mut pb, true).await, rows(1..=20));
-        reader.commit().unwrap();
+        reader.commit().await.unwrap();
 
         // A new transaction sees the changes.
-        let r2 = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let r2 =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 1);
         pb.need_to_access_clustered = true;
         let got = scan(&env, &r2, &mut pb, true).await;
@@ -356,13 +362,13 @@ mod tests {
         assert!(got.contains(&(30, b"k0003-upd".to_vec())));
         assert!(got.contains(&(55, b"new".to_vec())));
         assert!(!got.iter().any(|r| r.0 == 150));
-        r2.commit().unwrap();
+        r2.commit().await.unwrap();
     }
 
     #[tokio::test]
     async fn locking_read_blocks_inserts_into_the_range() {
         let (e, t, env) = setup(10).await;
-        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.select_lock_type = LockMode::S;
         // c1 >= 40, next-key locked up to 60.
@@ -392,7 +398,7 @@ mod tests {
         }
         assert_eq!(c1_of(&pb), 60);
 
-        let b = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let b = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         // Before the range: not blocked.
         insert(&env, &b, &t, 35, b"b35", b"x").await.unwrap();
         let (env2, t2, b2) = (env.clone(), t.clone(), b.clone());
@@ -401,23 +407,24 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!h.is_finished());
-        a.commit().unwrap();
+        a.commit().await.unwrap();
         h.await.unwrap().unwrap();
-        b.commit().unwrap();
+        b.commit().await.unwrap();
     }
 
     #[tokio::test]
     async fn locking_read_waits_for_the_writer() {
         let (e, t, env) = setup(10).await;
-        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut node = UpdNode::new(t.clone());
         {
-            let mut io = e.io.lock();
+            let mut io = e.io.mtr().await.unwrap();
             assert!(
                 node.position_on_ref(
-                    &mut *io,
+                    &mut io,
                     &key1(&t, 0, Some(&50u32.to_be_bytes()))
                 )
+                .await
                 .unwrap()
             );
         }
@@ -428,7 +435,7 @@ mod tests {
         );
         row_update_for_client(&env, &w, &mut node).await.unwrap();
 
-        let r = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let r = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let (env2, t2, r2) = (env.clone(), t.clone(), r.clone());
         let h = tokio::spawn(async move {
             let mut pb = Prebuilt::new(t2.clone(), 1);
@@ -448,8 +455,8 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!h.is_finished());
-        w.commit().unwrap();
+        w.commit().await.unwrap();
         assert_eq!(h.await.unwrap(), Ok((50, b"w".to_vec())));
-        r.commit().unwrap();
+        r.commit().await.unwrap();
     }
 }

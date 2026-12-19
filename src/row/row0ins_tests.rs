@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::fut::fut0fut::FilePages;
     use std::{sync::Arc, time::Duration};
 
     use pretty_assertions::assert_eq;
@@ -14,7 +14,6 @@ mod tests {
                 BtrCur, BtrTrx, btr_cur_del_mark_set_clust_rec,
                 btr_cur_del_mark_set_sec_rec,
             },
-            btr0io::MemBtr,
             btr0pcur::BtrPcur,
             btr0types::BTR_MODIFY_LEAF,
         },
@@ -36,7 +35,7 @@ mod tests {
     };
 
     async fn insert(
-        env: &RowEnv<MemBtr>,
+        env: &RowEnv,
         trx: &Arc<Trx>,
         t: &Arc<RowTable>,
         c1: u32,
@@ -57,10 +56,11 @@ mod tests {
     #[tokio::test]
     async fn inserts_and_duplicate_keys() {
         for comp in [false, true] {
-            let mut e = Env::new();
-            let t = Arc::new(e.t1(comp));
+            let mut e = Env::new().await;
+            let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             // Descending, to split pages from the other end too.
             for i in (1..=300u32).rev() {
                 let k = format!("key{i:04}");
@@ -75,20 +75,21 @@ mod tests {
                 .await
                 .unwrap();
             }
-            trx.commit().unwrap();
+            trx.commit().await.unwrap();
             {
-                let mut io = e.io.lock();
-                validate(&mut io, &t);
-                let c = keys(&mut io, t.clust());
+                let mut io = e.io.mtr().await.unwrap();
+                validate(&mut io, &t).await;
+                let c = keys(&mut io, t.clust()).await;
                 assert_eq!(
                     c,
                     (1..=300).map(|i| (be(i), false)).collect::<Vec<_>>()
                 );
-                assert_eq!(scan(&mut io, &t.indexes[1]).len(), 300);
-                assert_eq!(scan(&mut io, &t.indexes[2]).len(), 300);
+                assert_eq!(scan(&mut io, &t.indexes[1]).await.len(), 300);
+                assert_eq!(scan(&mut io, &t.indexes[2]).await.len(), 300);
             }
 
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             // Primary key.
             assert_eq!(
                 insert(&env, &trx, &t, 7, Some(b"new"), None).await,
@@ -104,13 +105,13 @@ mod tests {
             insert(&env, &trx, &t, 1001, None, None).await.unwrap();
             insert(&env, &trx, &t, 1002, None, None).await.unwrap();
             assert_eq!(trx.state(), crate::trx::trx0types::TrxState::Active);
-            trx.commit().unwrap();
-            let mut io = e.io.lock();
-            validate(&mut io, &t);
-            let c = keys(&mut io, t.clust());
+            trx.commit().await.unwrap();
+            let mut io = e.io.mtr().await.unwrap();
+            validate(&mut io, &t).await;
+            let c = keys(&mut io, t.clust()).await;
             assert_eq!(c.len(), 302);
             assert_eq!(c[300..], [(be(1001), false), (be(1002), false)]);
-            let s = keys(&mut io, &t.indexes[1]);
+            let s = keys(&mut io, &t.indexes[1]).await;
             assert_eq!(s.len(), 302);
             assert_eq!(s[..2], [(None, false), (None, false)]);
             assert!(!s.iter().any(|(k, _)| k.as_deref() == Some(b"new")));
@@ -119,13 +120,15 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_removes_inserted_rows() {
-        let mut e = Env::new();
-        let t = Arc::new(e.t1(true));
+        let mut e = Env::new().await;
+        let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
-        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         insert(&env, &trx, &t, 1, Some(b"one"), None).await.unwrap();
-        trx.commit().unwrap();
-        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        trx.commit().await.unwrap();
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let big = vec![0x5a_u8; 40_000];
         for i in 2..200 {
             insert(
@@ -140,52 +143,56 @@ mod tests {
             .unwrap();
         }
         trx.rollback(&mut env.undoer()).await.unwrap();
-        let mut io = e.io.lock();
-        validate(&mut io, &t);
+        let mut io = e.io.mtr().await.unwrap();
+        validate(&mut io, &t).await;
         for i in &t.indexes {
-            assert_eq!(scan(&mut io, i).len(), 1, "{}", i.dict.name);
+            assert_eq!(scan(&mut io, i).await.len(), 1, "{}", i.dict.name);
         }
     }
 
     #[tokio::test]
     async fn externally_stored_column() {
         for comp in [false, true] {
-            let mut e = Env::new();
-            let t = Arc::new(e.t1(comp));
+            let mut e = Env::new().await;
+            let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             let big: Vec<u8> =
                 (0..60_000u32).map(|i| (i * 7 % 251) as u8).collect();
             insert(&env, &trx, &t, 3, Some(b"three"), Some(&big))
                 .await
                 .unwrap();
-            trx.commit().unwrap();
-            let mut io = e.io.lock();
-            validate(&mut io, &t);
-            let recs = scan(&mut io, t.clust());
+            trx.commit().await.unwrap();
+            let mut io = e.io.mtr().await.unwrap();
+            validate(&mut io, &t).await;
+            let recs = scan(&mut io, t.clust()).await;
             assert_eq!(recs.len(), 1);
             let r = &recs[0];
             assert!(r.is_ext(4));
-            let full = BtrExtern { io: &mut *io, index: &t.clust().def }
+            let full = BtrExtern { io: &mut io, index: &t.clust().def }
                 .ext_full(r.field(4).unwrap())
+                .await
                 .unwrap();
             assert_eq!(full, big);
-            let sec = scan(&mut io, &t.indexes[2]);
+            let sec = scan(&mut io, &t.indexes[2]).await;
             assert_eq!(sec[0].field(0), Some(&big[..10]));
         }
     }
 
     #[tokio::test]
     async fn generated_row_ids() {
-        let mut e = Env::new();
+        let mut e = Env::new().await;
         let mut d = DictTable::new("db/t2", SPACE, 1, 0);
         d.id = 22;
         d.add_col("a", DATA_INT as u32, 0, 4);
         let t = Arc::new(
-            e.create_table(d, &[("GEN_CLUST_INDEX", DICT_CLUSTERED, &[])]),
+            e.create_table(d, &[("GEN_CLUST_INDEX", DICT_CLUSTERED, &[])])
+                .await,
         );
         let env = e.row_env(&[&t]);
-        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         for _ in 0..3 {
             let mut node = InsNode::new(t.clone());
             node.row.fields[0] = crate::row::row0types::data_field(
@@ -194,9 +201,10 @@ mod tests {
             );
             row_insert_for_client(&env, &trx, &mut node).await.unwrap();
         }
-        trx.commit().unwrap();
-        let mut io = e.io.lock();
+        trx.commit().await.unwrap();
+        let mut io = e.io.mtr().await.unwrap();
         let ids: Vec<_> = scan(&mut io, t.clust())
+            .await
             .iter()
             .map(|r| r.field(0).unwrap().to_vec())
             .collect();
@@ -208,14 +216,16 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_check_waits_for_the_inserter() {
-        let mut e = Env::new();
-        let t = Arc::new(e.t1(true));
+        let mut e = Env::new().await;
+        let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         for commit in [true, false] {
-            let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let a =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             let k = if commit { 5 } else { 6 };
             insert(&env, &a, &t, k, None, None).await.unwrap();
-            let b = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let b =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             let (env2, t2, b2) = (env.clone(), t.clone(), b.clone());
             let h = tokio::spawn(async move {
                 insert(&env2, &b2, &t2, k, None, None).await
@@ -223,23 +233,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!h.is_finished());
             if commit {
-                a.commit().unwrap();
+                a.commit().await.unwrap();
                 assert_eq!(h.await.unwrap(), Err(DbErr::DuplicateKey));
             } else {
                 a.rollback(&mut env.undoer()).await.unwrap();
                 h.await.unwrap().unwrap();
             }
-            b.commit().unwrap();
+            b.commit().await.unwrap();
         }
-        let mut io = e.io.lock();
-        assert_eq!(keys(&mut io, t.clust()), [(be(5), false), (be(6), false)]);
+        let mut io = e.io.mtr().await.unwrap();
+        assert_eq!(
+            keys(&mut io, t.clust()).await,
+            [(be(5), false), (be(6), false)]
+        );
     }
 
     /// Delete-marks row `c1` of `t1` in the clustered and secondary
     /// indexes, as a delete does.
-    fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &RowTable, c1: u32) {
-        let mut io = e.io.lock();
-        let io = &mut *io;
+    async fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &RowTable, c1: u32) {
+        let mut io = e.io.mtr().await.unwrap();
+        let io = &mut io;
         let st = e
             .lock_sys
             .lock_table(
@@ -262,22 +275,26 @@ mod tests {
                 BTR_MODIFY_LEAF,
                 &mut pcur
             )
+            .await
             .unwrap()
         );
-        let rec = pcur_user_rec(io, clust, &pcur).unwrap().unwrap();
-        ready(btr_cur_del_mark_set_clust_rec(
+        let rec = pcur_user_rec(io, clust, &pcur).await.unwrap().unwrap();
+        btr_cur_del_mark_set_clust_rec(
             io,
             0,
             &pcur.btr_cur,
             &clust.def,
             true,
             &mut Some(&mut rt as &mut dyn BtrTrx),
-        ))
+        )
+        .await
         .unwrap();
-        io.commit_now().unwrap();
+        io.commit().await.unwrap();
         let (row, ext) = {
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
-            crate::row::row0row::row_build(t, &rec, Some(&mut x)).unwrap()
+            crate::row::row0row::row_build(t, &rec, Some(&mut x))
+                .await
+                .unwrap()
         };
         for index in t.secondaries() {
             let entry =
@@ -291,19 +308,21 @@ mod tests {
                     BTR_MODIFY_LEAF,
                     &mut pcur
                 )
+                .await
                 .unwrap()
             );
             let cur: &BtrCur = &pcur.btr_cur;
-            ready(btr_cur_del_mark_set_sec_rec(
+            btr_cur_del_mark_set_sec_rec(
                 io,
                 0,
                 cur,
                 &index.def,
                 true,
                 &mut Some(&mut rt as &mut dyn BtrTrx),
-            ))
+            )
+            .await
             .unwrap();
-            io.commit_now().unwrap();
+            io.commit().await.unwrap();
         }
         assert!(rt.wait.is_none());
     }
@@ -311,40 +330,43 @@ mod tests {
     #[tokio::test]
     async fn insert_over_delete_marked_record_and_rollback() {
         for comp in [false, true] {
-            let mut e = Env::new();
-            let t = Arc::new(e.t1(comp));
+            let mut e = Env::new().await;
+            let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             insert(&env, &trx, &t, 9, Some(b"nine"), Some(b"old"))
                 .await
                 .unwrap();
-            trx.commit().unwrap();
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-            delete_mark(&e, &trx, &t, 9);
-            trx.commit().unwrap();
+            trx.commit().await.unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            delete_mark(&e, &trx, &t, 9).await;
+            trx.commit().await.unwrap();
             {
-                let mut io = e.io.lock();
-                assert_eq!(keys(&mut io, t.clust()), [(be(9), true)]);
+                let mut io = e.io.mtr().await.unwrap();
+                assert_eq!(keys(&mut io, t.clust()).await, [(be(9), true)]);
             }
 
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
             insert(&env, &trx, &t, 9, Some(b"nine"), Some(b"new"))
                 .await
                 .unwrap();
             {
-                let mut io = e.io.lock();
-                validate(&mut io, &t);
-                let c = scan(&mut io, t.clust());
+                let mut io = e.io.mtr().await.unwrap();
+                validate(&mut io, &t).await;
+                let c = scan(&mut io, t.clust()).await;
                 assert_eq!(c.len(), 1);
                 assert!(!c[0].is_deleted());
                 assert_eq!(c[0].field(4), Some(&b"new"[..]));
                 assert_eq!(
-                    keys(&mut io, &t.indexes[1]),
+                    keys(&mut io, &t.indexes[1]).await,
                     [(Some(b"nine".to_vec()), false)]
                 );
                 // The c3 entries differ: the old one stays delete-marked.
                 assert_eq!(
-                    keys(&mut io, &t.indexes[2]),
+                    keys(&mut io, &t.indexes[2]).await,
                     [
                         (Some(b"new".to_vec()), false),
                         (Some(b"old".to_vec()), true)
@@ -352,20 +374,20 @@ mod tests {
                 );
             }
             trx.rollback(&mut env.undoer()).await.unwrap();
-            let mut io = e.io.lock();
-            validate(&mut io, &t);
-            let c = scan(&mut io, t.clust());
+            let mut io = e.io.mtr().await.unwrap();
+            validate(&mut io, &t).await;
+            let c = scan(&mut io, t.clust()).await;
             assert_eq!(c.len(), 1);
             assert!(c[0].is_deleted());
             assert_eq!(c[0].field(4), Some(&b"old"[..]));
             assert_eq!(
-                keys(&mut io, &t.indexes[1]),
+                keys(&mut io, &t.indexes[1]).await,
                 [(Some(b"nine".to_vec()), true)]
             );
             // The entry of the rolled-back version is not needed by any
             // version and is removed.
             assert_eq!(
-                keys(&mut io, &t.indexes[2]),
+                keys(&mut io, &t.indexes[2]).await,
                 [(Some(b"old".to_vec()), true)]
             );
         }

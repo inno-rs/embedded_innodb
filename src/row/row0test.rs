@@ -1,19 +1,19 @@
-//! Test fixtures of the row layer: a transaction system on an in-memory
-//! system tablespace, a B-tree tablespace ([`MemBtr`]) sharing its lock
-//! system, and tables with real index trees.
+//! Test fixtures of the row layer: a transaction system and a B-tree
+//! tablespace sharing one lock system, either in memory (the undo pages in
+//! [`MemSpaces`], the trees in a separate [`MemBtr`]) or in one buffer pool
+//! ([`PoolFixture`]: real files, redo log and `MtrEnv`), and tables with
+//! real index trees.
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0btr::{btr_create, btr_validate_index},
-        btr0io::MemBtr,
+        btr0io::{BtrIo, MemBtr},
         btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
     },
+    buf::pool::PoolImpl,
     data::data0types::{
         DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
         DField, DTuple,
@@ -22,10 +22,13 @@ use crate::{
         DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictIndex, DictTable,
     },
     fsp::{
-        fsp0fsp::fsp_header_init, fsp0io::MemSpaces,
+        fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp0io::MemSpaces,
         fsp0sys::create_system_tablespace,
     },
+    fut::fut0fut::FilePages,
     lock::lock0lock::LockSys,
+    mtr::mtr0env::PageEnv,
     row::{
         row0env::RowEnv,
         row0row::RowIdAlloc,
@@ -34,11 +37,18 @@ use crate::{
         },
         row0vers::pcur_user_rec,
     },
-    trx::trx0sys::{TrxSys, shared_io},
+    tests::test0pool::PoolFixture,
+    trx::trx0sys::TrxSys,
 };
 
 /// The tablespace of the test tables.
 pub const SPACE: u32 = 5;
+
+/// Pages of the system tablespace.
+const SYS_PAGES: u32 = 640;
+
+/// Pages of [`SPACE`].
+const SPACE_PAGES: u32 = 2048;
 
 /// An index: name, type flags and `(column, prefix length)` fields.
 pub type IndexSpec<'a> = (&'a str, u32, &'a [(&'a str, usize)]);
@@ -50,37 +60,74 @@ pub struct Env {
     /// The lock system (shared with `sys` and the trees).
     pub lock_sys: LockSys,
     /// The B-tree pages.
-    pub io: Arc<Mutex<MemBtr>>,
+    pub io: PageEnv,
     /// Row ids.
     pub row_ids: Arc<RowIdAlloc>,
+    /// The buffer pool, files and redo log of a pool-backed environment.
+    pub pool: Option<PoolFixture>,
     next_index_id: u64,
 }
 
 impl Env {
-    /// A fresh environment.
-    pub fn new() -> Self {
+    /// A fresh in-memory environment.
+    pub async fn new() -> Self {
         let mut sp = MemSpaces::new();
-        sp.create_space(0, 640);
-        ready(create_system_tablespace(&mut sp, 640)).unwrap();
+        sp.create_space(0, SYS_PAGES);
+        create_system_tablespace(&mut sp, SYS_PAGES).await.unwrap();
+        sp.commit().await.unwrap();
         let lock_sys = LockSys::new();
-        let (sys, _) = TrxSys::open(shared_io(sp), lock_sys.clone()).unwrap();
+        let (sys, _) =
+            TrxSys::open(PageEnv::from(sp), lock_sys.clone()).await.unwrap();
         let mut io = MemBtr::new();
-        io.spaces.create_space(SPACE, 2048);
-        ready(fsp_header_init(&mut io, SPACE, 2048, 0)).unwrap();
-        io.commit_now().unwrap();
+        io.spaces.create_space(SPACE, SPACE_PAGES);
+        fsp_header_init(&mut io, SPACE, SPACE_PAGES, 0).await.unwrap();
+        io.commit().await.unwrap();
         io.set_lock_sys(Some(lock_sys.clone()));
         Env {
             sys,
             lock_sys,
-            io: Arc::new(Mutex::new(io)),
+            io: PageEnv::mem(io),
             row_ids: Arc::new(RowIdAlloc::new(512, None)),
+            pool: None,
+            next_index_id: 100,
+        }
+    }
+
+    /// A fresh environment in one buffer pool of kind `imp` (undo logs
+    /// and trees share it), with the redo log and the commit-time redo
+    /// self-check.
+    pub async fn new_pool(imp: PoolImpl) -> Self {
+        let lock_sys = LockSys::new();
+        let fx = PoolFixture::new(
+            imp,
+            &[(0, SYS_PAGES), (SPACE, SPACE_PAGES)],
+            512,
+            Some(lock_sys.clone()),
+        )
+        .await;
+        let io = fx.env();
+        {
+            let mut m = io.mtr().await.unwrap();
+            create_system_tablespace(&mut m, SYS_PAGES).await.unwrap();
+            m.commit().await.unwrap();
+            fsp_header_init(&mut m, SPACE, SPACE_PAGES, 0).await.unwrap();
+            m.commit().await.unwrap();
+        }
+        let (sys, _) =
+            TrxSys::open(io.clone(), lock_sys.clone()).await.unwrap();
+        Env {
+            sys,
+            lock_sys,
+            io,
+            row_ids: Arc::new(RowIdAlloc::new(512, None)),
+            pool: Some(fx),
             next_index_id: 100,
         }
     }
 
     /// Creates `table` with indexes `(name, type, [(column, prefix)])`
     /// (the first clustered) and their trees.
-    pub fn create_table(
+    pub async fn create_table(
         &mut self,
         mut table: DictTable,
         indexes: &[IndexSpec<'_>],
@@ -99,17 +146,13 @@ impl Env {
             }
             self.next_index_id += 1;
             p.id = self.next_index_id;
-            let mut io = self.io.lock();
-            let root = ready(btr_create(
-                &mut *io,
-                *type_,
-                SPACE,
-                p.id,
-                table.is_comp(),
-            ))
-            .unwrap()
-            .unwrap();
-            io.commit_now().unwrap();
+            let mut io = self.io.mtr().await.unwrap();
+            let root =
+                btr_create(&mut io, *type_, SPACE, p.id, table.is_comp())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            io.commit().await.unwrap();
             table.add_index(p, root, false).unwrap();
         }
         RowTable::new(Arc::new(table))
@@ -117,7 +160,7 @@ impl Env {
 
     /// `t(c1 INT UNSIGNED NOT NULL PRIMARY KEY, c2 VARCHAR(20),
     /// c3 BLOB)` with `UNIQUE (c2)` and `INDEX (c3(10))`.
-    pub fn t1(&mut self, comp: bool) -> RowTable {
+    pub async fn t1(&mut self, comp: bool) -> RowTable {
         let mut t = DictTable::new(
             "db/t1",
             SPACE,
@@ -141,12 +184,13 @@ impl Env {
                 ("c3", 0, &[("c3", 10)]),
             ],
         )
+        .await
     }
 }
 
 impl Env {
     /// The row environment over these trees, with `tables` registered.
-    pub fn row_env(&self, tables: &[&Arc<RowTable>]) -> RowEnv<MemBtr> {
+    pub fn row_env(&self, tables: &[&Arc<RowTable>]) -> RowEnv {
         let env = RowEnv::new(
             self.io.clone(),
             self.sys.clone(),
@@ -157,11 +201,32 @@ impl Env {
         }
         env
     }
-}
 
-impl Default for Env {
-    fn default() -> Self {
-        Self::new()
+    /// [`keys`] in a mini-transaction of its own.
+    pub async fn keys(
+        &self,
+        index: &RowIndex,
+    ) -> Vec<(Option<Vec<u8>>, bool)> {
+        let mut io = self.io.mtr().await.unwrap();
+        keys(&mut io, index).await
+    }
+
+    /// [`scan`] in a mini-transaction of its own.
+    pub async fn scan(&self, index: &RowIndex) -> Vec<RecCopy> {
+        let mut io = self.io.mtr().await.unwrap();
+        scan(&mut io, index).await
+    }
+
+    /// [`validate`]s the trees of `t` and the B-tree and system
+    /// tablespaces (`fsp_validate`).
+    pub async fn validate(&self, t: &RowTable) {
+        let mut io = self.io.mtr().await.unwrap();
+        validate(&mut io, t).await;
+        fsp_validate(&mut io, SPACE).await.unwrap();
+        io.commit().await.unwrap();
+        let mut m = self.sys.io().mtr().await.unwrap();
+        fsp_validate(&mut m, 0).await.unwrap();
+        m.commit().await.unwrap();
     }
 }
 
@@ -191,35 +256,40 @@ pub fn key1(table: &RowTable, col: usize, data: Option<&[u8]>) -> DTuple {
 }
 
 /// All records of `index` in order.
-pub fn scan(io: &mut MemBtr, index: &RowIndex) -> Vec<RecCopy> {
+pub async fn scan<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &RowIndex,
+) -> Vec<RecCopy> {
     let mut pcur = BtrPcur::new(&index.def);
-    ready(pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF))
+    pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF)
+        .await
         .unwrap();
     let mut out = Vec::new();
-    while ready(pcur.move_to_next(io)).unwrap() {
-        if let Some(r) = pcur_user_rec(io, index, &pcur).unwrap() {
+    while pcur.move_to_next(io).await.unwrap() {
+        if let Some(r) = pcur_user_rec(io, index, &pcur).await.unwrap() {
             out.push(r);
         }
     }
-    io.commit_now().unwrap();
+    io.commit().await.unwrap();
     out
 }
 
 /// `(first field, deleted)` of the records of `index`.
-pub fn keys(
-    io: &mut MemBtr,
+pub async fn keys<IO: BtrIo + ?Sized>(
+    io: &mut IO,
     index: &RowIndex,
 ) -> Vec<(Option<Vec<u8>>, bool)> {
     scan(io, index)
+        .await
         .iter()
         .map(|r| (r.field(0).map(<[u8]>::to_vec), r.is_deleted()))
         .collect()
 }
 
 /// Validates all trees of `t`.
-pub fn validate(io: &mut MemBtr, t: &RowTable) {
+pub async fn validate<IO: BtrIo + ?Sized>(io: &mut IO, t: &RowTable) {
     for i in &t.indexes {
-        ready(btr_validate_index(io, &i.def)).unwrap();
-        io.commit_now().unwrap();
+        btr_validate_index(io, &i.def).await.unwrap();
+        io.commit().await.unwrap();
     }
 }

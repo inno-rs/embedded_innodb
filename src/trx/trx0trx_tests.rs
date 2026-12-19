@@ -17,7 +17,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_new() {
+    #[tokio::test]
+    async fn test_trx_new() {
         let trx = Trx::new(TrxId(42));
 
         // Verify the transaction has the expected ID
@@ -34,13 +35,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_get_id(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_trx_get_id(trx: Arc<Trx>) {
         // Verify the transaction ID is as expected
         assert_eq!(trx.trx_get_id(), TrxId(1));
     }
 
     #[rstest]
-    fn test_set_wait_lock(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_set_wait_lock(trx: Arc<Trx>) {
         // Initially, the transaction should not be waiting for any lock
         assert_eq!(trx.get_wait_lock(), None);
 
@@ -59,7 +62,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_get_wait_lock(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_get_wait_lock(trx: Arc<Trx>) {
         // Initially, the transaction should not be waiting for any lock
         assert_eq!(trx.get_wait_lock(), None);
 
@@ -72,7 +76,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_get_que_state(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_trx_get_que_state(trx: Arc<Trx>) {
         // Initially, the transaction should be in the running state
         assert_eq!(trx.trx_get_que_state(), TrxQueState::TrxQueRunning);
 
@@ -84,7 +89,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_set_que_state(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_trx_set_que_state(trx: Arc<Trx>) {
         // Initially, the transaction should be in the running state
         assert_eq!(trx.trx_get_que_state(), TrxQueState::TrxQueRunning);
 
@@ -102,7 +108,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_is_deadlock_mark(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_trx_is_deadlock_mark(trx: Arc<Trx>) {
         // Initially, the transaction should not be marked as deadlocked
         assert!(!trx.trx_is_deadlock_mark());
 
@@ -114,7 +121,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trx_set_deadlock_mark(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_trx_set_deadlock_mark(trx: Arc<Trx>) {
         // Initially, the transaction should not be marked as deadlocked
         assert!(!trx.trx_is_deadlock_mark());
 
@@ -132,7 +140,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_and_remove_lock(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_add_and_remove_lock(trx: Arc<Trx>) {
         let lock_id = LockId(42);
 
         // Add a lock to the transaction
@@ -147,16 +156,18 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
     #[should_panic(expected = "assertion failed")]
-    fn test_remove_non_existent_lock(trx: Arc<Trx>) {
+    async fn test_remove_non_existent_lock(trx: Arc<Trx>) {
         // Attempt to remove a lock that doesn't exist
         // This should panic with an assertion failure
         trx.remove_lock(LockId(42));
     }
 
     #[rstest]
+    #[tokio::test]
     #[should_panic(expected = "assertion failed")]
-    fn test_add_existing_lock(trx: Arc<Trx>) {
+    async fn test_add_existing_lock(trx: Arc<Trx>) {
         let lock_id = LockId(42);
 
         // Add a lock to the transaction
@@ -168,7 +179,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_end_lock_wait(trx: Arc<Trx>) {
+    #[tokio::test]
+    async fn test_end_lock_wait(trx: Arc<Trx>) {
         // Set the transaction state to lock wait
         trx.trx_set_que_state(TrxQueState::TrxQueLockWait);
 
@@ -180,8 +192,9 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
     #[should_panic(expected = "assertion failed")]
-    fn test_end_lock_wait_not_in_lock_wait_state(trx: Arc<Trx>) {
+    async fn test_end_lock_wait_not_in_lock_wait_state(trx: Arc<Trx>) {
         // The transaction is already in the running state
         // Calling end_lock_wait should panic with an assertion failure
         trx.end_lock_wait();

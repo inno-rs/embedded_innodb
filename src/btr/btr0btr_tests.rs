@@ -6,7 +6,7 @@ pub(crate) mod tests {
     use rstest::rstest;
 
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::tests::test0utils::block;
 
     use crate::{
         btr::{
@@ -53,8 +53,8 @@ pub(crate) mod tests {
     ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, n_pages);
-        ready(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
-        let root = ready(btr_create(
+        block(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
+        let root = block(btr_create(
             &mut io,
             crate::rem::rem0types::DICT_CLUSTERED,
             SPACE,
@@ -63,7 +63,7 @@ pub(crate) mod tests {
         ))
         .unwrap()
         .unwrap();
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         let mut index = kv_index_sys(comp);
         index.space = SPACE;
         index.page = root;
@@ -80,7 +80,7 @@ pub(crate) mod tests {
     ) -> Result<(), DbErr> {
         let mut entry = kv_tuple(index, key, val);
         let mut cur = BtrCur::for_index(index);
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
@@ -91,7 +91,7 @@ pub(crate) mod tests {
         ))?;
         assert!(io.index_latch(index.root_page_id()).is_none());
         let mut big_rec = None;
-        let r = ready(btr_cur_optimistic_insert(
+        let r = block(btr_cur_optimistic_insert(
             io,
             NO_LOG,
             &mut cur,
@@ -101,14 +101,14 @@ pub(crate) mod tests {
             &mut None,
             &mut big_rec,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         match r? {
             InsertResult::Inserted(_) => {
                 return store_big_rec(io, index, key, big_rec);
             }
             InsertResult::Fail => {}
         }
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
@@ -117,7 +117,7 @@ pub(crate) mod tests {
             BTR_MODIFY_TREE,
             &mut cur,
         ))?;
-        let r = ready(btr_cur_pessimistic_insert(
+        let r = block(btr_cur_pessimistic_insert(
             io,
             NO_LOG,
             &mut cur,
@@ -127,7 +127,7 @@ pub(crate) mod tests {
             &mut None,
             &mut big_rec,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         r?;
         store_big_rec(io, index, key, big_rec)
     }
@@ -147,13 +147,13 @@ pub(crate) mod tests {
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
         let offsets = {
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap();
             rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
         };
-        let r = ready(crate::btr::btr0blob::btr_store_big_rec_extern_fields(
+        let r = block(crate::btr::btr0blob::btr_store_big_rec_extern_fields(
             io, index, cur.page, cur.rec, &offsets, &big_rec,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         r
     }
 
@@ -166,7 +166,7 @@ pub(crate) mod tests {
         latch_mode: usize,
         cur: &mut BtrCur,
     ) -> bool {
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
@@ -176,7 +176,7 @@ pub(crate) mod tests {
             cur,
         ))
         .unwrap();
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         crate::page::page0page::page_rec_is_user_rec(cur.rec)
             && kv_rec_key(&p, index, cur.rec) == key
     }
@@ -190,23 +190,23 @@ pub(crate) mod tests {
     ) -> Result<bool, DbErr> {
         let mut cur = BtrCur::for_index(index);
         if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur) {
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             return Ok(false);
         }
-        let r = ready(btr_cur_optimistic_delete(io, &mut cur, index));
-        io.commit_now().unwrap();
+        let r = block(btr_cur_optimistic_delete(io, &mut cur, index));
+        block(io.commit()).unwrap();
         if r? {
             return Ok(true);
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
-        let r = ready(btr_cur_pessimistic_delete(
+        let r = block(btr_cur_pessimistic_delete(
             io,
             false,
             &mut cur,
             index,
             crate::btr::btr0blob::RbCtx::None,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         r.map(|_| true)
     }
 
@@ -229,16 +229,16 @@ pub(crate) mod tests {
         };
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
-        let r = ready(btr_cur_optimistic_update(
+        let r = block(btr_cur_optimistic_update(
             io, NO_LOG, &mut cur, index, &update, 0, &mut None,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         if r? == UpdateResult::Success {
             return Ok(());
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
         let mut big_rec = None;
-        let r = ready(btr_cur_pessimistic_update(
+        let r = block(btr_cur_pessimistic_update(
             io,
             NO_LOG,
             &mut cur,
@@ -248,14 +248,14 @@ pub(crate) mod tests {
             &mut None,
             &mut big_rec,
         ));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         r?;
         store_big_rec(io, index, key, big_rec)
     }
 
     pub(crate) fn validate(io: &mut MemBtr, index: &IndexDef) {
-        if let Err(e) = ready(btr_validate_index(io, index)) {
-            let dump = ready(btr_print_index(io, index)).unwrap_or_default();
+        if let Err(e) = block(btr_validate_index(io, index)) {
+            let dump = block(btr_print_index(io, index)).unwrap_or_default();
             panic!("btr_validate_index: {e}\n{dump}");
         }
         assert!(io.memo().is_empty());
@@ -267,7 +267,7 @@ pub(crate) mod tests {
         index: &IndexDef,
     ) -> Vec<(u32, Option<Vec<u8>>)> {
         let mut cur = BtrCur::for_index(index);
-        ready(btr_cur_open_at_index_side(
+        block(btr_cur_open_at_index_side(
             io,
             true,
             index,
@@ -278,7 +278,8 @@ pub(crate) mod tests {
         let mut out = vec![];
         let mut page = cur.page;
         loop {
-            let p = io.page_now(page.space_id, page.page_no).unwrap().to_vec();
+            let p =
+                block(io.page(page.space_id, page.page_no)).unwrap().to_vec();
             for r in page_get_user_recs(&p).unwrap() {
                 let offsets =
                     rec_get_offsets(&p, r, index, usize::MAX).unwrap();
@@ -292,19 +293,19 @@ pub(crate) mod tests {
                 break;
             }
             page = PageId { space_id: SPACE, page_no: next };
-            ready(io.latch_page(page, PageLatch::S)).unwrap();
+            block(io.latch_page(page, PageLatch::S)).unwrap();
         }
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         out
     }
 
     fn height(io: &mut MemBtr, index: &IndexDef) -> usize {
-        page_get_level(io.page_now(SPACE, index.page).unwrap()) + 1
+        page_get_level(block(io.page(SPACE, index.page)).unwrap()) + 1
     }
 
     fn leaf_pages(io: &mut MemBtr, index: &IndexDef) -> Vec<u32> {
         let mut cur = BtrCur::for_index(index);
-        ready(btr_cur_open_at_index_side(
+        block(btr_cur_open_at_index_side(
             io,
             true,
             index,
@@ -312,11 +313,11 @@ pub(crate) mod tests {
             &mut cur,
         ))
         .unwrap();
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         let mut out = vec![cur.page.page_no];
         loop {
             let next = btr_page_get_next(
-                io.page_now(SPACE, *out.last().unwrap()).unwrap(),
+                block(io.page(SPACE, *out.last().unwrap())).unwrap(),
             );
             if next == FILL_NULL {
                 return out;
@@ -334,21 +335,21 @@ pub(crate) mod tests {
         let (mut io, index) = new_tree(comp);
         validate(&mut io, &index);
         assert_eq!(height(&mut io, &index), 1);
-        let p = io.page_now(SPACE, index.page).unwrap().to_vec();
+        let p = block(io.page(SPACE, index.page)).unwrap().to_vec();
         assert_eq!(btr_page_get_prev(&p), FILL_NULL);
         assert_eq!(btr_page_get_next(&p), FILL_NULL);
         for k in 0..2000 {
             tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
         }
         validate(&mut io, &index);
-        let total = ready(btr_get_size(&mut io, &index, false)).unwrap();
-        let leaves = ready(btr_get_size(&mut io, &index, true)).unwrap();
+        let total = block(btr_get_size(&mut io, &index, false)).unwrap();
+        let leaves = block(btr_get_size(&mut io, &index, true)).unwrap();
         assert!(leaves >= leaf_pages(&mut io, &index).len(), "{leaves}");
         assert!(total > leaves);
-        ready(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
-        ready(btr_free_root(&mut io, SPACE, index.page)).unwrap();
-        io.commit_now().unwrap();
-        ready(fsp_validate(&mut io, SPACE)).unwrap();
+        block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
+        block(btr_free_root(&mut io, SPACE, index.page)).unwrap();
+        block(io.commit()).unwrap();
+        block(fsp_validate(&mut io, SPACE)).unwrap();
     }
 
     /// Regression for the old split: the tuple must be inserted after a
@@ -384,7 +385,7 @@ pub(crate) mod tests {
         // Every key is found by a point search, and absent keys are not.
         for k in [0, 3, 1500, 2997, 8997] {
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -394,13 +395,13 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
             assert_eq!(kv_rec_key(&p, &index, cur.rec), k);
             assert_eq!(cur.up_match, 1);
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
         let mut cur = BtrCur::for_index(&index);
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -410,10 +411,10 @@ pub(crate) mod tests {
             &mut cur,
         ))
         .unwrap();
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         assert_eq!(kv_rec_key(&p, &index, cur.rec), 3);
         assert_eq!(cur.low_match, 0);
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// Sequential inserts split at the insert point (FSP_UP), so the
@@ -428,7 +429,7 @@ pub(crate) mod tests {
         let leaves = leaf_pages(&mut io, &index);
         let counts: Vec<usize> = leaves
             .iter()
-            .map(|&no| page_get_n_recs(io.page_now(SPACE, no).unwrap()))
+            .map(|&no| page_get_n_recs(block(io.page(SPACE, no)).unwrap()))
             .collect();
         // The first leaf comes from the root raise, which splits in the
         // middle (the copied page has no PAGE_LAST_INSERT); after that
@@ -451,7 +452,7 @@ pub(crate) mod tests {
         let root = index.root_page_id();
         let mut cur = BtrCur::for_index(&index);
 
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -463,9 +464,9 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(io.page_latch(cur.page), Some(PageLatch::S));
         assert_eq!(io.index_latch(root), None);
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
 
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -476,9 +477,9 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(io.page_latch(cur.page), Some(PageLatch::X));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
 
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -489,7 +490,7 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(io.index_latch(root), Some(true));
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         for sib in [btr_page_get_prev(&p), btr_page_get_next(&p)] {
             if sib != FILL_NULL {
                 assert_eq!(
@@ -498,9 +499,9 @@ pub(crate) mod tests {
                 );
             }
         }
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
 
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -510,7 +511,7 @@ pub(crate) mod tests {
             &mut cur,
         ))
         .unwrap();
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         let left = btr_page_get_prev(&p);
         assert_ne!(left, FILL_NULL);
         assert_eq!(
@@ -518,12 +519,12 @@ pub(crate) mod tests {
             Some(PageId { space_id: SPACE, page_no: left })
         );
         assert_eq!(io.page_latch(cur.left_page.unwrap()), Some(PageLatch::S));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
 
         // Searching an upper level X-latches the page there.
         let mut cur = BtrCur::for_index(&index);
-        ready(io.lock_index(root, true)).unwrap();
-        ready(btr_cur_search_to_nth_level(
+        block(io.lock_index(root, true)).unwrap();
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             1,
@@ -535,11 +536,11 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(io.page_latch(cur.page), Some(PageLatch::X));
         assert_eq!(
-            page_get_level(io.page_now(SPACE, cur.page.page_no).unwrap()),
+            page_get_level(block(io.page(SPACE, cur.page.page_no)).unwrap()),
             1
         );
         assert!(io.memo().contains(&Memo::IndexX(root)));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     #[rstest]
@@ -549,7 +550,7 @@ pub(crate) mod tests {
             tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
         }
         let mut cur = BtrCur::for_index(&index);
-        ready(btr_cur_open_at_index_side(
+        block(btr_cur_open_at_index_side(
             &mut io,
             true,
             &index,
@@ -557,12 +558,12 @@ pub(crate) mod tests {
             &mut cur,
         ))
         .unwrap();
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         assert_eq!(btr_page_get_prev(&p), FILL_NULL);
         let first = page_rec_get_next(&p, cur.rec).unwrap();
         assert_eq!(kv_rec_key(&p, &index, first), 0);
-        io.commit_now().unwrap();
-        ready(btr_cur_open_at_index_side(
+        block(io.commit()).unwrap();
+        block(btr_cur_open_at_index_side(
             &mut io,
             false,
             &index,
@@ -570,10 +571,10 @@ pub(crate) mod tests {
             &mut cur,
         ))
         .unwrap();
-        let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
         assert_eq!(btr_page_get_next(&p), FILL_NULL);
         assert!(page_rec_is_supremum(cur.rec));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// Splits and root raises move record locks with their records and
@@ -615,7 +616,7 @@ pub(crate) mod tests {
             tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
             if k % 7 == 0 {
                 let mut cur = BtrCur::for_index(&index);
-                ready(btr_cur_search_to_nth_level(
+                block(btr_cur_search_to_nth_level(
                     &mut io,
                     &index,
                     0,
@@ -625,7 +626,8 @@ pub(crate) mod tests {
                     &mut cur,
                 ))
                 .unwrap();
-                let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+                let p =
+                    block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
                 let heap_no = page_rec_get_heap_no(&p, cur.rec);
                 let pref = crate::lock::lock0types::PageRef::new(
                     cur.page,
@@ -643,7 +645,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .is_granted()
                 );
-                io.commit_now().unwrap();
+                block(io.commit()).unwrap();
                 locked.push(k);
             }
         }
@@ -653,7 +655,7 @@ pub(crate) mod tests {
         // Each locked key's record is still locked where it now lives.
         for k in locked {
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -663,9 +665,9 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
             let heap_no = page_rec_get_heap_no(&p, cur.rec);
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             let locks = sys.rec_locks(cur.page);
             assert!(
                 locks.iter().any(|l| l.heap_nos.contains(&heap_no)),
@@ -676,7 +678,7 @@ pub(crate) mod tests {
         // No lock points at a record that does not exist.
         for page_no in leaf_pages(&mut io, &index) {
             let page = PageId { space_id: SPACE, page_no };
-            let p = io.page_now(SPACE, page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, page_no)).unwrap().to_vec();
             let heaps = crate::page::page0page::page_heap_nos(&p).unwrap();
             for l in sys.rec_locks(page) {
                 for h in l.heap_nos {
@@ -734,7 +736,7 @@ pub(crate) mod tests {
         }
         // t1 gap-locks the gap before 20.
         let (pref, heap20) = {
-            let p = io.page_now(SPACE, index.page).unwrap();
+            let p = block(io.page(SPACE, index.page)).unwrap();
             let r = page_get_user_recs(p).unwrap()[1];
             (
                 PageRef::new(index.root_page_id(), page_dir_get_n_heap(p)),
@@ -759,7 +761,7 @@ pub(crate) mod tests {
                 LockOnlyTrx { lock_sys: sys.clone(), trx: trx.clone() };
             let mut entry = kv_tuple(&index, k, None);
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 io,
                 &index,
                 0,
@@ -769,7 +771,7 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let r = ready(btr_cur_optimistic_insert(
+            let r = block(btr_cur_optimistic_insert(
                 io,
                 0,
                 &mut cur,
@@ -779,7 +781,7 @@ pub(crate) mod tests {
                 &mut Some(&mut thr as &mut dyn BtrTrx),
                 &mut None,
             ));
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             r
         };
         // 15 goes into the locked gap: t2 must wait, nothing is inserted.
@@ -807,17 +809,17 @@ pub(crate) mod tests {
             tree_insert(&mut io, &index, k, Some(&val(k, 50))).unwrap();
         }
         let root = index.root_page_id();
-        ready(io.latch_page(root, PageLatch::X)).unwrap();
+        block(io.latch_page(root, PageLatch::X)).unwrap();
         let before: Vec<u32> = {
-            let p = io.page_now(SPACE, root.page_no).unwrap();
+            let p = block(io.page(SPACE, root.page_no)).unwrap();
             page_get_user_recs(p)
                 .unwrap()
                 .into_iter()
                 .map(|r| kv_rec_key(p, &index, r))
                 .collect()
         };
-        assert!(ready(btr_page_reorganize(&mut io, root, &index)).unwrap());
-        let p = io.page_now(SPACE, root.page_no).unwrap().to_vec();
+        assert!(block(btr_page_reorganize(&mut io, root, &index)).unwrap());
+        let p = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
         let after: Vec<u32> = page_get_user_recs(&p)
             .unwrap()
             .into_iter()
@@ -827,7 +829,7 @@ pub(crate) mod tests {
         // After reorganizing, heap numbers follow key order.
         let first = page_rec_get_next(&p, page_get_infimum_rec(&p)).unwrap();
         assert_eq!(page_rec_get_heap_no(&p, first), 2);
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         validate(&mut io, &index);
     }
 
@@ -857,7 +859,7 @@ pub(crate) mod tests {
         let big = vec![b'x'; 9000];
         let mut entry = kv_tuple(&index, 1, Some(&big));
         let mut cur = BtrCur::for_index(&index);
-        ready(btr_cur_search_to_nth_level(
+        block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
             0,
@@ -868,13 +870,13 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(
-            ready(btr_cur_optimistic_insert(
+            block(btr_cur_optimistic_insert(
                 &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
                 &mut None,
             )),
             Err(DbErr::TooBigRecord)
         );
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// Deleting every record in ascending, descending or random order
@@ -891,7 +893,7 @@ pub(crate) mod tests {
             tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
         }
         assert!(height(&mut io, &index) >= 2);
-        let pages_full = ready(btr_get_size(&mut io, &index, false)).unwrap();
+        let pages_full = block(btr_get_size(&mut io, &index, false)).unwrap();
         let mut keys: Vec<u32> = (0..n).collect();
         match order {
             1 => keys.reverse(),
@@ -917,15 +919,15 @@ pub(crate) mod tests {
         validate(&mut io, &index);
         assert_eq!(height(&mut io, &index), 1);
         assert_eq!(
-            page_get_n_recs(io.page_now(SPACE, index.page).unwrap()),
+            page_get_n_recs(block(io.page(SPACE, index.page)).unwrap()),
             0
         );
         assert!(!tree_delete(&mut io, &index, 5).unwrap());
         // All pages but the root went back to the segments' free lists
         // (fragment pages are returned to the space).
-        let used = ready(btr_get_size(&mut io, &index, true)).unwrap();
+        let used = block(btr_get_size(&mut io, &index, true)).unwrap();
         assert!(used <= 1, "{used} leaf pages still used (of {pages_full})");
-        ready(fsp_validate(&mut io, SPACE)).unwrap();
+        block(fsp_validate(&mut io, SPACE)).unwrap();
         // The tree is usable again.
         for k in 0..500 {
             tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
@@ -944,7 +946,7 @@ pub(crate) mod tests {
         let clock = |io: &mut MemBtr, k: u32| {
             let mut cur = BtrCur::for_index(&index);
             assert!(position(io, &index, k, BTR_SEARCH_LEAF, &mut cur));
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             (cur.page, io.modify_clock(cur.page))
         };
         // Same size: in place, the modify clock does not move.
@@ -1059,7 +1061,7 @@ pub(crate) mod tests {
         for k in 0..10 {
             let mut e = entry(k);
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -1069,12 +1071,12 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            ready(btr_cur_optimistic_insert(
+            block(btr_cur_optimistic_insert(
                 &mut io, NO_LOG, &mut cur, &index, &mut e, 0, &mut None,
                 &mut None,
             ))
             .unwrap();
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
         let sys = LockSys::with_lock_wait_timeout(None);
         let t1: TrxHandle = Arc::new(T(TrxId(0x0012_3456_789a)));
@@ -1090,7 +1092,7 @@ pub(crate) mod tests {
             let mut thr =
                 LockOnlyTrx { lock_sys: sys.clone(), trx: t.clone() };
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 io,
                 &index,
                 0,
@@ -1100,7 +1102,7 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let r = ready(btr_cur_del_mark_set_clust_rec(
+            let r = block(btr_cur_del_mark_set_clust_rec(
                 io,
                 flags,
                 &cur,
@@ -1108,8 +1110,8 @@ pub(crate) mod tests {
                 true,
                 &mut Some(&mut thr as &mut dyn BtrTrx),
             ));
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
-            io.commit_now().unwrap();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
+            block(io.commit()).unwrap();
             r.map(|()| (p, cur.rec))
         };
         let (p, rec) = mark(&mut io, &t1, 4, BTR_NO_UNDO_LOG_FLAG).unwrap();
@@ -1124,7 +1126,7 @@ pub(crate) mod tests {
         // transaction makes it wait.
         {
             let mut cur = BtrCur::for_index(&index);
-            ready(btr_cur_search_to_nth_level(
+            block(btr_cur_search_to_nth_level(
                 &mut io,
                 &index,
                 0,
@@ -1134,7 +1136,7 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
             let pref = crate::lock::lock0types::PageRef::new(
                 cur.page,
                 crate::page::page0page::page_dir_get_n_heap(&p),
@@ -1155,7 +1157,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_granted()
             );
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
         assert_eq!(
             mark(&mut io, &t2, 6, BTR_NO_UNDO_LOG_FLAG).err(),
@@ -1209,7 +1211,7 @@ pub(crate) mod tests {
         for &k in &keep {
             let mut cur = BtrCur::for_index(&index);
             assert!(position(&mut io, &index, k, BTR_SEARCH_LEAF, &mut cur));
-            let p = io.page_now(SPACE, cur.page.page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
             let pref = PageRef::new(cur.page, page_dir_get_n_heap(&p));
             assert!(
                 sys.rec_lock(
@@ -1223,7 +1225,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_granted()
             );
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
         for k in (0..2000u32).filter(|k| k % 97 != 0) {
             assert!(tree_delete(&mut io, &index, k).unwrap());
@@ -1234,10 +1236,10 @@ pub(crate) mod tests {
             let mut cur = BtrCur::for_index(&index);
             assert!(position(&mut io, &index, k, BTR_SEARCH_LEAF, &mut cur));
             let heap_no = page_rec_get_heap_no(
-                io.page_now(SPACE, cur.page.page_no).unwrap(),
+                block(io.page(SPACE, cur.page.page_no)).unwrap(),
                 cur.rec,
             );
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             let locks = sys.rec_locks(cur.page);
             assert!(
                 locks.iter().any(|l| l.type_mode & LOCK_REC_NOT_GAP != 0
@@ -1251,7 +1253,7 @@ pub(crate) mod tests {
             let locks = sys.rec_locks(page);
             if live.contains(&page_no) {
                 let heaps =
-                    page_heap_nos(io.page_now(SPACE, page_no).unwrap())
+                    page_heap_nos(block(io.page(SPACE, page_no)).unwrap())
                         .unwrap();
                 for l in locks {
                     assert!(
@@ -1313,12 +1315,12 @@ pub(crate) mod tests {
                 tree_insert(&mut io, &index, k, Some(&val(k, len))).unwrap();
                 model.insert(k, Some(val(k, len)));
             }
-            if let Err(e) = ready(btr_validate_index(&mut io, &index)) {
+            if let Err(e) = block(btr_validate_index(&mut io, &index)) {
                 prop_assert!(false, "{}", e);
             }
             let got = scan(&mut io, &index);
             prop_assert_eq!(got, model.into_iter().collect::<Vec<_>>());
-            ready(fsp_validate(&mut io, SPACE)).unwrap();
+            block(fsp_validate(&mut io, SPACE)).unwrap();
         }
         /// Random inserts, deletes and updates keep the tree valid and
         /// equal to a model.
@@ -1346,16 +1348,16 @@ pub(crate) mod tests {
                     _ => unreachable!(),
                 }
                 if i % 500 == 0
-                    && let Err(e) = ready(btr_validate_index(&mut io, &index))
+                    && let Err(e) = block(btr_validate_index(&mut io, &index))
                 {
                     prop_assert!(false, "{}", e);
                 }
             }
-            if let Err(e) = ready(btr_validate_index(&mut io, &index)) {
+            if let Err(e) = block(btr_validate_index(&mut io, &index)) {
                 prop_assert!(false, "{}", e);
             }
             prop_assert_eq!(scan(&mut io, &index), model.into_iter().collect::<Vec<_>>());
-            ready(fsp_validate(&mut io, SPACE)).unwrap();
+            block(fsp_validate(&mut io, SPACE)).unwrap();
         }
     }
 }

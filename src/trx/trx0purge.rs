@@ -10,13 +10,12 @@
 //! secondary index entries ([`RowPurge`]); purge then frees the undo
 //! logs it passed.
 //!
-//! INTERIM(P4): raw, unlogged page writes through [`FspIo`] (resolved Q14).
+//! Page writes are redo-logged through the mini-transaction, as in 1.0.6.
 
 use std::{future::Future, sync::Arc};
 
-use parking_lot::Mutex;
+use tokio::sync::Mutex;
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
@@ -52,7 +51,7 @@ use crate::{
 /// into its header, and, if the segment will not be reused, frees its
 /// rollback segment slot and adds its pages to the history size. The
 /// caller increments `trx_sys->rseg_history_len`.
-pub fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
+pub async fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &mut TrxRseg,
     undo: &TrxUndo,
@@ -61,12 +60,12 @@ pub fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
     let space = rseg.space;
     if undo.state != TrxUndoState::Cached {
         let mut h =
-            RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?;
+            RsegHeader::new_checked(io.page_mut(space, rseg.page_no).await?)?;
         h.set_undo_slot(undo.id, FILL_NULL);
         let n = h.history_size();
         h.set_history_size(n + undo.size);
     }
-    ready(flst_add_first(
+    flst_add_first(
         io,
         space,
         FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY),
@@ -74,9 +73,10 @@ pub fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
             undo.hdr_page_no,
             undo.hdr_offset + TRX_UNDO_HISTORY_NODE,
         ),
-    ))?;
+    )
+    .await?;
     {
-        let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
+        let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
         let mut h = p.log_header_mut(undo.hdr_offset)?;
         h.set_trx_no(trx_no);
         if !undo.del_marks {
@@ -178,7 +178,10 @@ pub struct TrxPurge {
 
 impl std::fmt::Debug for TrxPurge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrxPurge").field("inner", &*self.inner.lock()).finish()
+        match self.inner.try_lock() {
+            Ok(i) => f.debug_struct("TrxPurge").field("inner", &*i).finish(),
+            Err(_) => f.write_str("TrxPurge { <running> }"),
+        }
     }
 }
 
@@ -223,33 +226,36 @@ impl TrxPurge {
     }
 
     /// `(purge_trx_no, purge_undo_no)`: everything before is purged.
-    pub fn position(&self) -> (u64, u64) {
-        let i = self.inner.lock();
+    pub async fn position(&self) -> (u64, u64) {
+        let i = self.inner.lock().await;
         (i.purge_trx_no, i.purge_undo_no)
     }
 
     /// Pages handled so far.
-    pub fn n_pages_handled(&self) -> u64 {
-        self.inner.lock().n_pages_handled
+    pub async fn n_pages_handled(&self) -> u64 {
+        self.inner.lock().await.n_pages_handled
     }
 
     /// The current purge view.
-    pub fn view(&self) -> Option<Arc<ReadView>> {
-        self.inner.lock().view.as_ref().map(|v| v.view().clone())
+    pub async fn view(&self) -> Option<Arc<ReadView>> {
+        self.inner.lock().await.view.as_ref().map(|v| v.view().clone())
     }
 
-    fn rseg(&self, id: usize) -> Result<Arc<Mutex<TrxRseg>>, DbErr> {
+    fn rseg(
+        &self,
+        id: usize,
+    ) -> Result<crate::trx::trx0sys::RsegMutex, DbErr> {
         self.sys.rseg(id).cloned().ok_or(DbErr::Corruption)
     }
 
     /// `trx_purge_rseg_get_next_history_log`: moves `rseg->last_*` to the
     /// next newer log in the history of the segment purge was reading.
-    fn rseg_get_next_history_log(
+    async fn rseg_get_next_history_log(
         &self,
         p: &mut PurgeInner,
     ) -> Result<(), DbErr> {
         let rseg = self.rseg(p.rseg_id)?;
-        let mut rseg = rseg.lock();
+        let mut rseg = rseg.lock().await;
         if rseg.last_page_no == FILL_NULL {
             return Err(DbErr::Corruption);
         }
@@ -257,15 +263,16 @@ impl TrxPurge {
         p.purge_undo_no = 0;
         p.next_stored = false;
         p.n_pages_handled += 1;
-        let mut io = self.sys.io().lock();
-        let prev = ready(flst_get_prev_addr(
-            &mut *io,
+        let mut io = self.sys.io().mtr().await?;
+        let prev = flst_get_prev_addr(
+            &mut io,
             rseg.space,
             FilAddr::new(
                 rseg.last_page_no,
                 rseg.last_offset + TRX_UNDO_HISTORY_NODE,
             ),
-        ))?;
+        )
+        .await?;
         if prev.page_no == FILL_NULL {
             rseg.last_page_no = FILL_NULL;
             return Ok(());
@@ -273,7 +280,7 @@ impl TrxPurge {
         let off = usize::from(prev.byte_off)
             .checked_sub(TRX_UNDO_HISTORY_NODE)
             .ok_or(DbErr::Corruption)?;
-        let p2 = undo_page(&mut *io, rseg.space, prev.page_no)?;
+        let p2 = undo_page(&mut io, rseg.space, prev.page_no).await?;
         let h = p2.log_header(off)?;
         let (trx_no, del_marks) = (h.trx_no(), h.del_marks());
         rseg.last_page_no = prev.page_no;
@@ -285,11 +292,11 @@ impl TrxPurge {
 
     /// `trx_purge_choose_next_log`: the oldest unpurged log over all
     /// rollback segments.
-    fn choose_next_log(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
+    async fn choose_next_log(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
         let mut min: Option<(u64, usize, SpaceId, PageNo, usize, bool)> = None;
         for &id in self.sys.rseg_ids() {
             let r = self.rseg(id)?;
-            let r = r.lock();
+            let r = r.lock().await;
             if r.last_page_no != FILL_NULL
                 && min.is_none_or(|m| m.0 > r.last_trx_no)
             {
@@ -308,11 +315,12 @@ impl TrxPurge {
         };
         let first = if del_marks {
             trx_undo_get_first_rec(
-                &mut *self.sys.io().lock(),
+                &mut self.sys.io().mtr().await?,
                 space,
                 page_no,
                 offset,
-            )?
+            )
+            .await?
         } else {
             None
         };
@@ -328,8 +336,12 @@ impl TrxPurge {
                 p.offset = 0;
             }
             Some(pos) => {
-                let rec =
-                    trx_undo_rec_copy(&mut *self.sys.io().lock(), space, pos)?;
+                let rec = trx_undo_rec_copy(
+                    &mut self.sys.io().mtr().await?,
+                    space,
+                    pos,
+                )
+                .await?;
                 p.purge_undo_no = trx_undo_rec_get_undo_no(&rec)?;
                 p.page_no = pos.page_no;
                 p.offset = pos.offset;
@@ -342,33 +354,35 @@ impl TrxPurge {
     /// advances to the following one that needs purging (skipping, on the
     /// same page, updates that need nothing: no ordering field changed
     /// and no external field).
-    fn get_next_rec(
+    async fn get_next_rec(
         &self,
         p: &mut PurgeInner,
     ) -> Result<Option<Vec<u8>>, DbErr> {
         if p.offset == 0 {
-            self.rseg_get_next_history_log(p)?;
-            self.choose_next_log(p)?;
+            self.rseg_get_next_history_log(p).await?;
+            self.choose_next_log(p).await?;
             return Ok(None);
         }
-        let space = self.rseg(p.rseg_id)?.lock().space;
-        let mut io = self.sys.io().lock();
+        let space = self.rseg(p.rseg_id)?.lock().await.space;
+        let mut io = self.sys.io().mtr().await?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
-        let rec = trx_undo_rec_copy(&mut *io, space, pos)?;
+        let rec = trx_undo_rec_copy(&mut io, space, pos).await?;
         let mut cur = pos;
         let next = loop {
             match trx_undo_get_next_rec(
-                &mut *io,
+                &mut io,
                 space,
                 cur,
                 p.hdr_page_no,
                 p.hdr_offset,
-            )? {
+            )
+            .await?
+            {
                 None => break None,
                 Some(n) if n.page_no != cur.page_no => break Some(n),
                 Some(n) => {
                     cur = n;
-                    let r = trx_undo_rec_copy(&mut *io, space, n)?;
+                    let r = trx_undo_rec_copy(&mut io, space, n).await?;
                     let pars = trx_undo_rec_get_pars(&r)?;
                     if pars.rec_type == TRX_UNDO_DEL_MARK_REC
                         || pars.updated_extern
@@ -383,11 +397,11 @@ impl TrxPurge {
         match next {
             None => {
                 drop(io);
-                self.rseg_get_next_history_log(p)?;
-                self.choose_next_log(p)?;
+                self.rseg_get_next_history_log(p).await?;
+                self.choose_next_log(p).await?;
             }
             Some(n) => {
-                let r = trx_undo_rec_copy(&mut *io, space, n)?;
+                let r = trx_undo_rec_copy(&mut io, space, n).await?;
                 p.purge_undo_no = trx_undo_rec_get_undo_no(&r)?;
                 if n.page_no != p.page_no {
                     p.n_pages_handled += 1;
@@ -400,18 +414,18 @@ impl TrxPurge {
     }
 
     /// `trx_purge_fetch_next_rec`.
-    fn fetch_next_rec(&self) -> Result<Fetched, DbErr> {
-        let mut g = self.inner.lock();
+    async fn fetch_next_rec(&self) -> Result<Fetched, DbErr> {
+        let mut g = self.inner.lock().await;
         let p = &mut *g;
         if p.state == PurgeState::Stop {
-            self.truncate_if_arr_empty(p)?;
+            self.truncate_if_arr_empty(p).await?;
             return Ok(Fetched::Stop);
         }
         if !p.next_stored {
-            self.choose_next_log(p)?;
+            self.choose_next_log(p).await?;
             if !p.next_stored {
                 p.state = PurgeState::Stop;
-                self.truncate_if_arr_empty(p)?;
+                self.truncate_if_arr_empty(p).await?;
                 return Ok(Fetched::Stop);
             }
         }
@@ -420,14 +434,14 @@ impl TrxPurge {
             || p.purge_trx_no >= low_limit_no
         {
             p.state = PurgeState::Stop;
-            self.truncate_if_arr_empty(p)?;
+            self.truncate_if_arr_empty(p).await?;
             return Ok(Fetched::Stop);
         }
         let roll_ptr =
             RollPtr::new(false, p.rseg_id as u8, p.page_no, p.offset as u16);
         let trx_no = p.purge_trx_no;
         p.arr.push((trx_no, p.purge_undo_no));
-        match self.get_next_rec(p)? {
+        match self.get_next_rec(p).await? {
             None => Ok(Fetched::Dummy),
             Some(rec) => {
                 let pars = trx_undo_rec_get_pars(&rec)?;
@@ -437,28 +451,28 @@ impl TrxPurge {
     }
 
     /// `trx_purge_rec_release`.
-    fn rec_release(&self, trx_no: u64, undo_no: u64) {
-        let mut p = self.inner.lock();
+    async fn rec_release(&self, trx_no: u64, undo_no: u64) {
+        let mut p = self.inner.lock().await;
         if let Some(i) = p.arr.iter().position(|&c| c == (trx_no, undo_no)) {
             p.arr.swap_remove(i);
         }
     }
 
     /// `trx_purge_truncate_if_arr_empty`.
-    fn truncate_if_arr_empty(
+    async fn truncate_if_arr_empty(
         &self,
         p: &mut PurgeInner,
     ) -> Result<bool, DbErr> {
         if !p.arr.is_empty() {
             return Ok(false);
         }
-        self.truncate_history(p)?;
+        self.truncate_history(p).await?;
         Ok(true)
     }
 
     /// `trx_purge_truncate_history`: frees the undo logs (and the records
     /// of the log being purged) that purge has passed.
-    fn truncate_history(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
+    async fn truncate_history(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
         // trx_purge_arr_get_biggest
         let (mut limit_trx_no, mut limit_undo_no) =
             p.arr.iter().copied().max().unwrap_or((0, 0));
@@ -474,12 +488,14 @@ impl TrxPurge {
         for &id in self.sys.rseg_ids() {
             let rseg = self.rseg(id)?;
             let mut removed = 0;
-            let r = self.truncate_rseg_history(
-                &mut rseg.lock(),
-                limit_trx_no,
-                limit_undo_no,
-                &mut removed,
-            );
+            let r = self
+                .truncate_rseg_history(
+                    &mut *rseg.lock().await,
+                    limit_trx_no,
+                    limit_undo_no,
+                    &mut removed,
+                )
+                .await;
             // The trx system mutex is ordered before the page source:
             // take it only after the page source is released.
             self.sub_history_len(removed)?;
@@ -492,8 +508,28 @@ impl TrxPurge {
     /// the history list the logs with a trx number `< limit_trx_no`, and
     /// the records with undo number `< limit_undo_no` of the log numbered
     /// `limit_trx_no`.
-    fn truncate_rseg_history(
+    async fn truncate_rseg_history(
         &self,
+        rseg: &mut TrxRseg,
+        limit_trx_no: u64,
+        limit_undo_no: u64,
+        removed: &mut u32,
+    ) -> Result<(), DbErr> {
+        let mut io = self.sys.io().mtr().await?;
+        let r = Self::truncate_rseg_history_in(
+            &mut io,
+            rseg,
+            limit_trx_no,
+            limit_undo_no,
+            removed,
+        )
+        .await;
+        io.commit().await?;
+        r
+    }
+
+    async fn truncate_rseg_history_in<IO: FspIo + ?Sized>(
+        io: &mut IO,
         rseg: &mut TrxRseg,
         limit_trx_no: u64,
         limit_undo_no: u64,
@@ -501,8 +537,7 @@ impl TrxPurge {
     ) -> Result<(), DbErr> {
         let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
         let space = rseg.space;
-        let mut io = self.sys.io().lock();
-        let mut node = ready(flst_get_last(&mut *io, space, base))?;
+        let mut node = flst_get_last(io, space, base).await?;
         let mut n_removed = 0u32;
         loop {
             if node.page_no == FILL_NULL {
@@ -512,30 +547,29 @@ impl TrxPurge {
                 .checked_sub(TRX_UNDO_HISTORY_NODE)
                 .ok_or(DbErr::Corruption)?;
             let (trx_no, state, next_log) = {
-                let pg = undo_page(&mut *io, space, node.page_no)?;
+                let pg = undo_page(io, space, node.page_no).await?;
                 let h = pg.log_header(off)?;
                 (h.trx_no(), pg.seg_state_raw(), h.next_log())
             };
             if trx_no == limit_trx_no {
                 trx_undo_truncate_start(
-                    &mut *io,
+                    io,
                     rseg,
                     node.page_no,
                     off,
                     limit_undo_no,
-                )?;
+                )
+                .await?;
             }
             if trx_no >= limit_trx_no {
                 *removed += n_removed;
-                ready(flst_truncate_end(
-                    &mut *io, space, base, node, n_removed,
-                ))?;
+                flst_truncate_end(io, space, base, node, n_removed).await?;
                 return Ok(());
             }
-            let prev = ready(flst_get_prev_addr(&mut *io, space, node))?;
+            let prev = flst_get_prev_addr(io, space, node).await?;
             n_removed += 1;
             if state == TrxUndoState::ToPurge.raw() && next_log == 0 {
-                self.free_segment(&mut *io, rseg, node, off, n_removed)?;
+                Self::free_segment(io, rseg, node, off, n_removed).await?;
                 *removed += n_removed;
                 n_removed = 0;
             }
@@ -556,8 +590,7 @@ impl TrxPurge {
     /// is the oldest in the history, and cuts it and the `n_removed - 1`
     /// logs after it off the history list (the caller updates
     /// `rseg_history_len`).
-    fn free_segment<IO: FspIo + ?Sized>(
-        &self,
+    async fn free_segment<IO: FspIo + ?Sized>(
         io: &mut IO,
         rseg: &mut TrxRseg,
         node: FilAddr,
@@ -568,21 +601,20 @@ impl TrxPurge {
         let hdr_page_no = node.page_no;
         // Mark the log as having no delete marks: after a crash in the
         // middle, purge must not read its (partly freed) pages again.
-        undo_page_mut(io, space, hdr_page_no)?
+        undo_page_mut(io, space, hdr_page_no)
+            .await?
             .log_header_mut(hdr_offset)?
             .set_del_marks(false);
-        while !ready(fseg_free_step_not_header(
-            io,
-            space,
-            fseg_hdr(hdr_page_no),
-        ))? {}
+        while !fseg_free_step_not_header(io, space, fseg_hdr(hdr_page_no))
+            .await?
+        {}
         let seg_size =
-            ready(flst_get_len(io, space, page_list_addr(hdr_page_no)))?;
+            flst_get_len(io, space, page_list_addr(hdr_page_no)).await?;
         let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-        ready(flst_cut_end(io, space, base, node, n_removed))?;
-        while !ready(fseg_free_step(io, space, fseg_hdr(hdr_page_no)))? {}
+        flst_cut_end(io, space, base, node, n_removed).await?;
+        while !fseg_free_step(io, space, fseg_hdr(hdr_page_no)).await? {}
         let mut h =
-            RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?;
+            RsegHeader::new_checked(io.page_mut(space, rseg.page_no).await?)?;
         let hist = h.history_size();
         h.set_history_size(
             hist.checked_sub(seg_size).ok_or(DbErr::Corruption)?,
@@ -601,7 +633,7 @@ impl TrxPurge {
         row: &mut R,
     ) -> Result<u64, DbErr> {
         let (old, view) = {
-            let mut p = self.inner.lock();
+            let mut p = self.inner.lock().await;
             // Close the old view first so the copy is of a client view.
             let old_view = p.view.take();
             drop(old_view);
@@ -614,21 +646,21 @@ impl TrxPurge {
             (p.n_pages_handled, v)
         };
         loop {
-            match self.fetch_next_rec()? {
+            match self.fetch_next_rec().await? {
                 Fetched::Stop => break,
                 Fetched::Dummy => {
-                    let mut p = self.inner.lock();
+                    let mut p = self.inner.lock().await;
                     p.arr.pop();
                 }
                 Fetched::Rec(rec) => {
                     let undo_no = rec.pars.undo_no;
                     let r = row.purge(&rec, &view).await;
-                    self.rec_release(rec.trx_no, undo_no);
+                    self.rec_release(rec.trx_no, undo_no).await;
                     r?;
                 }
             }
         }
-        Ok(self.inner.lock().n_pages_handled - old)
+        Ok(self.inner.lock().await.n_pages_handled - old)
     }
 
     /// Runs batches until one handles no page (`srv_master_thread`'s

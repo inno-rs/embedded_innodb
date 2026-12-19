@@ -4,3 +4,7 @@
 /// including helpers for creating test pages and data tuples.
 #[cfg(debug_assertions)]
 pub(crate) mod test0utils;
+
+/// A buffer-pool page environment for tests.
+#[cfg(test)]
+pub(crate) mod test0pool;

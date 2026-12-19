@@ -1,7 +1,8 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::fut::fut0fut::FilePages;
+    use crate::tests::test0utils::block;
     use crate::{
         dict::dict0boot::{DictHdrId, DictHdrRoot, DictHeader},
         fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilPageType},
@@ -24,12 +25,12 @@ mod tests {
         let mut m = MemSpaces::new();
         m.create_space(0, 1024);
         m.set_sys_autoextend(Some(SysAutoExtend::default_for(1024)));
-        ready(create_system_tablespace(&mut m, 1024)).unwrap();
+        block(create_system_tablespace(&mut m, 1024)).unwrap();
         m
     }
 
     fn page_type(m: &mut MemSpaces, no: u32) -> u16 {
-        be::u16_at(m.page_now(0, no).unwrap(), FIL_PAGE_TYPE).unwrap()
+        be::u16_at(block(m.page(0, no)).unwrap(), FIL_PAGE_TYPE).unwrap()
     }
 
     #[test]
@@ -51,13 +52,13 @@ mod tests {
         for no in 8..=12 {
             assert_eq!(page_type(&mut m, no), FilPageType::Index as u16);
         }
-        ready(fsp_validate(&mut m, 0)).unwrap();
+        block(fsp_validate(&mut m, 0)).unwrap();
     }
 
     #[test]
     fn space_header_after_creation() {
         let mut m = new_db();
-        let h = FspHeader::new_checked(m.page_now(0, 0).unwrap()).unwrap();
+        let h = FspHeader::new_checked(block(m.page(0, 0)).unwrap()).unwrap();
         assert_eq!(h.size(), 1024);
         assert_eq!(h.free_limit(), 320);
         // Pages 0..=44 of extent 0 (the doublewrite took 13..=44).
@@ -73,7 +74,8 @@ mod tests {
     #[test]
     fn trx_sys_rseg_and_doublewrite_headers() {
         let mut m = new_db();
-        let h = TrxSysHeader::new_checked(m.page_now(0, 5).unwrap()).unwrap();
+        let h =
+            TrxSysHeader::new_checked(block(m.page(0, 5)).unwrap()).unwrap();
         assert_eq!(h.trx_id_store(), 1);
         assert_eq!(h.fseg_header().page_no(), 2);
         assert_eq!(h.rseg(0), RsegSlot { space: 0, page_no: 6 });
@@ -93,7 +95,7 @@ mod tests {
         assert_eq!(h.file_format_tag(), 0);
         assert_eq!(h.file_format_id(), None);
 
-        let r = RsegHeader::new_checked(m.page_now(0, 6).unwrap()).unwrap();
+        let r = RsegHeader::new_checked(block(m.page(0, 6)).unwrap()).unwrap();
         assert_eq!(r.max_size(), 0xFFFF_FFFE);
         assert_eq!(r.history_size(), 0);
         assert!(r.history().is_empty());
@@ -106,7 +108,7 @@ mod tests {
     #[test]
     fn dict_header_and_roots() {
         let mut m = new_db();
-        let d = DictHeader::new_checked(m.page_now(0, 7).unwrap()).unwrap();
+        let d = DictHeader::new_checked(block(m.page(0, 7)).unwrap()).unwrap();
         for id in [
             DictHdrId::Row,
             DictHdrId::Table,
@@ -121,7 +123,9 @@ mod tests {
         assert_eq!(d.fseg_header().page_no(), 2);
         // PAGE_INDEX_ID of each root (PAGE_HEADER 38 + 28).
         let ids: Vec<_> = (8..=12)
-            .map(|no| be::u64_at(m.page_now(0, no).unwrap(), 38 + 28).unwrap())
+            .map(|no| {
+                be::u64_at(block(m.page(0, no)).unwrap(), 38 + 28).unwrap()
+            })
             .collect();
         assert_eq!(ids, [1, 5, 2, 3, 4]);
     }

@@ -30,10 +30,32 @@ is copied before its first write, and at commit the group is parsed and
 applied to the copy with the recovery code; the result must equal the
 frame. Pages written through `MtrPage::raw_mut` / `into_raw` are exempt.
 
-P5 status: `fut` and `fsp` (headers, descriptors, inodes, segment and file
-lists, `MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`) are logged. B-tree and
-index page writes are still raw (stage 2), and `trx`/`row`/`dict` still run
-synchronously over an in-memory page source (stage 3).
+P5 status: every page write outside redo apply and page creation is logged.
+`fut` and `fsp` (headers, descriptors, inodes, segment and file lists,
+`MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`), the B-tree and index pages
+(record inserts and deletes, list copies, reorganize, BLOB pages), and the
+transaction system log what 1.0.6 logs:
+
+| Operation | Records |
+|---|---|
+| undo page init (`trx_undo_page_init`) | `MLOG_UNDO_INIT` |
+| undo log header create / reuse / discard | `MLOG_UNDO_HDR_CREATE` / `_REUSE` / `_DISCARD` |
+| undo record (`trx_undo_page_report_*`) | `MLOG_UNDO_INSERT` |
+| record that does not fit (`trx_undo_erase_page_end`) | `MLOG_UNDO_ERASE_END` |
+| undo segment create | `MLOG_2BYTES` (`PAGE_FREE`, `LAST_LOG`), file list records, rseg slot `MLOG_4BYTES` |
+| XID write, space for XID | `MLOG_4BYTES` x3 + `MLOG_WRITE_STRING`; `MLOG_2BYTES` x3 |
+| state at finish / prepare, truncate | `MLOG_2BYTES` (+ `MLOG_1BYTE` XID flag) |
+| dictionary operation mark | `MLOG_1BYTE` + `MLOG_8BYTES` |
+| add to history (commit) | rseg `MLOG_4BYTES`, file list records, `MLOG_8BYTES` trx no, `MLOG_2BYTES` del marks |
+| rseg header create | `MLOG_4BYTES` (max size, history size, 1024 slots), list init, trx-sys slot |
+| trx-sys header, doublewrite header, file format | `MLOG_2BYTES`, `MLOG_4BYTES`, `MLOG_8BYTES` |
+| trx id flush, dictionary header ids | `MLOG_8BYTES`; roots `MLOG_4BYTES` |
+
+The undo page records are compound: `PageLog::compound` runs the same
+`log0apply` function recovery uses as the physical operation and logs the
+record, so the write and its redo cannot diverge. The transaction system, the
+row layer and the dictionary open their mini-transactions on a `PageEnv`
+(the buffer pool, or in-memory pages in tests); see [buf](buf.md).
 
 ### `log`
 

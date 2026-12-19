@@ -19,10 +19,7 @@
 use std::{future::Future, sync::Arc};
 
 use crate::{
-    btr::{
-        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root},
-        btr0io::BtrIo,
-    },
+    btr::btr0btr::{btr_create, btr_free_but_not_root, btr_free_root},
     data::data0types::{DATA_ENGLISH, DATA_INT, DATA_VARCHAR},
     dict::{
         dict0boot::{
@@ -42,6 +39,7 @@ use crate::{
         },
     },
     innodb::innodb0types::{PageNo, SpaceId},
+    mtr::mtr0env::PageEnv,
     trx::trx0types::TrxDictOp,
 };
 
@@ -115,19 +113,27 @@ pub trait BtreeOps: Send + Sync {
     ) -> impl Future<Output = DictResult<()>> + Send;
 }
 
-/// [`BtreeOps`] over the B-tree code and a [`BtrIo`].
-pub struct BtrBtreeOps<IO> {
-    io: Arc<tokio::sync::Mutex<IO>>,
+/// [`BtreeOps`] over the B-tree code: each operation runs in a
+/// mini-transaction of its own (`log_free_check` first) on a [`PageEnv`],
+/// in-memory pages or the buffer pool.
+#[derive(Clone, Debug)]
+pub struct BtrBtreeOps {
+    io: PageEnv,
 }
 
-impl<IO> BtrBtreeOps<IO> {
+impl BtrBtreeOps {
     /// Trees in the pages of `io`.
-    pub fn new(io: Arc<tokio::sync::Mutex<IO>>) -> Self {
-        BtrBtreeOps { io }
+    pub fn new(io: impl Into<PageEnv>) -> Self {
+        BtrBtreeOps { io: io.into() }
+    }
+
+    /// The page source.
+    pub fn io(&self) -> &PageEnv {
+        &self.io
     }
 }
 
-impl<IO: BtrIo + Send> BtreeOps for BtrBtreeOps<IO> {
+impl BtreeOps for BtrBtreeOps {
     async fn create_tree(
         &self,
         type_: u32,
@@ -135,17 +141,17 @@ impl<IO: BtrIo + Send> BtreeOps for BtrBtreeOps<IO> {
         index_id: u64,
         comp: bool,
     ) -> DictResult<Option<PageNo>> {
-        let mut io = self.io.lock().await;
-        let r = btr_create(&mut *io, type_, space, index_id, comp).await;
+        let mut io = self.io.mtr().await?;
+        let r = btr_create(&mut io, type_, space, index_id, comp).await;
         io.commit().await?;
         Ok(r?)
     }
 
     async fn free_tree(&self, space: SpaceId, root: PageNo) -> DictResult<()> {
-        let mut io = self.io.lock().await;
-        let mut r = btr_free_but_not_root(&mut *io, space, root).await;
+        let mut io = self.io.mtr().await?;
+        let mut r = btr_free_but_not_root(&mut io, space, root).await;
         if r.is_ok() {
-            r = btr_free_root(&mut *io, space, root).await;
+            r = btr_free_root(&mut io, space, root).await;
         }
         io.commit().await?;
         Ok(r?)

@@ -4,7 +4,6 @@
 
 use parking_lot::Mutex;
 
-use crate::fut::fut0fut::ready;
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur},
     data::data0types::{
@@ -117,7 +116,7 @@ pub fn row_build_index_entry(
 /// (with the BLOB pointer) and the external flag. With `reader`, also the
 /// prefixes of the externally stored columns that are ordering columns of
 /// some index ([`RowExt`]).
-pub fn row_build(
+pub async fn row_build(
     table: &RowTable,
     rec: &RecCopy,
     reader: Option<&mut dyn ExternRead>,
@@ -150,7 +149,7 @@ pub fn row_build(
     }
     let ext = match reader {
         Some(r) if !ext_cols.is_empty() => {
-            Some(RowExt::create(&ext_cols, &row, r)?)
+            Some(RowExt::create(&ext_cols, &row, r).await?)
         }
         _ => None,
     };
@@ -310,14 +309,14 @@ pub fn row_set_sys_col(
 /// `row_search_index_entry`: positions `pcur` with `PAGE_CUR_LE` on
 /// `entry` and tells whether a record with all the entry's fields equal
 /// was found.
-pub fn row_search_index_entry<IO: BtrIo + ?Sized>(
+pub async fn row_search_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     entry: &DTuple,
     latch_mode: usize,
     pcur: &mut BtrPcur,
 ) -> Result<bool, DbErr> {
-    ready(pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode))?;
+    pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode).await?;
     let _ = io;
     Ok(!page_rec_is_infimum(pcur.rec()) && pcur.low_match() == entry.n_fields)
 }

@@ -1,0 +1,313 @@
+//! Page environments: where the transaction, row and dictionary layers get
+//! their mini-transactions.
+//!
+//! The page-access traits ([`FilePages`], [`FspIo`], [`BtrIo`]) are not
+//! dyn-compatible, so state shared between tasks (the transaction system,
+//! the row layer) holds a [`PageEnv`]: the buffer pool with the redo log
+//! and an [`MtrEnv`] ([`PageEnv::Pool`]), or in-memory pages for tests and
+//! image building ([`PageEnv::Mem`]). [`PageEnv::mtr`] runs
+//! `log_free_check` and starts a mini-transaction ([`EnvMtr`]); every
+//! modification goes through it and is redo-logged.
+//!
+//! With the pool, mini-transactions of different tasks run concurrently
+//! and are isolated by page latches, as in 1.0.6. The in-memory variant
+//! serializes them: one [`EnvMtr`] at a time holds the pages (a Tokio
+//! mutex, so a waiting task parks). An operation that needs a second
+//! mini-transaction while it holds one (the row layer writes undo records
+//! while it holds B-tree pages) uses a second environment: the B-tree
+//! and the undo pages are never behind one lock.
+
+use std::sync::Arc;
+
+use crate::{
+    btr::btr0io::{BtrIo, MemBtr},
+    buf::pool::BufPool,
+    fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
+    fut::fut0fut::{FilePages, PageLatch},
+    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
+    lock::lock0lock::LockSys,
+    log::log0recv::MlogRecord,
+    mtr::{
+        mtr0mtr::{LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage},
+        mtr0types::MtrLogMode,
+    },
+};
+
+/// The buffer pool, the log and the mini-transaction environment of an
+/// engine.
+pub struct PoolStack {
+    /// The buffer pool.
+    pub pool: BufPool,
+    /// The redo log (or an LSN counter).
+    pub log: LogSink,
+    /// File spaces, extent reservations, index latches, lock system.
+    pub env: MtrEnv,
+}
+
+impl PoolStack {
+    /// A stack.
+    pub fn new(pool: BufPool, log: LogSink, env: MtrEnv) -> Self {
+        PoolStack { pool, log, env }
+    }
+
+    /// `log_free_check(); mtr_start()` on this stack.
+    pub async fn mtr(&self) -> Result<Mtr<'_, BufPool, LogSink>, DbErr> {
+        self.log.log_free_check(&self.pool).await?;
+        Ok(Mtr::with_env(&self.pool, &self.log, &self.env))
+    }
+}
+
+/// A source of mini-transactions shared between tasks (module docs).
+#[derive(Clone)]
+pub enum PageEnv {
+    /// In-memory pages (tests, building images).
+    Mem(Arc<tokio::sync::Mutex<MemBtr>>),
+    /// The buffer pool.
+    Pool(Arc<PoolStack>),
+}
+
+impl From<MemSpaces> for PageEnv {
+    fn from(s: MemSpaces) -> Self {
+        PageEnv::mem(MemBtr::with_spaces(s))
+    }
+}
+
+impl From<MemBtr> for PageEnv {
+    fn from(b: MemBtr) -> Self {
+        PageEnv::mem(b)
+    }
+}
+
+impl From<Arc<tokio::sync::Mutex<MemBtr>>> for PageEnv {
+    fn from(m: Arc<tokio::sync::Mutex<MemBtr>>) -> Self {
+        PageEnv::Mem(m)
+    }
+}
+
+impl From<Arc<PoolStack>> for PageEnv {
+    fn from(s: Arc<PoolStack>) -> Self {
+        PageEnv::Pool(s)
+    }
+}
+
+impl std::fmt::Debug for PageEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PageEnv::Mem(_) => f.write_str("PageEnv::Mem"),
+            PageEnv::Pool(_) => f.write_str("PageEnv::Pool"),
+        }
+    }
+}
+
+impl PageEnv {
+    /// In-memory pages.
+    pub fn mem(b: MemBtr) -> Self {
+        PageEnv::Mem(Arc::new(tokio::sync::Mutex::new(b)))
+    }
+
+    /// `log_free_check(); mtr_start()`: a mini-transaction that may modify
+    /// pages. Must not be called while this task holds another
+    /// [`EnvMtr`] of the same in-memory environment.
+    pub async fn mtr(&self) -> Result<EnvMtr<'_>, DbErr> {
+        Ok(match self {
+            PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
+            PageEnv::Pool(s) => EnvMtr::Pool(s.mtr().await?),
+        })
+    }
+
+    /// `mtr_start` without `log_free_check`: for a mini-transaction that
+    /// this task opens while it holds page latches of another one (the
+    /// undo record written in the middle of a B-tree modification,
+    /// `trx_undo_report_row_operation`; the undo record read while building
+    /// a version). 1.0.6 runs `log_free_check` only before an operation
+    /// latches anything: a preflush could wait for a page this task holds.
+    pub async fn mtr_nested(&self) -> Result<EnvMtr<'_>, DbErr> {
+        Ok(match self {
+            PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
+            PageEnv::Pool(s) => {
+                EnvMtr::Pool(Mtr::with_env(&s.pool, &s.log, &s.env))
+            }
+        })
+    }
+
+    /// The in-memory pages, if this is [`PageEnv::Mem`] (tests).
+    pub fn mem_pages(&self) -> Option<&Arc<tokio::sync::Mutex<MemBtr>>> {
+        match self {
+            PageEnv::Mem(m) => Some(m),
+            PageEnv::Pool(_) => None,
+        }
+    }
+
+    /// The pool stack, if this is [`PageEnv::Pool`].
+    pub fn pool_stack(&self) -> Option<&Arc<PoolStack>> {
+        match self {
+            PageEnv::Mem(_) => None,
+            PageEnv::Pool(s) => Some(s),
+        }
+    }
+}
+
+/// A mini-transaction of a [`PageEnv`]. Dropping it without
+/// [`FilePages::commit`] commits an in-memory one; a buffer-pool one must
+/// be committed if it modified pages (debug assertion).
+pub enum EnvMtr<'a> {
+    /// In-memory pages, held for the duration of the mini-transaction.
+    Mem(tokio::sync::MutexGuard<'a, MemBtr>),
+    /// A buffer-pool mini-transaction.
+    Pool(Mtr<'a, BufPool, LogSink>),
+}
+
+impl EnvMtr<'_> {
+    /// `mtr_commit` ([`FilePages::commit`]); the mini-transaction can be
+    /// used again afterwards.
+    pub async fn commit(&mut self) -> Result<(), DbErr> {
+        FilePages::commit(self).await
+    }
+}
+
+impl Drop for EnvMtr<'_> {
+    fn drop(&mut self) {
+        if let EnvMtr::Mem(m) = self {
+            m.commit_sync();
+        }
+    }
+}
+
+macro_rules! each {
+    ($self:expr, $m:ident => $e:expr) => {
+        match $self {
+            EnvMtr::Mem(g) => {
+                let $m = &mut **g;
+                $e
+            }
+            EnvMtr::Pool($m) => $e,
+        }
+    };
+}
+
+macro_rules! each_ref {
+    ($self:expr, $m:ident => $e:expr) => {
+        match $self {
+            EnvMtr::Mem(g) => {
+                let $m = &**g;
+                $e
+            }
+            EnvMtr::Pool($m) => $e,
+        }
+    };
+}
+
+impl FilePages for EnvMtr<'_> {
+    async fn latch_page(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), DbErr> {
+        each!(self, m => FilePages::latch_page(m, page, latch).await)
+    }
+
+    fn page_latch(&self, page: PageId) -> Option<PageLatch> {
+        each_ref!(self, m => FilePages::page_latch(m, page))
+    }
+
+    fn release_page(&mut self, page: PageId) {
+        each!(self, m => FilePages::release_page(m, page))
+    }
+
+    async fn page(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<&[u8], DbErr> {
+        each!(self, m => FilePages::page(m, space, page_no).await)
+    }
+
+    async fn page_mut(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<MtrPage<'_>, DbErr> {
+        each!(self, m => FilePages::page_mut(m, space, page_no).await)
+    }
+
+    async fn commit(&mut self) -> Result<(), DbErr> {
+        each!(self, m => FilePages::commit(m).await)
+    }
+
+    fn log_record(&mut self, rec: MlogRecord) {
+        each!(self, m => FilePages::log_record(m, rec))
+    }
+
+    fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
+        each!(self, m => FilePages::set_log_mode(m, mode))
+    }
+}
+
+impl FspIo for EnvMtr<'_> {
+    async fn page_create(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<MtrPage<'_>, DbErr> {
+        each!(self, m => FspIo::page_create(m, space, page_no).await)
+    }
+
+    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
+        each!(self, m => FspIo::space_size(m, space).await)
+    }
+
+    async fn extend_space(
+        &mut self,
+        space: SpaceId,
+        size_after_extend: u32,
+    ) -> Result<(bool, u32), DbErr> {
+        each!(self, m => FspIo::extend_space(m, space, size_after_extend).await)
+    }
+
+    fn reserve_free_extents(
+        &mut self,
+        space: SpaceId,
+        n_free_now: u32,
+        n_to_reserve: u32,
+    ) -> bool {
+        each!(self, m => FspIo::reserve_free_extents(m, space, n_free_now, n_to_reserve))
+    }
+
+    fn release_free_extents(&mut self, space: SpaceId, n_reserved: u32) {
+        each!(self, m => FspIo::release_free_extents(m, space, n_reserved))
+    }
+
+    fn sys_autoextend(&self) -> Option<SysAutoExtend> {
+        each_ref!(self, m => FspIo::sys_autoextend(m, ))
+    }
+}
+
+impl BtrIo for EnvMtr<'_> {
+    async fn lock_index(
+        &mut self,
+        root: PageId,
+        exclusive: bool,
+    ) -> Result<(), DbErr> {
+        each!(self, m => BtrIo::lock_index(m, root, exclusive).await)
+    }
+
+    fn release_index(&mut self, root: PageId) {
+        each!(self, m => BtrIo::release_index(m, root))
+    }
+
+    fn index_latch(&self, root: PageId) -> Option<bool> {
+        each_ref!(self, m => BtrIo::index_latch(m, root))
+    }
+
+    fn modify_clock(&self, page: PageId) -> u64 {
+        each_ref!(self, m => BtrIo::modify_clock(m, page))
+    }
+
+    fn modify_clock_inc(&mut self, page: PageId) {
+        each!(self, m => BtrIo::modify_clock_inc(m, page))
+    }
+
+    fn lock_sys(&self) -> Option<LockSys> {
+        each_ref!(self, m => BtrIo::lock_sys(m))
+    }
+}

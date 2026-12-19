@@ -15,7 +15,6 @@
 
 use std::sync::Arc;
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0io::BtrIo,
@@ -262,7 +261,7 @@ struct Resume {
 /// `row_sel_restore_position`: restores `pcur`; returns whether the
 /// record it is now on is still to be processed, and whether it was
 /// restored on the same user record.
-fn sel_restore_position<IO: BtrIo + ?Sized>(
+async fn sel_restore_position<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     pcur: &mut BtrPcur,
@@ -270,24 +269,24 @@ fn sel_restore_position<IO: BtrIo + ?Sized>(
 ) -> Result<(bool, bool), DbErr> {
     let rel = pcur.rel_pos();
     let success =
-        ready(pcur.restore_position(io, &index.def, BTR_SEARCH_LEAF))?;
+        pcur.restore_position(io, &index.def, BTR_SEARCH_LEAF).await?;
     match rel {
         Some(RelPos::On) => {
             if success {
                 return Ok((false, true));
             }
             if moves_up {
-                ready(pcur.move_to_next(io))?;
+                pcur.move_to_next(io).await?;
             }
         }
         Some(RelPos::After) | Some(RelPos::AfterLastInTree) => {
             if !moves_up && pcur.is_on_user_rec() {
-                ready(pcur.move_to_prev(io, &index.def))?;
+                pcur.move_to_prev(io, &index.def).await?;
             }
         }
         _ => {
             if moves_up && pcur.is_on_user_rec() {
-                ready(pcur.move_to_next(io))?;
+                pcur.move_to_next(io).await?;
             }
         }
     }
@@ -345,13 +344,13 @@ enum Outcome {
     Error(DbErr),
 }
 
-fn rec_copy<IO: BtrIo + ?Sized>(
+async fn rec_copy<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     page: PageId,
     rec: usize,
 ) -> Result<RecCopy, DbErr> {
-    let p = io.page_now(page.space_id, page.page_no)?;
+    let p = io.page(page.space_id, page.page_no).await?;
     RecCopy::from_buf(p, rec, &index.def)
 }
 
@@ -363,7 +362,7 @@ fn tuple_contains_null(t: &DTuple) -> bool {
 /// the secondary record `sec` (locked, or the version the read view
 /// sees), or `None` if there is none for this search.
 #[allow(clippy::too_many_arguments)]
-fn get_clust_rec<IO: BtrIo + ?Sized>(
+async fn get_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     pb: &mut Prebuilt,
@@ -375,13 +374,9 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
     let clust = table.clust();
     let index = &table.indexes[pb.index];
     let r = row_build_row_ref(&table, index, sec)?;
-    ready(pb.clust_pcur.open_with_no_init(
-        io,
-        &clust.def,
-        &r,
-        PAGE_CUR_LE,
-        BTR_SEARCH_LEAF,
-    ))?;
+    pb.clust_pcur
+        .open_with_no_init(io, &clust.def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF)
+        .await?;
     let crec = pb.clust_pcur.rec();
     if !page_rec_is_user_rec(crec)
         || pb.clust_pcur.low_match() < clust.n_unique()
@@ -396,7 +391,7 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
         }
         return Ok(None);
     }
-    let mut c = rec_copy(io, clust, pb.clust_pcur.page(), crec)?;
+    let mut c = rec_copy(io, clust, pb.clust_pcur.page(), crec).await?;
     if pb.select_lock_type != LockMode::None {
         set_rec_lock(
             io,
@@ -406,7 +401,8 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
             crec,
             pb.select_lock_type,
             LOCK_REC_NOT_GAP,
-        )?;
+        )
+        .await?;
     } else {
         let mut old_vers = false;
         if iso != IsolationLevel::ReadUncommitted {
@@ -414,7 +410,9 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
             if !view.changes_visible(row_get_rec_trx_id(&table, &c)?) {
                 match row_vers_build_for_consistent_read(
                     rt.sys, &table, &c, view,
-                )? {
+                )
+                .await?
+                {
                     Some(v) => {
                         c = v;
                         old_vers = true;
@@ -432,14 +430,14 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
         }
     }
     if pb.select_lock_type != LockMode::None {
-        ready(pb.clust_pcur.store_position(io, &clust.def))?;
+        pb.clust_pcur.store_position(io, &clust.def).await?;
     }
     Ok(Some(c))
 }
 
 /// `row_unlock_for_client` with the records latched: releases the
 /// record locks the search set at READ COMMITTED.
-fn unlock_for_client<IO: BtrIo + ?Sized>(
+async fn unlock_for_client<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &RowTrx<'_>,
     pb: &Prebuilt,
@@ -454,7 +452,7 @@ fn unlock_for_client<IO: BtrIo + ?Sized>(
         }
         let page = pcur.page();
         let heap_no = page_rec_get_heap_no(
-            io.page_now(page.space_id, page.page_no)?,
+            io.page(page.space_id, page.page_no).await?,
             pcur.rec(),
         );
         rt.lock_sys.rec_unlock(me, page, heap_no, pb.select_lock_type);
@@ -464,7 +462,7 @@ fn unlock_for_client<IO: BtrIo + ?Sized>(
 
 /// One attempt of `row_search_for_client`, in one mini-transaction.
 #[allow(clippy::too_many_arguments)]
-fn search_low<IO: BtrIo + ?Sized>(
+async fn search_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -473,19 +471,19 @@ fn search_low<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Outcome {
-    match search_mtr(io, rt, trx, pb, mode, match_mode, direction) {
+    match search_mtr(io, rt, trx, pb, mode, match_mode, direction).await {
         Ok(o) => o,
         Err(e) => {
             // lock_wait_or_error
             let def = &pb.table.indexes[pb.index].def;
-            let _ = ready(pb.pcur.store_position(io, def));
+            let _ = pb.pcur.store_position(io, def).await;
             Outcome::Error(e)
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_mtr<IO: BtrIo + ?Sized>(
+async fn search_mtr<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -505,7 +503,8 @@ fn search_mtr<IO: BtrIo + ?Sized>(
         Some(st) => {
             // Back after a lock wait: process the record we waited for.
             let (_, same) =
-                sel_restore_position(io, index, &mut pb.pcur, st.moves_up)?;
+                sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
+                    .await?;
             if iso == IsolationLevel::ReadCommitted && !same {
                 pb.new_rec_locks = 0;
             }
@@ -554,13 +553,15 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                     && let Some(view) = trx.read_view()
                 {
                     // row_sel_try_search_shortcut_for_prebuilt
-                    ready(pb.pcur.open_with_no_init(
-                        io,
-                        def,
-                        tuple,
-                        PAGE_CUR_GE,
-                        BTR_SEARCH_LEAF,
-                    ))?;
+                    pb.pcur
+                        .open_with_no_init(
+                            io,
+                            def,
+                            tuple,
+                            PAGE_CUR_GE,
+                            BTR_SEARCH_LEAF,
+                        )
+                        .await?;
                     let rec = pb.pcur.rec();
                     if page_rec_is_user_rec(rec) {
                         if pb.pcur.up_match() < tuple.n_fields {
@@ -568,7 +569,8 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                                 DbErr::RecordNotFound,
                             )));
                         }
-                        let r = rec_copy(io, index, pb.pcur.page(), rec)?;
+                        let r =
+                            rec_copy(io, index, pb.pcur.page(), rec).await?;
                         if view
                             .changes_visible(row_get_rec_trx_id(&table, &r)?)
                         {
@@ -584,7 +586,7 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                             return Ok(Outcome::Done(Ok(())));
                         }
                     }
-                    io.commit_now()?;
+                    io.commit().await?;
                 }
             }
             let moves_up = match direction {
@@ -612,18 +614,21 @@ fn search_mtr<IO: BtrIo + ?Sized>(
             }
             if direction != CurOp::MoveTo {
                 let (process, _) =
-                    sel_restore_position(io, index, &mut pb.pcur, moves_up)?;
+                    sel_restore_position(io, index, &mut pb.pcur, moves_up)
+                        .await?;
                 if !process {
                     step = Step::NextRec;
                 }
             } else if pb.search_tuple.n_fields > 0 {
-                ready(pb.pcur.open_with_no_init(
-                    io,
-                    def,
-                    &pb.search_tuple,
-                    mode,
-                    BTR_SEARCH_LEAF,
-                ))?;
+                pb.pcur
+                    .open_with_no_init(
+                        io,
+                        def,
+                        &pb.search_tuple,
+                        mode,
+                        BTR_SEARCH_LEAF,
+                    )
+                    .await?;
                 let rec = pb.pcur.rec();
                 if !moves_up
                     && !page_rec_is_supremum(rec)
@@ -635,25 +640,20 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                     // phantoms in descending scans.
                     let page = pb.pcur.page();
                     let next = page_rec_get_next(
-                        io.page_now(page.space_id, page.page_no)?,
+                        io.page(page.space_id, page.page_no).await?,
                         rec,
                     )?;
-                    set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP)?;
+                    set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP)
+                        .await?;
                 }
             } else if mode == PAGE_CUR_G {
-                ready(pb.pcur.open_at_index_side(
-                    io,
-                    true,
-                    def,
-                    BTR_SEARCH_LEAF,
-                ))?;
+                pb.pcur
+                    .open_at_index_side(io, true, def, BTR_SEARCH_LEAF)
+                    .await?;
             } else if mode == PAGE_CUR_L {
-                ready(pb.pcur.open_at_index_side(
-                    io,
-                    false,
-                    def,
-                    BTR_SEARCH_LEAF,
-                ))?;
+                pb.pcur
+                    .open_at_index_side(io, false, def, BTR_SEARCH_LEAF)
+                    .await?;
             } else {
                 return Ok(Outcome::Done(Err(DbErr::Error)));
             }
@@ -689,10 +689,11 @@ fn search_mtr<IO: BtrIo + ?Sized>(
         if let Step::NextRec = step {
             pb.new_rec_locks = 0;
             if extra_clust {
-                ready(pb.pcur.store_position(io, def))?;
-                io.commit_now()?;
+                pb.pcur.store_position(io, def).await?;
+                io.commit().await?;
                 extra_clust = false;
-                if sel_restore_position(io, index, &mut pb.pcur, st.moves_up)?
+                if sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
+                    .await?
                     .0
                 {
                     step = Step::RecLoop;
@@ -700,12 +701,12 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                 }
             }
             let moved = if st.moves_up {
-                ready(pb.pcur.move_to_next(io))?
+                pb.pcur.move_to_next(io).await?
             } else {
-                ready(pb.pcur.move_to_prev(io, def))?
+                pb.pcur.move_to_prev(io, def).await?
             };
             if !moved {
-                ready(pb.pcur.store_position(io, def))?;
+                pb.pcur.store_position(io, def).await?;
                 pb.result = -1;
                 break 'search Err(if st.match_mode != MatchMode::Default {
                     DbErr::RecordNotFound
@@ -726,11 +727,12 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                 && iso == IsolationLevel::ReadCommitted
                 && lock != LockMode::None
             {
-                set_rec_lock(io, rt, index, page, rec, lock, LOCK_ORDINARY)?;
+                set_rec_lock(io, rt, index, page, rec, lock, LOCK_ORDINARY)
+                    .await?;
             }
             continue;
         }
-        let mut r = rec_copy(io, index, page, rec)?;
+        let mut r = rec_copy(io, index, page, rec).await?;
         let not_found = match st.match_mode {
             MatchMode::Exact => {
                 let result =
@@ -756,9 +758,9 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                 && iso != IsolationLevel::ReadCommitted
                 && lock != LockMode::None
             {
-                set_rec_lock(io, rt, index, page, rec, lock, LOCK_GAP)?;
+                set_rec_lock(io, rt, index, page, rec, lock, LOCK_GAP).await?;
             }
-            ready(pb.pcur.store_position(io, def))?;
+            pb.pcur.store_position(io, def).await?;
             break 'search Err(DbErr::RecordNotFound);
         }
         let mut requires_clust = false;
@@ -789,7 +791,7 @@ fn search_mtr<IO: BtrIo + ?Sized>(
             if pb.row_cache.is_empty() {
                 pb.result = result;
             }
-            set_rec_lock(io, rt, index, page, rec, lock, lock_type)?;
+            set_rec_lock(io, rt, index, page, rec, lock, lock_type).await?;
         } else if iso == IsolationLevel::ReadUncommitted {
             // The latest version is read.
         } else if index.is_clust() {
@@ -797,7 +799,9 @@ fn search_mtr<IO: BtrIo + ?Sized>(
             if !view.changes_visible(row_get_rec_trx_id(&table, &r)?) {
                 match row_vers_build_for_consistent_read(
                     rt.sys, &table, &r, view,
-                )? {
+                )
+                .await?
+                {
                     Some(v) => r = v,
                     // The row did not exist in the read view.
                     None => continue,
@@ -805,9 +809,10 @@ fn search_mtr<IO: BtrIo + ?Sized>(
             }
         } else {
             let view = view.as_deref().ok_or(DbErr::Error)?;
-            let max_trx_id =
-                page_get_max_trx_id(io.page_now(page.space_id, page.page_no)?)
-                    .0;
+            let max_trx_id = page_get_max_trx_id(
+                io.page(page.space_id, page.page_no).await?,
+            )
+            .0;
             if !view.sec_rec_visible(max_trx_id) {
                 if st.direction == CurOp::MoveTo && pb.row_cache.is_empty() {
                     pb.result = cmp_dtuple_rec(
@@ -822,7 +827,7 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                 if iso == IsolationLevel::ReadCommitted
                     && lock != LockMode::None
                 {
-                    unlock_for_client(io, rt, pb)?;
+                    unlock_for_client(io, rt, pb).await?;
                 }
                 if index.is_clust() && st.unique_search {
                     pb.result = -1;
@@ -839,7 +844,8 @@ fn search_mtr<IO: BtrIo + ?Sized>(
             || (!index.is_clust() && pb.need_to_access_clustered)
         {
             extra_clust = true;
-            let Some(c) = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso)?
+            let Some(c) =
+                get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await?
             else {
                 continue;
             };
@@ -850,7 +856,7 @@ fn search_mtr<IO: BtrIo + ?Sized>(
                 if iso == IsolationLevel::ReadCommitted
                     && lock != LockMode::None
                 {
-                    unlock_for_client(io, rt, pb)?;
+                    unlock_for_client(io, rt, pb).await?;
                 }
                 continue;
             }
@@ -886,7 +892,7 @@ fn search_mtr<IO: BtrIo + ?Sized>(
         }
         // got_row
         if !st.unique_search_from_clust_index || lock != LockMode::None {
-            ready(pb.pcur.store_position(io, def))?;
+            pb.pcur.store_position(io, def).await?;
         }
         break 'search Ok(());
     };
@@ -901,26 +907,27 @@ fn search_mtr<IO: BtrIo + ?Sized>(
 /// `EndOfIndex` as the API returns them. Lock waits are waited for and
 /// the search is continued; a deadlock or lock wait timeout is handled
 /// as `ib_handle_errors` handles it (without a statement savepoint).
-pub async fn row_search_for_client<IO: BtrIo + Send + ?Sized + 'static>(
-    env: &RowEnv<IO>,
+pub async fn row_search_for_client(
+    env: &RowEnv,
     trx: &Arc<Trx>,
     pb: &mut Prebuilt,
     mode: SrchMode,
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<(), DbErr> {
-    trx.start_if_not_started()?;
+    trx.start_if_not_started().await?;
     pb.resume = None;
     let table = pb.table.clone();
     loop {
         let (out, wait): (Outcome, Option<LockWait>) = {
-            let mut io = env.io.lock();
+            let mut io = env.io.mtr().await?;
             let mut rt =
                 RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
             let out = search_low(
-                &mut *io, &mut rt, trx, pb, mode, match_mode, direction,
-            );
-            io.commit_now()?;
+                &mut io, &mut rt, trx, pb, mode, match_mode, direction,
+            )
+            .await;
+            io.commit().await?;
             (out, rt.wait.take())
         };
         match out {
@@ -929,7 +936,7 @@ pub async fn row_search_for_client<IO: BtrIo + Send + ?Sized + 'static>(
                 return r;
             }
             Outcome::Error(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::<IO>::wait_lock(wait).await {
+                if let Err(e) = RowEnv::wait_lock(wait).await {
                     pb.resume = None;
                     return Err(env.handle_error(trx, e, None).await);
                 }

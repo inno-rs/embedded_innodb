@@ -657,7 +657,10 @@ impl<B: AsRef<[u8]>> Record<B> {
     }
 }
 
-/// Raw setters. INTERIM(P4): unlogged; they become `MtrPage` writes.
+/// Writers for record buffers that are not buffer pool pages: an
+/// [`OrphanRecord`] and the prefix copies built here
+/// (`rec_convert_dtuple_to_rec` into a private buffer). Records on a page
+/// are written through `PageWrite` / `page_cur_insert_rec`, which log.
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Record<B> {
     fn before_mut(&mut self, n: usize) -> &mut u8 {
         let o = self.origin;

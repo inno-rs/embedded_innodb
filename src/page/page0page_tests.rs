@@ -7,9 +7,10 @@ mod tests {
         page::{
             page0cur::{
                 PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
-                page_cur_tuple_insert,
+                page_cur_tuple_insert_logged,
             },
             page0page::*,
+            page0types::NoLog,
         },
         rem::rem0types::IndexDef,
         tests::test0utils::{
@@ -17,6 +18,43 @@ mod tests {
             kv_rec_key, kv_tuple,
         },
     };
+
+    /// `page_move_rec_list_end`, unlogged.
+    fn page_move_rec_list_end(
+        dst: &mut [u8],
+        src: &mut [u8],
+        split_rec: usize,
+        index: &IndexDef,
+    ) -> Result<MovedRecs, crate::innodb::innodb0types::DbErr> {
+        let old_data_size = page_get_data_size(dst);
+        let old_n_recs = page_get_n_recs(dst);
+        let (_, moved) = page_copy_rec_list_end_logged(
+            dst, src, split_rec, index, &mut NoLog,
+        )?;
+        let new_data_size = page_get_data_size(dst);
+        let new_n_recs = page_get_n_recs(dst);
+        page_delete_rec_list_end(
+            src,
+            split_rec,
+            index,
+            Some((new_n_recs - old_n_recs, new_data_size - old_data_size)),
+        )?;
+        Ok(moved)
+    }
+
+    /// `page_move_rec_list_start`, unlogged.
+    fn page_move_rec_list_start(
+        dst: &mut [u8],
+        src: &mut [u8],
+        split_rec: usize,
+        index: &IndexDef,
+    ) -> Result<MovedRecs, crate::innodb::innodb0types::DbErr> {
+        let (_, moved) = page_copy_rec_list_start_logged(
+            dst, src, split_rec, index, &mut NoLog,
+        )?;
+        page_delete_rec_list_start(src, split_rec, index)?;
+        Ok(moved)
+    }
 
     fn new_page(comp: bool) -> Vec<u8> {
         let mut frame = vec![0u8; UNIV_PAGE_SIZE];
@@ -34,12 +72,13 @@ mod tests {
             let cur =
                 page_cur_search(&p, &index, &kv_key(&index, k), PAGE_CUR_LE)
                     .unwrap();
-            page_cur_tuple_insert(
+            page_cur_tuple_insert_logged(
                 &mut p,
                 cur,
                 &index,
                 &kv_tuple(&index, k, Some(b"value")),
                 0,
+                &mut NoLog,
             )
             .unwrap()
             .unwrap();
@@ -183,9 +222,10 @@ mod tests {
                 let (src, index) = filled(comp, 0..n);
                 let mut dst = new_page(comp);
                 let rec = page_get_user_recs(&src).unwrap()[split as usize];
-                let (_, moved) =
-                    page_copy_rec_list_end(&mut dst, &src, rec, &index)
-                        .unwrap();
+                let (_, moved) = page_copy_rec_list_end_logged(
+                    &mut dst, &src, rec, &index, &mut NoLog,
+                )
+                .unwrap();
                 validate(&dst, &index);
                 assert_eq!(keys(&dst, &index), (split..n).collect::<Vec<_>>());
                 assert_eq!(moved.len(), (n - split) as usize);
@@ -265,12 +305,13 @@ mod tests {
                     PAGE_CUR_LE,
                 )
                 .unwrap();
-                page_cur_tuple_insert(
+                page_cur_tuple_insert_logged(
                     &mut p,
                     cur,
                     &index,
                     &kv_tuple(&index, 1000, Some(b"value")),
                     0,
+                    &mut NoLog,
                 )
                 .unwrap()
                 .unwrap();

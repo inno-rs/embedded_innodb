@@ -8,7 +8,6 @@
 //! entries of changed ordering fields are removed the same way, and
 //! externally stored columns the update replaced are freed.
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::{
@@ -49,9 +48,9 @@ use crate::{
 };
 
 /// The [`RowPurge`] of a [`RowEnv`].
-pub struct RowPurger<IO: ?Sized> {
+pub struct RowPurger {
     /// The environment.
-    pub env: RowEnv<IO>,
+    pub env: RowEnv,
 }
 
 /// `purge_node_t`: the clustered index record of the row being purged.
@@ -65,69 +64,74 @@ struct Node<'a> {
 
 impl Node<'_> {
     /// `row_purge_reposition_pcur`.
-    fn reposition<IO: BtrIo + ?Sized>(
+    async fn reposition<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         mode: usize,
     ) -> Result<bool, DbErr> {
         let def = &self.table.clust().def;
         if self.found_clust {
-            return ready(self.pcur.restore_position(io, def, mode));
+            return self.pcur.restore_position(io, def, mode).await;
         }
         let found =
-            row_search_index_entry(io, def, &self.r, mode, &mut self.pcur)?;
+            row_search_index_entry(io, def, &self.r, mode, &mut self.pcur)
+                .await?;
         self.found_clust = found;
         if found {
-            ready(self.pcur.store_position(io, def))?;
+            self.pcur.store_position(io, def).await?;
         }
         Ok(found)
     }
 
     /// `row_purge_remove_clust_if_poss_low`.
-    fn remove_clust_low<IO: BtrIo + ?Sized>(
+    async fn remove_clust_low<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         mode: usize,
     ) -> Result<bool, DbErr> {
         let clust = self.table.clust();
-        let r = (|| -> Result<bool, DbErr> {
-            if !self.reposition(io, mode)? {
+        let r = async {
+            if !self.reposition(io, mode).await? {
                 return Ok(true);
             }
-            let rec = pcur_user_rec(io, clust, &self.pcur)?
+            let rec = pcur_user_rec(io, clust, &self.pcur)
+                .await?
                 .ok_or(DbErr::Corruption)?;
             // Modified again after the delete marking: not ours to purge.
             if row_get_rec_roll_ptr(self.table, &rec)? != self.roll_ptr {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                ready(btr_cur_optimistic_delete(
+                btr_cur_optimistic_delete(
                     io,
                     &mut self.pcur.btr_cur,
                     &clust.def,
-                ))
+                )
+                .await
             } else {
-                ready(btr_cur_pessimistic_delete(
+                btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut self.pcur.btr_cur,
                     &clust.def,
                     RbCtx::None,
-                ))?;
+                )
+                .await?;
                 Ok(true)
             }
-        })();
-        ready(self.pcur.commit_specify_mtr(io))?;
+        }
+        .await;
+        self.pcur.commit_specify_mtr(io).await?;
         r
     }
 
     /// `row_purge_remove_clust_if_poss`.
-    fn remove_clust<IO: BtrIo + ?Sized>(
+    async fn remove_clust<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
-        if self.remove_clust_low(io, BTR_MODIFY_LEAF)?
-            || self.remove_clust_low(io, BTR_MODIFY_TREE)?
+        if self.remove_clust_low(io, BTR_MODIFY_LEAF).await?
+            || self.remove_clust_low(io, BTR_MODIFY_TREE).await?
         {
             Ok(())
         } else {
@@ -136,7 +140,7 @@ impl Node<'_> {
     }
 
     /// `row_purge_remove_sec_if_poss_low`.
-    fn remove_sec_low<IO: BtrIo + ?Sized>(
+    async fn remove_sec_low<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         sys: &TrxSys,
@@ -145,19 +149,24 @@ impl Node<'_> {
         mode: usize,
     ) -> Result<bool, DbErr> {
         let mut pcur = BtrPcur::new(&index.def);
-        let r = (|| -> Result<bool, DbErr> {
-            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)?
+        let r = async {
+            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)
+                .await?
             {
                 // Rollback or an earlier purge removed it already.
                 return Ok(true);
             }
             // Does the clustered record, or a version of it that cannot
             // be purged yet, still need the entry?
-            let old_has = if self.reposition(io, BTR_SEARCH_LEAF)? {
-                match pcur_user_rec(io, self.table.clust(), &self.pcur)? {
-                    Some(c) => row_vers_old_has_index_entry(
-                        &mut *io, true, sys, self.table, &c, index, entry,
-                    )?,
+            let old_has = if self.reposition(io, BTR_SEARCH_LEAF).await? {
+                match pcur_user_rec(io, self.table.clust(), &self.pcur).await?
+                {
+                    Some(c) => {
+                        row_vers_old_has_index_entry(
+                            &mut *io, true, sys, self.table, &c, index, entry,
+                        )
+                        .await?
+                    }
                     None => false,
                 }
             } else {
@@ -167,36 +176,37 @@ impl Node<'_> {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                ready(btr_cur_optimistic_delete(
-                    io,
-                    &mut pcur.btr_cur,
-                    &index.def,
-                ))
+                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+                    .await
             } else {
-                ready(btr_cur_pessimistic_delete(
+                btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut pcur.btr_cur,
                     &index.def,
                     RbCtx::None,
-                ))?;
+                )
+                .await?;
                 Ok(true)
             }
-        })();
-        io.commit_now()?;
+        }
+        .await;
+        io.commit().await?;
         r
     }
 
     /// `row_purge_remove_sec_if_poss`.
-    fn remove_sec<IO: BtrIo + ?Sized>(
+    async fn remove_sec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         sys: &TrxSys,
         index: &RowIndex,
         entry: &DTuple,
     ) -> Result<(), DbErr> {
-        if self.remove_sec_low(io, sys, index, entry, BTR_MODIFY_LEAF)?
-            || self.remove_sec_low(io, sys, index, entry, BTR_MODIFY_TREE)?
+        if self.remove_sec_low(io, sys, index, entry, BTR_MODIFY_LEAF).await?
+            || self
+                .remove_sec_low(io, sys, index, entry, BTR_MODIFY_TREE)
+                .await?
         {
             Ok(())
         } else {
@@ -234,7 +244,7 @@ fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> DTuple {
 /// INTERIM(trx-undo-write): the reference in the undo page is not
 /// updated as the pages are freed (the undo log pages belong to the
 /// transaction system's file IO); purge handles each record once.
-fn free_extern_from_undo<IO: BtrIo + ?Sized>(
+async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
     io: &mut IO,
     table: &RowTable,
     field_ref: &[u8],
@@ -251,29 +261,30 @@ fn free_extern_from_undo<IO: BtrIo + ?Sized>(
     let space_id = be32(field_ref, BTR_EXTERN_SPACE_ID);
     let mut page_no = be32(field_ref, BTR_EXTERN_PAGE_NO);
     let root = def.root_page_id();
-    let r = (|| -> Result<(), DbErr> {
-        ready(io.lock_index(root, true))?;
-        ready(io.latch_page(root, PageLatch::X))?;
+    let r = async {
+        io.lock_index(root, true).await?;
+        io.latch_page(root, PageLatch::X).await?;
         while page_no != FILL_NULL {
             let ext = PageId { space_id, page_no };
-            ready(io.latch_page(ext, PageLatch::X))?;
+            io.latch_page(ext, PageLatch::X).await?;
             let next = be32(
-                io.page_now(space_id, page_no)?,
+                io.page(space_id, page_no).await?,
                 FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
             );
-            ready(btr_page_free_low(io, def, ext, 0))?;
+            btr_page_free_low(io, def, ext, 0).await?;
             io.release_page(ext);
             page_no = next;
         }
         Ok(())
-    })();
-    io.commit_now()?;
+    }
+    .await;
+    io.commit().await?;
     r
 }
 
-impl<IO: BtrIo + Send + ?Sized + 'static> RowPurger<IO> {
+impl RowPurger {
     /// `row_purge` for one undo record.
-    pub fn purge_sync(&self, rec: &PurgeRec) -> Result<(), DbErr> {
+    pub async fn purge_rec(&self, rec: &PurgeRec) -> Result<(), DbErr> {
         let pars = &rec.pars;
         let rec_type = pars.rec_type;
         let updated_extern = pars.updated_extern;
@@ -299,15 +310,15 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowPurger<IO> {
             found_clust: false,
         };
         let sys = &self.env.sys;
-        let mut io = self.env.io.lock();
-        let io = &mut *io;
+        let mut io = self.env.io.mtr().await?;
+        let io = &mut io;
         if rec_type == TRX_UNDO_DEL_MARK_REC {
             for index in table.secondaries() {
                 let entry = row_build_index_entry(&row, None, index)
                     .ok_or(DbErr::Corruption)?;
-                node.remove_sec(io, sys, index, &entry)?;
+                node.remove_sec(io, sys, index, &entry).await?;
             }
-            node.remove_clust(io)?;
+            node.remove_clust(io).await?;
         } else if updated_extern || rec_type == TRX_UNDO_UPD_EXIST_REC {
             if rec_type != TRX_UNDO_UPD_DEL_REC {
                 for index in table.secondaries() {
@@ -316,7 +327,7 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowPurger<IO> {
                     ) {
                         let entry = row_build_index_entry(&row, None, index)
                             .ok_or(DbErr::Corruption)?;
-                        node.remove_sec(io, sys, index, &entry)?;
+                        node.remove_sec(io, sys, index, &entry).await?;
                     }
                 }
             }
@@ -329,14 +340,15 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowPurger<IO> {
                     io,
                     &table,
                     &d[d.len() - BTR_EXTERN_FIELD_REF_SIZE..],
-                )?;
+                )
+                .await?;
             }
         }
         Ok(())
     }
 }
 
-impl<IO: BtrIo + Send + ?Sized + 'static> RowPurge for RowPurger<IO> {
+impl RowPurge for RowPurger {
     async fn purge(
         &mut self,
         rec: &PurgeRec,
@@ -344,6 +356,6 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowPurge for RowPurger<IO> {
     ) -> Result<(), DbErr> {
         // The purge view is the transaction system's (`purge_sys->view`),
         // which the version building consults.
-        self.purge_sync(rec)
+        self.purge_rec(rec).await
     }
 }

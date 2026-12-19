@@ -21,7 +21,10 @@
 //! layer's) business: the copy and move functions return the heap numbers
 //! of the records they moved.
 //!
-//! INTERIM(P4): modifications are raw, unlogged writes to the frame.
+//! These are the physical operations: they write the frame directly. The
+//! callers log them — the B-tree layer through `MtrPage` records
+//! (`MLOG_REC_INSERT`, `MLOG_LIST_*_DELETE`, `MLOG_PAGE_REORGANIZE`, ...)
+//! and redo apply replays the same functions.
 
 use std::fmt::Write as _;
 
@@ -914,20 +917,8 @@ pub fn page_copy_rec_list_end_no_locks_logged(
 
 /// `page_copy_rec_list_end`: copies the records from `rec` onwards of
 /// `src` to the start of `dst` (using the faster
-/// `page_copy_rec_list_end_to_created_page` when `dst` is empty). Updates
-/// `PAGE_MAX_TRX_ID` of secondary index leaves. Returns the original
-/// successor of the infimum of `dst` and the moved heap numbers; the
-/// caller updates the lock table (`lock_move_rec_list_end`).
-pub fn page_copy_rec_list_end(
-    dst: &mut [u8],
-    src: &[u8],
-    rec: usize,
-    index: &IndexDef,
-) -> Result<(usize, MovedRecs), DbErr> {
-    page_copy_rec_list_end_logged(dst, src, rec, index, &mut NoLog)
-}
-
-/// [`page_copy_rec_list_end`] with its records:
+/// `page_copy_rec_list_end_to_created_page` when `dst` is empty), with its
+/// records:
 /// `MLOG_(COMP_)LIST_END_COPY_CREATED` or one `MLOG_(COMP_)REC_INSERT`
 /// per record, and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
 pub fn page_copy_rec_list_end_logged(
@@ -954,18 +945,7 @@ pub fn page_copy_rec_list_end_logged(
 }
 
 /// `page_copy_rec_list_start`: copies the records of `src` before `rec`
-/// to the end of `dst`. Returns the original predecessor of the supremum
-/// of `dst` and the moved heap numbers (`lock_move_rec_list_start`).
-pub fn page_copy_rec_list_start(
-    dst: &mut [u8],
-    src: &[u8],
-    rec: usize,
-    index: &IndexDef,
-) -> Result<(usize, MovedRecs), DbErr> {
-    page_copy_rec_list_start_logged(dst, src, rec, index, &mut NoLog)
-}
-
-/// [`page_copy_rec_list_start`] with one `MLOG_(COMP_)REC_INSERT` per
+/// to the end of `dst`, with one `MLOG_(COMP_)REC_INSERT` per
 /// record and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
 pub fn page_copy_rec_list_start_logged(
     dst: &mut [u8],
@@ -1138,41 +1118,6 @@ pub fn page_delete_rec_list_start(
         )?;
     }
     Ok(())
-}
-
-/// `page_move_rec_list_end`: moves the records from `split_rec` onwards
-/// of `src` to the start of `dst`.
-pub fn page_move_rec_list_end(
-    dst: &mut [u8],
-    src: &mut [u8],
-    split_rec: usize,
-    index: &IndexDef,
-) -> Result<MovedRecs, DbErr> {
-    let old_data_size = page_get_data_size(dst);
-    let old_n_recs = page_get_n_recs(dst);
-    let (_, moved) = page_copy_rec_list_end(dst, src, split_rec, index)?;
-    let new_data_size = page_get_data_size(dst);
-    let new_n_recs = page_get_n_recs(dst);
-    page_delete_rec_list_end(
-        src,
-        split_rec,
-        index,
-        Some((new_n_recs - old_n_recs, new_data_size - old_data_size)),
-    )?;
-    Ok(moved)
-}
-
-/// `page_move_rec_list_start`: moves the records of `src` before
-/// `split_rec` to the end of `dst`.
-pub fn page_move_rec_list_start(
-    dst: &mut [u8],
-    src: &mut [u8],
-    split_rec: usize,
-    index: &IndexDef,
-) -> Result<MovedRecs, DbErr> {
-    let (_, moved) = page_copy_rec_list_start(dst, src, split_rec, index)?;
-    page_delete_rec_list_start(src, split_rec, index)?;
-    Ok(moved)
 }
 
 // ---------------------------------------------------------------------------

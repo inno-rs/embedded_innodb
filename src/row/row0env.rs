@@ -5,21 +5,23 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::{
-    btr::btr0io::BtrIo,
     innodb::innodb0types::DbErr,
     lock::lock0lock::{LockSys, LockWait},
+    mtr::mtr0env::PageEnv,
     row::{row0row::RowIdAlloc, row0types::RowTable, row0undo::RowUndoer},
     trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxSavept},
 };
 
 /// The shared state of the row layer.
-pub struct RowEnv<IO: ?Sized> {
-    /// The B-tree pages (one mini-transaction at a time holds the lock;
-    /// it is never held across an `.await`).
-    pub io: Arc<Mutex<IO>>,
+pub struct RowEnv {
+    /// Where the B-tree pages are: each row operation runs its own
+    /// mini-transactions on it. The undo pages are the transaction
+    /// system's ([`TrxSys::io`]); with the buffer pool both are the same
+    /// pool, in tests they may be separate in-memory spaces.
+    pub io: PageEnv,
     /// The transaction system.
     pub sys: TrxSys,
     /// `dict_sys->row_id`.
@@ -31,7 +33,7 @@ pub struct RowEnv<IO: ?Sized> {
     pub rollback_on_timeout: bool,
 }
 
-impl<IO: ?Sized> Clone for RowEnv<IO> {
+impl Clone for RowEnv {
     fn clone(&self) -> Self {
         RowEnv {
             io: self.io.clone(),
@@ -43,15 +45,15 @@ impl<IO: ?Sized> Clone for RowEnv<IO> {
     }
 }
 
-impl<IO: BtrIo + Send + ?Sized + 'static> RowEnv<IO> {
+impl RowEnv {
     /// An environment.
     pub fn new(
-        io: Arc<Mutex<IO>>,
+        io: impl Into<PageEnv>,
         sys: TrxSys,
         row_ids: Arc<RowIdAlloc>,
     ) -> Self {
         RowEnv {
-            io,
+            io: io.into(),
             sys,
             row_ids,
             tables: Arc::new(RwLock::new(HashMap::new())),
@@ -76,13 +78,13 @@ impl<IO: BtrIo + Send + ?Sized + 'static> RowEnv<IO> {
 
     /// The [`RowUndo`](crate::trx::trx0roll::RowUndo) of this
     /// environment.
-    pub fn undoer(&self) -> RowUndoer<IO> {
+    pub fn undoer(&self) -> RowUndoer {
         RowUndoer { env: self.clone() }
     }
 
     /// The [`RowPurge`](crate::trx::trx0purge::RowPurge) of this
     /// environment.
-    pub fn purger(&self) -> crate::row::row0purge::RowPurger<IO> {
+    pub fn purger(&self) -> crate::row::row0purge::RowPurger {
         crate::row::row0purge::RowPurger { env: self.clone() }
     }
 

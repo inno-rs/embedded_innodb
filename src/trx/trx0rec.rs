@@ -31,10 +31,11 @@
 //! space check mirrors the reference's `trx_undo_left` tests, so a record
 //! fits on exactly the same pages as in 1.0.6.
 //!
-//! INTERIM(P4): the writers modify the page with raw, unlogged writes
-//! (resolved Q14). The redo record of an insert is `MLOG_UNDO_INSERT` with
-//! the bytes `[start + 2, end - 2)`; [`trx_undo_parse_add_undo_rec`] applies
-//! it.
+//! The writers change the page frame directly; their caller
+//! ([`trx_undo_report`](crate::trx::trx0undo::trx_undo_report)) logs the
+//! change as 1.0.6 does: `MLOG_UNDO_INSERT` with the bytes
+//! `[start + 2, end - 2)` ([`trx_undo_parse_add_undo_rec`] applies it), or
+//! `MLOG_UNDO_ERASE_END` when the record did not fit.
 
 use crate::{
     fil::fil0types::FIL_PAGE_DATA_END,
