@@ -104,10 +104,6 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   `MemSysTables` (with a per-transaction undo journal), `MemDictTrx` and
   `MemFil` implement the traits in memory for the tests. The API stubs carry
   `INTEGRATION(dict)` markers that name the call each stub becomes.
-- `dict0types.rs` / `dict0table.rs`: the legacy `Index`/`Table` descriptors and
-  the interim `Dict` cache that the B-tree, page and record code still uses.
-  The integration step moves those users to `DictIndex` and `DictSys` and then
-  removes them. (`Table` still puts the system columns first, unlike 1.0.6.)
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

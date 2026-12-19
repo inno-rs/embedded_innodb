@@ -100,6 +100,14 @@ impl BufPool {
         matches!(self, BufPool::Vm(_))
     }
 
+    /// Debug check: no page is fixed, latched or in I/O.
+    pub fn debug_check_quiescent(&self) {
+        match self {
+            BufPool::Hash(p) => p.debug_check_quiescent(),
+            BufPool::Vm(p) => p.debug_check_quiescent(),
+        }
+    }
+
     /// The data files the pool reads and writes.
     pub fn fil(&self) -> &std::sync::Arc<crate::fil::fil0fil::Fil> {
         match self {

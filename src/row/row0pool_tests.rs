@@ -287,4 +287,537 @@ mod tests {
     async fn dict_on_the_vm_pool() {
         dict_on_the_pool(PoolImpl::VmCache).await;
     }
+
+    // -----------------------------------------------------------------
+    // Crash recovery.
+
+    /// Where a crash test stops the engine.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Crash {
+        /// At an operation boundary inside a transaction, after the log
+        /// was written: dirty pages are lost, nothing is torn; the open
+        /// transaction must be rolled back.
+        Lost,
+        /// At a random write of a data page, which is torn (doublewrite
+        /// restores it).
+        Torn,
+        /// At a random write during a full flush and checkpoint.
+        Checkpoint,
+    }
+
+    /// Pages of the files in `dir` that fail the checksum test, outside
+    /// the doublewrite area (whose copies may be torn and are ignored).
+    async fn corrupt_pages(
+        fil: &crate::fil::fil0fil::Fil,
+        spaces: &[u32],
+    ) -> usize {
+        use crate::{
+            buf::pool::dblwr::DoubleWrite,
+            innodb::innodb0types::UNIV_PAGE_SIZE,
+            log::log0store::page_is_corrupted,
+        };
+        let area = DoubleWrite::from_trx_sys(fil).await.unwrap();
+        let mut n = 0;
+        for &space in spaces {
+            let size = fil.space_get_size(space).await as u32;
+            for page_no in 0..size {
+                if space == 0
+                    && area.as_ref().is_some_and(|d| {
+                        d.contains(crate::innodb::innodb0types::PageId {
+                            space_id: 0,
+                            page_no,
+                        })
+                    })
+                {
+                    continue;
+                }
+                let p =
+                    fil.read(space, page_no, 0, UNIV_PAGE_SIZE).await.unwrap();
+                if page_is_corrupted(&p, true) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Run the transactional workload until a crash of `kind` (seeded),
+    /// recover, roll back the open transactions, purge, and check the
+    /// trees, the file spaces and the rows against the model of the
+    /// committed transactions. Returns a one-line summary.
+    async fn crash_and_recover(
+        imp: PoolImpl,
+        kind: Crash,
+        seed: u64,
+    ) -> String {
+        use crate::{
+            log::log0log::Preflush,
+            tests::{test0crash::CrashIo, test0pool::PoolOpts},
+        };
+        let io = CrashIo::new();
+        let mut opts = PoolOpts::new(imp, 32);
+        opts.log_file_size = 1 << 20;
+        opts.backend = Some(io.backend());
+        // A new database, shut down and reopened: from now on the pool
+        // writes through the doublewrite buffer.
+        // (Creating the doublewrite buffer latches ~180 pages in one
+        // mini-transaction, as in 1.0.6: create with a large pool.)
+        let mut create = opts.clone();
+        create.frames = 512;
+        let mut e = Env::new_pool_with(create).await;
+        let t = Arc::new(e.t1(true).await);
+        let dir = e.shutdown().await;
+        let (e, report, recovered) =
+            Env::open(dir, opts.clone()).await.unwrap();
+        assert!(!report.needed_recovery && recovered.is_empty());
+        let fx = e.pool.as_ref().unwrap();
+        let has_dblwr =
+            crate::buf::pool::dblwr::DoubleWrite::from_trx_sys(&fx.fil)
+                .await
+                .unwrap()
+                .is_some();
+        assert!(has_dblwr);
+
+        let env = e.row_env(&[&t]);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+        let mut model = Model::new();
+        // The state if the transaction whose commit the crash hit turns
+        // out durable.
+        let mut alt: Option<Model> = None;
+        let mut next_c1 = 1u32;
+        let crash_round = rng.below(90) as u32;
+        let crash_op = rng.below(6);
+        if kind == Crash::Torn {
+            io.crash_after(1 + rng.below(60), seed, true);
+        }
+        let mut committed = 0;
+        let mut open_at_crash = false;
+        'rounds: for round in 0..100u32 {
+            if kind == Crash::Checkpoint && round == crash_round {
+                // A full flush and checkpoint, crashing on one of its
+                // first writes.
+                io.crash_after(1 + rng.below(12), seed, false);
+                let p = &fx.stack.pool;
+                let _ = Preflush::flush_list(p, u64::MAX, true).await;
+                let _ = Preflush::sync_data_files(p).await;
+                let _ = fx.log.make_checkpoint_at(p, None, true).await;
+                assert!(io.crashed(), "the checkpoint wrote too little");
+                break;
+            }
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            let mut m = model.clone();
+            let n_ops = 1 + rng.below(12);
+            // Crash after `1 + crash_op % n_ops` operations of this round.
+            let crash_at_op = 1 + crash_op % n_ops;
+            for op in 0..=n_ops {
+                if kind == Crash::Lost
+                    && round == crash_round
+                    && op == crash_at_op
+                {
+                    // The open transaction's changes are in the log; some
+                    // pages were written, the rest are lost.
+                    fx.log.flush_up_to(fx.log.get_lsn()).await.unwrap();
+                    let lsn = fx.log.get_lsn();
+                    let _ = Preflush::flush_list(
+                        &fx.stack.pool,
+                        lsn / 2 + lsn / 4,
+                        true,
+                    )
+                    .await;
+                    io.crash_now();
+                }
+                if io.crashed() {
+                    // Recovered as active if it wrote undo log.
+                    open_at_crash = op > 0;
+                    std::mem::forget(trx);
+                    break 'rounds;
+                }
+                if op == n_ops {
+                    break;
+                }
+                let pick = (!m.is_empty()).then(|| {
+                    *m.keys().nth(rng.below(m.len() as u64) as usize).unwrap()
+                });
+                match (rng.below(10), pick) {
+                    (0..=4, _) | (_, None) => {
+                        let c1 = next_c1;
+                        next_c1 += 1;
+                        let v = (c2_of(c1, round), c3_of(&mut rng));
+                        insert(&env, &trx, &t, c1, &v).await;
+                        m.insert(c1, v);
+                    }
+                    (5..=7, Some(c1)) => {
+                        let old = m[&c1].clone();
+                        let c2 = if rng.below(3) == 0 {
+                            c2_of(c1, round + 1000)
+                        } else {
+                            old.0.clone()
+                        };
+                        let new = (c2, c3_of(&mut rng));
+                        update(&e, &env, &trx, &t, c1, &old, &new).await;
+                        m.insert(c1, new);
+                    }
+                    (_, Some(c1)) => {
+                        delete(&e, &env, &trx, &t, c1).await;
+                        m.remove(&c1);
+                    }
+                }
+            }
+            if rng.below(4) == 0 {
+                trx.rollback(&mut env.undoer()).await.unwrap();
+            } else {
+                let before = io.crashed();
+                trx.commit().await.unwrap();
+                if !io.crashed() {
+                    model = m;
+                    committed += 1;
+                } else if !before {
+                    alt = Some(m);
+                }
+            }
+            if io.crashed() {
+                break;
+            }
+            if round % 10 == 9 {
+                TrxPurge::new(&e.sys)
+                    .run_until_idle(&mut env.purger())
+                    .await
+                    .unwrap();
+            }
+        }
+        if !io.crashed() {
+            io.crash_now();
+        }
+        let stats = io.stats();
+        drop(env);
+        let dir = e.crash();
+
+        // Restart: recovery, rollback of the recovered transactions,
+        // purge.
+        let mut opts = opts;
+        opts.backend = None;
+        let (e, report, recovered) =
+            Env::open(dir, opts.clone()).await.unwrap();
+        assert!(report.needed_recovery, "{kind:?} {seed}: {report:?}");
+        assert!(!report.found_corrupt_log);
+        let fx = e.pool.as_ref().unwrap();
+        // Every torn page was restored from the doublewrite buffer.
+        assert_eq!(
+            corrupt_pages(&fx.fil, &[0, crate::row::row0test::SPACE]).await,
+            0
+        );
+        let n_active = recovered
+            .iter()
+            .filter(|t| t.state() == crate::trx::trx0types::TrxState::Active)
+            .count();
+        if open_at_crash && kind == Crash::Lost {
+            assert!(n_active >= 1, "the open transaction was not recovered");
+        }
+        let env = e.row_env(&[&t]);
+        e.sys
+            .rollback_or_clean_recovered(&recovered, &mut env.undoer())
+            .await
+            .unwrap();
+        let purge = TrxPurge::new(&e.sys);
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+        e.validate(&t).await;
+        let (rows, sec) = contents(&e, &t).await;
+        let matched = if rows == model {
+            "committed"
+        } else if alt.as_ref() == Some(&rows) {
+            "committed incl. the in-flight commit"
+        } else {
+            panic!(
+                "{imp:?} {kind:?} seed {seed}: rows after recovery differ from the model ({} rows, model {}, alt {:?})",
+                rows.len(),
+                model.len(),
+                alt.as_ref().map(|a| a.len())
+            );
+        };
+        let mut want: Vec<Vec<u8>> =
+            rows.values().map(|v| v.0.clone()).collect();
+        want.sort();
+        assert_eq!(sec, want);
+
+        // The engine keeps working, and a normal shutdown needs no
+        // recovery.
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let v = (c2_of(90_000, 0), b"after".to_vec());
+        insert(&env, &trx, &t, 90_000, &v).await;
+        trx.commit().await.unwrap();
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+        drop(purge);
+        drop(env);
+        let dir = e.shutdown().await;
+        let crash_report = report;
+        let (e, report, recovered) = Env::open(dir, opts).await.unwrap();
+        assert!(!report.needed_recovery && recovered.is_empty());
+        e.validate(&t).await;
+        let (after, _) = contents(&e, &t).await;
+        assert_eq!(after.len(), rows.len() + 1);
+        format!(
+            "{imp:?} {kind:?} seed {seed}: {} writes, torn {:?}{}, {} lost, {committed} commits, {n_active} active rolled back, checkpoint {} -> {}, {} pages recovered, {} rows {matched}",
+            stats.writes,
+            stats.torn,
+            if stats.torn_log { " (log)" } else { "" },
+            stats.lost,
+            crash_report.checkpoint_lsn,
+            crash_report.recovered_lsn,
+            crash_report.n_pages_applied,
+            rows.len(),
+        )
+    }
+
+    async fn crash_matrix(imp: PoolImpl) {
+        for kind in [Crash::Lost, Crash::Torn, Crash::Checkpoint] {
+            for seed in 1..=6u64 {
+                let line = crash_and_recover(imp, kind, seed).await;
+                println!("{line}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_on_the_hash_pool() {
+        crash_matrix(PoolImpl::Hash).await;
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_on_the_vm_pool() {
+        crash_matrix(PoolImpl::VmCache).await;
+    }
+
+    // -----------------------------------------------------------------
+    // Concurrency.
+
+    /// `UPDATE t1 SET c3 = v WHERE c1 = c1` (`c2` is `k{c1:05}-0`).
+    async fn try_update(
+        e: &Env,
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+        c1: u32,
+        v: &[u8],
+    ) -> Result<(), crate::innodb::innodb0types::DbErr> {
+        let c2 = c2_of(c1, 0);
+        let mut node = node_on(e, t, c1).await;
+        // Positioned without a locking read: the update takes the X lock.
+        node.has_clust_rec_x_lock = false;
+        // The diff only needs the columns that change: `c3`, whatever its
+        // current value is.
+        node.update = row_upd_calc_diff(
+            t,
+            &t1_row(t, c1, Some(&c2), Some(b"?")),
+            &t1_row(t, c1, Some(&c2), Some(v)),
+        );
+        let r = row_update_for_client(env, trx, &mut node).await;
+        trx.mark_sql_stat_end();
+        r
+    }
+
+    /// Transactions of several tasks on a multi-threaded runtime update
+    /// overlapping rows in random order: lock waits, deadlocks (the
+    /// victim is rolled back whole) and lock wait timeouts (the statement
+    /// is rolled back) all happen, nothing hangs (every wait is bounded
+    /// by `tokio::time::timeout`), and the rows end up with the value of
+    /// the last committed update of each, the trees and file spaces valid.
+    async fn concurrent_transactions(imp: PoolImpl) -> String {
+        use std::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::Duration,
+        };
+
+        use crate::innodb::innodb0types::DbErr;
+        const ROWS: u32 = 24;
+        const TASKS: u64 = 6;
+        const TRXS: u64 = 30;
+
+        let mut e = Env::new_pool(imp).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        {
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            for c1 in 1..=ROWS {
+                insert(&env, &trx, &t, c1, &(c2_of(c1, 0), b"init".to_vec()))
+                    .await;
+            }
+            trx.commit().await.unwrap();
+        }
+        let e = Arc::new(e);
+
+        // A deterministic deadlock: A holds row 1 and waits for row 2, B
+        // holds row 2 and asks for row 1; one of them is the victim.
+        e.lock_sys.set_lock_wait_timeout(Some(Duration::from_secs(20)));
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let b = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        try_update(&e, &env, &a, &t, 1, b"a1").await.unwrap();
+        try_update(&e, &env, &b, &t, 2, b"b2").await.unwrap();
+        let wait_a = {
+            let (e, env, a, t) =
+                (e.clone(), env.clone(), a.clone(), t.clone());
+            tokio::spawn(async move {
+                try_update(&e, &env, &a, &t, 2, b"a2").await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if wait_a.is_finished() {
+            panic!("A must wait for B's lock: {:?}", wait_a.await);
+        }
+        let rb = tokio::time::timeout(
+            Duration::from_secs(10),
+            try_update(&e, &env, &b, &t, 1, b"b1"),
+        )
+        .await
+        .expect("deadlock not detected");
+        let ra = tokio::time::timeout(Duration::from_secs(10), wait_a)
+            .await
+            .expect("A hangs")
+            .unwrap();
+        let (winner, victim, want) = match (ra, rb) {
+            (Ok(()), Err(DbErr::Deadlock)) => (a, b, [b"a1", b"a2"]),
+            (Err(DbErr::Deadlock), Ok(())) => (b, a, [b"b1", b"b2"]),
+            other => panic!("one deadlock victim expected: {other:?}"),
+        };
+        winner.commit().await.unwrap();
+        // The victim was rolled back whole; committing it does nothing.
+        victim.commit().await.unwrap();
+        let (rows, _) = contents(&e, &t).await;
+        assert_eq!(rows[&1].1, want[0]);
+        assert_eq!(rows[&2].1, want[1]);
+
+        // A lock wait timeout rolls back the statement only.
+        e.lock_sys.set_lock_wait_timeout(Some(Duration::from_millis(150)));
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let b = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        try_update(&e, &env, &b, &t, 4, b"b4").await.unwrap();
+        try_update(&e, &env, &a, &t, 3, b"a3").await.unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            try_update(&e, &env, &b, &t, 3, b"b3").await,
+            Err(DbErr::LockWaitTimeout)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        a.commit().await.unwrap();
+        b.commit().await.unwrap();
+        let (rows, _) = contents(&e, &t).await;
+        assert_eq!(
+            (&rows[&3].1[..], &rows[&4].1[..]),
+            (&b"a3"[..], &b"b4"[..])
+        );
+
+        // The random phase. Each update's value names its writer; the
+        // commit sequence number is taken while the transaction still
+        // holds its row locks, so for each row the committed write with
+        // the highest number must be the final value.
+        e.lock_sys.set_lock_wait_timeout(Some(Duration::from_millis(400)));
+        let seq = Arc::new(AtomicU64::new(0));
+        let mut tasks = Vec::new();
+        for task in 0..TASKS {
+            let (e, env, t, seq) =
+                (e.clone(), env.clone(), t.clone(), seq.clone());
+            tasks.push(tokio::spawn(async move {
+                let mut rng =
+                    Rng(0x51_7CC1_B727_220A ^ ((task + 1) * 0x9E37_79B9));
+                let mut committed: Vec<(u64, u32, Vec<u8>)> = Vec::new();
+                let (mut deadlocks, mut timeouts, mut commits) = (0, 0, 0);
+                for n in 0..TRXS {
+                    let trx = e
+                        .sys
+                        .trx_begin(IsolationLevel::RepeatableRead)
+                        .await
+                        .unwrap();
+                    let mut writes = Vec::new();
+                    let mut failed = None;
+                    for _ in 0..2 + rng.below(3) {
+                        let c1 = 1 + rng.below(ROWS as u64) as u32;
+                        let v = format!("t{task}-{n}-{c1}").into_bytes();
+                        match try_update(&e, &env, &trx, &t, c1, &v).await {
+                            Ok(()) => writes.push((c1, v)),
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    match failed {
+                        None => {
+                            let s = seq.fetch_add(1, Ordering::SeqCst);
+                            trx.commit().await.unwrap();
+                            commits += 1;
+                            committed.extend(
+                                writes.into_iter().map(|(c, v)| (s, c, v)),
+                            );
+                        }
+                        Some(DbErr::Deadlock) => {
+                            // Already rolled back whole.
+                            deadlocks += 1;
+                            trx.commit().await.unwrap();
+                        }
+                        Some(DbErr::LockWaitTimeout) => {
+                            timeouts += 1;
+                            trx.rollback(&mut env.undoer()).await.unwrap();
+                        }
+                        Some(err) => panic!("task {task}: {err:?}"),
+                    }
+                }
+                (committed, deadlocks, timeouts, commits)
+            }));
+        }
+        let mut last: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
+        let (mut deadlocks, mut timeouts, mut commits) = (0, 0, 0);
+        for h in tasks {
+            let (c, d, to, n) =
+                tokio::time::timeout(Duration::from_secs(120), h)
+                    .await
+                    .expect("a task hangs")
+                    .unwrap();
+            deadlocks += d;
+            timeouts += to;
+            commits += n;
+            for (s, c1, v) in c {
+                let e = last.entry(c1).or_insert((s, v.clone()));
+                if s >= e.0 {
+                    *e = (s, v);
+                }
+            }
+        }
+        assert!(commits > 0);
+        TrxPurge::new(&e.sys).run_until_idle(&mut env.purger()).await.unwrap();
+        e.validate(&t).await;
+        let (rows, sec) = contents(&e, &t).await;
+        assert_eq!(rows.len(), ROWS as usize);
+        for (c1, (_, v)) in &last {
+            assert_eq!(&rows[c1].1, v, "row {c1}");
+        }
+        assert_eq!(sec.len(), ROWS as usize);
+        format!(
+            "{imp:?}: {commits} commits, {deadlocks} deadlock victims and {timeouts} lock wait timeouts in the random phase (plus the forced deadlock and timeout)"
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_transactions_on_the_hash_pool() {
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            concurrent_transactions(PoolImpl::Hash),
+        )
+        .await
+        .expect("hang");
+        println!("{line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_transactions_on_the_vm_pool() {
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            concurrent_transactions(PoolImpl::VmCache),
+        )
+        .await
+        .expect("hang");
+        println!("{line}");
+    }
 }

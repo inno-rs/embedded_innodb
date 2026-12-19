@@ -526,7 +526,8 @@ impl Trx {
             }
             (inner.rseg_id, inner.no)
         };
-        if logs.any() {
+        let wrote = logs.any();
+        if wrote {
             let rseg = sys
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
@@ -586,13 +587,23 @@ impl Trx {
                 .await?;
         }
         logs.pages_undone = 0;
-        let mut inner = self.inner.lock();
-        inner.savepoints.clear();
-        inner.state = TrxState::NotStarted;
-        inner.rseg_id = None;
-        self.set_undo_no(&mut inner, 0);
-        inner.last_sql_stat_start = TrxSavept::default();
-        sys.state().trx_list.remove(&id);
+        drop(logs);
+        {
+            let mut inner = self.inner.lock();
+            inner.savepoints.clear();
+            inner.state = TrxState::NotStarted;
+            inner.rseg_id = None;
+            self.set_undo_no(&mut inner, 0);
+            inner.last_sql_stat_start = TrxSavept::default();
+            sys.state().trx_list.remove(&id);
+        }
+        // ref: trx_commit_off_kernel: with flush_log_at_trx_commit = 1 the
+        // log is written and flushed up to the commit record before the
+        // commit returns; as in 1.0.6 this happens after the locks are
+        // released.
+        if wrote {
+            sys.io().flush_log().await?;
+        }
         Ok(())
     }
 

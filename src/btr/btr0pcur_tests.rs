@@ -18,7 +18,14 @@ mod tests {
             btr0types::*,
         },
         fut::fut0fut::FilePages,
-        page::page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
+        page::{
+            page0cur::{
+                PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
+                page_cur_lcg_next, page_cur_open_on_nth_rnd_user_rec,
+                page_cur_open_on_rnd_user_rec,
+            },
+            page0page::{page_get_infimum_rec, page_get_level},
+        },
         rem::rem0types::IndexDef,
         tests::test0utils::{kv_key, kv_rec_key},
     };
@@ -451,5 +458,94 @@ mod tests {
             }
             validate(&mut io, &index);
         }
+    }
+
+    /// `btr_pcur_open_at_rnd_pos`: always on a user record of a leaf, the
+    /// leaf latched for the mode and the tree latch kept until commit
+    /// (X only for `BTR_MODIFY_TREE`); repeated opens reach records on
+    /// many leaves.
+    #[rstest]
+    fn open_at_rnd_pos(
+        #[values(false, true)] comp: bool,
+        #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF, BTR_MODIFY_TREE)]
+        latch: usize,
+    ) {
+        let keys: Vec<u32> = (0..1500).map(|k| k * 2).collect();
+        let (mut io, index) = tree(comp, keys.clone());
+        let root = index.root_page_id();
+        let mut pcur = BtrPcur::new(&index);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pages = std::collections::BTreeSet::new();
+        for _ in 0..300 {
+            block(pcur.open_at_rnd_pos(&mut io, &index, latch)).unwrap();
+            assert_eq!(pcur.pos_state, PosState::IsPositioned);
+            assert_eq!(pcur.search_mode, PAGE_CUR_G);
+            assert!(pcur.is_on_user_rec());
+            assert_eq!(pcur.btr_cur.tree_height, 2);
+            let p =
+                block(io.page(SPACE, pcur.page().page_no)).unwrap().to_vec();
+            assert_eq!(page_get_level(&p), 0);
+            let want = if latch == BTR_SEARCH_LEAF {
+                PageLatch::S
+            } else {
+                PageLatch::X
+            };
+            assert_eq!(io.page_latch(pcur.page()), Some(want));
+            assert_eq!(io.index_latch(root), Some(latch == BTR_MODIFY_TREE));
+            let k = key_at(&mut io, &index, &pcur);
+            assert!(keys.binary_search(&k).is_ok());
+            seen.insert(k);
+            pages.insert(pcur.page().page_no);
+            block(io.commit()).unwrap();
+            assert_eq!(io.index_latch(root), None);
+        }
+        assert!(pages.len() > 3, "{pages:?}");
+        assert!(seen.len() > 50);
+    }
+
+    /// On an empty tree the cursor is on the infimum of the root leaf.
+    #[rstest]
+    fn open_at_rnd_pos_empty(#[values(false, true)] comp: bool) {
+        let (mut io, index) = tree(comp, []);
+        let mut pcur = BtrPcur::new(&index);
+        block(pcur.open_at_rnd_pos(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
+        assert_eq!(pcur.page(), index.root_page_id());
+        assert!(pcur.is_before_first_on_page());
+        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(!block(pcur.move_to_next_user_rec(&mut io)).unwrap());
+        block(io.commit()).unwrap();
+    }
+
+    /// `page_cur_open_on_rnd_user_rec`: user record number `rnd % n_recs`
+    /// (from 0), the infimum on an empty page; and the generator steps.
+    #[test]
+    fn page_cur_rnd_user_rec() {
+        let (mut io, index) = tree(true, 0..20);
+        let p = block(io.page(SPACE, index.page)).unwrap().to_vec();
+        for rnd in [0u64, 1, 7, 19, 20, 45, u64::MAX] {
+            let rec = page_cur_open_on_nth_rnd_user_rec(&p, rnd).unwrap();
+            assert_eq!(kv_rec_key(&p, &index, rec) as u64, rnd % 20);
+        }
+        for _ in 0..50 {
+            let rec = page_cur_open_on_rnd_user_rec(&p).unwrap();
+            assert!(kv_rec_key(&p, &index, rec) < 20);
+        }
+        let (mut io, index) = tree(false, []);
+        let p = block(io.page(SPACE, index.page)).unwrap().to_vec();
+        assert_eq!(
+            page_cur_open_on_nth_rnd_user_rec(&p, 5).unwrap(),
+            page_get_infimum_rec(&p)
+        );
+        assert_eq!(
+            page_cur_open_on_rnd_user_rec(&p).unwrap(),
+            page_get_infimum_rec(&p)
+        );
+        // LCG_a = 1103515245, LCG_c = 12345, modulo 2^64.
+        assert_eq!(page_cur_lcg_next(0), 12_345);
+        assert_eq!(page_cur_lcg_next(12_345), 13_622_895_711_870);
+        assert_eq!(
+            page_cur_lcg_next(u64::MAX),
+            12_345u64.wrapping_sub(1_103_515_245)
+        );
     }
 }
