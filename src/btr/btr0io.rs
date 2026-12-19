@@ -1,48 +1,32 @@
-//! The page access the B-tree needs: frames and file segments
-//! ([`FspIo`]) plus a mini-transaction memo of latches, block modify
-//! clocks and the lock system.
+//! The page access the B-tree needs: frames, latches and file segments
+//! ([`FspIo`]) plus the index tree latch, block modify clocks and the lock
+//! system.
 //!
-//! Like `fsp`, the B-tree algorithms are synchronous and generic over
-//! this trait. [`MemBtr`] keeps the pages in memory ([`MemSpaces`]) and
-//! records the latches of the current mini-transaction so tests can
-//! check that every modification is made under the latch 1.0.6 holds.
-//! A buffer-pool backed implementation comes with the buffer pool
-//! rewrite.
+//! The B-tree algorithms are async and generic over [`BtrIo`]. It is
+//! implemented by the mini-transaction over the buffer pool ([`Mtr`] with
+//! an [`MtrEnv`](crate::mtr::mtr0mtr::MtrEnv)) and by [`MemBtr`], which
+//! keeps the pages in memory ([`MemSpaces`]) and records the latches of
+//! the current mini-transaction so tests can check that every
+//! modification is made under the latch 1.0.6 holds.
 //!
-//! INTERIM(P4): page modifications are not redo-logged.
+//! INTERIM(P5b2): B-tree page modifications are not redo-logged yet; they
+//! go through [`MtrPage::into_raw`](crate::mtr::mtr0mtr::MtrPage::into_raw).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future};
 
+pub use crate::fut::fut0fut::PageLatch;
 use crate::{
+    buf::pool::BufferPool,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
+    log::log0recv::MlogRecord,
+    mtr::{
+        mtr0mtr::{Mtr, MtrLogSink, MtrPage},
+        mtr0types::MtrLogMode,
+    },
 };
-
-/// A page latch in a mini-transaction memo (`MTR_MEMO_PAGE_*_FIX`,
-/// `MTR_MEMO_BUF_FIX`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PageLatch {
-    /// Buffer-fixed without a latch (`RW_NO_LATCH`).
-    Fix,
-    /// Shared (`RW_S_LATCH`).
-    S,
-    /// Exclusive (`RW_X_LATCH`).
-    X,
-}
-
-impl PageLatch {
-    /// The latch of a `BTR_SEARCH_LEAF` / `BTR_MODIFY_LEAF` /
-    /// `BTR_NO_LATCHES` mode value (`RW_S_LATCH` = 1, `RW_X_LATCH` = 2).
-    pub fn from_rw(mode: usize) -> Self {
-        match mode {
-            1 => PageLatch::S,
-            2 => PageLatch::X,
-            _ => PageLatch::Fix,
-        }
-    }
-}
 
 /// An entry of the mini-transaction memo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,26 +40,16 @@ pub enum Memo {
     IndexX(PageId),
 }
 
-/// Page access for the B-tree: [`FspIo`] plus a mini-transaction memo.
+/// Page access for the B-tree: [`FspIo`] plus the index tree latch,
+/// modify clocks and the lock system.
 pub trait BtrIo: FspIo {
-    /// `buf_page_get_gen` + memo push: latches `page` in the current
-    /// mini-transaction.
-    fn latch_page(
-        &mut self,
-        page: PageId,
-        latch: PageLatch,
-    ) -> Result<(), DbErr>;
-
-    /// The strongest latch the current mini-transaction holds on `page`.
-    fn page_latch(&self, page: PageId) -> Option<PageLatch>;
-
-    /// Releases the latches on `page` (`mtr_memo_release` /
-    /// `btr_leaf_page_release`).
-    fn release_page(&mut self, page: PageId);
-
     /// `mtr_s_lock` / `mtr_x_lock` on the tree latch of the index rooted
     /// at `root`.
-    fn lock_index(&mut self, root: PageId, exclusive: bool);
+    fn lock_index(
+        &mut self,
+        root: PageId,
+        exclusive: bool,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
     /// `mtr_release_s_latch_at_savepoint` / `mtr_memo_release` of the
     /// tree latch.
@@ -85,15 +59,14 @@ pub trait BtrIo: FspIo {
     /// for X, `Some(false)` for S.
     fn index_latch(&self, root: PageId) -> Option<bool>;
 
-    /// `buf_block_get_modify_clock`.
+    /// `buf_block_get_modify_clock` of a page this mini-transaction
+    /// holds.
     fn modify_clock(&self, page: PageId) -> u64;
 
     /// `buf_block_modify_clock_inc`: invalidates optimistic restores of
-    /// persistent cursors on the page.
+    /// persistent cursors on the page (X-latched by this
+    /// mini-transaction).
     fn modify_clock_inc(&mut self, page: PageId);
-
-    /// `mtr_commit`: releases every latch of the mini-transaction.
-    fn commit(&mut self);
 
     /// The lock system whose record locks follow the records the tree
     /// moves, if any.
@@ -134,42 +107,84 @@ impl MemBtr {
 }
 
 impl FilePages for MemBtr {
-    fn page(
+    async fn latch_page(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), DbErr> {
+        // Make sure the page exists in the space.
+        self.spaces.frame(page.space_id, page.page_no)?;
+        // INTERIM(P5b2): the descent takes S where 1.0.6 buffer-fixes
+        // (RW_NO_LATCH) and may then X-latch the same page; the memo only
+        // records it. The buffer-pool mtr refuses S -> X, so the descent
+        // must pick the final latch up front (stage 2).
+        self.memo.push(Memo::Page(page, latch));
+        Ok(())
+    }
+
+    fn page_latch(&self, page: PageId) -> Option<PageLatch> {
+        self.memo
+            .iter()
+            .filter_map(|m| match m {
+                Memo::Page(p, l) if *p == page => Some(*l),
+                _ => None,
+            })
+            .max()
+    }
+
+    fn release_page(&mut self, page: PageId) {
+        self.memo.retain(|m| !matches!(m, Memo::Page(p, _) if *p == page));
+    }
+
+    async fn page(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<&[u8], DbErr> {
-        self.spaces.page(space, page_no)
+        self.spaces.frame(space, page_no)
     }
 
-    fn page_mut(
+    async fn page_mut(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<&mut [u8], DbErr> {
-        self.spaces.page_mut(space, page_no)
+    ) -> Result<MtrPage<'_>, DbErr> {
+        self.spaces.page_mut(space, page_no).await
+    }
+
+    async fn commit(&mut self) -> Result<(), DbErr> {
+        self.memo.clear();
+        self.spaces.commit().await
+    }
+
+    fn log_record(&mut self, rec: MlogRecord) {
+        self.spaces.log_record(rec)
+    }
+
+    fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
+        self.spaces.set_log_mode(mode)
     }
 }
 
 impl FspIo for MemBtr {
-    fn page_create(
+    async fn page_create(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<&mut [u8], DbErr> {
-        self.spaces.page_create(space, page_no)
+    ) -> Result<MtrPage<'_>, DbErr> {
+        self.spaces.page_create(space, page_no).await
     }
 
-    fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        self.spaces.space_size(space)
+    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
+        self.spaces.space_size(space).await
     }
 
-    fn extend_space(
+    async fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
     ) -> Result<(bool, u32), DbErr> {
-        self.spaces.extend_space(space, size_after_extend)
+        self.spaces.extend_space(space, size_after_extend).await
     }
 
     fn reserve_free_extents(
@@ -191,37 +206,17 @@ impl FspIo for MemBtr {
 }
 
 impl BtrIo for MemBtr {
-    fn latch_page(
+    async fn lock_index(
         &mut self,
-        page: PageId,
-        latch: PageLatch,
+        root: PageId,
+        exclusive: bool,
     ) -> Result<(), DbErr> {
-        // Make sure the page exists in the space.
-        self.spaces.page(page.space_id, page.page_no)?;
-        self.memo.push(Memo::Page(page, latch));
-        Ok(())
-    }
-
-    fn page_latch(&self, page: PageId) -> Option<PageLatch> {
-        self.memo
-            .iter()
-            .filter_map(|m| match m {
-                Memo::Page(p, l) if *p == page => Some(*l),
-                _ => None,
-            })
-            .max()
-    }
-
-    fn release_page(&mut self, page: PageId) {
-        self.memo.retain(|m| !matches!(m, Memo::Page(p, _) if *p == page));
-    }
-
-    fn lock_index(&mut self, root: PageId, exclusive: bool) {
         self.memo.push(if exclusive {
             Memo::IndexX(root)
         } else {
             Memo::IndexS(root)
         });
+        Ok(())
     }
 
     fn release_index(&mut self, root: PageId) {
@@ -250,11 +245,39 @@ impl BtrIo for MemBtr {
         *self.clocks.entry(page).or_default() += 1;
     }
 
-    fn commit(&mut self) {
-        self.memo.clear();
+    fn lock_sys(&self) -> Option<LockSys> {
+        self.lock_sys.clone()
+    }
+}
+
+impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
+    async fn lock_index(
+        &mut self,
+        root: PageId,
+        exclusive: bool,
+    ) -> Result<(), DbErr> {
+        Mtr::lock_index(self, root, exclusive).await
+    }
+
+    fn release_index(&mut self, root: PageId) {
+        Mtr::release_index(self, root)
+    }
+
+    fn index_latch(&self, root: PageId) -> Option<bool> {
+        Mtr::index_latch(self, root)
+    }
+
+    fn modify_clock(&self, page: PageId) -> u64 {
+        self.slot_of(page).map_or(0, |s| Mtr::modify_clock(self, s))
+    }
+
+    fn modify_clock_inc(&mut self, page: PageId) {
+        if let Some(s) = self.slot_of(page) {
+            Mtr::modify_clock_inc(self, s)
+        }
     }
 
     fn lock_sys(&self) -> Option<LockSys> {
-        self.lock_sys.clone()
+        self.env().and_then(|e| e.lock_sys.clone())
     }
 }

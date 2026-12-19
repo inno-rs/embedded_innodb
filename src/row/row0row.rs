@@ -4,6 +4,7 @@
 
 use parking_lot::Mutex;
 
+use crate::fut::fut0fut::ready;
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur},
     data::data0types::{
@@ -316,7 +317,7 @@ pub fn row_search_index_entry<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     pcur: &mut BtrPcur,
 ) -> Result<bool, DbErr> {
-    pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode)?;
+    ready(pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode))?;
     let _ = io;
     Ok(!page_rec_is_infimum(pcur.rec()) && pcur.low_match() == entry.n_fields)
 }

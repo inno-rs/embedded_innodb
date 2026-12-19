@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,7 +19,6 @@ mod tests {
                 BtrCur, InsertResult, btr_cur_optimistic_insert,
                 btr_cur_search_to_nth_level,
             },
-            btr0io::BtrIo,
             btr0pcur::BtrPcur,
             btr0types::*,
         },
@@ -190,7 +191,7 @@ mod tests {
             let mut e =
                 row_build_index_entry(&row, None, &t.indexes[1]).unwrap();
             let mut cur = BtrCur::for_index(index);
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 &mut *io,
                 index,
                 0,
@@ -198,10 +199,10 @@ mod tests {
                 PAGE_CUR_LE,
                 BTR_MODIFY_LEAF,
                 &mut cur,
-            )
+            ))
             .unwrap();
             let mut big = None;
-            let r = btr_cur_optimistic_insert(
+            let r = ready(btr_cur_optimistic_insert(
                 &mut *io,
                 BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
                 &mut cur,
@@ -210,12 +211,12 @@ mod tests {
                 0,
                 &mut None,
                 &mut big,
-            )
+            ))
             .unwrap();
             assert!(matches!(r, InsertResult::Inserted(_)));
-            io.commit();
+            io.commit_now().unwrap();
         }
-        btr_validate_index(&mut *io, index).unwrap();
+        ready(btr_validate_index(&mut *io, index)).unwrap();
         let mut pcur = BtrPcur::new(index);
         let mut e = t1_row(&t, 2, Some(b"v2"), None);
         let e2 = row_build_index_entry(&e, None, &t.indexes[1]).unwrap();
@@ -229,7 +230,7 @@ mod tests {
             )
             .unwrap()
         );
-        io.commit();
+        io.commit_now().unwrap();
         e.fields[0].data = 9u32.to_be_bytes().to_vec();
         let e9 = row_build_index_entry(&e, None, &t.indexes[1]).unwrap();
         assert!(
@@ -242,7 +243,7 @@ mod tests {
             )
             .unwrap()
         );
-        io.commit();
+        io.commit_now().unwrap();
         let k = key1(&t, 1, Some(b"v0"));
         assert!(
             !row_search_index_entry(
@@ -254,6 +255,6 @@ mod tests {
             )
             .unwrap()
         );
-        io.commit();
+        io.commit_now().unwrap();
     }
 }

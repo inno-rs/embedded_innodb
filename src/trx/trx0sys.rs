@@ -6,6 +6,7 @@
 //! INTERIM(P4): the setters and the creation functions write raw,
 //! unlogged bytes through [`FspIo`] (resolved Q14).
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_TYPE, FILL_NULL, FilPageType},
     fsp::{
@@ -264,7 +265,7 @@ fn trx_sys_header<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<TrxSysHeader<&mut [u8]>, DbErr> {
     TrxSysHeader::new_checked(
-        io.page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+        io.page_raw(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
     )
 }
 
@@ -273,13 +274,14 @@ fn trx_sys_header<IO: FspIo + ?Sized>(
 /// doublewrite magic 0, then the first rollback segment (page 6, slot 0).
 pub fn trx_sysf_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
     let space = TRX_SYS_SPACE as SpaceId;
-    let page = fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER)?
-        .ok_or(DbErr::OutOfFileSpace)?;
+    let page =
+        ready(fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER))?
+            .ok_or(DbErr::OutOfFileSpace)?;
     if page != TRX_SYS_PAGE_NO {
         return Err(DbErr::Corruption);
     }
     {
-        let p = io.page_mut(space, page)?;
+        let p = io.page_raw(space, page)?;
         be::set_u16(p, FIL_PAGE_TYPE, FilPageType::TrxSys as u16)?;
         let mut h = TrxSysHeader::new_checked(p)?;
         h.doublewrite_mut().set_u32(TRX_SYS_DOUBLEWRITE_MAGIC, 0);
@@ -330,20 +332,20 @@ pub fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
         page_no: TRX_SYS_PAGE_NO,
         off: TRX_SYS_DOUBLEWRITE + TRX_SYS_DOUBLEWRITE_FSEG,
     };
-    fseg_create(io, space, hdr.page_no, hdr.off)?
+    ready(fseg_create(io, space, hdr.page_no, hdr.off))?
         .ok_or(DbErr::OutOfFileSpace)?;
 
     let frag = FSP_EXTENT_SIZE as u32 / 2;
     let block = TRX_SYS_DOUBLEWRITE_BLOCK_SIZE;
     let mut prev_page_no: PageNo = 0;
     for i in 0..2 * block + frag {
-        let page_no = fseg_alloc_free_page(
+        let page_no = ready(fseg_alloc_free_page(
             io,
             space,
             hdr,
             prev_page_no + 1,
             Direction::FspUp,
-        )?;
+        ))?;
         if page_no == FILL_NULL {
             return Err(DbErr::OutOfFileSpace);
         }
@@ -401,15 +403,19 @@ pub fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
 /// The page source of the transaction system, shared by the transaction
 /// objects, the rollback segments and purge.
 ///
-/// INTERIM(P4): a mutex over an [`FspIo`] page source, standing in for
-/// the buffer pool and mini-transactions until `MtrPage` lands. It is the
-/// last latch in the order (trx undo mutex, then rseg mutex, then the trx
-/// system mutex, then this).
-pub type SharedIo = std::sync::Arc<parking_lot::Mutex<dyn FspIo + Send>>;
+/// INTERIM(P5b3): a mutex over an in-memory page source
+/// ([`Pages`](crate::fsp::fsp0io::Pages)), standing in for the buffer pool
+/// and per-operation mini-transactions until the transaction layer is
+/// async. It is the last latch in the order (trx undo mutex, then rseg
+/// mutex, then the trx system mutex, then this); it is never held across
+/// an `.await` (the layer is synchronous and uses
+/// [`SyncPages`](crate::fut::fut0fut::SyncPages)).
+pub type SharedIo =
+    std::sync::Arc<parking_lot::Mutex<crate::fsp::fsp0io::Pages>>;
 
 /// Wraps a page source as a [`SharedIo`].
-pub fn shared_io<IO: FspIo + Send + 'static>(io: IO) -> SharedIo {
-    std::sync::Arc::new(parking_lot::Mutex::new(io))
+pub fn shared_io(io: impl Into<crate::fsp::fsp0io::Pages>) -> SharedIo {
+    std::sync::Arc::new(parking_lot::Mutex::new(io.into()))
 }
 
 /// A transaction in the transaction list, as read views and purge see it.
@@ -502,7 +508,7 @@ impl TrxSys {
             let mut g = io.lock();
             let slots: Vec<RsegSlot> = {
                 let h = TrxSysHeader::new_checked(
-                    g.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+                    g.page_now(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
                 )?;
                 (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect()
             };
@@ -519,7 +525,7 @@ impl TrxSys {
                 recovered_undo.push((i, rec));
             }
             TrxSysHeader::new_checked(
-                g.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+                g.page_now(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
             )?
             .trx_id_store()
         };
@@ -587,7 +593,7 @@ impl TrxSys {
             // trx_sys_flush_max_trx_id
             let mut g = self.shared.io.lock();
             TrxSysHeader::new_checked(
-                g.page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+                g.page_raw(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
             )?
             .set_trx_id_store(st.max_trx_id);
         }

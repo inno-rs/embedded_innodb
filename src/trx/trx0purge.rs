@@ -16,6 +16,7 @@ use std::{future::Future, sync::Arc};
 
 use parking_lot::Mutex;
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
@@ -60,12 +61,12 @@ pub fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
     let space = rseg.space;
     if undo.state != TrxUndoState::Cached {
         let mut h =
-            RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?;
+            RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?;
         h.set_undo_slot(undo.id, FILL_NULL);
         let n = h.history_size();
         h.set_history_size(n + undo.size);
     }
-    flst_add_first(
+    ready(flst_add_first(
         io,
         space,
         FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY),
@@ -73,7 +74,7 @@ pub fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
             undo.hdr_page_no,
             undo.hdr_offset + TRX_UNDO_HISTORY_NODE,
         ),
-    )?;
+    ))?;
     {
         let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
         let mut h = p.log_header_mut(undo.hdr_offset)?;
@@ -257,14 +258,14 @@ impl TrxPurge {
         p.next_stored = false;
         p.n_pages_handled += 1;
         let mut io = self.sys.io().lock();
-        let prev = flst_get_prev_addr(
+        let prev = ready(flst_get_prev_addr(
             &mut *io,
             rseg.space,
             FilAddr::new(
                 rseg.last_page_no,
                 rseg.last_offset + TRX_UNDO_HISTORY_NODE,
             ),
-        )?;
+        ))?;
         if prev.page_no == FILL_NULL {
             rseg.last_page_no = FILL_NULL;
             return Ok(());
@@ -501,7 +502,7 @@ impl TrxPurge {
         let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
         let space = rseg.space;
         let mut io = self.sys.io().lock();
-        let mut node = flst_get_last(&mut *io, space, base)?;
+        let mut node = ready(flst_get_last(&mut *io, space, base))?;
         let mut n_removed = 0u32;
         loop {
             if node.page_no == FILL_NULL {
@@ -526,10 +527,12 @@ impl TrxPurge {
             }
             if trx_no >= limit_trx_no {
                 *removed += n_removed;
-                flst_truncate_end(&mut *io, space, base, node, n_removed)?;
+                ready(flst_truncate_end(
+                    &mut *io, space, base, node, n_removed,
+                ))?;
                 return Ok(());
             }
-            let prev = flst_get_prev_addr(&mut *io, space, node)?;
+            let prev = ready(flst_get_prev_addr(&mut *io, space, node))?;
             n_removed += 1;
             if state == TrxUndoState::ToPurge.raw() && next_log == 0 {
                 self.free_segment(&mut *io, rseg, node, off, n_removed)?;
@@ -553,9 +556,9 @@ impl TrxPurge {
     /// is the oldest in the history, and cuts it and the `n_removed - 1`
     /// logs after it off the history list (the caller updates
     /// `rseg_history_len`).
-    fn free_segment(
+    fn free_segment<IO: FspIo + ?Sized>(
         &self,
-        io: &mut (dyn FspIo + Send),
+        io: &mut IO,
         rseg: &mut TrxRseg,
         node: FilAddr,
         hdr_offset: usize,
@@ -568,13 +571,18 @@ impl TrxPurge {
         undo_page_mut(io, space, hdr_page_no)?
             .log_header_mut(hdr_offset)?
             .set_del_marks(false);
-        while !fseg_free_step_not_header(io, space, fseg_hdr(hdr_page_no))? {}
-        let seg_size = flst_get_len(io, space, page_list_addr(hdr_page_no))?;
+        while !ready(fseg_free_step_not_header(
+            io,
+            space,
+            fseg_hdr(hdr_page_no),
+        ))? {}
+        let seg_size =
+            ready(flst_get_len(io, space, page_list_addr(hdr_page_no)))?;
         let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-        flst_cut_end(io, space, base, node, n_removed)?;
-        while !fseg_free_step(io, space, fseg_hdr(hdr_page_no))? {}
+        ready(flst_cut_end(io, space, base, node, n_removed))?;
+        while !ready(fseg_free_step(io, space, fseg_hdr(hdr_page_no)))? {}
         let mut h =
-            RsegHeader::new_checked(io.page_mut(space, rseg.page_no)?)?;
+            RsegHeader::new_checked(io.page_raw(space, rseg.page_no)?)?;
         let hist = h.history_size();
         h.set_history_size(
             hist.checked_sub(seg_size).ok_or(DbErr::Corruption)?,

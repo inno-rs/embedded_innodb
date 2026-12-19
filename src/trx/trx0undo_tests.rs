@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use pretty_assertions::assert_eq;
 
     use crate::{
@@ -8,7 +10,6 @@ mod tests {
             fsp0fsp::fsp_validate, fsp0io::MemSpaces,
             fsp0sys::create_system_tablespace,
         },
-        fut::fut0fut::FilePages,
         innodb::innodb0types::{DbErr, PageNo},
         page::page0types::be,
         trx::{
@@ -26,7 +27,7 @@ mod tests {
     fn sys() -> (MemSpaces, TrxRseg) {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).unwrap();
+        ready(create_system_tablespace(&mut io, 640)).unwrap();
         let (rseg, rec, hist) =
             trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).unwrap();
         assert!(rec.insert.is_empty() && rec.update.is_empty());
@@ -37,7 +38,7 @@ mod tests {
     }
 
     fn slot(io: &mut MemSpaces, n: usize) -> PageNo {
-        RsegHeader::new_checked(io.page(0, RSEG_PAGE).unwrap())
+        RsegHeader::new_checked(io.page_now(0, RSEG_PAGE).unwrap())
             .unwrap()
             .undo_slot(n)
     }
@@ -144,7 +145,7 @@ mod tests {
         assert!(!h.dict_trans());
         assert_eq!(h.next_log(), 0);
         assert_eq!(h.prev_log(), 0);
-        fsp_validate(&mut io, 0).unwrap();
+        ready(fsp_validate(&mut io, 0)).unwrap();
 
         // With XA, the records start after the XID.
         let u2 = trx_undo_create(
@@ -243,7 +244,7 @@ mod tests {
         assert_eq!(again.top_undo_no, undo.top_undo_no);
         assert_eq!(again.size, undo.size);
         assert!(!again.empty);
-        fsp_validate(&mut io, 0).unwrap();
+        ready(fsp_validate(&mut io, 0)).unwrap();
     }
 
     #[test]
@@ -279,7 +280,7 @@ mod tests {
         assert!(walk(&mut io, &undo).is_empty());
         assert_eq!(undo.size, 1);
         assert_eq!(undo.last_page_no, undo.hdr_page_no);
-        fsp_validate(&mut io, 0).unwrap();
+        ready(fsp_validate(&mut io, 0)).unwrap();
     }
 
     #[test]
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(st, TrxUndoState::ToFree);
         trx_undo_seg_free(&mut io, &rseg, &undo).unwrap();
         assert_eq!(slot(&mut io, undo.id), FILL_NULL);
-        fsp_validate(&mut io, 0).unwrap();
+        ready(fsp_validate(&mut io, 0)).unwrap();
         // The slot is reused.
         let u = trx_undo_create(
             &mut io,
@@ -486,7 +487,7 @@ mod tests {
         }
         // Pretend the log is in the history list.
         let size = undo.size;
-        RsegHeader::new_checked(io.page_mut(0, RSEG_PAGE).unwrap())
+        RsegHeader::new_checked(io.page_raw(0, RSEG_PAGE).unwrap())
             .unwrap()
             .set_history_size(size);
         let all = walk(&mut io, &undo);
@@ -514,7 +515,7 @@ mod tests {
         let freed =
             size - trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).unwrap();
         assert!(freed > 0);
-        let hist = RsegHeader::new_checked(io.page(0, RSEG_PAGE).unwrap())
+        let hist = RsegHeader::new_checked(io.page_now(0, RSEG_PAGE).unwrap())
             .unwrap()
             .history_size();
         assert_eq!(hist, size - freed);
@@ -528,7 +529,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(walk(&mut io, &undo), left);
-        fsp_validate(&mut io, 0).unwrap();
+        ready(fsp_validate(&mut io, 0)).unwrap();
     }
 
     #[test]
@@ -597,7 +598,7 @@ mod tests {
         rseg.max_size = u32::MAX;
         {
             let mut h =
-                RsegHeader::new_checked(io.page_mut(0, RSEG_PAGE).unwrap())
+                RsegHeader::new_checked(io.page_raw(0, RSEG_PAGE).unwrap())
                     .unwrap();
             for i in 0..crate::trx::trx0rseg::TRX_RSEG_N_SLOTS {
                 h.set_undo_slot(i, 1);

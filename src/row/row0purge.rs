@@ -8,6 +8,7 @@
 //! entries of changed ordering fields are removed the same way, and
 //! externally stored columns the update replaced are freed.
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::{
@@ -71,13 +72,13 @@ impl Node<'_> {
     ) -> Result<bool, DbErr> {
         let def = &self.table.clust().def;
         if self.found_clust {
-            return self.pcur.restore_position(io, def, mode);
+            return ready(self.pcur.restore_position(io, def, mode));
         }
         let found =
             row_search_index_entry(io, def, &self.r, mode, &mut self.pcur)?;
         self.found_clust = found;
         if found {
-            self.pcur.store_position(io, def)?;
+            ready(self.pcur.store_position(io, def))?;
         }
         Ok(found)
     }
@@ -100,23 +101,23 @@ impl Node<'_> {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(
+                ready(btr_cur_optimistic_delete(
                     io,
                     &mut self.pcur.btr_cur,
                     &clust.def,
-                )
+                ))
             } else {
-                btr_cur_pessimistic_delete(
+                ready(btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut self.pcur.btr_cur,
                     &clust.def,
                     RbCtx::None,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        self.pcur.commit_specify_mtr(io);
+        ready(self.pcur.commit_specify_mtr(io))?;
         r
     }
 
@@ -166,19 +167,23 @@ impl Node<'_> {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
+                ready(btr_cur_optimistic_delete(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                ))
             } else {
-                btr_cur_pessimistic_delete(
+                ready(btr_cur_pessimistic_delete(
                     io,
                     false,
                     &mut pcur.btr_cur,
                     &index.def,
                     RbCtx::None,
-                )?;
+                ))?;
                 Ok(true)
             }
         })();
-        io.commit();
+        io.commit_now()?;
         r
     }
 
@@ -247,22 +252,22 @@ fn free_extern_from_undo<IO: BtrIo + ?Sized>(
     let mut page_no = be32(field_ref, BTR_EXTERN_PAGE_NO);
     let root = def.root_page_id();
     let r = (|| -> Result<(), DbErr> {
-        io.lock_index(root, true);
-        io.latch_page(root, PageLatch::X)?;
+        ready(io.lock_index(root, true))?;
+        ready(io.latch_page(root, PageLatch::X))?;
         while page_no != FILL_NULL {
             let ext = PageId { space_id, page_no };
-            io.latch_page(ext, PageLatch::X)?;
+            ready(io.latch_page(ext, PageLatch::X))?;
             let next = be32(
-                io.page(space_id, page_no)?,
+                io.page_now(space_id, page_no)?,
                 FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
             );
-            btr_page_free_low(io, def, ext, 0)?;
+            ready(btr_page_free_low(io, def, ext, 0))?;
             io.release_page(ext);
             page_no = next;
         }
         Ok(())
     })();
-    io.commit();
+    io.commit_now()?;
     r
 }
 

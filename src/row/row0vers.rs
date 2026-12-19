@@ -9,6 +9,7 @@
 //! ([`row_vers_build_for_consistent_read`]) and purge
 //! ([`row_vers_old_has_index_entry`]).
 
+use crate::fut::fut0fut::SyncPages;
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     data::data0types::{DATA_BINARY, DTuple},
@@ -44,7 +45,7 @@ pub fn pcur_user_rec<IO: BtrIo + ?Sized>(
     if !page_rec_is_user_rec(pcur.rec()) {
         return Ok(None);
     }
-    let p = io.page(pcur.page().space_id, pcur.page().page_no)?;
+    let p = io.page_now(pcur.page().space_id, pcur.page().page_no)?;
     RecCopy::from_buf(p, pcur.rec(), &index.def).map(Some)
 }
 

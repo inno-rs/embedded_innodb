@@ -29,7 +29,7 @@ use crate::{
     },
     mach::mach0data::mach_get_compressed_size,
     mtr::{
-        mtr0mtr::{Mtr, MtrLogSink},
+        mtr0mtr::{Mtr, MtrLogSink, NoteFn},
         mtr0types::{MlogType, MtrLogMode},
     },
     page::page0types::PageWrite,
@@ -58,11 +58,11 @@ impl Recorder {
 }
 
 impl MtrLogSink for Recorder {
-    async fn append_group<'a, R: Send + 'a>(
+    async fn append_group<'a>(
         &'a self,
         group: &'a [u8],
-        f: impl FnOnce(Lsn, Lsn) -> R + Send + 'a,
-    ) -> Result<R, DbErr> {
+        f: NoteFn<'a>,
+    ) -> Result<(Lsn, Lsn), DbErr> {
         let mut groups = self.groups.lock();
         let (s, e) = if group.is_empty() {
             let c = self.lsn.current();
@@ -71,7 +71,8 @@ impl MtrLogSink for Recorder {
             self.lsn.alloc(group.len() as u64)
         };
         groups.push((s, e, group.to_vec()));
-        Ok(f(s, e))
+        f(s, e);
+        Ok((s, e))
     }
 
     fn log_free_check<'a>(
@@ -579,4 +580,145 @@ async fn index_latches_in_the_memo() {
     assert_eq!(c.index_latch(root), Some(true));
     c.commit().await.unwrap();
     assert_eq!(c.index_latch(root), None);
+}
+
+/// fsp and fut over the buffer pool: every mtr passes the redo self-check
+/// at commit, and replaying all committed groups from the initial (zero)
+/// file reproduces the page bodies in the pool (encode -> apply for
+/// MLOG_1BYTE/2BYTES/4BYTES/8BYTES, MLOG_INIT_FILE_PAGE and
+/// MLOG_IBUF_BITMAP_INIT).
+#[tokio::test]
+async fn fsp_and_flst_on_the_pool_replay_from_redo() {
+    use std::collections::HashMap;
+
+    use crate::{
+        fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
+        fsp::{
+            fsp0fsp::{
+                FsegHeaderRef, fseg_alloc_free_page, fseg_create,
+                fseg_free_page, fsp_header_init, fsp_validate,
+            },
+            fsp0sys::PAGE_BTR_SEG_TOP,
+            fsp0types::Direction,
+        },
+        fut::fut0lst::{
+            FilAddr, flst_add_first, flst_add_last, flst_get_len, flst_init,
+            flst_insert_after, flst_remove, flst_validate,
+        },
+        innodb::innodb0types::PageId,
+        log::log0apply::recv_apply_log_rec_body,
+        mtr::mtr0mtr::{MtrEnv, redo_verified_pages},
+        mtr::mtr0types::MlogType,
+        page::page0page::PAGE_HEADER,
+    };
+
+    let env = Env::new();
+    let p =
+        HashPool::new(BufPoolConfig::with_frames(128), env.deps()).unwrap();
+    let log = Recorder::new(&env);
+    // Space 0 auto-extends (256 pages leave too few free extents for
+    // segment reservations).
+    let menv = MtrEnv::new(
+        env.fil.clone(),
+        Some(crate::fsp::fsp0io::SysAutoExtend::default_for(256)),
+        None,
+    );
+    let verified = redo_verified_pages();
+    let sp = 0;
+
+    let mut m = Mtr::with_env(&p, &log, &menv);
+    fsp_header_init(&mut m, sp, 256, 0).await.unwrap();
+    m.commit().await.unwrap();
+
+    let off = PAGE_HEADER + PAGE_BTR_SEG_TOP;
+    let seg_page = fseg_create(&mut m, sp, 0, off).await.unwrap().unwrap();
+    m.commit().await.unwrap();
+    let hdr = FsegHeaderRef { page_no: seg_page, off };
+    let mut pages = Vec::new();
+    let mut hint = seg_page + 1;
+    for i in 0..80 {
+        let pg = fseg_alloc_free_page(&mut m, sp, hdr, hint, Direction::FspUp)
+            .await
+            .unwrap();
+        pages.push(pg);
+        hint = pg + 1;
+        if i % 7 == 0 {
+            m.commit().await.unwrap();
+        }
+    }
+    m.commit().await.unwrap();
+
+    // A list on the allocated pages.
+    let base = FilAddr::new(pages[0], 100);
+    flst_init(&mut m, sp, base).await.unwrap();
+    let nodes: Vec<FilAddr> =
+        pages[1..9].iter().map(|&pg| FilAddr::new(pg, 200)).collect();
+    for n in &nodes[..4] {
+        flst_add_last(&mut m, sp, base, *n).await.unwrap();
+    }
+    flst_add_first(&mut m, sp, base, nodes[4]).await.unwrap();
+    flst_insert_after(&mut m, sp, base, nodes[0], nodes[5]).await.unwrap();
+    m.commit().await.unwrap();
+    flst_remove(&mut m, sp, base, nodes[2]).await.unwrap();
+    flst_add_last(&mut m, sp, base, nodes[6]).await.unwrap();
+    m.commit().await.unwrap();
+    assert_eq!(flst_get_len(&mut m, sp, base).await.unwrap(), 6);
+    flst_validate(&mut m, sp, base).await.unwrap();
+    m.commit().await.unwrap();
+
+    // Free some pages (nothing is allocated afterwards, so no page is
+    // re-created with stale contents the pool zeroes and redo does not).
+    for &pg in pages[40..].iter() {
+        fseg_free_page(&mut m, sp, hdr, pg).await.unwrap();
+    }
+    m.commit().await.unwrap();
+    fsp_validate(&mut m, sp).await.unwrap();
+    m.commit().await.unwrap();
+    assert!(
+        redo_verified_pages() > verified,
+        "the redo self-check did not run"
+    );
+
+    // Replay every committed group on zero pages.
+    let mut imgs: HashMap<PageId, Vec<u8>> = HashMap::new();
+    let mut types = std::collections::BTreeSet::new();
+    for (_, _, group) in log.groups.lock().iter() {
+        let mut pos = 0;
+        while pos < group.len() {
+            let (r, len) = recv_parse_log_rec(&group[pos..]).unwrap();
+            pos += len;
+            if matches!(
+                r.ty,
+                MlogType::MLogMultiRecEnd | MlogType::MLogDummyRecord
+            ) {
+                continue;
+            }
+            types.insert(format!("{:?}", r.ty));
+            let id = PageId { space_id: r.space, page_no: r.page_no };
+            let img =
+                imgs.entry(id).or_insert_with(|| vec![0u8; UNIV_PAGE_SIZE]);
+            recv_apply_log_rec_body(&r, img).unwrap();
+        }
+    }
+    for t in [
+        "MLog1Byte",
+        "MLog2Bytes",
+        "MLog4Bytes",
+        "MLog8Bytes",
+        "MLogInitFilePage",
+        "MLogIbufBitmapInit",
+    ] {
+        assert!(types.contains(t), "{t} not emitted: {types:?}");
+    }
+    assert!(imgs.len() > 80);
+    for (id, img) in &imgs {
+        let s = m.get_s(*id).await.unwrap();
+        let frame = m.bytes(s);
+        assert_eq!(
+            &img[FIL_PAGE_DATA..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END],
+            &frame[FIL_PAGE_DATA..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END],
+            "page {id} differs from its redo"
+        );
+    }
+    m.commit().await.unwrap();
 }

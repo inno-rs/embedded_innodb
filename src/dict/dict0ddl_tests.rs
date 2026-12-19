@@ -4,6 +4,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::fut::fut0fut::{SyncPages, ready};
     use std::sync::Arc;
 
     use crate::{
@@ -61,13 +63,14 @@ mod tests {
         async fn new() -> Env {
             let mut m = MemBtr::new();
             m.spaces.create_space(0, 1024);
-            create_system_tablespace(&mut m, 1024).unwrap();
+            ready(create_system_tablespace(&mut m, 1024)).unwrap();
             let (ok, n) =
-                fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Undo)
+                ready(fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Undo))
                     .unwrap();
             assert!(ok);
             assert_eq!(
-                fseg_create_general(&mut m, 0, 0, 38 + 18 + 4, true).unwrap(),
+                ready(fseg_create_general(&mut m, 0, 0, 38 + 18 + 4, true))
+                    .unwrap(),
                 Some(45)
             );
             m.release_free_extents(0, n);
@@ -105,7 +108,7 @@ mod tests {
         }
 
         async fn validate(&self, space: u32) {
-            fsp_validate(&mut *self.io.lock().await, space).unwrap();
+            ready(fsp_validate(&mut *self.io.lock().await, space)).unwrap();
         }
 
         /// The undeleted records of system table `name`.

@@ -136,7 +136,7 @@ impl BtrPcur {
 
     /// `btr_pcur_open_func`: searches the leaf level with `mode` and
     /// `latch_mode`.
-    pub fn open<IO: BtrIo + ?Sized>(
+    pub async fn open<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -145,11 +145,11 @@ impl BtrPcur {
         latch_mode: usize,
     ) -> Result<(), DbErr> {
         self.stored = None;
-        self.open_with_no_init(io, index, tuple, mode, latch_mode)
+        self.open_with_no_init(io, index, tuple, mode, latch_mode).await
     }
 
     /// `btr_pcur_open_with_no_init_func`.
-    pub fn open_with_no_init<IO: BtrIo + ?Sized>(
+    pub async fn open_with_no_init<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -168,7 +168,8 @@ impl BtrPcur {
             mode,
             latch_mode,
             &mut self.btr_cur,
-        )?;
+        )
+        .await?;
         self.pos_state = PosState::IsPositioned;
         self.stored = None;
         Ok(())
@@ -176,7 +177,7 @@ impl BtrPcur {
 
     /// `btr_pcur_open_at_index_side`: before the first (`from_left`) or
     /// after the last record of the index.
-    pub fn open_at_index_side<IO: BtrIo + ?Sized>(
+    pub async fn open_at_index_side<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         from_left: bool,
@@ -191,7 +192,8 @@ impl BtrPcur {
             index,
             latch_mode,
             &mut self.btr_cur,
-        )?;
+        )
+        .await?;
         self.pos_state = PosState::IsPositioned;
         self.stored = None;
         Ok(())
@@ -200,7 +202,7 @@ impl BtrPcur {
     /// `btr_pcur_open_on_user_rec_func` for `PAGE_CUR_GE` / `PAGE_CUR_G`:
     /// on the first user record satisfying the search, or after the last
     /// in the tree.
-    pub fn open_on_user_rec<IO: BtrIo + ?Sized>(
+    pub async fn open_on_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -212,9 +214,9 @@ impl BtrPcur {
             // 1.0.6: "Not implemented yet".
             return Err(DbErr::Error);
         }
-        self.open(io, index, tuple, mode, latch_mode)?;
+        self.open(io, index, tuple, mode, latch_mode).await?;
         if self.is_after_last_on_page() {
-            self.move_to_next_user_rec(io)?;
+            self.move_to_next_user_rec(io).await?;
         }
         Ok(())
     }
@@ -242,30 +244,30 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_is_before_first_in_tree`.
-    pub fn is_before_first_in_tree<IO: BtrIo + ?Sized>(
+    pub async fn is_before_first_in_tree<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        Ok(btr_page_get_prev(frame(io, self.btr_cur.page)?) == FILL_NULL
+        Ok(btr_page_get_prev(frame(io, self.btr_cur.page).await?) == FILL_NULL
             && self.is_before_first_on_page())
     }
 
     /// `btr_pcur_is_after_last_in_tree`.
-    pub fn is_after_last_in_tree<IO: BtrIo + ?Sized>(
+    pub async fn is_after_last_in_tree<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        Ok(btr_page_get_next(frame(io, self.btr_cur.page)?) == FILL_NULL
+        Ok(btr_page_get_next(frame(io, self.btr_cur.page).await?) == FILL_NULL
             && self.is_after_last_on_page())
     }
 
     /// `btr_pcur_move_to_next_on_page`.
-    pub fn move_to_next_on_page<IO: BtrIo + ?Sized>(
+    pub async fn move_to_next_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec = page_rec_get_next(
-            frame(io, self.btr_cur.page)?,
+            frame(io, self.btr_cur.page).await?,
             self.btr_cur.rec,
         )?;
         self.stored = None;
@@ -273,12 +275,12 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_prev_on_page`.
-    pub fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
+    pub async fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec = page_rec_get_prev(
-            frame(io, self.btr_cur.page)?,
+            frame(io, self.btr_cur.page).await?,
             self.btr_cur.rec,
         )?;
         self.stored = None;
@@ -286,12 +288,12 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_last_on_page`: on the supremum of the page.
-    pub fn move_to_last_on_page<IO: BtrIo + ?Sized>(
+    pub async fn move_to_last_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec =
-            page_get_supremum_rec(frame(io, self.btr_cur.page)?);
+            page_get_supremum_rec(frame(io, self.btr_cur.page).await?);
         self.stored = None;
         Ok(())
     }
@@ -299,19 +301,19 @@ impl BtrPcur {
     /// `btr_pcur_move_to_next_user_rec`: to the next user record in the
     /// tree, crossing pages. Returns `false` (cursor after the last in the
     /// tree) if there is none.
-    pub fn move_to_next_user_rec<IO: BtrIo + ?Sized>(
+    pub async fn move_to_next_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
         self.stored = None;
         loop {
             if self.is_after_last_on_page() {
-                if self.is_after_last_in_tree(io)? {
+                if self.is_after_last_in_tree(io).await? {
                     return Ok(false);
                 }
-                self.move_to_next_page(io)?;
+                self.move_to_next_page(io).await?;
             } else {
-                self.move_to_next_on_page(io)?;
+                self.move_to_next_on_page(io).await?;
             }
             if self.is_on_user_rec() {
                 return Ok(true);
@@ -320,7 +322,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_prev_user_rec`.
-    pub fn move_to_prev_user_rec<IO: BtrIo + ?Sized>(
+    pub async fn move_to_prev_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -328,12 +330,12 @@ impl BtrPcur {
         self.stored = None;
         loop {
             if self.is_before_first_on_page() {
-                if self.is_before_first_in_tree(io)? {
+                if self.is_before_first_in_tree(io).await? {
                     return Ok(false);
                 }
-                self.move_backward_from_page(io, index)?;
+                self.move_backward_from_page(io, index).await?;
             } else {
-                self.move_to_prev_on_page(io)?;
+                self.move_to_prev_on_page(io).await?;
             }
             if self.is_on_user_rec() {
                 return Ok(true);
@@ -344,44 +346,44 @@ impl BtrPcur {
     /// `btr_pcur_move_to_next`: to the next record (possibly the infimum
     /// of the next page). Returns `false` if the cursor was after the last
     /// record of the tree.
-    pub fn move_to_next<IO: BtrIo + ?Sized>(
+    pub async fn move_to_next<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
         self.stored = None;
         if self.is_after_last_on_page() {
-            if self.is_after_last_in_tree(io)? {
+            if self.is_after_last_in_tree(io).await? {
                 return Ok(false);
             }
-            self.move_to_next_page(io)?;
+            self.move_to_next_page(io).await?;
             return Ok(true);
         }
-        self.move_to_next_on_page(io)?;
+        self.move_to_next_on_page(io).await?;
         Ok(true)
     }
 
     /// `btr_pcur_move_to_prev`.
-    pub fn move_to_prev<IO: BtrIo + ?Sized>(
+    pub async fn move_to_prev<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
     ) -> Result<bool, DbErr> {
         self.stored = None;
         if self.is_before_first_on_page() {
-            if self.is_before_first_in_tree(io)? {
+            if self.is_before_first_in_tree(io).await? {
                 return Ok(false);
             }
-            self.move_backward_from_page(io, index)?;
+            self.move_backward_from_page(io, index).await?;
             return Ok(true);
         }
-        self.move_to_prev_on_page(io)?;
+        self.move_to_prev_on_page(io).await?;
         Ok(true)
     }
 
     /// `btr_pcur_move_to_next_page`: from the supremum of a page to the
     /// infimum of the next one, latching the next page before releasing
     /// this one.
-    pub fn move_to_next_page<IO: BtrIo + ?Sized>(
+    pub async fn move_to_next_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -393,13 +395,13 @@ impl BtrPcur {
         debug_assert!(self.is_after_last_on_page());
         self.stored = None;
         let page = self.btr_cur.page;
-        let next_no = btr_page_get_next(frame(io, page)?);
+        let next_no = btr_page_get_next(frame(io, page).await?);
         if next_no == FILL_NULL {
             return Err(DbErr::Corruption);
         }
         let next = PageId { space_id: page.space_id, page_no: next_no };
-        io.latch_page(next, PageLatch::from_rw(self.latch_mode))?;
-        let np = frame(io, next)?;
+        io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
+        let np = frame(io, next).await?;
         if btr_page_get_prev(np) != page.page_no {
             return Err(DbErr::Corruption);
         }
@@ -415,7 +417,7 @@ impl BtrPcur {
     /// it stores the position, commits the mini-transaction and restores
     /// the position with `BTR_SEARCH_PREV` / `BTR_MODIFY_PREV`, which
     /// latches the left sibling too.
-    pub fn move_backward_from_page<IO: BtrIo + ?Sized>(
+    pub async fn move_backward_from_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -430,16 +432,16 @@ impl BtrPcur {
             BTR_MODIFY_LEAF => BTR_MODIFY_PREV,
             _ => return Err(DbErr::Error),
         };
-        self.store_position(io, index)?;
-        io.commit();
-        self.restore_position(io, index, latch_mode2)?;
+        self.store_position(io, index).await?;
+        io.commit().await?;
+        self.restore_position(io, index, latch_mode2).await?;
         let page = self.btr_cur.page;
-        let prev_no = btr_page_get_prev(frame(io, page)?);
+        let prev_no = btr_page_get_prev(frame(io, page).await?);
         if prev_no != FILL_NULL {
             let left = self.btr_cur.left_page.ok_or(DbErr::Corruption)?;
             if self.is_before_first_on_page() {
                 io.release_page(page);
-                let sup = page_get_supremum_rec(frame(io, left)?);
+                let sup = page_get_supremum_rec(frame(io, left).await?);
                 self.btr_cur.page = left;
                 self.btr_cur.rec = sup;
             } else {
@@ -456,7 +458,7 @@ impl BtrPcur {
     /// `btr_pcur_store_position`: remembers the ordering prefix of the
     /// record under the cursor (or of its neighbour if the cursor is on
     /// the infimum or supremum) and the page's modify clock.
-    pub fn store_position<IO: BtrIo + ?Sized>(
+    pub async fn store_position<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -471,7 +473,7 @@ impl BtrPcur {
             io.page_latch(page),
             Some(PageLatch::S | PageLatch::X)
         ));
-        let p = frame(io, page)?;
+        let p = frame(io, page).await?;
         let mut rec = self.btr_cur.rec;
         if page_get_n_recs(p) == 0 {
             // An empty tree: no modify clock; restoring always searches.
@@ -523,7 +525,7 @@ impl BtrPcur {
     /// greater than the stored predecessor; in an empty tree, at the
     /// same end of the tree. Returns `true` if the cursor is on a record
     /// whose ordering fields equal the stored ones.
-    pub fn restore_position<IO: BtrIo + ?Sized>(
+    pub async fn restore_position<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -545,7 +547,8 @@ impl BtrPcur {
                 index,
                 latch_mode,
                 &mut self.btr_cur,
-            )?;
+            )
+            .await?;
             self.latch_mode = latch_mode;
             self.pos_state = PosState::IsPositioned;
             if let Some(s) = self.stored.as_mut() {
@@ -556,14 +559,14 @@ impl BtrPcur {
         let old_rec = stored.old_rec.clone().ok_or(DbErr::Corruption)?;
         if latch_mode == BTR_SEARCH_LEAF || latch_mode == BTR_MODIFY_LEAF {
             // `buf_page_optimistic_get`: the same page, unchanged.
-            io.latch_page(stored.page, PageLatch::from_rw(latch_mode))?;
+            io.latch_page(stored.page, PageLatch::from_rw(latch_mode)).await?;
             if io.modify_clock(stored.page) == stored.modify_clock {
                 self.pos_state = PosState::IsPositioned;
                 self.latch_mode = latch_mode;
                 debug_assert_eq!(self.btr_cur.page, stored.page);
                 if stored.rel_pos == RelPos::On {
                     if cfg!(debug_assertions) {
-                        let p = frame(io, stored.page)?;
+                        let p = frame(io, stored.page).await?;
                         let offsets = rec_get_offsets(
                             p,
                             self.btr_cur.rec,
@@ -594,10 +597,10 @@ impl BtrPcur {
             _ => PAGE_CUR_L,
         };
         let old_mode = self.search_mode;
-        self.open_with_no_init(io, index, &old_rec, mode, latch_mode)?;
+        self.open_with_no_init(io, index, &old_rec, mode, latch_mode).await?;
         self.search_mode = old_mode;
         if stored.rel_pos == RelPos::On && self.is_on_user_rec() {
-            let p = frame(io, self.btr_cur.page)?;
+            let p = frame(io, self.btr_cur.page).await?;
             let offsets =
                 rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
             if cmp_dtuple_rec(
@@ -620,13 +623,13 @@ impl BtrPcur {
                 return Ok(true);
             }
         }
-        self.store_position(io, index)?;
+        self.store_position(io, index).await?;
         Ok(false)
     }
 
     /// `btr_pcur_release_leaf`: releases the leaf latch; the cursor
     /// becomes detached.
-    pub fn release_leaf<IO: BtrIo + ?Sized>(
+    pub async fn release_leaf<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -641,10 +644,14 @@ impl BtrPcur {
 
     /// `btr_pcur_commit_specify_mtr`: commits the mini-transaction; the
     /// cursor becomes detached.
-    pub fn commit_specify_mtr<IO: BtrIo + ?Sized>(&mut self, io: &mut IO) {
+    pub async fn commit_specify_mtr<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+    ) -> Result<(), DbErr> {
         self.latch_mode = BTR_NO_LATCHES;
-        io.commit();
+        io.commit().await?;
         self.pos_state = PosState::WasPositioned;
+        Ok(())
     }
 
     /// `btr_pcur_detach`.

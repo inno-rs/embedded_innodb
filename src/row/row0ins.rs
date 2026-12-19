@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::{
@@ -140,7 +141,7 @@ fn rec_at<IO: BtrIo + ?Sized>(
     page: crate::innodb::innodb0types::PageId,
     rec: usize,
 ) -> Result<RecCopy, DbErr> {
-    let p = io.page(page.space_id, page.page_no)?;
+    let p = io.page_now(page.space_id, page.page_no)?;
     RecCopy::from_buf(p, rec, &index.def)
 }
 
@@ -170,7 +171,7 @@ fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
     }
     if cur.up_match >= n_unique {
         let next = {
-            let p = io.page(cur.page.space_id, cur.page.page_no)?;
+            let p = io.page_now(cur.page.space_id, cur.page.page_no)?;
             page_rec_get_next(p, cur.rec)?
         };
         if !page_rec_is_supremum(next) {
@@ -209,7 +210,7 @@ fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
     entry.n_fields_cmp = n_unique;
     let r = (|| {
         let mut pcur = BtrPcur::new(&index.def);
-        pcur.open(io, &index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF)?;
+        ready(pcur.open(io, &index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF))?;
         loop {
             let (page, rec) = (pcur.page(), pcur.rec());
             if !page_rec_is_infimum(rec) {
@@ -239,12 +240,12 @@ fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
                     }
                 }
             }
-            if !pcur.move_to_next(io)? {
+            if !ready(pcur.move_to_next(io))? {
                 return Ok(());
             }
         }
     })();
-    io.commit();
+    io.commit_now()?;
     entry.n_fields_cmp = saved;
     r
 }
@@ -262,13 +263,13 @@ fn index_entry_low<IO: BtrIo + ?Sized>(
     let mut modify = false;
     let r =
         index_entry_low_mtr(io, rt, index, entry, mode, &mut big, &mut modify);
-    io.commit();
+    io.commit_now()?;
     let ok = r?;
     if let Some(big) = big {
         let def = &index.def;
         let mut cur = BtrCur::for_index(def);
         let r = (|| {
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 io,
                 def,
                 0,
@@ -276,16 +277,16 @@ fn index_entry_low<IO: BtrIo + ?Sized>(
                 PAGE_CUR_LE,
                 BTR_MODIFY_TREE,
                 &mut cur,
-            )?;
+            ))?;
             let offsets = {
-                let p = io.page(cur.page.space_id, cur.page.page_no)?;
+                let p = io.page_now(cur.page.space_id, cur.page.page_no)?;
                 rec_get_offsets(p, cur.rec, def, usize::MAX)?
             };
-            btr_store_big_rec_extern_fields(
+            ready(btr_store_big_rec_extern_fields(
                 io, def, cur.page, cur.rec, &offsets, &big,
-            )
+            ))
         })();
-        io.commit();
+        io.commit_now()?;
         r?;
         if !modify {
             dtuple_convert_back_big_rec(entry, big);
@@ -306,7 +307,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
-    btr_cur_search_to_nth_level(
+    ready(btr_cur_search_to_nth_level(
         io,
         def,
         0,
@@ -314,7 +315,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         PAGE_CUR_LE,
         mode | BTR_INSERT,
         &mut cur,
-    )?;
+    ))?;
     let n_unique = index.n_unique();
     if index.is_unique()
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
@@ -322,9 +323,9 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         if index.is_clust() {
             duplicate_error_in_clust(io, rt, index, &cur, entry)?;
         } else {
-            io.commit();
+            io.commit_now()?;
             scan_sec_index_for_duplicate(io, rt, index, entry)?;
-            btr_cur_search_to_nth_level(
+            ready(btr_cur_search_to_nth_level(
                 io,
                 def,
                 0,
@@ -332,7 +333,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
                 PAGE_CUR_LE,
                 mode | BTR_INSERT,
                 &mut cur,
-            )?;
+            ))?;
         }
     }
     // row_ins_must_modify
@@ -362,33 +363,33 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             )
         };
         if mode == BTR_MODIFY_LEAF {
-            let r = btr_cur_optimistic_update(
+            let r = ready(btr_cur_optimistic_update(
                 io, flags, &mut cur, def, &upd, 0, &mut thr,
-            )?;
+            ))?;
             return Ok(r == UpdateResult::Success);
         }
-        btr_cur_pessimistic_update(
+        ready(btr_cur_pessimistic_update(
             io, flags, &mut cur, def, &upd, 0, &mut thr, big,
-        )?;
+        ))?;
         return Ok(true);
     }
     let rec = if mode == BTR_MODIFY_LEAF {
-        match btr_cur_optimistic_insert(
+        match ready(btr_cur_optimistic_insert(
             io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        )? {
+        ))? {
             InsertResult::Inserted(rec) => rec,
             InsertResult::Fail => return Ok(false),
         }
     } else {
-        btr_cur_pessimistic_insert(
+        ready(btr_cur_pessimistic_insert(
             io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        )?
+        ))?
     };
     let _ = rec;
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
-        page_update_max_trx_id(frame_mut(io, cur.page)?, trx_id);
+        page_update_max_trx_id(ready(frame_mut(io, cur.page))?, trx_id);
     }
     Ok(true)
 }
@@ -454,7 +455,7 @@ pub fn row_ins_step<IO: BtrIo + ?Sized>(
         node.state = InsState::AllocRowId;
         Ok(())
     })();
-    io.commit();
+    let r = r.and(io.commit_now());
     (r, rt.wait.take())
 }
 
