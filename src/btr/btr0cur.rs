@@ -94,6 +94,10 @@ pub struct BtrCur {
     /// `left_block`: the left sibling latched by `BTR_SEARCH_PREV` /
     /// `BTR_MODIFY_PREV`.
     pub left_page: Option<PageId>,
+    /// The transaction of `cursor->thr`: a `BTR_INSERT` search buffers
+    /// the entry in the insert buffer (stamped with this id) only when it
+    /// is set.
+    pub thr_trx_id: Option<TrxId>,
 }
 
 impl BtrCur {
@@ -109,6 +113,7 @@ impl BtrCur {
             low_match: MATCH_UNDEFINED,
             low_bytes: 0,
             left_page: None,
+            thr_trx_id: None,
         }
     }
 
@@ -471,6 +476,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
+    let insert_planned = latch_mode & BTR_INSERT != 0;
+    let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
     let latch_mode =
         latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
     debug_assert!(level == 0 || mode == PAGE_CUR_LE);
@@ -501,6 +508,23 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let mut d = Descent::new(latch_mode);
     loop {
         let page = PageId { space_id: index.space, page_no };
+        if height == Some(0)
+            && level == 0
+            && insert_planned
+            && matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
+            && btr_cur_try_insert_to_ibuf(
+                io,
+                index,
+                tuple,
+                page,
+                ignore_sec_unique,
+                cursor,
+            )
+            .await?
+        {
+            io.release_index(root);
+            return Ok(());
+        }
         let taken = d.enter(io, page, height).await?;
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
@@ -551,6 +575,36 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         cursor.up_bytes = m.up_bytes;
     }
     Ok(())
+}
+
+/// The `BUF_GET_IF_IN_POOL` step of a `BTR_INSERT` search on the leaf
+/// level: if the insert buffer should be tried for `index` and the leaf
+/// `page` is not in the buffer pool, buffer `tuple` for it
+/// (`ibuf_insert`). Returns whether it was buffered
+/// (`BTR_CUR_INSERT_TO_IBUF`).
+async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    tuple: &DTuple,
+    page: PageId,
+    ignore_sec_unique: bool,
+    cursor: &mut BtrCur,
+) -> Result<bool, DbErr> {
+    let Some(trx_id) = cursor.thr_trx_id else {
+        return Ok(false);
+    };
+    let Some(ibuf) = io.ibuf_hooks() else {
+        return Ok(false);
+    };
+    if !ibuf.should_try(index, ignore_sec_unique) || io.page_resident(page) {
+        return Ok(false);
+    }
+    if !ibuf.insert(index.clone(), tuple.clone(), page, trx_id).await? {
+        return Ok(false);
+    }
+    cursor.flag = BtrCurFlag::InsertToIbuf;
+    cursor.page = page;
+    Ok(true)
 }
 
 /// `btr_cur_open_at_index_side`: positions `cursor` before the first
