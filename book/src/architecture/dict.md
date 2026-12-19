@@ -78,7 +78,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   - `create_or_check_foreign_constraint_tables`, which creates SYS_FOREIGN and
     SYS_FOREIGN_COLS at first startup. A unit test checks that their rows equal
     the records of a C-created `ibdata1`, including the ids and roots 46 to 49;
-  - `add_foreigns_to_dictionary`;
+  - `add_foreigns_to_dictionary`, and `add_foreign_constraints`, the Rust
+    entry point for creating constraints. It runs the checks of
+    `dict_create_foreign_constraints_low`, writes the rows, then runs
+    `dict_load_foreigns`;
   - `drop_table`, `drop_index`, `rename_table` (which also renames constraint
     ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (new roots and a
     new table id);

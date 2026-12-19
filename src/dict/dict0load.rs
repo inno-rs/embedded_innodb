@@ -481,8 +481,12 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             foreign_index: None,
             referenced_index: None,
         };
-        // dict_load_foreign_cols
-        let sys_cols = sys_table(self.sys, SYS_FOREIGN_COLS)?;
+        // dict_load_foreign_cols (`dict_table_get_low`: loaded if it is not
+        // in the cache yet).
+        let sys_cols = self
+            .table_get_low(g, SYS_FOREIGN_COLS.as_bytes())
+            .await?
+            .ok_or(DictErr::Corruption)?;
         let recs = self
             .reader
             .scan(&sys_cols, clust(&sys_cols)?, &SysKey::Eq(id.to_vec()))

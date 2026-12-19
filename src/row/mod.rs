@@ -11,6 +11,7 @@
 //!   locks and undo logging).
 pub mod row0env;
 pub mod row0ext;
+mod row0fk_tests;
 pub mod row0ins;
 mod row0ins_tests;
 pub mod row0lock;

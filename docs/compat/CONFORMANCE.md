@@ -353,7 +353,34 @@ oracles*.
 | `differential::harness_catches_*` | model vs deliberately buggy model; asserts detection and a shrunk case of at most 2-3 operations | runs |
 | `differential::scenarios_on_model` | ported scenarios on the model | runs |
 | `c_oracle::model_vs_c_oracle`, `c_oracle::scenarios_on_c_oracle` | model vs C library; scenarios on C | runs in `oracle.yml` |
+| `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | runs in `oracle.yml` (see below) |
 | `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
+
+**Foreign keys** (`harness/tests/c_oracle_fk.rs`). 1.0.6 embedded creates a
+constraint only by writing `SYS_FOREIGN` / `SYS_FOREIGN_COLS` rows with the
+internal SQL parser (`ib_exec_ddl_sql`). `ib_table_rename` then loads the
+constraint into the cache (`dict_load_foreigns`). The test does this in C for a
+RESTRICT, a CASCADE and a SET NULL child of one parent, and runs a statement
+scenario. The statement outcomes (`DB_NO_REFERENCED_ROW`,
+`DB_ROW_IS_REFERENCED`, cascaded deletes and updates, SET NULL, NULL keys) and
+the final table contents must equal what `row0fk_tests::c_oracle_scenario`
+expects of the Rust row layer. The Rust engine does not run over C files yet,
+so the scenario is compared through these shared expectations. Then the Rust
+loader reads the constraints from the C `ibdata1`:
+- the cache links must be as in 1.0.6: loading a child does not load its
+  parent; loading the parent loads every child;
+- the rows that `DictDdl::add_foreign_constraints` writes must equal the C
+  records byte for byte.
+
+Known differences from 1.0.6 in the foreign key code:
+- In 1.0.6 embedded every column has `mbminlen = mbmaxlen = 0`
+  (`ib_ucode_get_charset` returns NULL). So a cascaded update that has to pad
+  a fixed-length CHAR value hits `ut_error` in `row_ins_cascade_calc_update_vec`
+  and aborts the process. The port returns `DB_ERROR` there instead.
+- 1.0.6 can only create a constraint through SQL text. The port, which has no
+  SQL parser, has `DictDdl::add_foreign_constraints` (the checks of
+  `dict_create_foreign_constraints_low`). Neither has a way to drop a single
+  constraint: `ALTER TABLE ... DROP FOREIGN KEY` is MySQL-only.
 
 **Ported scenarios** (`harness/src/scenarios.rs`, behavioural re-implementations
 of §1a, no C copied): `ib_test1` (all its flows: create, insert, ordered scan,
