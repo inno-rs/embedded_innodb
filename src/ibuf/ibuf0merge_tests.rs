@@ -19,7 +19,8 @@ use crate::{
         ibuf0bitmap::ibuf_index_page_calc_free,
         ibuf0ibuf::mtr_on,
         ibuf0ibuf_tests::{
-            SP, bits, check_sizes, cold_db, ibuf_contents, sec_insert, val,
+            SP, bits, check_sizes, cold_db, cold_db_with, ibuf_contents,
+            sec_insert, val,
         },
         ibuf0merge::RECOVERY_NO_IBUF_MERGE,
         ibuf0types::*,
@@ -426,6 +427,7 @@ async fn buffered_entries_survive_a_crash() {
 fn run_case(
     imp: PoolImpl,
     comp: bool,
+    not_null: bool,
     ops: Vec<(u32, usize, bool)>,
     by_contract: bool,
 ) {
@@ -448,7 +450,13 @@ fn run_case(
             ops.iter().map(|&(k, len, _)| (k, len)).collect();
 
         // Without the insert buffer.
-        let (fx, index) = cold_db(imp, comp, n, 96).await;
+        let mut index = crate::ibuf::ibuf0ibuf_tests::sec_index(comp);
+        if not_null {
+            index.fields[1].prtype |=
+                crate::data::data0types::DATA_NOT_NULL as u32;
+            index.n_nullable = 0;
+        }
+        let (fx, index) = cold_db_with(imp, index.clone(), n, 96).await;
         for &(k, len) in &inserts {
             assert!(!sec_insert(&fx.stack, &index, k, len, true).await);
         }
@@ -457,7 +465,7 @@ fn run_case(
         assert_eq!(sorted(&plain), expected(n, &inserts));
 
         // With it.
-        let (fx, index) = cold_db(imp, comp, n, 96).await;
+        let (fx, index) = cold_db_with(imp, index, n, 96).await;
         let ibuf = started(&fx).await;
         let mut read = BTreeMap::new();
         for &(k, len, touch) in &ops {
@@ -503,9 +511,10 @@ proptest! {
         ops in prop::collection::vec((0u32..3200, 1usize..300, prop::bool::weighted(0.05)), 1..700),
         vm in any::<bool>(),
         comp in any::<bool>(),
+        not_null in any::<bool>(),
         by_contract in any::<bool>(),
     ) {
         let imp = if vm { PoolImpl::VmCache } else { PoolImpl::Hash };
-        run_case(imp, comp, ops, by_contract);
+        run_case(imp, comp, not_null, ops, by_contract);
     }
 }

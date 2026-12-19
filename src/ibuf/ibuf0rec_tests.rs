@@ -86,9 +86,17 @@ fn type_info_store_golden() {
 
 #[test]
 fn type_info_read_has_the_string_prtype_hack() {
-    // A string type comes back with prtype 1 (NOT NULL is lost).
+    // A string type comes back with prtype 1 (1.0.6 also loses NOT NULL;
+    // we keep it).
     let t = dtype_new_read_for_order_and_null_size(&[
         0x81, 0x0F, 0x00, 20, 0x80, 0x08,
+    ]);
+    assert_eq!(
+        (t.m_type, t.pr_type, t.len),
+        (DATA_VARCHAR as u16, 1 | DATA_NOT_NULL, 20)
+    );
+    let t = dtype_new_read_for_order_and_null_size(&[
+        0x81, 0x0F, 0x00, 20, 0x00, 0x08,
     ]);
     assert_eq!((t.m_type, t.pr_type, t.len), (DATA_VARCHAR as u16, 1, 20));
     // Other types keep the low prtype byte, BINARY_TYPE and NOT NULL.
