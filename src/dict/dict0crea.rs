@@ -26,12 +26,18 @@ use crate::{
             DictHdrId, DictHeaderOps, SYS_FIELDS, SYS_FOREIGN,
             SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
         },
-        dict0dict::{DictLatch, DictMutexGuard, DictSys},
+        dict0dict::{
+            DictLatch, DictMutexGuard, DictSys, dict_foreign_find_index,
+        },
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
         dict0mem::{
-            DICT_CLUSTERED, DICT_TF_BITS, DICT_TF_COMPACT, DICT_UNIQUE,
-            DictForeign, DictIndex, DictName, DictTable, FIL_NULL,
+            DICT_CLUSTERED, DICT_FOREIGN_ON_DELETE_CASCADE,
+            DICT_FOREIGN_ON_DELETE_NO_ACTION, DICT_FOREIGN_ON_DELETE_SET_NULL,
+            DICT_FOREIGN_ON_UPDATE_CASCADE, DICT_FOREIGN_ON_UPDATE_NO_ACTION,
+            DICT_FOREIGN_ON_UPDATE_SET_NULL, DICT_TF_BITS, DICT_TF_COMPACT,
+            DICT_UNIQUE, DictForeign, DictIndex, DictName, DictTable,
+            FIL_NULL, dict_get_db_name_len,
         },
         dict0rec::{
             SysCols, SysColumnsRow, SysFieldsRow, SysForeignColsRow,
@@ -218,6 +224,80 @@ pub trait DdlFil: DictFil {
     /// `fil_mkdir` (`ib_database_create`).
     fn mkdir(&self, _db: &str) -> impl Future<Output = bool> + Send {
         async { true }
+    }
+}
+
+/// A referential action of a foreign key constraint (the `ON DELETE` /
+/// `ON UPDATE` clause that `dict_create_foreign_constraints_low` parses).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FkAction {
+    /// No clause, or `RESTRICT`: no flag.
+    #[default]
+    Restrict,
+    /// `CASCADE`.
+    Cascade,
+    /// `SET NULL`.
+    SetNull,
+    /// `NO ACTION` (checked like `RESTRICT`).
+    NoAction,
+}
+
+/// A `FOREIGN KEY` clause of `ALTER TABLE ... ADD`, already parsed: 1.0.6
+/// takes it as SQL text (`dict_create_foreign_constraints`); the Rust
+/// port has no SQL parser and takes the parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKeySpec {
+    /// `CONSTRAINT name`: the id becomes `db/name` (the database of the
+    /// table). `None` generates `<table>_ibfk_<n>`.
+    pub name: Option<String>,
+    /// The columns of the table (the foreign key).
+    pub columns: Vec<String>,
+    /// The referenced table, `db/table`, or `table` in the database of the
+    /// table.
+    pub referenced_table: String,
+    /// The referenced columns.
+    pub referenced_columns: Vec<String>,
+    /// `ON DELETE`.
+    pub on_delete: FkAction,
+    /// `ON UPDATE`.
+    pub on_update: FkAction,
+}
+
+impl ForeignKeySpec {
+    /// `FOREIGN KEY (columns) REFERENCES table (referenced_columns)`.
+    pub fn new(
+        columns: &[&str],
+        referenced_table: &str,
+        referenced_columns: &[&str],
+    ) -> Self {
+        ForeignKeySpec {
+            name: None,
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            referenced_table: referenced_table.into(),
+            referenced_columns: referenced_columns
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+            on_delete: FkAction::Restrict,
+            on_update: FkAction::Restrict,
+        }
+    }
+
+    /// `foreign->type` of the actions.
+    pub fn type_(&self) -> u32 {
+        let d = match self.on_delete {
+            FkAction::Restrict => 0,
+            FkAction::Cascade => DICT_FOREIGN_ON_DELETE_CASCADE,
+            FkAction::SetNull => DICT_FOREIGN_ON_DELETE_SET_NULL,
+            FkAction::NoAction => DICT_FOREIGN_ON_DELETE_NO_ACTION,
+        };
+        let u = match self.on_update {
+            FkAction::Restrict => 0,
+            FkAction::Cascade => DICT_FOREIGN_ON_UPDATE_CASCADE,
+            FkAction::SetNull => DICT_FOREIGN_ON_UPDATE_SET_NULL,
+            FkAction::NoAction => DICT_FOREIGN_ON_UPDATE_NO_ACTION,
+        };
+        d | u
     }
 }
 
@@ -551,6 +631,137 @@ where
             out.push(f);
         }
         Ok(out)
+    }
+
+    /// `ALTER TABLE name ADD [CONSTRAINT c] FOREIGN KEY ...` as 1.0.6's
+    /// `row_table_add_foreign_constraints` runs it: the checks of
+    /// `dict_create_foreign_constraints_low` (the columns exist; an index
+    /// of the table and one of the referenced table start with them, with
+    /// comparable types; `SET NULL` only on nullable columns; the
+    /// referenced table exists unless `trx` does not check foreign keys),
+    /// then the SYS_FOREIGN / SYS_FOREIGN_COLS rows
+    /// ([`Self::add_foreigns_to_dictionary`], generated ids numbered after
+    /// the highest `<table>_ibfk_<n>` of the table), then
+    /// `dict_load_foreigns` to link them in the cache. Returns the
+    /// constraint ids.
+    ///
+    /// Errors: `Error` if the table does not exist; `CannotAddConstraint`
+    /// if a check fails (nothing is written then); `DuplicateKey` if a
+    /// constraint id exists (the constraints before it are committed, as
+    /// in 1.0.6). The caller rolls back on an error.
+    pub async fn add_foreign_constraints<T: DictTrx>(
+        &self,
+        latch: &DictLatch,
+        trx: &T,
+        name: &[u8],
+        specs: &[ForeignKeySpec],
+    ) -> DictResult<Vec<DictName>> {
+        let g = Self::x(latch)?;
+        let l = self.loader();
+        let Some(table) = l.table_get_low(g, name).await? else {
+            return Err(DictErr::Error);
+        };
+        let db_len = dict_get_db_name_len(table.name.as_bytes());
+        let db = &table.name.as_bytes()[..db_len];
+        // dict_scan_col: the column of `t` called `c`
+        // (case-insensitively), by its name in the table.
+        let col_of = |t: &DictTable, c: &str| -> Option<DictName> {
+            (0..t.n_def())
+                .map(|i| t.col_name(i))
+                .find(|n| n.as_bytes().eq_ignore_ascii_case(c.as_bytes()))
+                .cloned()
+        };
+        let mut foreigns = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let id = match &spec.name {
+                Some(n) => {
+                    let mut v = db.to_vec();
+                    v.push(b'/');
+                    v.extend_from_slice(n.as_bytes());
+                    DictName::from(v)
+                }
+                None => DictName::from(Vec::new()),
+            };
+            let cols = spec
+                .columns
+                .iter()
+                .map(|c| col_of(&table, c))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(DictErr::CannotAddConstraint)?;
+            let foreign_index =
+                dict_foreign_find_index(&table, &cols, None, true, false)
+                    .ok_or(DictErr::CannotAddConstraint)?
+                    .clone();
+            // dict_scan_table_name
+            let ref_name = if spec.referenced_table.contains('/') {
+                DictName::from(spec.referenced_table.as_str())
+            } else {
+                let mut v = db.to_vec();
+                v.push(b'/');
+                v.extend_from_slice(spec.referenced_table.as_bytes());
+                DictName::from(v)
+            };
+            let ref_table = if ref_name == table.name {
+                Some(table.clone())
+            } else {
+                l.table_get_low(g, ref_name.as_bytes()).await?
+            };
+            if ref_table.is_none() && trx.check_foreigns() {
+                return Err(DictErr::CannotAddConstraint);
+            }
+            let ref_cols = match &ref_table {
+                Some(rt) => spec
+                    .referenced_columns
+                    .iter()
+                    .map(|c| col_of(rt, c))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(DictErr::CannotAddConstraint)?,
+                None => spec
+                    .referenced_columns
+                    .iter()
+                    .map(|c| DictName::from(c.as_str()))
+                    .collect(),
+            };
+            if cols.is_empty() || ref_cols.len() != cols.len() {
+                return Err(DictErr::CannotAddConstraint);
+            }
+            let type_ = spec.type_();
+            if (spec.on_delete == FkAction::SetNull
+                || spec.on_update == FkAction::SetNull)
+                && foreign_index.fields[..cols.len()]
+                    .iter()
+                    .any(|f| f.col().is_not_null())
+            {
+                return Err(DictErr::CannotAddConstraint);
+            }
+            if let Some(rt) = &ref_table {
+                dict_foreign_find_index(
+                    rt,
+                    &ref_cols,
+                    Some(&foreign_index),
+                    true,
+                    false,
+                )
+                .ok_or(DictErr::CannotAddConstraint)?;
+            }
+            foreigns.push(DictForeign {
+                id,
+                n_fields: cols.len(),
+                type_,
+                foreign_table_name: table.name.clone(),
+                foreign_col_names: cols,
+                referenced_table_name: ref_name,
+                referenced_col_names: ref_cols,
+                foreign_index: None,
+                referenced_index: None,
+            });
+        }
+        let highest = self.sys.table_get_highest_foreign_id(&table);
+        let out = self
+            .add_foreigns_to_dictionary(latch, trx, highest, &table, foreigns)
+            .await?;
+        l.load_foreigns(g, name, true).await?;
+        Ok(out.into_iter().map(|f| f.id).collect())
     }
 
     /// `ib_database_create`: `false` for a name with a path separator;

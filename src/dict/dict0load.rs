@@ -232,7 +232,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         let table = self.sys.table_add_to_cache(table)?;
         match self.load_indexes(g, &table).await {
             Ok(()) => {
-                let _ = self.load_foreigns(g, name).await;
+                let _ = self.load_foreigns(g, name, true).await;
             }
             Err(e) if !self.force_recovery => {
                 self.sys.table_remove_from_cache(table.id)?;
@@ -419,11 +419,13 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// `dict_load_foreigns`: loads the foreign key constraints in which
     /// table `table_name` is the foreign or the referenced table, through
     /// SYS_FOREIGN.FOR_IND and REF_IND. Fails with `DB_ERROR` if there is
-    /// no SYS_FOREIGN.
+    /// no SYS_FOREIGN. `check_charsets`: the charsets of the constraint
+    /// columns must match (see [`DictSys::foreign_add_to_cache`]).
     pub async fn load_foreigns(
         &self,
         g: &DictMutexGuard,
         table_name: &[u8],
+        check_charsets: bool,
     ) -> DictResult<()> {
         let Some(sys_foreign) =
             self.table_get_low(g, SYS_FOREIGN.as_bytes()).await?
@@ -443,7 +445,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
                     continue;
                 }
                 let id = rec.field(1)?.to_vec();
-                self.load_foreign(g, &id).await?;
+                self.load_foreign(g, &id, check_charsets).await?;
             }
         }
         Ok(())
@@ -455,6 +457,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         &self,
         g: &DictMutexGuard,
         id: &[u8],
+        check_charsets: bool,
     ) -> DictResult<()> {
         let sys_foreign = sys_table(self.sys, SYS_FOREIGN)?;
         let recs = self
@@ -500,6 +503,6 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         // its index.
         let for_name = foreign.foreign_table_name.as_bytes().to_vec();
         self.table_get_low(g, &for_name).await?;
-        self.sys.foreign_add_to_cache(foreign)
+        self.sys.foreign_add_to_cache(foreign, check_charsets)
     }
 }
