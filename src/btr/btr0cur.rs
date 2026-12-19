@@ -831,8 +831,17 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     if flags & BTR_NO_LOCKING_FLAG == 0 && inherit {
         lock_update_insert(io, cursor.page, rec).await?;
     }
-    // TODO(ibuf): ibuf_update_free_bits_if_full for secondary leaves.
-    let _ = PAGE_DIR_SLOT_SIZE;
+    if leaf && !index.is_clust() {
+        // Decrement the free bits in a separate mini-transaction: they
+        // must never exceed the free space of the page.
+        crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_if_full(
+            io,
+            cursor.page,
+            max_size,
+            Some(rec_size + PAGE_DIR_SLOT_SIZE),
+        )
+        .await?;
+    }
     Ok(InsertResult::Inserted(rec))
 }
 
@@ -1157,7 +1166,7 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<bool, DbErr> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
-    let (offsets, ok) = {
+    let (offsets, ok, leaf) = {
         let p = frame(io, cursor.page).await?;
         debug_assert!(page_is_leaf(p));
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
@@ -1168,12 +1177,24 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
                 index,
                 cursor.page.page_no,
             );
-        (offsets, ok)
+        (offsets, ok, page_is_leaf(p))
     };
     if ok {
         lock_update_delete(io, cursor.page, cursor.rec).await?;
+        let max_ins = page_get_max_insert_size_after_reorganize(
+            frame(io, cursor.page).await?,
+            1,
+        );
         cursor_delete_rec(io, cursor, index, &offsets).await?;
-        // TODO(ibuf): ibuf_update_free_bits_low for secondary leaves.
+        if !index.is_clust() && !index.is_ibuf() && leaf {
+            // The insert buffer only buffers inserts to secondary leaves.
+            crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_low(
+                io,
+                cursor.page,
+                max_ins,
+            )
+            .await?;
+        }
     }
     Ok(ok)
 }
@@ -1688,7 +1709,10 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         return Ok(());
     }
     debug_assert_ne!(optim, UpdateResult::Underflow);
-    // TODO(ibuf): ibuf_reset_free_bits for secondary leaves.
+    // Out of space: reset the free bits.
+    if !index.is_clust() {
+        crate::ibuf::ibuf0bitmap::ibuf_reset_free_bits(io, page).await?;
+    }
     let was_first = page_rec_is_infimum(cursor.rec);
     let mut dummy_big_rec = None;
     let rec = btr_cur_pessimistic_insert(
