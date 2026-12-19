@@ -2,3 +2,5 @@
 /.idea
 /test
 /book/book
+# proptest failure seeds are committed (see book/src/contributing/testing.md).
+!proptest-regressions/
