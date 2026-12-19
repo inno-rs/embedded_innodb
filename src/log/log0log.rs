@@ -84,13 +84,6 @@ use crate::{
 
 pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
 
-/// How long a legacy caller waits (kept for the legacy buffer pool's
-/// signature; the detached log ignores it).
-pub enum LogWaitMode {
-    LogNoWait,
-    LogWait,
-}
-
 /// LSN range of an appended mtr record group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogWriteResult {
@@ -908,29 +901,6 @@ impl Log {
         })
         .await
         .map_err(|_| DbErr::Panic)?
-    }
-
-    /// Legacy synchronous `log_write_up_to` for the old buffer pool. Only a
-    /// detached log ([`Log::new`]) can be written synchronously; for a log
-    /// with files this logs an error and does nothing (use
-    /// [`flush_up_to`](Self::flush_up_to)). INTERIM: removed with the old
-    /// buffer pool (docs/design/buffer-pool.md, P5).
-    pub fn write_up_to_sync(&self, lsn: Lsn, _wait: LogWaitMode, flush: bool) {
-        if self.shared.state.lock().is_written(lsn, flush) {
-            return;
-        }
-        if self.shared.files.is_some() {
-            error!(
-                "synchronous log write on a log with files; use flush_up_to"
-            );
-            return;
-        }
-        self.shared.write_detached(lsn, flush);
-    }
-
-    /// Legacy name of [`write_up_to_sync`](Self::write_up_to_sync).
-    pub fn write_up_to(&mut self, lsn: Lsn, wait: LogWaitMode, flush: bool) {
-        self.write_up_to_sync(lsn, wait, flush)
     }
 
     /// The free-space thresholds (`None` if the group is too small).

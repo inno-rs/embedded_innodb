@@ -33,7 +33,6 @@ use crate::{
         DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DFieldBuilder, DTuple,
         DType,
     },
-    dict::dict0types::Index,
     fil::fil0types::{
         FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
         FilPageType,
@@ -1451,16 +1450,6 @@ impl<B: AsRef<[u8]>> IndexPage<B> {
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
-    /// `page_create(.., comp = dict_table_is_comp(index->table))`. The
-    /// dictionary's [`Index`] only describes REDUNDANT tables.
-    pub fn page_create(
-        mut page: Page<B>,
-        _index: &Index,
-    ) -> Result<Self, DbErr> {
-        page_create(page.as_bytes_mut(), false)?;
-        Ok(IndexPage { page })
-    }
-
     /// The wrapped page, mutably.
     pub(crate) fn page_mut(&mut self) -> &mut Page<B> {
         &mut self.page
