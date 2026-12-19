@@ -24,10 +24,11 @@ mod tests {
         },
         mach::mach0data::{mach_read_from_2, mach_read_from_8},
         mtr::mtr0types::MlogType,
+        page::page0types::NoLog,
         page::{
             page0cur::{
                 PAGE_CUR_GE, PAGE_CUR_LE, page_cur_delete_rec,
-                page_cur_search, page_cur_tuple_insert,
+                page_cur_search, page_cur_tuple_insert_logged,
             },
             page0page::{
                 PAGE_GARBAGE, PAGE_HEADER, PAGE_LEVEL, page_create,
@@ -235,9 +236,10 @@ mod tests {
             let mut t = row(index, k, &mut rng);
             t.n_fields_cmp = index.n_uniq;
             let cur = page_cur_search(&p, index, &t, PAGE_CUR_LE).unwrap();
-            let Some(ins) =
-                page_cur_tuple_insert(&mut p, cur, index, &t, 0).unwrap()
-            else {
+            let Some(ins) = page_cur_tuple_insert_logged(
+                &mut p, cur, index, &t, 0, &mut NoLog,
+            )
+            .unwrap() else {
                 break;
             };
             keys.push(k);
@@ -357,8 +359,8 @@ mod tests {
         let from = recs[from.min(recs.len() - 1)];
         let empty = new_page(comp);
         let mut dst = empty.clone();
-        crate::page::page0cur::page_copy_rec_list_end_to_created_page(
-            &mut dst, &src, from, &index,
+        crate::page::page0cur::page_copy_rec_list_end_to_created_page_logged(
+            &mut dst, &src, from, &index, &mut NoLog,
         )
         .unwrap();
         validate(&dst, &index);

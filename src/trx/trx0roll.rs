@@ -12,6 +12,7 @@
 use std::future::Future;
 
 use crate::{
+    fsp::fsp0io::FspIo,
     innodb::innodb0types::DbErr,
     trx::{
         trx0rec::{
@@ -19,7 +20,7 @@ use crate::{
             trx_undo_rec_get_undo_no,
         },
         trx0sys::TrxSys,
-        trx0trx::{NamedSavepoint, Trx, TrxInner},
+        trx0trx::{NamedSavepoint, Trx, TrxUndoLogs},
         trx0types::{TrxSavept, TrxState},
         trx0undo::{
             TrxUndo, UndoRecPos, trx_undo_get_prev_rec, trx_undo_rec_copy,
@@ -69,48 +70,57 @@ pub trait RowUndo: Send {
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 }
 
-/// `trx_roll_try_truncate`: frees the undo records that have been rolled
-/// back (those with undo numbers `>= trx->undo_no`).
-fn try_truncate(sys: &TrxSys, inner: &mut TrxInner) -> Result<(), DbErr> {
-    inner.pages_undone = 0;
-    let limit = inner.undo_no;
-    let rseg = sys
-        .rseg(inner.rseg_id.ok_or(DbErr::Corruption)?)
-        .ok_or(DbErr::Corruption)?;
-    let mut rseg = rseg.lock();
-    let mut io = sys.io().lock();
-    for undo in [inner.insert_undo.as_mut(), inner.update_undo.as_mut()]
-        .into_iter()
-        .flatten()
-    {
-        trx_undo_truncate_end(&mut *io, &mut rseg, undo, limit)?;
+/// `trx_roll_try_truncate`: frees the undo pages the rollback emptied
+/// (`trx_undo_truncate_end` on both logs, up to `trx->undo_no`).
+async fn try_truncate(
+    sys: &TrxSys,
+    trx: &Trx,
+    logs: &mut TrxUndoLogs,
+) -> Result<(), DbErr> {
+    logs.pages_undone = 0;
+    let limit = trx.get_undo_no();
+    let rseg_id = trx.lock_inner().rseg_id.ok_or(DbErr::Corruption)?;
+    let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();
+    let mut rseg = rseg.lock().await;
+    let mut m = sys.io().mtr().await?;
+    let r = async {
+        for undo in [logs.insert_undo.as_mut(), logs.update_undo.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            trx_undo_truncate_end(&mut m, &mut rseg, undo, limit).await?;
+        }
+        Ok::<_, DbErr>(())
     }
-    Ok(())
+    .await;
+    m.commit().await?;
+    r
 }
 
 /// `trx_roll_pop_top_rec`: moves the top of `undo` to the previous record
 /// and returns the position of the old top.
-fn pop_top_rec(
-    sys: &TrxSys,
-    inner_pages_undone: &mut u32,
+async fn pop_top_rec<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    pages_undone: &mut u32,
     undo: &mut TrxUndo,
 ) -> Result<UndoRecPos, DbErr> {
-    let mut io = sys.io().lock();
     let top =
         UndoRecPos { page_no: undo.top_page_no, offset: undo.top_offset };
     match trx_undo_get_prev_rec(
-        &mut *io,
+        io,
         undo.space,
         top,
         undo.hdr_page_no,
         undo.hdr_offset,
-    )? {
+    )
+    .await?
+    {
         None => undo.empty = true,
         Some(prev) => {
             if prev.page_no != top.page_no {
-                *inner_pages_undone += 1;
+                *pages_undone += 1;
             }
-            let rec = trx_undo_rec_copy(&mut *io, undo.space, prev)?;
+            let rec = trx_undo_rec_copy(io, undo.space, prev).await?;
             undo.top_page_no = prev.page_no;
             undo.top_offset = prev.offset;
             undo.top_undo_no = trx_undo_rec_get_undo_no(&rec)?;
@@ -120,25 +130,25 @@ fn pop_top_rec(
 }
 
 impl Trx {
-    /// `trx_roll_pop_top_rec_of_trx`: the newest undo record of the
-    /// transaction with undo number `>= limit`, or `None` when the
-    /// rollback is done (the undo logs are then truncated).
-    pub fn roll_pop_top_rec(
+    /// `trx_roll_pop_top_rec_of_trx`: the undo record with the highest
+    /// undo number `>= limit` over both undo logs, removed from the log
+    /// (the undo number of the transaction becomes its number), or `None`
+    /// when the rollback is complete (the logs are then truncated).
+    pub async fn roll_pop_top_rec(
         &self,
         limit: u64,
     ) -> Result<Option<UndoRecToApply>, DbErr> {
         let sys = self.sys_handle()?;
-        let mut guard = self.lock_inner();
-        let inner = &mut *guard;
-        if inner.pages_undone >= TRX_ROLL_TRUNC_THRESHOLD {
-            try_truncate(sys, inner)?;
+        let mut logs = self.undo_logs().await;
+        if logs.pages_undone >= TRX_ROLL_TRUNC_THRESHOLD {
+            try_truncate(sys, self, &mut logs).await?;
         }
-        let ins = inner
+        let ins = logs
             .insert_undo
             .as_ref()
             .filter(|u| !u.empty)
             .map(|u| u.top_undo_no);
-        let upd = inner
+        let upd = logs
             .update_undo
             .as_ref()
             .filter(|u| !u.empty)
@@ -155,26 +165,33 @@ impl Trx {
             None => None,
         };
         let Some(top_no) = top.filter(|&t| limit <= t) else {
-            try_truncate(sys, inner)?;
+            try_truncate(sys, self, &mut logs).await?;
             return Ok(None);
         };
-        let mut pages_undone = inner.pages_undone;
+        let logs = &mut *logs;
+        let mut pages_undone = logs.pages_undone;
         let undo = if use_update == Some(true) {
-            inner.update_undo.as_mut()
+            logs.update_undo.as_mut()
         } else {
-            inner.insert_undo.as_mut()
+            logs.insert_undo.as_mut()
         }
         .ok_or(DbErr::Corruption)?;
         let roll_ptr = undo.roll_ptr(undo.top_page_no, undo.top_offset);
-        let pos = pop_top_rec(sys, &mut pages_undone, undo)?;
-        let space = undo.space;
-        inner.pages_undone = pages_undone;
-        let rec = trx_undo_rec_copy(&mut *sys.io().lock(), space, pos)?;
+        let mut m = sys.io().mtr().await?;
+        let r = async {
+            let pos = pop_top_rec(&mut m, &mut pages_undone, undo).await?;
+            trx_undo_rec_copy(&mut m, undo.space, pos).await
+        }
+        .await;
+        m.commit().await?;
+        let rec = r?;
+        logs.pages_undone = pages_undone;
         let pars = trx_undo_rec_get_pars(&rec)?;
+        let mut inner = self.lock_inner();
         if pars.undo_no != top_no || pars.undo_no + 1 != inner.undo_no {
             return Err(DbErr::Corruption);
         }
-        self.set_undo_no_pub(inner, pars.undo_no);
+        self.set_undo_no_pub(&mut inner, pars.undo_no);
         Ok(Some(UndoRecToApply { rec, pars, roll_ptr }))
     }
 
@@ -193,8 +210,8 @@ impl Trx {
             _ => return Err(DbErr::Error),
         }
         let limit = savept.map_or(0, |s| s.least_undo_no);
-        self.lock_inner().pages_undone = 0;
-        while let Some(rec) = self.roll_pop_top_rec(limit)? {
+        self.undo_logs().await.pages_undone = 0;
+        while let Some(rec) = self.roll_pop_top_rec(limit).await? {
             if rec.pars.rec_type == crate::trx::trx0rec::TRX_UNDO_INSERT_REC {
                 row.undo_insert(self, &rec).await?;
             } else {
@@ -202,7 +219,7 @@ impl Trx {
             }
         }
         if savept.is_none() {
-            self.commit()?;
+            self.commit().await?;
         }
         Ok(())
     }
@@ -297,7 +314,9 @@ impl TrxSys {
     ) -> Result<(), DbErr> {
         for trx in recovered {
             match trx.state() {
-                TrxState::CommittedInMemory => trx.cleanup_at_db_startup()?,
+                TrxState::CommittedInMemory => {
+                    trx.cleanup_at_db_startup().await?
+                }
                 TrxState::Active => trx.rollback(row).await?,
                 TrxState::Prepared | TrxState::NotStarted => {}
             }

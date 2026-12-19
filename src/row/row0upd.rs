@@ -20,12 +20,49 @@ pub use crate::btr::btr0upd::{Upd, UpdField};
 /// `dfield`, field `pos` of an entry of `index`, taking a column prefix
 /// if the field is one and rebuilding the original local part of an
 /// externally stored column from an undo record value (`orig_len`).
-pub fn row_upd_index_replace_new_col_val(
+pub async fn row_upd_index_replace_new_col_val(
     dfield: &mut DField,
     index: &RowIndex,
     pos: usize,
     uf: &UpdField,
     ext: &mut Option<&mut dyn ExternRead>,
+) -> Result<(), DbErr> {
+    let fetched = match fetch_prefix_len(index, pos, uf) {
+        Some(prefix_len) => {
+            let ext = ext.as_mut().ok_or(DbErr::Corruption)?;
+            let v = &uf.new_val;
+            Some(ext.ext_prefix(&v.data[..v.len], prefix_len).await?)
+        }
+        None => None,
+    };
+    replace_new_col_val(dfield, index, pos, uf, fetched)
+}
+
+/// The prefix length to fetch from the externally stored column of `uf`
+/// if the new value of field `pos` is a column prefix whose locally
+/// stored part is too short.
+fn fetch_prefix_len(
+    index: &RowIndex,
+    pos: usize,
+    uf: &UpdField,
+) -> Option<usize> {
+    let v = &uf.new_val;
+    if v.len == UNIV_SQL_NULL {
+        return None;
+    }
+    let prefix_len = index.prefix_len(pos);
+    (prefix_len > 0 && v.ext && v.len < prefix_len + BTR_EXTERN_FIELD_REF_SIZE)
+        .then_some(prefix_len)
+}
+
+/// [`row_upd_index_replace_new_col_val`] with the prefix already fetched
+/// (`fetched`, needed iff [`fetch_prefix_len`] says so).
+fn replace_new_col_val(
+    dfield: &mut DField,
+    index: &RowIndex,
+    pos: usize,
+    uf: &UpdField,
+    fetched: Option<Vec<u8>>,
 ) -> Result<(), DbErr> {
     let dtype = dfield.dtype.clone();
     *dfield = uf.new_val.clone();
@@ -40,8 +77,7 @@ pub fn row_upd_index_replace_new_col_val(
             dfield.ext && len < prefix_len + BTR_EXTERN_FIELD_REF_SIZE;
         let mut data = dfield.data[..len].to_vec();
         if fetch_ext {
-            let ext = ext.as_mut().ok_or(DbErr::Corruption)?;
-            data = ext.ext_prefix(&data, prefix_len)?;
+            data = fetched.ok_or(DbErr::Corruption)?;
         }
         let col = index.dict.fields[pos].col();
         let n = dtype_get_at_most_n_mbchars(
@@ -87,7 +123,7 @@ pub fn row_upd_index_replace_new_col_val(
 /// (built for `index`, field numbers are positions in it) to `entry`,
 /// also its info bits. With `order_only` only the first `n_unique`
 /// fields.
-pub fn row_upd_index_replace_new_col_vals_index_pos(
+pub async fn row_upd_index_replace_new_col_vals_index_pos(
     entry: &mut DTuple,
     index: &RowIndex,
     update: &Upd,
@@ -104,7 +140,27 @@ pub fn row_upd_index_replace_new_col_vals_index_pos(
                 i,
                 uf,
                 &mut ext,
-            )?;
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// [`row_upd_index_replace_new_col_vals_index_pos`] without access to
+/// externally stored columns: an update that needs a column prefix
+/// fetched is an error ([`DbErr::Corruption`]).
+pub fn row_upd_index_replace_new_col_vals_index_pos_no_ext(
+    entry: &mut DTuple,
+    index: &RowIndex,
+    update: &Upd,
+    order_only: bool,
+) -> Result<(), DbErr> {
+    entry.info_bits = update.info_bits;
+    let n = if order_only { index.n_unique() } else { index.n_fields() };
+    for i in 0..n {
+        if let Some(uf) = update.field_by_field_no(i) {
+            replace_new_col_val(&mut entry.fields[i], index, i, uf, None)?;
         }
     }
     Ok(())
@@ -261,7 +317,7 @@ pub fn row_upd_changes_ord_field_binary(
 
 /// `row_upd_replace`: applies `update` (on the clustered index) to `row`
 /// and returns the prefixes of the externally stored ordering columns.
-pub fn row_upd_replace(
+pub async fn row_upd_replace(
     table: &crate::row::row0types::RowTable,
     row: &mut DTuple,
     update: &Upd,
@@ -282,9 +338,9 @@ pub fn row_upd_replace(
         }
     }
     match reader {
-        Some(r) if !ext_cols.is_empty() => {
-            Ok(Some(crate::row::row0ext::RowExt::create(&ext_cols, row, r)?))
-        }
+        Some(r) if !ext_cols.is_empty() => Ok(Some(
+            crate::row::row0ext::RowExt::create(&ext_cols, row, r).await?,
+        )),
         _ => Ok(None),
     }
 }

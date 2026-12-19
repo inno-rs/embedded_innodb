@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::fut::fut0fut::FilePages;
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
@@ -24,16 +24,16 @@ mod tests {
                 ModifyOp, ModifyRec, NoExtern, RollPtr,
                 UPD_NODE_NO_ORD_CHANGE, UndoField, UndoRec,
             },
-            trx0sys::{TrxSys, shared_io},
+            trx0sys::TrxSys,
             trx0trx::Trx,
         },
     };
 
-    fn sys() -> TrxSys {
+    async fn sys() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        ready(create_system_tablespace(&mut io, 640)).unwrap();
-        TrxSys::open(shared_io(io), LockSys::new()).unwrap().0
+        create_system_tablespace(&mut io, 640).await.unwrap();
+        TrxSys::open(io.into(), LockSys::new()).await.unwrap().0
     }
 
     fn view(up: u64, low: u64, ids: &[u64], creator: u64) -> ReadView {
@@ -48,8 +48,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sees_trx_id_matrix() {
+    #[tokio::test]
+    async fn sees_trx_id_matrix() {
         // Active at open: 12, 15 (descending); creator 13; next id 20.
         let v = view(12, 20, &[15, 12], 13);
         let expect = [
@@ -95,13 +95,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn open_now_snapshots_the_trx_list() {
-        let sys = sys();
-        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let t3 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        t2.commit().unwrap();
+    #[tokio::test]
+    async fn open_now_snapshots_the_trx_list() {
+        let sys = sys().await;
+        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let t3 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        t2.commit().await.unwrap();
         let v = t3.assign_read_view().unwrap();
         // The same view on every call.
         assert!(Arc::ptr_eq(&v, &t3.assign_read_view().unwrap()));
@@ -110,62 +110,62 @@ mod tests {
         assert_eq!(v.up_limit_id, t1.id());
         assert_eq!(v.low_limit_id, sys.max_trx_id());
         assert_eq!(v.low_limit_no, sys.max_trx_id());
-        let t4 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let t4 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         // Matrix over the four transactions.
         assert!(!v.changes_visible(t1.id())); // active at open
         assert!(v.changes_visible(t2.id())); // committed before open
         assert!(v.changes_visible(t3.id())); // own
         assert!(!v.changes_visible(t4.id())); // started after open
-        t1.commit().unwrap();
+        t1.commit().await.unwrap();
         // Committing later does not change the snapshot.
         assert!(!v.changes_visible(t1.id()));
         assert_eq!(sys.n_read_views(), 1);
-        t3.commit().unwrap();
+        t3.commit().await.unwrap();
         assert_eq!(sys.n_read_views(), 0);
         assert!(t3.read_view().is_none());
-        t4.commit().unwrap();
+        t4.commit().await.unwrap();
     }
 
-    #[test]
-    fn low_limit_no_covers_committing_trx() {
-        let sys = sys();
-        let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+    #[tokio::test]
+    async fn low_limit_no_covers_committing_trx() {
+        let sys = sys().await;
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         // Simulate a transaction in the middle of its commit: it has a
         // number but is still listed as active.
         sys.state().trx_list.get_mut(&t.id()).unwrap().no = 3;
         let v = sys.read_view_open_now(0);
         assert_eq!(v.low_limit_no, 3);
         drop(v);
-        t.commit().unwrap();
+        t.commit().await.unwrap();
     }
 
-    #[test]
-    fn read_committed_view_is_reopened() {
-        let sys = sys();
-        let w = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let r = sys.trx_begin(IsolationLevel::ReadCommitted).unwrap();
+    #[tokio::test]
+    async fn read_committed_view_is_reopened() {
+        let sys = sys().await;
+        let w = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let r = sys.trx_begin(IsolationLevel::ReadCommitted).await.unwrap();
         let v1 = r.assign_read_view().unwrap();
         assert!(!v1.changes_visible(w.id()));
-        w.commit().unwrap();
+        w.commit().await.unwrap();
         r.close_read_view_for_read_committed();
         assert_eq!(sys.n_read_views(), 0);
         let v2 = r.assign_read_view().unwrap();
         assert!(v2.changes_visible(w.id()));
-        r.commit().unwrap();
+        r.commit().await.unwrap();
         // Not active: no view.
         assert_eq!(r.assign_read_view(), Err(DbErr::Error));
     }
 
-    #[test]
-    fn oldest_copy_for_purge() {
-        let sys = sys();
-        let a = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let b = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let c = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+    #[tokio::test]
+    async fn oldest_copy_for_purge() {
+        let sys = sys().await;
+        let a = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let b = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let c = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         // b's view: a and c active.
         let vb = b.assign_read_view().unwrap();
         assert_eq!(vb.trx_ids, vec![c.id(), a.id()]);
-        let d = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let d = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let _vd = d.assign_read_view().unwrap();
         // The purge view copies the oldest (b's) and adds b itself.
         let p = sys.read_view_oldest_copy_or_open_new(0);
@@ -177,7 +177,7 @@ mod tests {
         assert!(!p.sees_trx_id(d.id()));
         drop(p);
         for t in [a, b, c, d] {
-            t.commit().unwrap();
+            t.commit().await.unwrap();
         }
         // No view open: a fresh one.
         let p = sys.read_view_oldest_copy_or_open_new(0);
@@ -185,14 +185,14 @@ mod tests {
         assert_eq!(p.up_limit_id, sys.max_trx_id());
         // A view whose creator is the largest id goes first.
         drop(p);
-        let e = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let f = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+        let e = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let f = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let _ve = f.assign_read_view().unwrap();
         let p = sys.read_view_oldest_copy_or_open_new(0);
         assert_eq!(p.trx_ids, vec![f.id(), e.id()]);
         drop(p);
-        e.commit().unwrap();
-        f.commit().unwrap();
+        e.commit().await.unwrap();
+        f.commit().await.unwrap();
     }
 
     // -------------------------------------------------------------------
@@ -246,8 +246,8 @@ mod tests {
         }
     }
 
-    fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
-        let rp = t.report_insert(42, &[UndoField::new(key)]).unwrap();
+    async fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
+        let rp = t.report_insert(42, &[UndoField::new(key)]).await.unwrap();
         Row {
             key: key.to_vec(),
             trx_id: t.id(),
@@ -257,7 +257,7 @@ mod tests {
         }
     }
 
-    fn modify(t: &Trx, r: &Row, new_val: Option<&[u8]>) -> Row {
+    async fn modify(t: &Trx, r: &Row, new_val: Option<&[u8]>) -> Row {
         let trx_id = r.trx_id.to_be_bytes()[2..].to_vec();
         let roll = r.roll_ptr.to_be_bytes()[1..].to_vec();
         let rec = ModifyRec {
@@ -279,7 +279,8 @@ mod tests {
             Some(_) => (ModifyOp::Update(&upd), UPD_NODE_NO_ORD_CHANGE),
             None => (ModifyOp::DelMark, 0),
         };
-        let rp = t.report_modify(42, &rec, op, cmpl, &mut NoExtern).unwrap();
+        let rp =
+            t.report_modify(42, &rec, op, cmpl, &mut NoExtern).await.unwrap();
         let mut n = r.clone();
         n.trx_id = t.id();
         n.roll_ptr = rp.to_u64();
@@ -290,28 +291,28 @@ mod tests {
         n
     }
 
-    #[test]
-    fn version_chain_for_consistent_read() {
-        let sys = sys();
+    #[tokio::test]
+    async fn version_chain_for_consistent_read() {
+        let sys = sys().await;
         // v0: inserted by t0 and committed.
-        let t0 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let v0 = insert(&t0, b"k", b"zero");
-        t0.commit().unwrap();
+        let t0 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let v0 = insert(&t0, b"k", b"zero").await;
+        t0.commit().await.unwrap();
         let r_after_v0 =
-            sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let view0 = r_after_v0.assign_read_view().unwrap();
         // v1: t1 updates, commits.
-        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let v1 = modify(&t1, &v0, Some(b"one"));
-        t1.commit().unwrap();
+        let t1 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let v1 = modify(&t1, &v0, Some(b"one")).await;
+        t1.commit().await.unwrap();
         let r_after_v1 =
-            sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+            sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let view1 = r_after_v1.assign_read_view().unwrap();
         // v2: t2 updates twice, v3: then delete marks; not committed.
-        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-        let v2a = modify(&t2, &v1, Some(b"two-a"));
-        let v2 = modify(&t2, &v2a, Some(b"two"));
-        let v3 = modify(&t2, &v2, None);
+        let t2 = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let v2a = modify(&t2, &v1, Some(b"two-a")).await;
+        let v2 = modify(&t2, &v2a, Some(b"two")).await;
+        let v3 = modify(&t2, &v2, None).await;
         assert!(v3.deleted);
 
         let mut b = Rows;
@@ -319,12 +320,14 @@ mod tests {
         assert!(!view0.changes_visible(v3.trx_id));
         assert_eq!(
             row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view0)
+                .await
                 .unwrap(),
             Some(v0.clone())
         );
         // view1 sees v1.
         assert_eq!(
             row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view1)
+                .await
                 .unwrap(),
             Some(v1.clone())
         );
@@ -339,24 +342,25 @@ mod tests {
         };
         assert_eq!(
             row_vers_build_for_consistent_read(&sys, &mut b, &v3, &early)
+                .await
                 .unwrap(),
             None
         );
         // The chain one step at a time.
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v3).unwrap(),
+            trx_undo_prev_version_build(&sys, &mut b, &v3).await.unwrap(),
             Some(v2.clone())
         );
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2).unwrap(),
+            trx_undo_prev_version_build(&sys, &mut b, &v2).await.unwrap(),
             Some(v2a.clone())
         );
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2a).unwrap(),
+            trx_undo_prev_version_build(&sys, &mut b, &v2a).await.unwrap(),
             Some(v1.clone())
         );
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v0).unwrap(),
+            trx_undo_prev_version_build(&sys, &mut b, &v0).await.unwrap(),
             None
         );
 
@@ -364,9 +368,10 @@ mod tests {
         // later ones.
         let cv = sys.read_cursor_view_create(&t2);
         assert_eq!(cv.view_type, ReadViewType::HighGranularity);
-        let v4 = modify(&t2, &v3, Some(b"four"));
+        let v4 = modify(&t2, &v3, Some(b"four")).await;
         assert_eq!(
             row_vers_build_for_consistent_read(&sys, &mut b, &v4, &cv)
+                .await
                 .unwrap(),
             Some(v3.clone())
         );
@@ -400,7 +405,7 @@ mod tests {
             }
         }
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut Other, &v3),
+            trx_undo_prev_version_build(&sys, &mut Other, &v3).await,
             Err(DbErr::Corruption)
         );
 
@@ -412,12 +417,12 @@ mod tests {
         });
         sys.state().purge_view = Some(pv);
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v1),
+            trx_undo_prev_version_build(&sys, &mut b, &v1).await,
             Err(DbErr::MissingHistory)
         );
         // t2's undo must still exist.
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2).unwrap(),
+            trx_undo_prev_version_build(&sys, &mut b, &v2).await.unwrap(),
             Some(v2a)
         );
         assert!(RollPtr::u64_is_insert(v0.roll_ptr));

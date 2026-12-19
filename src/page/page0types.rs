@@ -15,8 +15,10 @@
 //! are here; higher layers (index pages, FSP, lists, records) build their own
 //! views on top. See docs/design/buffer-pool.md section 2.4.
 //!
-//! Raw setters are `pub(crate)`: until the logged-write PR (P4, `MtrPage`)
-//! they are the interim way to modify a page (`INTERIM(P4)`, design Q14).
+//! [`Page`] is read-only apart from page creation: modifications go through
+//! [`PageWrite`], whose `MtrPage` implementation logs each write
+//! (`MLOG_1..8BYTES`, `MLOG_WRITE_STRING`); [`be`] holds the unlogged byte
+//! helpers that redo apply and page initialisation use.
 
 use std::ops::Range;
 
@@ -31,8 +33,7 @@ use crate::{
     },
     mach::mach0data::{
         mach_read_from_1, mach_read_from_2, mach_read_from_4,
-        mach_read_from_8, mach_write_to_1, mach_write_to_2, mach_write_to_4,
-        mach_write_to_8,
+        mach_read_from_8, mach_write_to_1,
     },
 };
 
@@ -235,6 +236,82 @@ impl PageWrite for Unlogged<'_> {
     }
     fn write_bytes(&mut self, off: usize, b: &[u8]) {
         self.0[off..off + b.len()].copy_from_slice(b);
+    }
+}
+
+/// A whole-page [`PageWrite`] that can also carry compound redo records
+/// (`MLOG_UNDO_INSERT`, `MLOG_UNDO_HDR_CREATE`, ...): the physical change
+/// is made by a closure on the raw frame and the record that describes it
+/// is appended for the page. [`MtrPage`](crate::mtr::mtr0mtr::MtrPage)
+/// logs; [`Unlogged`] drops the records.
+pub trait PageLog: PageWrite {
+    /// `f` changes the page and returns its value and the record (type
+    /// and body) describing the change, or `None` if it changed nothing
+    /// that needs a record.
+    fn compound_with<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut [u8],
+        ) -> Result<
+            (
+                R,
+                Option<(
+                    crate::mtr::mtr0types::MlogType,
+                    crate::log::log0recv::MlogBody,
+                )>,
+            ),
+            DbErr,
+        >,
+    ) -> Result<R, DbErr>;
+
+    /// `f` changes the page; the change is described by `(ty, body)`.
+    fn compound<R>(
+        &mut self,
+        ty: crate::mtr::mtr0types::MlogType,
+        body: crate::log::log0recv::MlogBody,
+        f: impl FnOnce(&mut [u8]) -> Result<R, DbErr>,
+    ) -> Result<R, DbErr> {
+        self.compound_with(|p| Ok((f(p)?, Some((ty, body)))))
+    }
+}
+
+impl<W: PageLog + ?Sized> PageLog for &mut W {
+    fn compound_with<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut [u8],
+        ) -> Result<
+            (
+                R,
+                Option<(
+                    crate::mtr::mtr0types::MlogType,
+                    crate::log::log0recv::MlogBody,
+                )>,
+            ),
+            DbErr,
+        >,
+    ) -> Result<R, DbErr> {
+        (**self).compound_with(f)
+    }
+}
+
+impl PageLog for Unlogged<'_> {
+    fn compound_with<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut [u8],
+        ) -> Result<
+            (
+                R,
+                Option<(
+                    crate::mtr::mtr0types::MlogType,
+                    crate::log::log0recv::MlogBody,
+                )>,
+            ),
+            DbErr,
+        >,
+    ) -> Result<R, DbErr> {
+        f(self.0).map(|(r, _)| r)
     }
 }
 
@@ -483,127 +560,13 @@ impl<B: AsRef<[u8]>> Page<B> {
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Page<B> {
-    /// The whole page, mutably.
-    // INTERIM(P4): raw page access; becomes MtrPage-only after P5.
+    /// The whole page, mutably: only for page creation
+    /// ([`page_create`](crate::page::page0page::page_create)), whose
+    /// writes are covered by an `MLOG_*_PAGE_CREATE` record. Every other
+    /// modification goes through [`PageWrite`] (`MtrPage`).
     #[inline]
     pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.buf.as_mut()
-    }
-
-    /// A shorter-lived mutable view of the same page.
-    #[inline]
-    pub(crate) fn as_mut_page(&mut self) -> Page<&mut [u8]> {
-        Page { buf: self.buf.as_mut() }
-    }
-
-    /// Bounds-checked mutable sub-slice `off..off + len`.
-    pub(crate) fn slice_mut(
-        &mut self,
-        off: usize,
-        len: usize,
-    ) -> Result<&mut [u8], DbErr> {
-        let r = checked_range(UNIV_PAGE_SIZE, off, len)?;
-        Ok(&mut self.as_bytes_mut()[r])
-    }
-
-    // ---- Raw (unlogged) setters. INTERIM(P4): these become the
-    // implementation of MtrPage::write_u8/16/32/64 (MLOG_1..8BYTES) and are
-    // then reachable only from page create/init, redo apply and tests.
-
-    /// Raw 1-byte write (`MLOG_1BYTE` once logged).
-    pub(crate) fn write_u8(&mut self, off: usize, v: u8) -> Result<(), DbErr> {
-        be::set_u8(self.as_bytes_mut(), off, v)
-    }
-    /// Raw 2-byte big-endian write (`MLOG_2BYTES` once logged).
-    pub(crate) fn write_u16(
-        &mut self,
-        off: usize,
-        v: u16,
-    ) -> Result<(), DbErr> {
-        be::set_u16(self.as_bytes_mut(), off, v)
-    }
-    /// Raw 4-byte big-endian write (`MLOG_4BYTES` once logged).
-    pub(crate) fn write_u32(
-        &mut self,
-        off: usize,
-        v: u32,
-    ) -> Result<(), DbErr> {
-        be::set_u32(self.as_bytes_mut(), off, v)
-    }
-    /// Raw 8-byte big-endian write (`MLOG_8BYTES` once logged).
-    pub(crate) fn write_u64(
-        &mut self,
-        off: usize,
-        v: u64,
-    ) -> Result<(), DbErr> {
-        be::set_u64(self.as_bytes_mut(), off, v)
-    }
-    /// Raw byte-string write (`MLOG_WRITE_STRING` once logged).
-    pub(crate) fn write_bytes(
-        &mut self,
-        off: usize,
-        src: &[u8],
-    ) -> Result<(), DbErr> {
-        self.slice_mut(off, src.len())?.copy_from_slice(src);
-        Ok(())
-    }
-
-    #[inline]
-    fn fixed_set_u16(&mut self, off: usize, v: u16) {
-        mach_write_to_2(&mut self.as_bytes_mut()[off..off + 2], v)
-    }
-    #[inline]
-    fn fixed_set_u32(&mut self, off: usize, v: u32) {
-        mach_write_to_4(&mut self.as_bytes_mut()[off..off + 4], v)
-    }
-    #[inline]
-    fn fixed_set_u64(&mut self, off: usize, v: u64) {
-        mach_write_to_8(&mut self.as_bytes_mut()[off..off + 8], v)
-    }
-
-    /// Sets `FIL_PAGE_SPACE_OR_CHKSUM`.
-    pub(crate) fn set_checksum(&mut self, v: u32) {
-        self.fixed_set_u32(FIL_PAGE_SPACE_OR_CHKSUM, v)
-    }
-    /// Sets `FIL_PAGE_OFFSET`.
-    pub(crate) fn set_page_no(&mut self, v: PageNo) {
-        self.fixed_set_u32(FIL_PAGE_OFFSET, v)
-    }
-    /// Sets `FIL_PAGE_PREV`.
-    pub(crate) fn set_prev(&mut self, v: PageNo) {
-        self.fixed_set_u32(FIL_PAGE_PREV, v)
-    }
-    /// Sets `FIL_PAGE_NEXT`.
-    pub(crate) fn set_next(&mut self, v: PageNo) {
-        self.fixed_set_u32(FIL_PAGE_NEXT, v)
-    }
-    /// Sets `FIL_PAGE_LSN`.
-    pub(crate) fn set_lsn(&mut self, v: Lsn) {
-        self.fixed_set_u64(FIL_PAGE_LSN, v)
-    }
-    /// Sets `FIL_PAGE_TYPE`.
-    pub(crate) fn set_page_type(&mut self, v: u16) {
-        self.fixed_set_u16(FIL_PAGE_TYPE, v)
-    }
-    /// Sets `FIL_PAGE_FILE_FLUSH_LSN`.
-    pub(crate) fn set_flush_lsn(&mut self, v: Lsn) {
-        self.fixed_set_u64(FIL_PAGE_FILE_FLUSH_LSN, v)
-    }
-    /// Sets the space id (`FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`).
-    pub(crate) fn set_space_id(&mut self, v: SpaceId) {
-        self.fixed_set_u32(FIL_PAGE_SPACE_ID, v)
-    }
-    /// Sets the trailer's old-formula checksum.
-    pub(crate) fn set_old_checksum(&mut self, v: u32) {
-        self.fixed_set_u32(FIL_PAGE_OLD_CHKSUM, v)
-    }
-    /// Sets the trailer's low 32 bits of the page LSN.
-    pub(crate) fn set_end_lsn_low(&mut self, v: u32) {
-        self.fixed_set_u32(FIL_PAGE_END_LSN_LOW, v)
-    }
-    /// Zeroes the whole page.
-    pub(crate) fn zero(&mut self) {
-        self.as_bytes_mut().fill(0)
     }
 }
 

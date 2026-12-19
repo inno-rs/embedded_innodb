@@ -9,7 +9,6 @@
 //! ([`row_vers_build_for_consistent_read`]) and purge
 //! ([`row_vers_old_has_index_entry`]).
 
-use crate::fut::fut0fut::SyncPages;
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     data::data0types::{DATA_BINARY, DTuple},
@@ -29,7 +28,8 @@ use crate::{
         },
         row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{
-            row_upd_from_undo, row_upd_index_replace_new_col_vals_index_pos,
+            row_upd_from_undo,
+            row_upd_index_replace_new_col_vals_index_pos_no_ext,
         },
     },
     trx::{trx0rec::UndoRec, trx0sys::TrxSys},
@@ -37,7 +37,7 @@ use crate::{
 
 /// The record under a positioned persistent cursor, if it is a user
 /// record.
-pub fn pcur_user_rec<IO: BtrIo + ?Sized>(
+pub async fn pcur_user_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     pcur: &BtrPcur,
@@ -45,7 +45,7 @@ pub fn pcur_user_rec<IO: BtrIo + ?Sized>(
     if !page_rec_is_user_rec(pcur.rec()) {
         return Ok(None);
     }
-    let p = io.page_now(pcur.page().space_id, pcur.page().page_no)?;
+    let p = io.page(pcur.page().space_id, pcur.page().page_no).await?;
     RecCopy::from_buf(p, pcur.rec(), &index.def).map(Some)
 }
 
@@ -83,8 +83,8 @@ impl VersionBuilder for ClustVersions<'_> {
         let (mut entry, _) = row_rec_to_index_entry(rec, clust);
         // trx_undo_update_rec_get_update + row_upd_index_replace_new_col_vals
         let upd = row_upd_from_undo(self.table, undo)?;
-        row_upd_index_replace_new_col_vals_index_pos(
-            &mut entry, clust, &upd, false, None,
+        row_upd_index_replace_new_col_vals_index_pos_no_ext(
+            &mut entry, clust, &upd, false,
         )?;
         let n_ext = entry.fields.iter().filter(|f| f.ext).count();
         RecCopy::from_tuple(&clust.def, &entry, n_ext)
@@ -98,7 +98,7 @@ impl VersionBuilder for ClustVersions<'_> {
 /// `row_get_clust_rec`: the clustered index record of the secondary
 /// index record `rec`, if it exists. The cursor stays latched (in the
 /// current mini-transaction).
-pub fn row_get_clust_rec<IO: BtrIo + ?Sized>(
+pub async fn row_get_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     table: &RowTable,
     index: &RowIndex,
@@ -108,10 +108,12 @@ pub fn row_get_clust_rec<IO: BtrIo + ?Sized>(
     let clust = table.clust();
     let r = row_build_row_ref(table, index, rec)?;
     let mut pcur = BtrPcur::new(&clust.def);
-    if !row_search_index_entry(io, &clust.def, &r, latch_mode, &mut pcur)? {
+    if !row_search_index_entry(io, &clust.def, &r, latch_mode, &mut pcur)
+        .await?
+    {
         return Ok(None);
     }
-    let c = pcur_user_rec(io, clust, &pcur)?.ok_or(DbErr::Corruption)?;
+    let c = pcur_user_rec(io, clust, &pcur).await?.ok_or(DbErr::Corruption)?;
     Ok(Some((c, pcur)))
 }
 
@@ -126,7 +128,7 @@ fn set_types_binary(t: &mut DTuple) {
 /// `row_vers_impl_x_locked_off_kernel`: the id of the active transaction
 /// that inserted or modified the secondary index record `rec` (it holds
 /// an implicit X lock on it), if any.
-pub fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
+pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
     io: &mut IO,
     sys: &TrxSys,
     table: &RowTable,
@@ -134,7 +136,7 @@ pub fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
     rec: &RecCopy,
 ) -> Result<Option<u64>, DbErr> {
     let Some((clust_rec, _)) =
-        row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF)?
+        row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF).await?
     else {
         return Ok(None);
     };
@@ -147,7 +149,9 @@ pub fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
     let mut version = clust_rec;
     loop {
         let prev =
-            match trx_undo_prev_version_build(sys, &mut builder, &version) {
+            match trx_undo_prev_version_build(sys, &mut builder, &version)
+                .await
+            {
                 Ok(p) => p,
                 Err(DbErr::MissingHistory) => None,
                 Err(e) => return Err(e),
@@ -162,7 +166,7 @@ pub fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
             return Ok(None);
         }
         let mut ext = BtrExtern { io: &mut *io, index: &table.clust().def };
-        let (row, rext) = row_build(table, &prev, Some(&mut ext))?;
+        let (row, rext) = row_build(table, &prev, Some(&mut ext)).await?;
         let Some(mut entry) =
             row_build_index_entry(&row, rext.as_ref(), index)
         else {
@@ -201,7 +205,7 @@ pub fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
 /// `row_vers_build_for_consistent_read`: the version of the clustered
 /// index record `rec` that `view` sees, or `None` if the row did not
 /// exist for it.
-pub fn row_vers_build_for_consistent_read(
+pub async fn row_vers_build_for_consistent_read(
     sys: &TrxSys,
     table: &RowTable,
     rec: &RecCopy,
@@ -211,6 +215,7 @@ pub fn row_vers_build_for_consistent_read(
     crate::read::row0vers::row_vers_build_for_consistent_read(
         sys, &mut b, rec, view,
     )
+    .await
 }
 
 /// `row_vers_old_has_index_entry`: does the clustered index record `rec`
@@ -218,7 +223,7 @@ pub fn row_vers_build_for_consistent_read(
 /// (that is, not yet purgeable) need the secondary index entry `ientry`
 /// (equal by all fields) in an undeleted state?
 #[allow(clippy::too_many_arguments)]
-pub fn row_vers_old_has_index_entry<IO: BtrIo + ?Sized>(
+pub async fn row_vers_old_has_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     also_curr: bool,
     sys: &TrxSys,
@@ -228,23 +233,9 @@ pub fn row_vers_old_has_index_entry<IO: BtrIo + ?Sized>(
     ientry: &DTuple,
 ) -> Result<bool, DbErr> {
     let mut ext = BtrExtern { io, index: &table.clust().def };
-    let ext: &mut dyn ExternRead = &mut ext;
-    let needs = |r: &RecCopy,
-                 ext: &mut dyn ExternRead|
-     -> Result<bool, DbErr> {
-        if r.is_deleted() {
-            return Ok(false);
-        }
-        let (row, rext) = row_build(table, r, Some(ext))?;
-        // If the entry cannot be built (a BLOB is being written), the
-        // record cannot need it yet.
-        let Some(entry) = row_build_index_entry(&row, rext.as_ref(), index)
-        else {
-            return Ok(false);
-        };
-        Ok(dtuple_coll_eq(index, &entry, ientry))
-    };
-    if also_curr && needs(rec, ext)? {
+    if also_curr
+        && vers_needs_entry(table, index, ientry, rec, &mut ext).await?
+    {
         return Ok(true);
     }
     let mut builder = ClustVersions { table };
@@ -252,13 +243,34 @@ pub fn row_vers_old_has_index_entry<IO: BtrIo + ?Sized>(
     loop {
         // Any error ends the version chain (the reference returns FALSE).
         let prev = trx_undo_prev_version_build(sys, &mut builder, &version)
+            .await
             .unwrap_or_default();
         let Some(prev) = prev else { return Ok(false) };
-        if needs(&prev, ext)? {
+        if vers_needs_entry(table, index, ientry, &prev, &mut ext).await? {
             return Ok(true);
         }
         version = prev;
     }
+}
+
+/// Does the version `r` need the secondary index entry `ientry`?
+async fn vers_needs_entry(
+    table: &RowTable,
+    index: &RowIndex,
+    ientry: &DTuple,
+    r: &RecCopy,
+    ext: &mut dyn ExternRead,
+) -> Result<bool, DbErr> {
+    if r.is_deleted() {
+        return Ok(false);
+    }
+    let (row, rext) = row_build(table, r, Some(ext)).await?;
+    // If the entry cannot be built (a BLOB is being written), the record
+    // cannot need it yet.
+    let Some(entry) = row_build_index_entry(&row, rext.as_ref(), index) else {
+        return Ok(false);
+    };
+    Ok(dtuple_coll_eq(index, &entry, ientry))
 }
 
 /// `dtuple_coll_cmp(entry, ientry) == 0` on all fields.

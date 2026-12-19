@@ -4,7 +4,6 @@
 //! `lock_clust_rec_read_check_and_lock` and
 //! `lock_sec_rec_read_check_and_lock`.
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{btr0btr::page_ref, btr0io::BtrIo},
     innodb::innodb0types::{DbErr, PageId},
@@ -24,7 +23,7 @@ use crate::{
 /// `mode` (`LOCK_S` / `LOCK_X`) with `gap_mode` (`LOCK_ORDINARY`,
 /// `LOCK_GAP`, `LOCK_REC_NOT_GAP`), converting an implicit lock of
 /// another active transaction first. A wait is left in `rt.wait`.
-pub fn set_rec_lock<IO: BtrIo + ?Sized>(
+pub async fn set_rec_lock<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
@@ -33,21 +32,21 @@ pub fn set_rec_lock<IO: BtrIo + ?Sized>(
     mode: LockMode,
     gap_mode: TypeMode,
 ) -> Result<(), DbErr> {
-    let pref = ready(page_ref(io, page))?;
+    let pref = page_ref(io, page).await?;
     let (heap_no, max_trx_id) = {
-        let p = io.page_now(page.space_id, page.page_no)?;
+        let p = io.page(page.space_id, page.page_no).await?;
         (page_rec_get_heap_no(p, rec), page_get_max_trx_id(p).0)
     };
     let mut holder = None;
     if !page_rec_is_supremum(rec) {
         let r = {
-            let p = io.page_now(page.space_id, page.page_no)?;
+            let p = io.page(page.space_id, page.page_no).await?;
             RecCopy::from_buf(p, rec, &index.def)?
         };
         let holder_id = if index.is_clust() {
             Some(row_get_rec_trx_id(rt.table, &r)?)
         } else if max_trx_id >= rt.sys.min_trx_id() {
-            row_vers_impl_x_locked(io, rt.sys, rt.table, index, &r)?
+            row_vers_impl_x_locked(io, rt.sys, rt.table, index, &r).await?
         } else {
             None
         };

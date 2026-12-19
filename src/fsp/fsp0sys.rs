@@ -194,7 +194,7 @@ pub async fn create_system_tablespace<IO: FspIo + ?Sized>(
 ) -> Result<(), DbErr> {
     crate::fsp::fsp0fsp::fsp_header_init(io, 0, size, 0).await?;
     ibuf_tree_create(io).await?;
-    crate::trx::trx0sys::trx_sysf_create(io)?;
-    crate::dict::dict0boot::dict_hdr_create(io)?;
-    crate::trx::trx0sys::trx_sys_create_doublewrite_buf(io)
+    crate::trx::trx0sys::trx_sysf_create(io).await?;
+    crate::dict::dict0boot::dict_hdr_create(io).await?;
+    crate::trx::trx0sys::trx_sys_create_doublewrite_buf(io).await
 }

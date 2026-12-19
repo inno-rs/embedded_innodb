@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::fut::fut0fut::FilePages;
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,6 +12,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
+    use crate::buf::pool::runtime::BoxFuture;
     use crate::{
         btr::{
             btr0btr::btr_validate_index,
@@ -46,9 +47,10 @@ mod tests {
     }
 
     #[rstest]
-    fn index_entries(#[values(false, true)] comp: bool) {
-        let mut env = Env::new();
-        let t = env.t1(comp);
+    #[tokio::test]
+    async fn index_entries(#[values(false, true)] comp: bool) {
+        let mut env = Env::new().await;
+        let t = env.t1(comp).await;
         let mut row = t1_row(&t, 7, Some(b"seven"), Some(b"0123456789abcdef"));
         row_set_sys_col(&t, &mut row, DATA_ROW_ID, 1);
         row_set_sys_col(&t, &mut row, DATA_TRX_ID, 0x1234);
@@ -74,7 +76,7 @@ mod tests {
 
         // row_build is the inverse on the clustered record.
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 0).unwrap();
-        let (back, ext) = row_build(&t, &rec, None).unwrap();
+        let (back, ext) = row_build(&t, &rec, None).await.unwrap();
         assert!(ext.is_none());
         let mut expect = row.clone();
         // DB_ROW_ID is not in a clustered index with a user key.
@@ -107,29 +109,31 @@ mod tests {
 
     struct FakeBlobs;
     impl ExternRead for FakeBlobs {
-        fn ext_prefix(
-            &mut self,
-            local: &[u8],
+        fn ext_prefix<'a>(
+            &'a mut self,
+            local: &'a [u8],
             len: usize,
-        ) -> Result<Vec<u8>, crate::innodb::innodb0types::DbErr> {
+        ) -> BoxFuture<'a, Result<Vec<u8>, crate::innodb::innodb0types::DbErr>>
+        {
             let mut v =
                 local[..local.len() - BTR_EXTERN_FIELD_REF_SIZE].to_vec();
             v.extend(std::iter::repeat_n(b'x', 1000));
             v.truncate(len);
-            Ok(v)
+            Box::pin(async move { Ok(v) })
         }
-        fn ext_full(
-            &mut self,
-            _: &[u8],
-        ) -> Result<Vec<u8>, crate::innodb::innodb0types::DbErr> {
+        fn ext_full<'a>(
+            &'a mut self,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, crate::innodb::innodb0types::DbErr>>
+        {
             unreachable!()
         }
     }
 
-    #[test]
-    fn externally_stored_prefixes() {
-        let mut env = Env::new();
-        let t = env.t1(true);
+    #[tokio::test]
+    async fn externally_stored_prefixes() {
+        let mut env = Env::new().await;
+        let t = env.t1(true).await;
         // A clustered entry whose c3 is stored externally with a 2-byte
         // local prefix and a non-zero BLOB pointer.
         let mut row = t1_row(&t, 1, None, Some(b"ab"));
@@ -145,7 +149,8 @@ mod tests {
         assert!(clust.fields[4].ext);
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 1).unwrap();
         assert!(rec.is_ext(4));
-        let (row2, ext) = row_build(&t, &rec, Some(&mut FakeBlobs)).unwrap();
+        let (row2, ext) =
+            row_build(&t, &rec, Some(&mut FakeBlobs)).await.unwrap();
         let ext = ext.unwrap();
         assert_eq!(ext.cols, vec![2]);
         assert_eq!(ext.lookup(2).unwrap().unwrap().len(), 768);
@@ -162,8 +167,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn row_ids_flush_every_margin() {
+    #[tokio::test]
+    async fn row_ids_flush_every_margin() {
         let flushed = Arc::new(AtomicU64::new(0));
         let f = flushed.clone();
         let a = RowIdAlloc::new(
@@ -181,29 +186,31 @@ mod tests {
     }
 
     #[rstest]
-    fn search_index_entry(#[values(false, true)] comp: bool) {
-        let mut env = Env::new();
-        let t = env.t1(comp);
+    #[tokio::test]
+    async fn search_index_entry(#[values(false, true)] comp: bool) {
+        let mut env = Env::new().await;
+        let t = env.t1(comp).await;
         let index = &t.indexes[1].def;
-        let mut io = env.io.lock();
+        let mut io = env.io.mtr().await.unwrap();
         for k in [3u32, 1, 2] {
             let row = t1_row(&t, k, Some(format!("v{k}").as_bytes()), None);
             let mut e =
                 row_build_index_entry(&row, None, &t.indexes[1]).unwrap();
             let mut cur = BtrCur::for_index(index);
-            ready(btr_cur_search_to_nth_level(
-                &mut *io,
+            btr_cur_search_to_nth_level(
+                &mut io,
                 index,
                 0,
                 &e,
                 PAGE_CUR_LE,
                 BTR_MODIFY_LEAF,
                 &mut cur,
-            ))
+            )
+            .await
             .unwrap();
             let mut big = None;
-            let r = ready(btr_cur_optimistic_insert(
-                &mut *io,
+            let r = btr_cur_optimistic_insert(
+                &mut io,
                 BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
                 &mut cur,
                 index,
@@ -211,50 +218,54 @@ mod tests {
                 0,
                 &mut None,
                 &mut big,
-            ))
+            )
+            .await
             .unwrap();
             assert!(matches!(r, InsertResult::Inserted(_)));
-            io.commit_now().unwrap();
+            io.commit().await.unwrap();
         }
-        ready(btr_validate_index(&mut *io, index)).unwrap();
+        btr_validate_index(&mut io, index).await.unwrap();
         let mut pcur = BtrPcur::new(index);
         let mut e = t1_row(&t, 2, Some(b"v2"), None);
         let e2 = row_build_index_entry(&e, None, &t.indexes[1]).unwrap();
         assert!(
             row_search_index_entry(
-                &mut *io,
+                &mut io,
                 index,
                 &e2,
                 BTR_SEARCH_LEAF,
                 &mut pcur
             )
+            .await
             .unwrap()
         );
-        io.commit_now().unwrap();
+        io.commit().await.unwrap();
         e.fields[0].data = 9u32.to_be_bytes().to_vec();
         let e9 = row_build_index_entry(&e, None, &t.indexes[1]).unwrap();
         assert!(
             !row_search_index_entry(
-                &mut *io,
+                &mut io,
                 index,
                 &e9,
                 BTR_SEARCH_LEAF,
                 &mut pcur
             )
+            .await
             .unwrap()
         );
-        io.commit_now().unwrap();
+        io.commit().await.unwrap();
         let k = key1(&t, 1, Some(b"v0"));
         assert!(
             !row_search_index_entry(
-                &mut *io,
+                &mut io,
                 index,
                 &k,
                 BTR_SEARCH_LEAF,
                 &mut pcur
             )
+            .await
             .unwrap()
         );
-        io.commit_now().unwrap();
+        io.commit().await.unwrap();
     }
 }

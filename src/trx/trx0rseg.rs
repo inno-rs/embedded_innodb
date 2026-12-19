@@ -1,9 +1,8 @@
 //! The rollback segment header page (`trx/trx0rseg.c`,
 //! `include/trx0rseg.h`; ON_DISK.md section 7).
 //!
-//! INTERIM(P4): raw, unlogged writes through [`FspIo`] (resolved Q14).
+//! The header fields are written with `MLOG_4BYTES`, as in 1.0.6.
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
     fsp::{
@@ -13,7 +12,7 @@ use crate::{
     },
     fut::fut0lst::{FLST_BASE_NODE_SIZE, FilAddr, FlstBase, flst_init},
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    page::page0types::be,
+    page::page0types::{PageWrite, be},
     trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
 };
 
@@ -88,28 +87,24 @@ impl<B: AsRef<[u8]>> RsegHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> RsegHeader<B> {
-    // INTERIM(P4): raw, unlogged setters.
+impl<W: PageWrite> RsegHeader<W> {
+    // Logged setters (`mlog_write_ulint(.., MLOG_4BYTES)`).
 
     pub(crate) fn set_max_size(&mut self, v: u32) {
-        be::set_u32(self.page.as_mut(), TRX_RSEG + TRX_RSEG_MAX_SIZE, v)
-            .expect("sized")
+        self.page.write_u32(TRX_RSEG + TRX_RSEG_MAX_SIZE, v)
     }
 
     pub(crate) fn set_history_size(&mut self, v: u32) {
-        be::set_u32(self.page.as_mut(), TRX_RSEG + TRX_RSEG_HISTORY_SIZE, v)
-            .expect("sized")
+        self.page.write_u32(TRX_RSEG + TRX_RSEG_HISTORY_SIZE, v)
     }
 
     /// `trx_rsegf_set_nth_undo`.
     pub(crate) fn set_undo_slot(&mut self, n: usize, page_no: PageNo) {
         assert!(n < TRX_RSEG_N_SLOTS);
-        be::set_u32(
-            self.page.as_mut(),
+        self.page.write_u32(
             TRX_RSEG + TRX_RSEG_UNDO_SLOTS + n * TRX_RSEG_SLOT_SIZE,
             page_no,
         )
-        .expect("sized")
     }
 }
 
@@ -117,36 +112,35 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> RsegHeader<B> {
 /// new segment of `space` and registers it in the first free slot of the
 /// trx sys header. Returns `(slot, page)`, or `None` if there is no free
 /// slot or no space.
-pub fn trx_rseg_header_create<IO: FspIo + ?Sized>(
+pub async fn trx_rseg_header_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     max_size: u32,
 ) -> Result<Option<(usize, PageNo)>, DbErr> {
-    let Some(slot) = trx_sysf_rseg_find_free(io)? else {
+    let Some(slot) = trx_sysf_rseg_find_free(io).await? else {
         return Ok(None);
     };
     let Some(page_no) =
-        ready(fseg_create(io, space, 0, TRX_RSEG + TRX_RSEG_FSEG_HEADER))?
+        fseg_create(io, space, 0, TRX_RSEG + TRX_RSEG_FSEG_HEADER).await?
     else {
         return Ok(None);
     };
     {
-        let mut h = RsegHeader::new_checked(io.page_raw(space, page_no)?)?;
+        let mut h =
+            RsegHeader::new_checked(io.page_mut(space, page_no).await?)?;
         h.set_max_size(max_size);
         h.set_history_size(0);
     }
-    ready(flst_init(
-        io,
-        space,
-        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY),
-    ))?;
+    flst_init(io, space, FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY))
+        .await?;
     {
-        let mut h = RsegHeader::new_checked(io.page_raw(space, page_no)?)?;
+        let mut h =
+            RsegHeader::new_checked(io.page_mut(space, page_no).await?)?;
         for n in 0..TRX_RSEG_N_SLOTS {
             h.set_undo_slot(n, FILL_NULL);
         }
     }
-    trx_sysf_rseg_set(io, slot, RsegSlot { space, page_no })?;
+    trx_sysf_rseg_set(io, slot, RsegSlot { space, page_no }).await?;
     Ok(Some((slot, page_no)))
 }
 
@@ -232,7 +226,7 @@ pub struct RecoveredUndo {
 /// `trx_rseg_mem_create` with `trx_undo_lists_init`: builds the memory
 /// object of rollback segment `id` from its header page. Returns the object,
 /// the undo logs that are not cached, and the history list length.
-pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
+pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     id: usize,
     space: SpaceId,
@@ -243,7 +237,7 @@ pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
         TrxUndoState, TrxUndoType, trx_undo_mem_create_at_db_start,
     };
     let (max_size, history_size, slots, hist_len, hist_last) = {
-        let h = RsegHeader::new_checked(io.page_now(space, page_no)?)?;
+        let h = RsegHeader::new_checked(io.page(space, page_no).await?)?;
         let slots: Vec<(usize, PageNo)> = (0..TRX_RSEG_N_SLOTS)
             .map(|i| (i, h.undo_slot(i)))
             .filter(|&(_, p)| p != FILL_NULL)
@@ -261,7 +255,8 @@ pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     let mut sum_of_undo_sizes = 0;
     for (slot, undo_page_no) in slots {
         let undo =
-            trx_undo_mem_create_at_db_start(io, &rseg, slot, undo_page_no)?;
+            trx_undo_mem_create_at_db_start(io, &rseg, slot, undo_page_no)
+                .await?;
         sum_of_undo_sizes += undo.size;
         match (undo.undo_type, undo.state == TrxUndoState::Cached) {
             (TrxUndoType::Insert, true) => rseg.insert_undo_cached.push(undo),
@@ -285,7 +280,7 @@ pub fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             .ok_or(DbErr::Corruption)?;
         rseg.last_page_no = hist_last.page_no;
         rseg.last_offset = off;
-        let p = io.page_now(space, hist_last.page_no)?;
+        let p = io.page(space, hist_last.page_no).await?;
         rseg.last_trx_no = be::u64_at(p, off + TRX_UNDO_TRX_NO)?;
         rseg.last_del_marks = be::u16_at(p, off + TRX_UNDO_DEL_MARKS)? != 0;
     }

@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::tests::test0utils::block;
     use crate::{
         innodb::innodb0types::{DbErr, Lsn},
         log::{

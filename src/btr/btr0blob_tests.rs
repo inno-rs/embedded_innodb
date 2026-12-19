@@ -6,7 +6,7 @@ mod tests {
     use rstest::rstest;
 
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::tests::test0utils::block;
 
     use crate::{
         btr::{
@@ -54,7 +54,7 @@ mod tests {
         index: &IndexDef,
     ) -> Vec<(u32, Option<Vec<u8>>, usize, bool)> {
         let mut cur = BtrCur::for_index(index);
-        ready(btr_cur_open_at_index_side(
+        block(btr_cur_open_at_index_side(
             io,
             true,
             index,
@@ -65,13 +65,13 @@ mod tests {
         let mut out = vec![];
         let mut page = cur.page;
         loop {
-            let p = io.page_now(SPACE, page.page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, page.page_no)).unwrap().to_vec();
             for r in page_get_user_recs(&p).unwrap() {
                 let offsets =
                     rec_get_offsets(&p, r, index, usize::MAX).unwrap();
                 let (_, len) = offsets.nth(3);
                 let v = len.map(|_| {
-                    ready(btr_rec_copy_externally_stored_field(
+                    block(btr_rec_copy_externally_stored_field(
                         io, index, page, r, &offsets, 3,
                     ))
                     .unwrap()
@@ -88,14 +88,14 @@ mod tests {
                 break;
             }
             page = PageId { space_id: SPACE, page_no: next };
-            ready(io.latch_page(page, PageLatch::S)).unwrap();
+            block(io.latch_page(page, PageLatch::S)).unwrap();
         }
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         out
     }
 
     fn leaf_seg_pages(io: &mut MemBtr, index: &IndexDef) -> usize {
-        ready(btr_get_size(io, index, true)).unwrap()
+        block(btr_get_size(io, index, true)).unwrap()
     }
 
     #[rstest]
@@ -137,7 +137,7 @@ mod tests {
         // The records fit in the root, which belongs to the non-leaf
         // segment: the leaf segment holds just the BLOB pages.
         assert_eq!(leaf_seg_pages(&mut io, &index), blob_pages);
-        ready(fsp_validate(&mut io, SPACE)).unwrap();
+        block(fsp_validate(&mut io, SPACE)).unwrap();
     }
 
     const BLOB_PART_MAX_FOR_TEST: usize =
@@ -150,7 +150,7 @@ mod tests {
         let (mut io, index) = blob_tree(true, false);
         let v = val(3, 40_000);
         tree_insert(&mut io, &index, 3, Some(&v)).unwrap();
-        let root = io.page_now(SPACE, index.page).unwrap().to_vec();
+        let root = block(io.page(SPACE, index.page)).unwrap().to_vec();
         let r = page_get_user_recs(&root).unwrap()[0];
         let offsets = rec_get_offsets(&root, r, &index, usize::MAX).unwrap();
         let fref = btr_rec_field_ref_offset(r, &offsets, 3).unwrap();
@@ -168,7 +168,7 @@ mod tests {
         let mut total = 0;
         let mut n = 0;
         while page_no != FILL_NULL {
-            let p = io.page_now(SPACE, page_no).unwrap().to_vec();
+            let p = block(io.page(SPACE, page_no)).unwrap().to_vec();
             assert_eq!(
                 u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]),
                 FIL_PAGE_TYPE_BLOB
@@ -191,12 +191,12 @@ mod tests {
             - offsets.nth(3).1.unwrap()
             ..fref + BTR_EXTERN_FIELD_REF_SIZE]
             .to_vec();
-        let pre = ready(btr_copy_externally_stored_field_prefix(
+        let pre = block(btr_copy_externally_stored_field_prefix(
             &mut io, &index, 20_000, &data,
         ))
         .unwrap();
         assert_eq!(pre, &v[..20_000]);
-        let pre = ready(btr_copy_externally_stored_field_prefix(
+        let pre = block(btr_copy_externally_stored_field_prefix(
             &mut io, &index, 100, &data,
         ))
         .unwrap();
@@ -244,7 +244,7 @@ mod tests {
         assert!(tree_delete(&mut io, &index, 3).unwrap());
         assert_eq!(leaf_seg_pages(&mut io, &index), base);
         validate(&mut io, &index);
-        ready(fsp_validate(&mut io, SPACE)).unwrap();
+        block(fsp_validate(&mut io, SPACE)).unwrap();
     }
 
     /// A record that does not own its BLOB (the owner flag is set) does
@@ -254,16 +254,16 @@ mod tests {
         let (mut io, index) = blob_tree(true, false);
         tree_insert(&mut io, &index, 1, Some(&val(1, 30_000))).unwrap();
         let root = index.root_page_id();
-        ready(io.lock_index(root, true)).unwrap();
-        ready(io.latch_page(root, PageLatch::X)).unwrap();
+        block(io.lock_index(root, true)).unwrap();
+        block(io.latch_page(root, PageLatch::X)).unwrap();
         let (r, offsets) = {
-            let p = io.page_now(SPACE, root.page_no).unwrap();
+            let p = block(io.page(SPACE, root.page_no)).unwrap();
             let r = page_get_user_recs(p).unwrap()[0];
             (r, rec_get_offsets(p, r, &index, usize::MAX).unwrap())
         };
         let fref = btr_rec_field_ref_offset(r, &offsets, 3).unwrap();
         let used = |io: &mut MemBtr| {
-            ready(crate::fsp::fsp0fsp::fseg_n_reserved_pages(
+            block(crate::fsp::fsp0fsp::fseg_n_reserved_pages(
                 io,
                 SPACE,
                 crate::fsp::fsp0fsp::FsegHeaderRef {
@@ -278,13 +278,13 @@ mod tests {
         let before = used(&mut io);
         // Not the owner: nothing is freed.
         btr_cur_mark_extern_inherited_fields(
-            &mut ready(io.page_mut(SPACE, root.page_no)).unwrap(),
+            &mut block(io.page_mut(SPACE, root.page_no)).unwrap(),
             r,
             &offsets,
             None,
         )
         .unwrap();
-        ready(btr_free_externally_stored_field(
+        block(btr_free_externally_stored_field(
             &mut io,
             &index,
             root,
@@ -295,14 +295,15 @@ mod tests {
         assert_eq!(used(&mut io), before);
         // The owner again, but inherited: a rollback keeps it, purge frees.
         btr_cur_unmark_extern_fields(
-            &mut ready(io.page_mut(SPACE, root.page_no)).unwrap(),
+            &mut block(io.page_mut(SPACE, root.page_no)).unwrap(),
             r,
             &offsets,
         )
         .unwrap();
-        io.page_raw(SPACE, root.page_no).unwrap()[fref + BTR_EXTERN_LEN] |=
-            BTR_EXTERN_INHERITED_FLAG;
-        ready(btr_free_externally_stored_field(
+        block(io.page_mut(SPACE, root.page_no))
+            .map(crate::mtr::mtr0mtr::MtrPage::into_raw)
+            .unwrap()[fref + BTR_EXTERN_LEN] |= BTR_EXTERN_INHERITED_FLAG;
+        block(btr_free_externally_stored_field(
             &mut io,
             &index,
             root,
@@ -311,7 +312,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(used(&mut io), before);
-        ready(btr_free_externally_stored_field(
+        block(btr_free_externally_stored_field(
             &mut io,
             &index,
             root,
@@ -321,7 +322,7 @@ mod tests {
         .unwrap();
         assert_eq!(used(&mut io), before - 2);
         // The reference now points nowhere and has length 0.
-        let p = io.page_now(SPACE, root.page_no).unwrap();
+        let p = block(io.page(SPACE, root.page_no)).unwrap();
         assert_eq!(
             &p[fref + BTR_EXTERN_PAGE_NO..fref + BTR_EXTERN_PAGE_NO + 4],
             &FILL_NULL.to_be_bytes()
@@ -330,16 +331,17 @@ mod tests {
             &p[fref + BTR_EXTERN_LEN + 4..fref + BTR_EXTERN_LEN + 8],
             &[0; 4]
         );
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         // An all-zero reference (a BLOB never written) is only expected
         // in recovery.
-        ready(io.lock_index(root, true)).unwrap();
-        ready(io.latch_page(root, PageLatch::X)).unwrap();
-        io.page_raw(SPACE, root.page_no).unwrap()
-            [fref..fref + BTR_EXTERN_FIELD_REF_SIZE]
+        block(io.lock_index(root, true)).unwrap();
+        block(io.latch_page(root, PageLatch::X)).unwrap();
+        block(io.page_mut(SPACE, root.page_no))
+            .map(crate::mtr::mtr0mtr::MtrPage::into_raw)
+            .unwrap()[fref..fref + BTR_EXTERN_FIELD_REF_SIZE]
             .fill(0);
         assert_eq!(
-            ready(btr_free_externally_stored_field(
+            block(btr_free_externally_stored_field(
                 &mut io,
                 &index,
                 root,
@@ -348,7 +350,7 @@ mod tests {
             )),
             Err(DbErr::Corruption)
         );
-        ready(btr_free_externally_stored_field(
+        block(btr_free_externally_stored_field(
             &mut io,
             &index,
             root,
@@ -356,7 +358,7 @@ mod tests {
             RbCtx::Recovery,
         ))
         .unwrap();
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// `dtuple_convert_big_rec` moves the longest fields out, never the
@@ -482,7 +484,7 @@ mod tests {
                 tree_delete(&mut io, &index, *k).unwrap();
             }
             prop_assert_eq!(leaf_seg_pages(&mut io, &index), base);
-            ready(fsp_validate(&mut io, SPACE)).unwrap();
+            block(fsp_validate(&mut io, SPACE)).unwrap();
         }
     }
 }

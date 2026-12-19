@@ -274,6 +274,15 @@ impl MemSpaces {
         group
     }
 
+    /// `mtr_commit`: the redo self-check, then the record group is kept
+    /// in [`MemSpaces::committed`]. In-memory commits never wait.
+    pub fn commit_sync(&mut self) {
+        let g = self.check_redo();
+        if !g.is_empty() {
+            self.committed.push(g);
+        }
+    }
+
     fn mtr_page(
         &mut self,
         space: SpaceId,
@@ -324,10 +333,7 @@ impl FilePages for MemSpaces {
     }
 
     async fn commit(&mut self) -> Result<(), DbErr> {
-        let g = self.check_redo();
-        if !g.is_empty() {
-            self.committed.push(g);
-        }
+        self.commit_sync();
         Ok(())
     }
 
@@ -497,143 +503,5 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
 
     fn sys_autoextend(&self) -> Option<SysAutoExtend> {
         self.env().and_then(|e| e.sys_autoextend())
-    }
-}
-
-/// A concrete page source for state shared between tasks (the transaction
-/// system, the row layer): the traits are not dyn-compatible, so shared
-/// sources are this enum. Stage 3 of P5 adds a buffer-pool variant.
-pub enum Pages {
-    /// In-memory spaces (tests, building images).
-    Mem(MemSpaces),
-}
-
-impl From<MemSpaces> for Pages {
-    fn from(s: MemSpaces) -> Self {
-        Pages::Mem(s)
-    }
-}
-
-impl Pages {
-    /// The in-memory spaces, if this is [`Pages::Mem`].
-    pub fn mem(&mut self) -> Option<&mut MemSpaces> {
-        match self {
-            Pages::Mem(m) => Some(m),
-        }
-    }
-}
-
-impl FilePages for Pages {
-    async fn latch_page(
-        &mut self,
-        page: PageId,
-        latch: PageLatch,
-    ) -> Result<(), DbErr> {
-        match self {
-            Pages::Mem(m) => m.latch_page(page, latch).await,
-        }
-    }
-
-    fn page_latch(&self, page: PageId) -> Option<PageLatch> {
-        match self {
-            Pages::Mem(m) => m.page_latch(page),
-        }
-    }
-
-    fn release_page(&mut self, page: PageId) {
-        match self {
-            Pages::Mem(m) => m.release_page(page),
-        }
-    }
-
-    async fn page(
-        &mut self,
-        space: SpaceId,
-        page_no: PageNo,
-    ) -> Result<&[u8], DbErr> {
-        match self {
-            Pages::Mem(m) => m.page(space, page_no).await,
-        }
-    }
-
-    async fn page_mut(
-        &mut self,
-        space: SpaceId,
-        page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
-        match self {
-            Pages::Mem(m) => m.page_mut(space, page_no).await,
-        }
-    }
-
-    async fn commit(&mut self) -> Result<(), DbErr> {
-        match self {
-            Pages::Mem(m) => m.commit().await,
-        }
-    }
-
-    fn log_record(&mut self, rec: MlogRecord) {
-        match self {
-            Pages::Mem(m) => m.log_record(rec),
-        }
-    }
-
-    fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
-        match self {
-            Pages::Mem(m) => m.set_log_mode(mode),
-        }
-    }
-}
-
-impl FspIo for Pages {
-    async fn page_create(
-        &mut self,
-        space: SpaceId,
-        page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
-        match self {
-            Pages::Mem(m) => m.page_create(space, page_no).await,
-        }
-    }
-
-    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        match self {
-            Pages::Mem(m) => m.space_size(space).await,
-        }
-    }
-
-    async fn extend_space(
-        &mut self,
-        space: SpaceId,
-        size_after_extend: u32,
-    ) -> Result<(bool, u32), DbErr> {
-        match self {
-            Pages::Mem(m) => m.extend_space(space, size_after_extend).await,
-        }
-    }
-
-    fn reserve_free_extents(
-        &mut self,
-        space: SpaceId,
-        n_free_now: u32,
-        n_to_reserve: u32,
-    ) -> bool {
-        match self {
-            Pages::Mem(m) => {
-                m.reserve_free_extents(space, n_free_now, n_to_reserve)
-            }
-        }
-    }
-
-    fn release_free_extents(&mut self, space: SpaceId, n_reserved: u32) {
-        match self {
-            Pages::Mem(m) => m.release_free_extents(space, n_reserved),
-        }
-    }
-
-    fn sys_autoextend(&self) -> Option<SysAutoExtend> {
-        match self {
-            Pages::Mem(m) => m.sys_autoextend(),
-        }
     }
 }

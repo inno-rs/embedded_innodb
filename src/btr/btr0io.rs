@@ -100,6 +100,13 @@ impl MemBtr {
         self.lock_sys = lock_sys;
     }
 
+    /// `mtr_commit` of the current mini-transaction (in-memory commits
+    /// never wait).
+    pub fn commit_sync(&mut self) {
+        self.memo.clear();
+        self.spaces.commit_sync();
+    }
+
     /// The memo of the current mini-transaction.
     pub fn memo(&self) -> &[Memo] {
         &self.memo
@@ -167,8 +174,8 @@ impl FilePages for MemBtr {
     }
 
     async fn commit(&mut self) -> Result<(), DbErr> {
-        self.memo.clear();
-        self.spaces.commit().await
+        self.commit_sync();
+        Ok(())
     }
 
     fn log_record(&mut self, rec: MlogRecord) {

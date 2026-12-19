@@ -58,7 +58,7 @@ pub trait VersionBuilder {
 /// `trx_undo_get_undo_rec`: the undo record that `roll_ptr` points to,
 /// or `DbErr::MissingHistory` if purge may already have removed it (the
 /// purge view sees `trx_id`).
-pub fn trx_undo_get_undo_rec(
+pub async fn trx_undo_get_undo_rec(
     sys: &TrxSys,
     roll_ptr: u64,
     trx_id: u64,
@@ -69,12 +69,12 @@ pub fn trx_undo_get_undo_rec(
     {
         return Err(DbErr::MissingHistory);
     }
-    sys.undo_rec(RollPtr::from_u64(roll_ptr))
+    sys.undo_rec(RollPtr::from_u64(roll_ptr)).await
 }
 
 /// `trx_undo_prev_version_build`: the version of a clustered index record
 /// before `rec`, or `None` if `rec` is the version that inserted the row.
-pub fn trx_undo_prev_version_build<V: VersionBuilder>(
+pub async fn trx_undo_prev_version_build<V: VersionBuilder>(
     sys: &TrxSys,
     builder: &mut V,
     rec: &V::Rec,
@@ -83,7 +83,8 @@ pub fn trx_undo_prev_version_build<V: VersionBuilder>(
     if RollPtr::u64_is_insert(roll_ptr) {
         return Ok(None);
     }
-    let undo = trx_undo_get_undo_rec(sys, roll_ptr, builder.trx_id(rec))?;
+    let undo =
+        trx_undo_get_undo_rec(sys, roll_ptr, builder.trx_id(rec)).await?;
     let parsed = trx_undo_rec_parse(&undo, builder.n_unique())?;
     if parsed.pars.rec_type == TRX_UNDO_INSERT_REC
         || parsed.pars.table_id != builder.table_id()
@@ -97,7 +98,7 @@ pub fn trx_undo_prev_version_build<V: VersionBuilder>(
 /// index record `rec` that `view` sees, or `None` if the row did not
 /// exist in the view (it was inserted later). Call it when
 /// `view.changes_visible(DB_TRX_ID)` is false.
-pub fn row_vers_build_for_consistent_read<V: VersionBuilder>(
+pub async fn row_vers_build_for_consistent_read<V: VersionBuilder>(
     sys: &TrxSys,
     builder: &mut V,
     rec: &V::Rec,
@@ -111,13 +112,15 @@ pub fn row_vers_build_for_consistent_read<V: VersionBuilder>(
         if view.view_type == ReadViewType::HighGranularity
             && view.creator_trx_id == trx_id
         {
-            let undo =
-                sys.undo_rec(RollPtr::from_u64(builder.roll_ptr(&version)))?;
+            let undo = sys
+                .undo_rec(RollPtr::from_u64(builder.roll_ptr(&version)))
+                .await?;
             if view.undo_no > trx_undo_rec_get_undo_no(&undo)? {
                 return Ok(Some(version));
             }
         }
-        let Some(prev) = trx_undo_prev_version_build(sys, builder, &version)?
+        let Some(prev) =
+            trx_undo_prev_version_build(sys, builder, &version).await?
         else {
             return Ok(None);
         };

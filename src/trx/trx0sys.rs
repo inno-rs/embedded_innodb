@@ -3,10 +3,9 @@
 //! stored max trx id, the rollback segment slots, the doublewrite buffer
 //! header and the file format tag (ON_DISK.md section 7).
 //!
-//! INTERIM(P4): the setters and the creation functions write raw,
-//! unlogged bytes through [`FspIo`] (resolved Q14).
+//! The setters write with `MLOG_2BYTES` / `MLOG_4BYTES` / `MLOG_8BYTES`, as
+//! in 1.0.6.
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_TYPE, FILL_NULL, FilPageType},
     fsp::{
@@ -20,8 +19,10 @@ use crate::{
         },
     },
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    page::page0types::be,
-    trx::trx0rseg::trx_rseg_header_create,
+    mtr::mtr0env::PageEnv,
+    mtr::mtr0mtr::MtrPage,
+    page::page0types::{PageWrite, Sub, be},
+    trx::trx0rseg::{TrxRseg, trx_rseg_header_create},
 };
 
 /// The tablespace where the transaction system is stored.
@@ -160,27 +161,30 @@ impl<B: AsRef<[u8]>> TrxSysHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> TrxSysHeader<B> {
-    // INTERIM(P4): raw, unlogged setters.
+impl<W: PageWrite> TrxSysHeader<W> {
+    // Logged setters.
 
+    /// `mlog_write_dulint(TRX_SYS_TRX_ID_STORE)`.
     pub(crate) fn set_trx_id_store(&mut self, id: u64) {
-        be::set_u64(self.page.as_mut(), TRX_SYS + TRX_SYS_TRX_ID_STORE, id)
-            .expect("sized")
+        self.page.write_u64(TRX_SYS + TRX_SYS_TRX_ID_STORE, id)
     }
 
+    /// `trx_sysf_rseg_set_space` + `trx_sysf_rseg_set_page_no`.
     pub(crate) fn set_rseg(&mut self, i: usize, slot: RsegSlot) {
         assert!(i < TRX_SYS_N_RSEGS);
         let o = TRX_SYS + TRX_SYS_RSEGS + i * TRX_SYS_RSEG_SLOT_SIZE;
-        let p = self.page.as_mut();
-        be::set_u32(p, o + TRX_SYS_RSEG_SPACE, slot.space).expect("sized");
-        be::set_u32(p, o + TRX_SYS_RSEG_PAGE_NO, slot.page_no).expect("sized");
+        self.page.write_u32(o + TRX_SYS_RSEG_SPACE, slot.space);
+        self.page.write_u32(o + TRX_SYS_RSEG_PAGE_NO, slot.page_no);
     }
 
-    pub(crate) fn doublewrite_mut(&mut self) -> DoublewriteHeader<&mut [u8]> {
-        DoublewriteHeader::new_checked(
-            &mut self.page.as_mut()[TRX_SYS_DOUBLEWRITE
-                ..TRX_SYS_DOUBLEWRITE + TRX_SYS_DOUBLEWRITE_HEADER_SIZE],
-        )
+    pub(crate) fn doublewrite_mut(
+        &mut self,
+    ) -> DoublewriteHeader<Sub<&mut W>> {
+        DoublewriteHeader::new_checked(Sub::new(
+            &mut self.page,
+            TRX_SYS_DOUBLEWRITE,
+            TRX_SYS_DOUBLEWRITE_HEADER_SIZE,
+        ))
         .expect("sized")
     }
 
@@ -188,8 +192,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> TrxSysHeader<B> {
     pub(crate) fn set_file_format(&mut self, format_id: u32) {
         let tag = u64::from(TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_HIGH) << 32
             | u64::from(format_id + TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_LOW);
-        be::set_u64(self.page.as_mut(), TRX_SYS_FILE_FORMAT_TAG, tag)
-            .expect("sized")
+        self.page.write_u64(TRX_SYS_FILE_FORMAT_TAG, tag)
     }
 }
 
@@ -253,36 +256,45 @@ impl<B: AsRef<[u8]>> DoublewriteHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> DoublewriteHeader<B> {
-    // INTERIM(P4): raw, unlogged setters.
-
+impl<W: PageWrite> DoublewriteHeader<W> {
+    /// `mlog_write_ulint(.., MLOG_4BYTES)`.
     pub(crate) fn set_u32(&mut self, off: usize, v: u32) {
-        be::set_u32(self.buf.as_mut(), off, v).expect("sized")
+        self.buf.write_u32(off, v)
     }
 }
 
-fn trx_sys_header<IO: FspIo + ?Sized>(
+async fn trx_sys_header<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<TrxSysHeader<&mut [u8]>, DbErr> {
+) -> Result<TrxSysHeader<MtrPage<'_>>, DbErr> {
     TrxSysHeader::new_checked(
-        io.page_raw(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
+        io.page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO).await?,
+    )
+}
+
+async fn trx_sys_header_ro<IO: FspIo + ?Sized>(
+    io: &mut IO,
+) -> Result<TrxSysHeader<&[u8]>, DbErr> {
+    TrxSysHeader::new_checked(
+        io.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO).await?,
     )
 }
 
 /// `trx_sysf_create`: creates the trx sys header page (5) in a new
 /// segment, with trx id 1, all rollback segment slots unused and the
 /// doublewrite magic 0, then the first rollback segment (page 6, slot 0).
-pub fn trx_sysf_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
+pub async fn trx_sysf_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+) -> Result<(), DbErr> {
     let space = TRX_SYS_SPACE as SpaceId;
-    let page =
-        ready(fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER))?
-            .ok_or(DbErr::OutOfFileSpace)?;
+    let page = fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER)
+        .await?
+        .ok_or(DbErr::OutOfFileSpace)?;
     if page != TRX_SYS_PAGE_NO {
         return Err(DbErr::Corruption);
     }
     {
-        let p = io.page_raw(space, page)?;
-        be::set_u16(p, FIL_PAGE_TYPE, FilPageType::TrxSys as u16)?;
+        let mut p = io.page_mut(space, page).await?;
+        p.write_u16(FIL_PAGE_TYPE, FilPageType::TrxSys as u16);
         let mut h = TrxSysHeader::new_checked(p)?;
         h.doublewrite_mut().set_u32(TRX_SYS_DOUBLEWRITE_MAGIC, 0);
         h.set_trx_id_store(1);
@@ -291,7 +303,8 @@ pub fn trx_sysf_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
         }
     }
     // ULINT_MAX is (ulint)-2, stored truncated to 32 bits.
-    let (slot, page_no) = trx_rseg_header_create(io, space, 0xFFFF_FFFE)?
+    let (slot, page_no) = trx_rseg_header_create(io, space, 0xFFFF_FFFE)
+        .await?
         .ok_or(DbErr::OutOfFileSpace)?;
     if slot != TRX_SYS_SYSTEM_RSEG_ID || page_no == FILL_NULL {
         return Err(DbErr::Corruption);
@@ -301,55 +314,57 @@ pub fn trx_sysf_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
 
 /// Sets rollback segment slot `slot` of the trx sys header
 /// (`trx_sysf_rseg_set_space` / `_page_no`).
-pub fn trx_sysf_rseg_set<IO: FspIo + ?Sized>(
+pub async fn trx_sysf_rseg_set<IO: FspIo + ?Sized>(
     io: &mut IO,
     slot: usize,
     value: RsegSlot,
 ) -> Result<(), DbErr> {
-    trx_sys_header(io)?.set_rseg(slot, value);
+    trx_sys_header(io).await?.set_rseg(slot, value);
     Ok(())
 }
 
 /// `trx_sysf_rseg_find_free`.
-pub fn trx_sysf_rseg_find_free<IO: FspIo + ?Sized>(
+pub async fn trx_sysf_rseg_find_free<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<Option<usize>, DbErr> {
-    Ok(trx_sys_header(io)?.rseg_find_free())
+    Ok(trx_sys_header_ro(io).await?.rseg_find_free())
 }
 
 /// `trx_sys_create_doublewrite_buf` for a new database: a segment whose
 /// header is on the trx sys page, 32 fragment pages and two 64-page
 /// blocks at pages 64..=127 and 128..=191, then the magic numbers. Does
 /// nothing if the buffer already exists.
-pub fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
+pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
     io: &mut IO,
 ) -> Result<(), DbErr> {
     let space = TRX_SYS_SPACE as SpaceId;
-    if trx_sys_header(io)?.doublewrite().is_created() {
+    if trx_sys_header_ro(io).await?.doublewrite().is_created() {
         return Ok(());
     }
     let hdr = FsegHeaderRef {
         page_no: TRX_SYS_PAGE_NO,
         off: TRX_SYS_DOUBLEWRITE + TRX_SYS_DOUBLEWRITE_FSEG,
     };
-    ready(fseg_create(io, space, hdr.page_no, hdr.off))?
+    fseg_create(io, space, hdr.page_no, hdr.off)
+        .await?
         .ok_or(DbErr::OutOfFileSpace)?;
 
     let frag = FSP_EXTENT_SIZE as u32 / 2;
     let block = TRX_SYS_DOUBLEWRITE_BLOCK_SIZE;
     let mut prev_page_no: PageNo = 0;
     for i in 0..2 * block + frag {
-        let page_no = ready(fseg_alloc_free_page(
+        let page_no = fseg_alloc_free_page(
             io,
             space,
             hdr,
             prev_page_no + 1,
             Direction::FspUp,
-        ))?;
+        )
+        .await?;
         if page_no == FILL_NULL {
             return Err(DbErr::OutOfFileSpace);
         }
-        let mut h = trx_sys_header(io)?;
+        let mut h = trx_sys_header(io).await?;
         let mut dw = h.doublewrite_mut();
         if i == frag {
             if page_no != FSP_EXTENT_SIZE as u32 {
@@ -374,7 +389,7 @@ pub fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
         }
         prev_page_no = page_no;
     }
-    let mut h = trx_sys_header(io)?;
+    let mut h = trx_sys_header(io).await?;
     let mut dw = h.doublewrite_mut();
     dw.set_u32(TRX_SYS_DOUBLEWRITE_MAGIC, TRX_SYS_DOUBLEWRITE_MAGIC_N);
     dw.set_u32(
@@ -389,34 +404,21 @@ pub fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
 }
 
 /// `trx_sys_file_format_max_write`: stamps the file format tag.
-pub fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
+pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
     io: &mut IO,
     format_id: u32,
 ) -> Result<(), DbErr> {
-    trx_sys_header(io)?.set_file_format(format_id);
+    trx_sys_header(io).await?.set_file_format(format_id);
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // The in-memory transaction system (`trx_sys_t`).
 
-/// The page source of the transaction system, shared by the transaction
-/// objects, the rollback segments and purge.
-///
-/// INTERIM(P5b3): a mutex over an in-memory page source
-/// ([`Pages`](crate::fsp::fsp0io::Pages)), standing in for the buffer pool
-/// and per-operation mini-transactions until the transaction layer is
-/// async. It is the last latch in the order (trx undo mutex, then rseg
-/// mutex, then the trx system mutex, then this); it is never held across
-/// an `.await` (the layer is synchronous and uses
-/// [`SyncPages`](crate::fut::fut0fut::SyncPages)).
-pub type SharedIo =
-    std::sync::Arc<parking_lot::Mutex<crate::fsp::fsp0io::Pages>>;
-
-/// Wraps a page source as a [`SharedIo`].
-pub fn shared_io(io: impl Into<crate::fsp::fsp0io::Pages>) -> SharedIo {
-    std::sync::Arc::new(parking_lot::Mutex::new(io.into()))
-}
+/// A rollback segment memory object behind its mutex (`rseg->mutex`). A
+/// Tokio mutex: it is held across the page accesses of undo log creation,
+/// reuse, growth and freeing, as in 1.0.6.
+pub type RsegMutex = std::sync::Arc<tokio::sync::Mutex<TrxRseg>>;
 
 /// A transaction in the transaction list, as read views and purge see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,15 +458,14 @@ pub struct TrxSysState {
 
 /// The shared part of the transaction system.
 pub(crate) struct TrxSysShared {
-    pub(crate) io: SharedIo,
+    /// Where the undo, rollback segment and trx sys pages are.
+    pub(crate) io: PageEnv,
+    /// Serializes the writes of the stored max trx id.
+    pub(crate) flush_lock: tokio::sync::Mutex<()>,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: parking_lot::Mutex<TrxSysState>,
     /// Rollback segments by id (`trx_sys->rseg_array`).
-    pub(crate) rsegs: Vec<
-        Option<
-            std::sync::Arc<parking_lot::Mutex<crate::trx::trx0rseg::TrxRseg>>,
-        >,
-    >,
+    pub(crate) rsegs: Vec<Option<RsegMutex>>,
     /// Ids of the rollback segments in creation order (`rseg_list`).
     pub(crate) rseg_list: Vec<usize>,
 }
@@ -493,8 +494,8 @@ impl TrxSys {
     /// trx sys header and the rollback segments of an existing (or newly
     /// created) system tablespace. Transactions found in undo logs are
     /// recovered and returned; see [`TrxSys::rollback_or_clean_recovered`].
-    pub fn open(
-        io: SharedIo,
+    pub async fn open(
+        io: PageEnv,
         lock_sys: crate::lock::lock0lock::LockSys,
     ) -> Result<(TrxSys, Vec<std::sync::Arc<crate::trx::trx0trx::Trx>>), DbErr>
     {
@@ -505,29 +506,27 @@ impl TrxSys {
         let mut recovered_undo = Vec::new();
         let mut history_len = 0u64;
         let stored = {
-            let mut g = io.lock();
-            let slots: Vec<RsegSlot> = {
-                let h = TrxSysHeader::new_checked(
-                    g.page_now(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
-                )?;
-                (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect()
+            let mut m = io.mtr().await?;
+            let (slots, stored) = {
+                let h = trx_sys_header_ro(&mut m).await?;
+                let slots: Vec<RsegSlot> =
+                    (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect();
+                (slots, h.trx_id_store())
             };
             for (i, s) in slots.iter().enumerate() {
                 if s.page_no == FILL_NULL {
                     continue;
                 }
                 let (rseg, rec, hist) =
-                    trx_rseg_mem_create(&mut *g, i, s.space, s.page_no)?;
+                    trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?;
                 history_len += hist as u64;
                 rsegs[i] =
-                    Some(std::sync::Arc::new(parking_lot::Mutex::new(rseg)));
+                    Some(std::sync::Arc::new(tokio::sync::Mutex::new(rseg)));
                 rseg_list.push(i);
                 recovered_undo.push((i, rec));
             }
-            TrxSysHeader::new_checked(
-                g.page_now(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
-            )?
-            .trx_id_store()
+            m.commit().await?;
+            stored
         };
         if rseg_list.is_empty() {
             return Err(DbErr::Corruption);
@@ -537,6 +536,7 @@ impl TrxSys {
         let sys = TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
+                flush_lock: tokio::sync::Mutex::new(()),
                 lock_sys,
                 state: parking_lot::Mutex::new(TrxSysState {
                     max_trx_id,
@@ -550,12 +550,13 @@ impl TrxSys {
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(
             &sys,
             recovered_undo,
-        );
+        )
+        .await;
         Ok((sys, recovered))
     }
 
     /// The page source.
-    pub fn io(&self) -> &SharedIo {
+    pub fn io(&self) -> &PageEnv {
         &self.shared.io
     }
 
@@ -570,12 +571,7 @@ impl TrxSys {
     }
 
     /// Rollback segment `id` (`trx_sys_get_nth_rseg`).
-    pub fn rseg(
-        &self,
-        id: usize,
-    ) -> Option<
-        &std::sync::Arc<parking_lot::Mutex<crate::trx::trx0rseg::TrxRseg>>,
-    > {
+    pub fn rseg(&self, id: usize) -> Option<&RsegMutex> {
         self.shared.rsegs.get(id).and_then(|r| r.as_ref())
     }
 
@@ -584,21 +580,43 @@ impl TrxSys {
         &self.shared.rseg_list
     }
 
-    /// `trx_sys_get_new_trx_id`: assigns a transaction id, writing the
-    /// counter to the trx sys header every `TRX_SYS_TRX_ID_WRITE_MARGIN`
-    /// ids. Transaction numbers come from the same counter
+    /// `trx_sys_get_new_trx_id`: assigns a transaction id. Every
+    /// `TRX_SYS_TRX_ID_WRITE_MARGIN` ids the counter must be written to the
+    /// trx sys header: the second value is then `true` and the caller runs
+    /// [`TrxSys::flush_max_trx_id`] with the id once it has released the
+    /// trx system mutex. Transaction numbers come from the same counter
     /// (`trx_sys_get_new_trx_no`).
-    pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> Result<u64, DbErr> {
-        if st.max_trx_id % TRX_SYS_TRX_ID_WRITE_MARGIN == 0 {
-            // trx_sys_flush_max_trx_id
-            let mut g = self.shared.io.lock();
-            TrxSysHeader::new_checked(
-                g.page_raw(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?,
-            )?
-            .set_trx_id_store(st.max_trx_id);
-        }
+    pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> (u64, bool) {
+        let flush = st.max_trx_id % TRX_SYS_TRX_ID_WRITE_MARGIN == 0;
         let id = st.max_trx_id;
         st.max_trx_id += 1;
+        (id, flush)
+    }
+
+    /// `trx_sys_flush_max_trx_id`: writes `id` to `TRX_SYS_TRX_ID_STORE`
+    /// (`MLOG_8BYTES`) unless a larger value was written already.
+    pub async fn flush_max_trx_id(&self, id: u64) -> Result<(), DbErr> {
+        let _g = self.shared.flush_lock.lock().await;
+        let mut m = self.shared.io.mtr().await?;
+        {
+            let mut h = trx_sys_header(&mut m).await?;
+            if h.trx_id_store() < id {
+                h.set_trx_id_store(id);
+            }
+        }
+        m.commit().await
+    }
+
+    /// A new transaction id or number ([`TrxSys::new_trx_id_low`] and the
+    /// flush it may need).
+    pub async fn new_trx_id(&self) -> Result<u64, DbErr> {
+        let (id, flush) = {
+            let mut st = self.state();
+            self.new_trx_id_low(&mut st)
+        };
+        if flush {
+            self.flush_max_trx_id(id).await?;
+        }
         Ok(id)
     }
 
@@ -653,7 +671,7 @@ impl TrxSys {
 
     /// `trx_undo_get_undo_rec_low`: a copy of the undo record `roll_ptr`
     /// points to.
-    pub fn undo_rec(
+    pub async fn undo_rec(
         &self,
         roll_ptr: crate::trx::trx0rec::RollPtr,
     ) -> Result<Vec<u8>, DbErr> {
@@ -661,15 +679,20 @@ impl TrxSys {
             .rseg(roll_ptr.rseg_id as usize)
             .ok_or(DbErr::Corruption)?
             .lock()
+            .await
             .space;
-        let mut g = self.shared.io.lock();
-        crate::trx::trx0undo::trx_undo_rec_copy(
-            &mut *g,
+        // Version building holds the clustered index page latch.
+        let mut m = self.shared.io.mtr_nested().await?;
+        let r = crate::trx::trx0undo::trx_undo_rec_copy(
+            &mut m,
             space,
             crate::trx::trx0undo::UndoRecPos {
                 page_no: roll_ptr.page_no,
                 offset: roll_ptr.offset as usize,
             },
         )
+        .await;
+        m.commit().await?;
+        r
     }
 }

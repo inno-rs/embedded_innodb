@@ -13,7 +13,6 @@
 
 use std::sync::Arc;
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::{
@@ -133,7 +132,7 @@ impl UpdNode {
 
     /// Positions the node on the clustered index record with the
     /// reference `r`; `false` if there is none.
-    pub fn position_on_ref<IO: BtrIo + ?Sized>(
+    pub async fn position_on_ref<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         r: &DTuple,
@@ -147,13 +146,12 @@ impl UpdNode {
             crate::btr::btr0types::BTR_SEARCH_LEAF,
             &mut pcur,
         )
-        .and_then(|f| {
-            if f {
-                ready(pcur.store_position(io, def))?;
-            }
-            Ok(f)
-        });
-        io.commit_now()?;
+        .await;
+        let found = match found {
+            Ok(true) => pcur.store_position(io, def).await.map(|()| true),
+            r => r,
+        };
+        io.commit().await?;
         if found? {
             self.pcur = pcur;
             Ok(true)
@@ -176,23 +174,25 @@ pub fn row_upd_changes_some_index_ord_field_binary(
 }
 
 /// `row_upd_store_row`.
-fn store_row<IO: BtrIo + ?Sized>(
+async fn store_row<IO: BtrIo + ?Sized>(
     io: &mut IO,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
     let table = node.table.clone();
     let clust = table.clust();
-    let rec =
-        pcur_user_rec(io, clust, &node.pcur)?.ok_or(DbErr::Corruption)?;
+    let rec = pcur_user_rec(io, clust, &node.pcur)
+        .await?
+        .ok_or(DbErr::Corruption)?;
     let mut x = BtrExtern { io: &mut *io, index: &clust.def };
-    let (row, ext) = row_build(&table, &rec, Some(&mut x))?;
+    let (row, ext) = row_build(&table, &rec, Some(&mut x)).await?;
     if node.is_delete {
         node.upd_row = None;
         node.upd_ext = None;
     } else {
         let mut upd_row = row.clone();
         node.upd_ext =
-            row_upd_replace(&table, &mut upd_row, &node.update, Some(&mut x))?;
+            row_upd_replace(&table, &mut upd_row, &node.update, Some(&mut x))
+                .await?;
         node.upd_row = Some(upd_row);
     }
     node.row = Some(row);
@@ -202,7 +202,7 @@ fn store_row<IO: BtrIo + ?Sized>(
 
 /// `row_upd_clust_rec`: an update that keeps the ordering fields of the
 /// clustered index. Commits the mini-transaction.
-fn clust_rec<IO: BtrIo + ?Sized>(
+async fn clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     node: &mut UpdNode,
@@ -213,7 +213,7 @@ fn clust_rec<IO: BtrIo + ?Sized>(
     let r = {
         let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
         if node.cmpl_info & UPD_NODE_NO_SIZE_CHANGE != 0 {
-            ready(btr_cur_update_in_place(
+            btr_cur_update_in_place(
                 io,
                 BTR_NO_LOCKING_FLAG,
                 &node.pcur.btr_cur,
@@ -221,10 +221,11 @@ fn clust_rec<IO: BtrIo + ?Sized>(
                 &node.update,
                 cmpl,
                 &mut thr,
-            ))
+            )
+            .await
             .map(|()| true)
         } else {
-            ready(btr_cur_optimistic_update(
+            btr_cur_optimistic_update(
                 io,
                 BTR_NO_LOCKING_FLAG,
                 &mut node.pcur.btr_cur,
@@ -232,21 +233,22 @@ fn clust_rec<IO: BtrIo + ?Sized>(
                 &node.update,
                 cmpl,
                 &mut thr,
-            ))
+            )
+            .await
             .map(|r| r == UpdateResult::Success)
         }
     };
-    io.commit_now()?;
+    io.commit().await?;
     if r? {
         return Ok(());
     }
     let mut big = None;
-    let r = (|| -> Result<(), DbErr> {
-        if !ready(node.pcur.restore_position(io, def, BTR_MODIFY_TREE))? {
+    let r = async {
+        if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE).await? {
             return Err(DbErr::Corruption);
         }
         let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
-        ready(btr_cur_pessimistic_update(
+        btr_cur_pessimistic_update(
             io,
             BTR_NO_LOCKING_FLAG,
             &mut node.pcur.btr_cur,
@@ -255,25 +257,27 @@ fn clust_rec<IO: BtrIo + ?Sized>(
             cmpl,
             &mut thr,
             &mut big,
-        ))
-    })();
-    io.commit_now()?;
+        )
+        .await
+    }
+    .await;
+    io.commit().await?;
     r?;
     if let Some(big) = big {
-        let r = (|| -> Result<(), DbErr> {
-            if !ready(node.pcur.restore_position(io, def, BTR_MODIFY_TREE))? {
+        let r = async {
+            if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE).await? {
                 return Err(DbErr::Corruption);
             }
             let (page, rec) = (node.pcur.page(), node.pcur.rec());
             let offsets = {
-                let p = io.page_now(page.space_id, page.page_no)?;
+                let p = io.page(page.space_id, page.page_no).await?;
                 rec_get_offsets(p, rec, def, usize::MAX)?
             };
-            ready(btr_store_big_rec_extern_fields(
-                io, def, page, rec, &offsets, &big,
-            ))
-        })();
-        io.commit_now()?;
+            btr_store_big_rec_extern_fields(io, def, page, rec, &offsets, &big)
+                .await
+        }
+        .await;
+        io.commit().await?;
         r?;
     }
     Ok(())
@@ -281,7 +285,7 @@ fn clust_rec<IO: BtrIo + ?Sized>(
 
 /// `row_upd_clust_rec_by_insert`: delete-marks the clustered record
 /// (unless done before a lock wait) and inserts the new version.
-fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
+async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -291,32 +295,34 @@ fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
     let clust = table.clust();
     let def = &clust.def;
     if node.state != UpdState::InsertClustered {
-        let r = (|| -> Result<(), DbErr> {
+        let r = async {
             let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
-            ready(btr_cur_del_mark_set_clust_rec(
+            btr_cur_del_mark_set_clust_rec(
                 io,
                 BTR_NO_LOCKING_FLAG,
                 &node.pcur.btr_cur,
                 def,
                 true,
                 &mut thr,
-            ))?;
+            )
+            .await?;
             // The new version inherits the externally stored fields the
             // update does not change: purge of the delete-marked record
             // must not free them.
             let (page, rec) = (node.pcur.page(), node.pcur.rec());
             let offsets = {
-                let p = io.page_now(page.space_id, page.page_no)?;
+                let p = io.page(page.space_id, page.page_no).await?;
                 rec_get_offsets(p, rec, def, usize::MAX)?
             };
             btr_cur_mark_extern_inherited_fields(
-                &mut ready(frame_mut(io, page))?,
+                &mut frame_mut(io, page).await?,
                 rec,
                 &offsets,
                 Some(&node.update),
             )
-        })();
-        io.commit_now()?;
+        }
+        .await;
+        io.commit().await?;
         r?;
     }
     node.state = UpdState::InsertClustered;
@@ -331,11 +337,11 @@ fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
         btr_cur_unmark_dtuple_extern_fields(&mut entry);
         btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
     }
-    row_ins_index_entry(io, rt, clust, &mut entry)
+    row_ins_index_entry(io, rt, clust, &mut entry).await
 }
 
 /// `row_upd_clust_step`.
-fn clust_step<IO: BtrIo + ?Sized>(
+async fn clust_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -344,20 +350,21 @@ fn clust_step<IO: BtrIo + ?Sized>(
     let table = node.table.clone();
     let clust = table.clust();
     let def = &clust.def;
-    let r = (|| -> Result<bool, DbErr> {
-        if !ready(node.pcur.restore_position(io, def, BTR_MODIFY_LEAF))? {
+    let r = async {
+        if !node.pcur.restore_position(io, def, BTR_MODIFY_LEAF).await? {
             return Ok(false);
         }
         if !node.has_clust_rec_x_lock {
             let (page, rec) = (node.pcur.page(), node.pcur.rec());
-            let r = pcur_user_rec(io, clust, &node.pcur)?
+            let r = pcur_user_rec(io, clust, &node.pcur)
+                .await?
                 .ok_or(DbErr::Corruption)?;
             let rec_trx_id = row_get_rec_trx_id(&table, &r)?;
             let heap_no = page_rec_get_heap_no(
-                io.page_now(page.space_id, page.page_no)?,
+                io.page(page.space_id, page.page_no).await?,
                 rec,
             );
-            let pref = ready(page_ref(io, page))?;
+            let pref = page_ref(io, page).await?;
             rt.modify_check_and_lock(
                 0,
                 def,
@@ -367,41 +374,45 @@ fn clust_step<IO: BtrIo + ?Sized>(
             )?;
         }
         Ok(true)
-    })();
+    }
+    .await;
     let found = match r {
         Ok(f) => f,
         Err(e) => {
-            io.commit_now()?;
+            io.commit().await?;
             return Err(e);
         }
     };
     if !found {
-        io.commit_now()?;
+        io.commit().await?;
         return Err(DbErr::RecordNotFound);
     }
     if node.is_delete {
-        let r = store_row(io, node).and_then(|()| {
+        let r = async {
+            store_row(io, node).await?;
             let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
-            ready(btr_cur_del_mark_set_clust_rec(
+            btr_cur_del_mark_set_clust_rec(
                 io,
                 BTR_NO_LOCKING_FLAG,
                 &node.pcur.btr_cur,
                 def,
                 true,
                 &mut thr,
-            ))
-        });
-        io.commit_now()?;
+            )
+            .await
+        }
+        .await;
+        io.commit().await?;
         r?;
         node.state = UpdState::UpdateAllSec;
         node.index_pos = 1;
         return Ok(());
     }
     if node.cmpl_info & UPD_NODE_NO_ORD_CHANGE != 0 {
-        return clust_rec(io, rt, node);
+        return clust_rec(io, rt, node).await;
     }
-    if let Err(e) = store_row(io, node) {
-        io.commit_now()?;
+    if let Err(e) = store_row(io, node).await {
+        io.commit().await?;
         return Err(e);
     }
     if row_upd_changes_ord_field_binary(
@@ -410,10 +421,10 @@ fn clust_step<IO: BtrIo + ?Sized>(
         clust,
         &node.update,
     ) {
-        clust_rec_by_insert(io, rt, trx, node)?;
+        clust_rec_by_insert(io, rt, trx, node).await?;
         node.state = UpdState::UpdateAllSec;
     } else {
-        clust_rec(io, rt, node)?;
+        clust_rec(io, rt, node).await?;
         node.state = UpdState::UpdateSomeSec;
     }
     node.index_pos = 1;
@@ -422,7 +433,7 @@ fn clust_step<IO: BtrIo + ?Sized>(
 
 /// `row_upd_sec_index_entry`: delete-marks the entry of the old row and
 /// (for an update) inserts the entry of the new one.
-fn sec_index_entry<IO: BtrIo + ?Sized>(
+async fn sec_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     node: &UpdNode,
@@ -432,37 +443,42 @@ fn sec_index_entry<IO: BtrIo + ?Sized>(
     let entry = row_build_index_entry(row, node.ext.as_ref(), index)
         .ok_or(DbErr::Corruption)?;
     let mut pcur = BtrPcur::new(&index.def);
-    let r = (|| -> Result<(), DbErr> {
+    let r: Result<(), DbErr> = async {
         if !row_search_index_entry(
             io,
             &index.def,
             &entry,
             BTR_MODIFY_LEAF,
             &mut pcur,
-        )? {
+        )
+        .await?
+        {
             tracing::error!(
                 index = %index.dict.name,
                 "row_upd_sec_index_entry: secondary index entry not found"
             );
             return Ok(());
         }
-        let rec = pcur_user_rec(io, index, &pcur)?.ok_or(DbErr::Corruption)?;
+        let rec =
+            pcur_user_rec(io, index, &pcur).await?.ok_or(DbErr::Corruption)?;
         // It may be delete-marked already if we come back after a lock
         // wait in the insert below.
         if !rec.is_deleted() {
             let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
-            ready(btr_cur_del_mark_set_sec_rec(
+            btr_cur_del_mark_set_sec_rec(
                 io,
                 0,
                 &pcur.btr_cur,
                 &index.def,
                 true,
                 &mut thr,
-            ))?;
+            )
+            .await?;
         }
         Ok(())
-    })();
-    io.commit_now()?;
+    }
+    .await;
+    io.commit().await?;
     r?;
     if node.is_delete {
         return Ok(());
@@ -471,11 +487,11 @@ fn sec_index_entry<IO: BtrIo + ?Sized>(
     let mut entry =
         row_build_index_entry(upd_row, node.upd_ext.as_ref(), index)
             .ok_or(DbErr::Corruption)?;
-    row_ins_index_entry(io, rt, index, &mut entry)
+    row_ins_index_entry(io, rt, index, &mut entry).await
 }
 
 /// `row_upd` (one attempt).
-fn row_upd<IO: BtrIo + ?Sized>(
+async fn row_upd<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -494,7 +510,7 @@ fn row_upd<IO: BtrIo + ?Sized>(
         node.state,
         UpdState::UpdateClustered | UpdState::InsertClustered
     ) {
-        clust_step(io, rt, trx, node)?;
+        clust_step(io, rt, trx, node).await?;
     }
     if node.is_delete || node.cmpl_info & UPD_NODE_NO_ORD_CHANGE == 0 {
         let table = node.table.clone();
@@ -508,7 +524,7 @@ fn row_upd<IO: BtrIo + ?Sized>(
                     &node.update,
                 )
             {
-                sec_index_entry(io, rt, node, index)?;
+                sec_index_entry(io, rt, node, index).await?;
             }
             node.index_pos += 1;
         }
@@ -523,16 +539,16 @@ fn row_upd<IO: BtrIo + ?Sized>(
 
 /// `row_upd_step` (one attempt): the table IX lock, then [`row_upd`].
 /// Returns the lock request to wait for after `DB_LOCK_WAIT`.
-pub fn row_upd_step<IO: BtrIo + ?Sized>(
+pub async fn row_upd_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    env: &RowEnv<IO>,
+    env: &RowEnv,
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> (Result<(), DbErr>, Option<LockWait>) {
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
-    let r = (|| {
-        trx.start_if_not_started()?;
+    let r = async {
+        trx.start_if_not_started().await?;
         // The client interface sets the IX lock when the cursor is
         // opened for a modifying read; take it here if it is missing
         // (the lock system requires it for record modify checks).
@@ -546,9 +562,10 @@ pub fn row_upd_step<IO: BtrIo + ?Sized>(
             lock_status(st, &mut rt.wait)?;
             node.trx_id = trx.id();
         }
-        row_upd(io, &mut rt, trx, node)
-    })();
-    let r = r.and(io.commit_now());
+        row_upd(io, &mut rt, trx, node).await
+    }
+    .await;
+    let r = r.and(io.commit().await);
     (r, rt.wait.take())
 }
 
@@ -557,8 +574,8 @@ pub fn row_upd_step<IO: BtrIo + ?Sized>(
 /// error the statement (or the transaction) is rolled back as by
 /// `ib_handle_errors`; `DB_RECORD_NOT_FOUND` (the record is gone) is
 /// returned without a rollback.
-pub async fn row_update_for_client<IO: BtrIo + Send + ?Sized + 'static>(
-    env: &RowEnv<IO>,
+pub async fn row_update_for_client(
+    env: &RowEnv,
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
@@ -566,19 +583,19 @@ pub async fn row_update_for_client<IO: BtrIo + Send + ?Sized + 'static>(
         // INTERIM(dict-fk): row_upd_check_references_constraints.
         return Err(DbErr::Unsupported);
     }
-    trx.start_if_not_started()?;
+    trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = UpdState::UpdateClustered;
     loop {
         let (r, wait) = {
-            let mut io = env.io.lock();
-            row_upd_step(&mut *io, env, trx, node)
+            let mut io = env.io.mtr().await?;
+            row_upd_step(&mut io, env, trx, node).await
         };
         match r {
             Ok(()) => return Ok(()),
             Err(DbErr::RecordNotFound) => return Err(DbErr::RecordNotFound),
             Err(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::<IO>::wait_lock(wait).await {
+                if let Err(e) = RowEnv::wait_lock(wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
                 }
             }

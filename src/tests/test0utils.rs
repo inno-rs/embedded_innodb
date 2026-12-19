@@ -12,8 +12,9 @@ use crate::{
     dict::dict0types::{Column, Field},
     innodb::innodb0types::{UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     mach::mach0data::mach_write_to_4,
+    page::page0types::NoLog,
     page::{
-        page0cur::page_cur_tuple_insert,
+        page0cur::page_cur_tuple_insert_logged,
         page0page::{
             page_create, page_get_infimum_rec, page_get_user_recs,
             page_validate,
@@ -123,9 +124,11 @@ pub fn create_records_fmt(
     page_create(&mut frame, comp).expect("page sized frame");
     let mut cur = page_get_infimum_rec(&frame);
     for dtuple in dtuples.iter().take(n) {
-        cur = page_cur_tuple_insert(&mut frame, cur, &index, dtuple, 0)
-            .expect("test insert")
-            .expect("test record fits");
+        cur = page_cur_tuple_insert_logged(
+            &mut frame, cur, &index, dtuple, 0, &mut NoLog,
+        )
+        .expect("test insert")
+        .expect("test record fits");
     }
     TestPage { frame, index }
 }
@@ -609,4 +612,18 @@ pub fn kv_rec_key(frame: &[u8], index: &IndexDef, rec: usize) -> u32 {
     let f = crate::rem::rem0rec::rec_get_nth_field(frame, rec, &offsets, 0)
         .expect("not null");
     u32::from_be_bytes(f.try_into().expect("4 bytes"))
+}
+
+/// Runs `fut` to completion on this thread's current-thread runtime: the
+/// driver for synchronous tests (and proptest bodies) of async page code.
+/// Must not be called from inside a runtime.
+pub fn block<F: std::future::Future>(fut: F) -> F::Output {
+    thread_local! {
+        static RT: tokio::runtime::Runtime =
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+    }
+    RT.with(|rt| rt.block_on(fut))
 }

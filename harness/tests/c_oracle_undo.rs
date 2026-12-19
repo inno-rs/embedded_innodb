@@ -9,7 +9,17 @@
 #![cfg(feature = "c-oracle")]
 
 #[allow(unused_imports)]
-use innodb::fut::fut0fut::{SyncPages, ready};
+use innodb::fut::fut0fut::FilePages;
+
+/// Runs `fut` on this thread's current-thread runtime (synchronous tests).
+fn block<F: std::future::Future>(fut: F) -> F::Output {
+    thread_local! {
+        static RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+    }
+    RT.with(|rt| rt.block_on(fut))
+}
 use innodb::{
     fsp::{fsp0fsp::fsp_validate, fsp0io::MemSpaces},
     trx::{
@@ -32,7 +42,7 @@ use innodb::{
     read::read0read::ReadView,
     trx::{
         trx0purge::{PurgeRec, RowPurge, TrxPurge},
-        trx0sys::{TrxSys, shared_io},
+        trx0sys::TrxSys,
         trx0types::DbErr,
     },
 };
@@ -50,15 +60,17 @@ fn log_records(
     offset: usize,
 ) -> Vec<(UndoRecPos, Vec<u8>)> {
     let mut out = Vec::new();
-    let mut cur = trx_undo_get_first_rec(io, 0, page_no, offset).unwrap();
+    let mut cur =
+        block(trx_undo_get_first_rec(io, 0, page_no, offset)).unwrap();
     while let Some(pos) = cur {
-        let rec = undo_page(io, 0, pos.page_no)
+        let rec = block(undo_page(io, 0, pos.page_no))
             .unwrap()
             .rec(pos.offset)
             .unwrap()
             .to_vec();
         out.push((pos, rec));
-        cur = trx_undo_get_next_rec(io, 0, pos, page_no, offset).unwrap();
+        cur =
+            block(trx_undo_get_next_rec(io, 0, pos, page_no, offset)).unwrap();
     }
     out
 }
@@ -188,23 +200,23 @@ fn c_undo_logs_parse_and_reencode() {
     let image = std::fs::read(dir.path().join("ibdata1")).unwrap();
     let mut io = MemSpaces::new();
     io.load_space(0, &image);
-    ready(fsp_validate(&mut io, 0)).unwrap();
+    block(fsp_validate(&mut io, 0)).unwrap();
 
     // Rollback segment 0 and its history list.
     let (rseg, recovered, hist_len) =
-        trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).unwrap();
+        block(trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE)).unwrap();
     assert!(recovered.insert.is_empty() && recovered.update.is_empty());
     assert!(hist_len > 0, "the history list was purged");
     assert_eq!(rseg.max_size, 0xFFFF_FFFE);
     let mut logs = Vec::new();
     {
-        let h = RsegHeader::new_checked(io.page_now(0, RSEG_PAGE).unwrap())
+        let h = RsegHeader::new_checked(block(io.page(0, RSEG_PAGE)).unwrap())
             .unwrap();
         assert_eq!(h.history().len(), hist_len);
         let mut node = h.history().first();
         while !node.is_null() {
             logs.push((node.page_no, node.off() - TRX_UNDO_HISTORY_NODE));
-            let p = io.page_now(0, node.page_no).unwrap();
+            let p = block(io.page(0, node.page_no)).unwrap();
             node = innodb::fut::fut0lst::FilAddr::read(p, node.off() + 6);
         }
     }
@@ -214,7 +226,7 @@ fn c_undo_logs_parse_and_reencode() {
     let trx_nos: Vec<u64> = logs
         .iter()
         .map(|&(pg, off)| {
-            undo_page(&mut io, 0, pg)
+            block(undo_page(&mut io, 0, pg))
                 .unwrap()
                 .log_header(off)
                 .unwrap()
@@ -236,7 +248,7 @@ fn c_undo_logs_parse_and_reencode() {
     }
     let (pg, off, recs) = found.expect("update undo log of table t");
     {
-        let p = undo_page(&mut io, 0, pg).unwrap();
+        let p = block(undo_page(&mut io, 0, pg)).unwrap();
         assert_eq!(p.undo_type().unwrap(), TrxUndoType::Update);
         assert!(matches!(
             p.seg_state().unwrap(),
@@ -248,8 +260,10 @@ fn c_undo_logs_parse_and_reencode() {
         assert!(!h.xid_exists());
     }
     assert_eq!(recs.len(), 2);
-    let page =
-        undo_page(&mut io, 0, recs[0].0.page_no).unwrap().as_bytes().to_vec();
+    let page = block(undo_page(&mut io, 0, recs[0].0.page_no))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let r0 = trx_undo_rec_parse(&recs[0].1, 1).unwrap();
     assert_eq!(r0.pars.rec_type, TRX_UNDO_UPD_EXIST_REC);
     assert_eq!(r0.pars.undo_no, 0);
@@ -263,14 +277,16 @@ fn c_undo_logs_parse_and_reencode() {
     assert_eq!(r1.row_ref, vec![UndoField::new(b"k2")]);
     assert_eq!(r1.ord_fields, Some(vec![(0, UndoField::new(b"k2"))]));
     assert_eq!(r1.trx_id, r0.trx_id);
-    let page =
-        undo_page(&mut io, 0, recs[1].0.page_no).unwrap().as_bytes().to_vec();
+    let page = block(undo_page(&mut io, 0, recs[1].0.page_no))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     reencode(&page, recs[1].0, &recs[1].1, &r1);
 
     // The insert undo of the inserting transaction stays on its cached
     // segment.
     let slots: Vec<u32> = {
-        let h = RsegHeader::new_checked(io.page_now(0, RSEG_PAGE).unwrap())
+        let h = RsegHeader::new_checked(block(io.page(0, RSEG_PAGE)).unwrap())
             .unwrap();
         (0..TRX_RSEG_N_SLOTS)
             .map(|i| h.undo_slot(i))
@@ -280,7 +296,7 @@ fn c_undo_logs_parse_and_reencode() {
     let mut n_ins = 0;
     for pg in slots {
         let (ty, last_log) = {
-            let p = undo_page(&mut io, 0, pg).unwrap();
+            let p = block(undo_page(&mut io, 0, pg)).unwrap();
             (p.undo_type().unwrap(), p.last_log())
         };
         if ty != TrxUndoType::Insert {
@@ -293,7 +309,8 @@ fn c_undo_logs_parse_and_reencode() {
             }
             assert_eq!(r.pars.rec_type, TRX_UNDO_INSERT_REC);
             assert_eq!(r.row_ref.len(), 1);
-            let page: Vec<u8> = io.page_now(0, pos.page_no).unwrap().to_vec();
+            let page: Vec<u8> =
+                block(io.page(0, pos.page_no)).unwrap().to_vec();
             assert_eq!(page.len(), 16384);
             let _ = UndoPage::new_checked(&page[..]).unwrap();
             reencode(&page, pos, &rec, &r);
@@ -341,18 +358,17 @@ impl RowPurge for SeenPurge {
 fn purge_c_history(image: &[u8], table_id: u64) {
     let mut io = MemSpaces::new();
     io.load_space(0, image);
-    let (sys, recovered) =
-        TrxSys::open(shared_io(io), LockSys::new()).unwrap();
+    let (sys, recovered) = block(TrxSys::open(
+        innodb::mtr::mtr0env::PageEnv::from(io),
+        LockSys::new(),
+    ))
+    .unwrap();
     assert!(recovered.is_empty());
     let hist_len = sys.history_len();
     assert!(hist_len > 0);
     let purge = TrxPurge::new(&sys);
     let mut row = SeenPurge::default();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(purge.run_until_idle(&mut row))
-        .unwrap();
+    block(purge.run_until_idle(&mut row)).unwrap();
     assert!(
         row.0.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)),
         "{:?}",
@@ -372,9 +388,14 @@ fn purge_c_history(image: &[u8], table_id: u64) {
         ]
     );
     assert!(sys.history_len() <= hist_len);
-    ready(fsp_validate(&mut *sys.io().lock(), 0)).unwrap();
-    // New Rust transactions on the C file get ids past the C ones.
-    let t = sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
-    assert!(t.id() > row.0.last().unwrap().0);
-    t.commit().unwrap();
+    block(async {
+        let mut m = sys.io().mtr().await.unwrap();
+        fsp_validate(&mut m, 0).await.unwrap();
+        m.commit().await.unwrap();
+        drop(m);
+        // New Rust transactions on the C file get ids past the C ones.
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        assert!(t.id() > row.0.last().unwrap().0);
+        t.commit().await.unwrap();
+    });
 }

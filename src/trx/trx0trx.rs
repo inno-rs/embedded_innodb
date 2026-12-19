@@ -22,11 +22,14 @@
 //!
 //! # Latching
 //!
-//! The order is: the transaction's own mutex (the reference's
-//! `undo_mutex`), a rollback segment mutex, the trx system mutex, the page
-//! source ([`SharedIo`](crate::trx::trx0sys::SharedIo)). The lock system is
-//! never called with any of them held. [`LockTrx`] reads only atomics, so
-//! the lock system can call it under its own mutex.
+//! The order is: the transaction's undo mutex (`undo_mutex`, a Tokio
+//! mutex held across page accesses), a rollback segment mutex (Tokio),
+//! the page latches of a mini-transaction of the transaction system's
+//! [`PageEnv`](crate::mtr::mtr0env::PageEnv), then the transaction's own
+//! fields mutex and the trx system mutex (`parking_lot`, never held across
+//! an `.await`). The lock system is never called with any of them held.
+//! [`LockTrx`] reads only atomics, so the lock system can call it under its
+//! own mutex.
 
 use std::sync::{
     Arc,
@@ -36,6 +39,7 @@ use std::sync::{
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::{
+    fsp::fsp0io::FspIo,
     innodb::innodb0types::{DbErr, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
     trx::{
@@ -81,10 +85,6 @@ pub struct TrxInner {
     /// `last_sql_stat_start`: the undo number at the start of the current
     /// statement.
     pub last_sql_stat_start: TrxSavept,
-    /// The insert undo log, once assigned.
-    pub insert_undo: Option<TrxUndo>,
-    /// The update undo log, once assigned.
-    pub update_undo: Option<TrxUndo>,
     /// Named savepoints, oldest first.
     pub savepoints: Vec<NamedSavepoint>,
     /// `dict_operation`.
@@ -98,8 +98,6 @@ pub struct TrxInner {
     pub xid: Xid,
     /// Recovered from undo logs at startup.
     pub is_recovered: bool,
-    /// Undo pages emptied since the last truncation during a rollback.
-    pub pages_undone: u32,
     /// Legacy query-thread state of the old B-tree code.
     pub que_state: TrxQueState,
     /// Legacy: the lock this transaction waits for.
@@ -112,6 +110,26 @@ pub struct TrxInner {
     pub trx_locks: std::collections::HashSet<LockId>,
 }
 
+/// The undo logs of a transaction, behind its undo mutex
+/// (`trx->undo_mutex`): held across the page accesses of undo logging,
+/// commit and rollback.
+#[derive(Debug, Default)]
+pub struct TrxUndoLogs {
+    /// The insert undo log, once assigned.
+    pub insert_undo: Option<TrxUndo>,
+    /// The update undo log, once assigned.
+    pub update_undo: Option<TrxUndo>,
+    /// Undo pages emptied since the last truncation during a rollback.
+    pub pages_undone: u32,
+}
+
+impl TrxUndoLogs {
+    /// Whether an undo log is assigned.
+    pub fn any(&self) -> bool {
+        self.insert_undo.is_some() || self.update_undo.is_some()
+    }
+}
+
 /// A transaction (`trx_t`).
 pub struct Trx {
     sys: Option<TrxSys>,
@@ -122,6 +140,7 @@ pub struct Trx {
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
+    undo: tokio::sync::Mutex<TrxUndoLogs>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -170,6 +189,7 @@ impl Trx {
                 no: u64::MAX,
                 ..TrxInner::default()
             }),
+            undo: tokio::sync::Mutex::new(TrxUndoLogs::default()),
         }
     }
 
@@ -183,6 +203,11 @@ impl Trx {
 
     pub(crate) fn set_undo_no_pub(&self, inner: &mut TrxInner, v: UndoNo) {
         self.set_undo_no(inner, v);
+    }
+
+    /// The undo mutex and the undo logs it protects.
+    pub async fn undo_logs(&self) -> tokio::sync::MutexGuard<'_, TrxUndoLogs> {
+        self.undo.lock().await
     }
 
     /// The transaction's mutex and the fields it protects.
@@ -247,30 +272,36 @@ impl Trx {
 
     /// `trx_start` (`trx_start_low` with automatic rollback segment
     /// choice). Starting an active transaction is an error.
-    pub fn start(&self) -> Result<(), DbErr> {
+    pub async fn start(&self) -> Result<(), DbErr> {
         let sys = self.sys()?;
-        let mut inner = self.inner.lock();
-        if inner.state != TrxState::NotStarted {
-            return Err(DbErr::Error);
+        let (id, flush) = {
+            let mut inner = self.inner.lock();
+            if inner.state != TrxState::NotStarted {
+                return Err(DbErr::Error);
+            }
+            let mut st = sys.state();
+            let rseg_id = sys.assign_rseg(&mut st);
+            let (id, flush) = sys.new_trx_id_low(&mut st);
+            self.id.store(id, Ordering::Release);
+            inner.no = u64::MAX;
+            inner.rseg_id = Some(rseg_id);
+            inner.state = TrxState::Active;
+            st.trx_list.insert(
+                id,
+                TrxListEntry { no: u64::MAX, state: TrxState::Active },
+            );
+            (id, flush)
+        };
+        if flush {
+            sys.flush_max_trx_id(id).await?;
         }
-        let mut st = sys.state();
-        let rseg_id = sys.assign_rseg(&mut st);
-        let id = sys.new_trx_id_low(&mut st)?;
-        self.id.store(id, Ordering::Release);
-        inner.no = u64::MAX;
-        inner.rseg_id = Some(rseg_id);
-        inner.state = TrxState::Active;
-        st.trx_list.insert(
-            id,
-            TrxListEntry { no: u64::MAX, state: TrxState::Active },
-        );
         Ok(())
     }
 
     /// `trx_start_if_not_started`.
-    pub fn start_if_not_started(&self) -> Result<(), DbErr> {
+    pub async fn start_if_not_started(&self) -> Result<(), DbErr> {
         if self.state() == TrxState::NotStarted {
-            self.start()?;
+            self.start().await?;
         }
         Ok(())
     }
@@ -295,113 +326,123 @@ impl Trx {
 
     /// `trx_undo_assign_undo`: gets an undo log of `undo_type` for the
     /// transaction, reusing a cached segment if there is one.
-    fn assign_undo(
+    async fn assign_undo<IO: FspIo + ?Sized>(
         &self,
-        inner: &mut TrxInner,
+        logs: &mut TrxUndoLogs,
         rseg: &mut TrxRseg,
-        io: &mut crate::fsp::fsp0io::Pages,
+        io: &mut IO,
         undo_type: TrxUndoType,
     ) -> Result<(), DbErr> {
         let trx_id = self.id();
-        let mut undo = match trx_undo_reuse_cached(
-            io,
-            rseg,
-            undo_type,
-            trx_id,
-            inner.xid,
-            inner.support_xa,
-        )? {
-            Some(u) => u,
-            None => trx_undo_create(
-                io,
-                rseg,
-                undo_type,
-                trx_id,
-                inner.xid,
-                inner.support_xa,
-            )?,
+        let (xid, support_xa, dict_operation, table_id) = {
+            let i = self.inner.lock();
+            (i.xid, i.support_xa, i.dict_operation, i.table_id)
         };
-        match inner.dict_operation {
+        let mut undo = match trx_undo_reuse_cached(
+            io, rseg, undo_type, trx_id, xid, support_xa,
+        )
+        .await?
+        {
+            Some(u) => u,
+            None => {
+                trx_undo_create(io, rseg, undo_type, trx_id, xid, support_xa)
+                    .await?
+            }
+        };
+        match dict_operation {
             TrxDictOp::None => {}
             TrxDictOp::Index => {
-                trx_undo_mark_as_dict_operation(io, &mut undo, 0)?
+                trx_undo_mark_as_dict_operation(io, &mut undo, 0).await?
             }
             TrxDictOp::Table => {
-                trx_undo_mark_as_dict_operation(io, &mut undo, inner.table_id)?
+                trx_undo_mark_as_dict_operation(io, &mut undo, table_id)
+                    .await?
             }
         }
         match undo_type {
             TrxUndoType::Insert => {
                 rseg.insert_undo_list.insert(0, undo.id);
-                inner.insert_undo = Some(undo);
+                logs.insert_undo = Some(undo);
             }
             TrxUndoType::Update => {
                 rseg.update_undo_list.insert(0, undo.id);
-                inner.update_undo = Some(undo);
+                logs.update_undo = Some(undo);
             }
         }
         Ok(())
     }
 
-    /// `trx_undo_report_row_operation` for either kind of record.
-    fn report<W>(
+    /// `trx_undo_report_row_operation` for either kind of record: one
+    /// mini-transaction of the transaction system's page environment.
+    async fn report<W>(
         &self,
         undo_type: TrxUndoType,
         mut write: W,
     ) -> Result<RollPtr, DbErr>
     where
-        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
+        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
+            + Send,
     {
         let sys = self.sys()?;
-        let mut inner = self.inner.lock();
-        if inner.state != TrxState::Active {
-            return Err(DbErr::Error);
-        }
-        let rseg = sys
-            .rseg(inner.rseg_id.ok_or(DbErr::Error)?)
-            .ok_or(DbErr::Corruption)?;
-        let mut rseg = rseg.lock();
-        let mut io = sys.io().lock();
-        let slot = match undo_type {
-            TrxUndoType::Insert => inner.insert_undo.is_none(),
-            TrxUndoType::Update => inner.update_undo.is_none(),
+        let mut logs = self.undo.lock().await;
+        let rseg_id = {
+            let inner = self.inner.lock();
+            if inner.state != TrxState::Active {
+                return Err(DbErr::Error);
+            }
+            inner.rseg_id.ok_or(DbErr::Error)?
         };
-        if slot {
-            self.assign_undo(&mut inner, &mut rseg, &mut io, undo_type)?;
+        let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();
+        let mut rseg = rseg.lock().await;
+        // The caller holds the latches of the B-tree page it modifies.
+        let mut m = sys.io().mtr_nested().await?;
+        let r = async {
+            let missing = match undo_type {
+                TrxUndoType::Insert => logs.insert_undo.is_none(),
+                TrxUndoType::Update => logs.update_undo.is_none(),
+            };
+            if missing {
+                self.assign_undo(&mut logs, &mut rseg, &mut m, undo_type)
+                    .await?;
+            }
+            let mut undo_no = self.get_undo_no();
+            let undo = match undo_type {
+                TrxUndoType::Insert => logs.insert_undo.as_mut(),
+                TrxUndoType::Update => logs.update_undo.as_mut(),
+            }
+            .ok_or(DbErr::Corruption)?;
+            let mut del_marks = false;
+            let r = trx_undo_report(
+                &mut m,
+                &mut rseg,
+                undo,
+                &mut undo_no,
+                |page, no| {
+                    Ok(write(page, no)?.map(|(off, dm)| {
+                        del_marks |= dm;
+                        off
+                    }))
+                },
+            )
+            .await;
+            if del_marks {
+                undo.del_marks = true;
+            }
+            let roll_ptr = r?;
+            let mut inner = self.inner.lock();
+            self.set_undo_no(&mut inner, undo_no);
+            Ok(roll_ptr)
         }
-        let inner = &mut *inner;
-        let mut undo_no = inner.undo_no;
-        let undo = match undo_type {
-            TrxUndoType::Insert => inner.insert_undo.as_mut(),
-            TrxUndoType::Update => inner.update_undo.as_mut(),
-        }
-        .ok_or(DbErr::Corruption)?;
-        let mut del_marks = false;
-        let r = trx_undo_report(
-            &mut *io,
-            &mut rseg,
-            undo,
-            &mut undo_no,
-            |page, no| {
-                Ok(write(page, no)?.map(|(off, dm)| {
-                    del_marks |= dm;
-                    off
-                }))
-            },
-        );
-        if del_marks {
-            undo.del_marks = true;
-        }
-        let roll_ptr = r?;
-        self.set_undo_no(inner, undo_no);
-        Ok(roll_ptr)
+        .await;
+        m.commit().await?;
+        r
     }
 
     /// Writes the insert undo record of a clustered index entry whose
     /// unique key fields (`dict_index_get_n_unique`) are `key`, and returns
     /// its roll pointer (`trx_undo_report_row_operation` with
     /// `TRX_UNDO_INSERT_OP`).
-    pub fn report_insert(
+    pub async fn report_insert(
         &self,
         table_id: u64,
         key: &[UndoField<'_>],
@@ -410,18 +451,19 @@ impl Trx {
             Ok(trx_undo_page_report_insert(page, undo_no, table_id, key)?
                 .map(|o| (o, false)))
         })
+        .await
     }
 
     /// Writes the update undo record of an update or delete mark of the
     /// clustered index record `rec` and returns its roll pointer
     /// (`trx_undo_report_row_operation` with `TRX_UNDO_MODIFY_OP`).
-    pub fn report_modify(
+    pub async fn report_modify(
         &self,
         table_id: u64,
         rec: &ModifyRec<'_>,
         op: ModifyOp<'_>,
         cmpl_info: u8,
-        ext: &mut dyn ExtPrefix,
+        ext: &mut (dyn ExtPrefix + Send),
     ) -> Result<RollPtr, DbErr> {
         let trx_id = self.id();
         self.report(TrxUndoType::Update, |page, undo_no| {
@@ -430,6 +472,7 @@ impl Trx {
             )?
             .map(|r| (r.offset, r.del_marks)))
         })
+        .await
     }
 
     // -------------------------------------------------------------------
@@ -437,49 +480,57 @@ impl Trx {
 
     /// `trx_commit_off_kernel` (`ib_trx_commit`). Committing a transaction
     /// that is not started does nothing.
-    pub fn commit(&self) -> Result<(), DbErr> {
+    pub async fn commit(&self) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
         let id = self.id();
-        {
-            let mut inner = self.inner.lock();
+        let mut logs = self.undo.lock().await;
+        let (rseg_id, mut no) = {
+            let inner = self.inner.lock();
             match inner.state {
                 TrxState::NotStarted => return Ok(()),
                 TrxState::Active | TrxState::Prepared => {}
                 TrxState::CommittedInMemory => return Err(DbErr::Error),
             }
-            let mut no = inner.no;
-            if inner.insert_undo.is_some() || inner.update_undo.is_some() {
-                let rseg = sys
-                    .rseg(inner.rseg_id.ok_or(DbErr::Corruption)?)
-                    .ok_or(DbErr::Corruption)?
-                    .clone();
-                let mut rseg = rseg.lock();
-                if let Some(u) = inner.insert_undo.as_mut() {
-                    let mut io = sys.io().lock();
-                    trx_undo_set_state_at_finish(&mut *io, &rseg, u)?;
+            (inner.rseg_id, inner.no)
+        };
+        if logs.any() {
+            let rseg = sys
+                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
+                .ok_or(DbErr::Corruption)?
+                .clone();
+            let mut rseg = rseg.lock().await;
+            if logs.update_undo.is_some() {
+                no = sys.new_trx_id().await?;
+            }
+            // One mini-transaction, as trx_commit_off_kernel.
+            let mut m = sys.io().mtr().await?;
+            let r = async {
+                if let Some(u) = logs.insert_undo.as_mut() {
+                    trx_undo_set_state_at_finish(&mut m, &rseg, u).await?;
                 }
-                if let Some(mut undo) = inner.update_undo.take() {
-                    no = {
-                        let mut st = sys.state();
-                        sys.new_trx_id_low(&mut st)?
-                    };
-                    {
-                        let mut io = sys.io().lock();
-                        trx_undo_set_state_at_finish(
-                            &mut *io, &rseg, &mut undo,
-                        )?;
-                        // trx_undo_update_cleanup
-                        trx_purge_add_update_undo_to_history(
-                            &mut *io, &mut rseg, &undo, no,
-                        )?;
-                    }
-                    sys.state().rseg_history_len += 1;
-                    rseg.update_undo_list.retain(|&i| i != undo.id);
-                    if undo.state == TrxUndoState::Cached {
-                        rseg.update_undo_cached.insert(0, undo);
-                    }
+                if let Some(undo) = logs.update_undo.as_mut() {
+                    trx_undo_set_state_at_finish(&mut m, &rseg, undo).await?;
+                    // trx_undo_update_cleanup
+                    trx_purge_add_update_undo_to_history(
+                        &mut m, &mut rseg, undo, no,
+                    )
+                    .await?;
+                }
+                Ok::<_, DbErr>(())
+            }
+            .await;
+            m.commit().await?;
+            r?;
+            if let Some(undo) = logs.update_undo.take() {
+                sys.state().rseg_history_len += 1;
+                rseg.update_undo_list.retain(|&i| i != undo.id);
+                if undo.state == TrxUndoState::Cached {
+                    rseg.update_undo_cached.insert(0, undo);
                 }
             }
+        }
+        {
+            let mut inner = self.inner.lock();
             inner.no = no;
             inner.state = TrxState::CommittedInMemory;
             inner.is_recovered = false;
@@ -493,20 +544,21 @@ impl Trx {
         sys.lock_sys().release(TrxId(id));
         self.close_read_view();
 
-        let mut inner = self.inner.lock();
-        if let Some(undo) = inner.insert_undo.take() {
+        if let Some(undo) = logs.insert_undo.take() {
             let rseg = sys
-                .rseg(inner.rseg_id.ok_or(DbErr::Corruption)?)
+                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            trx_undo_insert_cleanup(&sys, &mut rseg.lock(), undo)?;
+            trx_undo_insert_cleanup(&sys, &mut *rseg.lock().await, undo)
+                .await?;
         }
+        logs.pages_undone = 0;
+        let mut inner = self.inner.lock();
         inner.savepoints.clear();
         inner.state = TrxState::NotStarted;
         inner.rseg_id = None;
         self.set_undo_no(&mut inner, 0);
         inner.last_sql_stat_start = TrxSavept::default();
-        inner.pages_undone = 0;
         sys.state().trx_list.remove(&id);
         Ok(())
     }
@@ -519,35 +571,45 @@ impl Trx {
 
     /// `trx_prepare_off_kernel`: marks the undo logs prepared with the
     /// transaction's XID.
-    pub fn prepare(&self, xid: Xid) -> Result<(), DbErr> {
+    pub async fn prepare(&self, xid: Xid) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
-        let mut inner = self.inner.lock();
-        if inner.state != TrxState::Active {
-            return Err(DbErr::Error);
-        }
-        // In 1.0.6 the XID is written at TRX_UNDO_XA_FORMAT even when the
-        // header has no XID space (support_xa is FALSE in the embedded
-        // build), overwriting the first undo record; refuse instead.
-        if !inner.support_xa
-            && (inner.insert_undo.is_some() || inner.update_undo.is_some())
-        {
-            return Err(DbErr::Error);
-        }
-        inner.xid = xid;
-        if inner.insert_undo.is_some() || inner.update_undo.is_some() {
+        let mut logs = self.undo.lock().await;
+        let rseg_id = {
+            let mut inner = self.inner.lock();
+            if inner.state != TrxState::Active {
+                return Err(DbErr::Error);
+            }
+            // In 1.0.6 the XID is written at TRX_UNDO_XA_FORMAT even when
+            // the header has no XID space (support_xa is FALSE in the
+            // embedded build), overwriting the first undo record; refuse
+            // instead.
+            if !inner.support_xa && logs.any() {
+                return Err(DbErr::Error);
+            }
+            inner.xid = xid;
+            inner.rseg_id
+        };
+        if logs.any() {
             let rseg = sys
-                .rseg(inner.rseg_id.ok_or(DbErr::Corruption)?)
-                .ok_or(DbErr::Corruption)?;
-            let _rseg = rseg.lock();
-            let mut io = sys.io().lock();
-            if let Some(u) = inner.insert_undo.as_mut() {
-                trx_undo_set_state_at_prepare(&mut *io, u, xid)?;
+                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
+                .ok_or(DbErr::Corruption)?
+                .clone();
+            let _rseg = rseg.lock().await;
+            let mut m = sys.io().mtr().await?;
+            let r = async {
+                if let Some(u) = logs.insert_undo.as_mut() {
+                    trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
+                }
+                if let Some(u) = logs.update_undo.as_mut() {
+                    trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
+                }
+                Ok::<_, DbErr>(())
             }
-            if let Some(u) = inner.update_undo.as_mut() {
-                trx_undo_set_state_at_prepare(&mut *io, u, xid)?;
-            }
+            .await;
+            m.commit().await?;
+            r?;
         }
-        inner.state = TrxState::Prepared;
+        self.inner.lock().state = TrxState::Prepared;
         if let Some(e) = sys.state().trx_list.get_mut(&self.id()) {
             e.state = TrxState::Prepared;
         }
@@ -556,22 +618,25 @@ impl Trx {
 
     /// `trx_cleanup_at_db_startup`: finishes the cleanup of a recovered
     /// transaction that had committed (`COMMITTED_IN_MEMORY`).
-    pub(crate) fn cleanup_at_db_startup(&self) -> Result<(), DbErr> {
+    pub(crate) async fn cleanup_at_db_startup(&self) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
-        let mut inner = self.inner.lock();
-        if let Some(undo) = inner.insert_undo.take() {
+        let mut logs = self.undo.lock().await;
+        let rseg_id = self.inner.lock().rseg_id;
+        if let Some(undo) = logs.insert_undo.take() {
             let rseg = sys
-                .rseg(inner.rseg_id.ok_or(DbErr::Corruption)?)
+                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            trx_undo_insert_cleanup(&sys, &mut rseg.lock(), undo)?;
+            trx_undo_insert_cleanup(&sys, &mut *rseg.lock().await, undo)
+                .await?;
         }
         // The update undo log is already in the history list.
-        if let Some(undo) = inner.update_undo.take()
-            && let Some(r) = inner.rseg_id.and_then(|r| sys.rseg(r))
+        if let Some(undo) = logs.update_undo.take()
+            && let Some(r) = rseg_id.and_then(|r| sys.rseg(r))
         {
-            r.lock().update_undo_list.retain(|&i| i != undo.id);
+            r.lock().await.update_undo_list.retain(|&i| i != undo.id);
         }
+        let mut inner = self.inner.lock();
         inner.state = TrxState::NotStarted;
         inner.rseg_id = None;
         self.set_undo_no(&mut inner, 0);
@@ -633,7 +698,7 @@ impl Trx {
 
 /// `trx_undo_insert_cleanup`: caches or frees the insert undo log of a
 /// finished transaction.
-pub(crate) fn trx_undo_insert_cleanup(
+pub(crate) async fn trx_undo_insert_cleanup(
     sys: &TrxSys,
     rseg: &mut TrxRseg,
     undo: TrxUndo,
@@ -645,7 +710,10 @@ pub(crate) fn trx_undo_insert_cleanup(
         if undo.state != TrxUndoState::ToFree {
             return Err(DbErr::Corruption);
         }
-        trx_undo_seg_free(&mut *sys.io().lock(), rseg, &undo)?;
+        let mut m = sys.io().mtr().await?;
+        let r = trx_undo_seg_free(&mut m, rseg, &undo).await;
+        m.commit().await?;
+        r?;
         rseg.curr_size -= undo.size;
     }
     Ok(())
@@ -659,10 +727,13 @@ impl TrxSys {
 
     /// `ib_trx_begin`: a new transaction, started with isolation level
     /// `level`.
-    pub fn trx_begin(&self, level: IsolationLevel) -> Result<Arc<Trx>, DbErr> {
+    pub async fn trx_begin(
+        &self,
+        level: IsolationLevel,
+    ) -> Result<Arc<Trx>, DbErr> {
         let trx = self.trx_allocate();
         trx.set_isolation_level(level);
-        trx.start()?;
+        trx.start().await?;
         Ok(trx)
     }
 
@@ -675,7 +746,7 @@ impl TrxSys {
 /// `trx_lists_init_at_db_start`: recreates the transactions whose undo
 /// logs were found in the rollback segments, and puts them in the
 /// transaction list.
-pub(crate) fn trx_lists_init_at_db_start(
+pub(crate) async fn trx_lists_init_at_db_start(
     sys: &TrxSys,
     recovered: Vec<(usize, RecoveredUndo)>,
 ) -> Vec<Arc<Trx>> {
@@ -718,8 +789,8 @@ pub(crate) fn trx_lists_init_at_db_start(
                     let n = undo.top_undo_no + 1;
                     trx.set_undo_no(&mut i, n);
                 }
-                i.insert_undo = Some(undo);
             }
+            trx.undo.lock().await.insert_undo = Some(undo);
             trxs.push(trx);
         }
         for undo in rec.update {
@@ -731,12 +802,14 @@ pub(crate) fn trx_lists_init_at_db_start(
                     t
                 }
             };
-            let mut i = trx.inner.lock();
-            if !undo.empty && undo.top_undo_no >= i.undo_no {
-                let n = undo.top_undo_no + 1;
-                trx.set_undo_no(&mut i, n);
+            {
+                let mut i = trx.inner.lock();
+                if !undo.empty && undo.top_undo_no >= i.undo_no {
+                    let n = undo.top_undo_no + 1;
+                    trx.set_undo_no(&mut i, n);
+                }
             }
-            i.update_undo = Some(undo);
+            trx.undo.lock().await.update_undo = Some(undo);
         }
     }
     let mut st = sys.state();

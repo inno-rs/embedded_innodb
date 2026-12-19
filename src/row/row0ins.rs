@@ -18,7 +18,6 @@
 
 use std::sync::Arc;
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     btr::{
         btr0blob::{
@@ -134,18 +133,18 @@ fn dupl_error_with_rec(
     !rec.is_deleted()
 }
 
-fn rec_at<IO: BtrIo + ?Sized>(
+async fn rec_at<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     page: crate::innodb::innodb0types::PageId,
     rec: usize,
 ) -> Result<RecCopy, DbErr> {
-    let p = io.page_now(page.space_id, page.page_no)?;
+    let p = io.page(page.space_id, page.page_no).await?;
     RecCopy::from_buf(p, rec, &index.def)
 }
 
 /// `row_ins_duplicate_error_in_clust`.
-fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
+async fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
@@ -162,15 +161,16 @@ fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
             cur.rec,
             LockMode::S,
             LOCK_REC_NOT_GAP,
-        )?;
-        let rec = rec_at(io, index, cur.page, cur.rec)?;
+        )
+        .await?;
+        let rec = rec_at(io, index, cur.page, cur.rec).await?;
         if dupl_error_with_rec(index, entry, &rec) {
             return Err(DbErr::DuplicateKey);
         }
     }
     if cur.up_match >= n_unique {
         let next = {
-            let p = io.page_now(cur.page.space_id, cur.page.page_no)?;
+            let p = io.page(cur.page.space_id, cur.page.page_no).await?;
             page_rec_get_next(p, cur.rec)?
         };
         if !page_rec_is_supremum(next) {
@@ -182,8 +182,9 @@ fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
                 next,
                 LockMode::S,
                 LOCK_REC_NOT_GAP,
-            )?;
-            let rec = rec_at(io, index, cur.page, next)?;
+            )
+            .await?;
+            let rec = rec_at(io, index, cur.page, next).await?;
             if dupl_error_with_rec(index, entry, &rec) {
                 return Err(DbErr::DuplicateKey);
             }
@@ -195,7 +196,7 @@ fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
 /// `row_ins_scan_sec_index_for_duplicate`: next-key S-locks every record
 /// with the key of `entry` in the unique secondary index, and checks that
 /// none of them is a live duplicate. Commits the mini-transaction.
-fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
+async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
@@ -207,9 +208,9 @@ fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
     }
     let saved = entry.n_fields_cmp;
     entry.n_fields_cmp = n_unique;
-    let r = (|| {
+    let r = async {
         let mut pcur = BtrPcur::new(&index.def);
-        ready(pcur.open(io, &index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF))?;
+        pcur.open(io, &index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF).await?;
         loop {
             let (page, rec) = (pcur.page(), pcur.rec());
             if !page_rec_is_infimum(rec) {
@@ -221,9 +222,10 @@ fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
                     rec,
                     LockMode::S,
                     LOCK_ORDINARY,
-                )?;
+                )
+                .await?;
                 if !page_rec_is_supremum(rec) {
-                    let r = rec_at(io, index, page, rec)?;
+                    let r = rec_at(io, index, page, rec).await?;
                     let cmp = cmp_dtuple_rec(
                         index.def.cmp,
                         entry,
@@ -239,19 +241,20 @@ fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
                     }
                 }
             }
-            if !ready(pcur.move_to_next(io))? {
+            if !pcur.move_to_next(io).await? {
                 return Ok(());
             }
         }
-    })();
-    io.commit_now()?;
+    }
+    .await;
+    io.commit().await?;
     entry.n_fields_cmp = saved;
     r
 }
 
 /// `row_ins_index_entry_low` under `mode`. `Ok(false)` is `DB_FAIL`:
 /// retry with `BTR_MODIFY_TREE`.
-fn index_entry_low<IO: BtrIo + ?Sized>(
+async fn index_entry_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
@@ -261,14 +264,15 @@ fn index_entry_low<IO: BtrIo + ?Sized>(
     let mut big: Option<BigRec> = None;
     let mut modify = false;
     let r =
-        index_entry_low_mtr(io, rt, index, entry, mode, &mut big, &mut modify);
-    io.commit_now()?;
+        index_entry_low_mtr(io, rt, index, entry, mode, &mut big, &mut modify)
+            .await;
+    io.commit().await?;
     let ok = r?;
     if let Some(big) = big {
         let def = &index.def;
         let mut cur = BtrCur::for_index(def);
-        let r = (|| {
-            ready(btr_cur_search_to_nth_level(
+        let r = async {
+            btr_cur_search_to_nth_level(
                 io,
                 def,
                 0,
@@ -276,16 +280,19 @@ fn index_entry_low<IO: BtrIo + ?Sized>(
                 PAGE_CUR_LE,
                 BTR_MODIFY_TREE,
                 &mut cur,
-            ))?;
+            )
+            .await?;
             let offsets = {
-                let p = io.page_now(cur.page.space_id, cur.page.page_no)?;
+                let p = io.page(cur.page.space_id, cur.page.page_no).await?;
                 rec_get_offsets(p, cur.rec, def, usize::MAX)?
             };
-            ready(btr_store_big_rec_extern_fields(
+            btr_store_big_rec_extern_fields(
                 io, def, cur.page, cur.rec, &offsets, &big,
-            ))
-        })();
-        io.commit_now()?;
+            )
+            .await
+        }
+        .await;
+        io.commit().await?;
         r?;
         if !modify {
             dtuple_convert_back_big_rec(entry, big);
@@ -295,7 +302,7 @@ fn index_entry_low<IO: BtrIo + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
+async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
@@ -306,7 +313,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
-    ready(btr_cur_search_to_nth_level(
+    btr_cur_search_to_nth_level(
         io,
         def,
         0,
@@ -314,17 +321,18 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         PAGE_CUR_LE,
         mode | BTR_INSERT,
         &mut cur,
-    ))?;
+    )
+    .await?;
     let n_unique = index.n_unique();
     if index.is_unique()
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
     {
         if index.is_clust() {
-            duplicate_error_in_clust(io, rt, index, &cur, entry)?;
+            duplicate_error_in_clust(io, rt, index, &cur, entry).await?;
         } else {
-            io.commit_now()?;
-            scan_sec_index_for_duplicate(io, rt, index, entry)?;
-            ready(btr_cur_search_to_nth_level(
+            io.commit().await?;
+            scan_sec_index_for_duplicate(io, rt, index, entry).await?;
+            btr_cur_search_to_nth_level(
                 io,
                 def,
                 0,
@@ -332,7 +340,8 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
                 PAGE_CUR_LE,
                 mode | BTR_INSERT,
                 &mut cur,
-            ))?;
+            )
+            .await?;
         }
     }
     // row_ins_must_modify
@@ -342,7 +351,7 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     let n_ext = entry.fields.iter().filter(|f| f.ext).count();
     let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
     if *modify {
-        let rec = rec_at(io, index, cur.page, cur.rec)?;
+        let rec = rec_at(io, index, cur.page, cur.rec).await?;
         let (flags, upd) = if index.is_clust() {
             let pos = def
                 .fields
@@ -362,33 +371,38 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             )
         };
         if mode == BTR_MODIFY_LEAF {
-            let r = ready(btr_cur_optimistic_update(
+            let r = btr_cur_optimistic_update(
                 io, flags, &mut cur, def, &upd, 0, &mut thr,
-            ))?;
+            )
+            .await?;
             return Ok(r == UpdateResult::Success);
         }
-        ready(btr_cur_pessimistic_update(
+        btr_cur_pessimistic_update(
             io, flags, &mut cur, def, &upd, 0, &mut thr, big,
-        ))?;
+        )
+        .await?;
         return Ok(true);
     }
     let rec = if mode == BTR_MODIFY_LEAF {
-        match ready(btr_cur_optimistic_insert(
+        match btr_cur_optimistic_insert(
             io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        ))? {
+        )
+        .await?
+        {
             InsertResult::Inserted(rec) => rec,
             InsertResult::Fail => return Ok(false),
         }
     } else {
-        ready(btr_cur_pessimistic_insert(
+        btr_cur_pessimistic_insert(
             io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        ))?
+        )
+        .await?
     };
     let _ = rec;
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
-        ready(frame_mut(io, cur.page))?.redo(|p, r| {
+        frame_mut(io, cur.page).await?.redo(|p, r| {
             crate::page::page0page::page_update_max_trx_id_logged(p, trx_id, r)
         });
     }
@@ -396,16 +410,16 @@ fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 }
 
 /// `row_ins_index_entry`: optimistic, then pessimistic.
-pub fn row_ins_index_entry<IO: BtrIo + ?Sized>(
+pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &mut DTuple,
 ) -> Result<(), DbErr> {
-    if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF)? {
+    if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF).await? {
         return Ok(());
     }
-    if index_entry_low(io, rt, index, entry, BTR_MODIFY_TREE)? {
+    if index_entry_low(io, rt, index, entry, BTR_MODIFY_TREE).await? {
         Ok(())
     } else {
         Err(DbErr::Corruption)
@@ -414,16 +428,16 @@ pub fn row_ins_index_entry<IO: BtrIo + ?Sized>(
 
 /// `row_ins_step` (one attempt): sets the table IX lock, allocates the
 /// row id and inserts the index entries from `node.index_pos` on.
-pub fn row_ins_step<IO: BtrIo + ?Sized>(
+pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    env: &RowEnv<IO>,
+    env: &RowEnv,
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> (Result<(), DbErr>, Option<crate::lock::lock0lock::LockWait>) {
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
-    let r = (|| {
-        trx.start_if_not_started()?;
+    let r = async {
+        trx.start_if_not_started().await?;
         row_set_sys_col(&table, &mut node.row, DATA_TRX_ID, trx.id());
         if node.state == InsState::SetIxLock {
             if node.trx_id != trx.id() {
@@ -450,13 +464,14 @@ pub fn row_ins_step<IO: BtrIo + ?Sized>(
             let index = &table.indexes[node.index_pos];
             let mut entry = row_build_index_entry(&node.row, None, index)
                 .ok_or(DbErr::Corruption)?;
-            row_ins_index_entry(io, &mut rt, index, &mut entry)?;
+            row_ins_index_entry(io, &mut rt, index, &mut entry).await?;
             node.index_pos += 1;
         }
         node.state = InsState::AllocRowId;
         Ok(())
-    })();
-    let r = r.and(io.commit_now());
+    }
+    .await;
+    let r = r.and(io.commit().await);
     (r, rt.wait.take())
 }
 
@@ -464,8 +479,8 @@ pub fn row_ins_step<IO: BtrIo + ?Sized>(
 /// statement, retrying after lock waits; on an error the statement (or,
 /// for a deadlock, the transaction) is rolled back as by
 /// `ib_handle_errors`.
-pub async fn row_insert_for_client<IO: BtrIo + Send + ?Sized + 'static>(
-    env: &RowEnv<IO>,
+pub async fn row_insert_for_client(
+    env: &RowEnv,
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> Result<(), DbErr> {
@@ -473,18 +488,18 @@ pub async fn row_insert_for_client<IO: BtrIo + Send + ?Sized + 'static>(
         // INTERIM(dict-fk): row_ins_check_foreign_constraints.
         return Err(DbErr::Unsupported);
     }
-    trx.start_if_not_started()?;
+    trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;
     loop {
         let (r, wait) = {
-            let mut io = env.io.lock();
-            row_ins_step(&mut *io, env, trx, node)
+            let mut io = env.io.mtr().await?;
+            row_ins_step(&mut io, env, trx, node).await
         };
         match r {
             Ok(()) => return Ok(()),
             Err(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::<IO>::wait_lock(wait).await {
+                if let Err(e) = RowEnv::wait_lock(wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
                 }
             }

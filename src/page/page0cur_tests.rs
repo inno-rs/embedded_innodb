@@ -7,12 +7,13 @@ mod tests {
 
     use crate::{
         innodb::innodb0types::UNIV_PAGE_SIZE,
+        page::page0types::NoLog,
         page::{
             page0cur::{
                 MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
                 page_cur_delete_rec, page_cur_move_to_next,
                 page_cur_move_to_prev, page_cur_search,
-                page_cur_search_with_match, page_cur_tuple_insert,
+                page_cur_search_with_match, page_cur_tuple_insert_logged,
             },
             page0page::{
                 PAGE_DIRECTION, PAGE_FREE, PAGE_GARBAGE,
@@ -49,8 +50,15 @@ mod tests {
     ) -> Option<usize> {
         let cur = page_cur_search(p, index, &kv_key(index, key), PAGE_CUR_LE)
             .unwrap();
-        page_cur_tuple_insert(p, cur, index, &kv_tuple(index, key, val), 0)
-            .unwrap()
+        page_cur_tuple_insert_logged(
+            p,
+            cur,
+            index,
+            &kv_tuple(index, key, val),
+            0,
+            &mut NoLog,
+        )
+        .unwrap()
     }
 
     fn delete(p: &mut [u8], index: &IndexDef, key: u32) {
@@ -76,12 +84,13 @@ mod tests {
         let (mut p, index) = new_page(comp);
         let mut prev = page_get_infimum_rec(&p);
         for i in 0..50u32 {
-            let rec = page_cur_tuple_insert(
+            let rec = page_cur_tuple_insert_logged(
                 &mut p,
                 prev,
                 &index,
                 &kv_tuple(&index, i, Some(b"v")),
                 0,
+                &mut NoLog,
             )
             .unwrap()
             .unwrap();

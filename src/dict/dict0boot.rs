@@ -2,14 +2,14 @@
 //! page 7 of the system tablespace, holding the id counters and the roots
 //! of the clustered indexes of the system tables (ON_DISK.md section 7).
 //!
-//! INTERIM(P4): raw, unlogged writes through [`FspIo`] (resolved Q14).
+//! The header fields are written with `MLOG_8BYTES` / `MLOG_4BYTES`, as in
+//! 1.0.6.
 //!
 //! [`dict_boot`] puts the hard-coded definitions of SYS_TABLES,
 //! SYS_COLUMNS, SYS_INDEXES and SYS_FIELDS in the cache.
 //! [`DictHeaderOps`] is how the dictionary reaches the header page at run
 //! time; [`FspDictHeader`] implements it over an [`FspIo`].
 
-use crate::fut::fut0fut::{SyncPages, ready};
 use crate::{
     data::data0types::{DATA_BINARY, DATA_INT},
     dict::{
@@ -26,8 +26,10 @@ use crate::{
         fsp0sys::{TreeType, btr_create},
         fsp0types::{FSEG_HEADER_SIZE, FSP_DICT_HDR_PAGE_NO},
     },
+    fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    page::page0types::be,
+    mtr::{mtr0env::PageEnv, mtr0mtr::MtrPage},
+    page::page0types::{PageWrite, be},
 };
 
 /// `DICT_HDR_SPACE`.
@@ -157,43 +159,42 @@ impl<B: AsRef<[u8]>> DictHeader<B> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> DictHeader<B> {
-    // INTERIM(P4): raw, unlogged setters (MLOG_8BYTES / MLOG_4BYTES).
-
+impl<W: PageWrite> DictHeader<W> {
+    /// `mlog_write_dulint` of an id counter (`MLOG_8BYTES`).
     pub(crate) fn set_id(&mut self, which: DictHdrId, v: u64) {
-        be::set_u64(self.page.as_mut(), DICT_HDR + which.offset(), v)
-            .expect("sized")
+        self.page.write_u64(DICT_HDR + which.offset(), v)
     }
 
+    /// `mlog_write_ulint(.., MLOG_4BYTES)` of a root page number.
     pub(crate) fn set_root(&mut self, which: DictHdrRoot, page_no: PageNo) {
-        be::set_u32(self.page.as_mut(), DICT_HDR + which.offset(), page_no)
-            .expect("sized")
+        self.page.write_u32(DICT_HDR + which.offset(), page_no)
     }
 }
 
-fn dict_hdr<IO: FspIo + ?Sized>(
+async fn dict_hdr<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<DictHeader<&mut [u8]>, DbErr> {
-    DictHeader::new_checked(io.page_raw(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?)
+) -> Result<DictHeader<MtrPage<'_>>, DbErr> {
+    DictHeader::new_checked(
+        io.page_mut(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?,
+    )
 }
 
 /// `dict_hdr_create`: the dictionary header page (7) in a new segment, the
 /// counters at `DICT_HDR_FIRST_ID`, and the empty B-trees of
 /// SYS_TABLES.CLUST_IND (8), SYS_TABLES.ID_IND (9), SYS_COLUMNS (10),
 /// SYS_INDEXES (11) and SYS_FIELDS (12) in a fresh system tablespace.
-pub fn dict_hdr_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
-    let page = ready(fseg_create(
-        io,
-        DICT_HDR_SPACE,
-        0,
-        DICT_HDR + DICT_HDR_FSEG_HEADER,
-    ))?
-    .ok_or(DbErr::OutOfFileSpace)?;
+pub async fn dict_hdr_create<IO: FspIo + ?Sized>(
+    io: &mut IO,
+) -> Result<(), DbErr> {
+    let page =
+        fseg_create(io, DICT_HDR_SPACE, 0, DICT_HDR + DICT_HDR_FSEG_HEADER)
+            .await?
+            .ok_or(DbErr::OutOfFileSpace)?;
     if page != DICT_HDR_PAGE_NO {
         return Err(DbErr::Corruption);
     }
     {
-        let mut h = dict_hdr(io)?;
+        let mut h = dict_hdr(io).await?;
         for id in [
             DictHdrId::Row,
             DictHdrId::Table,
@@ -204,31 +205,32 @@ pub fn dict_hdr_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), DbErr> {
         }
     }
     for (root, index_id, tree) in DictHdrRoot::ALL {
-        let page_no = ready(btr_create(io, DICT_HDR_SPACE, index_id, tree))?
+        let page_no = btr_create(io, DICT_HDR_SPACE, index_id, tree)
+            .await?
             .ok_or(DbErr::OutOfFileSpace)?;
-        dict_hdr(io)?.set_root(root, page_no);
+        dict_hdr(io).await?.set_root(root, page_no);
     }
     Ok(())
 }
 
 /// `dict_hdr_get_new_id` for table and index ids: increments the stored
 /// counter and returns the new value (so the first user table id is 11).
-pub fn dict_hdr_get_new_id<IO: FspIo + ?Sized>(
+pub async fn dict_hdr_get_new_id<IO: FspIo + ?Sized>(
     io: &mut IO,
     which: DictHdrId,
 ) -> Result<u64, DbErr> {
-    let mut h = dict_hdr(io)?;
+    let mut h = dict_hdr(io).await?;
     let id = h.id(which) + 1;
     h.set_id(which, id);
     Ok(id)
 }
 
 /// `dict_hdr_flush_row_id`: stores the in-memory row id counter.
-pub fn dict_hdr_flush_row_id<IO: FspIo + ?Sized>(
+pub async fn dict_hdr_flush_row_id<IO: FspIo + ?Sized>(
     io: &mut IO,
     row_id: u64,
 ) -> Result<(), DbErr> {
-    dict_hdr(io)?.set_id(DictHdrId::Row, row_id);
+    dict_hdr(io).await?.set_id(DictHdrId::Row, row_id);
     Ok(())
 }
 
@@ -275,8 +277,7 @@ impl<B: AsRef<[u8]>> DictHeader<B> {
 }
 
 /// Access to the dictionary header page (`dict_hdr_get` under a
-/// mini-transaction). INTEGRATION(buf, mtr): the production
-/// implementation x-latches page 7 through the buffer pool and logs the
+/// mini-transaction): [`FspDictHeader`] x-latches page 7 and logs the
 /// writes (`MLOG_8BYTES`).
 pub trait DictHeaderOps: Send + Sync {
     /// Reads the counters and roots.
@@ -298,24 +299,23 @@ pub trait DictHeaderOps: Send + Sync {
     ) -> impl Future<Output = DictResult<()>> + Send;
 }
 
-/// [`DictHeaderOps`] over an [`FspIo`] (a [`MemSpaces`] in tests).
-///
-/// [`MemSpaces`]: crate::fsp::fsp0io::MemSpaces
-pub struct FspDictHeader<IO> {
-    io: std::sync::Arc<tokio::sync::Mutex<IO>>,
+/// [`DictHeaderOps`] over a [`PageEnv`]: each call is one
+/// mini-transaction on the header page.
+pub struct FspDictHeader {
+    io: PageEnv,
 }
 
-impl<IO> FspDictHeader<IO> {
-    /// Uses the header page of `io`, shared with other users of `io`.
-    pub fn new(io: std::sync::Arc<tokio::sync::Mutex<IO>>) -> Self {
-        FspDictHeader { io }
+impl FspDictHeader {
+    /// Uses the header page of `io`.
+    pub fn new(io: impl Into<PageEnv>) -> Self {
+        FspDictHeader { io: io.into() }
     }
 }
 
-impl<IO: FspIo + Send> DictHeaderOps for FspDictHeader<IO> {
+impl DictHeaderOps for FspDictHeader {
     async fn read_header(&self) -> DictResult<DictHdrSnapshot> {
-        let mut io = self.io.lock().await;
-        let page = io.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?;
+        let mut m = self.io.mtr().await?;
+        let page = m.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?;
         Ok(DictHeader::new_checked(page)?.snapshot())
     }
 
@@ -323,11 +323,17 @@ impl<IO: FspIo + Send> DictHeaderOps for FspDictHeader<IO> {
         if which == DictHdrId::Row {
             return Err(DictErr::InvalidInput);
         }
-        Ok(dict_hdr_get_new_id(&mut *self.io.lock().await, which)?)
+        let mut m = self.io.mtr().await?;
+        let id = dict_hdr_get_new_id(&mut m, which).await;
+        m.commit().await?;
+        Ok(id?)
     }
 
     async fn flush_row_id(&self, row_id: u64) -> DictResult<()> {
-        Ok(dict_hdr_flush_row_id(&mut *self.io.lock().await, row_id)?)
+        let mut m = self.io.mtr().await?;
+        let r = dict_hdr_flush_row_id(&mut m, row_id).await;
+        m.commit().await?;
+        Ok(r?)
     }
 }
 

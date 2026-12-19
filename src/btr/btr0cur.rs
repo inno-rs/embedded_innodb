@@ -5,6 +5,7 @@
 //! match counts of the last search. The functions take the index
 //! descriptor and the [`BtrIo`] explicitly.
 
+use crate::buf::pool::runtime::BoxFuture;
 use crate::{
     btr::btr0blob::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
@@ -137,12 +138,12 @@ pub trait BtrTrx: Send {
     /// `trx_undo_report_row_operation(TRX_UNDO_INSERT_OP)` for a
     /// clustered index entry; also writes the roll pointer into `entry`
     /// unless `flags` has `BTR_KEEP_SYS_FLAG`.
-    fn undo_insert(
-        &mut self,
+    fn undo_insert<'a>(
+        &'a mut self,
         flags: usize,
-        index: &IndexDef,
-        entry: &mut DTuple,
-    ) -> Result<(), DbErr>;
+        index: &'a IndexDef,
+        entry: &'a mut DTuple,
+    ) -> BoxFuture<'a, Result<(), DbErr>>;
 
     /// The transaction id written into modified clustered index records.
     fn trx_id(&self) -> TrxId;
@@ -170,16 +171,16 @@ pub trait BtrTrx: Send {
     /// clustered index record about to be delete-marked (`update` is
     /// `None`) or updated. Returns the roll pointer of the undo record.
     #[allow(clippy::too_many_arguments)]
-    fn undo_modify(
-        &mut self,
+    fn undo_modify<'a>(
+        &'a mut self,
         flags: usize,
-        index: &IndexDef,
-        update: Option<&Upd>,
+        index: &'a IndexDef,
+        update: Option<&'a Upd>,
         cmpl_info: usize,
-        b: &[u8],
+        b: &'a [u8],
         rec: usize,
-        offsets: &RecOffsets,
-    ) -> Result<RollPtr, DbErr>;
+        offsets: &'a RecOffsets,
+    ) -> BoxFuture<'a, Result<RollPtr, DbErr>>;
 }
 
 /// A [`BtrTrx`] that takes record locks in a lock system and writes no
@@ -215,13 +216,13 @@ impl BtrTrx for LockOnlyTrx {
         Ok(check.inherit)
     }
 
-    fn undo_insert(
-        &mut self,
+    fn undo_insert<'a>(
+        &'a mut self,
         _: usize,
-        _: &IndexDef,
-        _: &mut DTuple,
-    ) -> Result<(), DbErr> {
-        Ok(())
+        _: &'a IndexDef,
+        _: &'a mut DTuple,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn trx_id(&self) -> TrxId {
@@ -257,17 +258,17 @@ impl BtrTrx for LockOnlyTrx {
         Ok(())
     }
 
-    fn undo_modify(
-        &mut self,
+    fn undo_modify<'a>(
+        &'a mut self,
         _: usize,
-        _: &IndexDef,
-        _: Option<&Upd>,
+        _: &'a IndexDef,
+        _: Option<&'a Upd>,
         _: usize,
-        _: &[u8],
+        _: &'a [u8],
         _: usize,
-        _: &RecOffsets,
-    ) -> Result<RollPtr, DbErr> {
-        Ok(0)
+        _: &'a RecOffsets,
+    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
+        Box::pin(async { Ok(0) })
     }
 }
 
@@ -687,7 +688,7 @@ async fn btr_cur_ins_lock_and_undo<IO: BtrIo + ?Sized>(
         && !index.is_ibuf()
         && flags & BTR_NO_UNDO_LOG_FLAG == 0
     {
-        thr.undo_insert(flags, index, entry)?;
+        thr.undo_insert(flags, index, entry).await?;
     }
     Ok(inherit)
 }
@@ -995,8 +996,9 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
     {
         let p = frame(io, cursor.page).await?;
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        roll_ptr =
-            t.undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)?;
+        roll_ptr = t
+            .undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)
+            .await?;
     }
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let rec = cursor.rec;
@@ -1320,6 +1322,7 @@ async fn btr_cur_upd_lock_and_undo<IO: BtrIo + ?Sized>(
         cursor.rec,
         &offsets,
     )
+    .await
 }
 
 /// `btr_cur_update_in_place`: updates the record under the cursor in

@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use crate::buf::pool::runtime::BoxFuture;
+
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -168,25 +170,27 @@ impl BtrTrx for RowTrx<'_> {
         Ok(inherit)
     }
 
-    fn undo_insert(
-        &mut self,
+    fn undo_insert<'a>(
+        &'a mut self,
         flags: usize,
-        index: &IndexDef,
-        entry: &mut DTuple,
-    ) -> Result<(), DbErr> {
-        let roll_ptr = {
-            let key = entry_ref_undo_fields(entry, index.n_unique());
-            self.trx.report_insert(index.table_id, &key)?
-        };
-        if flags & crate::btr::btr0types::BTR_KEEP_SYS_FLAG == 0 {
-            row_upd_index_entry_sys_field(
-                entry,
-                index,
-                DATA_ROLL_PTR,
-                roll_ptr.to_u64(),
-            );
-        }
-        Ok(())
+        index: &'a IndexDef,
+        entry: &'a mut DTuple,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        Box::pin(async move {
+            let roll_ptr = {
+                let key = entry_ref_undo_fields(entry, index.n_unique());
+                self.trx.report_insert(index.table_id, &key).await?
+            };
+            if flags & crate::btr::btr0types::BTR_KEEP_SYS_FLAG == 0 {
+                row_upd_index_entry_sys_field(
+                    entry,
+                    index,
+                    DATA_ROLL_PTR,
+                    roll_ptr.to_u64(),
+                );
+            }
+            Ok(())
+        })
     }
 
     fn trx_id(&self) -> TrxId {
@@ -233,9 +237,25 @@ impl BtrTrx for RowTrx<'_> {
         lock_status(status, &mut self.wait)
     }
 
-    fn undo_modify(
-        &mut self,
+    fn undo_modify<'a>(
+        &'a mut self,
         _flags: usize,
+        index: &'a IndexDef,
+        update: Option<&'a Upd>,
+        cmpl_info: usize,
+        b: &'a [u8],
+        rec: usize,
+        offsets: &'a RecOffsets,
+    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
+        Box::pin(
+            self.undo_modify_low(index, update, cmpl_info, b, rec, offsets),
+        )
+    }
+}
+
+impl RowTrx<'_> {
+    async fn undo_modify_low(
+        &mut self,
         index: &IndexDef,
         update: Option<&Upd>,
         cmpl_info: usize,
@@ -287,13 +307,16 @@ impl BtrTrx for RowTrx<'_> {
                 ModifyOp::Update(&positions)
             }
         };
-        let roll_ptr = self.trx.report_modify(
-            index.table_id,
-            &mrec,
-            op,
-            cmpl_info as u8,
-            &mut self.ext,
-        )?;
+        let roll_ptr = self
+            .trx
+            .report_modify(
+                index.table_id,
+                &mrec,
+                op,
+                cmpl_info as u8,
+                &mut self.ext,
+            )
+            .await?;
         Ok(roll_ptr.to_u64())
     }
 }

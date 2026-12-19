@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::{SyncPages, ready};
+    use crate::tests::test0utils::block;
     use std::collections::BTreeMap;
 
     use proptest::prelude::*;
@@ -35,7 +35,7 @@ mod tests {
     }
 
     fn key_at(io: &mut MemBtr, index: &IndexDef, pcur: &BtrPcur) -> u32 {
-        let p = io.page_now(SPACE, pcur.page().page_no).unwrap().to_vec();
+        let p = block(io.page(SPACE, pcur.page().page_no)).unwrap().to_vec();
         kv_rec_key(&p, index, pcur.rec())
     }
 
@@ -52,11 +52,11 @@ mod tests {
         let (mut io, index) = tree(comp, keys.clone());
         let mut pcur = BtrPcur::new(&index);
 
-        ready(pcur.open_at_index_side(&mut io, true, &index, latch)).unwrap();
-        assert!(ready(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        block(pcur.open_at_index_side(&mut io, true, &index, latch)).unwrap();
+        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
         let mut got = vec![];
         let mut pages = std::collections::BTreeSet::new();
-        while ready(pcur.move_to_next_user_rec(&mut io)).unwrap() {
+        while block(pcur.move_to_next_user_rec(&mut io)).unwrap() {
             got.push(key_at(&mut io, &index, &pcur));
             pages.insert(pcur.page().page_no);
             // Only the cursor page is latched.
@@ -65,26 +65,26 @@ mod tests {
                 Some(PageLatch::from_rw(latch))
             );
         }
-        assert!(ready(pcur.is_after_last_in_tree(&mut io)).unwrap());
-        assert!(!ready(pcur.move_to_next(&mut io)).unwrap());
-        assert!(!ready(pcur.move_to_next_user_rec(&mut io)).unwrap());
-        io.commit_now().unwrap();
+        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        assert!(!block(pcur.move_to_next(&mut io)).unwrap());
+        assert!(!block(pcur.move_to_next_user_rec(&mut io)).unwrap());
+        block(io.commit()).unwrap();
         assert_eq!(got, keys);
         assert!(pages.len() > 5);
 
-        ready(pcur.open_at_index_side(&mut io, false, &index, latch)).unwrap();
-        assert!(ready(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        block(pcur.open_at_index_side(&mut io, false, &index, latch)).unwrap();
+        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
         let mut got = vec![];
-        while ready(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap() {
+        while block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap() {
             got.push(key_at(&mut io, &index, &pcur));
             assert_eq!(
                 io.page_latch(pcur.page()),
                 Some(PageLatch::from_rw(latch))
             );
         }
-        assert!(ready(pcur.is_before_first_in_tree(&mut io)).unwrap());
-        assert!(!ready(pcur.move_to_prev(&mut io, &index)).unwrap());
-        io.commit_now().unwrap();
+        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(!block(pcur.move_to_prev(&mut io, &index)).unwrap());
+        block(io.commit()).unwrap();
         got.reverse();
         assert_eq!(got, keys);
     }
@@ -95,14 +95,14 @@ mod tests {
     fn move_to_next_visits_page_boundaries() {
         let (mut io, index) = tree(true, 0..600);
         let mut pcur = BtrPcur::new(&index);
-        ready(pcur.open_at_index_side(&mut io, true, &index, BTR_SEARCH_LEAF))
+        block(pcur.open_at_index_side(&mut io, true, &index, BTR_SEARCH_LEAF))
             .unwrap();
         let (mut user, mut infimums, mut supremums) = (0, 1, 0);
         loop {
             if pcur.is_after_last_on_page() {
                 supremums += 1;
             }
-            if !ready(pcur.move_to_next(&mut io)).unwrap() {
+            if !block(pcur.move_to_next(&mut io)).unwrap() {
                 break;
             }
             if pcur.is_on_user_rec() {
@@ -111,7 +111,7 @@ mod tests {
                 infimums += 1;
             }
         }
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
         assert_eq!(user, 600);
         assert_eq!(infimums, supremums);
         assert!(infimums > 1);
@@ -129,7 +129,7 @@ mod tests {
             (PAGE_CUR_L, 500, Some(498)),
             (PAGE_CUR_LE, 0, Some(0)),
         ] {
-            ready(pcur.open(
+            block(pcur.open(
                 &mut io,
                 &index,
                 &kv_key(&index, key),
@@ -143,17 +143,17 @@ mod tests {
             if !pcur.is_on_user_rec() {
                 // A GE/G search may end on the supremum of the page
                 // before the record.
-                assert!(ready(pcur.move_to_next_user_rec(&mut io)).unwrap());
+                assert!(block(pcur.move_to_next_user_rec(&mut io)).unwrap());
             }
             assert_eq!(
                 Some(key_at(&mut io, &index, &pcur)),
                 want,
                 "mode {mode} key {key}"
             );
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
         // Nothing below the first record / above the last.
-        ready(pcur.open(
+        block(pcur.open(
             &mut io,
             &index,
             &kv_key(&index, 0),
@@ -161,9 +161,9 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        assert!(ready(pcur.is_before_first_in_tree(&mut io)).unwrap());
-        io.commit_now().unwrap();
-        ready(pcur.open_on_user_rec(
+        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        block(io.commit()).unwrap();
+        block(pcur.open_on_user_rec(
             &mut io,
             &index,
             &kv_key(&index, 5000),
@@ -171,11 +171,11 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        assert!(ready(pcur.is_after_last_in_tree(&mut io)).unwrap());
-        io.commit_now().unwrap();
+        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        block(io.commit()).unwrap();
         // open_on_user_rec skips to the next page if needed.
         for key in (0..2000).step_by(37) {
-            ready(pcur.open_on_user_rec(
+            block(pcur.open_on_user_rec(
                 &mut io,
                 &index,
                 &kv_key(&index, key),
@@ -184,7 +184,7 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(key_at(&mut io, &index, &pcur), key.div_ceil(2) * 2);
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
         }
     }
 
@@ -195,7 +195,7 @@ mod tests {
     fn store_and_restore(#[values(false, true)] comp: bool) {
         let (mut io, index) = tree(comp, (0..1000).map(|k| k * 2));
         let mut pcur = BtrPcur::new(&index);
-        ready(pcur.open(
+        block(pcur.open(
             &mut io,
             &index,
             &kv_key(&index, 800),
@@ -203,21 +203,21 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        ready(pcur.store_position(&mut io, &index)).unwrap();
+        block(pcur.store_position(&mut io, &index)).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::On));
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
         assert!(pcur.is_detached());
 
         // Unchanged: optimistic.
         let page = pcur.page();
         assert!(
-            ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .unwrap()
         );
         assert_eq!(pcur.page(), page);
         assert_eq!(key_at(&mut io, &index, &pcur), 800);
         assert!(pcur.is_stored());
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
 
         // Another record of the page deleted: the clock moved, a search
         // finds the record again.
@@ -225,31 +225,31 @@ mod tests {
         assert!(tree_delete(&mut io, &index, 802).unwrap());
         assert_ne!(io.modify_clock(page), clock);
         assert!(
-            ready(pcur.restore_position(&mut io, &index, BTR_MODIFY_LEAF))
+            block(pcur.restore_position(&mut io, &index, BTR_MODIFY_LEAF))
                 .unwrap()
         );
         assert_eq!(key_at(&mut io, &index, &pcur), 800);
         assert_eq!(io.page_latch(pcur.page()), Some(PageLatch::X));
         assert_eq!(pcur.latch_mode, BTR_MODIFY_LEAF);
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
 
         // The record itself deleted: on its predecessor, returns false.
         assert!(tree_delete(&mut io, &index, 800).unwrap());
         assert!(
-            !ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            !block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .unwrap()
         );
         assert_eq!(key_at(&mut io, &index, &pcur), 798);
         assert_eq!(pcur.rel_pos(), Some(RelPos::On));
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
 
         // Restore with BTR_MODIFY_TREE always searches.
         assert!(
-            ready(pcur.restore_position(&mut io, &index, BTR_MODIFY_TREE))
+            block(pcur.restore_position(&mut io, &index, BTR_MODIFY_TREE))
                 .unwrap()
         );
         assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// A cursor stored on a supremum (after the last record of a page)
@@ -260,7 +260,7 @@ mod tests {
     fn store_on_infimum_and_supremum(#[values(false, true)] comp: bool) {
         let (mut io, index) = tree(comp, 0..1000);
         let mut pcur = BtrPcur::new(&index);
-        ready(pcur.open(
+        block(pcur.open(
             &mut io,
             &index,
             &kv_key(&index, 500),
@@ -268,34 +268,34 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        ready(pcur.move_to_last_on_page(&mut io)).unwrap();
-        ready(pcur.move_to_prev_on_page(&mut io)).unwrap();
+        block(pcur.move_to_last_on_page(&mut io)).unwrap();
+        block(pcur.move_to_prev_on_page(&mut io)).unwrap();
         let last = key_at(&mut io, &index, &pcur);
-        ready(pcur.move_to_next_on_page(&mut io)).unwrap();
+        block(pcur.move_to_next_on_page(&mut io)).unwrap();
         assert!(pcur.is_after_last_on_page());
-        ready(pcur.store_position(&mut io, &index)).unwrap();
+        block(pcur.store_position(&mut io, &index)).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::After));
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
         // Unchanged: optimistic, still on the supremum.
         assert!(
-            !ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            !block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .unwrap()
         );
         assert!(pcur.is_after_last_on_page());
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
         // The last record deleted: search for the first record > last.
         assert!(tree_delete(&mut io, &index, last).unwrap());
         assert!(
-            !ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            !block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .unwrap()
         );
         if !pcur.is_on_user_rec() {
-            assert!(ready(pcur.move_to_next_user_rec(&mut io)).unwrap());
+            assert!(block(pcur.move_to_next_user_rec(&mut io)).unwrap());
         }
         assert_eq!(key_at(&mut io, &index, &pcur), last + 1);
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
 
-        ready(pcur.open(
+        block(pcur.open(
             &mut io,
             &index,
             &kv_key(&index, 700),
@@ -304,7 +304,8 @@ mod tests {
         ))
         .unwrap();
         let first = {
-            let p = io.page_now(SPACE, pcur.page().page_no).unwrap().to_vec();
+            let p =
+                block(io.page(SPACE, pcur.page().page_no)).unwrap().to_vec();
             let inf = crate::page::page0page::page_get_infimum_rec(&p);
             pcur.btr_cur.rec = inf;
             kv_rec_key(
@@ -315,25 +316,25 @@ mod tests {
         };
         assert_ne!(
             btr_page_get_prev(
-                io.page_now(SPACE, pcur.page().page_no).unwrap()
+                block(io.page(SPACE, pcur.page().page_no)).unwrap()
             ),
             u32::MAX
         );
-        ready(pcur.store_position(&mut io, &index)).unwrap();
+        block(pcur.store_position(&mut io, &index)).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::Before));
-        ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
         assert!(tree_delete(&mut io, &index, first - 1).unwrap());
         assert!(
-            !ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            !block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .unwrap()
         );
         if !pcur.is_on_user_rec() {
             assert!(
-                ready(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
+                block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
             );
         }
         assert_eq!(key_at(&mut io, &index, &pcur), first - 2);
-        io.commit_now().unwrap();
+        block(io.commit()).unwrap();
     }
 
     /// In an empty tree the position is "before first" / "after last in
@@ -346,19 +347,19 @@ mod tests {
             (true, RelPos::BeforeFirstInTree),
             (false, RelPos::AfterLastInTree),
         ] {
-            ready(pcur.open_at_index_side(
+            block(pcur.open_at_index_side(
                 &mut io,
                 from_left,
                 &index,
                 BTR_SEARCH_LEAF,
             ))
             .unwrap();
-            ready(pcur.store_position(&mut io, &index)).unwrap();
+            block(pcur.store_position(&mut io, &index)).unwrap();
             assert_eq!(pcur.rel_pos(), Some(rel));
-            ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+            block(pcur.commit_specify_mtr(&mut io)).unwrap();
             tree_insert(&mut io, &index, 5, None).unwrap();
             assert!(
-                !ready(pcur.restore_position(
+                !block(pcur.restore_position(
                     &mut io,
                     &index,
                     BTR_SEARCH_LEAF
@@ -367,7 +368,7 @@ mod tests {
             );
             assert_eq!(pcur.is_before_first_on_page(), from_left);
             assert_eq!(pcur.is_after_last_on_page(), !from_left);
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             assert!(tree_delete(&mut io, &index, 5).unwrap());
         }
     }
@@ -379,11 +380,11 @@ mod tests {
         let (mut io, index) = tree(true, 0..10);
         let mut pcur = BtrPcur::new(&index);
         assert!(
-            ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .is_err()
         );
-        assert!(ready(pcur.store_position(&mut io, &index)).is_err());
-        ready(pcur.open(
+        assert!(block(pcur.store_position(&mut io, &index)).is_err());
+        block(pcur.open(
             &mut io,
             &index,
             &kv_key(&index, 3),
@@ -391,9 +392,9 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        ready(pcur.release_leaf(&mut io)).unwrap();
-        assert!(ready(pcur.store_position(&mut io, &index)).is_err());
-        io.commit_now().unwrap();
+        block(pcur.release_leaf(&mut io)).unwrap();
+        assert!(block(pcur.store_position(&mut io, &index)).is_err());
+        block(io.commit()).unwrap();
     }
 
     proptest! {
@@ -411,15 +412,15 @@ mod tests {
             let (mut io, index) = tree(comp, (0..3000).step_by(3));
             let mut model: BTreeMap<u32, ()> = (0..3000).step_by(3).map(|k| (k, ())).collect();
             let mut pcur = BtrPcur::new(&index);
-            ready(pcur.open_at_index_side(&mut io, !backward, &index, BTR_SEARCH_LEAF)).unwrap();
+            block(pcur.open_at_index_side(&mut io, !backward, &index, BTR_SEARCH_LEAF)).unwrap();
             let mut seen: Vec<u32> = vec![];
             let mut deleted = std::collections::BTreeSet::new();
             let mut ops = ops.into_iter();
             loop {
                 let more = if backward {
-                    ready(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
+                    block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
                 } else {
-                    ready(pcur.move_to_next_user_rec(&mut io)).unwrap()
+                    block(pcur.move_to_next_user_rec(&mut io)).unwrap()
                 };
                 if !more {
                     break;
@@ -429,8 +430,8 @@ mod tests {
                     prop_assert!(if backward { k < last } else { k > last }, "{} after {}", k, last);
                 }
                 seen.push(k);
-                ready(pcur.store_position(&mut io, &index)).unwrap();
-                ready(pcur.commit_specify_mtr(&mut io)).unwrap();
+                block(pcur.store_position(&mut io, &index)).unwrap();
+                block(pcur.commit_specify_mtr(&mut io)).unwrap();
                 if let Some((insert, key)) = ops.next() {
                     if insert && !model.contains_key(&key) {
                         tree_insert(&mut io, &index, key, Some(&[1; 200])).unwrap();
@@ -441,9 +442,9 @@ mod tests {
                         deleted.insert(key);
                     }
                 }
-                ready(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
+                block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
             }
-            io.commit_now().unwrap();
+            block(io.commit()).unwrap();
             // Every key that was in the tree throughout the scan was seen.
             for k in (0..3000u32).step_by(3).filter(|k| !deleted.contains(k)) {
                 prop_assert!(seen.contains(&k), "missed {}", k);

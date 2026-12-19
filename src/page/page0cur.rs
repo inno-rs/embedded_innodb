@@ -52,7 +52,7 @@ use crate::{
         log0recv::{InsertRec, MlogBody},
     },
     mtr::mtr0types::MlogType,
-    page::page0types::{NoLog, PageRedo},
+    page::page0types::PageRedo,
 };
 
 /// The body of `MLOG_(COMP_)REC_INSERT` / one short insert of
@@ -305,26 +305,8 @@ pub fn page_cur_insert_rec_logged(
 }
 
 /// `page_cur_tuple_insert`: converts `tuple` to a record and inserts it
-/// after `current_rec`. Returns the new record, or `None` if it does not
-/// fit.
-pub fn page_cur_tuple_insert(
-    p: &mut [u8],
-    current_rec: usize,
-    index: &IndexDef,
-    tuple: &DTuple,
-    n_ext: usize,
-) -> Result<Option<usize>, DbErr> {
-    page_cur_tuple_insert_logged(
-        p,
-        current_rec,
-        index,
-        tuple,
-        n_ext,
-        &mut NoLog,
-    )
-}
-
-/// [`page_cur_tuple_insert`] with the insert described to `r`.
+/// after `current_rec`, described to `r`. Returns the new record, or
+/// `None` if it does not fit.
 pub fn page_cur_tuple_insert_logged(
     p: &mut [u8],
     current_rec: usize,
@@ -338,33 +320,10 @@ pub fn page_cur_tuple_insert_logged(
     page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
 }
 
-/// `page_cur_rec_insert`: inserts a copy of a record of another buffer.
-pub fn page_cur_rec_insert(
-    p: &mut [u8],
-    current_rec: usize,
-    index: &IndexDef,
-    src: &[u8],
-    rec: usize,
-) -> Result<Option<usize>, DbErr> {
-    let offsets = rec_get_offsets(src, rec, index, usize::MAX)?;
-    page_cur_insert_rec_low(p, current_rec, index, src, rec, &offsets)
-}
-
 /// `page_copy_rec_list_end_to_created_page`: copies the records from
 /// `rec` onwards of `src` to the empty page `dst`, laying them out
-/// consecutively and building the directory directly, exactly as 1.0.6.
-pub fn page_copy_rec_list_end_to_created_page(
-    dst: &mut [u8],
-    src: &[u8],
-    rec: usize,
-    index: &IndexDef,
-) -> Result<MovedRecs, DbErr> {
-    page_copy_rec_list_end_to_created_page_logged(
-        dst, src, rec, index, &mut NoLog,
-    )
-}
-
-/// [`page_copy_rec_list_end_to_created_page`] described to `r` by one
+/// consecutively and building the directory directly, exactly as 1.0.6,
+/// described to `r` by one
 /// `MLOG_(COMP_)LIST_END_COPY_CREATED` record holding a short insert
 /// record per copied record (written in the same state of the page as
 /// 1.0.6 writes them).

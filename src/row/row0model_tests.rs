@@ -9,7 +9,6 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::{
-        btr::btr0io::MemBtr,
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
         row::{
@@ -62,7 +61,7 @@ mod tests {
     }
 
     async fn scan(
-        env: &RowEnv<MemBtr>,
+        env: &RowEnv,
         trx: &Arc<Trx>,
         t: &Arc<RowTable>,
         index: usize,
@@ -86,14 +85,15 @@ mod tests {
                 u32::from_be_bytes(rec.field(0).unwrap().try_into().unwrap());
             let c3 = rec.field(4).unwrap();
             let c3 = if rec.is_ext(4) {
-                let mut io = env.io.lock();
+                let mut io = env.io.mtr().await.unwrap();
                 crate::row::row0ext::ExternRead::ext_full(
                     &mut crate::row::row0ext::BtrExtern {
-                        io: &mut *io,
+                        io: &mut io,
                         index: &t.clust().def,
                     },
                     c3,
                 )
+                .await
                 .unwrap()
             } else {
                 c3.to_vec()
@@ -123,14 +123,17 @@ mod tests {
             [(0x9e37_79b9_7f4a_7c15u64, true), (0x2545_f491_4f6c_dd1d, false)]
         {
             let mut rng = Rng(seed);
-            let mut e = Env::new();
-            let t = Arc::new(e.t1(comp));
+            let mut e = Env::new().await;
+            let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
             let purge = TrxPurge::new(&e.sys);
             let mut committed = Model::new();
             for round in 0..40 {
-                let trx =
-                    e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+                let trx = e
+                    .sys
+                    .trx_begin(IsolationLevel::RepeatableRead)
+                    .await
+                    .unwrap();
                 let mut m = committed.clone();
                 for _ in 0..25 {
                     let op = rng.below(10);
@@ -160,12 +163,13 @@ mod tests {
                         let old = m[&k].clone();
                         let mut node = UpdNode::new(t.clone());
                         {
-                            let mut io = e.io.lock();
+                            let mut io = e.io.mtr().await.unwrap();
                             assert!(
                                 node.position_on_ref(
-                                    &mut *io,
+                                    &mut io,
                                     &key1(&t, 0, Some(&k.to_be_bytes()))
                                 )
+                                .await
                                 .unwrap()
                             );
                         }
@@ -221,16 +225,16 @@ mod tests {
                 if rng.below(3) == 0 {
                     trx.rollback(&mut env.undoer()).await.unwrap();
                 } else {
-                    trx.commit().unwrap();
+                    trx.commit().await.unwrap();
                     committed = m;
                 }
                 if round % 5 == 4 {
                     purge.run_until_idle(&mut env.purger()).await.unwrap();
                     // Nothing is delete-marked once purge has caught up.
-                    let mut io = e.io.lock();
-                    validate(&mut io, &t);
+                    let mut io = e.io.mtr().await.unwrap();
+                    validate(&mut io, &t).await;
                     for i in &t.indexes {
-                        let k = keys(&mut io, i);
+                        let k = keys(&mut io, i).await;
                         assert_eq!(
                             k.len(),
                             committed.len(),
@@ -240,10 +244,13 @@ mod tests {
                         assert!(k.iter().all(|(_, d)| !d));
                     }
                 }
-                let r =
-                    e.sys.trx_begin(IsolationLevel::RepeatableRead).unwrap();
+                let r = e
+                    .sys
+                    .trx_begin(IsolationLevel::RepeatableRead)
+                    .await
+                    .unwrap();
                 assert_eq!(scan(&env, &r, &t, 0).await, committed);
-                r.commit().unwrap();
+                r.commit().await.unwrap();
             }
             assert!(committed.len() > 50, "{}", committed.len());
             assert!(committed.values().any(|v| v.1.len() > 9_000));
