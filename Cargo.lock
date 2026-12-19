@@ -633,6 +633,9 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "innodb-capi-abi",
+ "innodb-oracle-sys",
+ "libz-sys",
+ "tempfile",
 ]
 
 [[package]]

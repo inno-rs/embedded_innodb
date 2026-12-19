@@ -3,7 +3,7 @@ name = "innodb-capi-ctest"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "C-language tests of the innodb-capi C ABI: a smoke test and a link check of the original 1.0.6 test programs"
+description = "C-language tests of the innodb-capi C ABI: a smoke test, a link check of the original 1.0.6 test programs, and the native conformance runner that runs them against the C library and against ours"
 publish = false
 build = "build.rs"
 
@@ -11,8 +11,37 @@ build = "build.rs"
 path = "src/lib.rs"
 doctest = false
 
+# `refprogs`: a multi-call executable that runs one original 1.0.6 test
+# program (chosen with the REFPROG environment variable) against our C ABI.
+# Used by tests/original_programs.rs.
+[[bin]]
+name = "refprogs"
+path = "src/bin/refprogs.rs"
+test = false
+doctest = false
+
+# The native conformance runner: every original program built against the
+# original C library and against ours, run and compared. Needs the oracle
+# submodule; see docs/compat/CONFORMANCE.md section 7.
+[[test]]
+name = "original_programs"
+required-features = ["c-oracle"]
+
+[features]
+# Also builds each original test program as a standalone executable linked
+# with the ORIGINAL Embedded InnoDB 1.0.6 C library (oracle/innodb-oracle-sys,
+# GPLv2, never distributed). Needs the git submodule and a C compiler.
+c-oracle = ["dep:innodb-oracle-sys", "dep:libz-sys"]
+
 [dependencies]
 innodb-capi-abi = { path = "../abi", features = ["test-hooks"] }
+# Only for their build-script metadata (DEP_INNODB_C106_LIB_DIR, DEP_Z_ROOT):
+# the C executables are linked by build.rs, not into any Rust target.
+innodb-oracle-sys = { path = "../../oracle/innodb-oracle-sys", optional = true }
+libz-sys = { version = "1", optional = true }
+
+[dev-dependencies]
+tempfile = { version = "3.20.0" }
 
 [build-dependencies]
 cc = { version = "1" }

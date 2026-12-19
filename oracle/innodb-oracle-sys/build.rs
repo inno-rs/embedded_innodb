@@ -215,6 +215,12 @@ fn main() {
         build.include(inc);
     }
     build.compile("innodb_c106");
+    // For dependents that link the C library into their own executables
+    // (capi/ctest builds the original test programs against it): exposed
+    // to their build scripts as DEP_INNODB_C106_LIB_DIR and
+    // DEP_INNODB_C106_INCLUDE (the patched source copy, with innodb.h).
+    println!("cargo:lib_dir={}", out_dir.display());
+    println!("cargo:include={}", src.display());
 
     println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-link-lib=m");

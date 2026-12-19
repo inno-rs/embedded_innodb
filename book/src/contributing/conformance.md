@@ -33,13 +33,31 @@ They share helpers in `test0aux.c`.
 
 ## Two ways to run them
 
-1. **Ported to Rust** against the Rust API, as integration tests under `tests/`.
-   These are the primary regression suite and run on every PR.
-2. **As C**, compiled against our generated `innodb.h` and linked to the C ABI.
-   This checks ABI compatibility and is the ultimate acceptance test.
+1. **Ported to Rust** as scenarios of the `harness` crate, against the
+   `Engine` trait, so the same flow runs on the reference model, on the
+   original C library and on `innodb::api` (see below).
+2. **As C, unchanged: the native runner.** `capi/ctest` builds every
+   original program twice, once linked with the original 1.0.6 library and
+   once with our C ABI, runs both in fresh temporary directories with a
+   timeout, and compares exit status and output. This is the ultimate
+   acceptance test:
 
-Ported tests keep the original structure, names and expected outputs so
-results can be compared line by line with a run of the original library.
+   ```sh
+   git submodule update --init oracle/innodb-c/embedded_innodb
+   cargo test -p innodb-capi-ctest --features c-oracle \
+       --test original_programs -- --ignored
+   ```
+
+   Output is normalised per program before comparing: engine log lines
+   and timestamps are dropped, counters masked, and the multithreaded
+   programs are compared on invariants (which workers ran, which error
+   codes occurred) rather than on their interleaving. Programs that do not
+   match yet are listed in `EXPECTED_FAIL`; a listed program that starts
+   matching fails the run until it is removed from the list, so the list
+   only shrinks. A manual GitHub workflow (`conformance.yml`) runs the
+   suite on Linux, where `ib_deadlock` and `ib_perf1` (which need POSIX
+   barriers) also build. Rules and per-program status:
+   [`docs/compat/CONFORMANCE.md` §7](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/CONFORMANCE.md).
 
 ## Differential tests
 
