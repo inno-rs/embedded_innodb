@@ -38,42 +38,42 @@
 //! | 8 | `ib_cfg_get_all` | [`Config::get_all`] | real |
 //! | 9 | `ib_cfg_init` | [`Config::new`] | real |
 //! | 10 | `ib_cfg_shutdown` | `Drop for Config` | real |
-//! | 11 | `ib_trx_begin` | [`Engine::trx_begin`] | unsupported |
-//! | 12 | `ib_trx_start` | [`Trx::start`] | unsupported |
+//! | 11 | `ib_trx_begin` | [`Engine::trx_begin`] | real |
+//! | 12 | `ib_trx_start` | [`Trx::start`] | real |
 //! | 13 | `ib_trx_state` | [`Trx::state`] | real |
-//! | 14 | `ib_trx_release` | [`Trx::release`] | unsupported |
-//! | 15 | `ib_trx_commit` | [`Trx::commit`] | unsupported |
-//! | 16 | `ib_trx_rollback` | [`Trx::rollback`] | unsupported |
-//! | 17 | `ib_savepoint_take` | [`Trx::savepoint_take`] | unsupported |
-//! | 18 | `ib_savepoint_release` | [`Trx::savepoint_release`] | unsupported |
-//! | 19 | `ib_savepoint_rollback` | [`Trx::savepoint_rollback`] | unsupported |
-//! | 20 | `ib_table_lock` | [`Trx::table_lock`] | unsupported |
+//! | 14 | `ib_trx_release` | [`Trx::release`] | real |
+//! | 15 | `ib_trx_commit` | [`Trx::commit`] | real |
+//! | 16 | `ib_trx_rollback` | [`Trx::rollback`] | real |
+//! | 17 | `ib_savepoint_take` | [`Trx::savepoint_take`] | real |
+//! | 18 | `ib_savepoint_release` | [`Trx::savepoint_release`] | real |
+//! | 19 | `ib_savepoint_rollback` | [`Trx::savepoint_rollback`] | real |
+//! | 20 | `ib_table_lock` | [`Trx::table_lock`] | real |
 //! | 21 | `ib_table_schema_create` | [`TableSchema::new`] | real (COMPRESSED unsupported) |
 //! | 22 | `ib_table_schema_add_col` (+ `ib_tbl_sch_add_*_col` macros) | [`TableSchema::add_col`], [`TableSchema::add_varchar_col`], … | real |
 //! | 23 | `ib_table_schema_add_index` | [`TableSchema::add_index`] | real |
 //! | 24 | `ib_table_schema_delete` | `Drop for TableSchema` | real |
-//! | 25 | `ib_index_schema_create` | [`Trx::index_schema_create`] | unsupported |
+//! | 25 | `ib_index_schema_create` | [`Trx::index_schema_create`] | real |
 //! | 26 | `ib_index_schema_add_col` | [`IndexBuilder::add_col`], [`IndexSchema::add_col`] | real |
 //! | 27 | `ib_index_schema_set_clustered` | [`IndexBuilder::set_clustered`], [`IndexSchema::set_clustered`] | real |
 //! | 28 | `ib_index_schema_set_unique` | [`IndexBuilder::set_unique`], [`IndexSchema::set_unique`] | real |
 //! | 29 | `ib_index_schema_delete` | `Drop for IndexSchema` | real |
-//! | 30 | `ib_table_create` | [`Trx::table_create`] | unsupported |
-//! | 31 | `ib_table_rename` | [`Trx::table_rename`] | unsupported |
-//! | 32 | `ib_table_drop` | [`Trx::table_drop`] | unsupported |
-//! | 33 | `ib_table_truncate` | [`Engine::table_truncate`] | unsupported |
-//! | 34 | `ib_table_get_id` | [`Engine::table_get_id`] | unsupported |
-//! | 35 | `ib_index_create` | [`Trx::index_create`] | unsupported |
-//! | 36 | `ib_index_drop` | [`Trx::index_drop`] | unsupported |
-//! | 37 | `ib_index_get_id` | [`Engine::index_get_id`] | unsupported |
-//! | 38 | `ib_database_create` | [`Engine::database_create`] | unsupported |
-//! | 39 | `ib_database_drop` | [`Engine::database_drop`] | unsupported |
-//! | 40 | `ib_schema_lock_shared` | [`Trx::schema_lock_shared`] | unsupported |
-//! | 41 | `ib_schema_lock_exclusive` | [`Trx::schema_lock_exclusive`] | unsupported |
+//! | 30 | `ib_table_create` | [`Trx::table_create`] | real |
+//! | 31 | `ib_table_rename` | [`Trx::table_rename`] | real |
+//! | 32 | `ib_table_drop` | [`Trx::table_drop`] | real |
+//! | 33 | `ib_table_truncate` | [`Engine::table_truncate`] | real |
+//! | 34 | `ib_table_get_id` | [`Engine::table_get_id`] | real |
+//! | 35 | `ib_index_create` | [`Trx::index_create`] | real (clustered: unsupported) |
+//! | 36 | `ib_index_drop` | [`Trx::index_drop`] | real |
+//! | 37 | `ib_index_get_id` | [`Engine::index_get_id`] | real |
+//! | 38 | `ib_database_create` | [`Engine::database_create`] | real |
+//! | 39 | `ib_database_drop` | [`Engine::database_drop`] | real |
+//! | 40 | `ib_schema_lock_shared` | [`Trx::schema_lock_shared`] | real |
+//! | 41 | `ib_schema_lock_exclusive` | [`Trx::schema_lock_exclusive`] | real |
 //! | 42 | `ib_schema_lock_is_exclusive` | [`Trx::schema_lock_is_exclusive`] | real |
 //! | 43 | `ib_schema_lock_is_shared` | [`Trx::schema_lock_is_shared`] | real |
-//! | 44 | `ib_schema_unlock` | [`Trx::schema_unlock`] | unsupported |
-//! | 45 | `ib_table_schema_visit` | [`Trx::table_schema_visit`] ([`SchemaVisitor`]) | unsupported |
-//! | 46 | `ib_schema_tables_iterate` | [`Trx::schema_tables_iterate`] | unsupported |
+//! | 44 | `ib_schema_unlock` | [`Trx::schema_unlock`] | real |
+//! | 45 | `ib_table_schema_visit` | [`Trx::table_schema_visit`] ([`SchemaVisitor`]) | real |
+//! | 46 | `ib_schema_tables_iterate` | [`Trx::schema_tables_iterate`] | real |
 //! | 47 | `ib_cursor_open_table` | [`Engine::open_table`] | unsupported |
 //! | 48 | `ib_cursor_open_table_using_id` | [`Engine::open_table_using_id`] | unsupported |
 //! | 49 | `ib_cursor_open_index_using_id` | [`Engine::open_index_using_id`] | unsupported |
@@ -131,6 +131,7 @@
 
 mod api0cfg;
 mod api0cur;
+mod api0ddl;
 mod api0eng;
 mod api0err;
 mod api0sch;
