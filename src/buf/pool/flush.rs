@@ -33,8 +33,15 @@ use super::{
     word::TryLock,
 };
 use crate::{
-    buf::{buf0checksum::buf_flush_init_for_writing, pool::api::FlushReport},
+    buf::{
+        buf0checksum::buf_flush_init_for_writing,
+        buf0zip::{
+            ZipPageKind, buf_flush_init_for_writing_zip, zip_image_for_write,
+        },
+        pool::api::FlushReport,
+    },
     fil::{fil0fil::Fil, fil0types::FIL_PAGE_LSN},
+    fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
 
@@ -172,6 +179,10 @@ struct Staged {
     b: DescId,
     id: PageId,
     newest: Lsn,
+    /// Compressed page size (0: uncompressed). The staging slot then holds
+    /// the compressed image followed by zeros, as 1.0.6 posts it to the
+    /// doublewrite buffer (`buf_flush_post_to_doublewrite_buf`).
+    zip_size: usize,
 }
 
 /// Clears `BEING_WRITTEN` of every staged page not completed, so a failed
@@ -220,11 +231,40 @@ impl FlushCtx {
             match id {
                 Some(id) if claimed && m.oldest() != 0 => {
                     let i = guard.pages.len();
+                    let slot = &mut staging
+                        [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE];
                     // SAFETY: U2/U5: S is held on `b` for the copy.
                     let frame = unsafe { core.frame(b) };
-                    staging[i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE]
-                        .copy_from_slice(frame);
-                    guard.pages.push(Staged { b, id, newest: m.newest() });
+                    // SAFETY: U2: S is held on `b`.
+                    let zip_size = match unsafe { core.zip(b) } {
+                        None => {
+                            slot.copy_from_slice(frame);
+                            0
+                        }
+                        Some(zip) => {
+                            let n = zip.data.len();
+                            let kind = zip_image_for_write(
+                                frame,
+                                zip,
+                                &mut slot[..n],
+                            );
+                            if kind == ZipPageKind::Unknown {
+                                tracing::error!(
+                                    %id,
+                                    "the compressed page to be written seems \
+                                     corrupt (unknown page type)"
+                                );
+                            }
+                            slot[n..].fill(0);
+                            n
+                        }
+                    };
+                    guard.pages.push(Staged {
+                        b,
+                        id,
+                        newest: m.newest(),
+                        zip_size,
+                    });
                 }
                 _ => {
                     if claimed {
@@ -252,6 +292,15 @@ impl FlushCtx {
 
         // 3. Stamp the copies (D9).
         for (i, s) in guard.pages.iter().enumerate() {
+            if s.zip_size != 0 {
+                let start = i * UNIV_PAGE_SIZE;
+                buf_flush_init_for_writing_zip(
+                    &mut staging[start..start + s.zip_size],
+                    s.newest,
+                    self.use_checksums,
+                );
+                continue;
+            }
             let page: &mut [u8; UNIV_PAGE_SIZE] = (&mut staging
                 [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE])
                 .try_into()
@@ -280,12 +329,13 @@ impl FlushCtx {
         // 5. Home writes, then fsync every touched space.
         let mut spaces: HashMap<u32, ()> = HashMap::new();
         for (i, s) in guard.pages.iter().enumerate() {
+            let len = fsp_page_size(s.zip_size);
             self.fil
                 .write(
                     s.id.space_id,
                     s.id.page_no,
                     0,
-                    &staging[i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE],
+                    &staging[i * UNIV_PAGE_SIZE..i * UNIV_PAGE_SIZE + len],
                 )
                 .await?;
             spaces.insert(s.id.space_id, ());

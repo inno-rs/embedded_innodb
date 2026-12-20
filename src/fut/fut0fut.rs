@@ -99,6 +99,12 @@ pub trait FilePages: Send {
 
     /// `mtr_set_log_mode`; returns the old mode.
     fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode;
+
+    /// `fil_space_get_zip_size`: the compressed page size of `space` in
+    /// bytes, 0 if it is not compressed (`DbErr::TablespaceDeleted` if the
+    /// space does not exist). Sizes and page numbers of descriptor, inode
+    /// and insert buffer bitmap pages depend on it.
+    fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr>;
 }
 
 impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
@@ -159,5 +165,9 @@ impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
 
     fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
         Mtr::set_log_mode(self, mode)
+    }
+
+    fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
+        self.pool().space_zip_size(space).ok_or(DbErr::TablespaceDeleted)
     }
 }

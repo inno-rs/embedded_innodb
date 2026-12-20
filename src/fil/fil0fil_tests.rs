@@ -340,6 +340,102 @@ mod tests {
         );
     }
 
+    /// `FSP_SPACE_FLAGS` of a compact table with `zip_size` pages.
+    fn zflags(zip_size: usize) -> usize {
+        (((zip_size / 512).trailing_zeros() << 1) | 1) as usize
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compressed_single_table_space_create_io_and_reopen(
+        fil: TestFil,
+        #[values(1024, 2048, 4096, 8192, 16384)] zip_size: usize,
+    ) {
+        use crate::{
+            buf::buf0zip::buf_page_is_corrupted_zip,
+            fil::fil0fil::fil_initial_page0,
+            page::page0zip::page_zip_calc_checksum,
+        };
+        let flags = zflags(zip_size);
+        let id = fil
+            .create_new_single_table_space(
+                30,
+                "zt",
+                flags,
+                FIL_IBD_FILE_INITIAL_SIZE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fil.space_zip_size(id), Some(zip_size));
+        assert_eq!(fil.space_get_size(id).await, FIL_IBD_FILE_INITIAL_SIZE);
+        // The file is FIL_IBD_FILE_INITIAL_SIZE * UNIV_PAGE_SIZE bytes, as
+        // in 1.0.6, whatever the page size.
+        let path = fil.make_ibd_filename("zt");
+        let f = OsFile::create(&path, CreateMode::OsFileOpen).unwrap();
+        assert_eq!(
+            f.size().unwrap(),
+            (FIL_IBD_FILE_INITIAL_SIZE * UNIV_PAGE_SIZE) as u64
+        );
+        // Page 0 is a zip_size image with the compressed-page checksum.
+        let page = fil.read(id, 0, 0, zip_size).await.unwrap();
+        assert_eq!(page, fil_initial_page0(id, flags as u32, zip_size));
+        assert!(!buf_page_is_corrupted_zip(&page, true));
+        assert_eq!(
+            u32::from_be_bytes(page[0..4].try_into().unwrap()),
+            page_zip_calc_checksum(&page)
+        );
+        assert_eq!(
+            &page[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4],
+            &[0, 0, 0, 30]
+        );
+        let flg = FSP_HEADER_OFFSET + FSP_SPACE_FLAGS;
+        assert_eq!(&page[flg..flg + 4], &(flags as u32).to_be_bytes());
+        // Pages are zip_size bytes at page_no * zip_size.
+        let a = vec![0xA1u8; zip_size];
+        let b = vec![0xB2u8; zip_size];
+        fil.write(id, 2, 0, &a).await.unwrap();
+        fil.write(id, 3, 0, &b).await.unwrap();
+        assert_eq!(fil.read(id, 2, 0, zip_size).await.unwrap(), a);
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(&raw[2 * zip_size..3 * zip_size], &a[..]);
+        assert_eq!(&raw[3 * zip_size..4 * zip_size], &b[..]);
+        // A read past the end of the space fails.
+        assert!(
+            fil.read(id, FIL_IBD_FILE_INITIAL_SIZE as u32, 0, zip_size)
+                .await
+                .is_err()
+        );
+        // Extension counts compressed pages.
+        assert!(fil.extend_space_to_desired_size(0, id, 200).await);
+        assert_eq!(fil.space_get_size(id).await, 200);
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(len, (200 * zip_size).max(4 * UNIV_PAGE_SIZE) as u64);
+        // Reopen: the size is the file's bytes in compressed pages.
+        assert!(fil.space_free(id));
+        assert!(fil.open_single_table_tablespace(id, "zt").await);
+        assert_eq!(fil.space_zip_size(id), Some(zip_size));
+        assert_eq!(fil.space_get_size(id).await as u64, len / zip_size as u64);
+        assert_eq!(fil.read(id, 3, 0, zip_size).await.unwrap(), b);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_space_flags_are_refused(fil: TestFil) {
+        // A size code past 16 KiB.
+        assert!(
+            fil.create_new_single_table_space(31, "bad", 6 << 1 | 1, 4)
+                .await
+                .is_err()
+        );
+        // The system tablespace is never compressed.
+        assert!(!fil.space_create(
+            "sys",
+            0,
+            zflags(1024),
+            FilType::FilTablespace
+        ));
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn single_table_space_with_id_zero_gets_assigned_id(fil: TestFil) {

@@ -48,6 +48,7 @@ use super::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
         LatchMode, ShutdownFlush,
     },
+    buddy::BuddyBlock,
     core::{Counters, PoolCore},
     dblwr::DoubleWrite,
     flush::{FlushCtx, FlushList},
@@ -346,6 +347,59 @@ impl HashInner {
         }
     }
 
+    /// The compressed page size of `id`'s space (0: uncompressed, or the
+    /// space is unknown and the read will fail).
+    fn zip_size_of(&self, id: PageId) -> usize {
+        self.flush.fil.space_zip_size(id.space_id).unwrap_or(0)
+    }
+
+    /// A buddy block for a compressed image of `zip_size` bytes (none for
+    /// 0), taking a free frame as a new chunk if needed (1.0.6
+    /// `buf_buddy_alloc` with `buf_LRU_get_free_block`).
+    async fn zip_block(
+        self: &Arc<Self>,
+        zip_size: usize,
+    ) -> Result<Option<BuddyBlock>, DbErr> {
+        if zip_size == 0 {
+            return Ok(None);
+        }
+        if let Some(b) = self.core.buddy_try_alloc(zip_size) {
+            return Ok(Some(b));
+        }
+        let chunk = self.alloc_frame().await?;
+        Ok(Some(self.core.buddy_add_chunk_alloc(chunk, zip_size)))
+    }
+
+    /// Free a buddy block; a chunk that became empty goes back to the free
+    /// list.
+    fn free_zip_block(&self, block: Option<BuddyBlock>) {
+        if let Some(chunk) = block.and_then(|b| self.core.buddy_free(b)) {
+            self.lists().1.free.push(chunk);
+            self.core.notify_free_waiters();
+        }
+    }
+
+    /// Give frame `b` (X held) the compressed image of a page of a space
+    /// with `zip_size` (none for 0), accounted to `block`.
+    fn install_zip(
+        &self,
+        b: DescId,
+        zip_size: usize,
+        block: Option<BuddyBlock>,
+    ) {
+        // SAFETY: U3: the caller holds X on `b`.
+        let old = unsafe { self.core.zip_install(b, zip_size, block) };
+        self.free_zip_block(old);
+    }
+
+    /// Release the buddy block of frame `b`, whose page leaves the pool
+    /// (X held, or the frame is unreachable).
+    fn release_zip(&self, b: DescId) {
+        // SAFETY: U3: the caller holds X on `b`.
+        let old = unsafe { self.core.zip_take_block(b) };
+        self.free_zip_block(old);
+    }
+
     /// Pop a free frame, evicting (and flushing) if none is free.
     async fn alloc_frame(self: &Arc<Self>) -> Result<DescId, DbErr> {
         loop {
@@ -358,6 +412,7 @@ impl HashInner {
 
     /// Return a claimed (X-held) but unpublished frame to the free list.
     fn unclaim(&self, b: DescId) {
+        self.release_zip(b);
         self.core.meta(b).reset();
         self.core.evict_word(b);
         self.lists().1.free.push(b);
@@ -372,12 +427,21 @@ impl HashInner {
         id: PageId,
         latch: LatchMode,
     ) -> Result<Option<DescId>, DbErr> {
-        let b = self.alloc_frame().await?;
+        let zip_size = self.zip_size_of(id);
+        let zblock = self.zip_block(zip_size).await?;
+        let b = match self.alloc_frame().await {
+            Ok(b) => b,
+            Err(e) => {
+                self.free_zip_block(zblock);
+                return Err(e);
+            }
+        };
         let m = self.core.meta(b);
         m.page_id.store(encode_page_id(id), Ordering::Release);
         m.set_flag(F_READ_IN);
         let claimed = self.core.word(b).claim();
         assert!(claimed, "free frame {b} is not EVICTED");
+        self.install_zip(b, zip_size, zblock);
         {
             let _t = OrderToken::new(LockLevel::HashShard);
             let mut map = self.shard(id).write();
@@ -430,6 +494,7 @@ impl HashInner {
                 map.remove(&id);
             }
         }
+        self.release_zip(b);
         self.core.meta(b).reset();
         self.core.evict_word(b);
         {
@@ -455,7 +520,7 @@ impl HashInner {
             self.core.release(b, LatchMode::Exclusive);
             return false;
         }
-        {
+        let zblock = {
             let _t = OrderToken::new(LockLevel::HashShard);
             let mut map = self.shard(id).write();
             if m.fix.load(Ordering::Acquire) != 0 {
@@ -467,13 +532,19 @@ impl HashInner {
             if map.get(&id) == Some(&b) {
                 map.remove(&id);
             }
+            // Still X: the page is unpublished, nobody else can reach it.
             m.reset();
+            // SAFETY: U3: X is held until evict_word below.
+            let zblock = unsafe { self.core.zip_take_block(b) };
             self.core.evict_word(b);
-        }
+            zblock
+        };
+        let chunk = zblock.and_then(|z| self.core.buddy_free(z));
         {
             let (_t, mut l) = self.lists();
             l.lru.remove(b);
             l.free.push(b);
+            l.free.extend(chunk);
         }
         self.freed_clock.fetch_add(1, Ordering::Relaxed);
         Counters::inc(&self.core.counters.evicted);
@@ -600,19 +671,31 @@ impl HashInner {
                             self.core.release(b, LatchMode::Exclusive);
                             continue;
                         }
+                        // SAFETY: U3: X held on `b`.
+                        let block = unsafe { self.core.zip_take_block(b) };
+                        self.install_zip(b, self.zip_size_of(id), block);
                         self.init_created(b);
                         return Ok(b);
                     }
                     Err(_) => continue,
                 }
             }
-            let b = self.alloc_frame().await?;
+            let zip_size = self.zip_size_of(id);
+            let zblock = self.zip_block(zip_size).await?;
+            let b = match self.alloc_frame().await {
+                Ok(b) => b,
+                Err(e) => {
+                    self.free_zip_block(zblock);
+                    return Err(e);
+                }
+            };
             let m = self.core.meta(b);
             m.page_id.store(encode_page_id(id), Ordering::Release);
             assert!(
                 self.core.word(b).claim(),
                 "free frame {b} is not EVICTED"
             );
+            self.install_zip(b, zip_size, zblock);
             {
                 let _t = OrderToken::new(LockLevel::HashShard);
                 let mut map = self.shard(id).write();
@@ -674,11 +757,25 @@ impl HashInner {
             if self.shard(id).read().contains_key(&id) {
                 continue;
             }
-            let Some(b) = self.lists().1.free.pop() else { return };
+            let zip_size = self.zip_size_of(id);
+            let zblock = if zip_size == 0 {
+                None
+            } else if let Some(z) = self.core.buddy_try_alloc(zip_size) {
+                Some(z)
+            } else {
+                // No waiting here: take a free frame as a chunk or give up.
+                let Some(c) = self.lists().1.free.pop() else { return };
+                Some(self.core.buddy_add_chunk_alloc(c, zip_size))
+            };
+            let Some(b) = self.lists().1.free.pop() else {
+                self.free_zip_block(zblock);
+                return;
+            };
             let m = self.core.meta(b);
             m.page_id.store(encode_page_id(id), Ordering::Release);
             m.set_flag(F_READ_IN);
             assert!(self.core.word(b).claim());
+            self.install_zip(b, zip_size, zblock);
             {
                 let _t = OrderToken::new(LockLevel::HashShard);
                 let mut map = self.shard(id).write();
@@ -784,19 +881,24 @@ impl HashInner {
                 self.rt.sleep(Duration::from_millis(1)).await;
             }
             self.flush.list.discard(&self.core, b);
-            {
+            let zblock = {
                 let _t = OrderToken::new(LockLevel::HashShard);
                 let mut map = self.shard(id).write();
                 if map.get(&id) == Some(&b) {
                     map.remove(&id);
                 }
                 m.reset();
+                // SAFETY: U3: X is held until evict_word below.
+                let z = unsafe { self.core.zip_take_block(b) };
                 self.core.evict_word(b);
-            }
+                z
+            };
+            let chunk = zblock.and_then(|z| self.core.buddy_free(z));
             {
                 let (_t, mut l) = self.lists();
                 l.lru.remove(b);
                 l.free.push(b);
+                l.free.extend(chunk);
             }
             Counters::inc(&self.core.counters.evicted);
             self.core.notify_free_waiters();
@@ -844,6 +946,7 @@ impl HashInner {
         };
         BufPoolStats {
             pages_total: self.core.len(),
+            zip_chunks: self.core.buddy_chunks(),
             pages_free: free,
             pages_data: data,
             pages_dirty: self.flush.list.len(),
@@ -896,8 +999,13 @@ impl HashInner {
                 "frame {b} residency"
             );
         }
+        let chunks = core.buddy_chunks();
         let (_t, l) = self.lists();
-        assert_eq!(l.free.len() + l.lru.len(), core.len(), "frames leaked");
+        assert_eq!(
+            l.free.len() + l.lru.len() + chunks,
+            core.len(),
+            "frames leaked"
+        );
         if let Err(e) = l.lru.validate() {
             panic!("LRU invalid: {e}");
         }
@@ -931,34 +1039,57 @@ async fn read_in(
     let mut undo = Undo { inner, b, id, armed: true };
     let inner = undo.inner.clone();
     let core = &inner.core;
-    let buf = RawBuf::new(core.frame_ptr(b), UNIV_PAGE_SIZE);
-    // SAFETY: U5: this task holds X on frame `b` (claimed by the miss), so
-    // nobody else reads or writes the frame until we release it; the frame
-    // memory lives as long as `inner`, which this task owns. If this future
-    // is dropped mid-read, `RawIoFuture::drop` waits for the operation
-    // before `undo` evicts the page.
-    let res =
-        unsafe { inner.flush.fil.read_raw(id.space_id, id.page_no, 0, buf) }
-            .await;
-    let res = res.and_then(|()| {
-        // SAFETY: U2: X held by this task, no writer.
-        let frame: &[u8; UNIV_PAGE_SIZE] =
-            unsafe { core.frame(b) }.try_into().expect("page sized");
-        if let Err(c) = buf_page_check(frame, inner.cfg.use_checksums) {
-            error!(%id, "page failed the checksum check on read: {c}");
-            return Err(DbErr::Corruption);
+    // SAFETY: U2: this task holds X on frame `b` (claimed by the miss).
+    let zip_size = unsafe { core.zip(b) }.map_or(0, |z| z.data.len());
+    let res = if zip_size != 0 {
+        // A compressed page: read zip_size bytes into the image, then
+        // check and decompress it into the frame.
+        let read =
+            inner.flush.fil.read(id.space_id, id.page_no, 0, zip_size).await;
+        read.and_then(|img| {
+            // SAFETY: U3: X held by this task; no other reference.
+            let (frame, zip) = unsafe { core.frame_and_zip_mut(b) };
+            let zip = zip.expect("zip slot installed by the miss");
+            zip.data.copy_from_slice(&img);
+            crate::buf::buf0zip::buf_zip_read_complete(
+                id,
+                zip,
+                frame,
+                inner.cfg.use_checksums,
+            )
+        })
+    } else {
+        let buf = RawBuf::new(core.frame_ptr(b), UNIV_PAGE_SIZE);
+        // SAFETY: U5: this task holds X on frame `b` (claimed by the
+        // miss), so nobody else reads or writes the frame until we
+        // release it; the frame memory lives as long as `inner`, which
+        // this task owns. If this future is dropped mid-read,
+        // `RawIoFuture::drop` waits for the operation before `undo`
+        // evicts the page.
+        let res = unsafe {
+            inner.flush.fil.read_raw(id.space_id, id.page_no, 0, buf)
         }
-        let space =
-            mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
-        let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
-        if (space, page_no) != (id.space_id, id.page_no)
-            && frame.iter().any(|&x| x != 0)
-        {
-            // 1.0.6 only warns here (buf_page_io_complete).
-            warn!(%id, space, page_no, "page header names another page");
-        }
-        Ok(())
-    });
+        .await;
+        res.and_then(|()| {
+            // SAFETY: U2: X held by this task, no writer.
+            let frame: &[u8; UNIV_PAGE_SIZE] =
+                unsafe { core.frame(b) }.try_into().expect("page sized");
+            if let Err(c) = buf_page_check(frame, inner.cfg.use_checksums) {
+                error!(%id, "page failed the checksum check on read: {c}");
+                return Err(DbErr::Corruption);
+            }
+            let space =
+                mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
+            let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
+            if (space, page_no) != (id.space_id, id.page_no)
+                && frame.iter().any(|&x| x != 0)
+            {
+                // 1.0.6 only warns here (buf_page_io_complete).
+                warn!(%id, space, page_no, "page header names another page");
+            }
+            Ok(())
+        })
+    };
     if res.is_ok() {
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
@@ -1169,6 +1300,10 @@ impl BufferPool for HashPool {
         space: SpaceId,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         self.inner.drop_space(space)
+    }
+
+    fn space_zip_size(&self, space: SpaceId) -> Option<usize> {
+        self.inner.flush.fil.space_zip_size(space)
     }
 
     fn stats(&self) -> BufPoolStats {

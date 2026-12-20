@@ -91,7 +91,11 @@ impl Ibuf {
     ) -> Result<(), DbErr> {
         if self.force_recovery() >= RECOVERY_NO_IBUF_MERGE
             || trx_sys_hdr_page(page.space_id, page.page_no)
-            || ibuf_page_never_buffered(page.space_id, page.page_no)
+            || ibuf_page_never_buffered(
+                page.space_id,
+                self.space_zip_size(page.space_id),
+                page.page_no,
+            )
         {
             return Ok(());
         }
@@ -544,7 +548,11 @@ impl ReadHook for IbufReadHook {
         let Some(ibuf) = self.0.upgrade() else { return false };
         ibuf.merges_allowed()
             && !trx_sys_hdr_page(id.space_id, id.page_no)
-            && !ibuf_page_never_buffered(id.space_id, id.page_no)
+            && !ibuf_page_never_buffered(
+                id.space_id,
+                ibuf.space_zip_size(id.space_id),
+                id.page_no,
+            )
     }
 
     fn on_read(

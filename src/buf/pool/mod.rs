@@ -17,6 +17,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;
+pub mod buddy;
 pub mod core;
 pub mod dblwr;
 pub mod dispatch;
