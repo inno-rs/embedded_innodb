@@ -60,7 +60,9 @@ use crate::{
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
     log::{
-        log0apply::recv_apply_log_rec_body_zip,
+        log0apply::{
+            recv_apply_log_rec_body_page, recv_apply_log_rec_body_zip,
+        },
         log0log::{Log, Preflush},
         log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
     },
@@ -423,6 +425,9 @@ pub struct PageState {
     pub raw: bool,
     /// The page before the first write of this mtr (redo self-check).
     pub before: Option<Box<[u8]>>,
+    /// The compressed image before the first write of this mtr, for a
+    /// page of a compressed tablespace (redo self-check).
+    pub before_zip: Option<PageZipDes>,
     /// The compressed page size of the page's space (0: uncompressed);
     /// the self-check applies file-page records the way 1.0.6 applies
     /// them to a page with a `page_zip`.
@@ -437,14 +442,88 @@ impl PageState {
             self.before = Some(frame.into());
         }
     }
+
+    /// [`PageState::snapshot`] of the frame and, for a page of a
+    /// compressed tablespace, its compressed image.
+    pub fn snapshot_zip(&mut self, frame: &[u8], zip: Option<&PageZipDes>) {
+        if self.before.is_none() && redo_verify() {
+            self.before = Some(frame.into());
+            self.before_zip = zip.cloned();
+        }
+    }
+}
+
+/// Where the redo of a compressed index page does not reproduce it, if
+/// anywhere: compares `FIL_PAGE_PREV`, `FIL_PAGE_NEXT`, `FIL_PAGE_TYPE`
+/// and the index page (`PAGE_HEADER` up to the trailer) of the frame, and
+/// the compressed page but for its checksum, page number and LSN (which
+/// the flush maintains), and the descriptor's `m_end` and `n_blobs`.
+/// The other FIL fields of the frame are copied from the compressed
+/// page by `page_zip_decompress` and are not kept by the page layer.
+fn zip_index_page_diff(
+    img: &[u8],
+    zimg: &PageZipDes,
+    frame: &[u8],
+    zip: &PageZipDes,
+) -> Option<String> {
+    use crate::fil::fil0types::{FIL_PAGE_LSN, FIL_PAGE_PREV, FIL_PAGE_TYPE};
+    use crate::{
+        fil::fil0types::FIL_PAGE_DATA_END, page::page0page::PAGE_HEADER,
+    };
+    let frame_ranges = [
+        FIL_PAGE_PREV..FIL_PAGE_LSN,
+        FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2,
+        PAGE_HEADER..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END,
+    ];
+    for r in frame_ranges {
+        if let Some(i) = img[r.clone()]
+            .iter()
+            .zip(&frame[r.clone()])
+            .position(|(a, b)| a != b)
+        {
+            let i = r.start + i;
+            return Some(format!(
+                "frame byte {i} (frame {:#04x}, redo {:#04x})",
+                frame[i], img[i]
+            ));
+        }
+    }
+    let n = zip.data.len();
+    if zimg.data.len() != n {
+        return Some("compressed page size".into());
+    }
+    for r in [FIL_PAGE_PREV..FIL_PAGE_LSN, FIL_PAGE_TYPE..n] {
+        if let Some(i) = zimg.data[r.clone()]
+            .iter()
+            .zip(&zip.data[r.clone()])
+            .position(|(a, b)| a != b)
+        {
+            let i = r.start + i;
+            return Some(format!(
+                "compressed byte {i} (page {:#04x}, redo {:#04x})",
+                zip.data[i], zimg.data[i]
+            ));
+        }
+    }
+    if (zimg.m_end, zimg.n_blobs) != (zip.m_end, zip.n_blobs) {
+        return Some(format!(
+            "compressed page m_end/n_blobs ({}, {}) != redo ({}, {})",
+            zip.m_end, zip.n_blobs, zimg.m_end, zimg.n_blobs
+        ));
+    }
+    None
 }
 
 /// The redo self-check (module docs): parse `group` and apply the records
-/// of each page to its before-image; the result must equal the frame.
-/// Panics with the first difference.
+/// of each page to its before-image; the result must equal the frame
+/// (and, for a compressed index page, the compressed image: see
+/// `zip_index_page_diff`). `pages` gives each page's state, frame and
+/// compressed image. Panics with the first difference.
 pub fn verify_redo_group<'a>(
     group: &[u8],
-    pages: impl IntoIterator<Item = (PageId, &'a PageState, &'a [u8])>,
+    pages: impl IntoIterator<
+        Item = (PageId, &'a PageState, &'a [u8], Option<&'a PageZipDes>),
+    >,
 ) {
     let mut recs: Vec<MlogRecord> = Vec::new();
     let mut pos = 0;
@@ -455,13 +534,30 @@ pub fn verify_redo_group<'a>(
         pos += len;
         recs.push(r);
     }
-    for (id, st, frame) in pages {
+    for (id, st, frame, zip) in pages {
         if !st.modified || st.raw {
             continue;
         }
         let Some(before) = &st.before else { continue };
         let mut img = before.to_vec();
-        for r in recs.iter().filter(|r| {
+        // `MLOG_(COMP_)PAGE_CREATE` is invalid on a compressed page (1.0.6
+        // creates those with `page_create_zip`), but `btr_create`
+        // (fsp0sys) still creates the root of a compressed index as an
+        // uncompressed page until the B-tree supports compressed pages:
+        // such a page is checked as a frame only.
+        let creates_plain_page = recs.iter().any(|r| {
+            r.space == id.space_id
+                && r.page_no == id.page_no
+                && matches!(
+                    r.ty,
+                    MlogType::MLogPageCreate | MlogType::MLogCompPageCreate
+                )
+        });
+        let mut zimg = st
+            .before_zip
+            .clone()
+            .filter(|_| zip.is_some() && !creates_plain_page);
+        let page_recs = recs.iter().filter(|r| {
             r.space == id.space_id
                 && r.page_no == id.page_no
                 && !matches!(
@@ -473,24 +569,42 @@ pub fn verify_redo_group<'a>(
                         | MlogType::MLogFileRename
                         | MlogType::MLogFileDelete
                 )
-        }) {
-            if let Err(e) =
-                recv_apply_log_rec_body_zip(r, &mut img, st.zip_size)
-            {
+        });
+        for r in page_recs {
+            let res = match zimg.as_mut() {
+                Some(z) => recv_apply_log_rec_body_page(r, &mut img, Some(z)),
+                None => recv_apply_log_rec_body_zip(r, &mut img, st.zip_size),
+            };
+            if let Err(e) = res {
                 panic!("redo self-check: applying {:?} to {id}: {e:?}", r.ty);
             }
         }
         REDO_VERIFIED_PAGES.fetch_add(1, Ordering::Relaxed);
-        if let Some(i) = img.iter().zip(frame).position(|(a, b)| a != b) {
-            let types: Vec<_> = recs
-                .iter()
+        let types = || -> Vec<MlogType> {
+            recs.iter()
                 .filter(|r| r.space == id.space_id && r.page_no == id.page_no)
                 .map(|r| r.ty)
-                .collect();
+                .collect()
+        };
+        let is_index = crate::buf::buf0zip::fil_page_get_type(frame)
+            == crate::fil::fil0types::FilPageType::Index as u16;
+        if let (Some(zimg), Some(zip), true) = (&zimg, zip, is_index) {
+            if let Some(d) = zip_index_page_diff(&img, zimg, frame, zip) {
+                panic!(
+                    "redo self-check: compressed page {id} differs from its \
+                     redo: {d}; records {:?}",
+                    types()
+                );
+            }
+            continue;
+        }
+        if let Some(i) = img.iter().zip(frame).position(|(a, b)| a != b) {
             panic!(
                 "redo self-check: page {id} differs from its redo at byte \
-                 {i} (frame {:#04x}, redo {:#04x}); records {types:?}",
-                frame[i], img[i]
+                 {i} (frame {:#04x}, redo {:#04x}); records {:?}",
+                frame[i],
+                img[i],
+                types()
             );
         }
     }
@@ -610,7 +724,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             PageGuard::Write(mut g) => {
                 let mut st =
                     PageState { zip_size: g.zip_size(), ..Default::default() };
-                st.snapshot(g.bytes_mut_internal());
+                let (f, z) = g.page_and_zip_internal();
+                st.snapshot_zip(f, z.as_deref());
                 MemoEntry::X { g, st }
             }
         };
@@ -694,9 +809,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 debug_assert!(false, "create of {id}, S-latched by this mtr");
                 return Err(DbErr::Error);
             };
-            let (f, zip) = g.page_and_zip_internal();
+            let (f, mut zip) = g.page_and_zip_internal();
             crate::buf::pool::init_created_frame(f);
-            if let Some(z) = zip {
+            if let Some(z) = zip.as_deref_mut() {
                 z.data.fill(0);
                 z.reset_log();
             }
@@ -710,13 +825,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             st.modified = true;
             st.before = None;
-            st.snapshot(f);
+            st.before_zip = None;
+            st.snapshot_zip(f, zip.as_deref());
             return Ok(s);
         }
         let mut g = self.pool.create(id).await?;
         let mut st =
             PageState { zip_size: g.zip_size(), ..Default::default() };
-        st.snapshot(g.bytes_mut_internal());
+        let (f, z) = g.page_and_zip_internal();
+        st.snapshot_zip(f, z.as_deref());
         self.memo.push(MemoEntry::X { g, st });
         Ok(Slot(self.memo.len() - 1))
     }
@@ -850,7 +967,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 // note_modification even if nothing is written; the memo's
                 // state tracks writes instead.
                 let (bytes, zip) = g.page_and_zip_internal();
-                st.snapshot(bytes);
+                st.snapshot_zip(bytes, zip.as_deref());
                 (bytes, zip, st, id)
             }
             MemoEntry::S(_) => panic!("page_mut on an S-latched slot"),
@@ -948,7 +1065,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 &group,
                 self.memo.iter().filter_map(|e| match e {
                     MemoEntry::X { g, st } => {
-                        Some((g.page_id(), st, g.as_ref()))
+                        Some((g.page_id(), st, g.as_ref(), g.zip()))
                     }
                     _ => None,
                 }),

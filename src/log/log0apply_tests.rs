@@ -210,7 +210,8 @@ mod tests {
                 let rec = find(&p, index, k);
                 let offsets =
                     rec_get_offsets(&p, rec, index, usize::MAX).unwrap();
-                page_cur_delete_rec(&mut p, rec, index, &offsets).unwrap();
+                page_cur_delete_rec(&mut p, None, rec, index, &offsets)
+                    .unwrap();
                 let r = MlogRecord::new(
                     rec_type(
                         index,
@@ -310,7 +311,8 @@ mod tests {
         for &at in &[0, 1, recs.len() / 3, recs.len() / 2, recs.len() - 1] {
             let rec = recs[at];
             let mut end = p.clone();
-            page_delete_rec_list_end(&mut end, rec, &index, None).unwrap();
+            page_delete_rec_list_end(&mut end, None, rec, &index, None)
+                .unwrap();
             validate(&end, &index);
             let r = MlogRecord::new(
                 rec_type(
@@ -328,7 +330,7 @@ mod tests {
             check_redo(r, &p, &end);
 
             let mut start = p.clone();
-            page_delete_rec_list_start(&mut start, rec, &index).unwrap();
+            page_delete_rec_list_start(&mut start, None, rec, &index).unwrap();
             validate(&start, &index);
             let r = MlogRecord::new(
                 rec_type(

@@ -1305,8 +1305,11 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
   `Box<[u8]>` owned by the codec (`src/page/page0zip.rs`). The memory charged against the pool is right; the
   bytes are not inside the frame arena.
 - **Mtr**: `Mtr::zip(slot)`, `MtrPage::zip()`, `split_zip()`, `logged_zip()` and `redo_zip()`
-  give phase C the image beside the frame. The redo self-check replays
-  `MLOG_INIT_FILE_PAGE`/`MLOG_IBUF_BITMAP_INIT` with the compressed-page behaviour.
+  give phase C the image beside the frame. `PageState` snapshots the compressed image with the
+  frame (`snapshot_zip`), and the redo self-check (`verify_redo_group`) replays every record with
+  `recv_apply_log_rec_body_page` on both images: the frame must match, and for a compressed
+  `INDEX` page the compressed page too (all bytes but the FIL fields the flush maintains, plus
+  `m_end` and `n_blobs`).
 
 **Deviations from 1.0.6.**
 
@@ -1318,8 +1321,16 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
 - **No `buf_buddy_relocate`.** Blocks are never moved to merge buddies; a chunk is returned when
   all its blocks are free.
 - **Image bytes outside the arena** (above).
-- **Recovery** applies redo to compressed pages only for the file-space records
-  (`MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`). The `MLOG_ZIP_*` records come with phase C.
+- **Recovery** of a page of a compressed space (`recv_recover_zip_page`,
+  `src/log/log0recovery.rs`): the `zip_size`-byte image is checked
+  (`buf_page_is_corrupted_zip`; an all-zero page was never written and is initialized by the log),
+  decompressed (`buf_zip_decompress`), every record is applied to the frame and the compressed
+  page (`recv_recover_page_zip`, `recv_apply_log_rec_body_page`: record inserts and deletes go
+  through `page_cur_insert_rec_zip`/`page_cur_delete_rec` with the `page_zip`, the `MLOG_ZIP_*`
+  records through `page_zip_apply_log_rec_body`, byte writes are mirrored to the image, and the
+  LSN is stamped in both), and the image to write (`zip_image_for_write`,
+  `buf_flush_init_for_writing_zip`) replaces the page. `harness/tests/c_oracle_zip_redo.rs`
+  replays the C library's log onto its compressed pages and gets its pages back byte for byte.
   `PoolPageStore` reads a compressed page from the file (its image) and refreshes a resident copy
   on write.
 
