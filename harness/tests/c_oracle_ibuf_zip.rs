@@ -293,6 +293,7 @@ const MAX_TRX_ID: usize = 38 + 18;
 ///   value depends on which ibuf pages were merged or split before;
 /// - `PAGE_LAST_INSERT` is reset to 0 only if another page's entries
 ///   follow in the ibuf tree when the page is merged.
+///
 /// A compressed page has no trailer: its last bytes are the dense
 /// directory, compared like the rest.
 fn masked(p: &[u8]) -> Vec<u8> {
