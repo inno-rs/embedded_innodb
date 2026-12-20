@@ -181,7 +181,8 @@ where
                 Err(DictErr::TablespaceDeleted)
             };
         }
-        // INTEGRATION(lock): lock_remove_all_on_table(table, TRUE).
+        // Remove any locks there are on the table or its records.
+        self.fil.remove_all_locks_on_table(table.id, true);
         trx.set_dict_operation(TrxDictOp::Table);
         trx.set_table_id(table.id);
         self.drop_table_rows(g, trx, name).await?;
@@ -438,7 +439,8 @@ where
         if table.shared.n_foreign_key_checks_running() > 0 {
             return Err(DictErr::Error);
         }
-        // INTEGRATION(lock): lock_remove_all_on_table(table, FALSE).
+        // Remove all locks except the table-level S and X locks.
+        self.fil.remove_all_locks_on_table(table.id, false);
         trx.set_table_id(table.id);
         let mut recreate_space: SpaceId = 0;
         if table.space != 0 && table.dir_path_of_temp_table.is_none() {
