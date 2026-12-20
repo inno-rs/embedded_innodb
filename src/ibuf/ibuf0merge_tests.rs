@@ -440,11 +440,24 @@ fn run_case(
         let n = 1500;
         let mut seen = BTreeSet::new();
         // Secondary entries are unique (they end with the primary key):
-        // no entry twice, and none equal to a row of the cold index.
+        // no entry twice, and none equal to a row of the cold index. Equal
+        // as the index compares them: the VARCHAR collation pads with
+        // spaces, so values differing only in trailing spaces are equal.
+        let collated = |k: u32, len: usize| {
+            let mut v = val(k, len);
+            while v.last() == Some(&b' ') {
+                v.pop();
+            }
+            (k, v)
+        };
         let ops: Vec<_> = ops
             .into_iter()
-            .filter(|&(k, len, _)| !(k % 2 == 0 && k < 2 * n && len == 120))
-            .filter(|&(k, len, _)| seen.insert((k, len)))
+            .filter(|&(k, len, _)| {
+                !(k % 2 == 0
+                    && k < 2 * n
+                    && collated(k, len) == collated(k, 120))
+            })
+            .filter(|&(k, len, _)| seen.insert(collated(k, len)))
             .collect();
         let inserts: Vec<(u32, usize)> =
             ops.iter().map(|&(k, len, _)| (k, len)).collect();

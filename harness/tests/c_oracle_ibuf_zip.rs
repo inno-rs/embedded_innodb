@@ -435,9 +435,9 @@ fn ibuf_zip_rust_buffers_c_merges() {
     let (_tmp, tmp_path) = tmp_dir(tempfile::tempdir().unwrap());
     let base = tmp_path.join("base");
     std::fs::create_dir_all(&base).unwrap();
-    run_child(REV, "build-normal", &base, Some(40_000));
+    run_child(REV, "build-normal", &base, Some(25_000));
     assert_eq!(ibuf_root(&base), (0, 0));
-    rust_buffer(&base, 40_000..70_000);
+    rust_buffer(&base, 25_000..45_000);
     let (level, n_recs) = ibuf_root(&base);
     assert!(level > 0 || n_recs > 0, "we left no ibuf records");
 

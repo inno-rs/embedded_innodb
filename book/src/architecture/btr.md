@@ -112,8 +112,13 @@ byte); the field reference on the compressed record page is updated with
 `page_zip_write_blob_ptr`. The inserts and updates of compressed records choose
 the columns to store externally with `dtuple_convert_big_rec_zip`.
 
-Not yet ported: buffered inserts to compressed pages (the insert buffer is
-bypassed for compressed spaces).
+Inserts into secondary index leaves of compressed tables are buffered as in
+1.0.6: `ibuf_insert_low` checks the free bits in `zip_size / 32` byte units,
+and the merge inserts into the compressed page (`page_cur_tuple_insert` with
+the `page_zip`, then `btr_page_reorganize` and a second try) and sets the free
+bits with `ibuf_index_page_calc_free_zip`. `c_oracle_ibuf_zip` checks the
+merged pages against C's byte for byte, both for C's buffered entries merged
+by us and for ours merged by C.
 
 ## Target design
 
