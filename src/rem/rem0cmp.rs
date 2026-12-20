@@ -44,6 +44,26 @@ pub const DATA_CLIENT_BINARY_CHARSET_COLL: u32 = 63;
 pub type ClientCmp =
     fn(mtype: u16, prtype: u32, a: &[u8], b: &[u8]) -> Ordering;
 
+/// The installed `ib_client_compare` (a process-wide function pointer, as
+/// in 1.0.6): [`default_client_cmp`] until [`set_client_cmp`] replaces it.
+static CLIENT_CMP: std::sync::RwLock<ClientCmp> =
+    std::sync::RwLock::new(default_client_cmp);
+
+/// `ib_set_client_compare` at the record layer: every later comparison of
+/// a client type, a non-latin1 character BLOB or a `DATA_VARCLIENT` /
+/// `DATA_CLIENT` column (`cmp_whole_field`) goes through `f`.
+pub fn set_client_cmp(f: ClientCmp) {
+    *CLIENT_CMP.write().unwrap_or_else(|p| p.into_inner()) = f;
+}
+
+/// Calls the installed client comparison ([`set_client_cmp`]); the
+/// [`ClientCmp`] of every index ([`IndexDef`]) unless a caller sets
+/// another.
+pub fn client_cmp(mtype: u16, prtype: u32, a: &[u8], b: &[u8]) -> Ordering {
+    let f = *CLIENT_CMP.read().unwrap_or_else(|p| p.into_inner());
+    f(mtype, prtype, a, b)
+}
+
 /// `ib_default_compare`: `memcmp` on the common prefix, then the length.
 pub fn default_client_cmp(
     _mtype: u16,
