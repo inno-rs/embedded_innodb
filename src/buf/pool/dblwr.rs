@@ -26,7 +26,10 @@ use tokio::sync::{Mutex, MutexGuard};
 use tracing::{error, info};
 
 use crate::{
-    buf::{buf0checksum::buf_page_is_corrupted, pool::store::FilStore},
+    buf::{
+        buf0checksum::buf_page_is_corrupted,
+        buf0zip::buf_page_is_corrupted_zip, pool::store::FilStore,
+    },
     fil::{
         fil0fil::Fil,
         fil0types::{FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_OFFSET},
@@ -133,7 +136,10 @@ impl DblwrArea {
         let mut restored = 0;
         for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
             let source_page_no = self.page_no(i);
-            let mut page = store.read_page(SYS_SPACE, source_page_no).await?;
+            // The area's pages are copies of other pages: read them from
+            // the file, not through a page cache.
+            let mut page =
+                store.read_page_raw(SYS_SPACE, source_page_no).await?;
             let page_no = mach_read_from_4(&page[FIL_PAGE_OFFSET..]);
             let space_id = if reset_space_ids {
                 mach_write_to_4(
@@ -162,11 +168,20 @@ impl DblwrArea {
                 continue;
             }
             let home = store.read_page(space_id, page_no).await?;
-            if buf_page_is_corrupted(&home, use_checksums) {
+            // A compressed page is the first zip_size bytes of its slot.
+            let zip_size = store.zip_size(space_id);
+            let corrupted = |p: &[u8; UNIV_PAGE_SIZE]| {
+                if zip_size == 0 {
+                    buf_page_is_corrupted(p, use_checksums)
+                } else {
+                    buf_page_is_corrupted_zip(&p[..zip_size], use_checksums)
+                }
+            };
+            if corrupted(&home) {
                 info!(
                     "restoring space {space_id} page {page_no} from the doublewrite buffer"
                 );
-                if buf_page_is_corrupted(&page, use_checksums) {
+                if corrupted(&page) {
                     error!(
                         "space {space_id} page {page_no} is corrupt in the data file \
                          and in the doublewrite buffer"

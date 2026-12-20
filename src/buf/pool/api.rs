@@ -82,6 +82,9 @@ pub struct BufPoolStats {
     pub pages_total: usize,
     /// Free frames.
     pub pages_free: usize,
+    /// Frames holding compressed page images (buddy chunks; 1.0.6 takes
+    /// them from the free frames too).
+    pub zip_chunks: usize,
     /// Resident pages (on the LRU).
     pub pages_data: usize,
     /// Dirty pages (on the flush list).
@@ -294,6 +297,12 @@ pub trait BufferPool: Send + Sync + 'static {
         &self,
         space: SpaceId,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
+    /// `fil_space_get_zip_size`: the compressed page size of `space` in
+    /// bytes (0: not compressed), `None` if the pool's files do not have
+    /// the space. Pages of a compressed space carry a compressed image
+    /// (`PageGuard::zip`).
+    fn space_zip_size(&self, space: SpaceId) -> Option<usize>;
 
     // ---- lifecycle / stats ----
 

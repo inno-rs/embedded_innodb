@@ -128,7 +128,8 @@ Separately, a page LSN greater than the current log LSN produces a warning only 
 
 Cites: `fsp/fsp0fsp.c:389-446,627-642`.
 
-**Descriptor and ibuf-bitmap pages** repeat every `UNIV_PAGE_SIZE` (16384) pages:
+**Descriptor and ibuf-bitmap pages** repeat every `UNIV_PAGE_SIZE` (16384) pages, or every
+`zip_size` pages in a compressed space (see "Compressed spaces" below):
 - page `k*16384` is the XDES page (page 0 is FSP_HDR);
 - page `k*16384 + 1` is the ibuf bitmap (`IBUF_BITMAP` type, `include/fsp0types.h:82-83`; `ibuf/ibuf0ibuf.c:728-738`).
 
@@ -171,6 +172,25 @@ The ibuf bitmap body starts at `PAGE_DATA` and uses 4 bits per page: FREE(2 bits
 - 7 = dict header
 
 The doublewrite buffer occupies pages 64-191 (section 7).
+
+**Compressed spaces** (`zip_size = 512 << ZSSIZE`, 1 KiB to 16 KiB). The layout is the same on
+pages of `zip_size` bytes, and only the first `zip_size` bytes of these pages are used. Cites:
+`fsp/fsp0fsp.c`, `ibuf/ibuf0ibuf.c`, `include/fsp0fsp.h`.
+
+- Descriptor page of `page_no` = `page_no & ~(zip_size - 1)`. There are `zip_size / 64`
+  descriptors per page (`xdes_calc_descriptor_page/index`).
+- `FSP_SEG_INODES_PER_PAGE(zip_size) = (zip_size - 50 - 10) / 192`: 5, 10, 21, 42 and 85 inodes
+  for 1, 2, 4, 8 and 16 KiB.
+- The ibuf bitmap describes `zip_size` pages. `ibuf_bitmap_page_init` zeroes `zip_size * 4 / 8`
+  bytes. The bit position of a page is `(page_no % zip_size) * 4`.
+- `fsp_try_extend_data_file` (single-table space) grows by an "extent" of `64 * 16384 / zip_size`
+  pages: up to that size first, then by one, then by 4 once past 32. `FSP_SIZE` is rounded down
+  to a megabyte, `1 MiB / zip_size` pages.
+- `fsp_fill_free_list` initializes a descriptor page when `i % zip_size == 0`.
+- `fsp_reserve_free_extents`: `n_free_up` loses `n_free_up / (zip_size / 64)` extents for the
+  descriptor pages. Free space is reported as `(n_free - reserve) * 64 * (zip_size / 1024)` KiB.
+- `fsp_init_file_page` zeroes the frame and the compressed image, then writes the page number and
+  space id into both.
 
 ---
 
@@ -626,6 +646,15 @@ Record types (`include/trx0rec.h:313-330`): `INSERT_REC=11`, `UPD_EXIST_REC=12`,
 Space flags:
 - 0 for REDUNDANT/COMPACT;
 - for newer formats, `table->flags`, where bit 0 = COMPACT, bits 1-4 = `ZSSIZE`, bit 5 = `FORMAT` (`include/dict0mem.h:67-105`).
+
+**Compressed .ibd** (`ZSSIZE` != 0, `zip_size = 512 << ZSSIZE`):
+- the file is still created with `4 * UNIV_PAGE_SIZE` bytes;
+- page 0 is written as a `zip_size`-byte image whose checksum is `page_zip_calc_checksum` (`buf_flush_init_for_writing` with a `page_zip`);
+- `FSP_SIZE` is 4 (pages of `zip_size` bytes);
+- every page `n` is the `zip_size` bytes at `n * zip_size`, and a reopened file's size is its byte length divided by `zip_size` (`fil_node_open_file`);
+- the system tablespace (space 0) is never compressed.
+
+The Rust code matches this. `harness/tests/c_oracle_zip_space.rs` loads .ibd files that the C library writes for 1, 2, 4, 8 and 16 KiB pages, and checks every page's checksum, the descriptor and bitmap pages, the inodes and `fsp_validate`. Pages 0, 1 and 2 of a new compressed table built by the Rust fsp, stamped with the C page's LSN, are byte-identical to C's.
 
 No ibuf tree, trx sys, rseg or dict pages exist in .ibd files. Space ids come from `fil_system->max_assigned_id + 1`.
 

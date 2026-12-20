@@ -619,6 +619,59 @@ pub fn fsp_init_file_page_low(p: &mut [u8], space: u32, page_no: u32) {
     p[UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM..].fill(0);
 }
 
+/// `ibuf_bitmap_page_init` on a page of a compressed space of
+/// `zip_size`: page type `IBUF_BITMAP` and `zip_size * 4` zeroed bits.
+///
+/// ref: ibuf/ibuf0ibuf.c `ibuf_bitmap_page_init` (`zip_size != 0`).
+pub fn ibuf_bitmap_page_init_zip(p: &mut [u8], zip_size: usize) {
+    if zip_size == 0 {
+        return ibuf_bitmap_page_init(p);
+    }
+    wr2(p, FIL_PAGE_TYPE, FilPageType::IbufBitmap as usize);
+    let n = (zip_size * IBUF_BITS_PER_PAGE).div_ceil(8);
+    p[IBUF_BITMAP..IBUF_BITMAP + n].fill(0);
+}
+
+/// `fsp_init_file_page_low` for a page of a compressed space: the whole
+/// frame is zeroed, then the page number and space id are set. (1.0.6 also
+/// zeroes the compressed image and copies the two fields into it; a
+/// file-space page is written from the frame, so the frame is what
+/// matters.)
+///
+/// ref: fsp/fsp0fsp.c `fsp_init_file_page_low` (`page_zip` branch).
+pub fn fsp_init_file_page_low_zip(p: &mut [u8], space: u32, page_no: u32) {
+    p.fill(0);
+    mach_write_to_4(&mut p[FIL_PAGE_OFFSET..], page_no);
+    mach_write_to_4(&mut p[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..], space);
+}
+
+/// [`recv_apply_log_rec_body`] for a page of a space whose compressed
+/// page size is `zip_size` (0: uncompressed): `MLOG_INIT_FILE_PAGE` and
+/// `MLOG_IBUF_BITMAP_INIT` take their compressed-space form; other records
+/// change the frame as on an uncompressed page. (Applying the
+/// `MLOG_ZIP_*` records and keeping a compressed index page's image in
+/// step is phase C of the compressed-table port.)
+pub fn recv_apply_log_rec_body_zip(
+    rec: &MlogRecord,
+    p: &mut [u8],
+    zip_size: usize,
+) -> AResult<()> {
+    if zip_size != 0 {
+        match rec.ty {
+            MlogType::MLogInitFilePage => {
+                fsp_init_file_page_low_zip(p, rec.space, rec.page_no);
+                return Ok(());
+            }
+            MlogType::MLogIbufBitmapInit => {
+                ibuf_bitmap_page_init_zip(p, zip_size);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    recv_apply_log_rec_body(rec, p)
+}
+
 // ---------------------------------------------------------------------------
 // The dispatcher.
 

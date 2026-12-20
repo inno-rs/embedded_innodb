@@ -18,8 +18,12 @@ use super::{
     api::{BufferPool, GetMode, LatchMode},
     guard::PageGuard,
 };
+use tracing::error;
+
 use crate::{
+    buf::buf0zip::buf_zip_decompress,
     fil::{fil0fil::Fil, fil0types::FilType},
+    fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     log::log0store::{PageBuf, PageStore, page_buf_zeroed},
 };
@@ -45,6 +49,10 @@ impl FilStore {
     fn size(&self, space: u32) -> Option<u32> {
         Some(self.fil.space_get_by_id(space)?.size_in_pages() as u32)
     }
+
+    fn zip(&self, space: u32) -> usize {
+        self.fil.space_zip_size(space).unwrap_or(0)
+    }
 }
 
 async fn fil_read(
@@ -57,8 +65,11 @@ async fn fil_read(
     if page_no >= size {
         return Ok(page_buf_zeroed());
     }
-    let v = fil.read(space, page_no, 0, UNIV_PAGE_SIZE).await?;
-    Ok(v.into_boxed_slice().try_into().expect("page size"))
+    let n = fsp_page_size(fil.space_zip_size(space).unwrap_or(0));
+    let v = fil.read(space, page_no, 0, n).await?;
+    let mut out = page_buf_zeroed();
+    out[..n].copy_from_slice(&v);
+    Ok(out)
 }
 
 async fn fil_write(
@@ -80,7 +91,8 @@ async fn fil_write(
     {
         return Err(DbErr::OutOfFileSpace);
     }
-    fil.write(space, page_no, 0, page).await
+    let n = fsp_page_size(fil.space_zip_size(space).unwrap_or(0));
+    fil.write(space, page_no, 0, &page[..n]).await
 }
 
 impl PageStore for FilStore {
@@ -90,6 +102,10 @@ impl PageStore for FilStore {
 
     fn space_size(&self, space: u32) -> Option<u32> {
         self.size(space)
+    }
+
+    fn zip_size(&self, space: u32) -> usize {
+        self.zip(space)
     }
 
     fn read_page(
@@ -143,16 +159,27 @@ impl<P: BufferPool> PageStore for PoolPageStore<'_, P> {
         self.files.space_size(space)
     }
 
+    fn zip_size(&self, space: u32) -> usize {
+        self.files.zip(space)
+    }
+
     fn read_page(
         &self,
         space: u32,
         page_no: u32,
     ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
         let size = self.files.size(space);
+        let zip_size = self.files.zip(space);
         async move {
             let size = size.ok_or(DbErr::TablespaceDeleted)?;
             if page_no >= size {
                 return Ok(page_buf_zeroed());
+            }
+            if zip_size != 0 {
+                // A compressed page: the store's form is the file image,
+                // which the pool keeps beside the frame; read the file.
+                return fil_read(&self.files.fil, Some(size), space, page_no)
+                    .await;
             }
             let id = PageId { space_id: space, page_no };
             let g = match self
@@ -182,6 +209,14 @@ impl<P: BufferPool> PageStore for PoolPageStore<'_, P> {
         }
     }
 
+    fn read_page_raw(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
+        self.files.read_page(space, page_no)
+    }
+
     fn write_page(
         &self,
         space: u32,
@@ -207,7 +242,19 @@ impl<P: BufferPool> PageStore for PoolPageStore<'_, P> {
                     0,
                     "PoolPageStore write over a dirty frame of {id}"
                 );
-                g.bytes_mut_internal().copy_from_slice(page);
+                let (frame, zip) = g.page_and_zip_internal();
+                match zip {
+                    // Refresh the image and the frame from it.
+                    Some(z) => {
+                        let n = z.data.len();
+                        z.data.copy_from_slice(&page[..n]);
+                        if !buf_zip_decompress(z, frame, false) {
+                            error!("PoolPageStore: cannot refresh {id}");
+                            return Err(DbErr::Corruption);
+                        }
+                    }
+                    None => frame.copy_from_slice(page),
+                }
             }
             Ok(())
         }

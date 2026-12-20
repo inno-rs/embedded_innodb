@@ -42,7 +42,10 @@ use super::{
     meta::{DescId, FrameMeta},
     word::PageWord,
 };
-use crate::innodb::innodb0types::{PageId, UNIV_PAGE_SIZE};
+use crate::{
+    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    page::page0zip::PageZipDes,
+};
 
 /// Something that owns a [`PoolCore`] and can be kept alive by an `Arc`
 /// (the pool's shared internals). Used by `'static` guards.
@@ -135,6 +138,32 @@ impl<'p> RawGuard<'p> {
         }
     }
 
+    fn zip(&self) -> Option<&PageZipDes> {
+        // SAFETY: U2: the latch (S or X) is held for the guard's lifetime
+        // and the result borrows the guard.
+        unsafe { self.core().zip(self.desc) }
+    }
+
+    /// # Safety
+    /// Only for X guards (U3); the `&mut self` borrow makes it unique.
+    unsafe fn bytes_and_zip_mut(
+        &mut self,
+    ) -> (&mut [u8], Option<&mut PageZipDes>) {
+        debug_assert!(self.mode.is_x());
+        let desc = self.desc;
+        let frame = self.frame;
+        let core: &PoolCore = self.pool.core();
+        // SAFETY: X is held (caller), so no other guard of this page
+        // exists; frame and zip cell are disjoint, and `&mut self`
+        // excludes other borrows of this guard.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(frame.as_ptr(), UNIV_PAGE_SIZE),
+                core.zip_slot_mut(desc).as_mut().map(|s| &mut s.zip),
+            )
+        }
+    }
+
     /// # Safety
     /// Only for X guards (U3); the `&mut self` borrow makes it unique.
     unsafe fn bytes_mut(&mut self) -> &mut [u8] {
@@ -196,6 +225,17 @@ impl<'p> PageReadGuard<'p> {
     pub fn meta(&self) -> &FrameMeta {
         self.raw.core().meta(self.raw.desc)
     }
+
+    /// The compressed image (`buf_block_get_page_zip`), for a page of a
+    /// compressed tablespace; `None` otherwise.
+    pub fn zip(&self) -> Option<&PageZipDes> {
+        self.raw.zip()
+    }
+
+    /// The compressed page size of the page's space (0 if uncompressed).
+    pub fn zip_size(&self) -> usize {
+        self.zip().map_or(0, |z| z.data.len())
+    }
 }
 
 impl<'p> PageWriteGuard<'p> {
@@ -217,6 +257,37 @@ impl<'p> PageWriteGuard<'p> {
     /// The page's metadata.
     pub fn meta(&self) -> &FrameMeta {
         self.raw.core().meta(self.raw.desc)
+    }
+
+    /// The compressed image (`buf_block_get_page_zip`), for a page of a
+    /// compressed tablespace; `None` otherwise.
+    pub fn zip(&self) -> Option<&PageZipDes> {
+        self.raw.zip()
+    }
+
+    /// The compressed page size of the page's space (0 if uncompressed).
+    pub fn zip_size(&self) -> usize {
+        self.zip().map_or(0, |z| z.data.len())
+    }
+
+    /// Mutable access to the frame and the compressed image together (the
+    /// page layer keeps both in step). Marks the guard dirty, like
+    /// `as_mut`.
+    pub fn page_and_zip_mut(
+        &mut self,
+    ) -> (&mut [u8], Option<&mut PageZipDes>) {
+        self.dirty = true;
+        // SAFETY: X is held (U3).
+        unsafe { self.raw.bytes_and_zip_mut() }
+    }
+
+    /// [`PageWriteGuard::page_and_zip_mut`] without marking the guard
+    /// dirty (the mtr tracks modifications itself, see `Mtr::page_mut`).
+    pub(crate) fn page_and_zip_internal(
+        &mut self,
+    ) -> (&mut [u8], Option<&mut PageZipDes>) {
+        // SAFETY: X is held (U3).
+        unsafe { self.raw.bytes_and_zip_mut() }
     }
 
     /// True if the frame was written through `as_mut` since the last
@@ -249,6 +320,14 @@ impl<'p> PageGuard<'p> {
         match self {
             PageGuard::Read(g) => g.page_id(),
             PageGuard::Write(g) => g.page_id(),
+        }
+    }
+
+    /// The compressed image, for a page of a compressed tablespace.
+    pub fn zip(&self) -> Option<&PageZipDes> {
+        match self {
+            PageGuard::Read(g) => g.zip(),
+            PageGuard::Write(g) => g.zip(),
         }
     }
 

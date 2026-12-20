@@ -2,8 +2,9 @@
 
 Status: **approved** (design only; the open questions are resolved in section 9). Scope: layer L2 of
 [ROADMAP.md](../compat/ROADMAP.md) (`src/buf`) and its contract with `fil` (L1), `mtr`/`log` (L3)
-and every page-accessing layer above. Compressed pages (`page_zip`, `buf0buddy`) and the adaptive
-hash index are out of scope for now (resolved Q9).
+and every page-accessing layer above. Compressed pages are supported by both pools (a frame plus
+a `PageZipDes` per descriptor, section 10.3). The adaptive hash index is out of scope for now
+(resolved Q9).
 
 This document fixes the `BufferPool` interface and the machinery behind it. It covers two
 implementations:
@@ -1053,7 +1054,7 @@ normative and is reflected in the body text above.
 | Q6 | Default `vm_address_reserve`, and what happens when it is exceeded? | **16 TiB, configurable; exceeding it gives `DB_OUT_OF_FILE_SPACE`.** | Far below the 128 TiB user VA. The error is explicit, with no silent implementation switch at runtime. |
 | Q7 | Is doublewrite with two batches in flight (one per area half) enough? | **Yes, sufficient.** | It matches the fixed 2×64-page area; `doublewrite=false` remains available as in 1.0.6. |
 | Q8 | exmap read-protects freed pages, which breaks optimistic readers. Support exmap only without optimistic reads, or add a fault handler? | **exmap only without optimistic reads**; the two together are rejected at startup. | A SIGSEGV handler is fragile and platform-specific. exmap is opt-in anyway (P9). |
-| Q9 | Are compressed pages and the adaptive hash index out of scope for both pools? | **Out of scope for now**; AHI off (`adaptive_hash_index=false`). | Uncompressed compatibility comes first (ON_DISK.md section 2); neither is needed for the format. |
+| Q9 | Are compressed pages and the adaptive hash index out of scope for both pools? | Compressed pages: **supported** since the compressed-table port (section 10.3). AHI: **out of scope**, off (`adaptive_hash_index=false`). | Uncompressed compatibility came first (ON_DISK.md section 2); the AHI is not needed for the format. |
 | Q10 | Can any `ib_*` handle hold a page latch across API calls? | **Never.** | 1.0.6 commits the mtr per call; this lets borrowed `'p` guards (D3) cover all hot paths. |
 | Q11 | Is the cost of atomic-store writes for optimistically read page kinds (U6) acceptable? | **Accepted; finalized in P8** (`ReadBytes`/`WriteBytes`, bench-gated). | It is the only sound way to mix optimistic readers with writers under the Rust memory model. |
 | Q12 | `'static` guards only via `get_owned` (one `Arc` refcount per access), with borrowed `'p` guards on the hot path? | **Accepted.** | `Page<PageReadGuard>` can still own its guard, and the hot path avoids a shared refcount cache line. |
@@ -1076,7 +1077,8 @@ normative and is reflected in the body text above.
 | P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged (#218) | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
 | P5 step 2: async `FilePages`/`FspIo`/`BtrIo` (Mtr implements all three), `fut`/`fsp` logged | merged | `src/fut/fut0fut.rs`, `src/fsp/{fsp0io,fsp0fsp,fsp0sys}.rs`, `src/btr/btr0io.rs` |
 | P5 stage 3: trx, row, dict on the pool (`PageEnv`) | merged (#220, #223) | `src/mtr/mtr0env.rs`, `src/trx`, `src/row`, `src/dict` |
-| P5 stage 4: end-to-end crash tests, concurrency test | merged | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: end-to-end crash tests, concurrency test | merged (#226) | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: engine crash tests, C-oracle round trips through crashes | merged | `harness/tests/{engine_crash,c_oracle_roundtrip}.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1194,6 +1196,20 @@ Deviations from the text above, all compatible with the on-disk format:
   timeout (statement rolled back), then 6 tasks x 30 transactions updating overlapping rows in
   random order. Every wait is under `tokio::time::timeout`; at the end purge runs, the trees and
   `fsp` validate, and every row has the value of its last committed writer.
+- **Engine crash tests** (`harness/tests/engine_crash.rs`, both pools): a child process runs the
+  engine through `innodb::api` (3 DML tasks on a COMPACT and a REDUNDANT table with `BLOB`s and a
+  secondary index, a 5 MiB pool so that the insert buffer is used; a DDL task creating tables in
+  `.ibd` files and in the system tablespace, adding indexes (DROP TABLE is off: a recovered
+  half-done drop is not yet dropped as `trx_rollback_active` does); periodic full
+  checkpoints) and is killed with `SIGKILL` after a random delay. The test rebuilds from the
+  child's report what must be on disk (each task's commits, and possibly its commit in flight),
+  restarts the engine, and checks the rows (also during the rollback of the recovered
+  transactions), every index with `btr_validate_index`, every tablespace with `fsp_validate`.
+- **C-oracle round trips** (`harness/tests/c_oracle_roundtrip.rs`, both pools): databases pass
+  between the C engine and ours both ways, each side stopping cleanly and uncleanly (with open
+  transactions); see the book's differential testing chapter. The doublewrite restore over
+  `PoolPageStore` reads the area with `PageStore::read_page_raw` (raw file reads, as 1.0.6's
+  `fil_io`), so the area's copies of other pages never enter the pool.
 - **Bugs found by these tests** (each fixed; the crash tests fail without the fix, and bug 2 also has `row0purge_tests::purge_of_a_replaced_blob_is_idempotent_*`):
   1. Commit did not force the log (`flush_log_at_trx_commit = 1`): `Trx::commit` now flushes the
      redo log up to the commit LSN after releasing the locks.
@@ -1253,7 +1269,61 @@ Deviations from the text above, all compatible with the on-disk format:
   `async move { match .. }` block. This cut the enum overhead on a cache-resident hit from about
   +18% to about +5% (table below).
 
-### 10.2 Benchmark results (P7)
+### 10.3 Compressed pages (phase B of the compressed-table port)
+
+A page of a compressed space (`FSP_SPACE_FLAGS` with a nonzero `ZSSIZE`, see
+[ON_DISK.md](../compat/ON_DISK.md) section 9) is resident as an uncompressed 16 KiB frame **and**
+a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share the machinery in
+`PoolCore` (`src/buf/pool/core.rs`), `buf0zip.rs` and the flush path.
+
+- **Per-descriptor state.** `PoolCore::zips[b]` is `Option<ZipSlot>`: the `PageZipDes` and the
+  buddy block that accounts for its bytes. It is set when the descriptor is claimed for a page of a
+  compressed space (miss, `create`, prefetch) and cleared when the page leaves (eviction,
+  `drop_space`, failed read). It is accessed under the page latch, like the frame (rules U1-U3):
+  S for `zip()`, X for `page_and_zip_mut()`.
+- **Read** (`buf_zip_read_complete`): `zip_size` bytes at `page_no * zip_size` go into the image.
+  With checksums on, the image is corrupt if its stored checksum is neither
+  `BUF_NO_CHECKSUM_MAGIC` nor `page_zip_calc_checksum` (no LSN check, `buf_page_is_corrupted`).
+  An `INDEX` page is then decompressed into the frame (`page_zip_decompress`, phase A); the other
+  page types are copied to the frame (`buf_zip_decompress`), whose rest is zeroed.
+- **Create**: the image is zeroed, as is the frame.
+- **Flush** (`buf_flush_init_for_writing`, zip branch): the staging copy is the frame's first
+  `zip_size` bytes for `ALLOCATED`/`INODE`/`IBUF_BITMAP`/`FSP_HDR`/`XDES` pages, else the image
+  (`INDEX`, `ZBLOB`, `ZBLOB2`). The copy gets the newest LSN, a zero flush LSN and the
+  compressed-page checksum (or `BUF_NO_CHECKSUM_MAGIC`), and `zip_size` bytes are written.
+- **Doublewrite**: a compressed page takes a whole 16 KiB slot, holding its image followed by
+  zeros (`buf_flush_post_to_doublewrite_buf`). The restore pass (`DblwrArea::restore_pages`)
+  checks a compressed space's home page and slot with the compressed-page rule and writes back
+  `zip_size` bytes. `PageStore::zip_size` tells it which spaces are compressed.
+- **Buddy allocator** (`src/buf/pool/buddy.rs`, `buf0buddy`): binary buddies of 1 KiB to 16 KiB
+  carved from 16 KiB chunks. **Chunks are free frames** taken out of circulation, as 1.0.6 takes
+  `buf_block_t`s from the free list (`buf_buddy_alloc_from_lru`). `HashPool` takes a free frame
+  (or evicts for one); `VmPool` takes a free descriptor. A chunk whose blocks are all free goes
+  back to the free list at once. `BufPoolStats::zip_chunks` counts the chunks in use, and
+  `pages_free + pages_data + zip_chunks` is at most the pool size. The allocator does accounting
+  only: the image bytes live in the `PageZipDes` heap buffer, because `PageZipDes::data` is a
+  `Box<[u8]>` owned by the codec (phase A). The memory charged against the pool is right; the
+  bytes are not inside the frame arena.
+- **Mtr**: `Mtr::zip(slot)`, `MtrPage::zip()`, `split_zip()`, `logged_zip()` and `redo_zip()`
+  give phase C the image beside the frame. The redo self-check replays
+  `MLOG_INIT_FILE_PAGE`/`MLOG_IBUF_BITMAP_INIT` with the compressed-page behaviour.
+
+**Deviations from 1.0.6.**
+
+- **No compressed-only residency.** 1.0.6 can keep only the compressed image of a page
+  (`BUF_BLOCK_ZIP_PAGE`/`ZIP_DIRTY`) and evict the frame alone. Here the frame and the image are
+  resident together and leave together.
+- **No `unzip_LRU`.** It only chooses between evicting a frame or the whole page, which does not
+  apply without compressed-only residency.
+- **No `buf_buddy_relocate`.** Blocks are never moved to merge buddies; a chunk is returned when
+  all its blocks are free.
+- **Image bytes outside the arena** (above).
+- **Recovery** applies redo to compressed pages only for the file-space records
+  (`MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`). The `MLOG_ZIP_*` records come with phase C.
+  `PoolPageStore` reads a compressed page from the file (its image) and refreshes a resident copy
+  on write.
+
+### 10.4 Benchmark results (P7)
 
 `cargo bench --bench buf_pool`. Machine: Apple M5 Max (18 cores), 64 GiB RAM, macOS (Darwin
 27.3), 16 KiB VM pages, rustc 1.89.0, criterion 0.7, release profile. The figures are the median

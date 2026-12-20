@@ -19,6 +19,15 @@
 //! functions of the same name and run on any [`FspIo`]; they produce the
 //! same bytes as 1.0.6 for the same sequence of calls.
 //!
+//! Compressed tablespaces (`FSP_SPACE_FLAGS` with a compressed page size
+//! `zip_size`, [`FilePages::space_zip_size`]) use the same layout on pages
+//! of `zip_size` bytes: every `zip_size`-th page is a descriptor page
+//! holding `zip_size / 64` descriptors and followed by an ibuf bitmap
+//! page of `zip_size * 4` bits, an inode page holds
+//! `(zip_size - 60) / 192` inodes, and the file is extended by megabytes
+//! of `zip_size` pages. Only the first `zip_size` bytes of such a page's
+//! frame are used (they are what the buffer pool writes).
+//!
 //! Every modification is a logged write through [`FilePages::page_mut`]
 //! (an [`MtrPage`](crate::mtr::mtr0mtr::MtrPage)) with the records 1.0.6
 //! writes: `MLOG_1BYTE` for descriptor bitmap bytes, `MLOG_2BYTES` /
@@ -39,15 +48,16 @@ use tracing::error;
 
 use crate::{
     fil::fil0types::{
-        FIL_PAGE_DATA, FIL_PAGE_SPACE_ID, FIL_PAGE_TYPE, FILL_NULL,
-        FilPageType,
+        FIL_PAGE_DATA, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID, FIL_PAGE_TYPE,
+        FILL_NULL, FilPageType,
     },
     fsp::{
         fsp0io::FspIo,
         fsp0types::{
             AllocType, Direction, FSEG_HDR_OFFSET, FSEG_HDR_PAGE_NO,
             FSEG_HDR_SPACE, FSEG_HEADER_SIZE, FSP_EXTENT_SIZE,
-            FSP_IBUF_BITMAP_OFFSET,
+            FSP_IBUF_BITMAP_OFFSET, fsp_flags_get_zip_size, fsp_page_size,
+            fsp_zip_size_is_valid,
         },
     },
     fut::{
@@ -137,9 +147,14 @@ pub const FSEG_FRAG_SLOT_SIZE: usize = 4;
 /// `FSEG_INODE_SIZE` = 192.
 pub const FSEG_INODE_SIZE: usize =
     FSEG_FRAG_ARR + FSEG_FRAG_ARR_N_SLOTS * FSEG_FRAG_SLOT_SIZE;
-/// `FSP_SEG_INODES_PER_PAGE` = 85.
-pub const FSP_SEG_INODES_PER_PAGE: usize =
-    (UNIV_PAGE_SIZE - FSEG_ARR_OFFSET - 10) / FSEG_INODE_SIZE;
+/// `FSP_SEG_INODES_PER_PAGE` = 85 (uncompressed pages).
+pub const FSP_SEG_INODES_PER_PAGE: usize = fsp_seg_inodes_per_page(0);
+
+/// `FSP_SEG_INODES_PER_PAGE(zip_size)`: inodes on an inode page of a space
+/// whose compressed page size is `zip_size` (0: uncompressed).
+pub const fn fsp_seg_inodes_per_page(zip_size: usize) -> usize {
+    (fsp_page_size(zip_size) - FSEG_ARR_OFFSET - 10) / FSEG_INODE_SIZE
+}
 /// `FSEG_MAGIC_N_VALUE`.
 pub const FSEG_MAGIC_N_VALUE: u32 = 97937874;
 /// The magic number `fsp_free_seg_inode` writes into a freed inode.
@@ -185,8 +200,14 @@ pub const XDES_SIZE: usize =
     XDES_BITMAP + (FSP_EXTENT_SIZE * XDES_BITS_PER_PAGE).div_ceil(8);
 /// `XDES_ARR_OFFSET`: the descriptor array on a descriptor page.
 pub const XDES_ARR_OFFSET: usize = FSP_HEADER_OFFSET + FSP_HEADER_SIZE;
-/// Descriptors on one descriptor page.
+/// Descriptors on one descriptor page (uncompressed).
 pub const XDES_PER_PAGE: usize = UNIV_PAGE_SIZE / FSP_EXTENT_SIZE;
+
+/// Descriptors on one descriptor page of a space whose compressed page
+/// size is `zip_size` (0: uncompressed).
+pub const fn xdes_per_page(zip_size: usize) -> usize {
+    fsp_page_size(zip_size) / FSP_EXTENT_SIZE
+}
 
 // ---------------------------------------------------------------------------
 // Insert buffer bitmap page (initialized by fsp_fill_free_list).
@@ -244,14 +265,17 @@ fn sub(b: &[u8], off: usize, len: usize) -> Result<&[u8], DbErr> {
     Ok(&b[checked_range(b.len(), off, len)?])
 }
 
-/// `dict_table_flags_to_zip_size(flags) != 0`: compressed tablespaces are
-/// not supported yet.
-fn check_uncompressed(flags: u32) -> Result<(), DbErr> {
-    if (flags >> 1) & 15 != 0 {
-        error!("compressed tablespaces (flags {flags:#x}) are not supported");
-        return Err(DbErr::Error);
+/// The compressed page size of `space` (0: uncompressed), checked to be
+/// a valid size.
+fn zip_size_of<IO: FilePages + ?Sized>(
+    io: &IO,
+    space: SpaceId,
+) -> Result<usize, DbErr> {
+    let z = io.space_zip_size(space)?;
+    if !fsp_zip_size_is_valid(z) || (space == 0 && z != 0) {
+        return Err(DbErr::Corruption);
     }
-    Ok(())
+    Ok(z)
 }
 
 // ---------------------------------------------------------------------------
@@ -608,15 +632,30 @@ impl<B: PageWrite> Inode<B> {
 /// A segment inode page (`FIL_PAGE_INODE`).
 pub struct InodePage<B> {
     page: B,
+    /// `FSP_SEG_INODES_PER_PAGE(zip_size)`.
+    n_inodes: usize,
 }
 
 impl<B: AsRef<[u8]>> InodePage<B> {
-    /// Wraps a whole page.
+    /// Wraps a whole page of an uncompressed space.
     pub fn new_checked(page: B) -> Result<Self, DbErr> {
-        if page.as_ref().len() != UNIV_PAGE_SIZE {
+        Self::new_checked_zip(page, 0)
+    }
+
+    /// Wraps a whole page (frame) of a space whose compressed page size is
+    /// `zip_size` (0: uncompressed).
+    pub fn new_checked_zip(page: B, zip_size: usize) -> Result<Self, DbErr> {
+        if page.as_ref().len() != UNIV_PAGE_SIZE
+            || !fsp_zip_size_is_valid(zip_size)
+        {
             return Err(DbErr::Corruption);
         }
-        Ok(InodePage { page })
+        Ok(InodePage { page, n_inodes: fsp_seg_inodes_per_page(zip_size) })
+    }
+
+    /// `FSP_SEG_INODES_PER_PAGE(zip_size)` of this page.
+    pub fn n_inodes(&self) -> usize {
+        self.n_inodes
     }
 
     /// The page's node in `FSP_SEG_INODES_FULL` / `FSP_SEG_INODES_FREE`.
@@ -627,7 +666,7 @@ impl<B: AsRef<[u8]>> InodePage<B> {
 
     /// `fsp_seg_inode_page_get_nth_inode`.
     pub fn inode(&self, i: usize) -> Result<Inode<&[u8]>, DbErr> {
-        if i >= FSP_SEG_INODES_PER_PAGE {
+        if i >= self.n_inodes {
             return Err(DbErr::Corruption);
         }
         Inode::new_checked(sub(
@@ -639,13 +678,13 @@ impl<B: AsRef<[u8]>> InodePage<B> {
 
     /// `fsp_seg_inode_page_find_used`.
     pub fn find_used(&self) -> Option<usize> {
-        (0..FSP_SEG_INODES_PER_PAGE)
+        (0..self.n_inodes)
             .find(|&i| self.inode(i).map(|n| n.id() != 0).unwrap_or(false))
     }
 
     /// `fsp_seg_inode_page_find_free` from slot `from` upwards.
     pub fn find_free(&self, from: usize) -> Option<usize> {
-        (from..FSP_SEG_INODES_PER_PAGE)
+        (from..self.n_inodes)
             .find(|&i| self.inode(i).map(|n| n.id() == 0).unwrap_or(false))
     }
 }
@@ -656,7 +695,7 @@ impl<B: PageWrite> InodePage<B> {
         &mut self,
         i: usize,
     ) -> Result<Inode<Sub<&mut B>>, DbErr> {
-        if i >= FSP_SEG_INODES_PER_PAGE {
+        if i >= self.n_inodes {
             return Err(DbErr::Corruption);
         }
         Inode::new_checked(Sub::new(
@@ -863,17 +902,35 @@ async fn set_page_type<IO: FilePages + ?Sized>(
 pub use crate::log::log0apply::fsp_init_file_page_low;
 
 /// `fsp_init_file_page`: [`fsp_init_file_page_low`] (page number, space id,
-/// LSN fields), logged as `MLOG_INIT_FILE_PAGE`.
+/// LSN fields), logged as `MLOG_INIT_FILE_PAGE`. A page of a compressed
+/// space is zeroed entirely, frame and compressed image, before the page
+/// number and space id are set in both (the `page_zip` branch).
 pub fn fsp_init_file_page(p: &mut MtrPage<'_>) {
     let id = p.page_id();
-    p.logged(
+    p.logged_zip(
         MlogRecord::new(
             MlogType::MLogInitFilePage,
             id.space_id,
             id.page_no,
             MlogBody::Empty,
         ),
-        |b| fsp_init_file_page_low(b, id.space_id, id.page_no),
+        |b, zip| match zip {
+            None => fsp_init_file_page_low(b, id.space_id, id.page_no),
+            Some(z) => {
+                log0apply::fsp_init_file_page_low_zip(
+                    b,
+                    id.space_id,
+                    id.page_no,
+                );
+                z.data.fill(0);
+                z.data[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]
+                    .copy_from_slice(&b[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]);
+                z.data[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4]
+                    .copy_from_slice(
+                        &b[FIL_PAGE_SPACE_ID..FIL_PAGE_SPACE_ID + 4],
+                    );
+            }
+        },
     )
 }
 
@@ -889,10 +946,11 @@ async fn create_and_init_page<IO: FspIo + ?Sized>(
 }
 
 /// `ibuf_bitmap_page_init`: page type `IBUF_BITMAP` and a zeroed bitmap
-/// (4 bits per page of the group), logged as `MLOG_IBUF_BITMAP_INIT`. The
-/// rest of the page is left as is.
+/// (4 bits per page of the group, `UNIV_PAGE_SIZE` or `zip_size` pages),
+/// logged as `MLOG_IBUF_BITMAP_INIT`. The rest of the page is left as is.
 pub fn ibuf_bitmap_page_init(p: &mut MtrPage<'_>) {
     let id = p.page_id();
+    let zip_size = p.zip_size();
     p.logged(
         MlogRecord::new(
             MlogType::MLogIbufBitmapInit,
@@ -900,7 +958,7 @@ pub fn ibuf_bitmap_page_init(p: &mut MtrPage<'_>) {
             id.page_no,
             MlogBody::Empty,
         ),
-        log0apply::ibuf_bitmap_page_init,
+        |b| log0apply::ibuf_bitmap_page_init_zip(b, zip_size),
     )
 }
 
@@ -943,7 +1001,12 @@ pub async fn fsp_header_init<IO: FspIo + ?Sized>(
     size: u32,
     flags: u32,
 ) -> Result<(), DbErr> {
-    check_uncompressed(flags)?;
+    // The pages are created with the page size of the space's flags, so
+    // they must agree with the flags written here.
+    if fsp_flags_get_zip_size(flags)? != zip_size_of(io, space)? {
+        error!("fsp_header_init: flags {flags:#x} do not match space {space}");
+        return Err(DbErr::Corruption);
+    }
     create_and_init_page(io, space, 0).await?;
     {
         let mut p = io.page_mut(space, 0).await?;
@@ -1029,6 +1092,9 @@ pub async fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
         return Ok((false, 0));
     }
     let mut size = header(io, space).await?.size();
+    let zip_size = zip_size_of(io, space)?;
+    // One megabyte in pages of the space.
+    let mb = (1024 * 1024 / fsp_page_size(zip_size)) as u32;
     let old_size = size;
     let size_increase = if let (0, Some(a)) = (space, autoextend) {
         if a.last_file_size_max == 0 {
@@ -1047,23 +1113,31 @@ pub async fn fsp_try_extend_data_file<IO: FspIo + ?Sized>(
                 .map_or(a.increment, |d| d.min(a.increment))
         }
     } else {
-        if size < EXTENT {
-            if !fsp_try_extend_data_file_with_pages(io, space, EXTENT - 1)
+        // Single-table spaces grow one extent at a time, then by
+        // FSP_FREE_ADD extents; the "extent" is a megabyte of the space's
+        // pages (64 uncompressed pages, 1024 pages of 1 KiB).
+        let extent_size = EXTENT * (PAGE / fsp_page_size(zip_size) as u32);
+        if size < extent_size {
+            if !fsp_try_extend_data_file_with_pages(io, space, extent_size - 1)
                 .await?
             {
                 let new_size = header(io, space).await?.size();
                 return Ok((false, new_size.saturating_sub(old_size)));
             }
-            size = EXTENT;
+            size = extent_size;
         }
-        if size < 32 * EXTENT { EXTENT } else { FSP_FREE_ADD * EXTENT }
+        if size < 32 * extent_size {
+            extent_size
+        } else {
+            FSP_FREE_ADD * extent_size
+        }
     };
     if size_increase == 0 {
         return Ok((true, 0));
     }
     let (_, actual) = io.extend_space(space, size + size_increase).await?;
     // Fragments of a whole megabyte are ignored in the header.
-    let new_size = actual / (1024 * 1024 / PAGE) * (1024 * 1024 / PAGE);
+    let new_size = actual / mb * mb;
     header_mut(io, space).await?.set_size(new_size);
     Ok((true, new_size.saturating_sub(old_size)))
 }
@@ -1077,11 +1151,12 @@ pub async fn fsp_fill_free_list<IO: FspIo + ?Sized>(
     init_space: bool,
     space: SpaceId,
 ) -> Result<(), DbErr> {
-    let (mut size, limit, flags) = {
+    let (mut size, limit) = {
         let h = header(io, space).await?;
-        (h.size(), h.free_limit(), h.space_flags())
+        (h.size(), h.free_limit())
     };
-    check_uncompressed(flags)?;
+    let zip_size = zip_size_of(io, space)?;
+    let page_size = fsp_page_size(zip_size) as u32;
 
     if space == 0
         && io.sys_autoextend().is_some()
@@ -1099,7 +1174,7 @@ pub async fn fsp_fill_free_list<IO: FspIo + ?Sized>(
     let mut count = 0;
     while (init_space && i < 1) || (i + EXTENT <= size && count < FSP_FREE_ADD)
     {
-        let init_xdes = i % PAGE == 0;
+        let init_xdes = i % page_size == 0;
         header_mut(io, space).await?.set_free_limit(i + EXTENT);
 
         if init_xdes {
@@ -1143,14 +1218,22 @@ pub async fn fsp_fill_free_list<IO: FspIo + ?Sized>(
     Ok(())
 }
 
-/// `xdes_calc_descriptor_page`.
-pub const fn xdes_calc_descriptor_page(offset: PageNo) -> PageNo {
-    offset & !(PAGE - 1)
+/// `xdes_calc_descriptor_page`: the descriptor page of page `offset` of
+/// a space whose compressed page size is `zip_size` (0: uncompressed).
+pub const fn xdes_calc_descriptor_page(
+    zip_size: usize,
+    offset: PageNo,
+) -> PageNo {
+    offset & !(fsp_page_size(zip_size) as u32 - 1)
 }
 
-/// `xdes_calc_descriptor_index`.
-pub const fn xdes_calc_descriptor_index(offset: PageNo) -> usize {
-    ((offset % PAGE) / EXTENT) as usize
+/// `xdes_calc_descriptor_index`: the descriptor of page `offset` on its
+/// descriptor page.
+pub const fn xdes_calc_descriptor_index(
+    zip_size: usize,
+    offset: PageNo,
+) -> usize {
+    ((offset % fsp_page_size(zip_size) as u32) / EXTENT) as usize
 }
 
 /// `xdes_get_descriptor_with_space_hdr` / `xdes_get_descriptor`: the
@@ -1165,11 +1248,11 @@ pub fn xdes_get_descriptor_with_space_hdr<'a, IO: FspIo + ?Sized>(
     offset: PageNo,
 ) -> crate::buf::pool::runtime::BoxFuture<'a, Result<Option<XdesRef>, DbErr>> {
     Box::pin(async move {
-        let (limit, size, flags) = {
+        let (limit, size) = {
             let h = header(io, space).await?;
-            (h.free_limit(), h.size(), h.space_flags())
+            (h.free_limit(), h.size())
         };
-        check_uncompressed(flags)?;
+        let zip_size = zip_size_of(io, space)?;
         if offset >= size || offset > limit {
             return Ok(None);
         }
@@ -1177,9 +1260,9 @@ pub fn xdes_get_descriptor_with_space_hdr<'a, IO: FspIo + ?Sized>(
             fsp_fill_free_list(io, false, space).await?;
         }
         Ok(Some(XdesRef {
-            page_no: xdes_calc_descriptor_page(offset),
+            page_no: xdes_calc_descriptor_page(zip_size, offset),
             off: XDES_ARR_OFFSET
-                + XDES_SIZE * xdes_calc_descriptor_index(offset),
+                + XDES_SIZE * xdes_calc_descriptor_index(zip_size, offset),
         }))
     })
 }
@@ -1410,10 +1493,11 @@ async fn fsp_alloc_seg_inode_page<IO: FspIo + ?Sized>(
         return Ok(false);
     }
     {
+        let zip_size = zip_size_of(io, space)?;
         let mut p = io.page_mut(space, page_no).await?;
         p.write_u16(FIL_PAGE_TYPE, FilPageType::Inode as u16);
-        let mut ip = InodePage::new_checked(p)?;
-        for i in 0..FSP_SEG_INODES_PER_PAGE {
+        let mut ip = InodePage::new_checked_zip(p, zip_size)?;
+        for i in 0..ip.n_inodes() {
             ip.inode_mut(i)?.set_id(0);
         }
     }
@@ -1441,8 +1525,12 @@ async fn fsp_alloc_seg_inode<IO: FspIo + ?Sized>(
     let page_no = flst_get_first(io, space, FspList::SegInodesFree.base())
         .await?
         .page_no;
+    let zip_size = zip_size_of(io, space)?;
     let (n, more) = {
-        let ip = InodePage::new_checked(io.page(space, page_no).await?)?;
+        let ip = InodePage::new_checked_zip(
+            io.page(space, page_no).await?,
+            zip_size,
+        )?;
         let n = must(ip.find_free(0))?;
         (n, ip.find_free(n + 1).is_some())
     };
@@ -1461,10 +1549,13 @@ async fn fsp_free_seg_inode<IO: FspIo + ?Sized>(
     inode: InodeRef,
 ) -> Result<(), DbErr> {
     let node = FilAddr::new(inode.page_no, FSEG_INODE_PAGE_NODE);
-    let had_free =
-        InodePage::new_checked(io.page(space, inode.page_no).await?)?
-            .find_free(0)
-            .is_some();
+    let zip_size = zip_size_of(io, space)?;
+    let had_free = InodePage::new_checked_zip(
+        io.page(space, inode.page_no).await?,
+        zip_size,
+    )?
+    .find_free(0)
+    .is_some();
     if !had_free {
         flst_remove(io, space, FspList::SegInodesFull.base(), node).await?;
         flst_add_last(io, space, FspList::SegInodesFree.base(), node).await?;
@@ -1474,10 +1565,12 @@ async fn fsp_free_seg_inode<IO: FspIo + ?Sized>(
         i.set_id(0);
         i.set_magic(FSEG_MAGIC_N_FREED);
     }
-    let any_used =
-        InodePage::new_checked(io.page(space, inode.page_no).await?)?
-            .find_used()
-            .is_some();
+    let any_used = InodePage::new_checked_zip(
+        io.page(space, inode.page_no).await?,
+        zip_size,
+    )?
+    .find_used()
+    .is_some();
     if !any_used {
         flst_remove(io, space, FspList::SegInodesFree.base(), node).await?;
         fsp_free_page(io, space, inode.page_no).await?;
@@ -1925,12 +2018,18 @@ async fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
 }
 
 /// Free extents counted for reservations: the free list plus the extents
-/// above the free limit, minus one, minus those holding descriptor pages.
-fn n_free_extents(size: u32, free_limit: u32, n_free_list_ext: u32) -> u32 {
+/// above the free limit, minus one, minus those holding descriptor pages
+/// (one per `zip_size` or `UNIV_PAGE_SIZE` pages).
+fn n_free_extents(
+    size: u32,
+    free_limit: u32,
+    n_free_list_ext: u32,
+    zip_size: usize,
+) -> u32 {
     let mut n_free_up = size.saturating_sub(free_limit) / EXTENT;
     if n_free_up > 0 {
         n_free_up -= 1;
-        n_free_up -= n_free_up / (PAGE / EXTENT);
+        n_free_up -= n_free_up / (fsp_page_size(zip_size) as u32 / EXTENT);
     }
     n_free_list_ext + n_free_up
 }
@@ -1949,17 +2048,18 @@ pub async fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
     alloc_type: AllocType,
 ) -> Result<(bool, u32), DbErr> {
     loop {
-        let (size, free_limit, flags) = {
+        let (size, free_limit) = {
             let h = header(io, space).await?;
-            (h.size(), h.free_limit(), h.space_flags())
+            (h.size(), h.free_limit())
         };
-        check_uncompressed(flags)?;
+        let zip_size = zip_size_of(io, space)?;
         if size < EXTENT / 2 {
             return Ok((fsp_reserve_free_pages(io, space, size).await?, 0));
         }
         let n_free_list_ext =
             flst_get_len(io, space, FspList::Free.base()).await?;
-        let n_free = n_free_extents(size, free_limit, n_free_list_ext);
+        let n_free =
+            n_free_extents(size, free_limit, n_free_list_ext, zip_size);
         let enough = match alloc_type {
             AllocType::Normal => {
                 n_free > 2 + ((size / EXTENT) * 2) / 200 + n_ext
@@ -1992,14 +2092,15 @@ pub async fn fsp_get_available_space_in_free_extents<IO: FspIo + ?Sized>(
     if size < EXTENT {
         return Ok(0);
     }
-    let n_free = n_free_extents(size, free_limit, n_free_list_ext);
+    let zip_size = zip_size_of(io, space)?;
+    let n_free = n_free_extents(size, free_limit, n_free_list_ext, zip_size);
     let reserve = 2 + ((size / EXTENT) * 2) / 200;
     if reserve > n_free {
         return Ok(0);
     }
     Ok(u64::from(n_free - reserve)
         * u64::from(EXTENT)
-        * (UNIV_PAGE_SIZE as u64 / 1024))
+        * (fsp_page_size(zip_size) as u64 / 1024))
 }
 
 /// `fseg_mark_page_used`: marks a page of an extent of the segment used,
@@ -2365,10 +2466,12 @@ pub async fn fsp_validate<IO: FspIo + ?Sized>(
         if !flst_validate(io, space, l.base()).await? {
             return Err(verr(format!("space list {l:?} broken")));
         }
+        let zip_size = zip_size_of(io, space)?;
         for node in flst_collect(io, space, l.base()).await? {
             let used: Vec<usize> = {
-                let ip = InodePage::new_checked(
+                let ip = InodePage::new_checked_zip(
                     io.page(space, node.page_no).await?,
+                    zip_size,
                 )?;
                 let has_free = ip.find_free(0).is_some();
                 if has_free != (l == FspList::SegInodesFree) {
@@ -2377,7 +2480,7 @@ pub async fn fsp_validate<IO: FspIo + ?Sized>(
                         node.page_no
                     )));
                 }
-                (0..FSP_SEG_INODES_PER_PAGE)
+                (0..ip.n_inodes())
                     .filter(|&i| {
                         ip.inode(i).map(|n| n.id() != 0).unwrap_or(false)
                     })

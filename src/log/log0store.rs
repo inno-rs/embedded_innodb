@@ -48,6 +48,15 @@ pub trait PageStore: Send + Sync {
     /// (`fil_space_get_size`).
     fn space_size(&self, space: u32) -> Option<u32>;
 
+    /// Compressed page size of `space` (`fil_space_get_zip_size`), 0 if
+    /// it is not compressed or does not exist. A page of a compressed
+    /// space is read as its `zip_size`-byte file image followed by zeros,
+    /// and only the first `zip_size` bytes of a written page reach the
+    /// file.
+    fn zip_size(&self, _space: u32) -> usize {
+        0
+    }
+
     /// Read page `page_no` of `space`. A page past the end of the files
     /// reads as zeros (1.0.6 would fail the read; a zeroed page is what
     /// the file extension that the log describes leaves behind).
@@ -56,6 +65,18 @@ pub trait PageStore: Send + Sync {
         space: u32,
         page_no: u32,
     ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send;
+
+    /// Read page `page_no` of `space` from the file, bypassing any page
+    /// cache, as 1.0.6 reads the doublewrite area with `fil_io`: its pages
+    /// are copies of other pages and are never cached. The default is
+    /// [`read_page`](Self::read_page) (stores without a cache).
+    fn read_page_raw(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
+        self.read_page(space, page_no)
+    }
 
     /// Write page `page_no` of `space`, extending the space if needed.
     fn write_page(
