@@ -118,6 +118,38 @@ fn c_schema_ok(o: &Oracle, page_size: u64) -> bool {
     o.table_schema("oracle/probe", TableFormat::Compressed, page_size).is_ok()
 }
 
+/// `ib_cfg_set(name, text)` on the running C engine.
+fn c_cfg_text(name: &std::ffi::CStr, value: &'static std::ffi::CStr) {
+    // SAFETY: the engine is started; text variables are read with
+    // va_arg(ap, const char*) and the string is static.
+    let r = unsafe {
+        innodb_oracle::sys::ib_cfg_set(name.as_ptr(), value.as_ptr())
+    };
+    assert_eq!(r, innodb_oracle::sys::DB_SUCCESS);
+}
+
+/// With an Antelope `file_format` (and then without `file_per_table`):
+/// whether a COMPRESSED and a DYNAMIC schema can be created, and whether
+/// a DYNAMIC table can (`ib_table_create`).
+fn c_antelope_rules(o: &Oracle) -> Vec<bool> {
+    c_cfg_text(c"file_format", c"Antelope");
+    let mut out = vec![
+        c_schema_ok(o, 4),
+        o.table_schema("oracle/probe", TableFormat::Dynamic, 0).is_ok(),
+    ];
+    let mut s = o
+        .table_schema("oracle/dyn_antelope", TableFormat::Dynamic, 0)
+        .unwrap();
+    s.add_col("id", ColType::Int, ColAttr::UNSIGNED, 4).unwrap();
+    out.push(o.create_table(&s).is_ok());
+    drop(s);
+    c_cfg_text(c"file_format", c"Barracuda");
+    o.cfg_set_int("file_per_table", 0).unwrap();
+    out.push(c_schema_ok(o, 4));
+    o.cfg_set_int("file_per_table", 1).unwrap();
+    out
+}
+
 // ---------------------------------------------------------------------
 // This engine.
 
@@ -238,7 +270,7 @@ async fn r_scan(
 fn c_compressed_tables_load_and_read() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let (visits, c_schema) =
+    let (visits, (c_schema, c_antelope)) =
         innodb_oracle::build_database_files(dir, DATA_FILE_PATH, |o| {
             let mut visits = Vec::new();
             for kib in KIB {
@@ -253,7 +285,8 @@ fn c_compressed_tables_load_and_read() {
                 .chain([64, 128, 301, 1 << 20])
                 .map(|p| (p, c_schema_ok(o, p)))
                 .collect();
-            (visits, sizes)
+            let antelope = c_antelope_rules(o);
+            (visits, (sizes, antelope))
         });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -284,6 +317,40 @@ fn c_compressed_tables_load_and_read() {
         );
         e.cfg_set("file_per_table", innodb::api::CfgValue::Bool(true))
             .unwrap();
+        // The same with an Antelope file_format: only COMPRESSED is
+        // refused (at ib_table_schema_create); DYNAMIC is created.
+        let text = |v: &str| innodb::api::CfgValue::Text(v.into());
+        e.cfg_set("file_format", text("Antelope")).unwrap();
+        let mut r_antelope = vec![
+            e.table_schema_create("oracle/probe", TblFmt::Compressed, 4)
+                .is_ok(),
+            e.table_schema_create("oracle/probe", TblFmt::Dynamic, 0).is_ok(),
+        ];
+        {
+            let mut s = e
+                .table_schema_create(
+                    "oracle/dyn_antelope2",
+                    TblFmt::Dynamic,
+                    0,
+                )
+                .unwrap();
+            s.add_u32_col("id").unwrap();
+            let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+            trx.schema_lock_exclusive().await.unwrap();
+            r_antelope.push(trx.table_create(&s).await.is_ok());
+            trx.commit().await.unwrap();
+        }
+        e.cfg_set("file_format", text("Barracuda")).unwrap();
+        e.cfg_set("file_per_table", innodb::api::CfgValue::Bool(false))
+            .unwrap();
+        r_antelope.push(
+            e.table_schema_create("oracle/probe", TblFmt::Compressed, 4)
+                .is_ok(),
+        );
+        e.cfg_set("file_per_table", innodb::api::CfgValue::Bool(true))
+            .unwrap();
+        assert_eq!(r_antelope, c_antelope);
+        assert_eq!(c_antelope, [false, true, true, false]);
         assert_eq!(
             TableSchema::new("oracle/probe", TblFmt::Compressed, 0)
                 .unwrap()
