@@ -1,29 +1,31 @@
-//! Round trip between the original Embedded InnoDB 1.0.6 C library and our
-//! storage stack, on the same files, under both buffer pool
-//! implementations.
+//! Round trips of whole databases between the original Embedded InnoDB
+//! 1.0.6 C library and our engine (`innodb::api`), both ways, through
+//! clean and unclean shutdowns on each side, with our engine on both
+//! buffer pool implementations.
 //!
-//! 1. **C writes, we read.** A child process creates a COMPACT and a
-//!    REDUNDANT table on the C engine (`INT` key, `VARBINARY` with a
-//!    prefix index, `BLOB`s from a few bytes to several pages), runs
-//!    committed inserts, updates and deletes, leaves one transaction open
-//!    and aborts without shutting down.
-//! 2. For each of `PoolImpl::Hash` and `PoolImpl::VmCache`, a copy of the
-//!    crashed files is opened by our stack: redo recovery over
-//!    `PoolPageStore` (doublewrite restore included), the dictionary loaded
-//!    from `SYS_*`, `TrxSys::open`, the open C transaction rolled back by
-//!    our rollback and purged by our purge. `btr_validate_index`,
-//!    `fsp_validate` and the rows (BLOBs included) are checked against the
-//!    model of the C workload.
-//! 3. **We write, C reads.** Our row layer then runs a workload of its own
-//!    on the C tables (inserts, updates to and from BLOBs, deletes, a
-//!    rolled-back transaction, purge), validates, and shuts down cleanly.
-//! 4. A child process starts the C engine on our files, reads every row
-//!    through the clustered and the secondary index with a consistent
-//!    read (so our transaction ids must be below the C engine's), checks
-//!    them against our model, inserts and commits one more row, and shuts
-//!    down normally.
+//! Two tables, COMPACT and REDUNDANT: an `INT UNSIGNED` key, a `VARBINARY`
+//! with a prefix secondary index and a `BLOB` (NULL, short, or several
+//! pages). Every step of a chain runs a deterministic round of inserts,
+//! updates (`BLOB`s replaced, kept, set to NULL) and deletes, commits it,
+//! and may leave the next round open in a transaction when it stops
+//! uncleanly: the C engine is aborted, our engine is shut down with
+//! `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` (only the log is written; the next
+//! start runs crash recovery) with its transaction still open. Each step
+//! first reads every row through both indexes with a consistent read
+//! (while the rollback of the recovered transactions may still be
+//! running) and checks them against the model of the committed rounds;
+//! our engine also validates every tree (`btr_validate_index`) and
+//! tablespace (`fsp_validate`).
 //!
-//! Needs `--features c-oracle` and the `oracle/` git submodule:
+//! - **C first:** C creates the tables and crashes; we recover, write and
+//!   crash; C recovers, writes and shuts down cleanly; we open, check,
+//!   write and shut down cleanly; C checks.
+//! - **Ours first:** we create the database and tables and crash; C
+//!   recovers, writes and crashes; we recover, write and shut down
+//!   cleanly; C checks, writes and shuts down cleanly; we check.
+//!
+//! Every C step runs in a child process (this test binary re-executed),
+//! because the C engine starts once per process.
 //!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_roundtrip -- --nocapture
@@ -33,64 +35,18 @@
 use std::{
     collections::BTreeMap,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
-    sync::Arc,
+    time::Duration,
 };
 
 use innodb::{
-    btr::{
-        btr0btr::btr_validate_index, btr0io::BtrIo, btr0pcur::BtrPcur,
-        btr0types::BTR_SEARCH_LEAF,
+    api::{
+        ColAttr as RColAttr, ColType as RColType, Config, Cursor as RCursor,
+        DbErr, Engine, Error, LckMode, ShutdownMode, SrchMode, TableSchema,
+        TblFmt, TrxLevel as RTrxLevel,
     },
-    buf::pool::{
-        BufPool, BufPoolConfig, BufferPool, PoolDeps, PoolImpl, ShutdownFlush,
-        api::VmConfig,
-        dblwr::DoubleWrite,
-        runtime::TokioRuntime,
-        store::PoolPageStore,
-        vm_ops::VmOpsKind,
-        vm_space::VmSpaceConfig,
-        wal::{LsnSource, NoRedo, RedoWal},
-    },
-    data::data0types::DTuple,
-    dict::{
-        dict0boot::{
-            DictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_INDEXES, SYS_TABLES,
-            dict_boot,
-        },
-        dict0dict::DictSys,
-        dict0load::{AssumeSpacesExist, DictLoader},
-        dict0sysmem::PageSysTableReader,
-    },
-    fil::{fil0fil::Fil, fil0types::FilType},
-    fsp::{fsp0fsp::fsp_validate, fsp0io::SysAutoExtend},
-    innodb::innodb0types::{SpaceId, UNIV_PAGE_SIZE},
-    lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
-    log::{
-        log0log::{Log, Preflush},
-        log0recovery::{
-            LogFiles, RecoveryConfig, recv_recovery_from_checkpoint_start,
-        },
-    },
-    mtr::{
-        mtr0env::{PageEnv, PoolStack},
-        mtr0mtr::{LogSink, MtrEnv},
-    },
-    os::os0io::default_backend,
-    row::{
-        row0env::RowEnv,
-        row0ext::{BtrExtern, ExternRead},
-        row0ins::{InsNode, row_insert_for_client},
-        row0row::RowIdAlloc,
-        row0types::{
-            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
-            tuple_of,
-        },
-        row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-        row0vers::pcur_user_rec,
-    },
-    trx::{trx0purge::TrxPurge, trx0sys::TrxSys, trx0trx::Trx},
+    buf::pool::PoolImpl,
 };
 use innodb_oracle::{
     ColAttr, ColType, Cursor, IbErr, LockMode, Oracle, SearchMode,
@@ -98,40 +54,30 @@ use innodb_oracle::{
 };
 
 const ROLE_ENV: &str = "ROUNDTRIP_ORACLE_ROLE";
-const DB_ENV: &str = "ROUNDTRIP_ORACLE_DB";
-const PAGE: usize = UNIV_PAGE_SIZE;
-/// The oracle's log configuration (oracle/innodb-oracle/src/lib.rs).
-const LOG_BUFFER_SIZE: usize = 384 * 1024;
-/// `FIL_PAGE_FILE_FLUSH_LSN`.
-const FLUSH_LSN: usize = 26;
-/// Rows the C workload inserts.
+const ARGS_ENV: &str = "ROUNDTRIP_ORACLE_ARGS";
+/// The database of the tables.
+const DB: &str = "rt";
+/// The oracle's files (oracle/innodb-oracle/src/lib.rs).
+const DATA_FILE_PATH: &str = "ibdata1:16M:autoextend";
+/// Rows of the first round.
 const N: u32 = 300;
-/// The row the C engine inserts after reading our files.
-const C_LAST_ID: u32 = 99_999;
 
-const TABLES: [(&str, TableFormat); 2] =
-    [("t_comp", TableFormat::Compact), ("t_red", TableFormat::Redundant)];
+const TABLES: [&str; 2] = ["t_comp", "t_red"];
 
-/// The key bytes the 1.0.6 client API stores for an `INT UNSIGNED` value:
-/// on a little-endian host `mach_write_int_type` flips the top bit of an
-/// *unsigned* integer (and not of a signed one), and every row written
-/// through `ib_tuple_write_u32` carries it. Our row layer is below the
-/// client API, so this test encodes keys the way the C API does.
-fn key_bytes(id: u32) -> [u8; 4] {
-    (id ^ 0x8000_0000).to_be_bytes()
+fn table(t: &str) -> String {
+    format!("{DB}/{t}")
 }
 
-fn key_of(b: &[u8]) -> u32 {
-    u32::from_be_bytes(b.try_into().unwrap()) ^ 0x8000_0000
-}
+// ---------------------------------------------------------------------
+// Rows and rounds, the same on both sides.
 
 /// A row: `(v, b)`.
 type Row = (Vec<u8>, Option<Vec<u8>>);
 type Model = BTreeMap<u32, Row>;
 
 fn v_of(id: u32, round: u32) -> Vec<u8> {
-    let len =
-        (id.wrapping_mul(2654435761).wrapping_add(round * 97) % 280) as usize;
+    let len = (id.wrapping_mul(2654435761).wrapping_add(round * 97) % 280)
+        as usize;
     (0..len)
         .map(|i| b'a' + ((id as usize + i + round as usize) % 26) as u8)
         .collect()
@@ -142,7 +88,7 @@ fn b_of(id: u32, round: u32) -> Option<Vec<u8>> {
         return None;
     }
     let len = if (id + round) % 11 == 0 {
-        20_000 + id as usize * 7
+        20_000 + id as usize % 1000 * 7
     } else {
         (id as usize * 13 + round as usize) % 200
     };
@@ -153,23 +99,59 @@ fn b_of(id: u32, round: u32) -> Option<Vec<u8>> {
     )
 }
 
-fn row_of(id: u32, round: u32) -> Row {
-    (v_of(id, round), b_of(id, round))
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    Insert(u32, u32),
+    /// `(id, round, keep_v)`: `keep_v` changes only the `BLOB`.
+    Update(u32, u32, bool),
+    Delete(u32),
 }
 
-/// What the C workload leaves committed.
-fn c_model() -> Model {
-    let mut m = Model::new();
-    for id in 0..N {
-        m.insert(id, row_of(id, 0));
+/// Round `round` on a table whose rows are `model`.
+fn ops_for(model: &Model, round: u32) -> Vec<Op> {
+    if round == 0 {
+        // Scattered insert order.
+        return (0..N).map(|i| Op::Insert(i * 7 % N, 0)).collect();
     }
-    for id in (0..N).step_by(4) {
-        m.insert(id, row_of(id, 1));
+    let ids: Vec<u32> = model.keys().copied().collect();
+    let mut ops = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let i = i as u32;
+        if i % 5 == round % 5 {
+            ops.push(Op::Update(id, round, i % 2 == 0));
+        } else if i % 9 == round % 9 {
+            ops.push(Op::Delete(id));
+        }
     }
-    for id in (1..N).step_by(5) {
-        m.remove(&id);
+    for i in 0..40 {
+        ops.push(Op::Insert(10_000 * round + i * 3, round));
     }
-    m
+    ops
+}
+
+fn new_row(model: &Model, op: Op) -> Option<Row> {
+    match op {
+        Op::Insert(id, r) => Some((v_of(id, r), b_of(id, r))),
+        Op::Update(id, r, keep_v) => {
+            let v = if keep_v { model[&id].0.clone() } else { v_of(id, r) };
+            Some((v, b_of(id, r)))
+        }
+        Op::Delete(_) => None,
+    }
+}
+
+fn apply(model: &mut Model, ops: &[Op]) {
+    for &op in ops {
+        match op {
+            Op::Insert(id, _) | Op::Update(id, ..) => {
+                let r = new_row(model, op).unwrap();
+                model.insert(id, r);
+            }
+            Op::Delete(id) => {
+                model.remove(&id);
+            }
+        }
+    }
 }
 
 /// A short, stable description of a row, as both sides print it.
@@ -187,10 +169,43 @@ fn describe(id: u32, r: &Row) -> String {
     }
 }
 
+fn describe_all(m: &Model) -> Vec<String> {
+    m.iter().map(|(id, r)| describe(*id, r)).collect()
+}
+
+/// What a step does: check the rows against the model of `rounds_before`
+/// committed rounds, commit round `commit`, leave round `open` open, and
+/// stop cleanly or not.
+#[derive(Debug, Clone, Copy)]
+struct Step {
+    create: bool,
+    commit: Option<u32>,
+    open: Option<u32>,
+    clean: bool,
+}
+
+impl Step {
+    fn encode(&self) -> String {
+        let o = |x: Option<u32>| x.map_or("-".into(), |r| r.to_string());
+        format!("{} {} {} {}", self.create, o(self.commit), o(self.open), self.clean)
+    }
+
+    fn decode(s: &str) -> Step {
+        let p: Vec<&str> = s.split(' ').collect();
+        let o = |x: &str| (x != "-").then(|| x.parse().unwrap());
+        Step {
+            create: p[0] == "true",
+            commit: o(p[1]),
+            open: o(p[2]),
+            clean: p[3] == "true",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // The C side (child processes).
 
-fn create_table(o: &Oracle, name: &str, format: TableFormat) {
+fn c_create_table(o: &Oracle, name: &str, format: TableFormat) {
     let mut sch = o.table_schema(name, format, 0).unwrap();
     sch.add_col(
         "id",
@@ -213,7 +228,7 @@ fn create_table(o: &Oracle, name: &str, format: TableFormat) {
     o.create_table(&sch).unwrap();
 }
 
-fn fill(tpl: &mut innodb_oracle::Tuple<'_>, id: u32, r: &Row) {
+fn c_fill(tpl: &mut innodb_oracle::Tuple<'_>, id: u32, r: &Row) {
     tpl.write_u32(0, id).unwrap();
     tpl.set_bytes(1, &r.0).unwrap();
     match &r.1 {
@@ -222,663 +237,522 @@ fn fill(tpl: &mut innodb_oracle::Tuple<'_>, id: u32, r: &Row) {
     }
 }
 
-fn c_insert(crsr: &Cursor<'_>, id: u32, r: &Row) {
-    let mut tpl = crsr.clust_read_tuple();
-    fill(&mut tpl, id, r);
-    crsr.insert_row(&tpl).unwrap();
-}
-
-fn c_seek(crsr: &Cursor<'_>, id: u32) -> bool {
+fn c_seek(crsr: &Cursor<'_>, id: u32) -> Result<(), IbErr> {
     let mut key = crsr.clust_search_tuple();
     key.write_u32(0, id).unwrap();
-    matches!(crsr.moveto(&key, SearchMode::Ge), Ok(0))
+    let r = crsr.moveto(&key, SearchMode::Ge)?;
+    assert_eq!(r, 0, "row {id}");
+    Ok(())
 }
 
-fn c_update(crsr: &Cursor<'_>, id: u32, r: &Row) {
-    assert!(c_seek(crsr, id), "row {id}");
-    let mut old = crsr.clust_read_tuple();
-    crsr.read_row(&mut old).unwrap();
-    // A fresh tuple (see recovery_oracle.rs).
-    let mut new = crsr.clust_read_tuple();
-    fill(&mut new, id, r);
-    crsr.update_row(&old, &new).unwrap();
-}
-
-fn open_x<'t>(trx: &'t innodb_oracle::Trx<'_>, name: &str) -> Cursor<'t> {
+/// Runs `ops` on table `name` in `trx`.
+fn c_run(
+    trx: &innodb_oracle::Trx<'_>,
+    name: &str,
+    model: &Model,
+    ops: &[Op],
+) -> Result<(), IbErr> {
     let crsr = trx.open_table(name).unwrap();
-    crsr.lock(LockMode::IntentionExclusive).unwrap();
-    crsr.set_lock_mode(LockMode::Exclusive).unwrap();
-    crsr
+    crsr.lock(LockMode::IntentionExclusive)?;
+    crsr.set_lock_mode(LockMode::Exclusive)?;
+    let mut m = model.clone();
+    for &op in ops {
+        let row = new_row(&m, op);
+        match op {
+            Op::Insert(id, _) => {
+                let mut tpl = crsr.clust_read_tuple();
+                c_fill(&mut tpl, id, row.as_ref().unwrap());
+                crsr.insert_row(&tpl)?;
+            }
+            Op::Update(id, ..) => {
+                c_seek(&crsr, id)?;
+                let mut old = crsr.clust_read_tuple();
+                crsr.read_row(&mut old)?;
+                let mut new = crsr.clust_read_tuple();
+                c_fill(&mut new, id, row.as_ref().unwrap());
+                crsr.update_row(&old, &new)?;
+            }
+            Op::Delete(id) => {
+                c_seek(&crsr, id)?;
+                crsr.delete_row()?;
+            }
+        }
+        apply(&mut m, &[op]);
+    }
+    Ok(())
 }
 
-/// The child that creates the tables, runs the workload and crashes.
-fn c_create_and_crash() {
-    let o = Oracle::acquire();
-    println!("DB={}", o.db());
-    for (t, format) in TABLES {
-        create_table(&o, &o.table_name(t), format);
-    }
-    for (t, _) in TABLES {
-        let name = o.table_name(t);
-        for batch in (0..N).step_by(50) {
-            let trx = o.begin(TrxLevel::RepeatableRead);
-            {
-                let crsr = open_x(&trx, &name);
-                for i in batch..batch + 50 {
-                    let id = i * 7 % N;
-                    c_insert(&crsr, id, &row_of(id, 0));
-                }
-            }
-            trx.commit().unwrap();
-        }
-        let trx = o.begin(TrxLevel::RepeatableRead);
-        {
-            let crsr = open_x(&trx, &name);
-            for id in (0..N).step_by(4) {
-                c_update(&crsr, id, &row_of(id, 1));
-            }
-            for id in (1..N).step_by(5) {
-                assert!(c_seek(&crsr, id));
-                crsr.delete_row().unwrap();
-            }
-        }
-        trx.commit().unwrap();
-    }
-    // One open transaction per table: inserts, updates (BLOBs replaced)
-    // and deletes that the restart must roll back.
-    let mut open = Vec::new();
-    for (t, _) in TABLES {
-        let trx = o.begin(TrxLevel::RepeatableRead);
-        {
-            let crsr = open_x(&trx, &o.table_name(t));
-            for id in N..N + 40 {
-                c_insert(&crsr, id, &row_of(id, 9));
-            }
-            for id in (2..N).step_by(6).filter(|id| id % 5 != 1) {
-                c_update(&crsr, id, &row_of(id, 9));
-            }
-            for id in (3..N).step_by(10) {
-                assert!(c_seek(&crsr, id));
-                crsr.delete_row().unwrap();
-            }
-        }
-        open.push(trx);
-    }
-    // Make the open transactions' redo reach the log files.
-    o.begin(TrxLevel::RepeatableRead).commit().unwrap();
-    println!("READY");
-    std::io::stdout().flush().unwrap();
-    std::mem::forget(open);
-    std::mem::forget(o);
-    std::process::abort();
-}
-
-/// Reads the rows of `crsr`'s index (`sec`: a secondary index, the key
-/// is read from the clustered record through cluster access).
-fn c_dump(crsr: &Cursor<'_>, out: &mut Vec<String>) {
+/// Reads the rows of `crsr`'s index (a secondary index with cluster
+/// access) in index order.
+fn c_dump(crsr: &Cursor<'_>) -> Vec<(u32, Row)> {
+    let mut out = Vec::new();
     let mut tpl = crsr.clust_read_tuple();
+    let done = |e: &IbErr| matches!(e, IbErr::RecordNotFound | IbErr::EndOfIndex);
     match crsr.first() {
         Ok(()) => loop {
             match crsr.read_row(&mut tpl) {
                 Ok(()) => {}
-                Err(IbErr::RecordNotFound | IbErr::EndOfIndex) => break,
+                Err(e) if done(&e) => break,
                 Err(e) => panic!("read_row: {e}"),
             }
             let id = tpl.read_u32(0).unwrap();
             let v = tpl.get_bytes(1).unwrap_or_default();
-            let b = tpl.get_bytes(2);
-            out.push(describe(id, &(v, b)));
+            out.push((id, (v, tpl.get_bytes(2))));
             match crsr.next() {
                 Ok(()) => {}
-                Err(IbErr::RecordNotFound | IbErr::EndOfIndex) => break,
+                Err(e) if done(&e) => break,
                 Err(e) => panic!("next: {e}"),
             }
             tpl.clear();
         },
-        Err(IbErr::RecordNotFound | IbErr::EndOfIndex) => {}
+        Err(e) if done(&e) => {}
         Err(e) => panic!("first: {e}"),
     }
+    out
 }
 
-/// The child that opens our files: dumps the tables through both
-/// indexes with a consistent read, then writes one row per table.
-fn c_verify() {
-    let db = std::env::var(DB_ENV).unwrap();
+/// The rows of table `name` through both indexes (consistent read),
+/// which must agree.
+fn c_rows(o: &Oracle, name: &str) -> Model {
+    let trx = o.begin(TrxLevel::RepeatableRead);
+    let rows = {
+        let crsr = trx.open_table(name).unwrap();
+        let rows = c_dump(&crsr);
+        let sec = crsr.open_index("v_idx").unwrap();
+        sec.set_cluster_access();
+        let mut by_v = c_dump(&sec);
+        assert!(
+            by_v.windows(2).all(|w| w[0].1.0[..w[0].1.0.len().min(20)]
+                <= w[1].1.0[..w[1].1.0.len().min(20)]),
+            "{name}: v_idx is not in key order"
+        );
+        by_v.sort_by_key(|r| r.0);
+        assert!(by_v == rows, "{name}: the secondary index disagrees");
+        rows
+    };
+    trx.commit().unwrap();
+    rows.into_iter().collect()
+}
+
+/// A C step: prints the rows it finds, runs its rounds, stops.
+fn c_step() {
+    let step = Step::decode(&std::env::var(ARGS_ENV).unwrap());
     let o = Oracle::acquire();
-    for (t, _) in TABLES {
-        let name = format!("{db}/{t}");
-        let trx = o.begin(TrxLevel::RepeatableRead);
-        {
-            let crsr = trx.open_table(&name).unwrap();
-            let mut rows = Vec::new();
-            c_dump(&crsr, &mut rows);
-            for r in &rows {
-                println!("ROW {t} {r}");
-            }
-            let sec = crsr.open_index("v_idx").unwrap();
-            sec.set_cluster_access();
-            let mut by_v = Vec::new();
-            c_dump(&sec, &mut by_v);
-            by_v.sort_by_key(|r| {
-                r.split(' ').next().unwrap().parse::<u32>().unwrap()
-            });
-            assert_eq!(by_v, rows, "{t}: the secondary index disagrees");
-            println!("SEC {t} {}", by_v.len());
-        }
-        trx.commit().unwrap();
-        let trx = o.begin(TrxLevel::RepeatableRead);
-        {
-            let crsr = open_x(&trx, &name);
-            c_insert(&crsr, C_LAST_ID, &row_of(C_LAST_ID, 5));
-        }
-        trx.commit().unwrap();
-        let trx = o.begin(TrxLevel::RepeatableRead);
-        {
-            let crsr = trx.open_table(&name).unwrap();
-            assert!(c_seek(&crsr, C_LAST_ID));
-        }
-        trx.commit().unwrap();
+    if step.create {
+        assert!(o.create_database(DB));
+        c_create_table(&o, &table("t_comp"), TableFormat::Compact);
+        c_create_table(&o, &table("t_red"), TableFormat::Redundant);
     }
-    println!("VERIFIED");
+    let mut models = Vec::new();
+    for t in TABLES {
+        let m = c_rows(&o, &table(t));
+        for r in describe_all(&m) {
+            println!("ROW {t} {r}");
+        }
+        models.push(m);
+    }
+    if let Some(round) = step.commit {
+        for (t, m) in TABLES.iter().zip(&mut models) {
+            let ops = ops_for(m, round);
+            // Rows of the recovered transactions stay locked until their
+            // rollback, which runs in the background: retry.
+            let mut tries = 0;
+            loop {
+                let trx = o.begin(TrxLevel::RepeatableRead);
+                match c_run(&trx, &table(t), m, &ops) {
+                    Ok(()) => {
+                        trx.commit().unwrap();
+                        break;
+                    }
+                    Err(IbErr::LockWaitTimeout | IbErr::Deadlock) if tries < 20 => {
+                        let _ = trx.rollback();
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    Err(e) => panic!("{t}: {e}"),
+                }
+            }
+            apply(m, &ops);
+        }
+    }
+    let mut open = Vec::new();
+    if let Some(round) = step.open {
+        for (t, m) in TABLES.iter().zip(&models) {
+            let trx = o.begin(TrxLevel::RepeatableRead);
+            c_run(&trx, &table(t), m, &ops_for(m, round)).unwrap();
+            open.push(trx);
+        }
+    }
+    if !step.clean {
+        // Make the open transactions' redo reach the log files
+        // (flush_log_at_trx_commit is 2: written at commit).
+        o.begin(TrxLevel::RepeatableRead).commit().unwrap();
+        println!("CRASH");
+        std::io::stdout().flush().unwrap();
+        std::mem::forget(open);
+        std::mem::forget(o);
+        std::process::abort();
+    }
+    drop(open);
+    println!("DONE");
 }
 
 /// Entry point of the child processes; a no-op in a normal test run.
 #[test]
 fn child() {
-    match std::env::var(ROLE_ENV).as_deref() {
-        Ok("create") => c_create_and_crash(),
-        Ok("verify") => c_verify(),
-        _ => {}
+    if std::env::var(ROLE_ENV).as_deref() == Ok("c") {
+        c_step();
     }
 }
 
-fn run_child(role: &str, dir: &Path, db: Option<&str>) -> String {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", "child", "--nocapture", "--test-threads=1"])
-        .env(ROLE_ENV, role)
-        .env(innodb_oracle::DATA_DIR_ENV, dir);
-    if let Some(db) = db {
-        cmd.env(DB_ENV, db);
-    }
-    let out = cmd.output().unwrap();
+/// Runs a C step on the files in `dir`; returns the rows it found.
+fn run_c(dir: &Path, step: Step) -> Vec<Model> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--nocapture", "--test-threads=1"])
+        .env(ROLE_ENV, "c")
+        .env(ARGS_ENV, step.encode())
+        .env(innodb_oracle::DATA_DIR_ENV, dir)
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let marker = if role == "create" { "READY" } else { "VERIFIED" };
+    let ok = if step.clean {
+        out.status.success() && stdout.contains("DONE")
+    } else {
+        stdout.contains("CRASH")
+    };
     assert!(
-        stdout.contains(marker) && (role == "create" || out.status.success()),
-        "{role} child failed:\n{stdout}\n{}",
+        ok,
+        "C step {step:?} failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    stdout
+    // The rows as descriptions, keyed by id.
+    TABLES
+        .iter()
+        .map(|t| {
+            let p = format!("ROW {t} ");
+            stdout
+                .lines()
+                .filter_map(|l| l.find(&p).map(|i| l[i + p.len()..].to_owned()))
+                .map(|d| (d.split(' ').next().unwrap().parse().unwrap(), d))
+                .collect::<BTreeMap<u32, String>>()
+        })
+        .map(|m| m.into_iter().map(|(id, d)| (id, (d.into_bytes(), None))).collect())
+        .collect()
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let path = e.path();
-        if path.is_dir() {
-            copy_dir(&path, &to.join(e.file_name()));
-        } else {
-            std::fs::copy(&path, to.join(e.file_name())).unwrap();
-        }
-    }
+/// Whether the rows a C step printed are those of `model`.
+fn c_saw(got: &Model, model: &Model) -> bool {
+    got.values().map(|r| String::from_utf8(r.0.clone()).unwrap()).collect::<Vec<_>>()
+        == describe_all(model)
 }
 
 // ---------------------------------------------------------------------
 // Our side.
 
-fn pool_config(imp: PoolImpl, frames: usize) -> BufPoolConfig {
-    let mut cfg = BufPoolConfig::with_frames(frames);
-    cfg.pool_impl = imp;
-    if imp == PoolImpl::VmCache {
-        cfg.vm = VmConfig {
-            space: VmSpaceConfig {
-                arena_bytes: 64 << 20,
-                reserve_bytes: 512 << 20,
-            },
-            ops: VmOpsKind::HeapMock,
-        };
-    }
+fn config_in(dir: &Path) -> Config {
+    let mut cfg = Config::new();
+    let home = format!("{}/", dir.display());
+    cfg.set_text("data_home_dir", &home).unwrap();
+    cfg.set_text("log_group_home_dir", &home).unwrap();
+    cfg.set_text("data_file_path", DATA_FILE_PATH).unwrap();
+    cfg.set_int("log_files_in_group", 2).unwrap();
+    cfg.set_int("log_file_size", 4 << 20).unwrap();
+    cfg.set_int("log_buffer_size", 384 << 10).unwrap();
+    cfg.set_int("lock_wait_timeout", 2).unwrap();
+    cfg.set_bool_on("file_per_table").unwrap();
     cfg
 }
 
-/// Our stack on a 1.0.6 data directory.
-struct Db {
-    fil: Arc<Fil>,
-    log: Arc<Log>,
-    stack: Arc<PoolStack>,
-    sys: TrxSys,
-    env: RowEnv,
-    tables: Vec<Arc<RowTable>>,
-    spaces: Vec<SpaceId>,
-}
-
-/// Registers `ibdata1` and the `.ibd` files of database `db` in a new
-/// `Fil`; returns it, the space ids and the size of the system space.
-fn open_files(dir: &Path, db: &str) -> (Arc<Fil>, Vec<SpaceId>, u32) {
-    let fil = Arc::new(Fil::with_backend(
-        100,
-        Arc::new(innodb::srv::srv0srv::Config::default()),
-        default_backend(),
-    ));
-    let pages =
-        |p: &Path| (std::fs::metadata(p).unwrap().len() / PAGE as u64) as u32;
-    let sys = dir.join("ibdata1");
-    let sys_pages = pages(&sys);
-    assert!(fil.space_create("ibdata1", 0, 0, FilType::FilTablespace));
-    assert!(fil.node_create(
-        sys.to_str().unwrap(),
-        sys_pages as usize,
-        0,
-        false
-    ));
-    let mut spaces = vec![0];
-    for e in std::fs::read_dir(dir.join(db)).unwrap() {
-        let path = e.unwrap().path();
-        if path.extension().is_none_or(|e| e != "ibd") {
-            continue;
-        }
-        let head = std::fs::read(&path).unwrap();
-        let id = u32::from_be_bytes(head[38..42].try_into().unwrap());
-        let name =
-            format!("{db}/{}", path.file_stem().unwrap().to_str().unwrap());
-        assert!(fil.space_create(&name, id, 0, FilType::FilTablespace));
-        assert!(fil.node_create(
-            path.to_str().unwrap(),
-            pages(&path) as usize,
-            id,
-            false
-        ));
-        spaces.push(id);
-    }
-    (fil, spaces, sys_pages)
-}
-
-impl Db {
-    /// Crash recovery if needed, the dictionary, the pool, the
-    /// transaction system; the recovered transactions are rolled back.
-    /// Returns the database and the number of recovered transactions.
-    async fn open(dir: &Path, db: &str, imp: PoolImpl) -> (Db, usize, bool) {
-        let (fil, spaces, sys_pages) = open_files(dir, db);
-        let p0 = fil.read(0, 0, 0, PAGE).await.unwrap();
-        let flushed = u64::from_be_bytes(
-            p0[FLUSH_LSN..FLUSH_LSN + 8].try_into().unwrap(),
-        );
-        let (log, report) = {
-            let deps = PoolDeps {
-                fil: fil.clone(),
-                wal: Arc::new(NoRedo::new(Arc::new(LsnSource::default()))),
-                doublewrite: None,
-                runtime: TokioRuntime::current(),
-                background_flusher: false,
-            };
-            let rpool = BufPool::new(pool_config(imp, 512), deps).unwrap();
-            assert_eq!(rpool.is_vm(), imp == PoolImpl::VmCache);
-            let store = PoolPageStore::new(&rpool, fil.clone());
-            let files =
-                LogFiles::open(&*default_backend(), dir, 2).await.unwrap();
-            let mut cfg = RecoveryConfig::new(LOG_BUFFER_SIZE, flushed);
-            cfg.min_flushed_lsn = flushed;
-            let recovery =
-                recv_recovery_from_checkpoint_start(files, &store, &cfg)
-                    .await
-                    .unwrap();
-            let r = recovery.finish(&store).await.unwrap();
-            rpool.debug_check_quiescent();
-            r
-        };
-        assert!(!report.found_corrupt_log);
-        let log = Arc::new(log);
-
-        // The dictionary, from the recovered system tablespace.
-        let img = std::fs::read(dir.join("ibdata1")).unwrap();
-        let hdr = DictHeader::new_checked(&img[7 * PAGE..8 * PAGE])
-            .unwrap()
-            .snapshot();
-        let mut reader = PageSysTableReader::new();
-        reader.add_space(0, img);
-        let dict = DictSys::new();
-        dict_boot(&dict, &hdr).await.unwrap();
-        let mut tables = Vec::new();
+async fn r_create(e: &Engine) {
+    e.database_create(DB).await.unwrap();
+    let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    for (t, fmt) in [("t_comp", TblFmt::Compact), ("t_red", TblFmt::Redundant)] {
+        let mut s = TableSchema::new(&table(t), fmt, 0).unwrap();
+        s.add_col("id", RColType::Int, RColAttr::NOT_NULL | RColAttr::UNSIGNED, 0, 4)
+            .unwrap();
+        s.add_col("v", RColType::Varbinary, RColAttr::NONE, 0, 300).unwrap();
+        s.add_blob_col("b").unwrap();
         {
-            let g = dict.mutex_enter().await;
-            let l = DictLoader::new(&dict, &reader, &AssumeSpacesExist);
-            for t in [SYS_TABLES, SYS_COLUMNS, SYS_INDEXES, SYS_FIELDS] {
-                l.load_sys_table(&g, t).await.unwrap();
-            }
-            for (t, format) in TABLES {
-                let dt = l
-                    .load_table(&g, format!("{db}/{t}").as_bytes())
-                    .await
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{t} not in the dictionary"));
-                assert_eq!(dt.is_comp(), format == TableFormat::Compact);
-                assert!(spaces.contains(&dt.space));
-                tables.push(Arc::new(RowTable::new(dt)));
-            }
+            let mut pk = s.add_index("PRIMARY").unwrap();
+            pk.add_col("id", 0).unwrap();
+            pk.set_clustered();
         }
-
-        let lock_sys = LockSys::new();
-        let doublewrite =
-            DoubleWrite::from_trx_sys(&fil).await.unwrap().map(|d| d.blocks());
-        assert!(
-            doublewrite.is_some(),
-            "the C engine creates the doublewrite buffer"
-        );
-        let deps = PoolDeps {
-            fil: fil.clone(),
-            wal: Arc::new(RedoWal(log.clone())),
-            doublewrite,
-            runtime: TokioRuntime::current(),
-            background_flusher: false,
-        };
-        // Small enough that eviction and preflush run.
-        let pool = BufPool::new(pool_config(imp, 64), deps).unwrap();
-        let menv = MtrEnv::new(
-            fil.clone(),
-            Some(SysAutoExtend::default_for(sys_pages)),
-            Some(lock_sys.clone()),
-        );
-        let stack =
-            Arc::new(PoolStack::new(pool, LogSink::Redo(log.clone()), menv));
-        let io = PageEnv::Pool(stack.clone());
-        let (sys, recovered) =
-            TrxSys::open(io.clone(), lock_sys).await.unwrap();
-        let env =
-            RowEnv::new(io, sys.clone(), Arc::new(RowIdAlloc::new(512, None)));
-        for t in &tables {
-            env.add_table(t.clone());
-        }
-        let n_recovered = recovered.len();
-        sys.rollback_or_clean_recovered(&recovered, &mut env.undoer())
-            .await
-            .unwrap();
-        drop(recovered);
-        (
-            Db { fil, log, stack, sys, env, tables, spaces },
-            n_recovered,
-            report.needed_recovery,
-        )
+        s.add_index("v_idx").unwrap().add_col("v", 20).unwrap();
+        trx.table_create(&s).await.unwrap();
     }
-
-    fn io(&self) -> &PageEnv {
-        &self.env.io
-    }
-
-    async fn purge(&self) {
-        TrxPurge::new(&self.sys)
-            .run_until_idle(&mut self.env.purger())
-            .await
-            .unwrap();
-    }
-
-    /// `btr_validate_index` on every index, `fsp_validate` on every space.
-    async fn validate(&self) {
-        let mut io = self.io().mtr().await.unwrap();
-        for t in &self.tables {
-            for i in &t.indexes {
-                btr_validate_index(&mut io, &i.def).await.unwrap();
-                io.commit().await.unwrap();
-            }
-        }
-        for &s in &self.spaces {
-            fsp_validate(&mut io, s).await.unwrap();
-            io.commit().await.unwrap();
-        }
-    }
-
-    /// The committed rows of `t` (clustered index, BLOBs read in full),
-    /// and the number of records in each secondary index.
-    async fn rows(&self, t: &RowTable) -> (Model, Vec<usize>) {
-        let mut io = self.io().mtr().await.unwrap();
-        let mut m = Model::new();
-        for r in scan(&mut io, t.clust()).await {
-            let id = key_of(r.field(0).unwrap());
-            let v = r.field(3).unwrap_or_default().to_vec();
-            let b = match r.field(4) {
-                None => None,
-                Some(f) if r.is_ext(4) => Some(
-                    BtrExtern { io: &mut io, index: &t.clust().def }
-                        .ext_full(f)
-                        .await
-                        .unwrap(),
-                ),
-                Some(f) => Some(f.to_vec()),
-            };
-            io.commit().await.unwrap();
-            assert!(m.insert(id, (v, b)).is_none());
-        }
-        let mut sec = Vec::new();
-        for i in t.secondaries() {
-            sec.push(scan(&mut io, i).await.len());
-        }
-        (m, sec)
-    }
-
-    async fn check(&self, models: &[Model]) {
-        self.validate().await;
-        for (t, want) in self.tables.iter().zip(models) {
-            let (got, sec) = self.rows(t).await;
-            assert_eq!(got.len(), want.len(), "{}", t.dict.name);
-            for (id, r) in want {
-                assert_eq!(
-                    got.get(id).map(|g| describe(*id, g)),
-                    Some(describe(*id, r))
-                );
-            }
-            assert_eq!(sec, [want.len()], "{}: secondary index", t.dict.name);
-        }
-    }
-
-    /// A clean shutdown (`logs_empty_and_mark_files_at_shutdown`).
-    async fn shutdown(self) {
-        let Db { fil, log, stack, sys, env, .. } = self;
-        drop(env);
-        drop(sys);
-        log.flush_up_to(log.get_lsn()).await.unwrap();
-        stack.pool.shutdown(ShutdownFlush::Normal).await.unwrap();
-        Preflush::sync_data_files(&stack.pool).await.unwrap();
-        log.make_checkpoint_at(&stack.pool, None, true).await.unwrap();
-        let lsn = log.get_lsn();
-        assert_eq!(log.last_checkpoint_lsn(), lsn);
-        let mut p = fil.read(0, 0, 0, PAGE).await.unwrap();
-        p[FLUSH_LSN..FLUSH_LSN + 8].copy_from_slice(&lsn.to_be_bytes());
-        fil.write(0, 0, 0, &p).await.unwrap();
-        fil.flush_file_spaces(FilType::FilTablespace).await.unwrap();
-    }
+    trx.commit().await.unwrap();
 }
 
-/// The non-deleted user records of `index`, in order.
-async fn scan<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &RowIndex,
-) -> Vec<RecCopy> {
-    let mut pcur = BtrPcur::new(&index.def);
-    pcur.open_at_index_side(io, true, &index.def, BTR_SEARCH_LEAF)
-        .await
-        .unwrap();
+fn r_fill(t: &mut innodb::api::Tuple, id: u32, r: &Row) -> Result<(), Error> {
+    t.write_u32(0, id)?;
+    t.col_set_value(1, Some(&r.0))?;
+    t.col_set_value(2, r.1.as_deref())
+}
+
+async fn r_seek(c: &mut RCursor<'_>, id: u32) -> Result<(), Error> {
+    let mut k = c.clust_search_tuple_create();
+    k.write_u32(0, id)?;
+    let r = c.moveto(&k, SrchMode::Ge).await?;
+    assert_eq!(r, 0, "row {id}");
+    Ok(())
+}
+
+async fn r_run(
+    e: &Engine,
+    trx: &innodb::api::Trx,
+    name: &str,
+    model: &Model,
+    ops: &[Op],
+) -> Result<(), Error> {
+    let mut c = e.open_table(name, Some(trx)).await?;
+    c.lock(LckMode::Ix).await?;
+    c.set_lock_mode(LckMode::X).await?;
+    let mut m = model.clone();
+    for &op in ops {
+        let row = new_row(&m, op);
+        match op {
+            Op::Insert(id, _) => {
+                let mut t = c.clust_read_tuple_create();
+                r_fill(&mut t, id, row.as_ref().unwrap())?;
+                c.insert_row(&t).await?;
+            }
+            Op::Update(id, ..) => {
+                r_seek(&mut c, id).await?;
+                let mut old = c.clust_read_tuple_create();
+                c.read_row(&mut old).await?;
+                let mut new = c.clust_read_tuple_create();
+                r_fill(&mut new, id, row.as_ref().unwrap())?;
+                c.update_row(&old, &new).await?;
+            }
+            Op::Delete(id) => {
+                r_seek(&mut c, id).await?;
+                c.delete_row().await?;
+            }
+        }
+        apply(&mut m, &[op]);
+    }
+    Ok(())
+}
+
+async fn r_scan(e: &Engine, name: &str, index: Option<&str>) -> Vec<(u32, Row)> {
+    let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
     let mut out = Vec::new();
-    while pcur.move_to_next(io).await.unwrap() {
-        if let Some(r) = pcur_user_rec(io, index, &pcur).await.unwrap()
-            && !r.is_deleted()
-        {
-            out.push(r);
+    {
+        let cur = e.open_table(name, Some(&trx)).await.unwrap();
+        let mut c = match index {
+            Some(i) => {
+                let mut s = cur.open_index_using_name(i).await.unwrap();
+                s.set_cluster_access();
+                s
+            }
+            None => cur.open_index_using_name(cur.index_name()).await.unwrap(),
+        };
+        let mut t = cur.clust_read_tuple_create();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            c.read_row(&mut t).await.unwrap();
+            let id = t.read_u32(0).unwrap().unwrap();
+            let v = t.col_get_value(1).unwrap().unwrap_or_default().to_vec();
+            let b = t.col_get_value(2).unwrap().map(<[u8]>::to_vec);
+            out.push((id, (v, b)));
+            t.clear();
+            r = c.next().await;
         }
+        let err = r.unwrap_err().code();
+        assert!(matches!(err, DbErr::EndOfIndex | DbErr::RecordNotFound), "{err:?}");
     }
-    io.commit().await.unwrap();
+    trx.commit().await.unwrap();
     out
 }
 
-fn row_tuple(t: &RowTable, id: u32, r: &Row) -> DTuple {
-    let mut row = t.row_template();
-    let ty = |i: usize| col_dtype(&t.dict.cols[i]);
-    row.fields[0] = data_field(ty(0), &key_bytes(id));
-    row.fields[1] = data_field(ty(1), &r.0);
-    row.fields[2] =
-        r.1.as_ref()
-            .map_or_else(|| null_field(ty(2)), |b| data_field(ty(2), b));
-    row
-}
-
-async fn insert(db: &Db, trx: &Arc<Trx>, t: &Arc<RowTable>, id: u32, r: &Row) {
-    let mut node = InsNode::new(t.clone());
-    node.row = row_tuple(t, id, r);
-    row_insert_for_client(&db.env, trx, &mut node).await.unwrap();
-    trx.mark_sql_stat_end();
-}
-
-async fn node_on(db: &Db, t: &Arc<RowTable>, id: u32) -> UpdNode {
-    let mut node = UpdNode::new(t.clone());
-    node.has_clust_rec_x_lock = false;
-    let key =
-        tuple_of(vec![data_field(col_dtype(&t.dict.cols[0]), &key_bytes(id))]);
-    let mut io = db.io().mtr().await.unwrap();
-    assert!(node.position_on_ref(&mut io, &key).await.unwrap(), "row {id}");
-    node
-}
-
-async fn update(
-    db: &Db,
-    trx: &Arc<Trx>,
-    t: &Arc<RowTable>,
-    id: u32,
-    old: &Row,
-    new: &Row,
-) {
-    let mut node = node_on(db, t, id).await;
-    node.update =
-        row_upd_calc_diff(t, &row_tuple(t, id, old), &row_tuple(t, id, new));
-    row_update_for_client(&db.env, trx, &mut node).await.unwrap();
-    trx.mark_sql_stat_end();
-}
-
-async fn delete(db: &Db, trx: &Arc<Trx>, t: &Arc<RowTable>, id: u32) {
-    let mut node = node_on(db, t, id).await;
-    node.is_delete = true;
-    row_update_for_client(&db.env, trx, &mut node).await.unwrap();
-    trx.mark_sql_stat_end();
-}
-
-/// Our workload on the C tables; returns the new models.
-async fn our_workload(db: &Db, mut models: Vec<Model>) -> Vec<Model> {
-    for (t, m) in db.tables.iter().zip(&mut models) {
-        // Committed: inserts, updates (BLOBs of C rows replaced, added,
-        // removed), deletes of C rows.
-        let trx =
-            db.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
-        for id in N + 100..N + 160 {
-            let r = row_of(id, 2);
-            insert(db, &trx, t, id, &r).await;
-            m.insert(id, r);
+/// The rows of `name` through both indexes, which must agree; with
+/// `validate`, every tree and the tablespace are checked too.
+async fn r_rows(e: &Engine, name: &str, validate: bool) -> Model {
+    let rows = r_scan(e, name, None).await;
+    let mut by_v = r_scan(e, name, Some("v_idx")).await;
+    by_v.sort_by_key(|r| r.0);
+    assert!(by_v == rows, "{name}: the secondary index disagrees");
+    if validate {
+        let srv = e.srv().unwrap();
+        let id = e.table_get_id(name).await.unwrap();
+        let rt = srv.adapters.row_env().table(id.0).unwrap();
+        for index in &rt.indexes {
+            let mut io = srv.io.mtr().await.unwrap();
+            innodb::btr::btr0btr::btr_validate_index(&mut io, &index.def)
+                .await
+                .unwrap_or_else(|m| panic!("{name}: {m}"));
         }
-        let ids: Vec<u32> =
-            m.keys().copied().filter(|id| *id < N && id % 4 == 0).collect();
-        for id in ids {
-            let new = row_of(id, 3);
-            update(db, &trx, t, id, &m[&id].clone(), &new).await;
-            m.insert(id, new);
-        }
-        let ids: Vec<u32> =
-            m.keys().copied().filter(|id| *id < N && id % 7 == 3).collect();
-        for id in ids {
-            delete(db, &trx, t, id).await;
-            m.remove(&id);
-        }
-        trx.commit().await.unwrap();
-
-        // Rolled back.
-        let trx =
-            db.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
-        for id in N + 200..N + 220 {
-            insert(db, &trx, t, id, &row_of(id, 4)).await;
-        }
-        let ids: Vec<u32> =
-            m.keys().copied().filter(|id| id % 9 == 5).collect();
-        for &id in &ids {
-            update(db, &trx, t, id, &m[&id].clone(), &row_of(id, 4)).await;
-        }
-        for id in ids.into_iter().filter(|id| id % 2 == 0) {
-            delete(db, &trx, t, id).await;
-        }
-        trx.rollback(&mut db.env.undoer()).await.unwrap();
+        let mut m = srv.io.mtr().await.unwrap();
+        innodb::fsp::fsp0fsp::fsp_validate(&mut m, rt.dict.space)
+            .await
+            .unwrap_or_else(|err| panic!("{name}: fsp_validate {err:?}"));
+        m.commit().await.unwrap();
     }
-    models
+    rows.into_iter().collect()
 }
 
-fn c_rows(dump: &str, t: &str) -> Vec<String> {
-    let p = format!("ROW {t} ");
-    dump.lines()
-        .filter_map(|l| l.find(&p).map(|i| l[i + p.len()..].to_owned()))
-        .collect()
+/// One step of ours, like [`c_step`]; returns the rows it found.
+async fn r_step(dir: &Path, imp: PoolImpl, step: Step, ctx: &str) -> Vec<Model> {
+    let e = Engine::startup_with_pool(config_in(dir), Some("Barracuda"), Some(imp))
+        .await
+        .unwrap_or_else(|err| panic!("{ctx}: startup {err:?}"));
+    if step.create {
+        r_create(&e).await;
+    }
+    let mut models = Vec::new();
+    for t in TABLES {
+        models.push(r_rows(&e, &table(t), true).await);
+    }
+    let found = models.clone();
+    if let Some(round) = step.commit {
+        for (t, m) in TABLES.iter().zip(&mut models) {
+            let ops = ops_for(m, round);
+            let mut tries = 0;
+            loop {
+                let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+                match r_run(&e, &trx, &table(t), m, &ops).await {
+                    Ok(()) => {
+                        trx.commit().await.unwrap();
+                        break;
+                    }
+                    Err(err)
+                        if matches!(err.code(), DbErr::LockWaitTimeout | DbErr::Deadlock)
+                            && tries < 20 =>
+                    {
+                        let _ = trx.rollback().await;
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    Err(err) => panic!("{ctx} {t}: {err:?}"),
+                }
+            }
+            apply(m, &ops);
+            // Our writes read back, trees valid.
+            assert!(r_rows(&e, &table(t), true).await == *m, "{ctx} {t}");
+        }
+    }
+    if !step.clean {
+        // A full flush and checkpoint, as the master thread makes every
+        // few seconds: the trx sys page reaches the disk. 1.0.6 reads
+        // `TRX_SYS_TRX_ID_STORE` at startup from a copy of the page
+        // cached before recovery (`trx_sys_file_format_max_check` runs
+        // before `recv_recovery_from_checkpoint_start`), so it ignores a
+        // newer value that is only in the redo log; after a crash of a
+        // session that wrote one and never flushed the page, it hands out
+        // transaction ids again (and fails with `DB_MISSING_HISTORY`).
+        // That holds for a C session as much as for ours.
+        let srv = e.srv().unwrap();
+        srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+    }
+    let mut open = Vec::new();
+    if let Some(round) = step.open {
+        for (t, m) in TABLES.iter().zip(&models) {
+            let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+            r_run(&e, &trx, &table(t), m, &ops_for(m, round)).await.unwrap();
+            open.push(trx);
+        }
+    }
+    if step.clean {
+        for trx in open {
+            trx.rollback().await.unwrap();
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    } else {
+        // The open transactions stay open: only the log is written.
+        std::mem::forget(open);
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    }
+    found
 }
 
-async fn our_side(
-    dir: PathBuf,
-    db: String,
-    imp: PoolImpl,
-) -> (Vec<Model>, String) {
-    let (d, n_recovered, needed) = Db::open(&dir, &db, imp).await;
-    assert!(needed, "the C crash needs recovery");
-    assert!(n_recovered >= 2, "the open C transactions were recovered");
-    d.purge().await;
-    let models = vec![c_model(), c_model()];
-    d.check(&models).await;
-    let models = our_workload(&d, models).await;
-    d.purge().await;
-    d.check(&models).await;
-    let rows: usize = models.iter().map(Model::len).sum();
-    d.shutdown().await;
+fn check(ctx: &str, who: &str, got: &[Model], want: &[Model], c: bool) {
+    for ((t, g), w) in TABLES.iter().zip(got).zip(want) {
+        let ok = if c { c_saw(g, w) } else { g == w };
+        assert!(ok, "{ctx}: {who} read {} rows of {t}, expected {}", g.len(), w.len());
+    }
+}
 
-    // Our clean shutdown needs no recovery on our side either.
-    let (d, n, needed) = Db::open(&dir, &db, imp).await;
-    assert!(!needed && n == 0);
-    d.check(&models).await;
-    d.shutdown().await;
-    let line = format!(
-        "{imp:?}: {n_recovered} C transactions rolled back, {rows} rows after our workload"
+/// The models after rounds `rounds` committed in order.
+fn models_after(rounds: &[u32]) -> Vec<Model> {
+    let mut m = Model::new();
+    for &r in rounds {
+        let ops = ops_for(&m, r);
+        apply(&mut m, &ops);
+    }
+    vec![m.clone(), m]
+}
+
+fn c_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
+    let ctx = format!("C first, {imp:?}");
+    let dir = root.join(format!("c_first_{imp:?}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // C creates, commits rounds 0 and 1, crashes with 2 open.
+    let got = run_c(&dir, Step { create: true, commit: Some(0), open: None, clean: true });
+    check(&ctx, "C", &got, &models_after(&[]), true);
+    let got = run_c(&dir, Step { create: false, commit: Some(1), open: Some(2), clean: false });
+    check(&ctx, "C", &got, &models_after(&[0]), true);
+    // We recover, commit 3, crash with 4 open.
+    let s = Step { create: false, commit: Some(3), open: Some(4), clean: false };
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models_after(&[0, 1]), false);
+    // C recovers, commits 5, shuts down.
+    let got = run_c(&dir, Step { create: false, commit: Some(5), open: None, clean: true });
+    check(&ctx, "C", &got, &models_after(&[0, 1, 3]), true);
+    // We open, commit 6, shut down.
+    let s = Step { create: false, commit: Some(6), open: None, clean: true };
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models_after(&[0, 1, 3, 5]), false);
+    let got = run_c(&dir, Step { create: false, commit: None, open: None, clean: true });
+    check(&ctx, "C", &got, &models_after(&[0, 1, 3, 5, 6]), true);
+    println!(
+        "{ctx}: {} rows per table after 5 rounds, through a crash of each engine",
+        models_after(&[0, 1, 3, 5, 6])[0].len()
     );
-    (models, line)
+}
+
+fn ours_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
+    let ctx = format!("ours first, {imp:?}");
+    let dir = root.join(format!("ours_first_{imp:?}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // We create, commit rounds 0 and 1, crash with 2 open.
+    let s = Step { create: true, commit: Some(0), open: None, clean: true };
+    rt.block_on(r_step(&dir, imp, s, &ctx));
+    let s = Step { create: false, commit: Some(1), open: Some(2), clean: false };
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models_after(&[0]), false);
+    // C recovers, commits 3, crashes with 4 open.
+    let got = run_c(&dir, Step { create: false, commit: Some(3), open: Some(4), clean: false });
+    check(&ctx, "C", &got, &models_after(&[0, 1]), true);
+    // We recover, commit 5, shut down.
+    let s = Step { create: false, commit: Some(5), open: None, clean: true };
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models_after(&[0, 1, 3]), false);
+    // C opens, commits 6, shuts down; we check.
+    let got = run_c(&dir, Step { create: false, commit: Some(6), open: None, clean: true });
+    check(&ctx, "C", &got, &models_after(&[0, 1, 3, 5]), true);
+    let s = Step { create: false, commit: None, open: None, clean: true };
+    let got = rt.block_on(r_step(&dir, imp, s, &ctx));
+    check(&ctx, "we", &got, &models_after(&[0, 1, 3, 5, 6]), false);
+    println!(
+        "{ctx}: {} rows per table after 5 rounds, through a crash of each engine",
+        models_after(&[0, 1, 3, 5, 6])[0].len()
+    );
 }
 
 #[test]
-fn c_and_our_stack_read_each_others_files() {
+fn c_and_our_engine_share_files_through_crashes() {
     if std::env::var_os(ROLE_ENV).is_some() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let crashed = root.path().join("crashed");
-    let out = run_child("create", &crashed, None);
-    let db = out
-        .lines()
-        .find_map(|l| l.split_once("DB=").map(|(_, db)| db.trim().to_owned()))
-        .expect("database name");
-
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     for imp in [PoolImpl::Hash, PoolImpl::VmCache] {
-        let dir = root.path().join(format!("{imp:?}"));
-        copy_dir(&crashed, &dir);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (models, line) =
-            rt.block_on(our_side(dir.clone(), db.clone(), imp));
-        drop(rt);
-        println!("{line}");
-
-        let dump = run_child("verify", &dir, Some(&db));
-        for ((t, _), m) in TABLES.iter().zip(&models) {
-            let want: Vec<String> =
-                m.iter().map(|(id, r)| describe(*id, r)).collect();
-            assert_eq!(
-                c_rows(&dump, t),
-                want,
-                "{imp:?} {t}: C reads our rows"
-            );
-            assert!(dump.contains(&format!("SEC {t} {}", m.len())));
-        }
-        println!(
-            "{imp:?}: C 1.0.6 read {} rows of ours through both indexes and wrote one row per table",
-            models.iter().map(Model::len).sum::<usize>()
-        );
+        c_first(root.path(), imp, &rt);
+        ours_first(root.path(), imp, &rt);
     }
 }

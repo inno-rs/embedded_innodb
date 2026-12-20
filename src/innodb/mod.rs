@@ -1,1 +1,1 @@
-pub mod innodb0types;
+pub(crate) mod innodb0types;
