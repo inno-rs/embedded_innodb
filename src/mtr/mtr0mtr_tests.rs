@@ -543,11 +543,73 @@ async fn redo_self_check_catches_unlogged_writes() {
         p.write_bytes(300, b"abc");
     }
     let group = log.take_group();
-    verify_redo_group(&group, [(id, &st, &frame[..])]);
+    verify_redo_group(&group, [(id, &st, &frame[..], None)]);
     // An unlogged byte.
     frame[5000] = 1;
     let r = std::panic::catch_unwind(|| {
-        verify_redo_group(&group, [(id, &st, &frame[..])])
+        verify_redo_group(&group, [(id, &st, &frame[..], None)])
+    });
+    assert!(r.is_err());
+}
+
+/// The redo self-check of a compressed index page compares the
+/// compressed page too: a change made to it without a record is caught.
+#[test]
+fn redo_self_check_covers_compressed_pages() {
+    use crate::{
+        fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
+        mtr::mtr0mtr::{PageState, verify_redo_group},
+        page::{
+            page0cur::page_cur_insert_rec_zip,
+            page0page::{PAGE_NEW_INFIMUM, page_create_zip},
+            page0zip::PageZipDes,
+            page0zip_tests::Kind,
+        },
+        rem::rem0rec::rec_get_offsets,
+    };
+    let id = pid(3);
+    let kind = Kind::Clust;
+    let index = kind.index();
+    let mut frame = vec![0u8; UNIV_PAGE_SIZE];
+    frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+        .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
+    let mut zip = PageZipDes::new(4096);
+    let st = PageState {
+        modified: true,
+        zip_size: 4096,
+        before: Some(frame.clone().into()),
+        before_zip: Some(zip.clone()),
+        ..Default::default()
+    };
+    let mut recs = Vec::new();
+    page_create_zip(&mut frame, &mut zip, &index, 0, &mut recs).unwrap();
+    let mut cur = PAGE_NEW_INFIMUM;
+    for key in [5u32, 9, 7] {
+        let (buf, origin) = kind.rec(&index, key);
+        let offsets =
+            rec_get_offsets(&buf, origin, &index, usize::MAX).unwrap();
+        page_cur_insert_rec_zip(
+            &mut frame, &mut zip, &mut cur, &index, &buf, origin, &offsets,
+            &mut recs,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let group = encode_mtr_group(
+        &recs
+            .into_iter()
+            .map(|(ty, body)| {
+                MlogRecord::new(ty, id.space_id, id.page_no, body)
+            })
+            .collect::<Vec<_>>(),
+    );
+    verify_redo_group(&group, [(id, &st, &frame[..], Some(&zip))]);
+    // An unlogged change of the compressed page.
+    let mut bad = zip.clone();
+    let n = bad.data.len();
+    bad.data[n - 100] ^= 1;
+    let r = std::panic::catch_unwind(|| {
+        verify_redo_group(&group, [(id, &st, &frame[..], Some(&bad))])
     });
     assert!(r.is_err());
 }

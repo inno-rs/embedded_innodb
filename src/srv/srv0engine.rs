@@ -80,7 +80,7 @@ use crate::{
     },
     os::{
         os0file::{CreateMode, OsErrorKind},
-        os0io::{IoBackend, default_backend},
+        os0io::{FlaggedBackend, IoBackend, default_backend},
     },
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
     srv::{
@@ -148,9 +148,48 @@ pub struct SrvVars {
     pub rollback_on_timeout: AtomicBool,
     /// `srv_io_capacity`.
     pub io_capacity: AtomicU64,
+    /// `srv_print_verbose_log`: the startup and shutdown messages are
+    /// printed.
+    pub print_verbose_log: AtomicBool,
+    /// `srv_innodb_status`; no effect (see [`SrvConfig::status_file`]).
+    pub status_file: AtomicBool,
+    /// `srv_stats_sample_pages`; no effect (see
+    /// [`SrvConfig::stats_sample_pages`]).
+    pub stats_sample_pages: AtomicU64,
+    /// `srv_n_spin_wait_rounds`; no effect (see
+    /// [`SrvConfig::sync_spin_loops`]).
+    pub sync_spin_loops: AtomicU64,
+    /// `lru_old_blocks_pct`; not applied (see
+    /// [`SrvConfig::lru_old_blocks_pct`]).
+    pub lru_old_blocks_pct: AtomicU64,
+    /// `lru_block_access_recency` in ms; not applied (see
+    /// [`SrvConfig::lru_block_access_recency`]).
+    pub lru_block_access_recency: AtomicU64,
     /// `srv_file_format`: the format given to `ib_startup`, or the
     /// `file_format` setting.
     pub file_format: AtomicU32,
+}
+
+impl SrvVars {
+    /// The run-time variables at their startup values.
+    fn new(s: &SrvStartup) -> Self {
+        let c = &s.cfg;
+        SrvVars {
+            flush_log_at_trx_commit: AtomicU64::new(s.flush_log_at_trx_commit),
+            file_per_table: AtomicBool::new(s.file_per_table),
+            rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
+            io_capacity: AtomicU64::new(c.io_capacity),
+            print_verbose_log: AtomicBool::new(c.print_verbose_log),
+            status_file: AtomicBool::new(c.status_file),
+            stats_sample_pages: AtomicU64::new(c.stats_sample_pages),
+            sync_spin_loops: AtomicU64::new(c.sync_spin_loops),
+            lru_old_blocks_pct: AtomicU64::new(c.lru_old_blocks_pct),
+            lru_block_access_recency: AtomicU64::new(
+                c.lru_block_access_recency,
+            ),
+            file_format: AtomicU32::new(c.file_format),
+        }
+    }
 }
 
 /// Counters of the status variables that no layer keeps itself.
@@ -199,6 +238,43 @@ struct Tasks {
     purge: Option<PurgeTask>,
     rollback: Option<tokio::task::JoinHandle<Result<(), DbErr>>>,
     ibuf: Option<IbufBackground>,
+    drop: Option<DropTask>,
+}
+
+/// The part of `srv_master_thread` that drops the tables of the
+/// background drop list (`ddl_drop_tables_in_background`), once a second.
+struct DropTask {
+    stop: Arc<tokio::sync::Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl DropTask {
+    fn spawn(srv: &Arc<Srv>) -> DropTask {
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let weak = Arc::downgrade(srv);
+        let s = stop.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = s.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let Some(srv) = weak.upgrade() else { return };
+                if !srv.dict.background_drop_list().is_empty()
+                    && let Err(e) = srv.drop_tables_in_background().await
+                {
+                    warn!("background drop: {e:?}");
+                }
+            }
+        });
+        DropTask { stop, handle }
+    }
+
+    /// Stops the task between two rounds.
+    async fn stop(self) {
+        self.stop.notify_one();
+        let _ = self.handle.await;
+    }
 }
 
 /// The [`Preflush`] of the engine's buffer pool, owned through the stack.
@@ -437,8 +513,25 @@ async fn find_single_table_spaces(
 impl Srv {
     /// `innobase_start_or_create`.
     pub async fn startup(s: SrvStartup) -> Result<Arc<Srv>, DbErr> {
+        Self::startup_with_backend(s, default_backend()).await
+    }
+
+    /// [`Srv::startup`] doing its file I/O through `backend`.
+    pub async fn startup_with_backend(
+        s: SrvStartup,
+        backend: Arc<dyn IoBackend>,
+    ) -> Result<Arc<Srv>, DbErr> {
+        let vars = SrvVars::new(&s);
         let cfg = s.cfg;
-        let backend = default_backend();
+        // `innodb_flush_method`: O_SYNC log files, uncached data files.
+        let log_backend = FlaggedBackend::wrap(
+            backend.clone(),
+            cfg.flush_method.log_open_flags(),
+        );
+        let data_backend = FlaggedBackend::wrap(
+            backend.clone(),
+            cfg.flush_method.data_open_flags(),
+        );
         let data_dir = cfg.data_dir();
         if !data_dir.is_dir() {
             error!(
@@ -472,7 +565,7 @@ impl Srv {
                 FilePageStore::open_dir(&*backend, &data_dir, &names).await?
             };
             let r = srv_start_log_and_recover(
-                &*backend,
+                &*log_backend,
                 &log_cfg,
                 data.create_new_db,
                 &store,
@@ -490,6 +583,7 @@ impl Srv {
                 r.checkpoint_lsn, r.recovered_lsn, r.n_pages_applied
             );
         }
+        log.set_flush_method(cfg.flush_method);
         let log = Arc::new(log);
 
         // 3. File spaces, buffer pool, mini-transaction environment.
@@ -500,7 +594,7 @@ impl Srv {
         let fil = Arc::new(Fil::with_backend(
             cfg.open_files,
             Arc::new(fil_cfg),
-            backend.clone(),
+            data_backend,
         ));
         let sys_name = data.files[0].0.display().to_string();
         if !fil.space_create(&sys_name, 0, 0, FilType::FilTablespace) {
@@ -650,18 +744,9 @@ impl Srv {
         }
         let purge = TrxPurge::new(&trx_sys);
 
-        let io_capacity = cfg.io_capacity;
         let srv = Arc::new(Srv {
             cfg,
-            vars: SrvVars {
-                flush_log_at_trx_commit: AtomicU64::new(
-                    s.flush_log_at_trx_commit,
-                ),
-                file_per_table: AtomicBool::new(s.file_per_table),
-                rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
-                io_capacity: AtomicU64::new(io_capacity),
-                file_format: AtomicU32::new(file_format),
-            },
+            vars,
             stats: SrvStats::default(),
             backend,
             fil,
@@ -730,9 +815,17 @@ impl Srv {
             purge: Some(purge_task),
             rollback,
             ibuf: Some(ibuf_task),
+            drop: Some(DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
         srv.create_foreign_tables().await?;
+        if srv.verbose() {
+            info!(
+                "Embedded InnoDB {} started; log sequence number {}",
+                crate::api::INNODB_VERSION_STR,
+                srv.log.get_lsn()
+            );
+        }
         Ok(srv)
     }
 
@@ -913,8 +1006,9 @@ impl Srv {
 
     /// The end of a transaction commit (`trx_commit_off_kernel`'s log
     /// write): with `flush_log_at_trx_commit` 1 the log is written and
-    /// flushed up to the commit, with 2 only written, with 0 left to the
-    /// once-a-second background sync.
+    /// flushed up to the commit (only written with `flush_method =
+    /// nosync`), with 2 only written, with 0 left to the once-a-second
+    /// background sync.
     pub async fn commit_log_write(&self) -> Result<(), DbErr> {
         let lsn = self.log.get_lsn();
         self.stats.log_write_reqs.fetch_add(1, Ordering::Relaxed);
@@ -923,7 +1017,7 @@ impl Srv {
             2 => self.log.write_to(lsn, false).await,
             _ => {
                 self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
-                self.log.flush_up_to(lsn).await
+                self.log.commit_flush_up_to(lsn).await
             }
         }
     }
@@ -937,6 +1031,12 @@ impl Srv {
         }
     }
 
+    /// `srv_print_verbose_log`: whether the informational startup and
+    /// shutdown messages are printed.
+    pub fn verbose(&self) -> bool {
+        self.vars.print_verbose_log.load(Ordering::Relaxed)
+    }
+
     /// Whether [`Srv::shutdown`] has run.
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::Acquire)
@@ -946,6 +1046,9 @@ impl Srv {
     pub async fn shutdown(&self, mode: SrvShutdown) -> Result<(), DbErr> {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
+        }
+        if self.verbose() {
+            info!("starting shutdown");
         }
         let tasks = self.tasks.lock().take();
         let mut first_err = Ok(());
@@ -958,6 +1061,14 @@ impl Srv {
             }
         };
         if let Some(mut t) = tasks {
+            if let Some(d) = t.drop.take() {
+                d.stop().await;
+            }
+            // The tables whose handles are closed by now
+            // (`srv_master_thread` drops them before it stops).
+            if !self.dict.background_drop_list().is_empty() {
+                note(self.drop_tables_in_background().await.map(|_| ()));
+            }
             if let Some(h) = t.rollback.take() {
                 note(h.await.unwrap_or(Err(DbErr::Error)));
             }
@@ -999,7 +1110,9 @@ impl Srv {
                 note(self.stack.pool.shutdown(ShutdownFlush::Normal).await);
                 let lsn = self.log.last_checkpoint_lsn();
                 note(self.write_flushed_lsn_to_data_files(lsn).await);
-                info!("shutdown completed; log sequence number {lsn}");
+                if self.verbose() {
+                    info!("shutdown completed; log sequence number {lsn}");
+                }
             }
         }
         note(self.fil.flush_file_spaces(FilType::FilTablespace).await);

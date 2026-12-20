@@ -433,6 +433,14 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
             _ => PoolImpl::Auto,
         },
+        print_verbose_log: boolean(c, "print_verbose_log")?,
+        status_file: boolean(c, "status_file")?,
+        stats_sample_pages: int(c, "stats_sample_pages")?,
+        sync_spin_loops: int(c, "sync_spin_loops")?,
+        lru_old_blocks_pct: int(c, "lru_old_blocks_pct")?,
+        lru_block_access_recency: int(c, "lru_block_access_recency")?,
+        adaptive_flushing: boolean(c, "adaptive_flushing")?,
+        btr_search_enabled: !boolean(c, "adaptive_hash_index")?,
     };
     Ok(SrvStartup {
         cfg,
@@ -586,6 +594,28 @@ impl Engine {
                     .store(int(&c, "io_capacity")?, Ordering::Relaxed),
                 "max_purge_lag" => {
                     srv.trx_sys.set_max_purge_lag(int(&c, "max_purge_lag")?)
+                }
+                "print_verbose_log" => v.print_verbose_log.store(
+                    boolean(&c, "print_verbose_log")?,
+                    Ordering::Relaxed,
+                ),
+                "status_file" => v
+                    .status_file
+                    .store(boolean(&c, "status_file")?, Ordering::Relaxed),
+                "stats_sample_pages" => v
+                    .stats_sample_pages
+                    .store(int(&c, "stats_sample_pages")?, Ordering::Relaxed),
+                "sync_spin_loops" => v
+                    .sync_spin_loops
+                    .store(int(&c, "sync_spin_loops")?, Ordering::Relaxed),
+                "lru_old_blocks_pct" => v
+                    .lru_old_blocks_pct
+                    .store(int(&c, "lru_old_blocks_pct")?, Ordering::Relaxed),
+                "lru_block_access_recency" => {
+                    v.lru_block_access_recency.store(
+                        int(&c, "lru_block_access_recency")?,
+                        Ordering::Relaxed,
+                    )
                 }
                 _ => {}
             }

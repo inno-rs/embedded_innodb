@@ -34,6 +34,7 @@ use std::{
     task::{Context, Poll},
 };
 
+pub use crate::os::os0file::OpenFlags;
 use crate::os::os0file::{
     CreateMode, OsError, OsErrorKind, OsFile, OsResult, os_file_delete,
 };
@@ -106,8 +107,70 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
         mode: CreateMode,
     ) -> IoFuture<'static, Arc<dyn IoFile>>;
 
+    /// Open or create `path` according to `mode`, with the open `flags`
+    /// of the flush method. Backends that do not model them (simulated
+    /// files) ignore them.
+    fn open_with(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+        flags: OpenFlags,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        let _ = flags;
+        self.open(path, mode)
+    }
+
     /// Delete `path`.
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()>;
+}
+
+/// A backend that opens every file of `inner` with `flags` added: the log
+/// files (`O_SYNC`) or the data files (no cache) of a flush method.
+#[derive(Debug, Clone)]
+pub struct FlaggedBackend {
+    inner: Arc<dyn IoBackend>,
+    flags: OpenFlags,
+}
+
+impl FlaggedBackend {
+    /// `inner`, or `inner` opening its files with `flags`.
+    pub fn wrap(
+        inner: Arc<dyn IoBackend>,
+        flags: OpenFlags,
+    ) -> Arc<dyn IoBackend> {
+        if flags == OpenFlags::default() {
+            inner
+        } else {
+            Arc::new(FlaggedBackend { inner, flags })
+        }
+    }
+}
+
+impl IoBackend for FlaggedBackend {
+    fn open(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        self.inner.open_with(path, mode, self.flags)
+    }
+
+    fn open_with(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+        flags: OpenFlags,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        let flags = OpenFlags {
+            sync: flags.sync || self.flags.sync,
+            nocache: flags.nocache || self.flags.nocache,
+        };
+        self.inner.open_with(path, mode, flags)
+    }
+
+    fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.inner.delete(path)
+    }
 }
 
 /// Run `f` on Tokio's blocking pool if a runtime is available, otherwise
@@ -399,8 +462,17 @@ impl IoBackend for StdIoBackend {
         path: PathBuf,
         mode: CreateMode,
     ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        self.open_with(path, mode, OpenFlags::default())
+    }
+
+    fn open_with(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+        flags: OpenFlags,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
         Box::pin(run_blocking(move || {
-            let file = Arc::new(OsFile::create(&path, mode)?);
+            let file = Arc::new(OsFile::create_with(&path, mode, flags)?);
             Ok(Arc::new(StdIoFile { file, path }) as Arc<dyn IoFile>)
         }))
     }
