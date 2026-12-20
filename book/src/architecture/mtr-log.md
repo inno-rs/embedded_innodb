@@ -104,9 +104,19 @@ before an mtr: it writes the log buffer, asks the buffer pool to flush old pages
 (`Preflush::flush_list`) and checkpoints, with the ages of `log_calc_max_ages`.
 `LogBackgroundTask` syncs the log every second and checkpoints every ten.
 
-Commit durability: a transaction that wrote undo flushes the redo log up to its
-commit record before `Trx::commit` returns (`flush_log_at_trx_commit = 1`), after
-it has released its locks.
+Commit durability: a transaction that wrote undo makes its commit record as
+durable as `flush_log_at_trx_commit` says before `Trx::commit` returns, after it
+has released its locks (`trx_commit_off_kernel`; a prepare does the same):
+
+| `flush_log_at_trx_commit` | At commit | Background (`LogBackgroundTask`, once a second) |
+|---|---|---|
+| 1 (default) | write and fsync (only write with `flush_method = nosync`) | write and fsync |
+| 2 | write (survives a process crash, not an OS crash) | write and fsync |
+| 0 | nothing (a process crash loses up to about a second of commits) | write and fsync |
+
+The setting can be changed on a running engine (`ib_cfg_set`);
+`harness/tests/engine_durability.rs` kills a process after a commit under each
+mode and checks what recovery finds.
 
 The crash tests in `row::row0pool_tests` (see [Testing](../contributing/testing.md))
 cover the whole path: a workload on the pool and the real log, a crash with lost

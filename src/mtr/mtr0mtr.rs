@@ -204,6 +204,24 @@ impl LogSink {
             LogSink::NoRedo(_) => Ok(()),
         }
     }
+
+    /// The log write of a transaction commit or prepare
+    /// (`trx_commit_off_kernel`, `trx_prepare_off_kernel`) as
+    /// `srv_flush_log_at_trx_commit` says: 0 leaves the log to the
+    /// once-a-second background write and flush, 1 writes and flushes it
+    /// up to its current end (only writes it with `flush_method =
+    /// nosync`), 2 only writes it (it survives a process crash but not an
+    /// OS crash until the background flush).
+    pub async fn commit_write(
+        &self,
+        flush_log_at_trx_commit: u64,
+    ) -> Result<(), DbErr> {
+        match (self, flush_log_at_trx_commit) {
+            (LogSink::NoRedo(_), _) | (_, 0) => Ok(()),
+            (LogSink::Redo(l), 2) => l.write_to(l.get_lsn(), false).await,
+            (LogSink::Redo(l), _) => l.commit_flush_up_to(l.get_lsn()).await,
+        }
+    }
 }
 
 impl MtrLogSink for LogSink {
