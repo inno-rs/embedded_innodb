@@ -12,3 +12,7 @@ pub(crate) mod test0pool;
 /// A crash-simulating I/O backend (torn and lost writes).
 #[cfg(test)]
 pub(crate) mod test0crash;
+
+/// An I/O backend that counts fsyncs and records open flags.
+#[cfg(test)]
+pub(crate) mod test0fsync;

@@ -1044,3 +1044,70 @@ async fn pre_rollback_hook_runs_at_startup() {
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The `ib_cfg` variables that reach the engine: their startup values
+/// (`flush_method`, the inverted `adaptive_hash_index`, ...) and, for
+/// the ones settable at any time, `ib_cfg_set` on the running engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cfg_variables_reach_the_engine() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use crate::srv::FlushMethod;
+    for method in ["nosync", "O_DSYNC", "O_DIRECT", "littlesync"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("flush_method", method).unwrap();
+        c.set_bool_off("print_verbose_log").unwrap();
+        c.set_bool_on("status_file").unwrap();
+        c.set_int("stats_sample_pages", 20).unwrap();
+        c.set_int("sync_spin_loops", 7).unwrap();
+        c.set_int("lru_old_blocks_pct", 50).unwrap();
+        c.set_int("lru_block_access_recency", 1000).unwrap();
+        c.set_bool_off("adaptive_flushing").unwrap();
+        c.set_bool_on("adaptive_hash_index").unwrap();
+        let e = Engine::startup(c, None).await.unwrap();
+        let srv = e.srv().unwrap().clone();
+        assert_eq!(srv.cfg.flush_method, FlushMethod::parse(method).unwrap());
+        assert_eq!(srv.log.flush_method(), srv.cfg.flush_method);
+        assert!(!srv.cfg.adaptive_flushing);
+        // 1.0.6: setting adaptive_hash_index disables the index.
+        assert!(!srv.cfg.btr_search_enabled);
+        let v = &srv.vars;
+        assert!(!v.print_verbose_log.load(Relaxed));
+        assert!(v.status_file.load(Relaxed));
+        assert_eq!(v.stats_sample_pages.load(Relaxed), 20);
+        assert_eq!(v.sync_spin_loops.load(Relaxed), 7);
+        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 50);
+        assert_eq!(v.lru_block_access_recency.load(Relaxed), 1000);
+        // A commit with the method works, and the data survive a restart.
+        create_filled_table(&e, 50).await;
+        assert_eq!(count_rows(&e, None).await, 50);
+        // Settable at any time: the live value follows.
+        e.cfg_set("print_verbose_log", CfgValue::Bool(true)).unwrap();
+        e.cfg_set("status_file", CfgValue::Bool(false)).unwrap();
+        e.cfg_set("stats_sample_pages", CfgValue::Ulint(3)).unwrap();
+        e.cfg_set("sync_spin_loops", CfgValue::Ulong(9)).unwrap();
+        e.cfg_set("lru_old_blocks_pct", CfgValue::Ulint(20)).unwrap();
+        e.cfg_set("lru_block_access_recency", CfgValue::Ulint(5)).unwrap();
+        assert!(v.print_verbose_log.load(Relaxed));
+        assert!(!v.status_file.load(Relaxed));
+        assert_eq!(v.stats_sample_pages.load(Relaxed), 3);
+        assert_eq!(v.sync_spin_loops.load(Relaxed), 9);
+        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 20);
+        assert_eq!(v.lru_block_access_recency.load(Relaxed), 5);
+        // Out of range values leave the live value alone.
+        e.cfg_set("lru_old_blocks_pct", CfgValue::Ulint(99)).unwrap_err();
+        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 20);
+        for ro in ["flush_method", "adaptive_flushing", "adaptive_hash_index"]
+        {
+            let val = e.cfg_get(ro).unwrap();
+            assert_eq!(e.cfg_set(ro, val).unwrap_err(), DbErr::Readonly);
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("flush_method", method).unwrap();
+        let e = Engine::startup(c, None).await.unwrap();
+        assert_eq!(count_rows(&e, None).await, 50);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
