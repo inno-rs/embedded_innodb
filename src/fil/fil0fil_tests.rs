@@ -716,4 +716,85 @@ mod tests {
         );
         drop(data_home);
     }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_files_are_limited_by_closing_the_lru_file(fil: TestFil) {
+        // max_n_open is 10; the system tablespace stays open.
+        let sys = fil.make_file("ibdata1", 8);
+        assert!(fil.space_create(&sys, 0, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&sys, 8, 0, false));
+        fil.read_page(PageId { space_id: 0, page_no: 0 }, &mut page_of(0))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..30u32 {
+            let id = fil
+                .create_new_single_table_space(100 + i, &format!("t{i}"), 0, 4)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        // Writes, fsyncs and reads through every space, twice over.
+        for round in 0..2u8 {
+            for &id in &ids {
+                let p = page_of(round + 1);
+                fil.write_page(PageId { space_id: id, page_no: 3 }, &p)
+                    .await
+                    .unwrap();
+                fil.flush(id).await.unwrap();
+                assert!(fil.n_open() <= 10, "{} open", fil.n_open());
+            }
+            for &id in &ids {
+                let mut p = page_of(0);
+                fil.read_page(PageId { space_id: id, page_no: 3 }, &mut p)
+                    .await
+                    .unwrap();
+                assert_eq!(p[100], round + 1);
+                assert!(fil.n_open() <= 10, "{} open", fil.n_open());
+            }
+        }
+        // The system tablespace was never closed.
+        assert!(fil.space_get_by_id(0).unwrap().nodes().nodes[0].is_open());
+        // Unflushed writes keep a file open until a flush: the limit is
+        // then exceeded only after the flush failed to help, never by
+        // closing a modified file.
+        for &id in &ids[..12] {
+            fil.write_page(PageId { space_id: id, page_no: 2 }, &page_of(9))
+                .await
+                .unwrap();
+        }
+        for &id in &ids[..12] {
+            let mut p = page_of(0);
+            fil.read_page(PageId { space_id: id, page_no: 2 }, &mut p)
+                .await
+                .unwrap();
+            assert_eq!(p[0], 9);
+        }
+        assert!(fil.n_open() <= 10, "{} open", fil.n_open());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_with_io_in_flight_is_not_closed(fil: TestFil) {
+        let a =
+            fil.create_new_single_table_space(50, "a", 0, 4).await.unwrap();
+        fil.read_page(PageId { space_id: a, page_no: 0 }, &mut page_of(0))
+            .await
+            .unwrap();
+        let space = fil.space_get_by_id(a).unwrap();
+        // A handle held elsewhere stands for an I/O in flight.
+        let held = space.nodes().nodes[0].file.clone().unwrap();
+        assert!(!fil.try_to_close_file_in_lru());
+        drop(held);
+        assert!(fil.try_to_close_file_in_lru());
+        assert!(!space.nodes().nodes[0].is_open());
+        // A written but not flushed file is not closed either.
+        fil.write_page(PageId { space_id: a, page_no: 1 }, &page_of(3))
+            .await
+            .unwrap();
+        assert!(!fil.try_to_close_file_in_lru());
+        fil.flush(a).await.unwrap();
+        assert!(fil.try_to_close_file_in_lru());
+    }
 }

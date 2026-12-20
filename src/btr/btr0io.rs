@@ -27,6 +27,7 @@ use crate::{
         mtr0mtr::{Mtr, MtrLogSink, MtrPage},
         mtr0types::MtrLogMode,
     },
+    page::page0zip::PageZipDes,
 };
 
 /// An entry of the mini-transaction memo.
@@ -72,6 +73,15 @@ pub trait BtrIo: FspIo {
     /// The lock system whose record locks follow the records the tree
     /// moves, if any.
     fn lock_sys(&self) -> Option<LockSys>;
+
+    /// The frame of `page` and, for a page of a compressed tablespace,
+    /// its compressed image (`buf_block_get_page_zip`). Like
+    /// [`FilePages::page`], a page this mini-transaction does not hold is
+    /// X-latched.
+    fn page_zip(
+        &mut self,
+        page: PageId,
+    ) -> impl Future<Output = Result<(&[u8], Option<&PageZipDes>), DbErr>> + Send;
 
     /// The insert buffer, if one is started for these pages.
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {
@@ -325,6 +335,16 @@ impl BtrIo for MemBtr {
     fn lock_sys(&self) -> Option<LockSys> {
         self.lock_sys.clone()
     }
+
+    async fn page_zip(
+        &mut self,
+        page: PageId,
+    ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
+        if self.page_latch(page).is_none() {
+            self.latch_page(page, PageLatch::X).await?;
+        }
+        self.spaces.page_and_zip(page.space_id, page.page_no)
+    }
 }
 
 impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
@@ -356,6 +376,17 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn lock_sys(&self) -> Option<LockSys> {
         self.env().and_then(|e| e.lock_sys.clone())
+    }
+
+    async fn page_zip(
+        &mut self,
+        page: PageId,
+    ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
+        let s = match self.slot_of(page) {
+            Some(s) => s,
+            None => self.get_x(page).await?,
+        };
+        Ok((self.bytes(s), self.zip(s)))
     }
 
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {
