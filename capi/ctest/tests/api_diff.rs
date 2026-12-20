@@ -32,11 +32,6 @@ use innodb_capi_ctest::refprogs;
 /// A listed scenario that matches fails its test, so that it is removed.
 const EXPECTED_DIFF: &[(&str, &str)] = &[
     (
-        "client_cmp",
-        "ib_set_client_compare is not yet wired into the record comparison \
-         (engine work in progress)",
-    ),
-    (
         "compressed",
         "compressed tables (page_size 1..16 KB) are not supported yet: \
          DB_UNSUPPORTED (engine work in progress)",
