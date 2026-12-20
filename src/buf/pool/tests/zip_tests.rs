@@ -275,8 +275,8 @@ pub(crate) async fn zip_corruption_is_detected<F: PoolFactory>() {
         .unwrap();
     assert_eq!(g.zip().unwrap().data[zip_size - 100], bad[zip_size - 100]);
     drop(g);
-    // A compressed index page cannot be decompressed without the codec
-    // (phase A); its read fails cleanly.
+    // A compressed index page whose stream does not decompress: its read
+    // fails cleanly.
     let mut idx = initial_zip_page(zip_size, 7);
     idx[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
         .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
@@ -285,6 +285,70 @@ pub(crate) async fn zip_corruption_is_detected<F: PoolFactory>() {
     let r = p.get(zid(7), LatchMode::Shared, GetMode::Always).await;
     assert_eq!(r.err(), Some(DbErr::Corruption));
     F::quiescent(&p).await;
+}
+
+/// A compressed index page built by the page codec, at every compressed
+/// page size: read through the pool, the frame is the decompressed page
+/// and the image the page on disk.
+pub(crate) async fn zip_index_page_is_decompressed_on_read<F: PoolFactory>() {
+    use crate::{
+        page::{
+            page0cur::page_cur_tuple_insert_logged,
+            page0page::{
+                PAGE_HEADER, PAGE_NEW_INFIMUM, page_create, page_get_n_recs,
+            },
+            page0types::NoLog,
+            page0zip::{PageZipDes, page_zip_compress, page_zip_validate},
+        },
+        tests::test0utils::{kv_index_sys, kv_tuple},
+    };
+    for zip_size in SIZES {
+        let env = Env::new();
+        add_zip_space(&env, zip_size);
+        let index = kv_index_sys(true);
+        let mut page = vec![0u8; UNIV_PAGE_SIZE];
+        page_create(&mut page, true).unwrap();
+        let mut prev = PAGE_NEW_INFIMUM;
+        for key in 0..8u32 {
+            let val = vec![b'v'; key as usize * 3];
+            let t = kv_tuple(&index, key, Some(&val));
+            prev = page_cur_tuple_insert_logged(
+                &mut page, prev, &index, &t, 0, &mut NoLog,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let mut zip = PageZipDes::new(zip_size);
+        assert!(page_zip_compress(&mut zip, &page, &index, None));
+        let mut img = zip.data.to_vec();
+        img[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]
+            .copy_from_slice(&9u32.to_be_bytes());
+        img[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID
+            ..FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID + 4]
+            .copy_from_slice(&ZSPACE.to_be_bytes());
+        buf_flush_init_for_writing_zip(&mut img, 77, true);
+        env.fil.write(ZSPACE, 9, 0, &img).await.unwrap();
+
+        let p = F::make(&env, cfg(16), env.deps());
+        p.space_added(ZSPACE, ZPAGES).unwrap();
+        let g = p
+            .get(zid(9), LatchMode::Shared, GetMode::Always)
+            .await
+            .unwrap()
+            .unwrap();
+        let frame = g.as_ref();
+        assert_eq!(page_get_n_recs(frame), 8, "{zip_size}");
+        assert_eq!(
+            frame[PAGE_HEADER..UNIV_PAGE_SIZE - 8],
+            page[PAGE_HEADER..UNIV_PAGE_SIZE - 8],
+            "{zip_size}"
+        );
+        let z = g.zip().unwrap();
+        assert_eq!(&z.data[..], &img[..]);
+        assert!(page_zip_validate(z, frame), "{zip_size}");
+        drop(g);
+        F::quiescent(&p).await;
+    }
 }
 
 pub(crate) async fn zip_checksums_off_stamps_magic<F: PoolFactory>() {
@@ -434,6 +498,7 @@ mod hash_pool {
         zip_read_modify_flush_reread,
         zip_eviction_under_pressure,
         zip_corruption_is_detected,
+        zip_index_page_is_decompressed_on_read,
         zip_checksums_off_stamps_magic,
         zip_create_gives_a_zero_image,
         zip_doublewrite_layout_and_restore,
@@ -446,6 +511,7 @@ mod vm_pool {
         zip_read_modify_flush_reread,
         zip_eviction_under_pressure,
         zip_corruption_is_detected,
+        zip_index_page_is_decompressed_on_read,
         zip_checksums_off_stamps_magic,
         zip_create_gives_a_zero_image,
         zip_doublewrite_layout_and_restore,

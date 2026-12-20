@@ -441,6 +441,10 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         file_per_table: boolean(c, "file_per_table")?,
         rollback_on_timeout: boolean(c, "rollback_on_timeout")?,
         max_purge_lag: int(c, "max_purge_lag")?,
+        pre_rollback_hook: match c.get("pre_rollback_hook")? {
+            CfgValue::Callback(cb) => cb,
+            _ => None,
+        },
     })
 }
 
