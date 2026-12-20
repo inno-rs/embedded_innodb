@@ -474,6 +474,9 @@ pub(crate) struct TrxSysShared {
     /// `srv_dml_needed_delay`: microseconds each insert, update and delete
     /// sleeps before it starts, set by every purge batch.
     pub(crate) dml_needed_delay: std::sync::atomic::AtomicU64,
+    /// `srv_flush_log_at_trx_commit` (0, 1 or 2; `ib_cfg`
+    /// `flush_log_at_trx_commit`): how a commit or prepare writes the log.
+    pub(crate) flush_log_at_trx_commit: std::sync::atomic::AtomicU64,
 }
 
 /// The transaction system (`trx_sys`): transaction ids and numbers, the
@@ -553,6 +556,7 @@ impl TrxSys {
                 rseg_list,
                 max_purge_lag: std::sync::atomic::AtomicU64::new(0),
                 dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
+                flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
             }),
         };
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(
@@ -561,6 +565,20 @@ impl TrxSys {
         )
         .await;
         Ok((sys, recovered))
+    }
+
+    /// `srv_flush_log_at_trx_commit`: 0, 1 (the default) or 2.
+    pub fn flush_log_at_trx_commit(&self) -> u64 {
+        self.shared
+            .flush_log_at_trx_commit
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets `srv_flush_log_at_trx_commit` (values above 2 act as 1).
+    pub fn set_flush_log_at_trx_commit(&self, v: u64) {
+        self.shared
+            .flush_log_at_trx_commit
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The page source.
