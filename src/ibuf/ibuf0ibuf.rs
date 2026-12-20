@@ -911,7 +911,11 @@ impl IbufHooks for Ibuf {
             if self.force_recovery()
                 >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
                 || trx_sys_hdr_page(page.space_id, page.page_no)
-                || ibuf_page_never_buffered(page.space_id, page.page_no)
+                || ibuf_page_never_buffered(
+                    page.space_id,
+                    self.space_zip_size(page.space_id),
+                    page.page_no,
+                )
             {
                 return Ok(());
             }
@@ -1140,8 +1144,23 @@ pub(crate) async fn read_seg_used<IO: FilePages + ?Sized>(
     Ok(fseg_n_reserved_pages(io, IBUF_SPACE_ID, seg_header()).await?.1)
 }
 
+impl Ibuf {
+    /// The compressed page size of `space` (0: uncompressed or unknown).
+    pub(crate) fn space_zip_size(&self, space: SpaceId) -> usize {
+        self.stack
+            .upgrade()
+            .and_then(|s| s.env.fil.space_zip_size(space))
+            .unwrap_or(0)
+    }
+}
+
 /// `ibuf_fixed_addr_page` or a descriptor page: never has buffered
 /// entries.
-pub fn ibuf_page_never_buffered(space: SpaceId, page_no: PageNo) -> bool {
-    ibuf_fixed_addr_page(space, page_no) || fsp_descr_page(page_no)
+pub fn ibuf_page_never_buffered(
+    space: SpaceId,
+    zip_size: usize,
+    page_no: PageNo,
+) -> bool {
+    ibuf_fixed_addr_page(space, zip_size, page_no)
+        || fsp_descr_page(zip_size, page_no)
 }

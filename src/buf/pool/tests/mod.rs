@@ -8,3 +8,4 @@ mod preflush_tests;
 mod vm_space_tests;
 mod vm_tests;
 mod word_tests;
+mod zip_tests;

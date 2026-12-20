@@ -3,6 +3,7 @@
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
+    cell::UnsafeCell,
     ptr::NonNull,
     sync::{
         Arc,
@@ -18,8 +19,34 @@ use super::{
     park::{LatchFuture, ParkingLot},
     word::{PageWord, TryLock},
 };
-use super::{guard::PageWriteGuard, runtime::BoxFuture};
-use crate::innodb::innodb0types::{PageId, UNIV_PAGE_SIZE};
+use super::{
+    buddy::{BuddyAlloc, BuddyBlock},
+    guard::PageWriteGuard,
+    runtime::BoxFuture,
+};
+use crate::{
+    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    page::page0zip::PageZipDes,
+};
+
+/// The compressed image of the page of a descriptor, for a page of a
+/// compressed tablespace (design "Compressed pages"): the descriptor
+/// (`buf_page_t::zip`) and the buddy block its bytes are accounted to.
+#[derive(Debug)]
+pub(crate) struct ZipSlot {
+    pub(crate) zip: PageZipDes,
+    pub(crate) block: Option<BuddyBlock>,
+}
+
+/// Per-descriptor [`ZipSlot`], accessed under the page latch of the
+/// descriptor exactly like its frame (U2, U3): `None` for a page of an
+/// uncompressed space.
+#[derive(Debug, Default)]
+struct ZipCell(UnsafeCell<Option<ZipSlot>>);
+
+// SAFETY: U2/U3: the cell is read only under an S or X latch of its
+// descriptor and written only under X, like the frame.
+unsafe impl Sync for ZipCell {}
 
 /// One allocation of `n` page frames, each `UNIV_PAGE_SIZE`-aligned and
 /// zero-initialized. Frame memory is only reached through raw pointers
@@ -131,6 +158,12 @@ pub struct PoolCore {
     read_hook: parking_lot::RwLock<Option<Arc<dyn ReadHook>>>,
     layout: FrameLayout,
     meta: Box<[FrameMeta]>,
+    /// Compressed images, one cell per descriptor.
+    zips: Box<[ZipCell]>,
+    /// Accounting of the compressed images: 16 KiB chunks taken out of
+    /// the pool's free descriptors (frames), split into 1..16 KiB blocks
+    /// (`buf_buddy`). A leaf lock.
+    buddy: parking_lot::Mutex<BuddyAlloc<DescId>>,
     /// Tasks waiting in `ensure_free`; guard drops notify only while > 0.
     pub(crate) free_waiters: AtomicUsize,
     pub(crate) free_notify: Notify,
@@ -183,6 +216,8 @@ impl PoolCore {
                 frames: FrameArray::new(n),
             },
             meta: (0..n).map(|_| FrameMeta::default()).collect(),
+            zips: (0..n).map(|_| ZipCell::default()).collect(),
+            buddy: parking_lot::Mutex::new(BuddyAlloc::new()),
             free_waiters: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
@@ -216,6 +251,8 @@ impl PoolCore {
                 unbound: PageWord::new(),
             },
             meta: (0..n).map(|_| FrameMeta::default()).collect(),
+            zips: (0..n).map(|_| ZipCell::default()).collect(),
+            buddy: parking_lot::Mutex::new(BuddyAlloc::new()),
             free_waiters: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
@@ -356,6 +393,137 @@ impl PoolCore {
                 UNIV_PAGE_SIZE,
             )
         }
+    }
+
+    /// The compressed image of descriptor `b`'s page, if it belongs to a
+    /// compressed space.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds S or X on `b` (U2) for the lifetime of the result.
+    pub(crate) unsafe fn zip(&self, b: DescId) -> Option<&PageZipDes> {
+        // SAFETY: no writer while S/X is held (caller).
+        unsafe { (*self.zips[b as usize].0.get()).as_ref().map(|s| &s.zip) }
+    }
+
+    /// The zip slot of descriptor `b`, mutably.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds X on `b` (U3) for the lifetime of the result and
+    /// creates no other reference to the slot.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn zip_slot_mut(
+        &self,
+        b: DescId,
+    ) -> &mut Option<ZipSlot> {
+        // SAFETY: X makes this the only access (caller).
+        unsafe { &mut *self.zips[b as usize].0.get() }
+    }
+
+    /// Frame and compressed image of `b`, both mutably.
+    ///
+    /// # Safety
+    ///
+    /// As [`PoolCore::frame_mut`] and [`PoolCore::zip_slot_mut`].
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn frame_and_zip_mut(
+        &self,
+        b: DescId,
+    ) -> (&mut [u8], Option<&mut PageZipDes>) {
+        // SAFETY: frame memory and the zip cell are disjoint; X held.
+        unsafe {
+            (
+                self.frame_mut(b),
+                self.zip_slot_mut(b).as_mut().map(|s| &mut s.zip),
+            )
+        }
+    }
+
+    /// Give descriptor `b` (X held, page being made resident) a zeroed
+    /// compressed image of `zip_size` bytes accounted to `block`, or none
+    /// for `zip_size == 0`. An image of the same size is reused. Returns
+    /// the block the descriptor held before, which the caller frees.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds X on `b`.
+    pub(crate) unsafe fn zip_install(
+        &self,
+        b: DescId,
+        zip_size: usize,
+        block: Option<BuddyBlock>,
+    ) -> Option<BuddyBlock> {
+        // SAFETY: X held (caller).
+        let slot = unsafe { self.zip_slot_mut(b) };
+        if zip_size == 0 {
+            return slot.take().and_then(|s| s.block);
+        }
+        match slot {
+            Some(s) if s.zip.data.len() == zip_size => {
+                s.zip.data.fill(0);
+                s.zip.reset_log();
+                std::mem::replace(&mut s.block, block)
+            }
+            _ => {
+                let old = slot.take().and_then(|s| s.block);
+                *slot =
+                    Some(ZipSlot { zip: PageZipDes::new(zip_size), block });
+                old
+            }
+        }
+    }
+
+    /// Detach the buddy block of descriptor `b` (X held; the page leaves
+    /// the pool). The image itself is kept for reuse.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds X on `b`, or `b` is free and unreachable.
+    pub(crate) unsafe fn zip_take_block(
+        &self,
+        b: DescId,
+    ) -> Option<BuddyBlock> {
+        // SAFETY: X held (caller).
+        unsafe { self.zip_slot_mut(b) }.as_mut().and_then(|s| s.block.take())
+    }
+
+    /// A buddy block of `zip_size` bytes from the chunks held, `None` if a
+    /// new chunk is needed.
+    pub(crate) fn buddy_try_alloc(
+        &self,
+        zip_size: usize,
+    ) -> Option<BuddyBlock> {
+        self.buddy.lock().alloc(zip_size)
+    }
+
+    /// Add `chunk` (a free descriptor taken out of circulation) to the
+    /// buddy allocator, then allocate `zip_size` bytes (from it, or from a
+    /// chunk another task added meanwhile).
+    pub(crate) fn buddy_add_chunk_alloc(
+        &self,
+        chunk: DescId,
+        zip_size: usize,
+    ) -> BuddyBlock {
+        let mut a = self.buddy.lock();
+        a.add_chunk(chunk);
+        a.alloc(zip_size).expect("a whole chunk is free")
+    }
+
+    /// Free a buddy block; returns the descriptor of a chunk that became
+    /// entirely free, which the caller returns to its free list.
+    pub(crate) fn buddy_free(&self, block: BuddyBlock) -> Option<DescId> {
+        self.buddy.lock().free(block)
+    }
+
+    /// Descriptors (frames) held as buddy chunks.
+    pub fn buddy_chunks(&self) -> usize {
+        self.buddy.lock().n_chunks()
+    }
+
+    /// Whether `b` is held as a buddy chunk.
+    pub(crate) fn is_buddy_chunk(&self, b: DescId) -> bool {
+        self.buddy.lock().chunk_ids().any(|c| c == b)
     }
 
     /// Wait for `mode` on frame `b`'s word.
