@@ -80,6 +80,8 @@ pub trait SchemaVisitor {
     fn version(&self) -> SchemaVisitorVersion;
 
     /// Table header: name, format, page size, column and index counts.
+    /// The page size is 0 unless the table is compressed, and then in
+    /// bytes (1024 .. 16384), as 1.0.6 `ib_table_get_format` reports it.
     fn table(
         &mut self,
         name: &str,
@@ -460,6 +462,9 @@ impl Trx {
         {
             return Err(Error::new(DbErr::SchemaError));
         }
+        if schema.format() == TblFmt::Compressed {
+            zip_btree_pending()?;
+        }
         let (srv, t) = self.ddl_ctx().await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let r = create_table_low(&srv, self, &t, &latch, schema).await;
@@ -583,6 +588,9 @@ impl Trx {
         let Some(table) = self.lookup(schema.table_name()).await? else {
             return Err(Error::new(DbErr::TableNotFound));
         };
+        if table.zip_size() != 0 {
+            zip_btree_pending()?;
+        }
         // ib_create_secondary_index: S lock on the table, then the index.
         self.lock_table_wait(table.id, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
@@ -794,4 +802,15 @@ impl Drop for Trx {
             });
         }
     }
+}
+
+/// Creating the B-tree of a compressed table (a compressed root page,
+/// `btr_create` with `zip_size`) is not ported yet: `ib_table_create` of
+/// an `IB_TBL_COMPRESSED` schema and `ib_index_create` on a compressed
+/// table return `DB_UNSUPPORTED` until it is.
+fn zip_btree_pending() -> Result<()> {
+    Err(Error::unsupported(
+        "creating the B-tree of a compressed table (btr_create on a \
+         compressed page)",
+    ))
 }

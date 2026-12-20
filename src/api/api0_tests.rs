@@ -129,8 +129,83 @@ fn table_name_rules_match_ib_tablename() {
     assert!(TableSchema::new("a/b", TblFmt::Compact, 0).is_ok());
     let s = TableSchema::new("db/t", TblFmt::Compact, 4).unwrap();
     assert_eq!(s.page_size(), 0, "page size ignored unless compressed");
-    let r = TableSchema::new("db/t", TblFmt::Compressed, 4);
+    let s = TableSchema::new("db/t", TblFmt::Compressed, 4).unwrap();
+    assert_eq!(s.page_size(), 4);
+}
+
+/// `ib_table_schema_check` as `tests/ib_compressed.c` exercises it.
+#[test]
+fn compressed_page_sizes_as_ib_table_schema_check() {
+    for (p, kib) in [(0, 8), (1, 1), (2, 2), (4, 4), (8, 8), (16, 16)] {
+        let s = TableSchema::new("db/t", TblFmt::Compressed, p).unwrap();
+        assert_eq!(s.page_size(), kib, "{p}");
+        assert_eq!(
+            table_schema_check(TblFmt::Compressed, p, true, 1),
+            Ok(kib)
+        );
+    }
+    for p in [3, 5, 6, 14, 17, 32, 128, 301, u32::MAX] {
+        let r = TableSchema::new("db/t", TblFmt::Compressed, p);
+        assert_eq!(r.unwrap_err(), DbErr::Unsupported, "{p}");
+        let r = table_schema_check(TblFmt::Compressed, p, true, 1);
+        assert_eq!(r.unwrap_err(), DbErr::Unsupported, "{p}");
+    }
+    // Compressed tables need file_per_table and Barracuda.
+    for (per_table, format) in [(false, 1), (true, 0), (false, 0)] {
+        let r = table_schema_check(TblFmt::Compressed, 0, per_table, format);
+        assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    }
+    // Other formats ignore the page size and the configuration.
+    for f in [TblFmt::Redundant, TblFmt::Compact, TblFmt::Dynamic] {
+        assert_eq!(table_schema_check(f, 3, false, 0), Ok(0));
+    }
+}
+
+/// `ib_table_def_get_flags` / `ib_table_get_format` for compressed tables.
+#[test]
+fn compressed_table_flags() {
+    use crate::dict::dict0mem::{
+        DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT, DICT_TF_FORMAT_ZIP,
+        DICT_TF_ZSSIZE_SHIFT, DictTable,
+    };
+    let dynamic =
+        DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
+    for (ssize, kib) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 16)] {
+        let s = TableSchema::new("db/t", TblFmt::Compressed, kib).unwrap();
+        let flags = api0ddl::table_flags(&s);
+        assert_eq!(flags, dynamic | (ssize << DICT_TF_ZSSIZE_SHIFT), "{kib}");
+        let t = DictTable::new("db/t", 1, 1, flags);
+        assert_eq!(t.zip_size(), kib as usize * 1024);
+        // Reported in bytes, as 1.0.6 does.
+        assert_eq!(
+            api0ddl::table_format(&t),
+            (TblFmt::Compressed, kib * 1024)
+        );
+    }
+    let s = TableSchema::new("db/t", TblFmt::Dynamic, 4).unwrap();
+    assert_eq!(api0ddl::table_flags(&s), dynamic);
+}
+
+#[test]
+fn table_schema_create_checks_the_configuration() {
+    let mut c = Config::new();
+    c.set_text("file_format", "Antelope").unwrap();
+    let e = Engine::detached(c.clone());
+    let r = e.table_schema_create("db/t", TblFmt::Compressed, 4);
     assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    c.set_text("file_format", "Barracuda").unwrap();
+    c.set_bool_off("file_per_table").unwrap();
+    let e = Engine::detached(c.clone());
+    let r = e.table_schema_create("db/t", TblFmt::Compressed, 4);
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    c.set_bool_on("file_per_table").unwrap();
+    let e = Engine::detached(c);
+    let s = e.table_schema_create("db/t", TblFmt::Compressed, 0).unwrap();
+    assert_eq!(s.page_size(), 8);
+    let r = e.table_schema_create("db/t", TblFmt::Compressed, 3);
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    let r = e.table_schema_create("x", TblFmt::Compressed, 4);
+    assert_eq!(r.unwrap_err(), DbErr::DataMismatch);
 }
 
 #[test]
@@ -565,6 +640,11 @@ async fn transactions_and_ddl() {
     trx.schema_lock_exclusive().await.unwrap();
     trx.schema_lock_shared().await.unwrap();
     assert!(trx.schema_lock_is_exclusive());
+
+    // Compressed B-trees are not created yet.
+    let mut z = e.table_schema_create("db/z", TblFmt::Compressed, 4).unwrap();
+    z.add_col("c1", ColType::Int, ColAttr::UNSIGNED, 0, 4).unwrap();
+    assert_eq!(trx.table_create(&z).await.unwrap_err(), DbErr::Unsupported);
 
     let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
     s.add_col("c1", ColType::Int, ColAttr::UNSIGNED, 0, 4).unwrap();
