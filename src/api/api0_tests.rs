@@ -1422,3 +1422,63 @@ async fn index_created_after_read_view_is_missing_history() {
     b.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A table dropped while a cursor has it open goes to the background drop
+/// list; once the cursor is closed the engine's background task drops it
+/// within a second or so (`srv_master_thread` calls
+/// `ddl_drop_tables_in_background` every second). Until then the table
+/// is still there, and a second `ib_table_drop` drops it at once with
+/// `DB_SUCCESS`, as in 1.0.6 (the audit's `drop_open`; before, the drop
+/// ran as soon as the cursor closed, and the second drop raced it and
+/// returned `DB_TABLE_NOT_FOUND`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_dropped_while_open_is_dropped_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    for (explicit, name) in [(true, "db/t"), (false, "db/u")] {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        {
+            let mut pk = s.add_index("PRIMARY").unwrap();
+            pk.add_col("a", 0).unwrap();
+            pk.set_clustered();
+        }
+        trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+
+        let reader = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let c = e.open_table(name, Some(&reader)).await.unwrap();
+        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        ddl.schema_lock_exclusive().await.unwrap();
+        ddl.table_drop(name).await.unwrap();
+        ddl.commit().await.unwrap();
+        drop(c);
+        reader.commit().await.unwrap();
+        // Still there right after the cursor is closed.
+        e.table_get_id(name).await.unwrap();
+        if explicit {
+            let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+            ddl.schema_lock_exclusive().await.unwrap();
+            ddl.table_drop(name).await.unwrap();
+            ddl.commit().await.unwrap();
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        }
+        assert_eq!(
+            e.table_get_id(name).await.unwrap_err().code(),
+            DbErr::TableNotFound,
+            "explicit {explicit}"
+        );
+        assert!(
+            !dir.path().join(format!("{name}.ibd")).exists(),
+            "explicit {explicit}"
+        );
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
