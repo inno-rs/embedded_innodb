@@ -1695,7 +1695,13 @@ static void t_file_format_antelope(void)
 	E("ib_init", ib_init());
 	ib_cfg_set_text("data_home_dir", "./"); ib_cfg_set_text("log_group_home_dir", "./");
 	ib_cfg_set_int("log_file_size", 4 * 1024 * 1024);
+	E("cfg_set file_format barracuda", ib_cfg_set_text("file_format", "barracuda"));
 	E("ib_startup(NULL)", ib_startup(NULL));
+	{
+		const char* f = NULL;
+		E("cfg_get file_format", ib_cfg_get("file_format", &f));
+		P("file_format after startup(NULL)=%s\n", f ? f : "(null)");
+	}
 	ib_database_create("test");
 	ib_table_schema_create("test/d", &sc, IB_TBL_DYNAMIC, 0);
 	ib_table_schema_add_col(sc, "x", IB_INT, IB_COL_NONE, 0, 4);

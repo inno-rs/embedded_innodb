@@ -450,16 +450,6 @@ impl Config {
         Ok(self.value(def(name)?.name))
     }
 
-    /// Records the file format the engine started with (`ib_startup`
-    /// sets `srv_file_format`, which `file_format` reads).
-    pub(crate) fn set_started_format(&mut self, id: usize) {
-        let i = DEFS
-            .iter()
-            .position(|x| x.name == "file_format")
-            .expect("in table");
-        self.values[i] = text(FILE_FORMATS[id]);
-    }
-
     /// `ib_cfg_set`.
     ///
     /// Errors: `DB_NOT_FOUND` (unknown name), `DB_READONLY` (`version`, or
@@ -506,12 +496,13 @@ impl Config {
         if !ok {
             return invalid();
         }
-        // The format is kept as its id and read back by its name.
-        let value = match (&value, d.check) {
-            (CfgValue::Text(s), Check::FileFormat) => {
-                text(FILE_FORMATS[file_format_id(s).expect("checked")])
-            }
-            _ => value,
+        // `file_format` is kept as `srv_file_format`, an id: reading it
+        // back gives the format's name (`ib_cfg_var_get_file_format`).
+        let value = match (value, d.check) {
+            (CfgValue::Text(s), Check::FileFormat) => CfgValue::Text(
+                FILE_FORMATS[file_format_id(&s).expect("checked")].to_owned(),
+            ),
+            (v, _) => v,
         };
         let i =
             DEFS.iter().position(|x| std::ptr::eq(x, d)).expect("in table");

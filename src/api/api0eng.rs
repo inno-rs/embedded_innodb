@@ -28,7 +28,7 @@ use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
     IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
     TrxLevel,
-    api0cfg::file_format_id,
+    api0cfg::{FILE_FORMATS, file_format_id},
     api0ddl::{
         Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
     },
@@ -43,6 +43,46 @@ pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering;
 /// `ib_default_compare`: memcmp on the common prefix, then length.
 pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering {
     a.cmp(b)
+}
+
+/// The installed `ib_client_compare` ([`Engine::set_client_compare`]).
+static CLIENT_COMPARE: std::sync::RwLock<ClientCompare> =
+    std::sync::RwLock::new(default_compare);
+
+/// The record layer's client comparison once one is installed: calls
+/// [`CLIENT_COMPARE`] with the column metadata `cmp_whole_field` builds
+/// from the type (the length is not known there and is 0; `prtype` is cut
+/// to 16 bits).
+fn record_client_compare(
+    mtype: u16,
+    prtype: u32,
+    a: &[u8],
+    b: &[u8],
+) -> CmpOrdering {
+    use crate::data::data0types::{
+        DATA_CLIENT_TYPE_MASK, DATA_CUSTOM_TYPE, DATA_NOT_NULL, DATA_UNSIGNED,
+    };
+    let prtype = (prtype & 0xFFFF) as usize;
+    let mut attr = ColAttr::NONE;
+    for (bit, a) in [
+        (DATA_NOT_NULL, ColAttr::NOT_NULL),
+        (DATA_UNSIGNED, ColAttr::UNSIGNED),
+        (DATA_CUSTOM_TYPE, ColAttr::CUSTOM1),
+        (DATA_CUSTOM_TYPE << 1, ColAttr::CUSTOM2),
+        (DATA_CUSTOM_TYPE << 2, ColAttr::CUSTOM3),
+    ] {
+        if prtype & bit != 0 {
+            attr |= a;
+        }
+    }
+    let meta = ColMeta {
+        col_type: ColType::try_from(mtype as u32).unwrap_or(ColType::Blob),
+        attr,
+        type_len: 0,
+        client_type: (prtype & DATA_CLIENT_TYPE_MASK) as u16,
+    };
+    let f = *CLIENT_COMPARE.read().unwrap_or_else(|p| p.into_inner());
+    f(&meta, a, b)
 }
 
 /// The 41 status variables of `ib_status_get_i64`, in 1.0.6 order.
@@ -451,10 +491,14 @@ impl Engine {
                 format!("unknown file format {f:?}"),
             ));
         }
-        let format = match file_format {
-            Some(f) => file_format_id(f).expect("checked"),
-            None => 0,
-        };
+        // `ib_startup`: the format becomes `srv_file_format` (and so the
+        // value of `file_format`); without one it is Antelope (id 0),
+        // whatever `file_format` was set to before.
+        let mut config = config;
+        config
+            .set_text("file_format", file_format.unwrap_or(FILE_FORMATS[0]))?;
+        let format = file_format_id(&text(&config, "file_format")?)
+            .expect("checked when set");
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;
@@ -462,9 +506,7 @@ impl Engine {
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")
         })?;
-        let mut config = config;
         config.mark_started();
-        config.set_started_format(format);
         Ok(Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
@@ -532,6 +574,11 @@ impl Engine {
                 "file_per_table" => v
                     .file_per_table
                     .store(boolean(&c, "file_per_table")?, Ordering::Relaxed),
+                "file_format" => v.file_format.store(
+                    file_format_id(&text(&c, "file_format")?).expect("checked")
+                        as u32,
+                    Ordering::Relaxed,
+                ),
                 "rollback_on_timeout" => v.rollback_on_timeout.store(
                     boolean(&c, "rollback_on_timeout")?,
                     Ordering::Relaxed,
@@ -741,9 +788,15 @@ impl Engine {
         Ok(status_value(srv, name))
     }
 
-    /// `ib_set_client_compare`.
+    /// `ib_set_client_compare`. As in 1.0.6 the comparison is one
+    /// process-wide function: every engine's comparisons of
+    /// `IB_VARCHAR_ANYCHARSET`, `IB_CHAR_ANYCHARSET` and character BLOB
+    /// columns (`cmp_whole_field`) call the last `f` installed, from the
+    /// next comparison on.
     pub fn set_client_compare(&self, f: ClientCompare) {
         *self.inner.client_compare.lock() = f;
+        *CLIENT_COMPARE.write().unwrap_or_else(|p| p.into_inner()) = f;
+        crate::rem::rem0cmp::set_client_cmp(record_client_compare);
     }
 
     /// `ib_exec_sql`: internal InnoDB SQL. Deferred (needs the SQL

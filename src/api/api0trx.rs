@@ -466,6 +466,11 @@ impl Trx {
         self.restore_latch(latch);
         let table = r?;
         srv.refresh_row_table(table);
+        // trx_sys_file_format_max_upgrade: a table of a newer format
+        // stamps it in the system tablespace.
+        if let Some(t) = srv.dict.table_get_on_id_in_cache(table) {
+            srv.file_format_max_upgrade(t.format()).await?;
+        }
         Ok((TableId(table), true))
     }
 

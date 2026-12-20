@@ -129,7 +129,7 @@
 //! | 103 | `ib_tuple_get_n_user_cols` | [`Tuple::n_user_cols`] | real |
 //! | 104 | `ib_tuple_get_n_cols` | [`Tuple::n_cols`] | real |
 //! | 105 | `ib_tuple_delete` | `Drop for Tuple` | real |
-//! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (not yet used by comparisons) |
+//! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (process-wide, as 1.0.6) |
 //! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing` (install a `tracing` subscriber to receive the messages); the C ABI bridges a `tracing` subscriber to the C callback | by design |
 //! | 108 | `ib_strerror` | [`strerror`], [`DbErr::message`] | real |
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
