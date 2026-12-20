@@ -91,17 +91,25 @@ impl LockMode {
         }
     }
 
-    /// `lock_mode_compatible`: can `self` and `other` be granted to two
-    /// different transactions at the same time?
-    pub fn compatible(self, other: LockMode) -> bool {
-        debug_assert!(self != LockMode::None && other != LockMode::None);
-        LOCK_COMPATIBILITY_MATRIX[self as usize][other as usize]
+    /// A mode a record lock can have: S or X, or IS or IX when a client
+    /// selects with them (`ib_cursor_set_lock_mode`, as 1.0.6 allows).
+    pub fn is_rec_mode(self) -> bool {
+        !matches!(self, LockMode::AutoInc | LockMode::None)
     }
 
-    /// `lock_mode_stronger_or_eq`.
+    /// `lock_mode_compatible`: can `self` and `other` be granted to two
+    /// different transactions at the same time?
+    ///
+    /// `LOCK_NONE` (which `ib_cursor_lock` and `ib_cursor_set_lock_mode`
+    /// let through) gets what 1.0.6's bit test `LK(mode1, mode2)` gives
+    /// it, see [`lk`].
+    pub fn compatible(self, other: LockMode) -> bool {
+        lk(&LOCK_COMPATIBILITY_MATRIX, self, other)
+    }
+
+    /// `lock_mode_stronger_or_eq`, with `LOCK_NONE` as [`Self::compatible`].
     pub fn stronger_or_eq(self, other: LockMode) -> bool {
-        debug_assert!(self != LockMode::None && other != LockMode::None);
-        LOCK_STRENGTH_MATRIX[self as usize][other as usize]
+        lk(&LOCK_STRENGTH_MATRIX, self, other)
     }
 }
 
@@ -109,6 +117,21 @@ impl Display for LockMode {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// `matrix & LK(a, b)` as 1.0.6 computes it: the matrices are bit sets
+/// indexed `a * LOCK_NUM + b`, so for `LOCK_NONE` (5) as `b` the bit read
+/// is that of `(a + 1, LOCK_IS)`, and as `a` (or for `(AUTO_INC, NONE)`)
+/// a bit past the matrix, which is 0. Release builds of 1.0.6 do this
+/// when a client passes `IB_LOCK_NONE` to `ib_cursor_lock` (only debug
+/// builds assert); it is kept for identical lock behaviour.
+fn lk(
+    matrix: &[[bool; LOCK_NUM]; LOCK_NUM],
+    a: LockMode,
+    b: LockMode,
+) -> bool {
+    let bit = a as usize * LOCK_NUM + b as usize;
+    bit < LOCK_NUM * LOCK_NUM && matrix[bit / LOCK_NUM][bit % LOCK_NUM]
 }
 
 /// Lock compatibility matrix (`LOCK_MODE_COMPATIBILITY`).

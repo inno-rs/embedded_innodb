@@ -326,7 +326,13 @@ fn c_name(s: &str) -> CString {
 
 impl SchemaVisitor for CVisitor {
     fn version(&self) -> SchemaVisitorVersion {
-        self.version
+        // 1.0.6 skips the whole index walk, index columns included, when
+        // the index callback is NULL.
+        if self.v.index.is_none() {
+            self.version.min(SchemaVisitorVersion::TableCol)
+        } else {
+            self.version
+        }
     }
 
     fn table(

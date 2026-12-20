@@ -13,6 +13,7 @@ use tracing::warn;
 
 use crate::{
     btr::{btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
+    data::data0types::DTuple,
     dict::{
         dict0adapt::{DictAdapters, EngineDictTrx},
         dict0boot::FspDictHeader,
@@ -22,6 +23,7 @@ use crate::{
         dict0mem::DictTable,
     },
     innodb::innodb0types::DbErr,
+    rem::rem0cmp::cmp_dfield_dfield,
     row::{
         row0env::TableLoader,
         row0ext::BtrExtern,
@@ -85,9 +87,10 @@ impl Srv {
 
 /// `row_merge_build_indexes` for one new secondary index: the entries of
 /// the clustered index records that are not delete-marked, inserted into
-/// index `index_id` of `rt` in transaction `trx` (duplicates of a unique
-/// index fail with `DB_DUPLICATE_KEY`). 1.0.6 sorts the entries and
-/// bulk-loads the tree; inserting them one by one builds the same index.
+/// index `index_id` of `rt` in transaction `trx`. Duplicates of a unique
+/// index fail with `DB_DUPLICATE_KEY` before any entry is inserted, as
+/// in 1.0.6. 1.0.6 sorts the entries and bulk-loads the tree; inserting
+/// them one by one builds the same index.
 pub async fn build_index(
     srv: &Srv,
     trx: &Arc<Trx>,
@@ -125,9 +128,40 @@ pub async fn build_index(
         io.commit().await?;
         r?;
     }
-    for (row, ext) in rows {
-        let mut entry = row_build_index_entry(&row, ext.as_ref(), index)
-            .ok_or(DbErr::Corruption)?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for (row, ext) in &rows {
+        entries.push(
+            row_build_index_entry(row, ext.as_ref(), index)
+                .ok_or(DbErr::Corruption)?,
+        );
+    }
+    // 1.0.6 finds the duplicates of a unique index while sorting the
+    // entries (`row_merge_tuple_cmp`), before anything is inserted.
+    if index.is_unique() {
+        let n = index.n_unique();
+        let cmp = |a: &DTuple, b: &DTuple| {
+            (0..n)
+                .map(|i| {
+                    cmp_dfield_dfield(
+                        index.def.cmp,
+                        &a.fields[i],
+                        &b.fields[i],
+                    )
+                })
+                .find(|c| *c != 0)
+                .unwrap_or(0)
+        };
+        let mut sorted: Vec<&DTuple> = entries.iter().collect();
+        sorted.sort_by(|a, b| cmp(a, b).cmp(&0));
+        let dup = sorted.windows(2).any(|w| {
+            cmp(w[0], w[1]) == 0
+                && !w[0].fields[..n].iter().any(|f| f.dfield_is_null())
+        });
+        if dup {
+            return Err(DbErr::DuplicateKey.into());
+        }
+    }
+    for mut entry in entries {
         let mut io = srv.io.mtr().await?;
         let mut rtx = RowTrx::new(trx, &srv.trx_sys, &srv.lock_sys, rt);
         let r =

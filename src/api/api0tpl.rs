@@ -14,9 +14,10 @@
 //! the top bit set before `0`. This was confirmed against the C library
 //! by the differential harness and is reproduced for on-disk and
 //! behavioural compatibility. FLOAT and DOUBLE are little-endian
-//! (`mach_float_write` / `mach_double_write`), CHAR is padded with spaces
-//! to the column length, and the other string types are truncated to the
-//! declared length when it is non-zero (`ib_col_is_capped`).
+//! (`mach_float_write` / `mach_double_write`), CHAR (not CHAR_ANYCHARSET)
+//! is padded with spaces to the column length, and the other string types
+//! are truncated to the declared length when it is non-zero
+//! (`ib_col_is_capped`).
 //!
 //! Tuples do no I/O; dropping one is `ib_tuple_delete`.
 
@@ -193,7 +194,13 @@ impl Tuple {
                 }
                 v
             }
-            ColType::Char | ColType::CharAnycharset => {
+            // 1.0.6 pads CHAR (with spaces) but not CHAR_ANYCHARSET
+            // (`DATA_CLIENT`), which keeps the given length. For a short
+            // CHAR value 1.0.6 then copies the column length from the
+            // source buffer, overwriting the padding with whatever
+            // follows the value (reading past it): here the padding
+            // stays.
+            ColType::Char => {
                 let mut v = src.to_vec();
                 v.resize(type_len.max(len), b' ');
                 v
@@ -267,10 +274,19 @@ impl Tuple {
     }
 
     /// `ib_col_get_meta`: column metadata. The C function also returns
-    /// the data length; use [`Self::col_get_len`] for that.
+    /// the data length: see [`Self::col_get_meta_len`].
     pub fn col_get_meta(&self, col: usize) -> Result<ColMeta> {
         self.check_col(col)?;
         Ok(self.cols[col])
+    }
+
+    /// `ib_col_get_meta` with its return value: the metadata and the data
+    /// length (`None` for SQL NULL, as [`Self::col_get_len`]).
+    pub fn col_get_meta_len(
+        &self,
+        col: usize,
+    ) -> Result<(ColMeta, Option<usize>)> {
+        Ok((self.col_get_meta(col)?, self.col_get_len(col)?))
     }
 
     int_accessors! {

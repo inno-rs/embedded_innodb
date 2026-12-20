@@ -248,7 +248,7 @@ async fn seek(c: &mut Cursor<'_>, id: u32) -> Result<(), Error> {
     c.set_lock_mode(LckMode::X).await?;
     let mut k = c.clust_search_tuple_create();
     k.write_u32(0, id)?;
-    let r = c.moveto(&k, SrchMode::Ge).await?;
+    let r = c.moveto(&k, SrchMode::Ge).await.into_result()?;
     assert_eq!(r, 0, "row {id} not found");
     Ok(())
 }

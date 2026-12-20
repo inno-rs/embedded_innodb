@@ -40,6 +40,7 @@ use crate::{
     page::{
         page0page::{page_get_max_insert_size_after_reorganize, page_is_leaf},
         page0types::PageWrite,
+        page0zip::{PageZipDes, page_zip_max_ins_size},
     },
 };
 
@@ -134,9 +135,15 @@ pub fn ibuf_bitmap_page_set_bits(
 }
 
 /// `ibuf_index_page_calc_free_bits`: the free bits for a page whose
-/// maximum insert size after a reorganization is `max_ins_size`.
-pub fn ibuf_index_page_calc_free_bits(max_ins_size: usize) -> u8 {
-    let n = max_ins_size / (UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE);
+/// maximum insert size after a reorganization is `max_ins_size`, in a
+/// space whose compressed page size is `zip_size` (0: uncompressed; the
+/// unit is then `zip_size / 32` bytes).
+pub fn ibuf_index_page_calc_free_bits_low(
+    zip_size: usize,
+    max_ins_size: usize,
+) -> u8 {
+    let page_size = if zip_size != 0 { zip_size } else { UNIV_PAGE_SIZE };
+    let n = max_ins_size / (page_size / IBUF_PAGE_SIZE_PER_FREE_SPACE);
     match n {
         3 => 2,
         n if n > 3 => 3,
@@ -144,21 +151,76 @@ pub fn ibuf_index_page_calc_free_bits(max_ins_size: usize) -> u8 {
     }
 }
 
+/// [`ibuf_index_page_calc_free_bits_low`] of an uncompressed page.
+pub fn ibuf_index_page_calc_free_bits(max_ins_size: usize) -> u8 {
+    ibuf_index_page_calc_free_bits_low(0, max_ins_size)
+}
+
 /// `ibuf_index_page_calc_free_from_bits`: the free space the bits
-/// promise.
-pub fn ibuf_index_page_calc_free_from_bits(bits: u8) -> usize {
+/// promise on a page of a space of `zip_size` (0: uncompressed).
+pub fn ibuf_index_page_calc_free_from_bits_low(
+    zip_size: usize,
+    bits: u8,
+) -> usize {
     debug_assert!(bits < 4);
+    let bits = bits as usize;
+    if zip_size != 0 {
+        if bits == 3 {
+            return 4 * zip_size / IBUF_PAGE_SIZE_PER_FREE_SPACE;
+        }
+        return bits * zip_size / IBUF_PAGE_SIZE_PER_FREE_SPACE;
+    }
     if bits == 3 {
         return 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE;
     }
-    bits as usize * (UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE)
+    bits * (UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE)
 }
 
-/// `ibuf_index_page_calc_free`: the free bits of the index page `p`.
+/// [`ibuf_index_page_calc_free_from_bits_low`] of an uncompressed page.
+pub fn ibuf_index_page_calc_free_from_bits(bits: u8) -> usize {
+    ibuf_index_page_calc_free_from_bits_low(0, bits)
+}
+
+/// `ibuf_index_page_calc_free_zip`: the free bits of the compressed
+/// index page `p` / `page_zip`: the smaller of the free space after a
+/// reorganization and the room in the modification log
+/// (`page_zip_max_ins_size`).
+pub fn ibuf_index_page_calc_free_zip(p: &[u8], page_zip: &PageZipDes) -> u8 {
+    let mut max_ins_size = page_get_max_insert_size_after_reorganize(p, 1);
+    let zip_max_ins = page_zip_max_ins_size(page_zip, false);
+    if zip_max_ins < 0 {
+        return 0;
+    }
+    max_ins_size = max_ins_size.min(zip_max_ins as usize);
+    ibuf_index_page_calc_free_bits_low(page_zip.data.len(), max_ins_size)
+}
+
+/// `ibuf_index_page_calc_free`: the free bits of the index page `p` (with
+/// its compressed image, for a page of a compressed space).
+pub fn ibuf_index_page_calc_free_low(
+    p: &[u8],
+    page_zip: Option<&PageZipDes>,
+) -> u8 {
+    match page_zip {
+        Some(z) => ibuf_index_page_calc_free_zip(p, z),
+        None => ibuf_index_page_calc_free_bits(
+            page_get_max_insert_size_after_reorganize(p, 1),
+        ),
+    }
+}
+
+/// [`ibuf_index_page_calc_free_low`] of an uncompressed page.
 pub fn ibuf_index_page_calc_free(p: &[u8]) -> u8 {
-    ibuf_index_page_calc_free_bits(page_get_max_insert_size_after_reorganize(
-        p, 1,
-    ))
+    ibuf_index_page_calc_free_low(p, None)
+}
+
+/// [`ibuf_index_page_calc_free_low`] of `page`, latched by `io`.
+pub async fn ibuf_index_page_calc_free_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<u8, DbErr> {
+    let (p, z) = io.page_zip(page).await?;
+    Ok(ibuf_index_page_calc_free_low(p, z))
 }
 
 /// Reads bits `bit` of `page` from its bitmap page, X-latched in `io`.
@@ -292,9 +354,29 @@ pub async fn ibuf_update_free_bits_for_two_pages_low<IO: BtrIo + ?Sized>(
     } else {
         None
     };
-    let state = ibuf_index_page_calc_free(frame(io, page1).await?);
+    let state = ibuf_index_page_calc_free_page(io, page1).await?;
     ibuf_set_free_bits_low(io, page1, state).await?;
-    let state = ibuf_index_page_calc_free(frame(io, page2).await?);
+    let state = ibuf_index_page_calc_free_page(io, page2).await?;
     ibuf_set_free_bits_low(io, page2, state).await?;
+    Ok(())
+}
+
+/// `ibuf_update_free_bits_zip`: sets the free bits of the compressed
+/// leaf `page` (X-latched by `io`) to its present free space, in this
+/// mini-transaction.
+pub async fn ibuf_update_free_bits_zip<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<(), DbErr> {
+    let after = {
+        let (p, z) = io.page_zip(page).await?;
+        let z = z.ok_or(DbErr::Corruption)?;
+        if !page_is_leaf(p) {
+            return Err(DbErr::Corruption);
+        }
+        ibuf_index_page_calc_free_zip(p, z)
+    };
+    // after == 0: 1.0.6 makes the page young in the LRU list.
+    ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, after).await?;
     Ok(())
 }

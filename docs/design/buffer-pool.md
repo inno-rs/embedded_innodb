@@ -1332,7 +1332,7 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
   `Box<[u8]>` owned by the codec (`src/page/page0zip.rs`). The memory charged against the pool is right; the
   bytes are not inside the frame arena.
 - **Mtr**: `Mtr::zip(slot)`, `MtrPage::zip()`, `split_zip()`, `logged_zip()` and `redo_zip()`
-  give phase C the image beside the frame. `PageState` snapshots the compressed image with the
+  give phase C the image beside the frame (`BtrIo::page_zip` for the B-tree). `PageState` snapshots the compressed image with the
   frame (`snapshot_zip`), and the redo self-check (`verify_redo_group`) replays every record with
   `recv_apply_log_rec_body_page` on both images: the frame must match, and for a compressed
   `INDEX` page the compressed page too (all bytes but the FIL fields the flush maintains, plus

@@ -253,7 +253,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
                 &mut thr,
             )
             .await
-            .map(|()| true)
+            .map(|r| r == UpdateResult::Success)
         } else {
             btr_cur_optimistic_update(
                 io,
