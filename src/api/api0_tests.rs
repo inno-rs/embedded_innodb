@@ -1045,6 +1045,79 @@ async fn pre_rollback_hook_runs_at_startup() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// `lock_remove_all_on_table`: DROP TABLE removes the table and record
+/// locks every transaction holds on the table. A transaction that read
+/// the rows with X locks and is still active keeps no lock on the dropped
+/// table, and a new table whose tree reuses the freed pages of the system
+/// tablespace is not blocked by stale record locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_removes_locks_on_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config_in(dir.path());
+    cfg.set_int("lock_wait_timeout", 1).unwrap();
+    let e = Engine::startup(cfg, Some("Barracuda")).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    e.database_create("db").await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let schema = |name: &str| {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+        s
+    };
+    let insert = |name: &'static str, e: Engine| async move {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in [1u32, 2, 3] {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            c.insert_row(&row).await?;
+        }
+        drop(c);
+        trx.commit().await
+    };
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let t1 = trx.table_create(&schema("db/t1")).await.unwrap();
+    trx.commit().await.unwrap();
+    insert("db/t1", e.clone()).await.unwrap();
+
+    // Trx A locks every row of t1 (and the supremum) and stays active.
+    let a = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t1", Some(&a)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut n = 0;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        n += 1;
+        r = c.next().await;
+    }
+    assert_eq!(n, 3);
+    drop(c);
+    assert!(!srv.lock_sys.table_locks(t1.0).is_empty());
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/t1").await.unwrap();
+    trx.commit().await.unwrap();
+    assert!(srv.lock_sys.table_locks(t1.0).is_empty());
+    assert_eq!(srv.lock_sys.n_locks(), 0, "trx A keeps no lock");
+
+    // A new table in the freed pages takes rows at the same places.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t2")).await.unwrap();
+    trx.commit().await.unwrap();
+    insert("db/t2", e.clone()).await.unwrap();
+    a.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// `file_format` holds `srv_file_format`: a name (any case) or an id is
 /// accepted and read back as the name (`ib_cfg_var_get_file_format`);
 /// `ib_startup` with a format sets it, without one keeps it.
