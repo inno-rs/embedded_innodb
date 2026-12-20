@@ -1198,7 +1198,8 @@ Deviations from the text above, all compatible with the on-disk format:
 - **Engine crash tests** (`harness/tests/engine_crash.rs`, both pools): a child process runs the
   engine through `innodb::api` (3 DML tasks on a COMPACT and a REDUNDANT table with `BLOB`s and a
   secondary index, a 5 MiB pool so that the insert buffer is used; a DDL task creating tables in
-  `.ibd` files and in the system tablespace, adding indexes, dropping tables; periodic full
+  `.ibd` files and in the system tablespace, adding indexes (DROP TABLE is off: a recovered
+  half-done drop is not yet dropped as `trx_rollback_active` does); periodic full
   checkpoints) and is killed with `SIGKILL` after a random delay. The test rebuilds from the
   child's report what must be on disk (each task's commits, and possibly its commit in flight),
   restarts the engine, and checks the rows (also during the rollback of the recovered

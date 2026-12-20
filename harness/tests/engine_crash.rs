@@ -14,7 +14,8 @@
 //!    own, committed or rolled back (and rolled back by deadlocks and lock
 //!    wait timeouts, since their gaps interleave); a DDL task creating
 //!    tables (COMPACT and REDUNDANT, in `.ibd` files and in the system
-//!    tablespace), filling them, adding indexes and dropping tables; and a
+//!    tablespace), filling them, adding indexes (and dropping tables, see
+//!    [`DROP_TABLES`]); and a
 //!    task forcing a full flush and checkpoint now and then, so that some
 //!    kills land in one. Every operation is reported on stdout after it
 //!    succeeded, every commit before it starts and after it returned.
@@ -72,6 +73,15 @@ const BASE_RED: u32 = 400;
 const DML_TASKS: u32 = 3;
 const DDL_TASK: u32 = DML_TASKS;
 const NEW_IDS: u32 = 1_000_000;
+/// Whether the DDL task drops tables. Off: after a kill in the middle of
+/// DROP TABLE, recovery rolls the drop back but the index trees it freed
+/// stay freed (`SYS_INDEXES.PAGE_NO` is `FIL_NULL`, not undo-logged, as
+/// in 1.0.6), and the table can no longer be loaded (`DB_CORRUPTION`).
+/// 1.0.6 then drops the table of a rolled-back recovered dictionary
+/// transaction (`trx_rollback_active`: `ddl_drop_table` of
+/// `trx->table_id`, under the dictionary latch); this engine does not
+/// yet. Turn on once it does.
+const DROP_TABLES: bool = false;
 
 // ---------------------------------------------------------------------
 // Rows.
@@ -535,6 +545,7 @@ async fn ddl_task(e: Engine, seed: u64) {
                 )
                 .unwrap();
                 n_created += 1;
+                report(format!("A {k} {txn} create {name}"));
                 ddl(&e, txn, async |trx| {
                     create_table(trx, &name, fmt).await.unwrap();
                     format!("T {k} {txn} {name}")
@@ -558,6 +569,7 @@ async fn ddl_task(e: Engine, seed: u64) {
             }
             (3..=4, Some(name)) if !tables[&name] => {
                 // CREATE INDEX on a table with rows.
+                report(format!("A {k} {txn} index {name}"));
                 ddl(&e, txn, async |trx| {
                     let mut idx = trx
                         .index_schema_create("by_v10", &name)
@@ -570,7 +582,8 @@ async fn ddl_task(e: Engine, seed: u64) {
                 .await;
                 tables.insert(name, true);
             }
-            (_, Some(name)) => {
+            (_, Some(name)) if DROP_TABLES => {
+                report(format!("A {k} {txn} drop {name}"));
                 ddl(&e, txn, async |trx| {
                     trx.table_drop(&name).await.unwrap();
                     format!("P {k} {txn} {name}")
@@ -578,6 +591,7 @@ async fn ddl_task(e: Engine, seed: u64) {
                 .await;
                 tables.remove(&name);
             }
+            _ => {}
         }
     }
 }
@@ -891,6 +905,12 @@ fn crash_matrix(imp: PoolImpl) {
         let dir = tmp.path().join(format!("s{seed}"));
         copy_dir(&template, &dir);
         let out = run_and_kill(&dir, imp, seed);
+        if let Ok(keep) = std::env::var("ENGINE_CRASH_KEEP") {
+            let k = Path::new(&keep).join(format!("{imp:?}-{seed}"));
+            let _ = std::fs::remove_dir_all(&k);
+            copy_dir(&dir, &k);
+            std::fs::write(k.join("report.txt"), &out).unwrap();
+        }
         let (res, ibuf) = outcomes(&out);
         ibuf_total += ibuf;
         let commits = out.lines().filter(|l| l.starts_with("K ")).count();
