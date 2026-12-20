@@ -32,7 +32,7 @@ use super::{
     api0ddl::{
         Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
     },
-    api0sch::table_name_check,
+    api0sch::normalize_table_name,
 };
 
 /// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
@@ -270,15 +270,18 @@ impl TableMeta {
                 client_type: c.client_type,
             };
         }
-        let type_len = match field - n_user {
-            SYS_ROW_ID | SYS_TRX_ID => 6,
-            _ => 7,
+        // The low byte of the system columns' prtype: DATA_ROW_ID (0),
+        // DATA_TRX_ID (1), DATA_ROLL_PTR (2).
+        let (type_len, client_type) = match field - n_user {
+            SYS_ROW_ID => (6, 0),
+            SYS_TRX_ID => (6, 1),
+            _ => (7, 2),
         };
         ColMeta {
             col_type: ColType::Sys,
             attr: ColAttr::NOT_NULL,
             type_len,
-            client_type: 0,
+            client_type,
         }
     }
 
@@ -457,6 +460,7 @@ impl Engine {
         })?;
         let mut config = config;
         config.mark_started();
+        config.set_started_format(format);
         Ok(Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
@@ -546,10 +550,11 @@ impl Engine {
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name
-    /// contains a path separator; here that is `DB_INVALID_INPUT`. With
-    /// `file_per_table` it creates the database directory.
+    /// contains the platform's path separator (`/`, on Windows `\\`);
+    /// here that is `DB_INVALID_INPUT`. With `file_per_table` it creates
+    /// the database directory.
     pub async fn database_create(&self, name: &str) -> Result<()> {
-        if name.contains(['/', '\\']) {
+        if name.contains(std::path::MAIN_SEPARATOR) {
             return Err(Error::with_context(
                 DbErr::InvalidInput,
                 "database name contains a path separator",
@@ -600,9 +605,10 @@ impl Engine {
     }
 
     /// `ib_table_truncate`: truncates in an internal transaction and
-    /// returns the new table id.
+    /// returns the new table id. As in 1.0.6 the name is used as given
+    /// (neither checked nor normalized): `DB_TABLE_NOT_FOUND` if no table
+    /// has it.
     pub async fn table_truncate(&self, name: &str) -> Result<TableId> {
-        table_name_check(name)?;
         let srv = self.inner.srv()?.clone();
         let trx = self.trx_begin(TrxLevel::Serializable).await?;
         let found = lookup_table(&srv, None, Lookup::Name(name))
@@ -635,15 +641,17 @@ impl Engine {
         }
     }
 
-    /// `ib_index_get_id`: the packed id of `index_name` on `table_name`.
+    /// `ib_index_get_id`: the packed id of `index_name` on `table_name`
+    /// (normalized, see [`normalize_table_name`]).
     pub async fn index_get_id(
         &self,
         table_name: &str,
         index_name: &str,
     ) -> Result<IndexId> {
         let srv = self.inner.srv()?;
+        let table_name = normalize_table_name(table_name);
         let Some(t) =
-            lookup_table(srv, None, Lookup::Name(table_name)).await?
+            lookup_table(srv, None, Lookup::Name(&table_name)).await?
         else {
             return Err(Error::new(DbErr::TableNotFound));
         };
@@ -654,14 +662,16 @@ impl Engine {
     }
 
     /// `ib_cursor_open_table`: a cursor on the clustered index. `trx` may
-    /// be `None` and attached later with [`Cursor::attach_trx`].
+    /// be `None` and attached later with [`Cursor::attach_trx`]. The name
+    /// is normalized ([`normalize_table_name`]).
     pub async fn open_table<'t>(
         &self,
         name: &str,
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
         let srv = self.inner.srv()?;
-        let t = lookup_table(srv, trx, Lookup::Name(name))
+        let name = normalize_table_name(name);
+        let t = lookup_table(srv, trx, Lookup::Name(&name))
             .await?
             .filter(|t| !t.indexes.is_empty())
             .ok_or_else(|| Error::new(DbErr::TableNotFound))?;

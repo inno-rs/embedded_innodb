@@ -43,7 +43,7 @@ pub unsafe extern "C" fn ib_init() -> ib_err_t {
         runtime()?;
         let mut g = GLOBAL.lock();
         g.config = Some(Config::new());
-        g.text.clear();
+        g.clear_cfg_cache();
         Ok(())
     })
 }
@@ -55,7 +55,7 @@ pub unsafe extern "C" fn ib_cfg_init() -> ib_err_t {
     err_guard("ib_cfg_init", || {
         let mut g = GLOBAL.lock();
         g.config = Some(Config::new());
-        g.text.clear();
+        g.clear_cfg_cache();
         Ok(())
     })
 }
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn ib_cfg_shutdown() -> ib_err_t {
     err_guard("ib_cfg_shutdown", || {
         let mut g = GLOBAL.lock();
         g.config = None;
-        g.text.clear();
+        g.clear_cfg_cache();
         Ok(())
     })
 }
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn ib_shutdown(flag: ib_shutdown_t) -> ib_err_t {
         {
             let mut g = GLOBAL.lock();
             g.config = None;
-            g.text.clear();
+            g.clear_cfg_cache();
         }
         shutdown_runtime();
         result
@@ -233,7 +233,27 @@ pub unsafe extern "C" fn innodb_capi_cfg_set(
                 CfgValue::Callback(cb.map(|_| slot.1))
             }
         };
-        cfg_set(name, value)?;
+        let ty = c_enum::<CfgType>(type_)?;
+        let r = cfg_set(name, value);
+        let key = canonical_name(name)?;
+        {
+            let mut g = GLOBAL.lock();
+            if key == "flush_method" {
+                // 1.0.6 clears the value on an invalid method (the method
+                // in effect does not change) and stores a valid one.
+                g.null_text.retain(|k| *k != key);
+                if matches!(&r, Err(e) if e.code() == DbErr::InvalidInput) {
+                    g.null_text.push(key);
+                }
+            }
+            if r.is_ok() && ty == CfgType::Ibool {
+                g.raw_bool.retain(|(k, _)| *k != key);
+                if num > 1 {
+                    g.raw_bool.push((key, num as ib_bool_t));
+                }
+            }
+        }
+        r?;
         if let (Some((slot, _)), CfgType::Cb) =
             (callback_slot(name), c_enum::<CfgType>(type_)?)
         {
@@ -262,15 +282,35 @@ pub unsafe extern "C" fn ib_cfg_get(
         // SAFETY (all writes below): `value` points to storage of the
         // variable's C type, as the 1.0.6 contract requires.
         match v {
-            CfgValue::Bool(b) => unsafe {
-                *(value as *mut ib_bool_t) =
-                    if b { IB_TRUE } else { IB_FALSE };
-            },
+            CfgValue::Bool(b) => {
+                // A value other than 0 and 1 reads back as given, as in
+                // 1.0.6 (but adaptive_hash_index is computed).
+                let key = canonical_name(name)?;
+                let raw = GLOBAL
+                    .lock()
+                    .raw_bool
+                    .iter()
+                    .find(|(k, _)| *k == key && key != "adaptive_hash_index")
+                    .map(|(_, v)| *v);
+                let v = match (b, raw) {
+                    (true, Some(r)) => r,
+                    (true, None) => IB_TRUE,
+                    (false, _) => IB_FALSE,
+                };
+                unsafe { *(value as *mut ib_bool_t) = v };
+            }
             CfgValue::Ulint(n) | CfgValue::Ulong(n) => unsafe {
                 *(value as *mut c_ulong) = n as c_ulong;
             },
             CfgValue::Text(s) => {
-                let p = text_ptr(name, &s)?;
+                let key = canonical_name(name)?;
+                // 1.0.6 reads data_file_path and log_group_home_dir back
+                // as NULL (its getters do not return the parsed value).
+                let null =
+                    matches!(key, "data_file_path" | "log_group_home_dir")
+                        || GLOBAL.lock().null_text.contains(&key);
+                let p =
+                    if null { std::ptr::null() } else { text_ptr(name, &s)? };
                 unsafe { *(value as *mut *const c_char) = p };
             }
             CfgValue::Callback(_) => {
@@ -285,12 +325,17 @@ pub unsafe extern "C" fn ib_cfg_get(
     })
 }
 
-/// A C string for a text value that stays valid until the value changes.
-fn text_ptr(name: &str, s: &str) -> Result<*const c_char> {
-    let key = Config::get_all()
+/// The variable's name as listed by `ib_cfg_get_all`.
+fn canonical_name(name: &str) -> Result<&'static str> {
+    Config::get_all()
         .into_iter()
         .find(|n| n.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::new(DbErr::NotFound))?;
+        .ok_or_else(|| Error::new(DbErr::NotFound))
+}
+
+/// A C string for a text value that stays valid until the value changes.
+fn text_ptr(name: &str, s: &str) -> Result<*const c_char> {
+    let key = canonical_name(name)?;
     let mut g = GLOBAL.lock();
     if let Some((_, c)) = g.text.iter().find(|(k, _)| *k == key)
         && c.as_bytes() == s.as_bytes()

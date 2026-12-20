@@ -24,6 +24,16 @@
 //! *unsupported* one that currently returns `DB_UNSUPPORTED` after doing
 //! the validation 1.0.6 does before touching storage.
 //!
+//! The C ABI is checked against the original library by a differential
+//! suite (`cargo test -p innodb-capi-ctest --features c-oracle --test
+//! api_diff`); it lists the few known differences and the cases where
+//! 1.0.6 crashes or has undefined behaviour. Notable 1.0.6 behaviours
+//! kept on purpose: table names given to `open_table`, `index_get_id`,
+//! `index_schema_create`, `table_schema_visit`, `table_drop` and
+//! `table_rename` are normalized to their last two components
+//! ([`normalize_table_name`]); a unique [`Trx::index_create`] over
+//! duplicate rows succeeds and leaves the index empty.
+//!
 //! # Mapping of the 111 `ib_*` functions
 //!
 //! | # | C function | Rust | Now |
@@ -57,7 +67,7 @@
 //! | 27 | `ib_index_schema_set_clustered` | [`IndexBuilder::set_clustered`], [`IndexSchema::set_clustered`] | real |
 //! | 28 | `ib_index_schema_set_unique` | [`IndexBuilder::set_unique`], [`IndexSchema::set_unique`] | real |
 //! | 29 | `ib_index_schema_delete` | `Drop for IndexSchema` | real |
-//! | 30 | `ib_table_create` | [`Trx::table_create`] | real |
+//! | 30 | `ib_table_create` | [`Trx::table_create`], [`Trx::table_create_or_get`] | real |
 //! | 31 | `ib_table_rename` | [`Trx::table_rename`] | real |
 //! | 32 | `ib_table_drop` | [`Trx::table_drop`] | real |
 //! | 33 | `ib_table_truncate` | [`Engine::table_truncate`] | real |
@@ -88,7 +98,7 @@
 //! | 58 | `ib_cursor_next` | [`Cursor::next`] | real |
 //! | 59 | `ib_cursor_first` | [`Cursor::first`] | real |
 //! | 60 | `ib_cursor_last` | [`Cursor::last`] | real |
-//! | 61 | `ib_cursor_moveto` | [`Cursor::moveto`] | real |
+//! | 61 | `ib_cursor_moveto` | [`Cursor::moveto`] ([`MovetoOutcome`]: the error and the comparison result) | real |
 //! | 62 | `ib_cursor_attach_trx` | [`Cursor::attach_trx`] | real |
 //! | 63 | `ib_cursor_set_match_mode` | [`Cursor::set_match_mode`] | real |
 //! | 64 | `ib_cursor_set_simple_select` | [`Cursor::set_simple_select`] | real |
@@ -102,7 +112,7 @@
 //! | 72 | `ib_col_get_len` | [`Tuple::col_get_len`] | real |
 //! | 73 | `ib_col_copy_value` | [`Tuple::col_copy_value`] | real |
 //! | 74 | `ib_col_get_value` | [`Tuple::col_get_value`] | real |
-//! | 75 | `ib_col_get_meta` | [`Tuple::col_get_meta`] | real |
+//! | 75 | `ib_col_get_meta` | [`Tuple::col_get_meta`], [`Tuple::col_get_meta_len`] | real |
 //! | 76–83 | `ib_tuple_read_{i8,u8,i16,u16,i32,u32,i64,u64}` | [`Tuple::read_i8`] … [`Tuple::read_u64`] | real |
 //! | 84 | `ib_tuple_read_float` | [`Tuple::read_float`] | real |
 //! | 85 | `ib_tuple_read_double` | [`Tuple::read_double`] | real |
@@ -120,10 +130,10 @@
 //! | 104 | `ib_tuple_get_n_cols` | [`Tuple::n_cols`] | real |
 //! | 105 | `ib_tuple_delete` | `Drop for Tuple` | real |
 //! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (not yet used by comparisons) |
-//! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing`; the C ABI bridges a `tracing` subscriber to the C callback | by design |
+//! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing` (install a `tracing` subscriber to receive the messages); the C ABI bridges a `tracing` subscriber to the C callback | by design |
 //! | 108 | `ib_strerror` | [`strerror`], [`DbErr::message`] | real |
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
-//! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP) |
+//! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP; 1.0.6 asserts on most input) |
 //! | 111 | `ib_exec_ddl_sql` | [`Engine::exec_ddl_sql`] | unsupported (deferred) |
 
 mod api0cfg;
@@ -142,12 +152,12 @@ mod api0_tests;
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
 };
-pub use api0cur::Cursor;
+pub use api0cur::{Cursor, MovetoOutcome};
 pub use api0eng::{ClientCompare, Engine, STATUS_VARIABLES, default_compare};
 pub use api0err::{DbErr, Error, Result, strerror, to_ib_err};
 pub use api0sch::{
     ColumnDef, IndexBuilder, IndexColDef, IndexSchema, TableSchema,
-    table_name_check,
+    normalize_table_name, table_name_check,
 };
 pub use api0tpl::{Tuple, TupleKind};
 pub use api0trx::{SchemaVisitor, Trx};

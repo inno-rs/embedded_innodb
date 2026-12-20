@@ -304,8 +304,23 @@ static DEFS: [CfgDef; 36] = [
 /// Names accepted by `file_format`, indexed by format id.
 pub const FILE_FORMATS: [&str; 2] = ["Antelope", "Barracuda"];
 
-/// Looks up a file format by (case-insensitive) name and returns its id.
+/// `trx_sys_file_format_name_to_id`: the id of a file format given by
+/// (case-insensitive) name or by its id in decimal (`"1"` is Barracuda),
+/// `None` if there is no such format.
 pub fn file_format_id(name: &str) -> Option<usize> {
+    // strtoul: leading white space and a sign, then the digits; the whole
+    // string must be consumed for the id form.
+    let t = name.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'+') => (false, &t[1..]),
+        Some(b'-') => (true, &t[1..]),
+        _ => (false, t),
+    };
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let id = digits.parse::<u64>().unwrap_or(u64::MAX);
+        let id = if neg { id.wrapping_neg() } else { id };
+        return usize::try_from(id).ok().filter(|i| *i < FILE_FORMATS.len());
+    }
     FILE_FORMATS.iter().position(|f| f.eq_ignore_ascii_case(name))
 }
 
@@ -394,12 +409,55 @@ impl Config {
     }
 
     /// `ib_cfg_get`. Note that `adaptive_hash_index` reports whether the
-    /// adaptive hash index is *disabled*, as in 1.0.6.
+    /// adaptive hash index is *disabled*, as in 1.0.6. Once the engine
+    /// started, the variables that 1.0.6's startup converts in place
+    /// report the converted value: `log_file_size` and `log_buffer_size`
+    /// in pages, `file_io_threads` as `2 + read_io_threads +
+    /// write_io_threads`.
     pub fn get(&self, name: &str) -> Result<CfgValue> {
         let d = def(name)?;
-        let i =
-            DEFS.iter().position(|x| std::ptr::eq(x, d)).expect("in table");
-        Ok(self.values[i].clone())
+        let v = self.value(d.name);
+        if !self.started {
+            return Ok(v);
+        }
+        let page = crate::innodb::innodb0types::UNIV_PAGE_SIZE as u64;
+        Ok(match (d.name, v) {
+            ("log_file_size" | "log_buffer_size", CfgValue::Ulint(n)) => {
+                CfgValue::Ulint(n / page)
+            }
+            ("file_io_threads", CfgValue::Ulint(_)) => {
+                let n = |k| match self.value(k) {
+                    CfgValue::Ulint(n) => n,
+                    _ => 0,
+                };
+                CfgValue::Ulint(
+                    2 + n("read_io_threads") + n("write_io_threads"),
+                )
+            }
+            (_, v) => v,
+        })
+    }
+
+    /// The stored value of the variable named exactly `name`.
+    fn value(&self, name: &str) -> CfgValue {
+        let i = DEFS.iter().position(|x| x.name == name).expect("in table");
+        self.values[i].clone()
+    }
+
+    /// The configured value of `name` as set, without the post-startup
+    /// conversions of [`Self::get`].
+    pub(crate) fn get_raw(&self, name: &str) -> Result<CfgValue> {
+        Ok(self.value(def(name)?.name))
+    }
+
+    /// Records the file format the engine started with (`ib_startup`
+    /// sets `srv_file_format`, which `file_format` reads).
+    pub(crate) fn set_started_format(&mut self, id: usize) {
+        let i = DEFS
+            .iter()
+            .position(|x| x.name == "file_format")
+            .expect("in table");
+        self.values[i] = text(FILE_FORMATS[id]);
     }
 
     /// `ib_cfg_set`.
@@ -448,6 +506,13 @@ impl Config {
         if !ok {
             return invalid();
         }
+        // The format is kept as its id and read back by its name.
+        let value = match (&value, d.check) {
+            (CfgValue::Text(s), Check::FileFormat) => {
+                text(FILE_FORMATS[file_format_id(s).expect("checked")])
+            }
+            _ => value,
+        };
         let i =
             DEFS.iter().position(|x| std::ptr::eq(x, d)).expect("in table");
         self.values[i] = value;

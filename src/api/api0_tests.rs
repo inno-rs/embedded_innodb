@@ -404,7 +404,7 @@ async fn cursor_tuple_constructors() {
     assert_eq!(cur.attach_trx(&trx).unwrap_err(), DbErr::Error);
     assert_eq!(cur.insert_row(&row).await.unwrap_err(), DbErr::Unsupported);
     assert_eq!(
-        cur.moveto(&row, SrchMode::Ge).await.unwrap_err(),
+        cur.moveto(&row, SrchMode::Ge).await.status.unwrap_err(),
         DbErr::DataMismatch
     );
     let mut sec = sec;
@@ -698,7 +698,9 @@ async fn ibuf_survives_restart(pool: crate::buf::pool::api::PoolImpl) {
         let mut r = sec.first().await;
         while r.is_ok() {
             sec.read_row(&mut t).await.unwrap();
-            let v = t.col_get_value(0).unwrap().unwrap();
+            // A secondary read tuple is filled by column number, as in
+            // 1.0.6: `v` is column 1.
+            let v = t.col_get_value(1).unwrap().unwrap();
             assert_eq!(&v[..8], format!("{n:08}").as_bytes(), "{pool:?}");
             n += 1;
             t.clear();
@@ -816,4 +818,36 @@ async fn purge_after_truncate() {
     trx.commit().await.unwrap();
     e.table_truncate("db/t").await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[test]
+fn table_names_normalize_to_last_two_components() {
+    assert_eq!(normalize_table_name("test/t1"), "test/t1");
+    assert_eq!(normalize_table_name("x/test/t1"), "test/t1");
+    assert_eq!(normalize_table_name("test\\t1"), "test/t1");
+    assert_eq!(normalize_table_name("a\\b/c"), "b/c");
+    assert_eq!(normalize_table_name("noslash"), "noslash");
+    assert_eq!(normalize_table_name("/t1"), "/t1");
+}
+
+#[test]
+fn file_format_by_name_or_id() {
+    assert_eq!(file_format_id("antelope"), Some(0));
+    assert_eq!(file_format_id("BARRACUDA"), Some(1));
+    assert_eq!(file_format_id("1"), Some(1));
+    assert_eq!(file_format_id("0"), Some(0));
+    assert_eq!(file_format_id("2"), None);
+    assert_eq!(file_format_id("1x"), None);
+    assert_eq!(file_format_id(""), None);
+    let mut c = Config::new();
+    c.set("file_format", CfgValue::Text("barracuda".into())).unwrap();
+    assert_eq!(
+        c.get("file_format").unwrap(),
+        CfgValue::Text("Barracuda".into())
+    );
+    c.set("file_format", CfgValue::Text("0".into())).unwrap();
+    assert_eq!(
+        c.get("file_format").unwrap(),
+        CfgValue::Text("Antelope".into())
+    );
 }
