@@ -8,6 +8,7 @@ mod log0log_tests;
 mod log0margin_tests;
 pub mod log0recovery;
 mod log0recovery_tests;
+mod log0recovery_zip_tests;
 pub mod log0recv;
 mod log0recv_tests;
 pub mod log0store;

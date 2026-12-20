@@ -181,6 +181,16 @@ impl Srv {
     pub async fn load_dictionary(&self) -> Result<(), DbErr> {
         let g = self.dict.mutex_enter().await;
         let l = self.loader();
+        // dict_check_tablespaces_and_store_max_id: new space ids start
+        // above every id in SYS_TABLES, whether or not the table loads.
+        let (max_space, missing) = l
+            .check_tablespaces_and_store_max_id(&g)
+            .await
+            .map_err(crate::srv::dict_err)?;
+        self.fil.set_max_space_id_if_bigger(max_space);
+        for name in missing {
+            warn!("the tablespace of table {name} is missing");
+        }
         let names = l.table_names(&g).await.map_err(crate::srv::dict_err)?;
         for name in names {
             match l.table_get(&g, name.as_bytes(), false).await {

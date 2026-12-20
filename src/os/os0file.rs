@@ -208,6 +208,21 @@ impl IORequest {
     }
 }
 
+/// Open options beyond the [`CreateMode`] that `innodb_flush_method`
+/// asks for (`os_file_create` with `srv_unix_file_flush_method`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenFlags {
+    /// Open with `O_SYNC`: every write is durable when it returns (1.0.6
+    /// opens the log files so with `O_DSYNC`).
+    pub sync: bool,
+    /// Bypass the OS page cache (1.0.6 `os_file_set_nocache` on the data
+    /// files with `O_DIRECT`). Implemented with `F_NOCACHE` on macOS. On
+    /// other systems it is a no-op: Linux `O_DIRECT` needs block-aligned
+    /// buffers, offsets and lengths, which the owned `Vec<u8>` buffers of
+    /// the I/O layer do not guarantee.
+    pub nocache: bool,
+}
+
 /// An open file with blocking, positional I/O. `&self` is enough and an
 /// `OsFile` may be shared between threads (it is `Send + Sync`).
 #[derive(Debug)]
@@ -221,9 +236,26 @@ impl OsFile {
     ///
     /// ref: os/os0file.c `os_file_create`.
     pub fn create(path: impl AsRef<Path>, mode: CreateMode) -> OsResult<Self> {
+        Self::create_with(path, mode, OpenFlags::default())
+    }
+
+    /// [`create`](Self::create) with the `flags` of the flush method.
+    ///
+    /// ref: os/os0file.c `os_file_create` (`O_SYNC` for log files with
+    /// `O_DSYNC`, `os_file_set_nocache` for data files with `O_DIRECT`).
+    pub fn create_with(
+        path: impl AsRef<Path>,
+        mode: CreateMode,
+        flags: OpenFlags,
+    ) -> OsResult<Self> {
         let path = path.as_ref();
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
+        #[cfg(unix)]
+        if flags.sync {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_SYNC);
+        }
         match mode {
             CreateMode::OsFileOpen | CreateMode::OsFileRaw => {}
             CreateMode::OsFileCreate => {
@@ -244,6 +276,9 @@ impl OsFile {
         }
         let file =
             opts.open(path).map_err(|e| OsError::new("open", path, e))?;
+        if flags.nocache {
+            sys::set_nocache(&file, path);
+        }
         Ok(Self { file, path: path.to_path_buf() })
     }
 
@@ -309,6 +344,13 @@ impl OsFile {
     }
 }
 
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for OsFile {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
 /// Delete the file at `path`.
 ///
 /// ref: os/os0file.c `os_file_delete`.
@@ -341,11 +383,34 @@ mod sys {
     ) -> io::Result<()> {
         f.write_all_at(buf, offset)
     }
+
+    /// ref: os/os0file.c `os_file_set_nocache`: a failure is reported and
+    /// the file used with the cache.
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_nocache(f: &File, path: &std::path::Path) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `fcntl(F_NOCACHE)` on a file descriptor owned by `f`,
+        // which stays open for the duration of the call.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            tracing::warn!(
+                "failed to set F_NOCACHE on {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// See [`super::OpenFlags::nocache`]: a no-op here.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn set_nocache(_f: &File, _path: &std::path::Path) {}
 }
 
 #[cfg(windows)]
 mod sys {
     use std::{fs::File, io, os::windows::fs::FileExt};
+
+    /// See [`super::OpenFlags::nocache`]: a no-op here.
+    pub(super) fn set_nocache(_f: &File, _path: &std::path::Path) {}
 
     pub(super) fn read_exact_at(
         f: &File,

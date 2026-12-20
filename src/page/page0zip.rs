@@ -43,8 +43,9 @@
 //! record type with the same body bytes (`MLOG_ZIP_*`); the caller adds
 //! the space id and page number.
 //!
-//! Not here: `page_zip_reorganize` (it needs the B-tree page layer; see
-//! `btr`), and the compression statistics `page_zip_stat`.
+//! Not here: `page_zip_reorganize` (it needs the page layer: see
+//! [`page_zip_reorganize`](crate::page::page0page::page_zip_reorganize)),
+//! and the compression statistics `page_zip_stat`.
 
 pub use super::{
     page0zip_compress::{

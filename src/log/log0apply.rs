@@ -26,10 +26,13 @@
 //! [`trx_undo_page_init`], [`trx_undo_header_create`] and friends once
 //! they are byte-exact (docs/compat/ON_DISK.md section 10, row 31).
 //!
-//! Compressed-page records (`MLOG_ZIP_*`) are parsed but not applied here:
-//! they need the compressed page image, which
-//! `crate::page::page0zip::page_zip_apply_log_rec_body` updates. File
-//! operation records are never applied to
+//! A page of a compressed tablespace is applied to with its compressed
+//! image ([`recv_apply_log_rec_body_page`], [`recv_recover_page_zip`]):
+//! as in 1.0.6 every record type then updates both the frame and the
+//! compressed page (`MLOG_ZIP_*` through
+//! `crate::page::page0zip::page_zip_apply_log_rec_body`, record inserts
+//! through `page_cur_insert_rec_zip`, deletes through
+//! `page_zip_dir_delete`, ...). File operation records are never applied to
 //! pages: like 1.0.6 crash recovery, they are parsed and skipped (see
 //! [`fil_op_replay`] for the backup-restore replay).
 //!
@@ -57,22 +60,29 @@ use crate::{
     },
     mtr::mtr0types::MlogType,
     page::{
-        page0cur::{page_cur_delete_rec, page_cur_insert_rec_low},
+        page0cur::{page_cur_delete_rec, page_cur_rec_insert},
         page0page::{
-            PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT, PAGE_N_DIRECTION,
-            PAGE_NO_DIRECTION, page_copy_rec_list_end_no_locks, page_create,
-            page_delete_rec_list_end, page_delete_rec_list_start,
+            PAGE_DATA, PAGE_DIRECTION, PAGE_HEADER, PAGE_LAST_INSERT,
+            PAGE_N_DIR_SLOTS, PAGE_N_DIRECTION, PAGE_N_RECS,
+            PAGE_NO_DIRECTION, ReorgMap, page_copy_rec_list_end_no_locks,
+            page_create, page_delete_rec_list_end, page_delete_rec_list_start,
             page_get_infimum_rec, page_get_max_trx_id, page_get_supremum_rec,
-            page_header_set_field, page_is_comp, page_is_leaf,
-            page_rec_get_prev, page_rec_is_user_rec, page_set_max_trx_id,
+            page_header_set_field_zip, page_is_comp, page_is_leaf,
+            page_rec_get_prev, page_rec_is_user_rec, page_reorg_map,
+            page_set_max_trx_id,
+        },
+        page0types::NoLog,
+        page0zip::{
+            PageZipDes, page_zip_apply_log_rec_body, page_zip_compress,
+            page_zip_write_rec, page_zip_write_trx_id_and_roll_ptr,
         },
     },
     rem::{
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_get_info_and_status_bits,
-            rec_get_info_bits, rec_get_offsets, rec_get_start,
-            rec_set_deleted_flag, rec_set_info_and_status_bits,
-            rec_set_info_bits, rec_set_nth_field,
+            REC_INFO_MIN_REC_FLAG, RecOffsets, btr_rec_set_deleted_flag,
+            rec_get_info_and_status_bits, rec_get_info_bits, rec_get_offsets,
+            rec_get_start, rec_set_info_and_status_bits, rec_set_info_bits,
+            rec_set_nth_field,
         },
         rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
     },
@@ -88,9 +98,6 @@ pub enum ApplyError {
     /// The page does not match the record (1.0.6 fails an assertion or
     /// reads garbage here).
     Corrupt(&'static str),
-    /// A valid record type this function does not apply (`MLOG_ZIP_*`,
-    /// see `page_zip_apply_log_rec_body`).
-    Unsupported(MlogType),
 }
 
 impl From<DbErr> for ApplyError {
@@ -103,7 +110,6 @@ impl std::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApplyError::Corrupt(why) => write!(f, "corrupt: {why}"),
-            ApplyError::Unsupported(ty) => write!(f, "unsupported: {ty:?}"),
         }
     }
 }
@@ -288,6 +294,7 @@ fn rec_at(off: u16) -> AResult<usize> {
 /// ref: page/page0cur.c `page_cur_parse_insert_rec` (with a block).
 fn apply_insert(
     p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     index: &IndexDef,
     ins: &InsertRec,
 ) -> AResult<()> {
@@ -335,13 +342,17 @@ fn apply_insert(
     if new_offsets.size() != buf.len() {
         return corrupt("insert: rebuilt record has the wrong size");
     }
-    match page_cur_insert_rec_low(
+    let mut cursor_rec = cursor_rec;
+    // page_cur_rec_insert: page_cur_insert_rec_zip on a compressed page.
+    match page_cur_rec_insert(
         p,
-        cursor_rec,
+        page_zip,
+        &mut cursor_rec,
         index,
         &buf,
         origin,
         &new_offsets,
+        &mut NoLog,
     )? {
         Some(_) => Ok(()),
         // "The redo log record should only have been written after the
@@ -353,6 +364,7 @@ fn apply_insert(
 /// ref: row/row0upd.c `row_upd_rec_sys_fields_in_recovery`.
 fn upd_sys_fields(
     p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     rec: usize,
     offsets: &RecOffsets,
     sys: &SysVals,
@@ -369,6 +381,23 @@ fn upd_sys_fields(
     if f + DATA_TRX_ID_LEN as usize + DATA_ROLL_PTR_LEN > p.len() {
         return corrupt("sys fields: outside the page");
     }
+    if let Some(z) = page_zip {
+        if !page_is_leaf(p) || z.data.len() <= PAGE_DATA {
+            return corrupt("sys fields: not a compressed leaf page");
+        }
+        let mut roll = [0u8; 8];
+        roll[1..].copy_from_slice(&sys.roll_ptr);
+        page_zip_write_trx_id_and_roll_ptr(
+            z,
+            p,
+            rec,
+            offsets,
+            pos,
+            sys.trx_id,
+            u64::from_be_bytes(roll),
+        );
+        return Ok(());
+    }
     // trx_write_trx_id: 6 bytes; the roll pointer is logged as stored.
     let id = sys.trx_id.to_be_bytes();
     p[f..f + 6].copy_from_slice(&id[2..]);
@@ -379,7 +408,9 @@ fn upd_sys_fields(
 /// ref: row/row0upd.c `row_upd_rec_in_place`.
 fn upd_rec_in_place(
     p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     rec: usize,
+    index: &IndexDef,
     offsets: &RecOffsets,
     update: &UpdVector,
 ) -> AResult<()> {
@@ -391,6 +422,9 @@ fn upd_rec_in_place(
         }
         rec_set_nth_field(p, rec, offsets, n, f.data.as_deref())?;
     }
+    if let Some(z) = page_zip {
+        page_zip_write_rec(z, p, rec, index, offsets, false);
+    }
     Ok(())
 }
 
@@ -399,6 +433,26 @@ fn upd_rec_in_place(
 ///
 /// ref: btr/btr0btr.c `btr_page_reorganize_low` (`recovery == TRUE`).
 pub fn btr_page_reorganize_low(p: &mut [u8], index: &IndexDef) -> AResult<()> {
+    btr_page_reorganize_block(p, None, index)?;
+    Ok(())
+}
+
+/// The physical part of `btr_page_reorganize_low` on a page that may be
+/// compressed, without the redo record (`MLOG_(COMP_)PAGE_REORGANIZE`,
+/// which the caller writes first) and the lock table: copy the page
+/// aside, recreate it (`page_create`, which keeps the level, the index
+/// id and the segment headers), copy the records back in order and
+/// restore `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
+/// (`page_zip`) is then compressed (not logged); if it does not fit,
+/// the old page is restored and `None` is returned. Otherwise returns
+/// the heap number map for `lock_move_reorganize_page`.
+///
+/// ref: btr/btr0btr.c `btr_page_reorganize_low`.
+pub fn btr_page_reorganize_block(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    index: &IndexDef,
+) -> Result<Option<ReorgMap>, DbErr> {
     let temp = p.to_vec();
     page_create(p, index.comp)?;
     page_copy_rec_list_end_no_locks(
@@ -413,7 +467,18 @@ pub fn btr_page_reorganize_low(p: &mut [u8], index: &IndexDef) -> AResult<()> {
         // on clustered index pages.
         page_set_max_trx_id(p, page_get_max_trx_id(&temp));
     }
-    Ok(())
+    if let Some(z) = page_zip
+        && !page_zip_compress(z, p, index, None)
+    {
+        // Restore the old page and exit.
+        let h = PAGE_HEADER + PAGE_N_DIR_SLOTS..PAGE_HEADER + PAGE_N_RECS;
+        p[h.clone()].copy_from_slice(&temp[h]);
+        let b = PAGE_DATA..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END;
+        p[b.clone()].copy_from_slice(&temp[b]);
+        debug_assert_eq!(p, &temp[..]);
+        return Ok(None);
+    }
+    page_reorg_map(&temp, p).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -646,11 +711,11 @@ pub fn fsp_init_file_page_low_zip(p: &mut [u8], space: u32, page_no: u32) {
 }
 
 /// [`recv_apply_log_rec_body`] for a page of a space whose compressed
-/// page size is `zip_size` (0: uncompressed): `MLOG_INIT_FILE_PAGE` and
-/// `MLOG_IBUF_BITMAP_INIT` take their compressed-space form; other records
-/// change the frame as on an uncompressed page. (Applying the
-/// `MLOG_ZIP_*` records and keeping a compressed index page's image in
-/// step is phase C of the compressed-table port.)
+/// page size is `zip_size` (0: uncompressed), when only the frame is at
+/// hand: `MLOG_INIT_FILE_PAGE` and `MLOG_IBUF_BITMAP_INIT` take their
+/// compressed-space form; other records change the frame as on an
+/// uncompressed page. Compressed index pages need their image: see
+/// [`recv_apply_log_rec_body_page`].
 pub fn recv_apply_log_rec_body_zip(
     rec: &MlogRecord,
     p: &mut [u8],
@@ -676,59 +741,124 @@ pub fn recv_apply_log_rec_body_zip(
 // The dispatcher.
 
 /// Apply the body of `rec` to the page frame `p` (`UNIV_PAGE_SIZE`
-/// bytes). The page LSN is not touched: see [`recv_recover_page`].
+/// bytes) of an uncompressed tablespace. The page LSN is not touched: see
+/// [`recv_recover_page`].
 ///
 /// ref: log/log0recv.c `recv_parse_or_apply_log_rec_body` (with a block).
 pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
+    recv_apply_log_rec_body_page(rec, p, None)
+}
+
+/// Copy `p[o..o + n]` to the compressed page too, where it lies within
+/// it (`mlog_parse_nbytes`, `mlog_parse_string` with a `page_zip`).
+fn mirror_zip(
+    p: &[u8],
+    page_zip: Option<&mut PageZipDes>,
+    o: usize,
+    n: usize,
+) {
+    if let Some(z) = page_zip
+        && o + n <= z.data.len()
+    {
+        z.data[o..o + n].copy_from_slice(&p[o..o + n]);
+    }
+}
+
+/// Apply the body of `rec` to the page frame `p` (`UNIV_PAGE_SIZE`
+/// bytes) and, for a page of a compressed tablespace, its compressed
+/// image `page_zip`, as 1.0.6 applies it to a block with (or without)
+/// a `page_zip`. The page LSN is not touched: see
+/// [`recv_recover_page_zip`].
+///
+/// ref: log/log0recv.c `recv_parse_or_apply_log_rec_body` (with a block).
+pub fn recv_apply_log_rec_body_page(
+    rec: &MlogRecord,
+    p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
+) -> AResult<()> {
     use MlogType::*;
     if p.len() != UNIV_PAGE_SIZE {
         return corrupt("page frame has the wrong size");
     }
+    let is_index =
+        || mach_read_from_2(&p[FIL_PAGE_TYPE..]) == FilPageType::Index as u16;
     match (&rec.body, rec.ty) {
         (MlogBody::NBytes { offset, value }, ty) => {
             let o = *offset as usize;
-            match ty {
-                MLog1Byte => p[o] = *value as u8,
-                MLog2Bytes => mach_write_to_2(&mut p[o..], *value as u16),
-                MLog4Bytes => mach_write_to_4(&mut p[o..], *value),
-                _ => return corrupt("nbytes: type"),
+            if page_zip.is_some() && is_index() {
+                // ut_a(!page_zip || page type != FIL_PAGE_INDEX)
+                return corrupt("nbytes: compressed index page");
             }
+            let n = match ty {
+                MLog1Byte => {
+                    p[o] = *value as u8;
+                    1
+                }
+                MLog2Bytes => {
+                    mach_write_to_2(&mut p[o..], *value as u16);
+                    2
+                }
+                MLog4Bytes => {
+                    mach_write_to_4(&mut p[o..], *value);
+                    4
+                }
+                _ => return corrupt("nbytes: type"),
+            };
+            mirror_zip(p, page_zip, o, n);
         }
         (MlogBody::EightBytes { offset, value }, _) => {
             let o = *offset as usize;
             if o + 8 > UNIV_PAGE_SIZE {
                 return corrupt("8bytes: offset");
             }
+            if page_zip.is_some() && is_index() {
+                return corrupt("8bytes: compressed index page");
+            }
             mach_write_to_8(&mut p[o..], *value);
+            mirror_zip(p, page_zip, o, 8);
         }
         (MlogBody::WriteString { offset, data }, _) => {
             let o = *offset as usize;
+            if page_zip.is_some() && is_index() {
+                return corrupt("write string: compressed index page");
+            }
             p[o..o + data.len()].copy_from_slice(data);
+            mirror_zip(p, page_zip, o, data.len());
         }
         (MlogBody::RecInsert { index, rec: ins }, _) => {
             let index = mlog_parse_index(index.as_ref());
             check_comp(p, &index)?;
-            apply_insert(p, &index, ins)?;
+            apply_insert(p, page_zip, &index, ins)?;
         }
         (MlogBody::ClustDeleteMark { index, flags, val, sys, offset }, _) => {
             // ref: btr/btr0cur.c `btr_cur_parse_del_mark_set_clust_rec`.
             let index = mlog_parse_index(index.as_ref());
             check_comp(p, &index)?;
             let r = rec_at(*offset)?;
-            rec_set_deleted_flag(p, r, page_is_comp(p), *val != 0);
+            let comp = page_is_comp(p);
+            btr_rec_set_deleted_flag(
+                p,
+                page_zip.as_deref_mut(),
+                r,
+                comp,
+                *val != 0,
+            );
             if flags & BTR_KEEP_SYS_FLAG == 0 {
                 let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
-                upd_sys_fields(p, r, &offsets, sys)?;
+                upd_sys_fields(p, page_zip, r, &offsets, sys)?;
             }
         }
         (MlogBody::SecDeleteMark { index, val, offset }, ty) => {
             // ref: btr/btr0cur.c `btr_cur_parse_del_mark_set_sec_rec`.
-            if ty == MLogCompRecSecDeleteMark && !page_is_comp(p) {
+            if ty == MLogCompRecSecDeleteMark
+                && (!page_is_comp(p) || page_zip.is_some())
+            {
                 return corrupt("sec delete mark: page format");
             }
             let _ = index;
             let r = rec_at(*offset)?;
-            rec_set_deleted_flag(p, r, page_is_comp(p), *val != 0);
+            let comp = page_is_comp(p);
+            btr_rec_set_deleted_flag(p, page_zip, r, comp, *val != 0);
         }
         (MlogBody::UpdateInPlace { index, flags, sys, offset, update }, _) => {
             // ref: btr/btr0cur.c `btr_cur_parse_update_in_place`.
@@ -737,9 +867,9 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
             let r = rec_at(*offset)?;
             let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
             if flags & BTR_KEEP_SYS_FLAG == 0 {
-                upd_sys_fields(p, r, &offsets, sys)?;
+                upd_sys_fields(p, page_zip.as_deref_mut(), r, &offsets, sys)?;
             }
-            upd_rec_in_place(p, r, &offsets, update)?;
+            upd_rec_in_place(p, page_zip, r, &index, &offsets, update)?;
         }
         (MlogBody::RecDelete { index, offset }, _) => {
             // ref: page/page0cur.c `page_cur_parse_delete_rec`.
@@ -750,7 +880,7 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
                 return corrupt("delete: not a user record");
             }
             let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
-            page_cur_delete_rec(p, r, &index, &offsets)?;
+            page_cur_delete_rec(p, page_zip, r, &index, &offsets)?;
         }
         (MlogBody::ListDelete { index, offset }, ty) => {
             // ref: page/page0page.c `page_parse_delete_rec_list`.
@@ -758,9 +888,9 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
             check_comp(p, &index)?;
             let r = rec_at(*offset)?;
             if matches!(ty, MLogListEndDelete | MLogCompListEndDelete) {
-                page_delete_rec_list_end(p, r, &index, None)?;
+                page_delete_rec_list_end(p, page_zip, r, &index, None)?;
             } else {
-                page_delete_rec_list_start(p, r, &index)?;
+                page_delete_rec_list_start(p, page_zip, r, &index)?;
             }
         }
         (MlogBody::ListEndCopyCreated { index, recs }, _) => {
@@ -768,22 +898,35 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
             let index = mlog_parse_index(index.as_ref());
             check_comp(p, &index)?;
             for ins in recs {
-                apply_insert(p, &index, ins)?;
+                apply_insert(p, page_zip.as_deref_mut(), &index, ins)?;
             }
-            page_header_set_field(p, PAGE_LAST_INSERT, 0);
-            page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-            page_header_set_field(p, PAGE_N_DIRECTION, 0);
+            page_header_set_field_zip(
+                p,
+                page_zip.as_deref_mut(),
+                PAGE_LAST_INSERT,
+                0,
+            );
+            page_header_set_field_zip(
+                p,
+                page_zip.as_deref_mut(),
+                PAGE_DIRECTION,
+                PAGE_NO_DIRECTION,
+            );
+            page_header_set_field_zip(p, page_zip, PAGE_N_DIRECTION, 0);
         }
         (MlogBody::PageReorganize { index }, _) => {
             // ref: btr/btr0btr.c `btr_parse_page_reorganize`.
             let index = mlog_parse_index(index.as_ref());
             check_comp(p, &index)?;
-            btr_page_reorganize_low(p, &index)?;
+            btr_page_reorganize_block(p, page_zip, &index)?;
         }
         (MlogBody::MinMark { offset }, ty) => {
-            // ref: btr/btr0btr.c `btr_parse_set_min_rec_mark`.
+            // ref: btr/btr0btr.c `btr_parse_set_min_rec_mark`. On a
+            // compressed page only the frame is marked: the record is
+            // followed by MLOG_COMP_REC_DELETE or MLOG_ZIP_WRITE_HEADER
+            // in the same mini-transaction.
             let comp = ty == MLogCompRecMinMark;
-            if page_is_comp(p) != comp {
+            if page_is_comp(p) != comp || (!comp && page_zip.is_some()) {
                 return corrupt("min rec mark: page format");
             }
             let r = rec_at(*offset)?;
@@ -807,15 +950,36 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
         }
         (MlogBody::Empty, ty) => match ty {
             MLogPageCreate | MLogCompPageCreate => {
-                // ref: page/page0page.c `page_parse_create`.
+                // ref: page/page0page.c `page_parse_create`;
+                // ut_a(!page_zip): a compressed page is created with
+                // MLOG_ZIP_PAGE_COMPRESS.
+                if page_zip.is_some() {
+                    return corrupt("page create: compressed page");
+                }
                 page_create(p, ty == MLogCompPageCreate)?;
             }
             MLogUndoEraseEnd => trx_undo_erase_page_end(p)?,
             MLogUndoHdrDiscard => trx_undo_discard_latest_update_undo(p)?,
-            MLogIbufBitmapInit => ibuf_bitmap_page_init(p),
-            MLogInitFilePage => {
-                fsp_init_file_page_low(p, rec.space, rec.page_no)
-            }
+            MLogIbufBitmapInit => match page_zip {
+                Some(z) => ibuf_bitmap_page_init_zip(p, z.data.len()),
+                None => ibuf_bitmap_page_init(p),
+            },
+            MLogInitFilePage => match page_zip {
+                // ref: fsp/fsp0fsp.c `fsp_init_file_page_low`: both
+                // images are zeroed before the page number and space id
+                // are set.
+                Some(z) => {
+                    fsp_init_file_page_low_zip(p, rec.space, rec.page_no);
+                    z.data.fill(0);
+                    z.reset_log();
+                    for f in
+                        [FIL_PAGE_OFFSET, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID]
+                    {
+                        z.data[f..f + 4].copy_from_slice(&p[f..f + 4]);
+                    }
+                }
+                None => fsp_init_file_page_low(p, rec.space, rec.page_no),
+            },
             _ => return corrupt("record without a page body"),
         },
         // A file operation inside a multi-record mtr is hashed like a
@@ -823,16 +987,21 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
         // with space id 0, which replays nothing: the page is untouched,
         // but recv_recover_page still stamps its LSN.
         (MlogBody::FileOp { .. }, _) => {}
-        // Compressed page records need the compressed page image
-        // (page_zip_apply_log_rec_body); recovery of compressed pages
-        // dispatches them there.
+        // Compressed page records (page_zip_parse_*): a page without a
+        // compressed image is corrupt.
         (
             MlogBody::ZipWriteNodePtr { .. }
             | MlogBody::ZipWriteBlobPtr { .. }
             | MlogBody::ZipWriteHeader { .. }
             | MlogBody::ZipPageCompress { .. },
-            ty,
-        ) => return Err(ApplyError::Unsupported(ty)),
+            _,
+        ) => {
+            let Some(z) = page_zip else {
+                return corrupt("compressed page record: page not compressed");
+            };
+            page_zip_apply_log_rec_body(&rec.body, p, z)
+                .map_err(|_| ApplyError::Corrupt("compressed page record"))?;
+        }
     }
     Ok(())
 }
@@ -874,6 +1043,21 @@ pub fn recv_recover_page(
     recs: &[RecvRecord],
     page_newest_lsn: Lsn,
 ) -> AResult<RecoveredPage> {
+    recv_recover_page_zip(p, None, recs, page_newest_lsn)
+}
+
+/// [`recv_recover_page`] for a page that may belong to a compressed
+/// tablespace: the records are applied to the frame `p` and the
+/// compressed image `page_zip` ([`recv_apply_log_rec_body_page`]), and
+/// the page LSN is stamped in both.
+///
+/// ref: log/log0recv.c `recv_recover_page_func`.
+pub fn recv_recover_page_zip(
+    p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
+    recs: &[RecvRecord],
+    page_newest_lsn: Lsn,
+) -> AResult<RecoveredPage> {
     if p.len() != UNIV_PAGE_SIZE {
         return corrupt("page frame has the wrong size");
     }
@@ -890,15 +1074,21 @@ pub fn recv_recover_page(
             page_lsn = page_newest_lsn;
             p[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
             p[trailer..].fill(0);
+            if let Some(z) = page_zip.as_deref_mut() {
+                z.data[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
+            }
         }
         if r.start_lsn >= page_lsn {
             if modified.is_none() {
                 modified = Some(r.start_lsn);
             }
-            recv_apply_log_rec_body(&r.rec, p)?;
+            recv_apply_log_rec_body_page(&r.rec, p, page_zip.as_deref_mut())?;
             let lsn = r.start_lsn + r.body_len as Lsn;
             mach_write_to_8(&mut p[FIL_PAGE_LSN..], lsn);
             mach_write_to_8(&mut p[trailer..], lsn);
+            if let Some(z) = page_zip.as_deref_mut() {
+                mach_write_to_8(&mut z.data[FIL_PAGE_LSN..], lsn);
+            }
         }
     }
     Ok(RecoveredPage { modified: modified.map(|s| (s, end_lsn)), page_lsn })
