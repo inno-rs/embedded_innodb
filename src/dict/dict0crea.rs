@@ -423,7 +423,17 @@ where
         index: DictIndex,
     ) -> DictResult<Arc<DictIndex>> {
         let g = Self::x(latch)?;
-        self.create_index_low(g, trx, index).await
+        let index = self.create_index_low(g, trx, index).await?;
+        // row_merge_create_index: "Note the id of the transaction that
+        // created this index, we use it to restrict readers from
+        // accessing this index" (`row_merge_is_index_usable`). The
+        // indexes of the system tables keep 0.
+        let table_id = index.table_id;
+        self.sys.index_set_trx_id(table_id, index.id, trx.id())?;
+        self.sys
+            .table_get_on_id_in_cache(table_id)
+            .and_then(|t| t.index_on_id(index.id).cloned())
+            .ok_or(DictErr::Corruption)
     }
 
     async fn create_index_low<T: DictTrx>(
