@@ -191,6 +191,24 @@ fn index_schema_validation() {
     assert_eq!(s.clustered_index().unwrap().name(), "sec");
 }
 
+/// On an existing table (`ib_index_schema_create`) columns are found by
+/// exact name, as `dict_table_get_col_no` does; the duplicate check is
+/// case-insensitive as `ib_index_find_col`.
+#[test]
+fn standalone_index_columns_match_exactly() {
+    let cols = vec![
+        ("c3".to_owned(), ColType::Int),
+        ("V".to_owned(), ColType::Varchar),
+    ];
+    let mut i = IndexSchema::standalone("i3", "db/t", cols).unwrap();
+    assert_eq!(i.add_col("C3", 0).unwrap_err(), DbErr::NotFound);
+    assert_eq!(i.add_col("v", 2).unwrap_err(), DbErr::NotFound);
+    i.add_col("c3", 0).unwrap();
+    assert_eq!(i.add_col("C3", 0).unwrap_err(), DbErr::ColAppearsTwiceInIndex);
+    i.add_col("V", 2).unwrap();
+    assert_eq!(i.columns().len(), 2);
+}
+
 #[test]
 fn config_defaults_and_validation() {
     let mut c = Config::new();

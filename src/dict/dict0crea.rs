@@ -442,6 +442,13 @@ where
         if table.indexes.is_empty() && !index.is_clust() {
             return Err(DictErr::Corruption);
         }
+        // Check the definition against a copy of the cached table before
+        // anything is written: a definition that `dict_index_add_to_cache`
+        // rejects (a column that does not exist by its exact name, a record
+        // too big for the tree) must not leave SYS_INDEXES / SYS_FIELDS
+        // rows behind in the caller's transaction, which a commit would
+        // make permanent and the next `dict_load_indexes` would reject.
+        (*table).clone().add_index(index.clone(), FIL_NULL, true)?;
         index.id = self.hdr.get_new_id(DictHdrId::Index).await?;
         index.space = table.space;
         index.trx_id = trx.id();
