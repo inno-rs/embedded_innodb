@@ -304,8 +304,15 @@ static DEFS: [CfgDef; 36] = [
 /// Names accepted by `file_format`, indexed by format id.
 pub const FILE_FORMATS: [&str; 2] = ["Antelope", "Barracuda"];
 
-/// Looks up a file format by (case-insensitive) name and returns its id.
+/// `trx_sys_file_format_name_to_id`: a file format by (case-insensitive)
+/// name, or by its id in decimal (`"0"`, `"1"`), as 1.0.6 accepts both.
 pub fn file_format_id(name: &str) -> Option<usize> {
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        return name
+            .parse::<usize>()
+            .ok()
+            .filter(|&id| id < FILE_FORMATS.len());
+    }
     FILE_FORMATS.iter().position(|f| f.eq_ignore_ascii_case(name))
 }
 
@@ -448,6 +455,14 @@ impl Config {
         if !ok {
             return invalid();
         }
+        // `file_format` is kept as `srv_file_format`, an id: reading it
+        // back gives the format's name (`ib_cfg_var_get_file_format`).
+        let value = match (value, d.check) {
+            (CfgValue::Text(s), Check::FileFormat) => CfgValue::Text(
+                FILE_FORMATS[file_format_id(&s).expect("checked")].to_owned(),
+            ),
+            (v, _) => v,
+        };
         let i =
             DEFS.iter().position(|x| std::ptr::eq(x, d)).expect("in table");
         self.values[i] = value;

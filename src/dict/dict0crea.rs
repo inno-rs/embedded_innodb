@@ -225,6 +225,18 @@ pub trait DdlFil: DictFil {
     fn mkdir(&self, _db: &str) -> impl Future<Output = bool> + Send {
         async { true }
     }
+
+    /// `lock_remove_all_on_table`: removes the table and record locks of
+    /// every transaction on table `table_id`, which DROP TABLE (with
+    /// `remove_also_table_sx_locks`) and TRUNCATE (without: the table S
+    /// and X locks stay) call before they change the table. A store
+    /// without a lock system has nothing to remove.
+    fn remove_all_locks_on_table(
+        &self,
+        _table_id: u64,
+        _remove_also_table_sx_locks: bool,
+    ) {
+    }
 }
 
 /// A referential action of a foreign key constraint (the `ON DELETE` /

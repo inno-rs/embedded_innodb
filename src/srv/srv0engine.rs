@@ -30,15 +30,20 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use parking_lot::Mutex;
 
+use crate::dict::dict0mem::{DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX};
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
 use crate::srv::srv0dict::SrvDdl;
+
+/// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
+/// ("Antelope" to "Zebra"); a tag beyond is garbage.
+const FILE_FORMAT_NAME_N: u32 = 27;
 use crate::{
     dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,
 };
@@ -143,6 +148,9 @@ pub struct SrvVars {
     pub rollback_on_timeout: AtomicBool,
     /// `srv_io_capacity`.
     pub io_capacity: AtomicU64,
+    /// `srv_file_format`: the format given to `ib_startup`, or the
+    /// `file_format` setting.
+    pub file_format: AtomicU32,
 }
 
 /// Counters of the status variables that no layer keeps itself.
@@ -251,6 +259,9 @@ pub struct Srv {
     pub purge: TrxPurge,
     /// Whether the database was created by this startup.
     pub created: bool,
+    /// `file_format_max.id`: the highest file format known to be used,
+    /// stamped in the system tablespace when it grows.
+    file_format_max: tokio::sync::Mutex<u32>,
     /// The headroom kept for the row id counter (see
     /// [`Srv::reserve_row_id`]).
     row_id_flushed: tokio::sync::Mutex<u64>,
@@ -574,18 +585,40 @@ impl Srv {
         let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?;
         ibuf.set_force_recovery(cfg.force_recovery as usize);
         ibuf.install()?;
-        // trx_sys_file_format_tag_init: an unset tag gets the minimum.
-        {
+        // trx_sys_file_format_init, then for an existing database
+        // trx_sys_file_format_max_check(DICT_TF_FORMAT_MAX) (1.0.6 runs it
+        // before redo recovery, which changes nothing here but the time
+        // of the write) and trx_sys_file_format_tag_init. A new database
+        // keeps its tag unset until a table of a newer format is created.
+        let file_format = cfg.file_format;
+        let file_format_max = if data.create_new_db {
+            DICT_TF_FORMAT_51
+        } else {
             let mut m = io.mtr().await?;
-            let unset = {
+            let on_disk = {
                 let p = m.page(0, TRX_SYS_PAGE_NO).await?;
-                TrxSysHeader::new_checked(p)?.file_format_id().is_none()
+                TrxSysHeader::new_checked(p)?.file_format_id()
             };
-            if unset {
-                trx_sys_file_format_max_write(&mut m, 0).await?;
-            }
+            // trx_sys_file_format_max_read: an unset (or garbage) tag is
+            // reset to the minimum.
+            let id = match on_disk {
+                Some(id) if id < FILE_FORMAT_NAME_N => id,
+                _ => {
+                    trx_sys_file_format_max_write(&mut m, DICT_TF_FORMAT_51)
+                        .await?;
+                    DICT_TF_FORMAT_51
+                }
+            };
             m.commit().await?;
-        }
+            if id > DICT_TF_FORMAT_MAX {
+                error!(
+                    "the system tablespace is in a file format that this \
+                     version doesn't support - {id}"
+                );
+                return Err(DbErr::Error);
+            }
+            id.max(DICT_TF_FORMAT_MAX)
+        };
 
         // 5. Transactions, dictionary, rows.
         let (trx_sys, recovered) =
@@ -627,6 +660,7 @@ impl Srv {
                 file_per_table: AtomicBool::new(s.file_per_table),
                 rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
                 io_capacity: AtomicU64::new(io_capacity),
+                file_format: AtomicU32::new(file_format),
             },
             stats: SrvStats::default(),
             backend,
@@ -643,6 +677,7 @@ impl Srv {
             ibuf,
             purge,
             created: data.create_new_db,
+            file_format_max: tokio::sync::Mutex::new(file_format_max),
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
             tasks: Mutex::new(None),
             shut_down: AtomicBool::new(false),
@@ -699,6 +734,32 @@ impl Srv {
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
         srv.create_foreign_tables().await?;
         Ok(srv)
+    }
+
+    /// `trx_sys_file_format_max_upgrade`: stamps `format_id` in the
+    /// system tablespace if it is newer than the highest known format
+    /// (after a table of that format was created). Returns whether it
+    /// did.
+    pub async fn file_format_max_upgrade(
+        &self,
+        format_id: u32,
+    ) -> Result<bool, DbErr> {
+        assert!(format_id <= DICT_TF_FORMAT_MAX);
+        let mut max = self.file_format_max.lock().await;
+        if format_id <= *max {
+            return Ok(false);
+        }
+        let mut m = self.io.mtr().await?;
+        let r = trx_sys_file_format_max_write(&mut m, format_id).await;
+        m.commit().await?;
+        r?;
+        *max = format_id;
+        Ok(true)
+    }
+
+    /// `file_format_max.id`.
+    pub async fn file_format_max(&self) -> u32 {
+        *self.file_format_max.lock().await
     }
 
     /// `trx_rollback_or_clean_recovered(FALSE)`: rolls back the active

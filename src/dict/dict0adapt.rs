@@ -424,6 +424,16 @@ impl DictFil for DictAdapters {
 }
 
 impl DdlFil for DictAdapters {
+    fn remove_all_locks_on_table(
+        &self,
+        table_id: u64,
+        remove_also_table_sx_locks: bool,
+    ) {
+        self.row
+            .lock_sys()
+            .remove_all_on_table(table_id, remove_also_table_sx_locks);
+    }
+
     async fn create_tablespace(
         &self,
         name: &DictName,
