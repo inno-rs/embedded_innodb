@@ -22,7 +22,10 @@ use crate::{
         dict0dict::{DictLatch, DictMutexGuard},
         dict0err::{DictErr, DictResult},
         dict0load::SysKey,
-        dict0mem::{DictName, DictTable, FIL_NULL, TEMP_INDEX_PREFIX},
+        dict0mem::{
+            DICT_TF2_TEMPORARY, DictName, DictTable, FIL_NULL,
+            TEMP_INDEX_PREFIX,
+        },
         dict0rec::{
             SysColumnsRow, SysForeignColsRow, SysForeignRow, SysIndexesRow,
             SysRec, SysTablesRow,
@@ -653,11 +656,20 @@ where
         Ok(self.sys.background_drop_list().len())
     }
 
-    /// What 1.0.6 does after rolling back a `TRX_DICT_OP_TABLE`
-    /// transaction at recovery (`trx_rollback_active`): drops table
+    /// What 1.0.6 does after rolling back a dictionary
+    /// transaction (`trx->table_id` set) at recovery
+    /// (`trx_rollback_active`): drops table
     /// `table_id` if it still exists, which for a rolled-back CREATE
     /// TABLE only removes it from the cache. Callers that roll back a DDL
     /// transaction call this to clean the cache.
+    ///
+    /// For a rolled-back DROP TABLE the table is back in SYS_TABLES, but
+    /// the trees the drop had freed stay freed (`SYS_INDEXES.PAGE_NO` is
+    /// `FIL_NULL`: `dict_drop_index_tree` is not undo-logged), so the table
+    /// cannot be loaded. 1.0.6 then finds no table and leaves it in the
+    /// dictionary, unloadable for good; this drops it from its system
+    /// table rows instead (and deletes its tablespace), which finishes the
+    /// interrupted DROP.
     pub async fn cleanup_after_rollback<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -666,15 +678,153 @@ where
         table_id: u64,
     ) -> DictResult<()> {
         let g = Self::x(latch)?;
-        if op != TrxDictOp::Table || table_id == 0 {
+        if op == TrxDictOp::None || table_id == 0 {
             return Ok(());
         }
-        let Some(t) = self.loader().table_get_on_id(g, table_id).await? else {
-            return Ok(());
+        let name = match self.loader().table_get_on_id(g, table_id).await {
+            Ok(Some(t)) => t.name.as_bytes().to_vec(),
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                return self.drop_unloadable_table(g, trx, table_id).await;
+            }
         };
-        let name = t.name.as_bytes().to_vec();
-        drop(t);
         self.drop_table(latch, trx, &name, true).await?;
         trx.commit().await
+    }
+
+    /// DROP of table `table_id` from its SYS_TABLES, SYS_COLUMNS,
+    /// SYS_INDEXES and SYS_FIELDS rows (and constraints), for a table
+    /// whose definition cannot be loaded; frees the trees that are left
+    /// and deletes its tablespace, then commits.
+    async fn drop_unloadable_table<T: DictTrx>(
+        &self,
+        g: &DictMutexGuard,
+        trx: &T,
+        table_id: u64,
+    ) -> DictResult<()> {
+        let st = self.sys_table(SYS_TABLES)?;
+        let id_ind = st.indexes.get(1).ok_or(DictErr::Corruption)?;
+        let recs = self
+            .store
+            .scan(&st, id_ind, &SysKey::Eq(table_id.to_be_bytes().to_vec()))
+            .await?;
+        let Some(rec) = recs.iter().find(|r| !r.deleted) else {
+            return Ok(());
+        };
+        let name = rec.field(1)?.to_vec();
+        let Some(row) = self.rows(&st, SysKey::Eq(name.clone())).await?.pop()
+        else {
+            return Ok(());
+        };
+        let row = SysTablesRow::from_rec(&row)?;
+        if row.id != table_id {
+            return Ok(());
+        }
+        trx.set_dict_operation(TrxDictOp::Table);
+        trx.set_table_id(table_id);
+        self.drop_table_rows(g, trx, &name).await?;
+        trx.commit().await?;
+        self.sys.table_remove_from_cache(table_id).ok();
+        if row.space != 0
+            && self
+                .fil
+                .space_for_table_exists(row.space, &row.name, false)
+                .await
+        {
+            self.fil.delete_tablespace(row.space).await;
+        }
+        Ok(())
+    }
+
+    /// `ddl_drop_all_temp_indexes`, at startup: drops every index whose
+    /// name starts with `TEMP_INDEX_PREFIX` (an index creation or a DROP
+    /// INDEX that a crash interrupted), committing after each.
+    ///
+    /// 1.0.6 loads the table to drop them and skips a table it cannot
+    /// load. A DROP INDEX interrupted after it freed the tree leaves the
+    /// renamed SYS_INDEXES row with `PAGE_NO = FIL_NULL`, which makes the
+    /// whole table unloadable; such rows (and their SYS_FIELDS rows) are
+    /// deleted directly here, after which the table loads again.
+    pub async fn drop_all_temp_indexes<T: DictTrx>(
+        &self,
+        latch: &DictLatch,
+        trx: &T,
+    ) -> DictResult<()> {
+        let si = self.sys_table(SYS_INDEXES)?;
+        let mut table_ids = Vec::new();
+        for rec in self.rows(&si, SysKey::Prefix(Vec::new())).await? {
+            let row = SysIndexesRow::from_rec(&rec)?;
+            if row.name.as_bytes().first() == Some(&TEMP_INDEX_PREFIX)
+                && table_ids.last() != Some(&row.table_id)
+            {
+                table_ids.push(row.table_id);
+            }
+        }
+        for table_id in table_ids {
+            let g = Self::x(latch)?;
+            let table = self.loader().table_get_on_id(g, table_id).await;
+            let Ok(Some(table)) = table else {
+                let key = SysKey::Eq(table_id.to_be_bytes().to_vec());
+                let mut n = 0;
+                for rec in self.rows(&si, key).await? {
+                    let row = SysIndexesRow::from_rec(&rec)?;
+                    if row.name.as_bytes().first() == Some(&TEMP_INDEX_PREFIX)
+                        && row.page_no == FIL_NULL
+                    {
+                        self.delete_index_rows(trx, &rec).await?;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    trx.commit().await?;
+                }
+                continue;
+            };
+            let temp: Vec<u64> = table
+                .indexes
+                .iter()
+                .filter(|i| {
+                    i.name.as_bytes().first() == Some(&TEMP_INDEX_PREFIX)
+                })
+                .map(|i| i.id)
+                .collect();
+            for id in temp {
+                self.drop_index(latch, trx, table_id, id).await?;
+                trx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `ddl_drop_all_temp_tables`, at startup: drops every table whose
+    /// SYS_TABLES row has the COMPACT flag and `DICT_TF2_TEMPORARY` in
+    /// `MIX_LEN`, committing after each.
+    pub async fn drop_all_temp_tables<T: DictTrx>(
+        &self,
+        latch: &DictLatch,
+        trx: &T,
+    ) -> DictResult<()> {
+        let st = self.sys_table(SYS_TABLES)?;
+        let mut names = Vec::new();
+        for rec in self.rows(&st, SysKey::Prefix(Vec::new())).await? {
+            let row = SysTablesRow::from_rec(&rec)?;
+            if row.n_cols & 0x8000_0000 != 0
+                && row.mix_len & DICT_TF2_TEMPORARY != 0
+            {
+                names.push(row.name);
+            }
+        }
+        for name in names {
+            let g = Self::x(latch)?;
+            if let Ok(Some(_)) =
+                self.loader().table_get_low(g, name.as_bytes()).await
+            {
+                // 1.0.6 ignores the result.
+                let _ =
+                    self.drop_table(latch, trx, name.as_bytes(), false).await;
+                trx.commit().await?;
+            }
+        }
+        Ok(())
     }
 }

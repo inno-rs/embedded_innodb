@@ -174,12 +174,13 @@ impl IndexSchema {
     /// `ib_index_schema_add_col` for a standalone definition (one created
     /// by [`crate::api::Trx::index_schema_create`]). Same errors as
     /// [`IndexBuilder::add_col`].
+    ///
+    /// The column is looked up by exact (case-sensitive) name, as
+    /// `dict_table_get_col_no` (`strcmp`) does for an existing table; only
+    /// the duplicate check is case-insensitive (`ib_index_find_col`).
     pub fn add_col(&mut self, name: &str, prefix_len: u32) -> Result<()> {
-        let col_type = self
-            .table_cols
-            .iter()
-            .find(|(n, _)| name_eq(n, name))
-            .map(|(_, t)| *t);
+        let col_type =
+            self.table_cols.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
         self.add_col_with(name, prefix_len, col_type)
     }
 
