@@ -64,7 +64,7 @@ pub fn zip_page_kind(page_type: u16) -> ZipPageKind {
 
 /// `fil_page_get_type` of a page image or frame.
 pub fn fil_page_get_type(page: &[u8]) -> u16 {
-    mach_read_from_2(&page[FIL_PAGE_TYPE..]) as u16
+    mach_read_from_2(&page[FIL_PAGE_TYPE..])
 }
 
 /// The compressed-page branch of `buf_flush_init_for_writing`, on an image
