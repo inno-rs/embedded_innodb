@@ -5,6 +5,26 @@
 //! either end is `Err(DB_END_OF_INDEX)`, a failed search is
 //! `Err(DB_RECORD_NOT_FOUND)`.
 
+/// The outcome of [`Cursor::moveto`]: the search status and, whatever it
+/// is, the comparison of the search key with the row the search ended on
+/// (`-1`, `0` or `1`; 1.0.6 writes it to `*result` even when the search
+/// fails).
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct MovetoOutcome {
+    /// `ib_cursor_moveto`'s return code.
+    pub status: Result<()>,
+    /// 1.0.6's `*result`.
+    pub result: i32,
+}
+
+impl MovetoOutcome {
+    /// `Ok(result)` on success, else the error.
+    pub fn into_result(self) -> Result<i32> {
+        self.status.map(|()| self.result)
+    }
+}
+
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{
@@ -19,6 +39,7 @@ use crate::{
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
+    data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
     row::{
         row0ins::{InsNode, row_insert_for_client},
         row0sel::{
@@ -38,6 +59,9 @@ use crate::{
 pub(crate) struct Live {
     pub(crate) rt: Arc<RowTable>,
     pub(crate) pb: Prebuilt,
+    /// The index whose records the row cache holds: the clustered index
+    /// if the search that filled it had cluster access.
+    pub(crate) cache_ix: usize,
 }
 
 /// `ib_crsr_t`: a cursor on one index of one table, optionally attached
@@ -140,7 +164,7 @@ impl<'t> Cursor<'t> {
         // transaction is attached; `ib_create_cursor` then checks it
         // against the transaction's read view, before assigning one.
         pb.index_usable = false;
-        c.live = Some(Live { pb, rt });
+        c.live = Some(Live { pb, rt, cache_ix: index });
         if let Some(t) = trx {
             c.update_index_usable(t);
             c.assign_read_view(t);
@@ -221,10 +245,12 @@ impl<'t> Cursor<'t> {
         }
     }
 
-    /// `ib_cursor_reset`: drops cached state and detaches the transaction.
+    /// `ib_cursor_reset`: detaches the transaction and resets the
+    /// statement state (`row_prebuilt_reset`): the lock mode, the cluster
+    /// access and the simple-select flag are cleared, the position is
+    /// kept.
     pub async fn reset(&mut self) -> Result<()> {
         self.trx = None;
-        self.positioned = false;
         self.reset_prebuilt();
         Ok(())
     }
@@ -234,8 +260,9 @@ impl<'t> Cursor<'t> {
         Ok(())
     }
 
-    /// `ib_cursor_attach_trx`. 1.0.6 asserts that no transaction is
-    /// attached; here that is `DB_ERROR`.
+    /// `ib_cursor_attach_trx`: resets the statement state as
+    /// [`Self::reset`] does and attaches `trx`. 1.0.6 asserts that no
+    /// transaction is attached; here that is `DB_ERROR`.
     pub fn attach_trx(&mut self, trx: &'t Trx) -> Result<()> {
         if self.trx.is_some() {
             return Err(Error::with_context(
@@ -243,6 +270,7 @@ impl<'t> Cursor<'t> {
                 "cursor already has a trx",
             ));
         }
+        self.reset_prebuilt();
         self.trx = Some(trx);
         if let Some(l) = &mut self.live {
             l.pb.sql_stat_start = true;
@@ -440,43 +468,54 @@ impl<'t> Cursor<'t> {
     }
 
     /// `ib_cursor_read_row`: copies the current row into `row`.
-    /// `DB_RECORD_NOT_FOUND` if the cursor is not positioned.
+    /// `DB_RECORD_NOT_FOUND` if the cursor is not on a row (never
+    /// positioned, or a search or move failed).
+    ///
+    /// The row comes from the row cache, or else from the cursor's
+    /// position: on a secondary index with cluster access a row tuple
+    /// gets the clustered record. A row tuple is filled by column number,
+    /// a key tuple by field position. 1.0.6 decodes the record with the
+    /// layout of the tuple's index, which is undefined when the record is
+    /// of another index (a clustered row tuple read through a secondary
+    /// cursor without cluster access, a secondary row tuple with cluster
+    /// access); here the record is decoded with its own index.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         self.require_trx()?;
         let srv = self.srv()?;
         let index = self.index;
         let l = self.live()?;
         let rt = l.rt.clone();
+        let need_clust = index != 0 && l.pb.need_to_access_clustered;
         let rec = if let Some(rec) = l.pb.row_cache.get() {
-            Some(rec.clone())
+            Some((rec.clone(), l.cache_ix))
         } else if !pcur_is_positioned(&l.pb.pcur) {
             None
         } else {
-            let clust = l.pb.need_to_access_clustered
-                && row.kind() == TupleKind::Row
-                && row.is_clustered();
-            let (ix, p) = if clust {
+            let (ix, p) = if need_clust && row.kind() == TupleKind::Row {
                 (0, &mut l.pb.clust_pcur)
             } else {
                 (index, &mut l.pb.pcur)
             };
-            match read_at(&srv, &rt, ix, p).await {
-                Ok(r) => r,
-                Err(e) => {
-                    let stale = e.code() == DbErr::TablespaceDeleted
-                        || self.is_stale(&srv);
-                    return Err(if stale {
-                        Error::new(DbErr::TableNotFound)
-                    } else {
-                        e
-                    });
+            if !pcur_is_positioned(p) {
+                None
+            } else {
+                match read_at(&srv, &rt, ix, p).await {
+                    Ok(r) => r.map(|r| (r, ix)),
+                    Err(e) => {
+                        let stale = e.code() == DbErr::TablespaceDeleted
+                            || self.is_stale(&srv);
+                        return Err(if stale {
+                            Error::new(DbErr::TableNotFound)
+                        } else {
+                            e
+                        });
+                    }
                 }
             }
         };
         match rec {
-            Some(rec) if !rec.is_deleted() => {
-                let from = if row.is_clustered() { 0 } else { index };
-                read_tuple(&srv, &rt, from, &rec, row).await
+            Some((rec, ix)) if !rec.is_deleted() => {
+                read_tuple(&srv, &rt, ix, &rec, row).await
             }
             _ => Err(Error::new(DbErr::RecordNotFound)),
         }
@@ -490,6 +529,7 @@ impl<'t> Cursor<'t> {
     ) -> Result<i32> {
         let trx = self.require_trx()?;
         let srv = self.srv()?;
+        let index = self.index;
         let l = self.live()?;
         let r = row_search_for_client(
             &srv.row_env(),
@@ -500,6 +540,11 @@ impl<'t> Cursor<'t> {
             dir,
         )
         .await;
+        l.cache_ix = if index != 0 && l.pb.need_to_access_clustered {
+            0
+        } else {
+            index
+        };
         let result = l.pb.result;
         if let Err(e) = r {
             if !matches!(
@@ -516,7 +561,6 @@ impl<'t> Cursor<'t> {
         Ok(result)
     }
 
-    /// `row_prebuilt_reset`, keeping the lock mode and cluster access.
     /// A fresh prebuilt that keeps only the cluster access and the lock
     /// mode: the cursor is unpositioned.
     fn clear_prebuilt(&mut self) {
@@ -535,15 +579,18 @@ impl<'t> Cursor<'t> {
     /// `row_prebuilt_reset`: a fresh statement state that keeps the
     /// cursor's position. As in 1.0.6 the persistent cursors and the row
     /// cache survive, so a cursor reset between two transactions reads on
-    /// from where it was (`ib_perf1` copies a table in batches that way).
+    /// from where it was (`ib_perf1` copies a table in batches that way),
+    /// while the lock mode (`LOCK_NONE`), the cluster access and the
+    /// simple-select flag are reset.
     fn reset_prebuilt(&mut self) {
         let index = self.index;
+        self.lock_mode = LckMode::None;
+        self.cluster_access = false;
+        self.simple_select = false;
         if let Some(l) = &mut self.live {
             let mut pb = Prebuilt::new(l.rt.clone(), index);
             // row_prebuilt_reset; attaching a transaction sets it again.
             pb.index_usable = false;
-            pb.need_to_access_clustered = l.pb.need_to_access_clustered;
-            pb.select_lock_type = l.pb.select_lock_type;
             std::mem::swap(&mut pb.pcur, &mut l.pb.pcur);
             std::mem::swap(&mut pb.clust_pcur, &mut l.pb.clust_pcur);
             std::mem::swap(&mut pb.row_cache, &mut l.pb.row_cache);
@@ -603,14 +650,22 @@ impl<'t> Cursor<'t> {
     }
 
     /// `ib_cursor_moveto`: positions on `key` with `mode` and the cursor's
-    /// match mode. Returns the comparison of the key with the row landed on
-    /// (`-1`, `0`, `1`, the C `*result`). Errors: `DB_RECORD_NOT_FOUND`,
-    /// `DB_END_OF_INDEX`, lock errors.
+    /// match mode. The outcome holds the status (errors:
+    /// `DB_RECORD_NOT_FOUND`, `DB_END_OF_INDEX`, lock errors) and the
+    /// comparison of the key with the row the search ended on (`-1`, `0`,
+    /// `1`, the C `*result`, written whatever the status). A row tuple
+    /// as key is `DB_DATA_MISMATCH` (1.0.6 asserts) with result `-1`.
     pub async fn moveto(
         &mut self,
         key: &Tuple,
         mode: SrchMode,
-    ) -> Result<i32> {
+    ) -> MovetoOutcome {
+        let status = self.moveto_low(key, mode).await;
+        let result = self.live.as_ref().map_or(-1, |l| l.pb.result);
+        MovetoOutcome { status, result }
+    }
+
+    async fn moveto_low(&mut self, key: &Tuple, mode: SrchMode) -> Result<()> {
         if key.kind() != TupleKind::Key {
             return Err(Error::with_context(
                 DbErr::DataMismatch,
@@ -633,7 +688,8 @@ impl<'t> Cursor<'t> {
         let mut t = tuple_of(fields);
         t.n_fields_cmp = n;
         l.pb.search_tuple = t;
-        self.search(row_srch(mode), match_mode, CurOp::MoveTo).await
+        self.search(row_srch(mode), match_mode, CurOp::MoveTo).await?;
+        Ok(())
     }
 
     /// `ib_cursor_set_match_mode`.
@@ -669,7 +725,9 @@ impl<'t> Cursor<'t> {
         }
     }
 
-    /// `ib_cursor_lock`: table lock in `mode`, retried on lock waits.
+    /// `ib_cursor_lock`: table lock in `mode`, retried on lock waits. As
+    /// in 1.0.6 every mode is accepted, `IB_LOCK_NONE` included (see
+    /// `LockMode::compatible` for what such a lock conflicts with).
     pub async fn lock(&mut self, mode: LckMode) -> Result<()> {
         let trx = self.require_trx()?;
         self.live()?;
@@ -725,18 +783,41 @@ impl<'t> Cursor<'t> {
     }
 
     /// `ib_clust_search_tuple_create`: the user-defined ordering fields of
-    /// the clustered index.
+    /// the clustered index (`DB_ROW_ID` for a generated one, which has
+    /// no user-defined field: `ib_tuple_get_n_user_cols` is then 0).
     pub fn clust_search_tuple_create(&self) -> Tuple {
         let fields = self.table.indexes[0].key_fields.clone();
-        let n = fields.len();
+        let n = self.n_user_ordering(0);
         self.tuple(TupleKind::Key, 0, fields, n)
     }
 
-    /// `ib_sec_read_tuple_create`: every field of the cursor's index.
+    /// `dict_index_get_n_ordering_defined_by_user` of index `index`.
+    fn n_user_ordering(&self, index: usize) -> usize {
+        let n_user = self.table.n_user_cols();
+        self.table.indexes[index]
+            .key_fields
+            .iter()
+            .filter(|f| **f < n_user)
+            .count()
+    }
+
+    /// `ib_sec_read_tuple_create`: a row tuple with as many fields as the
+    /// cursor's index has, typed as the table's columns in table order
+    /// (`dict_table_copy_types`): [`Self::read_row`] fills a row tuple by
+    /// column number, so field `i` receives column `i` if the index has
+    /// it. `ib_tuple_get_n_user_cols` reports the table's user columns.
+    ///
+    /// A column whose number is not below the number of index fields has
+    /// no field here: 1.0.6 writes it past the end of the tuple
+    /// (undefined behaviour); here it is not read.
     pub fn sec_read_tuple_create(&self) -> Tuple {
-        let fields = self.table.index_fields(self.index);
-        let n = fields.len();
-        self.tuple(TupleKind::Row, self.index, fields, n)
+        let n = self.table.index_fields(self.index).len();
+        self.tuple(
+            TupleKind::Row,
+            self.index,
+            (0..n).collect(),
+            self.table.n_user_cols(),
+        )
     }
 
     /// `ib_sec_search_tuple_create`: `n_unique_in_tree` fields of the
@@ -744,7 +825,7 @@ impl<'t> Cursor<'t> {
     /// ones.
     pub fn sec_search_tuple_create(&self) -> Tuple {
         let fields = self.table.unique_fields(self.index);
-        let n_user = self.table.indexes[self.index].key_fields.len();
+        let n_user = self.n_user_ordering(self.index);
         self.tuple(TupleKind::Key, self.index, fields, n_user)
     }
 
@@ -775,14 +856,33 @@ impl<'t> Cursor<'t> {
 }
 
 /// The row field of column `col` of `rt` with value `v`.
+///
+/// A value shorter than its fixed-length column (a `CHAR_ANYCHARSET` or
+/// `BINARY` value set with a shorter length, which `ib_col_set_value`
+/// keeps as given) is padded with zero bytes. 1.0.6 writes such a value
+/// short, making a record whose following bytes are read as the rest of
+/// the column; reading the row back gives zeros there in practice, and
+/// the record stays well-formed here.
 fn field_of(
     rt: &RowTable,
     col: usize,
     v: Option<&[u8]>,
 ) -> crate::data::data0types::DField {
-    let ty = col_dtype(&rt.dict.cols[col]);
+    let c = &rt.dict.cols[col];
+    let ty = col_dtype(c);
     match v {
-        Some(v) => data_field(ty, v),
+        Some(v) => {
+            let fixed = c.fixed_size(true);
+            let pad = matches!(c.mtype as usize, DATA_CLIENT | DATA_FIXBINARY)
+                && v.len() < fixed;
+            if pad {
+                let mut p = v.to_vec();
+                p.resize(fixed, 0);
+                data_field(ty, &p)
+            } else {
+                data_field(ty, v)
+            }
+        }
         None => null_field(ty),
     }
 }
@@ -809,8 +909,9 @@ async fn read_at(
 }
 
 /// `ib_read_tuple`: copies the fields of `rec` (a record of index `ix`)
-/// into `tuple`, fetching externally stored columns. A clustered row
-/// tuple is filled by column number, any other tuple by field position.
+/// into `tuple`, fetching externally stored columns. A row tuple is
+/// filled by column number, a key tuple by field position; a field with
+/// no place in the tuple is skipped.
 async fn read_tuple(
     srv: &Srv,
     rt: &RowTable,
@@ -819,8 +920,8 @@ async fn read_tuple(
     tuple: &mut Tuple,
 ) -> Result<()> {
     let ri = &rt.indexes[ix];
-    let by_col = tuple.kind() == TupleKind::Row && tuple.is_clustered();
-    let n = rec.n_fields();
+    let by_col = tuple.kind() == TupleKind::Row;
+    let n = rec.n_fields().min(ri.dict.fields.len());
     let mut ext_io = None;
     for i in 0..n {
         let dst = if by_col { ri.col_no(i) } else { i };

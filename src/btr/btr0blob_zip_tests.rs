@@ -19,7 +19,7 @@ mod tests {
     use crate::{
         btr::{
             btr0blob::*,
-            btr0btr::{btr_create, btr_get_size},
+            btr0btr::{btr_create_index, btr_get_size},
             btr0io::{BtrIo, MemBtr, PageLatch},
             btr0types::*,
         },
@@ -106,11 +106,12 @@ mod tests {
         io.spaces.create_space_zip(ZS, n_pages, zip_size);
         block(fsp_header_init(&mut io, ZS, n_pages, zflags(zip_size)))
             .unwrap();
-        let root =
-            block(btr_create(&mut io, DICT_CLUSTERED, ZS, 7, true)).unwrap();
-        block(io.commit()).unwrap();
         let mut index = zip_index();
         index.space = ZS;
+        let root =
+            block(btr_create_index(&mut io, DICT_CLUSTERED, ZS, &index))
+                .unwrap();
+        block(io.commit()).unwrap();
         index.page = root.unwrap();
         (io, index)
     }
@@ -765,7 +766,7 @@ mod tests {
             fsp_header_init(&mut m, ZS, N, zflags(zip_size)).await.unwrap();
             m.commit().await.unwrap();
             index.space = ZS;
-            index.page = btr_create(&mut m, DICT_CLUSTERED, ZS, 7, true)
+            index.page = btr_create_index(&mut m, DICT_CLUSTERED, ZS, &index)
                 .await
                 .unwrap()
                 .unwrap();

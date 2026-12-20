@@ -110,6 +110,20 @@ pub struct PoolFixture {
     pub spaces: Vec<SpaceId>,
 }
 
+/// The size of a file page of a space of `zip_size` (0: uncompressed).
+fn page_bytes(zip_size: usize) -> usize {
+    if zip_size == 0 { UNIV_PAGE_SIZE } else { zip_size }
+}
+
+/// The space flags of a compact table with `zip_size` pages (0:
+/// uncompressed, flags 0).
+pub fn zip_space_flags(zip_size: usize) -> usize {
+    if zip_size == 0 {
+        return 0;
+    }
+    (((zip_size / 512).trailing_zeros() as usize) << 1) | 1
+}
+
 fn space_path(dir: &Path, id: SpaceId) -> String {
     dir.join(format!("space{id}.ibd")).to_str().unwrap().to_owned()
 }
@@ -159,6 +173,18 @@ impl PoolFixture {
     /// off until the database is reopened ([`open`](Self::open)), as
     /// before `trx_sys_create_doublewrite_buf`.
     pub async fn create(opts: &PoolOpts, spaces: &[(SpaceId, u32)]) -> Self {
+        let spaces: Vec<_> =
+            spaces.iter().map(|&(id, n)| (id, n, 0)).collect();
+        Self::create_zip(opts, &spaces).await
+    }
+
+    /// [`create`](Self::create) with compressed tablespaces: `(id, pages,
+    /// zip_size)`, `zip_size` 0 for an uncompressed space (the space
+    /// flags of a compact table with that page size otherwise).
+    pub async fn create_zip(
+        opts: &PoolOpts,
+        spaces: &[(SpaceId, u32, usize)],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let backend = opts.backend();
         let fil = Arc::new(Fil::with_backend(
@@ -167,14 +193,15 @@ impl PoolFixture {
             backend.clone(),
         ));
         let mut sys_size = 0;
-        for &(id, pages) in spaces {
+        for &(id, pages, zip_size) in spaces {
             let path = space_path(dir.path(), id);
             let f = OsFile::create(&path, CreateMode::OsFileCreate).unwrap();
-            f.set_size(u64::from(pages) * UNIV_PAGE_SIZE as u64).unwrap();
+            f.set_size(u64::from(pages) * page_bytes(zip_size) as u64)
+                .unwrap();
             assert!(fil.space_create(
                 &format!("space{id}"),
                 id,
-                0,
+                zip_space_flags(zip_size),
                 FilType::FilTablespace
             ));
             assert!(fil.node_create(&path, pages as usize, id, false));
@@ -246,6 +273,17 @@ impl PoolFixture {
         spaces: &[SpaceId],
         opts: &PoolOpts,
     ) -> Result<(Self, RecoveryReport), DbErr> {
+        let spaces: Vec<_> = spaces.iter().map(|&id| (id, 0)).collect();
+        Self::open_zip(dir, &spaces, opts).await
+    }
+
+    /// [`open`](Self::open) with compressed tablespaces: `(id,
+    /// zip_size)`, as given to [`create_zip`](Self::create_zip).
+    pub async fn open_zip(
+        dir: tempfile::TempDir,
+        spaces: &[(SpaceId, usize)],
+        opts: &PoolOpts,
+    ) -> Result<(Self, RecoveryReport), DbErr> {
         let backend = opts.backend();
         let fil = Arc::new(Fil::with_backend(
             100,
@@ -253,14 +291,14 @@ impl PoolFixture {
             backend.clone(),
         ));
         let mut sys_size = 0;
-        for &id in spaces {
+        for &(id, zip_size) in spaces {
             let path = space_path(dir.path(), id);
             let len = std::fs::metadata(&path).unwrap().len();
-            let pages = (len / UNIV_PAGE_SIZE as u64) as u32;
+            let pages = (len / page_bytes(zip_size) as u64) as u32;
             assert!(fil.space_create(
                 &format!("space{id}"),
                 id,
-                0,
+                zip_space_flags(zip_size),
                 FilType::FilTablespace
             ));
             assert!(fil.node_create(&path, pages as usize, id, false));
@@ -268,7 +306,7 @@ impl PoolFixture {
                 sys_size = pages;
             }
         }
-        let flushed = if spaces.contains(&0) {
+        let flushed = if spaces.iter().any(|s| s.0 == 0) {
             let p = fil.read(0, 0, 0, UNIV_PAGE_SIZE).await?;
             u64::from_be_bytes(p[FLUSH_LSN..FLUSH_LSN + 8].try_into().unwrap())
         } else {
@@ -302,7 +340,13 @@ impl PoolFixture {
             DoubleWrite::from_trx_sys(&fil).await?.map(|d| d.blocks());
         let stack = build_stack(opts, &fil, &log, doublewrite, sys_size);
         Ok((
-            PoolFixture { dir, fil, log, stack, spaces: spaces.to_vec() },
+            PoolFixture {
+                dir,
+                fil,
+                log,
+                stack,
+                spaces: spaces.iter().map(|s| s.0).collect(),
+            },
             report,
         ))
     }

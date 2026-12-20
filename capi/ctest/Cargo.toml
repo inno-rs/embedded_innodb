@@ -20,6 +20,20 @@ path = "src/bin/refprogs.rs"
 test = false
 doctest = false
 
+# `apidiff`: runs one test of c/api_diff.c (named by its first argument)
+# against our C ABI. Used by tests/api_diff.rs.
+[[bin]]
+name = "apidiff"
+path = "src/bin/apidiff.rs"
+test = false
+doctest = false
+
+# The ib_* API differential suite: c/api_diff.c against the original C
+# library and against ours, compared test by test.
+[[test]]
+name = "api_diff"
+required-features = ["c-oracle"]
+
 # The native conformance runner: every original program built against the
 # original C library and against ours, run and compared. Needs the oracle
 # submodule; see docs/compat/CONFORMANCE.md section 7.
