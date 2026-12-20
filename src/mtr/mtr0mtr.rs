@@ -539,7 +539,23 @@ pub fn verify_redo_group<'a>(
         }
         let Some(before) = &st.before else { continue };
         let mut img = before.to_vec();
-        let mut zimg = st.before_zip.clone().filter(|_| zip.is_some());
+        // `MLOG_(COMP_)PAGE_CREATE` is invalid on a compressed page (1.0.6
+        // creates those with `page_create_zip`), but `btr_create`
+        // (fsp0sys) still creates the root of a compressed index as an
+        // uncompressed page until the B-tree supports compressed pages:
+        // such a page is checked as a frame only.
+        let creates_plain_page = recs.iter().any(|r| {
+            r.space == id.space_id
+                && r.page_no == id.page_no
+                && matches!(
+                    r.ty,
+                    MlogType::MLogPageCreate | MlogType::MLogCompPageCreate
+                )
+        });
+        let mut zimg = st
+            .before_zip
+            .clone()
+            .filter(|_| zip.is_some() && !creates_plain_page);
         let page_recs = recs.iter().filter(|r| {
             r.space == id.space_id
                 && r.page_no == id.page_no
