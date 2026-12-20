@@ -334,6 +334,24 @@ impl RowPurger {
         {
             return Ok(());
         }
+        // row_purge_parse_undo_rec: the dictionary latch in S mode for the
+        // whole purge of the record, so that DROP TABLE, TRUNCATE and the
+        // other DDL (which hold it in X mode) cannot free the trees under
+        // it. A table that is no longer cached under its id (dropped, or
+        // truncated: a new id), has lost its .ibd file or has no
+        // clustered index is skipped.
+        let _frozen = match &self.env.dict {
+            Some(d) => {
+                let latch = d.sys.freeze_data_dictionary().await;
+                match d.sys.table_get_on_id_in_cache(pars.table_id) {
+                    Some(t)
+                        if !t.ibd_file_missing && !t.indexes.is_empty() => {}
+                    _ => return Ok(()),
+                }
+                Some(latch)
+            }
+            None => None,
+        };
         let Some(table) = self.env.table(pars.table_id) else { return Ok(()) };
         let clust = table.clust();
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
