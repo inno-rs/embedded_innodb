@@ -93,6 +93,8 @@ pub trait PageStore: Send + Sync {
 #[derive(Debug, Default)]
 struct MemSpace {
     size: u32,
+    /// Compressed page size, 0 if not compressed.
+    zip_size: usize,
     pages: HashMap<u32, PageBuf>,
 }
 
@@ -122,10 +124,20 @@ impl MemPageStore {
 
     /// Create tablespace `space` with `size` zero pages.
     pub fn create_space(&self, space: u32, size: u32) {
+        self.inner.lock().durable.insert(
+            space,
+            MemSpace { size, zip_size: 0, pages: HashMap::new() },
+        );
+    }
+
+    /// Create compressed tablespace `space` with `size` zero pages of
+    /// `zip_size` bytes: only the first `zip_size` bytes of a written page
+    /// are kept.
+    pub fn create_zip_space(&self, space: u32, size: u32, zip_size: usize) {
         self.inner
             .lock()
             .durable
-            .insert(space, MemSpace { size, pages: HashMap::new() });
+            .insert(space, MemSpace { size, zip_size, pages: HashMap::new() });
     }
 
     /// Remove tablespace `space`.
@@ -203,6 +215,10 @@ impl PageStore for MemPageStore {
         self.inner.lock().durable.contains_key(&space)
     }
 
+    fn zip_size(&self, space: u32) -> usize {
+        self.inner.lock().durable.get(&space).map_or(0, |s| s.zip_size)
+    }
+
     fn space_size(&self, space: u32) -> Option<u32> {
         let inner = self.inner.lock();
         let s = inner.durable.get(&space)?;
@@ -235,9 +251,13 @@ impl PageStore for MemPageStore {
         page: &[u8; UNIV_PAGE_SIZE],
     ) -> impl Future<Output = Result<(), DbErr>> + Send {
         let mut inner = self.inner.lock();
-        let r = if inner.durable.contains_key(&space) {
+        let r = if let Some(s) = inner.durable.get(&space) {
+            let mut page = Box::new(*page);
+            if s.zip_size != 0 {
+                page[s.zip_size..].fill(0);
+            }
             inner.n_writes += 1;
-            inner.pending.push((space, page_no, Box::new(*page)));
+            inner.pending.push((space, page_no, page));
             Ok(())
         } else {
             Err(DbErr::TablespaceDeleted)

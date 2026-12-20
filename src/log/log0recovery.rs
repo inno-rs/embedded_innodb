@@ -31,11 +31,17 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tracing::{error, info, warn};
 
 use crate::{
-    buf::buf0checksum::{buf_flush_init_for_writing, buf_page_is_corrupted},
     buf::pool::dblwr::{DblwrArea, trx_sys_doublewrite_init_or_restore_pages},
+    buf::{
+        buf0checksum::{buf_flush_init_for_writing, buf_page_is_corrupted},
+        buf0zip::{
+            buf_flush_init_for_writing_zip, buf_page_is_corrupted_zip,
+            buf_zip_decompress, zip_image_for_write,
+        },
+    },
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
-        log0apply::{RecvRecord, recv_recover_page},
+        log0apply::{RecvRecord, recv_recover_page, recv_recover_page_zip},
         log0block::{
             log_block_checksum_is_ok_or_old_format,
             log_block_convert_lsn_to_no, log_block_get_checkpoint_no,
@@ -47,7 +53,7 @@ use crate::{
         log0recv::{
             ParseError, recv_calc_lsn_on_data_add, recv_parse_log_rec,
         },
-        log0store::{PageBuf, PageStore},
+        log0store::{PageBuf, PageStore, page_buf_zeroed},
         log0types::{
             LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
             LOG_FILE_HDR_SIZE, LOG_FILE_WAS_CREATED_BY_HOT_BACKUP,
@@ -537,6 +543,24 @@ impl RecvSys {
                 continue;
             }
             let mut page = store.read_page(space, page_no).await?;
+            let zip_size = store.zip_size(space);
+            if zip_size != 0 {
+                if recv_recover_zip_page(
+                    &mut page,
+                    zip_size,
+                    space,
+                    page_no,
+                    &recs,
+                    use_checksums,
+                )? {
+                    batch.push((space, page_no, page));
+                    if batch.len() == batch_size {
+                        n_written +=
+                            write_batch(store, dblwr, &mut batch).await?;
+                    }
+                }
+                continue;
+            }
             if buf_page_is_corrupted(&page, use_checksums) {
                 error!(
                     "database page corruption on disk: space {space} page {page_no}"
@@ -559,6 +583,63 @@ impl RecvSys {
         self.n_pages_applied += n_written;
         Ok(n_written)
     }
+}
+
+/// `recv_recover_page` on a page of a compressed tablespace: `page`
+/// holds its `zip_size`-byte file image (followed by zeros). The image is
+/// checked and decompressed as the buffer pool reads it, the records are
+/// applied to the frame and, for a compressed index page, to the
+/// compressed page, and `page` is replaced by the image to write (the
+/// compressed page, or the frame of a file-space page) when the records
+/// changed the page. Returns whether they did.
+///
+/// ref: log/log0recv.c `recv_recover_page`; buf/buf0buf.c
+/// `buf_page_io_complete`, `buf_zip_decompress`; buf/buf0flu.c
+/// `buf_flush_init_for_writing`.
+pub fn recv_recover_zip_page(
+    page: &mut [u8; UNIV_PAGE_SIZE],
+    zip_size: usize,
+    space: u32,
+    page_no: u32,
+    recs: &[RecvRecord],
+    use_checksums: bool,
+) -> Result<bool, DbErr> {
+    use crate::page::page0zip::PageZipDes;
+    let image = &page[..zip_size];
+    // A page never written (past the end of the written part of the
+    // file) reads as zeros: it is initialized by the log.
+    let never_written = image.iter().all(|&b| b == 0);
+    if !never_written && buf_page_is_corrupted_zip(image, use_checksums) {
+        error!(
+            "database page corruption on disk: space {space} compressed page {page_no}"
+        );
+        return Err(DbErr::Corruption);
+    }
+    let mut zip = PageZipDes::new(zip_size);
+    zip.data.copy_from_slice(image);
+    let mut frame = page_buf_zeroed();
+    if !never_written && !buf_zip_decompress(&mut zip, &mut frame[..], false) {
+        error!(
+            "space {space} compressed page {page_no} cannot be decompressed"
+        );
+        return Err(DbErr::Corruption);
+    }
+    let result = recv_recover_page_zip(&mut frame[..], Some(&mut zip), recs, 0)
+        .map_err(|e| {
+            error!(
+                "applying the log to space {space} compressed page {page_no} failed: {e}"
+            );
+            DbErr::Corruption
+        })?;
+    let Some((_, end_lsn)) = result.modified else { return Ok(false) };
+    page.fill(0);
+    zip_image_for_write(&frame[..], &zip, &mut page[..zip_size]);
+    buf_flush_init_for_writing_zip(
+        &mut page[..zip_size],
+        end_lsn,
+        use_checksums,
+    );
+    Ok(true)
 }
 
 async fn write_batch<S: PageStore>(
