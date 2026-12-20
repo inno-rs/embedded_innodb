@@ -17,6 +17,7 @@ use innodb::fut::fut0fut::FilePages;
 use innodb::{
     buf::buf0zip::{
         buf_flush_init_for_writing_zip, buf_page_is_corrupted_zip,
+        buf_zip_decompress,
     },
     fsp::{
         fsp0fsp::{
@@ -142,6 +143,25 @@ fn check_loaded(path: &Path, kib: usize) -> usize {
             "{path:?}: page {n} fails the zip checksum"
         );
     }
+    // Every index page decompresses as the read path of the pool does it
+    // (`buf_zip_read_complete`: the checksum check above, then
+    // `buf_zip_decompress` into a frame).
+    let mut n_index = 0;
+    for n in 0..n_pages {
+        if be16(page(n), 24) != 17855 {
+            continue;
+        }
+        let mut zip = innodb::page::page0zip::PageZipDes::new(zip_size);
+        zip.data.copy_from_slice(page(n));
+        let mut frame = vec![0u8; 16384];
+        assert!(
+            buf_zip_decompress(&mut zip, &mut frame, true),
+            "{path:?}: index page {n} does not decompress"
+        );
+        assert!(innodb::page::page0zip::page_zip_validate(&zip, &frame));
+        n_index += 1;
+    }
+    assert!(n_index >= 2, "{path:?}: index pages");
     // The views take a whole frame: the image followed by zeros, as the
     // buffer pool holds it.
     let mut frame0 = vec![0u8; 16384];
