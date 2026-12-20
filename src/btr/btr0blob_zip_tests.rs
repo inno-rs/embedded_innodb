@@ -5,10 +5,9 @@
 //! The record pages are compressed index pages made here by hand (an
 //! uncompressed insert into the root, then `page_zip_compress` of its
 //! frame): the zip-aware B-tree comes with a later phase. Their field
-//! references go through `page_zip_write_blob_ptr`, whose
-//! `MLOG_ZIP_WRITE_BLOB_PTR` records the redo self-check cannot apply yet
-//! (the log apply of compressed index pages is not wired); those record
-//! pages are exempted from it ([`exempt`]). Every BLOB page is checked.
+//! references go through `page_zip_write_blob_ptr`; the redo self-check
+//! replays every mini-transaction on the frames and compressed images of
+//! the record pages and the BLOB pages.
 
 #[cfg(test)]
 mod tests {
@@ -21,10 +20,6 @@ mod tests {
         btr::{
             btr0blob::*,
             btr0btr::{btr_create, btr_get_size},
-            btr0cur::{
-                BtrCur, InsertResult, btr_cur_optimistic_insert,
-                btr_cur_search_to_nth_level,
-            },
             btr0io::{BtrIo, MemBtr, PageLatch},
             btr0types::*,
         },
@@ -36,16 +31,19 @@ mod tests {
         },
         fsp::fsp0fsp::{fsp_header_init, fsp_validate},
         fut::fut0fut::FilePages,
-        innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
+        innodb::innodb0types::{DbErr, PageNo, UNIV_PAGE_SIZE},
         log::{
             log0apply::recv_apply_log_rec_body_zip,
             log0recv::recv_parse_log_rec,
         },
         mtr::{mtr0mtr::redo_verified_pages, mtr0types::MlogType},
         page::{
-            page0cur::PAGE_CUR_LE,
-            page0page::page_get_user_recs,
-            page0zip::{page_zip_compress, page_zip_validate},
+            page0cur::page_cur_tuple_insert,
+            page0page::{
+                page_create_zip, page_get_index_id, page_get_infimum_rec,
+                page_get_user_recs, page_set_index_id_zip,
+            },
+            page0zip::page_zip_validate,
             page0zip_zlib::{Z_FINISH, Z_STREAM_END},
         },
         rem::{
@@ -117,49 +115,44 @@ mod tests {
         (io, index)
     }
 
-    /// Inserts the rows `key` whose BLOB column is stored externally with
-    /// a zero reference (as `btr_cur_optimistic_insert` leaves it before
-    /// `btr_store_big_rec_extern_fields`), then compresses the root.
+    /// Makes the root a compressed leaf page (`page_create_zip`) holding
+    /// the rows `keys`, whose BLOB column is stored externally with a zero
+    /// reference (as an insert leaves it before
+    /// `btr_store_big_rec_extern_fields`), inserted with the compressed
+    /// page cursor (`page_cur_tuple_insert`), all logged.
     fn insert_rows<IO: BtrIo>(io: &mut IO, index: &IndexDef, keys: &[u32]) {
-        for &key in keys {
-            let mut entry =
-                kv_tuple(index, key, Some(&[0u8; BTR_EXTERN_FIELD_REF_SIZE]));
-            entry.fields[3].ext = true;
-            let mut cur = BtrCur::for_index(index);
-            block(btr_cur_search_to_nth_level(
-                io,
-                index,
-                0,
-                &entry,
-                PAGE_CUR_LE,
-                BTR_MODIFY_LEAF,
-                &mut cur,
-            ))
-            .unwrap();
-            let mut big = None;
-            let r = block(btr_cur_optimistic_insert(
-                io, NO_LOG, &mut cur, index, &mut entry, 1, &mut None,
-                &mut big,
-            ))
-            .unwrap();
-            assert!(matches!(r, InsertResult::Inserted(_)) && big.is_none());
-            block(io.commit()).unwrap();
-        }
-        compress_root(io, index);
-    }
-
-    /// `page_zip_compress` of the root frame into its image.
-    fn compress_root<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
-        let mut p = block(io.page_mut(index.space, index.page)).unwrap();
-        let (f, z) = p.split_zip();
-        assert!(page_zip_compress(z.unwrap(), f, index, None), "compress");
+        let mut keys = keys.to_vec();
+        keys.sort_unstable();
+        block(io.latch_page(index.root_page_id(), PageLatch::X)).unwrap();
+        let mut mp = block(io.page_mut(index.space, index.page)).unwrap();
+        mp.redo_zip(|p, z, r| {
+            let z = z.expect("a compressed space");
+            let id = page_get_index_id(p);
+            page_create_zip(p, z, index, 0, r).unwrap();
+            page_set_index_id_zip(p, Some(&mut *z), id, r);
+            let mut cur = page_get_infimum_rec(p);
+            for key in keys {
+                let mut entry = kv_tuple(
+                    index,
+                    key,
+                    Some(&[0u8; BTR_EXTERN_FIELD_REF_SIZE]),
+                );
+                entry.fields[3].ext = true;
+                let ins = page_cur_tuple_insert(
+                    p,
+                    Some(&mut *z),
+                    &mut cur,
+                    index,
+                    &entry,
+                    1,
+                    r,
+                )
+                .unwrap()
+                .expect("the row fits");
+                cur = ins.rec;
+            }
+        });
         block(io.commit()).unwrap();
-    }
-
-    /// Exempts `page` from the redo self-check of this mini-transaction
-    /// (module docs).
-    fn exempt<IO: BtrIo>(io: &mut IO, page: PageId) {
-        block(io.page_mut(page.space_id, page.page_no)).unwrap().raw_mut();
     }
 
     /// The origin of the record `key` on the root.
@@ -206,7 +199,6 @@ mod tests {
         let r = block(btr_store_big_rec_extern_fields(
             io, index, root, rec, &offsets, &big,
         ));
-        exempt(io, root);
         block(io.commit()).unwrap();
         r
     }
@@ -265,7 +257,6 @@ mod tests {
             io, index, root, rec, &offsets, rb,
         ))
         .unwrap();
-        exempt(io, root);
         block(io.commit()).unwrap();
     }
 
@@ -550,7 +541,6 @@ mod tests {
                 )
             }
             .unwrap();
-            exempt(io, root);
             block(io.commit()).unwrap();
             check_root(io, &index);
         };
@@ -585,7 +575,6 @@ mod tests {
                     Some(redo),
                 );
             });
-            exempt(&mut io, root);
             block(io.commit()).unwrap();
         }
         free(&mut io, &index, 1, RbCtx::Normal);
@@ -652,7 +641,6 @@ mod tests {
             RbCtx::None,
         ));
         assert_eq!(r, Err(DbErr::Corruption));
-        exempt(&mut io, index.root_page_id());
         block(io.commit()).unwrap();
     }
 

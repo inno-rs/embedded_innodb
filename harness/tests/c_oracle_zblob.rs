@@ -320,13 +320,6 @@ fn c_log_strings(dir: &Path) -> BTreeMap<(u32, u32), Vec<u8>> {
     out
 }
 
-/// Exempts `page` from the redo self-check of this mini-transaction: its
-/// `MLOG_ZIP_WRITE_BLOB_PTR` records cannot be applied by the self-check
-/// yet (see `btr0blob_zip_tests`).
-fn exempt(io: &mut MemBtr, space: u32, page_no: u32) {
-    block(io.page_mut(space, page_no)).unwrap().raw_mut();
-}
-
 fn check_table(
     path: &Path,
     zip_size: usize,
@@ -416,7 +409,6 @@ fn check_table(
             RbCtx::None,
         ))
         .unwrap();
-        exempt(&mut io, space, page_no);
         block(io.commit()).unwrap();
         let freed =
             leaf_before - block(btr_get_size(&mut io, &index, true)).unwrap();
@@ -448,7 +440,6 @@ fn check_table(
             &mut io, &index, page, rec, &offsets, &big,
         ))
         .unwrap();
-        exempt(&mut io, space, page_no);
         block(io.commit()).unwrap();
 
         let ours_ref = field_ref(&mut io, space, page_no, rec, &offsets);
