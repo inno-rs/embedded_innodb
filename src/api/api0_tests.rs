@@ -191,6 +191,24 @@ fn index_schema_validation() {
     assert_eq!(s.clustered_index().unwrap().name(), "sec");
 }
 
+/// On an existing table (`ib_index_schema_create`) columns are found by
+/// exact name, as `dict_table_get_col_no` does; the duplicate check is
+/// case-insensitive as `ib_index_find_col`.
+#[test]
+fn standalone_index_columns_match_exactly() {
+    let cols = vec![
+        ("c3".to_owned(), ColType::Int),
+        ("V".to_owned(), ColType::Varchar),
+    ];
+    let mut i = IndexSchema::standalone("i3", "db/t", cols).unwrap();
+    assert_eq!(i.add_col("C3", 0).unwrap_err(), DbErr::NotFound);
+    assert_eq!(i.add_col("v", 2).unwrap_err(), DbErr::NotFound);
+    i.add_col("c3", 0).unwrap();
+    assert_eq!(i.add_col("C3", 0).unwrap_err(), DbErr::ColAppearsTwiceInIndex);
+    i.add_col("V", 2).unwrap();
+    assert_eq!(i.columns().len(), 2);
+}
+
 #[test]
 fn config_defaults_and_validation() {
     let mut c = Config::new();
@@ -867,6 +885,163 @@ async fn purge_waits_for_ddl() {
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_drop("db/t").await.unwrap();
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Creates `db/t` (PRIMARY on `a`, `by_b` on `b`) with `n` rows.
+async fn create_filled_table(e: &Engine, n: u32) {
+    e.database_create("db").await.ok();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_b").unwrap().add_col("b", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..n {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        row.write_u32(1, i % 13).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// The number of rows of `db/t` through index `index`.
+async fn count_rows(e: &Engine, index: Option<&str>) -> u32 {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut n = 0;
+    {
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut c = match index {
+            Some(i) => c.open_index_using_name(i).await.unwrap(),
+            None => c,
+        };
+        let mut r = c.first().await;
+        while r.is_ok() {
+            n += 1;
+            r = c.next().await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+    }
+    trx.commit().await.unwrap();
+    n
+}
+
+/// A crash in the middle of DROP TABLE (rows delete-marked and trees
+/// freed, the transaction not committed): recovery rolls the dictionary
+/// transaction back before it loads the dictionary, then drops the table
+/// of the transaction (`trx_rollback_active`). Before, the rolled-back
+/// table had `FIL_NULL` roots and could not be loaded (`DB_CORRUPTION`),
+/// for good. 1.0.6 does not finish such a drop either (it finds no
+/// loadable table); here the drop is finished from the system tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_during_drop_table_finishes_the_drop() {
+    for file_per_table in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+            .await
+            .unwrap();
+        e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+        create_filled_table(&e, 300).await;
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_drop("db/t").await.unwrap();
+        // Crash before the commit (the log is written, no page flushed).
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        drop(trx);
+
+        let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+            .await
+            .unwrap();
+        e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+        assert_eq!(
+            e.table_get_id("db/t").await.unwrap_err().code(),
+            DbErr::TableNotFound,
+            "file_per_table {file_per_table}"
+        );
+        assert!(!dir.path().join("db/t.ibd").exists());
+        // The name is free again.
+        create_filled_table(&e, 10).await;
+        assert_eq!(count_rows(&e, Some("by_b")).await, 10);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// A crash in the middle of DROP INDEX, after its first commit (the
+/// SYS_INDEXES row renamed with `TEMP_INDEX_PREFIX`) and after the tree
+/// was freed: `ddl_drop_all_temp_indexes` at startup drops the
+/// half-dropped index, and the table is usable. The index row with a
+/// freed tree would make the table unloadable in 1.0.6, which skips it;
+/// here such rows are deleted from the system tables directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_during_drop_index_drops_the_temp_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    create_filled_table(&e, 300).await;
+    let id = e.index_get_id("db/t", "by_b").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.index_drop(id).await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    // Twice: the first restart rolls the rest of the drop back in the
+    // background, after the dictionary was loaded.
+    for _ in 0..2 {
+        let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+            .await
+            .unwrap();
+        assert_eq!(
+            e.index_get_id("db/t", "by_b").await.unwrap_err().code(),
+            DbErr::TableNotFound
+        );
+        assert_eq!(count_rows(&e, None).await, 300);
+        let srv = e.srv().unwrap().clone();
+        let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+        assert_eq!(t.indexes.len(), 1);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+static HOOK_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// `pre_rollback_hook` runs once at each startup, before the recovered
+/// transactions are rolled back (`recv_recovery_rollback_active`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_rollback_hook_runs_at_startup() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_callback(
+        "pre_rollback_hook",
+        Some(|| {
+            HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
+    let e = Engine::startup(c.clone(), Some("Barracuda")).await.unwrap();
+    // A new database runs no recovery and no hook.
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
+    create_filled_table(&e, 10).await;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

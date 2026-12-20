@@ -584,6 +584,77 @@ fn rec_init_offsets_comp(
     Ok(RecOffsets { comp: true, extra, any_ext, ends })
 }
 
+/// `rec_get_offsets_reverse`: the offsets of a COMPACT record whose
+/// extra bytes, without the fixed `REC_N_NEW_EXTRA_BYTES`, are stored in
+/// reverse order at the start of `extra` (as in the modification log of
+/// a compressed page). `node_ptr` selects the node pointer layout. The
+/// extra size of the result includes `REC_N_NEW_EXTRA_BYTES`.
+pub fn rec_get_offsets_reverse(
+    extra: &[u8],
+    index: &IndexDef,
+    node_ptr: bool,
+) -> Result<RecOffsets, DbErr> {
+    let (n, node_ptr_field) = if node_ptr {
+        let n = index.n_unique_in_tree();
+        (n + 1, Some(n))
+    } else {
+        (index.n_fields(), None)
+    };
+    let at = |p: usize| extra.get(p).copied().ok_or(DbErr::Corruption);
+    let mut nulls = 0usize;
+    let mut lens = index.n_nullable.div_ceil(8);
+    let mut offs: u32 = 0;
+    let mut null_mask: u32 = 1;
+    let mut any_ext = false;
+    let mut ends = Vec::with_capacity(n);
+    for i in 0..n.max(1) {
+        if Some(i) == node_ptr_field {
+            offs += REC_NODE_PTR_SIZE as u32;
+            ends.push(offs);
+            continue;
+        }
+        let field = index.fields.get(i).ok_or(DbErr::Corruption)?;
+        if field.nullable() {
+            if null_mask & 0xFF == 0 {
+                nulls += 1;
+                null_mask = 1;
+            }
+            let is_null = at(nulls)? as u32 & null_mask != 0;
+            null_mask <<= 1;
+            if is_null {
+                ends.push(offs | OFFS_SQL_NULL);
+                continue;
+            }
+        }
+        if field.fixed_len == 0 {
+            let mut len = at(lens)? as u32;
+            lens += 1;
+            if field.is_big() && len & 0x80 != 0 {
+                len = (len << 8) | at(lens)? as u32;
+                lens += 1;
+                offs += len & 0x3FFF;
+                if len & 0x4000 != 0 {
+                    any_ext = true;
+                    ends.push(offs | OFFS_EXTERNAL);
+                } else {
+                    ends.push(offs);
+                }
+                continue;
+            }
+            offs += len;
+        } else {
+            offs += field.fixed_len as u32;
+        }
+        ends.push(offs);
+    }
+    Ok(RecOffsets {
+        comp: true,
+        extra: lens + REC_N_NEW_EXTRA_BYTES,
+        any_ext,
+        ends,
+    })
+}
+
 /// `rec_get_nth_field`: the bytes of field `n`, or `None` for SQL NULL.
 /// `offsets` must come from [`rec_get_offsets`] on the same record.
 #[inline]

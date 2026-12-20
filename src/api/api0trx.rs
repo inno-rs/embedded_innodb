@@ -648,8 +648,12 @@ impl Trx {
 fn visit(table: &DictTable, v: &mut dyn SchemaVisitor) -> ControlFlow<()> {
     let version = v.version();
     let (fmt, page_size) = table_format(table);
-    let user_indexes =
-        table.indexes.iter().filter(|i| i.n_user_defined_cols > 0).count();
+    // 1.0.6 counts every index but a generated clustered index (only the
+    // first index can be one), so a secondary index without user columns
+    // is counted although the walk below skips it.
+    let user_indexes = table.indexes.len()
+        - table.indexes.first().is_some_and(|i| i.n_user_defined_cols == 0)
+            as usize;
     if version < SchemaVisitorVersion::Table {
         return ControlFlow::Continue(());
     }

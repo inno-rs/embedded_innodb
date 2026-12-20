@@ -21,6 +21,7 @@ mod tests {
             file_per_table: true,
             rollback_on_timeout: true,
             max_purge_lag: 0,
+            pre_rollback_hook: None,
         }
     }
 
