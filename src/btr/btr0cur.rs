@@ -600,12 +600,6 @@ async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
     let Some(trx_id) = cursor.thr_trx_id else {
         return Ok(false);
     };
-    // A dropped space is left to the insert buffer, as before.
-    if io.space_zip_size(index.space).unwrap_or(0) != 0 {
-        // Buffered inserts to compressed pages are not merged with the
-        // compressed-page rules yet: insert directly.
-        return Ok(false);
-    }
     let Some(ibuf) = io.ibuf_hooks() else {
         return Ok(false);
     };

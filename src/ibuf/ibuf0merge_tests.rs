@@ -37,7 +37,7 @@ use crate::{
 
 /// The rows of the secondary index in order, and its leaves. Reading
 /// the leaves merges what is buffered for them.
-async fn scan(
+pub(crate) async fn scan(
     stack: &PoolStack,
     index: &IndexDef,
 ) -> (Vec<(u32, Vec<u8>)>, Vec<PageId>) {
@@ -66,7 +66,7 @@ async fn scan(
 }
 
 /// `rows == want`, reporting the difference briefly.
-fn assert_same(rows: &[(u32, Vec<u8>)], want: &[(u32, Vec<u8>)]) {
+pub(crate) fn assert_same(rows: &[(u32, Vec<u8>)], want: &[(u32, Vec<u8>)]) {
     if rows == want {
         return;
     }
@@ -89,7 +89,7 @@ fn assert_same(rows: &[(u32, Vec<u8>)], want: &[(u32, Vec<u8>)]) {
 
 /// `rows` in byte order (the index orders the values by their
 /// collation).
-fn sorted(rows: &[(u32, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
+pub(crate) fn sorted(rows: &[(u32, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
     let mut v = rows.to_vec();
     v.sort();
     v
@@ -135,7 +135,7 @@ async fn check_merged(
     check_sizes(stack, ibuf).await;
 }
 
-async fn started(fx: &PoolFixture) -> std::sync::Arc<Ibuf> {
+pub(crate) async fn started(fx: &PoolFixture) -> std::sync::Arc<Ibuf> {
     let ibuf =
         Ibuf::init_at_db_start(&fx.stack, IbufUse::Insert).await.unwrap();
     ibuf.install().unwrap();
