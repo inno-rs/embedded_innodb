@@ -29,6 +29,7 @@ use crate::{
         },
         mtr0types::MtrLogMode,
     },
+    page::page0zip::PageZipDes,
 };
 
 /// Settings for auto-extending the last data file of the system tablespace
@@ -126,6 +127,12 @@ struct MemSpace {
     /// Pages that were touched; untouched pages read as zeros (the file is
     /// zero-filled when it is created or extended).
     pages: HashMap<PageNo, Box<[u8]>>,
+    /// Compressed page size (0: uncompressed). Pages of a compressed space
+    /// are `zip_size` bytes in the file; in memory each touched page has a
+    /// frame and a compressed image, as in the buffer pool.
+    zip_size: usize,
+    /// The compressed images of the touched pages of a compressed space.
+    zips: HashMap<PageNo, PageZipDes>,
     n_reserved_extents: u32,
 }
 
@@ -176,13 +183,27 @@ fn mem_frame(
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<&mut [u8], DbErr> {
+    mem_page(spaces, space, page_no).map(|(f, _)| f)
+}
+
+/// The frame and, in a compressed space, the compressed image of a page.
+fn mem_page(
+    spaces: &mut HashMap<SpaceId, MemSpace>,
+    space: SpaceId,
+    page_no: PageNo,
+) -> Result<(&mut [u8], Option<&mut PageZipDes>), DbErr> {
     let s = spaces.get_mut(&space).ok_or(DbErr::TablespaceDeleted)?;
     if page_no >= s.size {
         return Err(DbErr::IoError);
     }
-    Ok(s.pages
+    let frame = s
+        .pages
         .entry(page_no)
-        .or_insert_with(|| vec![0u8; UNIV_PAGE_SIZE].into_boxed_slice()))
+        .or_insert_with(|| vec![0u8; UNIV_PAGE_SIZE].into_boxed_slice());
+    let zip = (s.zip_size != 0).then(|| {
+        s.zips.entry(page_no).or_insert_with(|| PageZipDes::new(s.zip_size))
+    });
+    Ok((frame, zip))
 }
 
 impl MemSpaces {
@@ -194,6 +215,65 @@ impl MemSpaces {
     /// Creates `space` with files of `size` zero pages.
     pub fn create_space(&mut self, space: SpaceId, size: u32) {
         self.spaces.insert(space, MemSpace { size, ..MemSpace::default() });
+    }
+
+    /// Creates the compressed space `space` (pages of `zip_size` bytes)
+    /// with files of `size` zero pages.
+    pub fn create_space_zip(
+        &mut self,
+        space: SpaceId,
+        size: u32,
+        zip_size: usize,
+    ) {
+        assert!(
+            crate::fsp::fsp0types::fsp_zip_size_is_valid(zip_size),
+            "bad compressed page size {zip_size}"
+        );
+        self.spaces
+            .insert(space, MemSpace { size, zip_size, ..MemSpace::default() });
+    }
+
+    /// Creates the compressed space `space` from a file image of
+    /// `zip_size`-byte pages (a trailing partial page is ignored), for
+    /// example an `.ibd` written by 1.0.6. Each page gets its image, and a
+    /// frame filled from it (`buf_zip_decompress`; a compressed index page
+    /// that cannot be decompressed keeps a zero frame).
+    pub fn load_space_zip(
+        &mut self,
+        space: SpaceId,
+        image: &[u8],
+        zip_size: usize,
+    ) {
+        let mut s = MemSpace {
+            size: (image.len() / zip_size) as u32,
+            zip_size,
+            ..MemSpace::default()
+        };
+        for (no, p) in image.chunks_exact(zip_size).enumerate() {
+            if p.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let mut zip = PageZipDes::new(zip_size);
+            zip.data.copy_from_slice(p);
+            let mut frame = vec![0u8; UNIV_PAGE_SIZE].into_boxed_slice();
+            if !crate::buf::buf0zip::buf_zip_decompress(
+                &mut zip, &mut frame, false,
+            ) {
+                frame.fill(0);
+            }
+            s.pages.insert(no as PageNo, frame);
+            s.zips.insert(no as PageNo, zip);
+        }
+        self.spaces.insert(space, s);
+    }
+
+    /// The compressed image of a page of a compressed space (tests).
+    pub fn zip(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Option<&PageZipDes> {
+        mem_page(&mut self.spaces, space, page_no).ok()?.1.map(|z| &*z)
     }
 
     /// Sets the system tablespace auto-extend settings.
@@ -227,9 +307,31 @@ impl MemSpaces {
             .insert(space, MemSpace { size, pages, ..MemSpace::default() });
     }
 
-    /// The file image of `space`: `size` pages, untouched pages zero.
+    /// The file image of `space`: `size` pages, untouched pages zero. A
+    /// page of a compressed space is the `zip_size`-byte image the buffer
+    /// pool would write (the frame's first `zip_size` bytes for a
+    /// file-space page, else the compressed image), without the write-time
+    /// LSN and checksum stamping.
     pub fn image(&self, space: SpaceId) -> Option<Vec<u8>> {
         let s = self.spaces.get(&space)?;
+        if s.zip_size != 0 {
+            let z = s.zip_size;
+            let mut out = vec![0u8; s.size as usize * z];
+            for (no, p) in &s.pages {
+                let start = *no as usize * z;
+                if start >= out.len() {
+                    continue;
+                }
+                let dst = &mut out[start..start + z];
+                match s.zips.get(no) {
+                    Some(zip) => {
+                        crate::buf::buf0zip::zip_image_for_write(p, zip, dst);
+                    }
+                    None => dst.copy_from_slice(&p[..z]),
+                }
+            }
+            return Some(out);
+        }
         let mut out = vec![0u8; s.size as usize * UNIV_PAGE_SIZE];
         for (no, p) in &s.pages {
             let start = *no as usize * UNIV_PAGE_SIZE;
@@ -300,10 +402,18 @@ impl MemSpaces {
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
         let id = PageId { space_id: space, page_no };
-        let frame = mem_frame(&mut self.spaces, space, page_no)?;
+        let (frame, zip) = mem_page(&mut self.spaces, space, page_no)?;
         let st = self.states.entry(id).or_default();
         st.snapshot(frame);
-        Ok(MtrPage::new(frame, &mut self.log, st, id))
+        Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
+    }
+
+    /// `fil_space_get_zip_size` of an in-memory space.
+    pub fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
+        self.spaces
+            .get(&space)
+            .map(|s| s.zip_size)
+            .ok_or(DbErr::TablespaceDeleted)
     }
 }
 
@@ -363,6 +473,10 @@ impl FilePages for MemSpaces {
     fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
         self.log.set_mode(mode)
     }
+
+    fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
+        MemSpaces::space_zip_size(self, space)
+    }
 }
 
 impl FspIo for MemSpaces {
@@ -372,7 +486,12 @@ impl FspIo for MemSpaces {
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
         let id = PageId { space_id: space, page_no };
-        let frame = mem_frame(&mut self.spaces, space, page_no)?;
+        let (frame, mut zip) = mem_page(&mut self.spaces, space, page_no)?;
+        if let Some(z) = zip.as_deref_mut() {
+            // A new compressed image, as the pool's create gives.
+            z.data.fill(0);
+            z.reset_log();
+        }
         frame[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].fill(0xff);
         frame[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].fill(0xff);
         frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
@@ -388,7 +507,7 @@ impl FspIo for MemSpaces {
         st.before = None;
         st.snapshot(frame);
         st.modified = true;
-        Ok(MtrPage::new(frame, &mut self.log, st, id))
+        Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
     }
 
     async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
@@ -457,7 +576,9 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         // buf_page_create: delete the entries a dropped index may have
         // left buffered for the page.
         if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
-            let bitmap = crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(id);
+            let zip_size = self.pool().space_zip_size(space).unwrap_or(0);
+            let bitmap =
+                crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
             if bitmap != id && self.slot_of(bitmap).is_none() {
                 h.page_created(id).await?;
             }
