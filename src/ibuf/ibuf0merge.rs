@@ -22,7 +22,10 @@ use std::{
 use crate::{
     btr::{
         btr0blob::RbCtx,
-        btr0btr::{btr_page_reorganize, btr_root_block_get, frame, frame_mut},
+        btr0btr::{
+            btr_page_reorganize, btr_page_tuple_insert, btr_root_block_get,
+            frame, frame_mut,
+        },
         btr0cur::{
             BtrCur, btr_cur_del_mark_set_sec_rec, btr_cur_optimistic_delete,
             btr_cur_pessimistic_delete,
@@ -36,10 +39,11 @@ use crate::{
     buf::pool::{PageGuard, PageWriteGuard, ReadHook, runtime::BoxFuture},
     data::data0types::DTuple,
     fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
+    fut::fut0fut::FilePages,
     ibuf::{
         ibuf0bitmap::{
             ibuf_bitmap_get_bits, ibuf_bitmap_set_bits,
-            ibuf_index_page_calc_free,
+            ibuf_index_page_calc_free_page,
         },
         ibuf0ibuf::{Ibuf, IbufMtr, ibuf_page_never_buffered, mtr_on},
         ibuf0rec::{IbufRec, ibuf_new_search_tuple_build},
@@ -50,15 +54,14 @@ use crate::{
     page::{
         page0cur::{
             MatchCache, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search_with_match,
-            page_cur_tuple_insert_logged,
         },
         page0page::{
-            PAGE_HEADER, PAGE_LAST_INSERT, page_dir_calc_reserved_space,
-            page_get_infimum_rec, page_get_max_trx_id, page_is_comp,
-            page_is_leaf, page_rec_get_next, page_rec_is_supremum,
-            page_update_max_trx_id_logged,
+            page_dir_calc_reserved_space, page_get_infimum_rec,
+            page_get_max_insert_size, page_get_max_trx_id,
+            page_header_reset_last_insert_logged, page_is_comp, page_is_leaf,
+            page_rec_get_next, page_rec_is_supremum,
+            page_update_max_trx_id_zip,
         },
-        page0types::PageWrite,
     },
     rem::{
         rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
@@ -186,10 +189,11 @@ impl Ibuf {
                 let rec = IbufRec::new(&ip, pcur.rec())?;
                 if rec.space_page()? != (page.space_id, page.page_no) {
                     if mtr.slot_of(page).is_some() {
-                        // page_header_reset_last_insert.
-                        frame_mut(&mut mtr, page)
-                            .await?
-                            .write_u16(PAGE_HEADER + PAGE_LAST_INSERT, 0);
+                        frame_mut(&mut mtr, page).await?.redo_zip(
+                            |p, z, r| {
+                                page_header_reset_last_insert_logged(p, z, r)
+                            },
+                        );
                     }
                     break;
                 }
@@ -197,8 +201,8 @@ impl Ibuf {
                     tracing::warn!(%page, "discarding a record from the insert buffer");
                 } else if mtr.slot_of(page).is_some() {
                     let max_trx_id = page_get_max_trx_id(&ip);
-                    frame_mut(&mut mtr, page).await?.redo(|p, r| {
-                        page_update_max_trx_id_logged(p, max_trx_id, r)
+                    frame_mut(&mut mtr, page).await?.redo_zip(|p, z, r| {
+                        page_update_max_trx_id_zip(p, z, max_trx_id, r)
                     });
                     let (entry, dummy) = rec.build_entry()?;
                     volume += rec_get_converted_size(&dummy, &entry, 0)?
@@ -242,9 +246,10 @@ impl Ibuf {
                     let old =
                         ibuf_bitmap_get_bits(&mut mtr, page, IBUF_BITMAP_FREE)
                             .await?;
-                    let new = ibuf_index_page_calc_free(
-                        frame(&mut mtr, page).await?,
-                    );
+                    // ibuf_index_page_calc_free(zip_size, block): the
+                    // modification log room counts on a compressed page.
+                    let new =
+                        ibuf_index_page_calc_free_page(&mut mtr, page).await?;
                     if old != Some(new) {
                         ibuf_bitmap_set_bits(
                             &mut mtr,
@@ -502,7 +507,9 @@ async fn insert_to_index_page(
     if tuple_insert(mtr, page, rec, entry, dummy).await? {
         return Ok(());
     }
-    // It did not fit: reorganize and retry; this time it must fit.
+    // It did not fit: reorganize and retry; this time it must fit. (On a
+    // compressed page the reorganization may fail to compress; 1.0.6
+    // ignores that and lets the second insert fail.)
     btr_page_reorganize(mtr, page, dummy).await?;
     let rec = {
         let p = frame(mtr, page).await?;
@@ -515,17 +522,25 @@ async fn insert_to_index_page(
         )?
     };
     if !tuple_insert(mtr, page, rec, entry, dummy).await? {
+        let zip_size = mtr.space_zip_size(page.space_id)?;
+        let free = page_get_max_insert_size(frame(mtr, page).await?, 1);
         let bits = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
         tracing::error!(
             %page,
+            free,
+            dtuple_size = rec_get_converted_size(dummy, entry, 0)?,
+            zip_size,
             ?bits,
             "insert buffer insert fails: the page does not have the space \
-             the bitmap promised"
+             the bitmap promised; the table is probably corrupt"
         );
     }
     Ok(())
 }
 
+/// `page_cur_tuple_insert` of `entry` after `rec` of `page` (with the
+/// compressed image of a compressed page: `page_cur_insert_rec_zip`,
+/// which may reorganize the page), logged. `false` if it does not fit.
 async fn tuple_insert(
     mtr: &mut IbufMtr<'_>,
     page: PageId,
@@ -533,10 +548,8 @@ async fn tuple_insert(
     entry: &DTuple,
     dummy: &IndexDef,
 ) -> Result<bool, DbErr> {
-    Ok(frame_mut(mtr, page)
-        .await?
-        .redo(|p, r| page_cur_tuple_insert_logged(p, rec, dummy, entry, 0, r))?
-        .is_some())
+    let mut cur = BtrCur::new(page, rec);
+    Ok(btr_page_tuple_insert(mtr, &mut cur, dummy, entry, 0).await?.is_some())
 }
 
 /// The read hook the insert buffer installs in the buffer pool.
