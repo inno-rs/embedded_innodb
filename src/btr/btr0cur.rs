@@ -600,7 +600,8 @@ async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
     let Some(trx_id) = cursor.thr_trx_id else {
         return Ok(false);
     };
-    if io.space_zip_size(index.space)? != 0 {
+    // A dropped space is left to the insert buffer, as before.
+    if io.space_zip_size(index.space).unwrap_or(0) != 0 {
         // Buffered inserts to compressed pages are not merged with the
         // compressed-page rules yet: insert directly.
         return Ok(false);
@@ -1056,7 +1057,8 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
             }
             n_reserved = n;
         }
-        let zip_size = crate::btr::btr0btr::index_zip_size(io, index)?;
+        let zip_size =
+            io.page_zip(cursor.page).await?.1.map_or(0, |z| z.data.len());
         let mut big_rec_vec = None;
         if rec_needs_ext(
             index,

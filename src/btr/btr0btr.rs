@@ -230,15 +230,6 @@ pub(crate) async fn page_zip_of<IO: BtrIo + ?Sized>(
     Ok(io.page_zip(page).await?.1.cloned())
 }
 
-/// `buf_block_get_zip_size`: the compressed page size of the index's
-/// pages (0: uncompressed).
-pub(crate) fn index_zip_size<IO: BtrIo + ?Sized>(
-    io: &IO,
-    index: &IndexDef,
-) -> Result<usize, DbErr> {
-    io.space_zip_size(index.space)
-}
-
 fn seg_leaf(root: PageNo) -> FsegHeaderRef {
     FsegHeaderRef { page_no: root, off: PAGE_HEADER + PAGE_BTR_SEG_LEAF }
 }
@@ -585,7 +576,7 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     index_id: u64,
     comp: bool,
 ) -> Result<Option<PageNo>, DbErr> {
-    if io.space_zip_size(space)? != 0 {
+    if io.space_zip_size(space).unwrap_or(0) != 0 {
         // page_create_zip needs the index (its fields are compressed
         // into the page): use btr_create_index.
         tracing::error!(
@@ -1858,7 +1849,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         return Ok(true);
     };
     io.latch_page(merge, PageLatch::X).await?;
-    let zip_size = index_zip_size(io, index)?;
+    let zip_size = io.page_zip(merge).await?.1.map_or(0, |z| z.data.len());
     let (fits_reorg, merge_leaf) = {
         let m = frame(io, merge).await?;
         debug_assert_eq!(
