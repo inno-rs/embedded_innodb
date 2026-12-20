@@ -183,5 +183,7 @@ The exact body of every type is listed in
   the C engine. Every page with the same LSN in both copies must be
   byte-identical, every Rust-recovered page must pass the checksum test, and
   the C engine must start on the Rust-recovered files and read the same rows.
+- `harness/tests/c_oracle_roundtrip.rs` has our engine recover the C
+  engine's crashes and the C engine recover ours, on the same files.
 
 See [mtr and log](../architecture/mtr-log.md) for what is still missing.

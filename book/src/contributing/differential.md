@@ -119,6 +119,36 @@ only: the model has a single connection):
 cargo test -p harness --features c-oracle --test conformance
 ```
 
+## File round trips with the C library
+
+`harness/tests/c_oracle_roundtrip.rs` hands one set of database files back
+and forth between the C library and our engine (`innodb::api`), with our
+engine on each buffer pool implementation (`Hash`, `VmCache`). Two tables,
+COMPACT and REDUNDANT, have an `INT UNSIGNED` key, a `VARBINARY` with a
+prefix secondary index and a `BLOB` (NULL, short, or several pages). Every
+step of a chain checks the rows it finds through both indexes with a
+consistent read against a model, commits a deterministic round of inserts,
+updates and deletes, and may leave the next round open and stop uncleanly:
+the C engine is aborted, ours is shut down with
+`IB_SHUTDOWN_NO_BUFPOOL_FLUSH`. Our steps also run `btr_validate_index` and
+`fsp_validate`.
+
+- C first: C creates the tables and crashes; we recover, write and crash;
+  C recovers, writes and shuts down; we check, write and shut down; C
+  checks.
+- Ours first: we create the database and crash; C recovers, writes and
+  crashes; we recover, write and shut down; C checks and writes; we check.
+
+Before our engine stops uncleanly it makes a checkpoint, so that the trx
+sys page is on disk: 1.0.6 reads `TRX_SYS_TRX_ID_STORE` at startup from a
+copy of the page cached before recovery, so a newer value that is only in
+the redo log is ignored and transaction ids are handed out again (this
+happens after two quick crashes of the C engine too).
+
+```sh
+cargo test -p harness --features c-oracle --test c_oracle_roundtrip -- --nocapture
+```
+
 The `Engine` trait has DDL and dictionary operations for these ports
 (`define_table` with a `SchemaSpec`, `drop_table`, `truncate_table`,
 `create_index`, databases, `list_tables`), with default implementations, so
