@@ -11,7 +11,7 @@ use crate::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
         btr_rec_free_externally_stored_fields,
         btr_rec_free_updated_extern_fields, dtuple_convert_back_big_rec,
-        dtuple_convert_big_rec,
+        dtuple_convert_big_rec_zip,
     },
     btr::btr0upd::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
@@ -786,20 +786,15 @@ fn rec_needs_ext(index: &IndexDef, rec_size: usize, zip_size: usize) -> bool {
     page_zip_rec_needs_ext(rec_size, index.comp, index.n_fields(), zip_size)
 }
 
-/// `dtuple_convert_big_rec` for a page of `zip_size`. Storing columns
-/// externally from a compressed page needs the compressed BLOB pages:
-/// until the record side is connected to them, a compressed record that
-/// does not fit is `DB_TOO_BIG_RECORD`.
+/// `dtuple_convert_big_rec` for a page of `zip_size` (0: uncompressed;
+/// `dtuple_convert_big_rec_zip`).
 fn convert_big_rec(
     index: &IndexDef,
     entry: &mut DTuple,
     n_ext: &mut usize,
     zip_size: usize,
 ) -> Result<Option<BigRec>, DbErr> {
-    if zip_size != 0 {
-        return Ok(None);
-    }
-    dtuple_convert_big_rec(index, entry, n_ext)
+    dtuple_convert_big_rec_zip(index, entry, n_ext, zip_size)
 }
 
 /// `btr_cur_ins_lock_and_undo`: checks the locks and writes the undo
@@ -1656,7 +1651,7 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     if was_delete_marked && !rec_get_deleted_flag(mp.bytes(), rec, index.comp)
     {
         // The record owns its externally stored fields again.
-        btr_cur_unmark_extern_fields(&mut mp, rec, &offsets)?;
+        btr_cur_unmark_extern_fields(&mut mp, index, rec, &offsets)?;
     }
     if zip && !index.is_clust() && page_is_leaf(frame(io, cursor.page).await?)
     {
@@ -2036,7 +2031,7 @@ async fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
     if !rec_get_deleted_flag(p.bytes(), rec, index.comp) {
         let offsets = rec_get_offsets(p.bytes(), rec, index, usize::MAX)?;
         if offsets.any_extern() {
-            btr_cur_unmark_extern_fields(&mut p, rec, &offsets)?;
+            btr_cur_unmark_extern_fields(&mut p, index, rec, &offsets)?;
         }
     }
     Ok(())

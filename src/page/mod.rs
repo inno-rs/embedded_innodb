@@ -12,4 +12,4 @@ mod page0zip_decompress;
 mod page0zip_page_tests;
 pub(crate) mod page0zip_tests;
 mod page0zip_write;
-mod page0zip_zlib;
+pub(crate) mod page0zip_zlib;

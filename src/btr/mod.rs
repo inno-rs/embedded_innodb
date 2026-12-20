@@ -1,6 +1,7 @@
 //! The B-tree index layer (`btr/`).
 pub mod btr0blob;
 mod btr0blob_tests;
+mod btr0blob_zip_tests;
 pub mod btr0btr;
 mod btr0btr_tests;
 mod btr0btr_zip_tests;

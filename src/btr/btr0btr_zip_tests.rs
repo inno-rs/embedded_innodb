@@ -17,7 +17,10 @@ use rstest::rstest;
 
 use crate::{
     btr::{
-        btr0blob::RbCtx,
+        btr0blob::{
+            RbCtx, btr_rec_copy_externally_stored_field,
+            btr_store_big_rec_extern_fields,
+        },
         btr0btr::{
             btr_create_index, btr_page_get_next, btr_print_index,
             btr_validate_index,
@@ -36,8 +39,8 @@ use crate::{
     },
     buf::pool::{PoolImpl, runtime::BoxFuture},
     data::data0types::{
-        DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR, DATA_TRX_ID, DATA_UNSIGNED,
-        DATA_VARCHAR, DTuple,
+        BigRec, DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR,
+        DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DTuple,
     },
     fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL},
     fsp::fsp0fsp::{fsp_header_init, fsp_validate},
@@ -280,7 +283,7 @@ async fn insert<IO: BtrIo>(
     };
     io.commit().await.unwrap();
     if let InsertResult::Inserted(_) = r? {
-        assert!(big.is_none());
+        store_big(io, index, &entry, big).await?;
         return Ok(());
     }
     position(io, index, &entry, BTR_MODIFY_TREE, &mut cur).await;
@@ -294,8 +297,32 @@ async fn insert<IO: BtrIo>(
     };
     io.commit().await.unwrap();
     r?;
-    assert!(big.is_none());
+    store_big(io, index, &entry, big).await?;
     Ok(())
+}
+
+/// The second half of `row_ins_index_entry_low` / `row_upd_clust_rec`:
+/// writes the externally stored columns of the record `search` (in
+/// compressed BLOB pages in a compressed space) under `BTR_MODIFY_TREE`.
+async fn store_big<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    search: &DTuple,
+    big: Option<BigRec>,
+) -> Result<(), DbErr> {
+    let Some(big) = big else { return Ok(()) };
+    let mut cur = BtrCur::for_index(index);
+    position(io, index, search, BTR_MODIFY_TREE, &mut cur).await;
+    let offsets = {
+        let p = io.page(cur.page.space_id, cur.page.page_no).await.unwrap();
+        rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
+    };
+    let r = btr_store_big_rec_extern_fields(
+        io, index, cur.page, cur.rec, &offsets, &big,
+    )
+    .await;
+    io.commit().await.unwrap();
+    r
 }
 
 /// Positions on `key` of the clustered tree; whether it exists.
@@ -357,7 +384,7 @@ async fn update<IO: BtrIo>(
     };
     io.commit().await.unwrap();
     r?;
-    assert!(big.is_none());
+    store_big(io, index, &kv_key(index, key), big).await?;
     Ok(optim)
 }
 
@@ -441,11 +468,20 @@ async fn rows<IO: BtrIo>(io: &mut IO, index: &IndexDef) -> BTreeMap<u32, Row> {
     for page in leaves(io, index).await {
         io.latch_page(page, PageLatch::S).await.unwrap();
         let p = io.page(page.space_id, page.page_no).await.unwrap().to_vec();
-        io.commit().await.unwrap();
         for r in page_get_user_recs(&p).unwrap() {
             let offsets = rec_get_offsets(&p, r, index, usize::MAX).unwrap();
-            let v = rec_get_nth_field(&p, r, &offsets, kv_val_field(index))
-                .map(<[u8]>::to_vec);
+            let f = kv_val_field(index);
+            let v = if offsets.nth_extern(f) {
+                Some(
+                    btr_rec_copy_externally_stored_field(
+                        io, index, page, r, &offsets, f,
+                    )
+                    .await
+                    .unwrap(),
+                )
+            } else {
+                rec_get_nth_field(&p, r, &offsets, f).map(<[u8]>::to_vec)
+            };
             let t = rec_get_nth_field(&p, r, &offsets, trx_pos).unwrap();
             let mut id = [0u8; 8];
             id[2..].copy_from_slice(t);
@@ -454,6 +490,7 @@ async fn rows<IO: BtrIo>(io: &mut IO, index: &IndexDef) -> BTreeMap<u32, Row> {
                 (v, rec_get_deleted_flag(&p, r, true), u64::from_be_bytes(id)),
             );
         }
+        io.commit().await.unwrap();
     }
     out
 }
@@ -883,20 +920,48 @@ fn longest_records(#[values(1024, 2048, 4096)] zip_size: usize) {
     replay_matches(&mut io, zip_size);
 }
 
-/// A record too long for a compressed page is refused (until the record
-/// side stores columns in compressed BLOB pages), and leaves the tree as
-/// it was.
-#[test]
-fn too_big_record_on_a_compressed_page() {
-    let (mut io, mut index) = new_zip_tree(1024, 64);
-    index.fields[3] = FieldDef::new(DATA_VARCHAR as u16, 0, 2000, true);
-    let v = val(1, 900, 0);
-    assert_eq!(
-        block(insert(&mut io, &index, kv_tuple(&index, 1, Some(&v)), None)),
-        Err(DbErr::TooBigRecord)
-    );
+/// Columns too long for a compressed page go to compressed BLOB pages
+/// (`dtuple_convert_big_rec_zip`, `btr_store_big_rec_extern_fields`):
+/// inserts, updates to other lengths (in and out of external storage)
+/// and deletes, which free the BLOBs; every page of the space is freed
+/// again but the tree's.
+#[rstest]
+fn externally_stored_columns(#[values(1024, 4096, 16384)] zip_size: usize) {
+    let (mut io, mut index) = new_zip_tree(zip_size, 2048);
+    index.fields[3] = FieldDef::new(DATA_BLOB as u16, 0, 0, true);
+    let mut rng = ChaCha8Rng::seed_from_u64(zip_size as u64 + 5);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    let len = |rng: &mut ChaCha8Rng| match rng.random_range(0..4) {
+        0 => rng.random_range(0..60),
+        1 => rng.random_range(zip_size / 2..zip_size * 2),
+        _ => rng.random_range(2000..20_000),
+    };
+    for k in 0..60u32 {
+        let l = len(&mut rng);
+        let v = val(k, l, 9);
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), None))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    for i in 0..80u32 {
+        let k = rng.random_range(0..60);
+        let l = len(&mut rng);
+        let v = val(k, l, i as u8);
+        block(update(&mut io, &index, k, Some(&v), None)).unwrap();
+        model.get_mut(&k).unwrap().0 = Some(v);
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    for k in 0..60u32 {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+    }
     block(check(&mut io, &index));
     assert!(block(rows(&mut io, &index)).is_empty());
+    assert!(block(fsp_validate(&mut io, SPACE)).is_ok());
+    replay_matches(&mut io, zip_size);
 }
 
 /// The old `btr_create` (no index definition) cannot create the root of

@@ -104,10 +104,16 @@ the leaf segment. Deletes free the chains the record owns; updates without undo
 reads the BLOB chains of C-built tables back with this code and checks that our
 trees have the same shape and the same local record bytes.
 
-Not yet connected: compressed BLOB pages from the record side (a compressed
-record that needs external storage is `DB_TOO_BIG_RECORD` for now), and
-buffered inserts to compressed pages (the insert buffer is bypassed for
-compressed spaces).
+In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the column is instead one
+zlib stream spread over `FIL_PAGE_TYPE_ZBLOB` / `ZBLOB2` pages of the compressed
+page size, chained through `FIL_PAGE_NEXT`, with exactly the deflate parameters
+and page layout of 1.0.6 (`c_oracle_zblob` compares the pages with C's byte for
+byte); the field reference on the compressed record page is updated with
+`page_zip_write_blob_ptr`. The inserts and updates of compressed records choose
+the columns to store externally with `dtuple_convert_big_rec_zip`.
+
+Not yet ported: buffered inserts to compressed pages (the insert buffer is
+bypassed for compressed spaces).
 
 ## Target design
 
