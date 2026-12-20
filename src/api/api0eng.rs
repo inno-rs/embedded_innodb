@@ -436,6 +436,17 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
+        Self::startup_on(config, file_format, pool, None).await
+    }
+
+    /// [`Engine::startup_with_pool`] doing all file I/O through `backend`
+    /// (a crash-simulating backend in tests).
+    pub(crate) async fn startup_on(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
+        backend: Option<Arc<dyn crate::os::os0io::IoBackend>>,
+    ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
         {
@@ -452,7 +463,11 @@ impl Engine {
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;
         }
-        let srv = Srv::startup(startup).await.map_err(|e| {
+        let srv = match backend {
+            Some(b) => Srv::startup_on(startup, b).await,
+            None => Srv::startup(startup).await,
+        };
+        let srv = srv.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")
         })?;
         let mut config = config;
