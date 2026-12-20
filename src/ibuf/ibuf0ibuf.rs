@@ -60,7 +60,7 @@ use crate::{
         IbufHooks,
         ibuf0bitmap::{
             ibuf_bitmap_get_bits, ibuf_bitmap_set_bits,
-            ibuf_index_page_calc_free_from_bits,
+            ibuf_index_page_calc_free_from_bits_low,
         },
         ibuf0rec::{IbufRec, ibuf_entry_build},
         ibuf0types::*,
@@ -653,8 +653,13 @@ impl Ibuf {
             {
                 return Ok(Some(false));
             }
+            // ibuf_index_page_calc_free_from_bits(zip_size, bits): on a
+            // compressed page the units are zip_size / 32 bytes.
             if buffered + entry_size + page_dir_calc_reserved_space(1)
-                > ibuf_index_page_calc_free_from_bits(bits)
+                > ibuf_index_page_calc_free_from_bits_low(
+                    self.space_zip_size(page.space_id),
+                    bits,
+                )
             {
                 return Ok(None);
             }

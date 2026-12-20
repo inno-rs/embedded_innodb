@@ -47,6 +47,8 @@ mod ibuf0ibuf_tests;
 mod ibuf0merge_tests;
 #[cfg(test)]
 mod ibuf0rec_tests;
+#[cfg(test)]
+mod ibuf0zip_tests;
 
 pub mod ibuf0ibuf;
 pub mod ibuf0merge;
