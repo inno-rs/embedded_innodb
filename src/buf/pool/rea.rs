@@ -115,11 +115,15 @@ pub(crate) fn linear_read_ahead_pages(
     } else {
         return Vec::new();
     };
-    let low = new_offset / area * area;
-    let high = low + area;
-    if (new_offset != low && new_offset != high - 1) || high > size {
+    // In 64 bits, as 1.0.6's ulint: FIL_NULL then lies past the space.
+    let low = u64::from(new_offset) / u64::from(area) * u64::from(area);
+    let high = low + u64::from(area);
+    if (u64::from(new_offset) != low && u64::from(new_offset) != high - 1)
+        || high > u64::from(size)
+    {
         return Vec::new();
     }
+    let (low, high) = (low as u32, high as u32);
     (low..high)
         .filter(|&p| !ibuf_bitmap_page(zip_size, p))
         .map(|p| PageId { space_id: id.space_id, page_no: p })
@@ -194,6 +198,16 @@ mod tests {
         assert!(
             linear_read_ahead_pages(&f, pid(95), &frame(94, 96)).is_empty()
         );
+    }
+
+    #[test]
+    fn last_leaf_has_no_successor() {
+        let mut f = Fake { frames: 1024, size: 1000, times: HashMap::new() };
+        for p in 64..96 {
+            f.times.insert(p, 1000 + p);
+        }
+        let got = linear_read_ahead_pages(&f, pid(95), &frame(94, u32::MAX));
+        assert!(got.is_empty());
     }
 
     #[test]
