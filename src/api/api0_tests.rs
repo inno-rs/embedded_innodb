@@ -1117,3 +1117,76 @@ async fn drop_removes_locks_on_table() {
     a.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// `file_format` holds `srv_file_format`: a name (any case) or an id is
+/// accepted and read back as the name (`ib_cfg_var_get_file_format`);
+/// `ib_startup` with a format sets it, without one keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_format_setting_is_srv_file_format() {
+    let text = |c: &Config| match c.get("file_format").unwrap() {
+        CfgValue::Text(t) => t,
+        v => panic!("{v:?}"),
+    };
+    let mut c = Config::new();
+    assert_eq!(text(&c), "Antelope");
+    c.set_text("file_format", "barracuda").unwrap();
+    assert_eq!(text(&c), "Barracuda");
+    c.set_text("file_format", "0").unwrap();
+    assert_eq!(text(&c), "Antelope");
+    c.set_text("file_format", "1").unwrap();
+    assert_eq!(text(&c), "Barracuda");
+    for bad in ["2", "", "Cheetah", "-1"] {
+        assert_eq!(
+            c.set_text("file_format", bad).unwrap_err().code(),
+            DbErr::InvalidInput,
+            "{bad}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_text("file_format", "1").unwrap();
+    let e = Engine::startup(c.clone(), None).await.unwrap();
+    assert_eq!(
+        e.cfg_get("file_format").unwrap(),
+        CfgValue::Text("Barracuda".into())
+    );
+    let srv = e.srv().unwrap().clone();
+    assert_eq!(
+        srv.vars.file_format.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    e.cfg_set("file_format", CfgValue::Text("antelope".into())).unwrap();
+    assert_eq!(
+        srv.vars.file_format.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = Engine::startup(c, Some("0")).await.unwrap();
+    assert_eq!(
+        e.cfg_get("file_format").unwrap(),
+        CfgValue::Text("Antelope".into())
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `trx_sys_file_format_max_check`: a system tablespace stamped with a
+/// format newer than Barracuda is refused (`DB_ERROR`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_file_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    {
+        let srv = e.srv().unwrap().clone();
+        let mut m = srv.io.mtr().await.unwrap();
+        crate::trx::trx0sys::trx_sys_file_format_max_write(&mut m, 2)
+            .await
+            .unwrap();
+        m.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let r = Engine::startup(config_in(dir.path()), Some("Barracuda")).await;
+    assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+}

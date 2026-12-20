@@ -448,10 +448,15 @@ impl Engine {
                 format!("unknown file format {f:?}"),
             ));
         }
-        let format = match file_format {
-            Some(f) => file_format_id(f).expect("checked"),
-            None => 0,
-        };
+        // `ib_startup`: a given format becomes `srv_file_format` (and so
+        // the value of `file_format`); without one, the configured
+        // `file_format` stays.
+        let mut config = config;
+        if let Some(f) = file_format {
+            config.set_text("file_format", f)?;
+        }
+        let format = file_format_id(&text(&config, "file_format")?)
+            .expect("checked when set");
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;
@@ -459,7 +464,6 @@ impl Engine {
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")
         })?;
-        let mut config = config;
         config.mark_started();
         Ok(Engine {
             inner: Arc::new(EngineInner {
@@ -528,6 +532,11 @@ impl Engine {
                 "file_per_table" => v
                     .file_per_table
                     .store(boolean(&c, "file_per_table")?, Ordering::Relaxed),
+                "file_format" => v.file_format.store(
+                    file_format_id(&text(&c, "file_format")?).expect("checked")
+                        as u32,
+                    Ordering::Relaxed,
+                ),
                 "rollback_on_timeout" => v.rollback_on_timeout.store(
                     boolean(&c, "rollback_on_timeout")?,
                     Ordering::Relaxed,
