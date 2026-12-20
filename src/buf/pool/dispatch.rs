@@ -120,6 +120,25 @@ impl BufPool {
         }
     }
 
+    /// `lru_old_blocks_pct` on a running pool (`buf_LRU_old_ratio_update`
+    /// with adjust); returns the percentage the clamped ratio stands for,
+    /// which `ib_cfg_get` then reports.
+    pub fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
+        match self {
+            BufPool::Hash(p) => p.set_lru_old_blocks_pct(old_pct),
+            BufPool::Vm(p) => p.set_lru_old_blocks_pct(old_pct),
+        }
+    }
+
+    /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`) on a running
+    /// pool.
+    pub fn set_lru_block_access_recency(&self, ms: u32) {
+        match self {
+            BufPool::Hash(p) => p.set_lru_block_access_recency(ms),
+            BufPool::Vm(p) => p.set_lru_block_access_recency(ms),
+        }
+    }
+
     /// The data files the pool reads and writes.
     pub fn fil(&self) -> &std::sync::Arc<crate::fil::fil0fil::Fil> {
         match self {

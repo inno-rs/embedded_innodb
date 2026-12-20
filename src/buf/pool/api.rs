@@ -1,7 +1,11 @@
 //! The `BufferPool` interface (design 2.1, 2.2): modes, the trait,
 //! configuration and statistics shared by every implementation.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use super::{
     guard::{PageGuard, PageWriteGuard},
@@ -108,6 +112,47 @@ pub struct BufPoolStats {
     pub dblwr_writes: u64,
     /// Read errors (I/O or checksum).
     pub read_errors: u64,
+    /// Old pages made young on an access (`n_pages_made_young`).
+    pub pages_made_young: u64,
+    /// Accesses to old pages that left them old because of
+    /// `lru_block_access_recency` (`n_pages_not_made_young`).
+    pub pages_not_made_young: u64,
+}
+
+/// Pool settings that may change while it runs (`ib_cfg_set` after
+/// startup), read with relaxed loads.
+#[derive(Debug)]
+pub struct PoolTuning {
+    /// `buf_LRU_old_ratio`, in 1/1024 (`lru_old_blocks_pct`).
+    pub(crate) lru_old_ratio: AtomicUsize,
+    /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`).
+    pub(crate) lru_old_threshold_ms: AtomicU32,
+}
+
+impl Default for PoolTuning {
+    fn default() -> Self {
+        Self {
+            lru_old_ratio: AtomicUsize::new(
+                super::lru::old_ratio_for_pct(
+                    super::lru::DEFAULT_OLD_BLOCKS_PCT,
+                )
+                .0,
+            ),
+            lru_old_threshold_ms: AtomicU32::new(0),
+        }
+    }
+}
+
+impl PoolTuning {
+    /// `buf_LRU_old_ratio`.
+    pub fn lru_old_ratio(&self) -> usize {
+        self.lru_old_ratio.load(Ordering::Relaxed)
+    }
+
+    /// `buf_LRU_old_threshold_ms`.
+    pub fn lru_old_threshold_ms(&self) -> u32 {
+        self.lru_old_threshold_ms.load(Ordering::Relaxed)
+    }
 }
 
 /// Which pool implementation `BufPool::new` builds (`buf_pool_impl`).
@@ -155,6 +200,13 @@ pub struct BufPoolConfig {
     /// The flusher writes from the flush list while dirty pages exceed
     /// this percentage of the pool (`max_dirty_pages_pct`).
     pub max_dirty_pct: usize,
+    /// `lru_old_blocks_pct`: the share of the LRU list kept for pages
+    /// read from disk and not accessed since (5..=95, default 37).
+    pub lru_old_blocks_pct: usize,
+    /// `lru_block_access_recency` in milliseconds: an old page is made
+    /// young only when accessed this long after its first access (0: by
+    /// the freed-page clock rule).
+    pub lru_old_threshold_ms: u32,
     /// Implementation chosen by `BufPool::new`.
     pub pool_impl: PoolImpl,
     /// `VmPool` settings.
@@ -180,6 +232,8 @@ impl BufPoolConfig {
             free_low_watermark: (n_frames / 100).max(2).min(n_frames / 4),
             flush_interval: Duration::from_secs(1),
             max_dirty_pct: 90,
+            lru_old_blocks_pct: super::lru::DEFAULT_OLD_BLOCKS_PCT,
+            lru_old_threshold_ms: 0,
             pool_impl: PoolImpl::Auto,
             vm: VmConfig::default(),
         }

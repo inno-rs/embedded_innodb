@@ -234,6 +234,11 @@ pub(crate) fn initial_page(n: u32) -> Box<[u8; UNIV_PAGE_SIZE]> {
 
 impl Env {
     pub(crate) fn new() -> Self {
+        Self::with_pages(SPACE_PAGES)
+    }
+
+    /// An environment whose data space has `space_pages` pages.
+    pub(crate) fn with_pages(space_pages: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let io = Arc::new(FaultyBackend::default());
         let fil = Arc::new(Fil::with_backend(
@@ -254,7 +259,7 @@ impl Env {
         let f =
             OsFile::create(data.to_str().unwrap(), CreateMode::OsFileCreate)
                 .unwrap();
-        for n in 0..SPACE_PAGES {
+        for n in 0..space_pages {
             f.write_all_at(
                 initial_page(n).as_slice(),
                 u64::from(n) * UNIV_PAGE_SIZE as u64,
@@ -264,7 +269,7 @@ impl Env {
         assert!(fil.space_create("t1", SPACE, 0, FilType::FilTablespace));
         assert!(fil.node_create(
             data.to_str().unwrap(),
-            SPACE_PAGES as usize,
+            space_pages as usize,
             SPACE,
             false
         ));
@@ -1082,6 +1087,37 @@ pub(crate) async fn background_flusher_keeps_free_frames<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`): pages of a
+/// scan, read once, stay old and are evicted before a working set that
+/// keeps being used.
+pub(crate) async fn lru_scan_keeps_the_working_set<F: PoolFactory>() {
+    // (The heap-mock VM pool reserves 64 MiB of address space.)
+    let env = Env::with_pages(1000);
+    let c = BufPoolConfig { lru_old_threshold_ms: 60_000, ..cfg(520) };
+    let p = F::make(&env, c, env.deps());
+    let ws = 0..100u32;
+    for _ in 0..3 {
+        for n in ws.clone() {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+    }
+    // Fill the pool, then scan; the working set is used along the way.
+    for (i, n) in (100..1000u32).enumerate() {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        if i % 100 == 99 {
+            for w in ws.clone() {
+                drop(get(&p, w, LatchMode::Shared).await.unwrap());
+            }
+        }
+    }
+    let kept = ws.clone().filter(|&n| p.peek(pid(n))).count();
+    assert!(kept >= 95, "only {kept} of 100 working-set pages kept");
+    let st = p.stats();
+    assert!(st.pages_evicted >= 300, "{st:?}");
+    assert!(st.pages_not_made_young > 0, "{st:?}");
+    F::quiescent(&p).await;
+}
+
 /// Instantiate the suite for a factory.
 #[macro_export]
 macro_rules! conformance_suite {
@@ -1108,6 +1144,7 @@ macro_rules! conformance_suite {
             cancelled_miss_completes_in_background,
             prefetch_reads_in_background,
             background_flusher_keeps_free_frames,
+            lru_scan_keeps_the_working_set,
         );
     };
     (@t $factory:ty; $($name:ident),* $(,)?) => {
