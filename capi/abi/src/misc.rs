@@ -164,7 +164,8 @@ pub unsafe extern "C" fn ib_database_drop(dbname: *const c_char) -> ib_err_t {
     })
 }
 
-/// `ib_table_truncate`: `*table_id` is the new id (0 on failure).
+/// `ib_table_truncate`: `*table_id` is the new id, 0 if the truncation
+/// fails, and as in 1.0.6 left unchanged if there is no such table.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_table_truncate(
     table_name: *const c_char,
@@ -175,8 +176,14 @@ pub unsafe extern "C" fn ib_table_truncate(
         let name = unsafe { cstr(table_name, "table_name") }?;
         // SAFETY: out-pointer argument.
         let table_id = unsafe { out(table_id, "table_id") }?;
-        *table_id = 0;
-        *table_id = block_on(engine().table_truncate(name))??.0;
+        match block_on(engine().table_truncate(name))? {
+            Ok(id) => *table_id = id.0,
+            Err(e) if e.code() == DbErr::TableNotFound => return Err(e),
+            Err(e) => {
+                *table_id = 0;
+                return Err(e);
+            }
+        }
         Ok(())
     })
 }
@@ -192,6 +199,8 @@ pub unsafe extern "C" fn ib_table_get_id(
         let name = unsafe { cstr(table_name, "table_name") }?;
         // SAFETY: out-pointer argument.
         let table_id = unsafe { out(table_id, "table_id") }?;
+        // 1.0.6 zeroes the id first.
+        *table_id = 0;
         let TableId(id) = block_on(engine().table_get_id(name))??;
         *table_id = id;
         Ok(())
@@ -212,6 +221,8 @@ pub unsafe extern "C" fn ib_index_get_id(
         let index = unsafe { cstr(index_name, "index_name") }?;
         // SAFETY: out-pointer argument.
         let index_id = unsafe { out(index_id, "index_id") }?;
+        // 1.0.6 zeroes the id first.
+        *index_id = 0;
         let IndexId(id) = block_on(engine().index_get_id(table, index))??;
         *index_id = id;
         Ok(())

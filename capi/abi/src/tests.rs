@@ -346,9 +346,11 @@ fn config_lifecycle() {
         assert_eq!(ib_database_create(c"a/b".as_ptr()), IB_FALSE);
         assert_eq!(ib_database_drop(c"".as_ptr()), code(DbErr::InvalidInput));
         let mut id: ib_id_t = 9;
+        // 1.0.6 does not check the name (a name without '/' is simply
+        // not found); without a started engine the call is unsupported.
         assert_eq!(
             ib_table_truncate(c"x".as_ptr(), &mut id),
-            code(DbErr::DataMismatch)
+            code(DbErr::Unsupported)
         );
         assert_eq!(id, 0);
         assert_eq!(

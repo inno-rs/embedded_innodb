@@ -127,7 +127,7 @@ async fn seek_pk(
     for (i, v) in pk.iter().enumerate() {
         set(&mut key, i, &schema.columns()[cols[i]], v)?;
     }
-    match cur.moveto(&key, Mode::Ge).await {
+    match cur.moveto(&key, Mode::Ge).await.into_result() {
         Ok(0) => Ok(()),
         Ok(_) => Err(DbErr::RecordNotFound),
         Err(e) if not_found(&e) => Err(DbErr::RecordNotFound),
@@ -169,7 +169,7 @@ async fn read_rows(
             for (i, v) in key.iter().enumerate() {
                 set(&mut k, i, &schema.columns()[cols[i]], v)?;
             }
-            c.moveto(&k, *m).await.map(|_| ())
+            c.moveto(&k, *m).await.status
         }
     };
     match positioned {

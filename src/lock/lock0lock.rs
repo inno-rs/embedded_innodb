@@ -522,7 +522,7 @@ impl LockState {
         trx_id: TrxId,
     ) -> Option<LockId> {
         let mode = LockMode::from_type_mode(precise_mode);
-        debug_assert!(mode == LockMode::S || mode == LockMode::X);
+        debug_assert!(mode.is_rec_mode());
         debug_assert!(precise_mode & LOCK_INSERT_INTENTION == 0);
         let supremum = heap_no == PAGE_HEAP_NO_SUPREMUM;
 
@@ -674,7 +674,7 @@ impl LockState {
         trx_id: TrxId,
     ) -> LockId {
         let mode = LockMode::from_type_mode(type_mode);
-        assert!(mode == LockMode::S || mode == LockMode::X);
+        assert!(mode.is_rec_mode());
 
         if type_mode & (LOCK_WAIT | LOCK_GAP) == 0 {
             let other =
@@ -799,8 +799,7 @@ impl LockState {
         index: LockIndex,
         trx_id: TrxId,
     ) -> Result<Req, DbErr> {
-        let m = LockMode::from_type_mode(mode);
-        debug_assert!(m == LockMode::S || m == LockMode::X);
+        debug_assert!(LockMode::from_type_mode(mode).is_rec_mode());
         debug_assert!(matches!(
             mode & !LOCK_MODE_MASK,
             0 | LOCK_GAP | LOCK_REC_NOT_GAP
@@ -1236,7 +1235,6 @@ impl LockState {
         table_id: u64,
         mode: LockMode,
     ) -> Result<Req, DbErr> {
-        debug_assert!(mode != LockMode::None);
         if self.table_has(trx_id, table_id, mode) {
             return Ok(Req::Granted);
         }
@@ -2259,7 +2257,10 @@ impl LockSys {
         if flags & BTR_NO_LOCKING_FLAG != 0 {
             return Ok(LockStatus::Granted);
         }
-        debug_assert!(mode == LockMode::S || mode == LockMode::X);
+        // Usually S or X; `ib_cursor_set_lock_mode` lets a client select
+        // with IS or IX record locks too (1.0.6 checks this with a
+        // debug-only assertion), which the lock module then handles as
+        // any other mode.
         debug_assert!(matches!(gap_mode, 0 | LOCK_GAP | LOCK_REC_NOT_GAP));
         let mut st = self.shared.state.lock();
         let trx_id = st.ensure_trx(trx);

@@ -236,8 +236,10 @@ pub unsafe extern "C" fn ib_cursor_moveto(
         let mode: SrchMode = c_enum(ib_srch_mode)?;
         // SAFETY: out-pointer argument.
         let result = unsafe { out(result, "result") }?;
-        *result = block_on(c.moveto(&t.tpl, mode))??;
-        Ok(())
+        let o = block_on(c.moveto(&t.tpl, mode))?;
+        // 1.0.6 writes `*result` whatever the outcome.
+        *result = o.result;
+        o.status
     })
 }
 

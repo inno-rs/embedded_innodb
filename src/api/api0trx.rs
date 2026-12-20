@@ -18,7 +18,7 @@ use super::{
         pack_index_id, table_format, table_proto,
     },
     api0eng::EngineInner,
-    api0sch::table_name_check,
+    api0sch::normalize_table_name,
 };
 use crate::{
     dict::{dict0dict::DictLatch, dict0mem::DictTable},
@@ -432,15 +432,29 @@ impl Trx {
 
     /// `ib_table_create`: needs the exclusive schema latch
     /// (`DB_SCHEMA_NOT_LOCKED`). If the table exists, 1.0.6 returns
-    /// `DB_TABLE_IS_BEING_USED` with the table's id; the Rust API reports
-    /// that as `Err(DB_TABLE_IS_BEING_USED)` and the id is obtained with
-    /// [`super::Engine::table_get_id`]. `DB_SCHEMA_ERROR` for a schema
-    /// without columns, with an index without columns or with two
+    /// `DB_TABLE_IS_BEING_USED` with the table's id; here that is
+    /// `Err(DB_TABLE_IS_BEING_USED)`, and [`Self::table_create_or_get`]
+    /// gives the existing table's id instead. `DB_SCHEMA_ERROR` for a
+    /// schema without columns, with an index without columns or with two
     /// clustered indexes.
     pub async fn table_create(&self, schema: &TableSchema) -> Result<TableId> {
+        match self.table_create_or_get(schema).await? {
+            (id, true) => Ok(id),
+            (_, false) => Err(Error::new(DbErr::TableIsBeingUsed)),
+        }
+    }
+
+    /// [`Self::table_create`], except that an existing table is not an
+    /// error: `(id, true)` for a table created, `(id, false)` with the id
+    /// of the table of that name that already exists (what 1.0.6's
+    /// `ib_table_create` writes to `*id` with `DB_TABLE_IS_BEING_USED`).
+    pub async fn table_create_or_get(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<(TableId, bool)> {
         self.require_exclusive()?;
-        if self.lookup(schema.name()).await?.is_some() {
-            return Err(Error::new(DbErr::TableIsBeingUsed));
+        if let Some(t) = self.lookup(schema.name()).await? {
+            return Ok((TableId(t.id), false));
         }
         if schema.columns().is_empty()
             || schema.indexes().iter().any(|i| i.columns().is_empty())
@@ -462,18 +476,20 @@ impl Trx {
         if let Some(t) = srv.dict.table_get_on_id_in_cache(table) {
             srv.file_format_max_upgrade(t.format()).await?;
         }
-        Ok(TableId(table))
+        Ok((TableId(table), true))
     }
 
     /// `ib_table_rename`: takes the exclusive schema latch if it is not
-    /// held (and keeps it, as 1.0.6 does).
+    /// held (and keeps it, as 1.0.6 does). Both names are normalized
+    /// ([`normalize_table_name`]) and, as in 1.0.6, not otherwise
+    /// checked.
     pub async fn table_rename(
         &self,
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        table_name_check(old_name)?;
-        table_name_check(new_name)?;
+        let old_name = &*normalize_table_name(old_name);
+        let new_name = &*normalize_table_name(new_name);
         if !self.schema_lock_is_exclusive() {
             self.schema_lock_exclusive().await?;
         }
@@ -498,9 +514,11 @@ impl Trx {
     }
 
     /// `ib_table_drop`: needs the exclusive schema latch.
-    /// `DB_TABLE_NOT_FOUND` if the table does not exist.
+    /// `DB_TABLE_NOT_FOUND` if the table does not exist. The name is
+    /// normalized ([`normalize_table_name`]).
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         self.require_exclusive()?;
+        let name = &*normalize_table_name(name);
         let (srv, t) = self.ddl_ctx().await?;
         let table = self.lookup(name).await?;
         let id = table.as_ref().map(|t| t.id);
@@ -528,7 +546,8 @@ impl Trx {
     /// `ib_index_schema_create`: a standalone index definition on an
     /// existing table, for [`Self::index_create`]. Errors:
     /// `DB_SCHEMA_NOT_LOCKED`, `DB_INVALID_INPUT` (`GEN_CLUST_INDEX`),
-    /// `DB_TABLE_NOT_FOUND`, `DB_DUPLICATE_KEY` (index name exists).
+    /// `DB_TABLE_NOT_FOUND`, `DB_DUPLICATE_KEY` (index name exists). The
+    /// table name is normalized ([`normalize_table_name`]).
     pub async fn index_schema_create(
         &self,
         name: &str,
@@ -536,6 +555,7 @@ impl Trx {
     ) -> Result<IndexSchema> {
         self.require_exclusive()?;
         IndexSchema::new(name, table_name)?;
+        let table_name = &*normalize_table_name(table_name);
         let Some(table) = self.lookup(table_name).await? else {
             return Err(Error::new(DbErr::TableNotFound));
         };
@@ -581,17 +601,33 @@ impl Trx {
         let index = r.map_err(ddl_err)?;
         let rt =
             srv.refresh_row_table(table.id).ok_or(DbErr::TableNotFound)?;
-        if let Err(e) = build_index(&srv, &t, &rt, index.id).await {
-            // row_merge_drop_indexes
-            let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-            let ops = SrvDdl::new(&srv, &t).await?;
-            let _ = ops
-                .ddl()
-                .drop_index(&latch, &ops.dtrx, table.id, index.id)
-                .await;
-            self.restore_latch(latch);
-            srv.refresh_row_table(table.id);
-            return Err(e);
+        match build_index(&srv, &t, &rt, index.id).await {
+            Ok(()) => {}
+            // 1.0.6 (`ib_create_secondary_index`) overwrites the build
+            // error with the result of re-taking the schema latch and
+            // keeps the index. A unique index over duplicate rows thus
+            // "succeeds"; its tree stays empty (the duplicates are found
+            // while sorting, before any insert) and only rows inserted
+            // later go into it. Done the same way for compatibility.
+            Err(e) if e.code() == DbErr::DuplicateKey => {
+                tracing::warn!(
+                    "ib_index_create: unique index {} over duplicate rows \
+                     is left empty, as 1.0.6 does",
+                    schema.name()
+                );
+            }
+            Err(e) => {
+                // row_merge_drop_indexes
+                let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
+                let ops = SrvDdl::new(&srv, &t).await?;
+                let _ = ops
+                    .ddl()
+                    .drop_index(&latch, &ops.dtrx, table.id, index.id)
+                    .await;
+                self.restore_latch(latch);
+                srv.refresh_row_table(table.id);
+                return Err(e);
+            }
         }
         Ok(IndexId(pack_index_id(table.id, index.id)?))
     }
@@ -618,14 +654,16 @@ impl Trx {
     }
 
     /// `ib_table_schema_visit`: needs the exclusive schema latch. A
-    /// `Break` from the visitor ends the walk with `DB_ERROR`.
+    /// `Break` from the visitor ends the walk with `DB_ERROR`. The name
+    /// is normalized ([`normalize_table_name`]).
     pub async fn table_schema_visit(
         &self,
         name: &str,
         visitor: &mut dyn SchemaVisitor,
     ) -> Result<()> {
         self.require_exclusive()?;
-        let Some(table) = self.lookup(name).await? else {
+        let Some(table) = self.lookup(&normalize_table_name(name)).await?
+        else {
             return Err(Error::new(DbErr::TableNotFound));
         };
         match visit(&table, visitor) {
