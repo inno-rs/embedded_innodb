@@ -15,7 +15,7 @@ use crate::{
         DATA_FLOAT, DATA_INT, DATA_NOT_NULL, DATA_SYS, DATA_SYS_CHILD, DType,
     },
     innodb::innodb0types::{PageId, PageNo, SpaceId},
-    rem::rem0cmp::{ClientCmp, default_client_cmp},
+    rem::rem0cmp::{ClientCmp, client_cmp},
 };
 
 /// `REC_MAX_N_FIELDS`.
@@ -217,7 +217,7 @@ impl IndexDef {
             n_uniq,
             fields,
             n_nullable,
-            cmp: default_client_cmp,
+            cmp: client_cmp,
             format_zip: false,
         }
     }
