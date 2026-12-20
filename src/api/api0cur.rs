@@ -849,17 +849,9 @@ async fn read_tuple(
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         let Some(l) = self.live.take() else { return };
+        // A table dropped while open is dropped by the engine's
+        // background task within a second (`srv_master_thread`), as in
+        // 1.0.6.
         l.rt.dict.shared.dec_handles();
-        let Ok(srv) = self.engine.srv().cloned() else { return };
-        if l.rt.dict.shared.n_handles_opened() == 0
-            && !srv.dict.background_drop_list().is_empty()
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            h.spawn(async move {
-                if let Err(e) = srv.drop_tables_in_background().await {
-                    tracing::warn!("background drop: {e:?}");
-                }
-            });
-        }
     }
 }
