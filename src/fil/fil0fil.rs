@@ -1059,8 +1059,12 @@ impl Fil {
                     return None;
                 }
             };
-        let page = file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await;
         let bytes = file.size().await.unwrap_or(0);
+        // Page 0 of a compressed space is only zip_size bytes, and a new
+        // 1K or 2K compressed space (4 pages) is smaller than
+        // UNIV_PAGE_SIZE: the header fields are in its first bytes.
+        let len = (bytes as usize).min(UNIV_PAGE_SIZE);
+        let page = file.read_exact_at(vec![0u8; len], 0).await;
         drop(file);
         let page = match page {
             Ok(p) => p,

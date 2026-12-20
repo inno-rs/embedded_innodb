@@ -597,12 +597,12 @@ impl Trx {
             inner.last_sql_stat_start = TrxSavept::default();
             sys.state().trx_list.remove(&id);
         }
-        // ref: trx_commit_off_kernel: with flush_log_at_trx_commit = 1 the
-        // log is written and flushed up to the commit record before the
-        // commit returns; as in 1.0.6 this happens after the locks are
-        // released.
+        // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
+        // (0: nothing, the master task writes and flushes once a second;
+        // 1: written and flushed up to the commit record; 2: only
+        // written); as in 1.0.6 this happens after the locks are released.
         if wrote {
-            sys.io().flush_log().await?;
+            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
         }
         Ok(())
     }
@@ -652,6 +652,9 @@ impl Trx {
             .await;
             m.commit().await?;
             r?;
+            // ref: trx_prepare_off_kernel: the prepare is made durable as
+            // srv_flush_log_at_trx_commit says, as a commit.
+            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
         }
         self.inner.lock().state = TrxState::Prepared;
         if let Some(e) = sys.state().trx_list.get_mut(&self.id()) {
