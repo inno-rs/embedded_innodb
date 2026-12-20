@@ -65,7 +65,11 @@ use crate::{
         dict0err::DictErr,
     },
     fil::{fil0fil::Fil, fil0types::FilType},
-    fsp::{fsp0io::SysAutoExtend, fsp0sys::create_system_tablespace},
+    fsp::{
+        fsp0io::SysAutoExtend,
+        fsp0sys::create_system_tablespace,
+        fsp0types::{fsp_flags_get_zip_size, fsp_page_size},
+    },
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, Lsn, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
@@ -99,6 +103,10 @@ use crate::{
 const FIL_PAGE_FILE_FLUSH_LSN: usize = 26;
 /// `FSP_HEADER_OFFSET + FSP_SPACE_ID`.
 const FSP_SPACE_ID_OFFSET: usize = 38;
+/// `PAGE_ZIP_MIN_SIZE`: the smallest page of a tablespace.
+const PAGE_ZIP_MIN_SIZE: usize = 1024;
+/// `FSP_HEADER_OFFSET + FSP_SPACE_FLAGS`.
+const FSP_SPACE_FLAGS_OFFSET: usize = 38 + 16;
 /// The trx sys header page.
 const TRX_SYS_PAGE_NO: u32 = 5;
 /// Pages of the two doublewrite blocks of a new database.
@@ -466,7 +474,7 @@ async fn open_or_create_data_files(
 async fn find_single_table_spaces(
     backend: &dyn IoBackend,
     data_dir: &std::path::Path,
-) -> Vec<(PathBuf, SpaceId, usize)> {
+) -> Vec<(PathBuf, SpaceId, u32, usize)> {
     let mut paths = Vec::new();
     let Ok(dbs) = std::fs::read_dir(data_dir) else { return Vec::new() };
     for db in dbs.flatten() {
@@ -489,7 +497,12 @@ async fn find_single_table_spaces(
         else {
             continue;
         };
-        let Ok(page) = file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await
+        // The space id and flags are in the first bytes of page 0, which
+        // is only zip_size bytes in a compressed space (a new 1K or 2K one
+        // is smaller than UNIV_PAGE_SIZE).
+        let bytes = std::fs::metadata(&p).map_or(0, |m| m.len());
+        let Ok(page) =
+            file.read_exact_at(vec![0u8; PAGE_ZIP_MIN_SIZE], 0).await
         else {
             warn!("{} is too small to be a tablespace; ignored", p.display());
             continue;
@@ -499,10 +512,15 @@ async fn find_single_table_spaces(
             warn!("{} has an invalid space id {space}; ignored", p.display());
             continue;
         }
-        let pages = std::fs::metadata(&p)
-            .map_or(0, |m| m.len() / UNIV_PAGE_SIZE as u64)
-            as usize;
-        out.push((p, space, pages));
+        let flags = mach_read_from_4(&page[FSP_SPACE_FLAGS_OFFSET..]);
+        let Ok(zip_size) = fsp_flags_get_zip_size(flags) else {
+            warn!("{} has invalid flags {flags:#x}; ignored", p.display());
+            continue;
+        };
+        // fil_node_open_file: the size of a compressed space is counted
+        // in compressed pages.
+        let pages = (bytes / fsp_page_size(zip_size) as u64) as usize;
+        out.push((p, space, flags, pages));
     }
     out
 }
@@ -606,7 +624,7 @@ impl Srv {
             sys_size += size;
         }
         let mut ibd_spaces = Vec::new();
-        for (path, space, pages) in
+        for (path, space, flags, pages) in
             find_single_table_spaces(&*backend, &data_dir).await
         {
             let p = path.display().to_string();
@@ -617,8 +635,12 @@ impl Srv {
                 continue;
             }
             fil.set_max_space_id_if_bigger(space);
-            if fil.space_create(&p, space, 0, FilType::FilTablespace)
-                && fil.node_create(&p, pages, space, false)
+            if fil.space_create(
+                &p,
+                space,
+                flags as usize,
+                FilType::FilTablespace,
+            ) && fil.node_create(&p, pages, space, false)
             {
                 ibd_spaces.push((space, pages));
             }

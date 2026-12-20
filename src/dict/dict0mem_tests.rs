@@ -284,6 +284,42 @@ mod tests {
         sys.index_add_to_cache(30, p, 3, false).unwrap();
     }
 
+    /// On a compressed page smaller than `UNIV_PAGE_SIZE` the limits come
+    /// from `page_zip_empty_size` (node pointers: half of it).
+    #[test]
+    fn too_big_for_tree_compressed() {
+        use crate::dict::dict0mem::{
+            DICT_TF_FORMAT_SHIFT, DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_SHIFT,
+        };
+        let check = |ssize: u32, len: u32| {
+            let flags = DICT_TF_COMPACT
+                | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT)
+                | (ssize << DICT_TF_ZSSIZE_SHIFT);
+            let sys = DictSys::new();
+            let mut t = DictTable::new("db/z", 5, 1, flags);
+            t.id = 31;
+            t.add_col("a", DATA_CHAR as u32, NN, len);
+            sys.table_add_to_cache(t).unwrap();
+            let mut p = DictIndex::new_proto(
+                "db/z",
+                "PK",
+                0,
+                DICT_CLUSTERED | DICT_UNIQUE,
+                1,
+            );
+            p.add_field("a", 0);
+            sys.index_add_to_cache(31, p, 3, true).map(|_| ())
+        };
+        // 1 KiB: a 500-byte key does not fit twice in a node pointer
+        // page; 100 bytes do.
+        assert_eq!(check(1, 500).unwrap_err(), DictErr::TooBigRecord);
+        check(1, 100).unwrap();
+        // 2 KiB and 16 KiB (the uncompressed limits) take it.
+        check(2, 500).unwrap();
+        check(5, 4000).unwrap();
+        assert_eq!(check(5, 8200).unwrap_err(), DictErr::TooBigRecord);
+    }
+
     #[test]
     fn cache_duplicates_rejected() {
         let sys = DictSys::new();

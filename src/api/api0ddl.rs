@@ -15,7 +15,8 @@ use crate::{
         dict0dict::DictLatch,
         dict0mem::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
-            DICT_TF_FORMAT_ZIP, DICT_UNIQUE, DictIndex, DictTable,
+            DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
+            DICT_UNIQUE, DictIndex, DictTable,
         },
     },
     srv::Srv,
@@ -91,10 +92,20 @@ async fn load(
 
 /// `ib_table_def_get_flags`.
 pub(crate) fn table_flags(schema: &TableSchema) -> u32 {
+    let dynamic =
+        DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
     match schema.format() {
         TblFmt::Redundant => 0,
         TblFmt::Compact => DICT_TF_COMPACT,
-        _ => DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT),
+        TblFmt::Dynamic => dynamic,
+        TblFmt::Compressed => {
+            // zip ssize: 1 for 1 KiB .. DICT_TF_ZSSIZE_MAX for 16 KiB.
+            let kib = schema.page_size();
+            debug_assert!(kib.is_power_of_two() && kib <= 16, "{kib} KiB");
+            let ssize = kib.trailing_zeros() + 1;
+            debug_assert!(ssize <= DICT_TF_ZSSIZE_MAX);
+            dynamic | (ssize << DICT_TF_ZSSIZE_SHIFT)
+        }
     }
 }
 
@@ -141,9 +152,14 @@ pub(crate) fn col_attr(prtype: u32) -> ColAttr {
     ColAttr::from_bits(a)
 }
 
-/// `ib_table_get_format`.
+/// `ib_table_get_format`: the format of `t` and, for a compressed table,
+/// its page size in **bytes** (`(PAGE_ZIP_MIN_SIZE >> 1) << ssize`), as
+/// 1.0.6 reports it to `ib_table_schema_visit` (while
+/// `ib_table_schema_create` takes KiB).
 pub(crate) fn table_format(t: &DictTable) -> (TblFmt, u32) {
-    if !t.is_comp() {
+    if t.zip_size() != 0 {
+        (TblFmt::Compressed, t.zip_size() as u32)
+    } else if !t.is_comp() {
         (TblFmt::Redundant, 0)
     } else if t.format() >= DICT_TF_FORMAT_ZIP {
         (TblFmt::Dynamic, 0)
