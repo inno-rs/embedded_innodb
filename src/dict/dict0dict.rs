@@ -336,6 +336,23 @@ impl DictSys {
         })
     }
 
+    /// Sets `trx_id` of a cached index (the transaction that created it,
+    /// `row_merge_create_index`).
+    pub fn index_set_trx_id(
+        &self,
+        table_id: u64,
+        index_id: u64,
+        trx_id: u64,
+    ) -> DictResult<()> {
+        self.update_table(table_id, |t| {
+            if t.set_index_trx_id(index_id, trx_id) {
+                Ok(())
+            } else {
+                Err(DictErr::Error)
+            }
+        })
+    }
+
     /// Sets the root page number of a cached index (`index->page`).
     pub fn index_set_page(
         &self,

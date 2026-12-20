@@ -1349,3 +1349,76 @@ async fn cfg_variables_reach_the_engine() {
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
 }
+
+/// `row_merge_is_index_usable`: an index created after a transaction's
+/// read view was opened cannot serve that transaction's reads
+/// (`DB_MISSING_HISTORY`, as 1.0.6 `row_search_for_client`); a
+/// transaction with a newer view, or none yet, can use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_created_after_read_view_is_missing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    {
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in 0..5u32 {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.write_u32(1, 10 - i).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+    }
+    trx.commit().await.unwrap();
+
+    // A's read view predates the index.
+    let a = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let ca = e.open_table("db/t", Some(&a)).await.unwrap();
+    let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    ddl.schema_lock_exclusive().await.unwrap();
+    let mut idx = ddl.index_schema_create("by_b", "db/t").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    ddl.index_create(&idx).await.unwrap();
+    ddl.commit().await.unwrap();
+
+    let ca2 = e.open_table("db/t", Some(&a)).await.unwrap();
+    let mut ia = ca2.open_index_using_name("by_b").await.unwrap();
+    assert_eq!(ia.first().await.unwrap_err().code(), DbErr::MissingHistory);
+    // The clustered index is still usable.
+    let mut ca = ca;
+    ca.first().await.unwrap();
+    drop((ia, ca, ca2));
+    a.commit().await.unwrap();
+
+    // A transaction that starts after the index was created.
+    let b = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let b2 = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    {
+        let c = e.open_table("db/t", Some(&b)).await.unwrap();
+        let mut i = c.open_index_using_name("by_b").await.unwrap();
+        i.first().await.unwrap();
+        // Reset and attached to a new transaction: usable again.
+        i.reset().await.unwrap();
+        i.attach_trx(&b2).unwrap();
+        i.first().await.unwrap();
+    }
+    b2.commit().await.unwrap();
+    b.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
