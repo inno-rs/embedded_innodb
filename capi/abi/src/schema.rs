@@ -5,8 +5,7 @@
 use std::ffi::c_char;
 
 use innodb::api::{
-    ColAttr, ColType, DbErr, Error, IndexId, Result, TableId, TableSchema,
-    TblFmt,
+    ColAttr, ColType, DbErr, Error, IndexId, Result, TableId, TblFmt,
 };
 
 use crate::{
@@ -17,7 +16,9 @@ use crate::{
 };
 
 /// `ib_table_schema_create`. Errors: `DB_DATA_MISMATCH` (bad name),
-/// `DB_UNSUPPORTED` (`IB_TBL_COMPRESSED`).
+/// `DB_UNSUPPORTED` (`IB_TBL_COMPRESSED` with a page size other than
+/// 0/1/2/4/8/16, without `file_per_table` or with an Antelope
+/// `file_format`: `ib_table_schema_check`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_table_schema_create(
     name: *const c_char,
@@ -31,9 +32,9 @@ pub unsafe extern "C" fn ib_table_schema_create(
         // SAFETY: out-pointer argument.
         let out = unsafe { out(ib_tbl_sch, "ib_tbl_sch") }?;
         let fmt: TblFmt = c_enum(ib_tbl_fmt)?;
-        let page_size = u32::try_from(page_size)
-            .map_err(|_| invalid("page_size out of range"))?;
-        let schema = TableSchema::new(name, fmt, page_size)?;
+        // Out of u32 range is an unknown compressed page size, or ignored.
+        let page_size = u32::try_from(page_size).unwrap_or(u32::MAX);
+        let schema = engine().table_schema_create(name, fmt, page_size)?;
         *out = Box::into_raw(Box::new(ib_tbl_sch_struct {
             schema,
             indexes: Vec::new(),

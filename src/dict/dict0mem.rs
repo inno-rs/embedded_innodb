@@ -45,6 +45,7 @@ use crate::{
     dict::dict0err::{DictErr, DictResult},
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
+    page::page0zip::page_zip_empty_size,
 };
 
 // ---------------------------------------------------------------------------
@@ -1131,17 +1132,37 @@ impl DictTable {
         new
     }
 
-    /// `dict_index_too_big_for_tree` for an uncompressed table: whether a
-    /// record of `new_index` might not fit in half a page, or a node
-    /// pointer record in a non-leaf page.
+    /// `dict_index_too_big_for_tree`: whether a record of `new_index`
+    /// might not fit in half a page (on a compressed page smaller than
+    /// `UNIV_PAGE_SIZE`: two records in the modification log of an empty
+    /// page), or a node pointer record in a non-leaf page.
     pub fn index_too_big_for_tree(&self, new_index: &DictIndex) -> bool {
         let comp = self.is_comp();
-        let page_rec_max = page_free_space_of_empty(comp) / 2;
-        let page_ptr_max = page_rec_max;
-        let mut rec_max_size = if comp {
-            REC_N_NEW_EXTRA_BYTES + new_index.n_nullable.div_ceil(8)
+        let zip_size = self.zip_size();
+        let (page_rec_max, page_ptr_max, header) = if zip_size != 0
+            && zip_size < UNIV_PAGE_SIZE
+        {
+            // The size of an empty compressed page minus a byte for
+            // the heap number in the modification log (wraps as the
+            // ulint of 1.0.6 if the page cannot hold anything); node
+            // pointers get half. A record has a 2-byte dense directory
+            // entry but no header.
+            let rec_max = page_zip_empty_size(new_index.n_fields, zip_size)
+                .wrapping_sub(1);
+            (rec_max, rec_max / 2, 2)
         } else {
-            REC_N_OLD_EXTRA_BYTES + 2 * new_index.n_fields
+            let rec_max = page_free_space_of_empty(comp) / 2;
+            let header = if comp {
+                REC_N_NEW_EXTRA_BYTES
+            } else {
+                REC_N_OLD_EXTRA_BYTES
+            };
+            (rec_max, rec_max, header)
+        };
+        let mut rec_max_size = if comp {
+            header + new_index.n_nullable.div_ceil(8)
+        } else {
+            header + 2 * new_index.n_fields
         };
         for i in 0..new_index.n_fields {
             let field = &new_index.fields[i];
