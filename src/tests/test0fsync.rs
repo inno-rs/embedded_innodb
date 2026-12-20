@@ -1,0 +1,157 @@
+//! An I/O backend for tests of `innodb_flush_method`: the default backend,
+//! counting the fsyncs of each file and recording the flags each file was
+//! opened with.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use parking_lot::Mutex;
+
+use crate::os::{
+    os0file::{CreateMode, OpenFlags},
+    os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend},
+};
+
+#[derive(Debug, Default)]
+struct State {
+    fsyncs: HashMap<PathBuf, usize>,
+    flags: HashMap<PathBuf, OpenFlags>,
+}
+
+/// The counting backend. Clones share the counts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FsyncCounter(Arc<Mutex<State>>);
+
+impl FsyncCounter {
+    /// The backend as an [`IoBackend`].
+    pub(crate) fn backend(&self) -> Arc<dyn IoBackend> {
+        Arc::new(self.clone())
+    }
+
+    /// fsyncs so far of the files whose name satisfies `f`.
+    pub(crate) fn fsyncs(&self, f: impl Fn(&str) -> bool) -> usize {
+        let st = self.0.lock();
+        st.fsyncs
+            .iter()
+            .filter(|(p, _)| {
+                f(p.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+            })
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// fsyncs so far of the redo log files.
+    pub(crate) fn log_fsyncs(&self) -> usize {
+        self.fsyncs(|n| n.starts_with("ib_logfile"))
+    }
+
+    /// fsyncs so far of the data files (system tablespace and `.ibd`).
+    pub(crate) fn data_fsyncs(&self) -> usize {
+        self.fsyncs(|n| !n.starts_with("ib_logfile"))
+    }
+
+    /// The flags the file named `name` was last opened with.
+    pub(crate) fn flags(&self, name: &str) -> Option<OpenFlags> {
+        let st = self.0.lock();
+        st.flags
+            .iter()
+            .find(|(p, _)| p.file_name().is_some_and(|n| n == name))
+            .map(|(_, f)| *f)
+    }
+}
+
+#[derive(Debug)]
+struct CountedFile {
+    inner: Arc<dyn IoFile>,
+    st: Arc<Mutex<State>>,
+}
+
+impl IoFile for CountedFile {
+    fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    fn read_exact_at(
+        &self,
+        buf: Vec<u8>,
+        offset: u64,
+    ) -> IoFuture<'static, Vec<u8>> {
+        self.inner.read_exact_at(buf, offset)
+    }
+
+    fn write_all_at(
+        &self,
+        buf: Vec<u8>,
+        offset: u64,
+    ) -> IoFuture<'static, Vec<u8>> {
+        self.inner.write_all_at(buf, offset)
+    }
+
+    unsafe fn read_exact_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        // SAFETY: forwarded; the caller upholds the raw-read contract.
+        unsafe { self.inner.read_exact_at_raw(buf, offset) }
+    }
+
+    unsafe fn write_all_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        // SAFETY: forwarded; the caller upholds the raw-write contract.
+        unsafe { self.inner.write_all_at_raw(buf, offset) }
+    }
+
+    fn size(&self) -> IoFuture<'static, u64> {
+        self.inner.size()
+    }
+
+    fn set_len(&self, size: u64) -> IoFuture<'static, ()> {
+        self.inner.set_len(size)
+    }
+
+    fn fsync(&self) -> IoFuture<'static, ()> {
+        *self
+            .st
+            .lock()
+            .fsyncs
+            .entry(self.inner.path().to_path_buf())
+            .or_default() += 1;
+        self.inner.fsync()
+    }
+}
+
+impl IoBackend for FsyncCounter {
+    fn open(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        self.open_with(path, mode, OpenFlags::default())
+    }
+
+    fn open_with(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+        flags: OpenFlags,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        let st = self.0.clone();
+        Box::pin(async move {
+            let inner =
+                StdIoBackend.open_with(path.clone(), mode, flags).await?;
+            st.lock().flags.insert(path, flags);
+            Ok(Arc::new(CountedFile { inner, st }) as Arc<dyn IoFile>)
+        })
+    }
+
+    fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        StdIoBackend.delete(path)
+    }
+}

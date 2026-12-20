@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     buf::pool::PoolImpl,
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
+    os::os0file::OpenFlags,
 };
 
 /// Pages per MiB.
@@ -89,10 +90,33 @@ impl DataFilePath {
     }
 }
 
-/// `innodb_flush_method`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `innodb_flush_method` (`srv_unix_file_flush_method`).
+///
+/// What each method changes, as in 1.0.6:
+///
+/// * `fsync`: log and data files are written with `write` and synced
+///   with `fsync`.
+/// * `O_DSYNC`: the log files are opened with `O_SYNC` and not fsynced
+///   after a log write or a checkpoint write (`log_group_write_buf`,
+///   `log_io_complete`).
+/// * `O_DIRECT`: the data files bypass the OS cache (`F_NOCACHE` on
+///   macOS; a no-op elsewhere, see
+///   [`OpenFlags::nocache`](crate::os::os0file::OpenFlags::nocache)).
+/// * `littlesync`: in 1.0.6 it only drops the fsync after every page
+///   write that `UNIV_DO_FLUSH` builds add; that fsync is not compiled
+///   into 1.0.6 by default and does not exist here, so it behaves as
+///   `fsync`.
+/// * `nosync`: a commit (`flush_log_at_trx_commit = 1`) writes the log
+///   without syncing it, a checkpoint neither syncs the data files first
+///   (`log_checkpoint`) nor the checkpoint block after. The log is still
+///   synced where 1.0.6 syncs it regardless of the method: the master
+///   thread's once-a-second log flush, the write-ahead flush before a page
+///   write, shutdown; and the buffer pool's doublewrite batches still
+///   sync the data files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlushMethod {
     /// `fsync` (the default).
+    #[default]
     Fsync,
     /// `O_DSYNC`.
     ODsync,
@@ -115,6 +139,39 @@ impl FlushMethod {
             "nosync" => FlushMethod::NoSync,
             _ => return None,
         })
+    }
+
+    /// The open flags of the log files: `O_SYNC` with `O_DSYNC`.
+    pub fn log_open_flags(self) -> OpenFlags {
+        OpenFlags { sync: self == FlushMethod::ODsync, nocache: false }
+    }
+
+    /// The open flags of the data files: no OS cache with `O_DIRECT`.
+    pub fn data_open_flags(self) -> OpenFlags {
+        OpenFlags { sync: false, nocache: self == FlushMethod::ODirect }
+    }
+
+    /// Whether a log write that must be durable is followed by an fsync
+    /// (not with `O_DSYNC`, whose writes are synchronous).
+    pub fn fsync_log_writes(self) -> bool {
+        self != FlushMethod::ODsync
+    }
+
+    /// Whether a checkpoint block write is fsynced (`log_io_complete`).
+    pub fn fsync_checkpoints(self) -> bool {
+        !matches!(self, FlushMethod::ODsync | FlushMethod::NoSync)
+    }
+
+    /// Whether a checkpoint first syncs the data files
+    /// (`log_checkpoint`).
+    pub fn sync_data_at_checkpoint(self) -> bool {
+        self != FlushMethod::NoSync
+    }
+
+    /// Whether a commit with `flush_log_at_trx_commit = 1` flushes the log
+    /// to disk, or only writes it (`trx_commit_off_kernel`).
+    pub fn flush_log_at_commit(self) -> bool {
+        self != FlushMethod::NoSync
     }
 }
 
@@ -156,6 +213,38 @@ pub struct SrvConfig {
     pub max_dirty_pages_pct: usize,
     /// The buffer pool implementation.
     pub pool_impl: PoolImpl,
+    /// `srv_print_verbose_log`: print the startup and shutdown messages
+    /// (changeable at run time, see [`SrvVars`](super::srv0engine::SrvVars)).
+    pub print_verbose_log: bool,
+    /// `srv_innodb_status` (`status_file`). 1.0.6's master thread prints
+    /// the InnoDB monitor output when it is set; this engine has no
+    /// monitor (`srv_printf_innodb_monitor`), so it has no effect.
+    pub status_file: bool,
+    /// `srv_stats_sample_pages`: the leaf pages that
+    /// `btr_estimate_number_of_different_key_vals` samples. This engine
+    /// does not estimate index statistics (no `dict_update_statistics`;
+    /// nothing in the embedded API reads them), so nothing samples.
+    pub stats_sample_pages: u64,
+    /// `srv_n_spin_wait_rounds` (`sync_spin_loops`): no effect, this
+    /// engine has no spinning mutexes or rw-locks (its latches are
+    /// parking-lot and Tokio primitives).
+    pub sync_spin_loops: u64,
+    /// `buf_LRU_old_ratio_update` (`lru_old_blocks_pct`, 5..=95). The
+    /// buffer pool's LRU keeps a fixed 3/8 old sublist
+    /// ([`OLD_RATIO`](crate::buf::pool::lru::OLD_RATIO)); this value is
+    /// not applied to it yet.
+    pub lru_old_blocks_pct: u64,
+    /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`): not
+    /// applied, the LRU keeps no first-access times.
+    pub lru_block_access_recency: u64,
+    /// `srv_adaptive_flushing`: no effect, the buffer pool's background
+    /// flusher has no redo-rate based flushing
+    /// (`buf_flush_get_desired_flush_rate`) to switch off.
+    pub adaptive_flushing: bool,
+    /// `btr_search_enabled`. 1.0.6's `adaptive_hash_index` variable is
+    /// inverted (setting it disables the index). No effect: the adaptive
+    /// hash index is not ported.
+    pub btr_search_enabled: bool,
 }
 
 impl SrvConfig {
@@ -185,6 +274,14 @@ impl SrvConfig {
             open_files: 300,
             max_dirty_pages_pct: 75,
             pool_impl: PoolImpl::Auto,
+            print_verbose_log: true,
+            status_file: false,
+            stats_sample_pages: 8,
+            sync_spin_loops: 30,
+            lru_old_blocks_pct: 37,
+            lru_block_access_recency: 0,
+            adaptive_flushing: true,
+            btr_search_enabled: true,
         }
     }
 

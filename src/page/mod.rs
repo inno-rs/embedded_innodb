@@ -9,6 +9,7 @@ mod page0types_tests;
 pub mod page0zip;
 mod page0zip_compress;
 mod page0zip_decompress;
-mod page0zip_tests;
+mod page0zip_page_tests;
+pub(crate) mod page0zip_tests;
 mod page0zip_write;
 pub(crate) mod page0zip_zlib;

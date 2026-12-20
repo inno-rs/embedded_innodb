@@ -1256,9 +1256,9 @@ async fn cursor_delete_rec<IO: BtrIo + ?Sized>(
     offsets: &RecOffsets,
 ) -> Result<(), DbErr> {
     let rec = cursor.rec;
-    cursor.rec = frame_mut(io, cursor.page)
-        .await?
-        .redo(|p, r| page_cur_delete_rec_logged(p, rec, index, offsets, r))?;
+    cursor.rec = frame_mut(io, cursor.page).await?.redo(|p, r| {
+        page_cur_delete_rec_logged(p, None, rec, index, offsets, r)
+    })?;
     io.modify_clock_inc(cursor.page);
     Ok(())
 }

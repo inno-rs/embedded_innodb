@@ -122,7 +122,7 @@ mod tests {
             let offsets =
                 rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
             page_cur_delete_rec_logged(
-                &mut p, rec, &index, &offsets, &mut recs,
+                &mut p, None, rec, &index, &offsets, &mut recs,
             )
             .unwrap();
         }
@@ -154,12 +154,12 @@ mod tests {
             let mut recs = Recs::new();
             if start {
                 page_delete_rec_list_start_logged(
-                    &mut p, mid, &index, &mut recs,
+                    &mut p, None, mid, &index, &mut recs,
                 )
                 .unwrap();
             } else {
                 page_delete_rec_list_end_logged(
-                    &mut p, mid, &index, None, &mut recs,
+                    &mut p, None, mid, &index, None, &mut recs,
                 )
                 .unwrap();
             }
@@ -236,7 +236,7 @@ mod tests {
             let offsets =
                 rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
             page_cur_delete_rec_logged(
-                &mut p, rec, &index, &offsets, &mut NoLog,
+                &mut p, None, rec, &index, &offsets, &mut NoLog,
             )
             .unwrap();
         }
