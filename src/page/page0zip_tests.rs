@@ -47,15 +47,15 @@ use crate::{
     },
 };
 
-const ZIP_SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
-const FIL_NULL: u32 = 0xFFFF_FFFF;
+pub(crate) const ZIP_SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
+pub(crate) const FIL_NULL: u32 = 0xFFFF_FFFF;
 
 // ---------------------------------------------------------------------------
 // Indexes and records.
 
 /// A clustered index (id INT, DB_TRX_ID, DB_ROLL_PTR, a VARCHAR(100)
 /// NULL, b BINARY(10) NULL, c BLOB NULL, d INT, e VARBINARY(300)).
-fn clust_index() -> IndexDef {
+pub(crate) fn clust_index() -> IndexDef {
     let nn = DATA_NOT_NULL as u32;
     let fields = vec![
         FieldDef::new(DATA_INT as u16, nn, 4, true),
@@ -74,7 +74,7 @@ fn clust_index() -> IndexDef {
 }
 
 /// A secondary index (a VARCHAR(100) NULL, b BINARY(10) NULL, id INT).
-fn sec_index() -> IndexDef {
+pub(crate) fn sec_index() -> IndexDef {
     let fields = vec![
         FieldDef::new(DATA_VARCHAR as u16, 0, 100, true),
         FieldDef::new(DATA_FIXBINARY as u16, 0, 10, true),
@@ -88,22 +88,22 @@ fn sec_index() -> IndexDef {
 /// One field value: `None` is SQL NULL; `ext` marks a column stored
 /// externally (the value then ends with the BLOB pointer).
 #[derive(Clone, Debug)]
-struct Val {
-    data: Option<Vec<u8>>,
-    ext: bool,
+pub(crate) struct Val {
+    pub(crate) data: Option<Vec<u8>>,
+    pub(crate) ext: bool,
 }
 
-fn v(data: &[u8]) -> Val {
+pub(crate) fn v(data: &[u8]) -> Val {
     Val { data: Some(data.to_vec()), ext: false }
 }
 
-fn null() -> Val {
+pub(crate) fn null() -> Val {
     Val { data: None, ext: false }
 }
 
 /// Builds a COMPACT record of `index` (heap_no 0, next 0): returns the
 /// buffer and the origin. `child` makes it a node pointer.
-fn build_rec(
+pub(crate) fn build_rec(
     index: &IndexDef,
     vals: &[Val],
     child: Option<u32>,
@@ -153,7 +153,7 @@ fn build_rec(
 }
 
 /// The key of a record built by the generators: the first 4 data bytes.
-fn rec_key(page: &[u8], rec: usize, index: &IndexDef) -> u32 {
+pub(crate) fn rec_key(page: &[u8], rec: usize, index: &IndexDef) -> u32 {
     let offsets = rec_get_offsets(page, rec, index, usize::MAX).unwrap();
     let n = if index.is_clust() { 0 } else { 2 };
     let (s, _) = offsets.nth(n);
@@ -161,7 +161,7 @@ fn rec_key(page: &[u8], rec: usize, index: &IndexDef) -> u32 {
 }
 
 /// Deterministic pseudo-random bytes.
-fn bytes(seed: u32, len: usize) -> Vec<u8> {
+pub(crate) fn bytes(seed: u32, len: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(12345);
     (0..len)
         .map(|_| {
@@ -175,7 +175,7 @@ fn bytes(seed: u32, len: usize) -> Vec<u8> {
 }
 
 /// The values of clustered record `key`; `ext` makes column c external.
-fn clust_vals(key: u32, ext: bool) -> Vec<Val> {
+pub(crate) fn clust_vals(key: u32, ext: bool) -> Vec<Val> {
     let k = key.to_be_bytes();
     let mut trx = [0u8; 6];
     trx[2..].copy_from_slice(&(key * 3 + 1).to_be_bytes());
@@ -215,7 +215,7 @@ fn clust_vals(key: u32, ext: bool) -> Vec<Val> {
 }
 
 /// The values of secondary record `key`.
-fn sec_vals(key: u32) -> Vec<Val> {
+pub(crate) fn sec_vals(key: u32) -> Vec<Val> {
     let a = if key % 5 == 3 {
         null()
     } else {
@@ -226,12 +226,12 @@ fn sec_vals(key: u32) -> Vec<Val> {
 }
 
 /// The node pointer values of `key` (the unique prefix).
-fn node_vals(index: &IndexDef, key: u32) -> Vec<Val> {
+pub(crate) fn node_vals(index: &IndexDef, key: u32) -> Vec<Val> {
     if index.is_clust() { vec![v(&key.to_be_bytes())] } else { sec_vals(key) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// Leaf page of the clustered index.
     Clust,
     /// Leaf page of the clustered index, every third record with an
@@ -246,7 +246,7 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [
+    pub(crate) const ALL: [Kind; 5] = [
         Kind::Clust,
         Kind::ClustExt,
         Kind::Sec,
@@ -254,19 +254,19 @@ impl Kind {
         Kind::SecNode,
     ];
 
-    fn index(self) -> IndexDef {
+    pub(crate) fn index(self) -> IndexDef {
         match self {
             Kind::Clust | Kind::ClustExt | Kind::ClustNode => clust_index(),
             Kind::Sec | Kind::SecNode => sec_index(),
         }
     }
 
-    fn leaf(self) -> bool {
+    pub(crate) fn leaf(self) -> bool {
         matches!(self, Kind::Clust | Kind::ClustExt | Kind::Sec)
     }
 
     /// The record of `key`.
-    fn rec(self, index: &IndexDef, key: u32) -> (Vec<u8>, usize) {
+    pub(crate) fn rec(self, index: &IndexDef, key: u32) -> (Vec<u8>, usize) {
         match self {
             Kind::Clust => build_rec(index, &clust_vals(key, false), None),
             Kind::ClustExt => {
@@ -281,7 +281,7 @@ impl Kind {
 }
 
 /// An empty uncompressed page of `kind`.
-fn new_page(kind: Kind, index: &IndexDef) -> Vec<u8> {
+pub(crate) fn new_page(kind: Kind, index: &IndexDef) -> Vec<u8> {
     let mut p = vec![0u8; UNIV_PAGE_SIZE];
     page_create(&mut p, true).unwrap();
     page_set_index_id(&mut p, index.id);
@@ -298,13 +298,13 @@ fn new_page(kind: Kind, index: &IndexDef) -> Vec<u8> {
 }
 
 /// The record before which `key` goes (its predecessor).
-fn pred(map: &BTreeMap<u32, usize>, key: u32) -> usize {
+pub(crate) fn pred(map: &BTreeMap<u32, usize>, key: u32) -> usize {
     map.range(..key).next_back().map_or(PAGE_NEW_INFIMUM, |(_, &r)| r)
 }
 
 /// Sets the min rec flag of the first record of a leftmost node pointer
 /// page (as btr_set_min_rec_mark does).
-fn fix_min_rec(page: &mut [u8]) {
+pub(crate) fn fix_min_rec(page: &mut [u8]) {
     if page_is_leaf(page)
         || u32::from_be_bytes(
             page[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].try_into().unwrap(),
@@ -348,12 +348,12 @@ fn insert_plain(
 
 /// The page content that a round trip must reproduce: everything from
 /// `PAGE_HEADER` up to the trailer (what page_zip_validate compares).
-fn body(page: &[u8]) -> &[u8] {
+pub(crate) fn body(page: &[u8]) -> &[u8] {
     &page[PAGE_HEADER..UNIV_PAGE_SIZE - 8]
 }
 
 /// Compresses `page`, checks the round trip, and returns the image.
-fn round_trip(
+pub(crate) fn round_trip(
     page: &[u8],
     index: &IndexDef,
     zip_size: usize,
@@ -458,7 +458,7 @@ fn round_trip_with_free_list_and_delete_marks() {
             let offsets =
                 rec_get_offsets(&page, rec, &index, usize::MAX).unwrap();
             crate::page::page0cur::page_cur_delete_rec(
-                &mut page, rec, &index, &offsets,
+                &mut page, None, rec, &index, &offsets,
             )
             .unwrap();
             page[rec - REC_N_NEW_EXTRA_BYTES] = 0;
@@ -756,7 +756,7 @@ impl ZPage {
                     - extra_size_diff;
                 let heap_no = rec_get_heap_no(&self.page, free_rec, true);
                 let next = rec_get_next_offs(&self.page, free_rec, true);
-                page_mem_alloc_free(&mut self.page, next, rec_size);
+                page_mem_alloc_free(&mut self.page, None, next, rec_size);
                 if !page_is_leaf(&self.page) {
                     if foffsets.size() > rec_size {
                         let e = free_rec + foffsets.data_size();
@@ -775,7 +775,7 @@ impl ZPage {
             Some(a) => a,
             None => {
                 free_rec = 0;
-                let a = page_mem_alloc_heap(&mut self.page, rec_size)?;
+                let a = page_mem_alloc_heap(&mut self.page, None, rec_size)?;
                 self.sync_header();
                 page_zip_dir_add_slot(&mut self.zip, clust);
                 a
@@ -826,7 +826,7 @@ impl ZPage {
         rec_set_n_owned(p, owner, true, n_owned + 1);
         if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
             let slot = page_dir_find_owner_slot(p, owner).unwrap();
-            page_dir_split_slot(p, slot).unwrap();
+            page_dir_split_slot(p, None, slot).unwrap();
         }
         fix_min_rec(p);
         self.sync_header();
@@ -852,6 +852,7 @@ impl ZPage {
         let free = page_header_get_field(&self.page, PAGE_FREE);
         crate::page::page0cur::page_cur_delete_rec(
             &mut self.page,
+            None,
             rec,
             &self.index,
             &offsets,
@@ -1286,7 +1287,7 @@ proptest! {
             let k = *map.keys().nth(d as usize % map.len()).unwrap();
             let rec = map.remove(&k).unwrap();
             let offsets = rec_get_offsets(&page, rec, &index, usize::MAX).unwrap();
-            crate::page::page0cur::page_cur_delete_rec(&mut page, rec, &index, &offsets)
+            crate::page::page0cur::page_cur_delete_rec(&mut page, None, rec, &index, &offsets)
                 .unwrap();
             page[rec - REC_N_NEW_EXTRA_BYTES] = 0;
             clear_blob_ptrs(&mut page, rec, &offsets);

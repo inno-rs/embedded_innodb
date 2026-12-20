@@ -169,4 +169,36 @@ mod tests {
             assert!(out.iter().all(|&b| b == i as u8));
         }
     }
+
+    /// `OpenFlags::sync` opens the file with `O_SYNC` (the log files with
+    /// `flush_method = O_DSYNC`); `nocache` (`O_DIRECT`) leaves the file
+    /// usable.
+    #[cfg(unix)]
+    #[test]
+    fn open_flags_reach_the_file() {
+        use std::os::fd::AsRawFd;
+
+        use crate::os::os0file::OpenFlags;
+        let (_dir, path) = temp_file("flags");
+        let sync = OpenFlags { sync: true, nocache: false };
+        let f = OsFile::create_with(&path, CreateMode::OsFileCreate, sync)
+            .unwrap();
+        // SAFETY: F_GETFL on an open descriptor owned by `f`.
+        let fl = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(fl & libc::O_SYNC, 0);
+        drop(f);
+        let f = OsFile::create(&path, CreateMode::OsFileOpen).unwrap();
+        // SAFETY: as above.
+        let fl = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(fl & libc::O_SYNC, 0);
+        drop(f);
+        let nocache = OpenFlags { sync: false, nocache: true };
+        let f = OsFile::create_with(&path, CreateMode::OsFileOpen, nocache)
+            .unwrap();
+        let data = vec![7u8; UNIV_PAGE_SIZE];
+        f.write_all_at(&data, 0).unwrap();
+        let mut out = vec![0u8; UNIV_PAGE_SIZE];
+        f.read_exact_at(&mut out, 0).unwrap();
+        assert_eq!(out, data);
+    }
 }

@@ -25,23 +25,31 @@ use crate::{
         MovedRecs, PAGE_DIR_SLOT_MAX_N_OWNED, PAGE_DIR_SLOT_MIN_N_OWNED,
         PAGE_DIRECTION, PAGE_FREE, PAGE_HEAP_NO_USER_LOW, PAGE_HEAP_TOP,
         PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS,
-        PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END,
-        PAGE_RIGHT, page_dir_balance_slot, page_dir_find_owner_slot,
-        page_dir_get_n_slots, page_dir_set_n_heap, page_dir_set_n_slots,
-        page_dir_slot_get_n_owned, page_dir_slot_get_rec,
-        page_dir_slot_set_n_owned, page_dir_slot_set_rec, page_dir_split_slot,
-        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
-        page_header_get_field, page_header_set_field, page_is_comp,
-        page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
-        page_rec_find_owner_rec, page_rec_get_next, page_rec_is_infimum,
-        page_rec_is_supremum, page_rec_set_next,
+        PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION,
+        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap, page_dir_balance_slot,
+        page_dir_find_owner_slot, page_dir_get_n_slots, page_dir_set_n_heap,
+        page_dir_set_n_slots, page_dir_slot_get_n_owned,
+        page_dir_slot_get_rec, page_dir_slot_set_n_owned,
+        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
+        page_get_n_recs, page_get_supremum_rec, page_header_get_field,
+        page_header_set_field, page_header_set_field_zip, page_is_comp,
+        page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
+        page_rec_find_owner_rec, page_rec_get_n_recs_before,
+        page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
+        page_rec_set_next, page_zip_reorganize,
+    },
+    page::page0zip::{
+        PageZipDes, page_zip_available, page_zip_compress,
+        page_zip_decompress_low, page_zip_dir_add_slot, page_zip_dir_insert,
+        page_zip_write_rec,
     },
     rem::{
         rem0cmp::cmp_dtuple_rec_with_match,
         rem0rec::{
-            RecOffsets, rec_convert_dtuple_to_owned, rec_copy,
-            rec_get_heap_no, rec_get_n_owned, rec_get_offsets,
-            rec_set_heap_no, rec_set_n_owned, rec_set_next_offs,
+            REC_NODE_PTR_SIZE, RecOffsets, rec_convert_dtuple_to_owned,
+            rec_copy, rec_get_heap_no, rec_get_n_owned, rec_get_offsets,
+            rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
+            rec_set_next_offs,
         },
         rem0types::IndexDef,
     },
@@ -67,6 +75,14 @@ fn insert_log(
 ) -> Result<InsertRec, DbErr> {
     page_cur_insert_rec_write_log(p, insert_rec, cursor_rec, index, short)
         .map_err(|_| DbErr::Corruption)
+}
+
+/// `DATA_TRX_ID_LEN + DATA_ROLL_PTR_LEN`.
+const TRX_ROLL_PTR_LEN: usize = 13;
+
+/// `dict_index_get_sys_col_pos(index, DATA_TRX_ID)` of a clustered index.
+fn trx_id_col(index: &IndexDef) -> usize {
+    crate::page::page0zip::trx_id_col(index)
 }
 
 /// `PAGE_CUR_UNSUPP`.
@@ -282,13 +298,13 @@ pub fn page_cur_insert_rec_low(
             let heap_no = rec_get_heap_no(p, free_rec, comp);
             let next =
                 crate::rem::rem0rec::rec_get_next_offs(p, free_rec, comp);
-            page_mem_alloc_free(p, next, rec_size);
+            page_mem_alloc_free(p, None, next, rec_size);
             alloc = Some((insert_buf, heap_no));
         }
     }
     let (insert_buf, heap_no) = match alloc {
         Some(a) => a,
-        None => match page_mem_alloc_heap(p, rec_size) {
+        None => match page_mem_alloc_heap(p, None, rec_size) {
             Some(a) => a,
             None => return Ok(None),
         },
@@ -333,7 +349,7 @@ pub fn page_cur_insert_rec_low(
     rec_set_n_owned(p, owner, comp, n_owned + 1);
     if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
         let slot = page_dir_find_owner_slot(p, owner)?;
-        page_dir_split_slot(p, slot)?;
+        page_dir_split_slot(p, None, slot)?;
     }
     Ok(Some(insert_rec))
 }
@@ -384,6 +400,324 @@ pub fn page_cur_tuple_insert_logged(
     page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
 }
 
+/// A record inserted by [`page_cur_insert_rec_zip`] (or
+/// [`page_cur_rec_insert`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageInsert {
+    /// The inserted record.
+    pub rec: usize,
+    /// Set if the compressed page was reorganized to make room
+    /// (`page_zip_reorganize`): the heap number map the caller applies
+    /// to the record locks of the page (`lock_move_reorganize_page`),
+    /// before the lock updates of the insert itself. The cursor record
+    /// (`current_rec`) was moved to its new position.
+    pub reorganized: Option<ReorgMap>,
+}
+
+/// `page_cur_insert_rec_zip_reorg`: after an insert into the
+/// uncompressed page `p` only, compress the page, or reorganize and
+/// compress it (moving `current_rec` and `rec` to their new positions);
+/// if it does not fit, restore `p` from the unchanged `page_zip` and
+/// return `None`.
+///
+/// ref: page/page0cur.c `page_cur_insert_rec_zip_reorg`.
+fn page_cur_insert_rec_zip_reorg(
+    current_rec: &mut usize,
+    p: &mut [u8],
+    page_zip: &mut PageZipDes,
+    index: &IndexDef,
+    rec: usize,
+    r: &mut dyn PageRedo,
+) -> Result<Option<PageInsert>, DbErr> {
+    // Recompress or reorganize and recompress the page.
+    if page_zip_compress(page_zip, p, index, Some(&mut *r)) {
+        return Ok(Some(PageInsert { rec, reorganized: None }));
+    }
+    // Before trying to reorganize the page, store the number of
+    // preceding records on the page.
+    let pos = page_rec_get_n_recs_before(p, rec)?;
+    if let Some(map) = page_zip_reorganize(p, page_zip, index, r)? {
+        // The page was reorganized: find rec by seeking to pos, and
+        // update current_rec.
+        let mut cur = PAGE_NEW_INFIMUM;
+        for _ in 1..pos {
+            cur = page_rec_get_next(p, cur)?;
+        }
+        *current_rec = cur;
+        let rec = page_rec_get_next(p, cur)?;
+        return Ok(Some(PageInsert { rec, reorganized: Some(map) }));
+    }
+    // Out of space: restore the page.
+    if !page_zip_decompress_low(page_zip, p, false) {
+        return Err(DbErr::Corruption);
+    }
+    Ok(None)
+}
+
+/// `page_cur_insert_rec_zip`: inserts a copy of the record `rec` of
+/// `src` (with `offsets`) after `*current_rec` on the compressed page
+/// `p` / `page_zip`, as 1.0.6:
+///
+/// - if the modification log has room (`page_zip_available`), the
+///   record is put on the free list head (only if it fits without moving
+///   its header) or the heap, both images are updated (dense directory,
+///   modification log via `page_zip_write_rec`) and the insert is
+///   described to `r` by `MLOG_COMP_REC_INSERT`;
+/// - otherwise it is inserted into `p` only and the page is compressed,
+///   or reorganized and compressed (`page_zip_reorganize`), logged as
+///   `MLOG_ZIP_PAGE_COMPRESS` (no insert record); if that fails `p` is
+///   restored and `None` returned.
+///
+/// Returns `None` if the record does not fit. The cursor stays on the
+/// same logical record; `*current_rec` changes if the page was
+/// reorganized ([`PageInsert::reorganized`]).
+///
+/// ref: page/page0cur.c `page_cur_insert_rec_zip`.
+#[allow(clippy::too_many_arguments)]
+pub fn page_cur_insert_rec_zip(
+    p: &mut [u8],
+    page_zip: &mut PageZipDes,
+    current_rec: &mut usize,
+    index: &IndexDef,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    r: &mut dyn PageRedo,
+) -> Result<Option<PageInsert>, DbErr> {
+    if !index.comp || !page_is_comp(p) || page_rec_is_supremum(*current_rec) {
+        return Err(DbErr::Corruption);
+    }
+    let clust = index.is_clust();
+    // 1. The size of the physical record.
+    let rec_size = offsets.size();
+
+    // 2. Try to find suitable space from page memory management.
+    if !page_zip_available(page_zip, clust, rec_size, true) {
+        // Try compressing the whole page afterwards.
+        let Some(ins) = page_cur_insert_rec_low(
+            p,
+            *current_rec,
+            index,
+            src,
+            rec,
+            offsets,
+        )?
+        else {
+            return Ok(None);
+        };
+        return page_cur_insert_rec_zip_reorg(
+            current_rec,
+            p,
+            page_zip,
+            index,
+            ins,
+            r,
+        );
+    }
+
+    let mut free_rec = page_header_get_field(p, PAGE_FREE);
+    let mut alloc = None;
+    if free_rec != 0 {
+        // Try to allocate from the head of the free list.
+        let foffsets = rec_get_offsets(p, free_rec, index, usize::MAX)?;
+        let fsize = foffsets.size();
+        let mut insert_buf = free_rec - foffsets.extra_size();
+        // On compressed pages, do not relocate records from the free
+        // list. If extra_size would grow, use the heap.
+        let extra_size_diff =
+            offsets.extra_size() as isize - foffsets.extra_size() as isize;
+        let fits = if fsize < rec_size {
+            false
+        } else if extra_size_diff < 0 {
+            // Add an offset to the extra_size.
+            if (fsize as isize) < rec_size as isize - extra_size_diff {
+                false
+            } else {
+                insert_buf = (insert_buf as isize - extra_size_diff) as usize;
+                true
+            }
+        } else {
+            // Do not allow extra_size to grow.
+            extra_size_diff == 0
+        };
+        if fits {
+            let heap_no = rec_get_heap_no(p, free_rec, true);
+            let next =
+                crate::rem::rem0rec::rec_get_next_offs(p, free_rec, true);
+            page_mem_alloc_free(p, Some(&mut *page_zip), next, rec_size);
+            if !page_is_leaf(p) {
+                // Zero out the node pointer of free_rec, in case it will
+                // not be overwritten by insert_rec.
+                if foffsets.extra_size() + foffsets.data_size() > rec_size {
+                    let end = free_rec + foffsets.data_size();
+                    p[end - REC_NODE_PTR_SIZE..end].fill(0);
+                }
+            } else if clust {
+                // Zero out DB_TRX_ID and DB_ROLL_PTR of free_rec, in case
+                // they will not be overwritten by insert_rec.
+                let trx_id_offs = foffsets.nth(trx_id_col(index)).0;
+                if TRX_ROLL_PTR_LEN + trx_id_offs + foffsets.extra_size()
+                    > rec_size
+                {
+                    p[free_rec + trx_id_offs
+                        ..free_rec + trx_id_offs + TRX_ROLL_PTR_LEN]
+                        .fill(0);
+                }
+            }
+            alloc = Some((insert_buf, heap_no));
+        }
+    }
+    let (insert_buf, heap_no) = match alloc {
+        Some(a) => a,
+        None => {
+            free_rec = 0;
+            let Some(a) =
+                page_mem_alloc_heap(p, Some(&mut *page_zip), rec_size)
+            else {
+                return Ok(None);
+            };
+            page_zip_dir_add_slot(page_zip, clust);
+            a
+        }
+    };
+
+    // 3. Create the record.
+    let insert_rec = rec_copy(p, insert_buf, src, rec, offsets)?;
+
+    // 4. Insert the record in the linked list of records.
+    let next_rec = page_rec_get_next(p, *current_rec)?;
+    page_rec_set_next(p, insert_rec, next_rec);
+    page_rec_set_next(p, *current_rec, insert_rec);
+    let n = page_get_n_recs(p);
+    page_header_set_field_zip(p, Some(&mut *page_zip), PAGE_N_RECS, n + 1);
+
+    // 5. n_owned and heap_no of the inserted record.
+    rec_set_n_owned(p, insert_rec, true, 0);
+    rec_set_heap_no(p, insert_rec, true, heap_no);
+    page_zip_dir_insert(
+        page_zip,
+        *current_rec,
+        (free_rec != 0).then_some(free_rec),
+        insert_rec,
+    );
+
+    // 6. The last insertion info.
+    let last_insert = page_header_get_field(p, PAGE_LAST_INSERT);
+    let direction = page_header_get_field(p, PAGE_DIRECTION);
+    let n_direction = page_header_get_field(p, PAGE_N_DIRECTION);
+    let (dir, n_dir) = if last_insert == 0 {
+        (PAGE_NO_DIRECTION, 0)
+    } else if last_insert == *current_rec && direction != PAGE_LEFT {
+        (PAGE_RIGHT, n_direction + 1)
+    } else if next_rec == last_insert && direction != PAGE_RIGHT {
+        (PAGE_LEFT, n_direction + 1)
+    } else {
+        (PAGE_NO_DIRECTION, 0)
+    };
+    page_header_set_field_zip(p, Some(&mut *page_zip), PAGE_DIRECTION, dir);
+    page_header_set_field_zip(
+        p,
+        Some(&mut *page_zip),
+        PAGE_N_DIRECTION,
+        n_dir,
+    );
+    page_header_set_field_zip(
+        p,
+        Some(&mut *page_zip),
+        PAGE_LAST_INSERT,
+        insert_rec,
+    );
+
+    // 7. The owner record; 8. split its slot if it owns too many.
+    let owner = page_rec_find_owner_rec(p, insert_rec)?;
+    let n_owned = rec_get_n_owned(p, owner, true);
+    rec_set_n_owned_new(p, Some(&mut *page_zip), owner, n_owned + 1);
+    if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
+        let slot = page_dir_find_owner_slot(p, owner)?;
+        page_dir_split_slot(p, Some(&mut *page_zip), slot)?;
+    }
+
+    page_zip_write_rec(page_zip, p, insert_rec, index, offsets, true);
+
+    // 9. The log record of the insert.
+    if r.enabled() {
+        let body = insert_log(p, insert_rec, *current_rec, index, false)?;
+        r.log(
+            MlogType::MLogCompRecInsert,
+            MlogBody::RecInsert { index: mlog_index_desc(index), rec: body },
+        );
+    }
+    Ok(Some(PageInsert { rec: insert_rec, reorganized: None }))
+}
+
+/// `page_cur_rec_insert`: inserts a copy of `rec` of `src` after
+/// `*current_rec`, on a compressed page ([`page_cur_insert_rec_zip`])
+/// or an uncompressed one ([`page_cur_insert_rec_logged`]). Returns
+/// `None` if it does not fit.
+///
+/// ref: include/page0cur.ic `page_cur_rec_insert`.
+#[allow(clippy::too_many_arguments)]
+pub fn page_cur_rec_insert(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    current_rec: &mut usize,
+    index: &IndexDef,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    r: &mut dyn PageRedo,
+) -> Result<Option<PageInsert>, DbErr> {
+    match page_zip {
+        Some(z) => page_cur_insert_rec_zip(
+            p,
+            z,
+            current_rec,
+            index,
+            src,
+            rec,
+            offsets,
+            r,
+        ),
+        None => Ok(page_cur_insert_rec_logged(
+            p,
+            *current_rec,
+            index,
+            src,
+            rec,
+            offsets,
+            r,
+        )?
+        .map(|rec| PageInsert { rec, reorganized: None })),
+    }
+}
+
+/// `page_cur_tuple_insert`: converts `tuple` to a record and inserts it
+/// after `*current_rec` ([`page_cur_rec_insert`]).
+///
+/// ref: include/page0cur.ic `page_cur_tuple_insert`.
+pub fn page_cur_tuple_insert(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    current_rec: &mut usize,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+    r: &mut dyn PageRedo,
+) -> Result<Option<PageInsert>, DbErr> {
+    let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
+    let offsets = rec_get_offsets(&buf, rec, index, usize::MAX)?;
+    page_cur_rec_insert(
+        p,
+        page_zip,
+        current_rec,
+        index,
+        &buf,
+        rec,
+        &offsets,
+        r,
+    )
+}
+
 /// `page_copy_rec_list_end_to_created_page`: copies the records from
 /// `rec` onwards of `src` to the empty page `dst`, laying them out
 /// consecutively and building the directory directly, exactly as 1.0.6,
@@ -430,7 +764,7 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
         if count == half {
             slot_index += 1;
             page_dir_slot_set_rec(dst, slot_index, insert_rec);
-            page_dir_slot_set_n_owned(dst, slot_index, count);
+            page_dir_slot_set_n_owned(dst, None, slot_index, count);
             count = 0;
         }
         heap_top += offsets.size();
@@ -449,13 +783,13 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     if slot_index > 0 && count + 1 + half <= PAGE_DIR_SLOT_MAX_N_OWNED {
         // Merge the last two slots, imitating page_cur_insert_rec.
         count += half;
-        page_dir_slot_set_n_owned(dst, slot_index, 0);
+        page_dir_slot_set_n_owned(dst, None, slot_index, 0);
         slot_index -= 1;
     }
     let sup = page_get_supremum_rec(dst);
     rec_set_next_offs(dst, insert_rec, comp, sup);
     page_dir_slot_set_rec(dst, 1 + slot_index, sup);
-    page_dir_slot_set_n_owned(dst, 1 + slot_index, count + 1);
+    page_dir_slot_set_n_owned(dst, None, 1 + slot_index, count + 1);
     page_dir_set_n_slots(dst, 2 + slot_index);
     page_header_set_field(dst, PAGE_HEAP_TOP, heap_top);
     page_dir_set_n_heap(dst, PAGE_HEAP_NO_USER_LOW + n_recs);
@@ -480,9 +814,10 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
 }
 
 /// [`page_cur_delete_rec`] preceded by `page_cur_delete_rec_write_log`
-/// (`MLOG_(COMP_)REC_DELETE`).
+/// (`MLOG_(COMP_)REC_DELETE`, also on a compressed page).
 pub fn page_cur_delete_rec_logged(
     p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     current_rec: usize,
     index: &IndexDef,
     offsets: &RecOffsets,
@@ -501,20 +836,27 @@ pub fn page_cur_delete_rec_logged(
             },
         );
     }
-    page_cur_delete_rec(p, current_rec, index, offsets)
+    page_cur_delete_rec(p, page_zip, current_rec, index, offsets)
 }
 
 /// `page_cur_delete_rec`: deletes the user record `current_rec` and
-/// returns its successor (where the cursor moves). The caller increments
-/// the modify clock.
+/// returns its successor (where the cursor moves). On a compressed page
+/// (`page_zip`) the dense directory entry moves to the free list and the
+/// record is cleared in the compressed image (`page_zip_dir_delete`).
+/// The caller increments the modify clock.
+///
+/// ref: page/page0cur.c `page_cur_delete_rec`.
 pub fn page_cur_delete_rec(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     current_rec: usize,
     index: &IndexDef,
     offsets: &RecOffsets,
 ) -> Result<usize, DbErr> {
-    let _ = index;
     if !crate::page::page0page::page_rec_is_user_rec(current_rec) {
+        return Err(DbErr::Corruption);
+    }
+    if page_zip.is_some() && !page_is_comp(p) {
         return Err(DbErr::Corruption);
     }
     let cur_slot_no = page_dir_find_owner_slot(p, current_rec)?;
@@ -524,7 +866,7 @@ pub fn page_cur_delete_rec(
     let cur_n_owned = page_dir_slot_get_n_owned(p, cur_slot_no);
 
     // 1. Reset the last insert info.
-    page_header_set_field(p, PAGE_LAST_INSERT, 0);
+    page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_LAST_INSERT, 0);
 
     // 2. Predecessor and successor.
     let mut rec = page_dir_slot_get_rec(p, cur_slot_no - 1);
@@ -548,14 +890,19 @@ pub fn page_cur_delete_rec(
     if current_rec == page_dir_slot_get_rec(p, cur_slot_no) {
         page_dir_slot_set_rec(p, cur_slot_no, prev_rec);
     }
-    page_dir_slot_set_n_owned(p, cur_slot_no, cur_n_owned - 1);
+    page_dir_slot_set_n_owned(
+        p,
+        page_zip.as_deref_mut(),
+        cur_slot_no,
+        cur_n_owned - 1,
+    );
 
     // 6. Free the space.
-    page_mem_free(p, current_rec, offsets);
+    page_mem_free(p, page_zip.as_deref_mut(), current_rec, index, offsets);
 
     // 7. Rebalance.
     if cur_n_owned <= PAGE_DIR_SLOT_MIN_N_OWNED {
-        page_dir_balance_slot(p, cur_slot_no)?;
+        page_dir_balance_slot(p, page_zip, cur_slot_no)?;
     }
     Ok(next_rec)
 }
