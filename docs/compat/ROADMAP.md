@@ -94,7 +94,7 @@ delete work. Opening the space by id from the tablespace header works.
 | `buf/buf0flu.c` | 1,447 |
 | `buf/buf0lru.c` | 2,254 |
 | `buf/buf0rea.c` | 661 |
-| `buf/buf0buddy.c` | 707 (zip only, deferred) |
+| `buf/buf0buddy.c` | 707 (zip only; ported as an accounting allocator, see design/buffer-pool.md section 10.3) |
 | doublewrite part of `trx/trx0sys.c` | ~400 |
 
 Scope: page hash, LRU, flush list, and `oldest_modification`/`newest_modification`.

@@ -46,7 +46,10 @@ use crate::{
         FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
         FIL_SPACE_MAGIC_N, FilType,
     },
-    fsp::{fsp0fsp::fsp_header_init_fields, fsp0types::SYS_TABLESPACE},
+    fsp::{
+        fsp0fsp::fsp_header_init_fields,
+        fsp0types::{SYS_TABLESPACE, fsp_flags_get_zip_size, fsp_page_size},
+    },
     innodb::innodb0types::{
         DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
@@ -155,6 +158,21 @@ impl FilSpace {
     pub fn size_in_pages(&self) -> usize {
         self.nodes().size_in_pages
     }
+
+    /// `fil_space_get_zip_size`: the compressed page size of the space in
+    /// bytes, 0 if it is not compressed. Sizes and offsets of a compressed
+    /// space are counted in pages of this size.
+    pub fn zip_size(&self) -> usize {
+        // Flags with an invalid size code are refused where they are read
+        // from a file (`open_ibd_file`, `create_new_single_table_space`).
+        fsp_flags_get_zip_size(self.flags as u32).unwrap_or(0)
+    }
+
+    /// The size in bytes of one page of this space in its files
+    /// (`zip_size`, or `UNIV_PAGE_SIZE` if not compressed).
+    pub fn page_size(&self) -> usize {
+        fsp_page_size(self.zip_size())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -229,6 +247,14 @@ impl Fil {
         flags: usize,
         fil_type: FilType,
     ) -> bool {
+        if space_id == 0
+            && fil_type == FilType::FilTablespace
+            && fsp_flags_get_zip_size(flags as u32).is_ok_and(|z| z != 0)
+        {
+            // The system tablespace is never compressed.
+            error!(name, flags, "space_create: compressed system tablespace");
+            return false;
+        }
         let mut st = lock(&self.state);
         if st.by_name.contains_key(name) || st.spaces.contains_key(&space_id) {
             warn!(name, space_id, "space_create: space already exists");
@@ -296,6 +322,12 @@ impl Fil {
     /// ref: fil/fil0fil.c `fil_space_get_version`.
     pub fn space_get_version(&self, space_id: SpaceId) -> Option<i64> {
         self.space_get_by_id(space_id).map(|s| s.tablespace_version)
+    }
+
+    /// `fil_space_get_zip_size`: the compressed page size of a space in
+    /// bytes (0 if not compressed), `None` if it does not exist.
+    pub fn space_zip_size(&self, space_id: SpaceId) -> Option<usize> {
+        self.space_get_by_id(space_id).map(|s| s.zip_size())
     }
 
     /// Type of a space, `None` if it does not exist.
@@ -373,7 +405,9 @@ impl Fil {
             return Ok(existing.clone());
         }
         if nodes.nodes[idx].size_in_pages == 0 {
-            let pages = (bytes / UNIV_PAGE_SIZE as u64) as usize;
+            // A compressed space counts its size in compressed pages
+            // (fil_node_open_file).
+            let pages = (bytes / space.page_size() as u64) as usize;
             nodes.nodes[idx].size_in_pages = pages;
             nodes.size_in_pages += pages;
         }
@@ -408,6 +442,7 @@ impl Fil {
             // it to learn the size (fil_node_prepare_for_io).
             self.space_get_size(space_id).await;
         }
+        let page_size = space.page_size();
         let (idx, rel_page) = {
             let nodes = space.nodes();
             let Some((idx, rel_page)) = nodes.locate(page_no) else {
@@ -421,8 +456,9 @@ impl Fil {
             };
             // A request may span several pages (the doublewrite buffer
             // writes a whole block at once) but must stay within one file.
-            let node_bytes = nodes.nodes[idx].size_in_pages * UNIV_PAGE_SIZE;
-            if rel_page * UNIV_PAGE_SIZE + byte_offset + len > node_bytes {
+            // Pages of a compressed space are zip_size bytes (fil_io).
+            let node_bytes = nodes.nodes[idx].size_in_pages * page_size;
+            if rel_page * page_size + byte_offset + len > node_bytes {
                 error!(
                     space_id,
                     page_no,
@@ -435,7 +471,7 @@ impl Fil {
             (idx, rel_page)
         };
         let file = self.node_file(&space, idx).await?;
-        let offset = (rel_page * UNIV_PAGE_SIZE + byte_offset) as u64;
+        let offset = (rel_page * page_size + byte_offset) as u64;
         Ok((space, idx, file, offset))
     }
 
@@ -716,13 +752,10 @@ impl Fil {
         size: usize,
     ) -> Result<SpaceId, DbErr> {
         // FSP_SPACE_FLAGS is 0 for REDUNDANT and COMPACT, else the table
-        // flags; compressed pages are not supported.
+        // flags (DICT_TF_COMPACT plus the compressed page size code).
         ut_a!(flags != 1); // DICT_TF_COMPACT
         ut_a!(flags & !0x3f == 0); // DICT_TF_BITS
-        if flags & (15 << 1) != 0 {
-            // DICT_TF_ZSSIZE_MASK
-            return Err(DbErr::Unsupported);
-        }
+        let zip_size = fsp_flags_get_zip_size(flags as u32)?;
         ut_a!(size >= FIL_IBD_FILE_INITIAL_SIZE);
 
         let path = self.make_ibd_filename(table_name);
@@ -742,18 +775,10 @@ impl Fil {
         };
 
         // Write the space id immediately so that crash recovery can map the
-        // file to its space before the buffer pool writes anything.
-        let mut page = vec![0u8; UNIV_PAGE_SIZE];
-        {
-            let frame: &mut [u8; UNIV_PAGE_SIZE] =
-                page.as_mut_slice().try_into().expect("page sized");
-            fsp_header_init_fields(frame, space_id, flags as u32);
-            mach_write_to_4(
-                &mut frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
-                space_id,
-            );
-            buf_flush_init_for_writing(frame, 0, true);
-        }
+        // file to its space before the buffer pool writes anything. The file
+        // is `size * UNIV_PAGE_SIZE` bytes even when compressed, as in
+        // 1.0.6; page 0 of a compressed space is its zip_size-byte image.
+        let page = fil_initial_page0(space_id, flags as u32, zip_size);
         let result = async {
             file.set_len((size * UNIV_PAGE_SIZE) as u64).await?;
             file.write_all_at(page, 0).await?;
@@ -829,7 +854,9 @@ impl Fil {
         };
         // Compute the new node size under the lock, extend without it, then
         // publish the size. Concurrent extenders of one space are serialized
-        // by the caller (fsp holds the space header X-latched).
+        // by the caller (fsp holds the space header X-latched). A
+        // compressed space is extended in pages of zip_size bytes.
+        let page_size = space.page_size();
         let node_pages = {
             let nodes = space.nodes();
             if nodes.size_in_pages >= size_after_extend {
@@ -838,9 +865,15 @@ impl Fil {
             nodes.nodes[last].size_in_pages
                 + (size_after_extend - nodes.size_in_pages)
         };
-        if let Err(e) =
-            file.set_len((node_pages * UNIV_PAGE_SIZE) as u64).await
-        {
+        // 1.0.6 writes zeros from the current size on, so a file that is
+        // already longer (a new compressed .ibd is created with
+        // `size * UNIV_PAGE_SIZE` bytes) is never shortened.
+        let want = (node_pages * page_size) as u64;
+        let res = match file.size().await {
+            Ok(have) if have >= want => Ok(()),
+            _ => file.set_len(want).await,
+        };
+        if let Err(e) = res {
             error!("extend: {e}");
             return false;
         }
@@ -1027,7 +1060,7 @@ impl Fil {
                 }
             };
         let page = file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await;
-        let size = file.size().await.unwrap_or(0) / UNIV_PAGE_SIZE as u64;
+        let bytes = file.size().await.unwrap_or(0);
         drop(file);
         let page = match page {
             Ok(p) => p,
@@ -1045,6 +1078,13 @@ impl Fil {
             return None;
         }
         let flags = crate::fsp::fsp0fsp::fsp_header_get_flags(&page)?;
+        let Ok(zip_size) = fsp_flags_get_zip_size(flags) else {
+            error!("tablespace {path} has invalid flags {flags:#x}");
+            return None;
+        };
+        // The size of a compressed space is counted in compressed pages
+        // (fil_node_open_file).
+        let size = bytes / fsp_page_size(zip_size) as u64;
         if !self.space_create(path, id, flags as usize, FilType::FilTablespace)
         {
             return None;
@@ -1139,6 +1179,33 @@ impl Fil {
         .await
         .unwrap_or(false)
     }
+}
+
+/// Page 0 as `fil_create_new_single_table_tablespace` writes it: a zeroed
+/// page with the space id and flags in the space header and the space id
+/// in the FIL header, stamped by `buf_flush_init_for_writing` with LSN 0
+/// and checksums on. For a compressed space this is the zip_size-byte
+/// image of the (`FIL_PAGE_TYPE_ALLOCATED`) page with the compressed page
+/// checksum; otherwise the whole `UNIV_PAGE_SIZE` page.
+pub fn fil_initial_page0(
+    space_id: SpaceId,
+    flags: u32,
+    zip_size: usize,
+) -> Vec<u8> {
+    let mut page = vec![0u8; UNIV_PAGE_SIZE];
+    fsp_header_init_fields(&mut page, space_id, flags);
+    mach_write_to_4(&mut page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..], space_id);
+    if zip_size == 0 {
+        let frame: &mut [u8; UNIV_PAGE_SIZE] =
+            page.as_mut_slice().try_into().expect("page sized");
+        buf_flush_init_for_writing(frame, 0, true);
+    } else {
+        page.truncate(zip_size);
+        crate::buf::buf0zip::buf_flush_init_for_writing_zip(
+            &mut page, 0, true,
+        );
+    }
+    page
 }
 
 /// First id reserved for redo log spaces; data space ids stay below it.

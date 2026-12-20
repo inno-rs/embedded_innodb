@@ -1,0 +1,454 @@
+//! Compressed pages in both pools: a compressed space's pages are read as
+//! `zip_size`-byte images into a frame plus a `PageZipDes`, written back
+//! as stamped images, carried by the doublewrite area in zero-padded
+//! slots, and their images are accounted to buddy chunks.
+//!
+//! ref: buf/buf0buf.c `buf_zip_decompress`, buf/buf0flu.c
+//! `buf_flush_init_for_writing`, `buf_flush_post_to_doublewrite_buf`.
+
+use std::time::Duration;
+
+use super::{
+    conformance::{Env, PoolFactory},
+    hash_tests::HashFactory,
+    vm_tests::VmFactory,
+};
+use crate::{
+    buf::{
+        buf0checksum::BUF_NO_CHECKSUM_MAGIC,
+        buf0zip::{buf_flush_init_for_writing_zip, buf_page_is_corrupted_zip},
+        pool::{
+            BufPoolConfig, BufferPool, GetMode, LatchMode, ShutdownFlush,
+            dblwr::DoubleWrite,
+        },
+    },
+    fil::fil0types::{
+        FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_FILE_FLUSH_LSN,
+        FIL_PAGE_LSN, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_OR_CHKSUM,
+        FIL_PAGE_TYPE, FilPageType, FilType,
+    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    os::os0file::{CreateMode, OsFile},
+    page::page0zip::page_zip_calc_checksum,
+};
+
+/// The compressed space of the tests.
+const ZSPACE: u32 = 5;
+/// Its pages.
+const ZPAGES: u32 = 64;
+/// Payload offset (after the FIL header, inside every `zip_size`).
+const PAYLOAD: usize = 38;
+/// The compressed page sizes.
+const SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
+
+/// `FSP_SPACE_FLAGS` of a compact table with compressed pages of
+/// `zip_size` bytes.
+fn zip_flags(zip_size: usize) -> usize {
+    let ssize = (zip_size / 512).trailing_zeros() as usize;
+    (ssize << 1) | 1
+}
+
+fn zid(n: u32) -> PageId {
+    PageId { space_id: ZSPACE, page_no: n }
+}
+
+fn be32(b: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+/// The initial file image of page `n`: `ZBLOB` on odd pages (the image
+/// is the page), `ALLOCATED` on even ones (the frame is the page).
+fn initial_zip_page(zip_size: usize, n: u32) -> Vec<u8> {
+    let mut p = vec![0u8; zip_size];
+    p[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4].copy_from_slice(&n.to_be_bytes());
+    p[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID + 4]
+        .copy_from_slice(&ZSPACE.to_be_bytes());
+    if n % 2 == 1 {
+        p[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+            .copy_from_slice(&(FilPageType::ZBlob as u16).to_be_bytes());
+    }
+    p[PAYLOAD..PAYLOAD + 4].copy_from_slice(&(n ^ 0x5A5A_0000).to_be_bytes());
+    // A byte at the end of the image, which must survive the round trip.
+    p[zip_size - 9] = n as u8 | 0x80;
+    buf_flush_init_for_writing_zip(&mut p, 500 + u64::from(n), true);
+    p
+}
+
+/// Adds the compressed space (before the pool is made).
+fn add_zip_space(env: &Env, zip_size: usize) {
+    let path = env.dir.path().join("z.ibd");
+    let f = OsFile::create(path.to_str().unwrap(), CreateMode::OsFileCreate)
+        .unwrap();
+    for n in 0..ZPAGES {
+        f.write_all_at(
+            &initial_zip_page(zip_size, n),
+            u64::from(n) * zip_size as u64,
+        )
+        .unwrap();
+    }
+    assert!(env.fil.space_create(
+        "z",
+        ZSPACE,
+        zip_flags(zip_size),
+        FilType::FilTablespace
+    ));
+    assert!(env.fil.node_create(
+        path.to_str().unwrap(),
+        ZPAGES as usize,
+        ZSPACE,
+        false
+    ));
+    assert_eq!(env.fil.space_zip_size(ZSPACE), Some(zip_size));
+}
+
+fn cfg(frames: usize) -> BufPoolConfig {
+    BufPoolConfig {
+        alloc_wait: Duration::from_secs(10),
+        ..BufPoolConfig::with_frames(frames)
+    }
+}
+
+async fn disk(env: &Env, zip_size: usize, n: u32) -> Vec<u8> {
+    env.fil.read(ZSPACE, n, 0, zip_size).await.unwrap()
+}
+
+async fn xget<P: BufferPool>(
+    p: &P,
+    n: u32,
+) -> Result<crate::buf::pool::PageWriteGuard<'_>, DbErr> {
+    Ok(p.get(zid(n), LatchMode::Exclusive, GetMode::Always)
+        .await?
+        .expect("Always yields")
+        .into_write())
+}
+
+/// Bumps the payload of page `n`: in the frame of an `ALLOCATED` page, in
+/// the image of a `ZBLOB` page (what the flush writes for each).
+async fn modify<P: BufferPool>(env: &Env, p: &P, n: u32) {
+    let mut g = xget(p, n).await.unwrap();
+    {
+        let (frame, zip) = g.page_and_zip_mut();
+        let zip = zip.expect("a compressed page has an image");
+        let target: &mut [u8] = if n % 2 == 1 { &mut zip.data } else { frame };
+        let v = be32(target, PAYLOAD) + 1;
+        target[PAYLOAD..PAYLOAD + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    let (s, e) = env.lsn();
+    p.note_modification(&mut g, s, e);
+}
+
+pub(crate) async fn zip_read_modify_flush_reread<F: PoolFactory>() {
+    for zip_size in SIZES {
+        let env = Env::new();
+        add_zip_space(&env, zip_size);
+        let p = F::make(&env, cfg(24), env.deps());
+        p.space_added(ZSPACE, ZPAGES).unwrap();
+        assert_eq!(p.space_zip_size(ZSPACE), Some(zip_size));
+        assert_eq!(p.space_zip_size(1), Some(0));
+        // Read: the image is the file's, the frame holds it followed by
+        // zeros.
+        for n in [2, 3] {
+            let g = p
+                .get(zid(n), LatchMode::Shared, GetMode::Always)
+                .await
+                .unwrap()
+                .unwrap();
+            let want = initial_zip_page(zip_size, n);
+            let z = g.zip().expect("image");
+            assert_eq!(&z.data[..], &want[..], "zip {zip_size} page {n}");
+            assert_eq!(&g.as_ref()[..zip_size], &want[..]);
+            assert!(g.as_ref()[zip_size..].iter().all(|&b| b == 0));
+            drop(g);
+        }
+        // An uncompressed space has no image.
+        let g = p
+            .get(
+                PageId { space_id: 1, page_no: 3 },
+                LatchMode::Shared,
+                GetMode::Always,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(g.zip().is_none());
+        drop(g);
+        assert!(p.stats().zip_chunks >= 1 || zip_size == UNIV_PAGE_SIZE);
+
+        for n in 0..8 {
+            modify(&env, &p, n).await;
+        }
+        let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+        assert_eq!(r.pages_written, 8);
+        for n in 0..8 {
+            let img = disk(&env, zip_size, n).await;
+            assert!(!buf_page_is_corrupted_zip(&img, true), "page {n}");
+            assert_eq!(
+                be32(&img, FIL_PAGE_SPACE_OR_CHKSUM),
+                page_zip_calc_checksum(&img)
+            );
+            assert_ne!(be32(&img, FIL_PAGE_LSN + 4), 0, "LSN stamped");
+            assert!(
+                img[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert_eq!(be32(&img, PAYLOAD), (n ^ 0x5A5A_0000) + 1);
+            assert_eq!(img[zip_size - 9], n as u8 | 0x80);
+        }
+        // The neighbours on disk are untouched (writes are zip_size long
+        // at page_no * zip_size).
+        assert_eq!(
+            disk(&env, zip_size, 8).await,
+            initial_zip_page(zip_size, 8)
+        );
+        // Evict everything, read again.
+        p.drop_space(ZSPACE).await.unwrap();
+        assert_eq!(p.stats().zip_chunks, 0, "chunks return with the pages");
+        for n in 0..8 {
+            let g = xget(&p, n).await.unwrap();
+            assert_eq!(be32(g.as_ref(), PAYLOAD), (n ^ 0x5A5A_0000) + 1);
+            assert_eq!(
+                be32(&g.zip().unwrap().data, PAYLOAD),
+                (n ^ 0x5A5A_0000) + 1
+            );
+        }
+        p.shutdown(ShutdownFlush::Normal).await.unwrap();
+        F::quiescent(&p).await;
+    }
+}
+
+pub(crate) async fn zip_eviction_under_pressure<F: PoolFactory>() {
+    // More pages than frames: images come and go with their frames, and
+    // buddy chunks are taken and given back.
+    for zip_size in [1024, 4096] {
+        let env = Env::new();
+        add_zip_space(&env, zip_size);
+        let p = F::make(&env, cfg(12), env.deps());
+        p.space_added(ZSPACE, ZPAGES).unwrap();
+        for round in 0..2u32 {
+            for n in 0..ZPAGES {
+                modify(&env, &p, n).await;
+                let g = xget(&p, n).await.unwrap();
+                assert_eq!(be32(g.as_ref(), FIL_PAGE_OFFSET), n);
+                let z = g.zip().unwrap();
+                let v = if n % 2 == 1 {
+                    be32(&z.data, PAYLOAD)
+                } else {
+                    be32(g.as_ref(), PAYLOAD)
+                };
+                assert_eq!(v, (n ^ 0x5A5A_0000) + round + 1);
+            }
+        }
+        p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+        for n in 0..ZPAGES {
+            let img = disk(&env, zip_size, n).await;
+            assert!(!buf_page_is_corrupted_zip(&img, true));
+            assert_eq!(be32(&img, PAYLOAD), (n ^ 0x5A5A_0000) + 2);
+        }
+        let st = p.stats();
+        assert!(st.pages_free + st.pages_data + st.zip_chunks <= 12, "{st:?}");
+        p.shutdown(ShutdownFlush::Normal).await.unwrap();
+        F::quiescent(&p).await;
+    }
+}
+
+pub(crate) async fn zip_corruption_is_detected<F: PoolFactory>() {
+    let zip_size = 2048;
+    let env = Env::new();
+    add_zip_space(&env, zip_size);
+    let p = F::make(&env, cfg(16), env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let mut bad = initial_zip_page(zip_size, 6);
+    bad[zip_size - 100] ^= 1;
+    env.fil.write(ZSPACE, 6, 0, &bad).await.unwrap();
+    assert_eq!(
+        p.get(zid(6), LatchMode::Shared, GetMode::Always).await.err(),
+        Some(DbErr::Corruption)
+    );
+    // The magic value is accepted whatever the contents.
+    bad[..4].copy_from_slice(&BUF_NO_CHECKSUM_MAGIC.to_be_bytes());
+    env.fil.write(ZSPACE, 6, 0, &bad).await.unwrap();
+    let g = p
+        .get(zid(6), LatchMode::Shared, GetMode::Always)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.zip().unwrap().data[zip_size - 100], bad[zip_size - 100]);
+    drop(g);
+    // A compressed index page cannot be decompressed without the codec
+    // (phase A); its read fails cleanly.
+    let mut idx = initial_zip_page(zip_size, 7);
+    idx[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+        .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
+    buf_flush_init_for_writing_zip(&mut idx, 1, true);
+    env.fil.write(ZSPACE, 7, 0, &idx).await.unwrap();
+    let r = p.get(zid(7), LatchMode::Shared, GetMode::Always).await;
+    assert_eq!(r.err(), Some(DbErr::Corruption));
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn zip_checksums_off_stamps_magic<F: PoolFactory>() {
+    let zip_size = 1024;
+    let env = Env::new();
+    add_zip_space(&env, zip_size);
+    let c = BufPoolConfig { use_checksums: false, ..cfg(16) };
+    let p = F::make(&env, c, env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    modify(&env, &p, 4).await;
+    p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+    let img = disk(&env, zip_size, 4).await;
+    assert_eq!(be32(&img, FIL_PAGE_SPACE_OR_CHKSUM), BUF_NO_CHECKSUM_MAGIC);
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn zip_create_gives_a_zero_image<F: PoolFactory>() {
+    let zip_size = 4096;
+    let env = Env::new();
+    add_zip_space(&env, zip_size);
+    let p = F::make(&env, cfg(16), env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let (s, e) = env.lsn();
+    // Absent and resident pages alike.
+    drop(xget(&p, 9).await.unwrap());
+    for n in [9, 10] {
+        let mut g = p.create(zid(n)).await.unwrap();
+        assert!(g.zip().unwrap().data.iter().all(|&b| b == 0));
+        assert_eq!(g.zip_size(), zip_size);
+        let (frame, _) = g.page_and_zip_mut();
+        frame[FIL_PAGE_OFFSET..FIL_PAGE_OFFSET + 4]
+            .copy_from_slice(&n.to_be_bytes());
+        frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID
+            ..FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID + 4]
+            .copy_from_slice(&ZSPACE.to_be_bytes());
+        frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
+            .copy_from_slice(&(FilPageType::Xdes as u16).to_be_bytes());
+        p.note_modification(&mut g, s, e);
+    }
+    p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+    for n in [9, 10] {
+        let img = disk(&env, zip_size, n).await;
+        assert!(!buf_page_is_corrupted_zip(&img, true));
+        assert_eq!(be32(&img, FIL_PAGE_OFFSET), n);
+        assert!(img[PAYLOAD..zip_size - 8].iter().all(|&b| b == 0));
+    }
+    F::quiescent(&p).await;
+}
+
+pub(crate) async fn zip_doublewrite_layout_and_restore<F: PoolFactory>() {
+    for zip_size in [1024, 8192] {
+        let env = Env::new();
+        add_zip_space(&env, zip_size);
+        let mut deps = env.deps();
+        deps.doublewrite = Some([64, 128]);
+        let p = F::make(&env, cfg(32), deps);
+        p.space_added(ZSPACE, ZPAGES).unwrap();
+        for n in 0..6 {
+            modify(&env, &p, n).await;
+        }
+        let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+        assert_eq!(r.dblwr_pages, 6);
+        // Each slot: the image, then zeros up to 16 KiB.
+        let mut seen = Vec::new();
+        for i in 0..6 {
+            let slot =
+                env.fil.read(0, 64 + i, 0, UNIV_PAGE_SIZE).await.unwrap();
+            let home = be32(&slot, FIL_PAGE_OFFSET);
+            assert_eq!(be32(&slot, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID), ZSPACE);
+            assert_eq!(
+                &slot[..zip_size],
+                &disk(&env, zip_size, home).await[..]
+            );
+            assert!(slot[zip_size..].iter().all(|&b| b == 0));
+            seen.push(home);
+        }
+        seen.sort();
+        assert_eq!(seen, (0..6).collect::<Vec<_>>());
+        // Tear a home page, restore it from the area.
+        let mut torn = disk(&env, zip_size, 3).await;
+        torn[zip_size / 2..]
+            .copy_from_slice(&initial_zip_page(zip_size, 3)[zip_size / 2..]);
+        torn[PAYLOAD] ^= 0x40;
+        env.fil.write(ZSPACE, 3, 0, &torn).await.unwrap();
+        assert!(buf_page_is_corrupted_zip(&torn, true));
+        let d = DoubleWrite::new(64, 128);
+        assert_eq!(d.restore(&env.fil, true).await.unwrap(), 1);
+        let fixed = disk(&env, zip_size, 3).await;
+        assert!(!buf_page_is_corrupted_zip(&fixed, true));
+        assert_eq!(be32(&fixed, PAYLOAD), (3 ^ 0x5A5A_0000) + 1);
+        // The neighbour was not overwritten by a 16 KiB write.
+        assert_eq!(
+            be32(&disk(&env, zip_size, 4).await, PAYLOAD),
+            (4 ^ 0x5A5A_0000) + 1
+        );
+        assert_eq!(
+            disk(&env, zip_size, 6).await,
+            initial_zip_page(zip_size, 6)
+        );
+        assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
+        F::quiescent(&p).await;
+    }
+}
+
+pub(crate) async fn zip_pool_page_store<F: PoolFactory>() {
+    use crate::{buf::pool::store::PoolPageStore, log::log0store::PageStore};
+    let zip_size = 2048;
+    let env = Env::new();
+    add_zip_space(&env, zip_size);
+    let p = F::make(&env, cfg(16), env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let store = PoolPageStore::new(&p, env.fil.clone());
+    assert_eq!(store.zip_size(ZSPACE), zip_size);
+    assert_eq!(store.zip_size(1), 0);
+    let page = store.read_page(ZSPACE, 5).await.unwrap();
+    assert_eq!(&page[..zip_size], &initial_zip_page(zip_size, 5)[..]);
+    assert!(page[zip_size..].iter().all(|&b| b == 0));
+    // A write reaches the file (zip_size bytes) and the resident copy.
+    drop(xget(&p, 5).await.unwrap());
+    let mut new = page.clone();
+    new[PAYLOAD] ^= 0xff;
+    buf_flush_init_for_writing_zip(&mut new[..zip_size], 7, true);
+    store.write_page(ZSPACE, 5, &new).await.unwrap();
+    assert_eq!(&disk(&env, zip_size, 5).await[..], &new[..zip_size]);
+    assert_eq!(disk(&env, zip_size, 6).await, initial_zip_page(zip_size, 6));
+    let g = xget(&p, 5).await.unwrap();
+    assert_eq!(&g.zip().unwrap().data[..], &new[..zip_size]);
+    assert_eq!(&g.as_ref()[..zip_size], &new[..zip_size]);
+    drop(g);
+    F::quiescent(&p).await;
+}
+
+/// Instantiates the compressed-page tests for a factory.
+macro_rules! zip_suite {
+    ($factory:ty; $($name:ident),* $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $name() {
+                super::$name::<$factory>().await
+            }
+        )*
+    };
+}
+
+mod hash_pool {
+    zip_suite!(super::HashFactory;
+        zip_read_modify_flush_reread,
+        zip_eviction_under_pressure,
+        zip_corruption_is_detected,
+        zip_checksums_off_stamps_magic,
+        zip_create_gives_a_zero_image,
+        zip_doublewrite_layout_and_restore,
+        zip_pool_page_store,
+    );
+}
+
+mod vm_pool {
+    zip_suite!(super::VmFactory;
+        zip_read_modify_flush_reread,
+        zip_eviction_under_pressure,
+        zip_corruption_is_detected,
+        zip_checksums_off_stamps_magic,
+        zip_create_gives_a_zero_image,
+        zip_doublewrite_layout_and_restore,
+        zip_pool_page_store,
+    );
+}

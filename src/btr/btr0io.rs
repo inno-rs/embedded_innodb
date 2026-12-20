@@ -220,6 +220,10 @@ impl FilePages for MemBtr {
     fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
         self.spaces.set_log_mode(mode)
     }
+
+    fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
+        self.spaces.space_zip_size(space)
+    }
 }
 
 impl FspIo for MemBtr {
@@ -376,7 +380,8 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
             buf::pool::LatchMode,
             ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE},
         };
-        let bm = ibuf0bitmap::ibuf_bitmap_page_id(page);
+        let zip_size = FilePages::space_zip_size(self, page.space_id)?;
+        let bm = ibuf0bitmap::ibuf_bitmap_page_id(zip_size, page);
         match self.latch_of(bm) {
             Some(LatchMode::Exclusive) => {
                 ibuf0bitmap::ibuf_bitmap_set_bits(

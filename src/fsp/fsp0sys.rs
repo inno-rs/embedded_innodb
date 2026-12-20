@@ -21,7 +21,7 @@ use crate::{
         },
     },
     fut::fut0lst::{FilAddr, flst_init},
-    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, PageNo, SpaceId},
     page::{
         page0page::{
             PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER, page_create_logged,
@@ -93,13 +93,17 @@ async fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<(), DbErr> {
-    let bitmap = xdes_calc_descriptor_page(page_no) + FSP_IBUF_BITMAP_OFFSET;
-    let bit = (page_no as usize % UNIV_PAGE_SIZE) * IBUF_BITS_PER_PAGE
-        + IBUF_BITMAP_FREE;
+    let zip_size = io.space_zip_size(space)?;
+    let bitmap =
+        xdes_calc_descriptor_page(zip_size, page_no) + FSP_IBUF_BITMAP_OFFSET;
+    let (off, nth) = crate::ibuf::ibuf0bitmap::ibuf_bitmap_bit_pos(
+        zip_size,
+        page_no,
+        IBUF_BITMAP_FREE,
+    );
     let mut p = io.page_mut(space, bitmap).await?;
-    let off = PAGE_DATA + bit / 8;
     let mut b = be::u8_at(p.as_ref(), off)?;
-    b &= !(0b11 << (bit % 8));
+    b &= !(0b11 << nth);
     p.write_u8(off, b);
     Ok(())
 }

@@ -53,6 +53,7 @@ use super::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
         LatchMode, ShutdownFlush,
     },
+    buddy::BuddyBlock,
     core::{Counters, PoolCore},
     dblwr::DoubleWrite,
     flush::{FlushCtx, FlushList},
@@ -399,6 +400,37 @@ impl VmInner {
         }
     }
 
+    /// The compressed page size of `id`'s space (0: uncompressed or
+    /// unknown).
+    fn zip_size_of(&self, id: PageId) -> usize {
+        self.flush.fil.space_zip_size(id.space_id).unwrap_or(0)
+    }
+
+    /// A buddy block for a compressed image of `zip_size` bytes (none for
+    /// 0), taking a free descriptor out of circulation as a new chunk if
+    /// needed (the chunk counts against the memory limit like a page).
+    async fn zip_block(
+        self: &Arc<Self>,
+        zip_size: usize,
+    ) -> Result<Option<BuddyBlock>, DbErr> {
+        if zip_size == 0 {
+            return Ok(None);
+        }
+        if let Some(b) = self.core.buddy_try_alloc(zip_size) {
+            return Ok(Some(b));
+        }
+        let chunk = self.alloc_desc().await?;
+        Ok(Some(self.core.buddy_add_chunk_alloc(chunk, zip_size)))
+    }
+
+    /// Free a buddy block; a chunk that became empty is a free descriptor
+    /// again.
+    fn free_zip_block(&self, block: Option<BuddyBlock>) {
+        if let Some(chunk) = block.and_then(|b| self.core.buddy_free(b)) {
+            self.push_free(chunk);
+        }
+    }
+
     /// Pop a free descriptor, evicting (and flushing) if none is free.
     async fn alloc_desc(self: &Arc<Self>) -> Result<DescId, DbErr> {
         loop {
@@ -417,11 +449,16 @@ impl VmInner {
         id: PageId,
         b: DescId,
         read_in: bool,
+        zip: (usize, Option<BuddyBlock>),
     ) -> bool {
         if !at.word.claim() {
             self.push_free(b);
+            self.free_zip_block(zip.1);
             return false;
         }
+        // SAFETY: U3: X is held on the page `b` is about to describe.
+        let old = unsafe { self.core.zip_install(b, zip.0, zip.1) };
+        self.free_zip_block(old);
         let m = self.core.meta(b);
         m.page_id.store(encode_page_id(id), Ordering::Release);
         if read_in {
@@ -444,8 +481,16 @@ impl VmInner {
         at: PageAddr<'a>,
         latch: LatchMode,
     ) -> Result<Option<Latched<'a>>, DbErr> {
-        let b = self.alloc_desc().await?;
-        if !self.claim(&at, id, b, true) {
+        let zip_size = self.zip_size_of(id);
+        let zblock = self.zip_block(zip_size).await?;
+        let b = match self.alloc_desc().await {
+            Ok(b) => b,
+            Err(e) => {
+                self.free_zip_block(zblock);
+                return Err(e);
+            }
+        };
+        if !self.claim(&at, id, b, true, (zip_size, zblock)) {
             return Ok(None);
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -475,6 +520,9 @@ impl VmInner {
     /// reset, unbind, `EVICTED` (v+1, wakes waiters), descriptor freed.
     fn finish_evict(&self, b: DescId) {
         let word = self.core.word(b);
+        // SAFETY: U3: X is held on `b` (caller).
+        let zblock = unsafe { self.core.zip_take_block(b) };
+        self.free_zip_block(zblock);
         self.core.meta(b).reset();
         self.core.unbind(b);
         self.core.evict_word_at(word);
@@ -659,6 +707,16 @@ impl VmInner {
             match self.core.lot.latch(at.word, LatchMode::Exclusive).await {
                 Ok(()) => match self.check_latched(&at, id) {
                     Some(b) => {
+                        // SAFETY: U3: X held on `b`.
+                        unsafe {
+                            let block = self.core.zip_take_block(b);
+                            let old = self.core.zip_install(
+                                b,
+                                self.zip_size_of(id),
+                                block,
+                            );
+                            self.free_zip_block(old);
+                        }
                         Self::init_created(at.frame);
                         return Ok(Latched {
                             b,
@@ -672,8 +730,16 @@ impl VmInner {
                     }
                 },
                 Err(_) => {
-                    let b = self.alloc_desc().await?;
-                    if !self.claim(&at, id, b, false) {
+                    let zip_size = self.zip_size_of(id);
+                    let zblock = self.zip_block(zip_size).await?;
+                    let b = match self.alloc_desc().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.free_zip_block(zblock);
+                            return Err(e);
+                        }
+                    };
+                    if !self.claim(&at, id, b, false, (zip_size, zblock)) {
                         continue;
                     }
                     Self::init_created(at.frame);
@@ -729,8 +795,20 @@ impl VmInner {
             if !at.word.load().is_evicted() {
                 continue;
             }
-            let Some(b) = self.free_list().1.pop() else { return };
-            if !self.claim(&at, id, b, true) {
+            let zip_size = self.zip_size_of(id);
+            let zblock = if zip_size == 0 {
+                None
+            } else if let Some(z) = self.core.buddy_try_alloc(zip_size) {
+                Some(z)
+            } else {
+                let Some(c) = self.free_list().1.pop() else { return };
+                Some(self.core.buddy_add_chunk_alloc(c, zip_size))
+            };
+            let Some(b) = self.free_list().1.pop() else {
+                self.free_zip_block(zblock);
+                return;
+            };
+            if !self.claim(&at, id, b, true, (zip_size, zblock)) {
                 continue;
             }
             self.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -887,10 +965,12 @@ impl VmInner {
     fn stats(&self) -> BufPoolStats {
         let c = &self.core.counters;
         let free = self.free_len();
+        let chunks = self.core.buddy_chunks();
         BufPoolStats {
             pages_total: self.core.len(),
             pages_free: free,
-            pages_data: self.core.len() - free,
+            zip_chunks: chunks,
+            pages_data: self.core.len() - free - chunks,
             pages_dirty: self.flush.list.len(),
             read_requests: Counters::get(&c.read_requests),
             reads: Counters::get(&c.reads),
@@ -941,8 +1021,37 @@ impl VmInner {
             assert_eq!(at.frame, core.frame_ptr(b), "desc {b} frame");
             assert_eq!(at.desc.load(Ordering::Acquire), b, "desc {b} index");
         }
-        assert_eq!(self.free_len() + bound, core.len(), "descriptors leaked");
+        assert_eq!(
+            self.free_len() + bound + core.buddy_chunks(),
+            core.len(),
+            "descriptors leaked"
+        );
     }
+}
+
+/// The checks of an uncompressed page just read into the frame of `b`
+/// (X held by the reading task).
+fn uncompressed_read_check(
+    inner: &VmInner,
+    b: DescId,
+    id: PageId,
+) -> Result<(), DbErr> {
+    let core = &inner.core;
+    // SAFETY: U2: X held by the reading task, no writer.
+    let frame: &[u8; UNIV_PAGE_SIZE] =
+        unsafe { core.frame(b) }.try_into().expect("page sized");
+    if let Err(c) = buf_page_check(frame, inner.cfg.use_checksums) {
+        error!(%id, "page failed the checksum check on read: {c}");
+        return Err(DbErr::Corruption);
+    }
+    let space = mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
+    let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
+    if (space, page_no) != (id.space_id, id.page_no)
+        && frame.iter().any(|&x| x != 0)
+    {
+        warn!(%id, space, page_no, "page header names another page");
+    }
+    Ok(())
 }
 
 /// Detached read-in task (3.3, D6). Owns the X latch of the page until it
@@ -971,33 +1080,38 @@ async fn read_in(
     let inner = undo.inner.clone();
     let core = &inner.core;
     let frame = core.frame_ptr(b);
-    let buf = RawBuf::new(frame, UNIV_PAGE_SIZE);
-    // SAFETY: U5: this task holds X on the page (claimed by the miss), so
-    // nobody else touches the frame until we release it; the arena lives as
-    // long as `inner`, which this task owns. If this future is dropped
-    // mid-read, `RawIoFuture::drop` waits for the operation before `undo`
-    // releases the memory (never with I/O in flight, U4).
-    let res =
-        unsafe { inner.flush.fil.read_raw(id.space_id, id.page_no, 0, buf) }
-            .await;
-    let res = res.and_then(|()| {
-        // SAFETY: U2: X held by this task, no writer.
-        let frame: &[u8; UNIV_PAGE_SIZE] =
-            unsafe { core.frame(b) }.try_into().expect("page sized");
-        if let Err(c) = buf_page_check(frame, inner.cfg.use_checksums) {
-            error!(%id, "page failed the checksum check on read: {c}");
-            return Err(DbErr::Corruption);
+    // SAFETY: U2: this task holds X on the page (claimed by the miss).
+    let zip_size = unsafe { core.zip(b) }.map_or(0, |z| z.data.len());
+    let res = if zip_size != 0 {
+        // A compressed page: read zip_size bytes into the image, then
+        // check and decompress it into the frame.
+        let read =
+            inner.flush.fil.read(id.space_id, id.page_no, 0, zip_size).await;
+        read.and_then(|img| {
+            // SAFETY: U3: X held by this task; no other reference.
+            let (frame, zip) = unsafe { core.frame_and_zip_mut(b) };
+            let zip = zip.expect("zip slot installed by the miss");
+            zip.data.copy_from_slice(&img);
+            crate::buf::buf0zip::buf_zip_read_complete(
+                id,
+                zip,
+                frame,
+                inner.cfg.use_checksums,
+            )
+        })
+    } else {
+        let buf = RawBuf::new(frame, UNIV_PAGE_SIZE);
+        // SAFETY: U5: this task holds X on the page (claimed by the miss),
+        // so nobody else touches the frame until we release it; the arena
+        // lives as long as `inner`, which this task owns. If this future
+        // is dropped mid-read, `RawIoFuture::drop` waits for the operation
+        // before `undo` releases the memory (never with I/O in flight, U4).
+        let res = unsafe {
+            inner.flush.fil.read_raw(id.space_id, id.page_no, 0, buf)
         }
-        let space =
-            mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
-        let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
-        if (space, page_no) != (id.space_id, id.page_no)
-            && frame.iter().any(|&x| x != 0)
-        {
-            warn!(%id, space, page_no, "page header names another page");
-        }
-        Ok(())
-    });
+        .await;
+        res.and_then(|()| uncompressed_read_check(&inner, b, id))
+    };
     if res.is_ok() {
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
@@ -1214,6 +1328,10 @@ impl BufferPool for VmPool {
         space: SpaceId,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         self.inner.drop_space(space)
+    }
+
+    fn space_zip_size(&self, space: SpaceId) -> Option<usize> {
+        self.inner.flush.fil.space_zip_size(space)
     }
 
     fn stats(&self) -> BufPoolStats {
