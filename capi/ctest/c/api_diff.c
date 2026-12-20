@@ -1791,6 +1791,34 @@ static void restart_check(void)
 static void t_idx_control(void) { start(); t1_rows(); idx_variant_ub("c3", 0, NULL, 0, 1); stop(); restart_check(); }
 static void t_idx_upper_only(void) { start(); t1_rows(); idx_variant("C3", 0, NULL, 0); stop(); restart_check(); }
 
+/* An index created after a cursor was opened is found through that
+   cursor (1.0.6 walks the cached table's current index list), and one
+   dropped since is not. */
+static void t_idx_after_open(void)
+{
+	ib_trx_t t, d; ib_crsr_t c, ic; ib_idx_sch_t i; ib_id_t iid = 0; int n = 0;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	d = xtrx();
+	E("idx create i3", ib_index_schema_create(d, "i3", "test/t1", &i));
+	E("add_col", ib_index_schema_add_col(i, "c3", 0));
+	E("index_create", ib_index_create(i, &iid));
+	ib_index_schema_delete(i);
+	E("commit ddl", ib_trx_commit(d));
+	E("commit", ib_trx_commit(t));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_reset(c);
+	ib_cursor_attach_trx(c, t);
+	E("open i3 from old cursor", ib_cursor_open_index_using_name(c, "i3", &ic));
+	if (ib_cursor_first(ic) == DB_SUCCESS) do n++; while (ib_cursor_next(ic) == DB_SUCCESS);
+	P("i3 entries=%d\n", n);
+	ib_cursor_close(ic);
+	ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
 static void t_misc(void)
 {
 	int k; ib_trx_t t;
@@ -1807,7 +1835,7 @@ static void t_misc(void)
 
 struct { const char* n; void (*f)(void); } tests[] = {
 	{"misc", t_misc},
-	{"idx_control", t_idx_control}, {"idx_upper_only", t_idx_upper_only},
+	{"idx_control", t_idx_control}, {"idx_after_open", t_idx_after_open}, {"idx_upper_only", t_idx_upper_only},
 	{"client_cmp", t_client_cmp},
 	{"idx_upper_after", t_idx_upper_after},
 	{"idx_upper", t_idx_upper}, {"idx_prefix", t_idx_prefix}, {"idx_prefix_small", t_idx_prefix_small},

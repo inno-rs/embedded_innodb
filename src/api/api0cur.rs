@@ -206,43 +206,48 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_open_index_using_name`: a cursor on another index of the
     /// same table sharing this cursor's transaction. `DB_TABLE_NOT_FOUND`
     /// if the table has no index with that name (compared exactly, as
-    /// 1.0.6 does; a detached cursor ignores case).
+    /// 1.0.6 does; a detached cursor ignores case). As in 1.0.6, which
+    /// walks the cached table's index list, the table's current indexes
+    /// are searched: an index created after this cursor was opened is
+    /// found, and one dropped since is not.
     pub async fn open_index_using_name(
         &self,
         name: &str,
     ) -> Result<Cursor<'t>> {
-        let live = self.live.is_some();
-        let index = self
-            .table
-            .indexes
-            .iter()
-            .position(|i| {
-                if live {
-                    i.name == name
-                } else {
-                    i.name.eq_ignore_ascii_case(name)
-                }
-            })
-            .ok_or_else(|| {
-                Error::with_context(
-                    DbErr::TableNotFound,
-                    format!("no index {name:?}"),
-                )
-            })?;
-        match &self.live {
-            Some(l) => Cursor::open(
-                self.engine.clone(),
-                self.trx,
-                l.rt.clone(),
-                index,
-            ),
-            None => Ok(Cursor::new(
+        let not_found = || {
+            Error::with_context(
+                DbErr::TableNotFound,
+                format!("no index {name:?}"),
+            )
+        };
+        let Some(l) = &self.live else {
+            let index = self
+                .table
+                .indexes
+                .iter()
+                .position(|i| i.name.eq_ignore_ascii_case(name))
+                .ok_or_else(not_found)?;
+            return Ok(Cursor::new(
                 self.engine.clone(),
                 self.trx,
                 self.table.clone(),
                 index,
-            )),
-        }
+            ));
+        };
+        // The open cursor keeps the table in the cache (its handle count),
+        // so it is normally there; if not, the cursor's view is used.
+        let rt = self
+            .engine
+            .srv()
+            .ok()
+            .and_then(|srv| srv.refresh_row_table(l.rt.dict.id))
+            .unwrap_or_else(|| l.rt.clone());
+        let index = rt
+            .indexes
+            .iter()
+            .position(|i| i.dict.name == name)
+            .ok_or_else(not_found)?;
+        Cursor::open(self.engine.clone(), self.trx, rt, index)
     }
 
     /// `ib_cursor_reset`: detaches the transaction and resets the
