@@ -26,13 +26,13 @@ use crate::{
 
 use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
-    IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, Trx,
+    IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, TblFmt, Trx,
     TrxLevel,
     api0cfg::file_format_id,
     api0ddl::{
         Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
     },
-    api0sch::table_name_check,
+    api0sch::{table_name_check, table_schema_check},
 };
 
 /// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
@@ -268,9 +268,15 @@ impl TableMeta {
                 }
             })
             .collect();
+        // TableSchema keeps the page size in KiB, as it is given to
+        // ib_table_schema_create.
         let (fmt, page_size) = table_format(t);
-        let schema =
-            TableSchema::from_dict(&t.name.to_string(), fmt, page_size, cols);
+        let schema = TableSchema::from_dict(
+            &t.name.to_string(),
+            fmt,
+            page_size / 1024,
+            cols,
+        );
         let mut indexes = Vec::new();
         for i in &t.indexes {
             let all: Vec<usize> =
@@ -555,6 +561,28 @@ impl Engine {
             ShutdownMode::NoBufpoolFlush => SrvShutdown::NoBufpoolFlush,
         };
         srv.shutdown(mode).await.map_err(Error::from)
+    }
+
+    /// `ib_table_schema_create`: [`TableSchema::new`] plus the checks of
+    /// `ib_table_schema_check` against the current `file_per_table` and
+    /// `file_format` (a compressed table needs both `file_per_table` and
+    /// Barracuda; `DB_UNSUPPORTED` otherwise). Works on a detached engine
+    /// too (the configured values are used).
+    pub fn table_schema_create(
+        &self,
+        name: &str,
+        format: TblFmt,
+        page_size: u32,
+    ) -> Result<TableSchema> {
+        table_name_check(name)?;
+        let (per_table, file_format) = {
+            let c = self.inner.config.lock();
+            let f = file_format_id(&text(&c, "file_format")?)
+                .ok_or_else(|| Error::new(DbErr::Unsupported))?;
+            (boolean(&c, "file_per_table")?, f as u32)
+        };
+        table_schema_check(format, page_size, per_table, file_format)?;
+        TableSchema::new(name, format, page_size)
     }
 
     /// `ib_cfg_get` on a running engine.

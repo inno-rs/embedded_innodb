@@ -30,6 +30,59 @@ pub fn table_name_check(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The page size of a table of `format` as `ib_table_schema_check`
+/// normalizes it: 0 unless compressed; for `IB_TBL_COMPRESSED` 0 means 8
+/// (KiB) and only 1, 2, 4, 8 and 16 are valid (`DB_UNSUPPORTED`).
+fn compressed_page_size(format: TblFmt, page_size: u32) -> Result<u32> {
+    if format != TblFmt::Compressed {
+        // "Page size set but table format is not set to compressed.
+        // Reset to 0 since we ignore such values."
+        return Ok(0);
+    }
+    match page_size {
+        // "Set to the system default of 8K page size."
+        0 => Ok(8),
+        1 | 2 | 4 | 8 | 16 => Ok(page_size),
+        _ => Err(Error::with_context(
+            DbErr::Unsupported,
+            format!("invalid compressed page size {page_size} KiB"),
+        )),
+    }
+}
+
+/// `ib_table_schema_check`: validates the page size of a new table of
+/// `format` (see [`TableSchema::new`]) and, for a compressed table, the
+/// configuration it needs: `file_per_table` on and a `file_format` of at
+/// least Barracuda (`file_format` is the format id: 0 Antelope, 1
+/// Barracuda). Returns the normalized page size (KiB, 0 unless
+/// compressed).
+///
+/// Errors: `DB_UNSUPPORTED` for an invalid compressed page size, without
+/// `file_per_table`, or with an Antelope `file_format`.
+pub fn table_schema_check(
+    format: TblFmt,
+    page_size: u32,
+    file_per_table: bool,
+    file_format: u32,
+) -> Result<u32> {
+    let page_size = compressed_page_size(format, page_size)?;
+    if page_size != 0 {
+        if !file_per_table {
+            return Err(Error::with_context(
+                DbErr::Unsupported,
+                "compressed tables require file_per_table",
+            ));
+        }
+        if file_format < 1 {
+            return Err(Error::with_context(
+                DbErr::Unsupported,
+                "compressed tables require file_format Barracuda",
+            ));
+        }
+    }
+    Ok(page_size)
+}
+
 /// `ib_utf8_strcasecmp` for the ASCII names used here.
 fn name_eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -210,25 +263,24 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// `ib_table_schema_create`.
+    /// `ib_table_schema_create` without the configuration checks of
+    /// `ib_table_schema_check` (see [`table_schema_check`] and
+    /// [`crate::api::Engine::table_schema_create`], which does them).
+    ///
+    /// For `IB_TBL_COMPRESSED`, `page_size` is the compressed page size
+    /// in KiB: 1, 2, 4, 8 or 16, or 0 for the default of 8. For other
+    /// formats it is ignored and reported as 0.
     ///
     /// Errors: `DB_DATA_MISMATCH` for a bad name (see
-    /// [`table_name_check`]). `DB_UNSUPPORTED` for `IB_TBL_COMPRESSED`:
-    /// compressed pages are not implemented, which matches a 1.0.6 build
-    /// without `WITH_ZIP`. For other formats `page_size` is ignored and
-    /// reported as 0.
+    /// [`table_name_check`]); `DB_UNSUPPORTED` for any other compressed
+    /// page size.
     pub fn new(name: &str, format: TblFmt, page_size: u32) -> Result<Self> {
         table_name_check(name)?;
-        if format == TblFmt::Compressed {
-            return Err(Error::unsupported(
-                "IB_TBL_COMPRESSED needs page0zip, which is not implemented",
-            ));
-        }
-        let _ = page_size;
+        let page_size = compressed_page_size(format, page_size)?;
         Ok(TableSchema {
             name: name.to_owned(),
             format,
-            page_size: 0,
+            page_size,
             cols: Vec::new(),
             indexes: Vec::new(),
         })

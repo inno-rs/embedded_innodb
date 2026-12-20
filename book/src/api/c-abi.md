@@ -167,7 +167,7 @@ the Rust configuration holds a trampoline that calls it.
 | | `ib_startup` | real (an unknown format is `DB_UNSUPPORTED` and logged, as in 1.0.6) |
 | Configuration | `ib_cfg_var_get_type`, `ib_cfg_set` (all five types), `ib_cfg_get`, `ib_cfg_get_all` | real |
 | Logging, compare | `ib_logger_set`, `ib_set_client_compare` | real |
-| Table schemas | `ib_table_schema_create`, `_add_col`, `_add_index`, `_delete` | real (`IB_TBL_COMPRESSED` is `DB_UNSUPPORTED` by decision) |
+| Table schemas | `ib_table_schema_create`, `_add_col`, `_add_index`, `_delete` | real (`IB_TBL_COMPRESSED` page sizes and the `file_per_table` / Barracuda requirements are checked as in 1.0.6; `ib_table_create` of a compressed table is still `DB_UNSUPPORTED` until the compressed B-tree lands) |
 | Index schemas | `ib_index_schema_add_col`, `_set_clustered`, `_set_unique`, `_delete` | real |
 | Tuples | `ib_col_*` (5), `ib_tuple_read_*` / `ib_tuple_write_*` (20), `ib_tuple_clear`, `_copy`, `_get_n_cols`, `_get_n_user_cols`, `_delete` | real |
 | Cursors | `ib_cursor_open_index_using_name`, `_reset`, `_close`, `_attach_trx`, `_set_match_mode`, `_set_simple_select`, `_set_cluster_access`, `_stmt_begin`, `_is_positioned`, the four `*_tuple_create`, `ib_tuple_get_cluster_key` | real |
