@@ -158,7 +158,10 @@ fn table(zip_size: usize) -> String {
 }
 
 /// Row `id`: (a VARCHAR(100) NULL, b BINARY(10) NULL, c BLOB NULL, d INT).
-fn row(id: u32) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i32) {
+/// The column values of a row; `None` is SQL NULL.
+type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i32);
+
+fn row(id: u32) -> Row {
     let text = |seed: u32, len: usize| -> Vec<u8> {
         let mut x = seed.wrapping_mul(2_654_435_761) | 1;
         (0..len)
