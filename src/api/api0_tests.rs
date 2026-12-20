@@ -869,3 +869,60 @@ async fn purge_waits_for_ddl() {
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// `dict_check_tablespaces_and_store_max_id`: new space ids start above
+/// every space id in SYS_TABLES, also that of a table that cannot be
+/// loaded and whose `.ibd` file is gone (before, such a table's id was
+/// handed out again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_ids_start_above_sys_tables() {
+    use crate::dict::{
+        dict0boot::SYS_INDEXES, dict0crea::SysTableWriter, dict0mem::FIL_NULL,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |name: &str| {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        {
+            let mut pk = s.add_index("PRIMARY").unwrap();
+            pk.add_col("a", 0).unwrap();
+            pk.set_clustered();
+        }
+        s
+    };
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t1")).await.unwrap();
+    trx.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let t1 = srv.dict.table_check_if_in_cache(b"db/t1").unwrap();
+    let space = t1.space;
+    // Make db/t1 unloadable (its root freed) and remove its file.
+    let si = srv.dict.table_check_if_in_cache(SYS_INDEXES.as_bytes()).unwrap();
+    srv.adapters
+        .write_index_page_no(&si, t1.id, t1.indexes[0].id, FIL_NULL)
+        .await
+        .unwrap();
+    drop((t1, si, srv));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    std::fs::remove_file(dir.path().join("db/t1.ibd")).unwrap();
+
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t2")).await.unwrap();
+    trx.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let t2 = srv.dict.table_check_if_in_cache(b"db/t2").unwrap();
+    assert!(t2.space > space, "{} reuses {space}", t2.space);
+    drop((t2, srv));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
