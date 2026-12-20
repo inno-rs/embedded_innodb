@@ -141,6 +141,21 @@ impl PageEnv {
         }
     }
 
+    /// The log write of a transaction commit or prepare with
+    /// `flush_log_at_trx_commit` 0, 1 or 2 (see [`LogSink::commit_write`]).
+    /// The in-memory pages have no log.
+    pub async fn commit_log_write(
+        &self,
+        flush_log_at_trx_commit: u64,
+    ) -> Result<(), DbErr> {
+        match self {
+            PageEnv::Mem(_) => Ok(()),
+            PageEnv::Pool(s) => {
+                s.log.commit_write(flush_log_at_trx_commit).await
+            }
+        }
+    }
+
     /// Whether `other` is the same page environment (the same pool, or
     /// the same in-memory pages).
     pub fn same_as(&self, other: &PageEnv) -> bool {
