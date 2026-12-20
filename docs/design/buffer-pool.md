@@ -1077,7 +1077,8 @@ normative and is reflected in the body text above.
 | P5 step 1: old pool and old `Mtr` deleted, `PoolMtr` renamed `Mtr`, redo self-check, index latches | merged (#218) | `src/mtr/mtr0mtr.rs` (`Mtr`, `MtrPage`, `MtrEnv`, `IndexLatches`), `src/page/page0types.rs` (`PageWrite`) |
 | P5 step 2: async `FilePages`/`FspIo`/`BtrIo` (Mtr implements all three), `fut`/`fsp` logged | merged | `src/fut/fut0fut.rs`, `src/fsp/{fsp0io,fsp0fsp,fsp0sys}.rs`, `src/btr/btr0io.rs` |
 | P5 stage 3: trx, row, dict on the pool (`PageEnv`) | merged (#220, #223) | `src/mtr/mtr0env.rs`, `src/trx`, `src/row`, `src/dict` |
-| P5 stage 4: end-to-end crash tests, concurrency test | merged | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: end-to-end crash tests, concurrency test | merged (#226) | `src/tests/{test0crash,test0pool}.rs`, `src/row/row0pool_tests.rs` |
+| P5 stage 4: engine crash tests, C-oracle round trips through crashes | merged | `harness/tests/{engine_crash,c_oracle_roundtrip}.rs` |
 
 Deviations from the text above, all compatible with the on-disk format:
 
@@ -1195,6 +1196,20 @@ Deviations from the text above, all compatible with the on-disk format:
   timeout (statement rolled back), then 6 tasks x 30 transactions updating overlapping rows in
   random order. Every wait is under `tokio::time::timeout`; at the end purge runs, the trees and
   `fsp` validate, and every row has the value of its last committed writer.
+- **Engine crash tests** (`harness/tests/engine_crash.rs`, both pools): a child process runs the
+  engine through `innodb::api` (3 DML tasks on a COMPACT and a REDUNDANT table with `BLOB`s and a
+  secondary index, a 5 MiB pool so that the insert buffer is used; a DDL task creating tables in
+  `.ibd` files and in the system tablespace, adding indexes (DROP TABLE is off: a recovered
+  half-done drop is not yet dropped as `trx_rollback_active` does); periodic full
+  checkpoints) and is killed with `SIGKILL` after a random delay. The test rebuilds from the
+  child's report what must be on disk (each task's commits, and possibly its commit in flight),
+  restarts the engine, and checks the rows (also during the rollback of the recovered
+  transactions), every index with `btr_validate_index`, every tablespace with `fsp_validate`.
+- **C-oracle round trips** (`harness/tests/c_oracle_roundtrip.rs`, both pools): databases pass
+  between the C engine and ours both ways, each side stopping cleanly and uncleanly (with open
+  transactions); see the book's differential testing chapter. The doublewrite restore over
+  `PoolPageStore` reads the area with `PageStore::read_page_raw` (raw file reads, as 1.0.6's
+  `fil_io`), so the area's copies of other pages never enter the pool.
 - **Bugs found by these tests** (each fixed; the crash tests fail without the fix, and bug 2 also has `row0purge_tests::purge_of_a_replaced_blob_is_idempotent_*`):
   1. Commit did not force the log (`flush_log_at_trx_commit = 1`): `Trx::commit` now flushes the
      redo log up to the commit LSN after releasing the locks.

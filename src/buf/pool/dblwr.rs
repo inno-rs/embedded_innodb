@@ -136,7 +136,10 @@ impl DblwrArea {
         let mut restored = 0;
         for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
             let source_page_no = self.page_no(i);
-            let mut page = store.read_page(SYS_SPACE, source_page_no).await?;
+            // The area's pages are copies of other pages: read them from
+            // the file, not through a page cache.
+            let mut page =
+                store.read_page_raw(SYS_SPACE, source_page_no).await?;
             let page_no = mach_read_from_4(&page[FIL_PAGE_OFFSET..]);
             let space_id = if reset_space_ids {
                 mach_write_to_4(

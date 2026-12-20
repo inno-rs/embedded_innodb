@@ -26,6 +26,14 @@
    `btr_validate_index`, `fsp_validate` and the rows against a model. Each run
    prints a summary line (writes, torn write, commits, rolled-back
    transactions, checkpoint and recovered LSN, pages recovered).
+   `harness/tests/engine_crash.rs` kills a process running the whole
+   engine (`innodb::api`, both pools) at a random moment of a concurrent
+   workload of DML (secondary indexes, `BLOB`s, insert buffer), DDL and
+   checkpoints, restarts it and checks every tree, tablespace and row
+   against what the process reported as committed.
+   `harness/tests/c_oracle_roundtrip.rs` (feature `c-oracle`) passes
+   databases between our engine and the C library both ways, through
+   crashes of each (see [Differential testing and oracles](differential.md)).
    A concurrency test in the same module runs conflicting transactions on a
    multi-thread runtime and checks deadlock victims, lock wait timeouts and the
    final state, with every wait bounded by `tokio::time::timeout`.
