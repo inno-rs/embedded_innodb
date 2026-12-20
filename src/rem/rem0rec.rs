@@ -256,6 +256,60 @@ pub fn rec_set_deleted_flag(b: &mut [u8], rec: usize, comp: bool, on: bool) {
     rec_set_info_bits(b, rec, comp, bits);
 }
 
+/// `rec_set_n_owned_new` with a compressed page: the "owned" flag of
+/// `rec` in the dense directory of `page_zip` follows (not for the
+/// supremum, which has no entry).
+///
+/// ref: include/rem0rec.ic `rec_set_n_owned_new`.
+pub fn rec_set_n_owned_new(
+    b: &mut [u8],
+    page_zip: Option<&mut crate::page::page0zip::PageZipDes>,
+    rec: usize,
+    n: usize,
+) {
+    rec_set_n_owned(b, rec, true, n);
+    if let Some(z) = page_zip
+        && rec_get_status(b, rec) != REC_STATUS_SUPREMUM
+    {
+        crate::page::page0zip::page_zip_rec_set_owned(z, rec, n != 0);
+    }
+}
+
+/// `rec_set_deleted_flag_new` with a compressed page: the delete mark of
+/// `rec` in the dense directory of `page_zip` follows.
+///
+/// ref: include/rem0rec.ic `rec_set_deleted_flag_new`.
+pub fn rec_set_deleted_flag_new(
+    b: &mut [u8],
+    page_zip: Option<&mut crate::page::page0zip::PageZipDes>,
+    rec: usize,
+    on: bool,
+) {
+    rec_set_deleted_flag(b, rec, true, on);
+    if let Some(z) = page_zip {
+        crate::page::page0zip::page_zip_rec_set_deleted(z, rec, on);
+    }
+}
+
+/// `btr_rec_set_deleted_flag`: the delete mark of a record of either
+/// format; `page_zip` only for COMPACT records.
+///
+/// ref: btr/btr0cur.c `btr_rec_set_deleted_flag`.
+pub fn btr_rec_set_deleted_flag(
+    b: &mut [u8],
+    page_zip: Option<&mut crate::page::page0zip::PageZipDes>,
+    rec: usize,
+    comp: bool,
+    on: bool,
+) {
+    if comp {
+        rec_set_deleted_flag_new(b, page_zip, rec, on);
+    } else {
+        debug_assert!(page_zip.is_none());
+        rec_set_deleted_flag(b, rec, false, on);
+    }
+}
+
 /// `rec_get_node_ptr_flag`: whether a COMPACT record is a node pointer.
 pub fn rec_get_node_ptr_flag(b: &[u8], rec: usize) -> bool {
     rec_get_status(b, rec) == REC_STATUS_NODE_PTR

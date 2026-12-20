@@ -35,6 +35,7 @@ mod tests {
         let new_n_recs = page_get_n_recs(dst);
         page_delete_rec_list_end(
             src,
+            None,
             split_rec,
             index,
             Some((new_n_recs - old_n_recs, new_data_size - old_data_size)),
@@ -52,7 +53,7 @@ mod tests {
         let (_, moved) = page_copy_rec_list_start_logged(
             dst, src, split_rec, index, &mut NoLog,
         )?;
-        page_delete_rec_list_start(src, split_rec, index)?;
+        page_delete_rec_list_start(src, None, split_rec, index)?;
         Ok(moved)
     }
 
@@ -294,7 +295,8 @@ mod tests {
             for cut in 0..n {
                 let (mut p, index) = filled(comp, 0..n);
                 let rec = page_get_user_recs(&p).unwrap()[cut as usize];
-                page_delete_rec_list_end(&mut p, rec, &index, None).unwrap();
+                page_delete_rec_list_end(&mut p, None, rec, &index, None)
+                    .unwrap();
                 validate(&p, &index);
                 assert_eq!(keys(&p, &index), (0..cut).collect::<Vec<_>>());
                 // The freed space is reused.
@@ -319,7 +321,7 @@ mod tests {
 
                 let (mut p, index) = filled(comp, 0..n);
                 let rec = page_get_user_recs(&p).unwrap()[cut as usize];
-                page_delete_rec_list_start(&mut p, rec, &index).unwrap();
+                page_delete_rec_list_start(&mut p, None, rec, &index).unwrap();
                 validate(&p, &index);
                 assert_eq!(keys(&p, &index), (cut..n).collect::<Vec<_>>());
             }
@@ -327,7 +329,7 @@ mod tests {
         // Deleting from the infimum empties the page.
         let (mut p, index) = filled(comp, 0..20);
         let inf = page_get_infimum_rec(&p);
-        page_delete_rec_list_end(&mut p, inf, &index, None).unwrap();
+        page_delete_rec_list_end(&mut p, None, inf, &index, None).unwrap();
         validate(&p, &index);
         assert_eq!(page_get_n_recs(&p), 0);
         assert_eq!(page_dir_get_n_slots(&p), 2);
