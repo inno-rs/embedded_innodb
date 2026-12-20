@@ -737,11 +737,180 @@ mod tests {
         validate(&mut m, 0);
     }
 
+    // ---- compressed spaces ----------------------------------------------
+
+    /// `FSP_SPACE_FLAGS` of a compact table with `zip_size` pages.
+    fn zflags(zip_size: usize) -> u32 {
+        ((zip_size / 512).trailing_zeros() << 1) | 1
+    }
+
+    fn zibd(size: u32, zip_size: usize) -> MemSpaces {
+        let mut m = MemSpaces::new();
+        m.create_space_zip(S, size, zip_size);
+        block(fsp_header_init(&mut m, S, size, zflags(zip_size))).unwrap();
+        m
+    }
+
+    const ZIP_SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
+
     #[test]
-    fn compressed_spaces_are_rejected() {
+    fn header_flags_must_match_the_space() {
+        // Compressed flags on an uncompressed space and the reverse.
         let mut m = MemSpaces::new();
         m.create_space(S, 4);
-        assert!(block(fsp_header_init(&mut m, S, 4, 1 << 1 | 1)).is_err());
+        assert!(block(fsp_header_init(&mut m, S, 4, zflags(1024))).is_err());
+        let mut m = MemSpaces::new();
+        m.create_space_zip(S, 4, 2048);
+        assert!(block(fsp_header_init(&mut m, S, 4, 0)).is_err());
+        assert!(block(fsp_header_init(&mut m, S, 4, zflags(4096))).is_err());
+        // An invalid size code.
+        assert!(block(fsp_header_init(&mut m, S, 4, 7 << 1 | 1)).is_err());
+        // The system space is never compressed.
+        let mut m = MemSpaces::new();
+        m.create_space_zip(0, 64, 1024);
+        assert!(block(fsp_header_init(&mut m, 0, 64, zflags(1024))).is_err());
+    }
+
+    #[test]
+    fn compressed_space_header_and_first_pages() {
+        for z in ZIP_SIZES {
+            let mut m = zibd(4, z);
+            assert_eq!(m.space_zip_size(S), Ok(z));
+            let (size, limit, frag, _) = hdr(&mut m, S);
+            // Pages 0 and 1; the first segment allocates the inode page.
+            assert_eq!((size, limit, frag), (4, 64, 2), "zip {z}");
+            let h =
+                FspHeader::new_checked(block(m.page(S, 0)).unwrap()).unwrap();
+            assert_eq!(h.space_flags(), zflags(z));
+            new_seg(&mut m, S);
+            for (n, t) in [(0u32, 8u16), (1, 5), (2, 3)] {
+                let p = block(m.page(S, n)).unwrap();
+                assert_eq!(be::u16_at(p, FIL_PAGE_TYPE).unwrap(), t);
+                assert_eq!(be::u32_at(p, FIL_PAGE_OFFSET).unwrap(), n);
+                assert_eq!(be::u32_at(p, FIL_PAGE_SPACE_ID).unwrap(), S);
+                // Nothing beyond the compressed page size is used.
+                assert!(p[z..].iter().all(|&b| b == 0), "zip {z} page {n}");
+            }
+            let img = m.image(S).unwrap();
+            assert_eq!(img.len(), 4 * z);
+            validate(&mut m, S);
+        }
+    }
+
+    #[test]
+    fn compressed_inode_pages_hold_fewer_inodes() {
+        for z in [1024, 2048] {
+            let mut m = zibd(4, z);
+            let per_page = fsp_seg_inodes_per_page(z);
+            for _ in 0..per_page {
+                new_seg(&mut m, S);
+            }
+            // The first inode page is full, none has a free slot.
+            assert_eq!(
+                block(flst_collect(&mut m, S, FspList::SegInodesFull.base()))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                block(flst_collect(&mut m, S, FspList::SegInodesFree.base()))
+                    .unwrap()
+                    .is_empty()
+            );
+            new_seg(&mut m, S);
+            assert_eq!(
+                block(flst_collect(&mut m, S, FspList::SegInodesFree.base()))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            validate(&mut m, S);
+        }
+    }
+
+    #[test]
+    fn compressed_space_grows_and_places_descriptor_pages() {
+        for z in ZIP_SIZES {
+            let mut m = zibd(4, z);
+            let seg = new_seg(&mut m, S);
+            // Enough pages to pass the first descriptor group of small
+            // page sizes (1024 or 2048 pages).
+            let n = if z <= 2048 { 2200 } else { 300 };
+            for i in 0..n {
+                let p = block(fseg_alloc_free_page(
+                    &mut m,
+                    S,
+                    seg,
+                    0,
+                    Direction::FspUp,
+                ))
+                .unwrap();
+                assert_ne!(p, FILL_NULL, "zip {z} alloc {i}");
+                assert_ne!(p as usize % z, 0, "descriptor page handed out");
+                assert_ne!(p as usize % z, 1, "bitmap page handed out");
+            }
+            let (size, limit, ..) = hdr(&mut m, S);
+            // Sizes are whole megabytes of compressed pages once past the
+            // first extent.
+            assert_eq!(size as usize % (1024 * 1024 / z), 0, "zip {z}");
+            assert!(limit <= size);
+            if z <= 2048 {
+                for g in [z as u32, 2 * z as u32] {
+                    if g >= limit {
+                        continue;
+                    }
+                    let p = block(m.page(S, g)).unwrap();
+                    assert_eq!(be::u16_at(p, FIL_PAGE_TYPE).unwrap(), 9);
+                    assert_eq!(be::u32_at(p, FIL_PAGE_OFFSET).unwrap(), g);
+                    let p = block(m.page(S, g + 1)).unwrap();
+                    assert_eq!(be::u16_at(p, FIL_PAGE_TYPE).unwrap(), 5);
+                }
+            }
+            validate(&mut m, S);
+            assert_eq!(m.image(S).unwrap().len(), size as usize * z);
+        }
+    }
+
+    #[test]
+    fn compressed_single_table_space_extends_by_compressed_megabytes() {
+        // 1 KiB pages: the "extent" of fsp_try_extend_data_file is a
+        // megabyte, 1024 pages: first up to it, then one more.
+        let mut m = zibd(4, 1024);
+        assert_eq!(
+            block(fsp_try_extend_data_file(&mut m, S)).unwrap(),
+            (true, 2044)
+        );
+        assert_eq!(hdr(&mut m, S).0, 2048);
+        assert_eq!(
+            block(fsp_try_extend_data_file(&mut m, S)).unwrap(),
+            (true, 1024)
+        );
+        assert_eq!(hdr(&mut m, S).0, 3072);
+        // 16 KiB compressed pages extend like uncompressed ones.
+        let mut m = zibd(4, 16384);
+        block(fsp_try_extend_data_file(&mut m, S)).unwrap();
+        assert_eq!(hdr(&mut m, S).0, 128);
+    }
+
+    #[test]
+    fn compressed_available_space_and_reservations() {
+        // 4096 pages of 4 KiB: descriptor pages every 4096 pages.
+        let mut m = zibd(4096, 4096);
+        block(fsp_fill_free_list(&mut m, false, S)).unwrap();
+        let (size, limit, ..) = hdr(&mut m, S);
+        assert_eq!(size, 4096);
+        // n_free_up = (4096 - limit) / 64 - 1, minus one per 64 extents.
+        let up = (size - limit) / 64 - 1;
+        let up = up - up / 64;
+        let free_list = block(flst_collect(&mut m, S, FspList::Free.base()))
+            .unwrap()
+            .len() as u32;
+        let n_free = free_list + up;
+        let reserve = 2 + ((size / 64) * 2) / 200;
+        assert_eq!(
+            block(fsp_get_available_space_in_free_extents(&mut m, S)).unwrap(),
+            u64::from(n_free - reserve) * 64 * 4
+        );
     }
 
     /// Random segment operations keep every invariant of `fsp_validate`.

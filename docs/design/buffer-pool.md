@@ -2,8 +2,9 @@
 
 Status: **approved** (design only; the open questions are resolved in section 9). Scope: layer L2 of
 [ROADMAP.md](../compat/ROADMAP.md) (`src/buf`) and its contract with `fil` (L1), `mtr`/`log` (L3)
-and every page-accessing layer above. Compressed pages (`page_zip`, `buf0buddy`) and the adaptive
-hash index are out of scope for now (resolved Q9).
+and every page-accessing layer above. Compressed pages are supported by both pools (a frame plus
+a `PageZipDes` per descriptor, section 10.3). The adaptive hash index is out of scope for now
+(resolved Q9).
 
 This document fixes the `BufferPool` interface and the machinery behind it. It covers two
 implementations:
@@ -1053,7 +1054,7 @@ normative and is reflected in the body text above.
 | Q6 | Default `vm_address_reserve`, and what happens when it is exceeded? | **16 TiB, configurable; exceeding it gives `DB_OUT_OF_FILE_SPACE`.** | Far below the 128 TiB user VA. The error is explicit, with no silent implementation switch at runtime. |
 | Q7 | Is doublewrite with two batches in flight (one per area half) enough? | **Yes, sufficient.** | It matches the fixed 2×64-page area; `doublewrite=false` remains available as in 1.0.6. |
 | Q8 | exmap read-protects freed pages, which breaks optimistic readers. Support exmap only without optimistic reads, or add a fault handler? | **exmap only without optimistic reads**; the two together are rejected at startup. | A SIGSEGV handler is fragile and platform-specific. exmap is opt-in anyway (P9). |
-| Q9 | Are compressed pages and the adaptive hash index out of scope for both pools? | **Out of scope for now**; AHI off (`adaptive_hash_index=false`). | Uncompressed compatibility comes first (ON_DISK.md section 2); neither is needed for the format. |
+| Q9 | Are compressed pages and the adaptive hash index out of scope for both pools? | Compressed pages: **supported** since the compressed-table port (section 10.3). AHI: **out of scope**, off (`adaptive_hash_index=false`). | Uncompressed compatibility came first (ON_DISK.md section 2); the AHI is not needed for the format. |
 | Q10 | Can any `ib_*` handle hold a page latch across API calls? | **Never.** | 1.0.6 commits the mtr per call; this lets borrowed `'p` guards (D3) cover all hot paths. |
 | Q11 | Is the cost of atomic-store writes for optimistically read page kinds (U6) acceptable? | **Accepted; finalized in P8** (`ReadBytes`/`WriteBytes`, bench-gated). | It is the only sound way to mix optimistic readers with writers under the Rust memory model. |
 | Q12 | `'static` guards only via `get_owned` (one `Arc` refcount per access), with borrowed `'p` guards on the hot path? | **Accepted.** | `Page<PageReadGuard>` can still own its guard, and the hot path avoids a shared refcount cache line. |
@@ -1253,7 +1254,61 @@ Deviations from the text above, all compatible with the on-disk format:
   `async move { match .. }` block. This cut the enum overhead on a cache-resident hit from about
   +18% to about +5% (table below).
 
-### 10.2 Benchmark results (P7)
+### 10.3 Compressed pages (phase B of the compressed-table port)
+
+A page of a compressed space (`FSP_SPACE_FLAGS` with a nonzero `ZSSIZE`, see
+[ON_DISK.md](../compat/ON_DISK.md) section 9) is resident as an uncompressed 16 KiB frame **and**
+a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share the machinery in
+`PoolCore` (`src/buf/pool/core.rs`), `buf0zip.rs` and the flush path.
+
+- **Per-descriptor state.** `PoolCore::zips[b]` is `Option<ZipSlot>`: the `PageZipDes` and the
+  buddy block that accounts for its bytes. It is set when the descriptor is claimed for a page of a
+  compressed space (miss, `create`, prefetch) and cleared when the page leaves (eviction,
+  `drop_space`, failed read). It is accessed under the page latch, like the frame (rules U1-U3):
+  S for `zip()`, X for `page_and_zip_mut()`.
+- **Read** (`buf_zip_read_complete`): `zip_size` bytes at `page_no * zip_size` go into the image.
+  With checksums on, the image is corrupt if its stored checksum is neither
+  `BUF_NO_CHECKSUM_MAGIC` nor `page_zip_calc_checksum` (no LSN check, `buf_page_is_corrupted`).
+  An `INDEX` page is then decompressed into the frame (`page_zip_decompress`, phase A); the other
+  page types are copied to the frame (`buf_zip_decompress`), whose rest is zeroed.
+- **Create**: the image is zeroed, as is the frame.
+- **Flush** (`buf_flush_init_for_writing`, zip branch): the staging copy is the frame's first
+  `zip_size` bytes for `ALLOCATED`/`INODE`/`IBUF_BITMAP`/`FSP_HDR`/`XDES` pages, else the image
+  (`INDEX`, `ZBLOB`, `ZBLOB2`). The copy gets the newest LSN, a zero flush LSN and the
+  compressed-page checksum (or `BUF_NO_CHECKSUM_MAGIC`), and `zip_size` bytes are written.
+- **Doublewrite**: a compressed page takes a whole 16 KiB slot, holding its image followed by
+  zeros (`buf_flush_post_to_doublewrite_buf`). The restore pass (`DblwrArea::restore_pages`)
+  checks a compressed space's home page and slot with the compressed-page rule and writes back
+  `zip_size` bytes. `PageStore::zip_size` tells it which spaces are compressed.
+- **Buddy allocator** (`src/buf/pool/buddy.rs`, `buf0buddy`): binary buddies of 1 KiB to 16 KiB
+  carved from 16 KiB chunks. **Chunks are free frames** taken out of circulation, as 1.0.6 takes
+  `buf_block_t`s from the free list (`buf_buddy_alloc_from_lru`). `HashPool` takes a free frame
+  (or evicts for one); `VmPool` takes a free descriptor. A chunk whose blocks are all free goes
+  back to the free list at once. `BufPoolStats::zip_chunks` counts the chunks in use, and
+  `pages_free + pages_data + zip_chunks` is at most the pool size. The allocator does accounting
+  only: the image bytes live in the `PageZipDes` heap buffer, because `PageZipDes::data` is a
+  `Box<[u8]>` owned by the codec (phase A). The memory charged against the pool is right; the
+  bytes are not inside the frame arena.
+- **Mtr**: `Mtr::zip(slot)`, `MtrPage::zip()`, `split_zip()`, `logged_zip()` and `redo_zip()`
+  give phase C the image beside the frame. The redo self-check replays
+  `MLOG_INIT_FILE_PAGE`/`MLOG_IBUF_BITMAP_INIT` with the compressed-page behaviour.
+
+**Deviations from 1.0.6.**
+
+- **No compressed-only residency.** 1.0.6 can keep only the compressed image of a page
+  (`BUF_BLOCK_ZIP_PAGE`/`ZIP_DIRTY`) and evict the frame alone. Here the frame and the image are
+  resident together and leave together.
+- **No `unzip_LRU`.** It only chooses between evicting a frame or the whole page, which does not
+  apply without compressed-only residency.
+- **No `buf_buddy_relocate`.** Blocks are never moved to merge buddies; a chunk is returned when
+  all its blocks are free.
+- **Image bytes outside the arena** (above).
+- **Recovery** applies redo to compressed pages only for the file-space records
+  (`MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`). The `MLOG_ZIP_*` records come with phase C.
+  `PoolPageStore` reads a compressed page from the file (its image) and refreshes a resident copy
+  on write.
+
+### 10.4 Benchmark results (P7)
 
 `cargo bench --bench buf_pool`. Machine: Apple M5 Max (18 cores), 64 GiB RAM, macOS (Darwin
 27.3), 16 KiB VM pages, rustc 1.89.0, criterion 0.7, release profile. The figures are the median
