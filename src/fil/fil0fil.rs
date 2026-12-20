@@ -22,6 +22,14 @@
 //! race to open the same node, the first one to re-lock installs its handle
 //! and the other one's handle is dropped.
 //!
+//! # Open files
+//!
+//! At most `max_n_open` files are kept open (`open_files`): before a file
+//! of a single-table tablespace is opened at the limit, the least recently
+//! used open file of such a space that has no I/O or fsync in flight and
+//! no unflushed write is closed (`fil_try_to_close_file_in_LRU`). The
+//! system tablespace and log files stay open, as in 1.0.6.
+//!
 //! # Cancellation
 //!
 //! All async methods are cancellation safe: I/O uses owned buffers (see
@@ -72,11 +80,14 @@ pub struct FilNode {
     /// Size of the file in pages (0 if not yet known).
     pub size_in_pages: usize,
     /// The open file handle, `None` while closed.
-    file: Option<Arc<dyn IoFile>>,
+    pub(crate) file: Option<Arc<dyn IoFile>>,
     /// Value of the global modification counter at the last write.
     modification_counter: u64,
     /// Value of `modification_counter` covered by the last fsync.
     flush_counter: u64,
+    /// Value of [`Fil`]'s use clock at the last I/O through this node:
+    /// the open-file LRU order (`fil_system->LRU`, most recent first).
+    last_use: u64,
 }
 
 impl FilNode {
@@ -87,6 +98,7 @@ impl FilNode {
             file: None,
             modification_counter: 0,
             flush_counter: 0,
+            last_use: 0,
         }
     }
 
@@ -192,10 +204,14 @@ pub struct Fil {
     /// Incremented on every write; nodes remember the value of their last
     /// write so `flush` knows which files need an fsync.
     modification_counter: AtomicU64,
-    /// Soft limit on simultaneously open files (not yet enforced by closing
-    /// files; a warning is logged when exceeded).
+    /// `fil_system->max_n_open`: before a file of a single-table
+    /// tablespace is opened while this many files are open, the least
+    /// recently used closable file is closed
+    /// (`fil_mutex_enter_and_prepare_for_io`).
     max_n_open: usize,
     n_open: AtomicU64,
+    /// Bumped on every node access: [`FilNode::last_use`].
+    use_clock: AtomicU64,
     srv_config: Arc<Config>,
 }
 
@@ -232,6 +248,7 @@ impl Fil {
             modification_counter: AtomicU64::new(0),
             max_n_open,
             n_open: AtomicU64::new(0),
+            use_clock: AtomicU64::new(0),
             srv_config,
         }
     }
@@ -381,14 +398,19 @@ impl Fil {
         space: &FilSpace,
         idx: usize,
     ) -> Result<Arc<dyn IoFile>, DbErr> {
+        let stamp = self.use_clock.fetch_add(1, Ordering::Relaxed) + 1;
         let name = {
-            let nodes = space.nodes();
-            let node = &nodes.nodes[idx];
+            let mut nodes = space.nodes();
+            let node = &mut nodes.nodes[idx];
+            node.last_use = stamp;
             if let Some(f) = &node.file {
                 return Ok(f.clone());
             }
             node.name.clone()
         };
+        if Self::closable_space(space) {
+            self.prepare_for_open().await;
+        }
         let file = self
             .backend
             .open(name.into(), CreateMode::OsFileOpen)
@@ -418,6 +440,99 @@ impl Fil {
             warn!("open files {} exceed the limit {}", n, self.max_n_open);
         }
         Ok(file)
+    }
+
+    /// Whether the files of `space` may be closed to respect the open-file
+    /// limit: those of single-table tablespaces. 1.0.6 keeps the system
+    /// tablespace and the log files always open (a read completion may
+    /// read the insert buffer in space 0).
+    fn closable_space(space: &FilSpace) -> bool {
+        space.id != SYS_TABLESPACE as SpaceId
+            && space.fil_type == FilType::FilTablespace
+    }
+
+    /// Number of files currently open.
+    pub fn n_open(&self) -> usize {
+        self.n_open.load(Ordering::Relaxed) as usize
+    }
+
+    /// `fil_try_to_close_file_in_LRU`: closes the least recently used open
+    /// file of a single-table tablespace that has no I/O or fsync in
+    /// flight (nobody else holds its handle: every read, write and fsync
+    /// holds a clone of it for its duration) and no write since its last
+    /// fsync. Returns whether a file was closed.
+    pub fn try_to_close_file_in_lru(&self) -> bool {
+        let spaces: Vec<Arc<FilSpace>> = lock(&self.state)
+            .spaces
+            .values()
+            .filter(|s| Self::closable_space(s))
+            .cloned()
+            .collect();
+        let mut best: Option<(u64, Arc<FilSpace>, usize)> = None;
+        for s in &spaces {
+            let nodes = s.nodes();
+            for (i, n) in nodes.nodes.iter().enumerate() {
+                let idle =
+                    n.file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1);
+                if idle
+                    && !n.has_unflushed_writes()
+                    && best.as_ref().is_none_or(|b| n.last_use < b.0)
+                {
+                    best = Some((n.last_use, s.clone(), i));
+                }
+            }
+        }
+        let Some((_, space, idx)) = best else { return false };
+        let mut nodes = space.nodes();
+        let n = &mut nodes.nodes[idx];
+        // Re-check under the lock: handles are only cloned under it.
+        if n.file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1)
+            && !n.has_unflushed_writes()
+        {
+            n.file = None;
+            drop(nodes);
+            self.n_open.fetch_sub(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// `fil_mutex_enter_and_prepare_for_io`: before a file of a
+    /// single-table tablespace is opened, closes files while `max_n_open`
+    /// are open; if none can be closed, fsyncs the tablespaces (a file
+    /// written since its last fsync is not closed) and retries, and after
+    /// two rounds warns and opens beyond the limit.
+    async fn prepare_for_open(&self) {
+        for count in 0.. {
+            while self.n_open() >= self.max_n_open
+                && self.try_to_close_file_in_lru()
+            {}
+            if self.n_open() < self.max_n_open {
+                return;
+            }
+            if count >= 2 {
+                warn!(
+                    "too many ({}) files stay open while the maximum allowed \
+                     value would be {}; you may need to raise open_files",
+                    self.n_open(),
+                    self.max_n_open
+                );
+                return;
+            }
+            // Let pending I/O complete, then flush so that modified files
+            // become closable.
+            let pause = std::time::Duration::from_millis(20);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::time::sleep(pause).await;
+            } else {
+                std::thread::sleep(pause);
+            }
+            if let Err(e) =
+                self.flush_file_spaces(FilType::FilTablespace).await
+            {
+                warn!("flushing tablespaces to close files: {e:?}");
+            }
+        }
     }
 
     /// Resolve `(space_id, page_no, byte_offset, len)` to a node index, an
