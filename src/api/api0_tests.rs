@@ -1306,7 +1306,8 @@ async fn client_compare_orders_indexes() {
     row.clear();
     c.read_row(&mut row).await.unwrap();
     assert_eq!(row.col_get_value(0).unwrap().unwrap(), b"b");
-    // The secondary index (CHAR, padded) is in reverse order too.
+    // The secondary index is in reverse order too. Its read tuple is
+    // filled by column number, as 1.0.6: `v` is column 1.
     let mut ic = c.open_index_using_name("by_v").await.unwrap();
     let mut sec = ic.sec_read_tuple_create();
     let mut vals = Vec::new();
@@ -1314,7 +1315,7 @@ async fn client_compare_orders_indexes() {
     while r.is_ok() {
         sec.clear();
         ic.read_row(&mut sec).await.unwrap();
-        vals.push(sec.col_get_value(0).unwrap().unwrap()[0]);
+        vals.push(sec.col_get_value(1).unwrap().unwrap()[0]);
         r = ic.next().await;
     }
     assert_eq!(vals, b"zyx");
