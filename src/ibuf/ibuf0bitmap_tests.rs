@@ -28,16 +28,34 @@ use crate::{
 
 #[test]
 fn bitmap_positions() {
-    assert_eq!(ibuf_bitmap_page_no_calc(0), 1);
-    assert_eq!(ibuf_bitmap_page_no_calc(16383), 1);
-    assert_eq!(ibuf_bitmap_page_no_calc(16384), 16385);
-    assert_eq!(ibuf_bitmap_page_no_calc(40000), 32769);
-    assert_eq!(ibuf_bitmap_bit_pos(5, IBUF_BITMAP_FREE), (PAGE_DATA + 2, 4));
-    assert_eq!(ibuf_bitmap_bit_pos(5, IBUF_BITMAP_IBUF), (PAGE_DATA + 2, 7));
-    assert_eq!(ibuf_bitmap_bit_pos(16384 + 6, 0), (PAGE_DATA + 3, 0));
-    assert!(ibuf_bitmap_page(1) && ibuf_bitmap_page(16385));
-    assert!(!ibuf_bitmap_page(2));
-    assert!(ibuf_fixed_addr_page(0, 4) && !ibuf_fixed_addr_page(1, 4));
+    assert_eq!(ibuf_bitmap_page_no_calc(0, 0), 1);
+    assert_eq!(ibuf_bitmap_page_no_calc(0, 16383), 1);
+    assert_eq!(ibuf_bitmap_page_no_calc(0, 16384), 16385);
+    assert_eq!(ibuf_bitmap_page_no_calc(0, 40000), 32769);
+    assert_eq!(
+        ibuf_bitmap_bit_pos(0, 5, IBUF_BITMAP_FREE),
+        (PAGE_DATA + 2, 4)
+    );
+    assert_eq!(
+        ibuf_bitmap_bit_pos(0, 5, IBUF_BITMAP_IBUF),
+        (PAGE_DATA + 2, 7)
+    );
+    assert_eq!(ibuf_bitmap_bit_pos(0, 16384 + 6, 0), (PAGE_DATA + 3, 0));
+    assert!(ibuf_bitmap_page(0, 1) && ibuf_bitmap_page(0, 16385));
+    assert!(!ibuf_bitmap_page(0, 2));
+    assert!(ibuf_fixed_addr_page(0, 0, 4) && !ibuf_fixed_addr_page(1, 0, 4));
+    // Compressed spaces: a bitmap page per zip_size pages, describing
+    // zip_size pages (ibuf_bitmap_page_no_calc with zip_size).
+    assert_eq!(ibuf_bitmap_page_no_calc(1024, 1023), 1);
+    assert_eq!(ibuf_bitmap_page_no_calc(1024, 1024), 1025);
+    assert_eq!(ibuf_bitmap_page_no_calc(8192, 40000), 32769);
+    assert_eq!(
+        ibuf_bitmap_bit_pos(1024, 1024 + 5, IBUF_BITMAP_FREE),
+        (PAGE_DATA + 2, 4)
+    );
+    assert_eq!(ibuf_bitmap_bit_pos(2048, 2047, 3), (PAGE_DATA + 1023, 7));
+    assert!(ibuf_bitmap_page(1024, 1025) && !ibuf_bitmap_page(2048, 1025));
+    assert!(fsp_descr_page(4096, 8192) && !fsp_descr_page(0, 8192));
 }
 
 #[test]
@@ -46,14 +64,14 @@ fn bitmap_bits_golden() {
     ibuf_bitmap_page_init(&mut p);
     assert!(is_bitmap_page(&p));
     let set = |p: &mut Vec<u8>, page, bit, val| {
-        let (off, v) = ibuf_bitmap_set_bits_byte(p, page, bit, val);
+        let (off, v) = ibuf_bitmap_set_bits_byte(p, 0, page, bit, val);
         p[off] = v;
     };
     // FREE: the first bit is the high bit of the value.
     for (val, byte) in [(0u8, 0x00u8), (1, 0x20), (2, 0x10), (3, 0x30)] {
         set(&mut p, 5, IBUF_BITMAP_FREE, val);
         assert_eq!(p[PAGE_DATA + 2], byte, "FREE {val}");
-        assert_eq!(ibuf_bitmap_page_get_bits(&p, 5, IBUF_BITMAP_FREE), val);
+        assert_eq!(ibuf_bitmap_page_get_bits(&p, 0, 5, IBUF_BITMAP_FREE), val);
     }
     set(&mut p, 5, IBUF_BITMAP_BUFFERED, 1);
     set(&mut p, 5, IBUF_BITMAP_IBUF, 1);
@@ -62,12 +80,12 @@ fn bitmap_bits_golden() {
     assert_eq!(p[PAGE_DATA + 2], 0xF1);
     set(&mut p, 5, IBUF_BITMAP_FREE, 1);
     assert_eq!(p[PAGE_DATA + 2], 0xE1);
-    assert_eq!(ibuf_bitmap_page_get_bits(&p, 5, IBUF_BITMAP_BUFFERED), 1);
-    assert_eq!(ibuf_bitmap_page_get_bits(&p, 4, IBUF_BITMAP_FREE), 2);
-    assert_eq!(ibuf_bitmap_page_get_bits(&p, 4, IBUF_BITMAP_IBUF), 0);
+    assert_eq!(ibuf_bitmap_page_get_bits(&p, 0, 5, IBUF_BITMAP_BUFFERED), 1);
+    assert_eq!(ibuf_bitmap_page_get_bits(&p, 0, 4, IBUF_BITMAP_FREE), 2);
+    assert_eq!(ibuf_bitmap_page_get_bits(&p, 0, 4, IBUF_BITMAP_IBUF), 0);
     // The same page of the next group shares the byte position.
     assert_eq!(
-        ibuf_bitmap_page_get_bits(&p, 16384 + 5, IBUF_BITMAP_BUFFERED),
+        ibuf_bitmap_page_get_bits(&p, 0, 16384 + 5, IBUF_BITMAP_BUFFERED),
         1
     );
 }

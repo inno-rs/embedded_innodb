@@ -60,12 +60,15 @@ use crate::{
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
     log::{
-        log0apply::recv_apply_log_rec_body,
+        log0apply::recv_apply_log_rec_body_zip,
         log0log::{Log, Preflush},
         log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
-    page::page0types::{Page, PageWrite},
+    page::{
+        page0types::{Page, PageRedo, PageWrite},
+        page0zip::PageZipDes,
+    },
 };
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -419,6 +422,10 @@ pub struct PageState {
     pub raw: bool,
     /// The page before the first write of this mtr (redo self-check).
     pub before: Option<Box<[u8]>>,
+    /// The compressed page size of the page's space (0: uncompressed);
+    /// the self-check applies file-page records the way 1.0.6 applies
+    /// them to a page with a `page_zip`.
+    pub zip_size: usize,
 }
 
 impl PageState {
@@ -466,7 +473,9 @@ pub fn verify_redo_group<'a>(
                         | MlogType::MLogFileDelete
                 )
         }) {
-            if let Err(e) = recv_apply_log_rec_body(r, &mut img) {
+            if let Err(e) =
+                recv_apply_log_rec_body_zip(r, &mut img, st.zip_size)
+            {
                 panic!("redo self-check: applying {:?} to {id}: {e:?}", r.ty);
             }
         }
@@ -598,7 +607,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         let e = match g {
             PageGuard::Read(g) => MemoEntry::S(g),
             PageGuard::Write(mut g) => {
-                let mut st = PageState::default();
+                let mut st =
+                    PageState { zip_size: g.zip_size(), ..Default::default() };
                 st.snapshot(g.bytes_mut_internal());
                 MemoEntry::X { g, st }
             }
@@ -683,8 +693,12 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 debug_assert!(false, "create of {id}, S-latched by this mtr");
                 return Err(DbErr::Error);
             };
-            let f = g.bytes_mut_internal();
+            let (f, zip) = g.page_and_zip_internal();
             crate::buf::pool::init_created_frame(f);
+            if let Some(z) = zip {
+                z.data.fill(0);
+                z.reset_log();
+            }
             // buf_page_create is not logged (1.0.6 resets FIL_PAGE_TYPE and
             // the list pointers without redo, and recovery does not redo
             // it): the records this mtr wrote for the page before the
@@ -699,7 +713,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         let mut g = self.pool.create(id).await?;
-        let mut st = PageState::default();
+        let mut st =
+            PageState { zip_size: g.zip_size(), ..Default::default() };
         st.snapshot(g.bytes_mut_internal());
         self.memo.push(MemoEntry::X { g, st });
         Ok(Slot(self.memo.len() - 1))
@@ -805,6 +820,21 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
     }
 
+    /// The compressed image of a latched page (`buf_block_get_page_zip`),
+    /// for a page of a compressed tablespace.
+    pub fn zip(&self, s: Slot) -> Option<&PageZipDes> {
+        match &self.memo[s.0] {
+            MemoEntry::S(g) => g.zip(),
+            MemoEntry::X { g, .. } => g.zip(),
+            _ => panic!("slot was released"),
+        }
+    }
+
+    /// The compressed page size of a latched page (0: uncompressed).
+    pub fn zip_size(&self, s: Slot) -> usize {
+        self.zip(s).map_or(0, |z| z.data.len())
+    }
+
     /// The page id of a slot.
     pub fn page_id(&self, s: Slot) -> PageId {
         self.memo[s.0].page_id().expect("slot was released")
@@ -812,20 +842,20 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// Logged write access to an X-latched page. Panics on an S slot.
     pub fn page_mut(&mut self, s: Slot) -> MtrPage<'_> {
-        let (bytes, st, id) = match &mut self.memo[s.0] {
+        let (bytes, zip, st, id) = match &mut self.memo[s.0] {
             MemoEntry::X { g, st } => {
                 let id = g.page_id();
                 // Not `as_mut`: the guard's dirty flag would demand a
                 // note_modification even if nothing is written; the memo's
                 // state tracks writes instead.
-                let bytes = g.bytes_mut_internal();
+                let (bytes, zip) = g.page_and_zip_internal();
                 st.snapshot(bytes);
-                (bytes, st, id)
+                (bytes, zip, st, id)
             }
             MemoEntry::S(_) => panic!("page_mut on an S-latched slot"),
             _ => panic!("slot was released"),
         };
-        MtrPage { bytes, log: &mut self.buf, st, id }
+        MtrPage { bytes, zip, log: &mut self.buf, st, id }
     }
 
     /// `buf_block_get_modify_clock` of a latched page.
@@ -1012,6 +1042,8 @@ impl<P: BufferPool, L: MtrLogSink> Drop for Mtr<'_, P, L> {
 /// setter writes the page *and* appends the matching redo record.
 pub struct MtrPage<'m> {
     bytes: &'m mut [u8],
+    /// The compressed image, for a page of a compressed tablespace.
+    zip: Option<&'m mut PageZipDes>,
     log: &'m mut MtrLog,
     st: &'m mut PageState,
     id: PageId,
@@ -1028,7 +1060,21 @@ impl<'m> MtrPage<'m> {
         id: PageId,
     ) -> Self {
         debug_assert_eq!(bytes.len(), UNIV_PAGE_SIZE);
-        MtrPage { bytes, log, st, id }
+        MtrPage { bytes, zip: None, log, st, id }
+    }
+
+    /// [`MtrPage::new`] for a page of a compressed tablespace, with its
+    /// compressed image `zip` (`st.zip_size` is set from it).
+    pub fn with_zip(
+        bytes: &'m mut [u8],
+        zip: Option<&'m mut PageZipDes>,
+        log: &'m mut MtrLog,
+        st: &'m mut PageState,
+        id: PageId,
+    ) -> Self {
+        debug_assert_eq!(bytes.len(), UNIV_PAGE_SIZE);
+        st.zip_size = zip.as_ref().map_or(0, |z| z.data.len());
+        MtrPage { bytes, zip, log, st, id }
     }
 
     fn check(&self, off: usize, len: usize) {
@@ -1036,6 +1082,69 @@ impl<'m> MtrPage<'m> {
             off.checked_add(len).is_some_and(|e| e <= UNIV_PAGE_SIZE),
             "write of {len} bytes at {off} outside the page"
         );
+        // A file-space page of a compressed space is its first zip_size
+        // bytes; a write past them would be lost when it is flushed.
+        debug_assert!(
+            self.zip.as_ref().is_none_or(|z| {
+                off + len <= z.data.len()
+                    || crate::buf::buf0zip::zip_page_kind(
+                        crate::buf::buf0zip::fil_page_get_type(self.bytes),
+                    ) != crate::buf::buf0zip::ZipPageKind::Frame
+            }),
+            "write of {len} bytes at {off} past the compressed page size"
+        );
+    }
+
+    /// The compressed image (`buf_block_get_page_zip`), for a page of a
+    /// compressed tablespace.
+    pub fn zip(&self) -> Option<&PageZipDes> {
+        self.zip.as_deref()
+    }
+
+    /// The compressed page size (0: uncompressed).
+    pub fn zip_size(&self) -> usize {
+        self.zip.as_ref().map_or(0, |z| z.data.len())
+    }
+
+    /// Unlogged access to the frame and the compressed image together.
+    /// Marks the page modified; logging the change is the caller's (with
+    /// [`MtrPage::log_only`]), so the redo self-check still covers it.
+    pub fn split_zip(&mut self) -> (&mut [u8], Option<&mut PageZipDes>) {
+        self.st.modified = true;
+        (&mut *self.bytes, self.zip.as_deref_mut())
+    }
+
+    /// [`MtrPage::logged`] for a change that also updates the compressed
+    /// image: `f` gets the frame and the image (if any).
+    pub fn logged_zip<R>(
+        &mut self,
+        rec: MlogRecord,
+        f: impl FnOnce(&mut [u8], Option<&mut PageZipDes>) -> R,
+    ) -> R {
+        assert_eq!(
+            (rec.space, rec.page_no),
+            (self.id.space_id, self.id.page_no),
+            "record for another page"
+        );
+        let r = f(self.bytes, self.zip.as_deref_mut());
+        self.st.modified = true;
+        self.log.push(&rec);
+        r
+    }
+
+    /// [`MtrPage::redo`] for an operation on the frame and the compressed
+    /// image (`page_zip_*` functions that log through a `PageRedo`).
+    pub fn redo_zip<R>(
+        &mut self,
+        f: impl FnOnce(&mut [u8], Option<&mut PageZipDes>, &mut dyn PageRedo) -> R,
+    ) -> R {
+        let mut recs: Vec<(MlogType, MlogBody)> = Vec::new();
+        let r = f(self.bytes, self.zip.as_deref_mut(), &mut recs);
+        self.st.modified = true;
+        for (ty, body) in recs {
+            self.record(ty, body);
+        }
+        r
     }
 
     fn record(&mut self, ty: MlogType, body: MlogBody) {

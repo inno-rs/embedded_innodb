@@ -39,6 +39,7 @@ use parking_lot::Mutex;
 
 use crate::dict::dict0mem::{DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX};
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
+use crate::srv::srv0dict::SrvDdl;
 
 /// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
 /// ("Antelope" to "Zebra"); a tag beyond is garbage.
@@ -90,6 +91,7 @@ use crate::{
         trx0purge::{PurgeTask, TrxPurge},
         trx0sys::{TrxSys, TrxSysHeader, trx_sys_file_format_max_write},
         trx0trx::Trx,
+        trx0types::{TrxDictOp, TrxState},
     },
 };
 
@@ -183,6 +185,12 @@ pub struct SrvStartup {
     pub rollback_on_timeout: bool,
     /// `srv_max_purge_lag` (0: no limit).
     pub max_purge_lag: u64,
+    /// `recv_pre_rollback_hook` (`pre_rollback_hook`): called once at
+    /// startup, after the dictionary transactions are rolled back and
+    /// before the temporary indexes and tables are dropped and the other
+    /// recovered transactions rolled back (to set up a client comparison
+    /// function, for one).
+    pub pre_rollback_hook: Option<fn()>,
 }
 
 /// Background tasks stopped at shutdown.
@@ -675,8 +683,22 @@ impl Srv {
             shut_down: AtomicBool::new(false),
         });
 
+        // recv_recovery_from_checkpoint_finish:
+        // trx_rollback_or_clean_recovered(FALSE), the dictionary
+        // transactions first, synchronously.
+        let recovered = srv.rollback_recovered_dict_trxs(recovered).await?;
         // The tables, for the rollback of recovered transactions and purge.
         srv.load_dictionary().await?;
+        // recv_recovery_rollback_active: the hook, then the temporary
+        // indexes and tables, before the other transactions are rolled
+        // back in the background.
+        // (Only for an existing database, as in 1.0.6.)
+        if !data.create_new_db {
+            if let Some(hook) = s.pre_rollback_hook {
+                hook();
+            }
+            srv.drop_all_temp_indexes_and_tables().await?;
+        }
         // Every tablespace is registered: the insert buffer may merge
         // (it treats a missing space as dropped).
         srv.ibuf.update_max_tablespace_id().await?;
@@ -738,6 +760,72 @@ impl Srv {
     /// `file_format_max.id`.
     pub async fn file_format_max(&self) -> u32 {
         *self.file_format_max.lock().await
+    }
+
+    /// `trx_rollback_or_clean_recovered(FALSE)`: rolls back the active
+    /// recovered transactions that were dictionary operations, under the
+    /// dictionary latch, before the dictionary is loaded. As
+    /// `trx_rollback_active`, the table of a rolled-back
+    /// `TRX_DICT_OP_TABLE` transaction is then dropped if it is still
+    /// there (a CREATE TABLE that did not finish; or a DROP TABLE that
+    /// did not, whose freed trees leave the table unloadable). Returns
+    /// the other transactions.
+    async fn rollback_recovered_dict_trxs(
+        &self,
+        recovered: Vec<Arc<Trx>>,
+    ) -> Result<Vec<Arc<Trx>>, DbErr> {
+        let mut rest = Vec::with_capacity(recovered.len());
+        for trx in recovered {
+            let (op, table_id) = {
+                let i = trx.lock_inner();
+                (i.dict_operation, i.table_id)
+            };
+            if trx.state() != TrxState::Active || op == TrxDictOp::None {
+                rest.push(trx);
+                continue;
+            }
+            info!(
+                "rolling back recovered dictionary transaction {}",
+                trx.id()
+            );
+            let latch = self.dict.lock_data_dictionary().await;
+            let mut undo = self.row.undoer();
+            trx.rollback(&mut undo).await?;
+            if table_id != 0 {
+                let t = self.trx_sys.trx_allocate();
+                let ops = SrvDdl::new(self, &t).await?;
+                ops.ddl()
+                    .cleanup_after_rollback(&latch, &ops.dtrx, op, table_id)
+                    .await
+                    .map_err(dict_err)?;
+                drop(ops);
+                t.commit().await?;
+                self.refresh_row_table(table_id);
+            }
+            drop(latch);
+        }
+        Ok(rest)
+    }
+
+    /// `ddl_drop_all_temp_indexes` and `ddl_drop_all_temp_tables`.
+    async fn drop_all_temp_indexes_and_tables(&self) -> Result<(), DbErr> {
+        let t = self.trx_sys.trx_allocate();
+        let ops = SrvDdl::new(self, &t).await?;
+        let latch = self.dict.lock_data_dictionary().await;
+        let ddl = ops.ddl();
+        let r = async {
+            ddl.drop_all_temp_indexes(&latch, &ops.dtrx).await?;
+            ddl.drop_all_temp_tables(&latch, &ops.dtrx).await
+        }
+        .await;
+        drop(latch);
+        drop(ops);
+        t.commit().await?;
+        r.map_err(dict_err)?;
+        for table in self.dict.tables_lru() {
+            self.refresh_row_table(table.id);
+        }
+        Ok(())
     }
 
     /// `trx_rollback_or_clean_all_recovered`.

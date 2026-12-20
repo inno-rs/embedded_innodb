@@ -7,7 +7,7 @@ use crate::{
         fsp0sys::DICT_IBUF_ID_MIN,
         fsp0types::{FSP_IBUF_HEADER_PAGE_NO, FSP_IBUF_TREE_ROOT_PAGE_NO},
     },
-    innodb::innodb0types::{PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{PageId, PageNo, SpaceId},
     rem::rem0types::{
         DICT_CLUSTERED, DICT_IBUF, DICT_UNIVERSAL, FieldDef, IndexDef,
         REC_MAX_N_FIELDS,
@@ -112,21 +112,27 @@ pub fn ibuf_index() -> IndexDef {
     index
 }
 
-/// `ibuf_bitmap_page`: is `page_no` an ibuf bitmap page?
-pub fn ibuf_bitmap_page(page_no: PageNo) -> bool {
-    page_no as usize & (UNIV_PAGE_SIZE - 1)
+/// `ibuf_bitmap_page`: is `page_no` an ibuf bitmap page of a space whose
+/// compressed page size is `zip_size` (0: uncompressed)?
+pub fn ibuf_bitmap_page(zip_size: usize, page_no: PageNo) -> bool {
+    page_no as usize & (crate::fsp::fsp0types::fsp_page_size(zip_size) - 1)
         == crate::fsp::fsp0types::FSP_IBUF_BITMAP_OFFSET as usize
 }
 
 /// `fsp_descr_page`: is `page_no` an extent descriptor page?
-pub fn fsp_descr_page(page_no: PageNo) -> bool {
-    page_no as usize & (UNIV_PAGE_SIZE - 1) == 0
+pub fn fsp_descr_page(zip_size: usize, page_no: PageNo) -> bool {
+    page_no as usize & (crate::fsp::fsp0types::fsp_page_size(zip_size) - 1)
+        == 0
 }
 
 /// `ibuf_fixed_addr_page`: the ibuf tree root and every bitmap page.
-pub fn ibuf_fixed_addr_page(space: SpaceId, page_no: PageNo) -> bool {
+pub fn ibuf_fixed_addr_page(
+    space: SpaceId,
+    zip_size: usize,
+    page_no: PageNo,
+) -> bool {
     (space == IBUF_SPACE_ID && page_no == IBUF_TREE_ROOT_PAGE_NO)
-        || ibuf_bitmap_page(page_no)
+        || ibuf_bitmap_page(zip_size, page_no)
 }
 
 /// `trx_sys_hdr_page`: the transaction system header page (5 of space 0).

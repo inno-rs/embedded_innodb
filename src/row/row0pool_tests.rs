@@ -15,12 +15,15 @@ mod tests {
 
     use crate::{
         buf::pool::PoolImpl,
-        lock::lock0trx::IsolationLevel,
+        lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         mtr::mtr0mtr::redo_verified_pages,
         row::{
             row0env::RowEnv,
             row0ext::{BtrExtern, ExternRead},
             row0ins::{InsNode, row_insert_for_client},
+            row0sel::{
+                CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
+            },
             row0test::{Env, key1, t1_row},
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
@@ -602,9 +605,34 @@ mod tests {
         v: &[u8],
     ) -> Result<(), crate::innodb::innodb0types::DbErr> {
         let c2 = c2_of(c1, 0);
+        // X-lock the row with a locking read first, as a client does
+        // (`ib_cursor_moveto` with `IB_LOCK_X`, then
+        // `ib_cursor_update_row`): the update node of the API assumes
+        // the lock (`has_clust_rec_x_lock`, always TRUE in
+        // `row_create_update_node_for_client`). Without it the row is
+        // not protected between a failed optimistic update and the
+        // pessimistic one, which release the page latch in between
+        // (`row_upd_clust_rec`, which asserts that the caller holds the
+        // lock); another transaction could then lock the row while it
+        // carries this transaction's id ("granting a record lock that
+        // conflicts with another trx", about 1 run in 16).
+        let mut pb = Prebuilt::new(t.clone(), 0);
+        pb.select_lock_type = LockMode::X;
+        pb.search_tuple = key1(t, 0, Some(&c1.to_be_bytes()));
+        let r = row_search_for_client(
+            env,
+            trx,
+            &mut pb,
+            SrchMode::Ge,
+            MatchMode::Exact,
+            CurOp::MoveTo,
+        )
+        .await;
+        if r.is_err() {
+            trx.mark_sql_stat_end();
+            return r;
+        }
         let mut node = node_on(e, t, c1).await;
-        // Positioned without a locking read: the update takes the X lock.
-        node.has_clust_rec_x_lock = false;
         // The diff only needs the columns that change: `c3`, whatever its
         // current value is.
         node.update = row_upd_calc_diff(

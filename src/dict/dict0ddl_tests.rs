@@ -265,6 +265,45 @@ mod tests {
         env.validate(1).await;
     }
 
+    /// An index definition that `dict_index_add_to_cache` rejects (a
+    /// column that exists only in another case, a record too big for the
+    /// tree) fails before anything is written: the committed transaction
+    /// leaves no SYS_INDEXES or SYS_FIELDS rows, no index id is used, and
+    /// the table still loads.
+    #[tokio::test]
+    async fn rejected_index_writes_nothing() {
+        let env = Env::new().await;
+        let t = env.create(0x400, "db/t", false).await;
+        let (n_idx, n_fld) = (
+            env.rows(SYS_INDEXES).await.len(),
+            env.rows(SYS_FIELDS).await.len(),
+        );
+        let next_id = env.hdr.read_header().await.unwrap().index_id;
+        let latch = env.sys.lock_data_dictionary().await;
+        let trx = env.trx(0x401);
+        let mut k = DictIndex::new_proto("db/t", "k2", 0, 0, 2);
+        k.add_field("b", 0);
+        k.add_field("C", 0);
+        assert_eq!(
+            env.ddl(false).create_index(&latch, &trx, k).await.unwrap_err(),
+            DictErr::Corruption
+        );
+        trx.commit().await.unwrap();
+        drop(latch);
+        assert_eq!(env.rows(SYS_INDEXES).await.len(), n_idx);
+        assert_eq!(env.rows(SYS_FIELDS).await.len(), n_fld);
+        assert_eq!(env.hdr.read_header().await.unwrap().index_id, next_id);
+        let g = env.sys.mutex_enter().await;
+        assert_eq!(
+            env.sys.table_get_on_id_in_cache(t.id).unwrap().indexes.len(),
+            2
+        );
+        env.sys.table_remove_from_cache(t.id).unwrap();
+        let l = env.loader().load_table(&g, b"db/t").await.unwrap().unwrap();
+        assert_eq!(l.indexes.len(), 2);
+        env.validate(0).await;
+    }
+
     #[tokio::test]
     async fn create_errors() {
         let env = Env::new().await;

@@ -73,15 +73,13 @@ const BASE_RED: u32 = 400;
 const DML_TASKS: u32 = 3;
 const DDL_TASK: u32 = DML_TASKS;
 const NEW_IDS: u32 = 1_000_000;
-/// Whether the DDL task drops tables. Off: after a kill in the middle of
-/// DROP TABLE, recovery rolls the drop back but the index trees it freed
-/// stay freed (`SYS_INDEXES.PAGE_NO` is `FIL_NULL`, not undo-logged, as
-/// in 1.0.6), and the table can no longer be loaded (`DB_CORRUPTION`).
-/// 1.0.6 then drops the table of a rolled-back recovered dictionary
-/// transaction (`trx_rollback_active`: `ddl_drop_table` of
-/// `trx->table_id`, under the dictionary latch); this engine does not
-/// yet. Turn on once it does.
-const DROP_TABLES: bool = false;
+/// Whether the DDL task drops tables. A kill in the middle of DROP
+/// TABLE leaves the index trees freed (`SYS_INDEXES.PAGE_NO` is
+/// `FIL_NULL`, not undo-logged, as in 1.0.6) while recovery rolls the
+/// rows back; recovery then drops the table of the rolled-back dictionary
+/// transaction (`trx_rollback_active`), so it is gone, as if the drop had
+/// committed.
+const DROP_TABLES: bool = true;
 
 // ---------------------------------------------------------------------
 // Rows.
@@ -697,6 +695,8 @@ fn outcomes(out: &str) -> (Vec<Outcome>, u64) {
         })
         .collect();
     let mut open: HashMap<u32, (Vec<Vec<&str>>, bool)> = HashMap::new();
+    // The table of the DROP TABLE the DDL task was running, if any.
+    let mut dropping: Option<&str> = None;
     let mut ibuf = 0;
     for line in out.lines() {
         let op: Vec<&str> = line.split(' ').collect();
@@ -704,11 +704,20 @@ fn outcomes(out: &str) -> (Vec<Outcome>, u64) {
             ibuf = op[1].parse().unwrap();
             continue;
         }
-        let known = ["B", "X", "C", "K", "I", "U", "D", "T", "N", "P"];
+        let known = ["A", "B", "X", "C", "K", "I", "U", "D", "T", "N", "P"];
         if op.len() < 3 || !known.contains(&op[0]) {
             continue;
         }
+        if op[0] == "A" {
+            if op.len() == 5 && op[3] == "drop" {
+                dropping = Some(op[4]);
+            }
+            continue;
+        }
         let Ok(k) = op[1].parse::<u32>() else { continue };
+        if op[0] == "K" && k == DDL_TASK {
+            dropping = None;
+        }
         match op[0] {
             "B" => {
                 open.insert(k, (Vec::new(), false));
@@ -734,6 +743,17 @@ fn outcomes(out: &str) -> (Vec<Outcome>, u64) {
             }
             res[k as usize].alt = Some(alt);
         }
+    }
+    // A DROP TABLE killed before its commit is rolled back, and recovery
+    // then drops the table of the rolled-back dictionary transaction
+    // (`trx_rollback_active`): either way the table may be gone.
+    let ddl = &mut res[DDL_TASK as usize];
+    if let Some(name) = dropping
+        && ddl.alt.is_none()
+    {
+        let mut alt = ddl.committed.clone();
+        alt.remove(name);
+        ddl.alt = Some(alt);
     }
     (res, ibuf)
 }
