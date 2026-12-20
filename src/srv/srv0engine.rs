@@ -418,16 +418,8 @@ async fn find_single_table_spaces(
 impl Srv {
     /// `innobase_start_or_create`.
     pub async fn startup(s: SrvStartup) -> Result<Arc<Srv>, DbErr> {
-        Self::startup_on(s, default_backend()).await
-    }
-
-    /// [`Srv::startup`] doing all file I/O through `backend` (tests use a
-    /// crash-simulating backend).
-    pub async fn startup_on(
-        s: SrvStartup,
-        backend: Arc<dyn IoBackend>,
-    ) -> Result<Arc<Srv>, DbErr> {
         let cfg = s.cfg;
+        let backend = default_backend();
         let data_dir = cfg.data_dir();
         if !data_dir.is_dir() {
             error!(
@@ -784,17 +776,6 @@ impl Srv {
                 self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
                 self.log.flush_up_to(lsn).await
             }
-        }
-    }
-
-    /// Waits for the background rollback of the transactions recovered at
-    /// startup (`trx_rollback_or_clean_all_recovered`) to finish; at once
-    /// if there was none or it was already awaited.
-    pub async fn wait_rollback_recovered(&self) -> Result<(), DbErr> {
-        let h = self.tasks.lock().as_mut().and_then(|t| t.rollback.take());
-        match h {
-            Some(h) => h.await.unwrap_or(Err(DbErr::Error)),
-            None => Ok(()),
         }
     }
 

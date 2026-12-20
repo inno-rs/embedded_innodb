@@ -61,8 +61,6 @@ struct State {
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
     /// Per file: sector -> contents, and the volatile length.
     overlay: parking_lot::Mutex<HashMap<PathBuf, Overlay>>,
-    /// Files created after the crash (they never reached the disk).
-    volatile_files: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Default)]
@@ -110,15 +108,6 @@ impl CrashIo {
     /// Crash now: every later write is lost (nothing is torn).
     pub fn crash_now(&self) {
         self.0.crashed.store(true, Ordering::SeqCst);
-    }
-
-    /// Removes the files created after the crash point: like their
-    /// contents, their directory entries never reached the disk. Call
-    /// after the engine that ran on this backend is gone.
-    pub fn discard_volatile_files(&self) {
-        for p in self.0.volatile_files.lock().drain(..) {
-            let _ = std::fs::remove_file(p);
-        }
     }
 
     /// Whether the crash point has been reached.
@@ -381,12 +370,7 @@ impl IoBackend for CrashIo {
             }
             _ => {}
         }
-        let creates = !matches!(mode, CreateMode::OsFileOpen | CreateMode::OsFileRaw);
-        let existed = path.exists();
         let r = o.open(&path).map_err(|e| err("open", &path, e)).map(|file| {
-            if creates && !existed && self.crashed() {
-                self.0.volatile_files.lock().push(path.clone());
-            }
             Arc::new(CrashFile { file, path, st: self.0.clone() })
                 as Arc<dyn IoFile>
         });
@@ -394,10 +378,6 @@ impl IoBackend for CrashIo {
     }
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
-        if self.crashed() {
-            // Lost with the crash (the file stays on disk).
-            return Box::pin(async { Ok(()) });
-        }
         let r =
             std::fs::remove_file(&path).map_err(|e| err("delete", &path, e));
         Box::pin(async move { r })

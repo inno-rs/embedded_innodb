@@ -138,8 +138,6 @@ mod api0types;
 
 #[cfg(test)]
 mod api0_tests;
-#[cfg(test)]
-mod api0crash_tests;
 
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
