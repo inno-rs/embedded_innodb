@@ -28,6 +28,7 @@ pub mod lru;
 pub mod meta;
 pub mod park;
 pub mod preflush;
+pub mod rea;
 pub mod runtime;
 pub mod store;
 pub(crate) mod sync;

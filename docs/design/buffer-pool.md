@@ -642,6 +642,21 @@ where a young page only gets marked: old pages are evicted before pages that wer
 which is the property the midpoint gives. Not ported for `VmPool`: the exact sublist length and
 order (the hand's order replaces LRU order).
 
+### 3.7a Read-ahead
+
+Linear read-ahead as 1.0.6 `buf_read_ahead_linear` (`src/buf/pool/rea.rs`), in both pools: on
+the first access to a page (its `access_time` was 0) that is the first or last page of an
+aligned area of `BUF_READ_AHEAD_AREA = min(64, 2^ceil(log2(frames / 32)))` pages, if at most
+`64 - srv_read_ahead_threshold` (8) pages of the area were not accessed or accessed out of order
+(descending from the area's first page, ascending to its last), and the page's FIL
+predecessor/successor continues the order, the area holding that successor (predecessor) is
+prefetched (entering the LRU at the midpoint, `F_OLD` in `VmPool`). No read-ahead past the end
+of the space, of insert buffer bitmap pages or the trx sys header, or while more than half the
+pool's frames are being read. 1.0.6 has no random read-ahead (removed from the plugin before
+1.0.6) and no `ib_cfg` knob for read-ahead; `PoolTuning::read_ahead` can switch it off.
+Differences: the reads are background tasks (1.0.6 uses simulated AIO), so the
+`srv_startup_is_before_trx_rollback_phase` and `ibuf_inside` deadlock guards are not needed.
+
 ### 3.8 Tablespaces
 
 `fil` owns files. The pool only learns about sizes and drops:

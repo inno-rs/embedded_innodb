@@ -3,7 +3,7 @@
 
 use std::{
     future::Future,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -112,6 +112,8 @@ pub struct BufPoolStats {
     pub dblwr_writes: u64,
     /// Read errors (I/O or checksum).
     pub read_errors: u64,
+    /// Pages read by linear read-ahead (`n_ra_pages_read`).
+    pub read_ahead_pages: u64,
     /// Old pages made young on an access (`n_pages_made_young`).
     pub pages_made_young: u64,
     /// Accesses to old pages that left them old because of
@@ -127,6 +129,8 @@ pub struct PoolTuning {
     pub(crate) lru_old_ratio: AtomicUsize,
     /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`).
     pub(crate) lru_old_threshold_ms: AtomicU32,
+    /// Linear read-ahead on first accesses (`buf_read_ahead_linear`).
+    pub(crate) read_ahead: AtomicBool,
 }
 
 impl Default for PoolTuning {
@@ -139,6 +143,7 @@ impl Default for PoolTuning {
                 .0,
             ),
             lru_old_threshold_ms: AtomicU32::new(0),
+            read_ahead: AtomicBool::new(true),
         }
     }
 }
@@ -152,6 +157,11 @@ impl PoolTuning {
     /// `buf_LRU_old_threshold_ms`.
     pub fn lru_old_threshold_ms(&self) -> u32 {
         self.lru_old_threshold_ms.load(Ordering::Relaxed)
+    }
+
+    /// Whether linear read-ahead runs.
+    pub fn read_ahead(&self) -> bool {
+        self.read_ahead.load(Ordering::Relaxed)
     }
 }
 

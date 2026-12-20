@@ -118,6 +118,8 @@ pub(crate) struct Counters {
     pub(crate) dblwr_pages: AtomicU64,
     pub(crate) dblwr_writes: AtomicU64,
     pub(crate) read_errors: AtomicU64,
+    /// `buf_pool->stat.n_ra_pages_read`.
+    pub(crate) read_ahead: AtomicU64,
     /// `buf_pool->stat.n_pages_made_young`.
     pub(crate) made_young: AtomicU64,
     /// `buf_pool->stat.n_pages_not_made_young`.
