@@ -46,14 +46,6 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
         "dropping a table with open handles is not deferred yet: \
          DB_TABLE_NOT_FOUND on the later drop (engine work in progress)",
     ),
-    (
-        "idx_schema",
-        "index schema columns match table columns case-insensitively; 1.0.6 \
-         matches them case-sensitively (engine work in progress)",
-    ),
-    ("idx_upper", "as idx_schema"),
-    ("idx_upper_after", "as idx_schema"),
-    ("idx_upper_only", "as idx_schema"),
 ];
 
 /// Behaviours of the C library that the suite does not exercise because
