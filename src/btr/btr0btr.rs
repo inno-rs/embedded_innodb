@@ -15,6 +15,15 @@
 //! `LIST_END_COPY_CREATED`, `LIST_{END,START}_DELETE`,
 //! `PAGE_REORGANIZE`, `REC_MIN_MARK` and `MLOG_nBYTES` for the header
 //! fields and the FIL links.
+//!
+//! On a page of a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the
+//! functions take the zip branches of 1.0.6: pages are created with
+//! `page_create_zip`, header fields and FIL links go to both images
+//! (`MLOG_ZIP_WRITE_HEADER`), node pointers through
+//! `page_zip_write_node_ptr`, record lists are copied and then compressed
+//! (or reorganized and compressed, or copied byte for byte with
+//! `page_zip_copy_recs` when they do not fit), and a reorganization that
+//! does not compress leaves the page as it was.
 
 use std::fmt::Write as _;
 
@@ -52,14 +61,19 @@ use crate::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
     lock::lock0types::PageRef,
-    log::{log0apply::mlog_index_desc, log0recv::MlogBody},
+    log::{
+        log0apply::{btr_page_reorganize_block, mlog_index_desc},
+        log0recv::MlogBody,
+    },
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::{
-        page0cur::{
-            PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert_logged,
-        },
+        page0cur::{PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert},
         page0page::*,
         page0types::{PageRedo, PageWrite},
+        page0zip::{
+            PageZipDes, page_zip_copy_recs, page_zip_empty_size,
+            page_zip_validate, page_zip_write_header, page_zip_write_node_ptr,
+        },
     },
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
@@ -152,14 +166,68 @@ pub fn btr_page_get_next(p: &[u8]) -> PageNo {
     )
 }
 
-/// `btr_page_set_prev` (`MLOG_4BYTES`).
-pub fn btr_page_set_prev(p: &mut impl PageWrite, prev: PageNo) {
-    p.write_u32(FIL_PAGE_PREV, prev);
+/// Writes `bytes` at `off` (before `PAGE_DATA`) of the page: `MLOG_nBYTES`
+/// on an uncompressed page; on a compressed page also to the compressed
+/// image, logged as `MLOG_ZIP_WRITE_HEADER` (`page_zip_write_header`).
+fn btr_page_write_header(p: &mut MtrPage<'_>, off: usize, bytes: &[u8]) {
+    debug_assert!(off + bytes.len() < PAGE_DATA);
+    if p.zip().is_some() {
+        p.redo_zip(|f, z, r| {
+            f[off..off + bytes.len()].copy_from_slice(bytes);
+            let z = z.expect("compressed page");
+            page_zip_write_header(z, f, off, bytes.len(), Some(r));
+        });
+        return;
+    }
+    match bytes.len() {
+        2 => p.write_u16(off, u16::from_be_bytes([bytes[0], bytes[1]])),
+        4 => p.write_u32(
+            off,
+            u32::from_be_bytes(bytes.try_into().expect("4 bytes")),
+        ),
+        8 => p.write_u64(
+            off,
+            u64::from_be_bytes(bytes.try_into().expect("8 bytes")),
+        ),
+        _ => p.write_bytes(off, bytes),
+    }
 }
 
-/// `btr_page_set_next` (`MLOG_4BYTES`).
-pub fn btr_page_set_next(p: &mut impl PageWrite, next: PageNo) {
-    p.write_u32(FIL_PAGE_NEXT, next);
+/// `btr_page_set_prev` (`MLOG_4BYTES`, or `MLOG_ZIP_WRITE_HEADER` on a
+/// compressed page).
+pub fn btr_page_set_prev(p: &mut MtrPage<'_>, prev: PageNo) {
+    btr_page_write_header(p, FIL_PAGE_PREV, &prev.to_be_bytes());
+}
+
+/// `btr_page_set_next` (`MLOG_4BYTES`, or `MLOG_ZIP_WRITE_HEADER` on a
+/// compressed page).
+pub fn btr_page_set_next(p: &mut MtrPage<'_>, next: PageNo) {
+    btr_page_write_header(p, FIL_PAGE_NEXT, &next.to_be_bytes());
+}
+
+/// `btr_page_set_level` (`MLOG_2BYTES`, or `MLOG_ZIP_WRITE_HEADER` on a
+/// compressed page).
+pub fn btr_page_set_level(p: &mut MtrPage<'_>, level: usize) {
+    btr_page_write_header(
+        p,
+        PAGE_HEADER + PAGE_LEVEL,
+        &(level as u16).to_be_bytes(),
+    );
+}
+
+/// `btr_page_set_index_id` (`MLOG_8BYTES`, or `MLOG_ZIP_WRITE_HEADER` on
+/// a compressed page).
+pub fn btr_page_set_index_id(p: &mut MtrPage<'_>, id: u64) {
+    btr_page_write_header(p, PAGE_HEADER + PAGE_INDEX_ID, &id.to_be_bytes());
+}
+
+/// The compressed image of `page` (latched by this mini-transaction), if
+/// it is a page of a compressed tablespace.
+pub(crate) async fn page_zip_of<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<Option<PageZipDes>, DbErr> {
+    Ok(io.page_zip(page).await?.1.cloned())
 }
 
 fn seg_leaf(root: PageNo) -> FsegHeaderRef {
@@ -231,16 +299,25 @@ pub fn btr_node_ptr_get_child_page_no(
     Ok(page_no)
 }
 
-/// `btr_node_ptr_set_child_page_no` (`MLOG_4BYTES`).
+/// `btr_node_ptr_set_child_page_no`: `MLOG_4BYTES`, or on a compressed
+/// page `page_zip_write_node_ptr` (`MLOG_ZIP_WRITE_NODE_PTR`).
 pub fn btr_node_ptr_set_child_page_no(
-    b: &mut impl PageWrite,
+    b: &mut MtrPage<'_>,
     rec: usize,
     offsets: &RecOffsets,
     page_no: PageNo,
 ) {
     let (start, len) = offsets.nth(offsets.n_fields() - 1);
     debug_assert_eq!(len, Some(4));
-    b.write_bytes(rec + start, &node_ptr_encode_page_no(page_no));
+    if b.zip().is_some() {
+        let size = offsets.data_size();
+        b.redo_zip(|f, z, r| {
+            let z = z.expect("compressed page");
+            page_zip_write_node_ptr(z, f, rec, size, page_no, Some(r));
+        });
+        return;
+    }
+    b.write_u32(rec + start, page_no);
 }
 
 /// `dict_index_build_node_ptr`: the node pointer to the page whose first
@@ -352,14 +429,32 @@ pub async fn btr_page_create<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     level: usize,
 ) -> Result<(), DbErr> {
-    frame_mut(io, page).await?.redo(|p, r| {
-        page_create_logged(p, index.comp, r)?;
-        page_set_level_logged(p, level, r);
-        page_set_index_id_logged(p, index.id, r);
-        Ok::<_, DbErr>(())
-    })?;
+    btr_page_create_low(&mut frame_mut(io, page).await?, index, level)?;
     io.modify_clock_inc(page);
     Ok(())
+}
+
+/// The page part of `btr_page_create` (and of `btr_create`): an empty
+/// index page at `level` with the index id of `index`, created with
+/// `page_create_zip` on a compressed page.
+fn btr_page_create_low(
+    p: &mut MtrPage<'_>,
+    index: &IndexDef,
+    level: usize,
+) -> Result<(), DbErr> {
+    p.redo_zip(|p, z, r| match z {
+        Some(z) => {
+            page_create_zip(p, z, index, level, r)?;
+            page_set_index_id_zip(p, Some(z), index.id, r);
+            Ok::<_, DbErr>(())
+        }
+        None => {
+            page_create_logged(p, index.comp, r)?;
+            page_set_level_logged(p, level, r);
+            page_set_index_id_logged(p, index.id, r);
+            Ok(())
+        }
+    })
 }
 
 /// `btr_page_alloc`: allocates a page for `level` from the tree's leaf
@@ -481,6 +576,29 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     index_id: u64,
     comp: bool,
 ) -> Result<Option<PageNo>, DbErr> {
+    if io.space_zip_size(space).unwrap_or(0) != 0 {
+        // page_create_zip needs the index (its fields are compressed
+        // into the page): use btr_create_index.
+        tracing::error!(
+            "btr_create: compressed space {space} needs the index"
+        );
+        return Err(DbErr::Error);
+    }
+    let mut index = IndexDef::dummy(comp);
+    index.id = index_id;
+    btr_create_index(io, type_, space, &index).await
+}
+
+/// `btr_create` of the tree of `index` (`index.id`, `index.comp`) in
+/// `space`: the two file segments and the empty root page, created with
+/// `page_create_zip` in a compressed tablespace. Returns the root page
+/// number, or `None` if the space is full.
+pub async fn btr_create_index<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    type_: u32,
+    space: SpaceId,
+    index: &IndexDef,
+) -> Result<Option<PageNo>, DbErr> {
     if type_ & DICT_IBUF != 0 {
         return Err(DbErr::Error);
     }
@@ -500,12 +618,10 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     io.latch_page(page, PageLatch::X).await?;
     {
         let mut p = frame_mut(io, page).await?;
-        p.redo(|p, r| {
-            page_create_logged(p, comp, r)?;
-            page_set_level_logged(p, 0, r);
-            page_set_index_id_logged(p, index_id, r);
-            Ok::<_, DbErr>(())
-        })?;
+        if p.zip().is_some() && !index.comp {
+            return Err(DbErr::Corruption);
+        }
+        btr_page_create_low(&mut p, index, 0)?;
         btr_page_set_next(&mut p, FILL_NULL);
         btr_page_set_prev(&mut p, FILL_NULL);
     }
@@ -601,55 +717,54 @@ pub async fn btr_get_size<IO: BtrIo + ?Sized>(
 
 /// `btr_page_reorganize_low`: rebuilds `page` with its records laid out
 /// consecutively, freeing the garbage. Moves the record locks unless in
-/// `recovery`.
+/// `recovery`. On a compressed page the rebuilt page is compressed; if
+/// it does not fit, the page is left as it was and `false` returned (as
+/// for a size mismatch). Logged as one `MLOG_(COMP_)PAGE_REORGANIZE`: the
+/// rebuild itself runs with `MTR_LOG_NONE` in 1.0.6 (recovery redoes it
+/// with the same code, [`btr_page_reorganize_block`]).
+///
+/// IMPORTANT: after a reorganization of a compressed leaf page of a
+/// secondary index the caller must update the insert buffer free bits in
+/// the same mini-transaction.
 pub async fn btr_page_reorganize_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     recovery: bool,
     page: PageId,
     index: &IndexDef,
 ) -> Result<bool, DbErr> {
-    let temp = frame(io, page).await?.to_vec();
-    let data_size1 = page_get_data_size(&temp);
-    let max_ins_size1 = page_get_max_insert_size_after_reorganize(&temp, 1);
-    // One MLOG_(COMP_)PAGE_REORGANIZE; the rebuild itself runs with
-    // MTR_LOG_NONE in 1.0.6 (recovery redoes it with the same code).
-    let (data_size2, max_ins_size2, new_heap_nos) =
-        frame_mut(io, page).await?.redo(|p, r| {
-            r.log(
-                if index.comp {
-                    MlogType::MLogCompPageReorganize
-                } else {
-                    MlogType::MLogPageReorganize
-                },
-                MlogBody::PageReorganize { index: mlog_index_desc(index) },
-            );
-            // 1.0.6 calls page_create, which leaves the level in place.
-            page_create(p, index.comp)?;
-            page_copy_rec_list_end_no_locks(
-                p,
-                &temp,
-                page_get_infimum_rec(&temp),
-                index,
-            )?;
-            if index.is_sec_or_ibuf() && page_is_leaf(p) {
-                page_set_max_trx_id(p, page_get_max_trx_id(&temp));
-            }
-            Ok::<_, DbErr>((
-                page_get_data_size(p),
-                page_get_max_insert_size_after_reorganize(p, 1),
-                page_heap_nos(p)?,
-            ))
-        })?;
+    let (data_size1, max_ins_size1) = {
+        let p = frame(io, page).await?;
+        (
+            page_get_data_size(p),
+            page_get_max_insert_size_after_reorganize(p, 1),
+        )
+    };
+    let reorg = frame_mut(io, page).await?.redo_zip(|p, z, r| {
+        r.log(
+            if index.comp {
+                MlogType::MLogCompPageReorganize
+            } else {
+                MlogType::MLogPageReorganize
+            },
+            MlogBody::PageReorganize { index: mlog_index_desc(index) },
+        );
+        btr_page_reorganize_block(p, z, index)
+    })?;
     io.modify_clock_inc(page);
+    let Some(map) = reorg else {
+        // A compressed page that does not compress: restored.
+        return Ok(false);
+    };
     if !recovery && let Some(sys) = io.lock_sys() {
-        let old = page_heap_nos(&temp)?;
-        if old.len() != new_heap_nos.len() {
-            return Err(DbErr::Corruption);
-        }
-        let map: Vec<(usize, usize)> =
-            old.into_iter().zip(new_heap_nos).collect();
         sys.move_reorganize_page(page_ref(io, page).await?, &map);
     }
+    let (data_size2, max_ins_size2) = {
+        let p = frame(io, page).await?;
+        (
+            page_get_data_size(p),
+            page_get_max_insert_size_after_reorganize(p, 1),
+        )
+    };
     if data_size1 != data_size2 || max_ins_size1 != max_ins_size2 {
         tracing::error!(
             "page old data size {data_size1} new data size {data_size2}, \
@@ -670,19 +785,92 @@ pub async fn btr_page_reorganize<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_page_empty`: recreates `page` as an empty page at `level`,
-/// keeping the FIL header and the segment headers.
+/// keeping the FIL header and the segment headers (`page_create_zip` on
+/// a compressed page).
 pub async fn btr_page_empty<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     index: &IndexDef,
     level: usize,
 ) -> Result<(), DbErr> {
-    frame_mut(io, page).await?.redo(|p, r| {
-        page_create_logged(p, index.comp, r)?;
-        page_set_level_logged(p, level, r);
-        Ok::<_, DbErr>(())
+    frame_mut(io, page).await?.redo_zip(|p, z, r| match z {
+        Some(z) => page_create_zip(p, z, index, level, r),
+        None => {
+            page_create_logged(p, index.comp, r)?;
+            page_set_level_logged(p, level, r);
+            Ok(())
+        }
     })?;
     io.modify_clock_inc(page);
+    Ok(())
+}
+
+/// The record locks of records copied from `src` to `dst`
+/// ([`CopiedRecs`]): a reorganization of the compressed `dst` first
+/// (`lock_move_reorganize_page`, called by `page_zip_reorganize`), then
+/// `lock_move_rec_list_end` (`end`) or `lock_move_rec_list_start`.
+pub(crate) async fn lock_move_copied<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    dst: PageId,
+    src: PageId,
+    copied: &CopiedRecs,
+    end: bool,
+) -> Result<(), DbErr> {
+    if let Some(sys) = io.lock_sys() {
+        let (dref, sref) =
+            (page_ref(io, dst).await?, page_ref(io, src).await?);
+        if let Some(map) = &copied.reorganized {
+            sys.move_reorganize_page(dref, map);
+        }
+        if end {
+            sys.move_rec_list_end(dref, sref, &copied.moved);
+        } else {
+            sys.move_rec_list_start(dref, sref, &copied.moved);
+        }
+    }
+    Ok(())
+}
+
+/// The heap numbers `(h, h)` of the user records of `p` from `from` (the
+/// infimum meaning the first user record) up to but excluding `to`: the
+/// records whose locks `lock_move_rec_list_end` / `_start` move after
+/// `page_zip_copy_recs` made the two pages identical.
+fn identity_moved(
+    p: &[u8],
+    from: usize,
+    to: usize,
+) -> Result<MovedRecs, DbErr> {
+    let mut rec = from;
+    if page_rec_is_infimum(rec) {
+        rec = page_rec_get_next(p, rec)?;
+    }
+    let mut out = Vec::new();
+    while rec != to && !page_rec_is_supremum(rec) {
+        let h = page_rec_get_heap_no(p, rec);
+        out.push((h, h));
+        rec = page_rec_get_next(p, rec)?;
+        if out.len() > UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+    }
+    Ok(out)
+}
+
+/// `page_zip_copy_recs` of `src` (with its image `src_zip`) to the
+/// compressed page `dst`, logged as `MLOG_ZIP_PAGE_COMPRESS`.
+async fn btr_page_zip_copy_recs<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    dst: PageId,
+    src: &[u8],
+    src_zip: &PageZipDes,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    frame_mut(io, dst).await?.redo_zip(|p, z, r| {
+        let z = z.ok_or(DbErr::Corruption)?;
+        page_zip_copy_recs(z, p, src_zip, src, index, r);
+        Ok::<_, DbErr>(())
+    })?;
+    io.modify_clock_inc(dst);
     Ok(())
 }
 
@@ -693,7 +881,9 @@ pub async fn btr_page_empty<IO: BtrIo + ?Sized>(
 /// moving the root's records to a new page, leaving a single node
 /// pointer to it in the root, then splits the new page and inserts
 /// `tuple`. The cursor must be on the root; it ends on the predecessor
-/// of the inserted record.
+/// of the inserted record. On a compressed page whose records do not
+/// compress on the new page they are copied byte for byte
+/// (`page_zip_copy_recs`).
 pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
@@ -706,37 +896,58 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-    let (level, root_copy) = {
-        let p = frame(io, root).await?;
+    let (level, root_copy, root_zip) = {
+        let (p, z) = io.page_zip(root).await?;
         if !index.is_ibuf() {
             btr_root_fseg_validate(p, PAGE_BTR_SEG_LEAF, index.space)?;
             btr_root_fseg_validate(p, PAGE_BTR_SEG_TOP, index.space)?;
         }
-        (page_get_level(p), p.to_vec())
+        (page_get_level(p), p.to_vec(), z.cloned())
     };
+    debug_assert!(
+        root_zip.as_ref().is_none_or(|z| page_zip_validate(z, &root_copy))
+    );
     let new = btr_page_alloc(io, index, 0, Direction::FspNoDir, level)
         .await?
         .ok_or(DbErr::OutOfFileSpace)?;
     btr_page_create(io, new, index, level).await?;
-    let moved = {
+    let copied = {
         let mut np = frame_mut(io, new).await?;
+        if np.zip().is_some() != root_zip.is_some() {
+            return Err(DbErr::Corruption);
+        }
         btr_page_set_next(&mut np, FILL_NULL);
         btr_page_set_prev(&mut np, FILL_NULL);
-        np.redo(|p, r| {
-            page_copy_rec_list_end_logged(
+        np.redo_zip(|p, z, r| {
+            page_copy_rec_list_end(
                 p,
+                z,
                 &root_copy,
                 page_get_infimum_rec(&root_copy),
                 index,
                 r,
             )
         })?
-        .1
     };
+    let copied = match copied {
+        Some(c) => c,
+        None => {
+            // Copy the page byte for byte.
+            let root_zip = root_zip.as_ref().ok_or(DbErr::Corruption)?;
+            btr_page_zip_copy_recs(io, new, &root_copy, root_zip, index)
+                .await?;
+            let moved = identity_moved(
+                &root_copy,
+                page_get_infimum_rec(&root_copy),
+                page_get_supremum_rec(&root_copy),
+            )?;
+            CopiedRecs { ret: 0, moved, reorganized: None }
+        }
+    };
+    lock_move_copied(io, new, root, &copied, true).await?;
     if let Some(sys) = io.lock_sys() {
         let (nref, rref) =
             (page_ref(io, new).await?, page_ref(io, root).await?);
-        sys.move_rec_list_end(nref, rref, &moved);
         sys.update_root_raise(nref, rref);
     }
     let node_ptr = {
@@ -750,11 +961,14 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
     btr_page_empty(io, root, index, level + 1).await?;
     {
         let mut rp = frame_mut(io, root).await?;
+        // FIL_PAGE_PREV must be FIL_NULL on a compressed page: the
+        // REC_INFO_MIN_REC_FLAG of the first user record is set if and
+        // only if btr_page_get_prev() == FIL_NULL.
         btr_page_set_next(&mut rp, FILL_NULL);
         btr_page_set_prev(&mut rp, FILL_NULL);
-        rp.redo(|p, r| {
-            let inf = page_get_infimum_rec(p);
-            page_cur_tuple_insert_logged(p, inf, index, &node_ptr, 0, r)
+        rp.redo_zip(|p, z, r| {
+            let mut inf = page_get_infimum_rec(p);
+            page_cur_tuple_insert(p, z, &mut inf, index, &node_ptr, 0, r)
         })?
         .ok_or(DbErr::Corruption)?;
     }
@@ -815,13 +1029,19 @@ pub fn btr_page_get_split_rec_to_right(
 /// half).
 fn btr_page_get_sure_split_rec(
     p: &[u8],
+    zip_size: usize,
     ins_rec: usize,
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
     let insert_size = rec_get_converted_size_for(index, tuple, n_ext)?;
-    let free_space = page_get_free_space_of_empty(page_is_comp(p));
+    let mut free_space = page_get_free_space_of_empty(page_is_comp(p));
+    if zip_size != 0 {
+        // Estimate the free space of an empty compressed page.
+        free_space =
+            free_space.min(page_zip_empty_size(index.n_fields(), zip_size));
+    }
     let total_data = page_get_data_size(p) + insert_size;
     let total_n_recs = page_get_n_recs(p) + 1;
     let total_space = total_data + page_dir_calc_reserved_space(total_n_recs);
@@ -1027,14 +1247,46 @@ async fn first_user_heap_no<IO: BtrIo + ?Sized>(
     Ok(page_rec_get_heap_no(p, r))
 }
 
+/// `page_cur_tuple_insert` of `tuple` after `cursor.rec` (on its page,
+/// which may be compressed), logged. Returns the inserted record. If a
+/// compressed page was reorganized to make room, the cursor record moved
+/// with it and the record locks were moved
+/// (`lock_move_reorganize_page`).
+pub(crate) async fn btr_page_tuple_insert<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+) -> Result<Option<usize>, DbErr> {
+    let page = cursor.page;
+    let mut cur = cursor.rec;
+    let ins = frame_mut(io, page).await?.redo_zip(|p, z, r| {
+        page_cur_tuple_insert(p, z, &mut cur, index, tuple, n_ext, r)
+    })?;
+    cursor.rec = cur;
+    let Some(ins) = ins else { return Ok(None) };
+    if let Some(map) = &ins.reorganized {
+        io.modify_clock_inc(page);
+        if let Some(sys) = io.lock_sys() {
+            sys.move_reorganize_page(page_ref(io, page).await?, map);
+        }
+    }
+    Ok(Some(ins.rec))
+}
+
 /// `btr_page_split_and_insert`: splits the cursor page in two and
 /// inserts `tuple`. The split point follows the 1.0.6 heuristics:
 /// sequential inserts to the right (`PAGE_LAST_INSERT` is the insert
 /// point) split at the insert point (`FSP_UP`), inserts converging to the
 /// left split before it (`FSP_DOWN`), otherwise the page is split in the
 /// middle. If the tuple still does not fit, a split that is sure to make
-/// room is made on the half it belongs to. The cursor ends on the
-/// predecessor of the inserted record. The tree must be X-latched.
+/// room is made on the half it belongs to (on a compressed page that was
+/// split already, the tuple goes alone to the new upper half). Records
+/// that do not compress on the new compressed page are copied byte for
+/// byte (`page_zip_copy_recs`) and then deleted from both pages as
+/// appropriate. The cursor ends on the predecessor of the inserted
+/// record. The tree must be X-latched.
 pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
@@ -1048,7 +1300,11 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
         let page = cursor.page;
         debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
-        let p = frame(io, page).await?.to_vec();
+        let (p, page_zip) = {
+            let (p, z) = io.page_zip(page).await?;
+            (p.to_vec(), z.cloned())
+        };
+        let zip_size = page_zip.as_ref().map_or(0, |z| z.data.len());
         if page_get_n_recs(&p) < 1 {
             return Err(DbErr::Corruption);
         }
@@ -1056,12 +1312,12 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         let level = page_get_level(&p);
 
         // 1. The split record (None: the tuple is first on the upper half).
-        let (direction, hint, split_rec) = if n_iterations > 0 {
+        let (direction, hint, mut split_rec) = if n_iterations > 0 {
             (
                 Direction::FspUp,
                 page_no + 1,
                 btr_page_get_sure_split_rec(
-                    &p, cursor.rec, index, tuple, n_ext,
+                    &p, zip_size, cursor.rec, index, tuple, n_ext,
                 )?,
             )
         } else if let Some(s) =
@@ -1088,37 +1344,43 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             .await?
             .ok_or(DbErr::OutOfFileSpace)?;
         btr_page_create(io, new, index, level).await?;
+        let new_zip = io.page_zip(new).await?.1.is_some();
+        if new_zip != page_zip.is_some() {
+            return Err(DbErr::Corruption);
+        }
 
         // 3. The first record on the upper half, and the first record of
         // the original page that ends up there (move_limit).
-        let (first_buf, first_rec, move_limit, insert_left);
-        match split_rec {
-            Some(s) => {
-                first_buf = p.clone();
-                first_rec = s;
-                move_limit = s;
-                let offsets = rec_get_offsets(&p, s, index, n_uniq)?;
-                insert_left =
-                    cmp_dtuple_rec(index.cmp, tuple, &p, s, &offsets) < 0;
+        let mut insert_left = false;
+        if let Some(s) = split_rec {
+            let offsets = rec_get_offsets(&p, s, index, n_uniq)?;
+            insert_left =
+                cmp_dtuple_rec(index.cmp, tuple, &p, s, &offsets) < 0;
+            if !insert_left && new_zip && n_iterations > 0 {
+                // A compressed page has been split already: avoid
+                // further splits by inserting the record to an empty
+                // page.
+                split_rec = None;
             }
+        }
+        let (first_buf, first_rec, move_limit) = match split_rec {
+            Some(s) => (p.clone(), s, s),
             None => {
                 let (buf, rec) =
                     rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
-                first_buf = buf;
-                first_rec = rec;
-                move_limit = page_rec_get_next(&p, cursor.rec)?;
-                insert_left = false;
+                (buf, rec, page_rec_get_next(&p, cursor.rec)?)
             }
-        }
+        };
 
         // 4. The tree structure.
         btr_attach_half_pages(
             io, index, page, &first_buf, first_rec, new, direction,
         )
         .await?;
-        let insert_will_fit = btr_page_insert_fits(
-            &p, cursor.rec, split_rec, index, tuple, n_ext,
-        )?;
+        let insert_will_fit = !new_zip
+            && btr_page_insert_fits(
+                &p, cursor.rec, split_rec, index, tuple, n_ext,
+            )?;
         if insert_will_fit && level == 0 {
             io.release_index(index.root_page_id());
         }
@@ -1127,22 +1389,56 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         let (left, right);
         if direction == Direction::FspDown {
             // page_move_rec_list_start.
-            let src = frame(io, page).await?.to_vec();
-            let (_, moved) = frame_mut(io, new).await?.redo(|p, r| {
-                page_copy_rec_list_start_logged(p, &src, move_limit, index, r)
+            let copied = frame_mut(io, new).await?.redo_zip(|np, z, r| {
+                page_copy_rec_list_start(np, z, &p, move_limit, index, r)
             })?;
-            frame_mut(io, page).await?.redo(|p, r| {
-                page_delete_rec_list_start_logged(
-                    p, None, move_limit, index, r,
-                )
-            })?;
+            match copied {
+                Some(c) => {
+                    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+                        page_delete_rec_list_start_logged(
+                            p, z, move_limit, index, r,
+                        )
+                    })?;
+                    lock_move_copied(io, new, page, &c, false).await?;
+                }
+                None => {
+                    // Compressing the new page failed, even though it
+                    // should contain fewer records than the original
+                    // page. Copy the page byte for byte and then delete
+                    // the records from both pages as appropriate.
+                    let src_zip =
+                        page_zip.as_ref().ok_or(DbErr::Corruption)?;
+                    btr_page_zip_copy_recs(io, new, &p, src_zip, index)
+                        .await?;
+                    frame_mut(io, new).await?.redo_zip(|np, z, r| {
+                        page_delete_rec_list_end_logged(
+                            np, z, move_limit, index, None, r,
+                        )
+                    })?;
+                    let moved = identity_moved(
+                        &p,
+                        page_get_infimum_rec(&p),
+                        move_limit,
+                    )?;
+                    lock_move_copied(
+                        io,
+                        new,
+                        page,
+                        &CopiedRecs { ret: 0, moved, reorganized: None },
+                        false,
+                    )
+                    .await?;
+                    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+                        page_delete_rec_list_start_logged(
+                            p, z, move_limit, index, r,
+                        )
+                    })?;
+                }
+            }
             io.modify_clock_inc(page);
             left = new;
             right = page;
             if let Some(sys) = io.lock_sys() {
-                let (nref, oref) =
-                    (page_ref(io, new).await?, page_ref(io, page).await?);
-                sys.move_rec_list_start(nref, oref, &moved);
                 let rmin = first_user_heap_no(io, right).await?;
                 sys.update_split_left(
                     page_ref(io, right).await?,
@@ -1152,35 +1448,66 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             }
         } else {
             // page_move_rec_list_end.
-            let src = frame(io, page).await?.to_vec();
             let (old_size, old_n) = {
                 let n = frame(io, new).await?;
                 (page_get_data_size(n), page_get_n_recs(n))
             };
-            let (_, moved) = frame_mut(io, new).await?.redo(|p, r| {
-                page_copy_rec_list_end_logged(p, &src, move_limit, index, r)
+            let copied = frame_mut(io, new).await?.redo_zip(|np, z, r| {
+                page_copy_rec_list_end(np, z, &p, move_limit, index, r)
             })?;
-            let (new_size, new_n) = {
-                let n = frame(io, new).await?;
-                (page_get_data_size(n), page_get_n_recs(n))
-            };
-            frame_mut(io, page).await?.redo(|p, r| {
-                page_delete_rec_list_end_logged(
-                    p,
-                    None,
-                    move_limit,
-                    index,
-                    Some((new_n - old_n, new_size - old_size)),
-                    r,
-                )
-            })?;
+            match copied {
+                Some(c) => {
+                    let (new_size, new_n) = {
+                        let n = frame(io, new).await?;
+                        (page_get_data_size(n), page_get_n_recs(n))
+                    };
+                    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+                        page_delete_rec_list_end_logged(
+                            p,
+                            z,
+                            move_limit,
+                            index,
+                            Some((new_n - old_n, new_size - old_size)),
+                            r,
+                        )
+                    })?;
+                    lock_move_copied(io, new, page, &c, true).await?;
+                }
+                None => {
+                    // As above, the other way round.
+                    let src_zip =
+                        page_zip.as_ref().ok_or(DbErr::Corruption)?;
+                    btr_page_zip_copy_recs(io, new, &p, src_zip, index)
+                        .await?;
+                    frame_mut(io, new).await?.redo_zip(|np, z, r| {
+                        page_delete_rec_list_start_logged(
+                            np, z, move_limit, index, r,
+                        )
+                    })?;
+                    let moved = identity_moved(
+                        &p,
+                        move_limit,
+                        page_get_supremum_rec(&p),
+                    )?;
+                    lock_move_copied(
+                        io,
+                        new,
+                        page,
+                        &CopiedRecs { ret: 0, moved, reorganized: None },
+                        true,
+                    )
+                    .await?;
+                    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+                        page_delete_rec_list_end_logged(
+                            p, z, move_limit, index, None, r,
+                        )
+                    })?;
+                }
+            }
             io.modify_clock_inc(page);
             left = page;
             right = new;
             if let Some(sys) = io.lock_sys() {
-                let (nref, oref) =
-                    (page_ref(io, new).await?, page_ref(io, page).await?);
-                sys.move_rec_list_end(nref, oref, &moved);
                 let rmin = first_user_heap_no(io, right).await?;
                 sys.update_split_right(
                     page_ref(io, right).await?,
@@ -1189,6 +1516,8 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 );
             }
         }
+        debug_zip_validate(io, left).await;
+        debug_zip_validate(io, right).await;
 
         // 6./7. Insert on the half the tuple belongs to.
         let insert_page = if insert_left { left } else { right };
@@ -1199,10 +1528,9 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             tuple,
             PAGE_CUR_LE,
         )?;
-        let cur = cursor.rec;
-        if let Some(rec) = frame_mut(io, insert_page).await?.redo(|p, r| {
-            page_cur_tuple_insert_logged(p, cur, index, tuple, n_ext, r)
-        })? {
+        if let Some(rec) =
+            btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await?
+        {
             split_update_free_bits(io, index, level, left, right).await?;
             debug_split_validate(io, left, right, index).await;
             return Ok(rec);
@@ -1215,28 +1543,23 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 tuple,
                 PAGE_CUR_LE,
             )?;
-            let cur = cursor.rec;
             if let Some(rec) =
-                frame_mut(io, insert_page).await?.redo(|p, r| {
-                    page_cur_tuple_insert_logged(
-                        p, cur, index, tuple, n_ext, r,
-                    )
-                })?
+                btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await?
             {
                 split_update_free_bits(io, index, level, left, right).await?;
                 debug_split_validate(io, left, right, index).await;
                 return Ok(rec);
             }
         }
-        // Split the half again; play safe and reset the free bits of the
-        // new page.
+        // The insert did not fit: split the half again; play safe and
+        // reset the free bits of the new page.
         if !index.is_clust() {
             ibuf_reset_free_bits(io, new).await?;
         }
         n_iterations += 1;
-        debug_assert!(n_iterations < 2);
+        debug_assert!(n_iterations < 2 || new_zip);
         debug_assert!(!insert_will_fit);
-        if n_iterations > 3 {
+        if n_iterations > 3 + usize::from(new_zip) * 60 {
             return Err(DbErr::Corruption);
         }
     }
@@ -1271,7 +1594,21 @@ async fn debug_split_validate<IO: BtrIo + ?Sized>(
             {
                 panic!("page {pg} invalid after split: {e}");
             }
+            debug_zip_validate(io, pg).await;
         }
+    }
+}
+
+/// `UNIV_ZIP_DEBUG`: in debug builds, the compressed image of `page` (if
+/// any) decompresses to its frame (`page_zip_validate`).
+pub(crate) async fn debug_zip_validate<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) {
+    if cfg!(debug_assertions)
+        && let Ok((p, Some(z))) = io.page_zip(page).await
+    {
+        assert!(page_zip_validate(z, p), "page {page}: page_zip_validate");
     }
 }
 
@@ -1406,11 +1743,11 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     page: PageId,
 ) -> Result<(), DbErr> {
-    let (page_level, src) = {
-        let p = frame(io, page).await?;
+    let (page_level, src, src_zip) = {
+        let (p, z) = io.page_zip(page).await?;
         debug_assert_eq!(btr_page_get_prev(p), FILL_NULL);
         debug_assert_eq!(btr_page_get_next(p), FILL_NULL);
-        (page_get_level(p), p.to_vec())
+        (page_get_level(p), p.to_vec(), z.cloned())
     };
     // Find all ancestors first: once the father is replaced the tree
     // cannot be searched.
@@ -1424,22 +1761,34 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
         ancestors.push(b);
     }
     btr_page_empty(io, father, index, page_level).await?;
-    let moved = frame_mut(io, father)
-        .await?
-        .redo(|p, r| {
-            page_copy_rec_list_end_logged(
-                p,
+    let copied = frame_mut(io, father).await?.redo_zip(|p, z, r| {
+        page_copy_rec_list_end(
+            p,
+            z,
+            &src,
+            page_get_infimum_rec(&src),
+            index,
+            r,
+        )
+    })?;
+    let copied = match copied {
+        Some(c) => c,
+        None => {
+            // Copy the page byte for byte.
+            let src_zip = src_zip.as_ref().ok_or(DbErr::Corruption)?;
+            btr_page_zip_copy_recs(io, father, &src, src_zip, index).await?;
+            let moved = identity_moved(
                 &src,
                 page_get_infimum_rec(&src),
-                index,
-                r,
-            )
-        })?
-        .1;
+                page_get_supremum_rec(&src),
+            )?;
+            CopiedRecs { ret: 0, moved, reorganized: None }
+        }
+    };
+    lock_move_copied(io, father, page, &copied, true).await?;
     if let Some(sys) = io.lock_sys() {
         let (fref, pref) =
             (page_ref(io, father).await?, page_ref(io, page).await?);
-        sys.move_rec_list_end(fref, pref, &moved);
         sys.update_copy_and_discard(fref, pref);
     }
     // Each ancestor goes one level down. (The 1.0.6 loop starts from the
@@ -1447,11 +1796,10 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
     // the father; we give every ancestor its old level minus one, which
     // is what its own debug assertion expects.)
     for a in ancestors {
-        frame_mut(io, a).await?.redo(|p, r| {
-            let level = page_get_level(p);
-            debug_assert!(level >= page_level + 2);
-            page_set_level_logged(p, level - 1, r);
-        });
+        let mut f = frame_mut(io, a).await?;
+        let level = page_get_level(f.bytes());
+        debug_assert!(level >= page_level + 2);
+        btr_page_set_level(&mut f, level - 1);
     }
     btr_page_free(io, index, page).await?;
     // Play safe and reset the free bits of the father.
@@ -1459,6 +1807,7 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
         ibuf_reset_free_bits(io, father).await?;
     }
     debug_assert!(page_validate(frame(io, father).await?, index).is_ok());
+    debug_zip_validate(io, father).await;
     Ok(())
 }
 
@@ -1500,43 +1849,49 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         return Ok(true);
     };
     io.latch_page(merge, PageLatch::X).await?;
-    {
+    let zip_size = io.page_zip(merge).await?.1.map_or(0, |z| z.data.len());
+    let (fits_reorg, merge_leaf) = {
         let m = frame(io, merge).await?;
         debug_assert_eq!(
             if is_left { btr_page_get_next(m) } else { btr_page_get_prev(m) },
             page.page_no
         );
-        if page_get_max_insert_size_after_reorganize(m, n_recs) < data_size {
-            // No space for the merge.
-            return Ok(false);
-        }
+        (
+            page_get_max_insert_size_after_reorganize(m, n_recs) >= data_size,
+            page_is_leaf(m),
+        )
+    };
+    // No space for the merge: play it safe and reset the free bits.
+    let reset = zip_size != 0 && merge_leaf && !index.is_clust();
+    if !fits_reorg {
+        return btr_compress_err_exit(io, merge, reset).await;
     }
     if page_get_max_insert_size(frame(io, merge).await?, n_recs) < data_size {
         if !btr_page_reorganize(io, merge, index).await? {
-            return Ok(false);
+            return btr_compress_err_exit(io, merge, reset).await;
         }
         if page_get_max_insert_size(frame(io, merge).await?, n_recs)
             < data_size
         {
-            return Ok(false);
+            return btr_compress_err_exit(io, merge, reset).await;
         }
     }
     if is_left {
-        let (orig_pred, moved) =
-            frame_mut(io, merge).await?.redo(|p, r| {
-                page_copy_rec_list_start_logged(
-                    p,
-                    &src,
-                    page_get_supremum_rec(&src),
-                    index,
-                    r,
-                )
-            })?;
-        if let Some(sys) = io.lock_sys() {
-            let (mref, pref) =
-                (page_ref(io, merge).await?, page_ref(io, page).await?);
-            sys.move_rec_list_start(mref, pref, &moved);
-        }
+        let copied = frame_mut(io, merge).await?.redo_zip(|p, z, r| {
+            page_copy_rec_list_start(
+                p,
+                z,
+                &src,
+                page_get_supremum_rec(&src),
+                index,
+                r,
+            )
+        })?;
+        let Some(copied) = copied else {
+            return btr_compress_err_exit(io, merge, reset).await;
+        };
+        let orig_pred = copied.ret;
+        lock_move_copied(io, merge, page, &copied, false).await?;
         btr_level_list_remove(io, page).await?;
         btr_node_ptr_delete(io, index, page).await?;
         if let Some(sys) = io.lock_sys() {
@@ -1549,21 +1904,43 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
             sys.update_merge_left(mref, next_heap_no, pref);
         }
     } else {
-        let (orig_succ, moved) =
-            frame_mut(io, merge).await?.redo(|p, r| {
-                page_copy_rec_list_end_logged(
-                    p,
-                    &src,
-                    page_get_infimum_rec(&src),
-                    index,
-                    r,
-                )
-            })?;
-        if let Some(sys) = io.lock_sys() {
-            let (mref, pref) =
-                (page_ref(io, merge).await?, page_ref(io, page).await?);
-            sys.move_rec_list_end(mref, pref, &moved);
-        }
+        let copied = frame_mut(io, merge).await?.redo_zip(|p, z, r| {
+            let mut fil_page_prev = [0u8; 4];
+            fil_page_prev
+                .copy_from_slice(&p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]);
+            let zip = z.is_some();
+            if zip {
+                // page_zip_compress, invoked by page_copy_rec_list_end,
+                // requires that FIL_PAGE_PREV be FIL_NULL (the first
+                // record will carry the min rec flag). Not logged: the
+                // compressed page carries it, and btr_level_list_remove
+                // writes the field again (FIL_NULL: a page is merged to
+                // the right only when it has no left sibling).
+                p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
+                    .copy_from_slice(&FILL_NULL.to_be_bytes());
+            }
+            let c = page_copy_rec_list_end(
+                p,
+                z,
+                &src,
+                page_get_infimum_rec(&src),
+                index,
+                r,
+            )?;
+            if zip && c.is_some() {
+                // Restore the frame's field until btr_level_list_remove
+                // sets it (the pages are X-latched).
+                p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
+                    .copy_from_slice(&fil_page_prev);
+            }
+            Ok::<_, DbErr>(c)
+        })?;
+        // On failure FIL_PAGE_PREV was restored from the compressed page.
+        let Some(copied) = copied else {
+            return btr_compress_err_exit(io, merge, reset).await;
+        };
+        let orig_succ = copied.ret;
+        lock_move_copied(io, merge, page, &copied, true).await?;
         btr_level_list_remove(io, page).await?;
         // The father's node pointer to the page now points to the merge
         // page; the merge page's own node pointer goes.
@@ -1582,16 +1959,37 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
             sys.update_merge_right(mref, succ_heap_no, pref);
         }
     }
-    // On uncompressed pages the free bits never increase here, so they
-    // can be written accurately in a separate mini-transaction (not in
-    // this one: btr_compress may recurse, and no B-tree page may be
-    // latched after a bitmap page).
     if !index.is_clust() && page_is_leaf(frame(io, merge).await?) {
-        ibuf_update_free_bits_if_full(io, merge, UNIV_PAGE_SIZE, None).await?;
+        // The free bits are updated in a separate mini-transaction (not
+        // in this one: btr_compress may recurse, and no B-tree page may
+        // be latched after a bitmap page). On a compressed page they may
+        // increase, which is unsafe in a separate mini-transaction: the
+        // only safe thing is to reset them. On uncompressed pages they
+        // never increase here, so they can be written accurately.
+        if zip_size != 0 {
+            ibuf_reset_free_bits(io, merge).await?;
+        } else {
+            ibuf_update_free_bits_if_full(io, merge, UNIV_PAGE_SIZE, None)
+                .await?;
+        }
     }
     debug_assert!(page_validate(frame(io, merge).await?, index).is_ok());
+    debug_zip_validate(io, merge).await;
     btr_page_free(io, index, page).await?;
     Ok(true)
+}
+
+/// The `err_exit` of `btr_compress`: no merge; the free bits of a
+/// compressed secondary leaf `merge` are reset (`reset`).
+async fn btr_compress_err_exit<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    merge: PageId,
+    reset: bool,
+) -> Result<bool, DbErr> {
+    if reset {
+        ibuf_reset_free_bits(io, merge).await?;
+    }
+    Ok(false)
 }
 
 /// `btr_discard_only_page_on_level`: discards `page`, the only page on
@@ -1631,9 +2029,9 @@ async fn btr_discard_only_page_on_level<IO: BtrIo + ?Sized>(
     if !index.is_clust() {
         // Play safe and reset the free bits of the root.
         ibuf_reset_free_bits(io, page).await?;
-        frame_mut(io, page).await?.redo(|p, r| {
+        frame_mut(io, page).await?.redo_zip(|p, z, r| {
             if page_is_leaf(p) {
-                page_set_max_trx_id_logged(p, max_trx_id, r);
+                page_set_max_trx_id_zip(p, z, max_trx_id, r);
             }
         });
     }
@@ -1826,9 +2224,17 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
                 "level list longer than the node pointers: {walked:?} vs {expected:?}"
             ));
         }
-        let p = frame(io, page).await.map_err(e)?.to_vec();
+        let (p, zip) = {
+            let (p, z) = io.page_zip(page).await.map_err(e)?;
+            (p.to_vec(), z.cloned())
+        };
         page_validate(&p, index)
             .map_err(|m| format!("page {page_no}: {m}"))?;
+        if let Some(z) = &zip
+            && !page_zip_validate(z, &p)
+        {
+            return Err(format!("page {page_no}: page_zip_validate"));
+        }
         if page_get_level(&p) != level {
             return Err(format!(
                 "page {page_no} has level {}, expected {level}",

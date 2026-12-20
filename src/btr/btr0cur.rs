@@ -11,7 +11,7 @@ use crate::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
         btr_rec_free_externally_stored_fields,
         btr_rec_free_updated_extern_fields, dtuple_convert_back_big_rec,
-        dtuple_convert_big_rec,
+        dtuple_convert_big_rec_zip,
     },
     btr::btr0upd::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
@@ -27,7 +27,8 @@ use crate::{
             btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
-            btr_root_raise_and_insert, btr_set_min_rec_mark,
+            btr_page_tuple_insert, btr_root_raise_and_insert,
+            btr_set_min_rec_mark, debug_zip_validate,
             dict_index_build_node_ptr, frame, frame_mut, page_ref,
         },
         btr0io::{BtrIo, PageLatch},
@@ -38,6 +39,7 @@ use crate::{
     },
     fil::fil0types::FILL_NULL,
     fsp::{fsp0fsp::fsp_reserve_free_extents, fsp0types::AllocType},
+    ibuf::ibuf0bitmap::{ibuf_reset_free_bits, ibuf_update_free_bits_zip},
     innodb::innodb0types::{DbErr, PageId, TrxId},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
@@ -46,7 +48,7 @@ use crate::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
             page_cur_delete_rec_logged, page_cur_move_to_prev,
             page_cur_open_on_rnd_user_rec, page_cur_search,
-            page_cur_search_with_match, page_cur_tuple_insert_logged,
+            page_cur_search_with_match,
         },
         page0page::{
             PAGE_DIR_SLOT_SIZE, page_get_data_size,
@@ -55,14 +57,19 @@ use crate::{
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_get_supremum_rec, page_is_comp, page_is_leaf,
             page_rec_get_heap_no, page_rec_get_next, page_rec_get_prev,
-            page_rec_is_infimum, page_rec_needs_ext,
-            page_update_max_trx_id_logged,
+            page_rec_is_infimum, page_update_max_trx_id_zip,
+        },
+        page0zip::{
+            page_zip_available, page_zip_compress, page_zip_empty_size,
+            page_zip_rec_needs_ext,
         },
     },
     rem::{
         rem0rec::{
-            RecOffsets, rec_get_converted_size, rec_get_deleted_flag,
-            rec_get_nth_field, rec_get_offsets, rec_set_deleted_flag,
+            REC_N_NEW_EXTRA_BYTES, REC_NODE_PTR_SIZE, RecOffsets,
+            btr_rec_set_deleted_flag, rec_get_converted_size,
+            rec_get_converted_size_comp_prefix, rec_get_deleted_flag,
+            rec_get_nth_field, rec_get_offsets,
         },
         rem0types::IndexDef,
     },
@@ -593,6 +600,12 @@ async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
     let Some(trx_id) = cursor.thr_trx_id else {
         return Ok(false);
     };
+    // A dropped space is left to the insert buffer, as before.
+    if io.space_zip_size(index.space).unwrap_or(0) != 0 {
+        // Buffered inserts to compressed pages are not merged with the
+        // compressed-page rules yet: insert directly.
+        return Ok(false);
+    }
     let Some(ibuf) = io.ibuf_hooks() else {
         return Ok(false);
     };
@@ -754,18 +767,35 @@ pub(crate) async fn btr_cur_insert_if_possible<IO: BtrIo + ?Sized>(
 }
 
 /// `page_cur_tuple_insert` after the cursor record, logged
-/// (`MLOG_(COMP_)REC_INSERT`).
+/// (`MLOG_(COMP_)REC_INSERT`, or on a compressed page the record and, if
+/// it did not fit, the reorganized page). The cursor follows a
+/// reorganization of a compressed page.
 async fn tuple_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    cursor: &BtrCur,
+    cursor: &mut BtrCur,
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
-    let cur = cursor.rec;
-    frame_mut(io, cursor.page).await?.redo(|p, r| {
-        page_cur_tuple_insert_logged(p, cur, index, tuple, n_ext, r)
-    })
+    btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await
+}
+
+/// Whether a record of `rec_size` bytes must store some fields
+/// externally on a page of `zip_size` (0: uncompressed;
+/// `page_zip_rec_needs_ext`).
+fn rec_needs_ext(index: &IndexDef, rec_size: usize, zip_size: usize) -> bool {
+    page_zip_rec_needs_ext(rec_size, index.comp, index.n_fields(), zip_size)
+}
+
+/// `dtuple_convert_big_rec` for a page of `zip_size` (0: uncompressed;
+/// `dtuple_convert_big_rec_zip`).
+fn convert_big_rec(
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: &mut usize,
+    zip_size: usize,
+) -> Result<Option<BigRec>, DbErr> {
+    dtuple_convert_big_rec_zip(index, entry, n_ext, zip_size)
 }
 
 /// `btr_cur_ins_lock_and_undo`: checks the locks and writes the undo
@@ -871,23 +901,45 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     thr: &mut Option<&mut dyn BtrTrx>,
     big_rec_vec: &mut Option<BigRec>,
 ) -> Result<InsertResult, DbErr> {
-    let (max_size, leaf, n_recs, comp) = {
-        let p = frame(io, cursor.page).await?;
+    let (max_size, leaf, n_recs, zip_size) = {
+        let (p, z) = io.page_zip(cursor.page).await?;
         (
             page_get_max_insert_size_after_reorganize(p, 1),
             page_is_leaf(p),
             page_get_n_recs(p),
-            page_is_comp(p),
+            z.map_or(0, |z| z.data.len()),
         )
     };
     let mut rec_size = rec_get_converted_size(index, entry, *n_ext)?;
-    if page_rec_needs_ext(rec_size, comp) {
+    if rec_needs_ext(index, rec_size, zip_size) {
         // Store the longest fields externally.
-        match dtuple_convert_big_rec(index, entry, n_ext)? {
+        match convert_big_rec(index, entry, n_ext, zip_size)? {
             Some(v) => *big_rec_vec = Some(v),
             None => return Err(DbErr::TooBigRecord),
         }
         rec_size = rec_get_converted_size(index, entry, *n_ext)?;
+    }
+    if zip_size != 0 {
+        // There must be room for two node pointer records on an empty
+        // non-leaf page, or the splits would never end. On a compressed
+        // page each record has a two-byte entry in the dense directory
+        // but no record header; one byte is the encoded heap_no in the
+        // modification log.
+        let free_space_zip =
+            page_zip_empty_size(index.n_fields(), zip_size).saturating_sub(1);
+        let n_uniq = index.n_unique_in_tree();
+        if entry.fields.len() >= n_uniq
+            && REC_NODE_PTR_SIZE
+                + rec_get_converted_size_comp_prefix(
+                    index,
+                    &entry.fields[..n_uniq],
+                )?
+                .0
+                - (REC_N_NEW_EXTRA_BYTES - 2)
+                > free_space_zip / 2
+        {
+            return Err(DbErr::TooBigRecord);
+        }
     }
     {
         let p = frame(io, cursor.page).await?;
@@ -915,6 +967,9 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         Some(rec) => rec,
         None => {
             if !btr_page_reorganize(io, cursor.page, index).await? {
+                if zip_size != 0 {
+                    return Ok(InsertResult::Fail);
+                }
                 return Err(DbErr::Corruption);
             }
             cursor.rec = page_cur_search(
@@ -925,6 +980,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
             )?;
             match tuple_insert(io, cursor, index, entry, n_ext).await? {
                 Some(rec) => rec,
+                None if zip_size != 0 => return Ok(InsertResult::Fail),
                 None => {
                     tracing::error!(
                         "cannot insert tuple of {rec_size} bytes into a page with max size {max_size}"
@@ -937,7 +993,11 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     if flags & BTR_NO_LOCKING_FLAG == 0 && inherit {
         lock_update_insert(io, cursor.page, rec).await?;
     }
-    if leaf && !index.is_clust() {
+    if leaf && !index.is_clust() && zip_size != 0 {
+        // Update the free bits of the compressed page in this
+        // mini-transaction: they may increase after a reorganization.
+        ibuf_update_free_bits_zip(io, cursor.page).await?;
+    } else if leaf && !index.is_clust() {
         // Decrement the free bits in a separate mini-transaction: they
         // must never exceed the free space of the page.
         crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_if_full(
@@ -997,14 +1057,16 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
             }
             n_reserved = n;
         }
-        let comp = index.comp;
+        let zip_size =
+            io.page_zip(cursor.page).await?.1.map_or(0, |z| z.data.len());
         let mut big_rec_vec = None;
-        if page_rec_needs_ext(
+        if rec_needs_ext(
+            index,
             rec_get_converted_size(index, entry, n_ext)?,
-            comp,
+            zip_size,
         ) {
             // Store the longest fields externally.
-            match dtuple_convert_big_rec(index, entry, &mut n_ext) {
+            match convert_big_rec(index, entry, &mut n_ext, zip_size) {
                 Ok(Some(v)) => big_rec_vec = Some(v),
                 r => {
                     if n_reserved > 0 {
@@ -1086,7 +1148,7 @@ async fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
         let id = thr.trx_id();
         frame_mut(io, cursor.page)
             .await?
-            .redo(|p, r| page_update_max_trx_id_logged(p, id, r));
+            .redo_zip(|p, z, r| page_update_max_trx_id_zip(p, z, id, r));
     }
     Ok(())
 }
@@ -1117,14 +1179,16 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
     }
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let rec = cursor.rec;
-    frame_mut(io, cursor.page).await?.redo(|p, r| {
-        rec_set_deleted_flag(p, rec, index.comp, val);
+    frame_mut(io, cursor.page).await?.redo_zip(|p, mut z, r| {
+        btr_rec_set_deleted_flag(p, z.as_deref_mut(), rec, index.comp, val);
         let mut log_flags = flags as u8;
         if flags & BTR_KEEP_SYS_FLAG == 0
             && let Some(trx_id) = trx_id
         {
             let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
-            row_upd_rec_sys_fields(p, rec, index, &offsets, trx_id, roll_ptr)?;
+            row_upd_rec_sys_fields(
+                p, z, rec, index, &offsets, trx_id, roll_ptr,
+            )?;
         } else {
             // No system fields were written: recovery must not write any.
             log_flags |= BTR_KEEP_SYS_FLAG as u8;
@@ -1159,8 +1223,8 @@ pub async fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
     let rec = cursor.rec;
-    frame_mut(io, cursor.page).await?.redo(|p, r| {
-        rec_set_deleted_flag(p, rec, index.comp, val);
+    frame_mut(io, cursor.page).await?.redo_zip(|p, z, r| {
+        btr_rec_set_deleted_flag(p, z, rec, index.comp, val);
         // btr_cur_del_mark_set_sec_rec_write_log: always the old type,
         // without an index description.
         r.log(
@@ -1256,8 +1320,8 @@ async fn cursor_delete_rec<IO: BtrIo + ?Sized>(
     offsets: &RecOffsets,
 ) -> Result<(), DbErr> {
     let rec = cursor.rec;
-    cursor.rec = frame_mut(io, cursor.page).await?.redo(|p, r| {
-        page_cur_delete_rec_logged(p, None, rec, index, offsets, r)
+    cursor.rec = frame_mut(io, cursor.page).await?.redo_zip(|p, z, r| {
+        page_cur_delete_rec_logged(p, z, rec, index, offsets, r)
     })?;
     io.modify_clock_inc(cursor.page);
     Ok(())
@@ -1292,7 +1356,10 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
             1,
         );
         cursor_delete_rec(io, cursor, index, &offsets).await?;
-        if !index.is_clust() && !index.is_ibuf() && leaf {
+        let zip = io.page_zip(cursor.page).await?.1.is_some();
+        if zip && !index.is_clust() && !index.is_ibuf() && leaf {
+            ibuf_update_free_bits_zip(io, cursor.page).await?;
+        } else if !index.is_clust() && !index.is_ibuf() && leaf {
             // The insert buffer only buffers inserts to secondary leaves.
             crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_low(
                 io,
@@ -1418,6 +1485,63 @@ pub enum UpdateResult {
     Overflow,
     /// `DB_UNDERFLOW`: the page would become too empty.
     Underflow,
+    /// `DB_ZIP_OVERFLOW`: the compressed page has no room for the
+    /// modification, even after recompressing it.
+    ZipOverflow,
+}
+
+/// `btr_cur_update_alloc_zip`: whether the compressed `page` has room
+/// for a modification of `length` bytes (`create`: a delete-and-insert,
+/// else an update in place), recompressing it (logged as
+/// `MLOG_ZIP_PAGE_COMPRESS`) if its modification log is not empty.
+/// Always true on an uncompressed page.
+async fn btr_cur_update_alloc_zip<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+    index: &IndexDef,
+    length: usize,
+    create: bool,
+) -> Result<bool, DbErr> {
+    debug_assert!(!index.is_ibuf());
+    let clust = index.is_clust();
+    let (leaf, avail, nonempty) = {
+        let (p, z) = io.page_zip(page).await?;
+        let Some(z) = z else { return Ok(true) };
+        (
+            page_is_leaf(p),
+            page_zip_available(z, clust, length, create),
+            z.m_nonempty,
+        )
+    };
+    if avail {
+        return Ok(true);
+    }
+    if !nonempty {
+        // Freshly compressed: recompressing will not help.
+        return Ok(false);
+    }
+    let compressed = frame_mut(io, page).await?.redo_zip(|p, z, r| {
+        let z = z.ok_or(DbErr::Corruption)?;
+        Ok::<_, DbErr>(page_zip_compress(z, p, index, Some(r)))
+    })?;
+    if !compressed {
+        // Unable to compress the page.
+        return Ok(false);
+    }
+    // The recompression may have taken space the free bits promise:
+    // since it was only attempted because page_zip_available failed,
+    // resetting them (in a separate mini-transaction) is safe.
+    let avail = {
+        let z = io.page_zip(page).await?.1.ok_or(DbErr::Corruption)?;
+        page_zip_available(z, clust, length, create)
+    };
+    if !avail {
+        if !clust && leaf {
+            ibuf_reset_free_bits(io, page).await?;
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// `btr_cur_upd_lock_and_undo`: the lock check and, for a clustered
@@ -1453,7 +1577,8 @@ async fn btr_cur_upd_lock_and_undo<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_cur_update_in_place`: updates the record under the cursor in
-/// place; no field may change its size.
+/// place; no field may change its size. On a compressed page that has no
+/// room for the change, nothing is done: `ZipOverflow`.
 pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
@@ -1462,8 +1587,18 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     update: &Upd,
     cmpl_info: usize,
     thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<(), DbErr> {
+) -> Result<UpdateResult, DbErr> {
     debug_assert!(!index.is_ibuf());
+    let rec_size = {
+        let p = frame(io, cursor.page).await?;
+        rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
+    };
+    // Check that enough space is available on the compressed page.
+    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)
+        .await?
+    {
+        return Ok(UpdateResult::ZipOverflow);
+    }
     let roll_ptr = btr_cur_upd_lock_and_undo(
         io, flags, cursor, index, update, cmpl_info, thr,
     )
@@ -1471,14 +1606,19 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let rec = cursor.rec;
     let mut mp = frame_mut(io, cursor.page).await?;
-    let (offsets, was_delete_marked) = mp.redo(|p, r| {
+    let zip = mp.zip().is_some();
+    let (offsets, was_delete_marked) = mp.redo_zip(|p, z, r| {
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         let mut log_flags = flags as u8;
         let sys = if flags & BTR_KEEP_SYS_FLAG == 0
             && index.is_clust()
             && let Some(trx_id) = trx_id
         {
-            row_upd_rec_sys_fields(p, rec, index, &offsets, trx_id, roll_ptr)?;
+            // The frame only: row_upd_rec_in_place writes the whole
+            // record to the compressed page.
+            row_upd_rec_sys_fields(
+                p, None, rec, index, &offsets, trx_id, roll_ptr,
+            )?;
             upd_sys_vals(index, trx_id, roll_ptr)
         } else {
             // Nothing written: recovery must not write the system
@@ -1492,7 +1632,7 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
             }
         };
         let was_delete_marked = rec_get_deleted_flag(p, rec, index.comp);
-        row_upd_rec_in_place(p, rec, index, &offsets, update)?;
+        row_upd_rec_in_place(p, z, rec, index, &offsets, update)?;
         // btr_cur_update_in_place_log.
         r.log(
             if index.comp {
@@ -1515,7 +1655,13 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
         // The record owns its externally stored fields again.
         btr_cur_unmark_extern_fields(&mut mp, index, rec, &offsets)?;
     }
-    Ok(())
+    if zip && !index.is_clust() && page_is_leaf(frame(io, cursor.page).await?)
+    {
+        // Update the free bits in the insert buffer.
+        ibuf_update_free_bits_zip(io, cursor.page).await?;
+    }
+    debug_zip_validate(io, cursor.page).await;
+    Ok(UpdateResult::Success)
 }
 
 /// The lock system's `lock_rec_store_on_page_infimum`.
@@ -1568,11 +1714,10 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         let p = frame(io, page).await?;
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
         if !row_upd_changes_field_size_or_external(index, &offsets, update) {
-            btr_cur_update_in_place(
+            return btr_cur_update_in_place(
                 io, flags, cursor, index, update, cmpl_info, thr,
             )
-            .await?;
-            return Ok(UpdateResult::Success);
+            .await;
         }
         if offsets.any_extern() || update.fields.iter().any(|f| f.new_val.ext)
         {
@@ -1590,6 +1735,10 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     };
     let old_rec_size = offsets.size();
     let new_rec_size = rec_get_converted_size(index, &new_entry, 0)?;
+    debug_zip_validate(io, page).await;
+    if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true).await? {
+        return Ok(UpdateResult::ZipOverflow);
+    }
     {
         let p = frame(io, page).await?;
         if new_rec_size >= page_get_free_space_of_empty(page_is_comp(p)) / 2 {
@@ -1638,6 +1787,16 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     let rec = btr_cur_insert_if_possible(io, cursor, index, &new_entry, 0)
         .await?
         .ok_or(DbErr::Corruption)?;
+    if !index.is_clust() {
+        let (leaf, zip) = {
+            let (p, z) = io.page_zip(page).await?;
+            (page_is_leaf(p), z.is_some())
+        };
+        if zip && leaf {
+            // Update the free bits in the insert buffer.
+            ibuf_update_free_bits_zip(io, page).await?;
+        }
+    }
     lock_restore_from_infimum(io, page, rec, page).await?;
     cursor.rec = rec;
     Ok(UpdateResult::Success)
@@ -1789,12 +1948,17 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     }
     // Remember which fields the new version stores externally.
     n_ext += btr_push_update_extern_fields(&mut new_entry, update)?;
+    let (zip_size, leaf) = {
+        let (p, z) = io.page_zip(page).await?;
+        (z.map_or(0, |z| z.data.len()), page_is_leaf(p))
+    };
     let mut big_rec_vec = None;
-    if page_rec_needs_ext(
+    if rec_needs_ext(
+        index,
         rec_get_converted_size(index, &new_entry, n_ext)?,
-        index.comp,
+        zip_size,
     ) {
-        match dtuple_convert_big_rec(index, &mut new_entry, &mut n_ext)? {
+        match convert_big_rec(index, &mut new_entry, &mut n_ext, zip_size)? {
             Some(v) => big_rec_vec = Some(v),
             None => return Err(DbErr::TooBigRecord),
         }
@@ -1810,14 +1974,19 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         cursor.rec = rec;
         unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
         let mut c = cursor.clone();
-        btr_cur_compress_if_useful(io, &mut c, index).await?;
+        let compressed = btr_cur_compress_if_useful(io, &mut c, index).await?;
+        if zip_size != 0 && !index.is_clust() && leaf && !compressed {
+            // Update the free bits in the insert buffer (1.0.6 also does
+            // this when the page was merged away and freed).
+            ibuf_update_free_bits_zip(io, page).await?;
+        }
         *big_rec = big_rec_vec;
         return Ok(());
     }
     debug_assert_ne!(optim, UpdateResult::Underflow);
     // Out of space: reset the free bits.
-    if !index.is_clust() {
-        crate::ibuf::ibuf0bitmap::ibuf_reset_free_bits(io, page).await?;
+    if !index.is_clust() && leaf {
+        ibuf_reset_free_bits(io, page).await?;
     }
     let was_first = page_rec_is_infimum(cursor.rec);
     let mut dummy_big_rec = None;
@@ -1840,7 +2009,7 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     {
         frame_mut(io, cursor.page)
             .await?
-            .redo(|p, r| page_update_max_trx_id_logged(p, trx_id, r));
+            .redo_zip(|p, z, r| page_update_max_trx_id_zip(p, z, trx_id, r));
     }
     unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
     lock_restore_from_infimum(io, cursor.page, rec, page).await?;
