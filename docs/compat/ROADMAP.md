@@ -154,7 +154,7 @@ matches the reference layout.
 | `btr/btr0pcur.c` | 556 |
 | `btr/btr0sea.c` | 1,926 (adaptive hash: optional, can be stubbed off with `adaptive_hash_index=false`) |
 | `page/page0cur.c`, `page/page0page.c` | 4,630 (from L0) |
-| `page/page0zip.c` | 4,713 (codec ported in `src/page/page0zip*.rs`, oracle-checked; `page_zip_reorganize` and the B-tree, fil and buffer pool integration pending) |
+| `page/page0zip.c` | 4,713 (codec ported in `src/page/page0zip*.rs`, oracle-checked; `page_zip_reorganize` and the B-tree integration pending) |
 
 Scope: create and free the index tree (root with fseg headers for leaf and non-leaf
 segments). Search to nth level in every search mode. Optimistic and pessimistic
@@ -336,7 +336,7 @@ test programs compile and link in CI; running them waits for L1-L11.
 
 | Area | Ref | LOC | Why deferred |
 |---|---|---|---|
-| Compressed tables (`ROW_FORMAT=COMPRESSED`, zip pages, buddy allocator) | `page0zip.c`, `buf0buddy.c` | 5,420 | Large, and only needed for `ib_zip`/`ib_compressed` and the `IB_TBL_COMPRESSED` format. API calls return `DB_UNSUPPORTED` until then. The page codec (`page0zip.c` without `page_zip_reorganize`) and the `MLOG_ZIP_*` records are ported; the buffer pool, fil/fsp and B-tree integration are not. |
+| Compressed tables (`ROW_FORMAT=COMPRESSED`, zip pages, buddy allocator) | `page0zip.c`, `buf0buddy.c` | 5,420 | Large, and only needed for `ib_zip`/`ib_compressed` and the `IB_TBL_COMPRESSED` format. API calls return `DB_UNSUPPORTED` until then. The page codec (`page0zip.c` without `page_zip_reorganize`) and the `MLOG_ZIP_*` records are ported, and compressed tablespaces are read through fil/fsp and the buffer pool; the B-tree integration is not. |
 | Internal SQL parser, `ib_exec_sql`, `ib_exec_ddl_sql` | `pars/*`, `eval/*`, `que/*`, `api0sql.c` | ~15,000 | DDL is re-implemented natively (L6). The public SQL entry points stay unsupported unless a test needs them. |
 | Adaptive hash index | `btr0sea.c`, `ha/*` | ~2,700 | Performance only, with no on-disk impact. |
 | Insert buffer merge | `ibuf0ibuf.c` | 3,662 | See L10 note. |
