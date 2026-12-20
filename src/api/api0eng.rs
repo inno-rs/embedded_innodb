@@ -72,7 +72,7 @@ fn record_client_compare(
         (DATA_CUSTOM_TYPE << 2, ColAttr::CUSTOM3),
     ] {
         if prtype & bit != 0 {
-            attr = attr | a;
+            attr |= a;
         }
     }
     let meta = ColMeta {
