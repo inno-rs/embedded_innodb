@@ -1513,7 +1513,7 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     if was_delete_marked && !rec_get_deleted_flag(mp.bytes(), rec, index.comp)
     {
         // The record owns its externally stored fields again.
-        btr_cur_unmark_extern_fields(&mut mp, rec, &offsets)?;
+        btr_cur_unmark_extern_fields(&mut mp, index, rec, &offsets)?;
     }
     Ok(())
 }
@@ -1864,7 +1864,7 @@ async fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
     if !rec_get_deleted_flag(p.bytes(), rec, index.comp) {
         let offsets = rec_get_offsets(p.bytes(), rec, index, usize::MAX)?;
         if offsets.any_extern() {
-            btr_cur_unmark_extern_fields(&mut p, rec, &offsets)?;
+            btr_cur_unmark_extern_fields(&mut p, index, rec, &offsets)?;
         }
     }
     Ok(())

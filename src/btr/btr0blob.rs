@@ -12,7 +12,26 @@
 //! BLOB pages are written as 1.0.6 writes them: `MLOG_2BYTES` for the
 //! page type, `MLOG_WRITE_STRING` for the data and `MLOG_4BYTES` for the
 //! headers and the field reference; ownership flags are `MLOG_1BYTE`.
-//! Compressed BLOB pages (`ROW_FORMAT=COMPRESSED`) are not supported.
+//!
+//! In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the column is one
+//! zlib stream (`deflateInit2(Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15, 7,
+//! Z_DEFAULT_STRATEGY)`) spread over `zip_size`-byte pages: the first is
+//! `FIL_PAGE_TYPE_ZBLOB`, the others `FIL_PAGE_TYPE_ZBLOB2`. There is no
+//! BLOB header: `FIL_PAGE_NEXT` chains the pages, `FIL_PAGE_PREV` is
+//! `FIL_NULL`, the 8 bytes at `FIL_PAGE_FILE_FLUSH_LSN` hold a back
+//! pointer (space id, page number of the record; zeroed when the page is
+//! written to disk) and the stream starts at `FIL_PAGE_DATA`, the unused
+//! tail zero-filled. The field reference points at `FIL_PAGE_NEXT` of the
+//! first page and its length is the uncompressed length. Each page is
+//! logged as `MLOG_2BYTES` (type), four `MLOG_4BYTES` (next, prev, back
+//! pointer) and one `MLOG_WRITE_STRING` from `FIL_PAGE_FILE_FLUSH_LSN` to
+//! the end of the page, and copied into its compressed image (which the
+//! buffer pool writes for `ZBLOB` pages; the frame and the image stay
+//! equal). The record's page is a compressed index page: field references
+//! on it are written to the frame and with `page_zip_write_blob_ptr`
+//! (`MLOG_ZIP_WRITE_BLOB_PTR`).
+
+use std::ffi::c_int;
 
 use crate::{
     btr::{
@@ -22,14 +41,24 @@ use crate::{
     },
     data::data0types::{BigRec, BigRecField, DTuple},
     fil::fil0types::{
-        FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID,
+        FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_FILE_FLUSH_LSN,
+        FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID,
         FIL_PAGE_TYPE, FILL_NULL,
     },
     fsp::fsp0types::Direction,
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
-    page::{page0page::page_rec_needs_ext, page0types::PageWrite},
+    log::log0recv::{MlogBody, MlogRecord},
+    mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
+    page::{
+        page0types::PageWrite,
+        page0zip::{page_zip_rec_needs_ext, page_zip_write_blob_ptr},
+        page0zip_zlib::{
+            Deflate, Inflate, Z_BUF_ERROR, Z_FINISH, Z_NO_FLUSH, Z_OK,
+            Z_STREAM_END,
+        },
+    },
     rem::{
         rem0rec::{
             BTR_EXTERN_FIELD_REF_SIZE, RecOffsets, rec_get_converted_size,
@@ -61,6 +90,18 @@ pub const BTR_BLOB_HDR_NEXT_PAGE_NO: usize = 4;
 pub const BTR_BLOB_HDR_SIZE: usize = 8;
 /// `FIL_PAGE_TYPE_BLOB`.
 pub const FIL_PAGE_TYPE_BLOB: u16 = 10;
+/// `FIL_PAGE_TYPE_ZBLOB`: the first page of a compressed BLOB.
+pub const FIL_PAGE_TYPE_ZBLOB: u16 = 11;
+/// `FIL_PAGE_TYPE_ZBLOB2`: a subsequent page of a compressed BLOB.
+pub const FIL_PAGE_TYPE_ZBLOB2: u16 = 12;
+
+/// The zlib window of compressed BLOBs (`deflateInit2(.., 15, ..)` in
+/// `btr_store_big_rec_extern_fields`, `inflateInit` in
+/// `btr_copy_externally_stored_field_prefix_low`).
+const ZBLOB_WINDOW_BITS: c_int = 15;
+/// The deflate `memLevel` of compressed BLOBs (1.0.6 reduces it to limit
+/// the memory used).
+const ZBLOB_MEM_LEVEL: c_int = 7;
 
 /// The bytes of a BLOB part that fit on one page.
 const BLOB_PART_MAX: usize =
@@ -120,22 +161,62 @@ pub fn btr_rec_get_externally_stored_len(
     Ok(total / UNIV_PAGE_SIZE)
 }
 
-/// `btr_cur_set_ownership_of_extern_field` (`MLOG_1BYTE`).
-fn set_ownership(b: &mut impl PageWrite, field_ref: usize, own: bool) {
-    let byte = b.as_ref()[field_ref + BTR_EXTERN_LEN];
+/// Writes the field reference of field `i` of `rec`, already changed on
+/// the frame of the compressed index page `mp` by `f`, to the compressed
+/// image (`page_zip_write_blob_ptr`, logged as `MLOG_ZIP_WRITE_BLOB_PTR`).
+fn write_zip_blob_ptr(
+    mp: &mut MtrPage<'_>,
+    index: &IndexDef,
+    rec: usize,
+    offsets: &RecOffsets,
+    i: usize,
+    f: impl FnOnce(&mut [u8]),
+) -> Result<(), DbErr> {
+    if mp.zip().is_none() {
+        return Err(DbErr::Corruption);
+    }
+    mp.redo_zip(|page, zip, redo| {
+        let zip = zip.expect("checked above");
+        f(page);
+        page_zip_write_blob_ptr(zip, page, rec, index, offsets, i, Some(redo));
+    });
+    Ok(())
+}
+
+/// `btr_cur_set_ownership_of_extern_field`: sets or clears the owner
+/// flag of externally stored field `i` of `rec` (`MLOG_1BYTE`; on a
+/// compressed page, `page_zip_write_blob_ptr`).
+pub fn btr_cur_set_ownership_of_extern_field(
+    mp: &mut MtrPage<'_>,
+    index: &IndexDef,
+    rec: usize,
+    offsets: &RecOffsets,
+    i: usize,
+    own: bool,
+) -> Result<(), DbErr> {
+    let field_ref = btr_rec_field_ref_offset(rec, offsets, i)?;
+    let byte = mp.bytes()[field_ref + BTR_EXTERN_LEN];
     let byte = if own {
         byte & !BTR_EXTERN_OWNER_FLAG
     } else {
         byte | BTR_EXTERN_OWNER_FLAG
     };
-    b.write_u8(field_ref + BTR_EXTERN_LEN, byte);
+    if mp.zip().is_some() {
+        write_zip_blob_ptr(mp, index, rec, offsets, i, |page| {
+            page[field_ref + BTR_EXTERN_LEN] = byte;
+        })
+    } else {
+        mp.write_u8(field_ref + BTR_EXTERN_LEN, byte);
+        Ok(())
+    }
 }
 
 /// `btr_cur_mark_extern_inherited_fields`: the externally stored fields
 /// not in `update` no longer belong to this record (their ownership goes
 /// to the updated version inserted elsewhere).
 pub fn btr_cur_mark_extern_inherited_fields(
-    b: &mut impl PageWrite,
+    mp: &mut MtrPage<'_>,
+    index: &IndexDef,
     rec: usize,
     offsets: &RecOffsets,
     update: Option<&Upd>,
@@ -144,8 +225,9 @@ pub fn btr_cur_mark_extern_inherited_fields(
         if offsets.nth_extern(i)
             && update.is_none_or(|u| u.field_by_field_no(i).is_none())
         {
-            let r = btr_rec_field_ref_offset(rec, offsets, i)?;
-            set_ownership(b, r, false);
+            btr_cur_set_ownership_of_extern_field(
+                mp, index, rec, offsets, i, false,
+            )?;
         }
     }
     Ok(())
@@ -166,14 +248,16 @@ pub fn btr_cur_mark_dtuple_inherited_extern(entry: &mut DTuple, update: &Upd) {
 /// `btr_cur_unmark_extern_fields`: the record owns all its externally
 /// stored fields (a record that is not delete-marked always does).
 pub fn btr_cur_unmark_extern_fields(
-    b: &mut impl PageWrite,
+    mp: &mut MtrPage<'_>,
+    index: &IndexDef,
     rec: usize,
     offsets: &RecOffsets,
 ) -> Result<(), DbErr> {
     for i in 0..offsets.n_fields() {
         if offsets.nth_extern(i) {
-            let r = btr_rec_field_ref_offset(rec, offsets, i)?;
-            set_ownership(b, r, true);
+            btr_cur_set_ownership_of_extern_field(
+                mp, index, rec, offsets, i, true,
+            )?;
         }
     }
     Ok(())
@@ -240,6 +324,19 @@ pub fn dtuple_convert_big_rec(
     entry: &mut DTuple,
     n_ext: &mut usize,
 ) -> Result<Option<BigRec>, DbErr> {
+    dtuple_convert_big_rec_zip(index, entry, n_ext, 0)
+}
+
+/// `dtuple_convert_big_rec` for a table whose compressed page size is
+/// `zip_size` (`dict_table_zip_size`; 0 if not compressed): on compressed
+/// pages a record must also fit on an empty compressed leaf page
+/// (`page_zip_rec_needs_ext`).
+pub fn dtuple_convert_big_rec_zip(
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: &mut usize,
+    zip_size: usize,
+) -> Result<Option<BigRec>, DbErr> {
     if !index.is_clust() {
         return Ok(None);
     }
@@ -251,9 +348,11 @@ pub fn dtuple_convert_big_rec(
     let saved = entry.clone();
     let saved_n_ext = *n_ext;
     let mut fields = vec![];
-    while page_rec_needs_ext(
+    while page_zip_rec_needs_ext(
         rec_get_converted_size(index, entry, *n_ext)?,
         index.comp,
+        index.fields.len(),
+        zip_size,
     ) {
         let mut longest = 0;
         let mut longest_i = None;
@@ -316,7 +415,9 @@ pub fn dtuple_convert_back_big_rec(entry: &mut DTuple, vector: BigRec) {
 /// `btr_store_big_rec_extern_fields`: writes the fields of `big_rec` to
 /// BLOB pages allocated from the leaf segment and their references into
 /// the record `rec` of `rec_page` (whose extern flags are already set).
-/// The tree and `rec_page` must be X-latched.
+/// The tree and `rec_page` must be X-latched. In a compressed tablespace
+/// the fields go to compressed BLOB pages (module docs) and `rec_page`
+/// must be a compressed index page (its image is updated too).
 pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -329,6 +430,13 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     debug_assert_eq!(io.page_latch(rec_page), Some(PageLatch::X));
     if !index.is_clust() {
         return Err(DbErr::Corruption);
+    }
+    let zip_size = io.space_zip_size(rec_page.space_id)?;
+    if zip_size != 0 {
+        return btr_store_big_rec_extern_fields_zip(
+            io, index, rec_page, rec, offsets, big_rec, zip_size,
+        )
+        .await;
     }
     let space_id = rec_page.space_id;
     for field in &big_rec.fields {
@@ -398,12 +506,210 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
-/// `btr_check_blob_fil_page_type`.
+/// The compressed branch of `btr_store_big_rec_extern_fields` (module
+/// docs): one deflate stream per field, written with `Z_FINISH` into
+/// `zip_size - FIL_PAGE_DATA` bytes of each page in turn.
+async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    rec: usize,
+    offsets: &RecOffsets,
+    big_rec: &BigRec,
+    zip_size: usize,
+) -> Result<(), DbErr> {
+    let space_id = rec_page.space_id;
+    if frame_mut(io, rec_page).await?.zip().is_none() {
+        return Err(DbErr::Corruption);
+    }
+    for field in &big_rec.fields {
+        let field_ref =
+            btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
+        if field.len == 0 || field.data.len() < field.len {
+            return Err(DbErr::Corruption);
+        }
+        let data = &field.data[..field.len];
+        // deflateReset of the stream 1.0.6 initializes once per call: a
+        // fresh stream is in the same state.
+        let mut stream = zblob_deflate_stream();
+        let mut prev_page_no = FILL_NULL;
+        loop {
+            let hint = if prev_page_no == FILL_NULL {
+                rec_page.page_no + 1
+            } else {
+                prev_page_no + 1
+            };
+            let Some(page) =
+                btr_page_alloc(io, index, hint, Direction::FspNoDir, 0)
+                    .await?
+            else {
+                return Err(DbErr::OutOfFileSpace);
+            };
+            if prev_page_no != FILL_NULL {
+                let prev = PageId { space_id, page_no: prev_page_no };
+                io.latch_page(prev, PageLatch::X).await?;
+                let mut p = frame_mut(io, prev).await?;
+                p.write_u32(FIL_PAGE_NEXT, page.page_no);
+                let (f, z) = p.split_zip();
+                let z = z.ok_or(DbErr::Corruption)?;
+                z.data[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
+                    .copy_from_slice(&f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]);
+            }
+            let status = {
+                let mut p = frame_mut(io, page).await?;
+                if p.zip_size() != zip_size {
+                    return Err(DbErr::Corruption);
+                }
+                zblob_write_page(
+                    &mut p,
+                    &mut stream,
+                    data,
+                    if prev_page_no == FILL_NULL {
+                        FIL_PAGE_TYPE_ZBLOB
+                    } else {
+                        FIL_PAGE_TYPE_ZBLOB2
+                    },
+                    space_id,
+                    rec_page.page_no,
+                )?
+            };
+            if status == Z_STREAM_END || prev_page_no == FILL_NULL {
+                // The reference: complete at the end of the stream; after
+                // the first page, the first page and a zero length.
+                let total_in = stream.total_in() as u32;
+                let first = prev_page_no == FILL_NULL;
+                let mut rp = frame_mut(io, rec_page).await?;
+                write_zip_blob_ptr(
+                    &mut rp,
+                    index,
+                    rec,
+                    offsets,
+                    field.field_no,
+                    |b| {
+                        let len = field_ref + BTR_EXTERN_LEN;
+                        b[len..len + 8].fill(0);
+                        if status == Z_STREAM_END {
+                            b[len + 4..len + 8]
+                                .copy_from_slice(&total_in.to_be_bytes());
+                        }
+                        if first {
+                            set_be32(
+                                b,
+                                field_ref + BTR_EXTERN_SPACE_ID,
+                                space_id,
+                            );
+                            set_be32(
+                                b,
+                                field_ref + BTR_EXTERN_PAGE_NO,
+                                page.page_no,
+                            );
+                            set_be32(
+                                b,
+                                field_ref + BTR_EXTERN_OFFSET,
+                                FIL_PAGE_NEXT as u32,
+                            );
+                        }
+                    },
+                )?;
+            }
+            prev_page_no = page.page_no;
+            if status == Z_STREAM_END {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One page of `btr_store_big_rec_extern_fields` for a compressed BLOB:
+/// sets the type (`MLOG_2BYTES`), deflates the rest of `data` with
+/// `Z_FINISH` into `FIL_PAGE_DATA..zip_size`, writes the next (`FIL_NULL`)
+/// and previous (`FIL_NULL`) page pointers and the back pointer
+/// (`space_id`, `rec_page_no`) at `FIL_PAGE_FILE_FLUSH_LSN` (`MLOG_4BYTES`
+/// each), zero-fills the unused tail, logs `FIL_PAGE_FILE_FLUSH_LSN` to
+/// the end of the page (`mlog_log_string`) and copies the page into the
+/// compressed image. Returns the deflate status: `Z_STREAM_END` when the
+/// stream ended on this page, `Z_OK` when the page is full.
+///
+/// `page` is the X-latched, freshly allocated page of a compressed space;
+/// `stream` is the deflate stream of the field
+/// ([`zblob_deflate_stream`]).
+pub(crate) fn zblob_write_page(
+    page: &mut MtrPage<'_>,
+    stream: &mut Deflate,
+    data: &[u8],
+    page_type: u16,
+    space_id: SpaceId,
+    rec_page_no: PageNo,
+) -> Result<c_int, DbErr> {
+    let zip_size = page.zip_size();
+    if zip_size == 0 {
+        return Err(DbErr::Corruption);
+    }
+    // FIL_PAGE_TYPE is logged on its own before the other changes
+    // (InnoDB Plugin 1.0.4 and later).
+    page.write_u16(FIL_PAGE_TYPE, page_type);
+    let step = {
+        let (f, _) = page.split_zip();
+        let consumed = stream.total_in();
+        stream.deflate(
+            &data[consumed..],
+            &mut f[FIL_PAGE_DATA..zip_size],
+            Z_FINISH,
+        )
+    };
+    // ut_a(err == Z_OK || err == Z_STREAM_END);
+    // ut_a(err == Z_STREAM_END || c_stream.avail_out == 0);
+    let full = step.produced == zip_size - FIL_PAGE_DATA;
+    if !(step.status == Z_STREAM_END || (step.status == Z_OK && full)) {
+        tracing::error!(
+            status = step.status,
+            "deflate() of a compressed BLOB page failed"
+        );
+        return Err(DbErr::Error);
+    }
+    page.write_u32(FIL_PAGE_NEXT, FILL_NULL);
+    page.write_u32(FIL_PAGE_PREV, FILL_NULL);
+    // A back pointer to the record, for debugging (1.0.6 never reads it).
+    page.write_u32(FIL_PAGE_FILE_FLUSH_LSN, space_id);
+    page.write_u32(FIL_PAGE_FILE_FLUSH_LSN + 4, rec_page_no);
+    let id = page.page_id();
+    let logged = {
+        let (f, z) = page.split_zip();
+        f[FIL_PAGE_DATA + step.produced..zip_size].fill(0);
+        let z = z.ok_or(DbErr::Corruption)?;
+        // Copy the page to the compressed image: it is written from there.
+        z.data.copy_from_slice(&f[..zip_size]);
+        f[FIL_PAGE_FILE_FLUSH_LSN..zip_size].to_vec()
+    };
+    page.log_only(MlogRecord::new(
+        MlogType::MLogWriteString,
+        id.space_id,
+        id.page_no,
+        MlogBody::WriteString {
+            offset: FIL_PAGE_FILE_FLUSH_LSN as u16,
+            data: logged,
+        },
+    ));
+    Ok(step.status)
+}
+
+/// The deflate stream of one compressed BLOB, as
+/// `btr_store_big_rec_extern_fields` initializes it.
+pub(crate) fn zblob_deflate_stream() -> Deflate {
+    Deflate::with_params(ZBLOB_WINDOW_BITS, ZBLOB_MEM_LEVEL)
+}
+
+/// `btr_check_blob_fil_page_type`: the page `page_no` of `space_id` must
+/// be that page and, but for tables in the old (Antelope) format whose
+/// BLOB pages old versions of InnoDB did not type, an uncompressed BLOB
+/// page. `read` tells reading from purging in the message.
 fn btr_check_blob_fil_page_type(
     space_id: SpaceId,
     page_no: PageNo,
     p: &[u8],
     index: &IndexDef,
+    read: bool,
 ) -> Result<(), DbErr> {
     if be32(p, FIL_PAGE_SPACE_ID) != space_id
         || be32(p, FIL_PAGE_OFFSET) != page_no
@@ -411,26 +717,74 @@ fn btr_check_blob_fil_page_type(
         return Err(DbErr::Corruption);
     }
     let type_ = u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
-    // Old versions of InnoDB did not set the type of BLOB pages; 1.0.6
-    // accepts that for tables in the old (Antelope) format.
     if type_ != FIL_PAGE_TYPE_BLOB && index.format_zip {
         tracing::error!(
-            "FIL_PAGE_TYPE={type_} on BLOB space {space_id} page {page_no}"
+            "FIL_PAGE_TYPE={type_} on BLOB {} space {space_id} page \
+             {page_no}",
+            if read { "read" } else { "purge" }
         );
         return Err(DbErr::Corruption);
     }
     Ok(())
 }
 
+/// The next page of the BLOB chain from the BLOB page `p` (`page_no` of
+/// `space_id`), checking the page type as
+/// `btr_free_externally_stored_field` does: for a compressed tablespace
+/// (`zip_size` != 0) a `ZBLOB` or `ZBLOB2` page and its `FIL_PAGE_NEXT`,
+/// else (`btr_check_blob_fil_page_type`) the next page of its BLOB
+/// header.
+pub fn btr_blob_page_get_next(
+    p: &[u8],
+    zip_size: usize,
+    space_id: SpaceId,
+    page_no: PageNo,
+    index: &IndexDef,
+) -> Result<PageNo, DbErr> {
+    if zip_size != 0 {
+        let type_ =
+            u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
+        if type_ != FIL_PAGE_TYPE_ZBLOB && type_ != FIL_PAGE_TYPE_ZBLOB2 {
+            // 1.0.6: ut_error.
+            tracing::error!(
+                "FIL_PAGE_TYPE={type_} on compressed BLOB space {space_id} \
+                 page {page_no}"
+            );
+            return Err(DbErr::Corruption);
+        }
+        return Ok(be32(p, FIL_PAGE_NEXT));
+    }
+    btr_check_blob_fil_page_type(space_id, page_no, p, index, false)?;
+    Ok(be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO))
+}
+
+/// The record whose field reference is being changed: its origin, its
+/// offsets and the field number (the `rec`, `offsets`, `i` arguments of
+/// `btr_free_externally_stored_field`), needed to update the reference on
+/// a compressed page.
+#[derive(Clone, Copy)]
+pub struct ExternRec<'a> {
+    /// The origin of the record on its page.
+    pub rec: usize,
+    /// `rec_get_offsets(rec, index)`.
+    pub offsets: &'a RecOffsets,
+    /// The field number of the reference.
+    pub field_no: usize,
+}
+
 /// `btr_free_externally_stored_field`: frees the BLOB pages of the field
 /// whose reference is at `field_ref` in `rec_page`, if the record owns
 /// them (and, in a rollback, did not inherit them). The tree and
-/// `rec_page` must be X-latched.
+/// `rec_page` must be X-latched. On a compressed index page `rec` must
+/// name the record (the reference is also updated in the compressed
+/// image); the BLOB pages of a compressed tablespace are compressed BLOB
+/// pages.
 pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
     field_ref: usize,
+    rec: Option<ExternRec<'_>>,
     rb_ctx: RbCtx,
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
@@ -449,6 +803,14 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     }
     let space_id =
         be32(frame(io, rec_page).await?, field_ref + BTR_EXTERN_SPACE_ID);
+    let ext_zip_size = io.space_zip_size(space_id)?;
+    let rec_zip = frame_mut(io, rec_page).await?.zip().is_some();
+    if rec_zip && rec.is_none() {
+        // 1.0.6 has no page_zip without rec: the reference would change
+        // on the frame only.
+        debug_assert!(false, "a reference on a compressed page without rec");
+        return Err(DbErr::Error);
+    }
     loop {
         let (page_no, flags) = {
             let p = frame(io, rec_page).await?;
@@ -468,14 +830,34 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
         io.latch_page(ext, PageLatch::X).await?;
         let next_page_no = {
             let p = frame(io, ext).await?;
-            btr_check_blob_fil_page_type(space_id, page_no, p, index)?;
-            be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO)
+            btr_blob_page_get_next(p, ext_zip_size, space_id, page_no, index)?
         };
         btr_page_free_low(io, index, ext, 0).await?;
         let mut rp = frame_mut(io, rec_page).await?;
-        rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
-        // Zero the length so that a half-freed BLOB is never read.
-        rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
+        match rec {
+            Some(r) if rec_zip => {
+                write_zip_blob_ptr(
+                    &mut rp,
+                    index,
+                    r.rec,
+                    r.offsets,
+                    r.field_no,
+                    |b| {
+                        set_be32(
+                            b,
+                            field_ref + BTR_EXTERN_PAGE_NO,
+                            next_page_no,
+                        );
+                        set_be32(b, field_ref + BTR_EXTERN_LEN + 4, 0);
+                    },
+                )?;
+            }
+            _ => {
+                rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+                // Zero the length so that a half-freed BLOB is never read.
+                rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
+            }
+        }
         io.release_page(ext);
     }
 }
@@ -493,8 +875,16 @@ pub async fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
     for i in 0..offsets.n_fields() {
         if offsets.nth_extern(i) {
             let r = btr_rec_field_ref_offset(rec, offsets, i)?;
-            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)
-                .await?;
+            let er = ExternRec { rec, offsets, field_no: i };
+            btr_free_externally_stored_field(
+                io,
+                index,
+                rec_page,
+                r,
+                Some(er),
+                rb_ctx,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -514,8 +904,16 @@ pub async fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
     for uf in &update.fields {
         if offsets.nth_extern(uf.field_no) {
             let r = btr_rec_field_ref_offset(rec, offsets, uf.field_no)?;
-            btr_free_externally_stored_field(io, index, rec_page, r, rb_ctx)
-                .await?;
+            let er = ExternRec { rec, offsets, field_no: uf.field_no };
+            btr_free_externally_stored_field(
+                io,
+                index,
+                rec_page,
+                r,
+                Some(er),
+                rb_ctx,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -540,7 +938,7 @@ async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
         }
         let (part_len, copy_len, next) = {
             let p = frame(io, page).await?;
-            btr_check_blob_fil_page_type(space_id, page_no, p, index)?;
+            btr_check_blob_fil_page_type(space_id, page_no, p, index, true)?;
             let part_len = be32(p, offset + BTR_BLOB_HDR_PART_LEN) as usize;
             let copy_len = part_len.min(len - out.len());
             let d = offset + BTR_BLOB_HDR_SIZE;
@@ -558,6 +956,174 @@ async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
         }
         page_no = next;
         offset = FIL_PAGE_DATA;
+    }
+}
+
+/// `btr_copy_zblob_prefix`: inflates up to `len` bytes of the compressed
+/// BLOB whose chain starts at `page_no` (reference offset `offset`, that
+/// is `FIL_PAGE_NEXT`). As in 1.0.6, a page that cannot be read, has an
+/// unexpected type or does not inflate ends the copy with a message:
+/// fewer bytes are returned.
+///
+/// The pages are read from their frames, which hold the same bytes as
+/// their compressed images (module docs).
+async fn btr_copy_zblob_prefix<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    len: usize,
+    zip_size: usize,
+    space_id: SpaceId,
+    mut page_no: PageNo,
+    mut offset: usize,
+) -> Result<Vec<u8>, DbErr> {
+    let mut out = vec![0u8; len];
+    let mut total_out = 0;
+    let mut stream = Inflate::with_window_bits(ZBLOB_WINDOW_BITS);
+    let mut page_type = FIL_PAGE_TYPE_ZBLOB;
+    loop {
+        let page = PageId { space_id, page_no };
+        let held = io.page_latch(page).is_some();
+        if !held && let Err(e) = io.latch_page(page, PageLatch::S).await {
+            tracing::error!(
+                "Cannot load compressed BLOB page {page_no} space \
+                 {space_id}: {e:?}"
+            );
+            break;
+        }
+        let next_page_no = {
+            let p = match frame(io, page).await {
+                Ok(p) => &p[..zip_size],
+                Err(e) => {
+                    tracing::error!(
+                        "Cannot load compressed BLOB page {page_no} space \
+                         {space_id}: {e:?}"
+                    );
+                    if !held {
+                        io.release_page(page);
+                    }
+                    break;
+                }
+            };
+            zblob_inflate_page(
+                &mut stream,
+                p,
+                page_type,
+                offset,
+                &mut out,
+                &mut total_out,
+                (space_id, page_no),
+            )
+        };
+        if !held {
+            io.release_page(page);
+        }
+        let Some(next) = next_page_no else { break };
+        // On the other pages the reference is the page header.
+        page_no = next;
+        offset = FIL_PAGE_NEXT;
+        page_type = FIL_PAGE_TYPE_ZBLOB2;
+    }
+    out.truncate(total_out);
+    Ok(out)
+}
+
+/// One page of `btr_copy_zblob_prefix`: inflates the stream on the
+/// compressed BLOB page `p` (`zip_size` bytes) into `out[*total_out..]`.
+/// Returns the next page to read, or `None` at the end of the BLOB, of
+/// the output or on an error (reported as 1.0.6 does).
+fn zblob_inflate_page(
+    stream: &mut Inflate,
+    p: &[u8],
+    page_type: u16,
+    offset: usize,
+    out: &mut [u8],
+    total_out: &mut usize,
+    (space_id, page_no): (SpaceId, PageNo),
+) -> Option<PageNo> {
+    let zip_size = p.len();
+    let type_ = u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
+    if type_ != page_type {
+        tracing::error!(
+            "Unexpected type {type_} of compressed BLOB page {page_no} space \
+             {space_id}"
+        );
+        return None;
+    }
+    if offset + 4 > zip_size {
+        tracing::error!(
+            "Bad offset {offset} of compressed BLOB page {page_no} space \
+             {space_id}"
+        );
+        return None;
+    }
+    let next_page_no = be32(p, offset);
+    // On the first page the stream does not follow the next page
+    // pointer immediately: it starts at the page data.
+    let start =
+        if offset == FIL_PAGE_NEXT { FIL_PAGE_DATA } else { offset + 4 };
+    let input = &p[start.min(zip_size)..];
+    let step = stream.inflate(input, &mut out[*total_out..], Z_NO_FLUSH);
+    *total_out += step.produced;
+    let avail_in = input.len() - step.consumed;
+    let inflate_error = |stream: &Inflate, err: c_int| {
+        tracing::error!(
+            "inflate() of compressed BLOB page {page_no} space {space_id} \
+             returned {err} ({})",
+            stream.msg().unwrap_or_default()
+        );
+    };
+    match step.status {
+        Z_OK => {
+            if *total_out == out.len() {
+                return None;
+            }
+        }
+        Z_STREAM_END if next_page_no == FILL_NULL => return None,
+        Z_BUF_ERROR => return None,
+        err => {
+            inflate_error(stream, err);
+            return None;
+        }
+    }
+    if next_page_no == FILL_NULL {
+        if avail_in == 0 {
+            tracing::error!(
+                "unexpected end of compressed BLOB page {page_no} space \
+                 {space_id}"
+            );
+        } else {
+            let rest = &input[step.consumed..];
+            let step = stream.inflate(rest, &mut out[*total_out..], Z_FINISH);
+            *total_out += step.produced;
+            if step.status != Z_STREAM_END && step.status != Z_BUF_ERROR {
+                inflate_error(stream, step.status);
+            }
+        }
+        return None;
+    }
+    Some(next_page_no)
+}
+
+/// `btr_copy_externally_stored_field_prefix_low`: up to `len` bytes of
+/// the externally stored part of a column, from the BLOB chain at
+/// `page_no`, `offset` of `space_id`: compressed BLOB pages if the space
+/// is compressed.
+async fn btr_copy_externally_stored_field_prefix_low<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    len: usize,
+    space_id: SpaceId,
+    page_no: PageNo,
+    offset: usize,
+) -> Result<Vec<u8>, DbErr> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let zip_size = io.space_zip_size(space_id)?;
+    if zip_size != 0 {
+        btr_copy_zblob_prefix(io, len, zip_size, space_id, page_no, offset)
+            .await
+    } else {
+        btr_copy_blob_prefix(io, index, len, space_id, page_no, offset).await
     }
 }
 
@@ -585,7 +1151,7 @@ pub async fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
         return Ok(Vec::new());
     }
     let mut out = data[..local_len].to_vec();
-    let rest = btr_copy_blob_prefix(
+    let rest = btr_copy_externally_stored_field_prefix_low(
         io,
         index,
         len - local_len,
@@ -612,7 +1178,7 @@ pub async fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     let r = &data[local_len..];
     let extern_len = be32(r, BTR_EXTERN_LEN + 4) as usize;
     let mut out = data[..local_len].to_vec();
-    let rest = btr_copy_blob_prefix(
+    let rest = btr_copy_externally_stored_field_prefix_low(
         io,
         index,
         extern_len,

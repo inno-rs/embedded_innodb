@@ -279,6 +279,7 @@ mod tests {
         // Not the owner: nothing is freed.
         btr_cur_mark_extern_inherited_fields(
             &mut block(io.page_mut(SPACE, root.page_no)).unwrap(),
+            &index,
             r,
             &offsets,
             None,
@@ -289,6 +290,7 @@ mod tests {
             &index,
             root,
             fref,
+            None,
             RbCtx::None,
         ))
         .unwrap();
@@ -296,6 +298,7 @@ mod tests {
         // The owner again, but inherited: a rollback keeps it, purge frees.
         btr_cur_unmark_extern_fields(
             &mut block(io.page_mut(SPACE, root.page_no)).unwrap(),
+            &index,
             r,
             &offsets,
         )
@@ -308,6 +311,7 @@ mod tests {
             &index,
             root,
             fref,
+            None,
             RbCtx::Normal,
         ))
         .unwrap();
@@ -317,6 +321,7 @@ mod tests {
             &index,
             root,
             fref,
+            None,
             RbCtx::None,
         ))
         .unwrap();
@@ -346,6 +351,7 @@ mod tests {
                 &index,
                 root,
                 fref,
+                None,
                 RbCtx::None
             )),
             Err(DbErr::Corruption)
@@ -355,6 +361,7 @@ mod tests {
             &index,
             root,
             fref,
+            None,
             RbCtx::Recovery,
         ))
         .unwrap();
