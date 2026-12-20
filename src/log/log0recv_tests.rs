@@ -340,10 +340,15 @@ mod tests {
             recv_parse_log_rec(&[1, 0, 0, 0, 0, 0x81, 0x00]),
             Err(ParseError::Corrupt(_))
         ));
+        // MLOG_ZIP_WRITE_HEADER: 2 data bytes missing; an empty write.
         assert_eq!(
             recv_parse_log_rec(&[50, 0, 0, 1, 2]),
-            Err(ParseError::Unsupported(MLogZipWriteHeader))
+            Err(ParseError::Incomplete)
         );
+        assert!(matches!(
+            recv_parse_log_rec(&[50, 0, 0, 1, 0]),
+            Err(ParseError::Corrupt(_))
+        ));
         // A flagged record inside a multi-record group.
         let mut g = MlogRecord::new(MLogInitFilePage, 0, 1, MlogBody::Empty)
             .to_bytes();

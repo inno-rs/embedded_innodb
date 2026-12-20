@@ -26,8 +26,10 @@
 //! [`trx_undo_page_init`], [`trx_undo_header_create`] and friends once
 //! they are byte-exact (docs/compat/ON_DISK.md section 10, row 31).
 //!
-//! Compressed-page records (`MLOG_ZIP_*`) are not supported (1.0.6 builds
-//! them only `WITH_ZIP`), and file operation records are never applied to
+//! Compressed-page records (`MLOG_ZIP_*`) are parsed but not applied here:
+//! they need the compressed page image, which
+//! `crate::page::page0zip::page_zip_apply_log_rec_body` updates. File
+//! operation records are never applied to
 //! pages: like 1.0.6 crash recovery, they are parsed and skipped (see
 //! [`fil_op_replay`] for the backup-restore replay).
 //!
@@ -86,7 +88,8 @@ pub enum ApplyError {
     /// The page does not match the record (1.0.6 fails an assertion or
     /// reads garbage here).
     Corrupt(&'static str),
-    /// A valid record type this port does not apply (`MLOG_ZIP_*`).
+    /// A valid record type this function does not apply (`MLOG_ZIP_*`,
+    /// see `page_zip_apply_log_rec_body`).
     Unsupported(MlogType),
 }
 
@@ -767,6 +770,16 @@ pub fn recv_apply_log_rec_body(rec: &MlogRecord, p: &mut [u8]) -> AResult<()> {
         // with space id 0, which replays nothing: the page is untouched,
         // but recv_recover_page still stamps its LSN.
         (MlogBody::FileOp { .. }, _) => {}
+        // Compressed page records need the compressed page image
+        // (page_zip_apply_log_rec_body); recovery of compressed pages
+        // dispatches them there.
+        (
+            MlogBody::ZipWriteNodePtr { .. }
+            | MlogBody::ZipWriteBlobPtr { .. }
+            | MlogBody::ZipWriteHeader { .. }
+            | MlogBody::ZipPageCompress { .. },
+            ty,
+        ) => return Err(ApplyError::Unsupported(ty)),
     }
     Ok(())
 }

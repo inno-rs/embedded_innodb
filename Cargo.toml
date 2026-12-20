@@ -42,6 +42,9 @@ derive_builder = { version = "0.20.2" }
 fixedbitset = { version = "0.5.7" }
 intrusive-collections = { version = "0.9.7" }
 libc = { version = "0.2.172" }
+# zlib for compressed pages (page0zip): the same crate, version and
+# features as oracle/innodb-oracle-sys, so that both link one zlib.
+libz-sys = { version = "1" }
 once_cell = "1.21.3"
 parking_lot = { version = "0.12.1" }
 rand = { version = "0.9.1" }

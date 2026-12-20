@@ -135,8 +135,18 @@ NULL, the rest the fixed length, or 0 / `0x7FFF` for variable-length fields).
 
 "Sys values" are `compressed(position of DB_TRX_ID)`, the 7-byte roll pointer
 and the dulint-compressed trx id. 1.0.6 defines types up to 51; 48–51 are the
-`MLOG_ZIP_*` records for compressed pages, which this crate does not parse. Type
-28 is unused (`MLOG_LSN` exists only in debug builds).
+`MLOG_ZIP_*` records for compressed pages:
+
+| Type | Body |
+|---|---|
+| `ZIP_WRITE_NODE_PTR` (48) | page offset (2), offset on the compressed page (2), child page number (4) |
+| `ZIP_WRITE_BLOB_PTR` (49) | page offset (2), offset on the compressed page (2), BLOB pointer (20) |
+| `ZIP_WRITE_HEADER` (50) | offset (1), length (1), bytes of the page header |
+| `ZIP_PAGE_COMPRESS` (51) | data length (2), trailer length (2), `FIL_PAGE_PREV` (4), `FIL_PAGE_NEXT` (4), the compressed page from `FIL_PAGE_TYPE` to the end of its modification log, the uncompressed trailer |
+
+They are parsed like the others; applying them needs the compressed page
+image (`page0zip::page_zip_apply_log_rec_body`). Type 28 is unused
+(`MLOG_LSN` exists only in debug builds).
 
 The exact body of every type is listed in
 [`docs/compat/ON_DISK.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md).
