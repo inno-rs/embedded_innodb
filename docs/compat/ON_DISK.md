@@ -84,7 +84,9 @@ Write order (`buf_flush_init_for_writing`, `buf/buf0flu.c:650,710-726`):
 
 Separately, a page LSN greater than the current log LSN produces a warning only (`:381-406`).
 
-**Compressed (zip) pages**: `WITH_ZIP` is enabled by default (`CMakeLists.txt:282-283`, `configure.in:489`). A zip page checksum is `adler32` over `[4..16) ++ [24..26) ++ [34..zip_size)` (`page/page0zip.c:4693-4712`), stored at offset 0. Zip pages have no old checksum and no LSN trailer check. Zip is only used for `DICT_TF_FORMAT_ZIP` tables with nonzero `DICT_TF_ZSSIZE`. Compatibility can start with uncompressed only.
+**Compressed (zip) pages**: `WITH_ZIP` is enabled by default (`CMakeLists.txt:282-283`, `configure.in:489`). A zip page checksum is `adler32` over `[4..16) ++ [24..26) ++ [34..zip_size)` (`page/page0zip.c:4693-4712`), stored at offset 0. Zip pages have no old checksum and no LSN trailer check. Zip is only used for `DICT_TF_FORMAT_ZIP` tables with nonzero `DICT_TF_ZSSIZE`.
+
+**Compressed page codec** (`src/page/page0zip*.rs`, a port of `page/page0zip.c` without `page_zip_reorganize`): the page is the uncompressed header (`PAGE_DATA` = 94 bytes), a zlib stream (window bits 14, memory level 9, default level and strategy) of the field descriptions (`Z_FULL_FLUSH`), the record heap without the 5 fixed extra bytes and without infimum and supremum, then the modification log (`m_start..m_end`, 0-terminated), free space, and backwards from the end: the dense directory (2 bytes per record, `0x4000` owned, `0x8000` deleted), the uncompressed columns (`DB_TRX_ID`+`DB_ROLL_PTR`, 13 bytes per record of a clustered leaf, or the 4-byte child page number of a node pointer) and the BLOB pointers (20 bytes each). Byte identity with C depends on linking the same zlib (both link `libz-sys`); `harness/tests/c_oracle_zip.rs` decompresses every index page of C-written compressed tables at 1K to 16K and checks our decompression, our recompression and the `MLOG_ZIP_*` records against C byte for byte. The buffer pool decompresses compressed index pages on read (`buf0zip::buf_zip_decompress`); the B-tree does not maintain compressed pages yet.
 
 ---
 
@@ -391,6 +393,10 @@ How `mtr_commit` terminates a mini-transaction (`mtr/mtr0mtr.c:125-131`):
 | `MLOG_1BYTE/2BYTES/4BYTES` (1/2/4) | u16 page offset, then **compressed(value)** | `mtr/mtr0log.c:247-285` |
 | `MLOG_8BYTES` (8) | u16 offset, then dulint-compressed value | `mtr/mtr0log.c:293-320` |
 | `MLOG_WRITE_STRING` (30) | u16 offset, u16 len, bytes | `mtr/mtr0log.c:350-375` |
+| `MLOG_ZIP_WRITE_NODE_PTR` (48) | u16 page offset (`>= PAGE_ZIP_START`), u16 offset on the compressed page, 4 bytes | `page/page0zip.c` `page_zip_write_node_ptr`, `page_zip_parse_write_node_ptr` |
+| `MLOG_ZIP_WRITE_BLOB_PTR` (49) | u16 page offset, u16 compressed offset, 20 bytes | `page_zip_write_blob_ptr`, `page_zip_parse_write_blob_ptr` |
+| `MLOG_ZIP_WRITE_HEADER` (50) | u8 offset, u8 len (nonzero, `offset + len < PAGE_DATA`), bytes | `page_zip_write_header_log`, `page_zip_parse_write_header` |
+| `MLOG_ZIP_PAGE_COMPRESS` (51) | u16 size, u16 trailer size, prev (4), next (4), `size` bytes from `FIL_PAGE_TYPE`, trailer | `page_zip_compress_write_log`, `page_zip_parse_compress` |
 
 MLOG type values (`include/mtr0mtr.h:61-188`):
 

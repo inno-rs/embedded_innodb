@@ -8,9 +8,9 @@
 //! NULL return) and input the reference rejects or asserts on is
 //! [`ParseError::Corrupt`] (`recv_sys->found_corrupt_log`, or a `ut_a`).
 //!
-//! The compressed-page types 48..=51 (`MLOG_ZIP_*`) are reported as
-//! [`ParseError::Unsupported`]: compressed tables are out of scope, and
-//! such records cannot appear in a log written without them.
+//! The compressed-page types 48..=51 (`MLOG_ZIP_*`) are parsed like the
+//! others; applying them needs the compressed page image
+//! (`crate::page::page0zip::page_zip_apply_log_rec_body`).
 //!
 //! ref: log/log0recv.c `recv_parse_log_rec`,
 //! `recv_parse_or_apply_log_rec_body`, `recv_parse_log_recs`; the
@@ -53,7 +53,7 @@ pub enum ParseError {
     /// The record is corrupt (the reference sets `found_corrupt_log` or
     /// fails an assertion).
     Corrupt(&'static str),
-    /// A valid record type this port does not parse (`MLOG_ZIP_*`).
+    /// A valid record type this port does not parse (none at present).
     Unsupported(MlogType),
 }
 
@@ -202,6 +202,31 @@ pub enum MlogBody {
     /// `CREATE2`), u16 length + NUL-terminated name, (rename: u16 length +
     /// new name). ref: fil/fil0fil.c `fil_op_write_log`.
     FileOp { flags: u32, name: Vec<u8>, new_name: Option<Vec<u8>> },
+    /// `MLOG_ZIP_WRITE_NODE_PTR`: u16 page offset of the node pointer
+    /// field, u16 offset of its copy on the compressed page, the 4 bytes.
+    /// ref: page/page0zip.c `page_zip_write_node_ptr`,
+    /// `page_zip_parse_write_node_ptr`.
+    ZipWriteNodePtr { offset: u16, z_offset: u16, node_ptr: [u8; 4] },
+    /// `MLOG_ZIP_WRITE_BLOB_PTR`: u16 page offset of the BLOB pointer,
+    /// u16 offset on the compressed page, the 20 bytes.
+    /// ref: page/page0zip.c `page_zip_write_blob_ptr`,
+    /// `page_zip_parse_write_blob_ptr`.
+    ZipWriteBlobPtr { offset: u16, z_offset: u16, blob_ptr: [u8; 20] },
+    /// `MLOG_ZIP_WRITE_HEADER`: u8 offset in the page header, u8 length,
+    /// the bytes. ref: page/page0zip.c `page_zip_write_header_log`,
+    /// `page_zip_parse_write_header`.
+    ZipWriteHeader { offset: u8, data: Vec<u8> },
+    /// `MLOG_ZIP_PAGE_COMPRESS`: u16 length of `data`, u16 length of
+    /// `trailer`, `FIL_PAGE_PREV`, `FIL_PAGE_NEXT`, the compressed page
+    /// from `FIL_PAGE_TYPE` to the end of the modification log, and the
+    /// uncompressed trailer. ref: page/page0zip.c
+    /// `page_zip_compress_write_log`, `page_zip_parse_compress`.
+    ZipPageCompress {
+        prev: [u8; 4],
+        next: [u8; 4],
+        data: Vec<u8>,
+        trailer: Vec<u8>,
+    },
 }
 
 /// A redo log record.
@@ -410,6 +435,33 @@ impl MlogRecord {
                     push_u16(out, n.len() as u16);
                     out.extend_from_slice(n);
                 }
+            }
+            MlogBody::ZipWriteNodePtr { offset, z_offset, node_ptr } => {
+                assert_eq!(self.ty, MLogZipWriteNodePtr);
+                push_u16(out, *offset);
+                push_u16(out, *z_offset);
+                out.extend_from_slice(node_ptr);
+            }
+            MlogBody::ZipWriteBlobPtr { offset, z_offset, blob_ptr } => {
+                assert_eq!(self.ty, MLogZipWriteBlobPtr);
+                push_u16(out, *offset);
+                push_u16(out, *z_offset);
+                out.extend_from_slice(blob_ptr);
+            }
+            MlogBody::ZipWriteHeader { offset, data } => {
+                assert_eq!(self.ty, MLogZipWriteHeader);
+                out.push(*offset);
+                out.push(data.len() as u8);
+                out.extend_from_slice(data);
+            }
+            MlogBody::ZipPageCompress { prev, next, data, trailer } => {
+                assert_eq!(self.ty, MLogZipPageCompress);
+                push_u16(out, data.len() as u16);
+                push_u16(out, trailer.len() as u16);
+                out.extend_from_slice(prev);
+                out.extend_from_slice(next);
+                out.extend_from_slice(data);
+                out.extend_from_slice(trailer);
             }
         }
     }
@@ -743,14 +795,81 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
             };
             MlogBody::FileOp { flags, name, new_name }
         }
-        MLogZipWriteNodePtr | MLogZipWriteBlobPtr | MLogZipWriteHeader
-        | MLogZipPageCompress => return Err(ParseError::Unsupported(ty)),
+        MLogZipWriteNodePtr | MLogZipWriteBlobPtr => {
+            // ref: page/page0zip.c `page_zip_parse_write_node_ptr`,
+            // `page_zip_parse_write_blob_ptr`.
+            let n = if ty == MLogZipWriteNodePtr { 4 } else { 20 };
+            c.need(2 + 2 + n)?;
+            let offset = c.u16()?;
+            let z_offset = c.u16()?;
+            if (offset as usize) < ZIP_START
+                || offset as usize >= UNIV_PAGE_SIZE
+                || z_offset as usize >= UNIV_PAGE_SIZE
+            {
+                return corrupt("zip ptr: offset");
+            }
+            let b = c.bytes(n)?;
+            if ty == MLogZipWriteNodePtr {
+                MlogBody::ZipWriteNodePtr {
+                    offset,
+                    z_offset,
+                    node_ptr: b.try_into().expect("4 bytes"),
+                }
+            } else {
+                MlogBody::ZipWriteBlobPtr {
+                    offset,
+                    z_offset,
+                    blob_ptr: b.try_into().expect("20 bytes"),
+                }
+            }
+        }
+        MLogZipWriteHeader => {
+            // ref: page/page0zip.c `page_zip_parse_write_header`.
+            c.need(2)?;
+            let offset = c.u8()?;
+            let len = c.u8()? as usize;
+            if len == 0 || offset as usize + len >= ZIP_PAGE_DATA {
+                return corrupt("zip header: range");
+            }
+            MlogBody::ZipWriteHeader { offset, data: c.bytes(len)?.to_vec() }
+        }
+        MLogZipPageCompress => {
+            // ref: page/page0zip.c `page_zip_parse_compress`.
+            c.need(2 + 2)?;
+            let size = c.u16()? as usize;
+            let trailer_size = c.u16()? as usize;
+            c.need(8 + size + trailer_size)?;
+            let prev = c.bytes(4)?.try_into().expect("4 bytes");
+            let next = c.bytes(4)?.try_into().expect("4 bytes");
+            let data = c.bytes(size)?.to_vec();
+            let trailer = c.bytes(trailer_size)?.to_vec();
+            MlogBody::ZipPageCompress { prev, next, data, trailer }
+        }
         MLogMultiRecEnd | MLogDummyRecord => {
             // Only reached with the single-record flag set or after a
             // space/page header, which the reference rejects.
             return corrupt("1-byte record type in a page record");
         }
     })
+}
+
+/// `PAGE_ZIP_START` (`PAGE_NEW_SUPREMUM_END`).
+const ZIP_START: usize = crate::page::page0zip::PAGE_ZIP_START;
+/// `PAGE_DATA`.
+const ZIP_PAGE_DATA: usize = crate::page::page0page::PAGE_DATA;
+
+/// Parse the body of a record of type `ty` at the start of `buf` (after
+/// the type, space id and page number). Returns the body and its length.
+///
+/// ref: log/log0recv.c `recv_parse_or_apply_log_rec_body` (with
+/// `block == NULL`).
+pub fn recv_parse_log_rec_body(
+    ty: MlogType,
+    buf: &[u8],
+) -> PResult<(MlogBody, usize)> {
+    let mut c = Cur { buf, pos: 0 };
+    let body = parse_body(ty, &mut c)?;
+    Ok((body, c.pos))
 }
 
 /// Parse one record at the start of `buf`. Returns the record and its
