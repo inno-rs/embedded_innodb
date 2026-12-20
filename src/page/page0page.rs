@@ -40,8 +40,12 @@ use crate::{
     innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
-    page::page0types::{
-        NoLog, Page, PageRedo, mlog_write_u16, mlog_write_u64,
+    page::{
+        page0types::{NoLog, Page, PageRedo, mlog_write_u16, mlog_write_u64},
+        page0zip::{
+            PageZipDes, page_zip_compress, page_zip_decompress_low,
+            page_zip_dir_delete, page_zip_write_header,
+        },
     },
     rem::{
         rem0cmp::cmp_rec_rec,
@@ -50,7 +54,8 @@ use crate::{
             REC_STATUS_SUPREMUM, RecOffsets, rec_convert_dtuple_to_rec,
             rec_copy, rec_get_heap_no, rec_get_n_owned, rec_get_next_offs,
             rec_get_node_ptr_flag, rec_get_offsets, rec_get_start, rec_print,
-            rec_set_heap_no, rec_set_n_owned, rec_set_next_offs, rec_validate,
+            rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
+            rec_set_next_offs, rec_validate,
         },
         rem0types::IndexDef,
     },
@@ -188,6 +193,23 @@ pub fn page_header_set_field(p: &mut [u8], field: usize, v: usize) {
     wr2(p, PAGE_HEADER + field, v)
 }
 
+/// `page_header_set_field` with a compressed page: the field is also
+/// copied to the uncompressed page header of `page_zip` (not logged, as
+/// `page_zip_write_header(.., NULL)` in 1.0.6).
+#[inline]
+pub fn page_header_set_field_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    field: usize,
+    v: usize,
+) {
+    page_header_set_field(p, field, v);
+    if let Some(z) = page_zip {
+        let o = PAGE_HEADER + field;
+        z.data[o..o + 2].copy_from_slice(&p[o..o + 2]);
+    }
+}
+
 /// `page_is_comp`.
 #[inline]
 pub fn page_is_comp(p: &[u8]) -> bool {
@@ -207,6 +229,17 @@ pub fn page_dir_set_n_heap(p: &mut [u8], n: usize) {
     page_header_set_field(p, PAGE_N_HEAP, flag | n);
 }
 
+/// `page_dir_set_n_heap` with a compressed page.
+#[inline]
+pub fn page_dir_set_n_heap_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    n: usize,
+) {
+    let flag = page_header_get_field(p, PAGE_N_HEAP) & 0x8000;
+    page_header_set_field_zip(p, page_zip, PAGE_N_HEAP, flag | n);
+}
+
 /// `page_get_n_recs`.
 #[inline]
 pub fn page_get_n_recs(p: &[u8]) -> usize {
@@ -223,6 +256,16 @@ pub fn page_dir_get_n_slots(p: &[u8]) -> usize {
 #[inline]
 pub fn page_dir_set_n_slots(p: &mut [u8], n: usize) {
     page_header_set_field(p, PAGE_N_DIR_SLOTS, n)
+}
+
+/// `page_dir_set_n_slots` with a compressed page.
+#[inline]
+pub fn page_dir_set_n_slots_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    n: usize,
+) {
+    page_header_set_field_zip(p, page_zip, PAGE_N_DIR_SLOTS, n)
 }
 
 /// `btr_page_get_level_low`.
@@ -318,6 +361,91 @@ pub fn page_set_level_logged(
 /// `btr_page_set_index_id` with an mtr (`MLOG_8BYTES`).
 pub fn page_set_index_id_logged(p: &mut [u8], id: u64, r: &mut dyn PageRedo) {
     mlog_write_u64(p, r, PAGE_HEADER + PAGE_INDEX_ID, id);
+}
+
+/// `btr_page_set_index_id` on a page that may be compressed: with
+/// `page_zip`, the field is copied to the compressed page and logged as
+/// `MLOG_ZIP_WRITE_HEADER`; otherwise logged as `MLOG_8BYTES`.
+///
+/// ref: include/btr0btr.ic `btr_page_set_index_id`.
+pub fn page_set_index_id_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    id: u64,
+    r: &mut dyn PageRedo,
+) {
+    match page_zip {
+        Some(z) => {
+            page_set_index_id(p, id);
+            page_zip_write_header(
+                z,
+                p,
+                PAGE_HEADER + PAGE_INDEX_ID,
+                8,
+                Some(r),
+            );
+        }
+        None => page_set_index_id_logged(p, id, r),
+    }
+}
+
+/// `page_set_max_trx_id` on a page that may be compressed: with
+/// `page_zip`, the field is copied to the compressed page and logged as
+/// `MLOG_ZIP_WRITE_HEADER`; otherwise logged as `MLOG_8BYTES`.
+///
+/// ref: page/page0page.c `page_set_max_trx_id`.
+pub fn page_set_max_trx_id_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    id: TrxId,
+    r: &mut dyn PageRedo,
+) {
+    match page_zip {
+        Some(z) => {
+            page_set_max_trx_id(p, id);
+            page_zip_write_header(
+                z,
+                p,
+                PAGE_HEADER + PAGE_MAX_TRX_ID,
+                8,
+                Some(r),
+            );
+        }
+        None => page_set_max_trx_id_logged(p, id, r),
+    }
+}
+
+/// `page_update_max_trx_id` on a page that may be compressed.
+///
+/// ref: include/page0page.ic `page_update_max_trx_id`.
+pub fn page_update_max_trx_id_zip(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    id: TrxId,
+    r: &mut dyn PageRedo,
+) {
+    if page_get_max_trx_id(p) < id {
+        page_set_max_trx_id_zip(p, page_zip, id, r);
+    }
+}
+
+/// `page_header_reset_last_insert` with an mtr: `MLOG_ZIP_WRITE_HEADER`
+/// on a compressed page, `MLOG_2BYTES` otherwise.
+///
+/// ref: include/page0page.ic `page_header_reset_last_insert`.
+pub fn page_header_reset_last_insert_logged(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    r: &mut dyn PageRedo,
+) {
+    let o = PAGE_HEADER + PAGE_LAST_INSERT;
+    match page_zip {
+        Some(z) => {
+            wr2(p, o, 0);
+            page_zip_write_header(z, p, o, 2, Some(r));
+        }
+        None => mlog_write_u16(p, r, o, 0),
+    }
 }
 
 /// `page_header_reset_last_insert`.
@@ -423,12 +551,22 @@ pub fn page_dir_slot_get_n_owned(p: &[u8], n: SlotId) -> usize {
     rec_get_n_owned(p, page_dir_slot_get_rec(p, n), page_is_comp(p))
 }
 
-/// `page_dir_slot_set_n_owned`.
+/// `page_dir_slot_set_n_owned`: with `page_zip` (COMPACT only), the
+/// "owned" flag in the dense directory follows.
 #[inline]
-pub fn page_dir_slot_set_n_owned(p: &mut [u8], n: SlotId, n_owned: usize) {
+pub fn page_dir_slot_set_n_owned(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    n: SlotId,
+    n_owned: usize,
+) {
     let rec = page_dir_slot_get_rec(p, n);
-    let comp = page_is_comp(p);
-    rec_set_n_owned(p, rec, comp, n_owned);
+    if page_is_comp(p) {
+        rec_set_n_owned_new(p, page_zip, rec, n_owned);
+    } else {
+        debug_assert!(page_zip.is_none());
+        rec_set_n_owned(p, rec, false, n_owned);
+    }
 }
 
 /// `page_dir_calc_reserved_space`.
@@ -491,26 +629,40 @@ pub fn page_rec_get_prev(p: &[u8], rec: usize) -> Result<usize, DbErr> {
 }
 
 /// `page_dir_delete_slot`: merges slot `slot_no` into the next one.
-pub fn page_dir_delete_slot(p: &mut [u8], slot_no: SlotId) {
+pub fn page_dir_delete_slot(
+    p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
+    slot_no: SlotId,
+) {
     let n_slots = page_dir_get_n_slots(p);
     debug_assert!(slot_no > 0 && slot_no + 1 < n_slots);
+    debug_assert!(page_zip.is_none() || page_is_comp(p));
     let n_owned = page_dir_slot_get_n_owned(p, slot_no);
-    page_dir_slot_set_n_owned(p, slot_no, 0);
+    page_dir_slot_set_n_owned(p, page_zip.as_deref_mut(), slot_no, 0);
     let up = page_dir_slot_get_n_owned(p, slot_no + 1);
-    page_dir_slot_set_n_owned(p, slot_no + 1, n_owned + up);
+    page_dir_slot_set_n_owned(
+        p,
+        page_zip.as_deref_mut(),
+        slot_no + 1,
+        n_owned + up,
+    );
     for i in slot_no + 1..n_slots {
         let rec = page_dir_slot_get_rec(p, i);
         page_dir_slot_set_rec(p, i - 1, rec);
     }
     wr2(p, page_dir_get_nth_slot(n_slots - 1), 0);
-    page_dir_set_n_slots(p, n_slots - 1);
+    page_dir_set_n_slots_zip(p, page_zip, n_slots - 1);
 }
 
 /// `page_dir_add_slot`: makes room for a new slot above `start`.
-pub fn page_dir_add_slot(p: &mut [u8], start: SlotId) {
+pub fn page_dir_add_slot(
+    p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
+    start: SlotId,
+) {
     let n_slots = page_dir_get_n_slots(p);
     debug_assert!(start < n_slots - 1);
-    page_dir_set_n_slots(p, n_slots + 1);
+    page_dir_set_n_slots_zip(p, page_zip, n_slots + 1);
     let dst = page_dir_get_nth_slot(n_slots);
     let len = (n_slots - 1 - start) * PAGE_DIR_SLOT_SIZE;
     p.copy_within(
@@ -523,18 +675,25 @@ pub fn page_dir_add_slot(p: &mut [u8], start: SlotId) {
 /// `PAGE_DIR_SLOT_MAX_N_OWNED + 1` records.
 pub fn page_dir_split_slot(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     slot_no: SlotId,
 ) -> Result<(), DbErr> {
     debug_assert!(slot_no > 0);
+    debug_assert!(page_zip.is_none() || page_is_comp(p));
     let n_owned = page_dir_slot_get_n_owned(p, slot_no);
     let mut rec = page_dir_slot_get_rec(p, slot_no - 1);
     for _ in 0..n_owned / 2 {
         rec = page_rec_get_next(p, rec)?;
     }
-    page_dir_add_slot(p, slot_no - 1);
+    page_dir_add_slot(p, page_zip.as_deref_mut(), slot_no - 1);
     page_dir_slot_set_rec(p, slot_no, rec);
-    page_dir_slot_set_n_owned(p, slot_no, n_owned / 2);
-    page_dir_slot_set_n_owned(p, slot_no + 1, n_owned - n_owned / 2);
+    page_dir_slot_set_n_owned(
+        p,
+        page_zip.as_deref_mut(),
+        slot_no,
+        n_owned / 2,
+    );
+    page_dir_slot_set_n_owned(p, page_zip, slot_no + 1, n_owned - n_owned / 2);
     Ok(())
 }
 
@@ -542,9 +701,11 @@ pub fn page_dir_split_slot(
 /// the next slot, or merges with it.
 pub fn page_dir_balance_slot(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     slot_no: SlotId,
 ) -> Result<(), DbErr> {
     debug_assert!(slot_no > 0);
+    debug_assert!(page_zip.is_none() || page_is_comp(p));
     if slot_no == page_dir_get_n_slots(p) - 1 {
         return Ok(());
     }
@@ -554,12 +715,22 @@ pub fn page_dir_balance_slot(
         let comp = page_is_comp(p);
         let old_rec = page_dir_slot_get_rec(p, slot_no);
         let new_rec = page_rec_get_next(p, old_rec)?;
-        rec_set_n_owned(p, old_rec, comp, 0);
-        rec_set_n_owned(p, new_rec, comp, n_owned + 1);
+        if comp {
+            rec_set_n_owned_new(p, page_zip.as_deref_mut(), old_rec, 0);
+            rec_set_n_owned_new(
+                p,
+                page_zip.as_deref_mut(),
+                new_rec,
+                n_owned + 1,
+            );
+        } else {
+            rec_set_n_owned(p, old_rec, false, 0);
+            rec_set_n_owned(p, new_rec, false, n_owned + 1);
+        }
         page_dir_slot_set_rec(p, slot_no, new_rec);
-        page_dir_slot_set_n_owned(p, slot_no + 1, up_n_owned - 1);
+        page_dir_slot_set_n_owned(p, page_zip, slot_no + 1, up_n_owned - 1);
     } else {
-        page_dir_delete_slot(p, slot_no);
+        page_dir_delete_slot(p, page_zip, slot_no);
     }
     Ok(())
 }
@@ -616,38 +787,75 @@ pub fn page_rec_needs_ext(rec_size: usize, comp: bool) -> bool {
 
 /// `page_mem_alloc_heap`: `need` bytes from the top of the heap. Returns
 /// the start of the block and its heap number, or `None` if it does not
-/// fit.
+/// fit. With `page_zip` (which must have room for the record) the header
+/// fields are also written to the compressed page.
 pub fn page_mem_alloc_heap(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     need: usize,
 ) -> Option<(usize, usize)> {
     if page_get_max_insert_size(p, 1) < need {
         return None;
     }
     let block = page_header_get_field(p, PAGE_HEAP_TOP);
-    page_header_set_field(p, PAGE_HEAP_TOP, block + need);
+    page_header_set_field_zip(
+        p,
+        page_zip.as_deref_mut(),
+        PAGE_HEAP_TOP,
+        block + need,
+    );
     let heap_no = page_dir_get_n_heap(p);
-    page_dir_set_n_heap(p, heap_no + 1);
+    page_dir_set_n_heap_zip(p, page_zip, heap_no + 1);
     Some((block, heap_no))
 }
 
 /// `page_mem_alloc_free`: takes the head of the free list; `next_rec` is
 /// its successor and `need` the size of the record put there.
-pub fn page_mem_alloc_free(p: &mut [u8], next_rec: usize, need: usize) {
-    page_header_set_field(p, PAGE_FREE, next_rec);
+pub fn page_mem_alloc_free(
+    p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
+    next_rec: usize,
+    need: usize,
+) {
+    page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_FREE, next_rec);
     let garbage = page_header_get_field(p, PAGE_GARBAGE);
-    page_header_set_field(p, PAGE_GARBAGE, garbage - need);
+    page_header_set_field_zip(p, page_zip, PAGE_GARBAGE, garbage - need);
 }
 
-/// `page_mem_free`: puts `rec` on the free list.
-pub fn page_mem_free(p: &mut [u8], rec: usize, offsets: &RecOffsets) {
+/// `page_mem_free`: puts `rec` on the free list. On a compressed page
+/// (`page_zip`) its dense directory entry moves to the free list and
+/// the record is cleared (`page_zip_dir_delete`).
+pub fn page_mem_free(
+    p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
+    rec: usize,
+    index: &IndexDef,
+    offsets: &RecOffsets,
+) {
     let free = page_header_get_field(p, PAGE_FREE);
     page_rec_set_next(p, rec, free);
-    page_header_set_field(p, PAGE_FREE, rec);
+    page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_FREE, rec);
     let garbage = page_header_get_field(p, PAGE_GARBAGE);
-    page_header_set_field(p, PAGE_GARBAGE, garbage + offsets.size());
-    let n = page_get_n_recs(p);
-    page_header_set_field(p, PAGE_N_RECS, n - 1);
+    page_header_set_field_zip(
+        p,
+        page_zip.as_deref_mut(),
+        PAGE_GARBAGE,
+        garbage + offsets.size(),
+    );
+    match page_zip {
+        Some(z) => page_zip_dir_delete(
+            z,
+            p,
+            rec,
+            index,
+            offsets,
+            (free != 0).then_some(free),
+        ),
+        None => {
+            let n = page_get_n_recs(p);
+            page_header_set_field(p, PAGE_N_RECS, n - 1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +952,31 @@ pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
     page_dir_slot_set_rec(p, 1, supremum);
     rec_set_next_offs(p, infimum, comp, supremum);
     rec_set_next_offs(p, supremum, comp, 0);
+    Ok(())
+}
+
+/// `page_create_zip`: formats `p` as an empty COMPACT index page of
+/// `level` and compresses it into `page_zip`, logged as
+/// `MLOG_ZIP_PAGE_COMPRESS` (there is no `MLOG_COMP_PAGE_CREATE` for a
+/// compressed page). The compression of an empty page cannot fail
+/// (1.0.6: `ut_error`); here that is reported as corruption.
+///
+/// ref: page/page0page.c `page_create_zip`.
+pub fn page_create_zip(
+    p: &mut [u8],
+    page_zip: &mut PageZipDes,
+    index: &IndexDef,
+    level: usize,
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    if !index.comp {
+        return corrupt("page_create_zip: not a compact index");
+    }
+    page_create(p, true)?;
+    wr2(p, PAGE_HEADER + PAGE_LEVEL, level);
+    if !page_zip_compress(page_zip, p, index, Some(r)) {
+        return corrupt("page_create_zip: an empty page does not compress");
+    }
     Ok(())
 }
 
@@ -914,12 +1147,151 @@ pub fn page_copy_rec_list_end_no_locks_logged(
     Ok(moved)
 }
 
+/// The heap numbers of the records of a page before and after
+/// `page_zip_reorganize` (or `btr_page_reorganize`): `(old, new)` for
+/// every record in list order from the infimum to the supremum, as
+/// `LockSys::move_reorganize_page` takes them
+/// (`lock_move_reorganize_page`).
+pub type ReorgMap = Vec<(usize, usize)>;
+
+/// The [`ReorgMap`] of a page whose records were laid out anew: `old`
+/// and `new` hold the same records in the same order.
+pub fn page_reorg_map(old: &[u8], new: &[u8]) -> Result<ReorgMap, DbErr> {
+    let old = page_heap_nos(old)?;
+    let new = page_heap_nos(new)?;
+    if old.len() != new.len() {
+        return corrupt("reorganized page has another number of records");
+    }
+    Ok(old.into_iter().zip(new).collect())
+}
+
+/// The result of [`page_copy_rec_list_end`] and
+/// [`page_copy_rec_list_start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopiedRecs {
+    /// The record 1.0.6 returns: the original successor of the infimum
+    /// (list end) or predecessor of the supremum (list start) of the
+    /// destination page, at its position after a reorganization.
+    pub ret: usize,
+    /// `(old, new)` heap numbers of the copied records in list order, on
+    /// the source page and on the final destination page
+    /// (`lock_move_rec_list_end` / `lock_move_rec_list_start`).
+    pub moved: MovedRecs,
+    /// Set if the compressed destination page was reorganized
+    /// (`page_zip_reorganize`): the heap number map of the destination
+    /// page, to be applied to its record locks first
+    /// (`lock_move_reorganize_page`), before `moved`.
+    pub reorganized: Option<ReorgMap>,
+}
+
+/// Maps the destination heap numbers of `moved` through a
+/// reorganization of the destination page.
+fn remap_moved(moved: &mut MovedRecs, reorg: &ReorgMap) -> Result<(), DbErr> {
+    let map: std::collections::HashMap<usize, usize> =
+        reorg.iter().copied().collect();
+    for m in moved.iter_mut() {
+        m.1 = *map.get(&m.1).ok_or(DbErr::Corruption)?;
+    }
+    Ok(())
+}
+
+/// The compressed-page tail of `page_copy_rec_list_end` and
+/// `page_copy_rec_list_start`: compress the destination, else reorganize
+/// and compress it, else restore it from the unchanged compressed image
+/// and fail (`None`). Returns the new position of `ret`, and the
+/// reorganization map if the page was reorganized.
+fn page_copy_rec_list_compress(
+    dst: &mut [u8],
+    dst_zip: &mut PageZipDes,
+    ret: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<Option<(usize, Option<ReorgMap>)>, DbErr> {
+    if page_zip_compress(dst_zip, dst, index, Some(&mut *r)) {
+        return Ok(Some((ret, None)));
+    }
+    // Before trying to reorganize the page, store the number of
+    // preceding records on the page.
+    let ret_pos = page_rec_get_n_recs_before(dst, ret)?;
+    match page_zip_reorganize(dst, dst_zip, index, r)? {
+        None => {
+            if !page_zip_decompress_low(dst_zip, dst, false) {
+                return corrupt("page_copy_rec_list: cannot restore");
+            }
+            Ok(None)
+        }
+        Some(map) => {
+            // The page was reorganized: seek to ret_pos. (1.0.6 walks
+            // `ret_pos` records with a do-while loop, which would not
+            // terminate for ret_pos == 0, the infimum.)
+            let mut ret = PAGE_NEW_INFIMUM;
+            for _ in 0..ret_pos {
+                ret = page_rec_get_next(dst, ret)?;
+            }
+            Ok(Some((ret, Some(map))))
+        }
+    }
+}
+
 /// `page_copy_rec_list_end`: copies the records from `rec` onwards of
 /// `src` to the start of `dst` (using the faster
-/// `page_copy_rec_list_end_to_created_page` when `dst` is empty), with its
-/// records:
-/// `MLOG_(COMP_)LIST_END_COPY_CREATED` or one `MLOG_(COMP_)REC_INSERT`
-/// per record, and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
+/// `page_copy_rec_list_end_to_created_page` when `dst` is empty) and
+/// raises `PAGE_MAX_TRX_ID` of a secondary leaf.
+///
+/// On an uncompressed page (`dst_zip == None`) the copy is described to
+/// `r` by `MLOG_(COMP_)LIST_END_COPY_CREATED` or one
+/// `MLOG_(COMP_)REC_INSERT` per record, and `MLOG_8BYTES`. On a
+/// compressed page the copy is not logged; the page is compressed (or
+/// reorganized and compressed, `page_zip_reorganize`) and logged as
+/// `MLOG_ZIP_PAGE_COMPRESS`. If it does not compress, `dst` is restored
+/// from `dst_zip` and `None` is returned (the caller must not move
+/// locks). The lock table is the caller's ([`CopiedRecs`]).
+///
+/// ref: page/page0page.c `page_copy_rec_list_end`.
+pub fn page_copy_rec_list_end(
+    dst: &mut [u8],
+    dst_zip: Option<&mut PageZipDes>,
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<Option<CopiedRecs>, DbErr> {
+    let ret = page_rec_get_next(dst, page_get_infimum_rec(dst))?;
+    let mut nolog = NoLog;
+    // With a compressed page the copy runs with MTR_LOG_NONE.
+    let rr: &mut dyn PageRedo =
+        if dst_zip.is_some() { &mut nolog } else { &mut *r };
+    let mut moved = if page_dir_get_n_heap(dst) == PAGE_HEAP_NO_USER_LOW {
+        crate::page::page0cur::page_copy_rec_list_end_to_created_page_logged(
+            dst, src, rec, index, rr,
+        )?
+    } else {
+        page_copy_rec_list_end_no_locks_logged(dst, src, rec, index, rr)?
+    };
+    // Update PAGE_MAX_TRX_ID on the uncompressed page. Modifications
+    // will be copied to the compressed page by page_zip_compress() or
+    // page_zip_reorganize() below.
+    if index.is_sec_or_ibuf() && page_is_leaf(src) {
+        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), rr);
+    }
+    let Some(z) = dst_zip else {
+        // `ret` was the successor of the infimum; records were inserted
+        // before it, so it is still at the same offset.
+        return Ok(Some(CopiedRecs { ret, moved, reorganized: None }));
+    };
+    let Some((ret, reorganized)) =
+        page_copy_rec_list_compress(dst, z, ret, index, r)?
+    else {
+        return Ok(None);
+    };
+    if let Some(map) = &reorganized {
+        remap_moved(&mut moved, map)?;
+    }
+    Ok(Some(CopiedRecs { ret, moved, reorganized }))
+}
+
+/// [`page_copy_rec_list_end`] on an uncompressed page: returns `ret`
+/// and the moved heap numbers.
 pub fn page_copy_rec_list_end_logged(
     dst: &mut [u8],
     src: &[u8],
@@ -927,38 +1299,33 @@ pub fn page_copy_rec_list_end_logged(
     index: &IndexDef,
     r: &mut dyn PageRedo,
 ) -> Result<(usize, MovedRecs), DbErr> {
-    let ret = page_rec_get_next(dst, page_get_infimum_rec(dst))?;
-    let moved = if page_dir_get_n_heap(dst) == PAGE_HEAP_NO_USER_LOW {
-        crate::page::page0cur::page_copy_rec_list_end_to_created_page_logged(
-            dst, src, rec, index, r,
-        )?
-    } else {
-        page_copy_rec_list_end_no_locks_logged(dst, src, rec, index, r)?
-    };
-    if index.is_sec_or_ibuf() && page_is_leaf(src) {
-        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), r);
-    }
-    // `ret` was the successor of the infimum; records were inserted
-    // before it, so it is still at the same offset.
-    Ok((ret, moved))
+    let c = page_copy_rec_list_end(dst, None, src, rec, index, r)?
+        .ok_or(DbErr::Corruption)?;
+    Ok((c.ret, c.moved))
 }
 
 /// `page_copy_rec_list_start`: copies the records of `src` before `rec`
-/// to the end of `dst`, with one `MLOG_(COMP_)REC_INSERT` per
-/// record and `MLOG_8BYTES` for `PAGE_MAX_TRX_ID`.
-pub fn page_copy_rec_list_start_logged(
+/// to the end of `dst` and raises `PAGE_MAX_TRX_ID` of a secondary leaf.
+/// Logging and compression as [`page_copy_rec_list_end`].
+///
+/// ref: page/page0page.c `page_copy_rec_list_start`.
+pub fn page_copy_rec_list_start(
     dst: &mut [u8],
+    dst_zip: Option<&mut PageZipDes>,
     src: &[u8],
     rec: usize,
     index: &IndexDef,
     r: &mut dyn PageRedo,
-) -> Result<(usize, MovedRecs), DbErr> {
+) -> Result<Option<CopiedRecs>, DbErr> {
     let comp = page_is_comp(src);
     let ret = page_rec_get_prev(dst, page_get_supremum_rec(dst))?;
     let mut moved = Vec::new();
     if page_rec_is_infimum(rec) {
-        return Ok((ret, moved));
+        return Ok(Some(CopiedRecs { ret, moved, reorganized: None }));
     }
+    let mut nolog = NoLog;
+    let rr: &mut dyn PageRedo =
+        if dst_zip.is_some() { &mut nolog } else { &mut *r };
     let mut cur1 = page_rec_get_next(src, page_get_infimum_rec(src))?;
     let mut cur2 = ret;
     while cur1 != rec {
@@ -967,7 +1334,7 @@ pub fn page_copy_rec_list_start_logged(
         }
         let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
         let ins = crate::page::page0cur::page_cur_insert_rec_logged(
-            dst, cur2, index, src, cur1, &offsets, r,
+            dst, cur2, index, src, cur1, &offsets, rr,
         )?
         .ok_or(DbErr::Corruption)?;
         moved.push((
@@ -978,29 +1345,122 @@ pub fn page_copy_rec_list_start_logged(
         cur1 = page_rec_get_next(src, cur1)?;
     }
     if index.is_sec_or_ibuf() && page_is_leaf(src) {
-        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), r);
+        page_update_max_trx_id_logged(dst, page_get_max_trx_id(src), rr);
     }
-    Ok((ret, moved))
+    let Some(z) = dst_zip else {
+        return Ok(Some(CopiedRecs { ret, moved, reorganized: None }));
+    };
+    let Some((ret, reorganized)) =
+        page_copy_rec_list_compress(dst, z, ret, index, r)?
+    else {
+        return Ok(None);
+    };
+    if let Some(map) = &reorganized {
+        remap_moved(&mut moved, map)?;
+    }
+    Ok(Some(CopiedRecs { ret, moved, reorganized }))
+}
+
+/// [`page_copy_rec_list_start`] on an uncompressed page.
+pub fn page_copy_rec_list_start_logged(
+    dst: &mut [u8],
+    src: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<(usize, MovedRecs), DbErr> {
+    let c = page_copy_rec_list_start(dst, None, src, rec, index, r)?
+        .ok_or(DbErr::Corruption)?;
+    Ok((c.ret, c.moved))
+}
+
+/// `page_zip_reorganize`: rebuilds the compressed page `p` /
+/// `page_zip` with its records laid out consecutively (the rebuild is
+/// not logged) and compresses it, logged as `MLOG_ZIP_PAGE_COMPRESS`.
+/// Returns the heap number map for the record locks
+/// (`lock_move_reorganize_page`, which 1.0.6 calls here), or `None` if
+/// the page does not compress: then `page_zip` is unchanged and `p` is
+/// the reorganized page, which the caller restores with
+/// `page_zip_decompress`.
+///
+/// ref: page/page0zip.c `page_zip_reorganize`.
+pub fn page_zip_reorganize(
+    p: &mut [u8],
+    page_zip: &mut PageZipDes,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<Option<ReorgMap>, DbErr> {
+    if !page_is_comp(p) {
+        return corrupt("page_zip_reorganize: not a compact page");
+    }
+    debug_assert!(!index.is_ibuf());
+    // Copy the old page to temporary space and recreate the page: the
+    // global data on the page (segment headers, next page, ...) is
+    // preserved.
+    let temp = p.to_vec();
+    page_create(p, true)?;
+    page_copy_rec_list_end_no_locks(
+        p,
+        &temp,
+        page_get_infimum_rec(&temp),
+        index,
+    )?;
+    if !index.is_clust() && page_is_leaf(&temp) {
+        // Copy max trx id to the recreated page.
+        page_set_max_trx_id(p, page_get_max_trx_id(&temp));
+    }
+    if !page_zip_compress(page_zip, p, index, Some(r)) {
+        return Ok(None);
+    }
+    page_reorg_map(&temp, p).map(Some)
 }
 
 /// `page_delete_rec_list_end`: deletes the records from `rec` (the
 /// infimum meaning the first user record) to the end. `n_recs` and `size`
-/// are their count and total size if known. The caller increments the
-/// modify clock.
+/// are their count and total size if known. On a compressed page
+/// (`page_zip`) the records are deleted one by one
+/// (`page_cur_delete_rec`). The caller increments the modify clock.
 pub fn page_delete_rec_list_end(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     mut rec: usize,
     index: &IndexDef,
     known: Option<(usize, usize)>,
 ) -> Result<(), DbErr> {
     let comp = page_is_comp(p);
+    if page_zip.is_some() && !comp {
+        return corrupt("delete_rec_list_end: compressed redundant page");
+    }
     if page_rec_is_infimum(rec) {
         rec = page_rec_get_next(p, rec)?;
     }
     if page_rec_is_supremum(rec) {
         return Ok(());
     }
-    page_header_set_field(p, PAGE_LAST_INSERT, 0);
+    page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_LAST_INSERT, 0);
+    if let Some(z) = page_zip {
+        // Individual deletes are not logged.
+        let mut n = 0;
+        loop {
+            let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+            let next = rec_get_next_offs(p, rec, true);
+            crate::page::page0cur::page_cur_delete_rec(
+                p,
+                Some(&mut *z),
+                rec,
+                index,
+                &offsets,
+            )?;
+            rec = next;
+            if rec == PAGE_NEW_SUPREMUM {
+                return Ok(());
+            }
+            n += 1;
+            if rec == 0 || n > UNIV_PAGE_SIZE {
+                return corrupt("delete_rec_list_end: record list");
+            }
+        }
+    }
     let prev_rec = page_rec_get_prev(p, rec)?;
     let last_rec = page_rec_get_prev(p, page_get_supremum_rec(p))?;
     let (n_recs, size) = match known {
@@ -1028,7 +1488,7 @@ pub fn page_delete_rec_list_end(
     let slot_index = page_dir_find_owner_slot(p, rec2)?;
     let sup = page_get_supremum_rec(p);
     page_dir_slot_set_rec(p, slot_index, sup);
-    page_dir_slot_set_n_owned(p, slot_index, n_owned);
+    page_dir_slot_set_n_owned(p, None, slot_index, n_owned);
     page_dir_set_n_slots(p, slot_index + 1);
 
     page_rec_set_next(p, prev_rec, sup);
@@ -1046,6 +1506,7 @@ pub fn page_delete_rec_list_end(
 /// `page_delete_rec_list_write_log` (`MLOG_(COMP_)LIST_END_DELETE`).
 pub fn page_delete_rec_list_end_logged(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     mut rec: usize,
     index: &IndexDef,
     known: Option<(usize, usize)>,
@@ -1057,6 +1518,9 @@ pub fn page_delete_rec_list_end_logged(
     if page_rec_is_supremum(rec) {
         return Ok(());
     }
+    // 1.0.6 resets PAGE_LAST_INSERT before the record is written; the
+    // order does not matter for the result.
+    page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_LAST_INSERT, 0);
     r.log(
         if index.comp {
             MlogType::MLogCompListEndDelete
@@ -1068,7 +1532,7 @@ pub fn page_delete_rec_list_end_logged(
             offset: rec as u16,
         },
     );
-    page_delete_rec_list_end(p, rec, index, known)
+    page_delete_rec_list_end(p, page_zip, rec, index, known)
 }
 
 /// [`page_delete_rec_list_start`] preceded by
@@ -1076,6 +1540,7 @@ pub fn page_delete_rec_list_end_logged(
 /// the individual deletes are not logged.
 pub fn page_delete_rec_list_start_logged(
     p: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     rec: usize,
     index: &IndexDef,
     r: &mut dyn PageRedo,
@@ -1094,12 +1559,13 @@ pub fn page_delete_rec_list_start_logged(
             offset: rec as u16,
         },
     );
-    page_delete_rec_list_start(p, rec, index)
+    page_delete_rec_list_start(p, page_zip, rec, index)
 }
 
 /// `page_delete_rec_list_start`: deletes the records before `rec`.
 pub fn page_delete_rec_list_start(
     p: &mut [u8],
+    mut page_zip: Option<&mut PageZipDes>,
     rec: usize,
     index: &IndexDef,
 ) -> Result<(), DbErr> {
@@ -1113,10 +1579,79 @@ pub fn page_delete_rec_list_start(
         }
         let offsets = rec_get_offsets(p, cur, index, usize::MAX)?;
         cur = crate::page::page0cur::page_cur_delete_rec(
-            p, cur, index, &offsets,
+            p,
+            page_zip.as_deref_mut(),
+            cur,
+            index,
+            &offsets,
         )?;
     }
     Ok(())
+}
+
+/// `page_move_rec_list_end`: moves the records from `split_rec` onwards
+/// of `src` to the start of `dst` ([`page_copy_rec_list_end`], then
+/// [`page_delete_rec_list_end_logged`] on `src` with the known count
+/// and size). Returns `None`, with nothing moved, if the compressed
+/// `dst` cannot hold them. The two pages log to `dst_r` and `src_r`.
+///
+/// ref: page/page0page.c `page_move_rec_list_end`.
+#[allow(clippy::too_many_arguments)]
+pub fn page_move_rec_list_end(
+    dst: &mut [u8],
+    dst_zip: Option<&mut PageZipDes>,
+    src: &mut [u8],
+    src_zip: Option<&mut PageZipDes>,
+    split_rec: usize,
+    index: &IndexDef,
+    dst_r: &mut dyn PageRedo,
+    src_r: &mut dyn PageRedo,
+) -> Result<Option<CopiedRecs>, DbErr> {
+    let old_data_size = page_get_data_size(dst);
+    let old_n_recs = page_get_n_recs(dst);
+    let Some(c) =
+        page_copy_rec_list_end(dst, dst_zip, src, split_rec, index, dst_r)?
+    else {
+        return Ok(None);
+    };
+    let new_data_size = page_get_data_size(dst);
+    let new_n_recs = page_get_n_recs(dst);
+    debug_assert!(new_data_size >= old_data_size);
+    page_delete_rec_list_end_logged(
+        src,
+        src_zip,
+        split_rec,
+        index,
+        Some((new_n_recs - old_n_recs, new_data_size - old_data_size)),
+        src_r,
+    )?;
+    Ok(Some(c))
+}
+
+/// `page_move_rec_list_start`: moves the records of `src` before
+/// `split_rec` to the end of `dst` ([`page_copy_rec_list_start`], then
+/// [`page_delete_rec_list_start_logged`] on `src`). Returns `None`, with
+/// nothing moved, if the compressed `dst` cannot hold them.
+///
+/// ref: page/page0page.c `page_move_rec_list_start`.
+#[allow(clippy::too_many_arguments)]
+pub fn page_move_rec_list_start(
+    dst: &mut [u8],
+    dst_zip: Option<&mut PageZipDes>,
+    src: &mut [u8],
+    src_zip: Option<&mut PageZipDes>,
+    split_rec: usize,
+    index: &IndexDef,
+    dst_r: &mut dyn PageRedo,
+    src_r: &mut dyn PageRedo,
+) -> Result<Option<CopiedRecs>, DbErr> {
+    let Some(c) =
+        page_copy_rec_list_start(dst, dst_zip, src, split_rec, index, dst_r)?
+    else {
+        return Ok(None);
+    };
+    page_delete_rec_list_start_logged(src, src_zip, split_rec, index, src_r)?;
+    Ok(Some(c))
 }
 
 // ---------------------------------------------------------------------------

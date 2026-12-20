@@ -1132,7 +1132,9 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 page_copy_rec_list_start_logged(p, &src, move_limit, index, r)
             })?;
             frame_mut(io, page).await?.redo(|p, r| {
-                page_delete_rec_list_start_logged(p, move_limit, index, r)
+                page_delete_rec_list_start_logged(
+                    p, None, move_limit, index, r,
+                )
             })?;
             io.modify_clock_inc(page);
             left = new;
@@ -1165,6 +1167,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             frame_mut(io, page).await?.redo(|p, r| {
                 page_delete_rec_list_end_logged(
                     p,
+                    None,
                     move_limit,
                     index,
                     Some((new_n - old_n, new_size - old_size)),

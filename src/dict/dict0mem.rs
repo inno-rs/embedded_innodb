@@ -1300,6 +1300,17 @@ impl DictTable {
         Some(self.indexes.remove(pos))
     }
 
+    /// Sets `trx_id` of cached index `id`; false if there is none.
+    pub fn set_index_trx_id(&mut self, id: u64, trx_id: u64) -> bool {
+        match self.indexes.iter_mut().find(|i| i.id == id) {
+            Some(i) => {
+                Arc::make_mut(i).trx_id = trx_id;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Sets the root page of index `id` (`index->page = ...`).
     pub fn set_index_page(&mut self, id: u64, page: PageNo) -> bool {
         match self.indexes.iter_mut().find(|i| i.id == id) {

@@ -376,9 +376,9 @@ impl MemSpaces {
             verify_redo_group(
                 &group,
                 self.states.iter().filter_map(|(id, st)| {
-                    let p =
-                        spaces.get(&id.space_id)?.pages.get(&id.page_no)?;
-                    Some((*id, st, &**p))
+                    let sp = spaces.get(&id.space_id)?;
+                    let p = sp.pages.get(&id.page_no)?;
+                    Some((*id, st, &**p, sp.zips.get(&id.page_no)))
                 }),
             );
         }
@@ -404,7 +404,7 @@ impl MemSpaces {
         let id = PageId { space_id: space, page_no };
         let (frame, zip) = mem_page(&mut self.spaces, space, page_no)?;
         let st = self.states.entry(id).or_default();
-        st.snapshot(frame);
+        st.snapshot_zip(frame, zip.as_deref());
         Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
     }
 
@@ -505,7 +505,8 @@ impl FspIo for MemSpaces {
             st.raw = true;
         }
         st.before = None;
-        st.snapshot(frame);
+        st.before_zip = None;
+        st.snapshot_zip(frame, zip.as_deref());
         st.modified = true;
         Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
     }

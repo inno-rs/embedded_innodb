@@ -285,4 +285,94 @@ mod tests {
             assert_eq!(st.written_to_all_lsn, r.end_lsn)
         });
     }
+
+    /// A [`Preflush`] of a clean pool that counts `sync_data_files`.
+    #[derive(Default)]
+    struct CountingPreflush(std::sync::atomic::AtomicUsize);
+
+    impl crate::log::log0log::Preflush for CountingPreflush {
+        fn oldest_modification(&self) -> Option<Lsn> {
+            None
+        }
+
+        fn flush_list(
+            &self,
+            _lsn_limit: Lsn,
+            _sync: bool,
+        ) -> crate::log::log0log::PreflushFuture<'_, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn sync_data_files(
+            &self,
+        ) -> crate::log::log0log::PreflushFuture<'_, ()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// `innodb_flush_method` in the log: which writes are fsynced, and
+    /// how the log files are opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_method_controls_log_fsyncs() {
+        use crate::{
+            os::os0io::FlaggedBackend, srv::FlushMethod,
+            tests::test0fsync::FsyncCounter,
+        };
+        // (method, commit fsyncs, flushed by the commit, checkpoint
+        // fsyncs, data files synced by a checkpoint)
+        let cases = [
+            (FlushMethod::Fsync, 1, true, 1, 1),
+            (FlushMethod::LittleSync, 1, true, 1, 1),
+            (FlushMethod::ODirect, 1, true, 1, 1),
+            (FlushMethod::ODsync, 0, true, 0, 1),
+            (FlushMethod::NoSync, 0, false, 0, 0),
+        ];
+        for (method, commit, flushed, checkpoint, data) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let io = FsyncCounter::default();
+            let backend =
+                FlaggedBackend::wrap(io.backend(), method.log_open_flags());
+            let log = Log::create(
+                &*backend,
+                dir.path(),
+                geometry(256 * 1024),
+                16384,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                io.flags("ib_logfile0").unwrap().sync,
+                method == FlushMethod::ODsync,
+                "{method:?}"
+            );
+            log.set_flush_method(method);
+            let end = log.append(&group(1, 2, 100)).await.unwrap();
+            log.commit_flush_up_to(end).await.unwrap();
+            assert_eq!(io.log_fsyncs(), commit, "{method:?} commit");
+            assert_eq!(
+                log.flushed_to_disk_lsn() >= end,
+                flushed,
+                "{method:?}"
+            );
+            log.with_state_locked(|st| assert!(st.written_to_all_lsn >= end));
+            // The write-ahead flush syncs whatever the method (but O_DSYNC
+            // writes need no fsync).
+            log.flush_up_to(end).await.unwrap();
+            assert!(log.flushed_to_disk_lsn() >= end);
+            let before = io.log_fsyncs();
+            let pool = CountingPreflush::default();
+            log.checkpoint_at_oldest(&pool, true, true).await.unwrap();
+            assert_eq!(
+                io.log_fsyncs() - before,
+                checkpoint,
+                "{method:?} checkpoint"
+            );
+            assert_eq!(
+                pool.0.load(std::sync::atomic::Ordering::SeqCst),
+                data,
+                "{method:?} data sync"
+            );
+        }
+    }
 }

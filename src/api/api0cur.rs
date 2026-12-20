@@ -23,7 +23,7 @@ use crate::{
         row0ins::{InsNode, row_insert_for_client},
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
-            row_search_for_client,
+            row_merge_is_index_usable, row_search_for_client,
         },
         row0types::{
             RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
@@ -135,11 +135,26 @@ impl<'t> Cursor<'t> {
         // background drop list until the cursor is closed.
         rt.dict.shared.inc_handles();
         let mut c = Cursor::new(engine, trx, meta, index);
-        c.live = Some(Live { pb: Prebuilt::new(rt.clone(), index), rt });
+        let mut pb = Prebuilt::new(rt.clone(), index);
+        // `row_prebuilt_create` leaves the index unusable until a
+        // transaction is attached; `ib_create_cursor` then checks it
+        // against the transaction's read view, before assigning one.
+        pb.index_usable = false;
+        c.live = Some(Live { pb, rt });
         if let Some(t) = trx {
+            c.update_index_usable(t);
             c.assign_read_view(t);
         }
         Ok(c)
+    }
+
+    /// `prebuilt->index_usable = row_merge_is_index_usable(trx, index)`.
+    fn update_index_usable(&mut self, trx: &Trx) {
+        let Ok(t) = trx.itrx() else { return };
+        if let Some(l) = &mut self.live {
+            let index = &l.rt.indexes[self.index].dict;
+            l.pb.index_usable = row_merge_is_index_usable(t, index);
+        }
     }
 
     /// `trx_assign_read_view` of an attached transaction.
@@ -231,6 +246,8 @@ impl<'t> Cursor<'t> {
         self.trx = Some(trx);
         if let Some(l) = &mut self.live {
             l.pb.sql_stat_start = true;
+            // row_prebuilt_update_trx, then trx_assign_read_view.
+            self.update_index_usable(trx);
             self.assign_read_view(trx);
         }
         Ok(())
@@ -507,7 +524,9 @@ impl<'t> Cursor<'t> {
         if let Some(l) = &mut self.live {
             let need = l.pb.need_to_access_clustered;
             let lock = l.pb.select_lock_type;
+            let usable = l.pb.index_usable;
             l.pb = Prebuilt::new(l.rt.clone(), index);
+            l.pb.index_usable = usable;
             l.pb.need_to_access_clustered = need;
             l.pb.select_lock_type = lock;
         }
@@ -521,6 +540,8 @@ impl<'t> Cursor<'t> {
         let index = self.index;
         if let Some(l) = &mut self.live {
             let mut pb = Prebuilt::new(l.rt.clone(), index);
+            // row_prebuilt_reset; attaching a transaction sets it again.
+            pb.index_usable = false;
             pb.need_to_access_clustered = l.pb.need_to_access_clustered;
             pb.select_lock_type = l.pb.select_lock_type;
             std::mem::swap(&mut pb.pcur, &mut l.pb.pcur);

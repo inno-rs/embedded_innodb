@@ -66,7 +66,7 @@ mod tests {
             .unwrap();
         assert_eq!(kv_rec_key(p, index, rec), key);
         let offsets = rec_get_offsets(p, rec, index, usize::MAX).unwrap();
-        page_cur_delete_rec(p, rec, index, &offsets).unwrap();
+        page_cur_delete_rec(p, None, rec, index, &offsets).unwrap();
     }
 
     fn keys(p: &[u8], index: &IndexDef) -> Vec<u32> {

@@ -904,6 +904,18 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     Ok(Outcome::Done(if pb.row_cache.n_cached > 0 { Ok(()) } else { err }))
 }
 
+/// `row_merge_is_index_usable`: whether a consistent read of `trx` may
+/// use `index`. An index created after the transaction's read view was
+/// opened (`index->trx_id` not seen by the view) lacks the old versions
+/// the view needs; its searches return `DB_MISSING_HISTORY`. Without a
+/// read view every index is usable.
+pub fn row_merge_is_index_usable(
+    trx: &Trx,
+    index: &crate::dict::dict0mem::DictIndex,
+) -> bool {
+    trx.read_view().is_none_or(|v| v.sees_trx_id(index.trx_id))
+}
+
 /// `row_search_for_client`: positions the cursor (`MoveTo` with
 /// `pb.search_tuple`, or at an end with an empty tuple and `G` / `L`)
 /// or moves it (`Next` / `Prev`), leaving the row in the row cache.

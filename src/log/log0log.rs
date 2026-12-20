@@ -79,7 +79,7 @@ use crate::{
         os0file::CreateMode,
         os0io::{IoBackend, IoFile},
     },
-    srv::srv0srv::Config,
+    srv::{srv0conf::FlushMethod, srv0srv::Config},
 };
 
 pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
@@ -654,6 +654,8 @@ struct Shared {
     flushed_tx: watch::Sender<Lsn>,
     /// Set after a failed write; every later write fails.
     failed: Mutex<bool>,
+    /// `srv_unix_file_flush_method`.
+    flush_method: Mutex<FlushMethod>,
 }
 
 /// The redo log of one log group.
@@ -701,6 +703,7 @@ impl Log {
                 checkpointer: AsyncMutex::new(()),
                 flushed_tx,
                 failed: Mutex::new(false),
+                flush_method: Mutex::new(FlushMethod::Fsync),
             }),
         }
     }
@@ -778,6 +781,18 @@ impl Log {
         .await
     }
 
+    /// Set `innodb_flush_method` (see [`FlushMethod`] for what it changes
+    /// in the log). The log files must have been opened with
+    /// [`FlushMethod::log_open_flags`]. The default is `fsync`.
+    pub fn set_flush_method(&self, method: FlushMethod) {
+        *self.shared.flush_method.lock() = method;
+    }
+
+    /// The flush method.
+    pub fn flush_method(&self) -> FlushMethod {
+        *self.shared.flush_method.lock()
+    }
+
     /// The current LSN.
     pub fn get_lsn(&self) -> Lsn {
         self.shared.state.lock().lsn
@@ -853,7 +868,17 @@ impl Log {
         self.write_to(lsn, true).await
     }
 
-    /// Write the log up to `lsn` to the files, with fsync if `flush`.
+    /// The log write of a transaction commit with
+    /// `flush_log_at_trx_commit = 1`: written and flushed up to `lsn`, or
+    /// with `nosync` only written.
+    ///
+    /// ref: trx/trx0trx.c `trx_commit_off_kernel`.
+    pub async fn commit_flush_up_to(&self, lsn: Lsn) -> Result<(), DbErr> {
+        self.write_to(lsn, self.flush_method().flush_log_at_commit()).await
+    }
+
+    /// Write the log up to `lsn` to the files, with fsync if `flush` (with
+    /// `O_DSYNC` the write itself is synchronous and no fsync follows).
     ///
     /// ref: log/log0log.c `log_write_up_to`.
     pub async fn write_to(&self, lsn: Lsn, flush: bool) -> Result<(), DbErr> {
@@ -894,7 +919,10 @@ impl Log {
             };
             if let Some(files) = &shared.files {
                 files[0].write_all_at(block.to_vec(), slot as u64).await?;
-                files[0].fsync().await?;
+                // ref: log_io_complete (checkpoint write).
+                if shared.flush_method.lock().fsync_checkpoints() {
+                    files[0].fsync().await?;
+                }
             }
             shared.state.lock().complete_checkpoint();
             Ok(true)
@@ -1034,7 +1062,9 @@ impl Log {
         sync: bool,
         write_always: bool,
     ) -> Result<bool, DbErr> {
-        pool.sync_data_files().await?;
+        if self.flush_method().sync_data_at_checkpoint() {
+            pool.sync_data_files().await?;
+        }
         let oldest =
             pool.oldest_modification().unwrap_or_else(|| self.get_lsn());
         self.flush_up_to(oldest).await?;
@@ -1122,7 +1152,8 @@ impl Shared {
                 touched[op.file] = true;
                 files[op.file].write_all_at(op.bytes, op.offset).await?;
             }
-            if flush {
+            // ref: log_write_up_to: O_DSYNC files need no fsync.
+            if flush && self.flush_method.lock().fsync_log_writes() {
                 for (f, t) in files.iter().zip(touched) {
                     if t {
                         f.fsync().await?;
