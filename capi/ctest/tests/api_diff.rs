@@ -262,6 +262,7 @@ macro_rules! scenarios {
 scenarios!(
     misc,
     idx_control,
+    idx_after_open,
     idx_upper_only,
     client_cmp,
     idx_upper_after,
