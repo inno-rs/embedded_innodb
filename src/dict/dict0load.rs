@@ -398,6 +398,47 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         recs.iter().find(|r| !r.deleted).map(|r| r.name(0)).transpose()
     }
 
+    /// `dict_check_tablespaces_and_store_max_id`: the highest space id
+    /// in SYS_TABLES, for `fil_set_max_space_id_if_bigger`, read from the
+    /// rows themselves (a table that cannot be loaded still owns its
+    /// space id), and the tables (not temporary ones) whose tablespace
+    /// does not exist. Rows of an unknown type are skipped, as in 1.0.6.
+    pub async fn check_tablespaces_and_store_max_id(
+        &self,
+        _g: &DictMutexGuard,
+    ) -> DictResult<(SpaceId, Vec<DictName>)> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let recs = self
+            .reader
+            .scan(
+                &sys_tables,
+                clust(&sys_tables)?,
+                &SysKey::Prefix(Vec::new()),
+            )
+            .await?;
+        let mut max = 0;
+        let mut missing = Vec::new();
+        for rec in recs.iter().filter(|r| !r.deleted) {
+            let row = SysTablesRow::from_rec(rec)?;
+            if row.table_flags().is_none() || row.space == 0 {
+                continue;
+            }
+            max = max.max(row.space);
+            // MIX_LEN holds DICT_TF2 only for COMPACT rows.
+            let temporary = row.n_cols & 0x8000_0000 != 0
+                && row.mix_len & DICT_TF2_TEMPORARY != 0;
+            if !self
+                .fil
+                .space_for_table_exists(row.space, &row.name, temporary)
+                .await
+                && !temporary
+            {
+                missing.push(row.name);
+            }
+        }
+        Ok((max, missing))
+    }
+
     /// The names of all tables in SYS_TABLES, in name order
     /// (`ib_schema_tables_iterate`).
     pub async fn table_names(
