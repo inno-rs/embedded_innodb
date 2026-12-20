@@ -55,7 +55,7 @@ use super::{
     guard::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
     },
-    lru::Lru,
+    lru::{Lru, old_ratio_for_pct},
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
     runtime::{PoolRuntime, TokioRuntime},
     sync::{CachePadded, LockLevel, OrderToken, holds_no_pool_lock},
@@ -137,6 +137,9 @@ pub(crate) struct HashInner {
     in_flight_done: Notify,
     /// `buf_pool->freed_page_clock`: number of evictions so far.
     freed_clock: AtomicU64,
+    /// The LRU list's "old" flags (`bpage->old`), read on hits without
+    /// the `Lists` mutex.
+    old: Arc<[AtomicBool]>,
     shutdown: AtomicBool,
     flusher_wake: Notify,
     /// The background flusher is inside a round (it may hold try-latches);
@@ -177,15 +180,24 @@ impl HashPool {
         let n_shards =
             if cfg.hash_shards == 0 { 4 * cpus } else { cfg.hash_shards }
                 .next_power_of_two();
+        let mut lru = Lru::new(n);
+        let ratio = old_ratio_for_pct(cfg.lru_old_blocks_pct).0;
+        lru.set_old_ratio(ratio);
+        let old = lru.old_flags();
+        let core = PoolCore::new(n, cfg.lot_buckets);
+        core.tuning.lru_old_ratio.store(ratio, Ordering::Relaxed);
+        core.tuning
+            .lru_old_threshold_ms
+            .store(cfg.lru_old_threshold_ms, Ordering::Relaxed);
         let inner = Arc::new(HashInner {
-            core: PoolCore::new(n, cfg.lot_buckets),
+            core,
             shards: (0..n_shards)
                 .map(|_| CachePadded(RwLock::new(HashMap::new())))
                 .collect(),
             lists: Mutex::new(Lists {
                 // Pop order: frame 0 first.
                 free: (0..n as DescId).rev().collect(),
-                lru: Lru::new(n),
+                lru,
             }),
             flush: FlushCtx {
                 list: FlushList::default(),
@@ -199,6 +211,7 @@ impl HashPool {
             in_flight: AtomicUsize::new(0),
             in_flight_done: Notify::new(),
             freed_clock: AtomicU64::new(0),
+            old,
             shutdown: AtomicBool::new(false),
             flusher_wake: Notify::new(),
             flusher_busy: AtomicBool::new(false),
@@ -256,6 +269,38 @@ impl HashPool {
     pub fn wake_flusher(&self) {
         self.inner.flusher_wake.notify_one();
     }
+
+    /// `buf_LRU_old_ratio_update(old_pct, TRUE)`
+    /// (`lru_old_blocks_pct`): resizes the old sublist; returns the
+    /// percentage the clamped ratio stands for.
+    pub fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
+        let (ratio, pct) = old_ratio_for_pct(old_pct);
+        let (_t, mut l) = self.inner.lists();
+        l.lru.set_old_ratio(ratio);
+        self.inner.core.tuning.lru_old_ratio.store(ratio, Ordering::Relaxed);
+        pct
+    }
+
+    /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`).
+    pub fn set_lru_block_access_recency(&self, ms: u32) {
+        self.inner
+            .core
+            .tuning
+            .lru_old_threshold_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// Debug: the LRU list from the most recently used block, with the
+    /// "old" flags, as page ids (tests).
+    pub fn debug_lru(&self) -> Vec<(PageId, bool)> {
+        let (_t, l) = self.inner.lists();
+        l.lru
+            .iter_from_head()
+            .filter_map(|b| {
+                Some((self.inner.core.meta(b).page_id()?, l.lru.is_old(b)))
+            })
+            .collect()
+    }
 }
 
 impl Drop for HashPool {
@@ -289,17 +334,63 @@ impl HashInner {
         self.lists().1.free.len()
     }
 
-    /// LRU touch on a hit: make young only if "too old" (L-HIT).
-    /// ref: `buf_page_peek_if_too_old`.
-    fn touch(&self, b: DescId) {
+    /// `buf_page_peek_if_too_old`: whether an access to `b` should move
+    /// it to the head of the LRU list.
+    fn peek_if_too_old(&self, b: DescId) -> bool {
         let clk = self.freed_clock.load(Ordering::Relaxed);
-        let m = self.core.meta(b);
-        let threshold = (self.core.len() as u64 * 5 / 32).max(1);
-        if clk != 0 && clk >= m.lru_clock.load(Ordering::Relaxed) + threshold {
-            let (_t, mut l) = self.lists();
-            l.lru.make_young(b);
-            m.lru_clock.store(clk, Ordering::Relaxed);
+        if clk == 0 {
+            // No eviction yet: the warm-up phase or an in-memory workload.
+            return false;
         }
+        let m = self.core.meta(b);
+        let t = &self.core.tuning;
+        let threshold = t.lru_old_threshold_ms();
+        if threshold != 0 && self.old[b as usize].load(Ordering::Relaxed) {
+            let at = m.access_time.load(Ordering::Relaxed);
+            if at > 0 && self.core.now_ms().wrapping_sub(at) >= threshold {
+                return true;
+            }
+            Counters::inc(&self.core.counters.not_made_young);
+            return false;
+        }
+        // The front quarter of the young sublist (in evictions since the
+        // block was last put at the head) is not moved.
+        let window = self.core.len() as u64
+            * (super::lru::BUF_LRU_OLD_RATIO_DIV - t.lru_old_ratio()) as u64
+            / (super::lru::BUF_LRU_OLD_RATIO_DIV as u64 * 4);
+        (clk & ((1 << 31) - 1)) > m.lru_clock.load(Ordering::Relaxed) + window
+    }
+
+    /// `buf_page_set_accessed_make_young` on an access to `b` (L-HIT:
+    /// called with no pool lock held). Returns the page's access time
+    /// before the access (0: the first access).
+    fn touch(&self, b: DescId) -> u32 {
+        let m = self.core.meta(b);
+        let at = m.access_time.load(Ordering::Relaxed);
+        if self.peek_if_too_old(b) {
+            let (_t, mut l) = self.lists();
+            if l.lru.make_young(b) {
+                Counters::inc(&self.core.counters.made_young);
+            }
+            m.lru_clock.store(
+                self.freed_clock.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        } else if at == 0 {
+            self.core.set_accessed(b);
+        }
+        at
+    }
+
+    /// Adds `b` to the LRU list (`buf_LRU_add_block`); a block put at the
+    /// head records the freed-page clock.
+    fn lru_add(&self, b: DescId, old: bool) {
+        let (_t, mut l) = self.lists();
+        let at_head = l.lru.add(b, old);
+        self.core.meta(b).lru_clock.store(
+            if at_head { self.freed_clock.load(Ordering::Relaxed) } else { 0 },
+            Ordering::Relaxed,
+        );
     }
 
     fn in_flight_dec(&self) {
@@ -342,6 +433,7 @@ impl HashInner {
                 return Ok(None);
             }
             if let Some(b) = self.miss(id, latch).await? {
+                self.touch(b);
                 return Ok(Some(b));
             }
         }
@@ -457,11 +549,7 @@ impl HashInner {
             m.fix.fetch_add(1, Ordering::AcqRel);
         }
         let pin = Fix(&self.core, b);
-        m.lru_clock.store(
-            self.freed_clock.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.lists().1.lru.insert_old(b);
+        self.lru_add(b, true);
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(Box::pin(read_in(self.clone(), b, id, Some(tx))));
@@ -707,11 +795,8 @@ impl HashInner {
                 }
                 map.insert(id, b);
             }
-            m.lru_clock.store(
-                self.freed_clock.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.lists().1.lru.insert_young(b);
+            self.lru_add(b, false);
+            self.core.set_accessed(b);
             self.init_created(b);
             Counters::inc(&self.core.counters.created);
             return Ok(b);
@@ -787,11 +872,7 @@ impl HashInner {
                 }
                 map.insert(id, b);
             }
-            m.lru_clock.store(
-                self.freed_clock.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.lists().1.lru.insert_old(b);
+            self.lru_add(b, true);
             self.in_flight.fetch_add(1, Ordering::AcqRel);
             self.rt.spawn(Box::pin(read_in(self.clone(), b, id, None)));
         }
@@ -959,6 +1040,8 @@ impl HashInner {
             dblwr_pages_written: Counters::get(&c.dblwr_pages),
             dblwr_writes: Counters::get(&c.dblwr_writes),
             read_errors: Counters::get(&c.read_errors),
+            pages_made_young: Counters::get(&c.made_young),
+            pages_not_made_young: Counters::get(&c.not_made_young),
         }
     }
 

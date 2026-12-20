@@ -111,3 +111,51 @@ async fn redo_log_as_wal_hook() {
     assert!(log.flushed_to_disk_lsn() >= r.end_lsn, "WAL rule");
     assert_eq!(env.disk_page(super::conformance::SPACE, 3).await[300], 7);
 }
+
+/// `lru_old_blocks_pct` on a running pool moves the midpoint, and a page
+/// read from disk enters at it (`buf_LRU_add_block(.., TRUE)`).
+#[tokio::test(flavor = "multi_thread")]
+async fn lru_old_blocks_pct_moves_the_midpoint() {
+    use crate::buf::pool::{GetMode, LatchMode};
+    let env = Env::with_pages(800);
+    let p =
+        HashPool::new(BufPoolConfig::with_frames(700), env.deps()).unwrap();
+    for n in 0..600 {
+        drop(
+            p.get(
+                super::conformance::pid(n),
+                LatchMode::Shared,
+                GetMode::Always,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let old_share = |p: &HashPool| {
+        let l = p.debug_lru();
+        l.iter().filter(|(_, old)| *old).count() * 100 / l.len()
+    };
+    let near = |got: usize, want: usize| got.abs_diff(want) <= 4;
+    assert!(near(old_share(&p), 37), "{}", old_share(&p));
+    assert_eq!(p.set_lru_old_blocks_pct(5), 5);
+    assert!(near(old_share(&p), 5), "{}", old_share(&p));
+    assert_eq!(p.set_lru_old_blocks_pct(95), 95);
+    // At most len - 25 blocks are old.
+    assert!(near(old_share(&p), 95), "{}", old_share(&p));
+    p.set_lru_old_blocks_pct(37);
+    // A read: at the head of the old sublist.
+    drop(
+        p.get(
+            super::conformance::pid(700),
+            LatchMode::Shared,
+            GetMode::Always,
+        )
+        .await
+        .unwrap(),
+    );
+    let l = p.debug_lru();
+    let first_old = l.iter().position(|(_, old)| *old).unwrap();
+    assert_eq!(l[first_old].0, super::conformance::pid(700));
+    p.wait_io_idle().await;
+    p.debug_check_quiescent();
+}

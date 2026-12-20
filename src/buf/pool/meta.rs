@@ -21,6 +21,9 @@ pub const F_BEING_WRITTEN: u8 = 1 << 0;
 pub const F_IN_FLUSH_LIST: u8 = 1 << 1;
 /// Flag: a read of this page is in flight (the reader owns X).
 pub const F_READ_IN: u8 = 1 << 2;
+/// Flag (`VmPool`): the page is "old", read from disk and not made young
+/// since (the clock's analogue of the LRU old sublist).
+pub const F_OLD: u8 = 1 << 3;
 
 /// Encode a page id as `(space << 32) | page_no`.
 pub fn encode_page_id(id: PageId) -> u64 {
@@ -54,8 +57,14 @@ pub struct FrameMeta {
     /// `F_*` flags.
     pub flags: AtomicU8,
     /// `HashPool` LRU: value of the pool's freed-page clock when the page
-    /// was last made young (`buf_page_peek_if_too_old`).
+    /// was last added at the head of the LRU list (`freed_page_clock`,
+    /// `buf_page_peek_if_too_old`); 0 for a page read in at the midpoint.
     pub lru_clock: AtomicU64,
+    /// `access_time`: [`PoolCore::now_ms`](super::core::PoolCore::now_ms)
+    /// of the first access since the page entered the pool, 0 if it has
+    /// not been accessed (a read-ahead page). Written by whoever latches
+    /// the page first; races only lose a first-access time, as in 1.0.6.
+    pub access_time: AtomicU32,
 }
 
 impl Default for FrameMeta {
@@ -68,6 +77,7 @@ impl Default for FrameMeta {
             fix: AtomicU32::new(0),
             flags: AtomicU8::new(0),
             lru_clock: AtomicU64::new(0),
+            access_time: AtomicU32::new(0),
         }
     }
 }
@@ -110,6 +120,8 @@ impl FrameMeta {
         self.oldest_modification.store(0, Ordering::Release);
         self.newest_modification.store(0, Ordering::Release);
         self.flags.store(0, Ordering::Release);
+        self.access_time.store(0, Ordering::Relaxed);
+        self.lru_clock.store(0, Ordering::Relaxed);
         // 1.0.6 bumps the modify clock when a block leaves the pool, so a
         // cursor that remembered (block, clock) cannot restore onto a
         // reused frame (buf_LRU_block_remove_hashed_page).

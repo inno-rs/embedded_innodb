@@ -61,7 +61,7 @@ use super::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
     },
     hash::PoolDeps,
-    meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
+    meta::{DescId, F_BEING_WRITTEN, F_OLD, F_READ_IN, encode_page_id},
     runtime::PoolRuntime,
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
     vm_ops::{VmError, VmOps, coalesce},
@@ -137,6 +137,10 @@ pub(crate) struct VmInner {
     flusher_idle: Notify,
     release_calls: AtomicU64,
     released_pages: AtomicU64,
+    /// Pages with `F_OLD` (`LRU_old_len`).
+    n_old: AtomicUsize,
+    /// Evictions so far (`freed_page_clock`).
+    freed_clock: AtomicU64,
 }
 
 impl std::fmt::Debug for VmInner {
@@ -208,7 +212,18 @@ impl VmPool {
             flusher_idle: Notify::new(),
             release_calls: AtomicU64::new(0),
             released_pages: AtomicU64::new(0),
+            n_old: AtomicUsize::new(0),
+            freed_clock: AtomicU64::new(0),
         });
+        inner.core.tuning.lru_old_ratio.store(
+            super::lru::old_ratio_for_pct(inner.cfg.lru_old_blocks_pct).0,
+            Ordering::Relaxed,
+        );
+        inner
+            .core
+            .tuning
+            .lru_old_threshold_ms
+            .store(inner.cfg.lru_old_threshold_ms, Ordering::Relaxed);
         if deps.background_flusher {
             let weak = Arc::downgrade(&inner);
             inner.rt.spawn(Box::pin(flusher_loop(weak)));
@@ -219,6 +234,29 @@ impl VmPool {
     /// The shared latch and frame core.
     pub(crate) fn core(&self) -> &PoolCore {
         &self.inner.core
+    }
+
+    /// `lru_old_blocks_pct`: the share of resident pages that may be old
+    /// (read and not made young); returns the percentage the clamped
+    /// ratio stands for.
+    pub fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
+        let (ratio, pct) = super::lru::old_ratio_for_pct(old_pct);
+        self.inner.core.tuning.lru_old_ratio.store(ratio, Ordering::Relaxed);
+        pct
+    }
+
+    /// `lru_block_access_recency` in milliseconds.
+    pub fn set_lru_block_access_recency(&self, ms: u32) {
+        self.inner
+            .core
+            .tuning
+            .lru_old_threshold_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// Number of old pages (tests).
+    pub fn n_old(&self) -> usize {
+        self.inner.n_old.load(Ordering::Relaxed)
     }
 
     /// The data files the pool reads and writes.
@@ -378,6 +416,7 @@ impl VmInner {
             match self.core.lot.latch(at.word, latch).await {
                 Ok(()) => match self.check_latched(&at, id) {
                     Some(b) => {
+                        self.touch(b);
                         return Ok(Some(Latched {
                             b,
                             word: at.word,
@@ -393,6 +432,7 @@ impl VmInner {
                 Err(_) if mode == GetMode::IfInPool => return Ok(None),
                 Err(_) => {
                     if let Some(l) = self.miss(id, at, latch).await? {
+                        self.touch(l.b);
                         return Ok(Some(l));
                     }
                 }
@@ -463,6 +503,7 @@ impl VmInner {
         m.page_id.store(encode_page_id(id), Ordering::Release);
         if read_in {
             m.set_flag(F_READ_IN);
+            self.insert_old(m);
         }
         at.desc.store(b, Ordering::Release);
         // SAFETY: X is held on `at.word` (claimed above), whose memory and
@@ -516,10 +557,75 @@ impl VmInner {
         }
     }
 
+    /// A page read from disk enters "old" (`buf_LRU_add_block(.., TRUE)`)
+    /// once [`BUF_LRU_OLD_MIN_LEN`](super::lru::BUF_LRU_OLD_MIN_LEN) pages
+    /// are resident and while old pages are under `lru_old_blocks_pct` of
+    /// them (1.0.6 then moves the head of the old sublist to the young
+    /// one; here the new page is young instead).
+    fn insert_old(&self, m: &super::meta::FrameMeta) {
+        let resident = self.core.len() - self.free_len();
+        let ratio = self.core.tuning.lru_old_ratio();
+        if resident >= super::lru::BUF_LRU_OLD_MIN_LEN
+            && self.n_old.load(Ordering::Relaxed)
+                < resident * ratio / super::lru::BUF_LRU_OLD_RATIO_DIV
+        {
+            m.set_flag(F_OLD);
+            self.n_old.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `buf_page_set_accessed_make_young` on an access to `b`: an old
+    /// page accessed again after `lru_block_access_recency` ms since its
+    /// first access (with 0, once the clock has evicted a quarter of the
+    /// young share of the pool) is made young, as
+    /// `buf_page_peek_if_too_old`. Returns the access time before this
+    /// access (0: the first).
+    fn touch(&self, b: DescId) -> u32 {
+        let m = self.core.meta(b);
+        let at = m.access_time.load(Ordering::Relaxed);
+        if m.has_flag(F_OLD) {
+            let clk = self.freed_clock.load(Ordering::Relaxed);
+            let t = &self.core.tuning;
+            let threshold = t.lru_old_threshold_ms();
+            let too_old = if clk == 0 {
+                false
+            } else if threshold != 0 {
+                let r =
+                    at > 0 && self.core.now_ms().wrapping_sub(at) >= threshold;
+                if !r {
+                    Counters::inc(&self.core.counters.not_made_young);
+                }
+                r
+            } else {
+                // An old page was put at the midpoint with a freed-page
+                // clock of 0.
+                clk > self.core.len() as u64
+                    * (super::lru::BUF_LRU_OLD_RATIO_DIV - t.lru_old_ratio())
+                        as u64
+                    / (super::lru::BUF_LRU_OLD_RATIO_DIV as u64 * 4)
+            };
+            if too_old {
+                if m.flags.fetch_and(!F_OLD, Ordering::AcqRel) & F_OLD != 0 {
+                    self.n_old.fetch_sub(1, Ordering::Relaxed);
+                    Counters::inc(&self.core.counters.made_young);
+                }
+                return at;
+            }
+        }
+        if at == 0 {
+            self.core.set_accessed(b);
+        }
+        at
+    }
+
     /// Evict X-held descriptor `b` after its memory was released: metadata
     /// reset, unbind, `EVICTED` (v+1, wakes waiters), descriptor freed.
     fn finish_evict(&self, b: DescId) {
         let word = self.core.word(b);
+        let m = self.core.meta(b);
+        if m.flags.fetch_and(!F_OLD, Ordering::AcqRel) & F_OLD != 0 {
+            self.n_old.fetch_sub(1, Ordering::Relaxed);
+        }
         // SAFETY: U3: X is held on `b` (caller).
         let zblock = unsafe { self.core.zip_take_block(b) };
         self.free_zip_block(zblock);
@@ -568,6 +674,17 @@ impl VmInner {
             }
             let w = self.core.word(b);
             match w.load().state() {
+                // An old page gets no second chance: it is the tail of the
+                // old sublist, whatever its first access did.
+                LockState::Unlocked if m.has_flag(F_OLD) && w.mark() => {
+                    if m.oldest() == 0 {
+                        if clean.len() < want {
+                            clean.push(b);
+                        }
+                    } else if dirty.len() < self.cfg.flush_batch {
+                        dirty.push(b);
+                    }
+                }
                 LockState::Unlocked => {
                     w.mark();
                 }
@@ -640,6 +757,7 @@ impl VmInner {
             self.finish_evict(b);
         }
         Counters::add(&self.core.counters.evicted, locked.len() as u64);
+        self.freed_clock.fetch_add(locked.len() as u64, Ordering::Relaxed);
         Ok(locked.len())
     }
 
@@ -981,6 +1099,8 @@ impl VmInner {
             dblwr_pages_written: Counters::get(&c.dblwr_pages),
             dblwr_writes: Counters::get(&c.dblwr_writes),
             read_errors: Counters::get(&c.read_errors),
+            pages_made_young: Counters::get(&c.made_young),
+            pages_not_made_young: Counters::get(&c.not_made_young),
         }
     }
 

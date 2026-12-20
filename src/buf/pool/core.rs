@@ -9,12 +9,13 @@ use std::{
         Arc,
         atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use tokio::sync::Notify;
 
 use super::{
-    api::LatchMode,
+    api::{LatchMode, PoolTuning},
     meta::{DescId, FrameMeta},
     park::{LatchFuture, ParkingLot},
     word::{PageWord, TryLock},
@@ -117,6 +118,10 @@ pub(crate) struct Counters {
     pub(crate) dblwr_pages: AtomicU64,
     pub(crate) dblwr_writes: AtomicU64,
     pub(crate) read_errors: AtomicU64,
+    /// `buf_pool->stat.n_pages_made_young`.
+    pub(crate) made_young: AtomicU64,
+    /// `buf_pool->stat.n_pages_not_made_young`.
+    pub(crate) not_made_young: AtomicU64,
 }
 
 impl Counters {
@@ -168,6 +173,10 @@ pub struct PoolCore {
     pub(crate) free_waiters: AtomicUsize,
     pub(crate) free_notify: Notify,
     pub(crate) counters: Counters,
+    /// Settings that may change while the pool runs.
+    pub(crate) tuning: PoolTuning,
+    /// Origin of the page access times ([`PoolCore::now_ms`]).
+    epoch: Instant,
     #[cfg(debug_assertions)]
     held: HeldLatches,
 }
@@ -201,6 +210,25 @@ impl PoolCore {
         self.read_hook.read().as_ref().filter(|h| h.wants(id)).cloned()
     }
 
+    /// `ut_time_ms` for page access times: milliseconds since the core
+    /// was made, plus one (0 means "never accessed"). Wraps after 49
+    /// days, as the 32-bit `access_time` of 1.0.6.
+    pub(crate) fn now_ms(&self) -> u32 {
+        (self.epoch.elapsed().as_millis() as u32).wrapping_add(1).max(1)
+    }
+
+    /// `buf_page_set_accessed`: records the first access of descriptor
+    /// `b`; returns the previous access time (0: this is the first
+    /// access, `buf_page_is_accessed` was false).
+    pub(crate) fn set_accessed(&self, b: DescId) -> u32 {
+        let m = self.meta(b);
+        let t = m.access_time.load(Ordering::Relaxed);
+        if t == 0 {
+            m.access_time.store(self.now_ms(), Ordering::Relaxed);
+        }
+        t
+    }
+
     /// A core with `n` evicted frames and a parking lot of `lot_buckets`
     /// buckets (0 = sized for the host).
     pub fn new(n: usize, lot_buckets: usize) -> Self {
@@ -221,6 +249,8 @@ impl PoolCore {
             free_waiters: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
+            tuning: PoolTuning::default(),
+            epoch: Instant::now(),
             #[cfg(debug_assertions)]
             held: HeldLatches::default(),
         }
@@ -256,6 +286,8 @@ impl PoolCore {
             free_waiters: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
+            tuning: PoolTuning::default(),
+            epoch: Instant::now(),
             #[cfg(debug_assertions)]
             held: HeldLatches::default(),
         }
