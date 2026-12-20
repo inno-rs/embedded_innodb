@@ -182,6 +182,14 @@ impl<P: BufferPool> PageStore for PoolPageStore<'_, P> {
         }
     }
 
+    fn read_page_raw(
+        &self,
+        space: u32,
+        page_no: u32,
+    ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
+        self.files.read_page(space, page_no)
+    }
+
     fn write_page(
         &self,
         space: u32,

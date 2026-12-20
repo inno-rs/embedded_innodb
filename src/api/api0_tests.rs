@@ -851,3 +851,55 @@ fn file_format_by_name_or_id() {
         CfgValue::Text("Antelope".into())
     );
 }
+
+/// Purge holds the dictionary latch in S mode while it purges a record
+/// (`row_purge_parse_undo_rec`), so TRUNCATE and DROP, which hold it in X
+/// mode, never free a tree that purge is working in. Without the latch
+/// this failed with `DB_CORRUPTION` in a fraction of the runs (as did
+/// `purge_after_truncate`, about every other run).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_waits_for_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_b").unwrap().add_col("b", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    for round in 0..20u32 {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in 0..150u32 {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.write_u32(1, (i * 31 + round) % 11).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        while c.first().await.is_ok() {
+            c.delete_row().await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        e.table_truncate("db/t").await.unwrap();
+    }
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/t").await.unwrap();
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

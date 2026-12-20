@@ -6,3 +6,4 @@ mod page0page_tests;
 mod page0redo_tests;
 pub mod page0types;
 mod page0types_tests;
+pub mod page0zip;
