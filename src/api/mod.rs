@@ -48,7 +48,7 @@
 //! | 18 | `ib_savepoint_release` | [`Trx::savepoint_release`] | real |
 //! | 19 | `ib_savepoint_rollback` | [`Trx::savepoint_rollback`] | real |
 //! | 20 | `ib_table_lock` | [`Trx::table_lock`] | real |
-//! | 21 | `ib_table_schema_create` | [`TableSchema::new`] | real (COMPRESSED unsupported) |
+//! | 21 | `ib_table_schema_create` | [`Engine::table_schema_create`], [`TableSchema::new`] | real |
 //! | 22 | `ib_table_schema_add_col` (+ `ib_tbl_sch_add_*_col` macros) | [`TableSchema::add_col`], [`TableSchema::add_varchar_col`], … | real |
 //! | 23 | `ib_table_schema_add_index` | [`TableSchema::add_index`] | real |
 //! | 24 | `ib_table_schema_delete` | `Drop for TableSchema` | real |
@@ -147,7 +147,7 @@ pub use api0eng::{ClientCompare, Engine, STATUS_VARIABLES, default_compare};
 pub use api0err::{DbErr, Error, Result, strerror, to_ib_err};
 pub use api0sch::{
     ColumnDef, IndexBuilder, IndexColDef, IndexSchema, TableSchema,
-    table_name_check,
+    table_name_check, table_schema_check,
 };
 pub use api0tpl::{Tuple, TupleKind};
 pub use api0trx::{SchemaVisitor, Trx};
