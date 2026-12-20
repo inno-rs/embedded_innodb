@@ -11,8 +11,8 @@
 use crate::{
     btr::{
         btr0blob::{
-            BTR_BLOB_HDR_NEXT_PAGE_NO, BTR_EXTERN_LEN, BTR_EXTERN_OWNER_FLAG,
-            BTR_EXTERN_PAGE_NO, BTR_EXTERN_SPACE_ID, RbCtx,
+            BTR_EXTERN_LEN, BTR_EXTERN_OWNER_FLAG, BTR_EXTERN_PAGE_NO,
+            BTR_EXTERN_SPACE_ID, RbCtx, btr_blob_page_get_next,
         },
         btr0btr::btr_page_free_low,
         btr0cur::{btr_cur_optimistic_delete, btr_cur_pessimistic_delete},
@@ -21,7 +21,7 @@ use crate::{
         btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_SEARCH_LEAF},
     },
     data::data0types::DTuple,
-    fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
+    fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId, UNIV_SQL_NULL},
     read::read0read::ReadView,
     rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
@@ -295,10 +295,14 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
             let space_id = be32(&field_ref, BTR_EXTERN_SPACE_ID);
             let ext = PageId { space_id, page_no };
             io.latch_page(ext, PageLatch::X).await?;
-            let next = be32(
+            let zip_size = io.space_zip_size(space_id)?;
+            let next = btr_blob_page_get_next(
                 io.page(space_id, page_no).await?,
-                FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
-            );
+                zip_size,
+                space_id,
+                page_no,
+                def,
+            )?;
             btr_page_free_low(io, def, ext, 0).await?;
             let mut p = match sep.as_mut() {
                 Some(u) => u.page_mut(undo_space, undo_page_no).await?,

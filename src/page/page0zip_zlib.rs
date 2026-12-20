@@ -97,6 +97,13 @@ pub(crate) struct Deflate {
 impl Deflate {
     /// `deflateInit2` with the parameters of `page_zip_compress`.
     pub fn new() -> Self {
+        Self::with_params(UNIV_PAGE_SIZE_SHIFT as c_int, MAX_MEM_LEVEL)
+    }
+
+    /// `deflateInit2(Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits,
+    /// mem_level, Z_DEFAULT_STRATEGY)` (`btr_store_big_rec_extern_fields`
+    /// uses a 15-bit window and `memLevel` 7).
+    pub fn with_params(window_bits: c_int, mem_level: c_int) -> Self {
         let mut strm = new_stream();
         // SAFETY: `strm` is a valid, boxed (non-moving) z_stream with
         // allocator functions; the version string is the library's own.
@@ -105,8 +112,8 @@ impl Deflate {
                 &mut *strm,
                 z::Z_DEFAULT_COMPRESSION,
                 z::Z_DEFLATED,
-                UNIV_PAGE_SIZE_SHIFT as c_int,
-                MAX_MEM_LEVEL,
+                window_bits,
+                mem_level,
                 z::Z_DEFAULT_STRATEGY,
                 z::zlibVersion(),
                 std::mem::size_of::<z::z_stream>() as c_int,
@@ -147,7 +154,18 @@ impl Deflate {
     pub fn total_out(&self) -> usize {
         self.strm.total_out as usize
     }
+
+    /// `total_in`.
+    pub fn total_in(&self) -> usize {
+        self.strm.total_in as usize
+    }
 }
+
+// SAFETY: the stream's state is owned by this value alone (zlib has no
+// thread affinity) and `next_in`/`next_out` are cleared after every call,
+// so it may move to another thread (a compressed BLOB is written across
+// awaits).
+unsafe impl Send for Deflate {}
 
 impl Drop for Deflate {
     fn drop(&mut self) {
@@ -167,12 +185,18 @@ pub(crate) struct Inflate {
 impl Inflate {
     /// `inflateInit2(UNIV_PAGE_SIZE_SHIFT)` as in `page_zip_decompress`.
     pub fn new() -> Self {
+        Self::with_window_bits(UNIV_PAGE_SIZE_SHIFT as c_int)
+    }
+
+    /// `inflateInit2(window_bits)`; `inflateInit` is a 15-bit window
+    /// (`btr_copy_externally_stored_field_prefix_low`).
+    pub fn with_window_bits(window_bits: c_int) -> Self {
         let mut strm = new_stream();
         // SAFETY: as in `Deflate::new`.
         let err = unsafe {
             z::inflateInit2_(
                 &mut *strm,
-                UNIV_PAGE_SIZE_SHIFT as c_int,
+                window_bits,
                 z::zlibVersion(),
                 std::mem::size_of::<z::z_stream>() as c_int,
             )
@@ -213,7 +237,19 @@ impl Inflate {
     pub fn total_in(&self) -> usize {
         self.strm.total_in as usize
     }
+
+    /// `msg`: zlib's description of the last error, if any.
+    pub fn msg(&self) -> Option<String> {
+        let m = self.strm.msg;
+        // SAFETY: zlib sets `msg` to NULL or a static NUL-terminated
+        // string.
+        (!m.is_null())
+            .then(|| unsafe { CStr::from_ptr(m) }.to_string_lossy().into())
+    }
 }
+
+// SAFETY: as for `Deflate`.
+unsafe impl Send for Inflate {}
 
 impl Drop for Inflate {
     fn drop(&mut self) {

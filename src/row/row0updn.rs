@@ -348,6 +348,7 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
             };
             btr_cur_mark_extern_inherited_fields(
                 &mut frame_mut(io, page).await?,
+                def,
                 rec,
                 &offsets,
                 Some(&node.update),
