@@ -196,7 +196,13 @@ async fn create_table(
     fmt: TblFmt,
 ) -> Result<(), Error> {
     let mut s = TableSchema::new(name, fmt, 0)?;
-    s.add_col("id", ColType::Int, ColAttr::NOT_NULL | ColAttr::UNSIGNED, 0, 4)?;
+    s.add_col(
+        "id",
+        ColType::Int,
+        ColAttr::NOT_NULL | ColAttr::UNSIGNED,
+        0,
+        4,
+    )?;
     s.add_varchar_col("v", 400)?;
     s.add_blob_col("b")?;
     {
@@ -337,8 +343,8 @@ async fn check_table(
         if index.dict.is_clust() {
             continue;
         }
-        let name = String::from_utf8(index.dict.name.as_bytes().to_vec())
-            .unwrap();
+        let name =
+            String::from_utf8(index.dict.name.as_bytes().to_vec()).unwrap();
         let mut sec = scan(e, table, Some(&name)).await;
         // In key order (the 8-digit prefix decides): by_v10 indexes
         // the first 10 bytes.
@@ -400,7 +406,10 @@ fn is_conflict(e: &Error) -> bool {
 /// DML task `k`: transactions on its rows, until the process is killed.
 async fn dml_task(e: Engine, k: u32, seed: u64) {
     let mut rng = Rng::new(seed ^ (u64::from(k) << 32));
-    let mut rows = [part(T_COMP, &base_rows(T_COMP), k), part(T_RED, &base_rows(T_RED), k)];
+    let mut rows = [
+        part(T_COMP, &base_rows(T_COMP), k),
+        part(T_RED, &base_rows(T_RED), k),
+    ];
     let mut next_id = (k + 1) * NEW_IDS;
     for txn in 0u64.. {
         let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
@@ -412,7 +421,10 @@ async fn dml_task(e: Engine, k: u32, seed: u64) {
             let table = [T_COMP, T_RED][t];
             let mine = &mut m[t];
             let pick = (!mine.is_empty()).then(|| {
-                *mine.keys().nth(rng.below(mine.len() as u64) as usize).unwrap()
+                *mine
+                    .keys()
+                    .nth(rng.below(mine.len() as u64) as usize)
+                    .unwrap()
             });
             let (r, line) = match (rng.below(10), pick) {
                 (0..=4, _) | (_, None) => {
@@ -421,7 +433,13 @@ async fn dml_task(e: Engine, k: u32, seed: u64) {
                     let row = new_row(&mut rng);
                     mine.insert(id, row);
                     let r = insert(&e, &trx, table, id, row).await;
-                    (r, format!("I {k} {txn} {table} {id} {} {}", row.0, row.1))
+                    (
+                        r,
+                        format!(
+                            "I {k} {txn} {table} {id} {} {}",
+                            row.0, row.1
+                        ),
+                    )
                 }
                 (5..=7, Some(id)) => {
                     let mut row = mine[&id];
@@ -429,12 +447,21 @@ async fn dml_task(e: Engine, k: u32, seed: u64) {
                         // The secondary key only: the BLOB is kept.
                         0 => row.0 = rng.seed(),
                         // The BLOB only.
-                        1 => row.1 = if rng.below(4) == 0 { 0 } else { rng.seed() },
+                        1 => {
+                            row.1 =
+                                if rng.below(4) == 0 { 0 } else { rng.seed() }
+                        }
                         _ => row = new_row(&mut rng),
                     }
                     mine.insert(id, row);
                     let r = update(&e, &trx, table, id, row).await;
-                    (r, format!("U {k} {txn} {table} {id} {} {}", row.0, row.1))
+                    (
+                        r,
+                        format!(
+                            "U {k} {txn} {table} {id} {} {}",
+                            row.0, row.1
+                        ),
+                    )
                 }
                 (_, Some(id)) => {
                     mine.remove(&id);
@@ -502,8 +529,11 @@ async fn ddl_task(e: Engine, seed: u64) {
                 } else {
                     TblFmt::Compact
                 };
-                e.cfg_set("file_per_table", CfgValue::Bool(n_created % 2 == 0))
-                    .unwrap();
+                e.cfg_set(
+                    "file_per_table",
+                    CfgValue::Bool(n_created % 2 == 0),
+                )
+                .unwrap();
                 n_created += 1;
                 ddl(&e, txn, async |trx| {
                     create_table(trx, &name, fmt).await.unwrap();
@@ -517,7 +547,10 @@ async fn ddl_task(e: Engine, seed: u64) {
                 for id in 0..10 + rng.below(40) as u32 {
                     let row = new_row(&mut rng);
                     insert(&e, &trx, &name, id, row).await.unwrap();
-                    report(format!("I {k} {txn} {name} {id} {} {}", row.0, row.1));
+                    report(format!(
+                        "I {k} {txn} {name} {id} {} {}",
+                        row.0, row.1
+                    ));
                 }
                 report(format!("C {k} {txn}"));
                 trx.commit().await.unwrap();
@@ -526,8 +559,10 @@ async fn ddl_task(e: Engine, seed: u64) {
             (3..=4, Some(name)) if !tables[&name] => {
                 // CREATE INDEX on a table with rows.
                 ddl(&e, txn, async |trx| {
-                    let mut idx =
-                        trx.index_schema_create("by_v10", &name).await.unwrap();
+                    let mut idx = trx
+                        .index_schema_create("by_v10", &name)
+                        .await
+                        .unwrap();
                     idx.add_col("v", 10).unwrap();
                     trx.index_create(&idx).await.unwrap();
                     format!("N {k} {txn} {name}")
@@ -567,10 +602,14 @@ fn child() {
         // Checkpoints now and then; the insert buffer's activity.
         let mut rng = Rng::new(seed ^ 0xC4EC);
         loop {
-            tokio::time::sleep(Duration::from_millis(50 + rng.below(300))).await;
+            tokio::time::sleep(Duration::from_millis(50 + rng.below(300)))
+                .await;
             report(format!("IBUF {}", srv.ibuf.data().n_inserts));
             if rng.below(3) == 0 {
-                srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+                srv.log
+                    .make_checkpoint_at(&srv.stack.pool, None, true)
+                    .await
+                    .unwrap();
             }
         }
     })
@@ -611,7 +650,10 @@ fn apply(s: &mut State, op: &[&str]) {
             s.get_mut(op[3]).unwrap().1.remove(&(num(4) as u32));
         }
         "T" => {
-            s.insert(op[3].to_owned(), (["by_v".to_owned()].into(), Rows::new()));
+            s.insert(
+                op[3].to_owned(),
+                (["by_v".to_owned()].into(), Rows::new()),
+            );
         }
         "N" => {
             s.get_mut(op[3]).unwrap().0.insert("by_v10".to_owned());
@@ -631,7 +673,10 @@ fn outcomes(out: &str) -> (Vec<Outcome>, u64) {
             if k < DML_TASKS {
                 for t in [T_COMP, T_RED] {
                     let by_v = ["by_v".to_owned()].into();
-                    committed.insert(t.to_owned(), (by_v, part(t, &base_rows(t), k)));
+                    committed.insert(
+                        t.to_owned(),
+                        (by_v, part(t, &base_rows(t), k)),
+                    );
                 }
             }
             Outcome { committed, alt: None }
@@ -707,7 +752,13 @@ async fn verify(e: &Engine, res: &[Outcome], full: bool, ctx: &str) {
             "{ctx}: task {k}: committed {:?}, alt {:?}, on disk {:?}",
             state_line(&o.committed),
             o.alt.as_ref().map(state_line),
-            shared.iter().map(|(t, r)| (t, r.iter().filter(|r| owner(t, r.0) == k).count())).collect::<Vec<_>>()
+            shared
+                .iter()
+                .map(|(t, r)| (
+                    t,
+                    r.iter().filter(|r| owner(t, r.0) == k).count()
+                ))
+                .collect::<Vec<_>>()
         );
     }
     for (t, rows) in &shared {
@@ -726,13 +777,16 @@ async fn verify(e: &Engine, res: &[Outcome], full: bool, ctx: &str) {
     let fits = |s: &State| {
         s.len() == got.len()
             && s.iter().all(|(n, (idx, rows))| {
-                got.get(n).is_some_and(|g| g.1 == *idx && rows_match(&g.0, rows))
+                got.get(n)
+                    .is_some_and(|g| g.1 == *idx && rows_match(&g.0, rows))
             })
     };
     assert!(
         fits(&o.committed) || o.alt.as_ref().is_some_and(fits),
         "{ctx}: DDL tables on disk {:?}, committed {:?}, alt {:?}",
-        got.iter().map(|(n, (r, i))| (n, i.len(), r.len())).collect::<Vec<_>>(),
+        got.iter()
+            .map(|(n, (r, i))| (n, i.len(), r.len()))
+            .collect::<Vec<_>>(),
         state_line(&o.committed),
         o.alt.as_ref().map(state_line)
     );
@@ -807,9 +861,9 @@ fn run_and_kill(dir: &Path, imp: PoolImpl, seed: u64) -> String {
             }
         })
     };
-    ready_rx
-        .recv_timeout(Duration::from_secs(120))
-        .unwrap_or_else(|_| panic!("{imp:?} seed {seed}: the child did not start"));
+    ready_rx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| {
+        panic!("{imp:?} seed {seed}: the child did not start")
+    });
     let mut rng = Rng::new(seed ^ 0x4B11);
     std::thread::sleep(Duration::from_millis(200 + rng.below(2500)));
     if let Ok(Some(status)) = child.try_wait() {
@@ -818,8 +872,7 @@ fn run_and_kill(dir: &Path, imp: PoolImpl, seed: u64) -> String {
     child.kill().unwrap();
     child.wait().unwrap();
     reader.join().unwrap();
-    let s = lines.lock().unwrap().clone();
-    s
+    std::mem::take(&mut *lines.lock().unwrap())
 }
 
 fn crash_matrix(imp: PoolImpl) {
@@ -860,7 +913,10 @@ fn crash_matrix(imp: PoolImpl) {
             e.shutdown(ShutdownMode::Normal).await.unwrap();
             let e = start(&dir, imp).await;
             let rows = check_table(&e, T_COMP, true).await.0;
-            assert!(rows_match(&rows[rows.len() - 1..], &[(id, row)].into()), "{ctx}");
+            assert!(
+                rows_match(&rows[rows.len() - 1..], &[(id, row)].into()),
+                "{ctx}"
+            );
             e.shutdown(ShutdownMode::Normal).await.unwrap();
         });
         println!(

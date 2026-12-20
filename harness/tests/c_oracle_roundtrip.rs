@@ -33,10 +33,7 @@
 #![cfg(feature = "c-oracle")]
 
 use std::{
-    collections::BTreeMap,
-    io::Write as _,
-    path::Path,
-    process::Command,
+    collections::BTreeMap, io::Write as _, path::Path, process::Command,
     time::Duration,
 };
 
@@ -76,8 +73,8 @@ type Row = (Vec<u8>, Option<Vec<u8>>);
 type Model = BTreeMap<u32, Row>;
 
 fn v_of(id: u32, round: u32) -> Vec<u8> {
-    let len = (id.wrapping_mul(2654435761).wrapping_add(round * 97) % 280)
-        as usize;
+    let len =
+        (id.wrapping_mul(2654435761).wrapping_add(round * 97) % 280) as usize;
     (0..len)
         .map(|i| b'a' + ((id as usize + i + round as usize) % 26) as u8)
         .collect()
@@ -187,7 +184,13 @@ struct Step {
 impl Step {
     fn encode(&self) -> String {
         let o = |x: Option<u32>| x.map_or("-".into(), |r| r.to_string());
-        format!("{} {} {} {}", self.create, o(self.commit), o(self.open), self.clean)
+        format!(
+            "{} {} {} {}",
+            self.create,
+            o(self.commit),
+            o(self.open),
+            self.clean
+        )
     }
 
     fn decode(s: &str) -> Step {
@@ -287,7 +290,8 @@ fn c_run(
 fn c_dump(crsr: &Cursor<'_>) -> Vec<(u32, Row)> {
     let mut out = Vec::new();
     let mut tpl = crsr.clust_read_tuple();
-    let done = |e: &IbErr| matches!(e, IbErr::RecordNotFound | IbErr::EndOfIndex);
+    let done =
+        |e: &IbErr| matches!(e, IbErr::RecordNotFound | IbErr::EndOfIndex);
     match crsr.first() {
         Ok(()) => loop {
             match crsr.read_row(&mut tpl) {
@@ -364,7 +368,9 @@ fn c_step() {
                         trx.commit().unwrap();
                         break;
                     }
-                    Err(IbErr::LockWaitTimeout | IbErr::Deadlock) if tries < 20 => {
+                    Err(IbErr::LockWaitTimeout | IbErr::Deadlock)
+                        if tries < 20 =>
+                    {
                         let _ = trx.rollback();
                         tries += 1;
                         std::thread::sleep(Duration::from_millis(300));
@@ -432,17 +438,23 @@ fn run_c(dir: &Path, step: Step) -> Vec<Model> {
             let p = format!("ROW {t} ");
             stdout
                 .lines()
-                .filter_map(|l| l.find(&p).map(|i| l[i + p.len()..].to_owned()))
+                .filter_map(|l| {
+                    l.find(&p).map(|i| l[i + p.len()..].to_owned())
+                })
                 .map(|d| (d.split(' ').next().unwrap().parse().unwrap(), d))
                 .collect::<BTreeMap<u32, String>>()
         })
-        .map(|m| m.into_iter().map(|(id, d)| (id, (d.into_bytes(), None))).collect())
+        .map(|m| {
+            m.into_iter().map(|(id, d)| (id, (d.into_bytes(), None))).collect()
+        })
         .collect()
 }
 
 /// Whether the rows a C step printed are those of `model`.
 fn c_saw(got: &Model, model: &Model) -> bool {
-    got.values().map(|r| String::from_utf8(r.0.clone()).unwrap()).collect::<Vec<_>>()
+    got.values()
+        .map(|r| String::from_utf8(r.0.clone()).unwrap())
+        .collect::<Vec<_>>()
         == describe_all(model)
 }
 
@@ -467,10 +479,17 @@ async fn r_create(e: &Engine) {
     e.database_create(DB).await.unwrap();
     let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
-    for (t, fmt) in [("t_comp", TblFmt::Compact), ("t_red", TblFmt::Redundant)] {
+    for (t, fmt) in [("t_comp", TblFmt::Compact), ("t_red", TblFmt::Redundant)]
+    {
         let mut s = TableSchema::new(&table(t), fmt, 0).unwrap();
-        s.add_col("id", RColType::Int, RColAttr::NOT_NULL | RColAttr::UNSIGNED, 0, 4)
-            .unwrap();
+        s.add_col(
+            "id",
+            RColType::Int,
+            RColAttr::NOT_NULL | RColAttr::UNSIGNED,
+            0,
+            4,
+        )
+        .unwrap();
         s.add_col("v", RColType::Varbinary, RColAttr::NONE, 0, 300).unwrap();
         s.add_blob_col("b").unwrap();
         {
@@ -535,7 +554,11 @@ async fn r_run(
     Ok(())
 }
 
-async fn r_scan(e: &Engine, name: &str, index: Option<&str>) -> Vec<(u32, Row)> {
+async fn r_scan(
+    e: &Engine,
+    name: &str,
+    index: Option<&str>,
+) -> Vec<(u32, Row)> {
     let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
     let mut out = Vec::new();
     {
@@ -560,7 +583,10 @@ async fn r_scan(e: &Engine, name: &str, index: Option<&str>) -> Vec<(u32, Row)> 
             r = c.next().await;
         }
         let err = r.unwrap_err().code();
-        assert!(matches!(err, DbErr::EndOfIndex | DbErr::RecordNotFound), "{err:?}");
+        assert!(
+            matches!(err, DbErr::EndOfIndex | DbErr::RecordNotFound),
+            "{err:?}"
+        );
     }
     trx.commit().await.unwrap();
     out
@@ -593,10 +619,19 @@ async fn r_rows(e: &Engine, name: &str, validate: bool) -> Model {
 }
 
 /// One step of ours, like [`c_step`]; returns the rows it found.
-async fn r_step(dir: &Path, imp: PoolImpl, step: Step, ctx: &str) -> Vec<Model> {
-    let e = Engine::startup_with_pool(config_in(dir), Some("Barracuda"), Some(imp))
-        .await
-        .unwrap_or_else(|err| panic!("{ctx}: startup {err:?}"));
+async fn r_step(
+    dir: &Path,
+    imp: PoolImpl,
+    step: Step,
+    ctx: &str,
+) -> Vec<Model> {
+    let e = Engine::startup_with_pool(
+        config_in(dir),
+        Some("Barracuda"),
+        Some(imp),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{ctx}: startup {err:?}"));
     if step.create {
         r_create(&e).await;
     }
@@ -610,15 +645,18 @@ async fn r_step(dir: &Path, imp: PoolImpl, step: Step, ctx: &str) -> Vec<Model> 
             let ops = ops_for(m, round);
             let mut tries = 0;
             loop {
-                let trx = e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
+                let trx =
+                    e.trx_begin(RTrxLevel::RepeatableRead).await.unwrap();
                 match r_run(&e, &trx, &table(t), m, &ops).await {
                     Ok(()) => {
                         trx.commit().await.unwrap();
                         break;
                     }
                     Err(err)
-                        if matches!(err.code(), DbErr::LockWaitTimeout | DbErr::Deadlock)
-                            && tries < 20 =>
+                        if matches!(
+                            err.code(),
+                            DbErr::LockWaitTimeout | DbErr::Deadlock
+                        ) && tries < 20 =>
                     {
                         let _ = trx.rollback().await;
                         tries += 1;
@@ -669,7 +707,12 @@ async fn r_step(dir: &Path, imp: PoolImpl, step: Step, ctx: &str) -> Vec<Model> 
 fn check(ctx: &str, who: &str, got: &[Model], want: &[Model], c: bool) {
     for ((t, g), w) in TABLES.iter().zip(got).zip(want) {
         let ok = if c { c_saw(g, w) } else { g == w };
-        assert!(ok, "{ctx}: {who} read {} rows of {t}, expected {}", g.len(), w.len());
+        assert!(
+            ok,
+            "{ctx}: {who} read {} rows of {t}, expected {}",
+            g.len(),
+            w.len()
+        );
     }
 }
 
@@ -688,22 +731,35 @@ fn c_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
     let dir = root.join(format!("c_first_{imp:?}"));
     std::fs::create_dir_all(&dir).unwrap();
     // C creates, commits rounds 0 and 1, crashes with 2 open.
-    let got = run_c(&dir, Step { create: true, commit: Some(0), open: None, clean: true });
+    let got = run_c(
+        &dir,
+        Step { create: true, commit: Some(0), open: None, clean: true },
+    );
     check(&ctx, "C", &got, &models_after(&[]), true);
-    let got = run_c(&dir, Step { create: false, commit: Some(1), open: Some(2), clean: false });
+    let got = run_c(
+        &dir,
+        Step { create: false, commit: Some(1), open: Some(2), clean: false },
+    );
     check(&ctx, "C", &got, &models_after(&[0]), true);
     // We recover, commit 3, crash with 4 open.
-    let s = Step { create: false, commit: Some(3), open: Some(4), clean: false };
+    let s =
+        Step { create: false, commit: Some(3), open: Some(4), clean: false };
     let got = rt.block_on(r_step(&dir, imp, s, &ctx));
     check(&ctx, "we", &got, &models_after(&[0, 1]), false);
     // C recovers, commits 5, shuts down.
-    let got = run_c(&dir, Step { create: false, commit: Some(5), open: None, clean: true });
+    let got = run_c(
+        &dir,
+        Step { create: false, commit: Some(5), open: None, clean: true },
+    );
     check(&ctx, "C", &got, &models_after(&[0, 1, 3]), true);
     // We open, commit 6, shut down.
     let s = Step { create: false, commit: Some(6), open: None, clean: true };
     let got = rt.block_on(r_step(&dir, imp, s, &ctx));
     check(&ctx, "we", &got, &models_after(&[0, 1, 3, 5]), false);
-    let got = run_c(&dir, Step { create: false, commit: None, open: None, clean: true });
+    let got = run_c(
+        &dir,
+        Step { create: false, commit: None, open: None, clean: true },
+    );
     check(&ctx, "C", &got, &models_after(&[0, 1, 3, 5, 6]), true);
     println!(
         "{ctx}: {} rows per table after 5 rounds, through a crash of each engine",
@@ -718,18 +774,25 @@ fn ours_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
     // We create, commit rounds 0 and 1, crash with 2 open.
     let s = Step { create: true, commit: Some(0), open: None, clean: true };
     rt.block_on(r_step(&dir, imp, s, &ctx));
-    let s = Step { create: false, commit: Some(1), open: Some(2), clean: false };
+    let s =
+        Step { create: false, commit: Some(1), open: Some(2), clean: false };
     let got = rt.block_on(r_step(&dir, imp, s, &ctx));
     check(&ctx, "we", &got, &models_after(&[0]), false);
     // C recovers, commits 3, crashes with 4 open.
-    let got = run_c(&dir, Step { create: false, commit: Some(3), open: Some(4), clean: false });
+    let got = run_c(
+        &dir,
+        Step { create: false, commit: Some(3), open: Some(4), clean: false },
+    );
     check(&ctx, "C", &got, &models_after(&[0, 1]), true);
     // We recover, commit 5, shut down.
     let s = Step { create: false, commit: Some(5), open: None, clean: true };
     let got = rt.block_on(r_step(&dir, imp, s, &ctx));
     check(&ctx, "we", &got, &models_after(&[0, 1, 3]), false);
     // C opens, commits 6, shuts down; we check.
-    let got = run_c(&dir, Step { create: false, commit: Some(6), open: None, clean: true });
+    let got = run_c(
+        &dir,
+        Step { create: false, commit: Some(6), open: None, clean: true },
+    );
     check(&ctx, "C", &got, &models_after(&[0, 1, 3, 5]), true);
     let s = Step { create: false, commit: None, open: None, clean: true };
     let got = rt.block_on(r_step(&dir, imp, s, &ctx));
