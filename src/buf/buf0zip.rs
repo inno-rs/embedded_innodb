@@ -126,16 +126,12 @@ pub fn buf_page_is_corrupted_zip(image: &[u8], use_checksums: bool) -> bool {
     stored != BUF_NO_CHECKSUM_MAGIC && stored != page_zip_calc_checksum(image)
 }
 
-/// Decompress a compressed index page into `frame`.
-///
-/// The codec lands in phase A (`page_zip_decompress` in
-/// `src/page/page0zip.rs`); until then a compressed index page cannot be
-/// read and this reports "cannot decompress" (false), which the read paths
+/// Decompress a compressed index page into `frame`
+/// ([`page_zip_decompress`](crate::page::page0zip::page_zip_decompress)).
+/// A page that does not decompress reports false, which the read paths
 /// treat as a corrupt page.
 fn decompress_index(zip: &mut PageZipDes, frame: &mut [u8]) -> bool {
-    // codec lands in phase A
-    let _ = (zip, frame);
-    false
+    crate::page::page0zip::page_zip_decompress(zip, frame)
 }
 
 /// `buf_zip_decompress`: fill the uncompressed frame of a page of a

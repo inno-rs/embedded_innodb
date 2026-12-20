@@ -1284,7 +1284,7 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
 - **Read** (`buf_zip_read_complete`): `zip_size` bytes at `page_no * zip_size` go into the image.
   With checksums on, the image is corrupt if its stored checksum is neither
   `BUF_NO_CHECKSUM_MAGIC` nor `page_zip_calc_checksum` (no LSN check, `buf_page_is_corrupted`).
-  An `INDEX` page is then decompressed into the frame (`page_zip_decompress`, phase A); the other
+  An `INDEX` page is then decompressed into the frame (`page_zip_decompress`, `src/page/page0zip*.rs`); the other
   page types are copied to the frame (`buf_zip_decompress`), whose rest is zeroed.
 - **Create**: the image is zeroed, as is the frame.
 - **Flush** (`buf_flush_init_for_writing`, zip branch): the staging copy is the frame's first
@@ -1302,7 +1302,7 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
   back to the free list at once. `BufPoolStats::zip_chunks` counts the chunks in use, and
   `pages_free + pages_data + zip_chunks` is at most the pool size. The allocator does accounting
   only: the image bytes live in the `PageZipDes` heap buffer, because `PageZipDes::data` is a
-  `Box<[u8]>` owned by the codec (phase A). The memory charged against the pool is right; the
+  `Box<[u8]>` owned by the codec (`src/page/page0zip.rs`). The memory charged against the pool is right; the
   bytes are not inside the frame arena.
 - **Mtr**: `Mtr::zip(slot)`, `MtrPage::zip()`, `split_zip()`, `logged_zip()` and `redo_zip()`
   give phase C the image beside the frame. The redo self-check replays

@@ -7,3 +7,8 @@ mod page0redo_tests;
 pub mod page0types;
 mod page0types_tests;
 pub mod page0zip;
+mod page0zip_compress;
+mod page0zip_decompress;
+mod page0zip_tests;
+mod page0zip_write;
+mod page0zip_zlib;
