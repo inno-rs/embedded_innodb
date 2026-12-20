@@ -30,6 +30,25 @@ pub fn table_name_check(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `ib_normalize_table_name`: the last two components of a path-like
+/// name, joined with `/` (`"x/test/t1"` and `"test\\t1"` are
+/// `"test/t1"`). A name without a separator after its first byte is
+/// returned unchanged. 1.0.6 normalizes the names given to
+/// `ib_cursor_open_table`, `ib_index_get_id`, `ib_index_schema_create`,
+/// `ib_table_schema_visit`, `ib_table_drop` and `ib_table_rename`, but
+/// not those of `ib_table_create`, `ib_table_get_id` or
+/// `ib_table_truncate`. (On Windows 1.0.6 also lowercases the result.)
+pub fn normalize_table_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let b = name.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    // The separator before the table name, ignoring the first byte.
+    let Some(p) = (1..b.len()).rev().find(|&i| sep(b[i])) else {
+        return name.into();
+    };
+    let db_start = (0..p).rev().find(|&i| sep(b[i])).map_or(0, |i| i + 1);
+    format!("{}/{}", &name[db_start..p], &name[p + 1..]).into()
+}
+
 /// The page size of a table of `format` as `ib_table_schema_check`
 /// normalizes it: 0 unless compressed; for `IB_TBL_COMPRESSED` 0 means 8
 /// (KiB) and only 1, 2, 4, 8 and 16 are valid (`DB_UNSUPPORTED`).

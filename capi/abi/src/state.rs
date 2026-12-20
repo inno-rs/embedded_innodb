@@ -15,7 +15,7 @@ use innodb::api::{Config, DbErr, Engine, Error, Result};
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
-use crate::types::{ib_err_t, ib_msg_log_t, ib_msg_stream_t};
+use crate::types::{ib_bool_t, ib_err_t, ib_msg_log_t, ib_msg_stream_t};
 
 /// Mutable global state. Locked only briefly: never across `block_on` or
 /// a callback into C.
@@ -30,6 +30,21 @@ pub(crate) struct Global {
     /// C strings handed out by `ib_cfg_get` for text variables, by
     /// variable name. An entry is replaced only when the value changes.
     pub(crate) text: Vec<(&'static str, CString)>,
+    /// `ib_bool_t` values other than 0 and 1 given to `ib_cfg_set`, by
+    /// variable name: 1.0.6 stores the value as given and reads it back.
+    pub(crate) raw_bool: Vec<(&'static str, ib_bool_t)>,
+    /// Text variables that read back as NULL: `flush_method` after an
+    /// invalid value (1.0.6 clears it, the method in effect stays).
+    pub(crate) null_text: Vec<&'static str>,
+}
+
+impl Global {
+    /// Forgets the C-side copies of configuration values.
+    pub(crate) fn clear_cfg_cache(&mut self) {
+        self.text.clear();
+        self.raw_bool.clear();
+        self.null_text.clear();
+    }
 }
 
 pub(crate) static GLOBAL: Mutex<Global> = Mutex::new(Global {
@@ -37,6 +52,8 @@ pub(crate) static GLOBAL: Mutex<Global> = Mutex::new(Global {
     engine: None,
     runtime: None,
     text: Vec::new(),
+    raw_bool: Vec::new(),
+    null_text: Vec::new(),
 });
 
 /// Where log messages go (`ib_logger_set`).

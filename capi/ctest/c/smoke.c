@@ -324,7 +324,7 @@ capi_c_smoke(const char* dir)
 	/* Validation before storage is real. */
 	CHECK(ib_database_create("a/b") == IB_FALSE);
 	CHECK_ERR(ib_status_get_i64("no_such_status", &val), DB_NOT_FOUND);
-	CHECK_ERR(ib_table_truncate("bad", (ib_id_t*) &val), DB_DATA_MISMATCH);
+	CHECK_ERR(ib_table_truncate("bad", (ib_id_t*) &val), DB_TABLE_NOT_FOUND);
 	CHECK_ERR(ib_status_get_i64("page_size", &val), DB_SUCCESS);
 	CHECK(val == 16384);
 	CHECK_ERR(ib_status_get_i64("read_req_pending", &val), DB_SUCCESS);

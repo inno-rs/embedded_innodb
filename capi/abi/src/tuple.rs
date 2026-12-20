@@ -141,8 +141,9 @@ pub unsafe extern "C" fn ib_col_get_meta(
     tuple_value("ib_col_get_meta", ib_tpl, IB_SQL_NULL, |t| {
         // SAFETY: out-pointer argument.
         let m = unsafe { out(ib_col_meta, "ib_col_meta") }?;
-        *m = col_meta_c(&t.col_get_meta(col(i))?);
-        Ok(t.col_get_len(col(i))?.map_or(IB_SQL_NULL, |n| n as ib_ulint_t))
+        let (meta, len) = t.col_get_meta_len(col(i))?;
+        *m = col_meta_c(&meta);
+        Ok(len.map_or(IB_SQL_NULL, |n| n as ib_ulint_t))
     })
 }
 

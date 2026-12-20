@@ -512,7 +512,7 @@ fn r_fill(t: &mut innodb::api::Tuple, id: u32, r: &Row) -> Result<(), Error> {
 async fn r_seek(c: &mut RCursor<'_>, id: u32) -> Result<(), Error> {
     let mut k = c.clust_search_tuple_create();
     k.write_u32(0, id)?;
-    let r = c.moveto(&k, SrchMode::Ge).await?;
+    let r = c.moveto(&k, SrchMode::Ge).await.into_result()?;
     assert_eq!(r, 0, "row {id}");
     Ok(())
 }

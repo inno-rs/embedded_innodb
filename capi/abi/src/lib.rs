@@ -66,13 +66,19 @@
 //!
 //! # Before `ib_startup` succeeds
 //!
-//! `ib_startup` currently returns `DB_UNSUPPORTED` (the storage layers are
-//! not ported yet). Until an engine has started, calls that need one are
-//! delegated to [`innodb::api::Engine::detached`], an engine with no
-//! storage: they validate their arguments exactly as the Rust API does and
-//! then return `DB_UNSUPPORTED`. When startup is implemented, calls made
-//! before it should return a "not started" error instead (1.0.6 leaves
-//! them undefined).
+//! `ib_startup` starts the engine. Before it has succeeded (or after
+//! `ib_shutdown`), calls that need an engine are delegated to
+//! [`innodb::api::Engine::detached`], an engine with no storage: they
+//! validate their arguments exactly as the Rust API does and then return
+//! `DB_UNSUPPORTED`. (1.0.6 leaves such calls undefined.)
+//!
+//! # Differences from 1.0.6
+//!
+//! `capi/ctest/tests/api_diff.rs` runs one C program of API scenarios
+//! against the original 1.0.6 library and against this one and requires
+//! identical output. Where 1.0.6 crashes, hangs or has undefined
+//! behaviour, this library returns an error code or does the evident
+//! thing instead; those cases are listed (`EXCLUDED`) in that file.
 //!
 //! # Safety
 //!
