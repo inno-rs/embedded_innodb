@@ -1044,3 +1044,149 @@ async fn pre_rollback_hook_runs_at_startup() {
     assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// `lock_remove_all_on_table`: DROP TABLE removes the table and record
+/// locks every transaction holds on the table. A transaction that read
+/// the rows with X locks and is still active keeps no lock on the dropped
+/// table, and a new table whose tree reuses the freed pages of the system
+/// tablespace is not blocked by stale record locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_removes_locks_on_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config_in(dir.path());
+    cfg.set_int("lock_wait_timeout", 1).unwrap();
+    let e = Engine::startup(cfg, Some("Barracuda")).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    e.database_create("db").await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let schema = |name: &str| {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+        s
+    };
+    let insert = |name: &'static str, e: Engine| async move {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in [1u32, 2, 3] {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            c.insert_row(&row).await?;
+        }
+        drop(c);
+        trx.commit().await
+    };
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let t1 = trx.table_create(&schema("db/t1")).await.unwrap();
+    trx.commit().await.unwrap();
+    insert("db/t1", e.clone()).await.unwrap();
+
+    // Trx A locks every row of t1 (and the supremum) and stays active.
+    let a = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t1", Some(&a)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut n = 0;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        n += 1;
+        r = c.next().await;
+    }
+    assert_eq!(n, 3);
+    drop(c);
+    assert!(!srv.lock_sys.table_locks(t1.0).is_empty());
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/t1").await.unwrap();
+    trx.commit().await.unwrap();
+    assert!(srv.lock_sys.table_locks(t1.0).is_empty());
+    assert_eq!(srv.lock_sys.n_locks(), 0, "trx A keeps no lock");
+
+    // A new table in the freed pages takes rows at the same places.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t2")).await.unwrap();
+    trx.commit().await.unwrap();
+    insert("db/t2", e.clone()).await.unwrap();
+    a.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `file_format` holds `srv_file_format`: a name (any case) or an id is
+/// accepted and read back as the name (`ib_cfg_var_get_file_format`);
+/// `ib_startup` with a format sets it, without one keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_format_setting_is_srv_file_format() {
+    let text = |c: &Config| match c.get("file_format").unwrap() {
+        CfgValue::Text(t) => t,
+        v => panic!("{v:?}"),
+    };
+    let mut c = Config::new();
+    assert_eq!(text(&c), "Antelope");
+    c.set_text("file_format", "barracuda").unwrap();
+    assert_eq!(text(&c), "Barracuda");
+    c.set_text("file_format", "0").unwrap();
+    assert_eq!(text(&c), "Antelope");
+    c.set_text("file_format", "1").unwrap();
+    assert_eq!(text(&c), "Barracuda");
+    for bad in ["2", "", "Cheetah", "-1"] {
+        assert_eq!(
+            c.set_text("file_format", bad).unwrap_err().code(),
+            DbErr::InvalidInput,
+            "{bad}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_text("file_format", "1").unwrap();
+    let e = Engine::startup(c.clone(), None).await.unwrap();
+    assert_eq!(
+        e.cfg_get("file_format").unwrap(),
+        CfgValue::Text("Barracuda".into())
+    );
+    let srv = e.srv().unwrap().clone();
+    assert_eq!(
+        srv.vars.file_format.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    e.cfg_set("file_format", CfgValue::Text("antelope".into())).unwrap();
+    assert_eq!(
+        srv.vars.file_format.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = Engine::startup(c, Some("0")).await.unwrap();
+    assert_eq!(
+        e.cfg_get("file_format").unwrap(),
+        CfgValue::Text("Antelope".into())
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `trx_sys_file_format_max_check`: a system tablespace stamped with a
+/// format newer than Barracuda is refused (`DB_ERROR`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_file_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
+        .await
+        .unwrap();
+    {
+        let srv = e.srv().unwrap().clone();
+        let mut m = srv.io.mtr().await.unwrap();
+        crate::trx::trx0sys::trx_sys_file_format_max_write(&mut m, 2)
+            .await
+            .unwrap();
+        m.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let r = Engine::startup(config_in(dir.path()), Some("Barracuda")).await;
+    assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+}
