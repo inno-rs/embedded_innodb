@@ -183,6 +183,43 @@ struct Tasks {
     purge: Option<PurgeTask>,
     rollback: Option<tokio::task::JoinHandle<Result<(), DbErr>>>,
     ibuf: Option<IbufBackground>,
+    drop: Option<DropTask>,
+}
+
+/// The part of `srv_master_thread` that drops the tables of the
+/// background drop list (`ddl_drop_tables_in_background`), once a second.
+struct DropTask {
+    stop: Arc<tokio::sync::Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl DropTask {
+    fn spawn(srv: &Arc<Srv>) -> DropTask {
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let weak = Arc::downgrade(srv);
+        let s = stop.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = s.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let Some(srv) = weak.upgrade() else { return };
+                if !srv.dict.background_drop_list().is_empty()
+                    && let Err(e) = srv.drop_tables_in_background().await
+                {
+                    warn!("background drop: {e:?}");
+                }
+            }
+        });
+        DropTask { stop, handle }
+    }
+
+    /// Stops the task between two rounds.
+    async fn stop(self) {
+        self.stop.notify_one();
+        let _ = self.handle.await;
+    }
 }
 
 /// The [`Preflush`] of the engine's buffer pool, owned through the stack.
@@ -673,6 +710,7 @@ impl Srv {
             purge: Some(purge_task),
             rollback,
             ibuf: Some(ibuf_task),
+            drop: Some(DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
         srv.create_foreign_tables().await?;
@@ -809,6 +847,14 @@ impl Srv {
             }
         };
         if let Some(mut t) = tasks {
+            if let Some(d) = t.drop.take() {
+                d.stop().await;
+            }
+            // The tables whose handles are closed by now
+            // (`srv_master_thread` drops them before it stops).
+            if !self.dict.background_drop_list().is_empty() {
+                note(self.drop_tables_in_background().await.map(|_| ()));
+            }
             if let Some(h) = t.rollback.take() {
                 note(h.await.unwrap_or(Err(DbErr::Error)));
             }
