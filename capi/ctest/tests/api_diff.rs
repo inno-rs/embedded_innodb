@@ -36,11 +36,6 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
         "compressed tables (page_size 1..16 KB) are not supported yet: \
          DB_UNSUPPORTED (engine work in progress)",
     ),
-    (
-        "drop_open",
-        "dropping a table with open handles is not deferred yet: \
-         DB_TABLE_NOT_FOUND on the later drop (engine work in progress)",
-    ),
 ];
 
 /// Behaviours of the C library that the suite does not exercise because
