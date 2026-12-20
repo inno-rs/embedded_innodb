@@ -497,7 +497,7 @@ async fn cursor_tuple_constructors() {
     assert_eq!(cur.attach_trx(&trx).unwrap_err(), DbErr::Error);
     assert_eq!(cur.insert_row(&row).await.unwrap_err(), DbErr::Unsupported);
     assert_eq!(
-        cur.moveto(&row, SrchMode::Ge).await.unwrap_err(),
+        cur.moveto(&row, SrchMode::Ge).await.status.unwrap_err(),
         DbErr::DataMismatch
     );
     let mut sec = sec;
@@ -796,7 +796,9 @@ async fn ibuf_survives_restart(pool: crate::buf::pool::api::PoolImpl) {
         let mut r = sec.first().await;
         while r.is_ok() {
             sec.read_row(&mut t).await.unwrap();
-            let v = t.col_get_value(0).unwrap().unwrap();
+            // A secondary read tuple is filled by column number, as in
+            // 1.0.6: `v` is column 1.
+            let v = t.col_get_value(1).unwrap().unwrap();
             assert_eq!(&v[..8], format!("{n:08}").as_bytes(), "{pool:?}");
             n += 1;
             t.clear();
@@ -914,6 +916,38 @@ async fn purge_after_truncate() {
     trx.commit().await.unwrap();
     e.table_truncate("db/t").await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[test]
+fn table_names_normalize_to_last_two_components() {
+    assert_eq!(normalize_table_name("test/t1"), "test/t1");
+    assert_eq!(normalize_table_name("x/test/t1"), "test/t1");
+    assert_eq!(normalize_table_name("test\\t1"), "test/t1");
+    assert_eq!(normalize_table_name("a\\b/c"), "b/c");
+    assert_eq!(normalize_table_name("noslash"), "noslash");
+    assert_eq!(normalize_table_name("/t1"), "/t1");
+}
+
+#[test]
+fn file_format_by_name_or_id() {
+    assert_eq!(file_format_id("antelope"), Some(0));
+    assert_eq!(file_format_id("BARRACUDA"), Some(1));
+    assert_eq!(file_format_id("1"), Some(1));
+    assert_eq!(file_format_id("0"), Some(0));
+    assert_eq!(file_format_id("2"), None);
+    assert_eq!(file_format_id("1x"), None);
+    assert_eq!(file_format_id(""), None);
+    let mut c = Config::new();
+    c.set("file_format", CfgValue::Text("barracuda".into())).unwrap();
+    assert_eq!(
+        c.get("file_format").unwrap(),
+        CfgValue::Text("Barracuda".into())
+    );
+    c.set("file_format", CfgValue::Text("0".into())).unwrap();
+    assert_eq!(
+        c.get("file_format").unwrap(),
+        CfgValue::Text("Antelope".into())
+    );
 }
 
 /// Purge holds the dictionary latch in S mode while it purges a record
@@ -1200,7 +1234,8 @@ async fn drop_removes_locks_on_table() {
 
 /// `file_format` holds `srv_file_format`: a name (any case) or an id is
 /// accepted and read back as the name (`ib_cfg_var_get_file_format`);
-/// `ib_startup` with a format sets it, without one keeps it.
+/// `ib_startup` with a format sets it, without one resets it to
+/// Antelope (1.0.6 sets `srv_file_format` to 0 for a NULL format).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_format_setting_is_srv_file_format() {
     let text = |c: &Config| match c.get("file_format").unwrap() {
@@ -1227,6 +1262,12 @@ async fn file_format_setting_is_srv_file_format() {
     let mut c = config_in(dir.path());
     c.set_text("file_format", "1").unwrap();
     let e = Engine::startup(c.clone(), None).await.unwrap();
+    assert_eq!(
+        e.cfg_get("file_format").unwrap(),
+        CfgValue::Text("Antelope".into())
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = Engine::startup(c.clone(), Some("1")).await.unwrap();
     assert_eq!(
         e.cfg_get("file_format").unwrap(),
         CfgValue::Text("Barracuda".into())
@@ -1337,15 +1378,16 @@ async fn client_compare_orders_indexes() {
     // A search lands where the comparison says.
     let mut key = c.clust_search_tuple_create();
     key.col_set_value(0, Some(b"b")).unwrap();
-    assert_eq!(c.moveto(&key, SrchMode::Ge).await.unwrap(), 0);
+    assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result().unwrap(), 0);
     key.clear();
     key.col_set_value(0, Some(b"bb")).unwrap();
     // "bb" sorts before "b" in reverse: the first row >= "bb" is "b".
-    assert_eq!(c.moveto(&key, SrchMode::Ge).await.unwrap(), -1);
+    assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result().unwrap(), -1);
     row.clear();
     c.read_row(&mut row).await.unwrap();
     assert_eq!(row.col_get_value(0).unwrap().unwrap(), b"b");
-    // The secondary index (CHAR, padded) is in reverse order too.
+    // The secondary index is in reverse order too. Its read tuple is
+    // filled by column number, as 1.0.6: `v` is column 1.
     let mut ic = c.open_index_using_name("by_v").await.unwrap();
     let mut sec = ic.sec_read_tuple_create();
     let mut vals = Vec::new();
@@ -1353,7 +1395,7 @@ async fn client_compare_orders_indexes() {
     while r.is_ok() {
         sec.clear();
         ic.read_row(&mut sec).await.unwrap();
-        vals.push(sec.col_get_value(0).unwrap().unwrap()[0]);
+        vals.push(sec.col_get_value(1).unwrap().unwrap()[0]);
         r = ic.next().await;
     }
     assert_eq!(vals, b"zyx");

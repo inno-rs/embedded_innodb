@@ -266,22 +266,10 @@ pub unsafe extern "C" fn ib_table_create(
         let sch = unsafe { handle(ib_tbl_sch, "ib_tbl_sch") }?;
         // SAFETY: out-pointer argument.
         let id = unsafe { out(id, "id") }?;
-        match block_on(trx.trx.table_create(&sch.schema))? {
-            Ok(TableId(t)) => {
-                *id = t;
-                Ok(())
-            }
-            Err(e) if e.code() == DbErr::TableIsBeingUsed => {
-                let name = sch.schema.name();
-                if let Ok(Ok(TableId(t))) =
-                    block_on(engine().table_get_id(name))
-                {
-                    *id = t;
-                }
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
+        let (TableId(t), created) =
+            block_on(trx.trx.table_create_or_get(&sch.schema))??;
+        *id = t;
+        if created { Ok(()) } else { Err(Error::new(DbErr::TableIsBeingUsed)) }
     })
 }
 

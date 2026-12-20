@@ -23,6 +23,11 @@
 //!    upstream's Makefile builds them. `tests/original_programs.rs` runs
 //!    both builds and compares them.
 //!
+//! 4. `c/api_diff.c`, the ib_* API differential test program, against
+//!    our header (`main` renamed to `api_diff_main`, run by the `apidiff`
+//!    executable) and, with `c-oracle`, against the original header and
+//!    library. `tests/api_diff.rs` runs both and compares.
+//!
 //! The reference programs are GPLv2 code compiled from the submodule into
 //! test binaries only, never into a published artifact. Without the
 //! submodule they are skipped (cfg `refprogs_missing`).
@@ -119,6 +124,18 @@ fn main() {
         .extra_warnings(true)
         .warnings_into_errors(true)
         .compile("capi_smoke");
+
+    // 4. The API differential test program (`c/api_diff.c`), against our
+    // header, with `main` renamed; the `apidiff` executable runs it.
+    println!("cargo:rerun-if-changed=c/api_diff.c");
+    base(&include)
+        .file(manifest.join("c/api_diff.c"))
+        .cargo_warnings(false)
+        .flag("-std=gnu99")
+        .flag("-w")
+        .flag("-Werror=implicit-function-declaration")
+        .define("main", Some("api_diff_main"))
+        .compile("capi_api_diff");
 
     let tests = manifest.join("../../oracle/innodb-c/embedded_innodb/tests");
     println!("cargo:rerun-if-changed={}", tests.display());
@@ -260,6 +277,21 @@ fn main() {
         writeln!(code, "    ({n:?}, {e:?}),").unwrap();
     }
     writeln!(code, "];").unwrap();
+    let api_diff = if env::var_os("CARGO_FEATURE_C_ORACLE").is_some()
+        && tests.join("test0aux.c").exists()
+    {
+        Some(oracle_api_diff(&tests, &out, &manifest.join("c/api_diff.c")))
+    } else {
+        None
+    };
+    writeln!(
+        code,
+        "/// With feature `c-oracle`: the `c/api_diff.c` executable built \
+         against the original C library.\n\
+         pub const ORACLE_API_DIFF: Option<&str> = {:?};",
+        api_diff.map(|p| p.display().to_string())
+    )
+    .unwrap();
     fs::write(out.join("refprogs.rs"), code).unwrap();
 }
 
@@ -338,4 +370,42 @@ fn oracle_programs(
         }
     }
     (ok, failed)
+}
+
+/// Builds `c/api_diff.c` as an executable linked with the original C
+/// library and its own header.
+fn oracle_api_diff(tests: &Path, out: &Path, src: &Path) -> PathBuf {
+    let lib_dir = PathBuf::from(
+        env::var("DEP_INNODB_C106_LIB_DIR")
+            .expect("innodb-oracle-sys exports lib_dir"),
+    );
+    let header_dir = tests.parent().unwrap();
+    let exe = out.join("oracle-progs").join("api_diff");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    let mut cmd = cc::Build::new()
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .get_compiler()
+        .to_command();
+    cmd.args(["-std=gnu99", "-w", "-g", "-O1"])
+        .arg("-I")
+        .arg(header_dir)
+        .arg("-o")
+        .arg(&exe)
+        .arg(src)
+        .arg(lib_dir.join("libinnodb_c106.a"));
+    if let Some(root) = env::var_os("DEP_Z_ROOT") {
+        cmd.arg(format!("-L{}/lib", Path::new(&root).display()));
+    }
+    cmd.arg("-lz").arg("-lpthread").arg("-lm");
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        cmd.arg("-ldl");
+    }
+    let o = cmd.output().expect("running the C compiler");
+    assert!(
+        o.status.success(),
+        "api_diff.c did not build against the C library:\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    exe
 }

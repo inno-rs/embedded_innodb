@@ -267,6 +267,17 @@ impl MemSpaces {
         self.spaces.insert(space, s);
     }
 
+    /// The frame of a page and, in a compressed space, its compressed
+    /// image.
+    pub fn page_and_zip(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
+        let (f, z) = mem_page(&mut self.spaces, space, page_no)?;
+        Ok((&*f, z.map(|z| &*z)))
+    }
+
     /// The compressed image of a page of a compressed space (tests).
     pub fn zip(
         &mut self,
