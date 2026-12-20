@@ -1427,7 +1427,21 @@ impl LockState {
         entry.notify.notify_one();
     }
 
-    /// `lock_remove_all_on_table_for_trx`.
+    /// `lock_remove_all_on_table_for_trx`. For a dropped table
+    /// (`remove_also_table_sx_locks`) every lock goes, as in 1.0.6, and
+    /// none may be waiting.
+    ///
+    /// For a truncated table only the record locks go: they name pages
+    /// of the old trees, which are freed. Unlike 1.0.6:
+    /// - a waiting record lock is left to its blocker (1.0.6 asserts;
+    ///   the transactions using the table run concurrently with the
+    ///   truncate here, so one can be waiting);
+    /// - granted ones are dequeued, so their waiters are granted rather
+    ///   than left to time out;
+    /// - the table-level intention locks stay. 1.0.6 removes them too,
+    ///   but a transaction that keeps using the table relies on its
+    ///   `IX`/`IS` lock (the insert check asserts it), and no truncate
+    ///   waits on them.
     fn remove_all_on_table_for_trx(
         &mut self,
         table_id: u64,
@@ -1435,17 +1449,21 @@ impl LockState {
         remove_also_table_sx_locks: bool,
     ) {
         for id in self.trx(trx_id).locks.clone().into_iter().rev() {
-            let lock = self.lock(id);
-            if lock.is_rec() && lock.table_id() == table_id {
+            let Some(lock) = self.locks.get(&id) else {
+                continue;
+            };
+            if lock.table_id() != table_id {
+                continue;
+            }
+            if remove_also_table_sx_locks {
                 assert!(!lock.is_wait());
-                self.rec_discard(id);
-            } else if !lock.is_rec()
-                && lock.table_id() == table_id
-                && (remove_also_table_sx_locks
-                    || !matches!(lock.mode(), LockMode::S | LockMode::X))
-            {
-                assert!(!lock.is_wait());
-                self.table_remove_low(id);
+                if lock.is_rec() {
+                    self.rec_discard(id);
+                } else {
+                    self.table_remove_low(id);
+                }
+            } else if lock.is_rec() && !lock.is_wait() {
+                self.rec_dequeue_from_page(id);
             }
         }
     }
@@ -1954,24 +1972,23 @@ impl LockSys {
         remove_also_table_sx_locks: bool,
     ) {
         let mut st = self.shared.state.lock();
+        let mut done = std::collections::HashSet::new();
         for id in st.table_locks(table_id).to_vec() {
             let Some(lock) = st.locks.get(&id) else {
                 continue;
             };
-            let is_sx = matches!(lock.mode(), LockMode::S | LockMode::X);
-            if (remove_also_table_sx_locks || !is_sx) && lock.is_wait() {
-                assert!(
-                    !remove_also_table_sx_locks,
-                    "removing a waiting lock of a dropped table"
-                );
-                continue;
-            }
-            let trx_id = lock.trx_id;
-            st.remove_all_on_table_for_trx(
-                table_id,
-                trx_id,
-                remove_also_table_sx_locks,
+            assert!(
+                !(remove_also_table_sx_locks && lock.is_wait()),
+                "removing a waiting lock of a dropped table"
             );
+            let trx_id = lock.trx_id;
+            if done.insert(trx_id) {
+                st.remove_all_on_table_for_trx(
+                    table_id,
+                    trx_id,
+                    remove_also_table_sx_locks,
+                );
+            }
         }
     }
 

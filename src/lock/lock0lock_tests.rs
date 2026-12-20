@@ -688,13 +688,32 @@ fn remove_all_on_table_keeps_sx_unless_asked() {
     granted(rec(&sys, &b, S, 4));
     granted(sys.lock_table(0, &b, 2, LockMode::IX));
     sys.remove_all_on_table(TABLE, false);
+    // Truncate: the record locks go; the table locks stay.
     let left: Vec<_> = sys.table_locks(TABLE);
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].trx_id, a.id());
+    assert_eq!(left.len(), 2);
     assert!(sys.rec_locks(p().page_id).is_empty());
     assert_eq!(sys.table_locks(2).len(), 1);
     sys.remove_all_on_table(TABLE, true);
     assert!(sys.table_locks(TABLE).is_empty());
+    valid(&sys);
+}
+
+/// A truncate while another transaction waits for a record lock of the
+/// table (ib_mt_drv): the waiting lock is left alone, the blocker's lock
+/// goes and the waiter is granted, and both keep their IX table locks.
+#[test]
+fn remove_all_on_table_for_truncate_with_a_waiter() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IX));
+    granted(sys.lock_table(0, &b, TABLE, LockMode::IX));
+    granted(rec(&sys, &a, X, 4));
+    let w = waiting(rec(&sys, &b, X, 4));
+    sys.remove_all_on_table(TABLE, false);
+    assert!(!sys.is_waiting(b.id()));
+    drop(w);
+    assert!(sys.table_has(a.id(), TABLE, LockMode::IX));
+    assert!(sys.table_has(b.id(), TABLE, LockMode::IX));
     valid(&sys);
 }
 
