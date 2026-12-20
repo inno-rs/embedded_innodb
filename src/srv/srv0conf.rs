@@ -229,13 +229,13 @@ pub struct SrvConfig {
     /// engine has no spinning mutexes or rw-locks (its latches are
     /// parking-lot and Tokio primitives).
     pub sync_spin_loops: u64,
-    /// `buf_LRU_old_ratio_update` (`lru_old_blocks_pct`, 5..=95). The
-    /// buffer pool's LRU keeps a fixed 3/8 old sublist
-    /// ([`OLD_RATIO`](crate::buf::pool::lru::OLD_RATIO)); this value is
-    /// not applied to it yet.
+    /// `buf_LRU_old_ratio_update` (`lru_old_blocks_pct`, 5..=95): the
+    /// share of the buffer pool's LRU list kept for pages read from disk
+    /// and not made young since (the old sublist).
     pub lru_old_blocks_pct: u64,
-    /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`): not
-    /// applied, the LRU keeps no first-access times.
+    /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`): an old
+    /// page is made young only when accessed this many ms after its first
+    /// access.
     pub lru_block_access_recency: u64,
     /// `srv_adaptive_flushing`: no effect, the buffer pool's background
     /// flusher has no redo-rate based flushing

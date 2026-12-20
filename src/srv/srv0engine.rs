@@ -159,10 +159,9 @@ pub struct SrvVars {
     /// `srv_n_spin_wait_rounds`; no effect (see
     /// [`SrvConfig::sync_spin_loops`]).
     pub sync_spin_loops: AtomicU64,
-    /// `lru_old_blocks_pct`; not applied (see
-    /// [`SrvConfig::lru_old_blocks_pct`]).
+    /// `lru_old_blocks_pct` (see [`SrvConfig::lru_old_blocks_pct`]).
     pub lru_old_blocks_pct: AtomicU64,
-    /// `lru_block_access_recency` in ms; not applied (see
+    /// `lru_block_access_recency` in ms (see
     /// [`SrvConfig::lru_block_access_recency`]).
     pub lru_block_access_recency: AtomicU64,
     /// `srv_file_format`: the format given to `ib_startup`, or the
@@ -638,6 +637,9 @@ impl Srv {
         );
         pcfg.use_checksums = cfg.checksums;
         pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);
+        pcfg.lru_old_blocks_pct = cfg.lru_old_blocks_pct as usize;
+        pcfg.lru_old_threshold_ms =
+            cfg.lru_block_access_recency.min(u64::from(u32::MAX)) as u32;
         pcfg.pool_impl = cfg.pool_impl;
         let deps = PoolDeps {
             fil: fil.clone(),

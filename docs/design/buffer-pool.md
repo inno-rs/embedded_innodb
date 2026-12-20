@@ -607,13 +607,40 @@ Chosen per implementation (D10):
 
 | | `HashPool` | `VmPool` |
 |---|---|---|
-| Policy | InnoDB midpoint LRU: young/old sublists, `old_ratio` 3/8, "too old" make-young check | Clock with marking, all in the state word ([VMC] section 3.4) |
-| Hit cost | none unless "too old" → LRU mutex | a `MARKED` page is cleared by its next access CAS |
-| Scan resistance | insert at midpoint | insert `MARKED` for read-ahead and scans; a first access unmarks |
+| Policy | 1.0.6 midpoint LRU (`buf0lru.c`): young/old sublists from 512 blocks on, `lru_old_blocks_pct` (default 37), `lru_block_access_recency`, "too old" make-young check | Clock with marking, all in the state word ([VMC] section 3.4), plus an "old" flag per resident page |
+| Hit cost | none unless "too old" → LRU mutex | a `MARKED` page is cleared by its next access CAS; an old page's flag is checked |
+| Scan resistance | reads insert at the midpoint | reads enter "old"; an old page gets no second chance from the clock until made young |
 | Iteration | LRU list from tail | descriptor table (dense) |
 
 Midpoint LRU needs list links per frame, which fit `HashPool`. In `VmPool` they would add a list
 mutex to every "too old" hit, which is the cost vmcache avoids.
+
+**`HashPool` (exact port).** `Lru` keeps 1.0.6's single list with the `LRU_old` pointer and the
+per-block `old` flag. Below `BUF_LRU_OLD_MIN_LEN` (512) blocks there is no old sublist and every
+block enters at the head; at 512 `buf_LRU_old_init` makes the tail `old_ratio/1024` of the list
+old, and `buf_LRU_old_adjust_len` keeps it within `BUF_LRU_OLD_TOLERANCE` (20) of that length,
+leaving at least `BUF_LRU_NON_OLD_MIN_LEN` (5) young blocks. Pages read from disk (misses and
+read-ahead) are added after `LRU_old`; created pages and pages made young are added at the head
+and record the pool's freed-page clock. A hit runs `buf_page_set_accessed_make_young`: if no
+page has been evicted yet nothing moves; with `lru_block_access_recency = t > 0` an old page is
+made young only when accessed `t` ms or more after its first access (otherwise
+`pages_not_made_young` counts it); with `t = 0` (and for young pages) a page moves to the head
+when more than `n * (1024 - old_ratio) / 4096` evictions happened since it was last put there
+(a page read at the midpoint has clock 0, so with `t = 0` a first access after warm-up makes it
+young, as in 1.0.6). Otherwise the first access records `access_time`. `lru_old_blocks_pct`
+maps to the ratio with `buf_LRU_old_ratio_update` (clamped to 51..1024 of 1024; `ib_cfg_get`
+reports the rounded-back percentage) and resizes the old sublist at once
+(`BufPool::set_lru_old_blocks_pct`).
+
+**`VmPool` (analogue).** A clock has no list to split, so the old sublist becomes a flag
+(`F_OLD`) and a counter. Once 512 pages are resident, a page read from disk enters old while old
+pages are under `old_ratio/1024` of the resident pages (1.0.6 would instead turn the head of the
+old sublist young; here the new page enters young). Accesses follow the same make-young rule as
+`HashPool` (with the clock's eviction count as the freed-page clock), clearing `F_OLD`. The
+clock hand treats an `UNLOCKED` old page as a candidate at once (it marks and collects it),
+where a young page only gets marked: old pages are evicted before pages that were used again,
+which is the property the midpoint gives. Not ported for `VmPool`: the exact sublist length and
+order (the hand's order replaces LRU order).
 
 ### 3.8 Tablespaces
 
