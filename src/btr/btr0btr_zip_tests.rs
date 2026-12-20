@@ -1,0 +1,1148 @@
+//! B-trees in compressed tablespaces (`ROW_FORMAT=COMPRESSED`): every
+//! zip path of `btr0btr` / `btr0cur` under workloads on each compressed
+//! page size, on the in-memory double (every commit runs the redo
+//! self-check, which rejects an uncompressed write to a compressed index
+//! page) and on the buffer pool with a crash and recovery. Trees are
+//! validated (`page_zip_validate` of every page), compared with a model
+//! and with the same operations on an uncompressed tree, and rebuilt
+//! byte for byte by replaying their redo log.
+#![cfg(test)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use proptest::prelude::*;
+use rand::{Rng, SeedableRng, seq::SliceRandom};
+use rand_chacha::ChaCha8Rng;
+use rstest::rstest;
+
+use crate::{
+    btr::{
+        btr0blob::RbCtx,
+        btr0btr::{
+            btr_create_index, btr_page_get_next, btr_print_index,
+            btr_validate_index,
+        },
+        btr0btr_tests::tests::{
+            SPACE, new_tree, scan, tree_delete, tree_insert, tree_update,
+            validate,
+        },
+        btr0cur::*,
+        btr0io::{BtrIo, MemBtr, PageLatch},
+        btr0types::*,
+        btr0upd::{
+            RollPtr, Upd, UpdField, dict_index_get_sys_col_pos,
+            row_upd_index_entry_sys_field,
+        },
+    },
+    buf::pool::{PoolImpl, runtime::BoxFuture},
+    data::data0types::{
+        DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR, DATA_TRX_ID, DATA_UNSIGNED,
+        DATA_VARCHAR, DTuple,
+    },
+    fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL},
+    fsp::fsp0fsp::{fsp_header_init, fsp_validate},
+    fut::fut0fut::FilePages,
+    ibuf::{
+        ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free_low},
+        ibuf0types::IBUF_BITMAP_FREE,
+    },
+    innodb::innodb0types::{DbErr, PageId, TrxId, UNIV_PAGE_SIZE},
+    lock::lock0types::PageRef,
+    log::{
+        log0apply::recv_apply_log_rec_body_page, log0recv::recv_parse_log_rec,
+    },
+    mtr::mtr0types::MlogType,
+    page::{
+        page0cur::PAGE_CUR_LE,
+        page0page::{
+            page_get_level, page_get_user_recs, page_is_leaf,
+            page_rec_is_user_rec,
+        },
+        page0zip::{PageZipDes, page_zip_rec_needs_ext, page_zip_validate},
+    },
+    rem::{
+        rem0rec::{
+            RecOffsets, rec_get_deleted_flag, rec_get_nth_field,
+            rec_get_offsets,
+        },
+        rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
+    },
+    tests::{
+        test0pool::{PoolFixture, PoolOpts},
+        test0utils::{
+            block, kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+        },
+    },
+};
+
+/// The compressed page sizes.
+const ZIP_SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
+const NO_LOG: usize =
+    BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+
+/// `FSP_SPACE_FLAGS` of a compact table with `zip_size` pages.
+fn zflags(zip_size: usize) -> u32 {
+    (((zip_size / 512).trailing_zeros()) << 1) | 1
+}
+
+/// The longest value whose record never needs external storage on a
+/// page of `zip_size`.
+fn max_val(zip_size: usize) -> usize {
+    match zip_size {
+        1024 => 150,
+        2048 => 300,
+        _ => 400,
+    }
+}
+
+fn val(k: u32, len: usize, salt: u8) -> Vec<u8> {
+    (0..len).map(|i| (k as usize * 7 + i / 3) as u8 ^ salt).collect()
+}
+
+/// A compressed tablespace of `n_pages` with an empty tree of `index`.
+async fn create_zip_tree<IO: BtrIo>(
+    io: &mut IO,
+    space: u32,
+    n_pages: u32,
+    zip_size: usize,
+    index: &mut IndexDef,
+) {
+    fsp_header_init(io, space, n_pages, zflags(zip_size)).await.unwrap();
+    io.commit().await.unwrap();
+    index.space = space;
+    index.page = btr_create_index(io, index.type_, space, index)
+        .await
+        .unwrap()
+        .unwrap();
+    io.commit().await.unwrap();
+}
+
+/// An empty clustered [`kv_index_sys`] tree in a compressed space.
+fn new_zip_tree(zip_size: usize, n_pages: u32) -> (MemBtr, IndexDef) {
+    let mut io = MemBtr::new();
+    io.spaces.create_space_zip(SPACE, n_pages, zip_size);
+    let mut index = kv_index_sys(true);
+    block(create_zip_tree(&mut io, SPACE, n_pages, zip_size, &mut index));
+    (io, index)
+}
+
+/// A secondary index `(value VARCHAR(100), key INT)` of a compact table.
+fn sec_index() -> IndexDef {
+    IndexDef::new(
+        9,
+        0,
+        0,
+        true,
+        0,
+        2,
+        vec![
+            FieldDef::new(DATA_VARCHAR as u16, 0, 100, true),
+            FieldDef::new(
+                DATA_INT as u16,
+                (DATA_NOT_NULL | DATA_UNSIGNED) as u32,
+                4,
+                true,
+            ),
+        ],
+    )
+}
+
+fn sec_tuple(index: &IndexDef, key: u32, v: &[u8]) -> DTuple {
+    let mut t =
+        kv_tuple(&crate::tests::test0utils::kv_index(true), key, Some(v));
+    t.fields.swap(0, 1);
+    t.fields[0].dtype = index.fields[0].dtype();
+    t.fields[1].dtype = index.fields[1].dtype();
+    t.n_fields_cmp = 2;
+    t
+}
+
+// ---------------------------------------------------------------------------
+// A transaction that writes system columns (no locks, no undo log).
+
+struct TestTrx {
+    id: u64,
+    roll: RollPtr,
+}
+
+impl BtrTrx for TestTrx {
+    fn insert_check_and_lock(
+        &mut self,
+        _: usize,
+        _: &IndexDef,
+        _: PageRef,
+        _: usize,
+    ) -> Result<bool, DbErr> {
+        Ok(false)
+    }
+
+    fn undo_insert<'a>(
+        &'a mut self,
+        flags: usize,
+        index: &'a IndexDef,
+        entry: &'a mut DTuple,
+    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        self.roll += 1;
+        let roll = self.roll;
+        Box::pin(async move {
+            if flags & BTR_KEEP_SYS_FLAG == 0 {
+                row_upd_index_entry_sys_field(
+                    entry,
+                    index,
+                    DATA_ROLL_PTR,
+                    roll,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn trx_id(&self) -> TrxId {
+        TrxId(self.id)
+    }
+
+    fn modify_check_and_lock(
+        &mut self,
+        _: usize,
+        _: &IndexDef,
+        _: PageRef,
+        _: usize,
+        _: Option<TrxId>,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
+
+    fn undo_modify<'a>(
+        &'a mut self,
+        _: usize,
+        _: &'a IndexDef,
+        _: Option<&'a Upd>,
+        _: usize,
+        _: &'a [u8],
+        _: usize,
+        _: &'a RecOffsets,
+    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
+        self.roll += 1;
+        let roll = self.roll;
+        Box::pin(async move { Ok(roll) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operations, generic over the page environment.
+
+/// A row of the model: value, delete mark, `DB_TRX_ID`.
+type Row = (Option<Vec<u8>>, bool, u64);
+
+async fn position<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    search: &DTuple,
+    latch_mode: usize,
+    cur: &mut BtrCur,
+) {
+    *cur = BtrCur::for_index(index);
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        0,
+        search,
+        PAGE_CUR_LE,
+        latch_mode,
+        cur,
+    )
+    .await
+    .unwrap();
+}
+
+fn flags_of(trx: &Option<&mut TestTrx>) -> usize {
+    if trx.is_some() { BTR_NO_LOCKING_FLAG } else { NO_LOG }
+}
+
+/// `row_ins_index_entry_low`.
+async fn insert<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    mut entry: DTuple,
+    mut trx: Option<&mut TestTrx>,
+) -> Result<(), DbErr> {
+    let flags = flags_of(&trx);
+    let mut cur = BtrCur::for_index(index);
+    position(io, index, &entry, BTR_MODIFY_LEAF, &mut cur).await;
+    let mut big = None;
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        btr_cur_optimistic_insert(
+            io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
+        )
+        .await
+    };
+    io.commit().await.unwrap();
+    if let InsertResult::Inserted(_) = r? {
+        assert!(big.is_none());
+        return Ok(());
+    }
+    position(io, index, &entry, BTR_MODIFY_TREE, &mut cur).await;
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        btr_cur_pessimistic_insert(
+            io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
+        )
+        .await
+    };
+    io.commit().await.unwrap();
+    r?;
+    assert!(big.is_none());
+    Ok(())
+}
+
+/// Positions on `key` of the clustered tree; whether it exists.
+async fn find<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    latch_mode: usize,
+    cur: &mut BtrCur,
+) -> bool {
+    position(io, index, &kv_key(index, key), latch_mode, cur).await;
+    let p = io.page(cur.page.space_id, cur.page.page_no).await.unwrap();
+    page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key
+}
+
+/// `row_upd_clust_rec`: the value of `key` becomes `v`. Returns the
+/// outcome of the optimistic update.
+async fn update<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    v: Option<&[u8]>,
+    mut trx: Option<&mut TestTrx>,
+) -> Result<UpdateResult, DbErr> {
+    let flags = flags_of(&trx);
+    let f = kv_val_field(index);
+    let update = Upd {
+        info_bits: 0,
+        fields: vec![UpdField {
+            field_no: f,
+            new_val: kv_tuple(index, key, v).fields[f].clone(),
+            orig_len: 0,
+        }],
+    };
+    let mut cur = BtrCur::for_index(index);
+    assert!(find(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        btr_cur_optimistic_update(
+            io, flags, &mut cur, index, &update, 0, &mut thr,
+        )
+        .await
+    };
+    io.commit().await.unwrap();
+    let optim = r?;
+    if optim == UpdateResult::Success {
+        return Ok(optim);
+    }
+    assert!(find(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
+    let mut big = None;
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        btr_cur_pessimistic_update(
+            io, flags, &mut cur, index, &update, 0, &mut thr, &mut big,
+        )
+        .await
+    };
+    io.commit().await.unwrap();
+    r?;
+    assert!(big.is_none());
+    Ok(optim)
+}
+
+/// `row_purge_remove_clust_if_poss` / `row_purge_remove_sec_if_poss`.
+async fn delete<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    search: &DTuple,
+) -> Result<(), DbErr> {
+    let mut cur = BtrCur::for_index(index);
+    position(io, index, search, BTR_MODIFY_LEAF, &mut cur).await;
+    assert!(page_rec_is_user_rec(cur.rec));
+    let r = btr_cur_optimistic_delete(io, &mut cur, index).await;
+    io.commit().await.unwrap();
+    if r? {
+        return Ok(());
+    }
+    position(io, index, search, BTR_MODIFY_TREE, &mut cur).await;
+    let r =
+        btr_cur_pessimistic_delete(io, false, &mut cur, index, RbCtx::None)
+            .await;
+    io.commit().await.unwrap();
+    r.map(|_| ())
+}
+
+/// `btr_cur_del_mark_set_clust_rec` / `_sec_rec` of the record `search`.
+async fn del_mark<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    search: &DTuple,
+    on: bool,
+    mut trx: Option<&mut TestTrx>,
+) -> Result<(), DbErr> {
+    let flags = flags_of(&trx);
+    let mut cur = BtrCur::for_index(index);
+    position(io, index, search, BTR_MODIFY_LEAF, &mut cur).await;
+    assert!(page_rec_is_user_rec(cur.rec));
+    let r = {
+        let mut thr: Option<&mut dyn BtrTrx> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        if index.is_clust() {
+            btr_cur_del_mark_set_clust_rec(
+                io, flags, &cur, index, on, &mut thr,
+            )
+            .await
+        } else {
+            btr_cur_del_mark_set_sec_rec(io, flags, &cur, index, on, &mut thr)
+                .await
+        }
+    };
+    io.commit().await.unwrap();
+    r
+}
+
+/// The leaf pages from the left, latched one at a time.
+async fn leaves<IO: BtrIo>(io: &mut IO, index: &IndexDef) -> Vec<PageId> {
+    let mut cur = BtrCur::for_index(index);
+    btr_cur_open_at_index_side(io, true, index, BTR_SEARCH_LEAF, &mut cur)
+        .await
+        .unwrap();
+    io.commit().await.unwrap();
+    let mut out = vec![cur.page];
+    loop {
+        let last = *out.last().unwrap();
+        io.latch_page(last, PageLatch::S).await.unwrap();
+        let next = btr_page_get_next(
+            io.page(last.space_id, last.page_no).await.unwrap(),
+        );
+        io.commit().await.unwrap();
+        if next == FILL_NULL {
+            return out;
+        }
+        out.push(PageId { space_id: last.space_id, page_no: next });
+    }
+}
+
+/// The clustered rows: key, value, delete mark and `DB_TRX_ID`.
+async fn rows<IO: BtrIo>(io: &mut IO, index: &IndexDef) -> BTreeMap<u32, Row> {
+    let trx_pos = dict_index_get_sys_col_pos(index, DATA_TRX_ID).unwrap();
+    let mut out = BTreeMap::new();
+    for page in leaves(io, index).await {
+        io.latch_page(page, PageLatch::S).await.unwrap();
+        let p = io.page(page.space_id, page.page_no).await.unwrap().to_vec();
+        io.commit().await.unwrap();
+        for r in page_get_user_recs(&p).unwrap() {
+            let offsets = rec_get_offsets(&p, r, index, usize::MAX).unwrap();
+            let v = rec_get_nth_field(&p, r, &offsets, kv_val_field(index))
+                .map(<[u8]>::to_vec);
+            let t = rec_get_nth_field(&p, r, &offsets, trx_pos).unwrap();
+            let mut id = [0u8; 8];
+            id[2..].copy_from_slice(t);
+            out.insert(
+                kv_rec_key(&p, index, r),
+                (v, rec_get_deleted_flag(&p, r, true), u64::from_be_bytes(id)),
+            );
+        }
+    }
+    out
+}
+
+/// Asserts `got == want`, naming the first differing keys.
+#[track_caller]
+fn assert_rows(got: &BTreeMap<u32, Row>, want: &BTreeMap<u32, Row>) {
+    if got == want {
+        return;
+    }
+    let keys: std::collections::BTreeSet<u32> =
+        got.keys().chain(want.keys()).copied().collect();
+    let diff: Vec<String> = keys
+        .into_iter()
+        .filter(|k| got.get(k) != want.get(k))
+        .take(5)
+        .map(|k| {
+            let f = |r: Option<&Row>| {
+                r.map(|r| {
+                    (
+                        r.0.as_ref().map(|v| (v.len(), v.first().copied())),
+                        r.1,
+                        r.2,
+                    )
+                })
+            };
+            format!("{k}: got {:?} want {:?}", f(got.get(&k)), f(want.get(&k)))
+        })
+        .collect();
+    panic!("rows differ: {diff:#?}");
+}
+
+/// `btr_validate_index` (which validates every compressed page), and
+/// every compressed page decompresses to its frame.
+async fn check<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
+    if let Err(e) = btr_validate_index(io, index).await {
+        let dump = btr_print_index(io, index).await.unwrap_or_default();
+        panic!("btr_validate_index: {e}\n{dump}");
+    }
+}
+
+/// The free bits of every leaf of the secondary `index` never promise
+/// more than the page has.
+async fn check_free_bits<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
+    for page in leaves(io, index).await {
+        io.latch_page(page, PageLatch::X).await.unwrap();
+        let actual = {
+            let (p, z) = io.page_zip(page).await.unwrap();
+            assert!(z.is_some());
+            ibuf_index_page_calc_free_low(p, z)
+        };
+        let bits = ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE)
+            .await
+            .unwrap()
+            .unwrap();
+        io.commit().await.unwrap();
+        assert!(bits <= actual, "page {page}: free bits {bits} > {actual}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redo replay on the in-memory double.
+
+/// Replays every committed record group of `io` from zero pages
+/// (compressed pages from zero images) and compares every index page,
+/// frame and compressed image, with the pages of `io`.
+fn replay_matches(io: &mut MemBtr, zip_size: usize) -> usize {
+    let mut imgs: HashMap<u32, (Vec<u8>, PageZipDes)> = HashMap::new();
+    for group in &io.spaces.committed {
+        let mut pos = 0;
+        while pos < group.len() {
+            let (r, len) = recv_parse_log_rec(&group[pos..]).unwrap();
+            pos += len;
+            if matches!(
+                r.ty,
+                MlogType::MLogMultiRecEnd | MlogType::MLogDummyRecord
+            ) || r.space != SPACE
+            {
+                continue;
+            }
+            let (f, z) = imgs.entry(r.page_no).or_insert_with(|| {
+                (vec![0u8; UNIV_PAGE_SIZE], PageZipDes::new(zip_size))
+            });
+            if r.ty == MlogType::MLogInitFilePage {
+                f.fill(0);
+            }
+            recv_apply_log_rec_body_page(&r, f, Some(z)).unwrap_or_else(|e| {
+                panic!("{:?} on page {}: {e:?}", r.ty, r.page_no)
+            });
+        }
+    }
+    let mut n = 0;
+    for (no, (f, z)) in &imgs {
+        let index_page =
+            u16::from_be_bytes([f[FIL_PAGE_TYPE], f[FIL_PAGE_TYPE + 1]])
+                == crate::fil::fil0types::FilPageType::Index as u16;
+        let (pf, pz) = io.spaces.page_and_zip(SPACE, *no).unwrap();
+        let live =
+            u16::from_be_bytes([pf[FIL_PAGE_TYPE], pf[FIL_PAGE_TYPE + 1]])
+                == crate::fil::fil0types::FilPageType::Index as u16;
+        if !index_page || !live {
+            continue;
+        }
+        let pz = pz.unwrap();
+        assert!(page_zip_validate(z, f), "page {no}: replayed image");
+        assert_eq!(&z.data[..], &pz.data[..], "page {no}: compressed image");
+        assert!(f[..] == pf[..], "page {no}: frame differs after replay");
+        n += 1;
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// The workloads.
+
+/// Random inserts, size-changing and in-place updates (some writing the
+/// system columns), delete marks and deletes on a clustered tree of each
+/// compressed page size: every structural operation (splits, root raises,
+/// merges, lifts and discards) runs, the tree matches the model, and
+/// replaying the redo log rebuilds every page byte for byte.
+#[rstest]
+fn clustered_workload(
+    #[values(1024, 2048, 4096, 8192, 16384)] zip_size: usize,
+) {
+    let (mut io, index) = new_zip_tree(zip_size, 1024);
+    let mut rng = ChaCha8Rng::seed_from_u64(zip_size as u64);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    let mut trx = TestTrx { id: 77, roll: 0 };
+    let n = 900u32;
+    let mut keys: Vec<u32> = (0..n).collect();
+    keys.shuffle(&mut rng);
+    let cap = max_val(zip_size);
+    for (i, &k) in keys.iter().enumerate() {
+        let v = val(k, rng.random_range(0..cap), 0);
+        let t = (i % 3 == 0).then_some(&mut trx);
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), t))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+        if i % 300 == 0 {
+            block(check(&mut io, &index));
+        }
+    }
+    block(check(&mut io, &index));
+    assert!(
+        page_get_level(io.spaces.frame(SPACE, index.page).unwrap()) >= 1,
+        "the tree grew"
+    );
+    assert_rows(&block(rows(&mut io, &index)), &model);
+
+    // Updates: same size (in place), other sizes, NULL.
+    for i in 0..600u32 {
+        let k = rng.random_range(0..n);
+        let v = match i % 4 {
+            0 => {
+                let old = model[&k].0.as_ref().map_or(0, Vec::len);
+                (old > 0).then(|| val(k, old, 0x5a))
+            }
+            1 => None,
+            _ => Some(val(k, rng.random_range(0..cap), i as u8)),
+        };
+        let with_trx = i % 2 == 0;
+        let t = with_trx.then_some(&mut trx);
+        block(update(&mut io, &index, k, v.as_deref(), t)).unwrap();
+        let row = model.get_mut(&k).unwrap();
+        row.0 = v;
+        if with_trx {
+            row.2 = 77;
+        }
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+
+    // Delete marks with and without system columns, and back.
+    for i in 0..200u32 {
+        let k = rng.random_range(0..n);
+        let on = !model[&k].1;
+        let with_trx = i % 2 == 0;
+        trx.id = 100 + u64::from(i);
+        let t = with_trx.then_some(&mut trx);
+        block(del_mark(&mut io, &index, &kv_key(&index, k), on, t)).unwrap();
+        let row = model.get_mut(&k).unwrap();
+        row.1 = on;
+        if with_trx {
+            row.2 = 100 + u64::from(i);
+        }
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    let n_pages = replay_matches(&mut io, zip_size);
+    assert!(n_pages > 2);
+
+    // Delete everything but a few, in random order.
+    keys.shuffle(&mut rng);
+    for (i, &k) in keys.iter().enumerate().take(n as usize - 3) {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+        if i % 200 == 0 {
+            block(check(&mut io, &index));
+            assert_rows(&block(rows(&mut io, &index)), &model);
+        }
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    assert_eq!(
+        page_get_level(io.spaces.frame(SPACE, index.page).unwrap()),
+        0,
+        "the tree shrank to its root"
+    );
+    replay_matches(&mut io, zip_size);
+    let mut io2 = io;
+    assert!(block(fsp_validate(&mut io2, SPACE)).is_ok());
+}
+
+/// Ascending and descending inserts (the split point heuristics, and the
+/// insert into an empty upper half of a compressed page) with long
+/// records, then deleting from both ends.
+#[rstest]
+fn sequential_inserts(
+    #[values(1024, 2048, 4096, 8192, 16384)] zip_size: usize,
+    #[values(true, false)] ascending: bool,
+) {
+    let (mut io, index) = new_zip_tree(zip_size, 1024);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    let n = 500u32;
+    let cap = max_val(zip_size);
+    for i in 0..n {
+        let k = if ascending { i } else { n - i };
+        let v = val(k, cap - (i as usize % 16), 1);
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), None))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    let keys: Vec<u32> = model.keys().copied().collect();
+    let (lo, hi) = keys.split_at(keys.len() / 2);
+    for k in lo.iter().copied().chain(hi.iter().rev().copied()) {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+    }
+    block(check(&mut io, &index));
+    assert!(block(rows(&mut io, &index)).is_empty());
+    replay_matches(&mut io, zip_size);
+}
+
+/// A secondary index on a compressed space: inserts, delete marks
+/// (raising `PAGE_MAX_TRX_ID`) and deletes keep the insert buffer free
+/// bits of every leaf within the page's free space.
+#[rstest]
+fn secondary_index_free_bits(#[values(1024, 4096, 16384)] zip_size: usize) {
+    let mut io = MemBtr::new();
+    io.spaces.create_space_zip(SPACE, 1024, zip_size);
+    let mut index = sec_index();
+    block(create_zip_tree(&mut io, SPACE, 1024, zip_size, &mut index));
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    let mut trx = TestTrx { id: 5, roll: 0 };
+    let mut present = BTreeMap::new();
+    for i in 0..1500u32 {
+        let k = rng.random_range(0..4000u32);
+        let v = val(k, rng.random_range(0..100), 2);
+        if present.contains_key(&(v.clone(), k)) {
+            continue;
+        }
+        let t = (i % 2 == 0).then_some(&mut trx);
+        block(insert(&mut io, &index, sec_tuple(&index, k, &v), t)).unwrap();
+        present.insert((v, k), false);
+    }
+    block(check(&mut io, &index));
+    block(check_free_bits(&mut io, &index));
+    let all: Vec<_> = present.keys().cloned().collect();
+    for (i, (v, k)) in all.iter().enumerate() {
+        match i % 3 {
+            0 => {
+                block(del_mark(
+                    &mut io,
+                    &index,
+                    &sec_tuple(&index, *k, v),
+                    true,
+                    Some(&mut trx),
+                ))
+                .unwrap();
+            }
+            1 => {
+                block(delete(&mut io, &index, &sec_tuple(&index, *k, v)))
+                    .unwrap();
+                present.remove(&(v.clone(), *k));
+            }
+            _ => {}
+        }
+    }
+    block(check(&mut io, &index));
+    block(check_free_bits(&mut io, &index));
+    // The entries left, in order.
+    let mut left = Vec::new();
+    for page in block(leaves(&mut io, &index)) {
+        let p = io.spaces.frame(SPACE, page.page_no).unwrap().to_vec();
+        assert!(page_is_leaf(&p));
+        for r in page_get_user_recs(&p).unwrap() {
+            let offsets = rec_get_offsets(&p, r, &index, usize::MAX).unwrap();
+            let v = rec_get_nth_field(&p, r, &offsets, 0).unwrap().to_vec();
+            let k = rec_get_nth_field(&p, r, &offsets, 1).unwrap();
+            left.push((v, u32::from_be_bytes(k.try_into().unwrap())));
+        }
+    }
+    left.sort();
+    assert_eq!(left, present.keys().cloned().collect::<Vec<_>>());
+    replay_matches(&mut io, zip_size);
+}
+
+/// Incompressible values on small compressed pages: updates in place
+/// overflow the modification log (`DB_ZIP_OVERFLOW`, then a
+/// recompression or a pessimistic update), and copies of record lists
+/// fail to compress (the byte-for-byte `page_zip_copy_recs` fallbacks).
+#[rstest]
+fn incompressible_values(#[values(1024, 2048, 4096)] zip_size: usize) {
+    let (mut io, index) = new_zip_tree(zip_size, 1024);
+    let mut rng = ChaCha8Rng::seed_from_u64(11);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    let cap = max_val(zip_size);
+    let noise = |rng: &mut ChaCha8Rng, len: usize| -> Vec<u8> {
+        (0..len).map(|_| rng.random()).collect()
+    };
+    let mut keys: Vec<u32> = (0..400).collect();
+    keys.shuffle(&mut rng);
+    for &k in &keys {
+        let len = rng.random_range(cap / 2..cap);
+        let v = noise(&mut rng, len);
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), None))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+    }
+    block(check(&mut io, &index));
+    let mut results: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..1500u32 {
+        let k = keys[rng.random_range(0..keys.len())];
+        let old = model[&k].0.as_ref().map_or(0, Vec::len);
+        // Mostly the same size (in place), sometimes longer or shorter.
+        let len = match i % 5 {
+            0 => rng.random_range(0..cap),
+            _ => old,
+        };
+        let v = noise(&mut rng, len);
+        let r = block(update(&mut io, &index, k, Some(&v), None)).unwrap();
+        *results.entry(format!("{r:?}")).or_default() += 1;
+        model.get_mut(&k).unwrap().0 = Some(v);
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    assert!(results.contains_key("ZipOverflow"), "{results:?}");
+    keys.shuffle(&mut rng);
+    for &k in &keys[..380] {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    // Descending and ascending runs of long incompressible records
+    // around the keys left.
+    for i in 0..300u32 {
+        let k = if i % 2 == 0 { 10_000 - i } else { 20_000 + i };
+        let v = noise(&mut rng, cap - (i as usize % 7));
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), None))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    let all: Vec<u32> = model.keys().copied().collect();
+    for k in all {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+    }
+    block(check(&mut io, &index));
+    assert!(block(rows(&mut io, &index)).is_empty());
+    replay_matches(&mut io, zip_size);
+}
+
+/// The longest value of a [`kv_index_sys`] record that is stored locally
+/// on a page of `zip_size` (`page_zip_rec_needs_ext`).
+fn longest_local(index: &IndexDef, zip_size: usize) -> usize {
+    (0..2000)
+        .rev()
+        .find(|&len| {
+            let t = kv_tuple(index, 0, Some(&vec![0; len]));
+            let size =
+                crate::rem::rem0rec::rec_get_converted_size(index, &t, 0)
+                    .unwrap();
+            !page_zip_rec_needs_ext(size, true, index.n_fields(), zip_size)
+        })
+        .unwrap()
+}
+
+/// Incompressible records of the longest local size: two hardly fit on
+/// an empty compressed page, so a split may leave no room for the new
+/// record, which then goes alone to the new upper half after another
+/// split.
+#[rstest]
+fn longest_records(#[values(1024, 2048, 4096)] zip_size: usize) {
+    let (mut io, mut index) = new_zip_tree(zip_size, 2048);
+    index.fields[3] = FieldDef::new(DATA_VARCHAR as u16, 0, 8000, true);
+    let len = longest_local(&index, zip_size);
+    let mut rng = ChaCha8Rng::seed_from_u64(zip_size as u64 * 3);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    for i in 0..150u32 {
+        let k = match i % 3 {
+            0 => rng.random_range(0..100_000),
+            1 => 200_000 + i,
+            _ => 1_000_000 - i,
+        };
+        if model.contains_key(&k) {
+            continue;
+        }
+        let l = len - rng.random_range(0..len.min(40));
+        let v: Vec<u8> = (0..l).map(|_| rng.random()).collect();
+        block(insert(&mut io, &index, kv_tuple(&index, k, Some(&v)), None))
+            .unwrap();
+        model.insert(k, (Some(v), false, 0));
+    }
+    block(check(&mut io, &index));
+    assert_rows(&block(rows(&mut io, &index)), &model);
+    let keys: Vec<u32> = model.keys().copied().collect();
+    for k in keys {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        model.remove(&k);
+    }
+    block(check(&mut io, &index));
+    replay_matches(&mut io, zip_size);
+}
+
+/// A record too long for a compressed page is refused (until the record
+/// side stores columns in compressed BLOB pages), and leaves the tree as
+/// it was.
+#[test]
+fn too_big_record_on_a_compressed_page() {
+    let (mut io, mut index) = new_zip_tree(1024, 64);
+    index.fields[3] = FieldDef::new(DATA_VARCHAR as u16, 0, 2000, true);
+    let v = val(1, 900, 0);
+    assert_eq!(
+        block(insert(&mut io, &index, kv_tuple(&index, 1, Some(&v)), None)),
+        Err(DbErr::TooBigRecord)
+    );
+    block(check(&mut io, &index));
+    assert!(block(rows(&mut io, &index)).is_empty());
+}
+
+/// The old `btr_create` (no index definition) cannot create the root of
+/// a compressed tree.
+#[test]
+fn btr_create_needs_the_index_in_a_compressed_space() {
+    let mut io = MemBtr::new();
+    io.spaces.create_space_zip(SPACE, 64, 4096);
+    block(fsp_header_init(&mut io, SPACE, 64, zflags(4096))).unwrap();
+    block(io.commit()).unwrap();
+    assert!(
+        block(crate::btr::btr0btr::btr_create(
+            &mut io,
+            DICT_CLUSTERED,
+            SPACE,
+            7,
+            true
+        ))
+        .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Random DML against an uncompressed tree and a model.
+
+#[derive(Clone, Debug)]
+enum Op {
+    Insert(u32, usize),
+    Update(u32, Option<usize>),
+    Delete(u32),
+    DelMark(u32),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (0..400u32, 0..400usize).prop_map(|(k, l)| Op::Insert(k, l)),
+        2 => (0..400u32, prop::option::weighted(0.9, 0..400usize))
+            .prop_map(|(k, l)| Op::Update(k, l)),
+        2 => (0..400u32).prop_map(Op::Delete),
+        1 => (0..400u32).prop_map(Op::DelMark),
+    ]
+}
+
+/// Applies `op` to one tree; `cap` limits the value lengths.
+fn apply(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    zip: bool,
+    op: &Op,
+    model: &BTreeMap<u32, Row>,
+    cap: usize,
+    salt: u8,
+) {
+    match *op {
+        Op::Insert(k, l) if !model.contains_key(&k) => {
+            let v = val(k, l % cap, salt);
+            if zip {
+                block(insert(io, index, kv_tuple(index, k, Some(&v)), None))
+                    .unwrap();
+            } else {
+                tree_insert(io, index, k, Some(&v)).unwrap();
+            }
+        }
+        Op::Update(k, l) if model.contains_key(&k) => {
+            let v = l.map(|l| val(k, l % cap, salt));
+            if zip {
+                block(update(io, index, k, v.as_deref(), None)).unwrap();
+            } else {
+                tree_update(io, index, k, v.as_deref()).unwrap();
+            }
+        }
+        Op::Delete(k) if model.contains_key(&k) => {
+            if zip {
+                block(delete(io, index, &kv_key(index, k))).unwrap();
+            } else {
+                assert!(tree_delete(io, index, k).unwrap());
+            }
+        }
+        Op::DelMark(k) if model.contains_key(&k) => {
+            block(del_mark(io, index, &kv_key(index, k), !model[&k].1, None))
+                .unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn model_apply(model: &mut BTreeMap<u32, Row>, op: &Op, cap: usize, salt: u8) {
+    match *op {
+        Op::Insert(k, l) if !model.contains_key(&k) => {
+            model.insert(k, (Some(val(k, l % cap, salt)), false, 0));
+        }
+        Op::Update(k, l) if model.contains_key(&k) => {
+            // The update vector's info bits (0) clear the delete mark.
+            let r = model.get_mut(&k).unwrap();
+            r.0 = l.map(|l| val(k, l % cap, salt));
+            r.1 = false;
+        }
+        Op::Delete(k) => {
+            model.remove(&k);
+        }
+        Op::DelMark(k) => {
+            if let Some(r) = model.get_mut(&k) {
+                r.1 = !r.1;
+            }
+        }
+        _ => {}
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+    /// Random DML on a compressed tree, the same on an uncompressed tree
+    /// and on a model: the three agree, both trees validate, and the
+    /// compressed tree's redo rebuilds it.
+    #[test]
+    fn random_dml_matches_uncompressed(
+        zip_i in 0..ZIP_SIZES.len(),
+        ops in prop::collection::vec(op(), 1..400),
+    ) {
+        let zip_size = ZIP_SIZES[zip_i];
+        let cap = max_val(zip_size);
+        let (mut zio, zindex) = new_zip_tree(zip_size, 1024);
+        let (mut uio, uindex) = new_tree(true);
+        let mut model = BTreeMap::new();
+        for (i, op) in ops.iter().enumerate() {
+            let salt = i as u8;
+            apply(&mut zio, &zindex, true, op, &model, cap, salt);
+            apply(&mut uio, &uindex, false, op, &model, cap, salt);
+            model_apply(&mut model, op, cap, salt);
+        }
+        block(check(&mut zio, &zindex));
+        validate(&mut uio, &uindex);
+        let zrows = block(rows(&mut zio, &zindex));
+        assert_rows(&zrows, &model);
+        let urows: BTreeMap<u32, Option<Vec<u8>>> =
+            scan(&mut uio, &uindex).into_iter().collect();
+        let mrows: BTreeMap<u32, Option<Vec<u8>>> =
+            model.iter().map(|(k, r)| (*k, r.0.clone())).collect();
+        prop_assert_eq!(urows, mrows);
+        replay_matches(&mut zio, zip_size);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The buffer pool: redo self-check, crash and recovery.
+
+/// A workload on a compressed space of the buffer pool (a pool small
+/// enough to evict and write compressed pages), then a crash with the
+/// log written: recovery rebuilds a tree equal to the model, which then
+/// takes more changes.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recovery_of_a_compressed_tree(
+    #[values(1024, 4096, 16384)] zip_size: usize,
+    #[values(PoolImpl::Hash, PoolImpl::VmCache)] imp: PoolImpl,
+) {
+    const ZSP: u32 = 3;
+    let n_pages = 512;
+    let opts = PoolOpts::new(imp, 48);
+    let fx = PoolFixture::create_zip(
+        &opts,
+        &[(0, 64, 0), (ZSP, n_pages, zip_size)],
+    )
+    .await;
+    let mut index = kv_index_sys(true);
+    {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        create_zip_tree(&mut mtr, ZSP, n_pages, zip_size, &mut index).await;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(zip_size as u64 + 1);
+    let mut model: BTreeMap<u32, Row> = BTreeMap::new();
+    let mut trx = TestTrx { id: 9, roll: 0 };
+    let cap = max_val(zip_size);
+    for i in 0..700u32 {
+        let k = rng.random_range(0..500u32);
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        match (model.contains_key(&k), i % 5) {
+            (false, _) => {
+                let v = val(k, rng.random_range(0..cap), 3);
+                insert(&mut mtr, &index, kv_tuple(&index, k, Some(&v)), None)
+                    .await
+                    .unwrap();
+                model.insert(k, (Some(v), false, 0));
+            }
+            (true, 0) => {
+                delete(&mut mtr, &index, &kv_key(&index, k)).await.unwrap();
+                model.remove(&k);
+            }
+            (true, 1) => {
+                let on = !model[&k].1;
+                del_mark(
+                    &mut mtr,
+                    &index,
+                    &kv_key(&index, k),
+                    on,
+                    Some(&mut trx),
+                )
+                .await
+                .unwrap();
+                let r = model.get_mut(&k).unwrap();
+                r.1 = on;
+                r.2 = 9;
+            }
+            (true, _) => {
+                let v = val(k, rng.random_range(0..cap), i as u8);
+                update(&mut mtr, &index, k, Some(&v), Some(&mut trx))
+                    .await
+                    .unwrap();
+                let r = model.get_mut(&k).unwrap();
+                r.0 = Some(v);
+                r.1 = false;
+                r.2 = 9;
+            }
+        }
+    }
+    {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        check(&mut mtr, &index).await;
+        assert_rows(&rows(&mut mtr, &index).await, &model);
+    }
+    // Crash with the log written.
+    fx.log.flush_up_to(fx.log.get_lsn()).await.unwrap();
+    let PoolFixture { dir, stack, .. } = fx;
+    drop(stack);
+    let (fx, report) =
+        PoolFixture::open_zip(dir, &[(0, 0), (ZSP, zip_size)], &opts)
+            .await
+            .unwrap();
+    let _ = report;
+    {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        check(&mut mtr, &index).await;
+        assert_rows(&rows(&mut mtr, &index).await, &model);
+        // And it takes more changes.
+        for k in 500..560u32 {
+            let v = val(k, cap / 2, 4);
+            insert(&mut mtr, &index, kv_tuple(&index, k, Some(&v)), None)
+                .await
+                .unwrap();
+            model.insert(k, (Some(v), false, 0));
+        }
+        check(&mut mtr, &index).await;
+        assert_rows(&rows(&mut mtr, &index).await, &model);
+        assert!(fsp_validate(&mut mtr, ZSP).await.is_ok());
+        mtr.commit().await.unwrap();
+    }
+    fx.shutdown().await;
+}

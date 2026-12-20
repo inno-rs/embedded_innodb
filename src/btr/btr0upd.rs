@@ -12,6 +12,9 @@ use crate::{
         DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
     innodb::innodb0types::{DbErr, TrxId, UNIV_SQL_NULL},
+    page::page0zip::{
+        PageZipDes, page_zip_write_rec, page_zip_write_trx_id_and_roll_ptr,
+    },
     rem::{
         rem0rec::{
             RecOffsets, rec_get_info_bits, rec_get_nth_field,
@@ -101,9 +104,12 @@ pub fn row_upd_changes_field_size_or_external(
 }
 
 /// `row_upd_rec_in_place`: applies the update vector (which must not
-/// change any field size) to the record.
+/// change any field size) to the record, and on a compressed page writes
+/// the record to the modification log (`page_zip_write_rec`); the caller
+/// must have checked that it fits (`btr_cur_update_alloc_zip`).
 pub fn row_upd_rec_in_place(
     b: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     rec: usize,
     index: &IndexDef,
     offsets: &RecOffsets,
@@ -114,6 +120,9 @@ pub fn row_upd_rec_in_place(
         let v = &uf.new_val;
         let data = (v.len != UNIV_SQL_NULL).then(|| &v.data[..v.len]);
         rec_set_nth_field(b, rec, offsets, uf.field_no, data)?;
+    }
+    if let Some(z) = page_zip {
+        page_zip_write_rec(z, b, rec, index, offsets, false);
     }
     Ok(())
 }
@@ -208,6 +217,7 @@ pub fn trx_write_roll_ptr(dst: &mut [u8], roll_ptr: RollPtr) {
 /// into a clustered index record.
 pub fn row_upd_rec_sys_fields(
     b: &mut [u8],
+    page_zip: Option<&mut PageZipDes>,
     rec: usize,
     index: &IndexDef,
     offsets: &RecOffsets,
@@ -219,6 +229,14 @@ pub fn row_upd_rec_sys_fields(
     let (start, len) = offsets.nth(pos);
     if len != Some(DATA_TRX_ID_LEN) {
         return Err(DbErr::Corruption);
+    }
+    if let Some(z) = page_zip {
+        // Both images, in the uncompressed trailer of the compressed
+        // page (not logged: the caller's redo record carries them).
+        page_zip_write_trx_id_and_roll_ptr(
+            z, b, rec, offsets, pos, trx_id.0, roll_ptr,
+        );
+        return Ok(());
     }
     let off = rec + start;
     trx_write_trx_id(&mut b[off..], trx_id);

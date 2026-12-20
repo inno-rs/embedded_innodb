@@ -336,7 +336,7 @@ test programs compile and link in CI; running them waits for L1-L11.
 
 | Area | Ref | LOC | Why deferred |
 |---|---|---|---|
-| Compressed tables (`ROW_FORMAT=COMPRESSED`, zip pages, buddy allocator) | `page0zip.c`, `buf0buddy.c` | 5,420 | Large, and only needed for `ib_zip`/`ib_compressed` and the `IB_TBL_COMPRESSED` format. API calls return `DB_UNSUPPORTED` until then. The page codec (`page0zip.c` without `page_zip_reorganize`) and the `MLOG_ZIP_*` records are ported, compressed tablespaces are read through fil/fsp and the buffer pool, the page layer maintains compressed index pages and recovery applies redo to them; the B-tree integration is not. |
+| Compressed tables (`ROW_FORMAT=COMPRESSED`, zip pages, buddy allocator) | `page0zip.c`, `buf0buddy.c` | 5,420 | Large, and only needed for `ib_zip`/`ib_compressed` and the `IB_TBL_COMPRESSED` format. API calls return `DB_UNSUPPORTED` until then. The page codec (`page0zip.c` without `page_zip_reorganize`) and the `MLOG_ZIP_*` records are ported, compressed tablespaces are read through fil/fsp and the buffer pool, the page layer maintains compressed index pages and recovery applies redo to them, and the B-tree takes the compressed paths (tree shapes identical to C at 1K-16K); compressed BLOBs from the record side, the insert buffer on compressed pages and the dictionary/API enablement are not. |
 | Internal SQL parser, `ib_exec_sql`, `ib_exec_ddl_sql` | `pars/*`, `eval/*`, `que/*`, `api0sql.c` | ~15,000 | DDL is re-implemented natively (L6). The public SQL entry points stay unsupported unless a test needs them. |
 | Adaptive hash index | `btr0sea.c`, `ha/*` | ~2,700 | Performance only, with no on-disk impact. |
 | Insert buffer merge | `ibuf0ibuf.c` | 3,662 | See L10 note. |

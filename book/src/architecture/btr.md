@@ -60,6 +60,22 @@ level. Splits, root raises, merges, discards, reorganizations, deletes and
 updates keep the lock table in step through the `lock_update_*`/`lock_move_*`
 hooks.
 
+In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the same functions take
+the zip paths of 1.0.6: roots and pages are created with `page_create_zip`
+(`btr_create_index` needs the index definition, whose fields are compressed
+into the page), header fields and sibling links are written to both images
+(`MLOG_ZIP_WRITE_HEADER`), child page numbers with `page_zip_write_node_ptr`, a
+reorganization that does not compress leaves the page unchanged, record lists
+copied to a new page are compressed (or the page is copied byte for byte with
+`page_zip_copy_recs` and the extra records deleted), the split leaves room for
+the compressed directory and puts the new record alone on the upper half of a
+page that was split already, updates in place check the modification log
+(`btr_cur_update_alloc_zip`, `DB_ZIP_OVERFLOW`), system columns go to the
+uncompressed trailer, and the insert buffer free bits of compressed leaves use
+the room in the modification log. The `btr_oracle_zip` harness test builds the
+same trees as the C library at every page size from 1K to 16K: same shape, and
+the C library decompresses and recompresses our pages to the same bytes.
+
 The `btr_oracle` harness test cross-checks this against the C library: the
 index pages of trees built by 1.0.6 pass our validators, and our code builds
 trees of exactly the same shape (pages per level and records per page) for the
@@ -88,8 +104,10 @@ the leaf segment. Deletes free the chains the record owns; updates without undo
 reads the BLOB chains of C-built tables back with this code and checks that our
 trees have the same shape and the same local record bytes.
 
-Not yet ported: the insert buffer; redo logging of tree changes and BLOB pages;
-compressed BLOB pages (`ROW_FORMAT=COMPRESSED`).
+Not yet connected: compressed BLOB pages from the record side (a compressed
+record that needs external storage is `DB_TOO_BIG_RECORD` for now), and
+buffered inserts to compressed pages (the insert buffer is bypassed for
+compressed spaces).
 
 ## Target design
 

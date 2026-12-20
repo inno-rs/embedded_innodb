@@ -430,8 +430,8 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
-        frame_mut(io, cur.page).await?.redo(|p, r| {
-            crate::page::page0page::page_update_max_trx_id_logged(p, trx_id, r)
+        frame_mut(io, cur.page).await?.redo_zip(|p, z, r| {
+            crate::page::page0page::page_update_max_trx_id_zip(p, z, trx_id, r)
         });
     }
     Ok(true)
