@@ -140,8 +140,6 @@ pub enum SrvShutdown {
 /// Variables that may change while the engine runs.
 #[derive(Debug)]
 pub struct SrvVars {
-    /// `srv_flush_log_at_trx_commit` (0, 1 or 2).
-    pub flush_log_at_trx_commit: AtomicU64,
     /// `srv_file_per_table`.
     pub file_per_table: AtomicBool,
     /// `ses_rollback_on_timeout`.
@@ -175,7 +173,6 @@ impl SrvVars {
     fn new(s: &SrvStartup) -> Self {
         let c = &s.cfg;
         SrvVars {
-            flush_log_at_trx_commit: AtomicU64::new(s.flush_log_at_trx_commit),
             file_per_table: AtomicBool::new(s.file_per_table),
             rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
             io_capacity: AtomicU64::new(c.io_capacity),
@@ -718,6 +715,7 @@ impl Srv {
         let (trx_sys, recovered) =
             TrxSys::open(io.clone(), lock_sys.clone()).await?;
         trx_sys.set_max_purge_lag(s.max_purge_lag);
+        trx_sys.set_flush_log_at_trx_commit(s.flush_log_at_trx_commit);
         let dict = Arc::new(DictSys::new());
         let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
@@ -1004,22 +1002,17 @@ impl Srv {
         Ok(())
     }
 
-    /// The end of a transaction commit (`trx_commit_off_kernel`'s log
-    /// write): with `flush_log_at_trx_commit` 1 the log is written and
-    /// flushed up to the commit (only written with `flush_method =
-    /// nosync`), with 2 only written, with 0 left to the once-a-second
-    /// background sync.
+    /// Counts a transaction commit that wrote the log, for the status
+    /// variables. The log itself is written by [`Trx::commit`] as
+    /// `flush_log_at_trx_commit` says (`trx_commit_off_kernel`).
+    ///
+    /// [`Trx::commit`]: crate::trx::trx0trx::Trx::commit
     pub async fn commit_log_write(&self) -> Result<(), DbErr> {
-        let lsn = self.log.get_lsn();
         self.stats.log_write_reqs.fetch_add(1, Ordering::Relaxed);
-        match self.vars.flush_log_at_trx_commit.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            2 => self.log.write_to(lsn, false).await,
-            _ => {
-                self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
-                self.log.commit_flush_up_to(lsn).await
-            }
+        if self.trx_sys.flush_log_at_trx_commit() == 1 {
+            self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Wakes the purge task (after commits that added history).

@@ -573,10 +573,12 @@ impl Engine {
                 "lock_wait_timeout" => srv
                     .lock_sys
                     .set_lock_wait_timeout_secs(int(&c, "lock_wait_timeout")?),
-                "flush_log_at_trx_commit" => v.flush_log_at_trx_commit.store(
-                    int(&c, "flush_log_at_trx_commit")?,
-                    Ordering::Relaxed,
-                ),
+                "flush_log_at_trx_commit" => {
+                    srv.trx_sys.set_flush_log_at_trx_commit(int(
+                        &c,
+                        "flush_log_at_trx_commit",
+                    )?)
+                }
                 "file_per_table" => v
                     .file_per_table
                     .store(boolean(&c, "file_per_table")?, Ordering::Relaxed),
