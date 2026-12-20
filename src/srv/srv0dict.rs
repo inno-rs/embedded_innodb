@@ -283,8 +283,9 @@ impl Srv {
                 .drop_table(&latch, &ops.dtrx, name.as_bytes(), false)
                 .await;
             trx.commit().await?;
-            self.commit_log_write().await?;
             drop(latch);
+            // ref: ddl_drop_table_in_background: log_buffer_flush_to_disk.
+            self.log.flush_up_to(self.log.get_lsn()).await?;
             self.refresh_row_table(t.id);
             match r {
                 Ok(()) => self.dict.remove_from_background_drop_list(&name),

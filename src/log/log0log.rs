@@ -798,6 +798,12 @@ impl Log {
         self.shared.state.lock().lsn
     }
 
+    /// The log is written to the files (not necessarily flushed) up to
+    /// this LSN (`written_to_all_lsn`).
+    pub fn written_to_all_lsn(&self) -> Lsn {
+        self.shared.state.lock().written_to_all_lsn
+    }
+
     /// The log is durable up to this LSN.
     pub fn flushed_to_disk_lsn(&self) -> Lsn {
         self.shared.state.lock().flushed_to_disk_lsn
