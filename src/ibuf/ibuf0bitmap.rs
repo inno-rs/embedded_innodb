@@ -30,7 +30,7 @@
 use crate::{
     btr::{btr0btr::frame, btr0io::BtrIo},
     fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
-    fsp::fsp0types::FSP_IBUF_BITMAP_OFFSET,
+    fsp::fsp0types::{FSP_IBUF_BITMAP_OFFSET, fsp_page_size},
     fut::fut0fut::FilePages,
     ibuf::ibuf0types::{
         IBUF_BITMAP, IBUF_BITMAP_FREE, IBUF_BITS_PER_PAGE,
@@ -43,24 +43,31 @@ use crate::{
     },
 };
 
-/// `ibuf_bitmap_page_no_calc`: the bitmap page describing `page_no`.
-pub fn ibuf_bitmap_page_no_calc(page_no: PageNo) -> PageNo {
-    FSP_IBUF_BITMAP_OFFSET + (page_no & !(UNIV_PAGE_SIZE as u32 - 1))
+/// `ibuf_bitmap_page_no_calc`: the bitmap page describing `page_no` in a
+/// space whose compressed page size is `zip_size` (0: uncompressed; a
+/// bitmap page describes `zip_size` pages of a compressed space).
+pub fn ibuf_bitmap_page_no_calc(zip_size: usize, page_no: PageNo) -> PageNo {
+    FSP_IBUF_BITMAP_OFFSET + (page_no & !(fsp_page_size(zip_size) as u32 - 1))
 }
 
 /// The bitmap page describing `page`.
-pub fn ibuf_bitmap_page_id(page: PageId) -> PageId {
+pub fn ibuf_bitmap_page_id(zip_size: usize, page: PageId) -> PageId {
     PageId {
         space_id: page.space_id,
-        page_no: ibuf_bitmap_page_no_calc(page.page_no),
+        page_no: ibuf_bitmap_page_no_calc(zip_size, page.page_no),
     }
 }
 
 /// `(byte offset in the page, bit in the byte)` of bit `bit` of `page_no`.
-pub fn ibuf_bitmap_bit_pos(page_no: PageNo, bit: usize) -> (usize, usize) {
+pub fn ibuf_bitmap_bit_pos(
+    zip_size: usize,
+    page_no: PageNo,
+    bit: usize,
+) -> (usize, usize) {
     debug_assert!(bit < IBUF_BITS_PER_PAGE);
-    let bit_offset =
-        (page_no as usize % UNIV_PAGE_SIZE) * IBUF_BITS_PER_PAGE + bit;
+    let bit_offset = (page_no as usize & (fsp_page_size(zip_size) - 1))
+        * IBUF_BITS_PER_PAGE
+        + bit;
     (IBUF_BITMAP + bit_offset / 8, bit_offset % 8)
 }
 
@@ -73,8 +80,13 @@ pub fn is_bitmap_page(b: &[u8]) -> bool {
 
 /// `ibuf_bitmap_page_get_bits`: the bits `bit` of `page_no` on the
 /// bitmap page `b` (2 bits for `IBUF_BITMAP_FREE`, else 1).
-pub fn ibuf_bitmap_page_get_bits(b: &[u8], page_no: PageNo, bit: usize) -> u8 {
-    let (byte, nth) = ibuf_bitmap_bit_pos(page_no, bit);
+pub fn ibuf_bitmap_page_get_bits(
+    b: &[u8],
+    zip_size: usize,
+    page_no: PageNo,
+    bit: usize,
+) -> u8 {
+    let (byte, nth) = ibuf_bitmap_bit_pos(zip_size, page_no, bit);
     let map_byte = b[byte];
     let mut value = (map_byte >> nth) & 1;
     if bit == IBUF_BITMAP_FREE {
@@ -88,11 +100,12 @@ pub fn ibuf_bitmap_page_get_bits(b: &[u8], page_no: PageNo, bit: usize) -> u8 {
 /// to `val`, and its offset.
 pub fn ibuf_bitmap_set_bits_byte(
     b: &[u8],
+    zip_size: usize,
     page_no: PageNo,
     bit: usize,
     val: u8,
 ) -> (usize, u8) {
-    let (byte, nth) = ibuf_bitmap_bit_pos(page_no, bit);
+    let (byte, nth) = ibuf_bitmap_bit_pos(zip_size, page_no, bit);
     let mut map_byte = b[byte];
     let set = |m: u8, n: usize, v: u8| (m & !(1 << n)) | ((v & 1) << n);
     if bit == IBUF_BITMAP_FREE {
@@ -110,11 +123,13 @@ pub fn ibuf_bitmap_set_bits_byte(
 /// bitmap page `p` (`MLOG_1BYTE`).
 pub fn ibuf_bitmap_page_set_bits(
     p: &mut impl PageWrite,
+    zip_size: usize,
     page_no: PageNo,
     bit: usize,
     val: u8,
 ) {
-    let (off, v) = ibuf_bitmap_set_bits_byte(p.as_ref(), page_no, bit, val);
+    let (off, v) =
+        ibuf_bitmap_set_bits_byte(p.as_ref(), zip_size, page_no, bit, val);
     p.write_u8(off, v);
 }
 
@@ -153,12 +168,13 @@ pub async fn ibuf_bitmap_get_bits<IO: FilePages + ?Sized>(
     page: PageId,
     bit: usize,
 ) -> Result<Option<u8>, DbErr> {
-    let bm = ibuf_bitmap_page_id(page);
+    let zip_size = io.space_zip_size(page.space_id)?;
+    let bm = ibuf_bitmap_page_id(zip_size, page);
     let b = io.page(bm.space_id, bm.page_no).await?;
     if !is_bitmap_page(b) {
         return Ok(None);
     }
-    Ok(Some(ibuf_bitmap_page_get_bits(b, page.page_no, bit)))
+    Ok(Some(ibuf_bitmap_page_get_bits(b, zip_size, page.page_no, bit)))
 }
 
 /// Sets bits `bit` of `page` on its bitmap page, X-latched in `io`.
@@ -169,12 +185,13 @@ pub async fn ibuf_bitmap_set_bits<IO: FilePages + ?Sized>(
     bit: usize,
     val: u8,
 ) -> Result<bool, DbErr> {
-    let bm = ibuf_bitmap_page_id(page);
+    let zip_size = io.space_zip_size(page.space_id)?;
+    let bm = ibuf_bitmap_page_id(zip_size, page);
     if !is_bitmap_page(io.page(bm.space_id, bm.page_no).await?) {
         return Ok(false);
     }
     let mut p = io.page_mut(bm.space_id, bm.page_no).await?;
-    ibuf_bitmap_page_set_bits(&mut p, page.page_no, bit, val);
+    ibuf_bitmap_page_set_bits(&mut p, zip_size, page.page_no, bit, val);
     Ok(true)
 }
 
@@ -266,7 +283,11 @@ pub async fn ibuf_update_free_bits_for_two_pages_low<IO: BtrIo + ?Sized>(
     page1: PageId,
     page2: PageId,
 ) -> Result<(), DbErr> {
-    let _g = if ibuf_bitmap_page_id(page1) != ibuf_bitmap_page_id(page2) {
+    let zip1 = io.space_zip_size(page1.space_id)?;
+    let zip2 = io.space_zip_size(page2.space_id)?;
+    let _g = if ibuf_bitmap_page_id(zip1, page1)
+        != ibuf_bitmap_page_id(zip2, page2)
+    {
         Some(IBUF_BITMAP_MUTEX.lock().await)
     } else {
         None

@@ -295,6 +295,13 @@ impl BufferPool for BufPool {
         }
     }
 
+    fn space_zip_size(&self, space: SpaceId) -> Option<usize> {
+        match self {
+            BufPool::Hash(p) => p.space_zip_size(space),
+            BufPool::Vm(p) => p.space_zip_size(space),
+        }
+    }
+
     fn stats(&self) -> BufPoolStats {
         match self {
             BufPool::Hash(p) => p.stats(),

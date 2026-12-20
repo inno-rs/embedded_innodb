@@ -1,6 +1,6 @@
 //! File-space management types and constants (`include/fsp0types.h`).
 
-use crate::innodb::innodb0types::PageNo;
+use crate::innodb::innodb0types::{DbErr, PageNo, UNIV_PAGE_SIZE};
 
 /// The ID of the system tablespace.
 pub const SYS_TABLESPACE: usize = 0;
@@ -80,3 +80,46 @@ pub const FSP_TRX_SYS_PAGE_NO: PageNo = 5;
 pub const FSP_FIRST_RSEG_PAGE_NO: PageNo = 6;
 /// `FSP_DICT_HDR_PAGE_NO`: data dictionary header page.
 pub const FSP_DICT_HDR_PAGE_NO: PageNo = 7;
+
+// Compressed tablespaces.
+
+/// `DICT_TF_ZSSIZE_SHIFT`: where the compressed page size code starts in
+/// the table flags (and so in `FSP_SPACE_FLAGS`, which are the table
+/// flags of a single-table space).
+pub const DICT_TF_ZSSIZE_SHIFT: u32 = 1;
+/// `DICT_TF_ZSSIZE_MASK`: the compressed page size code (4 bits).
+pub const DICT_TF_ZSSIZE_MASK: u32 = 15 << DICT_TF_ZSSIZE_SHIFT;
+
+/// `dict_table_flags_to_zip_size` / `fsp_flags_get_zip_size`: the
+/// compressed page size in bytes of a space with flags `flags`, 0 for an
+/// uncompressed space. A size code above 16 KiB (`PAGE_ZIP_NUM_SSIZE`) is
+/// corruption.
+///
+/// ref: include/dict0dict.ic `dict_table_flags_to_zip_size`,
+/// fsp/fsp0fsp.c `fsp_header_get_zip_size`.
+pub fn fsp_flags_get_zip_size(flags: u32) -> Result<usize, DbErr> {
+    let ssize = (flags & DICT_TF_ZSSIZE_MASK) >> DICT_TF_ZSSIZE_SHIFT;
+    if ssize == 0 {
+        return Ok(0);
+    }
+    let size = crate::page::page0zip::page_zip_ssize_to_size(ssize as u8);
+    if ssize as usize >= crate::page::page0zip::PAGE_ZIP_NUM_SSIZE {
+        return Err(DbErr::Corruption);
+    }
+    Ok(size)
+}
+
+/// The size in bytes of a page of a space whose compressed page size is
+/// `zip_size` (0 = uncompressed: `UNIV_PAGE_SIZE`).
+pub const fn fsp_page_size(zip_size: usize) -> usize {
+    if zip_size == 0 { UNIV_PAGE_SIZE } else { zip_size }
+}
+
+/// Whether `zip_size` is 0 or a valid compressed page size (1..16 KiB, a
+/// power of two).
+pub const fn fsp_zip_size_is_valid(zip_size: usize) -> bool {
+    zip_size == 0
+        || (zip_size.is_power_of_two()
+            && zip_size >= crate::page::page0zip::PAGE_ZIP_MIN_SIZE
+            && zip_size <= UNIV_PAGE_SIZE)
+}

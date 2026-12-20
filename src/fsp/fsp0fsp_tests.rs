@@ -101,11 +101,23 @@ mod tests {
 
     #[test]
     fn descriptor_page_arithmetic() {
-        assert_eq!(xdes_calc_descriptor_page(0), 0);
-        assert_eq!(xdes_calc_descriptor_page(16383), 0);
-        assert_eq!(xdes_calc_descriptor_page(16384), 16384);
-        assert_eq!(xdes_calc_descriptor_index(64), 1);
-        assert_eq!(xdes_calc_descriptor_index(16384 + 130), 2);
+        assert_eq!(xdes_calc_descriptor_page(0, 0), 0);
+        assert_eq!(xdes_calc_descriptor_page(0, 16383), 0);
+        assert_eq!(xdes_calc_descriptor_page(0, 16384), 16384);
+        assert_eq!(xdes_calc_descriptor_index(0, 64), 1);
+        assert_eq!(xdes_calc_descriptor_index(0, 16384 + 130), 2);
+        // Compressed spaces: a descriptor page per zip_size pages.
+        assert_eq!(xdes_calc_descriptor_page(1024, 1023), 0);
+        assert_eq!(xdes_calc_descriptor_page(1024, 1024), 1024);
+        assert_eq!(xdes_calc_descriptor_page(4096, 9000), 8192);
+        assert_eq!(xdes_calc_descriptor_index(1024, 1024 + 130), 2);
+        assert_eq!(xdes_calc_descriptor_index(2048, 2047), 31);
+        assert_eq!(xdes_per_page(1024), 16);
+        assert_eq!(xdes_per_page(0), XDES_PER_PAGE);
+        assert_eq!(
+            [0, 1024, 2048, 4096, 8192, 16384].map(fsp_seg_inodes_per_page),
+            [85, 5, 10, 21, 42, 85]
+        );
         let x =
             XdesRef { page_no: 16384, off: XDES_ARR_OFFSET + 3 * XDES_SIZE };
         assert_eq!(x.first_page(), 16384 + 192);

@@ -93,7 +93,8 @@ async fn ibuf_reset_free_bits<IO: FspIo + ?Sized>(
     space: SpaceId,
     page_no: PageNo,
 ) -> Result<(), DbErr> {
-    let bitmap = xdes_calc_descriptor_page(page_no) + FSP_IBUF_BITMAP_OFFSET;
+    let bitmap =
+        xdes_calc_descriptor_page(0, page_no) + FSP_IBUF_BITMAP_OFFSET;
     let bit = (page_no as usize % UNIV_PAGE_SIZE) * IBUF_BITS_PER_PAGE
         + IBUF_BITMAP_FREE;
     let mut p = io.page_mut(space, bitmap).await?;

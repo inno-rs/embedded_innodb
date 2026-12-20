@@ -261,6 +261,10 @@ impl FilePages for EnvMtr<'_> {
     fn set_log_mode(&mut self, mode: MtrLogMode) -> MtrLogMode {
         each!(self, m => FilePages::set_log_mode(m, mode))
     }
+
+    fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
+        each_ref!(self, m => FilePages::space_zip_size(m, space))
+    }
 }
 
 impl FspIo for EnvMtr<'_> {
