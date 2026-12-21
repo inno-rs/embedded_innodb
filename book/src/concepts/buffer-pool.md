@@ -69,5 +69,9 @@ doublewrite copy.
 
 ## Read-ahead
 
-Linear read-ahead fetches a whole extent when accesses within it are sequential;
-random read-ahead fetches the rest of an extent when many of its pages are hot.
+Linear read-ahead (`buf_read_ahead_linear`) reads the next area of pages in the
+background when nearly every page of the current one was accessed in order. The area
+is up to 64 pages (an extent), aligned. The next area follows the page's FIL_PAGE_NEXT
+or FIL_PAGE_PREV link. The prefetched pages enter the LRU list at the midpoint, so a
+scan does not push the working set out. 1.0.6 had removed random read-ahead, and
+this engine does not have it either.

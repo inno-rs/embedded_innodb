@@ -1118,6 +1118,46 @@ pub(crate) async fn lru_scan_keeps_the_working_set<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Linear read-ahead (`buf_read_ahead_linear`): an ascending scan of a
+/// chain of linked pages reads the next area in the background once it
+/// has accessed a whole area in order.
+pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
+    let env = Env::with_pages(256);
+    for n in 0..256u32 {
+        let mut p = initial_page(n);
+        p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
+            .copy_from_slice(&n.wrapping_sub(1).to_be_bytes());
+        p[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
+            .copy_from_slice(&(n + 1).to_be_bytes());
+        buf_flush_init_for_writing(&mut p, 1000 + u64::from(n), true);
+        env.put_disk_page(n, p.as_slice()).await;
+    }
+    // 1024 frames: areas of 32 pages.
+    let p = F::make(&env, cfg(1024), env.deps());
+    for n in 0..64u32 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    // Reads of 32..64 were requested by read-ahead after the first area;
+    // the access to 63 requested 64..96.
+    for _ in 0..1000 {
+        if (64..96).all(|n| p.peek(pid(n))) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!((64..96).all(|n| p.peek(pid(n))));
+    assert!(!p.peek(pid(96)));
+    let st = p.stats();
+    assert!(st.read_ahead_pages >= 64, "{st:?}");
+    // A random access pattern reads nothing ahead.
+    let before = p.stats().read_ahead_pages;
+    for n in [200u32, 130, 250, 170, 140] {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    assert_eq!(p.stats().read_ahead_pages, before);
+    F::quiescent(&p).await;
+}
+
 /// Instantiate the suite for a factory.
 #[macro_export]
 macro_rules! conformance_suite {
@@ -1145,6 +1185,7 @@ macro_rules! conformance_suite {
             prefetch_reads_in_background,
             background_flusher_keeps_free_frames,
             lru_scan_keeps_the_working_set,
+            linear_read_ahead_follows_a_scan,
         );
     };
     (@t $factory:ty; $($name:ident),* $(,)?) => {

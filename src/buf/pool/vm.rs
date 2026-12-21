@@ -416,7 +416,9 @@ impl VmInner {
             match self.core.lot.latch(at.word, latch).await {
                 Ok(()) => match self.check_latched(&at, id) {
                     Some(b) => {
-                        self.touch(b);
+                        if self.touch(b) == 0 {
+                            self.read_ahead(id, b);
+                        }
                         return Ok(Some(Latched {
                             b,
                             word: at.word,
@@ -432,7 +434,9 @@ impl VmInner {
                 Err(_) if mode == GetMode::IfInPool => return Ok(None),
                 Err(_) => {
                     if let Some(l) = self.miss(id, at, latch).await? {
-                        self.touch(l.b);
+                        if self.touch(l.b) == 0 {
+                            self.read_ahead(id, l.b);
+                        }
                         return Ok(Some(l));
                     }
                 }
@@ -907,7 +911,26 @@ impl VmInner {
         }
     }
 
-    fn prefetch(self: &Arc<Self>, ids: &[PageId]) {
+    /// `buf_read_ahead_linear` on the first access to `id` in descriptor
+    /// `b` (latched by the caller).
+    fn read_ahead(self: &Arc<Self>, id: PageId, b: DescId) {
+        if !self.core.tuning.read_ahead() {
+            return;
+        }
+        // SAFETY: U2: the caller holds a latch on the page bound to `b`
+        // until it returns the guard, after this call.
+        let frame = unsafe { self.core.frame(b) };
+        let ids = super::rea::linear_read_ahead_pages(&**self, id, frame);
+        if !ids.is_empty() {
+            let n = self.prefetch(&ids);
+            Counters::add(&self.core.counters.read_ahead, n as u64);
+        }
+    }
+
+    /// Starts background reads of the absent pages among `ids`; returns
+    /// how many were started.
+    fn prefetch(self: &Arc<Self>, ids: &[PageId]) -> usize {
+        let mut started = 0;
         for &id in ids {
             let Ok(at) = self.locate_or_grow(id) else { continue };
             if !at.word.load().is_evicted() {
@@ -919,19 +942,23 @@ impl VmInner {
             } else if let Some(z) = self.core.buddy_try_alloc(zip_size) {
                 Some(z)
             } else {
-                let Some(c) = self.free_list().1.pop() else { return };
+                let Some(c) = self.free_list().1.pop() else {
+                    return started;
+                };
                 Some(self.core.buddy_add_chunk_alloc(c, zip_size))
             };
             let Some(b) = self.free_list().1.pop() else {
                 self.free_zip_block(zblock);
-                return;
+                return started;
             };
             if !self.claim(&at, id, b, true, (zip_size, zblock)) {
                 continue;
             }
             self.in_flight.fetch_add(1, Ordering::AcqRel);
             self.rt.spawn(Box::pin(read_in(self.clone(), b, id, None)));
+            started += 1;
         }
+        started
     }
 
     fn note_modification(
@@ -1099,6 +1126,7 @@ impl VmInner {
             dblwr_pages_written: Counters::get(&c.dblwr_pages),
             dblwr_writes: Counters::get(&c.dblwr_writes),
             read_errors: Counters::get(&c.read_errors),
+            read_ahead_pages: Counters::get(&c.read_ahead),
             pages_made_young: Counters::get(&c.made_young),
             pages_not_made_young: Counters::get(&c.not_made_young),
         }
@@ -1261,6 +1289,37 @@ async fn read_in(
     drop(undo);
     if let Some(tx) = tx {
         let _ = tx.send(res);
+    }
+}
+
+impl super::rea::ReadAheadPool for VmInner {
+    fn n_frames(&self) -> usize {
+        self.core.len()
+    }
+
+    fn pending_reads(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    fn space_size(&self, space: u32) -> Option<(u32, usize)> {
+        let s = self.flush.fil.space_get_by_id(space)?;
+        Some((s.size_in_pages() as u32, s.zip_size()))
+    }
+
+    fn access_time(&self, id: PageId) -> Option<u32> {
+        let at = self.space.locate(id)?;
+        if at.word.load().is_evicted() {
+            return None;
+        }
+        let b = at.desc.load(Ordering::Acquire);
+        if b as usize >= self.core.len() {
+            return None;
+        }
+        let m = self.core.meta(b);
+        if m.has_flag(F_READ_IN) || m.page_id() != Some(id) {
+            return None;
+        }
+        Some(m.access_time.load(Ordering::Relaxed))
     }
 }
 
