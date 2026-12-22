@@ -25,7 +25,8 @@ fn data_dir() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("innodb-tpcc-{}-{millis}", std::process::id()))
+    std::env::temp_dir()
+        .join(format!("innodb-tpcc-{}-{millis}", std::process::id()))
 }
 
 fn main() -> ExitCode {
