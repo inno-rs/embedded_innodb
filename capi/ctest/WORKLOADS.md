@@ -35,6 +35,7 @@ Both drivers read these:
 | `WL_BUFFER_POOL_MB` | 256 | Buffer pool size, MiB. |
 | `WL_LOG_FILE_MB` | 64 | Redo log file size, MiB. |
 | `WL_FLUSH_LOG_AT_COMMIT` | 1 | `0`/`1`/`2`, as InnoDB. `0` is fastest (no per-commit fsync); `1` is durable. |
+| `INNODB_REDO_LOG` | 1 | Set to `0` (or `off`) for **no-WAL mode**: the engine writes no redo log at all. There is no crash recovery, but a coordinated shutdown persists all data and a restart reopens it. Engine-wide (honoured by any `ib_*` embedder), not workload-specific. |
 
 Because this is an unoptimised **debug** build with real fsync logging,
 absolute throughput is modest; the point is that the full workloads run to

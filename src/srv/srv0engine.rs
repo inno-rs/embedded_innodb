@@ -55,7 +55,7 @@ use crate::{
         api::{BufferPool, ShutdownFlush},
         dblwr::DoubleWrite,
         runtime::TokioRuntime,
-        wal::RedoWal,
+        wal::{LsnSource, NoRedo, RedoWal, WalFlush},
     },
     dict::{
         dict0boot::{
@@ -345,6 +345,9 @@ pub struct Srv {
     /// The headroom kept for the row id counter (see
     /// [`Srv::reserve_row_id`]).
     row_id_flushed: tokio::sync::Mutex<u64>,
+    /// No-WAL mode's LSN source (`None` when redo logging is on); used at
+    /// shutdown to stamp the data files' flushed LSN.
+    lsn_source: Option<Arc<LsnSource>>,
     tasks: Mutex<Option<Tasks>>,
     shut_down: AtomicBool,
 }
@@ -564,6 +567,7 @@ impl Srv {
             buf_size: cfg.log_buffer_size,
             use_checksums: cfg.checksums,
             recovery_memory: (cfg.buf_pool_size as usize).max(8 << 20),
+            redo_log: cfg.redo_log,
         };
         let (log, report) = {
             let store = if data.create_new_db {
@@ -660,9 +664,20 @@ impl Srv {
         pcfg.lru_old_threshold_ms =
             cfg.lru_block_access_recency.min(u64::from(u32::MAX)) as u32;
         pcfg.pool_impl = cfg.pool_impl;
+        // No-WAL mode (redo_log off): page writes are not logged, so LSNs
+        // come from an in-memory counter seeded at the log's current LSN
+        // (LOG_START_LSN for a new database, or the data files' flushed LSN
+        // after a clean restart), keeping page LSNs monotonic. No crash
+        // recovery; only a coordinated shutdown is safe.
+        let lsn_source: Option<Arc<LsnSource>> =
+            (!cfg.redo_log).then(|| Arc::new(LsnSource::new(log.get_lsn())));
+        let wal: Arc<dyn WalFlush> = match &lsn_source {
+            Some(s) => Arc::new(NoRedo::new(s.clone())),
+            None => Arc::new(RedoWal(log.clone())),
+        };
         let deps = PoolDeps {
             fil: fil.clone(),
-            wal: Arc::new(RedoWal(log.clone())),
+            wal,
             doublewrite,
             runtime: TokioRuntime::current(),
             background_flusher: true,
@@ -682,8 +697,11 @@ impl Srv {
         ));
         let menv =
             MtrEnv::new(fil.clone(), autoextend, Some(lock_sys.clone()));
-        let stack =
-            Arc::new(PoolStack::new(pool, LogSink::Redo(log.clone()), menv));
+        let log_sink = match &lsn_source {
+            Some(s) => LogSink::NoRedo(s.clone()),
+            None => LogSink::Redo(log.clone()),
+        };
+        let stack = Arc::new(PoolStack::new(pool, log_sink, menv));
         let io = PageEnv::Pool(stack.clone());
 
         // 4. A new database: the system tablespace.
@@ -786,6 +804,7 @@ impl Srv {
             created: data.create_new_db,
             file_format_max: tokio::sync::Mutex::new(file_format_max),
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
+            lsn_source,
             tasks: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         });
@@ -827,13 +846,16 @@ impl Srv {
         };
         let purge_task =
             srv.purge.spawn(srv.row.purger(), Duration::from_secs(1));
-        let log_task = LogBackgroundTask::spawn_default(
-            log,
-            Arc::new(StackPreflush(stack)),
-        );
+        // No-WAL mode has no redo to write or checkpoint in the background.
+        let log_task = srv.cfg.redo_log.then(|| {
+            LogBackgroundTask::spawn_default(
+                log,
+                Arc::new(StackPreflush(stack)),
+            )
+        });
         let ibuf_task = srv.ibuf.spawn_background(cfg_io_capacity(&srv));
         *srv.tasks.lock() = Some(Tasks {
-            log: Some(log_task),
+            log: log_task,
             purge: Some(purge_task),
             rollback,
             ibuf: Some(ibuf_task),
@@ -1125,7 +1147,12 @@ impl Srv {
                         .await,
                 );
                 note(self.stack.pool.shutdown(ShutdownFlush::Normal).await);
-                let lsn = self.log.last_checkpoint_lsn();
+                // In no-WAL mode the real log LSN never advanced; the data
+                // files' true flushed LSN is the in-memory LSN counter.
+                let lsn = match &self.lsn_source {
+                    Some(s) => s.current(),
+                    None => self.log.last_checkpoint_lsn(),
+                };
                 note(self.write_flushed_lsn_to_data_files(lsn).await);
                 if self.verbose() {
                     info!("shutdown completed; log sequence number {lsn}");

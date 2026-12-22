@@ -450,6 +450,13 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         lru_block_access_recency: int(c, "lru_block_access_recency")?,
         adaptive_flushing: boolean(c, "adaptive_flushing")?,
         btr_search_enabled: !boolean(c, "adaptive_hash_index")?,
+        // Extension (not in 1.0.6): skip writing the redo log. Set
+        // `INNODB_REDO_LOG=0` (or off/false/no). No crash recovery; only a
+        // coordinated shutdown and restart are safe.
+        redo_log: !matches!(
+            std::env::var("INNODB_REDO_LOG").as_deref(),
+            Ok("0") | Ok("off") | Ok("OFF") | Ok("false") | Ok("no")
+        ),
     };
     Ok(SrvStartup {
         cfg,
@@ -497,6 +504,25 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
+        Self::startup_impl(config, file_format, pool, None).await
+    }
+
+    /// [`Engine::startup`] forcing redo logging off (no-WAL mode),
+    /// regardless of `INNODB_REDO_LOG`. For tests.
+    #[doc(hidden)]
+    pub async fn startup_no_redo(
+        config: Config,
+        file_format: Option<&str>,
+    ) -> Result<Engine> {
+        Self::startup_impl(config, file_format, None, Some(false)).await
+    }
+
+    async fn startup_impl(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
+        redo_log: Option<bool>,
+    ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
         {
@@ -516,6 +542,9 @@ impl Engine {
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;
+        }
+        if let Some(r) = redo_log {
+            startup.cfg.redo_log = r;
         }
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")

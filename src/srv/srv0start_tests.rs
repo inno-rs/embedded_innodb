@@ -30,6 +30,7 @@ mod tests {
             buf_size: 256 * 1024,
             use_checksums: true,
             recovery_memory: 16 << 20,
+            redo_log: true,
         }
     }
 
