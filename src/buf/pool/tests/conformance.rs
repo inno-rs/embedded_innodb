@@ -779,6 +779,13 @@ pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
         assert!(!p.peek(pid(n)));
     }
     assert_eq!(env.disk_page(SPACE, 1).await, initial_page(1).to_vec());
+    // The file still has the page, without the changes just discarded: once
+    // the space is being deleted a reader must not load it again.
+    env.fil.start_delete(SPACE);
+    assert_eq!(
+        get(&p, 1, LatchMode::Shared).await.err(),
+        Some(DbErr::TablespaceDeleted)
+    );
     p.space_added(SPACE + 1, 10).unwrap();
     p.space_extended(SPACE + 1, 20).unwrap();
     F::quiescent(&p).await;

@@ -114,6 +114,9 @@ mod tests {
         assert!(!fil.tablespace_deleted_or_being_deleted(3, -1));
         assert!(fil.tablespace_deleted_or_being_deleted(3, 5));
         assert!(fil.tablespace_deleted_or_being_deleted(99, -1));
+        fil.start_delete(3);
+        assert!(fil.tablespace_deleted_or_being_deleted(3, 4));
+        assert!(!fil.tablespace_deleted_or_being_deleted(4, 5));
     }
 
     #[rstest]

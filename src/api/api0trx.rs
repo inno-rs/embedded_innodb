@@ -22,7 +22,9 @@ use super::{
 };
 use crate::{
     dict::{dict0dict::DictLatch, dict0mem::DictTable},
-    lock::{lock0trx::IsolationLevel, lock0types::LockMode},
+    lock::{
+        lock0lock::LockStatus, lock0trx::IsolationLevel, lock0types::LockMode,
+    },
     row::row0trx::trx_handle,
     srv::{
         Srv,
@@ -291,8 +293,30 @@ impl Trx {
     ) -> Result<()> {
         let srv = self.engine.srv()?;
         t.start_if_not_started().await?;
-        let r =
-            srv.lock_sys.lock_table_wait(&trx_handle(t), table_id, mode).await;
+        let handle = trx_handle(t);
+        let r = loop {
+            match srv.lock_sys.lock_table(0, &handle, table_id, mode) {
+                Ok(LockStatus::Granted) => break Ok(()),
+                Ok(LockStatus::Waiting(w)) => {
+                    // srv_suspend_user_thread: the dictionary latch is not
+                    // held during the wait. The lock's owner may need the
+                    // dictionary mutex to finish.
+                    let had = self.take_latch().map(|l| l.is_exclusive());
+                    let r = w.wait().await;
+                    if let Some(x) = had {
+                        self.restore_latch(if x {
+                            srv.dict.lock_data_dictionary().await
+                        } else {
+                            srv.dict.freeze_data_dictionary().await
+                        });
+                    }
+                    if let Err(e) = r {
+                        break Err(e);
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
         match r {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -406,6 +430,27 @@ impl Trx {
         lookup_table(srv, Some(self), Lookup::Name(name)).await
     }
 
+    /// Locks `table` for a DDL operation of this transaction, which holds
+    /// the X schema latch, and returns the table's id. The latch is released
+    /// during a lock wait, so that another TRUNCATE may have renumbered the
+    /// table meanwhile, or a DROP removed it.
+    async fn lock_table_ddl(
+        &self,
+        table: &DictTable,
+        mode: LockMode,
+    ) -> Result<u64> {
+        let name = table.name.to_string();
+        let mut id = table.id;
+        loop {
+            self.lock_table_wait(id, mode).await?;
+            let now = self.lookup(&name).await?.ok_or(DbErr::TableNotFound)?;
+            if now.id == id {
+                return Ok(id);
+            }
+            id = now.id;
+        }
+    }
+
     /// `ddl_truncate_table` of `table` (the transaction holds the X
     /// schema latch): X-locks the table, truncates it and commits; returns
     /// the table's new id.
@@ -414,14 +459,14 @@ impl Trx {
         table: &DictTable,
     ) -> Result<TableId> {
         let (srv, t) = self.ddl_ctx().await?;
-        self.lock_table_wait(table.id, LockMode::X).await?;
         let name = table.name.to_string();
+        let table_id = self.lock_table_ddl(table, LockMode::X).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
         let r =
             ops.ddl().truncate_table(&latch, &ops.dtrx, name.as_bytes()).await;
         self.restore_latch(latch);
-        srv.refresh_row_table(table.id);
+        srv.refresh_row_table(table_id);
         r.map_err(ddl_err)?;
         let new = lookup_table(&srv, Some(self), Lookup::Name(&name))
             .await?
@@ -592,7 +637,7 @@ impl Trx {
             zip_btree_pending()?;
         }
         // ib_create_secondary_index: S lock on the table, then the index.
-        self.lock_table_wait(table.id, LockMode::S).await?;
+        let table_id = self.lock_table_ddl(&table, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
         let proto = index_proto(&table.name.to_string(), schema, false);
@@ -600,7 +645,7 @@ impl Trx {
         self.restore_latch(latch);
         let index = r.map_err(ddl_err)?;
         let rt =
-            srv.refresh_row_table(table.id).ok_or(DbErr::TableNotFound)?;
+            srv.refresh_row_table(table_id).ok_or(DbErr::TableNotFound)?;
         match build_index(&srv, &t, &rt, index.id).await {
             Ok(()) => {}
             // 1.0.6 (`ib_create_secondary_index`) overwrites the build
@@ -622,14 +667,14 @@ impl Trx {
                 let ops = SrvDdl::new(&srv, &t).await?;
                 let _ = ops
                     .ddl()
-                    .drop_index(&latch, &ops.dtrx, table.id, index.id)
+                    .drop_index(&latch, &ops.dtrx, table_id, index.id)
                     .await;
                 self.restore_latch(latch);
-                srv.refresh_row_table(table.id);
+                srv.refresh_row_table(table_id);
                 return Err(e);
             }
         }
-        Ok(IndexId(pack_index_id(table.id, index.id)?))
+        Ok(IndexId(pack_index_id(table_id, index.id)?))
     }
 
     /// `ib_index_drop`: needs the exclusive schema latch.

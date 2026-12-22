@@ -31,6 +31,7 @@ use super::{
     api0cfg::{FILE_FORMATS, file_format_id},
     api0ddl::{
         Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
+        with_open_table,
     },
     api0sch::{normalize_table_name, table_name_check, table_schema_check},
 };
@@ -811,12 +812,10 @@ impl Engine {
     ) -> Result<Cursor<'t>> {
         let srv = self.inner.srv()?;
         let name = normalize_table_name(name);
-        let t = lookup_table(srv, trx, Lookup::Name(&name))
-            .await?
-            .filter(|t| !t.indexes.is_empty())
-            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
-        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
-        Cursor::open(self.inner.clone(), trx, rt, 0)
+        with_open_table(srv, trx, Lookup::Name(&name), |rt| {
+            Cursor::open(self.inner.clone(), trx, rt, 0)
+        })
+        .await
     }
 
     /// `ib_cursor_open_table_using_id`.
@@ -826,12 +825,10 @@ impl Engine {
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
         let srv = self.inner.srv()?;
-        let t = lookup_table(srv, trx, Lookup::Id(id.0))
-            .await?
-            .filter(|t| !t.indexes.is_empty())
-            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
-        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
-        Cursor::open(self.inner.clone(), trx, rt, 0)
+        with_open_table(srv, trx, Lookup::Id(id.0), |rt| {
+            Cursor::open(self.inner.clone(), trx, rt, 0)
+        })
+        .await
     }
 
     /// `ib_cursor_open_index_using_id`: the packed id selects table and
@@ -842,17 +839,16 @@ impl Engine {
         trx: Option<&'t Trx>,
     ) -> Result<Cursor<'t>> {
         let srv = self.inner.srv()?;
-        let t = lookup_table(srv, trx, Lookup::Id(id.0 >> 32))
-            .await?
-            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
-        let rt = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
         let ix = id.0 & 0xFFFF_FFFF;
-        let pos = rt
-            .indexes
-            .iter()
-            .position(|i| i.def.id == ix)
-            .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
-        Cursor::open(self.inner.clone(), trx, rt, pos)
+        with_open_table(srv, trx, Lookup::Id(id.0 >> 32), |rt| {
+            let pos = rt
+                .indexes
+                .iter()
+                .position(|i| i.def.id == ix)
+                .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+            Cursor::open(self.inner.clone(), trx, rt, pos)
+        })
+        .await
     }
 
     /// `ib_table_lock` without a cursor; see [`Trx::table_lock`].

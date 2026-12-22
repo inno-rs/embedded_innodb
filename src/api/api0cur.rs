@@ -234,13 +234,18 @@ impl<'t> Cursor<'t> {
                 index,
             ));
         };
+        // As in 1.0.6 the dictionary mutex covers the lookup and the new
+        // table handle (it is already held under the X schema latch), so
+        // DDL in progress is not seen half done.
+        let srv = self.srv()?;
+        let _mutex = match self.trx {
+            Some(t) if t.schema_lock_is_exclusive() => None,
+            _ => Some(srv.dict.mutex_enter().await),
+        };
         // The open cursor keeps the table in the cache (its handle count),
         // so it is normally there; if not, the cursor's view is used.
-        let rt = self
-            .engine
-            .srv()
-            .ok()
-            .and_then(|srv| srv.refresh_row_table(l.rt.dict.id))
+        let rt = srv
+            .refresh_row_table(l.rt.dict.id)
             .unwrap_or_else(|| l.rt.clone());
         let index = rt
             .indexes

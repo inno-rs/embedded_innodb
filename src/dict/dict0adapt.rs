@@ -262,6 +262,7 @@ impl DictAdapters {
         if !self.fil.space_exists_in_mem(space) {
             return Ok(false);
         }
+        self.fil.start_delete(space);
         let ibuf = self.ibuf.lock().upgrade();
         if let Some(ibuf) = ibuf {
             ibuf.drop_space(space).await?;

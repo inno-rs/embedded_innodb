@@ -12,13 +12,14 @@ use super::{
 use crate::{
     data::data0types::{DATA_CUSTOM_TYPE, DATA_NOT_NULL, DATA_UNSIGNED},
     dict::{
-        dict0dict::DictLatch,
+        dict0dict::{DictLatch, DictMutexGuard},
         dict0mem::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
             DICT_UNIQUE, DictIndex, DictTable,
         },
     },
+    row::row0types::RowTable,
     srv::Srv,
 };
 
@@ -69,6 +70,41 @@ pub(crate) async fn lookup_table(
     }))
 }
 
+/// `dict_table_get(name, TRUE)` and the cursor creation after it: looks
+/// the table up and runs `open` on its row-layer descriptor (which takes
+/// the table handle) in one dictionary mutex section. Without it a cursor
+/// could be opened on a table that TRUNCATE has half rebuilt: the new
+/// tablespace with the old table id, or before its trees exist. The mutex
+/// is the one of `trx`'s X latch when it holds it.
+pub(crate) async fn with_open_table<T>(
+    srv: &Srv,
+    trx: Option<&Trx>,
+    key: Lookup<'_>,
+    open: impl FnOnce(Arc<RowTable>) -> Result<T>,
+) -> Result<T> {
+    let mutex = match trx {
+        Some(t) if t.schema_lock_is_exclusive() => None,
+        _ => Some(srv.dict.mutex_enter().await),
+    };
+    let latch = trx.and_then(Trx::take_latch);
+    let r = match &mutex {
+        Some(g) => load_low(srv, g, key).await,
+        None => load(srv, latch.as_ref(), key).await,
+    };
+    if let (Some(t), Some(l)) = (trx, latch) {
+        t.restore_latch(l);
+    }
+    let t = r?
+        .filter(|t| {
+            if t.ibd_file_missing {
+                warn!("The .ibd file for table {} is missing.", t.name);
+            }
+            !t.ibd_file_missing && !t.indexes.is_empty()
+        })
+        .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
+    open(srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?)
+}
+
 async fn load(
     srv: &Srv,
     latch: Option<&DictLatch>,
@@ -82,6 +118,14 @@ async fn load(
             &own
         }
     };
+    load_low(srv, g, key).await
+}
+
+async fn load_low(
+    srv: &Srv,
+    g: &DictMutexGuard,
+    key: Lookup<'_>,
+) -> Result<Option<Arc<DictTable>>> {
     let l = srv.loader();
     let r = match key {
         Lookup::Name(n) => l.table_get(g, n.as_bytes(), false).await,
