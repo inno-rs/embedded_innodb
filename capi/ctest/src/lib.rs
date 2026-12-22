@@ -3,7 +3,7 @@
 //! The library links the C objects built by `build.rs` together with
 //! `innodb-capi-abi`; the tests in `tests/` call into them.
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int};
 
 // Linked for its `ib_*` symbols, which the C code calls.
 pub use innodb_capi_abi as abi;
@@ -13,6 +13,23 @@ unsafe extern "C" {
     /// directory path ending in `/`): 0 on success, otherwise the line of
     /// the first failed check.
     pub fn capi_c_smoke(dir: *const std::ffi::c_char) -> c_int;
+
+    /// The YCSB workload driver (`c/ycsb.c`). Data and log files go under
+    /// `data_dir` (a path ending in `/`); `argc`/`argv` are the driver's
+    /// command line. Returns a process exit code.
+    pub fn ycsb_run(
+        data_dir: *const c_char,
+        argc: c_int,
+        argv: *mut *mut c_char,
+    ) -> c_int;
+
+    /// The TPC-C workload driver (`c/tpcc.c`), with the same calling
+    /// convention as [`ycsb_run`].
+    pub fn tpcc_run(
+        data_dir: *const c_char,
+        argc: c_int,
+        argv: *mut *mut c_char,
+    ) -> c_int;
 }
 
 /// The original 1.0.6 test programs: which compiled and linked, and which

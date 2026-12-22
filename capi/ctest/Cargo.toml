@@ -28,6 +28,20 @@ path = "src/bin/apidiff.rs"
 test = false
 doctest = false
 
+# `ycsb` / `tpcc`: the C workload drivers (c/ycsb.c, c/tpcc.c) run against
+# our C ABI. See src/bin/{ycsb,tpcc}.rs.
+[[bin]]
+name = "ycsb"
+path = "src/bin/ycsb.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "tpcc"
+path = "src/bin/tpcc.rs"
+test = false
+doctest = false
+
 # The ib_* API differential suite: c/api_diff.c against the original C
 # library and against ours, compared test by test.
 [[test]]
