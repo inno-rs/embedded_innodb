@@ -1,125 +1,64 @@
 # Embedded InnoDB in Rust
 
-A Rust port of **Embedded InnoDB 1.0.6**, the embeddable form of the InnoDB storage
-engine (Innobase Oy / Oracle, later continued as HailDB).
+A from-scratch Rust re-implementation of **Embedded InnoDB 1.0.6** — the
+embeddable, SQL-less form of the InnoDB storage engine (Innobase Oy / Oracle,
+later continued as HailDB) — with an async-first Rust API and a drop-in C ABI.
 
 [![Rust](https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml/badge.svg)](https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml)
 [![codecov](https://codecov.io/gh/inno-rs/embedded_innodb/branch/main/graph/badge.svg)](https://codecov.io/gh/inno-rs/embedded_innodb)
 [![Rust 1.89.0](https://img.shields.io/badge/rust-1.89.0-orange.svg)](rust-toolchain.toml)
+[![Docs](https://img.shields.io/badge/docs-the%20book-blue.svg)](https://inno-rs.github.io/embedded_innodb/)
 
-> [!WARNING]
-> **Early development. Not usable as a database yet.**
-> The engine is being rewritten layer by layer. There is no public API, no
-> transactions, no crash recovery, and files written by this crate are not yet
-> readable by Embedded InnoDB 1.0.6 (or the other way round). Expect breaking
-> changes everywhere.
+Embedded InnoDB gave C programs a transactional B+tree storage engine as a
+library: a small `ib_*` API, ACID transactions, MVCC, crash recovery, and no
+SQL layer. This project brings that engine to Rust — idiomatic and async on the
+inside, source- and ABI-compatible with 1.0.6 on the outside.
 
-## Why
+It is a real, working engine. It boots, runs ACID transactions with MVCC and
+crash recovery over a buffer-pool-backed B+tree, and drives end-to-end OLTP and
+key-value workloads (YCSB and TPC-C) through its C ABI. The original Embedded
+InnoDB C test programs compile and link against that ABI unchanged, and 23 of
+the 24 pass.
 
-Embedded InnoDB gave C programs a transactional B+tree storage engine as a library,
-with a small `ib_*` API and no SQL layer. This project aims to provide the same
-engine in Rust, keeping compatibility with the original where it matters:
+> [!NOTE]
+> **Pre-1.0 and under active development.** The engine works and is exercised by
+> a large test suite, the reference conformance programs and the bundled
+> benchmarks, but it is not production-hardened: the API and on-disk layout may
+> still change, full cross-engine on-disk round-trips with 1.0.6 are a goal
+> rather than a guarantee, and compressed tables, the internal SQL parser and the
+> adaptive hash index are out of scope (see [Status](#status)). Release builds do
+> not compile yet — use debug builds.
 
-1. **Async Rust API.** An idiomatic, async-first (Tokio) Rust API with the same
-   semantics as the 111 `ib_*` functions in Embedded InnoDB 1.0.6's `api0api.h`:
-   RAII handles for transactions, cursors and tuples, and errors that map 1:1 onto
-   `ib_err_t`.
-2. **C ABI.** A synchronous `extern "C"` layer and a generated header, so existing C
-   programs compile and link against this crate unchanged. It drives the async
-   engine on an internal runtime.
-3. **On-disk format.** Byte-compatible pages, records, checksums, redo log and
-   system tablespace, in both directions.
-4. **Conformance.** Progress is measured by porting the original Embedded InnoDB
-   test programs (`ib_test1`, `ib_cursor`, `ib_ddl`, ...) and running the C
-   originals against the C ABI: 23 of the 24 conform (`ib_deadlock` and `ib_perf1`
-   on Linux only; `ib_zip` needs compressed tables, unsupported by decision).
+## Highlights
 
-## Status
+- **The full `ib_*` API.** All 111 functions of 1.0.6's `api0api.h`, as an
+  idiomatic async (Tokio) Rust API with RAII handles for transactions, cursors
+  and tuples, and errors that map 1:1 onto `ib_err_t`.
+- **A drop-in C ABI.** A synchronous `extern "C"` layer and a generated
+  `innodb.h` (`libinnodb.a` / `libinnodb.so`), so existing C programs compile and
+  link unchanged; it drives the async engine on an internal runtime.
+- **ACID storage, the whole stack.** Clustered and secondary B+trees with
+  split/merge and persistent cursors; a buffer pool with LRU, flush list and
+  doublewrite; write-ahead logging through mini-transactions with group commit
+  and checkpoints; MVCC read views, undo logging, rollback, savepoints and purge;
+  table and record locking (gap and next-key) with deadlock detection; a
+  persistent data dictionary with DDL; and checkpoint-based crash recovery.
+- **Async-first, no blocked threads.** Built on Tokio with cancellation-safe
+  engine futures and async-aware page latches, so a B-tree descent awaits a page
+  read instead of parking a thread. Background work — the flusher, checkpoints
+  and purge — runs as tasks rather than dedicated OS threads.
+- **Benchmarks included.** YCSB-core (workloads A–F, uniform or Zipfian) and a
+  faithful-core TPC-C driver, written in C against the ABI and run from `cargo`.
+  See [Benchmarking](#benchmarking).
+- **Extensions.** An optional no-WAL mode for throughput experiments (skip redo;
+  a coordinated shutdown and restart still work), and an on-demand, reader-safe
+  LSN-keyed trim of MVCC history.
 
-The rewrite goes bottom-up: a layer is only started once the layers below it meet
-their definition of done. See [`docs/compat/ROADMAP.md`](docs/compat/ROADMAP.md) for
-the full plan and [`docs/compat/API.md`](docs/compat/API.md) for per-function status.
-
-| Layer | Modules | State |
-|---|---|---|
-| Foundations | `mach`, `ut`, `fut`, `data`, `rem`, `page` | Exists, needs fixes (byte-order and format bugs listed in [ON_DISK.md §10](docs/compat/ON_DISK.md)) |
-| File I/O | `os`, `fil` | Exists (partial), being rewritten |
-| Buffer pool | `buf` | Exists (partial), being rewritten around RAII page guards |
-| Mini-transactions and redo | `mtr`, `log` | Exists (partial, no recovery), to be rewritten |
-| Space management | `fsp` | Exists (partial), layouts kept, allocation to be rewritten |
-| B+tree | `btr` | Exists (partial; cursor, persistent cursor), to be rewritten |
-| Dictionary | `dict` | In-memory cache only; no `SYS_*` tables, no DDL. Planned |
-| Rows | `row` | Stub (`row0ins` does nothing). Planned |
-| Transactions, undo, MVCC | `trx` | Skeleton and partial undo; no read views. Planned |
-| Locking | `lock` | Exists (in-memory lock queues, deadlock detection), to be audited and integrated |
-| Crash recovery, server lifecycle | `log`, `srv` | Recovery (doublewrite restore, redo scan and apply) and the 1.0.6 startup order: data and log files created or opened, crash recovery, buffer pool, system tablespace, transaction system, dictionary boot, purge and log background tasks, the dictionary load, the insert buffer (merges, background and shutdown merge), the background drop list; the three shutdown modes; all 36 configuration and 41 status variables (`srv::Srv`) |
-| `ib_*` Rust API | `api` | All 111 functions work on the engine with 1.0.6 semantics: startup and shutdown, transactions and savepoints, schema latches, DDL, cursors and rows, status. `DB_UNSUPPORTED`: creating compressed tables (pending the compressed B-tree; compressed tables created by the C library are opened and read), `ib_exec_sql` / `ib_exec_ddl_sql`, and `ib_index_create` of a clustered index on an existing table |
-| C ABI and header | `capi` | All 111 `ib_*` functions exported with 1.0.6 names, types and error codes (`libinnodb.a`/`.so`, `capi/include/innodb.h`), running on the engine. The 24 original 1.0.6 test programs compile and link unchanged; the native runner compares their output with the C library's (see [CONFORMANCE.md §7](docs/compat/CONFORMANCE.md)). See the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) |
-
-## Architecture
-
-```text
-  capi      extern "C" ib_* ABI + innodb.h (sync, internal runtime)
-  api       async Rust API (Tokio)
-  ------------------------------------------------------------------
-  row       insert / update / delete / select on tuples
-  trx       transactions, undo, read views  |  lock  |  dict
-  ------------------------------------------------------------------
-  btr       B+tree, cursors, persistent cursor
-  page/rem  index page directory, physical records
-  fsp/fut   space header, extents, segments, file lists
-  ------------------------------------------------------------------
-  mtr/log   mini-transactions (WAL), redo log
-  buf       buffer pool: page guards, LRU, flush list, doublewrite
-  fil/os    tablespaces, file nodes, async IoBackend (thread pool; io_uring planned)
-  ------------------------------------------------------------------
-  mach  big-endian codec | ut  utilities | data  typed tuples | sync  latches
-```
-
-The main design points that differ from the C code (most are planned and land
-with the layer rewrites):
-
-- **Async-first.** The engine is built on Tokio. Engine futures are
-  cancellation-safe: dropping one leaves no page latched and no mtr half-applied.
-- **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
-  default is positional I/O on a thread pool; an `io_uring` backend on Linux is
-  planned.
-- **RAII page guards.** Pinning (buffer-fix) and latching a page returns a guard;
-  dropping the guard releases both. There are no manual fix/unfix or latch/unlatch
-  pairs. Page latches are async-aware, so a B-tree descent can await a page read
-  instead of blocking a thread.
-- **WAL through mini-transactions.** Every page modification goes through an `Mtr`,
-  which holds the page guards, writes the redo records and releases the guards at
-  commit, as in InnoDB. Commit awaits the log write, with group commit.
-- **No blocked threads.** Lock waits are async, and the background work (page
-  flusher, checkpoints, purge) runs as tasks rather than dedicated OS threads.
-
-### Module naming
-
-Module and file names mirror the InnoDB C sources, so `src/btr/btr0cur.rs` ports
-`btr/btr0cur.c`. The part before `0` is the subsystem:
-
-| Prefix | Subsystem | Prefix | Subsystem |
-|---|---|---|---|
-| `api` | public API | `log` | redo log |
-| `btr` | B+tree | `mach` | machine-format (big-endian) encoding |
-| `buf` | buffer pool | `mtr` | mini-transactions |
-| `data` | data tuples and types | `os` | OS file I/O |
-| `dict` | data dictionary | `page` | index pages |
-| `fil` | tablespaces and files | `que` | query graph |
-| `fsp` | file space management | `rem` | records |
-| `fut` | file-based lists | `row` | row operations |
-| `innodb` | shared types | `srv` | server config and startup |
-| `lock` | locking | `sync` | latches |
-| `trx` | transactions and undo | `ut` | utilities |
-
-Tests live next to the code as `*_tests.rs`; shared helpers are in `src/tests/`.
-
-## Getting started
+## Quick start
 
 Prerequisites: [rustup](https://rustup.rs). The toolchain (Rust 1.89.0, edition
-2024, with clippy and rustfmt) is pinned in [`rust-toolchain.toml`](rust-toolchain.toml)
-and installed automatically.
+2024, with clippy and rustfmt) is pinned in
+[`rust-toolchain.toml`](rust-toolchain.toml) and installed automatically.
 
 ```bash
 git clone https://github.com/inno-rs/embedded_innodb.git
@@ -131,40 +70,34 @@ cargo clippy --all-targets    # warnings are errors (#![deny(warnings)])
 cargo fmt --check
 ```
 
-The library crate is named `innodb` (package `embedded_innodb`). It is not
-published on crates.io.
+Run a real workload against the engine through the C ABI:
 
-Release builds (`cargo build --release`, `cargo test --release`) do not compile at
-the moment: library code uses test and debug helpers that only exist with
-`debug_assertions`. Because of this, the criterion benchmark
-(`cargo bench`, [`benches/fold_buffer.rs`](benches/fold_buffer.rs)) does not build
-either.
+```bash
+cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 
-Logging uses `tracing`; set `RUST_LOG` (for example `RUST_LOG=debug cargo test`) to
-see output.
+# YCSB: load 100k rows, then 100k operations of workload A (50% read / 50% update)
+./target/debug/ycsb both --records 100000 --ops 100000 --threads 8 --workload a
 
-## Planned API (not implemented)
-
-> [!NOTE]
-> Neither snippet below works today. They show the intended shape, following
-> `api0api.h` from Embedded InnoDB 1.0.6.
-
-Rust, async (names are provisional):
-
-```rust,ignore
-let db = Innodb::open(cfg).await?;                             // ib_init + ib_startup
-let mut trx = db.begin(IsolationLevel::RepeatableRead).await?; // ib_trx_begin
-let mut cursor = trx.open_table("test/t1").await?;             // ib_cursor_open_table
-let mut tuple = cursor.clust_read_tuple();                     // ib_clust_read_tuple_create
-tuple.set(0, b"a")?;                                           // ib_col_set_value
-tuple.write_u32(1, 42)?;                                       // ib_tuple_write_u32
-cursor.insert_row(&tuple).await?;                              // ib_cursor_insert_row
-drop(cursor);                                                  // ib_cursor_close
-trx.commit().await?;                                           // ib_trx_commit
+# TPC-C: load one warehouse, then a 30-second run on four terminals
+./target/debug/tpcc --warehouses 1 --threads 4 --duration 30
 ```
 
-C, unchanged from Embedded InnoDB 1.0.6, linked against this crate's C ABI. The C
-API stays synchronous; each call blocks on the async engine's internal runtime:
+Options and tunables are documented in
+[`capi/ctest/WORKLOADS.md`](capi/ctest/WORKLOADS.md).
+
+The library crate is named `innodb` (package `embedded_innodb`); it is not
+published on crates.io. Logging uses `tracing` — set `RUST_LOG` (for example
+`RUST_LOG=debug cargo test`) to see it.
+
+> Release builds (`cargo build --release`, `cargo test --release`) do not compile
+> at the moment, because library code uses test and debug helpers that only exist
+> with `debug_assertions`; the criterion benchmarks do not build for the same
+> reason. All numbers and binaries are therefore from debug builds.
+
+## Usage
+
+Existing C code links against this crate's C ABI unchanged. The C API stays
+synchronous — each call blocks on the async engine's internal runtime:
 
 ```c
 #include <innodb.h>
@@ -191,47 +124,181 @@ ib_trx_commit(trx);
 ib_shutdown(IB_SHUTDOWN_NORMAL);
 ```
 
-(Error checks on each `ib_err_t` return are omitted.)
+(Error checks on each `ib_err_t` return are omitted.) This is exactly how the
+bundled YCSB and TPC-C drivers and the reference conformance programs drive the
+engine.
+
+The async Rust API mirrors the same operations — startup and shutdown,
+transactions and savepoints, schema latches, DDL, cursors and rows — with RAII
+handles and `Result<_, IbError>`:
+
+```rust,ignore
+// Illustrative shape of the async API (types from the `innodb` crate).
+let engine = Engine::startup(config, Some("Barracuda")).await?;
+let trx = engine.trx_begin(TrxLevel::RepeatableRead).await?;
+let mut cursor = engine.open_table("test/t1", Some(&trx)).await?;
+cursor.lock(LckMode::Ix).await?;
+
+let mut row = cursor.clust_read_tuple_create();
+row.write_u32(0, 42)?;
+row.col_set_value(1, Some(b"hello"))?;
+cursor.insert_row(&row).await?;
+
+trx.commit().await?;
+engine.shutdown(ShutdownMode::Normal).await?;
+```
+
+See [`docs/compat/API.md`](docs/compat/API.md) for the per-function mapping and
+the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) of
+the book.
+
+## Architecture
+
+```text
+  capi      extern "C" ib_* ABI + innodb.h (sync, internal runtime)
+  api       async Rust API (Tokio)
+  ------------------------------------------------------------------
+  row       insert / update / delete / select on tuples
+  trx       transactions, undo, read views  |  lock  |  dict
+  ------------------------------------------------------------------
+  btr       B+tree, cursors, persistent cursor
+  page/rem  index page directory, physical records
+  fsp/fut   space header, extents, segments, file lists
+  ------------------------------------------------------------------
+  mtr/log   mini-transactions (WAL), redo log
+  buf       buffer pool: page guards, LRU, flush list, doublewrite
+  fil/os    tablespaces, file nodes, async IoBackend (thread pool; io_uring planned)
+  ------------------------------------------------------------------
+  mach  big-endian codec | ut  utilities | data  typed tuples | sync  latches
+```
+
+The design points that differ from the C code:
+
+- **Async-first.** The engine is built on Tokio. Engine futures are
+  cancellation-safe: dropping one leaves no page latched and no mtr half-applied.
+- **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
+  default is positional I/O on a thread pool; an `io_uring` backend on Linux is
+  planned.
+- **RAII page guards.** Pinning (buffer-fix) and latching a page returns a guard;
+  dropping the guard releases both. There are no manual fix/unfix or latch/unlatch
+  pairs, and page latches are async-aware.
+- **WAL through mini-transactions.** Every page modification goes through an
+  `Mtr`, which holds the page guards, writes the redo records and releases the
+  guards at commit, as in InnoDB. Commit awaits the log write, with group commit.
+- **No blocked threads.** Lock waits are async, and the background work (page
+  flusher, checkpoints, purge) runs as tasks rather than dedicated OS threads.
+
+### Module naming
+
+Module and file names mirror the InnoDB C sources, so `src/btr/btr0cur.rs` ports
+`btr/btr0cur.c`. The part before `0` is the subsystem:
+
+| Prefix | Subsystem | Prefix | Subsystem |
+|---|---|---|---|
+| `api` | public API | `log` | redo log |
+| `btr` | B+tree | `mach` | machine-format (big-endian) encoding |
+| `buf` | buffer pool | `mtr` | mini-transactions |
+| `data` | data tuples and types | `os` | OS file I/O |
+| `dict` | data dictionary | `page` | index pages |
+| `fil` | tablespaces and files | `que` | query graph |
+| `fsp` | file space management | `rem` | records |
+| `fut` | file-based lists | `row` | row operations |
+| `innodb` | shared types | `srv` | server config and startup |
+| `lock` | locking | `sync` | latches |
+| `trx` | transactions and undo | `ut` | utilities |
+
+Tests live next to the code as `*_tests.rs`; shared helpers are in `src/tests/`.
+
+## Status
+
+The engine is implemented bottom-up and runs end-to-end today. See
+[`docs/compat/ROADMAP.md`](docs/compat/ROADMAP.md) for the layer plan and
+[`docs/compat/API.md`](docs/compat/API.md) for per-function status.
+
+| Subsystem | Modules | State |
+|---|---|---|
+| Foundations: codec, records, pages | `mach`, `ut`, `fut`, `data`, `rem`, `page` | Implemented |
+| File I/O and tablespaces | `os`, `fil` | Implemented; async `IoBackend` (thread pool; io_uring planned) |
+| Buffer pool | `buf` | Implemented; LRU, flush list, doublewrite, RAII page guards |
+| Mini-transactions and redo | `mtr`, `log` | Implemented; WAL, group commit, checkpoints |
+| Space management | `fsp` | Implemented; extents, segments, allocation |
+| B+tree and cursors | `btr` | Implemented; split/merge, persistent cursor, external (BLOB) fields |
+| Data dictionary and DDL | `dict` | Implemented; `SYS_*` tables, create/drop/rename/truncate, load on restart |
+| Row operations | `row` | Implemented; insert/update/delete/select, duplicate-key and foreign-key checks |
+| Transactions, undo, MVCC, purge | `trx`, `read` | Implemented; read views, undo, rollback, savepoints, purge |
+| Locking | `lock` | Implemented; table and record locks, gap and next-key, deadlock detection |
+| Crash recovery and server lifecycle | `log`, `srv` | Implemented; doublewrite restore, redo scan and apply, the 1.0.6 startup order and three shutdown modes, 36 config and 41 status variables |
+| Async Rust API | `api` | Implemented; all 111 `ib_*` functions on the engine (three documented `DB_UNSUPPORTED` cases) |
+| C ABI and header | `capi` | Implemented; all 111 symbols with 1.0.6 names, types and error codes; the 24 reference programs link unchanged and 23 pass |
+
+**Out of scope / deferred:** compressed tables (`ROW_FORMAT=COMPRESSED`;
+tables created by the C library are opened and read, but creating them returns
+`DB_UNSUPPORTED`), the internal SQL parser (`ib_exec_sql` / `ib_exec_ddl_sql`),
+and the adaptive hash index. `ib_index_create` of a clustered index on an
+existing table also returns `DB_UNSUPPORTED`.
+
+**Not yet guaranteed:** API and on-disk stability (pre-1.0), and full
+cross-engine on-disk round-trips with Embedded InnoDB 1.0.6 — the on-disk format
+mirrors 1.0.6 and is differentially tested against a C oracle, but byte-exact
+compatibility in both directions is still being closed out (see
+[`docs/compat/ON_DISK.md`](docs/compat/ON_DISK.md)).
+
+## Benchmarking
+
+Two end-to-end workload drivers live beside the conformance programs in
+[`capi/ctest`](capi/ctest) and exercise the engine through the C ABI:
+
+- **YCSB-core** (`capi/ctest/c/ycsb.c`) — a key-value table with the six core
+  operations and the standard workloads A–F, uniform or Zipfian keys.
+- **TPC-C, faithful core** (`capi/ctest/c/tpcc.c`) — the nine TPC-C tables, all
+  five transactions in the 45/43/4/4/4 mix, reporting tpmC.
+
+The book's [Benchmarking chapter](https://inno-rs.github.io/embedded_innodb/performance/benchmarking.html)
+is a living performance log: it records results as features land, so each
+change's impact is visible over time. Because the engine builds in debug only
+(above), absolute throughput is modest; the log is for tracking *relative*
+movement, not headline scores. See
+[`capi/ctest/WORKLOADS.md`](capi/ctest/WORKLOADS.md) to run them yourself.
 
 ## Documentation
 
 - **The book**: [Embedded InnoDB in Rust](https://inno-rs.github.io/embedded_innodb/)
   (source in [`book/`](book/); build locally with `mdbook serve book`). Covers
-  InnoDB concepts, this crate's architecture, the on-disk format, the planned API,
-  and contributor guidelines.
+  InnoDB concepts, this crate's architecture, the on-disk format, the API, the
+  benchmarking log, and contributor guidelines.
 - **Compatibility specs** in [`docs/compat/`](docs/compat/):
-  - [API.md](docs/compat/API.md): inventory of all 111 `ib_*` functions and their Rust status.
-  - [ON_DISK.md](docs/compat/ON_DISK.md): byte layouts that must match 1.0.6, and where the code currently differs.
-  - [CONFORMANCE.md](docs/compat/CONFORMANCE.md): the reference test programs and the plan for porting them.
-  - [ROADMAP.md](docs/compat/ROADMAP.md): layer plan with definitions of done.
+  - [API.md](docs/compat/API.md): all 111 `ib_*` functions and their Rust status.
+  - [ON_DISK.md](docs/compat/ON_DISK.md): the byte layouts that must match 1.0.6.
+  - [CONFORMANCE.md](docs/compat/CONFORMANCE.md): the reference test programs and how they are run.
+  - [ROADMAP.md](docs/compat/ROADMAP.md): the layer plan with definitions of done.
+- **Running the workloads**: [`capi/ctest/WORKLOADS.md`](capi/ctest/WORKLOADS.md).
 
 ## Roadmap
 
-In order, each layer finishing before the next starts (details in
-[ROADMAP.md](docs/compat/ROADMAP.md)):
+The engine stack (foundations through the C ABI, with conformance tests ported
+and passing) is implemented. Work from here focuses on hardening and
+performance; details and definitions of done are in
+[`docs/compat/ROADMAP.md`](docs/compat/ROADMAP.md):
 
-0. Stabilise: tests pass in parallel, clippy clean, CI, specs and book. *(done)*
-1. Foundations audit: fix byte order and format bugs in `mach`, `ut`, `fut`, `rem`, `page`.
-2. `os`/`fil` behind the async `IoBackend`, then `buf` with async-aware RAII page guards and 1.0.6 checksums.
-3. `mtr`/`log`: mini-transactions and a byte-compatible redo log.
-4. `fsp`, then `btr` (split/merge, persistent cursor, external fields).
-5. `dict` (`SYS_*` tables), `row`, then `trx`/undo/MVCC and `lock`.
-6. Crash recovery and server startup/shutdown.
-7. The async `ib_*` Rust API, then the synchronous C ABI; conformance tests ported and passing. *(done)*
+- Close out byte-exact, cross-engine on-disk round-trips with 1.0.6.
+- Performance: an `io_uring` I/O backend on Linux, and reducing the per-operation
+  transaction and read-view contention that the benchmarks highlight.
+- Make release builds compile (move debug-only helpers behind a feature).
 
-Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash index
-are deferred.
+Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash
+index remain deferred.
 
 ## Contributing
 
-Contributions are welcome. The [contributing chapter of the book](book/src/contributing/overview.md)
-has the full workflow; in short:
+Contributions are welcome. The
+[contributing chapter of the book](book/src/contributing/overview.md) has the
+full workflow; in short:
 
 - Keep PRs small and focused on one layer or one fix.
 - `cargo test` must pass with the default parallel runner. Each test uses its own
   temporary directory and its own engine state.
-- `cargo clippy --all-targets` must be clean (warnings are denied) and `cargo fmt`
-  applied. CI checks both, plus build and tests on Ubuntu and macOS.
+- `cargo clippy --all-targets` must be clean (warnings are denied) and
+  `cargo fmt` applied. CI checks both, plus build and tests on Ubuntu and macOS.
 - All on-disk integers are big-endian: use the `mach_read_*` / `mach_write_*`
   helpers, never `to_le_bytes` / `from_le_bytes`.
 - No manual pin/unpin or latch/unlatch pairs: acquire a page guard and let `Drop`
@@ -240,8 +307,8 @@ has the full workflow; in short:
   relies on.
 - When porting a function, cite the reference C function it implements.
 
-See the [coding guidelines](book/src/contributing/guidelines.md) for the reasoning
-behind each rule.
+See the [coding guidelines](book/src/contributing/guidelines.md) for the
+reasoning behind each rule.
 
 ## Acknowledgements
 
@@ -252,10 +319,10 @@ read side by side with the port.
 
 ## License
 
-No license has been declared for this project yet, so no rights are granted beyond
-those that apply by default.
+No license has been declared for this project yet, so no rights are granted
+beyond those that apply by default.
 
 Embedded InnoDB is licensed under the GNU General Public License, version 2. This
 crate is a structural port of that code base (same module layout and algorithms,
-re-implemented in Rust), and is therefore likely a derivative work. A `LICENSE` file
-will be added once this has been settled.
+re-implemented in Rust), and is therefore likely a derivative work. A `LICENSE`
+file will be added once this has been settled.
