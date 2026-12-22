@@ -11,18 +11,21 @@
 <div class="layout">
 <main>
 <h1>InnoDB, page by page</h1>
-<p class="lead">A database keeps its promises even when the power fails halfway through a write. This book shows how one storage engine does it, with figures you can play, step through and break.</p>
+<p class="lead">A database keeps its promises even when the power fails halfway through a write. This book takes one storage engine apart, and every part in it runs.</p>
+<p>Here is the whole engine, moving money between five accounts. Wait until a transfer is half done, and cut the power.</p>
 <figure id="machine"></figure>
-<p>Cut the power a few times and look at the two sums. After a crash the data file is often wrong. After the restart it never is.</p>
-<p>The figure is small, but it follows the engine's own rules: change pages in memory, write the log first, let the pages follow later. It leaves out one thing. The old value it needs for undo is kept with the log record here, while the real engine keeps it in a page of its own.</p>
+<p>Look at the two sums. After a power cut the data file is often wrong. After the restart it never is, and by the last chapter you will know why.</p>
+<p>The machine follows the engine's own rules, with one shortcut: it keeps the old values it needs for undo next to the log. The real engine keeps them in pages of their own.</p>
 <h2>Chapters</h2>
 <ol class="chapters"></ol>
 <h2>How to read it</h2>
-<p>Colours mean the same thing in every figure. <span class="k dirty">Yellow</span> is a page that has changed in memory but not on disk. <span class="k redo">Pink</span> is the redo log. <span class="k undo">Mint</span> is an old version kept for undo. <span class="k lock">Orange</span> is something held by a latch or a lock.</p>
-<p>The book describes Embedded InnoDB 1.0.6 and <a href="https://github.com/inno-rs/embedded_innodb">its port to Rust</a>. The rules in the figures were checked against the port's source code. For byte offsets, the API and how to contribute, see <a href="https://inno-rs.github.io/embedded_innodb/">the reference book</a>.</p>
+<p>The same parts come back in every chapter. A sheet of paper is a page. The purple board is memory, the glowing ribbon is the log, and the lit shelf is the data file. A point of light goes wherever the engine is reading or writing.</p>
+<p><span class="k new">Yellow</span> always means that something has just changed and isn't safe yet, or is the thing to look at. Everything else is a shade of purple: <span class="k page">light</span> for current pages, <span class="k old">darker</span> for old versions.</p>
+<p>The machines run by themselves. You can slow them down, stop them, or give them work with the buttons above them.</p>
+<p>The book describes Embedded InnoDB 1.0.6 and <a href="https://github.com/inno-rs/embedded_innodb">its port to Rust</a>, and its rules were checked against the port's source code. For byte offsets, the API and how to contribute, see <a href="https://inno-rs.github.io/embedded_innodb/">the reference book</a>.</p>
 </main>
 </div>
-<script src="js/stage.js"></script>
+<script src="js/kit.js"></script>
 <script src="js/machine.js"></script>
 <script src="js/shell.js"></script>
 </body>

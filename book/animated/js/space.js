@@ -1,101 +1,235 @@
+// Chapter 3: how a table gets its pages, and the lists its extents are on.
 "use strict";
 
-// The leaf segment of a table that is filled in key order.
-sim("extents", {
-  title: "Give a table more pages",
-  alt: "Six extents of 64 pages. The leaf segment takes 32 single pages from the first extent, then whole extents.",
-  h: 380,
-  setup(s) {
-    const N = 6, P = 15, X = e => 28 + e * 153, Y = 62, FRAG = 32, MAX = FRAG + (N - 1) * 64;
-    let n = 0;
-    // Page number of the i-th leaf page: 32 pages after the root, then
-    // extents 1, 2, ...
-    const pageNo = i => i < FRAG ? 4 + i : 64 + (i - FRAG);
-    const FIXED = 4;
-    const lag = (i, from) => i >= from && i < n ? (i - from) * 14 : 0;
-    function nodes(from = n) {
-      const used = new Map(Array.from({ length: n }, (_, i) => [pageNo(i), i]));
-      const owned = Math.ceil(Math.max(0, n - FRAG) / 64);
-      const out = [];
-      for (let e = 0; e < N; e++) {
-        const mine = e > 0 && e <= owned;
-        out.push(rect("x" + e, X(e) - 6, Y - 6, 8 * P + 10, 8 * P + 10, C.deep, { stroke: mine ? C.paper : C.deep, sw: 3, r: 5, delay: mine ? lag(FRAG + (e - 1) * 64, from) : 0 }),
-          text("xt" + e, X(e) - 6, Y - 16, `Extent ${e}`, { size: 18 }),
-          text("xo" + e, X(e) - 6, Y + 8 * P + 27, e === 0 ? "shared, page by page" : mine ? "the segment's own" : "free", { size: 16, fill: C.quiet }));
-        for (let p = 0; p < 64; p++) {
-          const no = e * 64 + p, i = used.get(no), fixed = no < FIXED;
-          out.push(rect("p" + no, X(e) + (p % 8) * P + (fixed ? 1 : 0), Y + (p >> 3) * P + (fixed ? 1 : 0),
-            P - (fixed ? 4 : 2), P - (fixed ? 4 : 2), fixed ? C.deep : i !== undefined ? C.paper : C.faint,
-            { r: 2, stroke: fixed ? C.paper : undefined, o: fixed || i !== undefined ? 1 : .55, delay: i !== undefined ? lag(i, from) : 0, dur: 300 }));
-        }
+// A table that grows in key order. Its leaf pages drop into the data file, and
+// then a point of light reads them all in that order.
+machine("extents", {
+  title: "A table that grows",
+  alt: "A data file drawn as four extents of 64 pages. The first 32 leaf pages go into a shared extent one by one, the rest into whole extents. A point of light then reads all the pages in key order: it glides along the rows when they are in extents, and leaps about when they are scattered. Two bars compare the times.",
+  h: 396,
+  setup(m) {
+    const EXT = 4, P = 20, X = e => 14 + e * 178.6, Y = 46, SIDE = 8 * P + 8;
+    const HEADER = 4, SINGLE = 32, MAX = SINGLE + (EXT - 1) * 64, STOP_AT = SINGLE + 128;
+    const JUMP = 8, PAGE = .1;      // milliseconds on a hard disk
+    const BAR = 104, LONG = 400, SCALE = LONG / (MAX * JUMP);
+    const WELLS = Array.from({ length: 64 }, (_, i) =>
+      `M${4 + i % 8 * P + 2} ${4 + (i >> 3) * P + 2}h16v16h-16Z`).join("");
+    const LEAF = "M-7 -8H3L8 -3V7Q8 8 7 8H-7Q-8 8 -8 7V-7Q-8 -8 -7 -8Z";
+
+    let own = true;                 // extents, or a page anywhere
+    let n = 0, fresh = 0;           // leaf pages, and how many just dropped in
+    let anywhere, time = {};        // the last scan with each allocator
+    let claimed = -1, scan = null;
+    let glow = 0, on = false;       // the page the light is at
+    let leaps = [];                 // its last jumps, newest first
+
+    // The page number of the i-th leaf page.
+    const pageNo = i => !own ? anywhere[i] : i < SINGLE ? HEADER + i : 64 + i - SINGLE;
+    const at = no => [X(no >> 6) + 4 + no % 8 * P + P / 2, Y + 4 + (no % 64 >> 3) * P + P / 2];
+    function shuffle() {
+      anywhere = Array.from({ length: EXT * 64 - HEADER }, (_, i) => HEADER + i);
+      for (let i = anywhere.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [anywhere[i], anywhere[j]] = [anywhere[j], anywhere[i]];
       }
-      out.push(text("it", 22, 270, "What the segment's inode records", { size: 18 }),
-        text("i1", 22, 304, "Single pages, 32 slots", { size: 17, fill: C.quiet }),
-        text("i2", 22, 338, "Extents it owns", { size: 17, fill: C.quiet }));
-      for (let i = 0; i < FRAG; i++) out.push(rect("f" + i, 220 + i * 17, 290, 14, 18, i < n ? C.paper : C.faint, { r: 2, o: i < n ? 1 : .5, delay: i < n ? lag(i, from) : 0, dur: 300 }));
-      const full = Math.floor(Math.max(0, n - FRAG) / 64);
-      out.push(text("i3", 220, 338, !owned ? "none yet" : [full && `${full} full`, owned > full && `${owned - full} with room`].filter(Boolean).join(", "), { size: 18 }));
-      return out;
     }
-    async function add(k) {
-      const from = n;
-      n = Math.min(MAX, n + k);
-      s.draw(nodes(from), 350);
-      s.say(n < FRAG ? `The segment has ${n} leaf page${n > 1 ? "s" : ""}, each taken one at a time from the shared extent.`
-        : n === FRAG ? "The segment has 32 leaf pages, so its slots for single pages are used up. The next page brings a whole extent."
-        : from <= FRAG ? "The 33rd leaf page is page 64. The segment stopped sharing and took a whole extent, 64 pages in a row, for itself."
-        : n === MAX ? `The segment has ${n} leaf pages, all but the first 32 in extents of its own. The figure stops here; a real segment doesn't.`
-        : `The segment has ${n} leaf pages. The rows went in by key, so within an extent, key order and file order are the same.`);
-      await s.wait(Math.min(1000, (n - from) * 14 + 200));
+
+    function draw(dur, gap = 0) {
+      const extents = own ? Math.max(claimed, Math.ceil((n - SINGLE) / 64)) : 0;
+      const late = i => i >= n - fresh ? (i - n + fresh) * gap : 0;
+      const bar = (id, y, name, mine) => {
+        const t = time[id], ink = { size: 14, fill: scan && mine ? C.yellow : C.light };
+        return [
+          label(id + "n", 14, y + 14, name, { fill: mine ? C.light : C.dim }),
+          rect(id + "b", BAR, y, LONG, 20, C.slot),
+          rect(id + "v", BAR, y, t ? Math.max(3, t.ms * SCALE) : 0, 20, scan && mine ? C.yellow : C.lilac),
+          t && text(id + "t", 592, y + 15, `${Math.round(t.ms)} ms`, { ...ink, anchor: "end" }),
+          t && text(id + "j", 716, y + 15, `${t.jumps} ${t.jumps === 1 ? "jump" : "jumps"}`, { ...ink, anchor: "end" }),
+        ];
+      };
+      const [lx, ly] = at(glow);
+      m.draw([
+        Array.from({ length: EXT }, (_, e) => {
+          const lit = e === claimed, mine = e > 0 && e <= extents;
+          return [
+            rect("x" + e, X(e), Y, SIDE, SIDE, C.board, { r: 6, stroke: lit ? C.yellow : mine ? C.lilac : C.edge, sw: lit ? 4 : 2 }),
+            shape("w" + e, X(e), Y, WELLS, C.slot),
+            label("e" + e, X(e) + 2, Y - 14, `extent ${e}`, { fill: C.light }),
+            own && text("s" + e, X(e) + SIDE - 2, Y - 14, e === 0 ? "shared" : mine ? "claimed" : "free", { size: 12, fill: lit ? C.yellow : C.dim, anchor: "end" }),
+          ];
+        }),
+        Array.from({ length: HEADER }, (_, i) => shape("h" + i, ...at(i), LEAF, C.held, { stroke: C.lilac, sw: 1.5 })),
+        Array.from({ length: n }, (_, i) => {
+          const no = pageNo(i), [x, y] = at(no), reading = scan && i >= scan[0] && i < scan[1];
+          return shape("p" + i, x, y, LEAF, reading || i >= n - fresh ? C.yellow : C.sheet, {
+            o: scan && i >= scan[1] ? .4 : 1, k: reading ? 1.2 : 1, delay: late(i),
+            from: { y: y - 44, o: 0, k: 1.5 }, to: { y: y + 24, dur: 500 }, ease: i >= n - fresh ? "drop" : "io",
+          });
+        }),
+        // The light. In a row it glides, with a new light for every row, so
+        // that it doesn't fly back over the pages. Elsewhere it leaps.
+        leaps.map(([id, a, b], i) => {
+          const [x1, y1] = at(a), [x2, y2] = at(b);
+          return line("j" + id, x1, y1, x2, y2, { stroke: C.yellow, sw: 3 - i * .6, o: [.9, .5, .28, .12][i], ease: "out", from: { x2: x1, y2: y1, o: .9 } });
+        }),
+        light("l" + (own ? glow >> 3 : ""), lx, ly, on, {
+          k: .75, ease: own ? "linear" : "out", dur: fresh > 1 ? fresh * gap + 200 : undefined,
+          from: { x: at(glow - Math.max(0, fresh - 1))[0] }, to: { dur: 160 },
+        }),
+
+        // What the segment records about its pages.
+        label("i1", 14, 246, own ? "32 slots for single pages" : "single pages: no limit"),
+        Array.from({ length: SINGLE }, (_, i) => rect("i" + i + "s", 14 + i * 13, 256, 10, 16, own && i < n ? (i >= n - fresh ? C.yellow : C.sheet) : C.slot, { r: 2, o: own ? 1 : .5, delay: own ? late(i) : 0 })),
+        label("i2", 450, 246, own ? "whole extents" : "whole extents: none"),
+        [1, 2, 3].map(e => {
+          const has = own && e <= extents;
+          return chip("c" + e, 470 + (e - 1) * 46, 264, has ? e : "", { w: 40, h: 20, fill: e === claimed ? C.yellow : has ? C.sheet : C.slot, o: own ? 1 : .5 });
+        }),
+
+        label("tn", 14, 312, "time to read every page in key order"),
+        bar("own", 326, "in extents", own),
+        bar("any", 358, "anywhere", !own),
+      ], dur);
     }
-    const intro = "A new table. The four outlined pages have fixed jobs: the space header, the insert buffer bitmap, the segment inodes and the root of the tree.";
-    const more = { when: () => n < MAX };
-    s.button("Add a leaf page", () => add(1), more);
-    s.button("Add 8", () => add(8), more);
-    s.button("Add 64", () => add(64), { cls: "hot", ...more });
-    s.button("Start again", async () => { n = 0; s.draw(nodes()); s.say(intro); }, { cls: "plain" });
-    s.draw(nodes(), 0);
-    s.say(intro);
+
+    // Moves the light to a page; `jump` leaves a trail.
+    let leap = 0;
+    function shine(no, jump) {
+      if (jump) leaps = [[++leap, glow, no], ...leaps].slice(0, 4);
+      glow = no; on = true;
+    }
+    function rest() { on = false; leaps = []; scan = null; fresh = 0; claimed = -1; }
+
+    async function drop(k) {
+      n += k; fresh = k; time = {}; scan = null;
+      shine(pageNo(n - 1), !own);
+      const gap = n > SINGLE ? 50 : 110;
+      draw(own ? 380 : 130, gap);
+      await m.wait(own ? k * gap + 260 : 140);
+      fresh = 0; claimed = -1;
+    }
+    // The next pages, up to the end of a row.
+    async function grow() {
+      if (own && n >= SINGLE && (n - SINGLE) % 64 === 0) {
+        claimed = (n - SINGLE) / 64 + 1;
+        m.say(claimed === 1 ? "The 32 slots are used up. From here on the table takes whole extents, 64 pages in a row that nobody else can use."
+          : `Extent ${claimed - 1} is full, so the table claims extent ${claimed}, the next one that is free.`);
+        draw(400); await m.wait(1900);
+        return drop(8);
+      }
+      if (!own) m.say("Every new page goes to any free place in the file. InnoDB doesn't do this. It is here to compare.");
+      else if (n < SINGLE) m.say("The table is small, so it takes one page at a time from an extent that all tables share. The four purple pages have fixed jobs.");
+      else if ((n - SINGLE) % 64 === 8) m.say(`Extent ${(n - SINGLE >> 6) + 1} fills up in a row. The next key is always on the next page.`);
+      if (own) return drop(Math.min(8 - pageNo(n) % 8, n < SINGLE ? SINGLE - n : 8));
+      for (let i = 0; i < 8; i++) await drop(1);
+    }
+
+    async function read() {
+      const key = own ? "own" : "any", now = time[key] = { ms: 0, jumps: 0 };
+      m.say(own ? "Now read the whole table in key order. The next page is nearly always the next one on the disk, so the light just glides along the rows."
+        : "The same pages in the same key order, but the next one is always somewhere else, and nearly every page costs a jump.");
+      let last = -1;
+      rest(); scan = [0, 0]; if (own) glow = pageNo(0);
+      draw(300); await m.wait(700);
+      const k = own ? 2 : 1;
+      for (let i = 0; i < n; i += k) {
+        for (let j = i; j < Math.min(n, i + k); j++) {
+          const jump = pageNo(j) !== last + 1;
+          if (jump) { now.jumps++; now.ms += JUMP; }
+          now.ms += PAGE;
+          last = pageNo(j);
+          shine(last, jump && !own);
+        }
+        scan = [i, i + k];
+        draw(own ? 62 : 75); await m.wait(own ? 60 : 90);
+      }
+      rest(); draw(300);
+      const other = time[own ? "any" : "own"], ms = Math.round(now.ms);
+      m.say(`${n} pages in ${ms} ms, with ${now.jumps} ${now.jumps === 1 ? "jump" : "jumps"}.` + (other
+        ? ` ${own ? "Scattered" : "In extents"}, the same pages took ${Math.round(other.ms)} ms.`
+        : own ? " Switch to \"anywhere\" to see what the extents are good for." : ""));
+      await m.wait(4200);
+    }
+
+    async function empty() {
+      rest(); n = 0; time = {}; glow = 0; shuffle();
+      m.say("A new table. Its file starts with four pages, and each of them has a fixed job.");
+      draw(500); await m.wait(1500);
+    }
+
+    m.choose(m.group("a new page goes"), [[true, "in extents"], [false, "anywhere"]], true, v => {
+      if (v === own) return;
+      m.restart(() => {
+        own = v; rest(); glow = 0;
+        m.say(own ? "The way InnoDB does it: single pages first, then whole extents."
+          : "For comparison only: an allocator that takes any free page. InnoDB doesn't work like this.");
+        draw(1100);
+        m.jobs.push(async () => { await m.wait(2300); if (n >= SINGLE) await read(); });
+      });
+    });
+    const row = m.group("the table");
+    m.button(row, "grow", async () => {
+      if (n >= MAX) await empty();
+      do await grow(); while (n < SINGLE || (n - SINGLE) % 64);
+      draw(300);
+    });
+    m.button(row, "read it all in order", async () => { while (n < SINGLE) await grow(); await read(); }, "go");
+    m.speed();
+    shuffle();
+    if (calm.matches) n = STOP_AT;
+    m.say(n ? `A table with ${n} leaf pages: 32 single ones in a shared extent, and two whole extents.`
+      : "A new table. Its file starts with four pages, and each of them has a fixed job.");
+    draw(0);
+    return async () => {
+      if (n < STOP_AT) return grow();
+      await read();
+      await empty();
+    };
   },
 });
 
 // The list that an extent's descriptor is on.
 (() => {
-  const LISTS = {
-    free: [30, "Free"], frag: [214, "Shared, with room"], fullfrag: [398, "Shared, full"],
-    notfull: [602, "With room"], full: [786, "Full"],
-  };
-  const W = 144;
+  const LANE = 126, W = 114, H = 86, TOP = 76;
+  const LISTS = { free: [22, "free"], frag: [156, "shared"], fragfull: [290, "shared, full"], room: [450, "has room"], full: [584, "full"] };
+  const GRID = Array.from({ length: 7 }, (_, i) => `M${(i + 1) * 7} 0V56M0 ${(i + 1) * 7}H56`).join("");
   story("lists", {
     title: "Follow four extents from list to list",
-    alt: "Extents move between three lists of the tablespace and two lists of a segment as their pages are used and freed.",
-    h: 330,
+    alt: "Four extents drawn as cards. They move between three lists of the file and two lists of one segment as their pages are used and freed.",
+    h: 378,
     steps: [
-      { say: "Every extent is on one list. Extent 0 is shared from the start, because it holds the space header. The others are free.", st: { at: ["frag", "free", "free", "free"], use: [36, 0, 0, 0] } },
-      { say: "The leaf segment needs more than single pages, so it takes extent 1. The extent leaves the space's list and joins one of the segment's.", st: { at: ["frag", "notfull", "free", "free"], use: [36, 1, 0, 0] } },
-      { say: "Extent 1 fills up and moves to the full list. The segment takes extent 2.", st: { at: ["frag", "full", "notfull", "free"], use: [36, 64, 20, 0] } },
-      { say: "Meanwhile, other indexes in the same file have used the last single pages of extent 0. The next single page has to come from extent 3, so that one is shared from now on.", st: { at: ["fullfrag", "full", "notfull", "frag"], use: [64, 64, 20, 1] } },
-      { say: "Rows are deleted, and a page of extent 1 becomes empty. The extent has room again, and only this segment can use it.", st: { at: ["fullfrag", "notfull", "notfull", "frag"], use: [64, 63, 20, 1] } },
-      { say: "When the last page of extent 1 is freed, the whole extent goes back to the space. Any segment in the file can take it now. The file itself doesn't get smaller.", st: { at: ["fullfrag", "free", "notfull", "frag"], use: [64, 0, 20, 1] } },
+      { say: "Every extent is on one list. Extent 0 is shared from the start, because the file's own four pages are in it. The others are free.", st: { on: ["frag", "free", "free", "free"], used: [36, 0, 0, 0], lit: [] } },
+      { say: "The leaves have used their 32 single pages, so their segment claims extent 1. The card leaves the file's lists and joins the segment's.", st: { on: ["frag", "room", "free", "free"], used: [36, 1, 0, 0], lit: [1] } },
+      { say: "Extent 1 fills up and moves to the full list. The segment claims extent 2.", st: { on: ["frag", "full", "room", "free"], used: [36, 64, 20, 0], lit: [1, 2] } },
+      { say: "Other indexes in the file have used the last single pages of extent 0. The next single page comes from extent 3, so now that one is shared.", st: { on: ["fragfull", "full", "room", "frag"], used: [64, 64, 20, 1], lit: [0, 3] } },
+      { say: "Rows are deleted, and one page of extent 1 is given back. The extent has room again, but only for this segment.", st: { on: ["fragfull", "room", "room", "frag"], used: [64, 63, 20, 1], lit: [1] } },
+      { say: "The last page of extent 1 is given back, and the whole extent is free. Any segment can claim it now. The file doesn't get smaller.", st: { on: ["fragfull", "free", "room", "frag"], used: [64, 0, 20, 1], lit: [1] } },
     ],
-    draw: s => [
-      text("sp", 24, 36, "Lists of the space", { size: 20 }),
-      text("sg", 596, 36, "Lists of the leaf segment", { size: 20 }),
-      Object.entries(LISTS).map(([k, [x, name]]) => [
-        rect("l" + k, x - 6, 84, W + 12, 226, C.deep, { r: 5 }),
-        text("t" + k, x - 6, 72, name, { size: 17, fill: C.quiet }),
-      ]),
-      s.at.map((l, e) => {
-        // Extents on one list are drawn in the order of their numbers.
-        const x = LISTS[l][0], y = 92 + 72 * s.at.slice(0, e).filter(m => m === l).length;
-        return [
-          rect("e" + e, x, y, W, 64, C.paper, { lift: 24 }),
-          text("n" + e, x + 12, y + 26, `Extent ${e}`, { fill: C.ink, size: 18, lift: 24 }),
-          text("u" + e, x + W - 12, y + 26, `${s.use[e]}/64`, { fill: C.ink, size: 16, anchor: "end", lift: 24 }),
-          rect("b" + e, x + 12, y + 42, W - 24, 10, "#cdd3ff", { r: 2, lift: 24 }),
-          rect("c" + e, x + 12, y + 42, (W - 24) * s.use[e] / 64, 10, C.stage, { r: 2, lift: 24 }),
-        ];
-      }),
-    ],
+    draw(s) {
+      const card = e => {
+        // Cards on one list lie in the order of their numbers.
+        const x = LISTS[s.on[e]][0] + 6, y = TOP + (H + 8) * s.on.slice(0, e).filter(l => l === s.on[e]).length;
+        const lit = s.lit.includes(e);
+        return group("c" + e, x, y, [
+          rect(`c${e}.r`, 0, 0, W, H, C.sheet, { r: 6, stroke: lit ? C.yellow : C.sheet, sw: lit ? 5 : 1 }),
+          rect(`c${e}.g`, 10, 15, 56, 56, C.lilac, { r: 2 }),
+          Array.from({ length: 8 }, (_, i) => rect(`c${e}.u${i}`, 10, 15 + i * 7, 7 * Math.max(0, Math.min(8, s.used[e] - i * 8)), 7, C.held, { r: 0 })),
+          shape(`c${e}.l`, 10, 15, GRID, null, { stroke: C.sheet, sw: 1.5 }),
+          text(`c${e}.n`, 90, 42, e, { size: 28, fill: C.ink, anchor: "middle" }),
+          text(`c${e}.c`, 90, 68, `${s.used[e]}/64`, { size: 12, fill: C.ink, anchor: "middle" }),
+        ], { delay: lit ? 0 : 250 });
+      };
+      return [
+        [["file", 14, 410, "lists of the file"], ["seg", 442, 276, "lists of the leaf segment"]].map(([id, x, w, name]) => [
+          rect(id, x, 38, w, 326, C.board, { r: 8, stroke: C.edge, sw: 2 }),
+          text(id + "t", x + 8, 26, name, { size: 14 }),
+        ]),
+        Object.entries(LISTS).map(([k, [x, name]]) => [
+          rect("l" + k, x, TOP - 6, LANE, 286, C.slot, { r: 6 }),
+          label("n" + k, x + 4, 60, name, { fill: C.lilac }),
+        ]),
+        [0, 1, 2, 3].filter(e => !s.lit.includes(e)).map(card), s.lit.map(card),
+      ];
+    },
   });
 })();

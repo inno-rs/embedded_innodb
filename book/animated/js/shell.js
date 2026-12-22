@@ -44,9 +44,9 @@ const CHAPTERS = [
 
   const turn = el("nav", { className: "turn" });
   turn.setAttribute("aria-label", "Chapters");
-  if (i > 0) turn.append(el("a", { href: CHAPTERS[i - 1][0], textContent: CHAPTERS[i - 1][1], rel: "prev" }));
+  if (i > 0) turn.append(el("a", { href: CHAPTERS[i - 1][0], textContent: "<- " + CHAPTERS[i - 1][1], rel: "prev" }));
   turn.append(i + 1 < CHAPTERS.length
-    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], textContent: "Next: " + CHAPTERS[i + 1][1], rel: "next" })
-    : el("a", { className: "next", href: "index.html", textContent: "Back to the cover" }));
+    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], textContent: CHAPTERS[i + 1][1] + " ->", rel: "next" })
+    : el("a", { className: "next", href: "index.html", textContent: "cover ->" }));
   document.querySelector("main").append(turn);
 })();

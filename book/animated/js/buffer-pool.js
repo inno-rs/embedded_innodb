@@ -1,141 +1,203 @@
+// Chapter 4: how a page is held in memory, and which pages get to stay.
 "use strict";
 
-// One page, three readers and writers.
+// One page, two readers and a writer.
 story("access", {
   title: "Three transactions want page 7",
-  alt: "A page table and six frames. Page 7 is read into a free frame, used by three transactions at once, changed and released.",
-  h: 330,
+  alt: "Five frames in memory above the data file. Page 7 is read into the free frame, shared by two readers, then changed by a writer who has it alone.",
+  h: 410, middle: true,
   steps: [
-    { say: "The pool is a row of frames, each big enough for one page. The page table says which frame has which page. Two frames are free.", st: { fix: 0 } },
-    { say: "Transaction A asks for page 7. The page table has no entry for it, so it has to be read.", st: { a: "looks for 7", miss: 1 } },
-    { say: "A free frame is taken, and it goes into the page table before the read starts. Anyone else who wants page 7 now waits for this read instead of starting another.", st: { miss: 0, seven: "loading", a: "reading" } },
-    { say: "The page has arrived. A holds a fix, which keeps the page in this frame, and a shared latch, which keeps its contents from changing.", st: { seven: "in", fix: 1, latch: "shared", a: "reads" } },
-    { say: "B wants page 7 too. The page table finds it at once, and shared latches don't exclude each other.", st: { fix: 2, b: "reads" } },
-    { say: "C wants to change it. C gets its fix right away, but the exclusive latch has to wait until A and B are done reading.", st: { fix: 3, c: "waits to change it" } },
-    { say: "A and B let go, C gets the latch and changes the page. The page is now dirty: memory is ahead of the disk.", st: { fix: 1, latch: "exclusive", a: "", b: "", c: "changes it", dirty: 1 } },
-    { say: "C lets go as well. Nobody holds page 7, so its frame may be reused, but only after the page has been written to disk.", st: { fix: 0, latch: "", c: "" } },
+    { say: "Four pages are in memory, and one frame is free. Page 7 is only on the disk.", st: { fix: 0, latch: "none" } },
+    { say: "A wants to read page 7. The free frame gets its name before the read starts, so anyone else who asks now waits for this read instead of starting another.", st: { a: "waits", page: "loading" } },
+    { say: "The page is here. A's fix keeps it in this frame. A's shared latch keeps its contents from changing.", st: { a: "reads", page: "in", fix: 1, latch: "shared" } },
+    { say: "B wants to read it too, and finds it in memory. Readers share the latch.", st: { b: "reads", fix: 2 } },
+    { say: "C wants to change the page. C gets a fix at once, but has to wait for the latch until A and B have finished.", st: { c: "waits", fix: 3 } },
+    { say: "A and B let go. Now C has the latch alone and changes the page. Memory is ahead of the disk.", st: { a: "", b: "", c: "writes", fix: 1, latch: "exclusive", dirty: true } },
+    { say: "C lets go as well. Nobody holds the page now, but its frame can't be reused yet. The change is only in memory.", st: { c: "", fix: 0, latch: "none" } },
+    { say: "The page is copied to the disk. From here on its frame may be given to another page.", st: { dirty: false, copied: true } },
   ],
   draw(s) {
-    const X = i => 300 + i * 108, held = [3, 12, 31, 40];
-    const frame = [0, 1, 3, 5], F7 = 2;
-    const who = [["a", "A"], ["b", "B"], ["c", "C"]];
+    const X = i => 98 + i * 134, Y = 156, CX = X(2), DISK = 332, size = { w: 102, h: 74, size: 28 };
+    const who = [["a", "A", 206], ["b", "B", CX], ["c", "C", 526]];
+    const busy = s.page === "loading" || s.copied;
     return [
-      text("ht", 24, 40, "Page table", { size: 19 }),
-      text("ft", X(0), 40, "Frames", { size: 19 }),
-      held.map((p, i) => text("h" + p, 24, 76 + i * 28, `page ${p} is in frame ${frame[i] + 1}`, { size: 17, fill: C.quiet })),
-      s.miss && text("h7m", 24, 76 + 4 * 28, "page 7 is not here", { size: 17, fill: C.dirty }),
-      s.seven && text("h7", 24, 76 + 4 * 28, "page 7 is in frame 3", { size: 17, weight: 750 }),
-      Array.from({ length: 6 }, (_, i) => [
-        rect("fr" + i, X(i), 56, 98, 84, C.deep, { stroke: C.faint, sw: 2, dash: frame.includes(i) || (i === F7 && s.seven) ? "" : "5 5" }),
-        text("fn" + i, X(i) + 49, 160, i + 1, { size: 15, anchor: "middle", fill: C.quiet }),
-      ]),
-      held.map((p, i) => box("p" + p, X(frame[i]) + 6, 62, 86, 72, C.clean, p, { size: 24 })),
-      s.seven && box("p7", X(F7) + 6, 62, 86, 72, s.dirty ? C.dirty : C.paper, "7",
-        { size: 28, o: s.seven === "loading" ? .35 : 1, stroke: s.latch ? C.lock : C.stage, sw: s.latch ? 5 : 0, from: { y: 250 } }),
-      !s.seven && text("free1", X(F7) + 49, 104, "free", { size: 16, anchor: "middle", fill: C.quiet }),
-      text("free2", X(4) + 49, 104, "free", { size: 16, anchor: "middle", fill: C.quiet }),
-      s.seven === "in" && text("st", X(F7), 192, s.fix ? `Fixed ${s.fix === 1 ? "once" : s.fix + " times"}, ${s.latch} latch` : "Not fixed, no latch", { size: 18 }),
-      who.map(([k, name], i) => s[k] && [
-        box("w" + k, X(i * 2), 262, 34, 34, C.paper, name, { size: 19 }),
-        text("wt" + k, X(i * 2) + 44, 285, s[k], { size: 18 }),
-        s.seven === "in" && arrow("wa" + k, X(i * 2) + 17, 256, X(F7) + 30 + i * 18, 204,
-          { stroke: C.quiet, dash: s[k].startsWith("waits") ? "5 6" : "" }),
-      ]),
+      line("wire", CX, 216, CX, 284, { stroke: C.slot, sw: 5 }),
+      memory("ram", 14, 98, 704, 118),
+      [3, 12, null, 31, 40].map((p, i) => p && sheet("p" + p, X(i), Y, { ...size, main: p, o: .45 })),
+      s.page !== "in" && [
+        sheet("free", CX, Y, { ...size, state: "ghost" }),
+        text("name", CX, Y + (s.page ? 10 : 6), s.page ? "7" : "free", { size: s.page ? 28 : 18, fill: C.lilac, anchor: "middle" }),
+      ],
+      who.map(([k, , x]) => s[k] && line("l" + k, x, 54, CX + (x - CX) * .2, Y - 40,
+        { stroke: s[k] === "waits" ? C.faint : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
+      shelf("file", 216, 284, 300, 112, { on: busy, ...(busy && { at: CX }) }),
+      label("fl", 228, 274, "data file"),
+      sheet("d7", CX, DISK, { ...size, main: "7", state: s.dirty ? "old" : "clean", lit: busy }),
+      s.page === "in" && sheet("p7", CX, Y, { ...size, main: "7", state: s.dirty ? "new" : "clean", from: { y: DISK, o: 1 } }),
+      s.copied && sheet("copy", CX, DISK, { ...size, main: "7", state: "new", o: 0, from: { y: Y, o: 1 }, ease: "drop" }),
+      s.latch !== "none" && padlock("lock", CX + 32, Y + 17, { fill: s.latch === "shared" ? C.violet : C.held, k: 1.25, from: { y: Y - 20 } }),
+      who.map(([k, name, x]) => s[k] && chip("c" + k, x, 38, `${name} ${s[k]}`,
+        { w: 104, h: 34, size: 16, fill: s[k] === "waits" ? C.board : s[k] === "writes" ? C.yellow : C.sheet, ink: s[k] === "waits" ? C.light : C.ink, from: { y: 0 }, to: { y: 0 } })),
+      meter("fix", 47, 262, "fix count", s.fix, { size: 40 }),
+      meter("latch", 562, 262, "latch", s.latch, { size: 28, alert: s.latch === "exclusive" }),
     ];
   },
 });
 
-sim("lru", {
-  title: "Run a scan through a busy buffer pool",
-  alt: "A list of 24 frames in two parts, young and old. New pages enter at the head of the old part and leave at the tail.",
-  h: 282,
-  setup(s) {
-    const LEN = 24, OLD = 9, YOUNG = LEN - OLD, W = 38, X = i => 25 + i * W, Y = 124, HOT = 8;
-    const SCAN = "#8f9bff";
-    // As in buf_page_peek_if_too_old: a page used near the head stays
-    // where it is. The window is a quarter of the young share of the pool.
-    const WINDOW = Math.floor(YOUNG / 4);
-    const START = "Pages 1 to 8 are the working set, in constant use. The rest of the pool holds pages nobody has asked for lately.";
-    let list, clock, recency = false, scanNo = 0;
-    const reset = () => {
-      clock = 100;
-      list = Array.from({ length: LEN }, (_, i) => i < HOT
-        ? { id: "H" + (i + 1), hot: i + 1, clock, at: 1 }
-        : { id: "x" + i, clock: 0, at: 1 });
+// The LRU list at work. The rules are those of the hash pool and of 1.0.6
+// (buf_page_peek_if_too_old and its callers), for a pool of 16 frames.
+machine("lru", {
+  title: "A buffer pool under load",
+  alt: "Requests for pages arrive from the left. Sixteen frames in two parts, young and old, hold the pages. Pages that are missing are read from the data file below and enter in the middle; the last page drops out at the right.",
+  h: 438,
+  setup(m) {
+    const LEN = 16, YOUNG = 10, HOT = 5, SEEN = 10, SCAN = 24, MS = 10;
+    const WINDOW = Math.floor(YOUNG / 4);   // a page moved this recently stays put
+    const X = i => 45 + i * 42 + (i < YOUNG ? 0 : 12), Y = 214, GATE = 366, LANE = 74;
+    const MID = X(YOUNG), FILE = 340, BASE = 130;
+    // The data file: 3 rows of 50 pages. The big tables are in the last row.
+    const tile = page => {
+      const row = page > 99 ? 2 : Math.floor(page / 50), col = page > 99 ? Math.floor(page / 100) % 2 * 25 + page % 100 : page % 50;
+      return [38 + col * 13.4, FILE + 16 + row * 17];
     };
-    const hotIn = () => list.filter(p => p.hot).length;
+    const TILES = [...Array(100).keys(), ...Array.from({ length: 50 }, (_, i) => 100 + i % 25 + 100 * Math.floor(i / 25))];
+    // Tables 1, 3, 5... are drawn in the same place, and so are 2, 4, 6...
+    const shown = page => page > 99 ? 100 * (2 - Math.floor(page / 100) % 2) + page % 100 : page;
+    let recency = 0;
+    let list, clock, queue, bag, past, no, served, scans, spoke, look, at;
 
-    function nodes() {
-      const n = hotIn();
-      const key = (id, x, fill, label) => [rect("k" + id, x, 27, 16, 16, fill, { r: 2 }), text("kt" + id, x + 24, 41, label, { size: 16, fill: C.quiet })];
-      return [
-        rect("zy", X(0) - 5, Y - 14, YOUNG * W - 1, 76, C.deep, { r: 5 }),
-        rect("zo", X(YOUNG) - 2, Y - 14, OLD * W + 1, 76, C.deep, { r: 5, o: .55 }),
-        text("ty", X(0) - 5, Y - 26, "Young: about 5/8 of the list", { size: 18 }),
-        text("to", X(YOUNG), Y - 26, "Old: about 3/8", { size: 18 }),
-        text("tail", X(LEN) - 4, Y + 114, "evicted from this end", { size: 15, anchor: "end", fill: C.quiet }),
-        arrow("out", X(LEN) - 22, Y + 70, X(LEN) - 22, Y + 96),
-        arrow("mid", X(YOUNG) + 16, Y + 116, X(YOUNG) + 16, Y + 70),
-        text("midt", X(YOUNG) + 28, Y + 114, "new pages enter here", { size: 15, fill: C.quiet }),
-        text("k1", 20, 42, "Working set in memory", { size: 18, fill: C.quiet }),
-        text("k2", 190, 43, `${n} of ${HOT} pages`, { size: 26, weight: 800, fill: n < HOT ? C.dirty : C.paper }),
-        key("h", 560, C.paper, "working set"), key("s", 680, SCAN, "read by the scan"), key("x", 830, C.faint, "other pages"),
-        list.map((p, i) => box("p" + p.id, X(i), Y, W - 6, 48, p.hot ? C.paper : p.scan ? SCAN : C.faint, p.hot || "",
-          { size: 19, from: { y: Y + 100, x: X(YOUNG) }, to: { y: Y + 80 }, lift: p.up ? 56 : 0 })),
-      ];
+    const tell = s => { m.say(s); spoke = m.stage.now; };
+    function reset() {
+      clock = 100; no = served = scans = 0; queue = []; bag = []; look = {}; at = 692;
+      list = Array.from({ length: LEN }, (_, i) => i < HOT
+        ? { page: i + 1, hot: true, clock, at: 1 }
+        : { page: 20 + i * 3, clock: 0, at: 1 });
+      past = Array.from({ length: SEEN }, (_, i) => ({ n: i - SEEN, miss: i === SEEN - 1 }));
+      fill(); draw(0);
+      tell("Five busy pages are asked for again and again. They are in memory, so their users hardly wait.");
     }
-    /** One page access, with the rules of the hash pool (and of 1.0.6). */
-    function access(page) {
-      list.forEach(p => { p.up = false; });
-      let i = list.findIndex(p => p.id === page.id);
-      const hit = i >= 0;
-      if (!hit) {
-        list.pop(); clock++;
-        i = YOUNG;
-        list.splice(i, 0, { ...page, clock: 0, at: 0 });
+    /** What users ask for: the busy pages in turn, and now and then another. */
+    function fill() {
+      while (queue.length < 7) {
+        no++;
+        if (no % SEEN === 0) { queue.push({ n: no, page: 70 + Math.floor(Math.random() * 30) }); continue; }
+        if (!bag.length) bag = [1, 2, 3, 4, 5].sort(() => Math.random() - .5);
+        queue.push({ n: no, page: bag.pop(), hot: true });
       }
-      const p = list[i], now = Date.now();
+    }
+
+    function draw(dur) {
+      const misses = past.filter(p => p.miss).length;
+      const page = p => sheet("p" + p.page, X(p === look.gone ? LEN - 1 : list.indexOf(p)), p === look.gone ? Y + 84 : Y, {
+        k: p === look.gone ? .6 : 1, w: 37, h: 52, main: p.page, size: p.page > 99 ? 13 : 17,
+        state: p.scan ? "new" : "clean", lit: look.lit === p, o: p.hot || p.scan || look.lit === p ? 1 : .45,
+        via: look.hop === p ? [X(4), Y - 130] : null,
+        from: { x: tile(p.page)[0], y: tile(p.page)[1], k: .25, o: 1 },
+      });
+      const ask = (r, x, y, o) => chip("q" + r.n, x, y, r.page, { k: 1, w: 50, size: 14, fill: r.scan ? C.yellow : C.sheet, from: { x: -40, o: 1 }, ...o });
+      m.draw([
+        rect("lane", 14, LANE - 20, 388, 40, C.slot, { r: 8 }),
+        label("ll", 14, LANE - 30, "requests"),
+        meter("hit", 430, 14, "hit rate", `${Math.round(100 * (SEEN - misses) / SEEN)}%`, { size: 34, alert: misses > 3 }),
+        meter("avg", 566, 14, "average wait", `${(misses * MS / SEEN).toFixed(1)} ms`, { size: 34, alert: misses > 3 }),
+        arrow("in", MID, 318, MID, 282, { stroke: C.edge, sw: 3 }),
+        arrow("out", X(LEN - 1) - 24, 282, X(LEN - 1) - 24, 318, { stroke: C.edge, sw: 3 }),
+        memory("ram", 14, 146, 704, 124),
+        rect("ty", 21, 180, YOUNG * 42 + 6, 68, C.slot, { r: 6 }),
+        rect("to", MID - 24, 180, (LEN - YOUNG) * 42 + 6, 68, C.slot, { r: 6 }),
+        label("ly", 30, 170, "young part", { fill: C.light }), label("lo", MID - 20, 170, "old part", { fill: C.light }),
+        label("li", MID + 14, 304, "new pages"), label("le", X(LEN - 1) - 37, 304, "evicted", { anchor: "end" }),
+        label("lw", 430, 74, "wait of the last 10 requests"),
+        line("base", 430, BASE + 3, 718, BASE + 3, { stroke: C.edge, sw: 2 }),
+        past.map((p, i) => rect("b" + p.n, 434 + i * 28.6, BASE - (p.miss ? 46 : 4), 22, p.miss ? 46 : 4, p.miss ? C.yellow : C.lilac,
+          { r: 2, from: { y: BASE, h: 0, o: 1 }, to: { dur: 200 } })),
+        label("fl", 14, FILE - 10, "data file"),
+        shelf("file", 14, FILE, 704, 84, { at, on: !!look.read }),
+        TILES.map(n => {
+          const [x, y] = tile(n);
+          return rect("t" + n, x - 5, y - 6.5, 10, 13, n === look.read ? C.yellow : n > 0 && n <= HOT ? C.sheet : C.faint, { r: 1.5 });
+        }),
+        look.gone && page(look.gone), list.filter(p => p !== look.hop).map(page), look.hop && page(look.hop),
+        queue.slice(0, 6).map((r, i) => ask(r, GATE - i * 62, LANE, { to: { x: -40 } })),
+        look.ask && ask(look.ask, look.x, look.y, { k: look.read ? .25 : 1, to: { dur: 150 } }),
+      ], dur);
+    }
+
+    /** The access itself: may the page move to the head? */
+    function touch(p) {
+      const i = list.indexOf(p), now = m.stage.now + 1;
       const move = recency && i >= YOUNG
-        ? p.at > 0 && now - p.at >= 1000
+        ? p.at > 0 && now - p.at >= recency
         : clock > p.clock + WINDOW;
-      if (move) { list.splice(i, 1); p.clock = clock; p.up = true; list.unshift(p); }
-      else p.at ||= now;
+      if (move) { list.splice(i, 1); list.unshift(p); p.clock = clock; } else p.at ||= now;
+      return move && i > 0;
+    }
+    /** One request, from the gate to its page. Returns true for a hit. */
+    async function serve() {
+      const r = queue.shift(), quick = r.scan;
+      fill();
+      let p = list.find(p => p.page === r.page);
+      const hit = !!p;
+      if (hit) {
+        look = { ask: r, x: X(list.indexOf(p)), y: Y - 40, lit: p };
+        draw(380); await m.wait(400);
+      } else {
+        const [x, y] = tile(r.page), read = shown(r.page);
+        at = x;
+        look = { ask: r, x, y, read };
+        if (!quick) {
+          tell(r.hot ? `Busy page ${r.page} is no longer in memory. Its user waits for the disk.`
+            : `Page ${r.page} isn't in memory. It has to be read from the disk, and that takes about ${MS} ms.`);
+          draw(600); await m.wait(700);
+        }
+        const gone = list.pop(); clock++;
+        p = { page: r.page, hot: r.hot, scan: r.scan, clock: 0, at: 0 };
+        list.splice(YOUNG, 0, p);
+        look = { read, gone, lit: quick ? null : p, ...(quick && { ask: r, x, y }) };
+        draw(quick ? 170 : 600); await m.wait(quick ? 170 : 650);
+      }
+      if (!r.scan) { past.push({ n: r.n, miss: !hit }); past.shift(); }
+      const moved = touch(p);
+      look = { lit: quick ? null : p, hop: moved ? p : null, read: quick ? look.read : undefined };
+      draw(quick ? 170 : 420); await m.wait(quick ? 130 : moved ? 480 : 260);
+      if (!quick) { look = {}; draw(200); await m.wait(hit ? 160 : 500); }
       return hit;
     }
 
-    s.button("Scan a big table", async () => {
-      const n = 32, before = hotIn();
-      s.say(`A query reads ${n} pages, each of them once.`);
-      for (let k = 0; k < n; k++) {
-        access({ id: "s" + scanNo++, scan: true });
-        s.draw(nodes(), 210);
-        await s.wait(180);
+    async function scan() {
+      const early = list.slice(YOUNG).some(p => p.hot) || list.filter(p => p.hot).length < HOT;
+      let lost = 0;
+      const user = async () => { if (!await serve()) lost++; };
+      tell(`One query reads a table of ${SCAN} pages, each of them once.`);
+      const table = 100 * (1 + scans++ % 9);
+      // The users go on, but the scan is much faster than they are.
+      const rows = Array.from({ length: SCAN }, (_, k) => ({ n: `s${scans}.${k}`, page: table + k, scan: true }));
+      for (let k = 0; k < SCAN; k += 6) {
+        queue.unshift(...rows.slice(k, k + 6));
+        for (let j = 0; j < 6; j++) await serve();
+        await user();
       }
-      const lost = before - hotIn();
-      s.say(before === 0 ? "None of the working set was in memory to begin with. Use it a few times first, then scan again."
-        : lost === 0 ? "The scan used only the old part. Its pages came in at the midpoint and left at the tail, and the working set wasn't touched."
-        : recency ? `The scan pushed out ${lost} working-set page${lost > 1 ? "s" : ""}. They were still in the old part, because they hadn't been used again a second after they were read.`
-        : `The scan pushed out ${lost} of the ${before} working-set pages. Every page it read counted as used and went straight to the head of the list.`);
-    }, { cls: "hot" });
-    s.button("Use the working set", async () => {
-      let hits = 0;
-      for (let k = 1; k <= HOT; k++) {
-        if (access({ id: "H" + k, hot: k })) hits++;
-        s.draw(nodes(), 210);
-        await s.wait(180);
-      }
-      const young = list.slice(0, YOUNG).filter(p => p.hot).length;
-      s.say((hits === HOT ? `All ${HOT} pages were already in memory.` : `${HOT - hits} of ${HOT} pages had to be read from disk again.`)
-        + (young < HOT ? " Some are still in the old part. Use them once more to move them up." : ""));
+      for (let k = 0; k < HOT; k++) await user();
+      tell(lost < 2 ? "The scan is over, and the busy pages are still here. It only ever used the old part."
+        : recency && early ? "Some busy pages were still in the old part when the scan began, so it pushed them out. Let them settle, then scan again."
+        : `The scan pushed the busy pages out. ${lost} of the last ${HOT + SCAN / 6} requests had to wait for the disk.`);
+      await m.wait(3600);
+    }
+
+    async function step() {
+      await serve();
+      if (m.stage.now - spoke > 5000) tell("The busy pages are in memory. A request that finds its page there waits for next to nothing.");
+    }
+
+    m.button(m.group("work"), "run a big scan", scan, "go");
+    m.choose(m.group("lru_block_access_recency"), [[0, "0"], [1000, "1000 ms"]], recency, v => {
+      recency = v;
+      tell(v ? "A page in the old part now moves up only if it is used again, at least a second after its first use."
+        : "This is the default. A page in the old part moves up on its very first use.");
     });
-    s.toggle("Set lru_block_access_recency to 1000 ms", recency, on => {
-      recency = on;
-      s.say(on ? "Now a page in the old part moves up only if it is used again at least a second after its first use."
-        : "This is the default, 0. A page in the old part can move up on its very first use.");
-    });
-    s.button("Start again", async () => { reset(); s.draw(nodes()); s.say(START); }, { cls: "plain" });
+    m.instant(m.group("machine"), "start again", () => m.restart(reset));
+    m.speed();
     reset();
-    s.draw(nodes(), 0);
-    s.say(START);
+    return step;
   },
 });

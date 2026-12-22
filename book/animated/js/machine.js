@@ -2,210 +2,162 @@
 // per page. The power can go at any moment; the sum must survive.
 "use strict";
 
-(() => {
-  const NAMES = ["Ada", "Mira", "Ines", "Omar", "Theo"];
-  const TOTAL = NAMES.length * 100;
-  const PX = i => 40 + i * 132, PW = 116, SLOT = 63, RX = 40, FIT = 14;
+machine("machine", {
+  title: "A storage engine you can switch off",
+  alt: "Five pages in memory above a ribbon of log records and the same five pages on disk. Transfers change pages in memory and append to the log. After a power cut, the log is played back.",
+  h: 478,
+  setup(m) {
+    const NAMES = ["Ada", "Mira", "Ines", "Omar", "Theo"], TOTAL = 500;
+    const X = i => 72 + i * 106, MEM = 72, BUF = 172, LOG = 228, DISK = 394, HEAD = 588, CELL = 54, FIT = 9;
+    let mem = NAMES.map(() => ({ val: 100, lsn: 0, first: 0 }));
+    let disk = NAMES.map(() => ({ val: 100, lsn: 0 }));
+    let buf = [], file = [];        // log records: in memory, on the ribbon
+    let lsn = 0, trx = 0, open = null, down = false, busy = false;
+    let look = {};                  // what the next drawing points at
 
-  sim("machine", {
-    title: "A storage engine you can switch off",
-    alt: "Five pages in memory, a redo log and the same five pages on disk. Transfers change pages in memory and append to the log. After a power cut the log is replayed.",
-    h: 452,
-    setup(s) {
-      let mem = NAMES.map(() => ({ val: 100, lsn: 0, first: 0 }));
-      let disk = NAMES.map(() => ({ val: 100, lsn: 0 }));
-      let buf = [], file = [];       // log records: in memory, on disk
-      let lsn = 0, trx = 0, open = null;
-      let down = false, playing = !calm.matches, near = true, turn = 0, look = null;
+    const sum = ps => ps.reduce((a, p) => a + p.val, 0);
+    const append = r => { r.lsn = ++lsn; r.trx = trx; buf.push(r); };
 
-      const sum = ps => ps.reduce((a, p) => a + p.val, 0);
-      const append = r => { r.lsn = ++lsn; r.trx = trx; buf.push(r); return r.lsn; };
-      const flushLog = () => { file.push(...buf); buf = []; };
+    function change(i, by) {
+      const p = mem[i], old = p.val;
+      p.val += by;
+      append({ page: i, old, val: p.val });
+      p.lsn = lsn;
+      p.first ||= lsn;
+    }
+    // Forget the log that no changed page needs. This machine keeps old
+    // values in the log, so it also keeps the open transaction's records.
+    function checkpoint() {
+      const need = mem.filter(p => p.first).map(p => p.first);
+      if (open) need.push(open.start);
+      const min = Math.min(Infinity, ...need);
+      file = file.filter(r => r.lsn >= min);
+    }
+    const oldest = () => mem.reduce((b, p, i) => p.first && (b < 0 || p.first < mem[b].first) ? i : b, -1);
 
-      function change(i, by) {
-        const p = mem[i], old = p.val;
-        p.val += by;
-        p.lsn = append({ page: i, old, val: p.val });
-        p.first ||= p.lsn;
+    function draw(dur) {
+      const on = !down, kept = [...file];
+      m.draw([
+        NAMES.map((_, i) => line("w" + i, X(i), 134, X(i), 342, { stroke: C.slot, sw: 5 })),
+        memory("ram", 14, 14, 556, 116, { dead: !mem }),
+        meter("ms", 592, 34, "sum in memory", mem ? sum(mem) : "?", { alert: mem && sum(mem) !== TOTAL, size: 34 }),
+        !mem && label("off", 592, 98, "power off"),
+        ribbon("log", 14, LOG, 704, { tip: HEAD + 42, on: !!look.roll }),
+        label("tl", 30, 272, "log"),
+        [...kept, ...buf].map(r => {
+          const row = r.lsn && file.includes(r) ? kept : buf, k = row.length - 1 - row.indexOf(r);
+          const x = HEAD - k * CELL, y = row === kept ? LOG : BUF;
+          return chip("r" + r.lsn, x, y, r.commit ? "commit" : `${NAMES[r.page][0]}=${r.val}`, {
+            w: CELL - 4, fill: look.rec === r ? C.sheet : r.gone ? C.faint : C.yellow, ink: r.gone ? C.light : C.ink, ride: "log",
+            from: r.page !== undefined ? { x: X(r.page), y: MEM } : { x, y: BUF - 40 },
+            to: down ? { y: BUF + 30 } : { x: 60, dur: 700 },
+          });
+        }),
+        label("bfl", 30, BUF + 4, on ? "log buffer" : ""),
+        // The data file.
+        label("dl", 30, 332, "data file"),
+        shelf("file", 14, 342, 556, 122, { on: look.disk !== undefined, ...(look.disk !== undefined && { at: X(look.disk) }) }),
+        disk.map((p, i) => sheet("d" + i, X(i), DISK, { w: 86, h: 66, top: NAMES[i], main: p.val, lit: look.disk === i, size: 22 })),
+        meter("ds", 592, 362, "sum on disk", sum(disk), { alert: sum(disk) !== TOTAL, size: 34 }),
+        mem && mem.map((p, i) => sheet("m" + i, X(i), MEM, { w: 86, h: 66, top: NAMES[i], main: p.val, state: p.first ? "new" : "clean", lit: look.mem === i, size: 22, to: { y: MEM + 40, k: .8 } })),
+        // A copy of the page on its way to the disk.
+        look.fall !== undefined && sheet("fall" + lsn + look.fall, X(look.fall), DISK, { w: 86, h: 66, top: NAMES[look.fall], main: disk[look.fall].val, state: "new", size: 22, o: .9, from: { y: MEM, o: 1 }, ease: "drop" }),
+      ], dur);
+    }
+
+    async function flushLog() {
+      if (!buf.length) return;
+      file.push(...buf); buf = [];
+      look = { ...look, roll: true };
+      draw(500); await m.wait(650);
+      look.roll = false;
+    }
+    async function writePage(i) {
+      await flushLog();             // the log always goes first
+      disk[i] = { val: mem[i].val, lsn: mem[i].lsn };
+      mem[i].first = 0;
+      checkpoint();
+      look = { disk: i, fall: i };
+      draw(800); await m.wait(950);
+      look = {}; draw(300);
+    }
+
+    async function step() {
+      if (down) return m.wait(200);
+      const i = oldest();
+      if (!open && i >= 0 && (file.length > FIT - 5 || Math.random() < .25)) {
+        m.say(`${NAMES[i]}'s page is copied to the disk in the background. Nobody was waiting for it.`);
+        await writePage(i);
+        return m.wait(700);
       }
-      function writePage(i) {
-        flushLog();                  // the log always goes first
-        disk[i] = { val: mem[i].val, lsn: mem[i].lsn };
-        mem[i].first = 0;
-        checkpoint();
+      trx++;
+      let a = Math.floor(Math.random() * 5);
+      while (!mem[a].val) a = (a + 1) % 5;
+      const b = (a + 1 + Math.floor(Math.random() * 4)) % 5;
+      const n = Math.min(mem[a].val, 5 * (1 + Math.floor(Math.random() * 5)));
+      open = { a, b, n, start: lsn + 1 };
+      change(a, -n); look = { mem: a };
+      m.say(`Transfer ${trx}: take ${n} from ${NAMES[a]}. The page changes in memory, and a note of the change goes to the log buffer.`);
+      draw(); await m.wait(1700);
+      if (Math.random() < .25) {
+        m.say(`${NAMES[a]}'s page goes to disk before the transfer is finished. That is allowed, because its log goes first.`);
+        await writePage(a); await m.wait(700);
       }
-      // Forget log that no dirty page needs. The figure keeps old values in
-      // the log, so it also keeps the records of the open transaction.
-      function checkpoint() {
-        const need = mem.filter(p => p.first).map(p => p.first);
-        if (open) need.push(open.start);
-        const min = Math.min(Infinity, ...need);
-        file = file.filter(r => r.lsn >= min);
+      change(b, n); look = { mem: b };
+      m.say(`Transfer ${trx}: give ${n} to ${NAMES[b]}. It isn't committed yet.`);
+      draw(); await m.wait(1700);
+      append({ commit: true }); look = {};
+      m.say(`Transfer ${trx} commits. Only the log has to reach the disk, and that is one short write.`);
+      draw(350); await m.wait(450);
+      await flushLog();
+      open = null; checkpoint();
+      draw(); await m.wait(1000);
+    }
+
+    function cut() {
+      const lost = buf.length, off = sum(disk) - TOTAL;
+      down = true; look = {}; mem = null; buf = []; open = null;
+      draw(500);
+      m.say(`Memory is gone${lost ? `, with ${lost} log record${lost > 1 ? "s" : ""} that had not reached the disk` : ""}. The data file ${off ? `is off by ${Math.abs(off)}` : "adds up this time, but may be out of date"}. The log knows what is missing.`);
+    }
+
+    async function restart() {
+      busy = true;
+      mem = disk.map(p => ({ ...p, first: 0 }));
+      m.say("The pages are read back, just as the disk has them.");
+      draw(); await m.wait(1500);
+      for (const r of file) {
+        look = { rec: r, mem: r.page };
+        if (r.commit) m.say(`Transfer ${r.trx} committed.`);
+        else {
+          const p = mem[r.page], stale = r.lsn > p.lsn;
+          if (stale) { p.val = r.val; p.lsn = r.lsn; p.first ||= r.lsn; }
+          m.say(stale ? `Redo: ${NAMES[r.page]} = ${r.val}. The page is older than this record.` : `Redo: ${NAMES[r.page]}'s page already has this change. Skip it.`);
+        }
+        draw(400); await m.wait(1000);
       }
-      const oldest = () => mem.reduce((b, p, i) =>
-        p.first && (b < 0 || p.first < mem[b].first) ? i : b, -1);
-
-      function beat() {
-        look = null;
-        const i = oldest();
-        if (file.length + buf.length > FIT - 4 && i >= 0 && !open) {
-          writePage(i); look = { disk: i };
-          return s.say(`The log is filling up, so ${NAMES[i]}'s page is written to the data file. Log that no page needs any more is dropped.`);
-        }
-        if (!open) {
-          if (i >= 0 && Math.random() < .3) {
-            writePage(i); look = { disk: i };
-            return s.say(`${NAMES[i]}'s page is written to the data file in the background. Nobody was waiting for it.`);
-          }
-          trx++;
-          let a = Math.floor(Math.random() * 5);
-          while (!mem[a].val) a = (a + 1) % 5;
-          const b = (a + 1 + Math.floor(Math.random() * 4)) % 5;
-          const n = Math.min(mem[a].val, 5 * (1 + Math.floor(Math.random() * 5)));
-          open = { a, b, n, step: 1, start: lsn + 1 };
-          change(a, -n); look = { mem: a };
-          return s.say(`Transaction ${trx} takes ${n} from ${NAMES[a]}. The change is made in memory and described in the log buffer.`);
-        }
-        if (open.step === 1) {
-          if (file.length + buf.length < FIT - 3 && Math.random() < .25) {
-            open.step = 1.5;
-            writePage(open.a); look = { disk: open.a };
-            return s.say(`${NAMES[open.a]}'s page is written before the transaction is finished. That is allowed, because its log was written first.`);
-          }
-        }
-        if (open.step < 2) {
-          open.step = 2;
-          change(open.b, open.n); look = { mem: open.b };
-          return s.say(`Transaction ${trx} gives ${open.n} to ${NAMES[open.b]}. It is not committed yet. This is a good time to cut the power.`);
-        }
-        append({ commit: true });
-        flushLog();
-        open = null;
-        s.say(`Transaction ${trx} commits. Only the log has to reach the disk, and it is one short write.`);
+      const done = new Set(file.filter(r => r.commit).map(r => r.trx));
+      for (const r of file.filter(r => !r.commit && !done.has(r.trx)).reverse()) {
+        const p = mem[r.page];
+        r.gone = true; look = { mem: r.page };
+        p.val = r.old; p.lsn = ++lsn; p.first ||= lsn;
+        m.say(`Undo: transfer ${r.trx} never committed, so ${NAMES[r.page]} goes back to ${r.old}.`);
+        draw(500); await m.wait(1900);
       }
+      mem.forEach((p, i) => { if (p.first) { disk[i] = { val: p.val, lsn: p.lsn }; p.first = 0; } });
+      file = []; look = {}; down = busy = false;
+      draw();
+      m.say(`Recovered: ${sum(mem)} again. Every committed transfer is there, and no half-finished one.`);
+      await m.wait(3200);
+    }
 
-      function nodes() {
-        const out = [
-          rect("m", 20, 14, 920, 208, down ? "#141a5c" : C.deep, { r: 5 }),
-          text("mt", 40, 44, "Memory", { size: 20, weight: 750 }),
-          text("mp", 712, 100, down && !mem ? "" : "Accounts add up to", { size: 17, fill: C.quiet }),
-          mem && text("ms", 712, 136, sum(mem), { size: 38, weight: 800, fill: sum(mem) === TOTAL ? C.paper : C.dirty }),
-          text("bt", 40, 164, "Log buffer", { size: 15, fill: C.quiet }),
-          rect("d", 20, 234, 920, 208, "#ffffff", { r: 5, o: .13 }),
-          text("dt", 40, 426, "Disk", { size: 20, weight: 750 }),
-          text("ft", 40, 262, "Log file", { size: 15, fill: C.quiet }),
-          text("dp", 712, 352, "Accounts add up to", { size: 17, fill: C.quiet }),
-          text("ds", 712, 388, sum(disk), { size: 38, weight: 800, fill: sum(disk) === TOTAL ? C.paper : C.dirty }),
-          !mem && text("off", 480, 112, "No power, no memory", { size: 26, anchor: "middle", weight: 700, fill: C.faint }),
-        ];
-        NAMES.forEach((name, i) => {
-          if (mem) {
-            const p = mem[i];
-            out.push(
-              rect("p" + i, PX(i), 58, PW, 82, p.first ? C.dirty : C.paper,
-                { stroke: look?.mem === i ? C.redo : C.deep, sw: look?.mem === i ? 5 : 0, to: { y: 76 } }),
-              text("pn" + i, PX(i) + 12, 82, name, { fill: C.ink, size: 17 }),
-              text("pv" + i, PX(i) + 12, 120, p.val, { fill: C.ink, size: 32, weight: 800 }));
-          }
-          const q = disk[i];
-          out.push(
-            rect("q" + i, PX(i), 320, PW, 82, C.paper, { stroke: look?.disk === i ? C.dirty : C.stage, sw: look?.disk === i ? 5 : 0 }),
-            text("qn" + i, PX(i) + 12, 344, name, { fill: C.ink, size: 17 }),
-            text("qv" + i, PX(i) + 12, 382, q.val, { fill: C.ink, size: 32, weight: 800 }));
-          // A copy of the page falls from memory to disk.
-          if (look?.disk === i && mem) {
-            const fall = (dy, node) => ({ ...node, o: 0, dur: 1100, from: { y: 58 + dy, o: 1 } });
-            out.push(
-              fall(0, rect("fly" + lsn + i, PX(i), 320, PW, 82, C.dirty)),
-              fall(24, text("flyn" + lsn + i, PX(i) + 12, 344, name, { fill: C.ink, size: 17 })),
-              fall(62, text("flyv" + lsn + i, PX(i) + 12, 382, q.val, { fill: C.ink, size: 32, weight: 800 })));
-          }
-        });
-        const at = r => RX + [...file, ...buf].indexOf(r) * SLOT;
-        for (const r of [...file, ...buf]) {
-          const inFile = file.includes(r), lit = look?.rec === r;
-          out.push(box("r" + r.lsn, at(r), inFile ? 270 : 172, SLOT - 5, 32,
-            lit ? C.paper : r.gone ? C.faint : C.redo,
-            r.commit ? "commit" : `${NAMES[r.page]} ${r.val}`,
-            { size: 14, from: { y: 130, x: at(r) }, ink: r.gone ? C.paper : C.ink }));
-        }
-        return out;
-      }
-
-      const mine = t => t === turn;
-      async function loop() {
-        const t = ++turn;
-        while (mine(t) && playing && near && !down) {
-          beat(); s.draw(nodes(), 700);
-          await wait(2100);
-        }
-      }
-
-      async function cut() {
-        turn++; down = true; look = null;
-        const lost = buf.length;
-        mem = null; buf = []; open = null;
-        s.draw(nodes(), 500);
-        const off = sum(disk) - TOTAL;
-        s.say(`The power is out. ${lost ? `${lost} log record${lost > 1 ? "s" : ""} had not reached the disk and ${lost > 1 ? "are" : "is"} lost.` : "The whole log had reached the disk."} ${off ? `The data file is wrong by ${Math.abs(off)}.` : "The data file adds up this time, but it may be out of date."}`);
-        power.textContent = "Restart";
-      }
-
-      async function restart() {
-        mem = disk.map(p => ({ ...p, first: 0 }));
-        s.say("The pages are read back as the disk has them.");
-        s.draw(nodes()); await s.wait(1600);
-        for (const r of file) {
-          look = { rec: r };
-          if (!r.commit) {
-            const p = mem[r.page], stale = r.lsn > p.lsn;
-            look.mem = r.page;
-            if (stale) { p.val = r.val; p.lsn = r.lsn; p.first ||= r.lsn; }
-            s.say(stale ? `Redo: ${NAMES[r.page]}'s page is older than this record, so the change is made again.`
-              : `Redo: ${NAMES[r.page]}'s page already has this change, so the record is skipped.`);
-          } else s.say(`Transaction ${r.trx} committed.`);
-          s.draw(nodes(), 450); await s.wait(1000);
-        }
-        const done = new Set(file.filter(r => r.commit).map(r => r.trx));
-        for (const r of file.filter(r => !r.commit && !done.has(r.trx)).reverse()) {
-          r.gone = true; look = { mem: r.page };
-          mem[r.page].val = r.old; mem[r.page].lsn = ++lsn; mem[r.page].first ||= lsn;
-          s.say(`Undo: transaction ${r.trx} never committed, so ${NAMES[r.page]} goes back to ${r.old}.`);
-          s.draw(nodes(), 600); await s.wait(1900);
-        }
-        look = null;
-        mem.forEach((p, i) => { if (p.first) { disk[i] = { val: p.val, lsn: p.lsn }; p.first = 0; } });
-        file = [];
-        down = false;
-        power.textContent = "Cut the power";
-        s.draw(nodes());
-        s.say(`Recovered. The accounts add up to ${sum(mem)} again: every committed transfer is there, and no half-finished one.`);
-        await s.wait(2600);
-      }
-
-      const power = s.button("Cut the power", async () => {
-        if (!down) return cut();
-        await restart();
-        loop();
-      }, { cls: "hot" });
-      const pause = s.button(playing ? "Pause" : "Play", async () => {
-        playing = !playing;
-        pause.textContent = playing ? "Pause" : "Play";
-        if (playing) loop(); else turn++;
-      }, { cls: "plain", when: () => !down });
-      s.button("One step", async () => {
-        playing = false; turn++; pause.textContent = "Play";
-        beat(); s.draw(nodes(), 700);
-      }, { cls: "plain", when: () => !down });
-
-      s.say("Transfers run between five accounts. Each account has a page of its own.");
-      s.draw(nodes(), 0);
-      // Only run while the figure is on screen.
-      new IntersectionObserver(([e]) => {
-        const was = near; near = e.isIntersecting;
-        if (near && !was && playing && !down) loop();
-      }).observe(document.getElementById("machine"));
-      setTimeout(loop, 900);
-    },
-  });
-})();
+    const power = m.instant(m.group("power"), "cut the power", () => {
+      if (busy) return;
+      if (down) { power.disabled = true; m.jobs.push(async () => { await restart(); power.textContent = "cut the power"; power.disabled = false; }); } else { m.restart(cut); power.textContent = "restart"; }
+    }, "go");
+    m.speed();
+    m.say("Transfers run between five accounts. Each account has a page of its own.");
+    draw(0);
+    return step;
+  },
+});
