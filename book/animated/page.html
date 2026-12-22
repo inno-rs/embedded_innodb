@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A page | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB arranges the 16 KiB of an index page, and how it finds a row in one.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>A page</h1>
+<p class="lead">InnoDB keeps everything in pages of 16 KiB: rows, indexes, old versions of rows, even its own list of tables. A data file is read and written a whole page at a time.</p>
+<p>This book follows one small table called accounts, with an id, an owner and a balance. It is an ordinary table, so its rows are kept in index pages. Here is what one of those looks like inside.</p>
+<figure id="anatomy"></figure>
+<p>The parts are not drawn to scale. The two headers take 94 bytes together and the trailer takes 8, so more than 99% of the page is left for the rows and the directory.</p>
+<p>The numbers in the header and trailer do quiet but important work. The log position says how recent the page is, and <a href="recovery.html">recovery after a crash</a> uses it to decide what still has to be redone. The checksum catches a page that the disk has damaged.</p>
+
+<h2>Two orders at once</h2>
+<p>An index has to give its rows back in key order. Keeping them sorted on the page would mean moving thousands of bytes to make a gap for each new row. InnoDB doesn't do that. A new row goes where there is space, and each row stores the position of the next one in key order. Inserting a row in the middle changes a couple of links and moves nothing.</p>
+<p>That leaves a problem. Links can only be followed one at a time, and a page can hold hundreds of rows. The directory solves it. It divides the linked rows into groups and points to the last row of each, so a search can jump to the middle, then to the middle of what remains, and only walk through the links of one group.</p>
+<figure id="records"></figure>
+<p>Try inserting a few rows with the next higher key and watch the last group. It grows to eight and then splits into four and five. The first group never grows, because it belongs to infimum alone.</p>
+<p>The number in each directory box isn't really stored in the directory. It sits in the header of the row that the slot points to, in a field called <code>n_owned</code>. The slot itself is only two bytes: the position of that row on the page.</p>
+
+<h2>What a row carries</h2>
+<p>Each row has a few bytes in front of it. In the compact format there are five, and they hold the link to the next row, the row's arrival number, the group count, and a few flags. One flag marks the row as deleted. A deleted row stays where it is until <a href="purge.html">purge</a> takes it out, and then its space goes on a list for new rows to use.</p>
+<p>The arrival number matters more than it seems to. It doesn't change while the row stays on the page, whatever happens to the rows around it, so the <a href="locks.html">lock system</a> uses it to say which row is locked.</p>
+<p>Sooner or later a row arrives that doesn't fit. One page then becomes two, and something has to keep track of which keys are where. That is the job of the tree.</p>
+<p class="more">The reference book has the exact byte offsets: <a href="https://inno-rs.github.io/embedded_innodb/on-disk/index-page.html">index page layout</a>, <a href="https://inno-rs.github.io/embedded_innodb/on-disk/fil-page.html">file header and trailer</a>, and <a href="https://inno-rs.github.io/embedded_innodb/on-disk/records.html">record format</a>. For the ideas behind the formats, read <a href="https://inno-rs.github.io/embedded_innodb/concepts/records.html">Records: redundant and compact</a>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/page.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

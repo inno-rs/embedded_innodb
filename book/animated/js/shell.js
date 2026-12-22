@@ -1,0 +1,52 @@
+// The contents list and the links between chapters.
+"use strict";
+
+const CHAPTERS = [
+  ["page.html", "A page", "16 KiB, and where every byte of it goes"],
+  ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
+  ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
+  ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
+  ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
+  ["versions.html", "Old versions", "Reading a row while someone else changes it"],
+  ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
+  ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
+  ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
+];
+
+(() => {
+  const here = location.pathname.split("/").pop() || "index.html";
+  const i = CHAPTERS.findIndex(c => c[0] === here);
+  const el = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  const list = document.querySelector(".chapters");
+  if (list) list.append(...CHAPTERS.map(([href, name, about], n) =>
+    el("li", {}, el("a", { href }, el("span", { textContent: n + 1 }),
+      el("b", { textContent: name }), el("span", { textContent: about })))));
+  if (i < 0) return;
+
+  const items = CHAPTERS.map(([href, name], n) => {
+    const a = el("a", { href }, el("span", { textContent: n + 1 }), el("span", { textContent: name }));
+    if (n === i) a.setAttribute("aria-current", "page");
+    return el("li", {}, a);
+  });
+  const toc = el("details", { className: "toc" }, el("summary", { textContent: "Contents" }),
+    el("nav", {}, el("a", { className: "home", href: "index.html", textContent: "InnoDB, page by page" }),
+      el("ol", {}, ...items)));
+  // The list is always open where there is room for it beside the text.
+  const wide = matchMedia("(min-width: 1100px)");
+  const fit = () => { toc.open = wide.matches; };
+  wide.addEventListener("change", fit);
+  fit();
+  document.querySelector(".layout").prepend(toc);
+
+  const turn = el("nav", { className: "turn" });
+  turn.setAttribute("aria-label", "Chapters");
+  if (i > 0) turn.append(el("a", { href: CHAPTERS[i - 1][0], textContent: CHAPTERS[i - 1][1], rel: "prev" }));
+  turn.append(i + 1 < CHAPTERS.length
+    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], textContent: "Next: " + CHAPTERS[i + 1][1], rel: "next" })
+    : el("a", { className: "next", href: "index.html", textContent: "Back to the cover" }));
+  document.querySelector("main").append(turn);
+})();

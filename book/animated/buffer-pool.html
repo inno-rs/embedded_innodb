@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The buffer pool | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB keeps pages in memory, which ones it evicts, and what a large scan does to them.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The buffer pool</h1>
+<p class="lead">Nothing in InnoDB reads or changes a page on disk directly. The page is first brought into the buffer pool, a fixed number of page-sized frames in memory. Since the pool is usually smaller than the data, the interesting question is which pages get to stay.</p>
+
+<h2>Two ways to hold a page</h2>
+<p>A transaction that works on a page needs two promises. The page must not be thrown out of its frame, and its contents must not change while they are being read. InnoDB keeps these apart. A <em>fix</em> is a count of users, and a page with a count above zero is never evicted. A <em>latch</em> protects the contents: many readers can share it, and a writer has it alone.</p>
+<figure id="access"></figure>
+<p>In C, every fix and latch has to be given back by hand, and forgetting one slowly jams the pool. Here they belong to a guard value, so Rust gives them back when the guard goes out of scope.</p>
+
+<h2>Three lists</h2>
+<ul>
+<li>The <strong>free list</strong> has the frames that hold no page.</li>
+<li>The <strong>LRU list</strong> has the frames that do, roughly from most to least recently used.</li>
+<li>The <strong>flush list</strong> has only the <b class="k dirty">dirty pages</b>, ordered by their oldest change that isn't on disk yet. A dirty page is on this list and on the LRU list.</li>
+</ul>
+<p>When the free list runs out, a page at the tail of the LRU list has to go. If it is dirty, it is written first.</p>
+
+<h2>What a big scan does</h2>
+<p>A plain LRU list has a well-known weakness. One query that reads a large table once will fill the pool with pages nobody needs again, and push out the ones everybody was using. So InnoDB cuts the list in two. A page read from disk enters in the middle, at the head of the old part, and has to earn its place among the young ones.</p>
+<p>How it earns it is a setting. Run the scan below, then start again, switch the setting on and run it once more.</p>
+<figure id="lru"></figure>
+<p>The default is 0, in this engine and in InnoDB 1.0.6, and it protects very little. Reading a page for a query also counts as using it, so once the pool has been evicting for a while, a scanned page enters in the middle and moves to the head a moment later. If your workload mixes scans with short lookups, set <code>lru_block_access_recency</code> to something like 1000. A scan is done with a page long before a second has passed.</p>
+<p>Some details matter if you try this on a real pool:</p>
+<ul>
+<li>Nothing moves up until the pool has begun to evict. With the setting at 0, the first moves come after evictions add up to about 16% of the pool's frames.</li>
+<li>A page already near the head isn't moved again on each use. The same 16% is the distance it may drift first, which saves a lot of work on the list.</li>
+<li>The old part exists only once 512 pages are in the pool, which is 8 MiB. In a smaller pool every new page enters at the head, and the setting makes no difference.</li>
+</ul>
+
+<h2>Reading ahead</h2>
+<p>A scan in key order is predictable, so the pool helps it along. The file is divided into areas of up to 64 pages. When a scan reaches the edge of an area and has used nearly every page of it in order, the next area is read in the background. Those pages enter in the middle of the list too.</p>
+
+<p class="more">The reference book has more on <a href="https://inno-rs.github.io/embedded_innodb/concepts/buffer-pool.html">the buffer pool's rules</a> and on <a href="https://inno-rs.github.io/embedded_innodb/architecture/buf.html">how this engine implements them</a>. The figure follows the default pool, the one built on a hash table. There is also an optional pool based on virtual memory, which approximates the list with a clock. The setting protects less there: when the working set stood idle during a long scan, that pool dropped it with the setting on too.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/buffer-pool.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The tree | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB keeps a table in a B+tree: lookups, page splits, and secondary indexes.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The tree</h1>
+<p class="lead">One page holds a few hundred rows. A table with a hundred million rows is a tree of such pages, and any row in it is three or four pages away.</p>
+<p>In InnoDB the tree isn't an index beside the table. It is the table. The pages at the bottom, the leaves, hold whole rows in primary key order. The pages above them hold only pointers: a key, and the number of the page where rows from that key on are found. A search reads one page per level, and inside each page it uses the directory from the last chapter.</p>
+<p>The figure uses pages with room for four records, so that you don't have to insert hundreds of rows to see something happen.</p>
+
+<figure id="grow"></figure>
+
+<p>Most inserts change a single leaf. When the leaf is full, the engine allocates a page, moves part of the records there, and adds a pointer to the page above. That page can be full as well, so a split can travel upwards.</p>
+<p>If it reaches the top, the root doesn't split in two. Its records move down into a new page, that page splits, and the root is left with pointers to the halves. This is why the root never changes its page number, and why the data dictionary can record that number once, when the index is created.</p>
+<p>The first pointer on each level is special. It carries a flag that makes it smaller than any key, so a row that sorts before everything else still has a page to go to. The figure shows it as “min”.</p>
+
+<h2>Where to cut</h2>
+<p>Run “Fill in key order” and “Fill at random”, and compare how full the leaves are.</p>
+<p>Every page remembers where its last insert went. If the new row comes right after that one, the engine assumes that the next rows will too. It leaves the full page alone and starts a new page with just the new row. Without that hint it splits at the middle record, and both halves have room to spare. The same trick works for falling keys, where the new page goes on the left.</p>
+<p>A rising primary key therefore gives a compact table, and a random one, such as a UUID, gives pages with a lot of air in them. It also spreads the inserts over the whole tree, which matters once the table is bigger than memory.</p>
+
+<h2>A second tree for each index</h2>
+<p>An index on another column is one more tree of the same kind. Its leaves don't hold rows, and they don't hold the address of a row either, because a row moves whenever its page splits. They hold the row's primary key.</p>
+
+<figure id="secondary"></figure>
+
+<p>So a lookup through a secondary index usually goes down two trees. It also means that a long primary key is paid for again in every index of the table.</p>
+
+<h2>Many readers, one split</h2>
+<p>A reader going down the tree holds a short lock, a latch, on the page it is reading, and lets go only once it has the latch on the next page. There is no moment when the page it is heading for could be moved away.</p>
+<p>An insert first tries the cheap way: go down like a reader, and latch only the leaf for writing. If the row doesn't fit, it gives that up and starts again with an exclusive latch on the whole index, because a split may change pages all the way up. Splits of the same index therefore happen one at a time, and nobody else can start down that tree until the split is done. That is acceptable because most inserts never need one.</p>
+
+<p class="more">The reference book has the details: <a href="https://inno-rs.github.io/embedded_innodb/concepts/btrees.html">clustered and secondary B+trees</a>, and <a href="https://inno-rs.github.io/embedded_innodb/architecture/btr.html">how this crate implements them</a>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/tree.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

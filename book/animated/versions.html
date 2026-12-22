@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Old versions | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB lets you read a row while someone else is changing it: undo records, roll pointers and read views.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Old versions</h1>
+<p class="lead">Someone is changing a row, and you want to read it. You could wait. InnoDB gives you the value from before the change instead, and it can do that because it never throws the old value away too early.</p>
+
+<p>An update overwrites the row in its page. Before it does, the engine writes an <b class="k undo">undo record</b> with the row's primary key and the old values of the columns that change. Unchanged columns aren't copied, so the record is usually much smaller than the row.</p>
+<p>Two hidden columns tie it together. Every row in the table's tree has a <code>DB_TRX_ID</code>, the transaction that wrote it last, and a <code>DB_ROLL_PTR</code>, the address of the undo record. The undo record keeps the previous values of both, so it leads on to the version before that.</p>
+
+<figure id="chain"></figure>
+
+<h2>What a view remembers</h2>
+<p>A read view doesn't copy any rows. It is a short note about transactions: the next id to be given out, the ids that were active at that moment, and the smallest of those. That is enough to judge any version of any row by the id of whoever wrote it. Your own changes always pass, because your own id is never on the list.</p>
+<p>Move the slider to try every case. In this view 17, 22 and 23 were active, and 27 was the next id.</p>
+
+<figure id="view"></figure>
+
+<p>If no version passes, the reader ends up at the row's insert. There is nothing before that, so for this reader the row doesn't exist yet and is skipped.</p>
+
+<h2>How long a view lasts</h2>
+<p>A transaction gets its view when it first opens a cursor, and keeps it until it ends. Everything it reads without locks comes from the same moment, which is what repeatable read promises.</p>
+<p>In MySQL, read committed opens a new view for every statement. Embedded InnoDB doesn't. It has a function that closes the view early, but nothing calls it, in 1.0.6 or in this port. At read committed, a plain read therefore keeps its first view as well. To see newer commits, start a new transaction. Read uncommitted skips all of this and takes whatever is in the page.</p>
+
+<h2>Searching another index</h2>
+<p>Entries in a secondary index have no transaction id and no roll pointer. The page as a whole has one number instead: the highest transaction id that has changed it. If that is below the view's smallest active id, every entry on the page can be trusted. If not, the reader has to look up the row in the table's own tree and check it there.</p>
+
+<h2>The same records undo a transaction</h2>
+<p>Rollback reads a transaction's undo records from newest to oldest and puts each old value back. For a row that was inserted, the undo record holds only its key, because undoing an insert means deleting the row.</p>
+<p>That difference decides how long undo is kept. No one can want the version before an insert, so insert undo is released as soon as the transaction commits. Update undo has to stay for as long as some view might follow a roll pointer into it. Getting rid of it is a job of its own, and it comes up in <a href="purge.html">Purge</a>.</p>
+
+<p class="more">The reference book covers this in <a href="https://inno-rs.github.io/embedded_innodb/concepts/undo-mvcc.html">Undo logs, MVCC and read views</a> and <a href="https://inno-rs.github.io/embedded_innodb/architecture/row-trx-lock.html">row, trx, lock: rows and transactions</a>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/versions.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

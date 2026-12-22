@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Purge | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB removes old row versions and deleted rows, and why one long-open reader can stop it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Purge</h1>
+<p class="lead">Every update leaves an old version behind, and every delete leaves the whole row. Someone has to throw them away, but only once nobody can ask for them.</p>
+
+<p>When a transaction that changed or deleted rows commits, its <span class="k undo">undo log</span> is put at the head of the <em>history list</em>. The list is therefore in commit order, newest first. A background task called purge works on it from the other end, starting with the oldest log.</p>
+<p>How far it may go depends on the readers. Before each batch, purge takes a copy of the oldest open read view. If that view can see a transaction's changes, so can every later one, and nobody needs the versions that transaction replaced.</p>
+
+<figure id="history"></figure>
+
+<h2>One slow reader holds up everyone</h2>
+<p>Open a reader in the figure, update the row five or six times, then purge. The reader needs one old version. The versions between that one and the current row are of no use to anybody, and they stay too.</p>
+<p>That is because purge doesn't ask who needs each version. It has a single limit, set by the oldest view, and it stops there. The limit covers the whole database, so a report left open on one table also keeps the history of every other table. When the undo logs keep growing, look for the transaction that has been open longest.</p>
+
+<h2>What a delete really does</h2>
+<p>A delete only sets a mark on the record. The record stays in its page, and readers with an older view can still find it and follow it back to the version they should see.</p>
+<p>When purge reaches that delete in the history list, it removes the row's entries from the secondary indexes first, and then the record in the table. It checks before each one. An entry that a version still in use needs is left alone, and so is a record that has been changed again since the delete.</p>
+<p>Updating an indexed column leaves something behind as well: the index gets a new entry and the old one is marked. Purge clears those the same way.</p>
+
+<h2>Keeping up</h2>
+<p>In this engine purge wakes up once a second and works in batches of about 20 undo pages until nothing is left that it may take. If writers produce history faster than that, <code>max_purge_lag</code> can slow them down: above that list length, each insert, update and delete waits a little first. It is off by default. It also does nothing while a read view is open, because waiting wouldn't let purge get any further.</p>
+<p>The length doesn't always fall as soon as purge has done its work. Purge trims the list back to the first log it has to keep. If it has passed all of them, there may be nothing to trim back to, and logs it is finished with can stay on the list until another transaction commits. The figure skips this and drops them at once.</p>
+<p>This project adds one thing that 1.0.6 doesn't have. <code>Srv::trim_mvcc_below_lsn</code> purges on demand, up to a log position you choose. It obeys the same limit, so it never takes a version that an open reader may need.</p>
+
+<p class="more">The reference book has the details of <a href="https://inno-rs.github.io/embedded_innodb/concepts/purge.html">purge</a> and of <a href="https://inno-rs.github.io/embedded_innodb/concepts/undo-mvcc.html">undo logs and read views</a>. The code is in <code>src/trx/trx0purge.rs</code> and <code>src/row/row0purge.rs</code>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/purge.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

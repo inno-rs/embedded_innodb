@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log first | InnoDB, page by page</title>
+<meta name="description" content="Why an InnoDB commit waits for one short log write and not for the pages it changed.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Log first</h1>
+<p class="lead">A transaction may change a dozen pages spread all over the disk. Making the user wait until each of them is written would be slow, so InnoDB writes down what it changed instead, in one place, and deals with the pages later.</p>
+<p>What it writes is the <span class="k redo">redo log</span>. A log record is small: which page, and what changed in it. A position in the log is called an LSN, a log sequence number. It counts the bytes logged since the database was created, so it only ever grows, and it puts every change in the database in order.</p>
+<p>A page that has changed in memory but not on disk is <span class="k dirty">dirty</span>. It can stay dirty for minutes. The figure follows two pages from the change to the disk.</p>
+<figure id="mtr"></figure>
+
+<h2>Small steps that can't be cut in half</h2>
+<p>A mini-transaction is the smallest change that has to happen completely: moving a row between pages, say, or splitting one. A user's transaction is made of many. The records of a mini-transaction go into the log as a group, and recovery ignores a group whose end is missing. So after a crash you never find a row that has left one page and not arrived in the other.</p>
+<p>A page is written only after the log is on disk up to that page's newest change. Without this rule, the data file could hold a change that the log knows nothing about, and recovery would have no way to undo it.</p>
+
+<h2>What a commit waits for</h2>
+<p>By default a commit returns once its log is written and flushed. The setting <code>flush_log_at_trx_commit</code> relaxes that:</p>
+<ul>
+<li><code>1</code> is the default. The log is written and flushed, and a committed transaction survives a power cut.</li>
+<li><code>2</code> writes the log but leaves the flush to the background, about once a second. Commits survive if the process crashes, but a power cut can lose the last of them.</li>
+<li><code>0</code> leaves the write to the background as well, so a crash of the process can lose commits too.</li>
+</ul>
+<p>With all three, recovery still finds a consistent database. Only the newest commits are at risk.</p>
+
+<h2>Running out of log</h2>
+<p>The log files have a fixed size and are used in a circle. Before old log can be overwritten, every page change it describes must be in the data files. The point up to which that is true is the checkpoint, and it is also where recovery starts reading. It is recorded in two places in the first log file, used in turn, so a crash while one is being written leaves the other.</p>
+<p>Change pages in the figure without writing any, and see who ends up waiting.</p>
+<figure id="ring"></figure>
+<p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flush list is sorted by each page's oldest change. The engine starts writing pages well before the log is full. If that isn't enough, a writer has to wait, and it does so before it starts a mini-transaction, when it holds no page latches that others might need.</p>
+<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data.</p>
+<p class="more">The reference book has the details: <a href="https://inno-rs.github.io/embedded_innodb/concepts/mtr-wal.html">mini-transactions and redo</a>, <a href="https://inno-rs.github.io/embedded_innodb/architecture/mtr-log.html">how this port implements them</a>, and <a href="https://inno-rs.github.io/embedded_innodb/on-disk/redo-log.html">the log format, byte by byte</a>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/redo.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

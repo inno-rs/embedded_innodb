@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InnoDB, page by page</title>
+<meta name="description" content="An animated book about how the InnoDB storage engine works, checked against its Rust port.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body class="cover">
+<div class="layout">
+<main>
+<h1>InnoDB, page by page</h1>
+<p class="lead">A database keeps its promises even when the power fails halfway through a write. This book shows how one storage engine does it, with figures you can play, step through and break.</p>
+<figure id="machine"></figure>
+<p>Cut the power a few times and look at the two sums. After a crash the data file is often wrong. After the restart it never is.</p>
+<p>The figure is small, but it follows the engine's own rules: change pages in memory, write the log first, let the pages follow later. It leaves out one thing. The old value it needs for undo is kept with the log record here, while the real engine keeps it in a page of its own.</p>
+<h2>Chapters</h2>
+<ol class="chapters"></ol>
+<h2>How to read it</h2>
+<p>Colours mean the same thing in every figure. <span class="k dirty">Yellow</span> is a page that has changed in memory but not on disk. <span class="k redo">Pink</span> is the redo log. <span class="k undo">Mint</span> is an old version kept for undo. <span class="k lock">Orange</span> is something held by a latch or a lock.</p>
+<p>The book describes Embedded InnoDB 1.0.6 and <a href="https://github.com/inno-rs/embedded_innodb">its port to Rust</a>. The rules in the figures were checked against the port's source code. For byte offsets, the API and how to contribute, see <a href="https://inno-rs.github.io/embedded_innodb/">the reference book</a>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/machine.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding room | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB hands out the pages of a table's file: single pages first, then whole extents.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Finding room</h1>
+<p class="lead">A split needs a new page. Taking the first free one in the file would work, but after a while neighbouring leaves would be scattered all over the disk. Taking a megabyte at a time would keep them together, and waste most of it on a table with ten rows. InnoDB does the first while a table is small and the second once it isn't.</p>
+
+<p>The unit in between is the <em>extent</em>: 64 consecutive pages, or 1 MiB. Pages are handed out to <em>segments</em>, and each tree has two of them, one for its leaves and one for the levels above. Keeping them apart means that a scan along the leaves isn't interrupted by pages it has no use for.</p>
+
+<p>Each segment has an inode, a small record that lists its pages. The inode has 32 slots for single pages. Only when those are used up does the segment start to claim whole extents.</p>
+
+<figure id="extents"></figure>
+
+<p>The figure shows only the leaf segment, and it adds pages the way inserts in key order do. Inserts at random ask for a page near the one that split, so new pages land wherever that extent has room. A segment that already uses 32 pages takes another extent when less than an eighth of the pages it holds are free. This leaves some slack for splits without letting the slack grow with every one.</p>
+
+<h2>One list for every extent</h2>
+
+<p>To find a free page without reading the whole file, the engine keeps a 40-byte descriptor for each extent, with one bit that says whether each page is free. The descriptors of the first 256 extents are in page 0, and there is another page of them every 16384 pages after that. Descriptors are chained into lists, and the list an extent is on says who may use it.</p>
+
+<figure id="lists"></figure>
+
+<p>The segment has a third list, for extents it owns but hasn't started to use. Small segments pass through it in an instant, so the figure leaves it out. A segment that holds 40 extents or more starts to keep up to four in reserve there.</p>
+
+<p>All of these lists live inside pages of the file, linked by page number and offset. Moving an extent from one to another can change several pages, and a crash halfway would leave a broken chain. <a href="redo.html">Log first</a> shows how a group of changes like that is made to happen entirely or not at all.</p>
+
+<h2>When the file itself is full</h2>
+
+<p>A new table's file has four pages. Up to half an extent it grows by single pages, so a tiny table really is tiny. After that it grows by 1 MiB at a time until it reaches 32 MiB, and by 4 MiB at a time from then on. The engine also makes sure that there are spare extents before it starts a split, because running out of space halfway through one would be much harder to deal with. That's why a file is often somewhat larger than its table needs.</p>
+
+<p class="more">The reference book has the details: <a href="https://inno-rs.github.io/embedded_innodb/concepts/tablespaces.html">tablespaces, extents and segments</a>, and <a href="https://inno-rs.github.io/embedded_innodb/on-disk/fsp.html">the bytes of the space header, descriptors and inodes</a>. The allocation rules are in <code>src/fsp/fsp0fsp.rs</code>.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/space.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

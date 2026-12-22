@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>After the crash | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB gets from a half-written set of files back to exactly the transactions that committed.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>After the crash</h1>
+<p class="lead">A crash leaves some pages up to date, some out of date, and perhaps one that is half of each. Recovery turns that into exactly the transactions that committed, and everything in the earlier chapters was arranged so that it can.</p>
+<p>It works in two passes with opposite jobs. <span class="k redo">Redo</span> goes forward through the log and repeats every change the pages are missing, whoever made it. <span class="k undo">Undo</span> then goes backward through the transactions that never committed and takes their changes out.</p>
+<figure id="recover"></figure>
+<p>The figure leaves one thing out. It shows undo as if the old values were simply known. They are kept in undo pages, which are pages like any other: changes to them are logged, and redo brings them back together with the rest. That is why redo has to finish before undo can begin.</p>
+
+<h2>Where to start reading</h2>
+<p>The first log file has two places for a checkpoint, and checkpoints are written to them in turn. If the power fails while one is being written, the other is still good. Recovery takes the valid one with the higher number and reads the log from there, block by block, until it comes to a block that is out of sequence or whose checksum is wrong. That is the end of the log.</p>
+<p>The changes of a mini-transaction count only if all of them are there. A group of records without its end marker is dropped, so a page split that was half logged never happened.</p>
+
+<h2>Pages that are half written</h2>
+<p>Redo can't repair a torn page. Most records say something like “insert this row after that one”, and that makes no sense on a page whose two halves come from different moments. So before any record is applied, every page in the doublewrite area is compared with its place in the data file. A page is torn if the log position at its start doesn't match the one at its end, or if its checksum is wrong. Then the copy replaces it.</p>
+
+<h2>Safe to repeat</h2>
+<p>Records are collected by page, so each page is read once and gets all its changes in order. The page's own log position decides which of them it still needs. This makes redo safe to repeat: if the power fails again during recovery, the next start does the same work, and pages that were already repaired skip what they have.</p>
+
+<h2>Opening before undo is finished</h2>
+<p>Undoing a large transaction can take a long time, and the engine doesn't make everybody wait for it. Unfinished changes to the table catalog are rolled back first. Then the database opens, and the rest is rolled back in the background. Readers aren't confused by this, because the unfinished transactions are still listed as active, and a read view looks past their changes as it would on any other day.</p>
+<p>One kind of transaction is left alone. A <em>prepared</em> transaction has promised an outside coordinator that it can still commit, so only the coordinator may decide what happens to it.</p>
+
+<h2>How we know it works</h2>
+<p>The project's crash tests start the engine in a process of its own, run inserts, updates, deletes and table changes at the same time, and kill the process at a random moment. Then they restart it and compare every row and every index with what had been reported as committed. Those tests found real mistakes, including a checkpoint that could move past a commit in progress. A killed process doesn't tear pages, so torn and lost writes are tested separately, with simulated storage that loses them on purpose.</p>
+<p>And that is the whole engine: pages in a tree, changes made in memory, a log written first, old versions kept for as long as someone needs them. Go back to the cover and cut the power at the worst moment you can find. You now know what each step of the restart is for.</p>
+
+<p class="more">For the details, see <a href="https://inno-rs.github.io/embedded_innodb/concepts/recovery.html">Crash recovery</a> and <a href="https://inno-rs.github.io/embedded_innodb/architecture/srv.html">Startup and shutdown</a> in the reference book.</p>
+</main>
+</div>
+<script src="js/stage.js"></script>
+<script src="js/recovery.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
