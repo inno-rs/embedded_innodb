@@ -295,9 +295,26 @@ fn resident_frames(frames: &[NonNull<u8>]) -> usize {
         .count()
 }
 
+/// How many of `frames`, all filled before, still have their contents. A
+/// released frame reads as zeros. Precise where mincore is not: on CI
+/// runners it was seen to report even untouched memory as resident.
+#[cfg(all(unix, not(miri)))]
+fn kept_frames(frames: &[NonNull<u8>]) -> usize {
+    frames
+        .iter()
+        .filter(|f| {
+            // SAFETY: a mapped frame of a live arena; the pool is idle.
+            let b = unsafe {
+                std::slice::from_raw_parts(f.as_ptr(), UNIV_PAGE_SIZE)
+            };
+            b.iter().any(|&x| x != 0)
+        })
+        .count()
+}
+
 /// Eviction and drop_space really return memory to the OS (design 7.4
-/// gate 4 in miniature). mincore is the precise check; on Linux the process
-/// RSS (/proc/self/statm) must drop too. The RSS counts every thread's
+/// gate 4 in miniature): the frames lose their contents, and on Linux the
+/// process RSS (/proc/self/statm) must drop. The RSS counts every thread's
 /// memory, so the test runs in a process of its own.
 #[cfg(all(unix, not(miri)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -337,8 +354,8 @@ async fn release_drops_resident_memory() {
     let rss_before = process_rss_bytes();
     // Created pages of a space unknown to fil cannot be flushed; drop them.
     p.drop_space(SPACE + 10).await.unwrap();
-    assert_eq!(resident_frames(&frames), 0, "drop_space released memory");
     let rss_after = process_rss_bytes();
+    assert_eq!(kept_frames(&frames), 0, "drop_space released memory");
     eprintln!(
         "ops={} rss before={rss_before:?} after={rss_after:?}",
         p.vm_stats().ops
@@ -357,8 +374,8 @@ async fn release_drops_resident_memory() {
         assert_eq!(payload(g.unwrap().unwrap().as_ref()), i ^ 0xA5A5_0000);
         frames.push(p.frame_addr(pid(i)).unwrap());
     }
-    let resident = resident_frames(&frames);
-    assert!(resident <= 64, "{resident} frames resident in a 64-page pool");
+    let kept = kept_frames(&frames);
+    assert!(kept <= 64, "{kept} frames kept in a 64-page pool");
     let st = p.vm_stats();
     assert!(st.released_pages >= 192, "{st:?}");
     assert!(st.release_calls > 0);
