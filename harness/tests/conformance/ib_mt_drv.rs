@@ -14,6 +14,7 @@ use std::sync::{
     RwLock,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use harness::{
     ColAttr, ColType, DbErr, IndexDef, OpResult, SchemaSpec, SharedEngine,
@@ -89,7 +90,7 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
         if w == dml {
             // DDL worker.
             for n in 0..ops / 15 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
                 match n % 3 {
                     0 => {
                         let _alone =
@@ -180,6 +181,7 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
     eprintln!("{}: {ok} statements succeeded", shared.name());
     assert!(ok > 0, "no statement succeeded");
     let mut c = shared.connect();
+    let start = Instant::now();
     for (t, ins, upd) in [(T1, 3, 4), (T2, 2, 3)] {
         let rows = loop {
             c.begin(TrxLevel::RepeatableRead).unwrap();
@@ -187,9 +189,19 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
             c.commit().unwrap();
             match r {
                 // A DROP of t1 while a cursor was open on it is done later
-                // by the master thread, maybe after the last CREATE.
+                // by the master thread, maybe after the last CREATE; until
+                // then the name is taken.
                 Err(DbErr::TableNotFound) if t == T1 => {
-                    c.define_table(&t1()).expect("re-create t1");
+                    match c.define_table(&t1()) {
+                        Err(DbErr::TableIsBeingUsed) => {
+                            assert!(
+                                start.elapsed().as_secs() < 30,
+                                "t1 is still not dropped"
+                            );
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        r => r.expect("re-create t1"),
+                    }
                 }
                 r => break r.expect("final scan"),
             }
