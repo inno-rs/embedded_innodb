@@ -1,13 +1,17 @@
-# Embedded InnoDB in Rust
+<h1 align="center">
+  <img src="assets/inno-rs.svg" alt="inno-rs" width="560">
+</h1>
 
-A from-scratch Rust re-implementation of **Embedded InnoDB 1.0.6** — the
+<p align="center">
+  <a href="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml"><img src="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml/badge.svg" alt="Rust"></a>
+  <a href="https://codecov.io/gh/inno-rs/embedded_innodb"><img src="https://codecov.io/gh/inno-rs/embedded_innodb/branch/main/graph/badge.svg" alt="codecov"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.89.0-orange.svg" alt="Rust 1.89.0"></a>
+  <a href="https://inno-rs.github.io/embedded_innodb/"><img src="https://img.shields.io/badge/docs-the%20book-blue.svg" alt="Docs"></a>
+</p>
+
+**inno-rs** is a Rust port of **Embedded InnoDB 1.0.6**, the
 embeddable, SQL-less form of the InnoDB storage engine (Innobase Oy / Oracle,
-later continued as HailDB) — with an async-first Rust API and a drop-in C ABI.
-
-[![Rust](https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml/badge.svg)](https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml)
-[![codecov](https://codecov.io/gh/inno-rs/embedded_innodb/branch/main/graph/badge.svg)](https://codecov.io/gh/inno-rs/embedded_innodb)
-[![Rust 1.89.0](https://img.shields.io/badge/rust-1.89.0-orange.svg)](rust-toolchain.toml)
-[![Docs](https://img.shields.io/badge/docs-the%20book-blue.svg)](https://inno-rs.github.io/embedded_innodb/)
+later continued as HailDB), with an async-first Rust API and a drop-in C ABI.
 
 Embedded InnoDB gave C programs a transactional B+tree storage engine as a
 library: a small `ib_*` API, ACID transactions, MVCC, crash recovery, and no
