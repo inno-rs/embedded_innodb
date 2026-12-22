@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" width="720" height="220" role="img" aria-label="inno-rs">
+  <title>inno-rs — Embedded InnoDB, re-implemented in Rust</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#161b22"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="717" height="217" rx="26" fill="url(#bg)" stroke="#30363d" stroke-width="2"/>
+  <text x="360" y="120" text-anchor="middle"
+        font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif"
+        font-size="100" font-weight="800" letter-spacing="-2">
+    <tspan fill="#e6edf3">inno</tspan><tspan fill="#f74c00">-rs</tspan>
+  </text>
+  <rect x="304" y="144" width="112" height="4" rx="2" fill="#f74c00"/>
+  <text x="360" y="186" text-anchor="middle"
+        font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace"
+        font-size="19" letter-spacing="0.5" fill="#8b949e">Embedded InnoDB 1.0.6 · re-implemented in Rust</text>
+</svg>
