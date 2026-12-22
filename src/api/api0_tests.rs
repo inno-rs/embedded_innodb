@@ -1732,6 +1732,24 @@ async fn data_survives_restart_with_redo_log_off() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Sets `v` of row 0 of `db/t` in a transaction of its own.
+async fn set_v(e: &Engine, v: u32) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, 0).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, 0).unwrap();
+    new.write_u32(1, v).unwrap();
+    c.update_row(&old, &new).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
 /// LSN-keyed MVCC trim: it reclaims undo history committed below the LSN,
 /// but never history that an open read view still needs — that reader's
 /// consistent read keeps working (no `DB_MISSING_HISTORY`).
@@ -1784,21 +1802,8 @@ async fn trim_below_lsn_is_reader_safe_and_reclaims() {
     // K update transactions on row 0 -> K update-undo logs, all newer than
     // the reader's view.
     const K: u32 = 8;
-    for newv in 1..=K {
-        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
-        c.lock(LckMode::Ix).await.unwrap();
-        let mut key = c.clust_search_tuple_create();
-        key.write_u32(0, 0).unwrap();
-        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
-        let mut old = c.clust_read_tuple_create();
-        c.read_row(&mut old).await.unwrap();
-        let mut new = c.clust_read_tuple_create();
-        new.write_u32(0, 0).unwrap();
-        new.write_u32(1, newv).unwrap();
-        c.update_row(&old, &new).await.unwrap();
-        drop(c);
-        trx.commit().await.unwrap();
+    for v in 1..=K {
+        set_v(&e, v).await;
     }
     let before = srv.trx_sys.history_len();
     assert!(before >= K as u64, "history should hold the updates: {before}");
@@ -1826,17 +1831,23 @@ async fn trim_below_lsn_is_reader_safe_and_reclaims() {
         );
     }
 
-    // Close the reader; the history is now reclaimable. Trimming up to the
-    // current LSN frees every log strictly below the horizon (at most the
-    // single log at the exact horizon LSN may remain).
+    // A newer reader and one more update: purge has to stop before the log
+    // of this update, whether it is the trim or the background purge. (With
+    // no log left to stop at, the purged logs stay in the history list
+    // until the next commit, as in 1.0.6.)
+    let r2 = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c2 = e.open_table("db/t", Some(&r2)).await.unwrap();
+    c2.first().await.unwrap();
+    set_v(&e, K + 1).await;
+
+    // Close the old reader: the K logs are now reclaimable.
     drop(r_cur);
     r_trx.commit().await.unwrap();
     srv.trim_mvcc_below_lsn(srv.log.get_lsn()).await.unwrap();
     let after = srv.trx_sys.history_len();
-    assert!(
-        after < before && after <= 1,
-        "history reclaimed once no reader needs it: {before} -> {after}"
-    );
+    assert_eq!(after, 1, "only the log the newer reader needs is left");
+    drop(c2);
+    r2.commit().await.unwrap();
 
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
