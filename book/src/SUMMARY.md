@@ -56,6 +56,11 @@
   - [Coding guidelines](contributing/guidelines.md)
   - [Roadmap](contributing/roadmap.md)
 
+# Part VI: Performance
+
+- [Benchmarking](performance/benchmarking.md)
+  - [Results log](performance/log.md)
+
 ---
 
 [Glossary](glossary.md)
