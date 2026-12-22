@@ -10,7 +10,10 @@
 //! that every statement ends with a tolerated code and that both tables
 //! are readable at the end, with `upd_run >= ins_run` in every row.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    RwLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use harness::{
     ColAttr, ColType, DbErr, IndexDef, OpResult, SchemaSpec, SharedEngine,
@@ -47,6 +50,24 @@ fn check<T>(what: &str, r: OpResult<T>) -> OpResult<T> {
     r
 }
 
+/// [`check`] for a DML statement: a table that was dropped and re-created
+/// after the transaction's read view was opened has no history for that
+/// view, so 1.0.6 fails the search with `DB_MISSING_HISTORY`
+/// (`row_search_for_mysql`, `!prebuilt->index_usable`).
+fn check_dml<T>(r: OpResult<T>) -> OpResult<T> {
+    if matches!(r, Err(DbErr::MissingHistory)) { r } else { check("dml", r) }
+}
+
+/// [`check`] for `DROP TABLE`: `DB_TABLESPACE_DELETED` if the table is
+/// already on the background drop queue (`drop_table` in `ib_mt_base.c`).
+fn check_drop<T>(r: OpResult<T>) -> OpResult<T> {
+    if matches!(r, Err(DbErr::TablespaceDeleted)) {
+        r
+    } else {
+        check("drop t1", r)
+    }
+}
+
 pub fn run(shared: &dyn SharedEngine) {
     run_scaled(shared, 4, 150);
 }
@@ -58,6 +79,11 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
         c.define_table(&t2()).expect("create t2");
     }
     let ok = AtomicUsize::new(0);
+    // A consistent read takes no table lock. If TRUNCATE deletes the
+    // tablespace under it, 1.0.6 retries the page read 100 times and aborts
+    // the process (`buf_page_get_gen`), so with the C engine TRUNCATE waits
+    // for the running transactions. The port has to survive the race.
+    let c_truncate = (shared.name() == "c-oracle").then(|| RwLock::new(()));
     workers(shared, dml + 1, |w, e, _| {
         let mut rng = rng(100 + w as u64);
         if w == dml {
@@ -65,8 +91,12 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
             for n in 0..ops / 15 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 match n % 3 {
-                    0 => drop(check("truncate t2", e.truncate_table(T2))),
-                    1 => drop(check("drop t1", e.drop_table(T1))),
+                    0 => {
+                        let _alone =
+                            c_truncate.as_ref().map(|l| l.write().unwrap());
+                        let _ = check("truncate t2", e.truncate_table(T2));
+                    }
+                    1 => drop(check_drop(e.drop_table(T1))),
                     _ => drop(check("create t1", e.define_table(&t1()))),
                 }
             }
@@ -75,6 +105,7 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
         }
         let run = w as i64 + 1;
         for _ in 0..ops / 5 {
+            let _running = c_truncate.as_ref().map(|l| l.read().unwrap());
             e.begin(TrxLevel::RepeatableRead).unwrap();
             let mut failed = false;
             for _ in 0..5 {
@@ -131,7 +162,7 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
                 if r.is_ok() {
                     ok.fetch_add(1, Ordering::Relaxed);
                 }
-                if check("dml", r).is_err_and(|e| {
+                if check_dml(r).is_err_and(|e| {
                     matches!(e, DbErr::Deadlock | DbErr::LockWaitTimeout)
                 }) {
                     failed = true;
@@ -149,13 +180,22 @@ pub fn run_scaled(shared: &dyn SharedEngine, dml: usize, ops: usize) {
     eprintln!("{}: {ok} statements succeeded", shared.name());
     assert!(ok > 0, "no statement succeeded");
     let mut c = shared.connect();
-    c.begin(TrxLevel::RepeatableRead).unwrap();
     for (t, ins, upd) in [(T1, 3, 4), (T2, 2, 3)] {
-        let rows =
-            c.scan(t, &harness::ScanSpec::full(None)).expect("final scan");
+        let rows = loop {
+            c.begin(TrxLevel::RepeatableRead).unwrap();
+            let r = c.scan(t, &harness::ScanSpec::full(None));
+            c.commit().unwrap();
+            match r {
+                // A DROP of t1 while a cursor was open on it is done later
+                // by the master thread, maybe after the last CREATE.
+                Err(DbErr::TableNotFound) if t == T1 => {
+                    c.define_table(&t1()).expect("re-create t1");
+                }
+                r => break r.expect("final scan"),
+            }
+        };
         for r in rows {
             assert!(r[upd] >= r[ins], "{t}: upd_run < ins_run in {r:?}");
         }
     }
-    c.commit().unwrap();
 }

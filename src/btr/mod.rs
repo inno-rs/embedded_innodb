@@ -1,6 +1,7 @@
 //! The B-tree index layer (`btr/`).
 pub mod btr0blob;
 mod btr0blob_tests;
+#[cfg(all(test, not(bufpool_loom)))]
 mod btr0blob_zip_tests;
 pub mod btr0btr;
 mod btr0btr_tests;
@@ -9,7 +10,7 @@ pub mod btr0cur;
 pub mod btr0io;
 pub mod btr0pcur;
 mod btr0pcur_tests;
-#[cfg(test)]
+#[cfg(all(test, not(bufpool_loom)))]
 mod btr0pool_tests;
 pub mod btr0types;
 pub mod btr0upd;

@@ -297,11 +297,29 @@ fn resident_frames(frames: &[NonNull<u8>]) -> usize {
 
 /// Eviction and drop_space really return memory to the OS (design 7.4
 /// gate 4 in miniature). mincore is the precise check; on Linux the process
-/// RSS (/proc/self/statm) must drop too.
+/// RSS (/proc/self/statm) must drop too. The RSS counts every thread's
+/// memory, so the test runs in a process of its own.
 #[cfg(all(unix, not(miri)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn release_drops_resident_memory() {
     use crate::buf::pool::vm_ops::process_rss_bytes;
+    const ALONE: &str = "INNODB_RSS_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let name = concat!(module_path!(), "::release_drops_resident_memory");
+        let (_, name) = name.split_once("::").unwrap(); // the crate name
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let env = Env::new();
     let n = 2048u32; // 32 MiB
     let p = make_vm(&env, n as usize + 16);
