@@ -1661,3 +1661,73 @@ async fn space_ids_start_above_sys_tables() {
     drop((t2, srv));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// No-WAL mode: with redo logging off, a coordinated shutdown persists
+/// every committed row, and a restart reads it all back without running
+/// recovery (there is no redo to apply).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_survives_restart_with_redo_log_off() {
+    const N: u32 = 4_000;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_in(dir.path());
+
+    // First run: create a table with a secondary index, insert N rows in
+    // batched transactions, commit, and shut down cleanly.
+    let e =
+        Engine::startup_no_redo(cfg.clone(), Some("Barracuda")).await.unwrap();
+    assert!(
+        !e.srv().unwrap().cfg.redo_log,
+        "redo logging should be off in this engine"
+    );
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_varchar_col("v", 64).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    for chunk in (0..N).collect::<Vec<_>>().chunks(1000) {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for &i in chunk {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.col_set_value(1, Some(format!("v{i:06}").as_bytes())).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    // Second run (still no redo): reopen the same directory. No recovery
+    // runs; a full clustered scan returns every committed row in order.
+    let e = Engine::startup_no_redo(cfg, Some("Barracuda")).await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut t = c.clust_read_tuple_create();
+    let mut n = 0u32;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut t).await.unwrap();
+        let v = t.col_get_value(1).unwrap().unwrap();
+        assert_eq!(v, format!("v{n:06}").as_bytes(), "row {n} after restart");
+        n += 1;
+        t.clear();
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+    assert_eq!(n, N, "every committed row survived the restart");
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

@@ -135,6 +135,12 @@ impl LogFiles {
         Self { files, geometry }
     }
 
+    /// The underlying files, to restart the log without recovery (no-WAL
+    /// mode): see [`Log::reset_logs`](crate::log::log0log::Log::reset_logs).
+    pub fn into_files(self) -> Vec<Arc<dyn IoFile>> {
+        self.files
+    }
+
     /// The group geometry.
     pub fn geometry(&self) -> LogGroupGeometry {
         self.geometry

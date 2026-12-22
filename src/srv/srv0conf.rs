@@ -245,6 +245,11 @@ pub struct SrvConfig {
     /// inverted (setting it disables the index). No effect: the adaptive
     /// hash index is not ported.
     pub btr_search_enabled: bool,
+    /// Extension (not in 1.0.6): skip writing the redo log. With this off
+    /// there is no crash recovery; only a coordinated shutdown and restart
+    /// are safe. Toggled by `INNODB_REDO_LOG` in the C/Rust API path.
+    /// Default `true` (redo logging on).
+    pub redo_log: bool,
 }
 
 impl SrvConfig {
@@ -282,6 +287,7 @@ impl SrvConfig {
             lru_block_access_recency: 0,
             adaptive_flushing: true,
             btr_search_enabled: true,
+            redo_log: true,
         }
     }
 
