@@ -125,6 +125,28 @@ fn main() {
         .warnings_into_errors(true)
         .compile("capi_smoke");
 
+    // The workload drivers (ycsb.c, tpcc.c), each against our header and the
+    // shared c/workload.h, exporting a `<name>_run(dir, argc, argv)` entry
+    // point that the matching bin (src/bin/<name>.rs) calls. Always built;
+    // they do not need the oracle submodule.
+    println!("cargo:rerun-if-changed=c/workload.h");
+    for drv in ["ycsb", "tpcc"] {
+        println!("cargo:rerun-if-changed=c/{drv}.c");
+        base(&include)
+            .include(manifest.join("c"))
+            .file(manifest.join(format!("c/{drv}.c")))
+            .cargo_warnings(false)
+            .flag("-std=gnu99")
+            .flag("-w")
+            .flag("-Werror=implicit-function-declaration")
+            .compile(drv);
+    }
+    // The drivers use pthreads and libm.
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os != "macos") {
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=m");
+    }
+
     // 4. The API differential test program (`c/api_diff.c`), against our
     // header, with `main` renamed; the `apidiff` executable runs it.
     println!("cargo:rerun-if-changed=c/api_diff.c");
