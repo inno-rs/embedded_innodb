@@ -3,8 +3,10 @@
 //! the hit path costs one predictable branch.
 
 use std::{
+    fmt::Debug,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -13,25 +15,33 @@ use super::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
         LatchMode, PoolImpl, ShutdownFlush,
     },
+    backend::PoolDeps,
+    core::ReadHook,
+    dynamic::CustomPool,
     guard::{PageGuard, PageWriteGuard},
-    hash::{HashPool, PoolDeps},
+    hash::HashPool,
     vm::VmPool,
 };
-use crate::innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId};
+use crate::{
+    fil::fil0fil::Fil,
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+};
 
 /// The future of one implementation's method, chosen by the match in the
 /// `BufPool` method. Polling forwards to the variant, so dispatch costs one
 /// branch per poll and no extra async state machine around the inner
 /// future (measured in `benches/buf_pool.rs`, design 2.1 / Q2).
-enum Either<A, B> {
+enum Either<A, B, C> {
     Hash(A),
     Vm(B),
+    Custom(C),
 }
 
-impl<A, B> Future for Either<A, B>
+impl<A, B, C> Future for Either<A, B, C>
 where
     A: Future,
     B: Future<Output = A::Output>,
+    C: Future<Output = A::Output>,
 {
     type Output = A::Output;
 
@@ -44,6 +54,7 @@ where
             match self.get_unchecked_mut() {
                 Either::Hash(a) => Pin::new_unchecked(a).poll(cx),
                 Either::Vm(b) => Pin::new_unchecked(b).poll(cx),
+                Either::Custom(c) => Pin::new_unchecked(c).poll(cx),
             }
         }
     }
@@ -56,6 +67,19 @@ pub enum BufPool {
     Hash(HashPool),
     /// The vmcache pool (P7; opt-in through `PoolImpl::VmCache`).
     Vm(VmPool),
+    /// Any other pool ([`BufPool::custom`]).
+    Custom(CustomPool),
+}
+
+/// Evaluates `$e` with `$p` bound to the implementation.
+macro_rules! each {
+    ($pool:expr, $p:ident => $e:expr) => {
+        match $pool {
+            BufPool::Hash($p) => $e,
+            BufPool::Vm($p) => $e,
+            BufPool::Custom($p) => $e,
+        }
+    };
 }
 
 impl From<VmPool> for BufPool {
@@ -92,6 +116,7 @@ impl BufPool {
                     }
                 }
             }
+            PoolImpl::Custom(b) => (b.build)(cfg, deps),
         }
     }
 
@@ -100,51 +125,10 @@ impl BufPool {
         matches!(self, BufPool::Vm(_))
     }
 
-    /// Debug check: no page is fixed, latched or in I/O.
-    pub fn debug_check_quiescent(&self) {
-        match self {
-            BufPool::Hash(p) => p.debug_check_quiescent(),
-            BufPool::Vm(p) => p.debug_check_quiescent(),
-        }
-    }
-
-    /// Installs (or with `None` removes) the hook run on every page read
-    /// from disk ([`ReadHook`](super::core::ReadHook)).
-    pub fn set_read_hook(
-        &self,
-        hook: Option<std::sync::Arc<dyn super::core::ReadHook>>,
-    ) {
-        match self {
-            BufPool::Hash(p) => p.core().set_read_hook(hook),
-            BufPool::Vm(p) => p.core().set_read_hook(hook),
-        }
-    }
-
-    /// `lru_old_blocks_pct` on a running pool (`buf_LRU_old_ratio_update`
-    /// with adjust); returns the percentage the clamped ratio stands for,
-    /// which `ib_cfg_get` then reports.
-    pub fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
-        match self {
-            BufPool::Hash(p) => p.set_lru_old_blocks_pct(old_pct),
-            BufPool::Vm(p) => p.set_lru_old_blocks_pct(old_pct),
-        }
-    }
-
-    /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`) on a running
-    /// pool.
-    pub fn set_lru_block_access_recency(&self, ms: u32) {
-        match self {
-            BufPool::Hash(p) => p.set_lru_block_access_recency(ms),
-            BufPool::Vm(p) => p.set_lru_block_access_recency(ms),
-        }
-    }
-
-    /// The data files the pool reads and writes.
-    pub fn fil(&self) -> &std::sync::Arc<crate::fil::fil0fil::Fil> {
-        match self {
-            BufPool::Hash(p) => p.fil(),
-            BufPool::Vm(p) => p.fil(),
-        }
+    /// Any pool. It is called through a pointer, and each asynchronous
+    /// call allocates.
+    pub fn custom(pool: impl BufferPool + Debug) -> Self {
+        BufPool::Custom(CustomPool::new(pool))
     }
 }
 
@@ -162,6 +146,7 @@ impl BufferPool for BufPool {
         match self {
             BufPool::Hash(p) => Either::Hash(p.get(id, latch, mode)),
             BufPool::Vm(p) => Either::Vm(p.get(id, latch, mode)),
+            BufPool::Custom(p) => Either::Custom(p.get(id, latch, mode)),
         }
     }
 
@@ -172,12 +157,7 @@ impl BufferPool for BufPool {
         mode: GetMode,
     ) -> impl Future<Output = Result<Option<PageGuard<'static>>, DbErr>> + Send + '_
     {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.get_owned(id, latch, mode).await,
-                BufPool::Vm(p) => p.get_owned(id, latch, mode).await,
-            }
-        }
+        async move { each!(self, p => p.get_owned(id, latch, mode).await) }
     }
 
     fn create<'p>(
@@ -185,12 +165,7 @@ impl BufferPool for BufPool {
         id: PageId,
     ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p
     {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.create(id).await,
-                BufPool::Vm(p) => p.create(id).await,
-            }
-        }
+        async move { each!(self, p => p.create(id).await) }
     }
 
     fn try_get<'p>(
@@ -198,24 +173,19 @@ impl BufferPool for BufPool {
         id: PageId,
         latch: LatchMode,
     ) -> Option<PageGuard<'p>> {
-        match self {
-            BufPool::Hash(p) => p.try_get(id, latch),
-            BufPool::Vm(p) => p.try_get(id, latch),
-        }
+        each!(self, p => p.try_get(id, latch))
     }
 
     fn peek(&self, id: PageId) -> bool {
-        match self {
-            BufPool::Hash(p) => p.peek(id),
-            BufPool::Vm(p) => p.peek(id),
-        }
+        each!(self, p => p.peek(id))
     }
 
     fn prefetch(&self, ids: &[PageId]) {
-        match self {
-            BufPool::Hash(p) => p.prefetch(ids),
-            BufPool::Vm(p) => p.prefetch(ids),
-        }
+        each!(self, p => p.prefetch(ids))
+    }
+
+    fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {
+        each!(self, p => p.set_read_hook(hook))
     }
 
     fn note_modification(
@@ -224,24 +194,15 @@ impl BufferPool for BufPool {
         start: Lsn,
         end: Lsn,
     ) {
-        match self {
-            BufPool::Hash(p) => p.note_modification(g, start, end),
-            BufPool::Vm(p) => p.note_modification(g, start, end),
-        }
+        each!(self, p => p.note_modification(g, start, end))
     }
 
     fn modify_clock_inc(&self, g: &PageWriteGuard<'_>) {
-        match self {
-            BufPool::Hash(p) => p.modify_clock_inc(g),
-            BufPool::Vm(p) => p.modify_clock_inc(g),
-        }
+        each!(self, p => p.modify_clock_inc(g))
     }
 
     fn oldest_modification(&self) -> Option<Lsn> {
-        match self {
-            BufPool::Hash(p) => p.oldest_modification(),
-            BufPool::Vm(p) => p.oldest_modification(),
-        }
+        each!(self, p => p.oldest_modification())
     }
 
     fn flush_list_up_to(
@@ -249,35 +210,31 @@ impl BufferPool for BufPool {
         lsn: Lsn,
         max_pages: usize,
     ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_ {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.flush_list_up_to(lsn, max_pages).await,
-                BufPool::Vm(p) => p.flush_list_up_to(lsn, max_pages).await,
-            }
-        }
+        async move { each!(self, p => p.flush_list_up_to(lsn, max_pages).await) }
+    }
+
+    fn preflush(
+        &self,
+        lsn: Lsn,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move { each!(self, p => p.preflush(lsn).await) }
     }
 
     fn ensure_free(
         &self,
         n: usize,
     ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_ {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.ensure_free(n).await,
-                BufPool::Vm(p) => p.ensure_free(n).await,
-            }
-        }
+        async move { each!(self, p => p.ensure_free(n).await) }
     }
 
     fn flush_all(
         &self,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.flush_all().await,
-                BufPool::Vm(p) => p.flush_all().await,
-            }
-        }
+        async move { each!(self, p => p.flush_all().await) }
+    }
+
+    fn fil(&self) -> &Arc<Fil> {
+        each!(self, p => p.fil())
     }
 
     fn space_added(
@@ -285,10 +242,7 @@ impl BufferPool for BufPool {
         space: SpaceId,
         size_pages: u32,
     ) -> Result<(), DbErr> {
-        match self {
-            BufPool::Hash(p) => p.space_added(space, size_pages),
-            BufPool::Vm(p) => p.space_added(space, size_pages),
-        }
+        each!(self, p => p.space_added(space, size_pages))
     }
 
     fn space_extended(
@@ -296,47 +250,44 @@ impl BufferPool for BufPool {
         space: SpaceId,
         new_size_pages: u32,
     ) -> Result<(), DbErr> {
-        match self {
-            BufPool::Hash(p) => p.space_extended(space, new_size_pages),
-            BufPool::Vm(p) => p.space_extended(space, new_size_pages),
-        }
+        each!(self, p => p.space_extended(space, new_size_pages))
     }
 
     fn drop_space(
         &self,
         space: SpaceId,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.drop_space(space).await,
-                BufPool::Vm(p) => p.drop_space(space).await,
-            }
-        }
+        async move { each!(self, p => p.drop_space(space).await) }
     }
 
     fn space_zip_size(&self, space: SpaceId) -> Option<usize> {
-        match self {
-            BufPool::Hash(p) => p.space_zip_size(space),
-            BufPool::Vm(p) => p.space_zip_size(space),
-        }
+        each!(self, p => p.space_zip_size(space))
+    }
+
+    fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
+        each!(self, p => p.set_lru_old_blocks_pct(old_pct))
+    }
+
+    fn set_lru_block_access_recency(&self, ms: u32) {
+        each!(self, p => p.set_lru_block_access_recency(ms))
+    }
+
+    fn wait_io_idle(&self) -> impl Future<Output = ()> + Send + '_ {
+        async move { each!(self, p => p.wait_io_idle().await) }
+    }
+
+    fn debug_check_quiescent(&self) {
+        each!(self, p => p.debug_check_quiescent())
     }
 
     fn stats(&self) -> BufPoolStats {
-        match self {
-            BufPool::Hash(p) => p.stats(),
-            BufPool::Vm(p) => p.stats(),
-        }
+        each!(self, p => p.stats())
     }
 
     fn shutdown(
         &self,
         mode: ShutdownFlush,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
-        async move {
-            match self {
-                BufPool::Hash(p) => p.shutdown(mode).await,
-                BufPool::Vm(p) => p.shutdown(mode).await,
-            }
-        }
+        async move { each!(self, p => p.shutdown(mode).await) }
     }
 }

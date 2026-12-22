@@ -1,0 +1,1180 @@
+//! What every buffer pool has in common, and the interface to what it
+//! does not.
+//!
+//! [`Pool<B>`] is a complete [`BufferPool`]: it reads pages in, creates
+//! them, waits for free frames, tracks and writes dirty pages, reads
+//! ahead, drops tablespaces, runs the background flusher and shuts down.
+//! It asks its [`PoolBackend`] `B` only for the decisions in which pools
+//! differ: how a page is found, which page leaves the pool next, and
+//! where frames live. [`HashPool`](super::HashPool) and
+//! [`VmPool`](super::VmPool) are `Pool`s over two backends.
+//!
+//! To add a pool here, implement [`PoolBackend`] and run
+//! `conformance_suite!` on it. A pool with an architecture of its own
+//! implements [`BufferPool`] directly. Either is plugged into the engine
+//! with [`PoolImpl::Custom`](super::PoolImpl::Custom).
+
+use std::{
+    future::Future,
+    ptr::NonNull,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::sync::{Notify, oneshot};
+use tracing::{error, warn};
+
+use super::{
+    api::{
+        BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
+        LatchMode, ShutdownFlush,
+    },
+    buddy::BuddyBlock,
+    core::{Counters, PoolCore, ReadHook},
+    dblwr::DoubleWrite,
+    flush::{FlushCtx, FlushList},
+    guard::{
+        CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
+    },
+    lru::old_ratio_for_pct,
+    meta::{DescId, F_BEING_WRITTEN, F_READ_IN},
+    runtime::{PoolRuntime, TokioRuntime},
+    sync::holds_no_pool_lock,
+    wal::{LsnSource, NoRedo, WalFlush},
+    word::PageWord,
+};
+use crate::{
+    buf::buf0checksum::buf_page_check,
+    fil::{
+        fil0fil::Fil,
+        fil0types::{
+            FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_LSN, FIL_PAGE_OFFSET,
+        },
+    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    mach::mach0data::mach_read_from_4,
+    os::os0io::RawBuf,
+};
+
+/// External dependencies of a pool.
+#[derive(Clone)]
+pub struct PoolDeps {
+    /// Data files.
+    pub fil: Arc<Fil>,
+    /// The log hook (interim: [`NoRedo`]).
+    pub wal: Arc<dyn WalFlush>,
+    /// Doublewrite area locations, if doublewrite is on.
+    pub doublewrite: Option<[u32; 2]>,
+    /// Runtime shim.
+    pub runtime: Arc<dyn PoolRuntime>,
+    /// Start the background flusher task.
+    pub background_flusher: bool,
+}
+
+impl std::fmt::Debug for PoolDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolDeps")
+            .field("wal", &self.wal)
+            .field("doublewrite", &self.doublewrite)
+            .field("runtime", &self.runtime)
+            .field("background_flusher", &self.background_flusher)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolDeps {
+    /// Defaults: interim LSN source + [`NoRedo`], doublewrite off, the
+    /// current Tokio runtime, background flusher on.
+    pub fn new(fil: Arc<Fil>) -> Self {
+        Self {
+            fil,
+            wal: Arc::new(NoRedo::new(Arc::new(LsnSource::default()))),
+            doublewrite: None,
+            runtime: TokioRuntime::current(),
+            background_flusher: true,
+        }
+    }
+}
+
+/// A page latched by the pool-internal paths.
+#[derive(Debug, Clone, Copy)]
+pub struct Latched<'a> {
+    pub(crate) b: DescId,
+    pub(crate) word: &'a PageWord,
+    pub(crate) frame: NonNull<u8>,
+}
+
+// SAFETY: U1-U5: the frame address points into memory that outlives `'a`;
+// it is dereferenced only by the latch holder (whichever thread runs its
+// task).
+unsafe impl Send for Latched<'_> {}
+
+/// A pin on a descriptor (its fix count) while waiting for its latch;
+/// released on drop.
+#[derive(Debug)]
+pub struct Fix<'a> {
+    core: &'a PoolCore,
+    b: DescId,
+}
+
+impl<'a> Fix<'a> {
+    /// Pins `b`. The caller makes sure that it can't be evicted at this
+    /// moment.
+    pub(crate) fn new(core: &'a PoolCore, b: DescId) -> Self {
+        core.meta(b).fix.fetch_add(1, Ordering::AcqRel);
+        Self { core, b }
+    }
+
+    pub(crate) fn desc(&self) -> DescId {
+        self.b
+    }
+}
+
+impl Drop for Fix<'_> {
+    fn drop(&mut self) {
+        self.core.meta(self.b).fix.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A page that [`PoolBackend::publish`] has just made reachable.
+#[derive(Debug)]
+pub struct Published<'a> {
+    /// The page, X-latched by the caller.
+    pub(crate) page: Latched<'a>,
+    /// Keeps the page from being evicted until the task that asked for it
+    /// has latched it, if the backend needs that.
+    pub(crate) pin: Option<Fix<'a>>,
+}
+
+/// The state that every pool built on [`Pool`] has.
+#[derive(Debug)]
+pub struct PoolBase {
+    pub(crate) core: PoolCore,
+    pub(crate) flush: FlushCtx,
+    pub(crate) cfg: BufPoolConfig,
+    pub(crate) rt: Arc<dyn PoolRuntime>,
+    /// `buf_pool->freed_page_clock`: number of evictions so far.
+    pub(crate) freed_clock: AtomicU64,
+    in_flight: AtomicUsize,
+    in_flight_done: Notify,
+    shutdown: AtomicBool,
+    flusher_wake: Notify,
+    /// The background flusher is inside a round (it may hold try-latches);
+    /// `shutdown` waits for it (Dekker pairing with `shutdown`, SeqCst).
+    flusher_busy: AtomicBool,
+    flusher_idle: Notify,
+}
+
+impl PoolBase {
+    /// The common state of a pool over `core`.
+    pub(crate) fn new(
+        core: PoolCore,
+        cfg: BufPoolConfig,
+        deps: PoolDeps,
+    ) -> Self {
+        let t = &core.tuning;
+        t.lru_old_ratio.store(
+            old_ratio_for_pct(cfg.lru_old_blocks_pct).0,
+            Ordering::Relaxed,
+        );
+        t.lru_old_threshold_ms
+            .store(cfg.lru_old_threshold_ms, Ordering::Relaxed);
+        Self {
+            core,
+            flush: FlushCtx {
+                list: FlushList::default(),
+                fil: deps.fil,
+                wal: deps.wal,
+                dblwr: deps.doublewrite.map(|[a, b]| DoubleWrite::new(a, b)),
+                use_checksums: cfg.use_checksums,
+            },
+            cfg,
+            rt: deps.runtime,
+            freed_clock: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            in_flight_done: Notify::new(),
+            shutdown: AtomicBool::new(false),
+            flusher_wake: Notify::new(),
+            flusher_busy: AtomicBool::new(false),
+            flusher_idle: Notify::new(),
+        }
+    }
+
+    /// The compressed page size of `id`'s space (0: uncompressed, or the
+    /// space is unknown and the read will fail).
+    fn zip_size_of(&self, id: PageId) -> usize {
+        self.flush.fil.space_zip_size(id.space_id).unwrap_or(0)
+    }
+
+    /// The pages of `space` in the pool.
+    pub(crate) fn pages_of(&self, space: SpaceId) -> Vec<PageId> {
+        (0..self.core.len() as DescId)
+            .filter_map(|b| self.core.meta(b).page_id())
+            .filter(|id| id.space_id == space)
+            .collect()
+    }
+
+    fn in_flight_dec(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.in_flight_done.notify_waiters();
+        }
+    }
+
+    async fn wait_in_flight(&self) {
+        loop {
+            let n = self.in_flight_done.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            n.await;
+        }
+    }
+
+    fn flusher_done(&self) {
+        self.flusher_busy.store(false, Ordering::SeqCst);
+        self.flusher_idle.notify_waiters();
+    }
+
+    /// Stop the background flusher and wait until it is out of its round.
+    async fn stop_flusher(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.flusher_wake.notify_one();
+        loop {
+            let n = self.flusher_idle.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if !self.flusher_busy.load(Ordering::SeqCst) {
+                return;
+            }
+            n.await;
+        }
+    }
+
+    async fn flush_list_up_to(
+        &self,
+        lsn: Lsn,
+        max_pages: usize,
+    ) -> Result<FlushReport, DbErr> {
+        let mut report = FlushReport::default();
+        let mut left = max_pages;
+        while left > 0 {
+            let cands = self.flush.list.candidates(
+                &self.core,
+                lsn,
+                left.min(self.cfg.flush_batch),
+            );
+            if cands.is_empty() {
+                break;
+            }
+            let r = self.flush.write_batch(&self.core, &cands).await?;
+            report.merge(r);
+            if r.pages_written == 0 {
+                break; // everything left is latched X; caller retries
+            }
+            left = left.saturating_sub(r.pages_written);
+        }
+        Ok(report)
+    }
+
+    async fn flush_all(&self) -> Result<(), DbErr> {
+        let mut last_progress = Instant::now();
+        loop {
+            if self.flush.list.is_empty() {
+                return Ok(());
+            }
+            let r = self.flush_list_up_to(Lsn::MAX, usize::MAX).await?;
+            if r.pages_written > 0 {
+                last_progress = Instant::now();
+            } else {
+                if last_progress.elapsed() > self.cfg.alloc_wait {
+                    error!("flush_all: dirty pages stay latched");
+                    return Err(DbErr::Error);
+                }
+                self.rt.sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
+/// The part of a buffer pool that differs from pool to pool: where pages
+/// and free frames are kept, and which page leaves next.
+///
+/// A descriptor (`DescId`) is one unit of the pool's memory limit. It is
+/// free, holds a page, or backs compressed images. No method here may do
+/// I/O, other than `evict_round`, which writes dirty victims.
+pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
+    /// How long a task waits for a free frame before it looks again,
+    /// unless a latch or a write is released first.
+    const FREE_WAIT: Duration = Duration::from_millis(20);
+
+    /// The common state.
+    fn base(&self) -> &PoolBase;
+
+    // ---- free descriptors ----
+
+    /// Number of free descriptors.
+    fn free_len(&self) -> usize;
+
+    /// Takes a free descriptor, if there is one.
+    fn pop_free(&self) -> Option<DescId>;
+
+    /// Returns `b` to the free descriptors and wakes a task that waits for
+    /// one.
+    fn push_free(&self, b: DescId);
+
+    // ---- finding pages ----
+
+    /// The descriptor that holds `id`, without a latch: a hint.
+    fn find(&self, id: PageId) -> Option<DescId>;
+
+    /// Whether `id` is in the pool or being read into it: a hint.
+    fn peek(&self, id: PageId) -> bool {
+        self.find(id).is_some()
+    }
+
+    /// Latches `id` if it is in the pool, waiting for a read or for other
+    /// holders. `None`: it isn't there, or its read failed.
+    fn latch_resident(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> impl Future<Output = Option<Latched<'_>>> + Send;
+
+    /// Latches `id` if that takes no waiting and the page has been read.
+    fn try_get(&self, id: PageId, latch: LatchMode) -> Option<Latched<'_>>;
+
+    // ---- pages coming and going ----
+
+    /// Before `id` is first read or created: whatever has to exist for
+    /// [`publish`](Self::publish).
+    fn prepare(&self, _id: PageId) -> Result<(), DbErr> {
+        Ok(())
+    }
+
+    /// Makes the free descriptor `b` hold `id`, X-latched by the caller,
+    /// with a compressed image as [`install_zip`] takes it. `read_in`: the
+    /// page is about to be read (set `F_READ_IN`), otherwise it is being
+    /// created. `None`: somebody else has published `id`; `b` and the
+    /// block of the image are free again.
+    fn publish(
+        &self,
+        id: PageId,
+        b: DescId,
+        zip: (usize, Option<BuddyBlock>),
+        read_in: bool,
+    ) -> Option<Published<'_>>;
+
+    /// Takes the page in `b` (X held, no write in progress, not in the
+    /// flush list) out of the pool and frees `b`. Waiters find it evicted.
+    fn discard(&self, b: DescId);
+
+    /// Notes an access to `b`, which the caller has latched. Returns the
+    /// time of the page's first access, 0 if this is it.
+    fn touch(&self, b: DescId) -> u32;
+
+    /// A page that nobody has asked for yet has been read in.
+    fn read_ahead_done(&self, _page: Latched<'_>) {}
+
+    // ---- eviction ----
+
+    /// Frees up to `want` descriptors, or a few more, writing dirty pages
+    /// if there aren't enough clean ones. Returns how many it freed. It
+    /// never waits for a latch.
+    fn evict_round(
+        &self,
+        want: usize,
+    ) -> impl Future<Output = Result<usize, DbErr>> + Send;
+
+    /// Whether another `evict_round` looks worthwhile right now.
+    fn has_victim(&self) -> bool {
+        false
+    }
+
+    /// `lru_old_blocks_pct` has changed to `ratio` (in 1/1024).
+    fn set_old_ratio(&self, _ratio: usize) {}
+
+    // ---- tablespaces ----
+
+    /// `space` has `pages` pages now.
+    fn space_sized(&self, _space: SpaceId, _pages: u32) -> Result<(), DbErr> {
+        Ok(())
+    }
+
+    /// The pages of `space` have been discarded.
+    fn space_dropped(&self, _space: SpaceId) {}
+
+    // ---- checks ----
+
+    /// Asserts that the backend's own structures agree with each other
+    /// while nobody uses the pool.
+    fn check_quiescent(&self);
+}
+
+impl<B: PoolBackend> CoreOwner for B {
+    fn core(&self) -> &PoolCore {
+        &self.base().core
+    }
+}
+
+impl<B: PoolBackend> super::rea::ReadAheadPool for B {
+    fn n_frames(&self) -> usize {
+        self.base().core.len()
+    }
+
+    fn pending_reads(&self) -> usize {
+        self.base().in_flight.load(Ordering::Relaxed)
+    }
+
+    fn space_size(&self, space: u32) -> Option<(u32, usize)> {
+        let s = self.base().flush.fil.space_get_by_id(space)?;
+        Some((s.size_in_pages() as u32, s.zip_size()))
+    }
+
+    fn access_time(&self, id: PageId) -> Option<u32> {
+        let m = self.base().core.meta(self.find(id)?);
+        if m.has_flag(F_READ_IN) || m.page_id() != Some(id) {
+            return None;
+        }
+        Some(m.access_time.load(Ordering::Relaxed))
+    }
+}
+
+/// Frees a buddy block; a chunk that became empty is a free descriptor
+/// again.
+pub(crate) fn free_zip_block<B: PoolBackend>(
+    p: &B,
+    block: Option<BuddyBlock>,
+) {
+    if let Some(chunk) = block.and_then(|b| p.base().core.buddy_free(b)) {
+        p.push_free(chunk);
+    }
+}
+
+/// Gives `b` (X held) the compressed image of a page of a space with
+/// compressed pages of `zip.0` bytes (none for 0), accounted to `zip.1`.
+pub(crate) fn install_zip<B: PoolBackend>(
+    p: &B,
+    b: DescId,
+    zip: (usize, Option<BuddyBlock>),
+) {
+    // SAFETY: U3: the caller holds X on `b`.
+    let old = unsafe { p.base().core.zip_install(b, zip.0, zip.1) };
+    free_zip_block(p, old);
+}
+
+/// A buffer pool over the backend `B`.
+#[derive(Debug)]
+pub struct Pool<B: PoolBackend> {
+    /// Kept alive by the pool, owned guards, read-in tasks and (weakly)
+    /// the flusher.
+    pub(crate) inner: Arc<B>,
+}
+
+impl<B: PoolBackend> Pool<B> {
+    /// Puts the pool into service, with the background flusher if
+    /// `flusher` is set.
+    pub(crate) fn start(backend: B, flusher: bool) -> Self {
+        let inner = Arc::new(backend);
+        if flusher {
+            let weak = Arc::downgrade(&inner);
+            inner.base().rt.spawn(Box::pin(flusher_loop(weak)));
+        }
+        Self { inner }
+    }
+
+    fn base(&self) -> &PoolBase {
+        self.inner.base()
+    }
+
+    /// The doublewrite area in use, if any.
+    pub fn doublewrite(&self) -> Option<&DoubleWrite> {
+        self.base().flush.dblwr.as_ref()
+    }
+
+    /// Wake the background flusher now.
+    pub fn wake_flusher(&self) {
+        self.base().flusher_wake.notify_one();
+    }
+
+    /// Fix + latch path shared by `get` and `get_owned`.
+    async fn acquire(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> Result<Option<Latched<'_>>, DbErr> {
+        debug_assert!(holds_no_pool_lock(), "L-IO: pool lock held at get");
+        Counters::inc(&self.base().core.counters.read_requests);
+        loop {
+            let l = match self.inner.latch_resident(id, latch).await {
+                Some(l) => l,
+                None if mode == GetMode::IfInPool => return Ok(None),
+                None => match self.miss(id, latch).await? {
+                    Some(l) => l,
+                    None => continue,
+                },
+            };
+            if self.inner.touch(l.b) == 0 {
+                self.read_ahead(id, l.b);
+            }
+            return Ok(Some(l));
+        }
+    }
+
+    /// Miss (3.3, 4.5): publish the page X-latched, read it in a detached
+    /// task, then latch it. `Ok(None)`: lost a race; retry.
+    async fn miss(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Result<Option<Latched<'_>>, DbErr> {
+        self.inner.prepare(id)?;
+        let (b, zip) = self.alloc(id).await?;
+        let Some(Published { page, pin }) =
+            self.inner.publish(id, b, zip, true)
+        else {
+            return Ok(None);
+        };
+        let (tx, rx) = oneshot::channel();
+        self.spawn_read(page.b, id, Some(tx));
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(DbErr::IoError),
+        }
+        let l = self.inner.latch_resident(id, latch).await;
+        drop(pin);
+        Ok(l)
+    }
+
+    fn spawn_read(
+        &self,
+        b: DescId,
+        id: PageId,
+        tx: Option<oneshot::Sender<Result<(), DbErr>>>,
+    ) {
+        self.base().in_flight.fetch_add(1, Ordering::AcqRel);
+        let task = read_in(self.inner.clone(), b, id, tx);
+        self.base().rt.spawn(Box::pin(task));
+    }
+
+    /// A free descriptor for `id` and, in a compressed space, the block
+    /// for its image. Evicts (and flushes) if nothing is free.
+    async fn alloc(
+        &self,
+        id: PageId,
+    ) -> Result<(DescId, (usize, Option<BuddyBlock>)), DbErr> {
+        let zip_size = self.base().zip_size_of(id);
+        let block = self.zip_block(zip_size).await?;
+        match self.alloc_desc().await {
+            Ok(b) => Ok((b, (zip_size, block))),
+            Err(e) => {
+                free_zip_block(&*self.inner, block);
+                Err(e)
+            }
+        }
+    }
+
+    /// A buddy block for a compressed image of `zip_size` bytes (none for
+    /// 0), taking a free descriptor out of circulation as a new chunk if
+    /// needed (1.0.6 `buf_buddy_alloc` with `buf_LRU_get_free_block`).
+    async fn zip_block(
+        &self,
+        zip_size: usize,
+    ) -> Result<Option<BuddyBlock>, DbErr> {
+        if zip_size == 0 {
+            return Ok(None);
+        }
+        let core = &self.base().core;
+        if let Some(b) = core.buddy_try_alloc(zip_size) {
+            return Ok(Some(b));
+        }
+        let chunk = self.alloc_desc().await?;
+        Ok(Some(core.buddy_add_chunk_alloc(chunk, zip_size)))
+    }
+
+    async fn alloc_desc(&self) -> Result<DescId, DbErr> {
+        loop {
+            if let Some(b) = self.inner.pop_free() {
+                return Ok(b);
+            }
+            self.make_free(1).await?;
+        }
+    }
+
+    /// `ensure_free`.
+    async fn make_free(&self, n: usize) -> Result<usize, DbErr> {
+        let PoolBase { core, cfg, rt, .. } = self.base();
+        let n = n.min(core.len());
+        let deadline = Instant::now() + cfg.alloc_wait;
+        loop {
+            let free = self.inner.free_len();
+            if free >= n {
+                return Ok(free);
+            }
+            if self.inner.evict_round(n - free).await? > 0 {
+                continue;
+            }
+            // Nothing evictable: everything is latched, fixed or in I/O.
+            // Wait for a guard drop or a finished batch (3.9).
+            let now = Instant::now();
+            if now >= deadline {
+                warn!(
+                    n,
+                    frames = core.len(),
+                    "no free frame within alloc_wait: buffer pool too small \
+                     or all pages latched"
+                );
+                return Err(DbErr::OutOfMemory);
+            }
+            Counters::inc(&core.counters.waited_for_free);
+            core.free_waiters.fetch_add(1, Ordering::AcqRel);
+            let notified = core.free_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.inner.has_victim() && self.inner.free_len() < n {
+                let wait = (deadline - now).min(B::FREE_WAIT);
+                tokio::select! {
+                    _ = notified => {}
+                    _ = rt.sleep(wait) => {}
+                }
+            }
+            core.free_waiters.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// `buf_page_create` (2.2): returns the X-latched page.
+    async fn create_page(&self, id: PageId) -> Result<Latched<'_>, DbErr> {
+        debug_assert!(holds_no_pool_lock());
+        let core = &self.base().core;
+        loop {
+            self.inner.prepare(id)?;
+            let resident =
+                self.inner.latch_resident(id, LatchMode::Exclusive).await;
+            let page = match resident {
+                Some(page) => {
+                    // SAFETY: U3: X held on the page.
+                    let block = unsafe { core.zip_take_block(page.b) };
+                    let zip_size = self.base().zip_size_of(id);
+                    install_zip(&*self.inner, page.b, (zip_size, block));
+                    page
+                }
+                None => {
+                    let (b, zip) = self.alloc(id).await?;
+                    let Some(new) = self.inner.publish(id, b, zip, false)
+                    else {
+                        continue;
+                    };
+                    Counters::inc(&core.counters.created);
+                    new.page
+                }
+            };
+            // SAFETY: U3: X is held on the page and no guard exists yet.
+            super::init_created_frame(unsafe { core.frame_mut(page.b) });
+            return Ok(page);
+        }
+    }
+
+    /// `buf_read_ahead_linear` on the first access to `id` in descriptor
+    /// `b` (latched by the caller).
+    fn read_ahead(&self, id: PageId, b: DescId) {
+        let core = &self.base().core;
+        if !core.tuning.read_ahead() {
+            return;
+        }
+        // SAFETY: U2: the caller holds a latch on the page in `b` until it
+        // returns the guard, after this call.
+        let frame = unsafe { core.frame(b) };
+        let ids = super::rea::linear_read_ahead_pages(&*self.inner, id, frame);
+        if !ids.is_empty() {
+            let n = self.start_reads(&ids);
+            Counters::add(&core.counters.read_ahead, n as u64);
+        }
+    }
+
+    /// Starts background reads of the absent pages among `ids` while there
+    /// are free descriptors; returns how many were started.
+    fn start_reads(&self, ids: &[PageId]) -> usize {
+        let core = &self.base().core;
+        let mut started = 0;
+        for &id in ids {
+            if self.inner.prepare(id).is_err() || self.inner.peek(id) {
+                continue;
+            }
+            let zip_size = self.base().zip_size_of(id);
+            let block = if zip_size == 0 {
+                None
+            } else if let Some(z) = core.buddy_try_alloc(zip_size) {
+                Some(z)
+            } else {
+                // No waiting here: take a free one as a chunk or give up.
+                let Some(c) = self.inner.pop_free() else { return started };
+                Some(core.buddy_add_chunk_alloc(c, zip_size))
+            };
+            let Some(b) = self.inner.pop_free() else {
+                free_zip_block(&*self.inner, block);
+                return started;
+            };
+            let zip = (zip_size, block);
+            if let Some(new) = self.inner.publish(id, b, zip, true) {
+                self.spawn_read(new.page.b, id, None);
+                started += 1;
+            }
+        }
+        started
+    }
+
+    fn guard<'p>(
+        pool: PoolRef<'p>,
+        l: Latched<'_>,
+        id: PageId,
+        latch: LatchMode,
+    ) -> PageGuard<'p> {
+        let raw = RawGuard::new_at(pool, l.b, id, latch, l.word, l.frame);
+        match latch {
+            LatchMode::Shared => PageGuard::Read(PageReadGuard::from_raw(raw)),
+            LatchMode::Exclusive => {
+                PageGuard::Write(PageWriteGuard::from_raw(raw))
+            }
+        }
+    }
+}
+
+impl<B: PoolBackend> Drop for Pool<B> {
+    fn drop(&mut self) {
+        self.base().shutdown.store(true, Ordering::SeqCst);
+        self.base().flusher_wake.notify_one();
+    }
+}
+
+/// The checks of an uncompressed page just read into the frame of `b`
+/// (X held by the reading task).
+fn check_read(base: &PoolBase, b: DescId, id: PageId) -> Result<(), DbErr> {
+    // SAFETY: U2: X held by the reading task, no writer.
+    let frame: &[u8; UNIV_PAGE_SIZE] =
+        unsafe { base.core.frame(b) }.try_into().expect("page sized");
+    if let Err(c) = buf_page_check(frame, base.cfg.use_checksums) {
+        error!(%id, "page failed the checksum check on read: {c}");
+        return Err(DbErr::Corruption);
+    }
+    let space = mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
+    let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
+    if (space, page_no) != (id.space_id, id.page_no)
+        && frame.iter().any(|&x| x != 0)
+    {
+        // 1.0.6 only warns here (buf_page_io_complete).
+        warn!(%id, space, page_no, "page header names another page");
+    }
+    Ok(())
+}
+
+/// Detached read-in task (3.3, D6). Owns the X latch of the page in `b`
+/// until it is verified; on any failure, or if the task itself is dropped,
+/// the page is discarded after the I/O has finished, so it never becomes
+/// resident with undefined bytes.
+async fn read_in<B: PoolBackend>(
+    inner: Arc<B>,
+    b: DescId,
+    id: PageId,
+    tx: Option<oneshot::Sender<Result<(), DbErr>>>,
+) {
+    struct Undo<B: PoolBackend> {
+        inner: Arc<B>,
+        b: DescId,
+        armed: bool,
+    }
+    impl<B: PoolBackend> Drop for Undo<B> {
+        fn drop(&mut self) {
+            if self.armed {
+                let base = self.inner.base();
+                Counters::inc(&base.core.counters.read_errors);
+                self.inner.discard(self.b);
+                base.in_flight_dec();
+            }
+        }
+    }
+    let mut undo = Undo { inner, b, armed: true };
+    let inner = undo.inner.clone();
+    let base = inner.base();
+    let core = &base.core;
+    let fil = &base.flush.fil;
+    // SAFETY: U2: this task holds X on the page (published by the miss).
+    let zip_size = unsafe { core.zip(b) }.map_or(0, |z| z.data.len());
+    let res = if zip_size != 0 {
+        // A compressed page: read zip_size bytes into the image, then
+        // check and decompress it into the frame.
+        let read = fil.read(id.space_id, id.page_no, 0, zip_size).await;
+        read.and_then(|img| {
+            // SAFETY: U3: X held by this task; no other reference.
+            let (frame, zip) = unsafe { core.frame_and_zip_mut(b) };
+            let zip = zip.expect("zip slot installed by the miss");
+            zip.data.copy_from_slice(&img);
+            crate::buf::buf0zip::buf_zip_read_complete(
+                id,
+                zip,
+                frame,
+                base.cfg.use_checksums,
+            )
+        })
+    } else {
+        let buf = RawBuf::new(core.frame_ptr(b), UNIV_PAGE_SIZE);
+        // SAFETY: U5: this task holds X on the page (published by the
+        // miss), so nobody else touches the frame until we release it; its
+        // memory lives as long as `inner`, which this task owns. If this
+        // future is dropped mid-read, `RawIoFuture::drop` waits for the
+        // operation before `undo` discards the page (never with I/O in
+        // flight, U4).
+        let res =
+            unsafe { fil.read_raw(id.space_id, id.page_no, 0, buf) }.await;
+        res.and_then(|()| check_read(base, b, id))
+    };
+    if res.is_ok() {
+        undo.armed = false;
+        core.meta(b).clear_flag(F_READ_IN);
+        Counters::inc(&core.counters.reads);
+        let l = Latched { b, word: core.word(b), frame: core.frame_ptr(b) };
+        match core.read_hook_for(id) {
+            Some(hook) => {
+                let owner: Arc<dyn CoreOwner> = inner.clone();
+                let g = PageWriteGuard::from_raw(RawGuard::new_at(
+                    PoolRef::Owned(owner),
+                    b,
+                    id,
+                    LatchMode::Exclusive,
+                    l.word,
+                    l.frame,
+                ));
+                hook.on_read(g).await;
+            }
+            None => core.release(b, LatchMode::Exclusive),
+        }
+        if tx.is_none() {
+            inner.read_ahead_done(l);
+        }
+        base.in_flight_dec();
+    }
+    drop(undo);
+    if let Some(tx) = tx {
+        let _ = tx.send(res);
+    }
+}
+
+/// Background flusher (3.6): keeps free frames above the low watermark
+/// and dirty pages below `max_dirty_pct`. Holds only a `Weak`, so it never
+/// keeps a dropped pool alive.
+async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
+    loop {
+        {
+            let Some(inner) = weak.upgrade() else { return };
+            let base = inner.base();
+            if base.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                _ = base.flusher_wake.notified() => {}
+                _ = base.rt.sleep(base.cfg.flush_interval) => {}
+            }
+        }
+        let Some(inner) = weak.upgrade() else { return };
+        let base = inner.base();
+        base.flusher_busy.store(true, Ordering::SeqCst);
+        if base.shutdown.load(Ordering::SeqCst) {
+            base.flusher_done();
+            return;
+        }
+        flusher_round(&*inner).await;
+        base.flusher_done();
+    }
+}
+
+async fn flusher_round<B: PoolBackend>(inner: &B) {
+    let base = inner.base();
+    let low = base.cfg.free_low_watermark;
+    let free = inner.free_len();
+    if free < low
+        && let Err(e) = inner.evict_round(low - free).await
+    {
+        warn!("background flusher: eviction failed: {e}");
+    }
+    let dirty = base.flush.list.len();
+    if dirty * 100 > base.core.len() * base.cfg.max_dirty_pct
+        && let Err(e) =
+            base.flush_list_up_to(Lsn::MAX, base.cfg.flush_batch).await
+    {
+        warn!("background flusher: flush failed: {e}");
+    }
+}
+
+// The explicit `impl Future + Send` signatures mirror the trait, so the
+// `Send` bound of every future stays visible here.
+#[allow(clippy::manual_async_fn)]
+impl<B: PoolBackend> BufferPool for Pool<B> {
+    fn get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'p>>, DbErr>> + Send + 'p
+    {
+        async move {
+            let l = self.acquire(id, latch, mode).await?;
+            let pool = &self.base().core;
+            Ok(l.map(|l| Self::guard(PoolRef::Borrowed(pool), l, id, latch)))
+        }
+    }
+
+    fn get_owned(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> impl Future<Output = Result<Option<PageGuard<'static>>, DbErr>> + Send + '_
+    {
+        async move {
+            let l = self.acquire(id, latch, mode).await?;
+            Ok(l.map(|l| {
+                let owner: Arc<dyn CoreOwner> = self.inner.clone();
+                Self::guard(PoolRef::Owned(owner), l, id, latch)
+            }))
+        }
+    }
+
+    fn create<'p>(
+        &'p self,
+        id: PageId,
+    ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p
+    {
+        async move {
+            let l = self.create_page(id).await?;
+            Ok(PageWriteGuard::from_raw(RawGuard::new_at(
+                PoolRef::Borrowed(&self.base().core),
+                l.b,
+                id,
+                LatchMode::Exclusive,
+                l.word,
+                l.frame,
+            )))
+        }
+    }
+
+    fn try_get<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Option<PageGuard<'p>> {
+        let l = self.inner.try_get(id, latch)?;
+        let pool = PoolRef::Borrowed(&self.base().core);
+        Some(Self::guard(pool, l, id, latch))
+    }
+
+    fn peek(&self, id: PageId) -> bool {
+        self.inner.peek(id)
+    }
+
+    fn prefetch(&self, ids: &[PageId]) {
+        self.start_reads(ids);
+    }
+
+    fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {
+        self.base().core.set_read_hook(hook);
+    }
+
+    fn note_modification(
+        &self,
+        g: &mut PageWriteGuard<'_>,
+        start: Lsn,
+        end: Lsn,
+    ) {
+        let PoolBase { core, flush, .. } = self.base();
+        assert!(
+            std::ptr::eq(g.core(), core),
+            "note_modification: guard of another pool"
+        );
+        debug_assert!(start <= end);
+        let f = g.bytes_mut_internal();
+        f[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].copy_from_slice(&end.to_be_bytes());
+        flush.list.note(core, g.desc(), start, end);
+        g.clear_dirty();
+    }
+
+    fn modify_clock_inc(&self, g: &PageWriteGuard<'_>) {
+        g.meta().modify_clock.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn oldest_modification(&self) -> Option<Lsn> {
+        self.base().flush.list.oldest()
+    }
+
+    fn flush_list_up_to(
+        &self,
+        lsn: Lsn,
+        max_pages: usize,
+    ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_ {
+        self.base().flush_list_up_to(lsn, max_pages)
+    }
+
+    fn preflush(
+        &self,
+        lsn: Lsn,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            let base = self.base();
+            let r = base.flush_list_up_to(lsn, usize::MAX).await?;
+            if r.pages_written == 0
+                && base.flush.list.oldest().is_some_and(|o| o < lsn)
+            {
+                base.rt.sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        }
+    }
+
+    fn ensure_free(
+        &self,
+        n: usize,
+    ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_ {
+        self.make_free(n)
+    }
+
+    fn flush_all(
+        &self,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        self.base().flush_all()
+    }
+
+    fn fil(&self) -> &Arc<Fil> {
+        &self.base().flush.fil
+    }
+
+    fn space_added(
+        &self,
+        space: SpaceId,
+        size_pages: u32,
+    ) -> Result<(), DbErr> {
+        self.inner.space_sized(space, size_pages)
+    }
+
+    fn space_extended(
+        &self,
+        space: SpaceId,
+        new_size_pages: u32,
+    ) -> Result<(), DbErr> {
+        self.inner.space_sized(space, new_size_pages)
+    }
+
+    fn drop_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            let base = self.base();
+            for id in base.pages_of(space) {
+                let l =
+                    self.inner.latch_resident(id, LatchMode::Exclusive).await;
+                let Some(Latched { b, .. }) = l else { continue };
+                // A write copied before our X may still be in flight.
+                while base.core.meta(b).has_flag(F_BEING_WRITTEN) {
+                    base.rt.sleep(Duration::from_millis(1)).await;
+                }
+                base.flush.list.discard(&base.core, b);
+                self.inner.discard(b);
+                Counters::inc(&base.core.counters.evicted);
+            }
+            self.inner.space_dropped(space);
+            Ok(())
+        }
+    }
+
+    fn space_zip_size(&self, space: SpaceId) -> Option<usize> {
+        self.base().flush.fil.space_zip_size(space)
+    }
+
+    fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize {
+        let (ratio, pct) = old_ratio_for_pct(old_pct);
+        let tuning = &self.base().core.tuning;
+        tuning.lru_old_ratio.store(ratio, Ordering::Relaxed);
+        self.inner.set_old_ratio(ratio);
+        pct
+    }
+
+    fn set_lru_block_access_recency(&self, ms: u32) {
+        let tuning = &self.base().core.tuning;
+        tuning.lru_old_threshold_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn stats(&self) -> BufPoolStats {
+        let PoolBase { core, flush, .. } = self.base();
+        let c = &core.counters;
+        let free = self.inner.free_len();
+        let chunks = core.buddy_chunks();
+        BufPoolStats {
+            pages_total: core.len(),
+            pages_free: free,
+            zip_chunks: chunks,
+            // A descriptor may turn into a chunk between the two reads.
+            pages_data: core.len().saturating_sub(free + chunks),
+            pages_dirty: flush.list.len(),
+            read_requests: Counters::get(&c.read_requests),
+            reads: Counters::get(&c.reads),
+            pages_created: Counters::get(&c.created),
+            pages_written: Counters::get(&c.written),
+            pages_evicted: Counters::get(&c.evicted),
+            waited_for_free: Counters::get(&c.waited_for_free),
+            dblwr_pages_written: Counters::get(&c.dblwr_pages),
+            dblwr_writes: Counters::get(&c.dblwr_writes),
+            read_errors: Counters::get(&c.read_errors),
+            read_ahead_pages: Counters::get(&c.read_ahead),
+            pages_made_young: Counters::get(&c.made_young),
+            pages_not_made_young: Counters::get(&c.not_made_young),
+        }
+    }
+
+    fn wait_io_idle(&self) -> impl Future<Output = ()> + Send + '_ {
+        self.base().wait_in_flight()
+    }
+
+    fn debug_check_quiescent(&self) {
+        let base = self.base();
+        let core = &base.core;
+        assert_eq!(core.lot.waiter_count(), 0, "parked waiters remain");
+        assert_eq!(
+            base.in_flight.load(Ordering::Acquire),
+            0,
+            "reads in flight"
+        );
+        assert_eq!(
+            core.debug_held_count(),
+            0,
+            "latches still recorded as held"
+        );
+        for b in 0..core.len() as DescId {
+            let m = core.meta(b);
+            assert!(
+                !m.has_flag(F_BEING_WRITTEN | F_READ_IN),
+                "desc {b} in I/O"
+            );
+            assert_eq!(m.fix.load(Ordering::Acquire), 0, "desc {b} fixed");
+        }
+        self.inner.check_quiescent();
+    }
+
+    fn shutdown(
+        &self,
+        mode: ShutdownFlush,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            let base = self.base();
+            base.stop_flusher().await;
+            base.wait_in_flight().await;
+            if mode == ShutdownFlush::Normal {
+                base.flush_all().await?;
+            }
+            Ok(())
+        }
+    }
+}

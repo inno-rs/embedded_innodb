@@ -43,6 +43,26 @@ mod hash_pool {
     crate::conformance_suite!(super::HashFactory);
 }
 
+/// `HashPool` through the slot for custom pools.
+pub(crate) struct CustomFactory;
+
+impl PoolFactory for CustomFactory {
+    type P = BufPool;
+
+    fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
+        BufPool::custom(HashPool::new(cfg, deps).unwrap())
+    }
+
+    async fn quiescent(p: &BufPool) {
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
+}
+
+mod custom_pool {
+    crate::conformance_suite!(super::CustomFactory);
+}
+
 mod buf_pool_enum {
     crate::conformance_suite!(super::EnumFactory);
 }

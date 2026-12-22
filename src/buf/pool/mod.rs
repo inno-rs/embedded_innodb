@@ -5,10 +5,12 @@
 //! (P2): the 64-bit page state word ([`word`]), the async parking lot
 //! ([`park`]), guards ([`guard`]), per-page metadata ([`meta`]), the
 //! [`BufferPool`] trait and its modes ([`api`]), and the runtime shim
-//! ([`runtime`]). On top of it (P3): [`HashPool`] ([`hash`]) with the
+//! ([`runtime`]). On top of it: [`Pool`] ([`backend`]), a whole pool but
+//! for the choices a [`PoolBackend`] makes; [`HashPool`] ([`hash`]) with the
 //! midpoint LRU ([`lru`]), dirty tracking and the batch write path
 //! ([`flush`]), doublewrite ([`dblwr`]), the WAL hook with the interim LSN
-//! source ([`wal`]), and the [`BufPool`] dispatch enum ([`dispatch`]).
+//! source ([`wal`]), and the [`BufPool`] dispatch enum ([`dispatch`]), which
+//! also takes pools from elsewhere ([`dynamic`]).
 //! P7 adds [`VmPool`] ([`vm`]): the vmcache pool over reserved virtual
 //! memory ([`vm_space`]) with per-OS memory release ([`vm_ops`]).
 //!
@@ -17,10 +19,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;
+pub mod backend;
 pub mod buddy;
 pub mod core;
 pub mod dblwr;
 pub mod dispatch;
+pub mod dynamic;
 pub mod flush;
 pub mod guard;
 pub mod hash;
@@ -47,13 +51,14 @@ pub(crate) mod tests;
 
 pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
-    PoolImpl, ShutdownFlush, VmConfig,
+    PoolBuilder, PoolImpl, ShutdownFlush, VmConfig,
 };
+pub use backend::{Pool, PoolBackend, PoolDeps};
 pub use core::ReadHook;
 pub use dblwr::DoubleWrite;
 pub use dispatch::BufPool;
 pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};
-pub use hash::{HashPool, PoolDeps};
+pub use hash::HashPool;
 pub use vm::{VmPool, VmPoolStats};
 pub use wal::{LsnSource, NoRedo, WalFlush};
 
