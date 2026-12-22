@@ -4,17 +4,18 @@ After a crash the data files contain a mix of up-to-date pages, stale pages and
 possibly torn pages, and the redo log contains everything since the last
 checkpoint. Recovery restores a consistent, committed state in several phases.
 
-## 1. Doublewrite restoration
-
-Scan the doublewrite buffer. For every page in it, if the copy in the data file
-is corrupt (bad checksum or LSN mismatch between header and trailer), overwrite it
-with the doublewrite copy.
-
-## 2. Find the checkpoint
+## 1. Find the checkpoint
 
 Read both checkpoint slots in the header of the first log file and pick the valid
 one with the higher checkpoint number. It gives the checkpoint LSN and the
 corresponding byte offset in the log files.
+
+## 2. Doublewrite restoration
+
+If the log has records after the checkpoint, the database was not shut down
+cleanly. Before any redo is applied, scan the doublewrite buffer. For every page
+in it, if the copy in the data file is corrupt (bad checksum or LSN mismatch
+between header and trailer), overwrite it with the doublewrite copy.
 
 ## 3. Scan and parse redo
 
@@ -32,8 +33,8 @@ redo application idempotent. Pages whose first record is an
 `MLOG_INIT_FILE_PAGE`/page-create need not even be read. Applied pages are
 dirtied and flushed normally.
 
-File operations (`MLOG_FILE_CREATE`, rename, delete) are replayed first so the
-right tablespaces exist.
+File operations (`MLOG_FILE_CREATE`, rename, delete) are parsed and skipped, as in
+1.0.6; only a backup tool (`ibbackup --apply-log`) replays them.
 
 ## 5. Roll back incomplete transactions
 
@@ -45,7 +46,9 @@ resolve. Committed transactions' leftover undo goes to purge.
 
 After this, the database is open for business. Embedded InnoDB exposes
 `ib_cfg` options to control the recovery behaviour (for example
-`force_recovery` levels that skip phases on a badly damaged database).
+`force_recovery` levels that skip phases on a badly damaged database). This port
+accepts every level but so far acts on two: any level keeps tables whose
+definition fails to load, and level 4 and up stop insert buffer merges.
 
 ## What this means for the port
 

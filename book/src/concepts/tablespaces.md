@@ -92,7 +92,8 @@ mini-transaction.
 
 ## Growing the space
 
-When the free lists run dry, the space is extended: the file is enlarged (by one
-extent at a time for small spaces, by larger chunks for big ones), the size field
+When the free lists run dry, the space is extended: the file is enlarged (page by
+page below half an extent, then by one extent at a time, and by four from 32
+extents on), the size field
 in the header is bumped, and the new extents are initialised and put on
 `FSP_FREE` as the free limit advances.

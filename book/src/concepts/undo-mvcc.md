@@ -41,8 +41,10 @@ restore old column values, clear delete marks.
 
 InnoDB provides **consistent non-locking reads**: a `SELECT` sees a snapshot of
 the database without taking row locks. The snapshot is a **read view**, created
-at the first consistent read of a transaction (repeatable read) or of each
-statement (read committed). A read view records:
+when the transaction first opens a cursor and kept until the transaction ends.
+That is so at read committed too: unlike MySQL, Embedded InnoDB never calls
+`read_view_close_for_read_committed`, so a plain read does not see newer commits
+until a new transaction starts. A read view records:
 
 - `low_limit_id` — the next transaction id at creation time; anything with id
   `>=` this is invisible,
