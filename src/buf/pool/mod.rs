@@ -6,7 +6,8 @@
 //! ([`park`]), guards ([`guard`]), per-page metadata ([`meta`]), the
 //! [`BufferPool`] trait and its modes ([`api`]), and the runtime shim
 //! ([`runtime`]). On top of it: [`Pool`] ([`backend`]), a whole pool but
-//! for the choices a [`PoolBackend`] makes; [`HashPool`] ([`hash`]) with the
+//! for the choices a [`PoolBackend`] and its [`Evictor`] ([`evict`]) make;
+//! [`HashPool`] ([`hash`]) with the
 //! midpoint LRU ([`lru`]), dirty tracking and the batch write path
 //! ([`flush`]), doublewrite ([`dblwr`]), the WAL hook with the interim LSN
 //! source ([`wal`]), and the [`BufPool`] dispatch enum ([`dispatch`]), which
@@ -25,6 +26,7 @@ pub mod core;
 pub mod dblwr;
 pub mod dispatch;
 pub mod dynamic;
+pub mod evict;
 pub mod flush;
 pub mod guard;
 pub mod hash;
@@ -50,16 +52,17 @@ mod loom_tests;
 pub(crate) mod tests;
 
 pub use api::{
-    BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
-    PoolBuilder, PoolImpl, ShutdownFlush, VmConfig,
+    BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport, GetMode,
+    LatchMode, PoolBuilder, PoolImpl, ShutdownFlush, VmConfig,
 };
 pub use backend::{Pool, PoolBackend, PoolDeps};
 pub use core::ReadHook;
 pub use dblwr::DoubleWrite;
 pub use dispatch::BufPool;
+pub use evict::Evictor;
 pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};
-pub use hash::HashPool;
-pub use vm::{VmPool, VmPoolStats};
+pub use hash::{HashClockPool, HashPool};
+pub use vm::{VmLruPool, VmPool, VmPoolStats};
 pub use wal::{LsnSource, NoRedo, WalFlush};
 
 /// `buf_page_create`'s frame initialization: zero the frame, then FIL

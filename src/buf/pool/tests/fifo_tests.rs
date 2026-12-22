@@ -1,5 +1,6 @@
-//! A pool that evicts pages in the order in which they came, written
-//! against [`PoolBackend`] alone: what a new pool takes. It runs the
+//! What a new policy and a new pool take: [`Fifo`] evicts pages in the
+//! order in which they came, and [`MapBackend`] finds them in one map
+//! under one lock. Together they run the
 //! conformance suite, except for the test of scan resistance, and is
 //! plugged into the engine through [`PoolImpl::Custom`].
 
@@ -15,15 +16,14 @@ use crate::{
     buf::pool::{
         BufPool, BufPoolConfig, BufferPool, LatchMode, Pool, PoolBackend,
         PoolBuilder, PoolDeps, PoolImpl,
-        backend::{
-            Fix, Latched, PoolBase, Published, free_zip_block, install_zip,
-        },
+        backend::{Fix, Found, Place, PoolBase},
         buddy::BuddyBlock,
-        core::{Counters, PoolCore},
+        core::PoolCore,
+        evict::{Evictor, Victims, evictable},
         meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
         word::TryLock,
     },
-    innodb::innodb0types::{DbErr, PageId},
+    innodb::innodb0types::PageId,
 };
 
 /// The FIFO pool, as the engine takes it.
@@ -32,56 +32,83 @@ pub(crate) const FIFO: PoolImpl = PoolImpl::Custom(PoolBuilder {
     build: |cfg, deps| Ok(BufPool::custom(fifo_pool(cfg, deps))),
 });
 
-#[derive(Debug, Default)]
-struct Pages {
-    map: HashMap<PageId, DescId>,
-    /// The pages in `map`, oldest first.
-    queue: VecDeque<DescId>,
-    free: Vec<DescId>,
+/// The pages in the pool, oldest first.
+#[derive(Debug)]
+struct Fifo(Mutex<VecDeque<DescId>>);
+
+impl Evictor for Fifo {
+    fn new(_base: &PoolBase) -> Self {
+        Self(Mutex::default())
+    }
+
+    fn insert(&self, _base: &PoolBase, b: DescId, _read_in: bool) {
+        self.0.lock().push_back(b);
+    }
+
+    fn remove(&self, _base: &PoolBase, b: DescId) {
+        self.0.lock().retain(|&x| x != b);
+    }
+
+    fn accessed(&self, _base: &PoolBase, _b: DescId, _first: u32) -> bool {
+        false
+    }
+
+    fn victims(&self, base: &PoolBase, want: usize) -> Victims {
+        let q = self.0.lock();
+        let (mut clean, mut dirty): (Vec<_>, Vec<_>) = q
+            .iter()
+            .filter(|&&b| evictable(base, b))
+            .partition(|&&b| base.core.meta(b).oldest() == 0);
+        clean.truncate(want);
+        dirty.truncate(base.cfg.flush_batch);
+        Victims { clean, dirty }
+    }
+
+    fn check_quiescent(&self, base: &PoolBase) {
+        let q = self.0.lock();
+        assert!(q.iter().all(|&b| base.core.meta(b).page_id().is_some()));
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct Fifo {
+struct MapBackend {
     base: PoolBase,
-    pages: Mutex<Pages>,
+    map: Mutex<HashMap<PageId, DescId>>,
+    fifo: Fifo,
 }
 
-fn fifo_pool(cfg: BufPoolConfig, deps: PoolDeps) -> Pool<Fifo> {
-    let n = cfg.n_frames;
+fn fifo_pool(cfg: BufPoolConfig, deps: PoolDeps) -> Pool<MapBackend> {
     let flusher = deps.background_flusher;
-    let core = PoolCore::new(n, cfg.lot_buckets);
+    let core = PoolCore::new(cfg.n_frames, cfg.lot_buckets);
     let base = PoolBase::new(core, cfg, deps);
-    let free = (0..n as DescId).rev().collect();
-    let pages = Mutex::new(Pages { free, ..Pages::default() });
-    Pool::start(Fifo { base, pages }, flusher)
+    let fifo = Fifo::new(&base);
+    Pool::start(MapBackend { base, map: Mutex::default(), fifo }, flusher)
 }
 
-impl Fifo {
-    fn latched(&self, b: DescId) -> Latched<'_> {
+impl MapBackend {
+    fn place(&self, b: DescId) -> Place<'_> {
         let core = &self.base.core;
-        Latched { b, word: core.word(b), frame: core.frame_ptr(b) }
+        Place { b, word: core.word(b), frame: core.frame_ptr(b) }
     }
 
     /// Takes the page in `b` (X held) out, if `ok` holds while nobody can
     /// look it up.
     fn remove_if(&self, b: DescId, ok: impl FnOnce() -> bool) -> bool {
         let core = &self.base.core;
-        let block = {
-            let mut p = self.pages.lock();
+        {
+            let mut map = self.map.lock();
             if !ok() {
                 return false;
             }
-            let id = core.meta(b).page_id().expect("holds a page");
-            p.map.remove(&id);
-            p.queue.retain(|&x| x != b);
-            core.meta(b).reset();
-            // SAFETY: U3: X is held until evict_word below.
-            let block = unsafe { core.zip_take_block(b) };
-            core.evict_word(b);
-            block
-        };
-        free_zip_block(self, block);
-        self.push_free(b);
+            map.remove(&core.meta(b).page_id().expect("holds a page"));
+        }
+        self.fifo.remove(&self.base, b);
+        core.meta(b).reset();
+        // SAFETY: U3: X is held until evict_word below.
+        let block = unsafe { core.zip_take_block(b) };
+        core.evict_word(b);
+        self.base.free_zip_block(block);
+        self.base.push_free(b);
         true
     }
 
@@ -95,64 +122,35 @@ impl Fifo {
             && m.oldest() == 0
             && !m.has_flag(F_BEING_WRITTEN | F_READ_IN)
             && self.remove_if(b, || m.fix.load(Ordering::Acquire) == 0);
-        if evicted {
-            Counters::inc(&core.counters.evicted);
-        } else {
+        if !evicted {
             core.release(b, LatchMode::Exclusive);
         }
         evicted
     }
 }
 
-impl PoolBackend for Fifo {
+impl PoolBackend for MapBackend {
+    type Evictor = Fifo;
+
     fn base(&self) -> &PoolBase {
         &self.base
     }
 
-    fn free_len(&self) -> usize {
-        self.pages.lock().free.len()
-    }
-
-    fn pop_free(&self) -> Option<DescId> {
-        self.pages.lock().free.pop()
-    }
-
-    fn push_free(&self, b: DescId) {
-        self.pages.lock().free.push(b);
-        self.base.core.notify_free_waiters();
+    fn evictor(&self) -> &Fifo {
+        &self.fifo
     }
 
     fn find(&self, id: PageId) -> Option<DescId> {
-        self.pages.lock().map.get(&id).copied()
+        self.map.lock().get(&id).copied()
     }
 
-    async fn latch_resident(
-        &self,
-        id: PageId,
-        latch: LatchMode,
-    ) -> Option<Latched<'_>> {
-        let core = &self.base.core;
-        loop {
-            // Pinned under the lock, so it can't be evicted while we wait.
-            let pin = {
-                let p = self.pages.lock();
-                Fix::new(core, *p.map.get(&id)?)
-            };
-            let b = pin.desc();
-            if core.latch(b, latch).await.is_ok() {
-                return Some(self.latched(b));
-            }
-        }
-    }
-
-    fn try_get(&self, id: PageId, latch: LatchMode) -> Option<Latched<'_>> {
-        let core = &self.base.core;
-        let p = self.pages.lock();
-        let b = *p.map.get(&id)?;
-        if core.try_lock(b, latch) != TryLock::Acquired {
-            return None;
-        }
-        Some(self.latched(b))
+    /// Pinned under the lock, so that it can't be evicted before the
+    /// caller has latched it.
+    fn lookup(&self, id: PageId) -> Option<Found<'_>> {
+        let map = self.map.lock();
+        let b = *map.get(&id)?;
+        let pin = Some(Fix::new(&self.base.core, b));
+        Some(Found { page: self.place(b), pin })
     }
 
     fn publish(
@@ -161,13 +159,13 @@ impl PoolBackend for Fifo {
         b: DescId,
         zip: (usize, Option<BuddyBlock>),
         read_in: bool,
-    ) -> Option<Published<'_>> {
+    ) -> Option<Found<'_>> {
         let core = &self.base.core;
-        let mut p = self.pages.lock();
-        if p.map.contains_key(&id) {
-            drop(p);
-            free_zip_block(self, zip.1);
-            self.push_free(b);
+        let mut map = self.map.lock();
+        if map.contains_key(&id) {
+            drop(map);
+            self.base.free_zip_block(zip.1);
+            self.base.push_free(b);
             return None;
         }
         assert!(core.word(b).claim(), "free frame {b} is in use");
@@ -176,52 +174,25 @@ impl PoolBackend for Fifo {
         if read_in {
             m.set_flag(F_READ_IN);
         }
-        p.map.insert(id, b);
-        p.queue.push_back(b);
+        map.insert(id, b);
         let pin = Some(Fix::new(core, b));
-        drop(p);
-        install_zip(self, b, zip);
-        Some(Published { page: self.latched(b), pin })
+        drop(map);
+        self.base.install_zip(b, zip);
+        self.fifo.insert(&self.base, b, read_in);
+        Some(Found { page: self.place(b), pin })
     }
 
     fn discard(&self, b: DescId) {
         self.remove_if(b, || true);
     }
 
-    fn touch(&self, b: DescId) -> u32 {
-        self.base.core.set_accessed(b)
-    }
-
-    async fn evict_round(&self, want: usize) -> Result<usize, DbErr> {
-        let core = &self.base.core;
-        let oldest: Vec<_> = self.pages.lock().queue.iter().copied().collect();
-        let (clean, mut dirty): (Vec<_>, Vec<_>) =
-            oldest.into_iter().partition(|&b| core.meta(b).oldest() == 0);
-        let mut freed = 0;
-        for b in clean {
-            if freed < want && self.try_evict(b) {
-                freed += 1;
-            }
-        }
-        if freed < want && !dirty.is_empty() {
-            dirty.truncate(self.base.cfg.flush_batch);
-            self.base.flush.write_batch(core, &dirty).await?;
-            freed += dirty.into_iter().filter(|&b| self.try_evict(b)).count();
-        }
-        Ok(freed)
+    fn evict(&self, victims: impl Iterator<Item = DescId>) -> usize {
+        victims.filter(|&b| self.try_evict(b)).count()
     }
 
     fn check_quiescent(&self) {
-        let p = self.pages.lock();
-        let core = &self.base.core;
-        assert_eq!(p.map.len(), p.queue.len());
-        assert_eq!(
-            p.free.len() + p.queue.len() + core.buddy_chunks(),
-            core.len(),
-            "frames leaked"
-        );
-        for (&id, &b) in &p.map {
-            assert_eq!(core.meta(b).page_id(), Some(id));
+        for (&id, &b) in &*self.map.lock() {
+            assert_eq!(self.base.core.meta(b).page_id(), Some(id));
         }
     }
 }

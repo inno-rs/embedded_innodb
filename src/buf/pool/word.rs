@@ -178,6 +178,7 @@ impl PageWord {
     }
 
     /// Load the current state (`Acquire`).
+    #[inline]
     pub fn load(&self) -> WordState {
         WordState(self.0.load(Ordering::Acquire))
     }
@@ -199,6 +200,7 @@ impl PageWord {
     /// Try to take a shared latch. New shared acquisitions are refused
     /// while `XW` is set (writer priority, D18), unless `granted` (a waiter
     /// the parking lot has handed the latch to).
+    #[inline]
     pub(crate) fn try_lock_s_inner(&self, granted: bool) -> TryLock {
         let mut cur = self.load();
         loop {
@@ -220,12 +222,14 @@ impl PageWord {
 
     /// Try to take a shared latch (never waits). Fails while an X waiter
     /// is parked (D18).
+    #[inline]
     pub fn try_lock_s(&self) -> TryLock {
         self.try_lock_s_inner(false)
     }
 
     /// Try to take the exclusive latch (never waits). `MARKED` counts as
     /// unlocked.
+    #[inline]
     pub fn try_lock_x(&self) -> TryLock {
         let mut cur = self.load();
         loop {

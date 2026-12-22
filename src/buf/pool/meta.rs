@@ -21,7 +21,7 @@ pub const F_BEING_WRITTEN: u8 = 1 << 0;
 pub const F_IN_FLUSH_LIST: u8 = 1 << 1;
 /// Flag: a read of this page is in flight (the reader owns X).
 pub const F_READ_IN: u8 = 1 << 2;
-/// Flag (`VmPool`): the page is "old", read from disk and not made young
+/// Flag (`Clock`): the page is "old", read from disk and not made young
 /// since (the clock's analogue of the LRU old sublist).
 pub const F_OLD: u8 = 1 << 3;
 
@@ -56,7 +56,7 @@ pub struct FrameMeta {
     pub fix: AtomicU32,
     /// `F_*` flags.
     pub flags: AtomicU8,
-    /// `HashPool` LRU: value of the pool's freed-page clock when the page
+    /// `MidpointLru`: value of the pool's freed-page clock when the page
     /// was last added at the head of the LRU list (`freed_page_clock`,
     /// `buf_page_peek_if_too_old`); 0 for a page read in at the midpoint.
     pub lru_clock: AtomicU64,

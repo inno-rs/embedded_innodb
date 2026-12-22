@@ -215,6 +215,19 @@ impl PartialEq for PoolBuilder {
 
 impl Eq for PoolBuilder {}
 
+/// Which pages the pool evicts (`BufPoolConfig::eviction`). Pools of
+/// [`PoolImpl::Custom`] decide for themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// `Lru` for the hash-table pool, `Clock` for the vmcache pool.
+    #[default]
+    Auto,
+    /// [`MidpointLru`](super::evict::MidpointLru).
+    Lru,
+    /// [`Clock`](super::evict::Clock).
+    Clock,
+}
+
 /// `VmPool` configuration (design 5.2, 5.6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VmConfig {
@@ -256,6 +269,8 @@ pub struct BufPoolConfig {
     pub lru_old_threshold_ms: u32,
     /// Implementation chosen by `BufPool::new`.
     pub pool_impl: PoolImpl,
+    /// Its replacement policy.
+    pub eviction: Eviction,
     /// `VmPool` settings.
     pub vm: VmConfig,
 }
@@ -282,6 +297,7 @@ impl BufPoolConfig {
             lru_old_blocks_pct: super::lru::DEFAULT_OLD_BLOCKS_PCT,
             lru_old_threshold_ms: 0,
             pool_impl: PoolImpl::Auto,
+            eviction: Eviction::Auto,
             vm: VmConfig::default(),
         }
     }

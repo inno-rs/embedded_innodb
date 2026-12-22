@@ -12,15 +12,15 @@ use std::{
 
 use super::{
     api::{
-        BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
-        LatchMode, PoolImpl, ShutdownFlush,
+        BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport,
+        GetMode, LatchMode, PoolImpl, ShutdownFlush,
     },
     backend::PoolDeps,
     core::ReadHook,
     dynamic::CustomPool,
     guard::{PageGuard, PageWriteGuard},
-    hash::HashPool,
-    vm::VmPool,
+    hash::{HashClockPool, HashPool},
+    vm::{VmLruPool, VmPool},
 };
 use crate::{
     fil::fil0fil::Fil,
@@ -31,17 +31,21 @@ use crate::{
 /// `BufPool` method. Polling forwards to the variant, so dispatch costs one
 /// branch per poll and no extra async state machine around the inner
 /// future (measured in `benches/buf_pool.rs`, design 2.1 / Q2).
-enum Either<A, B, C> {
+enum Either<A, B, C, D, E> {
     Hash(A),
-    Vm(B),
-    Custom(C),
+    HashClock(B),
+    Vm(C),
+    VmLru(D),
+    Custom(E),
 }
 
-impl<A, B, C> Future for Either<A, B, C>
+impl<A, B, C, D, E> Future for Either<A, B, C, D, E>
 where
     A: Future,
     B: Future<Output = A::Output>,
     C: Future<Output = A::Output>,
+    D: Future<Output = A::Output>,
+    E: Future<Output = A::Output>,
 {
     type Output = A::Output;
 
@@ -52,9 +56,11 @@ where
         // own that could move it.
         unsafe {
             match self.get_unchecked_mut() {
-                Either::Hash(a) => Pin::new_unchecked(a).poll(cx),
-                Either::Vm(b) => Pin::new_unchecked(b).poll(cx),
-                Either::Custom(c) => Pin::new_unchecked(c).poll(cx),
+                Either::Hash(f) => Pin::new_unchecked(f).poll(cx),
+                Either::HashClock(f) => Pin::new_unchecked(f).poll(cx),
+                Either::Vm(f) => Pin::new_unchecked(f).poll(cx),
+                Either::VmLru(f) => Pin::new_unchecked(f).poll(cx),
+                Either::Custom(f) => Pin::new_unchecked(f).poll(cx),
             }
         }
     }
@@ -65,8 +71,12 @@ where
 pub enum BufPool {
     /// The classic hash-table pool (default everywhere).
     Hash(HashPool),
+    /// The hash-table pool with `Eviction::Clock`.
+    HashClock(HashClockPool),
     /// The vmcache pool (P7; opt-in through `PoolImpl::VmCache`).
     Vm(VmPool),
+    /// The vmcache pool with `Eviction::Lru`.
+    VmLru(VmLruPool),
     /// Any other pool ([`BufPool::custom`]).
     Custom(CustomPool),
 }
@@ -76,7 +86,9 @@ macro_rules! each {
     ($pool:expr, $p:ident => $e:expr) => {
         match $pool {
             BufPool::Hash($p) => $e,
+            BufPool::HashClock($p) => $e,
             BufPool::Vm($p) => $e,
+            BufPool::VmLru($p) => $e,
             BufPool::Custom($p) => $e,
         }
     };
@@ -95,34 +107,48 @@ impl From<HashPool> for BufPool {
 }
 
 impl BufPool {
-    /// Build the implementation selected by `cfg.pool_impl` (design 7.4):
-    /// `Auto` is `HashPool` until the `VmPool` gates pass; `VmCache` falls
-    /// back to `HashPool`, with a warning, when the host cannot run it (VM
-    /// page larger than 16 KiB, address-space reservation refused).
+    /// Build the pool selected by `cfg.pool_impl` and `cfg.eviction`
+    /// (design 7.4): `Auto` is `HashPool` until the `VmPool` gates pass;
+    /// `VmCache` falls back to the hash table, with a warning, when the
+    /// host cannot run it (VM page larger than 16 KiB, address-space
+    /// reservation refused).
     pub fn new(cfg: BufPoolConfig, deps: PoolDeps) -> Result<Self, DbErr> {
         match cfg.pool_impl {
-            PoolImpl::Hash | PoolImpl::Auto => {
-                Ok(BufPool::Hash(HashPool::new(cfg, deps)?))
-            }
+            PoolImpl::Hash | PoolImpl::Auto => Self::new_hash(cfg, deps),
             PoolImpl::VmCache => {
-                match VmPool::new(cfg.clone(), deps.clone()) {
-                    Ok(p) => Ok(BufPool::Vm(p)),
-                    Err(e) => {
-                        tracing::warn!(
-                            "vmcache buffer pool unavailable ({e}); \
-                             falling back to the hash pool"
-                        );
-                        Ok(BufPool::Hash(HashPool::new(cfg, deps)?))
+                let (c, d) = (cfg.clone(), deps.clone());
+                let vm = match cfg.eviction {
+                    Eviction::Auto | Eviction::Clock => {
+                        VmPool::new(c, d).map(BufPool::Vm)
                     }
-                }
+                    Eviction::Lru => VmLruPool::new(c, d).map(BufPool::VmLru),
+                };
+                vm.or_else(|e| {
+                    tracing::warn!(
+                        "vmcache buffer pool unavailable ({e}); \
+                         falling back to the hash pool"
+                    );
+                    Self::new_hash(cfg, deps)
+                })
             }
             PoolImpl::Custom(b) => (b.build)(cfg, deps),
         }
     }
 
+    fn new_hash(cfg: BufPoolConfig, deps: PoolDeps) -> Result<Self, DbErr> {
+        Ok(match cfg.eviction {
+            Eviction::Auto | Eviction::Lru => {
+                BufPool::Hash(HashPool::new(cfg, deps)?)
+            }
+            Eviction::Clock => {
+                BufPool::HashClock(HashClockPool::new(cfg, deps)?)
+            }
+        })
+    }
+
     /// True for the vmcache implementation.
     pub fn is_vm(&self) -> bool {
-        matches!(self, BufPool::Vm(_))
+        matches!(self, BufPool::Vm(_) | BufPool::VmLru(_))
     }
 
     /// Any pool. It is called through a pointer, and each asynchronous
@@ -145,7 +171,9 @@ impl BufferPool for BufPool {
     {
         match self {
             BufPool::Hash(p) => Either::Hash(p.get(id, latch, mode)),
+            BufPool::HashClock(p) => Either::HashClock(p.get(id, latch, mode)),
             BufPool::Vm(p) => Either::Vm(p.get(id, latch, mode)),
+            BufPool::VmLru(p) => Either::VmLru(p.get(id, latch, mode)),
             BufPool::Custom(p) => Either::Custom(p.get(id, latch, mode)),
         }
     }

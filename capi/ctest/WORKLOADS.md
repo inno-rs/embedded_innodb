@@ -20,8 +20,8 @@ PRNG and environment-driven tunables; each driver links the generated
 cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 ```
 
-Use the default (debug) profile: release does not compile in this repository
-(library code uses debug-only helpers). The build prints a harmless
+Add `--release` for performance numbers (the sample output below is from debug
+builds). The build prints a harmless
 `oracle submodule missing` warning — that only affects the original 1.0.6
 conformance programs, not these drivers.
 
@@ -37,7 +37,7 @@ Both drivers read these:
 | `WL_FLUSH_LOG_AT_COMMIT` | 1 | `0`/`1`/`2`, as InnoDB. `0` is fastest (no per-commit fsync); `1` is durable. |
 | `INNODB_REDO_LOG` | 1 | Set to `0` (or `off`) for **no-WAL mode**: the engine writes no redo log at all. There is no crash recovery, but a coordinated shutdown persists all data and a restart reopens it. Engine-wide (honoured by any `ib_*` embedder), not workload-specific. |
 
-Because this is an unoptimised **debug** build with real fsync logging,
+In an unoptimised **debug** build with real fsync logging,
 absolute throughput is modest; the point is that the full workloads run to
 completion against the engine.
 

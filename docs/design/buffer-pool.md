@@ -613,7 +613,8 @@ Chosen per implementation (D10):
 | Iteration | LRU list from tail | descriptor table (dense) |
 
 Midpoint LRU needs list links per frame, which fit `HashPool`. In `VmPool` they would add a list
-mutex to every "too old" hit, which is the cost vmcache avoids.
+mutex to every "too old" hit, which is the cost vmcache avoids. These are the defaults: a policy is
+an `Evictor` and works in either pool (10.2).
 
 **`HashPool` (exact port).** `Lru` keeps 1.0.6's single list with the `LRU_old` pointer and the
 per-block `old` flag. Below `BUF_LRU_OLD_MIN_LEN` (512) blocks there is no old sublist and every
@@ -1375,6 +1376,29 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
   replays the C library's log onto its compressed pages and gets its pages back byte for byte.
   `PoolPageStore` reads a compressed page from the file (its image) and refreshes a resident copy
   on write.
+
+### 10.2 Exchangeable backends and policies
+
+- **One pool.** `Pool<B>` (`backend.rs`) implements `BufferPool` once, over a `PoolBackend` (how
+  pages are found, where frames live) with an `Evictor` (`evict.rs`: `MidpointLru`, `Clock`).
+  `HashPool` and `VmPool` are aliases. Sections 4 and 5 describe the backends. The free list is
+  in the shared `PoolBase`, so the `Lists` mutex of 4.1 and 4.3 is now two L2 mutexes, for the
+  free list and for the LRU list, never held together.
+- **Lookup** is synchronous and returns the page's word, frame and descriptor (with a pin for
+  the hash table). The shared code latches and checks that the frame still holds the page. A hit
+  on a free latch needs no state machine; waiting and reading go through one boxed future, which
+  keeps the future of a hit small.
+- **Eviction round**: victims from the policy, evict the clean ones, and only if they are too few
+  write the dirty ones and evict them. `VmPool` therefore no longer keeps clean candidates
+  latched across the write (10.1).
+- **Selection**: `BufPoolConfig::eviction` (`Auto | Lru | Clock`), and `PoolImpl::Custom` for a
+  pool from outside, held as `BufPool::Custom` behind a pointer. The built-in pairings are enum
+  variants of their own and keep direct calls.
+- **Cost** of a resident S hit against the code before (Threadripper 3970X, Linux, ns, through
+  `BufPool`): hash 217 to 202 (2 pages) and 366 to 320 (256 MiB); vmcache 133 to 137 and 241 to
+  260.
+- **LRU victim search** stops at `want` clean pages. It used to go on for a full batch of dirty
+  ones, which in a clean pool meant walking the whole list for every eviction.
 
 ### 10.4 Benchmark results (P7)
 

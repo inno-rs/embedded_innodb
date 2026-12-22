@@ -65,7 +65,7 @@ impl<T> std::ops::Deref for CachePadded<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(crate) enum LockLevel {
-    /// L2: free list + LRU (`HashPool` `Lists`).
+    /// L2: the free list or the LRU list, not both.
     Lists = 2,
     /// L3: one page-hash shard.
     HashShard = 3,

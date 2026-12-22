@@ -5,8 +5,7 @@ system improves, we re-run the same workloads and record the numbers in the
 [results log](log.md), so the *impact of each change* on performance is
 visible over time rather than lost.
 
-The goal is not an absolute score — the engine is still built in debug (see
-the caveat below) — but a consistent, reproducible method so that two
+The goal is not an absolute score but a consistent, reproducible method so that two
 entries can be compared and a feature's effect attributed.
 
 ## Workloads
@@ -29,10 +28,9 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 
 ## Method
 
-- **Debug build.** Release does not compile in this repository (library
-  code uses debug-only helpers), so all numbers are from `--dev` builds with
-  real fsync logging. Absolute throughput is therefore modest; only
-  *relative* comparisons between entries are meaningful.
+- **Build profile.** State it in the entry. The engine and the drivers build
+  with `--release`; the baseline entry predates that and is from a debug
+  build. Compare only entries with the same profile.
 - **No-WAL isolation for write workloads.** To measure engine concurrency
   rather than disk-fsync latency, write-heavy sweeps are run with
   `INNODB_REDO_LOG=0` ([no-WAL mode](../architecture/srv.md#no-wal-mode)).

@@ -5,9 +5,10 @@
 //! them, waits for free frames, tracks and writes dirty pages, reads
 //! ahead, drops tablespaces, runs the background flusher and shuts down.
 //! It asks its [`PoolBackend`] `B` only for the decisions in which pools
-//! differ: how a page is found, which page leaves the pool next, and
-//! where frames live. [`HashPool`](super::HashPool) and
-//! [`VmPool`](super::VmPool) are `Pool`s over two backends.
+//! differ: how a page is found and where frames live. Which page leaves
+//! the pool next is up to the backend's [`Evictor`].
+//! [`HashPool`](super::HashPool) and [`VmPool`](super::VmPool) are `Pool`s
+//! over two backends.
 //!
 //! To add a pool here, implement [`PoolBackend`] and run
 //! `conformance_suite!` on it. A pool with an architecture of its own
@@ -24,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tracing::{error, warn};
 
@@ -35,6 +37,7 @@ use super::{
     buddy::BuddyBlock,
     core::{Counters, PoolCore, ReadHook},
     dblwr::DoubleWrite,
+    evict::{Evictor, Victims},
     flush::{FlushCtx, FlushList},
     guard::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
@@ -42,9 +45,9 @@ use super::{
     lru::old_ratio_for_pct,
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN},
     runtime::{PoolRuntime, TokioRuntime},
-    sync::holds_no_pool_lock,
+    sync::{LockLevel, OrderToken, holds_no_pool_lock},
     wal::{LsnSource, NoRedo, WalFlush},
-    word::PageWord,
+    word::{PageWord, TryLock},
 };
 use crate::{
     buf::buf0checksum::buf_page_check,
@@ -99,9 +102,9 @@ impl PoolDeps {
     }
 }
 
-/// A page latched by the pool-internal paths.
+/// Where a page is in the pool.
 #[derive(Debug, Clone, Copy)]
-pub struct Latched<'a> {
+pub struct Place<'a> {
     pub(crate) b: DescId,
     pub(crate) word: &'a PageWord,
     pub(crate) frame: NonNull<u8>,
@@ -110,7 +113,7 @@ pub struct Latched<'a> {
 // SAFETY: U1-U5: the frame address points into memory that outlives `'a`;
 // it is dereferenced only by the latch holder (whichever thread runs its
 // task).
-unsafe impl Send for Latched<'_> {}
+unsafe impl Send for Place<'_> {}
 
 /// A pin on a descriptor (its fix count) while waiting for its latch;
 /// released on drop.
@@ -127,10 +130,6 @@ impl<'a> Fix<'a> {
         core.meta(b).fix.fetch_add(1, Ordering::AcqRel);
         Self { core, b }
     }
-
-    pub(crate) fn desc(&self) -> DescId {
-        self.b
-    }
 }
 
 impl Drop for Fix<'_> {
@@ -139,11 +138,12 @@ impl Drop for Fix<'_> {
     }
 }
 
-/// A page that [`PoolBackend::publish`] has just made reachable.
+/// A page that [`PoolBackend::lookup`] has found, or that
+/// [`PoolBackend::publish`] has just made reachable.
 #[derive(Debug)]
-pub struct Published<'a> {
-    /// The page, X-latched by the caller.
-    pub(crate) page: Latched<'a>,
+pub struct Found<'a> {
+    /// The page.
+    pub(crate) page: Place<'a>,
     /// Keeps the page from being evicted until the task that asked for it
     /// has latched it, if the backend needs that.
     pub(crate) pin: Option<Fix<'a>>,
@@ -158,6 +158,7 @@ pub struct PoolBase {
     pub(crate) rt: Arc<dyn PoolRuntime>,
     /// `buf_pool->freed_page_clock`: number of evictions so far.
     pub(crate) freed_clock: AtomicU64,
+    free: Mutex<Vec<DescId>>,
     in_flight: AtomicUsize,
     in_flight_done: Notify,
     shutdown: AtomicBool,
@@ -183,6 +184,8 @@ impl PoolBase {
         t.lru_old_threshold_ms
             .store(cfg.lru_old_threshold_ms, Ordering::Relaxed);
         Self {
+            // Pop order: descriptor 0 first.
+            free: Mutex::new((0..core.len() as DescId).rev().collect()),
             core,
             flush: FlushCtx {
                 list: FlushList::default(),
@@ -201,6 +204,48 @@ impl PoolBase {
             flusher_busy: AtomicBool::new(false),
             flusher_idle: Notify::new(),
         }
+    }
+
+    fn free(&self) -> (OrderToken, parking_lot::MutexGuard<'_, Vec<DescId>>) {
+        let t = OrderToken::new(LockLevel::Lists);
+        (t, self.free.lock())
+    }
+
+    /// Number of free descriptors.
+    pub(crate) fn free_len(&self) -> usize {
+        self.free().1.len()
+    }
+
+    /// Takes a free descriptor, if there is one.
+    fn pop_free(&self) -> Option<DescId> {
+        self.free().1.pop()
+    }
+
+    /// Returns `b` to the free descriptors and wakes a task that waits for
+    /// one.
+    pub(crate) fn push_free(&self, b: DescId) {
+        self.free().1.push(b);
+        self.core.notify_free_waiters();
+    }
+
+    /// Frees a buddy block; a chunk that became empty is a free descriptor
+    /// again.
+    pub(crate) fn free_zip_block(&self, block: Option<BuddyBlock>) {
+        if let Some(chunk) = block.and_then(|b| self.core.buddy_free(b)) {
+            self.push_free(chunk);
+        }
+    }
+
+    /// Gives `b` (X held) the compressed image of a page of a space with
+    /// compressed pages of `zip.0` bytes (none for 0), accounted to `zip.1`.
+    pub(crate) fn install_zip(
+        &self,
+        b: DescId,
+        zip: (usize, Option<BuddyBlock>),
+    ) {
+        // SAFETY: U3: the caller holds X on `b`.
+        let old = unsafe { self.core.zip_install(b, zip.0, zip.1) };
+        self.free_zip_block(old);
     }
 
     /// The compressed page size of `id`'s space (0: uncompressed, or the
@@ -301,31 +346,27 @@ impl PoolBase {
     }
 }
 
-/// The part of a buffer pool that differs from pool to pool: where pages
-/// and free frames are kept, and which page leaves next.
+/// The part of a buffer pool that differs from pool to pool: how pages
+/// are found and where their frames live.
 ///
 /// A descriptor (`DescId`) is one unit of the pool's memory limit. It is
 /// free, holds a page, or backs compressed images. No method here may do
-/// I/O, other than `evict_round`, which writes dirty victims.
+/// I/O.
 pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
     /// How long a task waits for a free frame before it looks again,
     /// unless a latch or a write is released first.
     const FREE_WAIT: Duration = Duration::from_millis(20);
 
+    /// The policy that chooses the pages to evict. The backend tells it
+    /// about pages that enter ([`Evictor::insert`]) and leave
+    /// ([`Evictor::remove`]).
+    type Evictor: Evictor;
+
     /// The common state.
     fn base(&self) -> &PoolBase;
 
-    // ---- free descriptors ----
-
-    /// Number of free descriptors.
-    fn free_len(&self) -> usize;
-
-    /// Takes a free descriptor, if there is one.
-    fn pop_free(&self) -> Option<DescId>;
-
-    /// Returns `b` to the free descriptors and wakes a task that waits for
-    /// one.
-    fn push_free(&self, b: DescId);
+    /// The policy.
+    fn evictor(&self) -> &Self::Evictor;
 
     // ---- finding pages ----
 
@@ -337,16 +378,10 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
         self.find(id).is_some()
     }
 
-    /// Latches `id` if it is in the pool, waiting for a read or for other
-    /// holders. `None`: it isn't there, or its read failed.
-    fn latch_resident(
-        &self,
-        id: PageId,
-        latch: LatchMode,
-    ) -> impl Future<Output = Option<Latched<'_>>> + Send;
-
-    /// Latches `id` if that takes no waiting and the page has been read.
-    fn try_get(&self, id: PageId, latch: LatchMode) -> Option<Latched<'_>>;
+    /// Finds `id`, which the caller then latches. `None`: it isn't in the
+    /// pool, not even being read. The page may be evicted before the latch
+    /// is taken (its word tells) unless the backend returns a pin.
+    fn lookup(&self, id: PageId) -> Option<Found<'_>>;
 
     // ---- pages coming and going ----
 
@@ -357,46 +392,37 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Makes the free descriptor `b` hold `id`, X-latched by the caller,
-    /// with a compressed image as [`install_zip`] takes it. `read_in`: the
-    /// page is about to be read (set `F_READ_IN`), otherwise it is being
-    /// created. `None`: somebody else has published `id`; `b` and the
-    /// block of the image are free again.
+    /// with a compressed image as `PoolBase::install_zip` takes it.
+    /// `read_in`: the page is about to be read (set `F_READ_IN`), otherwise
+    /// it is being created. `None`: somebody else has published `id`; `b`
+    /// and the block of the image are free again.
     fn publish(
         &self,
         id: PageId,
         b: DescId,
         zip: (usize, Option<BuddyBlock>),
         read_in: bool,
-    ) -> Option<Published<'_>>;
+    ) -> Option<Found<'_>>;
 
     /// Takes the page in `b` (X held, no write in progress, not in the
     /// flush list) out of the pool and frees `b`. Waiters find it evicted.
     fn discard(&self, b: DescId);
 
-    /// Notes an access to `b`, which the caller has latched. Returns the
-    /// time of the page's first access, 0 if this is it.
-    fn touch(&self, b: DescId) -> u32;
-
-    /// A page that nobody has asked for yet has been read in.
-    fn read_ahead_done(&self, _page: Latched<'_>) {}
-
     // ---- eviction ----
 
-    /// Frees up to `want` descriptors, or a few more, writing dirty pages
-    /// if there aren't enough clean ones. Returns how many it freed. It
-    /// never waits for a latch.
-    fn evict_round(
-        &self,
-        want: usize,
-    ) -> impl Future<Output = Result<usize, DbErr>> + Send;
+    /// How many clean pages an eviction round looks for at least.
+    fn evict_batch(&self) -> usize {
+        1
+    }
 
-    /// Whether another `evict_round` looks worthwhile right now.
+    /// Takes those of the pages in `victims` out of the pool that are
+    /// clean, and that it can X-latch without waiting. Returns how many.
+    fn evict(&self, victims: impl Iterator<Item = DescId>) -> usize;
+
+    /// Whether another eviction round looks worthwhile right now.
     fn has_victim(&self) -> bool {
         false
     }
-
-    /// `lru_old_blocks_pct` has changed to `ratio` (in 1/1024).
-    fn set_old_ratio(&self, _ratio: usize) {}
 
     // ---- tablespaces ----
 
@@ -444,29 +470,6 @@ impl<B: PoolBackend> super::rea::ReadAheadPool for B {
     }
 }
 
-/// Frees a buddy block; a chunk that became empty is a free descriptor
-/// again.
-pub(crate) fn free_zip_block<B: PoolBackend>(
-    p: &B,
-    block: Option<BuddyBlock>,
-) {
-    if let Some(chunk) = block.and_then(|b| p.base().core.buddy_free(b)) {
-        p.push_free(chunk);
-    }
-}
-
-/// Gives `b` (X held) the compressed image of a page of a space with
-/// compressed pages of `zip.0` bytes (none for 0), accounted to `zip.1`.
-pub(crate) fn install_zip<B: PoolBackend>(
-    p: &B,
-    b: DescId,
-    zip: (usize, Option<BuddyBlock>),
-) {
-    // SAFETY: U3: the caller holds X on `b`.
-    let old = unsafe { p.base().core.zip_install(b, zip.0, zip.1) };
-    free_zip_block(p, old);
-}
-
 /// A buffer pool over the backend `B`.
 #[derive(Debug)]
 pub struct Pool<B: PoolBackend> {
@@ -507,23 +510,113 @@ impl<B: PoolBackend> Pool<B> {
         id: PageId,
         latch: LatchMode,
         mode: GetMode,
-    ) -> Result<Option<Latched<'_>>, DbErr> {
+    ) -> Result<Option<Place<'_>>, DbErr> {
         debug_assert!(holds_no_pool_lock(), "L-IO: pool lock held at get");
-        Counters::inc(&self.base().core.counters.read_requests);
-        loop {
-            let l = match self.inner.latch_resident(id, latch).await {
-                Some(l) => l,
-                None if mode == GetMode::IfInPool => return Ok(None),
-                None => match self.miss(id, latch).await? {
+        let core = &self.base().core;
+        Counters::inc(&core.counters.read_requests);
+        let l = match self.try_latch(id, latch) {
+            Some(l) => l,
+            // Boxed, so that the future of a hit stays small: it is moved
+            // several times.
+            None => {
+                match Box::pin(self.wait_or_read(id, latch, mode)).await? {
                     Some(l) => l,
-                    None => continue,
-                },
-            };
-            if self.inner.touch(l.b) == 0 {
-                self.read_ahead(id, l.b);
+                    None => return Ok(None),
+                }
             }
-            return Ok(Some(l));
+        };
+        core.debug_assert_not_held(l.b);
+        if self.touch(l.b) == 0 {
+            self.read_ahead(id, l.b);
         }
+        Ok(Some(l))
+    }
+
+    /// Latches `id` once its holders have let go of it, or reads it unless
+    /// `mode` says otherwise.
+    async fn wait_or_read(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        mode: GetMode,
+    ) -> Result<Option<Place<'_>>, DbErr> {
+        loop {
+            if let Some(l) = self.latch_resident(id, latch).await {
+                return Ok(Some(l));
+            }
+            if mode == GetMode::IfInPool {
+                return Ok(None);
+            }
+            if let Some(l) = self.miss(id, latch).await? {
+                return Ok(Some(l));
+            }
+        }
+    }
+
+    /// Whether `page`, which the caller has latched, still holds `id`.
+    fn holds(&self, page: Place<'_>, id: PageId) -> bool {
+        self.base().core.meta(page.b).page_id() == Some(id)
+    }
+
+    /// Latches `id` if it is in the pool and that takes no waiting. (While
+    /// a page is being read, the reader has it latched.)
+    #[inline]
+    fn try_latch(&self, id: PageId, latch: LatchMode) -> Option<Place<'_>> {
+        let core = &self.base().core;
+        let Found { page, pin } = self.inner.lookup(id)?;
+        let r = if latch.is_x() {
+            page.word.try_lock_x()
+        } else {
+            page.word.try_lock_s()
+        };
+        drop(pin);
+        if r != TryLock::Acquired {
+            return None;
+        }
+        if !self.holds(page, id) {
+            core.release_word(page.word, latch);
+            return None;
+        }
+        Some(page)
+    }
+
+    /// Latches `id` if it is in the pool, waiting for a read or for other
+    /// holders. `None`: it isn't there, or its read failed.
+    async fn latch_resident(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Option<Place<'_>> {
+        let core = &self.base().core;
+        loop {
+            let Found { page, pin } = self.inner.lookup(id)?;
+            if self.holds(page, id) {
+                core.debug_assert_not_held(page.b);
+            }
+            if core.lot.latch(page.word, latch).await.is_err() {
+                // Evicted while we waited (failed read, eviction): look it
+                // up again.
+                continue;
+            }
+            drop(pin);
+            if self.holds(page, id) {
+                return Some(page);
+            }
+            // The page came into the pool while we looked it up.
+            core.release_word(page.word, latch);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// `buf_page_set_accessed_make_young` (L-HIT: called with no pool lock
+    /// held). Returns the time of the page's first access, 0 if this is it.
+    fn touch(&self, b: DescId) -> u32 {
+        let base = self.base();
+        let first = base.core.meta(b).access_time.load(Ordering::Relaxed);
+        if !self.inner.evictor().accessed(base, b, first) && first == 0 {
+            base.core.set_accessed(b);
+        }
+        first
     }
 
     /// Miss (3.3, 4.5): publish the page X-latched, read it in a detached
@@ -532,11 +625,10 @@ impl<B: PoolBackend> Pool<B> {
         &self,
         id: PageId,
         latch: LatchMode,
-    ) -> Result<Option<Latched<'_>>, DbErr> {
+    ) -> Result<Option<Place<'_>>, DbErr> {
         self.inner.prepare(id)?;
         let (b, zip) = self.alloc(id).await?;
-        let Some(Published { page, pin }) =
-            self.inner.publish(id, b, zip, true)
+        let Some(Found { page, pin }) = self.inner.publish(id, b, zip, true)
         else {
             return Ok(None);
         };
@@ -547,7 +639,7 @@ impl<B: PoolBackend> Pool<B> {
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(DbErr::IoError),
         }
-        let l = self.inner.latch_resident(id, latch).await;
+        let l = self.latch_resident(id, latch).await;
         drop(pin);
         Ok(l)
     }
@@ -574,7 +666,7 @@ impl<B: PoolBackend> Pool<B> {
         match self.alloc_desc().await {
             Ok(b) => Ok((b, (zip_size, block))),
             Err(e) => {
-                free_zip_block(&*self.inner, block);
+                self.base().free_zip_block(block);
                 Err(e)
             }
         }
@@ -600,7 +692,7 @@ impl<B: PoolBackend> Pool<B> {
 
     async fn alloc_desc(&self) -> Result<DescId, DbErr> {
         loop {
-            if let Some(b) = self.inner.pop_free() {
+            if let Some(b) = self.base().pop_free() {
                 return Ok(b);
             }
             self.make_free(1).await?;
@@ -613,11 +705,11 @@ impl<B: PoolBackend> Pool<B> {
         let n = n.min(core.len());
         let deadline = Instant::now() + cfg.alloc_wait;
         loop {
-            let free = self.inner.free_len();
+            let free = self.base().free_len();
             if free >= n {
                 return Ok(free);
             }
-            if self.inner.evict_round(n - free).await? > 0 {
+            if evict_round(&*self.inner, n - free).await? > 0 {
                 continue;
             }
             // Nothing evictable: everything is latched, fixed or in I/O.
@@ -637,7 +729,7 @@ impl<B: PoolBackend> Pool<B> {
             let notified = core.free_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.inner.has_victim() && self.inner.free_len() < n {
+            if !self.inner.has_victim() && self.base().free_len() < n {
                 let wait = (deadline - now).min(B::FREE_WAIT);
                 tokio::select! {
                     _ = notified => {}
@@ -649,19 +741,18 @@ impl<B: PoolBackend> Pool<B> {
     }
 
     /// `buf_page_create` (2.2): returns the X-latched page.
-    async fn create_page(&self, id: PageId) -> Result<Latched<'_>, DbErr> {
+    async fn create_page(&self, id: PageId) -> Result<Place<'_>, DbErr> {
         debug_assert!(holds_no_pool_lock());
         let core = &self.base().core;
         loop {
             self.inner.prepare(id)?;
-            let resident =
-                self.inner.latch_resident(id, LatchMode::Exclusive).await;
+            let resident = self.latch_resident(id, LatchMode::Exclusive).await;
             let page = match resident {
                 Some(page) => {
                     // SAFETY: U3: X held on the page.
                     let block = unsafe { core.zip_take_block(page.b) };
                     let zip_size = self.base().zip_size_of(id);
-                    install_zip(&*self.inner, page.b, (zip_size, block));
+                    self.base().install_zip(page.b, (zip_size, block));
                     page
                 }
                 None => {
@@ -713,11 +804,11 @@ impl<B: PoolBackend> Pool<B> {
                 Some(z)
             } else {
                 // No waiting here: take a free one as a chunk or give up.
-                let Some(c) = self.inner.pop_free() else { return started };
+                let Some(c) = self.base().pop_free() else { return started };
                 Some(core.buddy_add_chunk_alloc(c, zip_size))
             };
-            let Some(b) = self.inner.pop_free() else {
-                free_zip_block(&*self.inner, block);
+            let Some(b) = self.base().pop_free() else {
+                self.base().free_zip_block(block);
                 return started;
             };
             let zip = (zip_size, block);
@@ -731,7 +822,7 @@ impl<B: PoolBackend> Pool<B> {
 
     fn guard<'p>(
         pool: PoolRef<'p>,
-        l: Latched<'_>,
+        l: Place<'_>,
         id: PageId,
         latch: LatchMode,
     ) -> PageGuard<'p> {
@@ -837,7 +928,7 @@ async fn read_in<B: PoolBackend>(
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
         Counters::inc(&core.counters.reads);
-        let l = Latched { b, word: core.word(b), frame: core.frame_ptr(b) };
+        let l = Place { b, word: core.word(b), frame: core.frame_ptr(b) };
         match core.read_hook_for(id) {
             Some(hook) => {
                 let owner: Arc<dyn CoreOwner> = inner.clone();
@@ -854,7 +945,7 @@ async fn read_in<B: PoolBackend>(
             None => core.release(b, LatchMode::Exclusive),
         }
         if tx.is_none() {
-            inner.read_ahead_done(l);
+            inner.evictor().read_ahead(base, l.b);
         }
         base.in_flight_dec();
     }
@@ -892,12 +983,34 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
     }
 }
 
+/// Frees `want` descriptors, or a few more or less, writing dirty pages if
+/// there aren't enough clean ones. Returns how many it freed. It never
+/// waits for a latch.
+async fn evict_round<B: PoolBackend>(
+    inner: &B,
+    want: usize,
+) -> Result<usize, DbErr> {
+    let (base, evictor) = (inner.base(), inner.evictor());
+    let Victims { clean, dirty } =
+        evictor.victims(base, want.max(inner.evict_batch()));
+    // Looked at again right before the latch.
+    let unused = |b: &DescId| evictor.still_victim(base, *b);
+    let mut freed = inner.evict(clean.into_iter().filter(unused));
+    if freed < want && !dirty.is_empty() {
+        base.flush.write_batch(&base.core, &dirty).await?;
+        freed += inner.evict(dirty.into_iter());
+    }
+    Counters::add(&base.core.counters.evicted, freed as u64);
+    base.freed_clock.fetch_add(freed as u64, Ordering::Relaxed);
+    Ok(freed)
+}
+
 async fn flusher_round<B: PoolBackend>(inner: &B) {
     let base = inner.base();
     let low = base.cfg.free_low_watermark;
-    let free = inner.free_len();
+    let free = base.free_len();
     if free < low
-        && let Err(e) = inner.evict_round(low - free).await
+        && let Err(e) = evict_round(inner, low - free).await
     {
         warn!("background flusher: eviction failed: {e}");
     }
@@ -967,7 +1080,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         id: PageId,
         latch: LatchMode,
     ) -> Option<PageGuard<'p>> {
-        let l = self.inner.try_get(id, latch)?;
+        let l = self.try_latch(id, latch)?;
         let pool = PoolRef::Borrowed(&self.base().core);
         Some(Self::guard(pool, l, id, latch))
     }
@@ -1074,9 +1187,8 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         async move {
             let base = self.base();
             for id in base.pages_of(space) {
-                let l =
-                    self.inner.latch_resident(id, LatchMode::Exclusive).await;
-                let Some(Latched { b, .. }) = l else { continue };
+                let l = self.latch_resident(id, LatchMode::Exclusive).await;
+                let Some(Place { b, .. }) = l else { continue };
                 // A write copied before our X may still be in flight.
                 while base.core.meta(b).has_flag(F_BEING_WRITTEN) {
                     base.rt.sleep(Duration::from_millis(1)).await;
@@ -1098,7 +1210,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         let (ratio, pct) = old_ratio_for_pct(old_pct);
         let tuning = &self.base().core.tuning;
         tuning.lru_old_ratio.store(ratio, Ordering::Relaxed);
-        self.inner.set_old_ratio(ratio);
+        self.inner.evictor().set_old_ratio(ratio);
         pct
     }
 
@@ -1110,7 +1222,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn stats(&self) -> BufPoolStats {
         let PoolBase { core, flush, .. } = self.base();
         let c = &core.counters;
-        let free = self.inner.free_len();
+        let free = self.base().free_len();
         let chunks = core.buddy_chunks();
         BufPoolStats {
             pages_total: core.len(),
@@ -1160,6 +1272,15 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             );
             assert_eq!(m.fix.load(Ordering::Acquire), 0, "desc {b} fixed");
         }
+        let resident = (0..core.len() as DescId)
+            .filter(|&b| core.meta(b).page_id().is_some())
+            .count();
+        assert_eq!(
+            base.free_len() + resident + core.buddy_chunks(),
+            core.len(),
+            "descriptors leaked"
+        );
+        self.inner.evictor().check_quiescent(base);
         self.inner.check_quiescent();
     }
 

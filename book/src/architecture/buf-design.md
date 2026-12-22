@@ -15,7 +15,7 @@ configuration:
 |---|---|---|
 | Idea | classic frame array plus sharded page hash | vmcache (Leis et al., SIGMOD'23): anonymous virtual memory; `page_no → address` is arithmetic |
 | Platforms | all | Linux (fast path); macOS tested but not officially supported; falls back to `HashPool` if VM pages are larger than 16 KiB or the address space cannot be reserved |
-| Replacement | InnoDB midpoint LRU (3/8 old) | clock with marking, 64-page batch eviction |
+| Replacement (default) | InnoDB midpoint LRU (3/8 old) | clock with marking, 64-page batch eviction |
 | Memory release | frame reuse | `VmOps`: `MADV_DONTNEED` (Linux) / `MAP_FIXED` remap (macOS) / exmap later, only without optimistic reads |
 
 ## What both share
@@ -34,6 +34,46 @@ configuration:
   copying a page. LSN and the 1.0.6 checksums are stamped on
   the doublewrite staging copy, never on the shared frame. Batches are 64 pages,
   one doublewrite block (pages 64..191 of the system tablespace).
+
+## A pool is put together from parts
+
+`Pool<B>` (`src/buf/pool/backend.rs`) is a complete buffer pool: misses,
+waiting for latches and free frames, flushing, read-ahead, the background
+flusher and shutdown. Two parts are exchangeable:
+
+| Part | Trait | Decides | Implementations |
+|---|---|---|---|
+| Backend | `PoolBackend` | how a page is found, where its frame lives | `HashBackend`, `VmBackend` |
+| Policy | `Evictor` (`evict.rs`) | which page leaves next | `MidpointLru`, `Clock` |
+
+Every backend works with every policy: `HashPool` is
+`Pool<HashBackend<MidpointLru>>`, `VmPool` is `Pool<VmBackend<Clock>>`, and
+`BufPoolConfig::eviction` selects the other pairings. For experiments, the
+environment variables `INNODB_POOL_IMPL` (`hash`, `vm`) and
+`INNODB_POOL_EVICTION` (`lru`, `clock`) do the same for a whole engine. The
+[results log](../performance/log.md) compares the policies.
+
+**To add a policy**, implement `Evictor`. The pool reports pages that enter,
+are accessed and leave; the policy names victims. Latching them, writing the
+dirty ones and freeing memory is the pool's work.
+
+**To add a pool**, implement `PoolBackend` in `buf::pool`: `lookup`,
+`publish`, `discard` and `evict` are the core of it.
+`src/buf/pool/tests/fifo_tests.rs` has a small example of both. Run
+`conformance_suite!` on it. A pool with an architecture of its own implements
+`BufferPool` directly, in any crate.
+
+**To plug a pool into the engine** without editing it, use the custom slot:
+
+```rust,ignore
+cfg.pool_impl = PoolImpl::Custom(PoolBuilder {
+    name: "mine",
+    build: |cfg, deps| Ok(BufPool::custom(MyPool::new(cfg, deps)?)),
+});
+```
+
+A custom pool is called through a pointer and allocates a future per
+asynchronous call. The built-in pools are called directly.
 
 ## Typed page views
 

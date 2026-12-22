@@ -15,7 +15,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    buf::pool::{PoolImpl, api::BufferPool},
+    buf::pool::{Eviction, PoolImpl, api::BufferPool},
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
@@ -442,6 +442,11 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             Ok("hash") => PoolImpl::Hash,
             Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
             _ => PoolImpl::Auto,
+        },
+        pool_eviction: match std::env::var("INNODB_POOL_EVICTION").as_deref() {
+            Ok("lru") => Eviction::Lru,
+            Ok("clock") => Eviction::Clock,
+            _ => Eviction::Auto,
         },
         print_verbose_log: boolean(c, "print_verbose_log")?,
         status_file: boolean(c, "status_file")?,
