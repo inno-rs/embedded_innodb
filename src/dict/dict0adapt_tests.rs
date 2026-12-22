@@ -535,7 +535,9 @@ mod ddl_tests {
                 FspDictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN,
                 SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
             },
-            dict0crea::{BtrBtreeOps, DictDdl, DictTrx, ForeignKeySpec},
+            dict0crea::{
+                BtrBtreeOps, DictDdl, DictTrx, ForeignKeySpec, SysTableWriter,
+            },
             dict0load::{SysKey, SysTableReader},
             dict0mem::{
                 DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictIndex,
@@ -1019,6 +1021,70 @@ mod ddl_tests {
             .filter(|r| r.table_id == t.id)
             .collect();
         assert_eq!(row.len(), 2);
+        db.shutdown().await;
+    }
+
+    /// Cuts the last mini-transaction, which ends at `end`, off the log
+    /// files of a crashed database that never wrapped around.
+    fn lose_last_mtr(dir: &std::path::Path, end: u64) {
+        use crate::log::{
+            log0block::{log_block_set_data_len, log_block_store_checksum},
+            log0types::{LOG_FILE_HDR_SIZE, LOG_START_LSN},
+        };
+        let (mut block, mut len) = (end / 512 * 512, end as usize % 512 - 1);
+        if len <= 12 {
+            // It ends with the first bytes of a block: cut the one before.
+            (block, len) = (block - 512, 507);
+        }
+        let path = dir.join("ib_logfile0");
+        let mut log = std::fs::read(&path).unwrap();
+        let at = (block - LOG_START_LSN) as usize + LOG_FILE_HDR_SIZE;
+        let (b, rest) = log[at..].split_at_mut(512);
+        log_block_set_data_len(b, len);
+        log_block_store_checksum(b);
+        rest[..512].fill(0);
+        std::fs::write(&path, log).unwrap();
+    }
+
+    /// A crash that loses the last mini-transaction of
+    /// `dict_drop_index_tree`: the root page and `SYS_INDEXES.PAGE_NO` are
+    /// freed and written together, so the tree can be dropped again.
+    #[tokio::test]
+    async fn crash_mid_drop_index_tree_can_be_dropped_again() {
+        async fn row_of(db: &DiskDb, id: u64) -> SysIndexesRow {
+            rows(db, SYS_INDEXES)
+                .await
+                .iter()
+                .map(|r| SysIndexesRow::from_rec(r).unwrap())
+                .find(|r| r.id == id)
+                .unwrap()
+        }
+        async fn drop_tree(db: &DiskDb, id: u64) {
+            let name = SYS_INDEXES.as_bytes();
+            let si = db.dict.table_check_if_in_cache(name).unwrap();
+            let row = row_of(db, id).await;
+            assert_ne!(row.page_no, FIL_NULL);
+            let d = ddl(db, true);
+            d.store.drop_index_tree(d.btr, &si, &row).await.unwrap();
+            assert_eq!(row_of(db, id).await.page_no, FIL_NULL);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        assert!(ddl(&db, true).create_database("db").await);
+        let t = create(&db, "db/x", true, true).await;
+        let k = t.indexes[1].id;
+        drop_tree(&db, k).await;
+        let end = db.log.get_lsn();
+        db.crash().await;
+        lose_last_mtr(dir.path(), end);
+
+        let db = reopen(dir.path()).await;
+        drop_tree(&db, k).await;
+        let io = db.io();
+        let mut m = io.mtr().await.unwrap();
+        fsp_validate(&mut m, t.space).await.unwrap();
+        m.commit().await.unwrap();
+        drop(m);
         db.shutdown().await;
     }
 

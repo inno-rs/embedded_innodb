@@ -96,6 +96,32 @@ pub trait SysTableWriter: SysTableReader {
         index_id: u64,
         page_no: PageNo,
     ) -> impl Future<Output = DictResult<()>> + Send;
+
+    /// `dict_drop_index_tree`: frees the tree of SYS_INDEXES record `row`
+    /// and writes `PAGE_NO = FIL_NULL`. The engine frees the root page in
+    /// the mini-transaction of the write: after a crash in between, the
+    /// record would name a freed tree, which recovery cannot drop. This
+    /// default does it in two steps, for tables in memory.
+    fn drop_index_tree<B: BtreeOps>(
+        &self,
+        btr: &B,
+        sys_indexes: &DictTable,
+        row: &SysIndexesRow,
+    ) -> impl Future<Output = DictResult<()>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            btr.free_tree(row.space, row.page_no).await?;
+            self.write_index_page_no(
+                sys_indexes,
+                row.table_id,
+                row.id,
+                FIL_NULL,
+            )
+            .await
+        }
+    }
 }
 
 /// Index tree allocation.
