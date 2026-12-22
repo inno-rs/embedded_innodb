@@ -553,10 +553,15 @@ impl Trx {
                 Ok::<_, DbErr>(())
             }
             .await;
-            m.commit().await?;
+            let commit_lsns = m.commit_lsn().await?;
             r?;
             if let Some(undo) = logs.update_undo.take() {
                 sys.state().rseg_history_len += 1;
+                // Remember this transaction's commit LSN so an LSN-keyed
+                // MVCC trim can later map an LSN to this trx-number horizon.
+                if let Some((_, end_lsn)) = commit_lsns {
+                    sys.record_commit_lsn(no, end_lsn);
+                }
                 rseg.update_undo_list.retain(|&i| i != undo.id);
                 if undo.state == TrxUndoState::Cached {
                     rseg.update_undo_cached.insert(0, undo);

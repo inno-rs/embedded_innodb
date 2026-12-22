@@ -18,7 +18,7 @@ use crate::{
             SYS_TABLESPACE,
         },
     },
-    innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0env::PageEnv,
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, be},
@@ -454,6 +454,12 @@ pub struct TrxSysState {
     /// The purge view (`purge_sys->view`), once purge has run: undo
     /// records of transactions it sees may have been purged.
     pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
+    /// Commit LSN -> transaction number for each read-write transaction
+    /// still in the history list. Lets an LSN-keyed MVCC trim translate an
+    /// LSN into a trx-number horizon ([`TrxSys::commit_no_for_lsn`]).
+    /// In-memory only (no on-disk format change); pruned as purge frees
+    /// history ([`TrxSys::prune_commit_lsn`]).
+    pub commit_lsn: std::collections::BTreeMap<Lsn, u64>,
 }
 
 /// The shared part of the transaction system.
@@ -604,6 +610,26 @@ impl TrxSys {
     /// The ids of the rollback segments.
     pub fn rseg_ids(&self) -> &[usize] {
         &self.shared.rseg_list
+    }
+
+    /// Records the commit LSN of a read-write transaction whose update undo
+    /// was added to history under transaction number `trx_no`, so an
+    /// LSN-keyed trim can map an LSN to a trx-number horizon.
+    pub fn record_commit_lsn(&self, trx_no: u64, commit_lsn: Lsn) {
+        self.state().commit_lsn.insert(commit_lsn, trx_no);
+    }
+
+    /// The largest transaction number whose commit LSN is `<= lsn` (the
+    /// horizon up to which history committed at or before `lsn` lies), or
+    /// `None` if nothing committed at or before `lsn` is still tracked.
+    pub fn commit_no_for_lsn(&self, lsn: Lsn) -> Option<u64> {
+        self.state().commit_lsn.range(..=lsn).next_back().map(|(_, &no)| no)
+    }
+
+    /// Drops commit-LSN entries of transactions whose history has been
+    /// freed (number `< below_trx_no`), bounding the map.
+    pub fn prune_commit_lsn(&self, below_trx_no: u64) {
+        self.state().commit_lsn.retain(|_, &mut no| no >= below_trx_no);
     }
 
     /// `trx_sys_get_new_trx_id`: assigns a transaction id. Every

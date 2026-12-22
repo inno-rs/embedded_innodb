@@ -24,7 +24,7 @@ use crate::{
     buf::pool::BufPool,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::{FilePages, PageLatch},
-    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
+    innodb::innodb0types::{DbErr, Lsn, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
     log::log0recv::MlogRecord,
     mtr::{
@@ -197,6 +197,20 @@ impl EnvMtr<'_> {
     /// used again afterwards.
     pub async fn commit(&mut self) -> Result<(), DbErr> {
         FilePages::commit(self).await
+    }
+
+    /// Like [`commit`](Self::commit) but returns the buffer-pool
+    /// mini-transaction's `(start, end)` commit LSN (`None` for an
+    /// in-memory one, which writes no log). Lets a transaction's commit be
+    /// associated with an LSN.
+    pub async fn commit_lsn(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        match self {
+            EnvMtr::Mem(g) => {
+                FilePages::commit(&mut **g).await?;
+                Ok(None)
+            }
+            EnvMtr::Pool(m) => Mtr::commit(m).await,
+        }
     }
 }
 
