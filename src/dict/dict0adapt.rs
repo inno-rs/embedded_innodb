@@ -262,6 +262,11 @@ impl DictAdapters {
         if !self.fil.space_exists_in_mem(space) {
             return Ok(false);
         }
+        // Deleting the file cannot be undone, so what led to it must be in
+        // the log files first: after a crash a DROP that left no trace in
+        // the log would leave a table without a file. (1.0.6 does not flush
+        // here and has that window.)
+        self.io().flush_log().await?;
         self.fil.start_delete(space);
         let ibuf = self.ibuf.lock().upgrade();
         if let Some(ibuf) = ibuf {
