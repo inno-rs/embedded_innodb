@@ -68,12 +68,12 @@ use crate::{
             FspDictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN,
             SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
         },
-        dict0crea::{BtrBtreeOps, DdlFil, DictTrx, SysTableWriter},
+        dict0crea::{BtrBtreeOps, BtreeOps, DdlFil, DictTrx, SysTableWriter},
         dict0dict::DictSys,
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
         dict0mem::{DictIndex, DictName, DictTable, FIL_NULL},
-        dict0rec::{SysRec, sys_indexes},
+        dict0rec::{SysIndexesRow, SysRec, sys_indexes},
     },
     fil::{fil0fil::Fil, fil0types::FIL_IBD_FILE_INITIAL_SIZE},
     fsp::fsp0fsp::fsp_header_init,
@@ -262,6 +262,12 @@ impl DictAdapters {
         if !self.fil.space_exists_in_mem(space) {
             return Ok(false);
         }
+        // Deleting the file cannot be undone, so what led to it must be in
+        // the log files first: after a crash a DROP that left no trace in
+        // the log would leave a table without a file. (1.0.6 does not flush
+        // here and has that window.)
+        self.io().flush_log().await?;
+        self.fil.start_delete(space);
         let ibuf = self.ibuf.lock().upgrade();
         if let Some(ibuf) = ibuf {
             ibuf.drop_space(space).await?;
@@ -885,5 +891,17 @@ impl SysTableWriter for DictAdapters {
         .await;
         m.commit().await?;
         if res? { Ok(()) } else { Err(DictErr::RecordNotFound) }
+    }
+
+    async fn drop_index_tree<B: BtreeOps>(
+        &self,
+        _btr: &B,
+        sys_indexes: &DictTable,
+        row: &SysIndexesRow,
+    ) -> DictResult<()> {
+        let rt = self.row_table(sys_indexes);
+        let r = sys_indexes_key(&rt, row.table_id, row.id);
+        let mut m = self.io().mtr().await?;
+        Ok(dict_drop_index_tree(&mut m, &rt, &r).await?)
     }
 }

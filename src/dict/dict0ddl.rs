@@ -88,11 +88,8 @@ where
         {
             return Ok(());
         }
-        self.btr.free_tree(row.space, row.page_no).await?;
         let si = self.sys_table(SYS_INDEXES)?;
-        self.store
-            .write_index_page_no(&si, row.table_id, row.id, FIL_NULL)
-            .await
+        self.store.drop_index_tree(self.btr, &si, &row).await
     }
 
     /// `DELETE FROM` every undeleted row of `table` whose clustered key
@@ -482,11 +479,12 @@ where
                 continue;
             }
             if drop {
-                self.btr.free_tree(space, row.page_no).await?;
+                self.store.drop_index_tree(self.btr, &si, &row).await?;
+            } else {
+                self.store
+                    .write_index_page_no(&si, table.id, row.id, FIL_NULL)
+                    .await?;
             }
-            self.store
-                .write_index_page_no(&si, table.id, row.id, FIL_NULL)
-                .await?;
             if table.index_on_id(row.id).is_none() {
                 continue;
             }

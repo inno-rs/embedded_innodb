@@ -1071,8 +1071,13 @@ impl Log {
         if self.flush_method().sync_data_at_checkpoint() {
             pool.sync_data_files().await?;
         }
-        let oldest =
-            pool.oldest_modification().unwrap_or_else(|| self.get_lsn());
+        // Under the log mutex: with a clean pool, a group appended between
+        // the two reads would lie before the checkpoint although its pages
+        // are not written, and recovery would skip it.
+        let oldest = {
+            let st = self.shared.state.lock();
+            pool.oldest_modification().unwrap_or(st.lsn)
+        };
         self.flush_up_to(oldest).await?;
         if !write_always && self.last_checkpoint_lsn() >= oldest {
             return Ok(true);

@@ -42,7 +42,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -156,6 +156,8 @@ pub struct FilSpace {
     pub tablespace_version: i64,
     /// `FIL_SPACE_MAGIC_N`.
     pub magic_n: usize,
+    /// Set by [`Fil::start_delete`]: pages can no longer be read.
+    is_being_deleted: AtomicBool,
     /// The node chain.
     nodes: Mutex<SpaceNodes>,
 }
@@ -285,6 +287,7 @@ impl Fil {
             flags,
             tablespace_version: st.tablespace_version,
             magic_n: FIL_SPACE_MAGIC_N,
+            is_being_deleted: AtomicBool::new(false),
             nodes: Mutex::new(SpaceNodes::default()),
         });
         st.by_name.insert(name.to_string(), space_id);
@@ -354,8 +357,9 @@ impl Fil {
         self.space_get_by_id(space_id).map(|s| s.fil_type)
     }
 
-    /// True if the space does not exist, or exists with a different version
-    /// than `version` (a version of `-1` matches any version).
+    /// True if the space does not exist or is being deleted, or exists with
+    /// a different version than `version` (a version of `-1` matches any
+    /// version).
     ///
     /// ref: fil/fil0fil.c `fil_tablespace_deleted_or_being_deleted_in_mem`.
     pub fn tablespace_deleted_or_being_deleted(
@@ -365,7 +369,31 @@ impl Fil {
     ) -> bool {
         match self.space_get_by_id(space_id) {
             None => true,
-            Some(s) => version != -1 && s.tablespace_version != version,
+            Some(s) => {
+                s.is_being_deleted.load(Ordering::SeqCst)
+                    || (version != -1 && s.tablespace_version != version)
+            }
+        }
+    }
+
+    /// Marks space `id` as being deleted (the first step of
+    /// `fil_delete_tablespace`): from now on reading its pages fails with
+    /// `DbErr::TablespaceDeleted`. Otherwise a page could be read again
+    /// after the buffer pool dropped it, without the changes that were
+    /// never written to the file.
+    pub fn start_delete(&self, id: SpaceId) {
+        if let Some(s) = self.space_get_by_id(id) {
+            s.is_being_deleted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `DbErr::TablespaceDeleted` if space `id` is being deleted.
+    fn check_not_deleting(&self, id: SpaceId) -> Result<(), DbErr> {
+        match self.space_get_by_id(id) {
+            Some(s) if s.is_being_deleted.load(Ordering::SeqCst) => {
+                Err(DbErr::TablespaceDeleted)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -603,6 +631,7 @@ impl Fil {
     ) -> Result<Vec<u8>, DbErr> {
         ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
         ut_a!(len % IB_FILE_BLOCK_SIZE == 0);
+        self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, len).await?;
         file.read_exact_at(vec![0u8; len], offset).await.map_err(|e| {
@@ -676,6 +705,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
         ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         // SAFETY: forwarded from this function's contract.
@@ -1136,6 +1166,9 @@ impl Fil {
             flags: old.flags,
             tablespace_version: old.tablespace_version,
             magic_n: old.magic_n,
+            is_being_deleted: AtomicBool::new(
+                old.is_being_deleted.load(Ordering::SeqCst),
+            ),
             nodes: Mutex::new(nodes),
         });
         st.by_name.remove(&old.name);

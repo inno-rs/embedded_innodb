@@ -208,9 +208,12 @@ changes cannot be rolled back.
 - `Log::append(&self, recs: &[u8]) -> (Lsn, Lsn)` — the fast path described above.
 - `Log::flush_up_to(&self, lsn)` — group commit: one thread writes and fsyncs the
   log files while others wait on a condition variable for `flushed_to_disk_lsn`.
-- `Log::checkpoint(&self)` — compute `min(oldest_modification)` over the flush
-  list (or `lsn` if empty), flush the log up to it, write the alternating
-  checkpoint slot, fsync.
+- `Log::checkpoint_at_oldest(&self, pool)` — compute `min(oldest_modification)`
+  over the flush list (or `lsn` if empty), flush the log up to it, write the
+  alternating checkpoint slot, fsync. The flush list and `lsn` must be read
+  *under one hold of the log mutex*. Otherwise an mtr can commit between finding
+  the list empty and reading `lsn`; the checkpoint then lies after changes that
+  are in no data file, and recovery skips them.
 - Log free-space margin: before an mtr appends, if `lsn - last_checkpoint_lsn`
   approaches capacity, the caller first triggers a flush-list flush and a
   checkpoint (`Log::free_check`, done).

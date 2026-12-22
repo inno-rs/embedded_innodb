@@ -262,4 +262,40 @@ mod tests {
         assert_eq!(pool.log.last_checkpoint_lsn(), pool.log.get_lsn());
         assert!(pool.oldest_modification().is_none());
     }
+
+    /// A clean pool; as soon as it was asked, another thread appends.
+    struct AppendsWhenAsked(Arc<Log>);
+
+    impl Preflush for AppendsWhenAsked {
+        fn oldest_modification(&self) -> Option<Lsn> {
+            let (log, (tx, rx)) = (self.0.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let _ = tx.send(log.try_append(&[0; 100]));
+            });
+            // Times out if the caller holds the log mutex, as it should.
+            let _ = rx.recv_timeout(Duration::from_millis(200));
+            None
+        }
+
+        fn flush_list(&self, _: Lsn, _: bool) -> PreflushFuture<'_, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A group appended while the checkpoint LSN is determined must lie
+    /// after the checkpoint: its pages are not written yet.
+    #[tokio::test]
+    async fn checkpoint_does_not_pass_a_concurrent_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), LogGroupGeometry::new(2, 1 << 20)).await;
+        let log = pool.log.clone();
+        let before = log.get_lsn();
+        let p = AppendsWhenAsked(log.clone());
+        log.checkpoint_at_oldest(&p, true, true).await.unwrap();
+        assert_eq!(log.last_checkpoint_lsn(), before);
+    }
 }

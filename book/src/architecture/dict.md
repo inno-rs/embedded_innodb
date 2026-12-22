@@ -139,7 +139,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     `MLOG_FILE_CREATE(2)` / `DELETE` / `RENAME` record in a mini-transaction of
     its own, as `fil_op_write_log` writes them. A new space is announced to
     the buffer pool and gets its header (`fsp_header_init`); a deleted one is
-    discarded from the pool first (`buf_LRU_invalidate_tablespace`).
+    marked with `Fil::start_delete` (`space->is_being_deleted`) and discarded
+    from the pool (`buf_LRU_invalidate_tablespace`) before its file goes. The
+    mark makes page reads fail with `DB_TABLESPACE_DELETED`: a reader must not
+    load a page again whose unwritten changes were just discarded.
     `Fil::load_single_table_tablespaces` registers the `.ibd` files of the
     data directory at startup.
   - Two harness tests check the adapters against the C library on one set of

@@ -534,7 +534,22 @@ impl Trx {
                 .clone();
             let mut rseg = rseg.lock().await;
             if logs.update_undo.is_some() {
-                no = sys.new_trx_id().await?;
+                // Number and transaction list entry change together, as in
+                // 1.0.6 under the kernel mutex: a read view opened before
+                // this commit completes does not see the transaction, and
+                // its `low_limit_no` must keep purge off the undo log.
+                let (new_no, flush) = {
+                    let mut st = sys.state();
+                    let r = sys.new_trx_id_low(&mut st);
+                    if let Some(e) = st.trx_list.get_mut(&id) {
+                        e.no = r.0;
+                    }
+                    r
+                };
+                no = new_no;
+                if flush {
+                    sys.flush_max_trx_id(no).await?;
+                }
             }
             // One mini-transaction, as trx_commit_off_kernel.
             let mut m = sys.io().mtr().await?;
