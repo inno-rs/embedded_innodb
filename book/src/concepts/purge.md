@@ -33,3 +33,15 @@ pages and must inherit gap locks to the next record.
 Purge does not change the on-disk *format*, but it changes on-disk *contents*.
 A database left by the C library may contain delete-marked records and a non-empty
 history list; this port must read and eventually purge them correctly.
+
+## LSN-keyed history trim (extension)
+
+A non-1.0.6 extension (`Srv::trim_mvcc_below_lsn`) reclaims MVCC history on
+demand up to a given LSN, in addition to the ordinary background purge. Each
+read-write transaction's commit LSN is recorded in memory against its
+transaction number; a trim translates the LSN into a transaction-number
+horizon and drives the normal purge machinery up to it. It is **reader-safe**:
+the horizon is clamped to the oldest open read view, so a trim never removes
+history an active consistent read still needs (no `DB_MISSING_HISTORY`).
+History strictly below the horizon is freed; the single log at the exact
+horizon may remain.

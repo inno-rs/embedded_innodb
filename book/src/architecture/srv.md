@@ -35,3 +35,22 @@ checkpoint and writes the flushed LSN to the system tablespace header
 **Recovery** lives in its own module (`log0recv`): the log scanner and parser,
 the per-page hash of pending records, the apply loop (only records with LSN
 greater than the page LSN), and the replay of file operations.
+
+## No-WAL mode
+
+A non-1.0.6 extension for throughput experiments and workloads that do not
+need durability across a crash. Setting `INNODB_REDO_LOG=0` before
+`ib_startup` starts the engine with **redo logging off**: mini-transactions
+still stamp page LSNs (from an in-memory counter) but write no redo records,
+and the background log writer is not started. There is **no crash recovery**
+in this mode — a non-coordinated stop may lose recent writes.
+
+A *coordinated* shutdown is still safe: `IB_SHUTDOWN_NORMAL` flushes every
+dirty page and stamps the data files' flushed LSN (`FIL_PAGE_FILE_FLUSH_LSN`
+on page 0). On the next start the engine resets the log files to that LSN
+(seeding the in-memory LSN counter so page LSNs stay monotonic) and skips
+recovery, so a clean shutdown followed by a restart opens a consistent,
+complete database. The mode must not be switched on and off across restarts
+of the same database. It is an internal `SrvConfig` flag, not an `ib_cfg`
+variable, so the C ABI still exposes exactly the 36 configuration variables
+of 1.0.6.
