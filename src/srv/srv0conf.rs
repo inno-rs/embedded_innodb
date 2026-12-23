@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    buf::pool::PoolImpl,
+    buf::pool::{Eviction, PoolImpl},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
     os::os0file::OpenFlags,
 };
@@ -213,6 +213,8 @@ pub struct SrvConfig {
     pub max_dirty_pages_pct: usize,
     /// The buffer pool implementation.
     pub pool_impl: PoolImpl,
+    /// The buffer pool's replacement policy.
+    pub pool_eviction: Eviction,
     /// `srv_print_verbose_log`: print the startup and shutdown messages
     /// (changeable at run time, see [`SrvVars`](super::srv0engine::SrvVars)).
     pub print_verbose_log: bool,
@@ -279,6 +281,7 @@ impl SrvConfig {
             open_files: 300,
             max_dirty_pages_pct: 75,
             pool_impl: PoolImpl::Auto,
+            pool_eviction: Eviction::Auto,
             print_verbose_log: true,
             status_file: false,
             stats_sample_pages: 8,

@@ -22,8 +22,7 @@ use crate::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
-            ShutdownFlush,
-            hash::PoolDeps,
+            PoolDeps, ShutdownFlush,
             runtime::{BoxFuture, TokioRuntime},
             wal::{LsnSource, WalFlush},
         },

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::conformance::{Env, PoolFactory};
 use crate::buf::pool::{
-    BufPool, BufPoolConfig, BufferPool, HashPool, PoolDeps,
+    BufPool, BufPoolConfig, BufferPool, Eviction, HashPool, PoolDeps,
 };
 
 pub(crate) struct HashFactory;
@@ -41,6 +41,49 @@ impl PoolFactory for EnumFactory {
 
 mod hash_pool {
     crate::conformance_suite!(super::HashFactory);
+}
+
+/// `HashPool` through the slot for custom pools.
+pub(crate) struct CustomFactory;
+
+impl PoolFactory for CustomFactory {
+    type P = BufPool;
+
+    fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
+        BufPool::custom(HashPool::new(cfg, deps).unwrap())
+    }
+
+    async fn quiescent(p: &BufPool) {
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
+}
+
+mod custom_pool {
+    crate::conformance_suite!(super::CustomFactory);
+}
+
+/// The hash-table pool with the clock, through the enum.
+pub(crate) struct ClockFactory;
+
+impl PoolFactory for ClockFactory {
+    type P = BufPool;
+
+    fn make(_env: &Env, mut cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
+        cfg.eviction = Eviction::Clock;
+        let p = BufPool::new(cfg, deps).unwrap();
+        assert!(matches!(p, BufPool::HashClock(_)));
+        p
+    }
+
+    async fn quiescent(p: &BufPool) {
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
+}
+
+mod hash_clock_pool {
+    crate::conformance_suite!(super::ClockFactory);
 }
 
 mod buf_pool_enum {

@@ -1,0 +1,129 @@
+//! [`CustomPool`]: any [`BufferPool`] behind a pointer, so that the engine
+//! runs with pools it doesn't know.
+//!
+//! Each asynchronous call allocates its future. The built-in pools don't
+//! go through here ([`BufPool`](super::BufPool) has a variant for each).
+
+use std::{fmt::Debug, future::Future, sync::Arc};
+
+use super::{
+    api::{
+        BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
+        ShutdownFlush,
+    },
+    core::ReadHook,
+    guard::{PageGuard, PageWriteGuard},
+    runtime::BoxFuture,
+};
+use crate::{
+    fil::fil0fil::Fil,
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+};
+
+/// Declares the object-safe twin of [`BufferPool`], its implementation for
+/// every pool, and [`BufferPool`] for [`CustomPool`] on top of it.
+macro_rules! dynamic_pool {
+    (
+        async { $(
+            fn $a:ident / $da:ident<$p:lifetime>(
+                $($x:ident: $xt:ty),*
+            ) -> $r:ty;
+        )* }
+        sync { $(
+            fn $s:ident / $ds:ident<$q:lifetime>(
+                $($y:ident: $yt:ty),*
+            ) -> $t:ty;
+        )* }
+    ) => {
+        trait DynPool: Debug + Send + Sync + 'static {
+            $( fn $da<$p>(&$p self, $($x: $xt),*) -> BoxFuture<$p, $r>; )*
+            $( fn $ds<$q>(&$q self, $($y: $yt),*) -> $t; )*
+        }
+
+        impl<P: BufferPool + Debug> DynPool for P {
+            $( fn $da<$p>(&$p self, $($x: $xt),*) -> BoxFuture<$p, $r> {
+                Box::pin(BufferPool::$a(self, $($x),*))
+            } )*
+            $( fn $ds<$q>(&$q self, $($y: $yt),*) -> $t {
+                BufferPool::$s(self, $($y),*)
+            } )*
+        }
+
+        impl BufferPool for CustomPool {
+            $( fn $a<$p>(
+                &$p self,
+                $($x: $xt),*
+            ) -> impl Future<Output = $r> + Send + $p {
+                (*self.0).$da($($x),*)
+            } )*
+            $( fn $s<$q>(&$q self, $($y: $yt),*) -> $t {
+                (*self.0).$ds($($y),*)
+            } )*
+        }
+    };
+}
+
+/// A buffer pool of any type.
+#[derive(Debug)]
+pub struct CustomPool(Box<dyn DynPool>);
+
+impl CustomPool {
+    /// Wraps `pool`.
+    pub fn new(pool: impl BufferPool + Debug) -> Self {
+        Self(Box::new(pool))
+    }
+}
+
+dynamic_pool! {
+    async {
+        fn get / dyn_get<'p>(id: PageId, latch: LatchMode, mode: GetMode)
+            -> Result<Option<PageGuard<'p>>, DbErr>;
+        fn get_owned / dyn_get_owned<'p>(
+            id: PageId, latch: LatchMode, mode: GetMode
+        ) -> Result<Option<PageGuard<'static>>, DbErr>;
+        fn create / dyn_create<'p>(id: PageId)
+            -> Result<PageWriteGuard<'p>, DbErr>;
+        fn flush_list_up_to / dyn_flush_list_up_to<'p>(
+            lsn: Lsn, max_pages: usize
+        ) -> Result<FlushReport, DbErr>;
+        fn preflush / dyn_preflush<'p>(lsn: Lsn) -> Result<(), DbErr>;
+        fn ensure_free / dyn_ensure_free<'p>(n: usize)
+            -> Result<usize, DbErr>;
+        fn flush_all / dyn_flush_all<'p>() -> Result<(), DbErr>;
+        fn drop_space / dyn_drop_space<'p>(space: SpaceId)
+            -> Result<(), DbErr>;
+        fn wait_io_idle / dyn_wait_io_idle<'p>() -> ();
+        fn shutdown / dyn_shutdown<'p>(mode: ShutdownFlush)
+            -> Result<(), DbErr>;
+    }
+    sync {
+        fn try_get / dyn_try_get<'p>(id: PageId, latch: LatchMode)
+            -> Option<PageGuard<'p>>;
+        fn peek / dyn_peek<'p>(id: PageId) -> bool;
+        fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
+        fn set_read_hook / dyn_set_read_hook<'p>(
+            hook: Option<Arc<dyn ReadHook>>
+        ) -> ();
+        fn note_modification / dyn_note_modification<'p>(
+            g: &mut PageWriteGuard<'_>, start: Lsn, end: Lsn
+        ) -> ();
+        fn modify_clock_inc / dyn_modify_clock_inc<'p>(
+            g: &PageWriteGuard<'_>
+        ) -> ();
+        fn oldest_modification / dyn_oldest_modification<'p>() -> Option<Lsn>;
+        fn fil / dyn_fil<'p>() -> &'p Arc<Fil>;
+        fn space_added / dyn_space_added<'p>(space: SpaceId, pages: u32)
+            -> Result<(), DbErr>;
+        fn space_extended / dyn_space_extended<'p>(
+            space: SpaceId, pages: u32
+        ) -> Result<(), DbErr>;
+        fn space_zip_size / dyn_space_zip_size<'p>(space: SpaceId)
+            -> Option<usize>;
+        fn set_lru_old_blocks_pct / dyn_set_lru_old_blocks_pct<'p>(
+            old_pct: usize
+        ) -> usize;
+        fn set_lru_block_access_recency / dyn_set_recency<'p>(ms: u32) -> ();
+        fn stats / dyn_stats<'p>() -> BufPoolStats;
+        fn debug_check_quiescent / dyn_check_quiescent<'p>() -> ();
+    }
+}

@@ -1,6 +1,7 @@
 //! Unit tests of the shared core (P2): state word, parking lot, guards.
 
 pub(crate) mod conformance;
+pub(crate) mod fifo_tests;
 mod guard_tests;
 mod hash_tests;
 mod park_tests;

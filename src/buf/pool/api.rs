@@ -3,16 +3,25 @@
 
 use std::{
     future::Future,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use super::{
+    backend::PoolDeps,
+    core::ReadHook,
+    dispatch::BufPool,
     guard::{PageGuard, PageWriteGuard},
     vm_ops::VmOpsKind,
     vm_space::VmSpaceConfig,
 };
-use crate::innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId};
+use crate::{
+    fil::fil0fil::Fil,
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+};
 
 /// Page latch mode (`RW_S_LATCH` / `RW_X_LATCH`). There is intentionally
 /// no `NO_LATCH` (D7).
@@ -176,6 +185,47 @@ pub enum PoolImpl {
     /// `Hash` until the gates of design 7.4 pass for `VmCache`.
     #[default]
     Auto,
+    /// A pool from outside this module.
+    Custom(PoolBuilder),
+}
+
+/// Builds the pool of [`PoolImpl::Custom`].
+///
+/// ```
+/// use innodb::buf::pool::{BufPool, HashPool, PoolBuilder, PoolImpl};
+///
+/// let mine = PoolImpl::Custom(PoolBuilder {
+///     name: "mine",
+///     build: |cfg, deps| Ok(BufPool::custom(HashPool::new(cfg, deps)?)),
+/// });
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct PoolBuilder {
+    /// Names the pool; builders with the same name are equal.
+    pub name: &'static str,
+    /// Makes the pool.
+    pub build: fn(BufPoolConfig, PoolDeps) -> Result<BufPool, DbErr>,
+}
+
+impl PartialEq for PoolBuilder {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for PoolBuilder {}
+
+/// Which pages the pool evicts (`BufPoolConfig::eviction`). Pools of
+/// [`PoolImpl::Custom`] decide for themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// `Lru` for the hash-table pool, `Clock` for the vmcache pool.
+    #[default]
+    Auto,
+    /// [`MidpointLru`](super::evict::MidpointLru).
+    Lru,
+    /// [`Clock`](super::evict::Clock).
+    Clock,
 }
 
 /// `VmPool` configuration (design 5.2, 5.6).
@@ -219,6 +269,8 @@ pub struct BufPoolConfig {
     pub lru_old_threshold_ms: u32,
     /// Implementation chosen by `BufPool::new`.
     pub pool_impl: PoolImpl,
+    /// Its replacement policy.
+    pub eviction: Eviction,
     /// `VmPool` settings.
     pub vm: VmConfig,
 }
@@ -245,14 +297,15 @@ impl BufPoolConfig {
             lru_old_blocks_pct: super::lru::DEFAULT_OLD_BLOCKS_PCT,
             lru_old_threshold_ms: 0,
             pool_impl: PoolImpl::Auto,
+            eviction: Eviction::Auto,
             vm: VmConfig::default(),
         }
     }
 }
 
-/// The buffer pool interface (design 2.1). Static dispatch only: methods
-/// return `impl Future + Send`, so the trait is not object safe; the
-/// engine uses the `BufPool` enum, which implements it.
+/// The buffer pool interface (design 2.1): all that the engine asks of a
+/// pool. Methods return `impl Future + Send`, so the trait is not object
+/// safe; the engine uses the `BufPool` enum, which implements it.
 pub trait BufferPool: Send + Sync + 'static {
     // ---- page access (2.2) ----
 
@@ -298,6 +351,10 @@ pub trait BufferPool: Send + Sync + 'static {
     /// as old), fire and forget.
     fn prefetch(&self, ids: &[PageId]);
 
+    /// Installs (or with `None` removes) the hook run on every page read
+    /// from disk.
+    fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>);
+
     // ---- mtr hooks (3.4) ----
 
     /// Record a modification made under `g`'s X latch by an mtr covering
@@ -328,6 +385,16 @@ pub trait BufferPool: Send + Sync + 'static {
         max_pages: usize,
     ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_;
 
+    /// One flush-list pass for the log's preflush: every page with
+    /// `oldest_modification < lsn` that is not X-latched is written. If
+    /// nothing could be written while such pages remain (latched, or being
+    /// written by another batch), sleeps briefly, so that a caller
+    /// retrying in a loop lets the other side progress.
+    fn preflush(
+        &self,
+        lsn: Lsn,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+
     /// Evict (flushing if needed) until at least `n` frames are free.
     /// Returns the number of free frames.
     fn ensure_free(
@@ -340,6 +407,9 @@ pub trait BufferPool: Send + Sync + 'static {
     -> impl Future<Output = Result<(), DbErr>> + Send + '_;
 
     // ---- tablespaces (3.8) ----
+
+    /// The data files the pool reads and writes.
+    fn fil(&self) -> &Arc<Fil>;
 
     /// A tablespace was added (`VmPool` reserves address space).
     fn space_added(
@@ -368,10 +438,29 @@ pub trait BufferPool: Send + Sync + 'static {
     /// (`PageGuard::zip`).
     fn space_zip_size(&self, space: SpaceId) -> Option<usize>;
 
+    // ---- settings that may change while the pool runs ----
+
+    /// `lru_old_blocks_pct` (`buf_LRU_old_ratio_update` with adjust);
+    /// returns the percentage in force, which `ib_cfg_get` then reports. A
+    /// pool without such a setting returns `old_pct`.
+    fn set_lru_old_blocks_pct(&self, old_pct: usize) -> usize;
+
+    /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`) in
+    /// milliseconds.
+    fn set_lru_block_access_recency(&self, ms: u32);
+
     // ---- lifecycle / stats ----
 
     /// A statistics snapshot.
     fn stats(&self) -> BufPoolStats;
+
+    /// Wait until no background read is in flight.
+    fn wait_io_idle(&self) -> impl Future<Output = ()> + Send + '_;
+
+    /// Debug: asserts that nothing is latched, parked, fixed, being read
+    /// or written, and that the pool's structures agree (design 7.1
+    /// "quiescence").
+    fn debug_check_quiescent(&self);
 
     /// Stop background work and, for [`ShutdownFlush::Normal`], write every
     /// dirty page.

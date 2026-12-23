@@ -163,7 +163,8 @@ mod tests {
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let purge = TrxPurge::new(&e.sys);
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ imp as u64);
+        let mut rng =
+            Rng(0x9E37_79B9_7F4A_7C15 ^ (imp == PoolImpl::VmCache) as u64);
         let mut model = Model::new();
         let mut next_c1 = 1u32;
         let (mut committed, mut rolled_back) = (0, 0);

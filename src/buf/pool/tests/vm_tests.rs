@@ -11,8 +11,8 @@ use super::conformance::{
 };
 use crate::{
     buf::pool::{
-        BufPool, BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
-        PoolDeps, PoolImpl, ShutdownFlush, VmConfig, VmPool,
+        BufPool, BufPoolConfig, BufferPool, Eviction, GetMode, HashPool,
+        LatchMode, PoolDeps, PoolImpl, ShutdownFlush, VmConfig, VmPool,
         vm_ops::{HeapMock, VmError, VmOps, VmOpsKind},
         vm_space::VmSpaceConfig,
         word::LockState,
@@ -94,6 +94,31 @@ impl PoolFactory for VmEnumFactory {
         let BufPool::Vm(v) = p else { panic!("expected the vm pool") };
         vm_quiescent(v).await
     }
+}
+
+/// The vmcache pool with the LRU list, through the enum.
+pub(crate) struct VmLruFactory;
+
+impl PoolFactory for VmLruFactory {
+    type P = BufPool;
+
+    fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
+        let mut cfg = heap_cfg(cfg);
+        cfg.pool_impl = PoolImpl::VmCache;
+        cfg.eviction = Eviction::Lru;
+        let p = BufPool::new(cfg, deps).unwrap();
+        assert!(matches!(p, BufPool::VmLru(_)));
+        p
+    }
+
+    async fn quiescent(p: &BufPool) {
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
+}
+
+mod vm_lru_pool {
+    crate::conformance_suite!(super::VmLruFactory);
 }
 
 #[cfg(all(unix, not(miri)))]

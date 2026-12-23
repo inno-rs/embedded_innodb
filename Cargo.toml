@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "buf_pool"
 harness = false
+
+[[bench]]
+name = "eviction"
+harness = false

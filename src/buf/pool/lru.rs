@@ -8,14 +8,16 @@
 //! [`BUF_LRU_OLD_TOLERANCE`] of that length and leaving at least
 //! [`BUF_LRU_NON_OLD_MIN_LEN`] young blocks (`buf_LRU_old_adjust_len`).
 //! Pages read from disk enter at the head of the old sublist (the
-//! "midpoint", `buf_LRU_add_block(bpage, TRUE)`), so a one-off scan cannot
-//! push the working set out of the pool; created pages and pages made
-//! young (`buf_LRU_make_block_young`) enter at the head. A shorter list
+//! "midpoint", `buf_LRU_add_block(bpage, TRUE)`); created pages and pages
+//! made young (`buf_LRU_make_block_young`) enter at the head. A one-off
+//! scan stays in the old sublist only if `lru_block_access_recency` is set:
+//! with its default of 0, the first access to a page read after the pool
+//! has warmed up makes it young, as in 1.0.6. A shorter list
 //! has no old sublist and every block enters at the head.
 //!
 //! The list is index based (block ids into the pool's block array), with
-//! O(1) insert, remove and move and no `unsafe`. In `HashPool` it lives
-//! under the `Lists` mutex (lock level L2); the "old" flags are atomics
+//! O(1) insert, remove and move and no `unsafe`. It lives in
+//! [`MidpointLru`](super::evict::MidpointLru) under a mutex (lock level L2); the "old" flags are atomics
 //! shared with the pool ([`Lru::old_flags`]) so the hit path can read them
 //! without that mutex, as 1.0.6 reads `bpage->old` without the pool mutex
 //! in `buf_page_peek_if_too_old`.

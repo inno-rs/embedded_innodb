@@ -349,6 +349,7 @@ impl PoolCore {
     /// State word of frame `b`. For an External core this is the word
     /// currently bound to `b` (an always-`EVICTED` word if none); the
     /// binding is stable only while a latch on that word is held.
+    #[inline]
     pub fn word(&self, b: DescId) -> &PageWord {
         match &self.layout {
             FrameLayout::Dense { words, .. } => &words[b as usize],
@@ -379,12 +380,14 @@ impl PoolCore {
     }
 
     /// Descriptor of frame `b`.
+    #[inline]
     pub fn meta(&self, b: DescId) -> &FrameMeta {
         &self.meta[b as usize]
     }
 
     /// Address of frame `b` (External: the frame bound to `b`; panics if
     /// none).
+    #[inline]
     pub(crate) fn frame_ptr(&self, b: DescId) -> NonNull<u8> {
         match &self.layout {
             FrameLayout::Dense { frames, .. } => frames.frame(b),
@@ -572,6 +575,7 @@ impl PoolCore {
     }
 
     /// Release a latch held in `mode` on `word` (a word of this pool).
+    #[inline]
     pub(crate) fn release_word(&self, word: &PageWord, mode: LatchMode) {
         let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
         if old.waiters() {

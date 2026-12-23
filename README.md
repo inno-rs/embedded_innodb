@@ -30,8 +30,8 @@ the 24 pass.
 > benchmarks, but it is not production-hardened: the API and on-disk layout may
 > still change, full cross-engine on-disk round-trips with 1.0.6 are a goal
 > rather than a guarantee, and compressed tables, the internal SQL parser and the
-> adaptive hash index are out of scope (see [Status](#status)). Release builds do
-> not compile yet — use debug builds.
+> adaptive hash index are out of scope (see [Status](#status)). The tests need
+> a debug build.
 
 ## Highlights
 
@@ -93,10 +93,10 @@ The library crate is named `innodb` (package `embedded_innodb`); it is not
 published on crates.io. Logging uses `tracing` — set `RUST_LOG` (for example
 `RUST_LOG=debug cargo test`) to see it.
 
-> Release builds (`cargo build --release`, `cargo test --release`) do not compile
-> at the moment, because library code uses test and debug helpers that only exist
-> with `debug_assertions`; the criterion benchmarks do not build for the same
-> reason. All numbers and binaries are therefore from debug builds.
+> The engine, the workload drivers and the benchmarks build in release mode; the
+> tests (`cargo test --release`) do not, because they use helpers that only exist
+> with `debug_assertions`. Numbers in the book are from debug builds unless an
+> entry says otherwise.
 
 ## Usage
 
@@ -287,7 +287,7 @@ performance; details and definitions of done are in
 - Close out byte-exact, cross-engine on-disk round-trips with 1.0.6.
 - Performance: an `io_uring` I/O backend on Linux, and reducing the per-operation
   transaction and read-view contention that the benchmarks highlight.
-- Make release builds compile (move debug-only helpers behind a feature).
+- Make the tests compile in release mode (move debug-only helpers behind a feature).
 
 Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash
 index remain deferred.
