@@ -770,6 +770,10 @@ The flusher or `ensure_free` scans the LRU tail under L2 and collects up to 64 c
 
 ---
 
+> **Added later:** `ArrayPool` (`src/buf/pool/array.rs`, `PoolImpl::Array`), a third backend that
+> finds frames through an array per tablespace. It is described in its module documentation and in
+> the reference book (`book/src/architecture/buf-design.md`).
+
 ## 5. `VmPool` (vmcache)
 
 ### 5.1 Why

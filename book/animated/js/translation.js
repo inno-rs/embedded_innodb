@@ -16,7 +16,7 @@ machine("designs", {
         by: "the system", grows: "pages of the file", tree: "no", here: "an option",
         say: "vmcache. Every page has a fixed address. The processor finds out what is behind it, as it does for every other address." },
       array: { stops: [["array of space 5", "found in a note"], ["entry 7", "frame 4"]],
-        by: "the engine", grows: "pages of the file", tree: "no", here: "not built",
+        by: "the engine", grows: "pages of the file", tree: "no", here: "an option",
         say: "Array translation. The tablespace picks an array, and the page number is the position in it. The entry is the frame." },
       swizzle: { stops: [["the parent page", "pointer to frame 4"]],
         by: "the tree", grows: "nothing extra", tree: "yes", here: "not built",

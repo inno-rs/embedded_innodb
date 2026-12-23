@@ -285,8 +285,8 @@ performance; details and definitions of done are in
 [`docs/compat/ROADMAP.md`](docs/compat/ROADMAP.md):
 
 - Close out byte-exact, cross-engine on-disk round-trips with 1.0.6.
-- Performance: an `io_uring` I/O backend on Linux, and reducing the per-operation
-  transaction and read-view contention that the benchmarks highlight.
+- Performance: an `io_uring` I/O backend on Linux, and removing the thread that
+  the C API starts for every call, which dominates the YCSB results.
 - Make the tests compile in release mode (move debug-only helpers behind a feature).
 
 Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash

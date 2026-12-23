@@ -91,7 +91,7 @@ Which one is better? Measured in the same hash-table pool of 4096 pages:
 In whole-engine YCSB runs the choice made no real difference. The full tables are in
 the [results log](../performance/log.md).
 
-LRU is the default for the hash-table pool and the clock for the vmcache pool.
+The clock is the default for the vmcache pool and LRU for the others.
 `BufPoolConfig::eviction`, or `INNODB_POOL_EVICTION=lru|clock` in the environment,
 selects one explicitly. How to add another is described in
 [Buffer pool redesign](../architecture/buf-design.md#a-pool-is-put-together-from-parts).

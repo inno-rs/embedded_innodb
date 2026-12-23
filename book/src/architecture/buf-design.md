@@ -43,15 +43,16 @@ flusher and shutdown. Two parts are exchangeable:
 
 | Part | Trait | Decides | Implementations |
 |---|---|---|---|
-| Backend | `PoolBackend` | how a page is found, where its frame lives | `HashBackend`, `VmBackend` |
+| Backend | `PoolBackend` | how a page is found, where its frame lives | `HashBackend`, `VmBackend`, `ArrayBackend` |
 | Policy | `Evictor` (`evict.rs`) | which page leaves next | `MidpointLru`, `Clock` |
 
 Every backend works with every policy: `HashPool` is
-`Pool<HashBackend<MidpointLru>>`, `VmPool` is `Pool<VmBackend<Clock>>`, and
+`Pool<HashBackend<MidpointLru>>`, `VmPool` is `Pool<VmBackend<Clock>>`,
+`ArrayPool` is `Pool<ArrayBackend<MidpointLru>>`, and
 `BufPoolConfig::eviction` selects the other pairings. For experiments, the
-environment variables `INNODB_POOL_IMPL` (`hash`, `vm`) and
+environment variables `INNODB_POOL_IMPL` (`hash`, `vm`, `array`) and
 `INNODB_POOL_EVICTION` (`lru`, `clock`) do the same for a whole engine. The
-[results log](../performance/log.md) compares the policies.
+[results log](../performance/log.md) compares the policies and the pools.
 
 **To add a policy**, implement `Evictor`. The pool reports pages that enter,
 are accessed and leave; the policy names victims. Latching them, writing the
@@ -135,6 +136,36 @@ get(space, page):  dir[space] -> segs[k] -> arena slot      (no hash, no mutex)
 Both pools pass the same conformance suite, and a differential test runs them
 side by side on random workloads; their data files must match byte for byte.
 Benchmark results are recorded in section 10 of the design document.
+
+## `ArrayPool` as implemented
+
+`ArrayPool` (`src/buf/pool/array.rs`) translates page numbers with an array,
+after Calico ([arXiv 2604.00423](https://arxiv.org/abs/2604.00423)). It is
+selected with `PoolImpl::Array`. The
+[animated book](https://github.com/inno-rs/embedded_innodb/tree/main/book/animated)
+explains the idea step by step.
+
+```text
+get(space, page):  dir[space] -> segs[k] -> entry            (no hash, no mutex)
+                   entry = 0: not in the pool, else frame + 1
+                   CAS on the frame's state word             (the latch)
+```
+
+- **Frames** are those of `HashPool`: fixed, and reused without a system call.
+- **Entries** have 4 bytes, because the version and the latch are in the
+  frame's state word. Each tablespace has doubling segments of them, as in
+  `VmPool`.
+- **Memory** is at most 0.025 % of the data that has been used. So, unlike
+  Calico, it doesn't give back pieces that have become empty. The segments of a
+  dropped tablespace are reused by others.
+- **Pins.** A frame can get another page between the lookup and the latch. A
+  task that only tries the latch looks at the page again afterwards. A task
+  that waits for the latch pins the frame first, because waiting for the wrong
+  page could close a circle of waiting tasks. Eviction marks the entry, then
+  checks for pins.
+
+It passes the conformance suite, a differential test against `HashPool` and
+the crash suites.
 
 ## Order of work
 

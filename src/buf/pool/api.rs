@@ -182,6 +182,8 @@ pub enum PoolImpl {
     /// The vmcache pool; falls back to `Hash` (logged) when the host
     /// cannot run it (VM page > 16 KiB, reservation refused).
     VmCache,
+    /// The pool with array translation.
+    Array,
     /// `Hash` until the gates of design 7.4 pass for `VmCache`.
     #[default]
     Auto,
@@ -219,7 +221,7 @@ impl Eq for PoolBuilder {}
 /// [`PoolImpl::Custom`] decide for themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Eviction {
-    /// `Lru` for the hash-table pool, `Clock` for the vmcache pool.
+    /// `Clock` for the vmcache pool, `Lru` for the others.
     #[default]
     Auto,
     /// [`MidpointLru`](super::evict::MidpointLru).

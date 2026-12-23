@@ -40,7 +40,8 @@ use crate::{
 };
 
 /// The pool implementations every pool-backed test runs under.
-pub const POOL_IMPLS: [PoolImpl; 2] = [PoolImpl::Hash, PoolImpl::VmCache];
+pub const POOL_IMPLS: [PoolImpl; 3] =
+    [PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array];
 
 /// `FIL_PAGE_FILE_FLUSH_LSN`.
 const FLUSH_LSN: usize = 26;

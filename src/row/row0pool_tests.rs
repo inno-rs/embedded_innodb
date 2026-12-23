@@ -244,6 +244,11 @@ mod tests {
         workload(PoolImpl::VmCache).await;
     }
 
+    #[tokio::test]
+    async fn row_workload_on_the_array_pool() {
+        workload(PoolImpl::Array).await;
+    }
+
     /// The dictionary header (`MLOG_8BYTES` id counters) and index tree
     /// creation and freeing (`BtrBtreeOps`) on the pool.
     async fn dict_on_the_pool(imp: PoolImpl) {
@@ -290,6 +295,11 @@ mod tests {
     #[tokio::test]
     async fn dict_on_the_vm_pool() {
         dict_on_the_pool(PoolImpl::VmCache).await;
+    }
+
+    #[tokio::test]
+    async fn dict_on_the_array_pool() {
+        dict_on_the_pool(PoolImpl::Array).await;
     }
 
     // -----------------------------------------------------------------
@@ -593,6 +603,11 @@ mod tests {
         crash_matrix(PoolImpl::VmCache).await;
     }
 
+    #[tokio::test]
+    async fn crash_recovery_on_the_array_pool() {
+        crash_matrix(PoolImpl::Array).await;
+    }
+
     // -----------------------------------------------------------------
     // Concurrency.
 
@@ -844,6 +859,17 @@ mod tests {
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(300),
             concurrent_transactions(PoolImpl::VmCache),
+        )
+        .await
+        .expect("hang");
+        println!("{line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_transactions_on_the_array_pool() {
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            concurrent_transactions(PoolImpl::Array),
         )
         .await
         .expect("hang");
