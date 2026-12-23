@@ -36,6 +36,7 @@
 <h2>Many readers, one split</h2>
 <p>A reader holds a short lock, a latch, on the page it is reading, and lets go only when it has the latch on the next one. The page it is heading for can't be moved away in between.</p>
 <p>An insert first goes down like a reader and latches only the leaf for writing. If the row doesn't fit, it starts again with an exclusive latch on the whole index, because a split may change pages all the way up. Until it is done, nobody else can start down that tree. That is acceptable because most inserts never need a split.</p>
+<p>The next page, <a href="latches.html">Latch crabbing</a>, shows this step by step.</p>
 
 <p class="more">The reference book has the details: <a href="https://inno-rs.github.io/embedded_innodb/concepts/btrees.html">clustered and secondary B+trees</a>, and <a href="https://inno-rs.github.io/embedded_innodb/architecture/btr.html">how this crate implements them</a>.</p>
 </main>

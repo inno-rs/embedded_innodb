@@ -77,6 +77,7 @@ main li::marker { color: var(--lilac); }
 .k { color: #2a1747; padding: .1em .35em; border-radius: 4px; }
 .k.new { background: var(--yellow); }
 .k.page { background: #e9ddff; }
+.k.shared { background: #cdb7f6; }
 .k.old { background: #b79aef; }
 .k.held { background: #5b2fae; color: #fff; }
 .more { border-top: 1px solid var(--line); margin-top: 64px !important; padding-top: 18px; font-size: .875rem; color: var(--quiet); }
