@@ -51,6 +51,51 @@ To avoid moving blocks on every access, a page in the young sublist is only move
 to the head if it has drifted far enough from it ("too old" check using a
 freed-page clock).
 
+## Eviction policies
+
+The rule that chooses the page to evict is the *eviction policy*. InnoDB uses the
+midpoint LRU above. This engine has a second one, and the two can be swapped.
+
+| Policy | A page that is used | The page that goes | Weakness |
+|---|---|---|---|
+| FIFO | nothing happens | the one that came in first | ignores use altogether |
+| Plain LRU | moves to the head of the list | the one unused for longest | a scan replaces everything; the list needs a lock |
+| Midpoint LRU | moves only if "too old" | the tail of the old sublist | resists scans only with `lru_block_access_recency` set |
+| Clock | its mark is cleared | the first one the hand finds marked | only approximates recency |
+
+FIFO and plain LRU are here for comparison; the engine does not ship them.
+
+A **clock** keeps no order. A hand sweeps over the frames. It marks each unmarked
+page and goes on, and any access clears the mark again. A page the hand finds still
+marked has not been used for a whole turn, so it is evicted. An access costs no lock
+beyond the page latch it takes anyway.
+
+This engine's clock also imitates the midpoint. A page read from disk is flagged
+*old* as long as old pages are under their share of the pool, and the hand takes an
+old page without a second turn. The flag is cleared by the same rule that moves a
+page to the head of the LRU list, so `lru_old_blocks_pct` and
+`lru_block_access_recency` apply to both policies.
+
+Which one is better? Measured in the same hash-table pool of 4096 pages:
+
+- **LRU keeps slightly better pages**: 79.9 % against 79.3 % of accesses served from
+  memory on skewed (Zipfian) accesses to four times as much data. With scans mixed in
+  and a recency of 1 s it is 72.0 % against 66.7 %. With the default of 0 both get
+  63.6 %.
+- **The clock copes better with many threads that miss**: 0.59 against 0.36 million
+  accesses per second at 32 threads. Up to 16 threads they are about equal, and hits
+  cost the same.
+- **Neither helps with a loop** slightly larger than the pool. Both evict each page
+  just before it is needed again, and the hit rate is 0.
+
+In whole-engine YCSB runs the choice made no real difference. The full tables are in
+the [results log](../performance/log.md).
+
+LRU is the default for the hash-table pool and the clock for the vmcache pool.
+`BufPoolConfig::eviction`, or `INNODB_POOL_EVICTION=lru|clock` in the environment,
+selects one explicitly. How to add another is described in
+[Buffer pool redesign](../architecture/buf-design.md#a-pool-is-put-together-from-parts).
+
 ## Flushing
 
 Dirty pages are written back by:
@@ -78,6 +123,5 @@ doublewrite copy.
 Linear read-ahead (`buf_read_ahead_linear`) reads the next area of pages in the
 background when nearly every page of the current one was accessed in order. The area
 is up to 64 pages (an extent), aligned. The next area follows the page's FIL_PAGE_NEXT
-or FIL_PAGE_PREV link. The prefetched pages enter the LRU list at the midpoint, so a
-scan does not push the working set out. 1.0.6 had removed random read-ahead, and
+or FIL_PAGE_PREV link. The prefetched pages enter the LRU list at the midpoint. 1.0.6 had removed random read-ahead, and
 this engine does not have it either.
