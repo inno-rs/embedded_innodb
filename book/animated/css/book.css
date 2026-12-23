@@ -54,6 +54,7 @@ code { font: inherit; background: var(--wash); padding: .1em .3em; border-radius
 .toc .home { display: block; margin: 12px 0 14px; color: var(--ink); text-decoration: none; }
 .toc ol { list-style: none; margin: 0; padding: 0; }
 .toc li a { display: grid; grid-template-columns: 2ch 1fr; column-gap: 1ch; padding: 4px 0; color: var(--quiet); text-decoration: none; line-height: 1.4; }
+.toc .sub a { grid-template-columns: 3ch 1fr; padding-left: 3ch; font-size: .8125rem; }
 .toc li a:hover { color: var(--violet); }
 .toc li a[aria-current] { color: var(--violet); }
 @media (min-width: 1080px) {
@@ -79,6 +80,12 @@ main li::marker { color: var(--lilac); }
 .k.old { background: #b79aef; }
 .k.held { background: #5b2fae; color: #fff; }
 .more { border-top: 1px solid var(--line); margin-top: 64px !important; padding-top: 18px; font-size: .875rem; color: var(--quiet); }
+
+/* A comparison. It scrolls by itself where the screen is narrow. */
+.table { overflow-x: auto; margin: 0 0 1.35em; }
+table { border-collapse: collapse; width: 100%; min-width: 620px; font-size: .875rem; line-height: 1.5; }
+th, td { text-align: left; vertical-align: top; font-weight: 400; padding: 10px 2ch 10px 0; border-top: 1px solid var(--line); }
+thead th { border: 0; color: var(--quiet); }
 
 /* A machine: its controls, then a case with a window and a display. */
 .fig { margin: 40px 0 48px; }
@@ -112,7 +119,7 @@ main li::marker { color: var(--lilac); }
 .turn { display: flex; justify-content: space-between; gap: 24px; margin-top: 56px; font-size: 1.125rem; }
 .turn a { text-decoration: none; }
 .turn a:hover { text-decoration: underline; }
-.turn .next { margin-left: auto; text-align: right; }
+.turn .next { margin-left: auto; text-align: right; white-space: nowrap; }
 
 /* Cover */
 .cover .layout { grid-template-columns: minmax(0, 760px); }
@@ -120,9 +127,12 @@ main li::marker { color: var(--lilac); }
 .chapters li { margin: 0; border-top: 1px solid var(--line); }
 .chapters a { display: grid; grid-template-columns: 2ch 17ch minmax(0, 1fr); column-gap: 1.5ch; padding: 13px 0; text-decoration: none; color: inherit; line-height: 1.5; }
 .chapters a > :first-child, .chapters a > :last-child { color: var(--quiet); font-size: .875rem; line-height: 1.7; }
+.chapters .sub { border: 0; }
+.chapters .sub a { grid-template-columns: 3ch minmax(14ch, 26ch) minmax(0, 1fr); padding: 0 0 11px 3.5ch; font-size: .9375rem; }
 .chapters a:hover b { text-decoration: underline; text-decoration-color: var(--lilac); }
 @media (max-width: 640px) {
   .chapters a { grid-template-columns: 2ch minmax(0, 1fr); }
+  .chapters .sub a { grid-template-columns: 3ch minmax(0, 1fr); }
   .chapters a > :last-child { grid-column: 2; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

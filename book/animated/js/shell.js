@@ -6,13 +6,22 @@ const CHAPTERS = [
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
   ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
   ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
-  ["translation.html", "Finding a page", "From a page number to its frame, with a hash table or an array"],
+  ["translation.html", "Finding a page", "From a page number to its frame, and five ways to get there"],
+  ["hash.html", "Hash table", "What this engine uses unless told otherwise", "sub"],
+  ["vmcache.html", "vmcache", "The option: let the processor do it", "sub"],
+  ["array.html", "Array translation", "One entry for every page of the file", "sub"],
+  ["pointers.html", "Pointer swizzling", "The tree remembers where its pages are", "sub"],
+  ["predict.html", "Predictive translation", "Guess the frame, and check afterwards", "sub"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
 ];
+
+// A page marked "sub" belongs to the chapter before it: 5.1, 5.2...
+let major = 0, minor = 0;
+const NUMBERS = CHAPTERS.map(c => c[3] ? `${major}.${++minor}` : (minor = 0, String(++major)));
 
 (() => {
   const here = location.pathname.split("/").pop() || "index.html";
@@ -23,15 +32,15 @@ const CHAPTERS = [
     return e;
   };
   const list = document.querySelector(".chapters");
-  if (list) list.append(...CHAPTERS.map(([href, name, about], n) =>
-    el("li", {}, el("a", { href }, el("span", { textContent: n + 1 }),
+  if (list) list.append(...CHAPTERS.map(([href, name, about, sub = ""], n) =>
+    el("li", { className: sub }, el("a", { href }, el("span", { textContent: NUMBERS[n] }),
       el("b", { textContent: name }), el("span", { textContent: about })))));
   if (i < 0) return;
 
-  const items = CHAPTERS.map(([href, name], n) => {
-    const a = el("a", { href }, el("span", { textContent: n + 1 }), el("span", { textContent: name }));
+  const items = CHAPTERS.map(([href, name, , sub = ""], n) => {
+    const a = el("a", { href }, el("span", { textContent: NUMBERS[n] }), el("span", { textContent: name }));
     if (n === i) a.setAttribute("aria-current", "page");
-    return el("li", {}, a);
+    return el("li", { className: sub }, a);
   });
   const toc = el("details", { className: "toc" }, el("summary", { textContent: "Contents" }),
     el("nav", {}, el("a", { className: "home", href: "index.html", textContent: "InnoDB, page by page" }),
