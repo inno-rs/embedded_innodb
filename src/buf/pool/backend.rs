@@ -7,8 +7,8 @@
 //! It asks its [`PoolBackend`] `B` only for the decisions in which pools
 //! differ: how a page is found and where frames live. Which page leaves
 //! the pool next is up to the backend's [`Evictor`].
-//! [`HashPool`](super::HashPool) and [`VmPool`](super::VmPool) are `Pool`s
-//! over two backends.
+//! [`HashPool`](super::HashPool), [`VmPool`](super::VmPool) and
+//! [`ArrayPool`](super::ArrayPool) are `Pool`s over three backends.
 //!
 //! To add a pool here, implement [`PoolBackend`] and run
 //! `conformance_suite!` on it. A pool with an architecture of its own
@@ -383,6 +383,12 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
     /// is taken (its word tells) unless the backend returns a pin.
     fn lookup(&self, id: PageId) -> Option<Found<'_>>;
 
+    /// [`lookup`](Self::lookup) for a caller that waits for the latch: the
+    /// word must not become that of another page meanwhile.
+    fn lookup_to_wait(&self, id: PageId) -> Option<Found<'_>> {
+        self.lookup(id)
+    }
+
     // ---- pages coming and going ----
 
     /// Before `id` is first read or created: whatever has to exist for
@@ -589,7 +595,7 @@ impl<B: PoolBackend> Pool<B> {
     ) -> Option<Place<'_>> {
         let core = &self.base().core;
         loop {
-            let Found { page, pin } = self.inner.lookup(id)?;
+            let Found { page, pin } = self.inner.lookup_to_wait(id)?;
             if self.holds(page, id) {
                 core.debug_assert_not_held(page.b);
             }

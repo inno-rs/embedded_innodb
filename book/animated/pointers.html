@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pointer swizzling | InnoDB, page by page</title>
+<meta name="description" content="How a tree can store the memory address of a page in place of its number, and why that is hard to undo.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Pointer swizzling</h1>
+<p class="lead">Almost every page is reached through another one: a page of the tree names its children. If the parent simply knew where the child is in memory, there would be nothing to translate.</p>
+<p>That is the whole idea. While a child is in memory, its parent holds a pointer to it, and otherwise its page number. Exchanging one for the other is called swizzling. <strong>This engine doesn't do it.</strong></p>
+<figure id="swizzle"></figure>
+
+<h2>What is good about it</h2>
+<p>It is hard to beat for pages in memory. The only thing left to do is to look whether the reference is a pointer or a number, and one bit tells. LeanStore, the best known system of this kind, is about as fast as an engine that keeps everything in memory.</p>
+<p>It needs no table of its own. The translation is stored in the pages, where the number would have been anyway.</p>
+
+<h2>What it costs</h2>
+<ul>
+<li><strong>Eviction needs the parent.</strong> Someone has to find the parent, latch it, and put the number back. The pool can no longer do that on its own.</li>
+<li><strong>Children go first.</strong> A page full of pointers must not be written to the disk, because they mean nothing after a restart.</li>
+<li><strong>One reference for each page.</strong> With two, both would need changing at the same moment. That rules out links between neighbours, and most graphs.</li>
+</ul>
+<p>A gentler version keeps the number and adds the last known frame as a hint. If the hint turns out to be wrong, there is still a hash table to ask. That allows any number of references, but every page needs room for the hints.</p>
+
+<h2>Why it isn't for us</h2>
+<p>InnoDB's leaves are linked to their neighbours in both directions, and scans depend on it. The format of its pages is fixed as well, and it has 4 bytes for the number of a child, too few for a pointer. We would have to change the tree, the page format and the pool together.</p>
+
+<p class="more">Swizzling in a buffer pool was described by Graefe and others in 2014. The rules in the figure follow <a href="https://db.in.tum.de/~leis/papers/leanstore.pdf">LeanStore</a> by Leis and others, 2018. The hints are known as LIPAH.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/pointers.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

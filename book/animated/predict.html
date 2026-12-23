@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Predictive translation | InnoDB, page by page</title>
+<meta name="description" content="How a buffer pool can read a page while the hash table is still looking for it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Predictive translation</h1>
+<p class="lead">The slow part of a hash table is the waiting. The processor can't read the page before it knows where the page is. But what if it could make a good guess?</p>
+<p>Give each page one <strong>favourite frame</strong>, calculated from its number. If the page is usually there, the processor can start reading that frame at once, and look in the hash table at the same time. The table then only confirms what is already on its way. <strong>This engine doesn't do it.</strong></p>
+<figure id="guess"></figure>
+
+<h2>Who gets the favourite frame</h2>
+<p>There are far more pages than frames, so many pages share a favourite. A new page takes it only if it is free. Otherwise it goes anywhere, because most pages are used once and then not again.</p>
+<p>A page that is used again may be moved to its favourite frame. If another page is there, the two change places, but only now and then, so that they don't push each other out all the time. In the long run the busier one is there more often.</p>
+<p>A wrong guess is harmless. The hash table always has the last word, and the processor throws away what it read from the wrong frame. The guess doesn't even need special code: processors do this by themselves when a program is written so that they can.</p>
+
+<h2>What is good about it</h2>
+<ul>
+<li>It keeps what is good about the <a href="hash.html">hash table</a>. It stays small, allows huge pages, and the tree doesn't notice.</li>
+<li>The guesses are good. In the paper, 96% were right with all data in memory. With three times as much data as memory it was still 91%.</li>
+<li>In the paper's TPC-C test it was 34% faster than vmcache with 192 threads.</li>
+</ul>
+
+<h2>What it costs</h2>
+<ul>
+<li>The table has to be rebuilt first. It must be readable without a lock, or the processor can't run ahead. Of the gains in the paper, this step was the larger one with many threads.</li>
+<li>Pages have to be moved, and a move needs both pages latched.</li>
+<li>Scans gain nothing. The neighbours are as scattered as ever. The authors of the <a href="array.html">array design</a> measured scans at about the speed of a plain hash table.</li>
+</ul>
+<p>For this engine it would be the second choice after the array. Its first half, a hash table that is read without locks, would be useful with or without the guessing.</p>
+
+<p class="more">The design is from <a href="https://www-db.cs.tum.edu/~zinsmeister/papers/predictive-translation.pdf">Predictive Translation</a> by Zinsmeister, Nguyen, Leis and Neumann, 2026. In the figure, the favourite frame is the remainder after dividing by 8, and the bars aren't to scale.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/predict.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

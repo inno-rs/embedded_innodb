@@ -15,6 +15,7 @@ use super::{
         BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport,
         GetMode, LatchMode, PoolImpl, ShutdownFlush,
     },
+    array::{ArrayClockPool, ArrayPool},
     backend::PoolDeps,
     core::ReadHook,
     dynamic::CustomPool,
@@ -31,21 +32,25 @@ use crate::{
 /// `BufPool` method. Polling forwards to the variant, so dispatch costs one
 /// branch per poll and no extra async state machine around the inner
 /// future (measured in `benches/buf_pool.rs`, design 2.1 / Q2).
-enum Either<A, B, C, D, E> {
+enum Either<A, B, C, D, E, F, G> {
     Hash(A),
     HashClock(B),
     Vm(C),
     VmLru(D),
-    Custom(E),
+    Array(E),
+    ArrayClock(F),
+    Custom(G),
 }
 
-impl<A, B, C, D, E> Future for Either<A, B, C, D, E>
+impl<A, B, C, D, E, F, G> Future for Either<A, B, C, D, E, F, G>
 where
     A: Future,
     B: Future<Output = A::Output>,
     C: Future<Output = A::Output>,
     D: Future<Output = A::Output>,
     E: Future<Output = A::Output>,
+    F: Future<Output = A::Output>,
+    G: Future<Output = A::Output>,
 {
     type Output = A::Output;
 
@@ -60,6 +65,8 @@ where
                 Either::HashClock(f) => Pin::new_unchecked(f).poll(cx),
                 Either::Vm(f) => Pin::new_unchecked(f).poll(cx),
                 Either::VmLru(f) => Pin::new_unchecked(f).poll(cx),
+                Either::Array(f) => Pin::new_unchecked(f).poll(cx),
+                Either::ArrayClock(f) => Pin::new_unchecked(f).poll(cx),
                 Either::Custom(f) => Pin::new_unchecked(f).poll(cx),
             }
         }
@@ -77,6 +84,10 @@ pub enum BufPool {
     Vm(VmPool),
     /// The vmcache pool with `Eviction::Lru`.
     VmLru(VmLruPool),
+    /// The pool with array translation (`PoolImpl::Array`).
+    Array(ArrayPool),
+    /// The pool with array translation and `Eviction::Clock`.
+    ArrayClock(ArrayClockPool),
     /// Any other pool ([`BufPool::custom`]).
     Custom(CustomPool),
 }
@@ -89,6 +100,8 @@ macro_rules! each {
             BufPool::HashClock($p) => $e,
             BufPool::Vm($p) => $e,
             BufPool::VmLru($p) => $e,
+            BufPool::Array($p) => $e,
+            BufPool::ArrayClock($p) => $e,
             BufPool::Custom($p) => $e,
         }
     };
@@ -131,6 +144,14 @@ impl BufPool {
                     Self::new_hash(cfg, deps)
                 })
             }
+            PoolImpl::Array => Ok(match cfg.eviction {
+                Eviction::Auto | Eviction::Lru => {
+                    BufPool::Array(ArrayPool::new(cfg, deps)?)
+                }
+                Eviction::Clock => {
+                    BufPool::ArrayClock(ArrayClockPool::new(cfg, deps)?)
+                }
+            }),
             PoolImpl::Custom(b) => (b.build)(cfg, deps),
         }
     }
@@ -174,6 +195,10 @@ impl BufferPool for BufPool {
             BufPool::HashClock(p) => Either::HashClock(p.get(id, latch, mode)),
             BufPool::Vm(p) => Either::Vm(p.get(id, latch, mode)),
             BufPool::VmLru(p) => Either::VmLru(p.get(id, latch, mode)),
+            BufPool::Array(p) => Either::Array(p.get(id, latch, mode)),
+            BufPool::ArrayClock(p) => {
+                Either::ArrayClock(p.get(id, latch, mode))
+            }
             BufPool::Custom(p) => Either::Custom(p.get(id, latch, mode)),
         }
     }

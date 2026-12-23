@@ -14,12 +14,14 @@
 //! also takes pools from elsewhere ([`dynamic`]).
 //! P7 adds [`VmPool`] ([`vm`]): the vmcache pool over reserved virtual
 //! memory ([`vm_space`]) with per-OS memory release ([`vm_ops`]).
+//! [`ArrayPool`] ([`mod@array`]) finds pages through an array per tablespace.
 //!
 //! Soundness rules U1-U7 (design 6.1) are cited by every `unsafe` block.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;
+pub mod array;
 pub mod backend;
 pub mod buddy;
 pub mod core;
@@ -55,6 +57,7 @@ pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport, GetMode,
     LatchMode, PoolBuilder, PoolImpl, ShutdownFlush, VmConfig,
 };
+pub use array::{ArrayClockPool, ArrayPool};
 pub use backend::{Pool, PoolBackend, PoolDeps};
 pub use core::ReadHook;
 pub use dblwr::DoubleWrite;

@@ -830,6 +830,11 @@ async fn ibuf_survives_restart_vmcache_pool() {
     ibuf_survives_restart(crate::buf::pool::api::PoolImpl::VmCache).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibuf_survives_restart_array_pool() {
+    ibuf_survives_restart(crate::buf::pool::api::PoolImpl::Array).await;
+}
+
 /// Records whose size is within a few bytes of the free space of a page
 /// fit: the size the B-tree checks before an insert includes
 /// `DB_ROLL_PTR` (allocated with the row, as `row_ins_alloc_sys_fields`

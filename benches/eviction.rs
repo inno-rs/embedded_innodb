@@ -39,11 +39,13 @@ const FRAMES: usize = 4096;
 const ROUNDS: usize = 5;
 const RUN: Duration = Duration::from_millis(400);
 
-const POOLS: [(&str, PoolImpl, Eviction); 4] = [
+const POOLS: [(&str, PoolImpl, Eviction); 6] = [
     ("hash+lru", PoolImpl::Hash, Eviction::Lru),
     ("hash+clock", PoolImpl::Hash, Eviction::Clock),
     ("vm+lru", PoolImpl::VmCache, Eviction::Lru),
     ("vm+clock", PoolImpl::VmCache, Eviction::Clock),
+    ("array+lru", PoolImpl::Array, Eviction::Lru),
+    ("array+clock", PoolImpl::Array, Eviction::Clock),
 ];
 
 fn runtime(threads: usize) -> tokio::runtime::Runtime {
@@ -277,7 +279,7 @@ fn throughput(e: &BenchSpace, name: &str, pages: usize) {
             });
             p
         });
-        let mut rate = [(); 4].map(|()| Vec::new());
+        let mut rate = [(); POOLS.len()].map(|()| Vec::new());
         for round in 0..ROUNDS {
             for i in 0..POOLS.len() {
                 let i = (i + round) % POOLS.len();

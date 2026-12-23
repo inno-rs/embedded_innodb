@@ -634,6 +634,7 @@ fn pool_of(s: &str) -> PoolImpl {
     match s {
         "Hash" => PoolImpl::Hash,
         "VmCache" => PoolImpl::VmCache,
+        "Array" => PoolImpl::Array,
         _ => panic!("pool {s}"),
     }
 }
@@ -984,4 +985,9 @@ fn engine_crash_recovery_on_the_hash_pool() {
 #[test]
 fn engine_crash_recovery_on_the_vm_pool() {
     crash_matrix(PoolImpl::VmCache);
+}
+
+#[test]
+fn engine_crash_recovery_on_the_array_pool() {
+    crash_matrix(PoolImpl::Array);
 }

@@ -1117,7 +1117,8 @@ proptest! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_recovery_of_a_compressed_tree(
     #[values(1024, 4096, 16384)] zip_size: usize,
-    #[values(PoolImpl::Hash, PoolImpl::VmCache)] imp: PoolImpl,
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
 ) {
     const ZSP: u32 = 3;
     let n_pages = 512;

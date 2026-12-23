@@ -1,4 +1,4 @@
-// Chapter 6: old versions of a row, and who may see which.
+// Chapter 7: old versions of a row, and who may see which.
 "use strict";
 
 // The engine's test, as in ReadView::sees_trx_id: `low` is the next id when

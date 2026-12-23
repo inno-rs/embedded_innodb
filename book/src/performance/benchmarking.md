@@ -35,10 +35,19 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
   rather than disk-fsync latency, write-heavy sweeps are run with
   `INNODB_REDO_LOG=0` ([no-WAL mode](../architecture/srv.md#no-wal-mode)).
   Read-only workloads are unaffected by this setting.
-- **Thread scaling under cgroup cpusets.** A thread sweep (1, 2, 4, …, 64)
-  pins each point to a cgroup `cpuset` sized to its thread count, using
-  `systemd-run --user --scope -p AllowedCPUs=<set>` (real cgroup v2, no root
-  needed). Points that fit (1+2+4+8+16+32 = 63 cores) run in parallel on
+- **Runs side by side, each on its own cores.** Pin with `taskset` inside a
+  cgroup that limits the memory, and give each run whole L3 groups:
+
+  ```bash
+  systemd-run --user --scope -p MemoryMax=4G taskset -c 8-15,40-47 ./target/release/ycsb ...
+  ```
+
+  Don't rely on `-p AllowedCPUs=<set>`. Without root, the `cpuset` controller is
+  often not delegated, and systemd then ignores the setting without a word.
+  Check `Cpus_allowed_list` in `/proc/self/status` from inside. When comparing
+  variants, let them take turns on the sets of cores.
+- **Thread scaling.** A thread sweep (1, 2, 4, …, 64) gives each point as many
+  cores as it has threads. Points that fit (1+2+4+8+16+32 = 63 cores) run in parallel on
   disjoint core sets; 64 runs alone. The dataset is loaded once and copied
   per point so runs are independent. Operation counts are scaled so each
   point runs long enough to be stable.

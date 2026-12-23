@@ -441,6 +441,7 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         pool_impl: match std::env::var("INNODB_POOL_IMPL").as_deref() {
             Ok("hash") => PoolImpl::Hash,
             Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
+            Ok("array") => PoolImpl::Array,
             _ => PoolImpl::Auto,
         },
         pool_eviction: match std::env::var("INNODB_POOL_EVICTION").as_deref() {

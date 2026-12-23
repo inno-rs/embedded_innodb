@@ -521,7 +521,7 @@ async fn multi_file_tablespace() {
 // ---------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]
-enum Obs {
+pub(super) enum Obs {
     Read(u32, u32, u64),
     Wrote(u32, u64),
     Created(u32),
@@ -532,7 +532,7 @@ enum Obs {
 }
 
 /// Run the op sequence of `seed` against `p`; returns what it observed.
-async fn workload<P: BufferPool>(
+pub(super) async fn workload<P: BufferPool>(
     env: &Env,
     p: &P,
     seed: u64,
@@ -623,6 +623,18 @@ async fn data_file(env: &Env) -> Vec<Vec<u8>> {
     v
 }
 
+/// Byte-identical data files after flush_all (same LSNs, same stamping),
+/// which match the model: every page still has its payload.
+pub(super) async fn assert_same_files(a: &Env, b: &Env, seed: u64) {
+    let (fa, fb) = (data_file(a).await, data_file(b).await);
+    for n in 0..fa.len() {
+        assert!(fa[n] == fb[n], "seed {seed}: page {n} differs on disk");
+    }
+    for n in 0..40u32 {
+        assert_eq!(payload(&fb[n as usize]), n ^ 0xA5A5_0000);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn differential_hash_vs_vm() {
     for seed in 1..=12u64 {
@@ -640,16 +652,7 @@ async fn differential_hash_vs_vm() {
         h.wait_io_idle().await;
         h.debug_check_quiescent();
         vm_quiescent(&v).await;
-        // Byte-identical data files after flush_all (same LSNs, same
-        // stamping).
-        let (fh, fv) = (data_file(&eh).await, data_file(&ev).await);
-        for n in 0..fh.len() {
-            assert!(fh[n] == fv[n], "seed {seed}: page {n} differs on disk");
-        }
-        // And both match the model: every page still has its payload.
-        for n in 0..40u32 {
-            assert_eq!(payload(&fv[n as usize]), n ^ 0xA5A5_0000);
-        }
+        assert_same_files(&eh, &ev, seed).await;
     }
 }
 
