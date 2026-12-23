@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding a page | InnoDB, page by page</title>
+<meta name="description" content="How a buffer pool finds the frame that holds a page: hash tables, array translation, and what each costs.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Finding a page</h1>
+<p class="lead">The engine asks for a page by its number. The page may be in any frame of the buffer pool, or in none. Something has to turn the number into a frame, and it has to do so every single time a page is used.</p>
+<p>This step is called translation. InnoDB does it with a hash table, and so does this engine. There is a simpler way that was long thought to waste too much memory: an array, with one entry for each page of the file. Here are both, looking for the same page.</p>
+<figure id="lookup"></figure>
+<p>The array has less to do. But notice how large it is. The hash table only has to know the pages in memory, while the array has an entry for every page there is. That is the price of the idea, and most of this chapter is about not paying it.</p>
+<p><strong>This engine doesn't have the array yet.</strong> The chapter describes a design called Calico, from a paper of 2026, and what it could look like here.</p>
+
+<h2>Why it is faster</h2>
+<p>A processor calculates much faster than main memory can answer. It keeps what it used lately in a small cache, and always fetches a whole <em>line</em> of 64 bytes at once. So what counts is less how many steps a lookup takes than how many lines it has to fetch.</p>
+<p>A slot in the hash table holds a page number and a frame, and some slots must stay empty. The array only holds the frame, because the position already says which page it is. So a line of the array covers more pages. In this figure each side may keep two lines in the cache.</p>
+<figure id="lines"></figure>
+<p>Now ask for the pages one after another, as a scan does. The array fetches one line and then answers eight lookups with it. The hash table has scattered the neighbours on purpose, so it fetches a new line almost every time.</p>
+<p>Real processors widen the gap. They notice when a program walks through memory in order, and fetch the next line before it is needed. They can also work on several array lookups at once, because none has to wait for the result of another. In a hash table, each comparison decides where to look next.</p>
+
+<h2>One array for each tablespace</h2>
+<p>A single array for the whole database wouldn't work. A page's name has two parts, the tablespace and the page number within it, and most combinations don't exist. So the first part picks an array, and the second part is the position in it.</p>
+<figure id="spaces"></figure>
+<p>With the note, a lookup is one comparison and one read from the array. Without it, every lookup would begin with a search in the list, and the list is a hash table again, though a very small one.</p>
+
+<h2>An array that is mostly not there</h2>
+<p>A database of 16 TB with pages of 4 KiB would need 32 GB just for the array. But memory that a program asks for doesn't exist until it is used. The system hands out a range of addresses, and only finds real memory for a piece of 4 KiB when something is written to it. Until then, the piece reads as zeros.</p>
+<p>This is why an entry of 0 means "not in memory". Every entry of an array that has just been made is already correct, and nobody had to fill it in.</p>
+<p>The other half of the trick is giving memory back. Each piece has a count of the entries in use. When a page is evicted, its entry goes back to 0 and the count goes down. When the count reaches 0, the whole piece is returned.</p>
+<figure id="pieces"></figure>
+<p>Try "all over the file". There are never more than twelve entries in use, yet almost every piece has to stay, because one entry is enough to keep it.</p>
+<p>The paper measured the same thing with a pool of 16 GB. A hash table needed 136 MB there, whatever the workload.</p>
+<ul>
+<li>With new rows as the busiest ones, the array took <strong>68 MB</strong>, half as much.</li>
+<li>In TPC-C, a mix of old and new, it took <strong>221 MB</strong>.</li>
+<li>With busy rows scattered over 614 GB of data, it took <strong>1,209 MB</strong>. This is the bad case, and it is worth knowing before choosing an array.</li>
+</ul>
+<p>The count and the piece have to change together. Otherwise one thread could return a piece while another is writing an entry into it. So a thread that lowers a count locks it first, and keeps it locked until the piece is gone.</p>
+
+<h2>Throwing a page out</h2>
+<p>There is already another way to avoid the hash table, and this engine has it as an option. It is called vmcache. It leaves the translation to the processor, which has its own table for turning addresses into places in memory. Lookups are then nearly free. The bill comes with eviction.</p>
+<figure id="evict"></figure>
+<p>Vmcache softens this by evicting many pages at once, so that one interruption serves them all. With an array, it doesn't come up.</p>
+<p>The array also gets along with <em>huge pages</em>. A processor can remember only so many addresses, and with huge pages each one covers 2 MiB instead of 4 KiB. The frames can sit in huge pages for good, while the engine replaces the 16 KiB pages in them one by one. Vmcache can't do both, because the piece of memory it gives back would be 2 MiB large.</p>
+
+<h2>Reading without a latch</h2>
+<p>An entry in the paper has 8 bytes: 4 for the frame, 3 for a version and 1 for a latch. One read brings all three. The version allows a reader to do without the latch. It reads the page, then looks whether the version is still the same.</p>
+<p>That only works if a version never comes back. As we read the paper, an evicted page's entry is set to 0 with everything in it, and then there is a gap that a very slow reader can fall into.</p>
+<figure id="version"></figure>
+<p>It would be rare, but a database can't live with rare. This engine already keeps a version with each frame's latch, and an eviction raises it by one. So an array here could leave the version where it is, and an entry would only need the 4 bytes for the frame. The engine takes a latch for every page it reads today, so this matters only once it stops doing that.</p>
+
+<h2>How much faster</h2>
+<p>These are the paper's measurements. In the first two, one thread works on data that is all in memory, and the comparison is with a well-made hash table.</p>
+<ul>
+<li><strong>Scans</strong> were 5.3 times as fast.</li>
+<li><strong>Lookups in a B-tree</strong> were 1.4 times as fast.</li>
+<li><strong>More data than memory.</strong> With 64 threads looking up single rows, the array was 1.6 times as fast as vmcache.</li>
+<li><strong>Waiting for the disk.</strong> When PostgreSQL's vector search spent most of its time reading from the disk, the array alone gained only a few percent.</li>
+</ul>
+<p>The first two are measurements of the lookup and little else. A real query also searches the page, takes latches and writes to the log, so it gains less.</p>
+
+<h2>What it would take here</h2>
+<p>The buffer pool is built so that this part can be exchanged. It asks a backend to find a page, to publish one that was read, and to discard one that is evicted. It also tells the backend when a tablespace grows or is dropped, and that is when its array would be made or removed. The tree, the locks and the log wouldn't notice.</p>
+<p>With 4 bytes for each page of 16 KiB, the arrays for 1 TB of data take 256 MiB if every piece is in use. One piece of 4 KiB covers 16 MiB of the file. For smaller databases it might not even be worth giving pieces back.</p>
+<p>What we can't know from the paper is how much of this engine's time goes into finding pages. That has to be measured here, against the <a href="buffer-pool.html">hash table and vmcache</a>, before the array earns its place.</p>
+
+<p class="more">The design is from <a href="https://arxiv.org/abs/2604.00423">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a> by Zhou, Hu, Pavlo and Stonebraker, 2026. The figures are small models of it: the hash functions, the sizes and the two cache lines were chosen to be easy to follow. The interface for backends is in <code>src/buf/pool/backend.rs</code>, and the reference book describes <a href="https://inno-rs.github.io/embedded_innodb/architecture/buf.html">the two backends that exist</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/translation.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -6,6 +6,7 @@ const CHAPTERS = [
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
   ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
   ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
+  ["translation.html", "Finding a page", "From a page number to its frame, with a hash table or an array"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
