@@ -38,8 +38,14 @@ guards in this port (see [buf](../architecture/buf.md)).
 A naive LRU is wrecked by a single table scan. InnoDB splits the LRU list into a
 *young* sublist and an *old* sublist (by default the old part is about 3/8 of the
 list). Newly read pages are inserted at the **midpoint** (the head of the old
-sublist). A page is moved to the young head only if it is accessed again after
-spending some time in the old sublist. Pages are evicted from the tail.
+sublist). Pages are evicted from the tail.
+
+When a page moves to the young head depends on `lru_block_access_recency`. If it is
+above 0, a page in the old sublist moves only when it is accessed again at least
+that many milliseconds after its first access, which keeps a scan out of the young
+sublist. The default is 0, as in 1.0.6: once the pool is evicting, a newly read page
+moves up on its first access, so a large scan can still push the working set out.
+The list is split only when it has at least 512 pages.
 
 To avoid moving blocks on every access, a page in the young sublist is only moved
 to the head if it has drifted far enough from it ("too old" check using a

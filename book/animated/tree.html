@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The tree | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB keeps a table in a B+tree: lookups, page splits, and secondary indexes.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The tree</h1>
+<p class="lead">One page holds a few hundred rows. A table with a hundred million rows is a tree of such pages, and any row in it is three or four pages away.</p>
+<p>In InnoDB the tree isn't an index beside the table. It is the table. The <span class="k page">pages</span> at the bottom, the leaves, hold whole rows in primary key order. The pages above them hold pointers: a key, and the number of the page where rows from that key on are found.</p>
+<p>Watch the <span class="k new">yellow keys</span> roll down to their leaf. A page here has room for only four records, so you don't have to wait long until one is full.</p>
+
+<figure id="grow"></figure>
+
+<p>Most inserts change one leaf. A full leaf is cut: part of its rows slide out into a new page, and a pointer to that page climbs to the page above. If that one is full as well, it is cut too, so a split can travel upwards.</p>
+<p>At the top something else happens. The root pushes everything it holds down into a new page, and that page is cut instead. The root itself is page 3 forever, so the engine always knows where to start.</p>
+<p>The first pointer on each level says “min”. It counts as smaller than any key, so a row that sorts before all others still has somewhere to go.</p>
+
+<h2>Where to cut</h2>
+<p>Let the machine fill up at random, then switch it to “in order”, and compare the two bars.</p>
+<p>Every page remembers where its last insert went. If the new row comes right after that one, the engine expects more of the same. It leaves the full page whole and starts a new one with just the new row. Without that hint it cuts at the middle, and both halves are left with empty space. For falling keys it does the same in mirror image, and the new page goes on the left.</p>
+<p>So a rising primary key gives a compact table. A random one, such as a UUID, gives pages with a lot of air in them, and it spreads the inserts over the whole tree, which hurts once the table is bigger than memory.</p>
+
+<h2>A second tree for each index</h2>
+<p>An index on another column is one more tree of the same kind. Its leaves don't hold rows, and they don't hold the address of a row either, because a row moves when its page splits. They hold the row's primary key. Follow the lens.</p>
+
+<figure id="secondary"></figure>
+
+<p>A lookup through such an index usually goes down two trees. It also means that a long primary key is paid for again in every index of the table.</p>
+
+<h2>Many readers, one split</h2>
+<p>A reader holds a short lock, a latch, on the page it is reading, and lets go only when it has the latch on the next one. The page it is heading for can't be moved away in between.</p>
+<p>An insert first goes down like a reader and latches only the leaf for writing. If the row doesn't fit, it starts again with an exclusive latch on the whole index, because a split may change pages all the way up. Until it is done, nobody else can start down that tree. That is acceptable because most inserts never need a split.</p>
+
+<p class="more">The reference book has the details: <a href="https://inno-rs.github.io/embedded_innodb/concepts/btrees.html">clustered and secondary B+trees</a>, and <a href="https://inno-rs.github.io/embedded_innodb/architecture/btr.html">how this crate implements them</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/tree.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
