@@ -201,3 +201,105 @@ machine("lru", {
     return step;
   },
 });
+
+// The same requests against two policies: a plain LRU list, and a clock with
+// second chance. A page's lamp is the clock's only record of its use.
+machine("policies", {
+  title: "One stream of requests, two policies",
+  alt: "On the left, eight pages in a list ordered by last use. On the right, eight pages in a ring, each with a small lamp, and a hand that looks for a page whose lamp is off.",
+  h: 436,
+  setup(m) {
+    const LEN = 8, BUSY = 5, SEEN = 20;
+    const LX = i => 38 + i * 41, LY = 226, CX = 585, CY = 270;
+    const ring = (i, r) => [CX + r * Math.sin(i / LEN * 2 * Math.PI), CY - r * Math.cos(i / LEN * 2 * Math.PI)];
+    let list, frames, hand, turn, queue, no, circle9 = false, past, moves, passed, look;
+
+    function reset() {
+      const pages = [1, 2, 3, 4, 5, 12, 19, 26];
+      list = [...pages]; frames = pages.map(page => ({ page, lamp: page <= BUSY }));
+      hand = BUSY; turn = BUSY * 45; no = moves = passed = 0; queue = []; look = {};
+      past = Array.from({ length: SEEN }, () => ({ a: true, b: true }));
+      fill(); draw(0);
+      m.say("Both pools hold the same eight pages and get the same requests. Pages 1 to 5 are the busy ones.");
+    }
+    function fill() {
+      while (queue.length < 6) {
+        const last = queue.at(-1)?.page;
+        let page;
+        do page = circle9 ? no % 9 + 1 : 1 + Math.floor(Math.random() * (Math.random() < .75 ? BUSY : 30));
+        while (page === last);
+        queue.push({ n: no++, page });
+      }
+    }
+    const rate = k => `${Math.round(100 * past.filter(p => p[k]).length / SEEN)}%`;
+
+    function draw(dur) {
+      const page = (k, p, x, y) => sheet(k + p, x, y, {
+        w: 37, h: 50, main: p, size: 17, lit: look.page === p, o: p <= BUSY || look.page === p ? 1 : .55,
+        from: { y: 420 }, to: { y: 420, dur: 450 },
+      });
+      const ask = (id, r, x, y) => chip(id, x, y, r.page, { w: 44, size: 14, fill: C.sheet, from: { x: -40, o: 1 }, to: { dur: 200 } });
+      m.draw([
+        rect("lane", 14, 34, 330, 40, C.slot, { r: 8 }), label("ll", 14, 24, "requests"),
+        text("na", 14, 128, "LRU list", { size: 20 }), text("nb", 366, 58, "clock", { size: 20 }),
+        memory("ram", 14, 176, 336, 92),
+        label("lh", 18, 164, "used last"), label("lt", 346, 164, "goes next", { anchor: "end" }),
+        meter("ha", 14, 330, "hit rate, last 20", rate("a"), { size: 30 }),
+        meter("ma", 190, 330, "pages moved", moves, { size: 30 }),
+        circle("board", CX, CY, 138, C.board, { stroke: C.edge, sw: 2 }),
+        meter("hb", 366, 96, "hit rate, last 20", rate("b"), { size: 30 }),
+        meter("mb", 366, 380, "lamps put out", passed, { size: 30 }),
+        frames.map((f, i) => { const [x, y] = ring(i, 62); return circle("l" + i, x, y, 6, f.lamp ? C.yellow : C.slot, { stroke: f.lamp ? C.yellow : C.faint, sw: 1.5 }); }),
+        group("hand", CX, CY, [line("hand.l", 0, 0, 0, -46, { stroke: C.light, sw: 5 })], { rot: turn }),
+        circle("hub", CX, CY, 8, C.light),
+        list.map((p, i) => page("a", p, LX(i), LY)),
+        frames.map((f, i) => f.page && page("b", f.page, ...ring(i, 101))),
+        queue.slice(0, 5).map((r, i) => ask("q" + r.n, r, 312 - i * 58, 54)),
+        look.ask && [ask("qa" + look.ask.n, look.ask, LX(Math.max(0, list.indexOf(look.ask.page))), 194), ask("qb" + look.ask.n, look.ask, CX, CY - 160)]
+          .map(c => ({ ...c, from: { x: 312, y: 54, o: 1 } })),
+      ], dur);
+    }
+
+    async function step() {
+      const r = queue.shift(), p = r.page;
+      fill();
+      const a = list.includes(p), at = frames.findIndex(f => f.page === p), b = at >= 0;
+      look = { ask: r, page: p };
+      m.say(a && b ? `Page ${p} is in both pools. The list moves it to the front. The clock only switches on its lamp.`
+        : a || b ? `Page ${p} is still in the ${a ? "list" : "clock"}, but the ${a ? "clock" : "list"} has to read it again.`
+        : `Page ${p} is in neither pool. The list drops its last page. The hand looks for a page whose lamp is off.`);
+      draw(600); await m.wait(900);
+      if (a) { if (list[0] !== p) moves++; list.splice(list.indexOf(p), 1); } else list.pop();
+      list.unshift(p);
+      look = { page: p };
+      if (b) frames[at].lamp = true;
+      draw(600);
+      if (!b) {
+        while (frames[hand].lamp) {
+          frames[hand].lamp = false; passed++;
+          hand = (hand + 1) % LEN; turn += 45;
+          draw(330); await m.wait(400);
+        }
+        frames[hand] = { page: 0 };
+        draw(350); await m.wait(400);
+        frames[hand] = { page: p, lamp: true };
+        hand = (hand + 1) % LEN; turn += 45;
+        draw(600);
+      }
+      past.push({ a, b }); past.shift();
+      await m.wait(a && b ? 1300 : 2000);
+      look = {};
+      draw(300);
+    }
+
+    m.choose(m.group("requests"), [[false, "busy pages and others"], [true, "9 pages in a circle"]], circle9, v => {
+      circle9 = v; queue = []; no = v ? Math.ceil(no / 9) * 9 : no; fill();
+      m.say(v ? "Nine pages in turn, and room for eight. Both policies throw out each page just before it is needed."
+        : "Three of four requests, or more, go to the five busy pages.");
+    });
+    m.instant(m.group("machine"), "start again", () => m.restart(reset));
+    m.speed();
+    reset();
+    return step;
+  },
+});
