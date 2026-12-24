@@ -1873,7 +1873,8 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
     }
     let mut rec = usize::from(IndexPage::of(p).page.free.get());
     while rec != 0 {
-        if rec < page_infimum_for(comp) || rec >= heap_top {
+        // A record without data ends where it begins, also at the heap top.
+        if rec < page_infimum_for(comp) || rec > heap_top {
             return Err(format!(
                 "free list record has a nonsensical offset {rec}"
             ));
