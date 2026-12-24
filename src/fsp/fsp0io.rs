@@ -600,6 +600,9 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             // has just initialized it, so nothing is buffered for the page.
         }
         let s = self.create(id).await?;
+        // A scan of an old state may have stored its position on the page
+        // before a truncate freed it.
+        self.modify_clock_inc(s);
         Ok(self.page_mut(s))
     }
 
