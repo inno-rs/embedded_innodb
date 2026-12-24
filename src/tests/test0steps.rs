@@ -1317,55 +1317,70 @@ async fn put_wide(e: &Engine, n: u32, odd: u32) {
     trx.commit().await.unwrap();
 }
 
-/// A shutdown merges entries for many pages while a checkpoint takes long.
-/// The merges must wait for the checkpoint once the log is full.
+async fn create_wide(e: &Engine) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
+    let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+    s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+    for name in WIDE {
+        s.add_varchar_col(name, 760).unwrap();
+    }
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+    }
+    for name in WIDE {
+        s.add_index(name).unwrap().add_col(name, 0).unwrap();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// Does `work` with many entries in the insert buffer for `db/wide`, while a
+/// checkpoint takes long. Once the log is full the work must wait. The table
+/// has `n_rows` rows, and `n_more` with buffered entries.
+fn with_a_slow_checkpoint(
+    m: &Machine,
+    (n_rows, n_more): (u32, u32),
+    work: impl AsyncFnOnce(Engine),
+) {
+    m.live(async |e| {
+        create_wide(&e).await;
+        put_wide(&e, n_rows, 0).await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+    // The restart has emptied the buffer pool.
+    m.live(async |e| {
+        put_wide(&e, n_more, 1).await;
+        let srv = e.srv().unwrap().clone();
+        let started = m.events.pause_at(|_: &CheckpointStarted| true);
+        let slow = tokio::spawn(checkpoint(e.clone()));
+        let started = started.reached().await;
+        let look = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let age = srv.log.get_lsn() - srv.log.last_checkpoint_lsn();
+            // One batch can go beyond the margin.
+            let max = srv.log.ages().unwrap().max_checkpoint_age;
+            assert!(age < max + 30_000, "{age} of the log is needed");
+            drop(started);
+        });
+        work(e).await;
+        slow.await.unwrap().unwrap();
+        look.await.unwrap();
+    });
+    test0rules::check(&m.events.trace());
+}
+
+/// A shutdown merges entries for many pages.
 #[test]
 fn merges_wait_for_room_in_the_log() {
     let (n_rows, n_more) = (600, 80);
     Machine::run_with_small_log(|m| {
-        m.live(async |e| {
-            let trx = begin(&e).await;
-            trx.schema_lock_exclusive().await.unwrap();
-            let mut s =
-                TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
-            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
-            s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
-            for name in WIDE {
-                s.add_varchar_col(name, 760).unwrap();
-            }
-            {
-                let mut pk = s.add_index("PRIMARY").unwrap();
-                pk.add_col("id", 0).unwrap();
-                pk.set_clustered();
-            }
-            for name in WIDE {
-                s.add_index(name).unwrap().add_col(name, 0).unwrap();
-            }
-            trx.table_create(&s).await.unwrap();
-            trx.commit().await.unwrap();
-            put_wide(&e, n_rows, 0).await;
+        with_a_slow_checkpoint(&m, (n_rows, n_more), async |e| {
             e.shutdown(ShutdownMode::Normal).await.unwrap();
         });
-        // The restart has emptied the buffer pool.
-        m.live(async |e| {
-            put_wide(&e, n_more, 1).await;
-            let srv = e.srv().unwrap().clone();
-            let started = m.events.pause_at(|_: &CheckpointStarted| true);
-            let slow = tokio::spawn(checkpoint(e.clone()));
-            let started = started.reached().await;
-            let look = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                let age = srv.log.get_lsn() - srv.log.last_checkpoint_lsn();
-                // One batch can go beyond the margin.
-                let max = srv.log.ages().unwrap().max_checkpoint_age;
-                assert!(age < max + 100_000, "{age} of the log is needed");
-                drop(started);
-            });
-            e.shutdown(ShutdownMode::Normal).await.unwrap();
-            slow.await.unwrap().unwrap();
-            look.await.unwrap();
-        });
-        test0rules::check(&m.events.trace());
         m.live(async |e| {
             let trx = begin(&e).await;
             let cur = e.open_table("db/wide", Some(&trx)).await.unwrap();
@@ -1386,6 +1401,22 @@ fn merges_wait_for_room_in_the_log() {
                 }
                 assert_eq!(n, n_rows + n_more, "{name}");
             }
+        });
+    });
+}
+
+/// A table is dropped that has entries for many pages.
+#[test]
+fn a_drop_waits_for_room_in_the_log() {
+    Machine::run_with_small_log(|m| {
+        with_a_slow_checkpoint(&m, (600, 80), async |e| {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_drop("db/wide").await.unwrap();
+            trx.commit().await.unwrap();
+        });
+        m.live(async |e| {
+            assert!(e.open_table("db/wide", None).await.is_err());
         });
     });
 }

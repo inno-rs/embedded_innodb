@@ -52,7 +52,7 @@ use crate::{
         ibuf0types::*,
     },
     innodb::innodb0types::{DbErr, PageId, SpaceId, UNIV_PAGE_SIZE},
-    mtr::mtr0env::PoolStack,
+    mtr::{mtr0env::PoolStack, mtr0mtr::MtrLogSink},
     page::{
         page0cur::{
             MatchCache, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search_with_match,
@@ -328,6 +328,8 @@ impl Ibuf {
 
     /// `ibuf_delete_for_discarded_space`: deletes every entry buffered
     /// for `space` (dropped or discarded), without touching its bitmap.
+    /// The caller holds no page latches: this waits for room in the log
+    /// before each page of entries, which 1.0.6 does not.
     pub async fn delete_for_discarded_space(
         &self,
         space: SpaceId,
@@ -336,6 +338,7 @@ impl Ibuf {
         let search = ibuf_new_search_tuple_build(space, 0);
         let mut n = 0u64;
         'outer: loop {
+            stack.log.log_free_check(&stack.pool).await?;
             let mut mtr = mtr_on(&stack);
             let mut pcur = BtrPcur::new(&self.index);
             pcur.open_on_user_rec(
