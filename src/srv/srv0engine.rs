@@ -92,7 +92,9 @@ use crate::{
     },
     os::{
         os0file::{CreateMode, OsErrorKind},
-        os0io::{FlaggedBackend, IoBackend, default_backend, find_ibd_files},
+        os0io::{
+            FlaggedBackend, IoBackend, IoFile, default_backend, find_ibd_files,
+        },
     },
     page::page0types::{PageWrite, Unlogged, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
@@ -358,6 +360,8 @@ pub struct Srv {
     /// No-WAL mode's LSN source (`None` when redo logging is on); used at
     /// shutdown to stamp the data files' flushed LSN.
     lsn_source: Option<Arc<LsnSource>>,
+    /// The first data file, locked while the database is open.
+    data_lock: Mutex<Option<Arc<dyn IoFile>>>,
     tasks: Mutex<Option<Tasks>>,
     shut_down: AtomicBool,
 }
@@ -374,6 +378,23 @@ struct DataFiles {
     /// `(path, size in pages)`.
     files: Vec<(PathBuf, u32)>,
     flushed_lsn: (Lsn, Lsn),
+    /// The first file, locked.
+    lock: Option<Arc<dyn IoFile>>,
+}
+
+/// `os_file_lock` of the first data file. 1.0.6 locks every file; one is
+/// enough to keep a second engine out. 1.0.6 also waits up to 100 seconds
+/// for it (`OS_FILE_OPEN_RETRY`).
+async fn lock_data_file(
+    file: Arc<dyn IoFile>,
+) -> Result<Arc<dyn IoFile>, DbErr> {
+    match file.try_lock().await {
+        Ok(()) => Ok(file),
+        Err(e) => {
+            error!("is the database open already, maybe elsewhere? {e}");
+            Err(DbErr::Error)
+        }
+    }
 }
 
 /// The file format id on the trx sys page. An unset tag, or garbage in it,
@@ -444,6 +465,7 @@ async fn open_or_create_data_files(
     let n = cfg.data_files.files.len();
     let mut create_new_db = false;
     let mut one_opened = false;
+    let mut lock = None;
     let mut files = Vec::with_capacity(n);
     let (mut min_lsn, mut max_lsn) = (Lsn::MAX, 0);
     for (i, spec) in cfg.data_files.files.iter().enumerate() {
@@ -457,6 +479,7 @@ async fn open_or_create_data_files(
                         path.display()
                     );
                     create_new_db = true;
+                    lock = Some(lock_data_file(file.clone()).await?);
                 } else if one_opened {
                     info!(
                         "data file {} did not exist: new to be created \
@@ -486,6 +509,9 @@ async fn open_or_create_data_files(
                 }
                 let file =
                     backend.open(path.clone(), CreateMode::OsFileOpen).await?;
+                if i == 0 {
+                    lock = Some(lock_data_file(file.clone()).await?);
+                }
                 let bytes = file.size().await?;
                 let pages = (bytes / UNIV_PAGE_SIZE as u64) as u32;
                 let size = if last && cfg.data_files.autoextend {
@@ -532,7 +558,7 @@ async fn open_or_create_data_files(
         }
     }
     let flushed_lsn = if one_opened { (min_lsn, max_lsn) } else { (0, 0) };
-    Ok(DataFiles { create_new_db, files, flushed_lsn })
+    Ok(DataFiles { create_new_db, files, flushed_lsn, lock })
 }
 
 /// The `.ibd` files directly under the subdirectories of `data_dir`, with
@@ -854,6 +880,7 @@ impl Srv {
             file_format_max: tokio::sync::Mutex::new(file_format_max),
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
             lsn_source,
+            data_lock: Mutex::new(data.lock),
             tasks: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         });
@@ -1244,6 +1271,7 @@ impl Srv {
             }
         }
         note(self.fil.flush_file_spaces(FilType::FilTablespace).await);
+        self.data_lock.lock().take();
         first_err
     }
 

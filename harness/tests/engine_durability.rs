@@ -22,7 +22,7 @@
 use std::{
     io::{BufRead, BufReader},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::Duration,
 };
 
@@ -116,9 +116,9 @@ fn parse(out: &str, tag: &str) -> (u64, u64, u64) {
     (v[0], v[1], v[2])
 }
 
-/// Runs the child in `dir` under `mode` and kills it once it is ready;
-/// returns its report.
-fn run_and_kill(dir: &Path, mode: u64, wait: bool) -> String {
+/// Runs the child in `dir` under `mode` until it is ready; returns it and
+/// its report.
+fn run_child(dir: &Path, mode: u64, wait: bool) -> (Child, String) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
         .env(ROLE_ENV, "work")
@@ -138,6 +138,13 @@ fn run_and_kill(dir: &Path, mode: u64, wait: bool) -> String {
             break;
         }
     }
+    (child, out)
+}
+
+/// Runs the child in `dir` under `mode` and kills it once it is ready;
+/// returns its report.
+fn run_and_kill(dir: &Path, mode: u64, wait: bool) -> String {
+    let (mut child, out) = run_child(dir, mode, wait);
     child.kill().unwrap();
     child.wait().unwrap();
     out
@@ -188,6 +195,21 @@ fn child_entry() {
             .unwrap()
             .block_on(child());
     }
+}
+
+/// A second process can't open the database of a running one (tables D19).
+/// It can as soon as the first one is dead.
+#[test]
+fn a_second_process_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, _) = run_child(tmp.path(), 1, false);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let second =
+        rt.block_on(Engine::startup(config_in(tmp.path()), Some("Barracuda")));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(second.err().map(|e| e.code()), Some(DbErr::Error));
+    assert_eq!(rt.block_on(recovered_rows(tmp.path())), ROWS);
 }
 
 #[test]

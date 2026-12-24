@@ -729,6 +729,57 @@ fn null_handles() {
     }
 }
 
+/// A second `ib_startup` while the first one runs is refused, also for
+/// another database (tables G1). The callback of the first one makes it, as
+/// it runs in the middle of the start of an existing database.
+#[test]
+fn startup_during_a_startup_is_refused() {
+    static SECOND: AtomicUsize = AtomicUsize::new(0);
+    static OTHER: Mutex<String> = Mutex::new(String::new());
+    /// Sets the files of the next start.
+    fn set_dir(dir: &str) {
+        let dir = std::ffi::CString::new(dir).unwrap();
+        // SAFETY: valid arguments throughout.
+        unsafe {
+            for var in [c"data_home_dir", c"log_group_home_dir"] {
+                assert_eq!(cfg_set(var.as_ptr(), dir.as_ptr()), SUCCESS);
+            }
+            assert_eq!(
+                cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
+                SUCCESS
+            );
+        }
+    }
+    unsafe extern "C" fn start_other() {
+        let r = std::thread::spawn(|| {
+            set_dir(&OTHER.lock());
+            // SAFETY: NULL is a valid format.
+            unsafe { ib_startup(null()) }
+        });
+        SECOND.store(r.join().unwrap() as usize, Ordering::SeqCst);
+    }
+    let _serial = SERIAL.lock();
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [dir, other] =
+        dirs.each_ref().map(|d| format!("{}/", d.path().display()));
+    *OTHER.lock() = other;
+    // SAFETY: valid arguments throughout.
+    unsafe {
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&dir);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&dir);
+        let hook: unsafe extern "C" fn() = start_other;
+        assert_eq!(cfg_set(c"pre_rollback_hook".as_ptr(), hook), SUCCESS);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(SECOND.load(Ordering::SeqCst), code(DbErr::Error) as usize);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// `ib_cursor_reset` keeps the cursor's position, as 1.0.6's
 /// `row_prebuilt_reset` does: `ib_perf1` copies a table in batches, one
 /// transaction each, with a cursor that it resets and re-attaches between

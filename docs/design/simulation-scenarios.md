@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 94 | 25 | 20 | 0 | 49 | 64 |
 | Transactions | 114 | 44 | 23 | 1 | 46 | 71 |
 | Trees | 135 | 30 | 53 | 2 | 50 | 78 |
-| Tables | 140 | 25 | 21 | 0 | 94 | 87 |
+| Tables | 140 | 33 | 21 | 0 | 86 | 87 |
 | Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **500** | **127** | **118** | **6** | **249** | **308** |
+| **Sum** | **500** | **135** | **118** | **6** | **241** | **308** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -60,6 +60,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A task can wait for the page that took the frame of the one it wants | trees X7 | #338 |
 | The rollback of a large value fails if its first page was never written | trees X8 | #353 |
 | In a full tablespace, the insert of a large value can't be rolled back | trees X8 | #338 |
+| Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
+| Two threads in `ib_startup` start two engines | tables B21 | #338 |
 
 ## What the missing tests need
 
