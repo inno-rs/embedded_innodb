@@ -42,8 +42,7 @@ use crate::{
     data::data0types::{BigRec, BigRecField, DTuple},
     fil::fil0types::{
         FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_FILE_FLUSH_LSN,
-        FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID,
-        FIL_PAGE_TYPE, FILL_NULL,
+        FIL_PAGE_NEXT, FILL_NULL, FilHeader,
     },
     fsp::fsp0types::Direction,
     innodb::innodb0types::{
@@ -52,7 +51,7 @@ use crate::{
     log::log0recv::{MlogBody, MlogRecord},
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::{
-        page0types::PageWrite,
+        page0types::{PageWrite, set},
         page0zip::{page_zip_rec_needs_ext, page_zip_write_blob_ptr},
         page0zip_zlib::{
             Deflate, Inflate, Z_BUF_ERROR, Z_FINISH, Z_NO_FLUSH, Z_OK,
@@ -472,7 +471,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             let start = field.len - extern_len;
             {
                 let mut p = frame_mut(io, page).await?;
-                p.write_u16(FIL_PAGE_TYPE, FIL_PAGE_TYPE_BLOB);
+                set!(p, FilHeader, page_type, FIL_PAGE_TYPE_BLOB);
                 p.write_bytes(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE,
                     &field.data[start..start + store_len],
@@ -550,7 +549,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
                 let mut p = frame_mut(io, prev).await?;
-                p.write_u32(FIL_PAGE_NEXT, page.page_no);
+                set!(p, FilHeader, next, page.page_no);
                 let (f, z) = p.split_zip();
                 let z = z.ok_or(DbErr::Corruption)?;
                 z.data[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
@@ -649,7 +648,7 @@ pub(crate) fn zblob_write_page(
     }
     // FIL_PAGE_TYPE is logged on its own before the other changes
     // (InnoDB Plugin 1.0.4 and later).
-    page.write_u16(FIL_PAGE_TYPE, page_type);
+    set!(page, FilHeader, page_type, page_type);
     let step = {
         let (f, _) = page.split_zip();
         let consumed = stream.total_in();
@@ -669,8 +668,8 @@ pub(crate) fn zblob_write_page(
         );
         return Err(DbErr::Error);
     }
-    page.write_u32(FIL_PAGE_NEXT, FILL_NULL);
-    page.write_u32(FIL_PAGE_PREV, FILL_NULL);
+    set!(page, FilHeader, next, FILL_NULL);
+    set!(page, FilHeader, prev, FILL_NULL);
     // A back pointer to the record, for debugging (1.0.6 never reads it).
     page.write_u32(FIL_PAGE_FILE_FLUSH_LSN, space_id);
     page.write_u32(FIL_PAGE_FILE_FLUSH_LSN + 4, rec_page_no);
@@ -712,12 +711,11 @@ fn btr_check_blob_fil_page_type(
     index: &IndexDef,
     read: bool,
 ) -> Result<(), DbErr> {
-    if be32(p, FIL_PAGE_SPACE_ID) != space_id
-        || be32(p, FIL_PAGE_OFFSET) != page_no
-    {
+    let h = FilHeader::of(p);
+    if h.space_id.get() != space_id || h.page_no.get() != page_no {
         return Err(DbErr::Corruption);
     }
-    let type_ = u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
+    let type_ = h.page_type.get();
     if type_ != FIL_PAGE_TYPE_BLOB && index.format_zip {
         tracing::error!(
             "FIL_PAGE_TYPE={type_} on BLOB {} space {space_id} page \
@@ -743,8 +741,8 @@ pub fn btr_blob_page_get_next(
     index: &IndexDef,
 ) -> Result<PageNo, DbErr> {
     if zip_size != 0 {
-        let type_ =
-            u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
+        let h = FilHeader::of(p);
+        let type_ = h.page_type.get();
         if type_ != FIL_PAGE_TYPE_ZBLOB && type_ != FIL_PAGE_TYPE_ZBLOB2 {
             // 1.0.6: ut_error.
             tracing::error!(
@@ -753,7 +751,7 @@ pub fn btr_blob_page_get_next(
             );
             return Err(DbErr::Corruption);
         }
-        return Ok(be32(p, FIL_PAGE_NEXT));
+        return Ok(h.next.get());
     }
     btr_check_blob_fil_page_type(space_id, page_no, p, index, false)?;
     Ok(be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO))
@@ -1041,7 +1039,7 @@ fn zblob_inflate_page(
     (space_id, page_no): (SpaceId, PageNo),
 ) -> Option<PageNo> {
     let zip_size = p.len();
-    let type_ = u16::from_be_bytes([p[FIL_PAGE_TYPE], p[FIL_PAGE_TYPE + 1]]);
+    let type_ = FilHeader::of(p).page_type.get();
     if type_ != page_type {
         tracing::error!(
             "Unexpected type {type_} of compressed BLOB page {page_no} space \

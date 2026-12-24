@@ -42,7 +42,7 @@ use crate::{
     },
     fil::fil0types::{
         FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_NEXT, FIL_PAGE_PREV,
-        FILL_NULL,
+        FILL_NULL, FilHeader,
     },
     fsp::{
         fsp0fsp::{
@@ -50,7 +50,7 @@ use crate::{
             fseg_free_page, fseg_free_step, fseg_free_step_not_header,
             fseg_n_reserved_pages,
         },
-        fsp0types::{Direction, FSEG_HDR_OFFSET, FSEG_HDR_SPACE},
+        fsp0types::{Direction, SegHeader},
     },
     fut::fut0lst::{FilAddr, flst_add_first, flst_get_first, flst_remove},
     ibuf::ibuf0bitmap::{
@@ -154,16 +154,12 @@ pub(crate) async fn page_ref<IO: BtrIo + ?Sized>(
 
 /// `btr_page_get_prev`.
 pub fn btr_page_get_prev(p: &[u8]) -> PageNo {
-    u32::from_be_bytes(
-        p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].try_into().expect("4 bytes"),
-    )
+    FilHeader::of(p).prev.get()
 }
 
 /// `btr_page_get_next`.
 pub fn btr_page_get_next(p: &[u8]) -> PageNo {
-    u32::from_be_bytes(
-        p[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].try_into().expect("4 bytes"),
-    )
+    FilHeader::of(p).next.get()
 }
 
 /// Writes `bytes` at `off` (before `PAGE_DATA`) of the page: `MLOG_nBYTES`
@@ -240,20 +236,12 @@ fn seg_top(root: PageNo) -> FsegHeaderRef {
 
 /// `btr_root_fseg_validate`.
 fn btr_root_fseg_validate(
-    p: &[u8],
-    off: usize,
+    seg: &SegHeader,
     space: SpaceId,
 ) -> Result<(), DbErr> {
-    let h = FIL_PAGE_DATA + off;
-    let hdr_space = u32::from_be_bytes(
-        p[h + FSEG_HDR_SPACE..h + FSEG_HDR_SPACE + 4].try_into().expect("4"),
-    );
-    let hdr_off = u16::from_be_bytes(
-        p[h + FSEG_HDR_OFFSET..h + FSEG_HDR_OFFSET + 2].try_into().expect("2"),
-    ) as usize;
-    if hdr_space != space
+    if seg.space.get() != space
         || !(FIL_PAGE_DATA..=UNIV_PAGE_SIZE - FIL_PAGE_DATA_END)
-            .contains(&hdr_off)
+            .contains(&usize::from(seg.offset.get()))
     {
         return Err(DbErr::Corruption);
     }
@@ -273,8 +261,9 @@ pub async fn btr_root_block_get<IO: BtrIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     if !index.is_ibuf() {
-        btr_root_fseg_validate(p, PAGE_BTR_SEG_LEAF, index.space)?;
-        btr_root_fseg_validate(p, PAGE_BTR_SEG_TOP, index.space)?;
+        let h = &IndexPage::of(p).page;
+        btr_root_fseg_validate(&h.seg_leaf, index.space)?;
+        btr_root_fseg_validate(&h.seg_top, index.space)?;
     }
     Ok(root)
 }
@@ -646,8 +635,9 @@ pub async fn btr_free_but_not_root<IO: BtrIo + ?Sized>(
     loop {
         io.latch_page(root_id, PageLatch::X).await?;
         let p = frame(io, root_id).await?;
-        btr_root_fseg_validate(p, PAGE_BTR_SEG_LEAF, space)?;
-        btr_root_fseg_validate(p, PAGE_BTR_SEG_TOP, space)?;
+        let h = &IndexPage::of(p).page;
+        btr_root_fseg_validate(&h.seg_leaf, space)?;
+        btr_root_fseg_validate(&h.seg_top, space)?;
         let finished = fseg_free_step(io, space, seg_leaf(root)).await?;
         io.commit().await?;
         if finished {
@@ -656,11 +646,8 @@ pub async fn btr_free_but_not_root<IO: BtrIo + ?Sized>(
     }
     loop {
         io.latch_page(root_id, PageLatch::X).await?;
-        btr_root_fseg_validate(
-            frame(io, root_id).await?,
-            PAGE_BTR_SEG_TOP,
-            space,
-        )?;
+        let h = &IndexPage::of(frame(io, root_id).await?).page;
+        btr_root_fseg_validate(&h.seg_top, space)?;
         let finished =
             fseg_free_step_not_header(io, space, seg_top(root)).await?;
         io.commit().await?;
@@ -680,11 +667,8 @@ pub async fn btr_free_root<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     let root_id = PageId { space_id: space, page_no: root };
     io.latch_page(root_id, PageLatch::X).await?;
-    btr_root_fseg_validate(
-        frame(io, root_id).await?,
-        PAGE_BTR_SEG_TOP,
-        space,
-    )?;
+    let h = &IndexPage::of(frame(io, root_id).await?).page;
+    btr_root_fseg_validate(&h.seg_top, space)?;
     io.modify_clock_inc(root_id);
     while !fseg_free_step(io, space, seg_top(root)).await? {}
     Ok(())
@@ -899,8 +883,9 @@ pub async fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
     let (level, root_copy, root_zip) = {
         let (p, z) = io.page_zip(root).await?;
         if !index.is_ibuf() {
-            btr_root_fseg_validate(p, PAGE_BTR_SEG_LEAF, index.space)?;
-            btr_root_fseg_validate(p, PAGE_BTR_SEG_TOP, index.space)?;
+            let h = &IndexPage::of(p).page;
+            btr_root_fseg_validate(&h.seg_leaf, index.space)?;
+            btr_root_fseg_validate(&h.seg_top, index.space)?;
         }
         (page_get_level(p), p.to_vec(), z.cloned())
     };
@@ -990,7 +975,7 @@ pub fn btr_page_get_split_rec_to_left(
     insert_point: usize,
 ) -> Result<Option<Option<usize>>, DbErr> {
     let next = page_rec_get_next(p, insert_point)?;
-    if page_header_get_field(p, PAGE_LAST_INSERT) != next {
+    if usize::from(IndexPage::of(p).page.last_insert.get()) != next {
         return Ok(None);
     }
     let infimum = page_get_infimum_rec(p);
@@ -1009,7 +994,7 @@ pub fn btr_page_get_split_rec_to_right(
     p: &[u8],
     insert_point: usize,
 ) -> Result<Option<Option<usize>>, DbErr> {
-    if page_header_get_field(p, PAGE_LAST_INSERT) != insert_point {
+    if usize::from(IndexPage::of(p).page.last_insert.get()) != insert_point {
         return Ok(None);
     }
     let next = page_rec_get_next(p, insert_point)?;
