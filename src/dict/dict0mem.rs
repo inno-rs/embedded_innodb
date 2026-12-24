@@ -30,7 +30,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -728,6 +728,8 @@ pub struct TableShared {
     n_foreign_key_checks_running: AtomicUsize,
     /// The statistics.
     stats: Mutex<TableStats>,
+    /// See [`Self::truncate_lsn`].
+    truncate_lsn: AtomicU64,
 }
 
 impl TableShared {
@@ -744,6 +746,17 @@ impl TableShared {
     pub(crate) fn dec_handles(&self) {
         let prev = self.n_handles_opened.fetch_sub(1, Ordering::AcqRel);
         assert!(prev > 0, "n_handles_opened underflow");
+    }
+
+    /// The LSN after the last TRUNCATE in this run of the engine: the rows
+    /// of before are gone, so the table cannot be read as of an earlier
+    /// LSN. `u64::MAX` while a TRUNCATE is running.
+    pub(crate) fn truncate_lsn(&self) -> u64 {
+        self.truncate_lsn.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_truncate_lsn(&self, lsn: u64) {
+        self.truncate_lsn.store(lsn, Ordering::Release);
     }
 
     /// `n_foreign_key_checks_running`.

@@ -279,3 +279,392 @@ async fn shutdown_lifts_the_retention(#[values(true, false)] redo: bool) {
     assert!(history(e.srv().unwrap()).0 >= last);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The engine with `db/t`, keeping all history from now on.
+async fn start_keeping(dir: &std::path::Path) -> Engine {
+    let e = start(dir, true).await;
+    e.database_create("db").await.unwrap();
+    create_table(&e, "db/t").await;
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    e
+}
+
+fn code<T>(r: Result<T>) -> Option<DbErr> {
+    r.err().map(|e| e.code())
+}
+
+/// The rows `(id, v)` of `db/t` by index `name`.
+async fn rows(e: &Engine, trx: &Trx, name: &str) -> Result<Vec<(u32, u32)>> {
+    let t = e.open_table("db/t", Some(trx)).await?;
+    let mut c = t.open_index_using_name(name).await?;
+    c.set_cluster_access();
+    let mut out = Vec::new();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        out.push(read(&mut c).await?);
+        r = c.next().await;
+    }
+    match code(r) {
+        Some(DbErr::EndOfIndex | DbErr::RecordNotFound) => Ok(out),
+        Some(e) => Err(Error::new(e)),
+        None => unreachable!(),
+    }
+}
+
+async fn read(c: &mut Cursor<'_>) -> Result<(u32, u32)> {
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await?;
+    let col = |i| t.read_u32(i).unwrap().unwrap();
+    Ok((col(0), col(1)))
+}
+
+async fn rows_at(e: &Engine, lsn: Lsn) -> Result<Vec<(u32, u32)>> {
+    let trx = e.trx_begin_at_lsn(lsn).await?;
+    assert_eq!(trx.as_of_lsn(), Some(lsn));
+    let r = rows(e, &trx, "PRIMARY").await;
+    if let Ok(r) = &r {
+        assert_eq!(rows(e, &trx, "by_v").await?.len(), r.len());
+    }
+    trx.commit().await?;
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readable_lsns_and_errors_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_keeping(dir.path()).await;
+    let a = set(&e, 1, Some(10)).await;
+    let b = set(&e, 1, Some(20)).await;
+    let c = set(&e, 1, None).await;
+    let readable = e.readable_lsns().unwrap();
+    assert!(*readable.start() <= a);
+    assert_eq!(*readable.end(), e.current_lsn().unwrap());
+    assert_eq!(rows_at(&e, a - 1).await.unwrap(), []);
+    assert_eq!(rows_at(&e, a).await.unwrap(), [(1, 10)]);
+    assert_eq!(rows_at(&e, b - 1).await.unwrap(), [(1, 10)]);
+    assert_eq!(rows_at(&e, b).await.unwrap(), [(1, 20)]);
+    assert_eq!(rows_at(&e, c).await.unwrap(), []);
+    let end = e.current_lsn().unwrap();
+    for lsn in [end + 1_000_000, Lsn::MAX] {
+        let r = e.trx_begin_at_lsn(lsn).await;
+        assert_eq!(code(r), Some(DbErr::InvalidInput));
+    }
+
+    e.trim_history(b).await.unwrap();
+    assert_eq!(*e.readable_lsns().unwrap().start(), b);
+    assert_eq!(code(rows_at(&e, 0).await), Some(DbErr::MissingHistory));
+    assert_eq!(code(rows_at(&e, b - 1).await), Some(DbErr::MissingHistory));
+    assert_eq!(rows_at(&e, b).await.unwrap(), [(1, 20)]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    // Not after a restart.
+    let e = start(dir.path(), true).await;
+    assert_eq!(code(rows_at(&e, b).await), Some(DbErr::MissingHistory));
+    let now = e.current_lsn().unwrap();
+    assert_eq!(rows_at(&e, now).await.unwrap(), []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Writes, locks and DDL are refused, and leave the transaction usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_past_transaction_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_keeping(dir.path()).await;
+    let lsn = set(&e, 1, Some(10)).await;
+    set(&e, 1, Some(20)).await;
+    let id = e.table_get_id("db/t").await.unwrap();
+    let index = e.index_get_id("db/t", "by_v").await.unwrap();
+    let trx = e.trx_begin_at_lsn(lsn).await.unwrap();
+    let readonly = Some(DbErr::Readonly);
+
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, 2).unwrap();
+    new.write_u32(1, 2).unwrap();
+    assert_eq!(code(c.insert_row(&new).await), readonly);
+    assert_eq!(code(c.update_row(&old, &new).await), readonly);
+    assert_eq!(code(c.delete_row().await), readonly);
+    assert_eq!(code(c.lock(LckMode::Is).await), readonly);
+    assert_eq!(code(c.set_lock_mode(LckMode::S).await), readonly);
+    assert_eq!(code(c.set_lock_mode(LckMode::X).await), readonly);
+    assert_eq!(read(&mut c).await.unwrap(), (1, 10));
+    assert_eq!(code(c.truncate().await), readonly);
+
+    assert_eq!(code(trx.table_lock(id, LckMode::Ix).await), readonly);
+    assert_eq!(code(trx.schema_lock_exclusive().await), readonly);
+    assert_eq!(code(trx.table_drop("db/t").await), readonly);
+    assert_eq!(code(trx.table_rename("db/t", "db/u").await), readonly);
+    assert_eq!(code(trx.index_drop(index).await), readonly);
+    assert_eq!(code(trx.start(TrxLevel::RepeatableRead).await), readonly);
+    let s = TableSchema::new("db/new", TblFmt::Compact, 0).unwrap();
+    assert_eq!(code(trx.table_create(&s).await), readonly);
+
+    trx.schema_lock_shared().await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    assert_eq!(rows(&e, &trx, "by_v").await.unwrap(), [(1, 10)]);
+    trx.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor never returns the current version of a row in a past
+/// transaction, nor a past one after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursors_do_not_mix_past_and_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_keeping(dir.path()).await;
+    for id in 1..=20 {
+        set(&e, id * 10, Some(1)).await;
+    }
+    let lsn = e.current_lsn().unwrap();
+    for id in 1..=20 {
+        set(&e, id * 10, Some(2)).await;
+    }
+    let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+    let now = begin(&e).await;
+    let not_found = Some(DbErr::RecordNotFound);
+
+    // A search or move that finds nothing leaves no row to read, whatever
+    // the cursor was on before.
+    let t = e.open_table("db/t", Some(&past)).await.unwrap();
+    for name in ["PRIMARY", "by_v"] {
+        let mut c = t.open_index_using_name(name).await.unwrap();
+        c.set_cluster_access();
+        let mut key = match name {
+            "PRIMARY" => c.clust_search_tuple_create(),
+            _ => c.sec_search_tuple_create(),
+        };
+        for (value, mode) in [
+            (15, SrchMode::Ge),
+            (2, SrchMode::Ge),
+            (999, SrchMode::Ge),
+            (0, SrchMode::Le),
+        ] {
+            for exact in [MatchMode::Exact, MatchMode::ExactPrefix] {
+                c.first().await.unwrap();
+                assert_eq!(read(&mut c).await.unwrap(), (10, 1));
+                c.set_match_mode(exact);
+                key.write_u32(0, value).unwrap();
+                let r = c.moveto(&key, mode).await.into_result();
+                assert!(r.is_err(), "{name} {value}: {r:?}");
+                assert_eq!(code(read(&mut c).await), not_found);
+            }
+        }
+        c.last().await.unwrap();
+        assert_eq!(read(&mut c).await.unwrap(), (200, 1));
+        assert_eq!(code(c.next().await), Some(DbErr::EndOfIndex));
+        assert_eq!(code(read(&mut c).await), not_found);
+        c.first().await.unwrap();
+        assert_eq!(code(c.prev().await), Some(DbErr::EndOfIndex));
+        assert_eq!(code(read(&mut c).await), not_found);
+    }
+    drop(t);
+
+    // From a past transaction to the present and back. The cursor has
+    // read ahead by then.
+    let mut c = e.open_table("db/t", Some(&past)).await.unwrap();
+    for (trx, v, next, next_v) in [(&past, 1, &now, 2), (&now, 2, &past, 1)] {
+        c.reset().await.unwrap();
+        c.attach_trx(trx).unwrap();
+        c.first().await.unwrap();
+        for _ in 0..8 {
+            c.next().await.unwrap();
+        }
+        assert_eq!(read(&mut c).await.unwrap(), (90, v));
+        c.reset().await.unwrap();
+        c.attach_trx(next).unwrap();
+        assert!(!c.is_positioned());
+        assert_eq!(code(read(&mut c).await), not_found);
+        assert_eq!(code(c.next().await), not_found);
+        c.first().await.unwrap();
+        assert_eq!(read(&mut c).await.unwrap(), (10, next_v));
+    }
+    // Between ordinary transactions the position is kept, as in 1.0.6.
+    c.reset().await.unwrap();
+    c.attach_trx(&now).unwrap();
+    c.first().await.unwrap();
+    c.reset().await.unwrap();
+    c.attach_trx(&now).unwrap();
+    c.next().await.unwrap();
+    assert_eq!(read(&mut c).await.unwrap(), (20, 2));
+    drop(c);
+    past.commit().await.unwrap();
+    now.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn ddl(e: &Engine) -> Trx {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx
+}
+
+/// A TRUNCATE after the LSN is an error, not an empty table, for cursors
+/// opened before it and after it; ordinary reads go on.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_reads_of_a_truncated_table(
+    #[values(true, false)] file_per_table: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    e.database_create("db").await.unwrap();
+    create_table(&e, "db/t").await;
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    let missing = Some(DbErr::MissingHistory);
+    let mut before = 0;
+    for id in 1..=20 {
+        before = set(&e, id, Some(1)).await;
+    }
+    let past = e.trx_begin_at_lsn(before).await.unwrap();
+    let mut open = e.open_table("db/t", Some(&past)).await.unwrap();
+    open.first().await.unwrap();
+    assert_eq!(read(&mut open).await.unwrap(), (1, 1));
+
+    e.table_truncate("db/t").await.unwrap();
+    let truncated = e.current_lsn().unwrap();
+    // Also the rows it has read ahead.
+    assert_eq!(code(read(&mut open).await), missing);
+    assert_eq!(code(open.first().await), missing);
+    assert_eq!(code(read(&mut open).await), Some(DbErr::RecordNotFound));
+    drop(open);
+    for name in ["PRIMARY", "by_v"] {
+        assert_eq!(code(rows(&e, &past, name).await), missing);
+    }
+    past.commit().await.unwrap();
+    assert_eq!(code(rows_at(&e, before).await), missing);
+    let after = set(&e, 1, Some(3)).await;
+    set(&e, 1, Some(4)).await;
+    assert_eq!(rows_at(&e, truncated).await.unwrap(), []);
+    assert_eq!(rows_at(&e, after).await.unwrap(), [(1, 3)]);
+    assert_eq!(code(rows_at(&e, before).await), missing);
+    let now = begin(&e).await;
+    assert_eq!(rows(&e, &now, "PRIMARY").await.unwrap(), [(1, 4)]);
+    now.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Tables and indexes created, dropped or renamed after the LSN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_reads_after_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_keeping(dir.path()).await;
+    let before = set(&e, 1, Some(10)).await;
+    set(&e, 1, Some(20)).await;
+    let past = e.trx_begin_at_lsn(before).await.unwrap();
+    let missing = Some(DbErr::MissingHistory);
+    let gone = Some(DbErr::TableNotFound);
+
+    // An index of now has no entries for the row of then.
+    let trx = ddl(&e).await;
+    let mut s = trx.index_schema_create("new_v", "db/t").await.unwrap();
+    s.add_col("v", 0).unwrap();
+    trx.index_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(code(rows(&e, &past, "new_v").await), missing);
+    assert_eq!(rows(&e, &past, "by_v").await.unwrap(), [(1, 10)]);
+    let created = e.trx_begin_at_lsn(e.current_lsn().unwrap()).await.unwrap();
+    set(&e, 1, Some(30)).await;
+    assert_eq!(rows(&e, &created, "new_v").await.unwrap(), [(1, 20)]);
+    created.commit().await.unwrap();
+
+    let mut open = {
+        let t = e.open_table("db/t", Some(&past)).await.unwrap();
+        t.open_index_using_name("by_v").await.unwrap()
+    };
+    open.set_cluster_access();
+    open.first().await.unwrap();
+    let index = e.index_get_id("db/t", "by_v").await.unwrap();
+    let trx = ddl(&e).await;
+    trx.index_drop(index).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(code(read(&mut open).await), gone);
+    assert_eq!(code(open.first().await), gone);
+    drop(open);
+    assert_eq!(code(rows(&e, &past, "by_v").await), gone);
+
+    let trx = ddl(&e).await;
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(code(rows(&e, &past, "PRIMARY").await), gone);
+    let trx = ddl(&e).await;
+    trx.table_rename("db/u", "db/t").await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, &past, "PRIMARY").await.unwrap(), [(1, 10)]);
+
+    let trx = ddl(&e).await;
+    trx.table_drop("db/t").await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(code(rows(&e, &past, "PRIMARY").await), gone);
+    create_table(&e, "db/t").await;
+    assert_eq!(code(rows(&e, &past, "PRIMARY").await), missing);
+    past.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Past scans while the table is truncated or the index dropped: all the
+/// rows of then or an error.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn past_scans_race_with_ddl(
+    #[values(true, false)] file_per_table: bool,
+    #[values(true, false)] truncate: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    e.database_create("db").await.unwrap();
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    for _ in 0..8 {
+        create_table(&e, "db/t").await;
+        let trx = begin(&e).await;
+        for id in 0..1000 {
+            put(&e, &trx, id, Some(id)).await;
+        }
+        let lsn = trx.commit_with_lsn().await.unwrap().unwrap();
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let e = e.clone();
+            readers.spawn(async move {
+                let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+                let mut n = 0;
+                let err = loop {
+                    match rows(&e, &past, "by_v").await {
+                        Ok(r) => assert_eq!(r.len(), 1000),
+                        Err(e) => break e.code(),
+                    }
+                    n += 1;
+                };
+                past.commit().await.unwrap();
+                (n, err)
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let want = if truncate {
+            e.table_truncate("db/t").await.unwrap();
+            DbErr::MissingHistory
+        } else {
+            let index = e.index_get_id("db/t", "by_v").await.unwrap();
+            let trx = ddl(&e).await;
+            trx.index_drop(index).await.unwrap();
+            trx.commit().await.unwrap();
+            DbErr::TableNotFound
+        };
+        for (_, err) in readers.join_all().await {
+            assert_eq!(err, want);
+        }
+        let trx = ddl(&e).await;
+        trx.table_drop("db/t").await.unwrap();
+        trx.commit().await.unwrap();
+        // The table goes in the background if a cursor was open.
+        while e.table_get_id("db/t").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

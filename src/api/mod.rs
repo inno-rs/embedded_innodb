@@ -168,3 +168,5 @@ pub use api0sch::{
 pub use api0tpl::{Tuple, TupleKind};
 pub use api0trx::{SchemaVisitor, Trx};
 pub use api0types::*;
+
+pub use crate::trx::trx0purge::HistoryRetention;

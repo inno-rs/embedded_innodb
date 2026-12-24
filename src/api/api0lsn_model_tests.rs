@@ -12,7 +12,6 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rstest::rstest;
@@ -241,15 +240,6 @@ fn floor(srv: &Srv) -> Lsn {
     srv.trx_sys.state().history_floor
 }
 
-async fn begin_at(e: &Engine, lsn: Lsn) -> Result<Trx> {
-    let trx = e.srv().unwrap().trx_sys.trx_begin_at_lsn(lsn).await?;
-    Ok(Trx {
-        engine: e.inner.clone(),
-        trx: Some(trx),
-        latch: Mutex::new(None),
-    })
-}
-
 fn random_retention(rng: &mut ChaCha8Rng) -> HistoryRetention {
     match rng.random_range(0..5) {
         0 => HistoryRetention::None,
@@ -324,7 +314,7 @@ async fn past_reads_match_the_model(
                     .clamp(created, e.current_lsn().unwrap());
                     let below = lsn < floor(&srv);
                     let what = format!("seed {seed} step {step} lsn {lsn}");
-                    match begin_at(&e, lsn).await {
+                    match e.trx_begin_at_lsn(lsn).await {
                         Ok(trx) => {
                             assert!(!below, "{what}");
                             let want = at(&history, lsn);
@@ -442,7 +432,7 @@ async fn concurrent_past_reads_match_the_model(
                         continue;
                     }
                     // The floor only moves up.
-                    let below = begin_at(&e, floor_now - 1).await;
+                    let below = e.trx_begin_at_lsn(floor_now - 1).await;
                     assert_eq!(
                         below.err().map(|e| e.code()),
                         Some(DbErr::MissingHistory)
@@ -455,7 +445,7 @@ async fn concurrent_past_reads_match_the_model(
                         assert!(a == scan(&e, &trx, "by_k", false).await);
                         trx.commit().await.unwrap();
                     }
-                    let trx = match begin_at(&e, lsn).await {
+                    let trx = match e.trx_begin_at_lsn(lsn).await {
                         Ok(trx) => trx,
                         Err(err) => {
                             assert_eq!(err.code(), DbErr::MissingHistory);
@@ -508,7 +498,7 @@ async fn a_past_read_waits_for_a_commit_in_progress() {
     let rseg = srv.trx_sys.rseg(srv.trx_sys.rseg_ids()[0]).unwrap();
     let committing = rseg.lock().await;
     let e2 = e.clone();
-    let past = tokio::spawn(async move { begin_at(&e2, created).await });
+    let past = tokio::spawn(async move { e2.trx_begin_at_lsn(created).await });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!past.is_finished());
     drop(committing);
