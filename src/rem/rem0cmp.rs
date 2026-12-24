@@ -99,6 +99,16 @@ pub fn dtype_get_pad_char(mtype: u16, prtype: u32) -> Option<u8> {
     }
 }
 
+/// The character a variable-length key column is padded with when it is
+/// compared, or `None` if a shorter value that is a prefix sorts first.
+pub(crate) fn key_pad_char(mtype: u16, prtype: u32) -> Option<u8> {
+    if is_whole_field(mtype, prtype) {
+        None
+    } else {
+        dtype_get_pad_char(mtype, prtype)
+    }
+}
+
 /// `cmp_collate`: the latin1 ordering hook; 1.0.6 defaults to ASCII.
 #[inline]
 fn cmp_collate(code: u8) -> u8 {
