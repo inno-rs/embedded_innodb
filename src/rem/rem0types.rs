@@ -9,12 +9,15 @@
 //! lower layers do not depend on the dictionary cache. The dictionary
 //! builds an [`IndexDef`] for each index it loads.
 
+use std::sync::OnceLock;
+
 use crate::{
     data::data0types::{
         DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT, DATA_DOUBLE,
         DATA_FIXBINARY, DATA_FLOAT, DATA_INT, DATA_NOT_NULL, DATA_SYS,
         DATA_SYS_CHILD, DType,
     },
+    fsp::fsp0fsp::InodeRef,
     innodb::innodb0types::{PageId, PageNo, SpaceId},
 };
 
@@ -182,6 +185,42 @@ pub fn dtype_get_fixed_size_low(
     }
 }
 
+/// The inodes of the two file segments of an index tree, as the segment
+/// headers on its root name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSegs {
+    /// `PAGE_BTR_SEG_LEAF`.
+    pub leaf: InodeRef,
+    /// `PAGE_BTR_SEG_TOP`.
+    pub top: InodeRef,
+}
+
+/// The [`TreeSegs`] of an index, once they are known. They stay the same as
+/// long as the tree exists, so nothing resets them: a new tree gets a new
+/// [`IndexDef`], also if it has the id and the root page of the old one.
+/// A clone of an `IndexDef` doesn't take them along, because it may be
+/// given another root.
+#[derive(Debug, Default)]
+pub struct TreeSegsCell(OnceLock<TreeSegs>);
+
+impl TreeSegsCell {
+    /// The segments, if they are known.
+    pub fn get(&self) -> Option<TreeSegs> {
+        self.0.get().copied()
+    }
+
+    /// Keeps `segs`, unless they are known already.
+    pub fn set(&self, segs: TreeSegs) {
+        let _ = self.0.set(segs);
+    }
+}
+
+impl Clone for TreeSegsCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// The record descriptor: the part of `dict_index_t` the record, page and
 /// B-tree layers use.
 #[derive(Clone, Debug)]
@@ -212,6 +251,8 @@ pub struct IndexDef {
     /// The last field is the restore field of normalised keys: it is not
     /// compared and not in node pointers.
     pub restore: bool,
+    /// The file segments of the tree.
+    pub segs: TreeSegsCell,
 }
 
 impl IndexDef {
@@ -239,6 +280,7 @@ impl IndexDef {
             n_nullable,
             format_zip: false,
             restore: false,
+            segs: TreeSegsCell::default(),
         }
     }
 

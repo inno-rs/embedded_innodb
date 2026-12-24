@@ -17,12 +17,17 @@ pub(crate) mod tests {
             btr0upd::{Upd, UpdField},
         },
         fil::fil0types::FILL_NULL,
-        fsp::fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp::fsp0fsp::{
+            FsegHeaderRef, InodeRef, fseg_create, fseg_inode_get,
+            fseg_n_reserved_pages_low, fsp_header_init, fsp_validate,
+        },
+        fsp::fsp0types::Direction,
         fut::fut0fut::FilePages,
         innodb::innodb0types::{DbErr, PageId},
         page::{
             page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
             page0page::{
+                PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
                 page_get_infimum_rec, page_get_level, page_get_n_recs,
                 page_get_user_recs, page_rec_get_heap_no, page_rec_get_next,
                 page_rec_is_supremum,
@@ -30,7 +35,7 @@ pub(crate) mod tests {
         },
         rem::{
             rem0rec::{rec_get_nth_field, rec_get_offsets},
-            rem0types::{DICT_NORMALIZED, IndexDef},
+            rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, IndexDef},
         },
         tests::test0utils::{
             kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
@@ -1295,6 +1300,102 @@ pub(crate) mod tests {
         let got: Vec<u32> =
             scan(&mut io, &index).into_iter().map(|(k, _)| k).collect();
         assert_eq!(got, vec![n - 3, n - 2, n - 1]);
+    }
+
+    /// The segments that the root of `index` names.
+    fn segs_on_root(io: &mut MemBtr, index: &IndexDef) -> [InodeRef; 2] {
+        [PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP].map(|off| {
+            let h =
+                FsegHeaderRef { page_no: index.page, off: PAGE_HEADER + off };
+            block(fseg_inode_get(io, index.space, h)).unwrap()
+        })
+    }
+
+    /// Allocating a page doesn't latch the root: it takes the segments from
+    /// memory. The latch of the space comes first, then the inodes and at
+    /// last the new page. Without a search before, it reads the root once.
+    #[rstest]
+    fn allocating_a_page_leaves_the_root_alone(
+        #[values(false, true)] comp: bool,
+        #[values(0, 1)] level: usize,
+    ) {
+        let (mut io, index) = new_tree(comp);
+        let root = index.root_page_id();
+        assert_eq!(index.segs.get(), None);
+        tree_insert(&mut io, &index, 1, None).unwrap();
+        let on_root = segs_on_root(&mut io, &index);
+        let segs = index.segs.get().unwrap();
+        assert_eq!([segs.leaf, segs.top], on_root);
+        let used = |io: &mut MemBtr| {
+            on_root.map(|i| {
+                block(fseg_n_reserved_pages_low(io, SPACE, i)).unwrap().1
+            })
+        };
+
+        // A copy doesn't take the segments along.
+        let unknown = index.clone();
+        for (index, reads_root) in
+            [(&index, false), (&unknown, true), (&unknown, false)]
+        {
+            let mut want = used(&mut io);
+            want[level] += 1;
+            block(io.commit()).unwrap();
+            block(io.lock_index(root, true)).unwrap();
+            io.latched.clear();
+            let dir = Direction::FspNoDir;
+            let new = block(btr_page_alloc(&mut io, index, 0, dir, level))
+                .unwrap()
+                .unwrap();
+            let mut order = std::mem::take(&mut io.latched);
+            block(io.commit()).unwrap();
+            if reads_root {
+                assert_eq!(order.remove(0), root);
+            }
+            let inodes = on_root[level].page_no;
+            let want_order = [0, inodes, new.page_no]
+                .map(|page_no| PageId { space_id: SPACE, page_no });
+            assert_eq!(order, want_order);
+            assert_eq!(used(&mut io), want);
+        }
+    }
+
+    /// A tree is freed, and a new one gets the same root page and index id,
+    /// but other inodes. Its `IndexDef` is made from that of the old tree,
+    /// and must not have the old segments.
+    #[rstest]
+    fn a_new_tree_on_the_same_root_has_its_own_segments(
+        #[values(false, true)] comp: bool,
+    ) {
+        let (mut io, old) = new_tree(comp);
+        for k in 0..300 {
+            tree_insert(&mut io, &old, k, Some(&val(k, 200))).unwrap();
+        }
+        let old_segs = old.segs.get().unwrap();
+        // A page for the header of another segment, which takes the first
+        // inode that the old tree gives back.
+        let other =
+            block(fseg_create(&mut io, SPACE, 0, PAGE_DATA)).unwrap().unwrap();
+        block(io.commit()).unwrap();
+        block(btr_free_but_not_root(&mut io, SPACE, old.page)).unwrap();
+        block(btr_free_root(&mut io, SPACE, old.page)).unwrap();
+        block(io.commit()).unwrap();
+        block(fseg_create(&mut io, SPACE, other, PAGE_DATA + 100))
+            .unwrap()
+            .unwrap();
+        block(io.commit()).unwrap();
+        let root =
+            block(btr_create(&mut io, DICT_CLUSTERED, SPACE, old.id, comp))
+                .unwrap()
+                .unwrap();
+        block(io.commit()).unwrap();
+        assert_eq!(root, old.page);
+
+        let index = old.clone();
+        for k in 0..2000 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 200))).unwrap();
+        }
+        assert_ne!(index.segs.get(), Some(old_segs));
+        validate(&mut io, &index);
     }
 
     proptest! {

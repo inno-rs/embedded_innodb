@@ -664,14 +664,29 @@ lower limit that the descent has seen, and then searches for the last key below 
 with `PAGE_CUR_L`. Without that limit, it would need two descents if the first rows of
 a page are gone.
 
+**Done for all formats:** the limit in `BtrCur::low`, and the forward scan without its
+check. The key of a node pointer has all the fields that order a leaf, also in typed
+indexes and those of 1.0.6. The only key that means nothing is the one with the min-rec
+flag, and its page has no page before it. The limit is as good as the saved position:
+both are right as long as the modify clock of the page is the same, so **a split that
+raises the lower limit of a page has to increment its clock**, even if it moves no
+record.
+
+One case still follows `prev`: a scan that doesn't know the limit, because it came to
+its page through `next` or opened the cursor to go forward, and then turns round.
+Without `prev` it would need a second search. In the new format, the high key of the
+page before is the limit, so `move_to_next_page` has to keep it. For a cursor that was
+opened to go forward, the search has to keep the limit too, or a second search has to
+do.
+
 But scans aren't the only ones, as the issue suggests. These follow `prev` or check
 it:
 
 | Place | Instead |
 |---|---|
-| `btr0pcur.rs:425`, forward scan | drop the check |
+| `btr0pcur.rs:425`, forward scan | drop the check (done) |
 | `btr0pcur.rs:271,501` | only ask whether it is `FIL_NULL`, which stays right |
-| `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above |
+| `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above (done, but for the case above) |
 | `btr0cur.rs:306-331`, `BTR_MODIFY_TREE` latches the left neighbour | find it through the tree: the pointer before in the father, or a search with `PAGE_CUR_L` for the lower limit. The index latch is exclusive, so it can't change |
 | `btr0cur.rs:1810`, `btr_cur_pess_upd_restore_supremum` | the page latched above |
 | `btr0btr.rs:1199,1606,1817,2038`, split, level list, merge, discard | the page latched above |
@@ -684,9 +699,15 @@ stops being exact only with step 8, so these changes can be made one at a time.
 
 ### Allocating a page
 
-`btr_page_alloc` (`src/btr/btr0btr.rs:452`) latches the root for the segment headers.
-The format leaves those where they are. The new split must read them from memory, see
-blink-split.md.
+`btr_page_alloc` used to latch the root for the segment headers. The format leaves
+those where they are. The new split must read them from memory, see blink-split.md.
+
+**Done for all formats:** the first search in a tree keeps the two inodes in
+`IndexDef::segs`, and `btr_page_alloc` takes them from there. They are fixed from
+`btr_create` until the tree is freed, so nothing resets them. TRUNCATE, DROP and a new
+index all lead to a new `IndexDef`, and a copy of one starts without them. In debug
+builds, `btr_page_alloc` compares them with the root if it is latched anyway. The insert
+buffer still latches its root, because its free pages are in a list there.
 
 ## The steps
 
@@ -701,7 +722,7 @@ created in the new format.
 | 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
 | 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
 | 6 | **The search** with prefixes | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
-| 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag, segment headers in memory | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
+| 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag. The backward scans and the segment headers in memory are done | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
 | 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Loom, and a crash after each of the three steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
 | 9 | **The book and `ON_DISK.md`** | 6, 8 | – | – |
 

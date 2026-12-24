@@ -633,6 +633,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 pb.row_cache.direction =
                     if moves_up { CurOp::Next } else { CurOp::Prev };
             }
+            pb.pcur.btr_cur.keep_low = !moves_up;
             if direction != CurOp::MoveTo {
                 let (process, _) =
                     sel_restore_position(io, index, &mut pb.pcur, moves_up)

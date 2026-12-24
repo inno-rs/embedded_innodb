@@ -16,11 +16,13 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        btr::btr0io::BtrIo,
+        btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
         buf::pool::PoolImpl,
         fut::fut0fut::{FilePages, PageLatch},
+        innodb::innodb0types::{DbErr, TrxId},
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         mtr::mtr0mtr::redo_verified_pages,
+        page::page0page::PAGE_HEAP_NO_SUPREMUM,
         row::{
             row0env::RowEnv,
             row0ext::{BtrExtern, ExternRead},
@@ -29,7 +31,7 @@ mod tests {
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
             row0test::{Env, key1, t1_row},
-            row0types::RowTable,
+            row0types::{RecCopy, RowTable},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
             row0vers::row_vers_impl_x_locked,
         },
@@ -772,6 +774,203 @@ mod tests {
         io.commit().await.unwrap();
     }
 
+    /// A locking scan of the clustered index from the right end. Returns
+    /// the values of `c1`.
+    async fn locking_scan(
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+        mode: LockMode,
+    ) -> Result<Vec<u32>, DbErr> {
+        let mut pb = Prebuilt::new(t.clone(), 0);
+        pb.select_lock_type = mode;
+        let mut dir = CurOp::MoveTo;
+        let mut out = Vec::new();
+        loop {
+            let r = row_search_for_client(
+                env,
+                trx,
+                &mut pb,
+                SrchMode::L,
+                MatchMode::Default,
+                dir,
+            )
+            .await;
+            match r {
+                Ok(()) => {}
+                Err(DbErr::EndOfIndex) => return Ok(out),
+                Err(e) => return Err(e),
+            }
+            let c1 = pb.current().unwrap().field(0).unwrap();
+            out.push(u32::from_be_bytes(c1.try_into().unwrap()));
+            pb.row_cache.next();
+            dir = CurOp::Prev;
+        }
+    }
+
+    /// The first `c1` of each leaf of the clustered index but the first.
+    async fn first_keys(e: &Env, t: &RowTable) -> Vec<u32> {
+        let mut io = e.io.mtr().await.unwrap();
+        let def = &t.clust().def;
+        let mut c = BtrPcur::new(def);
+        c.open_at_index_side(&mut io, true, def, BTR_SEARCH_LEAF)
+            .await
+            .unwrap();
+        let (mut out, mut page) = (Vec::new(), c.page());
+        while c.move_to_next_user_rec(&mut io).await.unwrap() {
+            if c.page() != page {
+                page = c.page();
+                let p = io.page(page.space_id, page.page_no).await.unwrap();
+                let r = RecCopy::from_buf(p, c.rec(), def).unwrap();
+                let c1 = r.field(0).unwrap().try_into().unwrap();
+                out.push(u32::from_be_bytes(c1));
+            }
+        }
+        io.commit().await.unwrap();
+        out
+    }
+
+    /// The locks of a backward locking read are those of 1.0.6: with READ
+    /// COMMITTED it locks the supremum of a page if the first record of the
+    /// page after it is gone, and otherwise doesn't pass the supremum.
+    #[rstest]
+    #[tokio::test]
+    async fn backward_locking_reads_lock_as_before(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(false, true)] delete_firsts: bool,
+        #[values(
+            IsolationLevel::ReadCommitted,
+            IsolationLevel::RepeatableRead
+        )]
+        level: IsolationLevel,
+    ) {
+        let mut e = Env::new(format).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut rows: Vec<u32> = (1..=600).collect();
+        for &c1 in &rows {
+            insert(&env, &trx, &t, c1, &(c2_of(c1, 0), vec![1; 150])).await;
+        }
+        trx.commit().await.unwrap();
+        let firsts = first_keys(&e, &t).await;
+        assert!(firsts.len() > 3);
+        if delete_firsts {
+            let trx =
+                e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            for &c1 in &firsts {
+                delete(&e, &env, &trx, &t, c1).await;
+            }
+            trx.commit().await.unwrap();
+            let purge = TrxPurge::new(&e.sys);
+            purge.run_until_idle(&mut env.purger()).await.unwrap();
+            rows.retain(|c1| !firsts.contains(c1));
+        }
+        rows.reverse();
+
+        let trx = e.sys.trx_begin(level).await.unwrap();
+        let got = locking_scan(&env, &trx, &t, LockMode::X).await.unwrap();
+        assert_eq!(got, rows);
+        let on_supremum = e
+            .lock_sys
+            .trx_locks(TrxId(trx.id()))
+            .iter()
+            .filter(|l| l.page_id.is_some())
+            .filter(|l| l.heap_nos.contains(&PAGE_HEAP_NO_SUPREMUM))
+            .count();
+        let want = match level {
+            IsolationLevel::ReadCommitted if delete_firsts => firsts.len() + 1,
+            // The one at the end of the index.
+            IsolationLevel::ReadCommitted => 1,
+            _ => 0,
+        };
+        assert_eq!(on_supremum, want);
+        trx.commit().await.unwrap();
+    }
+
+    /// Backward locking scans while other transactions insert and delete
+    /// rows, with purge: the scans wait for row locks in the middle of a
+    /// page, and find the page split, merged or gone. The rows that nobody
+    /// deletes appear in every scan, each once and in order.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn backward_locking_scans_meet_changes(
+        #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+        imp: PoolImpl,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        use std::time::Duration;
+        const ROWS: u32 = 1500;
+        const RR: IsolationLevel = IsolationLevel::RepeatableRead;
+        let mut e = Env::new_pool(imp, format).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        e.lock_sys.set_lock_wait_timeout(Some(Duration::from_secs(60)));
+        let trx = e.sys.trx_begin(RR).await.unwrap();
+        let stable: Vec<u32> =
+            (0..ROWS).rev().filter(|c| c % 8 == 0).collect();
+        for &c1 in &stable {
+            insert(&env, &trx, &t, c1, &(c2_of(c1, 0), vec![1; 200])).await;
+        }
+        trx.commit().await.unwrap();
+        let e = Arc::new(e);
+
+        let writer = {
+            let (e, env, t) = (e.clone(), env.clone(), t.clone());
+            tokio::spawn(async move {
+                let purge = TrxPurge::new(&e.sys);
+                let mut rng = Rng(0x51_7CC1_B727_220A);
+                for round in 0..25 {
+                    let from = rng.below(u64::from(ROWS)) as u32;
+                    let mut run: Vec<u32> =
+                        (from..from + 100).filter(|c| c % 8 != 0).collect();
+                    if round % 2 == 0 {
+                        run.reverse();
+                    }
+                    // Each statement is a transaction, so nobody waits in a
+                    // circle.
+                    for &c1 in &run {
+                        let trx = e.sys.trx_begin(RR).await.unwrap();
+                        let v = (c2_of(c1, 0), vec![2; 200]);
+                        insert(&env, &trx, &t, c1, &v).await;
+                        trx.commit().await.unwrap();
+                    }
+                    for &c1 in &run {
+                        let trx = e.sys.trx_begin(RR).await.unwrap();
+                        delete(&e, &env, &trx, &t, c1).await;
+                        trx.commit().await.unwrap();
+                    }
+                    purge.run_until_idle(&mut env.purger()).await.unwrap();
+                }
+            })
+        };
+        let mut n = 0;
+        while !writer.is_finished() || n == 0 {
+            for level in [RR, IsolationLevel::ReadCommitted] {
+                let trx = e.sys.trx_begin(level).await.unwrap();
+                let mode = if n % 2 == 0 { LockMode::X } else { LockMode::S };
+                let mut got = tokio::time::timeout(
+                    Duration::from_secs(120),
+                    locking_scan(&env, &trx, &t, mode),
+                )
+                .await
+                .expect("the scan hangs")
+                .unwrap();
+                trx.commit().await.unwrap();
+                assert!(got.is_sorted_by(|a, b| a > b), "order: {got:?}");
+                got.retain(|c1| c1 % 8 == 0);
+                assert_eq!(got, stable);
+                n += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        writer.await.unwrap();
+        eprintln!("{imp:?} {format:?}: {n} scans");
+        TrxPurge::new(&e.sys).run_until_idle(&mut env.purger()).await.unwrap();
+        e.validate(&t).await;
+    }
+
     /// Transactions of several tasks on a multi-threaded runtime update
     /// overlapping rows in random order: lock waits, deadlocks (the
     /// victim is rolled back whole) and lock wait timeouts (the statement
@@ -787,7 +986,6 @@ mod tests {
             time::Duration,
         };
 
-        use crate::innodb::innodb0types::DbErr;
         const ROWS: u32 = 24;
         const TASKS: u64 = 6;
         const TRXS: u64 = 30;

@@ -123,16 +123,16 @@ buffering the row.
 
 ### 4. Allocating a page latches the root
 
-`btr_page_alloc` calls `btr_root_block_get`, which latches the root exclusively
-to read where the file segments are. In step 1 this happens while `P` is
+In 1.0.6, `btr_page_alloc` calls `btr_root_block_get`, which latches the root
+exclusively to read where the file segments are. In step 1 this happens while `P` is
 latched. It is a second page that others wait for, and it is latched upwards.
 Today's searches keep the father until they have the child. So a search can hold
 the root and wait for `P`, while the split holds `P` and waits for the root.
 That is a deadlock, and today only the exclusive index latch prevents it.
 
-The segment headers don't change after the index is created. **They should be
-read once, when the index is opened, and kept with it.** Then a split has no
-need for the root. The latches of the space (`fsp` header, segment inodes) are
+The segment headers don't change after the index is created. **So they are read
+once, by the first search, and kept with the index** (`IndexDef::segs`). A split
+has no need for the root. The latches of the space (`fsp` header, segment inodes) are
 still taken in step 1. They come after all pages of a tree in the latch order,
 and nobody waits for a tree page while holding them.
 

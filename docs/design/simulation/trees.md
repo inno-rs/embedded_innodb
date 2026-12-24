@@ -118,9 +118,9 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | G1 | **Descent under index S against a split or merge under index X** (`btr0cur.rs:478`; the index latch is released at the leaf, `:556`). | A search finds each row that is there all the time. | by luck: `concurrent_tasks_share_an_index` (6 tasks; checks hangs and the end result, not each read) | Shuttle (P2) with a model of the rows | high |
-| G2 | **A forward scan steps to the next page while that page or its own is merged** (`btr0pcur.rs:406`; the scan has no index latch). | Rows in order, none missing or twice. `next.prev != page` counts as corruption, so the merge must have both latches. | none: scans are single-threaded in `btr0pcur_tests` (`interrupted_scan` changes the tree between steps, on `MemBtr`) | Shuttle (P2) | high |
+| G2 | **A forward scan steps to the next page while that page or its own is merged** (`move_to_next_page`; the scan has no index latch). | Rows in order, none missing or twice. The scan must have the next page latched before it lets go of its own. | by luck: `scans_meet_splits_and_merges` (all pools; notices a scan that lets go too early) | Shuttle (P2) | high |
 | G3 | **A forward scan (left before right) against a split (left, page, right)** (`btr0cur.rs:297-340`). | No circle. | by luck: the multi-task tests | Shuttle (P2) | medium |
-| G4 | **A backward scan gives up its latch between two pages** (`btr0pcur.rs:440`), and the left page is split, merged, or gets rows. | Each row that is there all the time appears once, in order. | by luck: `interrupted_scan` (single thread, memory) | Shuttle (P2) | high |
+| G4 | **A backward scan gives up its latch between two pages** (`move_backward_from_page`), and the left page is split, merged, or gets rows. | Each row that is there all the time appears once, in order. | covered between two steps: `each_step_matches_the_model` compares each step with a set, `a_split_to_the_left_raises_the_limit`. While others work: `scans_meet_splits_and_merges`, `backward_locking_scans_meet_changes` (all pools) | exists; Shuttle (P2) | high |
 | G5 | **The left sibling is read under S, released, and latched** (`left_sibling`, `btr0cur.rs:358`). The index latch must forbid a change in between. | The check `left.next == page` never fails. | by luck: the multi-task tests | Shuttle (P2) | medium |
 | G6 | **A position is restored after its page left the pool and came back in another frame** (`btr0pcur.rs:583`). The clock belongs to the frame. | "Optimistic" only if it is the same frame and the same stay in the pool. | none: `MemBtr` has a clock per page, so `store_and_restore` can't see it. See **X3** | unit test on a real pool, then P2 | high |
 | G7 | **A position is restored on a page that was freed or belongs to another tree now** (`latch_page(stored.page)`, `btr0pcur.rs:582`). | The clock differs, and the search starts at the root. The page is read from disk only to find that out. | none | unit test on a real pool | high |
@@ -301,7 +301,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 19 | 8 | 0 | 27 |
+| covered | 20 | 8 | 0 | 28 |
 | by luck | 29 | 21 | 4 | 54 |
-| none | 30 | 17 | 7 | 54 |
+| none | 29 | 17 | 7 | 53 |
 | Sum | 78 | 46 | 11 | 135 |

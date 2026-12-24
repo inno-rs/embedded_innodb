@@ -6,9 +6,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+
+use rstest::rstest;
 
 use crate::{
     btr::{
@@ -23,16 +28,18 @@ use crate::{
             btr_cur_search_to_nth_level,
         },
         btr0io::BtrIo,
+        btr0pcur::BtrPcur,
         btr0types::*,
         btr0upd::{Upd, UpdField},
     },
-    buf::pool::{BufPoolConfig, HashPool, tests::conformance::Env},
+    buf::pool::{BufPoolConfig, HashPool, PoolImpl, tests::conformance::Env},
     data::data0types::{BigRec, DATA_BLOB},
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
         fsp0fsp::{fsp_header_init, fsp_validate},
         fsp0io::SysAutoExtend,
     },
+    fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     log::{log0apply::recv_apply_log_rec_body, log0recv::recv_parse_log_rec},
     mtr::{
@@ -45,8 +52,11 @@ use crate::{
         rem0rec::{rec_get_nth_field, rec_get_offsets},
         rem0types::{FieldDef, IndexDef},
     },
-    tests::test0utils::{
-        kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+    tests::{
+        test0pool::PoolFixture,
+        test0utils::{
+            kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+        },
     },
 };
 
@@ -613,4 +623,114 @@ async fn concurrent_tasks_share_an_index() {
     for (k, v) in &model {
         assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
     }
+}
+
+/// Scans in both directions, while other tasks insert and delete runs of
+/// keys. The keys that are multiples of 8 below `STABLE` stay all the time:
+/// every scan must return them all. No scan may go back or repeat a key.
+/// Above `STABLE` nothing stays, so whole pages become empty and go.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn scans_meet_splits_and_merges(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+    #[values(false, true)] comp: bool,
+) {
+    const STABLE: u32 = 3000;
+    const KEYS: u32 = 5000;
+    const WRITERS: u32 = 3;
+    let fx = PoolFixture::new(imp, &[(SP, 256)], 512, None).await;
+    let env = fx.env();
+    let mut index = kv_index_sys(comp);
+    {
+        let mut m = env.mtr().await.unwrap();
+        create_tree(&mut m, &mut index, true).await;
+        for k in (0..STABLE).step_by(8) {
+            insert(&mut m, &index, k, &val(k, 150)).await.unwrap();
+        }
+    }
+    let index = Arc::new(index);
+    let limit = Duration::from_secs(120);
+    let mut writers = Vec::new();
+    for t in 0..WRITERS {
+        let (env, index) = (env.clone(), index.clone());
+        writers.push(tokio::spawn(async move {
+            let mut m = env.mtr().await.unwrap();
+            let mut rng = 0x9e37_79b9_u32 ^ (t + 1);
+            let mut next = |n: u32| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                rng % n
+            };
+            for round in 0..40 {
+                let from = next(KEYS);
+                let mut run: Vec<u32> = (from..from + 100 + next(300))
+                    .filter(|k| k % 8 == 1 + t)
+                    .collect();
+                if round % 2 == 0 {
+                    run.reverse();
+                }
+                for &k in &run {
+                    let v = val(k, 100 + next(300) as usize);
+                    insert(&mut m, &index, k, &v).await.unwrap();
+                }
+                for &k in &run {
+                    assert!(delete(&mut m, &index, k).await.unwrap());
+                }
+            }
+        }));
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let mut scans = Vec::new();
+    for t in 0..4 {
+        let (env, index, done) = (env.clone(), index.clone(), done.clone());
+        scans.push(tokio::spawn(async move {
+            let forward = t % 2 == 0;
+            let latch = if t < 2 { BTR_SEARCH_LEAF } else { BTR_MODIFY_LEAF };
+            let mut m = env.mtr().await.unwrap();
+            let mut n = 0;
+            while !done.load(Ordering::Acquire) || n == 0 {
+                n += 1;
+                let mut c = BtrPcur::new(&index);
+                c.btr_cur.keep_low = !forward;
+                c.open_at_index_side(&mut m, forward, &index, latch)
+                    .await
+                    .unwrap();
+                let mut keys = Vec::new();
+                while if forward {
+                    c.move_to_next_user_rec(&mut m).await.unwrap()
+                } else {
+                    c.move_to_prev_user_rec(&mut m, &index).await.unwrap()
+                } {
+                    let p = m.page(SP, c.page().page_no).await.unwrap();
+                    keys.push(kv_rec_key(p, &index, c.rec()));
+                }
+                m.commit().await.unwrap();
+                if !forward {
+                    keys.reverse();
+                }
+                assert!(keys.is_sorted_by(|a, b| a < b), "scan {t}: order");
+                keys.retain(|k| k % 8 == 0);
+                assert!(
+                    keys.iter().copied().eq((0..STABLE).step_by(8)),
+                    "scan {t}: rows are missing"
+                );
+            }
+            n
+        }));
+    }
+    for w in writers {
+        tokio::time::timeout(limit, w).await.expect("writer hung").unwrap();
+    }
+    done.store(true, Ordering::Release);
+    let mut n = Vec::new();
+    for s in scans {
+        n.push(tokio::time::timeout(limit, s).await.expect("hung").unwrap());
+    }
+    eprintln!("{imp:?} comp={comp}: {n:?} scans");
+    let mut m = env.mtr().await.unwrap();
+    validate(&mut m, &index).await;
+    fsp_validate(&mut m, SP).await.unwrap();
+    m.commit().await.unwrap();
 }

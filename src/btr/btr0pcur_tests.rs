@@ -2,21 +2,24 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::tests::test0utils::block;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
     use rstest::rstest;
 
     use crate::{
         btr::{
-            btr0btr::btr_page_get_prev,
+            btr0btr::{btr_page_get_prev, btr_page_set_prev},
             btr0btr_tests::tests::{
-                SPACE, new_tree, tree_delete, tree_insert, validate,
+                SPACE, new_tree, new_tree_sized, tree_delete, tree_insert,
+                validate,
             },
+            btr0cur::{BtrCur, btr_cur_search_to_nth_level},
             btr0io::{BtrIo, MemBtr, PageLatch},
             btr0pcur::{BtrPcur, PosState, RelPos},
             btr0types::*,
         },
+        fil::fil0types::FILL_NULL,
         fut::fut0fut::FilePages,
         page::{
             page0cur::{
@@ -26,7 +29,7 @@ mod tests {
             },
             page0page::{page_get_infimum_rec, page_get_level},
         },
-        rem::rem0types::IndexDef,
+        rem::rem0types::{DICT_NORMALIZED, IndexDef},
         tests::test0utils::{kv_key, kv_rec_key},
     };
 
@@ -62,7 +65,7 @@ mod tests {
         block(pcur.open_at_index_side(&mut io, true, &index, latch)).unwrap();
         assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
         let mut got = vec![];
-        let mut pages = std::collections::BTreeSet::new();
+        let mut pages = BTreeSet::new();
         while block(pcur.move_to_next_user_rec(&mut io)).unwrap() {
             got.push(key_at(&mut io, &index, &pcur));
             pages.insert(pcur.page().page_no);
@@ -404,8 +407,282 @@ mod tests {
         block(io.commit()).unwrap();
     }
 
+    /// All keys, forward or backward, and the number of leaves and of
+    /// searches from the root this took.
+    fn scan(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        forward: bool,
+        latch: usize,
+    ) -> (Vec<u32>, usize, usize) {
+        io.latched.clear();
+        let mut pcur = BtrPcur::new(index);
+        pcur.btr_cur.keep_low = !forward;
+        block(pcur.open_at_index_side(io, forward, index, latch)).unwrap();
+        let mut keys = vec![];
+        let mut leaves = vec![pcur.page()];
+        while if forward {
+            block(pcur.move_to_next_user_rec(io)).unwrap()
+        } else {
+            block(pcur.move_to_prev_user_rec(io, index)).unwrap()
+        } {
+            keys.push(key_at(io, index, &pcur));
+            if leaves.last() != Some(&pcur.page()) {
+                leaves.push(pcur.page());
+            }
+            assert_eq!(
+                io.page_latch(pcur.page()),
+                Some(PageLatch::from_rw(latch))
+            );
+        }
+        block(io.commit()).unwrap();
+        let root = index.root_page_id();
+        let searches = io.latched.iter().filter(|p| **p == root).count();
+        (keys, leaves.len(), searches)
+    }
+
+    /// The first keys of the leaves, but not of the first leaf.
+    fn first_keys(io: &mut MemBtr, index: &IndexDef) -> Vec<u32> {
+        let mut pcur = BtrPcur::new(index);
+        let mode = BTR_SEARCH_LEAF;
+        block(pcur.open_at_index_side(io, true, index, mode)).unwrap();
+        let (mut firsts, mut page) = (vec![], pcur.page());
+        while block(pcur.move_to_next_user_rec(io)).unwrap() {
+            if pcur.page() != page {
+                page = pcur.page();
+                firsts.push(key_at(io, index, &pcur));
+            }
+        }
+        block(io.commit()).unwrap();
+        firsts
+    }
+
+    /// Makes `prev` of every page lead to the root, except where it is
+    /// `FIL_NULL`.
+    fn break_prev(io: &mut MemBtr, index: &IndexDef) {
+        let mut firsts = first_keys(io, index);
+        firsts.push(u32::MAX);
+        for k in firsts {
+            let mut cur = BtrCur::for_index(index);
+            block(btr_cur_search_to_nth_level(
+                io,
+                index,
+                0,
+                &kv_key(index, k),
+                PAGE_CUR_LE,
+                BTR_MODIFY_LEAF,
+                &mut cur,
+            ))
+            .unwrap();
+            let mut p = block(io.page_mut(SPACE, cur.page.page_no)).unwrap();
+            if btr_page_get_prev(p.bytes()) != FILL_NULL {
+                btr_page_set_prev(&mut p, index.page);
+            }
+            block(io.commit()).unwrap();
+        }
+    }
+
+    /// Scans don't follow `prev`: they are right when it is wrong. A
+    /// backward scan takes one search for each leaf, whether the first
+    /// record of the leaf is still there or not, also where the father has
+    /// no pointer before (three levels).
+    #[rstest]
+    fn scans_do_not_follow_prev(
+        #[values(false, true)] comp: bool,
+        #[values(false, true)] normalized: bool,
+        #[values(false, true)] three_levels: bool,
+        #[values(false, true)] delete_firsts: bool,
+        #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF)] latch: usize,
+    ) {
+        let (mut io, mut index) = new_tree_sized(comp, 4096);
+        if normalized {
+            index.type_ |= DICT_NORMALIZED;
+        }
+        // Two rows for each leaf, or many.
+        let (n, len) = if three_levels { (4000, 7400) } else { (1500, 120) };
+        let mut keys: Vec<u32> = (0..n).collect();
+        for &k in &keys {
+            tree_insert(&mut io, &index, k, Some(&vec![k as u8; len]))
+                .unwrap();
+        }
+        if delete_firsts {
+            for k in first_keys(&mut io, &index) {
+                if k % 3 != 0 {
+                    assert!(tree_delete(&mut io, &index, k).unwrap());
+                    keys.retain(|x| *x != k);
+                }
+            }
+        }
+        validate(&mut io, &index);
+        break_prev(&mut io, &index);
+
+        let (got, leaves, _) = scan(&mut io, &index, true, latch);
+        assert_eq!(got, keys);
+        assert!(leaves > 5);
+        let (mut got, leaves, searches) = scan(&mut io, &index, false, latch);
+        got.reverse();
+        assert_eq!(got, keys);
+        assert_eq!(searches, leaves);
+        let mut cur = BtrCur::for_index(&index);
+        block(btr_cur_search_to_nth_level(
+            &mut io,
+            &index,
+            0,
+            &kv_key(&index, 0),
+            PAGE_CUR_LE,
+            BTR_SEARCH_LEAF,
+            &mut cur,
+        ))
+        .unwrap();
+        block(io.commit()).unwrap();
+        assert_eq!(cur.tree_height, if three_levels { 3 } else { 2 });
+    }
+
+    /// A backward scan stands on the first record of a page whose lower
+    /// limit is below that record. Then keys between the two arrive in
+    /// falling order, until the page is split to the left, which raises its
+    /// limit. The scan must find them all, also those on the new page.
+    #[rstest]
+    fn a_split_to_the_left_raises_the_limit(
+        #[values(false, true)] comp: bool,
+        #[values(false, true)] on_infimum: bool,
+    ) {
+        let (mut io, index) = tree(comp, (0..600).map(|k| k * 1000));
+        let mut model: BTreeSet<u32> = (0..600).map(|k| k * 1000).collect();
+        let low = first_keys(&mut io, &index)[2];
+        assert!(tree_delete(&mut io, &index, low).unwrap());
+        model.remove(&low);
+        let first = low + 1000;
+
+        let mut pcur = BtrPcur::new(&index);
+        pcur.btr_cur.keep_low = true;
+        block(pcur.open(
+            &mut io,
+            &index,
+            &kv_key(&index, first),
+            PAGE_CUR_LE,
+            BTR_SEARCH_LEAF,
+        ))
+        .unwrap();
+        assert_eq!(key_at(&mut io, &index, &pcur), first);
+        let page = pcur.page();
+        if on_infimum {
+            block(pcur.move_to_prev_on_page(&mut io)).unwrap();
+            assert!(pcur.is_before_first_on_page());
+        }
+        block(pcur.store_position(&mut io, &index)).unwrap();
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
+        for k in (low + 700..first).rev() {
+            tree_insert(&mut io, &index, k, Some(&[1; 200])).unwrap();
+            model.insert(k);
+        }
+
+        block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+            .unwrap();
+        if !on_infimum {
+            // The page has only records from the end of the new keys.
+            assert_eq!(pcur.page(), page);
+        }
+        let mut got = vec![];
+        if on_infimum && pcur.is_on_user_rec() {
+            got.push(key_at(&mut io, &index, &pcur));
+        }
+        while block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap() {
+            got.push(key_at(&mut io, &index, &pcur));
+        }
+        block(io.commit()).unwrap();
+        let limit = first_keys(&mut io, &index);
+        assert!(limit.iter().any(|k| *k > low && *k < first), "no split");
+        let want: Vec<u32> = model.range(..first).rev().copied().collect();
+        assert_eq!(got, want);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// A cursor that goes back and forth as the row layer moves it.
+        /// Between two steps, runs of keys are inserted (in rising or
+        /// falling order, which decides how pages are split) or deleted
+        /// (which takes the first records of pages, or merges and removes
+        /// whole pages). Each step ends on the next key of a plain set.
+        #[test]
+        fn each_step_matches_the_model(
+            comp in any::<bool>(),
+            start in 0u32..4000,
+            steps in proptest::collection::vec(
+                (0u8..12, 0u8..4, -400i32..400, 1u32..300, 0usize..300),
+                1..150,
+            ),
+        ) {
+            let (mut io, index) = tree(comp, (0..4000).step_by(4));
+            let mut model: BTreeSet<u32> = (0..4000).step_by(4).collect();
+            let mut pcur = BtrPcur::new(&index);
+            pcur.btr_cur.keep_low = true;
+            block(pcur.open(&mut io, &index, &kv_key(&index, start), PAGE_CUR_LE, BTR_SEARCH_LEAF)).unwrap();
+            let mut at = key_at(&mut io, &index, &pcur);
+            let mut forward = false;
+            for (turn, op, near, n, len) in steps {
+                // Several rows without a break, to get to other pages.
+                for _ in 0..n / 4 {
+                    let next = if forward {
+                        model.range(at + 1..).next()
+                    } else {
+                        model.range(..at).next_back()
+                    };
+                    let Some(&next) = next else { break };
+                    let found = if forward {
+                        block(pcur.move_to_next_user_rec(&mut io)).unwrap()
+                    } else {
+                        block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
+                    };
+                    prop_assert!(found);
+                    at = key_at(&mut io, &index, &pcur);
+                    prop_assert_eq!(at, next);
+                }
+                block(pcur.store_position(&mut io, &index)).unwrap();
+                block(pcur.commit_specify_mtr(&mut io)).unwrap();
+
+                let from = at.saturating_add_signed(near);
+                let mut run: Vec<u32> = (from..from + n).collect();
+                if op == 1 {
+                    run.reverse();
+                }
+                for k in run {
+                    if op < 2 && model.insert(k) {
+                        tree_insert(&mut io, &index, k, Some(&vec![1; len])).unwrap();
+                    } else if op == 2 && model.len() > 1 && model.remove(&k) {
+                        prop_assert!(tree_delete(&mut io, &index, k).unwrap());
+                    }
+                }
+
+                if turn == 0 {
+                    forward = !forward;
+                    pcur.btr_cur.keep_low = !forward;
+                }
+                let same = block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
+                prop_assert_eq!(same, model.contains(&at));
+                if !same {
+                    // On the last record before, or an infimum.
+                    let next = if forward {
+                        block(pcur.move_to_next_user_rec(&mut io)).unwrap()
+                    } else {
+                        pcur.is_on_user_rec()
+                            || block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap()
+                    };
+                    let want = if forward {
+                        model.range(at..).next()
+                    } else {
+                        model.range(..at).next_back()
+                    };
+                    prop_assert_eq!(next, want.is_some());
+                    let Some(&want) = want else { break };
+                    at = key_at(&mut io, &index, &pcur);
+                    prop_assert_eq!(at, want);
+                }
+            }
+            block(io.commit()).unwrap();
+            validate(&mut io, &index);
+        }
 
         /// A scan that stores its position after every record, lets other
         /// inserts and deletes run with no latches held, and restores,
@@ -421,7 +698,7 @@ mod tests {
             let mut pcur = BtrPcur::new(&index);
             block(pcur.open_at_index_side(&mut io, !backward, &index, BTR_SEARCH_LEAF)).unwrap();
             let mut seen: Vec<u32> = vec![];
-            let mut deleted = std::collections::BTreeSet::new();
+            let mut deleted = BTreeSet::new();
             let mut ops = ops.into_iter();
             loop {
                 let more = if backward {
@@ -474,8 +751,8 @@ mod tests {
         let (mut io, index) = tree(comp, keys.clone());
         let root = index.root_page_id();
         let mut pcur = BtrPcur::new(&index);
-        let mut seen = std::collections::BTreeSet::new();
-        let mut pages = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pages = BTreeSet::new();
         for _ in 0..300 {
             block(pcur.open_at_rnd_pos(&mut io, &index, latch)).unwrap();
             assert_eq!(pcur.pos_state, PosState::IsPositioned);

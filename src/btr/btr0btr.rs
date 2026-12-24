@@ -46,7 +46,7 @@ use crate::{
     },
     fsp::{
         fsp0fsp::{
-            FsegHeaderRef, fseg_alloc_free_page_general, fseg_create,
+            FsegHeaderRef, InodeRef, fseg_alloc_free_page_of, fseg_create,
             fseg_free_page, fseg_free_step, fseg_free_step_not_header,
             fseg_n_reserved_pages,
         },
@@ -84,7 +84,7 @@ use crate::{
             rec_get_offsets, rec_get_status, rec_print, rec_set_info_bits,
         },
         rem0types::{
-            DICT_CLUSTERED, DICT_IBUF, DICT_UNIVERSAL, IndexDef,
+            DICT_CLUSTERED, DICT_IBUF, DICT_UNIVERSAL, IndexDef, TreeSegs,
             dtype_get_fixed_size_low,
         },
     },
@@ -268,6 +268,30 @@ pub async fn btr_root_block_get<IO: BtrIo + ?Sized>(
     Ok(root)
 }
 
+/// The segments of the tree of `index`, from its root page `p`. `None` if a
+/// segment header is damaged.
+fn btr_root_segs(p: &[u8], index: &IndexDef) -> Option<TreeSegs> {
+    let h = &IndexPage::of(p).page;
+    btr_root_fseg_validate(&h.seg_leaf, index.space).ok()?;
+    btr_root_fseg_validate(&h.seg_top, index.space).ok()?;
+    let inode = |h: &SegHeader| InodeRef {
+        page_no: h.page_no.get(),
+        off: usize::from(h.offset.get()),
+    };
+    Some(TreeSegs { leaf: inode(&h.seg_leaf), top: inode(&h.seg_top) })
+}
+
+/// Keeps the segments of the tree with `index`, if they aren't known yet.
+/// `p` is its root, which the caller has latched anyway.
+pub(crate) fn btr_root_note_segs(p: &[u8], index: &IndexDef) {
+    if index.segs.get().is_none()
+        && !index.is_ibuf()
+        && let Some(segs) = btr_root_segs(p, index)
+    {
+        index.segs.set(segs);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Node pointers.
 
@@ -449,6 +473,10 @@ fn btr_page_create_low(
 /// `btr_page_alloc`: allocates a page for `level` from the tree's leaf
 /// or non-leaf segment and X-latches it. The caller has reserved free
 /// extents. Returns `None` if the space is full.
+///
+/// The segments are known from the search that led here (`IndexDef::segs`),
+/// so the root isn't latched, as 1.0.6 does. If they aren't, because there
+/// was no search, the root is read.
 pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -459,18 +487,20 @@ pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
     if index.is_ibuf() {
         return btr_page_alloc_for_ibuf(io, index).await.map(Some);
     }
-    btr_root_block_get(io, index).await?;
-    let seg =
-        if level == 0 { seg_leaf(index.page) } else { seg_top(index.page) };
-    let page_no = fseg_alloc_free_page_general(
-        io,
-        index.space,
-        seg,
-        hint,
-        direction,
-        true,
-    )
-    .await?;
+    let root = index.root_page_id();
+    if index.segs.get().is_none() {
+        btr_root_block_get(io, index).await?;
+        btr_root_note_segs(frame(io, root).await?, index);
+    }
+    let segs = index.segs.get().ok_or(DbErr::Corruption)?;
+    if cfg!(debug_assertions) && io.page_latch(root).is_some() {
+        let on_root = btr_root_segs(frame(io, root).await?, index);
+        assert_eq!(on_root, Some(segs), "index {}: old segments", index.id);
+    }
+    let inode = if level == 0 { segs.leaf } else { segs.top };
+    let page_no =
+        fseg_alloc_free_page_of(io, index.space, inode, hint, direction)
+            .await?;
     if page_no == FILL_NULL {
         return Ok(None);
     }
