@@ -40,7 +40,9 @@ use std::{
 
 use parking_lot::Mutex;
 
-use crate::dict::dict0mem::{DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX};
+use crate::dict::dict0mem::{
+    DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX, file_format_is_known,
+};
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
 use crate::srv::srv0dict::{RecoveryUndoer, SrvDdl};
 use crate::ut::ut0probe::probe;
@@ -407,7 +409,7 @@ fn file_format_of(trx_sys_page: &[u8]) -> Result<Option<u32>, DbErr> {
 /// Refuses a file format that this version doesn't know.
 fn check_file_format(id: Option<u32>) -> Result<(), DbErr> {
     if let Some(id) = id
-        && id > DICT_TF_FORMAT_MAX
+        && !file_format_is_known(id)
     {
         error!(
             "the system tablespace is in a file format that this version \
@@ -834,6 +836,7 @@ impl Srv {
         trx_sys.set_max_purge_lag(s.max_purge_lag);
         trx_sys.set_flush_log_at_trx_commit(s.flush_log_at_trx_commit);
         let dict = Arc::new(DictSys::new());
+        dict.set_file_format(file_format_max);
         let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
         dict_boot(&dict, &hdr).await.map_err(dict_err)?;
@@ -956,11 +959,16 @@ impl Srv {
     /// system tablespace if it is newer than the highest known format
     /// (after a table of that format was created). Returns whether it
     /// did.
+    ///
+    /// A number above [`DICT_TF_FORMAT_MAX`] announces pages that older
+    /// versions would damage, even in recovery. So it is raised before the
+    /// first such page exists, and is in the data file, not only in the log,
+    /// when this returns.
     pub async fn file_format_max_upgrade(
         &self,
         format_id: u32,
     ) -> Result<bool, DbErr> {
-        assert!(format_id <= DICT_TF_FORMAT_MAX);
+        assert!(file_format_is_known(format_id));
         let mut max = self.file_format_max.lock().await;
         if format_id <= *max {
             return Ok(false);
@@ -969,7 +977,19 @@ impl Srv {
         let r = trx_sys_file_format_max_write(&mut m, format_id).await;
         m.commit().await?;
         r?;
+        if format_id > DICT_TF_FORMAT_MAX {
+            let pool = &self.stack.pool;
+            if self.lsn_source.is_some() {
+                // No redo log, so no checkpoint.
+                while !pool.flush_list(Lsn::MAX, true).await? {}
+                pool.sync_data_files().await?;
+            } else {
+                self.log.make_checkpoint_at(pool, None, true).await?;
+            }
+        }
+        // Last, so that a call that failed or was dropped is repeated.
         *max = format_id;
+        self.dict.set_file_format(format_id);
         Ok(true)
     }
 

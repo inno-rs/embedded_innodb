@@ -3258,3 +3258,53 @@ async fn truncated_trees_have_new_segments(
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A failed index build drops the index, and the drop commits in the middle.
+/// A rollback then brings the row of the freed tree back to SYS_INDEXES. The
+/// next rollback of a DDL loads the table again and can't, so the table is
+/// gone (`DB_CORRUPTION`) until the engine starts again.
+#[ignore = "known bug"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bug_failed_index_build_and_rollbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(config_in(dir.path()), KeyFormat::Normalized).await.unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    for c in ["a", "b"] {
+        s.add_col(c, ColType::Varbinary, ColAttr::NOT_NULL, 0, 3000).unwrap();
+    }
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, 1).unwrap();
+    // Every zero takes two bytes in a key.
+    row.col_set_value(1, Some(&[0; 2500])).unwrap();
+    row.col_set_value(2, Some(&[0; 2500])).unwrap();
+    c.insert_row(&row).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+
+    for (name, cols, fits) in
+        [("too_long", &["a", "b"][..], false), ("fits", &["a"][..], true)]
+    {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
+        for c in cols {
+            s.add_col(c, 0).unwrap();
+        }
+        assert_eq!(trx.index_create(&s).await.is_ok(), fits);
+        trx.rollback().await.unwrap();
+    }
+    e.open_table("db/t", None).await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

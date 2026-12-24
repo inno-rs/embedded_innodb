@@ -11,7 +11,7 @@ use crate::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
         btr_rec_free_externally_stored_fields,
         btr_rec_free_updated_extern_fields, dtuple_convert_back_big_rec,
-        dtuple_convert_big_rec_zip,
+        dtuple_convert_big_rec_zip, rec_needs_ext,
     },
     btr::btr0upd::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
@@ -62,7 +62,6 @@ use crate::{
         },
         page0zip::{
             page_zip_available, page_zip_compress, page_zip_empty_size,
-            page_zip_rec_needs_ext,
         },
     },
     rem::{
@@ -819,13 +818,6 @@ async fn tuple_insert<IO: BtrIo + ?Sized>(
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
     btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await
-}
-
-/// Whether a record of `rec_size` bytes must store some fields
-/// externally on a page of `zip_size` (0: uncompressed;
-/// `page_zip_rec_needs_ext`).
-fn rec_needs_ext(index: &IndexDef, rec_size: usize, zip_size: usize) -> bool {
-    page_zip_rec_needs_ext(rec_size, index.comp, index.n_fields(), zip_size)
 }
 
 /// `dtuple_convert_big_rec` for a page of `zip_size` (0: uncompressed;
@@ -1783,7 +1775,9 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     }
     {
         let p = frame(io, page).await?;
-        if new_rec_size >= page_get_free_space_of_empty(p) / 2 {
+        if new_rec_size >= page_get_free_space_of_empty(p) / 2
+            || rec_needs_ext(index, new_rec_size, 0)
+        {
             return Ok(UpdateResult::Overflow);
         }
         if page_get_data_size(p) - old_rec_size + new_rec_size

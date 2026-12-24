@@ -525,6 +525,7 @@ where
         if table.indexes.is_empty() && !index.is_clust() {
             return Err(DictErr::Corruption);
         }
+        self.sys.check_index_type(index.type_)?;
         // Check the definition against a copy of the cached table before
         // anything is written: a definition that `dict_index_add_to_cache`
         // rejects (a column that does not exist by its exact name, a record

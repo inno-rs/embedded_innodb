@@ -3,7 +3,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use tokio::sync::{
@@ -13,9 +16,11 @@ use tokio::sync::{
 
 use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
 use crate::dict::dict0mem::{
-    DICT_FOREIGN_ON_DELETE_SET_NULL, DICT_FOREIGN_ON_UPDATE_SET_NULL, DictCol,
-    DictForeign, DictIndex, DictName, DictTable, dict_tables_have_same_db,
-    dtype_is_binary_string_type, dtype_is_non_binary_string_type,
+    DICT_CLUSTERED, DICT_FOREIGN_ON_DELETE_SET_NULL,
+    DICT_FOREIGN_ON_UPDATE_SET_NULL, DICT_UNIQUE, DictCol, DictForeign,
+    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES,
+    dict_tables_have_same_db, dtype_is_binary_string_type,
+    dtype_is_non_binary_string_type,
 };
 use crate::{
     const_assert,
@@ -25,7 +30,14 @@ use crate::{
 use crate::{
     dict::dict0boot::{DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps},
     innodb::innodb0types::PageNo,
+    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
 };
+
+/// The bits of `SYS_INDEXES.TYPE` that this build knows.
+const KNOWN_INDEX_TYPES: u32 = DICT_CLUSTERED
+    | DICT_UNIQUE
+    | DICT_NORMALIZED
+    | if cfg!(test) { DICT_PREFIX_PAGES } else { 0 };
 
 /// `DICT_TABLES_ID`..`DICT_FIELDS_ID`: ids up to this one are the system
 /// tables that are always cached (`dict_table_get_on_id`).
@@ -75,6 +87,12 @@ pub struct DictSys {
     /// handles to close. 1.0.6 keeps names, and so drops a new table that
     /// got the name of a queued one.
     drop_list: Mutex<Vec<u64>>,
+    /// The file format number that is durable in the system tablespace.
+    file_format: AtomicU32,
+    /// The index types that this build knows, see
+    /// [`Self::check_index_type`]. Tests play an older build with it.
+    #[cfg(test)]
+    pub(crate) known_index_types: AtomicU32,
 }
 
 /// `dict_sys->mutex` held across `.await` points.
@@ -136,7 +154,36 @@ impl DictSys {
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
             drop_list: Mutex::new(Vec::new()),
+            file_format: AtomicU32::new(0),
+            #[cfg(test)]
+            known_index_types: AtomicU32::new(KNOWN_INDEX_TYPES),
         }
+    }
+
+    /// Notes that file format `id` is durable in the system tablespace.
+    pub fn set_file_format(&self, id: u32) {
+        self.file_format.store(id, Ordering::Release);
+    }
+
+    /// Checks `SYS_INDEXES.TYPE` of an index that is loaded or about to be
+    /// created: `Unsupported` for a bit that this build doesn't know, and
+    /// `Corruption` for pages in the prefix format in a database whose file
+    /// format number doesn't tell older versions about them.
+    pub fn check_index_type(&self, type_: u32) -> DictResult<()> {
+        #[cfg(not(test))]
+        let known = KNOWN_INDEX_TYPES;
+        #[cfg(test)]
+        let known = self.known_index_types.load(Ordering::Relaxed);
+        if type_ & !known != 0 {
+            return Err(DictErr::Unsupported);
+        }
+        if type_ & DICT_PREFIX_PAGES != 0
+            && self.file_format.load(Ordering::Acquire)
+                < FILE_FORMAT_PREFIX_PAGES
+        {
+            return Err(DictErr::Corruption);
+        }
+        Ok(())
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, DictCache> {
@@ -615,6 +662,7 @@ impl DictSys {
         others.dedup();
         others.retain(|n| c.names.contains_key(n));
         let copy = DictSys::new();
+        copy.set_file_format(self.file_format.load(Ordering::Acquire));
         *copy.cache() = c;
         (copy, others)
     }

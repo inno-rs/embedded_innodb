@@ -87,6 +87,7 @@ Common plumbing that is missing, in order of value:
 | C18 | FK constraints: `add_foreigns_to_dictionary` cut between SYS_FOREIGN and SYS_FOREIGN_COLS, or between two constraints | No constraint with missing columns | none | sim | medium |
 | C19 | New directory entry, rename or unlink lost though the log knows it (known: `directories_without_fsync`) | The state is one the DDL sequence can explain | covered (ignored test on the sim branch) | sim | high |
 | C20 | `MLOG_FILE_*` records are not replayed (`log/log0apply.rs:1080`), but page records for the space are: file of a committed CREATE missing or short | Recovery tells "dropped" from "lost" instead of skipping records in silence | by luck (`records_for_missing_spaces_are_skipped` fixes the skipping itself) | sim | high |
+| C21 | Crash between raising the file format number for the prefix page format (`file_format_max_upgrade`, called by `new_index_format`) and the first page of the index | The number is in the data file before the first such page exists, so an older version refuses the database before it replays anything | covered: `the_number_is_durable_before_the_first_page` reads the file, and `a_table_without_the_number_is_refused` | sim | high |
 
 ## D. Startup and shutdown
 
@@ -202,7 +203,7 @@ Nothing in main or in the sim branch makes a write, fsync, open, extend, rename 
 | H28 | Pool has no free frame for `alloc_wait`: `DB_OUT_OF_MEMORY` (`backend.rs:704`) in user calls | The statement fails whole (see H2, F10), later ones work | covered in the pool: `exhaustion_times_out_then_recovers`; none for the engine | sim with a tiny pool and latches held | high |
 | H29 | Same in background tasks, recovery, `Trx::rollback` | E1, D5 and F11 with this cause | none | as H28 | high |
 | H30 | Index build holds the whole table's leaves latched in one mtr and all rows in memory: table larger than the pool | Works or fails with a clear error; pool usable afterwards | none | real, small pool | medium |
-| H31 | Failure in the index build (I/O, lock timeout): `drop_index` commits the user's transaction (`api0trx.rs:703`), its own result is ignored | Earlier changes of the transaction are not committed; no half-dropped index stays | none | sim+err | high |
+| H31 | Failure in the index build (I/O, lock timeout): `drop_index` commits the user's transaction (`api0trx.rs:703`), its own result is ignored | Earlier changes of the transaction are not committed; no half-dropped index stays | known bug for a key that is too long: `bug_failed_index_build_and_rollbacks`; none for I/O and timeouts | sim+err | high |
 
 ## Suspected real bugs
 

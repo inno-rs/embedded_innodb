@@ -1,0 +1,485 @@
+//! Indexes with `DICT_PREFIX_PAGES` through the API: who gets the flag, what
+//! keeps it, the file format number, and the limits for keys and rows
+//! (docs/design/page-format.md).
+
+use std::{path::Path, sync::atomic::Ordering::Relaxed};
+
+use rstest::rstest;
+
+use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
+use crate::{
+    btr::btr0btr::btr_validate_index,
+    dict::dict0mem::{FILE_FORMAT_PREFIX_PAGES, file_format_is_known},
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    page::page0page::{page_get_infimum_rec, page_rec_get_next},
+    rem::{
+        rem0rec::rec_get_offsets,
+        rem0types::{
+            DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_UNIQUE,
+            PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
+        },
+    },
+    srv::{KeyFormat, PageFormat, Srv},
+    trx::trx0sys::{TRX_SYS_PAGE_NO, TrxSysHeader},
+};
+
+const PREFIX: u32 = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+
+async fn start(dir: &Path, page: PageFormat, key: KeyFormat) -> Engine {
+    let mut c = config_in(dir);
+    let mut s = srv_startup(&c, 1).unwrap();
+    s.cfg.page_format = page;
+    s.cfg.key_format = key;
+    let srv = Srv::startup(s).await.unwrap();
+    c.mark_started();
+    let inner = super::api0eng::EngineInner {
+        config: parking_lot::Mutex::new(c),
+        srv: Some(srv),
+    };
+    Engine { inner: std::sync::Arc::new(inner) }
+}
+
+async fn start_prefix(dir: &Path) -> Engine {
+    start(dir, PageFormat::Prefix, KeyFormat::Normalized).await
+}
+
+/// `CREATE TABLE <name> (id INT UNSIGNED NOT NULL PRIMARY KEY,
+/// k VARBINARY(4000) NOT NULL, b BLOB)`.
+fn schema(name: &str, format: TblFmt) -> TableSchema {
+    let mut s = TableSchema::new(name, format, 0).unwrap();
+    s.add_col("id", ColType::Int, ColAttr::UNSIGNED | ColAttr::NOT_NULL, 0, 4)
+        .unwrap();
+    s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 4000).unwrap();
+    s.add_blob_col("b").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    s
+}
+
+async fn exclusive(e: &Engine) -> Trx {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx
+}
+
+async fn create(e: &Engine, s: &TableSchema) -> Result<()> {
+    let _ = e.database_create("db").await;
+    let trx = exclusive(e).await;
+    let r = trx.table_create(s).await;
+    if r.is_ok() {
+        trx.commit().await.unwrap();
+    } else {
+        trx.rollback().await.unwrap();
+    }
+    r.map(|_| ())
+}
+
+/// `CREATE INDEX <name> ON <table> (<col>(<prefix>))`.
+async fn create_index(
+    e: &Engine,
+    table: &str,
+    name: &str,
+    col: &str,
+    prefix: u32,
+) -> Result<()> {
+    let trx = exclusive(e).await;
+    let mut s = trx.index_schema_create(name, table).await.unwrap();
+    s.add_col(col, prefix).unwrap();
+    let r = trx.index_create(&s).await;
+    if r.is_ok() {
+        trx.commit().await.unwrap();
+    } else {
+        trx.rollback().await.unwrap();
+    }
+    r.map(|_| ())
+}
+
+async fn insert(
+    e: &Engine,
+    table: &str,
+    id: u32,
+    k: &[u8],
+    b: usize,
+) -> Result<()> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, id).unwrap();
+    row.col_set_value(1, Some(k)).unwrap();
+    row.col_set_value(2, Some(&vec![b'b'; b])).unwrap();
+    let r = c.insert_row(&row).await;
+    drop(c);
+    trx.commit().await.unwrap();
+    r
+}
+
+/// Sets the length of `b` in the first row of `table`.
+async fn update(e: &Engine, table: &str, b: usize) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.copy_from(&old).unwrap();
+    new.col_set_value(2, Some(&vec![b'c'; b])).unwrap();
+    c.update_row(&old, &new).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// Forgets `table`, so that it is loaded from the system tables again.
+async fn evict(e: &Engine, table: &str) {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap().0;
+    srv.unregister_table(id);
+    srv.dict.table_remove_from_cache(id).unwrap();
+}
+
+/// The types of the indexes of `table` in the system tables. Checks also its
+/// trees.
+async fn types(e: &Engine, table: &str) -> Vec<u32> {
+    evict(e, table).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    drop(e.open_table(table, Some(&trx)).await.unwrap());
+    trx.commit().await.unwrap();
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap();
+    let rt = srv.adapters.row_env().table(id.0).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    for index in &rt.indexes {
+        assert_eq!(index.def.type_, index.dict.type_);
+        btr_validate_index(&mut io, &index.def).await.unwrap();
+        io.commit().await.unwrap();
+    }
+    rt.indexes.iter().map(|i| i.dict.type_).collect()
+}
+
+/// The file format number in the data file, whatever is in the pool.
+fn number_in_file(dir: &Path) -> Option<u32> {
+    let f = std::fs::read(dir.join("ibdata1")).unwrap();
+    let at = TRX_SYS_PAGE_NO as usize * UNIV_PAGE_SIZE;
+    TrxSysHeader::new_checked(&f[at..at + UNIV_PAGE_SIZE])
+        .unwrap()
+        .file_format_id()
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_flag_stays(
+    #[values(TblFmt::Compact, TblFmt::Dynamic)] format: TblFmt,
+    #[values(true, false)] file_per_table: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_prefix(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    create(&e, &schema("db/t", format)).await.unwrap();
+    // Without a primary key: GEN_CLUST_INDEX.
+    let mut s = TableSchema::new("db/gen", format, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_index("by_a").unwrap().add_col("a", 0).unwrap();
+    create(&e, &s).await.unwrap();
+    for id in 0..30 {
+        insert(&e, "db/t", id, &[id as u8; 100], 3000).await.unwrap();
+    }
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    let t = [DICT_CLUSTERED | DICT_UNIQUE | PREFIX, PREFIX];
+    assert_eq!(types(&e, "db/t").await, t);
+    assert_eq!(types(&e, "db/gen").await, [DICT_CLUSTERED | PREFIX, PREFIX]);
+
+    let trx = exclusive(&e).await;
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(types(&e, "db/u").await, t);
+
+    // After a crash, and with other settings.
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Typed).await;
+    assert_eq!(types(&e, "db/u").await, t);
+    e.table_truncate("db/u").await.unwrap();
+    assert_eq!(types(&e, "db/u").await, t);
+    insert(&e, "db/u", 1, b"k", 10).await.unwrap();
+    // A new index has the format of the settings, not that of the table.
+    create_index(&e, "db/u", "typed", "k", 500).await.unwrap();
+    assert_eq!(types(&e, "db/u").await, [t[0], t[1], 0]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_prefix(dir.path()).await;
+    assert_eq!(types(&e, "db/u").await, [t[0], t[1], 0]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The setting is ignored where the format isn't possible, and then the file
+/// format number stays low.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_keeps_the_old_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_prefix(dir.path()).await;
+    create(&e, &schema("db/redundant", TblFmt::Redundant)).await.unwrap();
+    let pk = DICT_CLUSTERED | DICT_UNIQUE;
+    assert_eq!(types(&e, "db/redundant").await, [pk | DICT_NORMALIZED]);
+    let srv = e.srv().unwrap();
+    for name in ["SYS_TABLES", "SYS_INDEXES", "SYS_FOREIGN"] {
+        let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
+        assert!(t.indexes.iter().all(|i| i.type_ & PREFIX == 0), "{name}");
+    }
+    assert!(srv.file_format_max().await <= 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let e = start(dir.path(), PageFormat::Prefix, KeyFormat::Typed).await;
+    create(&e, &schema("db/typed", TblFmt::Compact)).await.unwrap();
+    assert_eq!(types(&e, "db/typed").await, [pk]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    create(&e, &schema("db/plain", TblFmt::Compact)).await.unwrap();
+    assert_eq!(types(&e, "db/plain").await, [pk | DICT_NORMALIZED]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert!(number_in_file(dir.path()).is_none_or(|n| n <= 1));
+}
+
+/// The number is in the data file as soon as it is raised, with and without
+/// a redo log, and an index can't be created before.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_number_is_durable_before_the_first_page(
+    #[values(true, false)] redo: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = srv_startup(&config_in(dir.path()), 1).unwrap();
+    s.cfg.redo_log = redo;
+    let srv = Srv::startup(s).await.unwrap();
+    let kind = DICT_CLUSTERED | PREFIX;
+    assert!(srv.dict.check_index_type(kind).is_err());
+    let before = srv.log.last_checkpoint_lsn();
+    assert!(
+        srv.file_format_max_upgrade(FILE_FORMAT_PREFIX_PAGES).await.unwrap()
+    );
+    assert_eq!(number_in_file(dir.path()), Some(FILE_FORMAT_PREFIX_PAGES));
+    assert_eq!(srv.log.last_checkpoint_lsn() > before, redo);
+    srv.dict.check_index_type(kind).unwrap();
+    // Only once.
+    assert!(
+        !srv.file_format_max_upgrade(FILE_FORMAT_PREFIX_PAGES).await.unwrap()
+    );
+    srv.shutdown(crate::srv::SrvShutdown::Normal).await.unwrap();
+}
+
+/// The number survives a crash right after the table was created. A database
+/// with a table but without the number is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_without_the_number_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_prefix(dir.path()).await;
+    create(&e, &schema("db/t", TblFmt::Compact)).await.unwrap();
+    assert_eq!(number_in_file(dir.path()), Some(FILE_FORMAT_PREFIX_PAGES));
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = start_prefix(dir.path()).await;
+    let srv = e.srv().unwrap().clone();
+    assert_eq!(srv.file_format_max().await, FILE_FORMAT_PREFIX_PAGES);
+
+    srv.dict.set_file_format(1);
+    let r = create_index(&e, "db/t", "by_k", "k", 500).await;
+    assert_eq!(r.unwrap_err(), DbErr::Corruption);
+    evict(&e, "db/t").await;
+    let r = e.open_table("db/t", None).await.map(|_| ());
+    assert_eq!(r.unwrap_err(), DbErr::Corruption);
+    srv.dict.set_file_format(FILE_FORMAT_PREFIX_PAGES);
+    assert_eq!(types(&e, "db/t").await.len(), 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A build that doesn't know the bit refuses the table, and only this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_build_refuses_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    create(&e, &schema("db/plain", TblFmt::Compact)).await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_prefix(dir.path()).await;
+    create(&e, &schema("db/t", TblFmt::Compact)).await.unwrap();
+
+    let known = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
+    e.srv().unwrap().dict.known_index_types.store(known, Relaxed);
+    evict(&e, "db/t").await;
+    let r = e.open_table("db/t", None).await.map(|_| ());
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    let r = create_index(&e, "db/plain", "by_k", "k", 500).await;
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
+    assert_eq!(types(&e, "db/plain").await.len(), 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The number of unfinished builds isn't 2, which the finished engine will
+/// accept.
+#[test]
+fn the_number_is_provisional() {
+    let known: Vec<u32> =
+        (0..30).filter(|n| file_format_is_known(*n)).collect();
+    assert_eq!(known, [0, 1, 25]);
+}
+
+/// Keys: a node pointer of 3,072 bytes is the longest. With other formats, the
+/// limit is half a page.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limit_for_keys(#[values(true, false)] prefix: bool) {
+    let page = if prefix { PageFormat::Prefix } else { PageFormat::Plain };
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
+    // The key of the clustered index is the only one that is not checked
+    // when the table is created.
+    let mut s = schema("db/t", TblFmt::Dynamic);
+    s.add_index("dummy").unwrap().add_col("k", 10).unwrap();
+    create(&e, &s).await.unwrap();
+    let mut s = TableSchema::new("db/k", TblFmt::Dynamic, 0).unwrap();
+    s.add_col("id", ColType::Int, ColAttr::UNSIGNED | ColAttr::NOT_NULL, 0, 4)
+        .unwrap();
+    s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 4000).unwrap();
+    s.add_blob_col("b").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("k", 0).unwrap();
+    pk.set_clustered();
+    create(&e, &s).await.unwrap();
+
+    // 5 bytes of header, 1 for the NULL bit of `b`, 2 for the length, the
+    // value with 2 bytes at its end, and 4 for the page number.
+    let longest = PREFIX_MAX_NODE_PTR_SIZE - 5 - 1 - 2 - 2 - 4;
+    insert(&e, "db/k", 1, &vec![b'k'; longest], 10).await.unwrap();
+    let r = insert(&e, "db/k", 2, &vec![b'l'; longest + 1], 10).await;
+    assert_eq!(r.is_ok(), !prefix);
+    if let Err(r) = r {
+        assert_eq!(r, DbErr::TooBigRecord);
+    }
+    // A zero byte takes two.
+    let mut k = vec![b'm'; longest - 1];
+    insert(&e, "db/k", 3, &k, 10).await.unwrap();
+    k[7] = 0;
+    insert(&e, "db/k", 4, &k, 10).await.unwrap();
+    k[8] = 0;
+    assert_eq!(insert(&e, "db/k", 5, &k, 10).await.is_ok(), !prefix);
+
+    // The definition of a secondary index: the longest value, without the 2
+    // bytes at its end. The last key is one of the clustered index, id.
+    let longest = (PREFIX_MAX_NODE_PTR_SIZE - 5 - 2 - 4 - 4) as u32;
+    create_index(&e, "db/t", "fits", "k", longest).await.unwrap();
+    let r = create_index(&e, "db/t", "too_long", "k", longest + 1).await;
+    assert_eq!(r.is_ok(), !prefix);
+    if let Err(r) = r {
+        assert_eq!(r, DbErr::TooBigRecord);
+    }
+    let longest = longest as usize - 2;
+    insert(&e, "db/t", 1, &vec![b'k'; longest], 10).await.unwrap();
+    let r = insert(&e, "db/t", 2, &vec![b'k'; longest + 1], 10).await;
+    assert_eq!(r.is_ok(), !prefix);
+
+    // Splits with the longest keys.
+    for id in 10..60u32 {
+        let mut k = vec![b'a' + (id * 7 % 23) as u8; longest - 4];
+        k.extend(id.to_be_bytes().map(|b| b + 1));
+        insert(&e, "db/k", id, &k, 10).await.unwrap();
+        insert(&e, "db/t", id, &k, 10).await.unwrap();
+    }
+    types(&e, "db/k").await;
+    types(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Creating an index on rows that have too long keys fails, also if the
+/// definition is fine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limit_for_keys_of_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_prefix(dir.path()).await;
+    create(&e, &schema("db/t", TblFmt::Compact)).await.unwrap();
+    insert(&e, "db/t", 1, &[0; 1600], 10).await.unwrap();
+    create_index(&e, "db/t", "short", "k", 1500).await.unwrap();
+    let r = create_index(&e, "db/t", "long", "k", 1600).await;
+    assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
+    // Not before a restart, see `bug_failed_index_build_and_rollbacks`.
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_prefix(dir.path()).await;
+    assert_eq!(types(&e, "db/t").await.len(), 2);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The size of the first row of `table`, whose tree is one page, and whether a column is stored
+/// externally.
+async fn first_row(e: &Engine, table: &str) -> (usize, bool) {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap();
+    let rt = srv.adapters.row_env().table(id.0).unwrap();
+    let def = &rt.clust().def;
+    let mut io = srv.io.mtr().await.unwrap();
+    let root = PageId { space_id: def.space, page_no: def.page };
+    let p = io.page(root.space_id, root.page_no).await.unwrap();
+    let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+    let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+    let r = (offsets.size(), offsets.any_extern());
+    io.commit().await.unwrap();
+    r
+}
+
+/// Rows: a record of 6,500 bytes is the longest without external columns,
+/// for inserts and for updates that make a row longer.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limit_for_rows(
+    #[values(true, false)] prefix: bool,
+    #[values(TblFmt::Compact, TblFmt::Dynamic)] format: TblFmt,
+) {
+    let page = if prefix { PageFormat::Prefix } else { PageFormat::Plain };
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
+    let tables = ["db/a", "db/b", "db/c", "db/d"];
+    for t in tables {
+        create(&e, &schema(t, format)).await.unwrap();
+    }
+    insert(&e, "db/a", 1, b"k", 1000).await.unwrap();
+    let longest = 1000 + PREFIX_MAX_REC_SIZE - first_row(&e, "db/a").await.0;
+    update(&e, "db/a", longest).await;
+    insert(&e, "db/b", 1, b"k", longest).await.unwrap();
+    insert(&e, "db/c", 1, b"k", longest + 1).await.unwrap();
+    // The other rows fill the page enough for an optimistic update.
+    for id in 1..4 {
+        insert(&e, "db/d", id, b"k", 3000).await.unwrap();
+    }
+    update(&e, "db/d", longest + 1).await;
+    let fits = (PREFIX_MAX_REC_SIZE, false);
+    assert_eq!(first_row(&e, "db/a").await, fits);
+    assert_eq!(first_row(&e, "db/b").await, fits);
+    for t in ["db/c", "db/d"] {
+        assert_eq!(first_row(&e, t).await.1, prefix, "{t}");
+    }
+    for t in tables {
+        types(&e, t).await;
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Rows whose columns have a fixed length can't be made shorter, so the
+/// table is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limit_for_rows_of_fixed_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_prefix(dir.path()).await;
+    // 5 bytes of header, 4 of the key, 13 for the transaction.
+    let longest = (PREFIX_MAX_REC_SIZE - 5 - 4 - 13) as u32;
+    for (name, len, fits) in
+        [("db/a", longest, true), ("db/b", longest + 1, false)]
+    {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        s.add_col("id", ColType::Int, ColAttr::NOT_NULL, 0, 4).unwrap();
+        s.add_col("c", ColType::Binary, ColAttr::NOT_NULL, 0, len).unwrap();
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+        let r = create(&e, &s).await;
+        assert_eq!(r.is_ok(), fits, "{name}: {r:?}");
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

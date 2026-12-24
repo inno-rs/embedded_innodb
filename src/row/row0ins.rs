@@ -67,7 +67,11 @@ use crate::{
         rem0cmp::{
             cmp_dtuple_rec, cmp_dtuple_rec_with_match, dtype_get_charset_coll,
         },
-        rem0rec::{REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE, rec_get_offsets},
+        rem0rec::{
+            REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
+            rec_get_converted_size_comp_prefix, rec_get_offsets,
+        },
+        rem0types::PREFIX_MAX_NODE_PTR_SIZE,
     },
     row::{
         row0env::{RowDict, RowEnv},
@@ -449,12 +453,20 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
 /// Two node pointers must fit on a page. `dict_index_too_big_for_tree`
 /// ensures it for the column values, but escaping can make an encoding
 /// longer than its value. (`btr_cur_optimistic_insert` checks compressed
-/// pages.)
+/// pages.) In an index with `DICT_PREFIX_PAGES`, a node pointer has at most
+/// [`PREFIX_MAX_NODE_PTR_SIZE`] bytes.
 fn check_key_size(index: &RowIndex, entry: &DTuple) -> Result<(), DbErr> {
     if !index.def.is_normalized() {
         return Ok(());
     }
     let key = &entry.fields[..index.n_unique_in_tree()];
+    if index.def.has_prefix_pages() {
+        let (size, _) = rec_get_converted_size_comp_prefix(&index.def, key)?;
+        if size + REC_NODE_PTR_SIZE > PREFIX_MAX_NODE_PTR_SIZE {
+            return Err(DbErr::TooBigRecord);
+        }
+        return Ok(());
+    }
     // At most 2 bytes for each length.
     let size = REC_N_OLD_EXTRA_BYTES
         + REC_NODE_PTR_SIZE
