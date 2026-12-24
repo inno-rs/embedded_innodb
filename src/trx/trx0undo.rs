@@ -1498,6 +1498,9 @@ pub async fn trx_undo_mark_as_dict_operation<IO: FspIo + ?Sized>(
 /// rollback: a small single-page log is cached (while fewer than 500 logs
 /// of each kind are in use), otherwise insert undo becomes `TO_FREE` and
 /// update undo `TO_PURGE`. Returns the new state.
+///
+/// 1.0.6 makes a small update undo log `TO_FREE` too when it isn't cached.
+/// Purge frees only `TO_PURGE`, so that its page was lost.
 pub async fn trx_undo_set_state_at_finish<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &TrxRseg,
@@ -1507,15 +1510,12 @@ pub async fn trx_undo_set_state_at_finish<IO: FspIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
-    let state = if undo.size == 1 && p.page_free() < TRX_UNDO_PAGE_REUSE_LIMIT
+    let state = if undo.size == 1
+        && p.page_free() < TRX_UNDO_PAGE_REUSE_LIMIT
+        && rseg.update_undo_list.len() < 500
+        && rseg.insert_undo_list.len() < 500
     {
-        if rseg.update_undo_list.len() < 500
-            && rseg.insert_undo_list.len() < 500
-        {
-            TrxUndoState::Cached
-        } else {
-            TrxUndoState::ToFree
-        }
+        TrxUndoState::Cached
     } else if undo.undo_type == TrxUndoType::Insert {
         TrxUndoState::ToFree
     } else {

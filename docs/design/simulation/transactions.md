@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the same with real B-trees below it. It does not exist, and needs the latches of the pool or of `MemSpaces`, the rollback segment mutex and the undo mutex to be Shuttle's. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 38 covered, 24 by luck, 50 none, and 2 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 43 covered, 24 by luck, 46 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -63,6 +63,8 @@ Everybody who wants row 1 gets a timeout until the engine restarts, and purge ca
 
 ### B5. Shared gap locks vanish when the record that carries them is removed (as in 1.0.6)
 
+**Fixed:** an S lock that covers a gap is passed on, at every isolation level, because at READ COMMITTED only a duplicate or foreign key check sets one. A lock on the record alone is not passed on, because an insert sets one for its duplicate check, and it would then keep others out of a gap that it doesn't need. A locking read of a key whose record is deleted therefore locks the gap too. The price is one more kind of deadlock: if two inserts of the same key into a unique secondary index wait for a third one, and that is rolled back, both get a lock on the gap, and one of the two is rolled back. What follows is the old behavior, which 1.0.6 has too (`lock_rec_inherit_to_gap`).
+
 `rec_inherit_to_gap` (`lock/lock0lock.rs:970`) passes on only X locks of transactions that are not READ COMMITTED. The comment in 1.0.6 (`lock/lock0lock.c:2427`) says that S locks of a constraint check *should* be passed on, but its condition does not do it. The test `update_delete_does_not_inherit_s_or_read_committed` asserts the behavior.
 
 1. A table has the rows 10 and 30. T2 inserts 20 and stays open.
@@ -75,6 +77,8 @@ No race is needed. Purge can remove the record too, but in the API a transaction
 The same hole weakens the duplicate check of a unique secondary index: two inserts that both checked, and then lost their S locks because purge removed older delete-marked records, could both insert (T-L8). *Sure: high for the phantom, low for the duplicate, which needs three tasks in short windows.*
 
 ### B6. A locking scan leaves a hole at the end of every leaf page (as in 1.0.6)
+
+**Fixed:** a locking read locks the supremum at every level. A scan backwards comes from the first record of a page to the last user record of the page before, without a stop at the supremum, so it locks the gap after that record. A locking read that comes to the end of the table now also keeps others from inserting after the last row. READ COMMITTED still locks the supremum, as in 1.0.6, although it doesn't have to. What follows is the old behavior, which 1.0.6 has too (`row_search_for_client`).
 
 At REPEATABLE READ and SERIALIZABLE a scan skips the supremum without locking it. The condition is `iso == ReadCommitted` (`row/row0sel.rs:744-753`, the same in 1.0.6 `row/row0sel.c:3305`), which looks turned around.
 
@@ -111,7 +115,11 @@ The background task runs `purge.run_until_idle(&mut row).await?` (`trx/trx0purge
 
 I/O errors, `Corruption` and `MissingHistory` fall into `_ => Ok(())` (`row/row0env.rs:209`), without a rollback of the statement. An insert whose second index fails with a read error returns the error, but its clustered record stays, and a commit makes it permanent. 1.0.6 ends the process for an unknown error (`api/api0misc.c:245`) and does no rollback only for `DB_CORRUPTION`. *Sure: high for the code. It is a bug only if the caller may go on after such an error, and nothing says that it may not.*
 
-### B12. The rollback of an insert over a delete-marked row can delete the row of somebody else (as in 1.0.6)
+### B12. The rollback of an insert over a delete-marked row can delete the row of somebody else
+
+**Fixed:** the record is removed only if it is still the version that the rollback restored. The steps below happened as described. In 1.0.6 they can't, because a rollback holds the dictionary latch in X mode for each undo record (`row0undo.c`, `row_undo`) and purge needs it in S mode. This port takes it in S mode in both places.
+
+There is a second way, which needs no purge, and 1.0.6 has it too: a transaction that recovery rolls back has no lock on the record. As soon as the old version is restored, U can insert over it, and the rollback then removes the row of U. What follows is the old behavior.
 
 `undo_modify_rec` works in two mini-transactions: it restores the delete-marked version, commits, and then removes the record if purge would (`row/row0undo.rs:606-643`). The check before the removal is `|_, _| Ok(true)`, and `restore_position` only compares the key.
 
@@ -120,7 +128,7 @@ I/O errors, `Corruption` and `MissingHistory` fall into `_ => Ok(())` (`row/row0
 3. U inserts key 5.
 4. T restores its cursor, finds key 5 and removes it. The row of U is gone from the clustered index.
 
-*Sure: medium.* The three steps have to meet in one short window, and I did not check whether another latch excludes it.
+The three steps have to meet in one short window.
 
 ### B13. The purge view is checked, then the undo page is read, with nothing in between
 
@@ -156,6 +164,8 @@ A begin that is dropped in that write also leaves an active entry that nobody ow
 
 ### B17. An undo page leaks with 500 open undo logs (as in 1.0.6)
 
+**Fixed:** such a log gets the state `ToPurge`. Pages that were lost before stay lost. What follows is the old behavior, which 1.0.6 has too (`trx_undo_set_state_at_finish`).
+
 A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523`), and purge frees only `ToPurge`. The page and its slot are lost. *Sure: high. Risk: low.*
 
 ---
@@ -184,7 +194,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-C18 | A cached segment is taken off the list (`trx_undo_reuse_cached`, 1441), and the read of its page fails or is dropped. | The segment is not lost. | none | as above | low |
 | T-C19 | An undo record needs a new page, and the tablespace is full (`trx_undo_add_page`, 1217). | The statement is rolled back, the row and the undo log are as before, and the transaction can go on. | none for the whole path; the undo tests fill a segment, not a row operation. | Sim with a full disk, or a fixed size for `ibdata1` | high |
 | T-C20 | All 1024 undo slots are in use when another transaction makes its first change. | `TooManyConcurrentTrxs`, nothing is changed, and it works after a commit. | none with rows. `rseg_full_and_out_of_slots` tests the refusal of the undo layer. | ordinary test | medium |
-| T-C21 | 500 or more undo logs are open at a commit of a small update. | The page is free or cached again some time later. [B17] | none | ordinary test, count pages | low |
+| T-C21 | 500 or more undo logs are open at a commit of a small update. | The page is free or cached again some time later. [B17] | covered: `a_small_log_that_is_not_cached_is_freed`. | ordinary test, count pages | low |
 | T-C22 | A redo log that is full makes a commit or a rollback wait for a checkpoint, while others hold the segment mutex. | Nothing hangs. | by luck: the simulation found a livelock that way, which is fixed (*log B7*). | Sim, with a small log | medium |
 
 ## 3. Statements, savepoints and partial rollback
@@ -219,9 +229,9 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-L4 | A gap or next-key lock meets insert intentions of two others, which then wait for each other. | A deadlock is found, or both insert. | none under schedules. `random_sequences_keep_invariants` does it on one thread, without waits that end in time. | Shuttle, extend the lock test | medium |
 | T-L5 | T has an implicit lock (its id in the record). U looks (`impl_lock_holder`, `row0trx.rs:84`) and asks for an explicit one (`convert_impl_to_expl`, 2062), while T commits. | U gets the lock at once, or waits and is woken. No lock is made for a transaction that is gone. | by luck in the isolation test. Two orders are tested on one thread: `implicit_lock_of_a_committed_trx_is_not_converted`, `clust_modify_converts_implicit_lock_and_waits`. | Shuttle-trx with the real lock system | high |
 | T-L6 | The same through a secondary index: the old versions are read to find the holder (`row0vers.rs:154`), while T commits and purge truncates. | The right holder or none. No `Corruption`. [B13] | none: `implicit_lock_check_releases_the_clustered_leaf` is serial. | Shuttle-row; a first step is Shuttle-trx with `trx_undo_prev_version_build` | high |
-| T-L7 | A locking read has an S gap lock on a record, and the insert of that record is rolled back, or purge removes it (`update_delete`, 2528). | No insert comes into the gap until the reader's transaction ends. [B5] | none, and `update_delete_does_not_inherit_s_or_read_committed` asserts the opposite. | ordinary test (the steps of B5) | high |
+| T-L7 | A locking read has an S gap lock on a record, and the insert of that record is rolled back, or purge removes it (`update_delete`, 2528). | No insert comes into the gap until the reader's transaction ends. [B5] | covered: `a_locked_gap_outlives_the_next_record` for a rollback, `a_locked_key_outlives_its_deleted_record` for purge. | ordinary test (the steps of B5) | high |
 | T-L8 | Two inserts of the same unique secondary key check for duplicates (`scan_sec_index_for_duplicate`, `row0ins.rs:225`), commit that mini-transaction, search again and insert, while purge removes the records that carry their S locks. | One of them fails or waits. The index has no two live entries with the key. [B5] | none: the isolation test has no unique secondary key, and `duplicate_check_waits_for_the_inserter` is about the primary key. | Shuttle-row | high |
-| T-L9 | A locking scan passes the end of a leaf page, and another transaction inserts there (`row0sel.rs:744`). | No phantom at REPEATABLE READ and SERIALIZABLE. [B6] | none: all isolation tests fit on one page. | ordinary test with two pages | high |
+| T-L9 | A locking scan passes the end of a leaf page, and another transaction inserts there (`row0sel.rs:744`). | No phantom at REPEATABLE READ and SERIALIZABLE. [B6] | covered: `a_locking_scan_leaves_no_hole`, forwards, backwards and for missing keys. | ordinary test with two pages | high |
 | T-L10 | A request waits for a record, and the page is split, merged, emptied or reorganized (`update_split_right`, `rec_move` 1025, `move_reorganize_page` 1084). | The waiter waits for the same row afterwards, or is woken and looks again. Nobody waits for a lock that no longer blocks. | by luck: the unit tests check the moves on one thread, and one has a waiter in a reorganization. `validate_structure` says that a move may leave a waiter that nothing blocks, "which page reorganisation does not maintain in the reference". | Shuttle on the lock system with moves as steps; then Shuttle-row | high |
 | T-L11 | A waiter's record is removed by purge or by a rollback (`rec_reset_and_release_wait`, 935). | The waiter is woken, searches again and does not use the old position. Its inherited gap lock (1.0.6 passes it on as granted) blocks nobody forever. | covered at the lock layer: `update_delete_inherits_x_locks_as_gap_and_releases_waiters`; and with rows, for the rollback of an insert: `duplicate_check_waits_for_the_inserter`. For purge with rows: none. | Shuttle-row | high |
 | T-L12 | The table is dropped while somebody waits for a table lock on it (`remove_all_on_table`, 1979, has an `assert!` for that). | The waiter gets an error or goes on, and the engine doesn't panic. | none. `drop_removes_locks_on_table` and `remove_all_on_table_for_truncate_with_a_waiter` have holders and a waiting record request, which don't reach the assertion. | ordinary test through the API, then Shuttle | medium |
@@ -262,7 +272,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-P1 | Purge reads a delete-marked row, and a new transaction inserts the same key over it before purge latches the leaf (`row0purge.rs:87`, check of the roll pointer). | The new row stays, in all indexes. | by luck in the crash tests and the model of past reads. One order is tested: `purge_keeps_a_row_inserted_again`. | Shuttle-row | high |
 | T-P2 | Purge checks that no version needs a secondary entry (`remove_sec_low`, 143) while a transaction updates the row back to that key, or a rollback restores it. | The entry is there if a version needs it. | by luck: `concurrent_past_reads_match_the_model` and the crash tests validate the indexes. | Shuttle-row | high |
 | T-P3 | A read error in that check. | The entry stays, and purge tries again. [B7] | none | Sim with read errors on undo pages | high |
-| T-P4 | A rollback restores a delete-marked row, purge removes it, another transaction inserts the key, and the rollback goes on (`row0undo.rs:606-643`). | The rollback removes only what it restored. [B12] | none | Shuttle-row with three tasks | high |
+| T-P4 | A rollback restores a delete-marked row, purge removes it, another transaction inserts the key, and the rollback goes on (`row0undo.rs:606-643`). | The rollback removes only what it restored. [B12] | covered: `a_rollback_does_not_remove_the_row_of_somebody_else`, and the same for a recovered transaction. | Shuttle-row with three tasks | high |
 | T-P5 | Purge and a rollback of another transaction work on entries of the same secondary page. | No entry is removed twice, and none is forgotten. | by luck: engine crash test, simulation. | Shuttle-row | high |
 | T-P6 | A commit adds to the history (`trx0purge.rs:53`) while purge truncates its end (556) in the same segment. | The list and `history_len` agree. | covered: `views_meet_purge` runs commits against purge under schedules. It notices a length below zero, but compares the list and the length nowhere. | Shuttle-trx, plus a check at the end | high |
 | T-P7 | A cached update undo segment gets a new log header while purge stands on the last record of the log before it (`next_rec_from_next_page` reads `next_log`). | Purge doesn't read records of the new log as part of the old one, and skips none. | by luck: the Shuttle writers reuse cached segments, but only what views see is judged. One order is tested: `cached_segment_logs_are_purged_one_by_one`. | Shuttle-trx: record what purge got | high |
@@ -317,7 +327,7 @@ The API has no prepare, no recover and no commit by XID. The internal functions 
 
 1. **The cancel wrapper.** It polls an engine future `n` times, drops it, and then checks that all indexes agree, that no lock and no transaction stays, and that the rows are the same after a crash. It needs no simulator, it covers T-C6, T-C7, T-C13, T-S1, T-S2, T-S3, T-S16, T-P10 and T-A3, and I expect it to fail at once. Before that somebody has to decide what the promise in the README means. One possible answer is that every statement, commit and rollback runs in a task of its own, so that dropping the future only stops the waiting.
 2. **Read and write errors in the simulated disk.** They cover T-C8, T-C9, T-S4, T-S5, T-R8, T-P3, T-P9 and T-X8.
-3. **Two small tests without any tool** for T-L7 and T-L9. The steps are in B5 and B6.
+3. **Two small tests without any tool** for T-L7 and T-L9. Done (`api/api0lock_tests.rs`).
 4. **Shuttle-row**, for T-L8, T-L10, T-P1, T-P2, T-P4 and T-R6. This is the largest piece, because the page latches have to be Shuttle's.
 
 ## 10. What I did not look at

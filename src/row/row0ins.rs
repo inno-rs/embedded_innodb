@@ -639,11 +639,12 @@ impl Drop for FkCheckRunning {
     }
 }
 
-/// `dict_freeze_data_dictionary` if the transaction holds no dictionary
-/// latch (`trx->dict_operation_lock_mode == 0`); `true` if it was frozen
-/// here (to be undone with [`fk_unfreeze`]).
+/// `dict_freeze_data_dictionary` if neither the transaction nor its owner
+/// holds the dictionary latch (`trx->dict_operation_lock_mode == 0`), so
+/// that it never waits for itself; `true` if it was frozen here (to be
+/// undone with [`fk_unfreeze`]).
 async fn fk_freeze(dict: &RowDict, trx: &Trx) -> bool {
-    if trx.dict_operation_lock_mode().is_some() {
+    if trx.holds_dict_latch() {
         return false;
     }
     let l = dict.sys.freeze_data_dictionary().await;
@@ -693,9 +694,10 @@ fn fk_dict<'e>(
 async fn fk_table(
     env: &RowEnv,
     dict: &RowDict,
+    trx: &Trx,
     name: &DictName,
 ) -> Option<(Arc<DictTable>, Arc<RowTable>)> {
-    let t = dict.table_get(name.as_bytes()).await?;
+    let t = dict.table_get(trx, name.as_bytes()).await?;
     if t.ibd_file_missing {
         return None;
     }
@@ -727,7 +729,7 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
         if f.referenced_index.is_none() {
             // dict_table_get(referenced_table_name): loading the table
             // links the constraint.
-            dict.table_get(f.referenced_table_name.as_bytes()).await;
+            dict.table_get(ctx.trx, f.referenced_table_name.as_bytes()).await;
             if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
                 f = g;
             }
@@ -827,7 +829,7 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
             }
             let mut f = f;
             if f.foreign_index.is_none() {
-                dict.table_get(f.foreign_table_name.as_bytes()).await;
+                dict.table_get(ctx.trx, f.foreign_table_name.as_bytes()).await;
                 if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
                     f = g;
                 }
@@ -910,7 +912,7 @@ pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
         } else {
             (&foreign.foreign_table_name, &foreign.foreign_index)
         };
-        let found = match fk_table(env, dict, name).await {
+        let found = match fk_table(env, dict, ctx.trx, name).await {
             Some((_, rt)) => index_name
                 .as_ref()
                 .and_then(|n| {

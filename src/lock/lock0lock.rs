@@ -968,11 +968,17 @@ impl LockState {
 
     /// `lock_rec_inherit_to_gap`: the heir inherits the locks of the
     /// donor record as granted gap locks (the donor keeps its locks).
+    /// Insert intention locks are never inherited.
     ///
-    /// 1.0.6 inherits only X mode locks, and none of a READ COMMITTED
-    /// transaction (insert intention locks are never inherited). This
-    /// differs from the InnoDB plugin of the same era, which inherits
-    /// S locks too; we follow 1.0.6.
+    /// An S lock is inherited if it covers the gap before the donor. At
+    /// READ COMMITTED only a duplicate or foreign key check sets such a
+    /// lock, and needs it. 1.0.6 inherits no S lock, so that others could
+    /// insert into a gap that was locked. An S lock on the record alone is
+    /// mostly that of an insert, which has no use for the gap: two inserts
+    /// that wait for a third one of the same key would lock each other out
+    /// if that is rolled back.
+    ///
+    /// Of the other locks, all are inherited but those of READ COMMITTED.
     fn rec_inherit_to_gap(
         &mut self,
         heir: PageRef,
@@ -984,11 +990,13 @@ impl LockState {
             let lock = self.lock(id);
             let (mode, index, trx_id) =
                 (lock.mode(), lock.index(), lock.trx_id);
-            if !lock.is_insert_intention()
-                && self.trx(trx_id).trx.isolation_level()
+            let inherits = if mode == LockMode::S {
+                heap_no == PAGE_HEAP_NO_SUPREMUM || !lock.is_rec_not_gap()
+            } else {
+                self.trx(trx_id).trx.isolation_level()
                     != IsolationLevel::ReadCommitted
-                && mode == LockMode::X
-            {
+            };
+            if !lock.is_insert_intention() && inherits {
                 self.rec_add_to_queue(
                     LOCK_REC | LOCK_GAP | mode.bits(),
                     heir,

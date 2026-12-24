@@ -37,7 +37,7 @@ use crate::{
         row0ext::{BtrExtern, RowExt},
         row0row::{
             row_build, row_build_index_entry, row_get_rec_roll_ptr,
-            row_search_index_entry,
+            row_get_rec_trx_id, row_search_index_entry,
         },
         row0types::{
             RecCopy, RowIndex, RowTable, data_field, null_field, tuple_of,
@@ -59,6 +59,7 @@ use crate::{
         trx0sys::TrxSys,
         trx0trx::Trx,
     },
+    ut::ut0probe::probe,
 };
 
 /// The [`RowUndo`] of a [`RowEnv`].
@@ -180,19 +181,26 @@ async fn remove_sec<IO: BtrIo + ?Sized>(
     Err(DbErr::OutOfFileSpace)
 }
 
-/// Removes the clustered index record `pcur` was stored on.
+/// Removes the clustered index record `pcur` was stored on, unless it is
+/// no longer the version that transaction `trx_id` wrote. Then the record
+/// is gone, and somebody else has inserted the key again.
 async fn remove_clust<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    clust: &RowIndex,
+    table: &RowTable,
     pcur: &mut BtrPcur,
     rb_ctx: RbCtx,
-    check: &mut (dyn FnMut(&mut IO, &BtrPcur) -> Result<bool, DbErr> + Send),
+    trx_id: u64,
 ) -> Result<(), DbErr> {
+    let clust = table.clust();
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let r = async {
-            if !pcur.restore_position(io, &clust.def, mode).await?
-                || !check(io, pcur)?
-            {
+            if !pcur.restore_position(io, &clust.def, mode).await? {
+                return Ok(true);
+            }
+            let rec = pcur_user_rec(io, clust, pcur)
+                .await?
+                .ok_or(DbErr::Corruption)?;
+            if row_get_rec_trx_id(table, &rec)? != trx_id {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
@@ -610,8 +618,7 @@ impl RowUndoer {
         } else {
             RbCtx::Normal
         };
-        remove_clust(io, clust, &mut found.pcur, rb, &mut |_, _| Ok(true))
-            .await
+        remove_clust(io, &table, &mut found.pcur, rb, trx.id()).await
     }
 
     /// `row_undo_mod`.
@@ -732,6 +739,7 @@ impl RowUndoer {
             // row_undo_mod_remove_clust_low: the insert by modify of a
             // delete-marked record is rolled back by purging the record,
             // once no read view needs the delete-marked version.
+            probe!(DeletedRowRestored { trx: trx.id() });
             let preserve = match sys.state().purge_view.clone() {
                 Some(v) => !v.sees_trx_id(undo.trx_id),
                 None => true,
@@ -742,10 +750,8 @@ impl RowUndoer {
                 } else {
                     RbCtx::None
                 };
-                remove_clust(io, clust, &mut found.pcur, rb, &mut |_, _| {
-                    Ok(true)
-                })
-                .await?;
+                remove_clust(io, &table, &mut found.pcur, rb, undo.trx_id)
+                    .await?;
             }
         }
         Ok(())

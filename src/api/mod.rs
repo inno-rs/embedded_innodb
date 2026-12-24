@@ -159,6 +159,8 @@ mod api0cancel_tests;
 #[cfg(test)]
 mod api0key_tests;
 #[cfg(test)]
+mod api0lock_tests;
+#[cfg(test)]
 mod api0lsn_model_tests;
 #[cfg(test)]
 mod api0lsn_tests;

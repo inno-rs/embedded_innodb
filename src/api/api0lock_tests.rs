@@ -1,0 +1,507 @@
+//! Row locks that must keep others away, and latches that must not be held
+//! or needed while a transaction waits for a row lock.
+
+use rstest::rstest;
+use tokio::task::JoinHandle;
+
+use super::{api0lsn_tests::config_in, *};
+use crate::{
+    row::row0test::scan,
+    tests::test0event::{DeletedRowRestored, Recorder},
+};
+
+/// Every row is so wide that a leaf page has only a few.
+fn pad() -> Vec<u8> {
+    vec![b'x'; 3000]
+}
+
+/// `CREATE TABLE db/t (id INT UNSIGNED PRIMARY KEY, pad VARBINARY(3000))`
+/// with the rows `ids`, in a new database.
+async fn start_with(dir: &std::path::Path, ids: &[u32]) -> Engine {
+    let mut c = config_in(dir);
+    c.set_int("lock_wait_timeout", 10).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/t")).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = begin(&e).await;
+    for id in ids {
+        insert(&e, &trx, *id).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    e
+}
+
+fn schema(name: &str) -> TableSchema {
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_col("pad", ColType::Varbinary, ColAttr::NONE, 0, 3000).unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    s
+}
+
+async fn begin(e: &Engine) -> Trx {
+    e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
+}
+
+async fn insert(e: &Engine, trx: &Trx, id: u32) -> Result<()> {
+    let mut c = e.open_table("db/t", Some(trx)).await?;
+    c.lock(LckMode::Ix).await?;
+    let mut t = c.clust_read_tuple_create();
+    t.write_u32(0, id)?;
+    t.col_set_value(1, Some(&pad()))?;
+    c.insert_row(&t).await
+}
+
+/// Inserts a row in a transaction of its own, in the background.
+fn inserts(e: &Engine, id: u32) -> JoinHandle<Result<()>> {
+    let e = e.clone();
+    tokio::spawn(async move {
+        let trx = begin(&e).await;
+        insert(&e, &trx, id).await?;
+        trx.commit().await
+    })
+}
+
+/// Whether `task` waits for a lock, as number `n` of those who do. Else it
+/// has ended.
+async fn waits<T>(e: &Engine, task: &JoinHandle<T>, n: usize) -> bool {
+    let locks = &e.srv().unwrap().lock_sys;
+    while !task.is_finished() {
+        if locks.n_suspended() == n {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    false
+}
+
+/// An open transaction that keeps purge away from what is deleted next.
+async fn hold_purge(e: &Engine) -> Trx {
+    let trx = begin(e).await;
+    e.open_table("db/t", Some(&trx)).await.unwrap().first().await.unwrap();
+    trx
+}
+
+/// Waits until purge has left only `n` records.
+async fn purged(e: &Engine, n: usize) {
+    let srv = e.srv().unwrap();
+    srv.wake_purge();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let table = srv.row_table(id).unwrap();
+    while scan(&mut srv.io.mtr().await.unwrap(), table.clust()).await.len() > n
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// A cursor that locks the rows it reads.
+async fn locking<'t>(e: &Engine, trx: &'t Trx, mode: LckMode) -> Cursor<'t> {
+    let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+    c.set_lock_mode(mode).await.unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    c
+}
+
+async fn find(c: &mut Cursor<'_>, id: u32) -> Result<i32> {
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, id).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result()
+}
+
+/// The ids in the table, for a new transaction.
+async fn ids(e: &Engine) -> Vec<u32> {
+    let trx = begin(e).await;
+    let mut ids = Vec::new();
+    {
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut t = c.clust_read_tuple_create();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            c.read_row(&mut t).await.unwrap();
+            ids.push(t.read_u32(0).unwrap().unwrap());
+            r = c.next().await;
+        }
+    }
+    trx.commit().await.unwrap();
+    ids
+}
+
+/// A transaction looks for a row that isn't there, and nobody can insert it
+/// until the transaction ends, although the next record, which carries the
+/// lock on the gap, is removed (B5, T-L7).
+#[rstest]
+#[tokio::test]
+async fn a_locked_gap_outlives_the_next_record(
+    #[values(LckMode::S, LckMode::X)] mode: LckMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 30]).await;
+    let undone = begin(&e).await;
+    insert(&e, &undone, 20).await.unwrap();
+    let reader = begin(&e).await;
+    let mut c = locking(&e, &reader, mode).await;
+    assert_eq!(find(&mut c, 15).await.unwrap_err(), DbErr::RecordNotFound);
+    undone.rollback().await.unwrap();
+
+    let other = inserts(&e, 15);
+    assert!(waits(&e, &other, 1).await, "15 went into the locked gap");
+    assert_eq!(find(&mut c, 15).await.unwrap_err(), DbErr::RecordNotFound);
+    drop(c);
+    reader.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    assert_eq!(ids(&e).await, [10, 15, 30]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The same for a deleted row that purge removes. The reader has found the
+/// key, but no row.
+#[rstest]
+#[tokio::test]
+async fn a_locked_key_outlives_its_deleted_record(
+    #[values(LckMode::S, LckMode::X)] mode: LckMode,
+    #[values(MatchMode::Exact, MatchMode::Closest)] matches: MatchMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let old = hold_purge(&e).await;
+    delete_20(&e).await;
+    let reader = begin(&e).await;
+    let mut c = locking(&e, &reader, mode).await;
+    c.set_match_mode(matches);
+    let found = find(&mut c, 20).await;
+    if matches == MatchMode::Exact {
+        assert_eq!(found.unwrap_err(), DbErr::RecordNotFound);
+    } else {
+        found.unwrap();
+    }
+    old.commit().await.unwrap();
+    purged(&e, 2).await;
+
+    let other = inserts(&e, 20);
+    assert!(waits(&e, &other, 1).await, "20 went into the locked gap");
+    drop(c);
+    reader.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Two inserts wait for a third one of the same key, which is rolled back.
+/// They must not end up with a lock on the gap each, because then neither
+/// could insert.
+#[tokio::test]
+async fn inserts_that_waited_for_a_rollback_do_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 30]).await;
+    let undone = begin(&e).await;
+    insert(&e, &undone, 20).await.unwrap();
+    let a = inserts(&e, 20);
+    assert!(waits(&e, &a, 1).await);
+    let b = inserts(&e, 20);
+    assert!(waits(&e, &b, 2).await);
+    undone.rollback().await.unwrap();
+    let ends = [a.await.unwrap(), b.await.unwrap()];
+    let errors: Vec<_> = ends.into_iter().filter_map(Result::err).collect();
+    assert_eq!(errors, [DbErr::DuplicateKey]);
+    assert_eq!(ids(&e).await, [10, 20, 30]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The same with a unique secondary index. There both get a lock on the gap,
+/// which their check for duplicates needs, and one of them has to go.
+#[tokio::test]
+async fn a_rollback_lets_only_one_insert_into_a_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[]).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/u", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_u32_col("k").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    let mut by_k = s.add_index("by_k").unwrap();
+    by_k.add_col("k", 0).unwrap();
+    by_k.set_unique();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    // The row (id, 7), in a transaction that then commits or rolls back.
+    let insert_7 = async |e: &Engine, trx: &Trx, id: u32| {
+        let mut c = e.open_table("db/u", Some(trx)).await?;
+        c.lock(LckMode::Ix).await?;
+        let mut t = c.clust_read_tuple_create();
+        t.write_u32(0, id)?;
+        t.write_u32(1, 7)?;
+        c.insert_row(&t).await
+    };
+    let undone = begin(&e).await;
+    insert_7(&e, &undone, 1).await.unwrap();
+    let mut others = Vec::new();
+    for id in [2, 3] {
+        let e2 = e.clone();
+        let task = tokio::spawn(async move {
+            let trx = begin(&e2).await;
+            insert_7(&e2, &trx, id).await?;
+            trx.commit().await
+        });
+        others.push(task);
+        assert!(waits(&e, &others[others.len() - 1], others.len()).await);
+    }
+    undone.rollback().await.unwrap();
+    let mut errors = Vec::new();
+    for task in others {
+        errors.extend(task.await.unwrap().err());
+    }
+    assert_eq!(errors, [DbErr::Deadlock]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// How a transaction reads the whole table.
+#[derive(Clone, Copy, Debug)]
+enum Reads {
+    Forward,
+    Backward,
+    /// It looks for every row that isn't there.
+    Missing,
+}
+
+/// After a locking read of everything, nobody can insert anywhere: not
+/// between two leaf pages, and not after the last row (B6, T-L9).
+#[rstest]
+#[tokio::test]
+async fn a_locking_scan_leaves_no_hole(
+    #[values(Reads::Forward, Reads::Backward, Reads::Missing)] reads: Reads,
+    #[values(LckMode::S, LckMode::X)] mode: LckMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<u32> = (1..=20).map(|i| i * 10).collect();
+    let e = start_with(dir.path(), &rows).await;
+    let gaps: Vec<u32> = (0..=20).map(|i| i * 10 + 5).collect();
+    let reader = begin(&e).await;
+    let mut c = locking(&e, &reader, mode).await;
+    match reads {
+        Reads::Forward => {
+            let mut r = c.first().await;
+            while r.is_ok() {
+                r = c.next().await;
+            }
+        }
+        Reads::Backward => {
+            let mut r = c.last().await;
+            while r.is_ok() {
+                r = c.prev().await;
+            }
+        }
+        Reads::Missing => {
+            for id in &gaps {
+                find(&mut c, *id).await.unwrap_err();
+            }
+        }
+    }
+    drop(c);
+    // The locks are on several leaf pages.
+    let locks = &e.srv().unwrap().lock_sys;
+    let me = crate::innodb::innodb0types::TrxId(reader.itrx().unwrap().id());
+    let mut pages: Vec<_> =
+        locks.trx_locks(me).iter().filter_map(|l| l.page_id).collect();
+    pages.sort_by_key(|p| p.page_no);
+    pages.dedup();
+    assert!(pages.len() > 2, "{pages:?}");
+
+    let (mut waiting, mut holes) = (Vec::new(), Vec::new());
+    for id in gaps {
+        let task = inserts(&e, id);
+        if waits(&e, &task, waiting.len() + 1).await {
+            waiting.push(task);
+        } else {
+            holes.push(id);
+        }
+    }
+    reader.commit().await.unwrap();
+    for task in waiting {
+        task.await.unwrap().unwrap();
+    }
+    assert!(holes.is_empty(), "inserted into {holes:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction that inserted a row over a deleted one is rolled back.
+/// Between the return of the deleted row and its removal, purge removes it,
+/// and somebody else inserts the key. That row must stay (B12, T-P4).
+#[tokio::test]
+async fn a_rollback_does_not_remove_the_row_of_somebody_else() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let old = hold_purge(&e).await;
+    delete_20(&e).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, 20).await.unwrap();
+
+    let restored = events.pause_at(|_: &DeletedRowRestored| true);
+    let rollback = tokio::spawn(trx.rollback());
+    let restored = restored.reached().await;
+    old.commit().await.unwrap();
+    purged(&e, 2).await;
+    let other = inserts(&e, 20);
+    waits(&e, &other, 1).await;
+    drop(restored);
+    rollback.await.unwrap().unwrap();
+    other.await.unwrap().unwrap();
+    assert_eq!(ids(&e).await, [10, 20, 30]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The same for the rollback after a crash. That transaction has no lock on
+/// the deleted row, so that nobody needs the purge to insert over it.
+#[tokio::test]
+async fn a_recovered_rollback_does_not_remove_the_row_of_somebody_else() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let old = hold_purge(&e).await;
+    delete_20(&e).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, 20).await.unwrap();
+    // A commit writes the log, and with it what `trx` did.
+    inserts(&e, 40).await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop((trx, old));
+
+    let restored = events.pause_at(|_: &DeletedRowRestored| true);
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    let restored = restored.reached().await;
+    inserts(&e, 20).await.unwrap().unwrap();
+    drop(restored);
+    e.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
+    assert_eq!(ids(&e).await, [10, 20, 30, 40]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn delete_20(e: &Engine) {
+    let trx = begin(e).await;
+    let mut c = locking(e, &trx, LckMode::X).await;
+    find(&mut c, 20).await.unwrap();
+    c.delete_row().await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// While a transaction with the schema latch waits for a row lock, the owner
+/// of the lock can get the latch (R6, N8).
+#[rstest]
+#[tokio::test]
+#[ignore = "the schema latch is held during the wait, see between R6"]
+async fn the_schema_latch_is_free_during_a_lock_wait(
+    #[values(true, false)] ddl: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 30]).await;
+    let owner = begin(&e).await;
+    if ddl {
+        // It has deleted the row with the old name.
+        owner.table_rename("db/t", "db/n").await.unwrap();
+        owner.schema_unlock().await.unwrap();
+    } else {
+        insert(&e, &owner, 20).await.unwrap();
+    }
+    let other = tokio::spawn({
+        let e = e.clone();
+        async move {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let r = if ddl {
+                trx.table_create(&schema("db/t")).await.map(|_| ())
+            } else {
+                insert(&e, &trx, 20).await
+            };
+            trx.rollback().await.unwrap();
+            r
+        }
+    });
+    assert!(waits(&e, &other, 1).await);
+    // Less than the lock wait timeout, which would end it.
+    let limit = std::time::Duration::from_secs(5);
+    let latch = tokio::time::timeout(limit, owner.schema_lock_exclusive());
+    latch.await.expect("the other one keeps the latch").unwrap();
+    owner.commit().await.unwrap();
+    let _ = other.await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction that holds the schema latch can write to tables with
+/// foreign keys. It doesn't wait for its own latch (R7, N9), nor for the
+/// dictionary mutex when the other table has to be loaded.
+#[rstest]
+#[tokio::test]
+async fn foreign_keys_are_checked_under_the_own_schema_latch(
+    #[values(true, false)] exclusive: bool,
+    #[values(true, false)] cached: bool,
+) {
+    use crate::{dict::dict0crea::ForeignKeySpec, srv::srv0dict::SrvDdl};
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let srv = e.srv().unwrap().clone();
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    // db/c.id references db/t.id.
+    trx.table_create(&schema("db/c")).await.unwrap();
+    {
+        let ops = SrvDdl::new(&srv, trx.itrx().unwrap()).await.unwrap();
+        let latch = trx.take_latch().unwrap();
+        let spec = ForeignKeySpec::new(&["id"], "t", &["id"]);
+        ops.ddl()
+            .add_foreign_constraints(&latch, &ops.dtrx, b"db/c", &[spec])
+            .await
+            .unwrap();
+        trx.restore_latch(latch);
+    }
+    trx.commit().await.unwrap();
+    if !cached {
+        let id = e.table_get_id("db/t").await.unwrap().0;
+        srv.dict.table_remove_from_cache(id).unwrap();
+    }
+
+    let trx = begin(&e).await;
+    let other = begin(&e).await;
+    if exclusive {
+        trx.schema_lock_exclusive().await.unwrap();
+    } else {
+        trx.schema_lock_shared().await.unwrap();
+    }
+    // It waits for the latch, and a new shared one would wait behind it.
+    let other = tokio::spawn(async move {
+        other.schema_lock_exclusive().await.unwrap();
+        other.commit().await
+    });
+    tokio::task::yield_now().await;
+    let statements = async {
+        let mut c = e.open_table("db/c", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for (id, end) in [(11, Err(DbErr::NoReferencedRow)), (10, Ok(()))] {
+            row.write_u32(0, id).unwrap();
+            row.col_set_value(1, Some(b"x")).unwrap();
+            let r = c.insert_row(&row).await;
+            assert_eq!(r.map_err(|e| e.code()), end);
+        }
+        let mut c = locking(&e, &trx, LckMode::X).await;
+        find(&mut c, 10).await.unwrap();
+        let r = c.delete_row().await;
+        assert_eq!(r.unwrap_err(), DbErr::RowIsReferenced);
+    };
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, statements)
+        .await
+        .expect("it waits for itself");
+    trx.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

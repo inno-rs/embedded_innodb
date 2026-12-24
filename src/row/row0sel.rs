@@ -523,12 +523,16 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     let iso = trx.isolation_level();
     let lock = pb.select_lock_type;
     let mut step = Step::RecLoop;
+    // A descending scan is on a record without having been on the next one
+    // before, whose lock would cover the gap between them.
+    let mut gap_after = false;
     let st = match pb.resume {
         Some(st) => {
             // Back after a lock wait: process the record we waited for.
             let (_, same) =
                 sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
                     .await?;
+            gap_after = !same;
             if iso == IsolationLevel::ReadCommitted && !same {
                 pb.new_rec_locks = 0;
             }
@@ -638,6 +642,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 let (process, _) =
                     sel_restore_position(io, index, &mut pb.pcur, moves_up)
                         .await?;
+                gap_after = process;
                 if !process {
                     step = Step::NextRec;
                 }
@@ -717,10 +722,14 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     .await?
                     .0
                 {
+                    gap_after = true;
                     step = Step::RecLoop;
                     continue;
                 }
             }
+            // From the first record of a page, the cursor goes to the last
+            // record of the page before, and not to its supremum.
+            gap_after = page_rec_is_infimum(pb.pcur.rec());
             let moved = if st.moves_up {
                 pb.pcur.move_to_next(io).await?
             } else {
@@ -743,15 +752,26 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             continue;
         }
         if page_rec_is_supremum(rec) {
-            // As in 1.0.6: the supremum is locked at READ COMMITTED.
-            if st.set_also_gap_locks
-                && iso == IsolationLevel::ReadCommitted
-                && lock != LockMode::None
-            {
+            // This locks the gap after the last record of the page. 1.0.6
+            // does it only at READ COMMITTED, where its comment says that
+            // it doesn't, and leaves the gap open at the other levels.
+            if st.set_also_gap_locks && lock != LockMode::None {
                 set_rec_lock(io, rt, index, page, rec, lock, LOCK_ORDINARY)
                     .await?;
             }
             continue;
+        }
+        if gap_after
+            && !st.moves_up
+            && st.set_also_gap_locks
+            && iso != IsolationLevel::ReadCommitted
+            && lock != LockMode::None
+        {
+            let next = page_rec_get_next(
+                io.page(page.space_id, page.page_no).await?,
+                rec,
+            )?;
+            set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
         }
         let mut r = rec_copy(io, index, page, rec).await?;
         let not_found = match st.match_mode {
@@ -797,6 +817,9 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     result = key.cmp_rec(&r);
                     result == 0
                 }
+                // Purge can remove a deleted record. Only an S lock that
+                // covers the gap then goes on keeping the key away.
+                && !(r.is_deleted() && lock == LockMode::S)
             {
                 // A unique key search found the key: no gap before it
                 // can hold rows of the range.

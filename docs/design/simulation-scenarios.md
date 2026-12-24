@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 94 | 25 | 20 | 0 | 49 | 64 |
-| Transactions | 114 | 40 | 23 | 1 | 50 | 71 |
+| Transactions | 114 | 44 | 23 | 1 | 46 | 71 |
 | Trees | 135 | 28 | 54 | 0 | 53 | 78 |
 | Tables | 140 | 25 | 21 | 0 | 94 | 87 |
-| Between | 17 | 1 | 1 | 2 | 13 | 8 |
-| **Sum** | **500** | **119** | **119** | **3** | **259** | **308** |
+| Between | 17 | 2 | 1 | 3 | 11 | 8 |
+| **Sum** | **500** | **124** | **119** | **4** | **253** | **308** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -49,6 +49,12 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Confirmed commits are lost if the log goes on in the next file, and other bugs in a power failure | log | #351 |
 | With several rollback segments, purge frees an undo log that it has not read | transactions B16 | #339 |
 | A crash while the start finishes an interrupted drop leaves a table that can't be opened | between N3 | #346 |
+| Others can insert into a gap that is locked in S mode, once the next record is removed | transactions B5 | #338 |
+| Others can insert at the end of every leaf page that a locking scan has read | transactions B6 | #338 |
+| The rollback of an insert over a deleted row can remove the row of somebody else | transactions B12 | #338 |
+| An undo page is lost at each small commit while 500 undo logs are open | transactions B17 | #338 |
+| A transaction keeps the schema latch while it waits for a row lock | between R6 | #338 |
+| A foreign key check waits for the schema latch of its own transaction | between R7 | #338 |
 
 ## What the missing tests need
 
