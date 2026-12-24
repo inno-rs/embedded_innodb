@@ -160,7 +160,7 @@ mod tests {
             validate(&p, &kv_index(comp));
             assert_eq!(
                 page_get_max_insert_size(&p, 1),
-                page_get_free_space_of_empty(comp) - 1
+                page_get_free_space_of_empty_low(comp) - 1
             );
         }
     }

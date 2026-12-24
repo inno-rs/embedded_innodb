@@ -83,7 +83,7 @@ use crate::{
     page::{
         page0page::{
             PAGE_DATA, PAGE_HEAP_NO_USER_LOW, PAGE_NEW_SUPREMUM_END,
-            page_dir_get_n_heap, page_get_free_space_of_empty,
+            page_dir_get_n_heap, page_get_free_space_of_empty_low,
             page_get_n_recs, page_is_leaf,
         },
         page0types::PageRedo,
@@ -317,9 +317,9 @@ pub fn page_zip_rec_needs_ext(
         // one byte for the encoded heap number.
         return rec_size - (REC_N_NEW_EXTRA_BYTES - 2)
             >= page_zip_empty_size(n_fields, zip_size).wrapping_sub(1)
-            || rec_size >= page_get_free_space_of_empty(true) / 2;
+            || rec_size >= page_get_free_space_of_empty_low(true) / 2;
     }
-    rec_size >= page_get_free_space_of_empty(comp) / 2
+    rec_size >= page_get_free_space_of_empty_low(comp) / 2
 }
 
 /// `page_zip_simple_validate`: the descriptor is plausible.

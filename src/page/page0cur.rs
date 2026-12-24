@@ -26,17 +26,18 @@ use crate::{
     },
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR, PAGE_DIR_SLOT_MAX_N_OWNED,
-        PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIR_SLOT_SIZE, PAGE_DIRECTION,
-        PAGE_HEAP_NO_USER_LOW, PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION,
-        PAGE_N_RECS, PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END,
-        PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap,
-        page_dir_balance_slot, page_dir_find_owner_slot, page_dir_get_n_slots,
-        page_dir_set_n_heap, page_dir_set_n_slots, page_dir_slot_get_n_owned,
+        PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION, PAGE_HEAP_NO_USER_LOW,
+        PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS,
+        PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION,
+        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap, page_dir_balance_slot,
+        page_dir_find_owner_slot, page_dir_get_n_slots, page_dir_set_n_heap,
+        page_dir_set_n_slots, page_dir_slot_get_n_owned,
         page_dir_slot_get_rec, page_dir_slot_set_n_owned,
-        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
-        page_get_n_recs, page_get_supremum_rec, page_header_set_field_zip,
-        page_is_comp, page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap,
-        page_mem_free, page_rec_find_owner_rec, page_rec_get_n_recs_before,
+        page_dir_slot_set_rec, page_dir_slot_size, page_dir_split_slot,
+        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
+        page_header_set_field_zip, page_is_comp, page_is_leaf,
+        page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
+        page_rec_find_owner_rec, page_rec_get_n_recs_before,
         page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
         page_rec_set_next, page_zip_reorganize,
     },
@@ -260,7 +261,7 @@ fn search_normalized(
     };
 
     let n_slots = page_dir_get_n_slots(p);
-    if !(2..=(UNIV_PAGE_SIZE - PAGE_DIR) / PAGE_DIR_SLOT_SIZE)
+    if !(2..=(UNIV_PAGE_SIZE - PAGE_DIR) / page_dir_slot_size(p))
         .contains(&n_slots)
     {
         return Err(DbErr::Corruption);

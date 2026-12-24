@@ -51,7 +51,7 @@ use crate::{
             page_cur_search_with_key,
         },
         page0page::{
-            PAGE_DIR_SLOT_SIZE, page_get_data_size,
+            page_dir_slot_size, page_get_data_size,
             page_get_free_space_of_empty, page_get_infimum_rec,
             page_get_level, page_get_max_insert_size,
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
@@ -1002,11 +1002,12 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     } else if leaf && !index.is_clust() {
         // Decrement the free bits in a separate mini-transaction: they
         // must never exceed the free space of the page.
+        let slot_size = page_dir_slot_size(frame(io, cursor.page).await?);
         crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_if_full(
             io,
             cursor.page,
             max_size,
-            Some(rec_size + PAGE_DIR_SLOT_SIZE),
+            Some(rec_size + slot_size),
         )
         .await?;
     }
@@ -1743,7 +1744,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     }
     {
         let p = frame(io, page).await?;
-        if new_rec_size >= page_get_free_space_of_empty(page_is_comp(p)) / 2 {
+        if new_rec_size >= page_get_free_space_of_empty(p) / 2 {
             return Ok(UpdateResult::Overflow);
         }
         if page_get_data_size(p) - old_rec_size + new_rec_size

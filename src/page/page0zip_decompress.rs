@@ -191,7 +191,7 @@ fn page_zip_dir_decode(
 
     wr2(page, slot, PAGE_NEW_SUPREMUM);
     let n_slots = page_dir_get_n_slots(page);
-    if n_slots == 0 || slot != page_dir_get_nth_slot(n_slots - 1) {
+    if n_slots == 0 || slot != page_dir_get_nth_slot(page, n_slots - 1) {
         return zip_fail!("page_zip_dir_decode 3: slot {slot}, {n_slots}");
     }
 
@@ -617,7 +617,7 @@ impl Decomp {
     ) -> bool {
         // Clear the unused heap space on the uncompressed page.
         let n_slots = page_dir_get_n_slots(page);
-        let last_slot = page_dir_get_nth_slot(n_slots - 1);
+        let last_slot = page_dir_get_nth_slot(page, n_slots - 1);
         if last_slot < self.next_out {
             return zip_fail!("page_zip_decompress: heap overlaps directory");
         }
