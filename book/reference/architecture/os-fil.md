@@ -13,22 +13,29 @@
 
 ## Current state
 
-- `src/os/os0file.rs` has free functions (`os_file_create`, `os_file_read`,
-  `os_file_write`, `os_file_set_size`, `os_file_fsync`, `os_file_delete`) over
-  `std::fs::File`, and an `IORequest` enum (sync/async read/write).
-- `src/os/os0io.rs` has `OsIo::submit(IoContext, len, offset)`, which performs
-  **synchronous** reads and writes; asynchronous requests are not implemented. A
-  Tokio runtime (`os0runtime.rs`) is created and threaded through `OsIo` and `Fil`
-  but is not used for actual I/O yet.
-- `src/fil/fil0fil.rs` defines `Fil` with `space_by_id`/`space_by_name` maps,
-  intrusive lists of spaces and unflushed spaces, `node_create`,
-  `node_open_file`, `node_prepare_for_io`, `node_complete_io`,
-  `create_new_single_table_space` and `space_get_size`. It is shared as
-  `Arc<Mutex<Fil>>`, so every page I/O serialises on one mutex.
-- A few header fields are written with native little-endian encoding (e.g. the
-  space id when creating a single-table tablespace) instead of `mach`.
+- `src/os/os0file.rs` has `OsFile`: blocking reads and writes at an offset, so
+  many threads can use one file, `set_size`, `fsync` and `sync_data`. `OpenFlags`
+  has the flags of the flush methods, and `OsError` says what failed on which file.
+- `src/os/os0io.rs` has the async traits above it. An `IoBackend` opens, deletes
+  and renames files; an `IoFile` reads, writes and syncs one. Buffers are owned by
+  the operation, so a caller can drop the future at any time. The buffer pool reads
+  straight into its frames with `read_exact_at_raw`, which is `unsafe`. The backend
+  is `StdIoBackend`, which runs `OsFile` on Tokio's blocking pool. The engine
+  doesn't create a runtime for it. io_uring is not implemented.
+- `src/fil/fil0fil.rs` has `Fil`, which is shared as `Arc<Fil>`. It has two short
+  locks, one for the maps of the spaces and one per space for its files. Neither is
+  held across an `.await`, so I/O on different pages runs at the same time. At most
+  `max_n_open` files are open; at the limit, `Fil` closes the least recently used
+  file of a single-table tablespace.
+- `Fil` creates, opens, renames, extends and deletes the files. The `MLOG_FILE_*`
+  records are written by the caller, `dict0adapt.rs` (see [dict](dict.md)).
+- The tests use a backend that injects faults, such as lost and torn writes
+  (`tests::test0crash::CrashIo`).
 
 ## Target design
+
+This is the original design. It is built, but with the names and the async traits
+described above.
 
 - **`os`**: a small `FileIo` trait with `read_at(&self, buf, offset)`,
   `write_at(&self, buf, offset)`, `sync_data`, `set_len`, implemented with

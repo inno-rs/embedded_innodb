@@ -26,6 +26,7 @@ const CHAPTERS = [
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
+  ["rollback-segments.html", "Rollback segments", "Where the logs are kept, and who waits for whom", "sub"],
   ["undo-per-page.html", "Undo pages per data page", "Another design: the past next to the page", "sub"],
   ["undo-compare.html", "Side by side", "The same work on both, counted", "sub"],
   ["past.html", "Reading the past", "The table as it was at an earlier moment", "sub"],

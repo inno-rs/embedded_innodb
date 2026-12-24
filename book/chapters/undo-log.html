@@ -12,7 +12,7 @@
 <main>
 <h1>One log per transaction</h1>
 <p class="lead">Old versions have to be kept somewhere. A transaction may change rows all over the database, and at the end it either commits or takes everything back. So InnoDB keeps the old versions by transaction, and not by page.</p>
-<p>This is how the engine works, and it is what <a href="versions.html">the last chapter</a> calls the undo log. There it was a row of old versions. Here you see the pages behind it. The next page shows <a href="undo-per-page.html">another way to do it</a>, and <a href="undo-compare.html">the one after that</a> compares the two.</p>
+<p>This is how the engine works, and it is what <a href="versions.html">the last chapter</a> calls the undo log. There it was a row of old versions. Here you see the pages behind it. The next page is about <a href="rollback-segments.html">rollback segments</a>, which keep all these logs. After that comes <a href="undo-per-page.html">another way to do it</a>, and <a href="undo-compare.html">a comparison</a> of the two.</p>
 
 <h2>First the old value, then the new one</h2>
 <p>Every change begins with an <strong>undo record</strong>. It says what has to be done to take the change back.</p>

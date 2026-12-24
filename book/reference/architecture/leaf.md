@@ -1,8 +1,7 @@
 # Leaf layers: mach, ut, fut, data, rem
 
-These are the layers the plan keeps. They are mostly pure functions over byte
-slices and small value types, they have good unit-test coverage, and they don't
-own pages or latches.
+These layers are mostly pure functions over byte slices and small value types. They
+have good unit-test coverage, and they don't own pages or latches.
 
 ## `mach` — byte encoding
 
@@ -14,14 +13,16 @@ the "much compressed" 64-bit form. Everything is big-endian, as on disk. The
 encoders are byte-identical to 1.0.6 (no MySQL 8.0 "extended" forms), and the
 `mach_*parse*` decoders are bounds-checked: they return `None` on truncated
 input and mirror the reference on non-canonical input.
-All on-disk integer access must go through these helpers — see the
+All on-disk integer access must go through these helpers or the header structs — see the
 [coding guidelines](../contributing/guidelines.md#big-endian-via-mach_).
 
 ## `ut` — utilities
 
 `ut0byte`, `ut0math` (alignment, power-of-two helpers), `ut0rnd` (folding/hash
 helpers and pseudo-random numbers), `ut0dbg` (the `ut_a!`/`ut_ad!` assertion macros, mirroring InnoDB's
-always-on and debug-only assertions) and `ut0ut` (time helpers).
+always-on and debug-only assertions), `ut0ut` (time helpers), and two modules for
+tests: `ut0probe` (events that the simulation records) and `ut0sync` (locks that
+Shuttle can replace).
 
 The fold functions (`ut_fold_ulint_pair`, `ut_fold_binary`, `ut_fold_string`,
 `ut_fold_dulint`) are the 1.0.6 ones bit for bit, computed in wrapping `u32`
@@ -33,10 +34,11 @@ checkpoint checksums.
 ## `fut` — file-based lists
 
 `src/fut/fut0lst.rs` implements the on-page doubly linked lists (base nodes and
-nodes) used by `fsp` and `trx`: add first/last, insert after, remove, and
-length bookkeeping. The *logic* is sound and reused; the byte order of node
-fields must be switched to `mach` big-endian and the mutations must emit redo
-(`MLOG_4BYTES`/`MLOG_2BYTES`) through the owning mtr.
+nodes) used by `fsp`, `trx` and `ibuf`: add first/last, insert after/before,
+remove, cut or truncate the end, and length bookkeeping. The functions are async
+and work on any `FilePages` (`src/fut/fut0fut.rs`), which a mini-transaction
+implements. All fields are big-endian, and every write is logged as in 1.0.6
+(`MLOG_4BYTES`/`MLOG_2BYTES`).
 
 ## `data` — typed tuples
 
@@ -51,8 +53,11 @@ bits, next pointer, field offsets, field data, SQL NULL handling, record size an
 conversion from tuples. `src/rem/rem0cmp.rs` compares tuples with records and
 records with records, type-aware.
 
-Current state: the implementation targets the **redundant** (old-style, 6 extra
-bytes) format. `Record` wraps a raw `*mut u8` pointing at the record origin inside
-a page frame. **Target:** keep the field logic, add the **compact** format, and
-make `Record` borrow from a page guard (`Record<'g>`) instead of carrying a raw
-pointer, so a record can never outlive the latch protecting its page.
+Both formats are supported, **redundant** (old-style, 6 extra bytes) and
+**compact**. A record is a byte slice, normally the page frame, and the offset of
+the record's origin in it. The slice borrows from the page guard, so a record can
+never outlive the latch protecting its page. `rec_get_offsets` parses a record with
+its index definition (`IndexDef`) and checks all bounds.
+
+`src/rem/rem0key.rs` encodes key columns so that they can be compared as plain
+bytes; see [Normalized keys](normalized-keys.md).

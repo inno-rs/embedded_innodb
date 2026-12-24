@@ -1,4 +1,4 @@
-// Chapter 7.2: a design that isn't built. Each data page has undo pages of
+// Chapter 7.3: a design that isn't built. Each data page has undo pages of
 // its own. The rules of the variant are in undo-per-page.html.
 "use strict";
 
@@ -48,7 +48,7 @@ const hang = (id, x, y1, y2, o = {}) => line(id, x + 20, y1, x + 20, y2, { strok
     alt: "Three data pages. When a row changes, its old version goes to an undo page right below its data page.",
     h: 356,
     steps: [
-      { say: "The same accounts as on the last page, and the same transaction. No data page has an undo page yet, because nothing old has to be kept.", st: { rec: 0, row: 0, who: "transaction 24", touched: 0 } },
+      { say: "The same accounts as in “One log per transaction”, and the same transaction. No data page has an undo page yet, because nothing old has to be kept.", st: { rec: 0, row: 0, who: "transaction 24", touched: 0 } },
       { say: "Transaction 24 is about to change Ada's row. Data page 7 would get an undo page, and remember its number. The old version goes in there.", st: { rec: 1, fresh: 0, touched: 1 } },
       { say: "Then the row changes and gets its pointer, just as it does in the engine.", st: { row: 1, fresh: null, mark: "Ada", see: "Ada" } },
       { say: "Theo is in data page 9. That one has a history of its own, so it needs an undo page of its own. Here the engine would have gone on in the page it already had.", st: { rec: 2, row: 2, fresh: 1, mark: "Theo", see: "Theo", touched: 2 } },
@@ -87,7 +87,7 @@ const hang = (id, x, y1, y2, o = {}) => line(id, x + 20, y1, x + 20, y2, { strok
     alt: "Three data pages, each with its undo page below. The report reads one undo page for each data page and has all old versions of its rows.",
     h: 428,
     steps: [
-      { say: "The same report as on the last page, after the same transactions, 30 to 33. This time their undo records are sorted by data page.", st: { k: 0 } },
+      { say: "The same report as in “One log per transaction”, after the same transactions, 30 to 33. This time their undo records are sorted by data page.", st: { k: 0 } },
       { say: `The report reads data page 7 and then its undo page. All old versions are there. It goes through them once, from the newest to the oldest, and has ${found(0)}.`, st: { k: 1 } },
       { say: `The same for data page 8. One undo page gives it ${found(1)}, although three transactions wrote there.`, st: { k: 2 } },
       { say: `And page 9: ${found(2)}. That makes 3 trips to undo pages. With one log per transaction there were 9 for the same rows.`, st: { k: 3 } },

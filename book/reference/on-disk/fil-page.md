@@ -71,7 +71,8 @@ fields, so a few legacy values are also accepted; see `ON_DISK.md`.
 
 ## Where this crate stands
 
-`fil0types.rs` has the correct offsets. The writer in `buf0flu.rs`
-(`init_for_writing`) currently uses CRC32 and little-endian encoding and stamps a
-scratch buffer instead of the outgoing page; fixing this is part of the
-[buffer pool rewrite](../architecture/buf.md).
+`fil0types.rs` has the offsets. `buf_flush_init_for_writing` in `buf0checksum.rs`
+writes the LSN and both 1.0.6 checksums, big-endian. The flusher calls it on the
+copy of the page that goes to the doublewrite buffer and to the data file, never on
+the frame in the [buffer pool](../architecture/buf.md). For a compressed page it
+calls `buf_flush_init_for_writing_zip` in `buf0zip.rs`.

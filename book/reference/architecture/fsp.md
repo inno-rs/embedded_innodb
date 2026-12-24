@@ -40,12 +40,9 @@ every commit that the records reproduce the page.
 
 ## Not ported yet
 
-- `ibuf_free_excess_pages` before allocations in space 0 (no insert buffer).
 - `btr_search_drop_page_hash_when_freed` (no adaptive hash index).
-- `log_fsp_current_free_limit_set_and_checkpoint` (redo owner).
-- Compressed tablespaces (`zip_size != 0`) are rejected.
-- The B-tree layer still allocates with the legacy `Fsp` bump allocator; it
-  moves to `fseg_alloc_free_page_general` once `btr_create` makes segments.
+- `log_fsp_current_free_limit_set_and_checkpoint`: `log0log.rs` has the
+  function, but `fsp` doesn't call it when the free limit moves.
 
 ## 1.0.6 behaviour worth knowing
 

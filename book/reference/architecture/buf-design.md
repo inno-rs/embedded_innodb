@@ -5,11 +5,11 @@
 > [`docs/design/buffer-pool.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/buffer-pool.md).
 > This chapter summarizes it. Where the two differ, the design document wins.
 
-The [current `buf` layer](buf.md) has several defects: a miss panics, latches
-are never released, there is no pin or dirty tracking, it hands out `&mut`
-from `&self`, and it holds locks across I/O. It will be replaced with **one
+The first `buf` layer had several defects: a miss panicked, latches
+were never released, there was no pin or dirty tracking, it handed out `&mut`
+from `&self`, and it held locks across I/O. It was replaced with **one
 `BufferPool` interface and two implementations** that can be selected by
-configuration:
+configuration. A third, [`ArrayPool`](#arraypool-as-implemented), came later.
 
 | | `HashPool` | `VmPool` |
 |---|---|---|
@@ -169,13 +169,15 @@ the crash suites.
 
 ## Order of work
 
+Steps 1 to 7 are done.
+
 1. `Page<B>` views. Callers move off the unsound `Page { ptr }`.
 2. Shared latch and guard core.
 3. `HashPool`.
 4. Flushing, doublewrite and `MtrPage`.
 5. Switching callers and deleting the old pool.
 6. Tablespaces and stats.
-7. `VmPool` (done).
+7. `VmPool`.
 8. Optimistic reads for B-tree descent.
 9. io_uring and exmap fast paths.
 

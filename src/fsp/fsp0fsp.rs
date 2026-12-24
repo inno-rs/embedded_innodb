@@ -40,9 +40,9 @@
 //! it serializes the file-space operations of a space, so their page
 //! latches never deadlock among themselves.
 //!
-//! Not ported (no counterpart yet): `ibuf_free_excess_pages` before an
-//! allocation in space 0, `btr_search_drop_page_hash_when_freed`, and the
-//! log free-limit checkpoint (`log_fsp_current_free_limit_set_and_checkpoint`).
+//! Not ported: `btr_search_drop_page_hash_when_freed` (there is no adaptive
+//! hash index), and the call of the log free-limit checkpoint
+//! (`log_fsp_current_free_limit_set_and_checkpoint`).
 
 use std::mem::{offset_of, size_of};
 

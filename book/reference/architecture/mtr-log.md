@@ -77,8 +77,8 @@ a write half-done. `Log::new` builds a log with no files (tests).
 `src/log/log0recv.rs` parses records and mtr groups and scans a log group from
 an LSN (`recv_scan_log`).
 
-Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0dblwr.rs`,
-`log0store.rs`):
+Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0store.rs`, and
+`src/buf/pool/dblwr.rs` for the doublewrite restore):
 
 - `log0apply` applies one record body to a page for every type 1.0.6 applies
   (`recv_parse_or_apply_log_rec_body`), builds the dummy index of compact
@@ -129,6 +129,16 @@ Gaps:
 - One log group only, and no archiving.
 
 ## Target design
+
+This is the original design. It is built, with these differences:
+
+- `PageWriter` is called `MtrPage`, and `Mtr::page_mut(slot)` returns it.
+- The memo has no `Fix` entries, because a latch also keeps the page in the pool.
+  The index tree latches are the entries `IndexS` and `IndexX`.
+- `commit` takes `&mut self` and returns the LSN range of the group, or `None` if
+  there was nothing to log. The mtr can then be used again.
+- Dropping an mtr that has modified pages logs an error. Only debug builds panic.
+- The committers wait for the flushed LSN without blocking a thread.
 
 ### The mtr owns its guards
 

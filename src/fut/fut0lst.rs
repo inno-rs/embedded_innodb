@@ -27,9 +27,7 @@ use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, SpaceId, UNIV_PAGE_SIZE},
-    mach::mach0data::{
-        mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
-    },
+    mach::mach0data::{mach_read_from_2, mach_read_from_4},
     page::page0types::{HeaderField, PageWrite, be, checked_range, set},
 };
 
@@ -143,12 +141,6 @@ impl FilAddr {
     /// An address inside a page.
     pub const fn new(page_no: u32, byte_off: usize) -> FilAddr {
         FilAddr { page_no, byte_off: byte_off as u16 }
-    }
-
-    /// Writes this address at `buf[offset..offset + 6]` (big-endian).
-    pub fn write(self, buf: &mut [u8], offset: usize) {
-        mach_write_to_4(&mut buf[offset + FIL_ADDR_PAGE..], self.page_no);
-        mach_write_to_2(&mut buf[offset + FIL_ADDR_BYTE..], self.byte_off);
     }
 
     /// Reads an address from `buf[offset..offset + 6]` (big-endian).
