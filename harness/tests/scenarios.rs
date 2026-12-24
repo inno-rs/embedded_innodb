@@ -543,3 +543,82 @@ fn a_truncation_waits_for_an_open_change() {
         .then(the_table("accounts").has(NO_ROWS))
         .run();
 }
+
+/// [`letters`] with an index on the beginning of the body.
+fn indexed_letters(row_format: TblFmt) -> Table {
+    letters().row_format(row_format).prefix_index("by_body", "body", 20)
+}
+
+#[test]
+fn a_row_with_an_indexed_large_value_can_be_deleted() {
+    let ana = session("ana");
+    let long = body(20_000, b'a');
+    let other = body(30_000, b'A');
+
+    for row_format in [Redundant, Compact, Dynamic] {
+        let rows = [(1, long.clone()), (2, long.clone()), (3, long.clone())];
+        scenario(&format!("large indexed values change, {row_format:?}"))
+            .given(indexed_letters(row_format).rows(rows.clone()))
+            .when(ana.begins(RepeatableRead))
+            .when(ana.deletes("letters", 1))
+            .when(ana.updates("letters", 2, (2, other.clone())))
+            .when(ana.updates("letters", 3, (4, long.clone())))
+            // Again, in the place of the deleted row.
+            .when(ana.inserts("letters", (1, other.clone())))
+            .when(ana.rolls_back())
+            .then(the_table("letters").has(rows))
+            .then(all_indexes_are_valid())
+            .when(ana.deletes("letters", 1))
+            .when(ana.updates("letters", 2, (2, other.clone())))
+            .when(ana.updates("letters", 3, (4, long.clone())))
+            .then(
+                the_table("letters")
+                    .has([(2, other.clone()), (4, long.clone())]),
+            )
+            .then(all_indexes_are_valid())
+            .run();
+    }
+}
+
+#[test]
+fn a_changed_key_that_keeps_a_large_value_can_be_rolled_back() {
+    let ana = session("ana");
+    let long = body(20_000, b'a');
+    let other = body(30_000, b'A');
+
+    scenario("the old row gets its large value back")
+        .fails_on_the_c_library("it frees the value twice")
+        .given(letters().rows([(1, long.clone())]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("letters", 1, (2, long.clone())))
+        .when(ana.rolls_back())
+        // The pages of the value would be used again here.
+        .when(ana.inserts("letters", (3, other.clone())))
+        .then(the_table("letters").has([(1, long), (3, other)]))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+#[test]
+fn recovery_undoes_a_changed_key_that_keeps_a_large_value() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let long = body(20_000, b'a');
+    let other = body(30_000, b'A');
+
+    scenario("the old row gets its large value back after a crash")
+        .given(letters().rows([(1, long.clone())]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("letters", 1, (2, long.clone())))
+        // Ben's commit writes the log, and with it what Ana did before.
+        .when(ben.inserts("letters", (4, other.clone())))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .when(ben.inserts("letters", (3, other.clone())))
+        .then(the_table("letters").has([
+            (1, long),
+            (3, other.clone()),
+            (4, other),
+        ]))
+        .then(all_indexes_are_valid())
+        .run();
+}

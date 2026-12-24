@@ -21,7 +21,7 @@ mod tests {
         },
         buf::pool::PoolImpl,
         data::data0types::{
-            DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
+            DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED,
         },
         dict::dict0mem::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
@@ -36,8 +36,8 @@ mod tests {
             row0sel::{
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
-            row0test::{Env, SPACE, key1, t1_row},
-            row0types::RowTable,
+            row0test::{Env, SPACE, key1, t1_row, validate_extern_pages},
+            row0types::{RowTable, col_dtype, data_field},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
         srv::KeyFormat,
@@ -115,6 +115,36 @@ mod tests {
         trx.mark_sql_stat_end();
     }
 
+    async fn node_on(e: &Env, t: &Arc<RowTable>, c1: u32) -> UpdNode {
+        let mut node = UpdNode::new(t.clone());
+        let mut io = e.io.mtr().await.unwrap();
+        let key = key1(t, 0, Some(&c1.to_be_bytes()));
+        assert!(node.position_on_ref(&mut io, &key).await.unwrap());
+        io.commit().await.unwrap();
+        node
+    }
+
+    async fn delete(
+        e: &Env,
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+        c1: u32,
+    ) {
+        let mut node = node_on(e, t, c1).await;
+        node.is_delete = true;
+        row_update_for_client(env, trx, &mut node).await.unwrap();
+        trx.mark_sql_stat_end();
+    }
+
+    /// Purges, and checks the trees and the pages of the values.
+    async fn check_pages(e: &Env, env: &RowEnv, t: &RowTable) {
+        TrxPurge::new(&e.sys).run_until_idle(&mut env.purger()).await.unwrap();
+        e.validate(t).await;
+        let mut io = e.io.mtr().await.unwrap();
+        validate_extern_pages(&mut io, t).await;
+    }
+
     async fn update(
         e: &Env,
         env: &RowEnv,
@@ -124,11 +154,7 @@ mod tests {
         old: &[u8],
         new: &[u8],
     ) {
-        let mut node = UpdNode::new(t.clone());
-        let mut io = e.io.mtr().await.unwrap();
-        let key = key1(t, 0, Some(&c1.to_be_bytes()));
-        assert!(node.position_on_ref(&mut io, &key).await.unwrap());
-        io.commit().await.unwrap();
+        let mut node = node_on(e, t, c1).await;
         node.update = row_upd_calc_diff(
             t,
             &t1_row(t, c1, Some(&c2(c1)), Some(old)),
@@ -353,19 +379,6 @@ mod tests {
         e.validate(&t).await;
     }
 
-    /// The table `t1` without the index on `c3`: a DYNAMIC or COMPRESSED
-    /// table can't delete or change an off-page value that has one yet.
-    async fn table_without_blob_index(e: &mut Env, flags: u32) -> RowTable {
-        let mut t = DictTable::new("db/t1", SPACE, 3, flags);
-        t.id = 21;
-        let not_null = (DATA_NOT_NULL | DATA_UNSIGNED) as u32;
-        t.add_col("c1", DATA_INT as u32, not_null, 4);
-        t.add_col("c2", DATA_VARCHAR as u32, 0, 20);
-        t.add_col("c3", DATA_BLOB as u32, 0, 0);
-        let primary = DICT_CLUSTERED | DICT_UNIQUE;
-        e.create_table(t, &[("PRIMARY", primary, &[("c1", 0)])]).await
-    }
-
     /// The value of a version: the version, then noise that depends on it.
     fn value(version: u32) -> Vec<u8> {
         let mut v = version.to_be_bytes().to_vec();
@@ -392,8 +405,7 @@ mod tests {
         let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
         opts.zip_size = format.zip_size();
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
-        let t = table_without_blob_index(&mut e, format.flags()).await;
-        let t = Arc::new(t);
+        let t = Arc::new(e.t1_with(format.flags()).await);
         let env = e.row_env(&[&t]);
         let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
         let trx = trx.unwrap();
@@ -468,5 +480,119 @@ mod tests {
             assert!(r.await.unwrap() > 0);
         }
         e.validate(&t).await;
+    }
+
+    /// An update of the key that has to wait for a row lock reads the old
+    /// row again, which owns its off-page columns no more. The new row
+    /// must own them nevertheless, or nobody frees them.
+    #[rstest]
+    #[tokio::test]
+    async fn a_moved_value_is_freed_after_a_lock_wait(
+        #[values(Format::Compact, Format::Dynamic)] format: Format,
+        // Without and with the index on the value.
+        #[values(2, 3)] n_indexes: usize,
+    ) {
+        let opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = e.t1_with_indexes(format.flags(), n_indexes).await;
+        let t = Arc::new(t);
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let big = noise(1, 60_000);
+        let trx = begin().await.unwrap();
+        insert(&env, &trx, &t, 1, &big).await;
+        trx.commit().await.unwrap();
+
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 2, b"short").await;
+        let b = begin().await.unwrap();
+        let mut node = node_on(&e, &t, 1).await;
+        node.update = row_upd_calc_diff(
+            &t,
+            &t1_row(&t, 1, Some(&c2(1)), Some(&big)),
+            &t1_row(&t, 2, Some(&c2(1)), Some(&big)),
+        );
+        let (moved, ()) =
+            tokio::join!(row_update_for_client(&env, &b, &mut node), async {
+                while e.lock_sys.n_suspended() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                a.rollback(&mut env.undoer()).await.unwrap();
+            });
+        moved.unwrap();
+        b.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+
+        let trx = begin().await.unwrap();
+        delete(&e, &env, &trx, &t, 2).await;
+        trx.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+        assert!(e.scan(t.clust()).await.is_empty());
+    }
+
+    /// Several values of a few hundred bytes go off-page, too. A longer
+    /// column prefix index has the whole value.
+    #[rstest]
+    #[tokio::test]
+    async fn short_off_page_values_with_a_long_index_prefix(
+        #[values(false, true)] rollback: bool,
+    ) {
+        const N: usize = 20;
+        let opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let flags = Format::Dynamic.flags();
+        let mut t = DictTable::new("db/t", SPACE, N + 1, flags);
+        t.id = 22;
+        let not_null = (DATA_NOT_NULL | DATA_UNSIGNED) as u32;
+        t.add_col("id", DATA_INT as u32, not_null, 4);
+        for i in 0..N {
+            t.add_col(format!("b{i}"), DATA_BLOB as u32, 0, 0);
+        }
+        let primary = DICT_CLUSTERED | DICT_UNIQUE;
+        let t = e
+            .create_table(
+                t,
+                &[
+                    ("PRIMARY", primary, &[("id", 0)]),
+                    ("first", 0, &[("b0", 767)]),
+                    ("last", 0, &[("b19", 767)]),
+                ],
+            )
+            .await;
+        let t = Arc::new(t);
+        let env = e.row_env(&[&t]);
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut node = InsNode::new(t.clone());
+        node.row = t.row_template();
+        let mut set = |i: usize, d: &[u8]| {
+            let ty = col_dtype(&t.dict.cols[i]);
+            node.row.fields[i] = data_field(ty, d);
+        };
+        set(0, &1u32.to_be_bytes());
+        for i in 1..=N {
+            set(i, &noise(i as u64, 390));
+        }
+        // The longest go off-page first.
+        set(1, &noise(1, 600));
+        set(N, &noise(2, 600));
+        row_insert_for_client(&env, &trx, &mut node).await.unwrap();
+        trx.commit().await.unwrap();
+        let recs = e.scan(t.clust()).await;
+        // `b0` is after the key and two system columns.
+        assert!(recs[0].is_ext(3));
+
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        delete(&e, &env, &trx, &t, 1).await;
+        if rollback {
+            trx.rollback(&mut env.undoer()).await.unwrap();
+        } else {
+            trx.commit().await.unwrap();
+        }
+        check_pages(&e, &env, &t).await;
+        for i in &t.indexes {
+            assert_eq!(e.scan(i).await.len(), usize::from(rollback));
+        }
     }
 }

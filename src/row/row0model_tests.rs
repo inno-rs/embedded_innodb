@@ -11,6 +11,11 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
+        buf::pool::PoolImpl,
+        dict::dict0mem::{
+            DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT, DICT_TF_FORMAT_ZIP,
+            DICT_TF_ZSSIZE_SHIFT,
+        },
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
         row::{
@@ -19,13 +24,48 @@ mod tests {
             row0sel::{
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
-            row0test::{Env, key1, keys, t1_row, validate},
+            row0test::{
+                Env, key1, keys, t1_row, validate, validate_extern_pages,
+            },
             row0types::{RowTable, tuple_of},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
         srv::KeyFormat,
+        tests::test0pool::PoolOpts,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
+
+    /// The row format of the table, with the page size if compressed.
+    #[derive(Clone, Copy, Debug)]
+    enum Rows {
+        Redundant,
+        Compact,
+        Dynamic,
+        Compressed(usize),
+    }
+
+    impl Rows {
+        /// The table flags and the compressed page size.
+        fn flags(self) -> (u32, usize) {
+            let zip =
+                DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
+            match self {
+                Rows::Redundant => (0, 0),
+                Rows::Compact => (DICT_TF_COMPACT, 0),
+                Rows::Dynamic => (zip, 0),
+                Rows::Compressed(n) => {
+                    let ssize = (n / 512).trailing_zeros();
+                    (zip | (ssize << DICT_TF_ZSSIZE_SHIFT), n)
+                }
+            }
+        }
+    }
+
+    /// `INNODB_BLOB_SEEDS=n` runs `n` seeds.
+    fn seeds() -> std::ops::RangeInclusive<u64> {
+        let n = std::env::var("INNODB_BLOB_SEEDS").ok();
+        1..=n.map_or(1, |n| n.parse().unwrap())
+    }
 
     /// `c1 -> (c2, c3)`.
     type Model = BTreeMap<u32, (Option<Vec<u8>>, Vec<u8>)>;
@@ -124,13 +164,25 @@ mod tests {
     #[tokio::test]
     async fn random_operations_match_the_model(
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(
+            Rows::Redundant,
+            Rows::Compact,
+            Rows::Dynamic,
+            Rows::Compressed(8192),
+            Rows::Compressed(1024)
+        )]
+        rows: Rows,
+        // Without and with the index on the large column.
+        #[values(2, 3)] n_indexes: usize,
     ) {
-        for (seed, comp) in
-            [(0x9e37_79b9_7f4a_7c15u64, true), (0x2545_f491_4f6c_dd1d, false)]
-        {
-            let mut rng = Rng(seed);
-            let mut e = Env::new(format).await;
-            let t = Arc::new(e.t1(comp).await);
+        for seed in seeds() {
+            println!("seed {seed}");
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (flags, zip_size) = rows.flags();
+            let mut opts = PoolOpts::new(PoolImpl::Hash, 512);
+            opts.zip_size = zip_size;
+            let mut e = Env::new_pool_with(opts, format).await;
+            let t = Arc::new(e.t1_with_indexes(flags, n_indexes).await);
             let env = e.row_env(&[&t]);
             let purge = TrxPurge::new(&e.sys);
             let mut committed = Model::new();
@@ -141,7 +193,13 @@ mod tests {
                     .await
                     .unwrap();
                 let mut m = committed.clone();
-                for _ in 0..25 {
+                let savepoint = rng.below(25);
+                let mut at_savepoint = m.clone();
+                for i in 0..25 {
+                    if i == savepoint {
+                        trx.savepoint_take(b"s").unwrap();
+                        at_savepoint = m.clone();
+                    }
                     let op = rng.below(10);
                     if op < 5 || m.is_empty() {
                         let c1 = rng.below(400) as u32;
@@ -225,9 +283,17 @@ mod tests {
                     }
                     trx.mark_sql_stat_end();
                 }
-                assert_eq!(scan(&env, &trx, &t, 0).await, m, "round {round}");
-                assert_eq!(scan(&env, &trx, &t, 1).await, m, "round {round}");
-                assert_eq!(scan(&env, &trx, &t, 2).await, m, "round {round}");
+                if rng.below(3) == 0 {
+                    trx.savepoint_rollback(Some(b"s"), &mut env.undoer())
+                        .await
+                        .unwrap();
+                    m = at_savepoint;
+                }
+                for i in 0..n_indexes {
+                    // Not assert_eq: the rows are long.
+                    let got = scan(&env, &trx, &t, i).await;
+                    assert!(got == m, "round {round} index {i}");
+                }
                 if rng.below(3) == 0 {
                     trx.rollback(&mut env.undoer()).await.unwrap();
                 } else {
@@ -239,6 +305,7 @@ mod tests {
                     // Nothing is delete-marked once purge has caught up.
                     let mut io = e.io.mtr().await.unwrap();
                     validate(&mut io, &t).await;
+                    validate_extern_pages(&mut io, &t).await;
                     for i in &t.indexes {
                         let k = keys(&mut io, i).await;
                         assert_eq!(

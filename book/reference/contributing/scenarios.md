@@ -64,6 +64,9 @@ scenario. They skip it, and the output says so:
 | Model | scenarios in which somebody waits for a lock, because it has no locks, truncates a table, or reads [the past](#the-past) |
 | C library | scenarios in which somebody waits, because its API does not tell who, scenarios with a crash, and those that read the past |
 
+`.fails_on_the_c_library(why)` also skips the C library, for a scenario that shows a bug
+of 1.0.6.
+
 Our engine and the C library run in child processes, which are the test binary started
 again with the same test. The code of the test before `.run()` therefore runs several
 times, and must build the same scenario each time.
@@ -75,8 +78,9 @@ add steps, and `.run()` plays it. The three words only differ in the report. The
 warns if `.run()` is missing.
 
 **Tables.** `table(name)` with `.column(name, type)`, `.primary_key([…])`,
-`.index(name, […])`, `.unique_index(name, […])` and `.rows([…])`. The types are `Int`
-(8 bytes, signed), `Text(length)` and `Blob`. Columns outside the primary key may be NULL.
+`.index(name, […])`, `.unique_index(name, […])`, `.prefix_index(name, column, length)`,
+`.row_format(format)` (`Redundant`, `Compact`, which is the default, or `Dynamic`) and
+`.rows([…])`. The types are `Int` (8 bytes, signed), `Text(length)` and `Blob`. Columns outside the primary key may be NULL.
 As in 1.0.6, negative keys sort after positive ones.
 
 **Rows and keys** are tuples of numbers, strings, `Vec<u8>` and `NULL`. A key of one

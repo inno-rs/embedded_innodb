@@ -5,7 +5,8 @@ use std::fmt::Display;
 use crate::{
     dump::show,
     engine::{
-        ColAttr, ColType, IndexDef, Key, Row, SchemaSpec, TableSchema, Value,
+        ColAttr, ColType, IndexDef, Key, Row, SchemaSpec, TableSchema, TblFmt,
+        Value,
     },
 };
 
@@ -26,6 +27,7 @@ pub enum Type {
 #[must_use = "a table does nothing until it is given to a scenario"]
 pub struct Table {
     pub(super) name: String,
+    row_format: TblFmt,
     columns: Vec<(String, Type)>,
     primary_key: Vec<String>,
     indexes: Vec<IndexDef>,
@@ -36,6 +38,7 @@ pub struct Table {
 pub fn table(name: &str) -> Table {
     Table {
         name: name.to_owned(),
+        row_format: TblFmt::Compact,
         columns: Vec::new(),
         primary_key: Vec::new(),
         indexes: Vec::new(),
@@ -44,6 +47,12 @@ pub fn table(name: &str) -> Table {
 }
 
 impl Table {
+    /// The row format, which is `Compact` otherwise.
+    pub fn row_format(mut self, row_format: TblFmt) -> Table {
+        self.row_format = row_format;
+        self
+    }
+
     /// Adds a column. It may be NULL unless it is in the primary key.
     pub fn column(mut self, name: &str, column_type: Type) -> Table {
         self.columns.push((name.to_owned(), column_type));
@@ -63,6 +72,19 @@ impl Table {
         columns: [&str; N],
     ) -> Table {
         self.indexes.push(IndexDef::secondary(name, &columns));
+        self
+    }
+
+    /// Adds a secondary index on the first `len` bytes of a column.
+    pub fn prefix_index(
+        mut self,
+        name: &str,
+        column: &str,
+        len: u32,
+    ) -> Table {
+        let mut index = IndexDef::secondary(name, &[column]);
+        index.cols[0].1 = len;
+        self.indexes.push(index);
         self
     }
 
@@ -96,7 +118,10 @@ impl Table {
     }
 
     pub(super) fn schema(&self) -> Result<TableSchema, String> {
-        let mut spec = SchemaSpec::new(&self.full_name());
+        let mut spec = SchemaSpec {
+            format: self.row_format,
+            ..SchemaSpec::new(&self.full_name())
+        };
         for (name, column_type) in &self.columns {
             let (col_type, len) = match column_type {
                 Type::Int => (ColType::Int, 8),

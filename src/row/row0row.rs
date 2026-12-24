@@ -68,7 +68,10 @@ pub fn row_build_index_entry(
         } else if f.ext {
             assert!(len >= BTR_EXTERN_FIELD_REF_SIZE);
             len -= BTR_EXTERN_FIELD_REF_SIZE;
-            assert!(index.prefix_len(i) <= len || index.is_clust());
+            // A local part shorter than any index prefix is either empty, or
+            // the whole value with its reference, from the undo log. 1.0.6
+            // fails `ut_a` for the latter.
+            assert!(index.prefix_len(i) <= len || len > 0 || index.is_clust());
         }
         let prefix_len = index.prefix_len(i);
         if prefix_len > 0 && f.len != UNIV_SQL_NULL {
