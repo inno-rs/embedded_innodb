@@ -15,25 +15,29 @@
 //! - the owner of the new record's directory slot gets one more record,
 //!   and a slot owning more than `PAGE_DIR_SLOT_MAX_N_OWNED` is split.
 
+use std::cmp::Ordering;
+
 use crate::{
     data::data0types::DTuple,
     innodb::innodb0types::{
         DbErr,
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
+        UNIV_PAGE_SIZE,
     },
     page::page0page::{
-        MovedRecs, PAGE_DIR_SLOT_MAX_N_OWNED, PAGE_DIR_SLOT_MIN_N_OWNED,
-        PAGE_DIRECTION, PAGE_FREE, PAGE_HEAP_NO_USER_LOW, PAGE_HEAP_TOP,
-        PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS,
-        PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION,
-        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap, page_dir_balance_slot,
-        page_dir_find_owner_slot, page_dir_get_n_slots, page_dir_set_n_heap,
-        page_dir_set_n_slots, page_dir_slot_get_n_owned,
-        page_dir_slot_get_rec, page_dir_slot_set_n_owned,
-        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
-        page_get_n_recs, page_get_supremum_rec, page_header_get_field,
-        page_header_set_field, page_header_set_field_zip, page_is_comp,
-        page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
+        MovedRecs, PAGE_DIR, PAGE_DIR_SLOT_MAX_N_OWNED,
+        PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIR_SLOT_SIZE, PAGE_DIRECTION,
+        PAGE_FREE, PAGE_HEAP_NO_USER_LOW, PAGE_HEAP_TOP, PAGE_LAST_INSERT,
+        PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS, PAGE_NEW_INFIMUM,
+        PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END,
+        PAGE_RIGHT, ReorgMap, page_dir_balance_slot, page_dir_find_owner_slot,
+        page_dir_get_n_slots, page_dir_set_n_heap, page_dir_set_n_slots,
+        page_dir_slot_get_n_owned, page_dir_slot_get_rec,
+        page_dir_slot_set_n_owned, page_dir_slot_set_rec, page_dir_split_slot,
+        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
+        page_header_get_field, page_header_set_field,
+        page_header_set_field_zip, page_is_comp, page_is_leaf,
+        page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
         page_rec_find_owner_rec, page_rec_get_n_recs_before,
         page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
         page_rec_set_next, page_zip_reorganize,
@@ -44,12 +48,14 @@ use crate::{
         page_zip_write_rec,
     },
     rem::{
-        rem0cmp::cmp_dtuple_rec_with_match,
+        rem0cmp::{TupleKey, cmp_dtuple_rec_with_match},
+        rem0key::cmp_key,
         rem0rec::{
-            REC_NODE_PTR_SIZE, RecOffsets, rec_convert_dtuple_to_owned,
-            rec_copy, rec_get_heap_no, rec_get_n_owned, rec_get_offsets,
-            rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
-            rec_set_next_offs,
+            REC_INFO_MIN_REC_FLAG, REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
+            RecOffsets, rec_convert_dtuple_to_owned, rec_copy,
+            rec_get_heap_no, rec_get_info_bits, rec_get_n_owned,
+            rec_get_offsets, rec_set_heap_no, rec_set_n_owned,
+            rec_set_n_owned_new, rec_set_next_offs,
         },
         rem0types::IndexDef,
     },
@@ -127,10 +133,38 @@ pub fn page_cur_search_with_match(
     mode: usize,
     m: &mut MatchCache,
 ) -> Result<usize, DbErr> {
+    let key = TupleKey::new(index, tuple)?;
+    page_cur_search_with_key(p, index, tuple, key.as_ref(), mode, m)
+}
+
+/// [`page_cur_search_with_match`] for a caller that searches several
+/// pages for `tuple`: `key` is its [`TupleKey::new`].
+pub(crate) fn page_cur_search_with_key(
+    p: &[u8],
+    index: &IndexDef,
+    tuple: &DTuple,
+    key: Option<&TupleKey>,
+    mode: usize,
+    m: &mut MatchCache,
+) -> Result<usize, DbErr> {
     debug_assert!(matches!(
         mode,
         PAGE_CUR_L | PAGE_CUR_LE | PAGE_CUR_G | PAGE_CUR_GE
     ));
+    match key {
+        Some(key) => search_normalized(p, index, tuple, key, mode, m),
+        None => search_typed(p, index, tuple, mode, m),
+    }
+}
+
+/// The search that compares field by field, by type.
+pub(super) fn search_typed(
+    p: &[u8],
+    index: &IndexDef,
+    tuple: &DTuple,
+    mode: usize,
+    m: &mut MatchCache,
+) -> Result<usize, DbErr> {
     let n_cmp = tuple.n_fields_cmp;
     let low_on_equal = mode == PAGE_CUR_G || mode == PAGE_CUR_LE;
     let mut up = (m.up_fields, m.up_bytes);
@@ -183,6 +217,102 @@ pub fn page_cur_search_with_match(
     m.up_bytes = up.1;
     m.low_fields = low.0;
     m.low_bytes = low.1;
+    Ok(if mode <= PAGE_CUR_GE { up_rec } else { low_rec })
+}
+
+/// The search in a normalised index. It gives the record and matches of
+/// [`search_typed`], but compares the key as one byte string and needs no
+/// record offsets.
+fn search_normalized(
+    p: &[u8],
+    index: &IndexDef,
+    tuple: &DTuple,
+    key: &TupleKey,
+    mode: usize,
+    m: &mut MatchCache,
+) -> Result<usize, DbErr> {
+    let low_on_equal = mode == PAGE_CUR_G || mode == PAGE_CUR_LE;
+    let tuple_is_min = tuple.info_bits as u8 & REC_INFO_MIN_REC_FLAG != 0;
+    let bytes = key.bytes();
+    // Whether the last field of the tuple is a whole value; set when all
+    // bytes of the key match.
+    let mut complete = false;
+
+    // Whether `rec` is a lower limit, and the number of bytes matched.
+    let mut cmp = |rec: usize| {
+        if rec < REC_N_OLD_EXTRA_BYTES || rec > p.len() {
+            return Err(DbErr::Corruption);
+        }
+        let info = rec_get_info_bits(p, rec, index.comp);
+        if info & REC_INFO_MIN_REC_FLAG != 0 {
+            return Ok((!tuple_is_min || low_on_equal, 0));
+        } else if tuple_is_min {
+            return Ok((false, 0));
+        }
+        let (order, n) = cmp_key(bytes, &p[rec..]);
+        let is_low = match order {
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            Ordering::Equal => {
+                complete = key.is_complete(p, rec, index);
+                complete && low_on_equal
+            }
+        };
+        Ok((is_low, n))
+    };
+
+    let n_slots = page_dir_get_n_slots(p);
+    if !(2..=(UNIV_PAGE_SIZE - PAGE_DIR) / PAGE_DIR_SLOT_SIZE)
+        .contains(&n_slots)
+    {
+        return Err(DbErr::Corruption);
+    }
+    let mut low_slot = 0;
+    let mut up_slot = n_slots - 1;
+    let mut low_rec = page_dir_slot_get_rec(p, low_slot);
+    let mut up_rec = page_dir_slot_get_rec(p, up_slot);
+    if low_rec < REC_N_OLD_EXTRA_BYTES || low_rec > p.len() {
+        return Err(DbErr::Corruption);
+    }
+    // Bytes matched with the limit records, if they are not those of the
+    // caller.
+    let (mut low, mut up) = (None, None);
+    let mut steps = 0;
+    // First halve the directory, then walk through the slot that is left.
+    // One loop, so that the comparison is inlined.
+    loop {
+        let mid_slot = (low_slot + up_slot) / 2;
+        let in_slot = mid_slot == low_slot;
+        let mid_rec = if in_slot {
+            page_rec_get_next(p, low_rec)?
+        } else {
+            page_dir_slot_get_rec(p, mid_slot)
+        };
+        if in_slot {
+            if mid_rec == up_rec {
+                break;
+            }
+            steps += 1;
+            if steps > 2 * PAGE_DIR_SLOT_MAX_N_OWNED + 2 {
+                return Err(DbErr::Corruption);
+            }
+        }
+        let (is_low, n) = cmp(mid_rec)?;
+        if is_low {
+            (low_slot, low_rec, low) = (mid_slot, mid_rec, Some(n));
+        } else {
+            if !in_slot {
+                up_slot = mid_slot;
+            }
+            (up_rec, up) = (mid_rec, Some(n));
+        }
+    }
+    if let Some(n) = up {
+        (m.up_fields, m.up_bytes) = key.matched_fields(tuple, n, complete);
+    }
+    if let Some(n) = low {
+        (m.low_fields, m.low_bytes) = key.matched_fields(tuple, n, complete);
+    }
     Ok(if mode <= PAGE_CUR_GE { up_rec } else { low_rec })
 }
 
