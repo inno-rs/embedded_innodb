@@ -389,6 +389,9 @@ struct TrxEntry {
     wait_lock: Option<LockId>,
     /// `trx->que_state == TRX_QUE_LOCK_WAIT`.
     lock_wait: bool,
+    /// The current wait has come to [`LockWait::wait`]: it holds no page
+    /// latches any more and has read the timeout.
+    suspended: bool,
     /// `trx->was_chosen_as_deadlock_victim`.
     victim: bool,
     /// `trx->deadlock_mark`.
@@ -416,6 +419,8 @@ struct LockState {
     tables: HashMap<u64, Vec<LockId>>,
     trxs: HashMap<TrxId, TrxEntry>,
     next_lock_id: u64,
+    /// See [`LockSys::on_suspend`].
+    on_suspend: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl LockState {
@@ -442,6 +447,7 @@ impl LockState {
             locks: Vec::new(),
             wait_lock: None,
             lock_wait: false,
+            suspended: false,
             victim: false,
             deadlock_mark: false,
             wait_seq: 0,
@@ -849,6 +855,7 @@ impl LockState {
             return Ok(Req::Granted);
         }
         entry.lock_wait = true;
+        entry.suspended = false;
         entry.victim = false;
         entry.wait_seq += 1;
         trace!(trx = %trx_id, "lock wait");
@@ -1735,14 +1742,17 @@ impl LockWait {
         let trx_id = self.trx_id;
         let deadline = shared.timeout().map(|d| Instant::now() + d);
         let notify = {
-            let st = shared.state.lock();
-            match st.trxs.get(&trx_id) {
-                Some(entry) => entry.notify.clone(),
-                None => {
-                    self.done = true;
-                    return Ok(());
-                }
+            let mut st = shared.state.lock();
+            let Some(entry) = st.trxs.get_mut(&trx_id) else {
+                self.done = true;
+                return Ok(());
+            };
+            entry.suspended = true;
+            let notify = entry.notify.clone();
+            if let Some(f) = &st.on_suspend {
+                f();
             }
+            notify
         };
 
         loop {
@@ -2623,6 +2633,20 @@ impl LockSys {
     pub fn is_waiting(&self, trx_id: TrxId) -> bool {
         let st = self.shared.state.lock();
         st.trxs.get(&trx_id).is_some_and(|e| e.lock_wait)
+    }
+
+    /// Number of transactions suspended in a lock wait. With
+    /// [`LockSys::on_suspend`], tests use it to know who waits without
+    /// looking at the clock.
+    pub fn n_suspended(&self) -> usize {
+        let st = self.shared.state.lock();
+        st.trxs.values().filter(|e| e.lock_wait && e.suspended).count()
+    }
+
+    /// Calls `f` whenever a transaction is suspended in a lock wait. For
+    /// tests. The lock mutex is held, so `f` must not use the lock system.
+    pub fn on_suspend(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.shared.state.lock().on_suspend = Some(Box::new(f));
     }
 
     /// Number of lock structs.

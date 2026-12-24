@@ -1,0 +1,415 @@
+//! A small language for end-to-end tests that read like a story: what is
+//! given, what happens, and what must be true afterwards.
+//!
+//! ```no_run
+//! use harness::scenario::*;
+//!
+//! let [ana, ben] = sessions(["ana", "ben"]);
+//! let accounts = table("accounts")
+//!     .column("id", Int)
+//!     .column("owner", Text(20))
+//!     .column("balance", Int)
+//!     .primary_key(["id"]);
+//!
+//! scenario("nobody sees a change before it is committed")
+//!     .given(accounts.rows([(1, "Ada", 100), (2, "Mira", 100)]))
+//!     .when(ana.begins(RepeatableRead))
+//!     .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+//!     .then(ben.sees("accounts", 1, (1, "Ada", 100)))
+//!     .when(ana.commits())
+//!     .then(ben.sees("accounts", 1, (1, "Ada", 80)))
+//!     .run();
+//! ```
+//!
+//! A scenario is a list of steps. [`Scenario::run`] runs it on the model,
+//! on our engine in every key format, and with the feature `c-oracle` on
+//! the C library. The page "Scenario tests" of the book explains all the
+//! words and how to add new ones.
+//!
+//! A scenario that is not run is noticed by the compiler:
+//!
+//! ```compile_fail
+//! #![deny(unused_must_use)]
+//! harness::scenario::scenario("nobody runs this");
+//! ```
+
+mod play;
+mod run;
+mod table;
+#[cfg(test)]
+mod tests;
+
+pub use self::{
+    Type::{Blob, Int, Text},
+    table::{NO_ROWS, NULL, Table, Type, Values, table},
+};
+use self::{
+    play::{Action, Crash, Expected, Op, error_name},
+    table::{count, show_key, show_row},
+};
+pub use crate::{
+    engine::{
+        DbErr::{
+            self, Deadlock, DuplicateKey, LockWaitTimeout, RecordNotFound,
+        },
+        TrxLevel::{
+            self, ReadCommitted, ReadUncommitted, RepeatableRead, Serializable,
+        },
+    },
+    row,
+};
+
+/// One step of a scenario: something that happens, or something that must
+/// be true. Every step has an expected outcome.
+#[derive(Clone, Debug)]
+#[must_use = "a step does nothing until it is part of a scenario"]
+pub struct Step {
+    /// The step as a sentence, for the report.
+    text: String,
+    action: Action,
+}
+
+impl Step {
+    fn new(text: impl Into<String>, action: Action) -> Step {
+        Step { text: text.into(), action }
+    }
+
+    /// The statement must fail with `error`.
+    #[track_caller]
+    pub fn fails_with(mut self, error: DbErr) -> Step {
+        let Action::Statement { expected, .. } = &mut self.action else {
+            panic!("only a statement can fail, not \"{}\"", self.text);
+        };
+        *expected = Expected::Error(error);
+        self
+    }
+
+    /// The statement must wait for a lock, and still wait when the next
+    /// step starts. A later step says how the wait ends:
+    /// [`Session::continues`] or [`Session::fails_with`].
+    #[track_caller]
+    pub fn has_to_wait(mut self) -> Step {
+        let Action::Statement { waits, .. } = &mut self.action else {
+            panic!("only a statement can wait, not \"{}\"", self.text);
+        };
+        *waits = true;
+        self
+    }
+}
+
+/// One or more steps. Words of one's own can return a [`Step`], or an
+/// array or [`Vec`] of them.
+pub struct Steps(Vec<Step>);
+
+impl From<Step> for Steps {
+    fn from(step: Step) -> Steps {
+        Steps(vec![step])
+    }
+}
+
+impl From<Vec<Step>> for Steps {
+    fn from(steps: Vec<Step>) -> Steps {
+        Steps(steps)
+    }
+}
+
+impl<const N: usize> From<[Step; N]> for Steps {
+    fn from(steps: [Step; N]) -> Steps {
+        Steps(steps.into())
+    }
+}
+
+impl From<Table> for Steps {
+    fn from(table: Table) -> Steps {
+        let rows = match table.rows.len() {
+            0 => "no rows".into(),
+            n => count(n),
+        };
+        let text = format!("{} with {rows}", table.name);
+        Step::new(text, Action::Create(table)).into()
+    }
+}
+
+/// A test that is told in steps. See the module docs.
+#[must_use = "a scenario does nothing until `.run()`"]
+pub struct Scenario {
+    title: String,
+    /// Each step with "given", "when" or "then".
+    steps: Vec<(&'static str, Step)>,
+}
+
+/// Starts a scenario. The title says what is true if it passes.
+pub fn scenario(title: &str) -> Scenario {
+    Scenario { title: title.to_owned(), steps: Vec::new() }
+}
+
+impl Scenario {
+    /// What the story starts with, usually a [`table`].
+    pub fn given(self, steps: impl Into<Steps>) -> Scenario {
+        self.add("given", steps.into())
+    }
+
+    /// Something that happens.
+    pub fn when(self, steps: impl Into<Steps>) -> Scenario {
+        self.add("when", steps.into())
+    }
+
+    /// Something that must be true now.
+    pub fn then(self, steps: impl Into<Steps>) -> Scenario {
+        self.add("then", steps.into())
+    }
+
+    fn add(mut self, word: &'static str, steps: Steps) -> Scenario {
+        self.steps.extend(steps.0.into_iter().map(|s| (word, s)));
+        self
+    }
+}
+
+/// Somebody with a connection of their own, on a thread of its own.
+///
+/// A statement outside a transaction is a transaction by itself, with
+/// REPEATABLE READ. A deadlock and a lock wait timeout roll the whole
+/// transaction back, and it is over.
+#[derive(Clone, Debug)]
+pub struct Session {
+    name: String,
+}
+
+/// One session, see [`Session`].
+pub fn session(name: &str) -> Session {
+    Session { name: name.to_owned() }
+}
+
+/// Several sessions: `let [ana, ben] = sessions(["ana", "ben"]);`.
+pub fn sessions<const N: usize>(names: [&str; N]) -> [Session; N] {
+    names.map(session)
+}
+
+impl Session {
+    fn does(&self, what: String, op: Op, expected: Expected) -> Step {
+        let session = self.name.clone();
+        let text = format!("{session} {what}");
+        Step::new(
+            text,
+            Action::Statement { session, op, expected, waits: false },
+        )
+    }
+
+    /// Begins a transaction.
+    pub fn begins(&self, level: TrxLevel) -> Step {
+        let name = match level {
+            ReadUncommitted => "read uncommitted",
+            ReadCommitted => "read committed",
+            RepeatableRead => "repeatable read",
+            Serializable => "serializable",
+        };
+        let text = format!("begins ({name})");
+        self.does(text, Op::Begin(level), Expected::Done)
+    }
+
+    /// Commits the open transaction.
+    pub fn commits(&self) -> Step {
+        self.does("commits".into(), Op::Commit, Expected::Done)
+    }
+
+    /// Rolls the open transaction back.
+    pub fn rolls_back(&self) -> Step {
+        self.does("rolls back".into(), Op::Rollback, Expected::Done)
+    }
+
+    /// Sets a savepoint in the open transaction.
+    pub fn sets_savepoint(&self, name: &str) -> Step {
+        let text = format!("sets savepoint {name}");
+        self.does(text, Op::Savepoint(name.into()), Expected::Done)
+    }
+
+    /// Undoes what the open transaction did after the savepoint.
+    pub fn rolls_back_to(&self, savepoint: &str) -> Step {
+        let text = format!("rolls back to savepoint {savepoint}");
+        self.does(text, Op::RollbackTo(savepoint.into()), Expected::Done)
+    }
+
+    /// Inserts a row.
+    pub fn inserts(&self, table: &str, row: impl Values) -> Step {
+        let row = row.values();
+        let text = format!("inserts into {table} {}", show_row(&row));
+        self.does(
+            text,
+            Op::Insert { table: table.into(), row },
+            Expected::Done,
+        )
+    }
+
+    /// Puts `row` in the place of the row with the primary key `key`.
+    pub fn updates(
+        &self,
+        table: &str,
+        key: impl Values,
+        row: impl Values,
+    ) -> Step {
+        let (key, row) = (key.values(), row.values());
+        let text = format!("updates {table} {}", show_key(&key));
+        self.does(
+            text,
+            Op::Update { table: table.into(), key, row },
+            Expected::Done,
+        )
+    }
+
+    /// Deletes the row with the primary key `key`.
+    pub fn deletes(&self, table: &str, key: impl Values) -> Step {
+        let key = key.values();
+        let text = format!("deletes {table} {}", show_key(&key));
+        self.does(
+            text,
+            Op::Delete { table: table.into(), key },
+            Expected::Done,
+        )
+    }
+
+    /// Reads the row with the primary key `key`, which must be `row`.
+    pub fn sees(
+        &self,
+        table: &str,
+        key: impl Values,
+        row: impl Values,
+    ) -> Step {
+        self.gets(table, None, key.values(), vec![row.values()])
+    }
+
+    /// Reads the primary key `key`, which must have no row.
+    pub fn sees_nothing(&self, table: &str, key: impl Values) -> Step {
+        self.gets(table, None, key.values(), Vec::new())
+    }
+
+    /// Reads the rows whose key in the secondary index `index` starts with
+    /// `key`, which must be `rows` in the order of the index.
+    pub fn finds(
+        &self,
+        table: &str,
+        index: &str,
+        key: impl Values,
+        rows: impl IntoIterator<Item = impl Values>,
+    ) -> Step {
+        let rows = rows.into_iter().map(Values::values).collect();
+        self.gets(table, Some(index.into()), key.values(), rows)
+    }
+
+    /// Reads the whole table, which must have `rows` in the order of the
+    /// primary key.
+    pub fn sees_all(
+        &self,
+        table: &str,
+        rows: impl IntoIterator<Item = impl Values>,
+    ) -> Step {
+        self.scans(table, None, rows)
+    }
+
+    /// Reads the whole table through the secondary index `index`, which
+    /// must give `rows` in the order of the index.
+    pub fn sees_all_by(
+        &self,
+        table: &str,
+        index: &str,
+        rows: impl IntoIterator<Item = impl Values>,
+    ) -> Step {
+        self.scans(table, Some(index.into()), rows)
+    }
+
+    /// The statement that had to wait has gone on and ended as expected.
+    /// This must be said as soon as it is true.
+    pub fn continues(&self) -> Step {
+        let session = self.name.clone();
+        let text = format!("{session} continues");
+        Step::new(text, Action::WaitEnds { session, error: None })
+    }
+
+    /// The statement that had to wait has failed with `error`.
+    pub fn fails_with(&self, error: DbErr) -> Step {
+        let session = self.name.clone();
+        let text = format!("{session} fails with {}", error_name(error));
+        Step::new(text, Action::WaitEnds { session, error: Some(error) })
+    }
+
+    /// The session may still wait or have an open transaction at the end
+    /// of the scenario, which is an error otherwise.
+    pub fn may_stay_open(&self) -> Step {
+        let session = self.name.clone();
+        Step::new(
+            format!("{session} may stay open"),
+            Action::MayStayOpen { session },
+        )
+    }
+
+    fn gets(
+        &self,
+        table: &str,
+        index: Option<String>,
+        key: Vec<crate::Value>,
+        rows: Vec<crate::Row>,
+    ) -> Step {
+        let key_text = show_key(&key);
+        let text = match &index {
+            None => format!("sees {table} {key_text}"),
+            Some(i) => format!("finds {table} {key_text} by {i}"),
+        };
+        let table = table.into();
+        self.does(text, Op::Get { table, index, key }, Expected::Rows(rows))
+    }
+
+    fn scans(
+        &self,
+        table: &str,
+        index: Option<String>,
+        rows: impl IntoIterator<Item = impl Values>,
+    ) -> Step {
+        let rows = rows.into_iter().map(Values::values).collect();
+        let text = match &index {
+            None => format!("sees all {table}"),
+            Some(i) => format!("sees all {table} by {i}"),
+        };
+        let table = table.into();
+        self.does(text, Op::Scan { table, index }, Expected::Rows(rows))
+    }
+}
+
+/// A table to say something about, see [`TheTable::has`].
+pub struct TheTable {
+    name: String,
+}
+
+/// Starts a step about the committed rows of a table.
+pub fn the_table(name: &str) -> TheTable {
+    TheTable { name: name.to_owned() }
+}
+
+impl TheTable {
+    /// The committed rows are exactly `rows`, in the order of the primary
+    /// key.
+    pub fn has(self, rows: impl IntoIterator<Item = impl Values>) -> Step {
+        let rows = rows.into_iter().map(Values::values).collect();
+        let text = format!("the table {} has the rows", self.name);
+        Step::new(text, Action::Contents { table: self.name, rows })
+    }
+}
+
+/// The engine crashes: its process is killed. What the process gave to the
+/// operating system stays, as after a real crash of a program; this is not
+/// a power failure. Statements that wait and open transactions are gone.
+///
+/// [`the_engine_restarts`] must be the next step.
+pub fn the_engine_crashes() -> Step {
+    Step::new("the engine crashes", Action::Crash(Crash::ProcessKilled))
+}
+
+/// The engine starts again after a crash, and recovery is complete: the
+/// transactions that were open are rolled back.
+pub fn the_engine_restarts() -> Step {
+    Step::new("the engine restarts", Action::Restart)
+}
+
+/// Every index of every table has the rows of its table, and our engine
+/// also checks each tree page by page.
+pub fn all_indexes_are_valid() -> Step {
+    Step::new("all indexes are valid", Action::IndexesValid)
+}

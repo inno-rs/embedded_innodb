@@ -608,6 +608,27 @@ fn rec_unlock_releases_bit_and_grants_waiter() {
     valid(&sys);
 }
 
+#[tokio::test]
+async fn a_suspended_transaction_is_reported_and_counted() {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    let (tell, told) = std::sync::mpsc::channel();
+    sys.on_suspend(move || tell.send(()).unwrap());
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let w = waiting(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 4));
+    // The request is in the queue, but the caller still has to release its
+    // latches.
+    assert_eq!((sys.n_suspended(), told.try_iter().count()), (0, 0));
+    let wait = tokio::spawn(w.wait());
+    while sys.n_suspended() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(told.try_iter().count(), 1);
+    sys.release(a.id());
+    assert_eq!(sys.n_suspended(), 0);
+    wait.await.unwrap().unwrap();
+}
+
 // -------------------------------------------------------------------
 // Table locks.
 // -------------------------------------------------------------------

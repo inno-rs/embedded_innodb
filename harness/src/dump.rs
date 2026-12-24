@@ -162,7 +162,7 @@ pub(crate) fn index_names(
 }
 
 /// A row on one line. Long values are shown by length, hash and start.
-fn show(row: &Row) -> String {
+pub(crate) fn show(row: &[Value]) -> String {
     let value = |v: &Value| match v {
         Value::Bytes(b) if b.len() > 64 => {
             let hash = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
