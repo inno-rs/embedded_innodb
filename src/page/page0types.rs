@@ -152,6 +152,12 @@ pub trait HeaderField {
     fn write_to<W: PageWrite>(self, w: &mut W, off: usize);
 }
 
+impl HeaderField for u8 {
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
+        w.write_u8(off, self)
+    }
+}
+
 impl HeaderField for U16 {
     fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
         w.write_u16(off, self.get())

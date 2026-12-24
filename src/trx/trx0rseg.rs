@@ -3,16 +3,24 @@
 //!
 //! The header fields are written with `MLOG_4BYTES`, as in 1.0.6.
 
+use std::mem::{offset_of, size_of};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned, big_endian::U32,
+};
+
 use crate::{
-    fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
+    fil::fil0types::{FIL_PAGE_DATA, FILL_NULL, FilHeader},
     fsp::{
         fsp0fsp::{FsegHeader, fseg_create},
         fsp0io::FspIo,
-        fsp0types::FSEG_HEADER_SIZE,
+        fsp0types::{FSEG_HEADER_SIZE, SegHeader},
     },
-    fut::fut0lst::{FLST_BASE_NODE_SIZE, FilAddr, FlstBase, flst_init},
+    fut::fut0lst::{
+        FLST_BASE_NODE_SIZE, FilAddr, FlstBase, ListBase, flst_init,
+    },
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    page::page0types::{PageWrite, be},
+    page::page0types::{PageWrite, set},
     trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
 };
 
@@ -34,6 +42,47 @@ pub const TRX_RSEG_N_SLOTS: usize = UNIV_PAGE_SIZE / 16;
 /// `TRX_RSEG_SLOT_SIZE`.
 pub const TRX_RSEG_SLOT_SIZE: usize = 4;
 
+/// The rollback segment header (`trx_rsegf_t`).
+///
+/// Like [`FilHeader`], these structs must not derive `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct RsegFields {
+    /// `TRX_RSEG_MAX_SIZE`.
+    pub max_size: U32,
+    /// `TRX_RSEG_HISTORY_SIZE`.
+    pub history_size: U32,
+    /// `TRX_RSEG_HISTORY`.
+    pub history: ListBase,
+    /// `TRX_RSEG_FSEG_HEADER`.
+    pub fseg_header: SegHeader,
+    /// `TRX_RSEG_UNDO_SLOTS`.
+    pub undo_slots: [U32; TRX_RSEG_N_SLOTS],
+}
+
+/// A rollback segment header page from its start.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct RsegPage {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// `TRX_RSEG`.
+    pub rseg: RsegFields,
+}
+
+const _: () = {
+    assert!(offset_of!(RsegFields, max_size) == TRX_RSEG_MAX_SIZE);
+    assert!(offset_of!(RsegFields, history_size) == TRX_RSEG_HISTORY_SIZE);
+    assert!(offset_of!(RsegFields, history) == TRX_RSEG_HISTORY);
+    assert!(offset_of!(RsegFields, fseg_header) == TRX_RSEG_FSEG_HEADER);
+    assert!(offset_of!(RsegFields, undo_slots) == TRX_RSEG_UNDO_SLOTS);
+    assert!(
+        size_of::<RsegFields>()
+            == TRX_RSEG_UNDO_SLOTS + TRX_RSEG_N_SLOTS * TRX_RSEG_SLOT_SIZE
+    );
+    assert!(offset_of!(RsegPage, rseg) == TRX_RSEG);
+};
+
 /// A rollback segment header page.
 pub struct RsegHeader<B> {
     page: B,
@@ -48,16 +97,18 @@ impl<B: AsRef<[u8]>> RsegHeader<B> {
         Ok(RsegHeader { page })
     }
 
+    fn rseg(&self) -> &RsegFields {
+        &RsegPage::ref_from_prefix(self.page.as_ref()).expect("sized").0.rseg
+    }
+
     /// `TRX_RSEG_MAX_SIZE`.
     pub fn max_size(&self) -> u32 {
-        be::u32_at(self.page.as_ref(), TRX_RSEG + TRX_RSEG_MAX_SIZE)
-            .expect("sized")
+        self.rseg().max_size.get()
     }
 
     /// `TRX_RSEG_HISTORY_SIZE`.
     pub fn history_size(&self) -> u32 {
-        be::u32_at(self.page.as_ref(), TRX_RSEG + TRX_RSEG_HISTORY_SIZE)
-            .expect("sized")
+        self.rseg().history_size.get()
     }
 
     /// The history list base node.
@@ -78,12 +129,7 @@ impl<B: AsRef<[u8]>> RsegHeader<B> {
     /// `trx_rsegf_get_nth_undo`: undo log segment slot `n`
     /// (`FIL_NULL` if unused).
     pub fn undo_slot(&self, n: usize) -> PageNo {
-        assert!(n < TRX_RSEG_N_SLOTS);
-        be::u32_at(
-            self.page.as_ref(),
-            TRX_RSEG + TRX_RSEG_UNDO_SLOTS + n * TRX_RSEG_SLOT_SIZE,
-        )
-        .expect("sized")
+        self.rseg().undo_slots[n].get()
     }
 }
 
@@ -91,11 +137,11 @@ impl<W: PageWrite> RsegHeader<W> {
     // Logged setters (`mlog_write_ulint(.., MLOG_4BYTES)`).
 
     pub(crate) fn set_max_size(&mut self, v: u32) {
-        self.page.write_u32(TRX_RSEG + TRX_RSEG_MAX_SIZE, v)
+        set!(self.page, RsegPage, rseg.max_size, v)
     }
 
     pub(crate) fn set_history_size(&mut self, v: u32) {
-        self.page.write_u32(TRX_RSEG + TRX_RSEG_HISTORY_SIZE, v)
+        set!(self.page, RsegPage, rseg.history_size, v)
     }
 
     /// `trx_rsegf_set_nth_undo`.
@@ -233,8 +279,8 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     page_no: PageNo,
 ) -> Result<(TrxRseg, RecoveredUndo, u32), DbErr> {
     use crate::trx::trx0undo::{
-        TRX_UNDO_DEL_MARKS, TRX_UNDO_HISTORY_NODE, TRX_UNDO_TRX_NO,
-        TrxUndoState, TrxUndoType, trx_undo_mem_create_at_db_start,
+        TRX_UNDO_HISTORY_NODE, TrxUndoState, TrxUndoType,
+        trx_undo_mem_create_at_db_start, undo_page,
     };
     let (max_size, history_size, slots, hist_len, hist_last) = {
         let h = RsegHeader::new_checked(io.page(space, page_no).await?)?;
@@ -280,9 +326,10 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             .ok_or(DbErr::Corruption)?;
         rseg.last_page_no = hist_last.page_no;
         rseg.last_offset = off;
-        let p = io.page(space, hist_last.page_no).await?;
-        rseg.last_trx_no = be::u64_at(p, off + TRX_UNDO_TRX_NO)?;
-        rseg.last_del_marks = be::u16_at(p, off + TRX_UNDO_DEL_MARKS)? != 0;
+        let p = undo_page(io, space, hist_last.page_no).await?;
+        let h = p.log_header(off)?;
+        rseg.last_trx_no = h.trx_no();
+        rseg.last_del_marks = h.del_marks();
     }
     Ok((rseg, recovered, hist_len))
 }

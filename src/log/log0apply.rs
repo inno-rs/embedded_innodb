@@ -46,8 +46,8 @@ use crate::{
     },
     fil::fil0types::{
         FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_DATA_END,
-        FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_LSN, FIL_PAGE_OFFSET,
-        FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilHeader, FilPageType,
+        FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_LSN, FIL_PAGE_OFFSET, FilHeader,
+        FilPageType,
     },
     innodb::innodb0types::{DbErr, Lsn, TrxId, UNIV_PAGE_SIZE},
     log::log0recv::{
@@ -55,8 +55,7 @@ use crate::{
         MlogBody, MlogRecord, SysVals, UpdVector, desc_has_restore,
     },
     mach::mach0data::{
-        mach_read_from_2, mach_read_from_8, mach_write_to_2, mach_write_to_4,
-        mach_write_to_8,
+        mach_read_from_8, mach_write_to_2, mach_write_to_4, mach_write_to_8,
     },
     mtr::mtr0types::MlogType,
     page::{
@@ -85,6 +84,11 @@ use crate::{
             rec_set_nth_field,
         },
         rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
+    },
+    trx::trx0undo::{
+        TRX_UNDO_ACTIVE, TRX_UNDO_CACHED, TRX_UNDO_INSERT,
+        TRX_UNDO_LOG_OLD_HDR_SIZE, TRX_UNDO_PAGE_HDR, TRX_UNDO_PAGE_HDR_SIZE,
+        TRX_UNDO_SEG_HDR, TRX_UNDO_SEG_HDR_SIZE, UlogHeader, UndoFrame,
     },
 };
 
@@ -487,51 +491,6 @@ pub fn btr_page_reorganize_block(
 // ---------------------------------------------------------------------------
 // Undo log pages (include/trx0undo.h).
 
-/// `TRX_UNDO_PAGE_HDR`.
-pub const TRX_UNDO_PAGE_HDR: usize = FSEG_PAGE_DATA;
-/// `TRX_UNDO_PAGE_TYPE`.
-pub const TRX_UNDO_PAGE_TYPE: usize = 0;
-/// `TRX_UNDO_PAGE_START`.
-pub const TRX_UNDO_PAGE_START: usize = 2;
-/// `TRX_UNDO_PAGE_FREE`.
-pub const TRX_UNDO_PAGE_FREE: usize = 4;
-/// `TRX_UNDO_PAGE_HDR_SIZE` (`6 + FLST_NODE_SIZE`).
-pub const TRX_UNDO_PAGE_HDR_SIZE: usize = 18;
-/// `TRX_UNDO_SEG_HDR`.
-pub const TRX_UNDO_SEG_HDR: usize = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE;
-/// `TRX_UNDO_STATE`.
-pub const TRX_UNDO_STATE: usize = 0;
-/// `TRX_UNDO_LAST_LOG`.
-pub const TRX_UNDO_LAST_LOG: usize = 2;
-/// `TRX_UNDO_SEG_HDR_SIZE` (`4 + FSEG_HEADER_SIZE + FLST_BASE_NODE_SIZE`).
-pub const TRX_UNDO_SEG_HDR_SIZE: usize = 30;
-/// `TRX_UNDO_TRX_ID` in an undo log header.
-pub const TRX_UNDO_TRX_ID: usize = 0;
-/// `TRX_UNDO_DEL_MARKS`.
-pub const TRX_UNDO_DEL_MARKS: usize = 16;
-/// `TRX_UNDO_LOG_START`.
-pub const TRX_UNDO_LOG_START: usize = 18;
-/// `TRX_UNDO_XID_EXISTS`.
-pub const TRX_UNDO_XID_EXISTS: usize = 20;
-/// `TRX_UNDO_DICT_TRANS`.
-pub const TRX_UNDO_DICT_TRANS: usize = 21;
-/// `TRX_UNDO_NEXT_LOG`.
-pub const TRX_UNDO_NEXT_LOG: usize = 30;
-/// `TRX_UNDO_PREV_LOG`.
-pub const TRX_UNDO_PREV_LOG: usize = 32;
-/// `TRX_UNDO_LOG_OLD_HDR_SIZE` (`34 + FLST_NODE_SIZE`).
-pub const TRX_UNDO_LOG_OLD_HDR_SIZE: usize = 46;
-/// `TRX_UNDO_ACTIVE`.
-pub const TRX_UNDO_ACTIVE: u16 = 1;
-/// `TRX_UNDO_CACHED`.
-pub const TRX_UNDO_CACHED: u16 = 2;
-/// `TRX_UNDO_INSERT`.
-pub const TRX_UNDO_INSERT: u16 = 1;
-
-fn rd2(p: &[u8], off: usize) -> usize {
-    mach_read_from_2(&p[off..]) as usize
-}
-
 fn wr2(p: &mut [u8], off: usize, v: usize) {
     mach_write_to_2(&mut p[off..], v as u16);
 }
@@ -549,15 +508,12 @@ fn undo_offset(off: usize, len: usize) -> AResult<usize> {
 ///
 /// ref: trx/trx0rec.c `trx_undo_parse_add_undo_rec` (with a page).
 pub fn trx_undo_page_add_undo_rec(p: &mut [u8], data: &[u8]) -> AResult<()> {
-    let first_free = rd2(p, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE);
+    let first_free = UndoFrame::of(p).page.free.get() as usize;
     let rec = undo_offset(first_free, data.len() + 4)?;
-    wr2(p, rec, first_free + 4 + data.len());
+    let new_free = first_free + 4 + data.len();
+    wr2(p, rec, new_free);
     wr2(p, rec + 2 + data.len(), first_free);
-    wr2(
-        p,
-        TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE,
-        first_free + 4 + data.len(),
-    );
+    set!(Unlogged(p), UndoFrame, page.free, new_free as u16);
     p[rec + 2..rec + 2 + data.len()].copy_from_slice(data);
     Ok(())
 }
@@ -566,7 +522,7 @@ pub fn trx_undo_page_add_undo_rec(p: &mut [u8], data: &[u8]) -> AResult<()> {
 ///
 /// ref: trx/trx0rec.c `trx_undo_erase_page_end`.
 pub fn trx_undo_erase_page_end(p: &mut [u8]) -> AResult<()> {
-    let first_free = rd2(p, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE);
+    let first_free = UndoFrame::of(p).page.free.get() as usize;
     if first_free > UNIV_PAGE_SIZE - FIL_PAGE_DATA_END {
         return corrupt("undo erase: free offset");
     }
@@ -576,42 +532,40 @@ pub fn trx_undo_erase_page_end(p: &mut [u8]) -> AResult<()> {
 
 /// ref: trx/trx0undo.c `trx_undo_page_init`.
 pub fn trx_undo_page_init(p: &mut [u8], undo_type: u32) {
-    let h = TRX_UNDO_PAGE_HDR;
-    wr2(p, h + TRX_UNDO_PAGE_TYPE, undo_type as usize);
-    wr2(
-        p,
-        h + TRX_UNDO_PAGE_START,
-        TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE,
-    );
-    wr2(p, h + TRX_UNDO_PAGE_FREE, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE);
-    wr2(p, FIL_PAGE_TYPE, FilPageType::UndoLog as usize);
+    let start = (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) as u16;
+    let mut p = Unlogged(p);
+    set!(p, UndoFrame, page.undo_type, undo_type as u16);
+    set!(p, UndoFrame, page.start, start);
+    set!(p, UndoFrame, page.free, start);
+    set!(p, UndoFrame, fil.page_type, FilPageType::UndoLog as u16);
 }
 
 /// Create an undo log header at `TRX_UNDO_PAGE_FREE`. Returns its offset.
 ///
 /// ref: trx/trx0undo.c `trx_undo_header_create`.
 pub fn trx_undo_header_create(p: &mut [u8], trx_id: TrxId) -> AResult<usize> {
-    let ph = TRX_UNDO_PAGE_HDR;
-    let sh = TRX_UNDO_SEG_HDR;
-    let free = rd2(p, ph + TRX_UNDO_PAGE_FREE);
+    let free = UndoFrame::of(p).page.free.get() as usize;
     undo_offset(free, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
-    let new_free = free + TRX_UNDO_LOG_OLD_HDR_SIZE;
-    wr2(p, ph + TRX_UNDO_PAGE_START, new_free);
-    wr2(p, ph + TRX_UNDO_PAGE_FREE, new_free);
-    wr2(p, sh + TRX_UNDO_STATE, TRX_UNDO_ACTIVE as usize);
-    let prev_log = rd2(p, sh + TRX_UNDO_LAST_LOG);
+    let new_free = (free + TRX_UNDO_LOG_OLD_HDR_SIZE) as u16;
+    let prev_log = UndoFrame::of(p).seg.last_log.get();
+    let mut p = Unlogged(p);
+    set!(p, UndoFrame, page.start, new_free);
+    set!(p, UndoFrame, page.free, new_free);
+    set!(p, UndoFrame, seg.state, TRX_UNDO_ACTIVE);
     if prev_log != 0 {
-        undo_offset(prev_log, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
-        wr2(p, prev_log + TRX_UNDO_NEXT_LOG, free);
+        undo_offset(prev_log as usize, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
+        let mut prev = p.sub(prev_log as usize, TRX_UNDO_LOG_OLD_HDR_SIZE);
+        set!(prev, UlogHeader, next_log, free as u16);
     }
-    wr2(p, sh + TRX_UNDO_LAST_LOG, free);
-    wr2(p, free + TRX_UNDO_DEL_MARKS, 1);
-    mach_write_to_8(&mut p[free + TRX_UNDO_TRX_ID..], trx_id.0);
-    wr2(p, free + TRX_UNDO_LOG_START, new_free);
-    p[free + TRX_UNDO_XID_EXISTS] = 0;
-    p[free + TRX_UNDO_DICT_TRANS] = 0;
-    wr2(p, free + TRX_UNDO_NEXT_LOG, 0);
-    wr2(p, free + TRX_UNDO_PREV_LOG, prev_log);
+    set!(p, UndoFrame, seg.last_log, free as u16);
+    let mut log = p.sub(free, TRX_UNDO_LOG_OLD_HDR_SIZE);
+    set!(log, UlogHeader, del_marks, 1u16);
+    set!(log, UlogHeader, trx_id, trx_id.0);
+    set!(log, UlogHeader, log_start, new_free);
+    set!(log, UlogHeader, xid_exists, 0u8);
+    set!(log, UlogHeader, dict_trans, 0u8);
+    set!(log, UlogHeader, next_log, 0u16);
+    set!(log, UlogHeader, prev_log, prev_log);
     Ok(free)
 }
 
@@ -623,20 +577,20 @@ pub fn trx_undo_insert_header_reuse(
     p: &mut [u8],
     trx_id: TrxId,
 ) -> AResult<usize> {
-    let ph = TRX_UNDO_PAGE_HDR;
-    let sh = TRX_UNDO_SEG_HDR;
     let free = TRX_UNDO_SEG_HDR + TRX_UNDO_SEG_HDR_SIZE;
-    let new_free = free + TRX_UNDO_LOG_OLD_HDR_SIZE;
-    if rd2(p, ph + TRX_UNDO_PAGE_TYPE) != TRX_UNDO_INSERT as usize {
+    let new_free = (free + TRX_UNDO_LOG_OLD_HDR_SIZE) as u16;
+    if UndoFrame::of(p).page.undo_type.get() != TRX_UNDO_INSERT {
         return corrupt("undo header reuse: not an insert undo page");
     }
-    wr2(p, ph + TRX_UNDO_PAGE_START, new_free);
-    wr2(p, ph + TRX_UNDO_PAGE_FREE, new_free);
-    wr2(p, sh + TRX_UNDO_STATE, TRX_UNDO_ACTIVE as usize);
-    mach_write_to_8(&mut p[free + TRX_UNDO_TRX_ID..], trx_id.0);
-    wr2(p, free + TRX_UNDO_LOG_START, new_free);
-    p[free + TRX_UNDO_XID_EXISTS] = 0;
-    p[free + TRX_UNDO_DICT_TRANS] = 0;
+    let mut p = Unlogged(p);
+    set!(p, UndoFrame, page.start, new_free);
+    set!(p, UndoFrame, page.free, new_free);
+    set!(p, UndoFrame, seg.state, TRX_UNDO_ACTIVE);
+    let mut log = p.sub(free, TRX_UNDO_LOG_OLD_HDR_SIZE);
+    set!(log, UlogHeader, trx_id, trx_id.0);
+    set!(log, UlogHeader, log_start, new_free);
+    set!(log, UlogHeader, xid_exists, 0u8);
+    set!(log, UlogHeader, dict_trans, 0u8);
     Ok(free)
 }
 
@@ -644,20 +598,21 @@ pub fn trx_undo_insert_header_reuse(
 ///
 /// ref: trx/trx0undo.c `trx_undo_discard_latest_update_undo`.
 pub fn trx_undo_discard_latest_update_undo(p: &mut [u8]) -> AResult<()> {
-    let ph = TRX_UNDO_PAGE_HDR;
-    let sh = TRX_UNDO_SEG_HDR;
-    let free = rd2(p, sh + TRX_UNDO_LAST_LOG);
-    undo_offset(free, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
-    let prev = rd2(p, free + TRX_UNDO_PREV_LOG);
+    let free = UndoFrame::of(p).seg.last_log.get();
+    undo_offset(free as usize, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
+    let prev = UlogHeader::of(&p[free as usize..]).prev_log.get();
     if prev != 0 {
-        undo_offset(prev, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
-        let start = rd2(p, prev + TRX_UNDO_LOG_START);
-        wr2(p, ph + TRX_UNDO_PAGE_START, start);
-        wr2(p, prev + TRX_UNDO_NEXT_LOG, 0);
+        undo_offset(prev as usize, TRX_UNDO_LOG_OLD_HDR_SIZE)?;
+        let start = UlogHeader::of(&p[prev as usize..]).log_start.get();
+        let mut p = Unlogged(p);
+        set!(p, UndoFrame, page.start, start);
+        let mut log = p.sub(prev as usize, TRX_UNDO_LOG_OLD_HDR_SIZE);
+        set!(log, UlogHeader, next_log, 0u16);
     }
-    wr2(p, ph + TRX_UNDO_PAGE_FREE, free);
-    wr2(p, sh + TRX_UNDO_STATE, TRX_UNDO_CACHED as usize);
-    wr2(p, sh + TRX_UNDO_LAST_LOG, prev);
+    let mut p = Unlogged(p);
+    set!(p, UndoFrame, page.free, free);
+    set!(p, UndoFrame, seg.state, TRX_UNDO_CACHED);
+    set!(p, UndoFrame, seg.last_log, prev);
     Ok(())
 }
 

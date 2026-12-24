@@ -47,11 +47,8 @@ use crate::{
         mach_get_compressed_size, mach_parse_compressed,
         mach_write_compressed,
     },
-    page::page0types::be,
-    trx::trx0undo::{
-        TRX_UNDO_INSERT, TRX_UNDO_PAGE_FREE, TRX_UNDO_PAGE_HDR,
-        TRX_UNDO_PAGE_TYPE, TRX_UNDO_UPDATE,
-    },
+    page::page0types::{PageWrite, Unlogged, be, set},
+    trx::trx0undo::{TRX_UNDO_INSERT, TRX_UNDO_UPDATE, UndoFrame},
 };
 
 /// Undo record type: insert of a clustered index record.
@@ -342,11 +339,11 @@ fn first_free(page: &[u8], undo_type: u16) -> Result<usize, DbErr> {
     if page.len() != UNIV_PAGE_SIZE {
         return Err(DbErr::Corruption);
     }
-    if be::u16_at(page, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE)? != undo_type {
+    let h = &UndoFrame::of(page).page;
+    if h.undo_type.get() != undo_type {
         return Err(DbErr::Corruption);
     }
-    let free =
-        be::u16_at(page, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)? as usize;
+    let free = h.free.get() as usize;
     if free > UNIV_PAGE_SIZE - FIL_PAGE_DATA_END {
         return Err(DbErr::Corruption);
     }
@@ -369,7 +366,7 @@ fn set_next_prev_and_add(
     w.ptr += 2;
     let end = w.ptr;
     w.u16_at(start, end);
-    w.u16_at(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, end);
+    set!(Unlogged(w.page), UndoFrame, page.free, end as u16);
     Some(start)
 }
 
@@ -583,10 +580,12 @@ pub fn trx_undo_page_report_modify(
 /// the trailer with `0xFF`, after a record did not fit (redo:
 /// `MLOG_UNDO_ERASE_END`).
 pub fn trx_undo_erase_page_end(page: &mut [u8]) -> Result<(), DbErr> {
-    let free =
-        be::u16_at(page, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)? as usize;
+    if page.len() != UNIV_PAGE_SIZE {
+        return Err(DbErr::Corruption);
+    }
+    let free = UndoFrame::of(page).page.free.get() as usize;
     let end = UNIV_PAGE_SIZE - FIL_PAGE_DATA_END;
-    if page.len() != UNIV_PAGE_SIZE || free > end {
+    if free > end {
         return Err(DbErr::Corruption);
     }
     page[free..end].fill(0xFF);
@@ -607,15 +606,17 @@ pub fn trx_undo_parse_add_undo_rec(
     };
     let Some(data) = body.get(2..2 + len) else { return Ok(None) };
     if let Some(page) = page {
-        let first_free =
-            be::u16_at(page, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)? as usize;
+        if page.len() != UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
+        }
+        let first_free = UndoFrame::of(page).page.free.get() as usize;
         let end = first_free + 4 + len;
-        if page.len() != UNIV_PAGE_SIZE || end > UNIV_PAGE_SIZE {
+        if end > UNIV_PAGE_SIZE {
             return Err(DbErr::Corruption);
         }
         be::set_u16(page, first_free, end as u16)?;
         be::set_u16(page, first_free + 2 + len, first_free as u16)?;
-        be::set_u16(page, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, end as u16)?;
+        set!(Unlogged(page), UndoFrame, page.free, end as u16);
         page[first_free + 2..first_free + 2 + len].copy_from_slice(data);
     }
     Ok(Some(2 + len))

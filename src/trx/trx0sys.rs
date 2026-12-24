@@ -6,8 +6,15 @@
 //! The setters write with `MLOG_2BYTES` / `MLOG_4BYTES` / `MLOG_8BYTES`, as
 //! in 1.0.6.
 
+use std::mem::{offset_of, size_of};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U32, U64},
+};
+
 use crate::{
-    fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_TYPE, FILL_NULL, FilPageType},
+    fil::fil0types::{FIL_PAGE_DATA, FILL_NULL, FilHeader, FilPageType},
     fsp::{
         fsp0fsp::{
             FsegHeader, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
@@ -15,13 +22,13 @@ use crate::{
         fsp0io::FspIo,
         fsp0types::{
             Direction, FSEG_HEADER_SIZE, FSP_EXTENT_SIZE, FSP_TRX_SYS_PAGE_NO,
-            SYS_TABLESPACE,
+            SYS_TABLESPACE, SegHeader,
         },
     },
     innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0env::PageEnv,
     mtr::mtr0mtr::MtrPage,
-    page::page0types::{PageWrite, Sub, be},
+    page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{TrxRseg, trx_rseg_header_create},
 };
 
@@ -82,6 +89,117 @@ pub const TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_LOW: u32 = 3645922177;
 /// `TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_HIGH`.
 pub const TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_HIGH: u32 = 2745987765;
 
+/// A rollback segment slot as it is stored in the trx sys header;
+/// [`RsegSlot`] is its value.
+///
+/// Like [`FilHeader`], the header structs of this module must not derive
+/// `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct StoredRsegSlot {
+    /// `TRX_SYS_RSEG_SPACE`.
+    pub space: U32,
+    /// `TRX_SYS_RSEG_PAGE_NO`.
+    pub page_no: U32,
+}
+
+/// The trx sys header (`trx_sysf_t`).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct TrxSysFields {
+    /// `TRX_SYS_TRX_ID_STORE`.
+    pub trx_id_store: U64,
+    /// `TRX_SYS_FSEG_HEADER`.
+    pub fseg_header: SegHeader,
+    /// `TRX_SYS_RSEGS`.
+    pub rsegs: [StoredRsegSlot; TRX_SYS_N_RSEGS],
+}
+
+/// The magic number and the block addresses of the doublewrite header.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct DoublewriteBlocks {
+    /// `TRX_SYS_DOUBLEWRITE_MAGIC`.
+    pub magic: U32,
+    /// `TRX_SYS_DOUBLEWRITE_BLOCK1`.
+    pub block1: U32,
+    /// `TRX_SYS_DOUBLEWRITE_BLOCK2`.
+    pub block2: U32,
+}
+
+/// The doublewrite buffer header.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct DoublewriteFields {
+    /// `TRX_SYS_DOUBLEWRITE_FSEG`.
+    pub fseg_header: SegHeader,
+    /// The magic number and the blocks.
+    pub blocks: DoublewriteBlocks,
+    /// `TRX_SYS_DOUBLEWRITE_REPEAT`: the same values again.
+    pub repeat: DoublewriteBlocks,
+    /// `TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED`.
+    pub space_id_stored: U32,
+}
+
+/// The trx sys header page from its start.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct TrxSysPage {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// `TRX_SYS`.
+    pub sys: TrxSysFields,
+    /// Unused.
+    pub unused_1:
+        [u8; TRX_SYS_DOUBLEWRITE - TRX_SYS - size_of::<TrxSysFields>()],
+    /// `TRX_SYS_DOUBLEWRITE`.
+    pub doublewrite: DoublewriteFields,
+    /// Unused.
+    pub unused_2: [u8; TRX_SYS_FILE_FORMAT_TAG
+        - TRX_SYS_DOUBLEWRITE
+        - TRX_SYS_DOUBLEWRITE_HEADER_SIZE],
+    /// `TRX_SYS_FILE_FORMAT_TAG`.
+    pub file_format_tag: U64,
+}
+
+const _: () = {
+    assert!(offset_of!(StoredRsegSlot, space) == TRX_SYS_RSEG_SPACE);
+    assert!(offset_of!(StoredRsegSlot, page_no) == TRX_SYS_RSEG_PAGE_NO);
+    assert!(size_of::<StoredRsegSlot>() == TRX_SYS_RSEG_SLOT_SIZE);
+    assert!(offset_of!(TrxSysFields, trx_id_store) == TRX_SYS_TRX_ID_STORE);
+    assert!(offset_of!(TrxSysFields, fseg_header) == TRX_SYS_FSEG_HEADER);
+    assert!(offset_of!(TrxSysFields, rsegs) == TRX_SYS_RSEGS);
+    assert!(
+        offset_of!(DoublewriteFields, fseg_header) == TRX_SYS_DOUBLEWRITE_FSEG
+    );
+    assert!(
+        offset_of!(DoublewriteFields, blocks.magic)
+            == TRX_SYS_DOUBLEWRITE_MAGIC
+    );
+    assert!(
+        offset_of!(DoublewriteFields, blocks.block1)
+            == TRX_SYS_DOUBLEWRITE_BLOCK1
+    );
+    assert!(
+        offset_of!(DoublewriteFields, blocks.block2)
+            == TRX_SYS_DOUBLEWRITE_BLOCK2
+    );
+    assert!(
+        offset_of!(DoublewriteFields, repeat.magic)
+            == TRX_SYS_DOUBLEWRITE_REPEAT + TRX_SYS_DOUBLEWRITE_MAGIC
+    );
+    assert!(
+        offset_of!(DoublewriteFields, space_id_stored)
+            == TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED
+    );
+    assert!(size_of::<DoublewriteFields>() == TRX_SYS_DOUBLEWRITE_HEADER_SIZE);
+    assert!(offset_of!(TrxSysPage, sys) == TRX_SYS);
+    assert!(offset_of!(TrxSysPage, doublewrite) == TRX_SYS_DOUBLEWRITE);
+    assert!(
+        offset_of!(TrxSysPage, file_format_tag) == TRX_SYS_FILE_FORMAT_TAG
+    );
+};
+
 /// A rollback segment slot of the trx sys header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RsegSlot {
@@ -109,10 +227,13 @@ impl<B: AsRef<[u8]>> TrxSysHeader<B> {
         Ok(TrxSysHeader { page })
     }
 
+    fn sys_page(&self) -> &TrxSysPage {
+        TrxSysPage::ref_from_prefix(self.page.as_ref()).expect("sized").0
+    }
+
     /// `TRX_SYS_TRX_ID_STORE`.
     pub fn trx_id_store(&self) -> u64 {
-        be::u64_at(self.page.as_ref(), TRX_SYS + TRX_SYS_TRX_ID_STORE)
-            .expect("sized")
+        self.sys_page().sys.trx_id_store.get()
     }
 
     /// `TRX_SYS_FSEG_HEADER`.
@@ -124,13 +245,8 @@ impl<B: AsRef<[u8]>> TrxSysHeader<B> {
 
     /// Rollback segment slot `i` (0..256).
     pub fn rseg(&self, i: usize) -> RsegSlot {
-        assert!(i < TRX_SYS_N_RSEGS);
-        let o = TRX_SYS + TRX_SYS_RSEGS + i * TRX_SYS_RSEG_SLOT_SIZE;
-        let p = self.page.as_ref();
-        RsegSlot {
-            space: be::u32_at(p, o + TRX_SYS_RSEG_SPACE).expect("sized"),
-            page_no: be::u32_at(p, o + TRX_SYS_RSEG_PAGE_NO).expect("sized"),
-        }
+        let slot = &self.sys_page().sys.rsegs[i];
+        RsegSlot { space: slot.space.get(), page_no: slot.page_no.get() }
     }
 
     /// `trx_sysf_rseg_find_free`: the first slot whose page is `FIL_NULL`.
@@ -149,7 +265,7 @@ impl<B: AsRef<[u8]>> TrxSysHeader<B> {
 
     /// `TRX_SYS_FILE_FORMAT_TAG` (0 until a file format is stamped).
     pub fn file_format_tag(&self) -> u64 {
-        be::u64_at(self.page.as_ref(), TRX_SYS_FILE_FORMAT_TAG).expect("sized")
+        self.sys_page().file_format_tag.get()
     }
 
     /// The file format id of the tag, or `None` if the tag is not set.
@@ -166,15 +282,16 @@ impl<W: PageWrite> TrxSysHeader<W> {
 
     /// `mlog_write_dulint(TRX_SYS_TRX_ID_STORE)`.
     pub(crate) fn set_trx_id_store(&mut self, id: u64) {
-        self.page.write_u64(TRX_SYS + TRX_SYS_TRX_ID_STORE, id)
+        set!(self.page, TrxSysPage, sys.trx_id_store, id)
     }
 
     /// `trx_sysf_rseg_set_space` + `trx_sysf_rseg_set_page_no`.
     pub(crate) fn set_rseg(&mut self, i: usize, slot: RsegSlot) {
         assert!(i < TRX_SYS_N_RSEGS);
         let o = TRX_SYS + TRX_SYS_RSEGS + i * TRX_SYS_RSEG_SLOT_SIZE;
-        self.page.write_u32(o + TRX_SYS_RSEG_SPACE, slot.space);
-        self.page.write_u32(o + TRX_SYS_RSEG_PAGE_NO, slot.page_no);
+        let mut s = self.page.sub(o, TRX_SYS_RSEG_SLOT_SIZE);
+        set!(s, StoredRsegSlot, space, slot.space);
+        set!(s, StoredRsegSlot, page_no, slot.page_no);
     }
 
     pub(crate) fn doublewrite_mut(
@@ -192,7 +309,7 @@ impl<W: PageWrite> TrxSysHeader<W> {
     pub(crate) fn set_file_format(&mut self, format_id: u32) {
         let tag = u64::from(TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_HIGH) << 32
             | u64::from(format_id + TRX_SYS_FILE_FORMAT_TAG_MAGIC_N_LOW);
-        self.page.write_u64(TRX_SYS_FILE_FORMAT_TAG, tag)
+        set!(self.page, TrxSysPage, file_format_tag, tag)
     }
 }
 
@@ -210,8 +327,8 @@ impl<B: AsRef<[u8]>> DoublewriteHeader<B> {
         Ok(DoublewriteHeader { buf })
     }
 
-    fn u32(&self, off: usize) -> u32 {
-        be::u32_at(self.buf.as_ref(), off).expect("sized")
+    fn fields(&self) -> &DoublewriteFields {
+        DoublewriteFields::ref_from_prefix(self.buf.as_ref()).expect("sized").0
     }
 
     /// The doublewrite segment header.
@@ -222,32 +339,28 @@ impl<B: AsRef<[u8]>> DoublewriteHeader<B> {
 
     /// `TRX_SYS_DOUBLEWRITE_MAGIC` (0 until the buffer is created).
     pub fn magic(&self) -> u32 {
-        self.u32(TRX_SYS_DOUBLEWRITE_MAGIC)
+        self.fields().blocks.magic.get()
     }
 
     /// `TRX_SYS_DOUBLEWRITE_BLOCK1`: first page of block 1 (64).
     pub fn block1(&self) -> PageNo {
-        self.u32(TRX_SYS_DOUBLEWRITE_BLOCK1)
+        self.fields().blocks.block1.get()
     }
 
     /// `TRX_SYS_DOUBLEWRITE_BLOCK2`: first page of block 2 (128).
     pub fn block2(&self) -> PageNo {
-        self.u32(TRX_SYS_DOUBLEWRITE_BLOCK2)
+        self.fields().blocks.block2.get()
     }
 
     /// The repeated `(magic, block1, block2)`.
     pub fn repeat(&self) -> (u32, PageNo, PageNo) {
-        let r = TRX_SYS_DOUBLEWRITE_REPEAT;
-        (
-            self.u32(r + TRX_SYS_DOUBLEWRITE_MAGIC),
-            self.u32(r + TRX_SYS_DOUBLEWRITE_BLOCK1),
-            self.u32(r + TRX_SYS_DOUBLEWRITE_BLOCK2),
-        )
+        let r = &self.fields().repeat;
+        (r.magic.get(), r.block1.get(), r.block2.get())
     }
 
     /// `TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED`.
     pub fn space_id_stored(&self) -> u32 {
-        self.u32(TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED)
+        self.fields().space_id_stored.get()
     }
 
     /// True if the buffer exists (`magic == TRX_SYS_DOUBLEWRITE_MAGIC_N`).
@@ -257,9 +370,30 @@ impl<B: AsRef<[u8]>> DoublewriteHeader<B> {
 }
 
 impl<W: PageWrite> DoublewriteHeader<W> {
-    /// `mlog_write_ulint(.., MLOG_4BYTES)`.
-    pub(crate) fn set_u32(&mut self, off: usize, v: u32) {
-        self.buf.write_u32(off, v)
+    // Logged setters (`mlog_write_ulint(.., MLOG_4BYTES)`).
+
+    pub(crate) fn set_magic(&mut self, v: u32) {
+        set!(self.buf, DoublewriteFields, blocks.magic, v)
+    }
+
+    pub(crate) fn set_repeat_magic(&mut self, v: u32) {
+        set!(self.buf, DoublewriteFields, repeat.magic, v)
+    }
+
+    /// Both copies.
+    pub(crate) fn set_block1(&mut self, page_no: PageNo) {
+        set!(self.buf, DoublewriteFields, blocks.block1, page_no);
+        set!(self.buf, DoublewriteFields, repeat.block1, page_no);
+    }
+
+    /// Both copies.
+    pub(crate) fn set_block2(&mut self, page_no: PageNo) {
+        set!(self.buf, DoublewriteFields, blocks.block2, page_no);
+        set!(self.buf, DoublewriteFields, repeat.block2, page_no);
+    }
+
+    pub(crate) fn set_space_id_stored(&mut self, v: u32) {
+        set!(self.buf, DoublewriteFields, space_id_stored, v)
     }
 }
 
@@ -294,9 +428,9 @@ pub async fn trx_sysf_create<IO: FspIo + ?Sized>(
     }
     {
         let mut p = io.page_mut(space, page).await?;
-        p.write_u16(FIL_PAGE_TYPE, FilPageType::TrxSys as u16);
+        set!(p, FilHeader, page_type, FilPageType::TrxSys as u16);
         let mut h = TrxSysHeader::new_checked(p)?;
-        h.doublewrite_mut().set_u32(TRX_SYS_DOUBLEWRITE_MAGIC, 0);
+        h.doublewrite_mut().set_magic(0);
         h.set_trx_id_store(1);
         for i in 0..TRX_SYS_N_RSEGS {
             h.set_rseg(i, RsegSlot::UNUSED);
@@ -370,20 +504,12 @@ pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
             if page_no != FSP_EXTENT_SIZE as u32 {
                 return Err(DbErr::Corruption);
             }
-            dw.set_u32(TRX_SYS_DOUBLEWRITE_BLOCK1, page_no);
-            dw.set_u32(
-                TRX_SYS_DOUBLEWRITE_REPEAT + TRX_SYS_DOUBLEWRITE_BLOCK1,
-                page_no,
-            );
+            dw.set_block1(page_no);
         } else if i == frag + block {
             if page_no != 2 * FSP_EXTENT_SIZE as u32 {
                 return Err(DbErr::Corruption);
             }
-            dw.set_u32(TRX_SYS_DOUBLEWRITE_BLOCK2, page_no);
-            dw.set_u32(
-                TRX_SYS_DOUBLEWRITE_REPEAT + TRX_SYS_DOUBLEWRITE_BLOCK2,
-                page_no,
-            );
+            dw.set_block2(page_no);
         } else if i > frag && page_no != prev_page_no + 1 {
             return Err(DbErr::Corruption);
         }
@@ -391,15 +517,9 @@ pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
     }
     let mut h = trx_sys_header(io).await?;
     let mut dw = h.doublewrite_mut();
-    dw.set_u32(TRX_SYS_DOUBLEWRITE_MAGIC, TRX_SYS_DOUBLEWRITE_MAGIC_N);
-    dw.set_u32(
-        TRX_SYS_DOUBLEWRITE_MAGIC + TRX_SYS_DOUBLEWRITE_REPEAT,
-        TRX_SYS_DOUBLEWRITE_MAGIC_N,
-    );
-    dw.set_u32(
-        TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED,
-        TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N,
-    );
+    dw.set_magic(TRX_SYS_DOUBLEWRITE_MAGIC_N);
+    dw.set_repeat_magic(TRX_SYS_DOUBLEWRITE_MAGIC_N);
+    dw.set_space_id_stored(TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N);
     Ok(())
 }
 

@@ -29,25 +29,32 @@
 //! for the compound operations, `MLOG_1BYTE` .. `MLOG_8BYTES` and
 //! `MLOG_WRITE_STRING` for the field writes.
 
+use std::mem::{offset_of, size_of};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U32, U64},
+};
+
 use crate::{
-    fil::fil0types::{FIL_PAGE_OFFSET, FILL_NULL},
+    fil::fil0types::{FILL_NULL, FilHeader},
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page_general, fseg_create_general,
             fseg_free_page, fseg_free_step, fsp_reserve_free_extents,
         },
         fsp0io::FspIo,
-        fsp0types::{AllocType, Direction, FSEG_HEADER_SIZE},
+        fsp0types::{AllocType, Direction, FSEG_HEADER_SIZE, SegHeader},
     },
     fut::fut0lst::{
         FLST_BASE_NODE_SIZE, FLST_NODE_SIZE, FilAddr, FlstBase, FlstNode,
-        flst_add_last, flst_get_first, flst_get_last, flst_get_len,
-        flst_get_next_addr, flst_init, flst_remove,
+        ListBase, ListNode, flst_add_last, flst_get_first, flst_get_last,
+        flst_get_len, flst_get_next_addr, flst_init, flst_remove,
     },
     innodb::innodb0types::{DbErr, PageNo, SpaceId, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply, log0recv::MlogBody},
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
-    page::page0types::{PageLog, PageWrite, Sub, be},
+    page::page0types::{PageLog, PageWrite, Sub, be, set},
     trx::{
         trx0rec::{
             RollPtr, trx_undo_erase_page_end, trx_undo_rec_get_undo_no,
@@ -143,6 +150,147 @@ pub const TRX_UNDO_XA_XID: usize = TRX_UNDO_XA_BQUAL_LEN + 4;
 pub const XIDDATASIZE: usize = 128;
 /// `TRX_UNDO_LOG_XA_HDR_SIZE`.
 pub const TRX_UNDO_LOG_XA_HDR_SIZE: usize = TRX_UNDO_XA_XID + XIDDATASIZE;
+
+/// The undo page header (`trx_upagef_t`), on every undo log page.
+///
+/// Like [`FilHeader`], the header structs of this module must not derive
+/// `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct UndoPageHeader {
+    /// `TRX_UNDO_PAGE_TYPE`.
+    pub undo_type: U16,
+    /// `TRX_UNDO_PAGE_START`.
+    pub start: U16,
+    /// `TRX_UNDO_PAGE_FREE`.
+    pub free: U16,
+    /// `TRX_UNDO_PAGE_NODE`.
+    pub node: ListNode,
+}
+
+/// The undo segment header (`trx_usegf_t`).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct UndoSegHeader {
+    /// `TRX_UNDO_STATE`.
+    pub state: U16,
+    /// `TRX_UNDO_LAST_LOG`.
+    pub last_log: U16,
+    /// `TRX_UNDO_FSEG_HEADER`.
+    pub fseg_header: SegHeader,
+    /// `TRX_UNDO_PAGE_LIST`.
+    pub page_list: ListBase,
+}
+
+/// An undo log page from its start.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct UndoFrame {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// `TRX_UNDO_PAGE_HDR`.
+    pub page: UndoPageHeader,
+    /// `TRX_UNDO_SEG_HDR`: on the header page only. The other pages have
+    /// records here.
+    pub seg: UndoSegHeader,
+}
+
+/// An undo log header (`trx_ulogf_t`) without the XA fields.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct UlogHeader {
+    /// `TRX_UNDO_TRX_ID`.
+    pub trx_id: U64,
+    /// `TRX_UNDO_TRX_NO`.
+    pub trx_no: U64,
+    /// `TRX_UNDO_DEL_MARKS`.
+    pub del_marks: U16,
+    /// `TRX_UNDO_LOG_START`.
+    pub log_start: U16,
+    /// `TRX_UNDO_XID_EXISTS`.
+    pub xid_exists: u8,
+    /// `TRX_UNDO_DICT_TRANS`.
+    pub dict_trans: u8,
+    /// `TRX_UNDO_TABLE_ID`.
+    pub table_id: U64,
+    /// `TRX_UNDO_NEXT_LOG`.
+    pub next_log: U16,
+    /// `TRX_UNDO_PREV_LOG`.
+    pub prev_log: U16,
+    /// `TRX_UNDO_HISTORY_NODE`.
+    pub history_node: ListNode,
+}
+
+/// An undo log header with the XA fields.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct UlogXaHeader {
+    /// The fields that every header has.
+    pub log: UlogHeader,
+    /// `TRX_UNDO_XA_FORMAT`.
+    pub format: U32,
+    /// `TRX_UNDO_XA_TRID_LEN`.
+    pub trid_len: U32,
+    /// `TRX_UNDO_XA_BQUAL_LEN`.
+    pub bqual_len: U32,
+    /// `TRX_UNDO_XA_XID`.
+    pub xid: [u8; XIDDATASIZE],
+}
+
+const _: () = {
+    assert!(offset_of!(UndoPageHeader, undo_type) == TRX_UNDO_PAGE_TYPE);
+    assert!(offset_of!(UndoPageHeader, start) == TRX_UNDO_PAGE_START);
+    assert!(offset_of!(UndoPageHeader, free) == TRX_UNDO_PAGE_FREE);
+    assert!(offset_of!(UndoPageHeader, node) == TRX_UNDO_PAGE_NODE);
+    assert!(size_of::<UndoPageHeader>() == TRX_UNDO_PAGE_HDR_SIZE);
+    assert!(offset_of!(UndoSegHeader, state) == TRX_UNDO_STATE);
+    assert!(offset_of!(UndoSegHeader, last_log) == TRX_UNDO_LAST_LOG);
+    assert!(offset_of!(UndoSegHeader, fseg_header) == TRX_UNDO_FSEG_HEADER);
+    assert!(offset_of!(UndoSegHeader, page_list) == TRX_UNDO_PAGE_LIST);
+    assert!(size_of::<UndoSegHeader>() == TRX_UNDO_SEG_HDR_SIZE);
+    assert!(offset_of!(UndoFrame, page) == TRX_UNDO_PAGE_HDR);
+    assert!(offset_of!(UndoFrame, seg) == TRX_UNDO_SEG_HDR);
+    assert!(offset_of!(UlogHeader, trx_id) == TRX_UNDO_TRX_ID);
+    assert!(offset_of!(UlogHeader, trx_no) == TRX_UNDO_TRX_NO);
+    assert!(offset_of!(UlogHeader, del_marks) == TRX_UNDO_DEL_MARKS);
+    assert!(offset_of!(UlogHeader, log_start) == TRX_UNDO_LOG_START);
+    assert!(offset_of!(UlogHeader, xid_exists) == TRX_UNDO_XID_EXISTS);
+    assert!(offset_of!(UlogHeader, dict_trans) == TRX_UNDO_DICT_TRANS);
+    assert!(offset_of!(UlogHeader, table_id) == TRX_UNDO_TABLE_ID);
+    assert!(offset_of!(UlogHeader, next_log) == TRX_UNDO_NEXT_LOG);
+    assert!(offset_of!(UlogHeader, prev_log) == TRX_UNDO_PREV_LOG);
+    assert!(offset_of!(UlogHeader, history_node) == TRX_UNDO_HISTORY_NODE);
+    assert!(size_of::<UlogHeader>() == TRX_UNDO_LOG_OLD_HDR_SIZE);
+    assert!(offset_of!(UlogXaHeader, format) == TRX_UNDO_XA_FORMAT);
+    assert!(offset_of!(UlogXaHeader, trid_len) == TRX_UNDO_XA_TRID_LEN);
+    assert!(offset_of!(UlogXaHeader, bqual_len) == TRX_UNDO_XA_BQUAL_LEN);
+    assert!(offset_of!(UlogXaHeader, xid) == TRX_UNDO_XA_XID);
+    assert!(size_of::<UlogXaHeader>() == TRX_UNDO_LOG_XA_HDR_SIZE);
+};
+
+impl UndoFrame {
+    /// The headers of `page`, a slice that starts at a page. Panics if it
+    /// is shorter than the headers (a programming error).
+    #[inline]
+    pub fn of(page: &[u8]) -> &Self {
+        match Self::ref_from_prefix(page) {
+            Ok((h, _)) => h,
+            Err(_) => panic!("{} bytes are no undo log page", page.len()),
+        }
+    }
+}
+
+impl UlogHeader {
+    /// The header at the start of `log`. Panics if it is shorter than the
+    /// header (a programming error).
+    #[inline]
+    pub fn of(log: &[u8]) -> &Self {
+        match Self::ref_from_prefix(log) {
+            Ok((h, _)) => h,
+            Err(_) => panic!("{} bytes are no undo log header", log.len()),
+        }
+    }
+}
 
 /// First record offset on a page that is not the log header page.
 const PAGE_DATA_START: usize = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE;
@@ -272,18 +420,18 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
         self.page.as_ref()
     }
 
-    fn u16(&self, off: usize) -> u16 {
-        be::u16_at(self.page.as_ref(), off).expect("sized")
+    fn frame(&self) -> &UndoFrame {
+        UndoFrame::of(self.page.as_ref())
     }
 
     /// `FIL_PAGE_OFFSET`.
     pub fn page_no(&self) -> PageNo {
-        be::u32_at(self.page.as_ref(), FIL_PAGE_OFFSET).expect("sized")
+        self.frame().fil.page_no.get()
     }
 
     /// `TRX_UNDO_PAGE_TYPE` (raw).
     pub fn undo_type_raw(&self) -> u16 {
-        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE)
+        self.frame().page.undo_type.get()
     }
 
     /// `TRX_UNDO_PAGE_TYPE`.
@@ -293,12 +441,12 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
 
     /// `TRX_UNDO_PAGE_START`.
     pub fn page_start(&self) -> usize {
-        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START) as usize
+        self.frame().page.start.get() as usize
     }
 
     /// `TRX_UNDO_PAGE_FREE`.
     pub fn page_free(&self) -> usize {
-        self.u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE) as usize
+        self.frame().page.free.get() as usize
     }
 
     /// `TRX_UNDO_PAGE_NODE`.
@@ -310,7 +458,7 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
 
     /// `TRX_UNDO_STATE` (raw).
     pub fn seg_state_raw(&self) -> u16 {
-        self.u16(TRX_UNDO_SEG_HDR + TRX_UNDO_STATE)
+        self.frame().seg.state.get()
     }
 
     /// `TRX_UNDO_STATE`.
@@ -320,7 +468,7 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
 
     /// `TRX_UNDO_LAST_LOG`.
     pub fn last_log(&self) -> usize {
-        self.u16(TRX_UNDO_SEG_HDR + TRX_UNDO_LAST_LOG) as usize
+        self.frame().seg.last_log.get() as usize
     }
 
     /// `TRX_UNDO_PAGE_LIST`.
@@ -348,8 +496,7 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
         offset: usize,
     ) -> Result<usize, DbErr> {
         if page_no == self.page_no() {
-            Ok(be::u16_at(self.page.as_ref(), offset + TRX_UNDO_LOG_START)?
-                as usize)
+            Ok(self.log_header(offset)?.log_start())
         } else {
             Ok(PAGE_DATA_START)
         }
@@ -362,10 +509,9 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
         offset: usize,
     ) -> Result<usize, DbErr> {
         if page_no == self.page_no() {
-            let end =
-                be::u16_at(self.page.as_ref(), offset + TRX_UNDO_NEXT_LOG)?;
+            let end = self.log_header(offset)?.next_log();
             if end != 0 {
-                return Ok(end as usize);
+                return Ok(end);
             }
         }
         Ok(self.page_free())
@@ -439,24 +585,20 @@ impl<W: PageLog> UndoPage<W> {
     // writes the field on its own; the compound operations below log the
     // undo page records of 1.0.6 instead of their field writes.
 
-    fn set_u16(&mut self, off: usize, v: usize) {
-        self.page.write_u16(off, v as u16)
-    }
-
     pub(crate) fn set_page_start(&mut self, v: usize) {
-        self.set_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_START, v)
+        set!(self.page, UndoFrame, page.start, v as u16)
     }
 
     pub(crate) fn set_page_free(&mut self, v: usize) {
-        self.set_u16(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE, v)
+        set!(self.page, UndoFrame, page.free, v as u16)
     }
 
     pub(crate) fn set_seg_state(&mut self, s: TrxUndoState) {
-        self.set_u16(TRX_UNDO_SEG_HDR + TRX_UNDO_STATE, s.raw() as usize)
+        set!(self.page, UndoFrame, seg.state, s.raw())
     }
 
     pub(crate) fn set_last_log(&mut self, v: usize) {
-        self.set_u16(TRX_UNDO_SEG_HDR + TRX_UNDO_LAST_LOG, v)
+        set!(self.page, UndoFrame, seg.last_log, v as u16)
     }
 
     /// The undo log header at `offset`, for logged modification.
@@ -593,59 +735,59 @@ impl<B: AsRef<[u8]>> UndoLogHeader<B> {
         Ok(UndoLogHeader { buf })
     }
 
-    fn b(&self) -> &[u8] {
-        self.buf.as_ref()
+    fn log(&self) -> &UlogHeader {
+        UlogHeader::of(self.buf.as_ref())
     }
 
     /// `TRX_UNDO_TRX_ID`.
     pub fn trx_id(&self) -> u64 {
-        be::u64_at(self.b(), TRX_UNDO_TRX_ID).expect("sized")
+        self.log().trx_id.get()
     }
 
     /// `TRX_UNDO_TRX_NO`.
     pub fn trx_no(&self) -> u64 {
-        be::u64_at(self.b(), TRX_UNDO_TRX_NO).expect("sized")
+        self.log().trx_no.get()
     }
 
     /// `TRX_UNDO_DEL_MARKS`.
     pub fn del_marks(&self) -> bool {
-        be::u16_at(self.b(), TRX_UNDO_DEL_MARKS).expect("sized") != 0
+        self.log().del_marks.get() != 0
     }
 
     /// `TRX_UNDO_LOG_START`.
     pub fn log_start(&self) -> usize {
-        be::u16_at(self.b(), TRX_UNDO_LOG_START).expect("sized") as usize
+        self.log().log_start.get() as usize
     }
 
     /// `TRX_UNDO_XID_EXISTS`.
     pub fn xid_exists(&self) -> bool {
-        self.b()[TRX_UNDO_XID_EXISTS] != 0
+        self.log().xid_exists != 0
     }
 
     /// `TRX_UNDO_DICT_TRANS`.
     pub fn dict_trans(&self) -> bool {
-        self.b()[TRX_UNDO_DICT_TRANS] != 0
+        self.log().dict_trans != 0
     }
 
     /// `TRX_UNDO_TABLE_ID`.
     pub fn table_id(&self) -> u64 {
-        be::u64_at(self.b(), TRX_UNDO_TABLE_ID).expect("sized")
+        self.log().table_id.get()
     }
 
     /// `TRX_UNDO_NEXT_LOG`.
     pub fn next_log(&self) -> usize {
-        be::u16_at(self.b(), TRX_UNDO_NEXT_LOG).expect("sized") as usize
+        self.log().next_log.get() as usize
     }
 
     /// `TRX_UNDO_PREV_LOG`.
     pub fn prev_log(&self) -> usize {
-        be::u16_at(self.b(), TRX_UNDO_PREV_LOG).expect("sized") as usize
+        self.log().prev_log.get() as usize
     }
 
     /// `TRX_UNDO_HISTORY_NODE`.
     pub fn history_node(&self) -> FlstNode<&[u8]> {
         FlstNode::new_checked(
-            &self.b()[TRX_UNDO_HISTORY_NODE
+            &self.buf.as_ref()[TRX_UNDO_HISTORY_NODE
                 ..TRX_UNDO_HISTORY_NODE + FLST_NODE_SIZE],
         )
         .expect("sized")
@@ -653,17 +795,13 @@ impl<B: AsRef<[u8]>> UndoLogHeader<B> {
 
     /// `trx_undo_read_xid`.
     pub fn xid(&self) -> Result<Xid, DbErr> {
-        let b = self.b();
-        let mut data = [0u8; XIDDATASIZE];
-        data.copy_from_slice(
-            b.get(TRX_UNDO_XA_XID..TRX_UNDO_XA_XID + XIDDATASIZE)
-                .ok_or(DbErr::Corruption)?,
-        );
+        let (h, _) = UlogXaHeader::ref_from_prefix(self.buf.as_ref())
+            .map_err(|_| DbErr::Corruption)?;
         Ok(Xid {
-            format_id: be::u32_at(b, TRX_UNDO_XA_FORMAT)? as i32,
-            gtrid_length: be::u32_at(b, TRX_UNDO_XA_TRID_LEN)? as i32,
-            bqual_length: be::u32_at(b, TRX_UNDO_XA_BQUAL_LEN)? as i32,
-            data,
+            format_id: h.format.get() as i32,
+            gtrid_length: h.trid_len.get() as i32,
+            bqual_length: h.bqual_len.get() as i32,
+            data: h.xid,
         })
     }
 }
@@ -673,39 +811,39 @@ impl<W: PageWrite> UndoLogHeader<W> {
     // `mlog_write_string`).
 
     pub(crate) fn set_trx_id(&mut self, v: u64) {
-        self.buf.write_u64(TRX_UNDO_TRX_ID, v)
+        set!(self.buf, UlogHeader, trx_id, v)
     }
 
     pub(crate) fn set_trx_no(&mut self, v: u64) {
-        self.buf.write_u64(TRX_UNDO_TRX_NO, v)
+        set!(self.buf, UlogHeader, trx_no, v)
     }
 
     pub(crate) fn set_del_marks(&mut self, v: bool) {
-        self.buf.write_u16(TRX_UNDO_DEL_MARKS, v as u16)
+        set!(self.buf, UlogHeader, del_marks, v as u16)
     }
 
     pub(crate) fn set_log_start(&mut self, v: usize) {
-        self.buf.write_u16(TRX_UNDO_LOG_START, v as u16)
+        set!(self.buf, UlogHeader, log_start, v as u16)
     }
 
     pub(crate) fn set_xid_exists(&mut self, v: bool) {
-        self.buf.write_u8(TRX_UNDO_XID_EXISTS, v as u8)
+        set!(self.buf, UlogHeader, xid_exists, v as u8)
     }
 
     pub(crate) fn set_dict_trans(&mut self, v: bool) {
-        self.buf.write_u8(TRX_UNDO_DICT_TRANS, v as u8)
+        set!(self.buf, UlogHeader, dict_trans, v as u8)
     }
 
     pub(crate) fn set_table_id(&mut self, v: u64) {
-        self.buf.write_u64(TRX_UNDO_TABLE_ID, v)
+        set!(self.buf, UlogHeader, table_id, v)
     }
 
     pub(crate) fn set_next_log(&mut self, v: usize) {
-        self.buf.write_u16(TRX_UNDO_NEXT_LOG, v as u16)
+        set!(self.buf, UlogHeader, next_log, v as u16)
     }
 
     pub(crate) fn set_prev_log(&mut self, v: usize) {
-        self.buf.write_u16(TRX_UNDO_PREV_LOG, v as u16)
+        set!(self.buf, UlogHeader, prev_log, v as u16)
     }
 
     /// `trx_undo_write_xid`.
@@ -713,9 +851,9 @@ impl<W: PageWrite> UndoLogHeader<W> {
         if self.buf.as_ref().len() < TRX_UNDO_XA_XID + XIDDATASIZE {
             return Err(DbErr::Corruption);
         }
-        self.buf.write_u32(TRX_UNDO_XA_FORMAT, xid.format_id as u32);
-        self.buf.write_u32(TRX_UNDO_XA_TRID_LEN, xid.gtrid_length as u32);
-        self.buf.write_u32(TRX_UNDO_XA_BQUAL_LEN, xid.bqual_length as u32);
+        set!(self.buf, UlogXaHeader, format, xid.format_id as u32);
+        set!(self.buf, UlogXaHeader, trid_len, xid.gtrid_length as u32);
+        set!(self.buf, UlogXaHeader, bqual_len, xid.bqual_length as u32);
         self.buf.write_bytes(TRX_UNDO_XA_XID, &xid.data);
         Ok(())
     }
@@ -1437,15 +1575,10 @@ where
         // (trx_undof_page_add_undo_rec_log); a record that does not fit is
         // erased with MLOG_UNDO_ERASE_END.
         let r = page.compound_with(|frame| {
-            let first_free =
-                be::u16_at(frame, TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE)?
-                    as usize;
+            let first_free = UndoFrame::of(frame).page.free.get() as usize;
             match write(frame, no)? {
                 Some(offset) => {
-                    let end = be::u16_at(
-                        frame,
-                        TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE,
-                    )? as usize;
+                    let end = UndoFrame::of(frame).page.free.get() as usize;
                     if offset != first_free || end < first_free + 4 {
                         return Err(DbErr::Corruption);
                     }
