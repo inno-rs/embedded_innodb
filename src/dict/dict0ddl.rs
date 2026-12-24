@@ -517,6 +517,7 @@ where
         match self.renumber_rows(trx, table.id, new_id, space).await {
             Ok(()) => {
                 trx.commit().await?;
+                probe!(DdlCommitted {});
                 self.sys.table_change_id_in_cache(table.id, new_id)
             }
             Err(_) => {

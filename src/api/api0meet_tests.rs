@@ -442,3 +442,33 @@ async fn a_change_waits_for_the_end_of_an_index_drop(
     assert_eq!(rows(&e, "db/t").await, changed(what));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The same for TRUNCATE, which commits before the table has its new id. The
+/// change then fails, because nobody could undo it under the old id.
+#[rstest]
+#[tokio::test]
+async fn a_change_waits_for_the_end_of_a_truncate(
+    #[values(true, false)] file_per_table: bool,
+    #[values(true, false)] commit: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    create(&e, "db/t", false, 10).await;
+    let (go, task) = changes_later(&e, "insert", commit).await;
+    let committed = events.pause_at(|_: &DdlCommitted| true);
+    let e2 = e.clone();
+    let truncate =
+        tokio::spawn(async move { e2.table_truncate("db/t").await });
+    let committed = committed.reached().await;
+    go.send(()).unwrap();
+    assert!(waits(&e, &task, 1).await);
+    drop(committed);
+    truncate.await.unwrap().unwrap();
+    let r = task.await.unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    assert_eq!(rows(&e, "db/t").await, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

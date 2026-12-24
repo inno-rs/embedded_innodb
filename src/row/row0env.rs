@@ -239,11 +239,20 @@ impl RowEnv {
             LockMode::IX,
         )?;
         lock_status(st, wait)?;
-        // A table that isn't registered is one of a test, or is being
-        // dropped.
-        if let Some(now) = self.table(table.id())
-            && !Arc::ptr_eq(&now, table)
-        {
+        let Some(now) = self.table(table.id()) else {
+            // Dropped or truncated, or the table of a test.
+            return match &self.dict {
+                Some(d)
+                    if d.sys
+                        .table_get_on_id_in_cache(table.id())
+                        .is_none() =>
+                {
+                    Err(DbErr::TablespaceDeleted)
+                }
+                _ => Ok(()),
+            };
+        };
+        if !Arc::ptr_eq(&now, table) {
             let (a, b) = (&now.clust().def, &table.clust().def);
             if (a.id, a.space, a.page) != (b.id, b.space, b.page) {
                 return Err(DbErr::TablespaceDeleted);

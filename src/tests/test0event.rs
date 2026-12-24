@@ -204,7 +204,7 @@ pub(crate) struct PurgeHasTable {
     pub(crate) table: u64,
 }
 
-/// A DROP INDEX has committed its transaction, but isn't done.
+/// A DROP INDEX or a TRUNCATE has committed its transaction, but isn't done.
 #[derive(Debug, Clone)]
 pub(crate) struct DdlCommitted;
 
