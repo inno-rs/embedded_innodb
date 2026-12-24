@@ -172,7 +172,8 @@ These scenarios run only on our engine.
 The steps happen in exactly the written order. A step is over when every statement has
 either ended or waits for a lock. The lock system says who waits (`LockSys::on_suspend` and
 `LockSys::n_suspended`), so no step depends on how fast the machine is. If nothing happens
-for 60 seconds, the scenario fails and says who hangs.
+for 60 seconds, the scenario fails and says who hangs. The two functions exist only with the
+feature `test-hooks`, which `harness` turns on.
 
 Lock waits have no timeout of their own. A statement that `fails_with(LockWaitTimeout)` is
 the exception: its wait times out at once.

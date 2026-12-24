@@ -390,6 +390,7 @@ struct TrxEntry {
     lock_wait: bool,
     /// The current wait has come to [`LockWait::wait`]: it holds no page
     /// latches any more and has read the timeout.
+    #[cfg(any(test, feature = "test-hooks"))]
     suspended: bool,
     /// `trx->was_chosen_as_deadlock_victim`.
     victim: bool,
@@ -418,7 +419,8 @@ struct LockState {
     tables: HashMap<u64, Vec<LockId>>,
     trxs: HashMap<TrxId, TrxEntry>,
     next_lock_id: u64,
-    /// See [`LockSys::on_suspend`].
+    /// See `LockSys::on_suspend`.
+    #[cfg(any(test, feature = "test-hooks"))]
     on_suspend: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -446,6 +448,7 @@ impl LockState {
             locks: Vec::new(),
             wait_lock: None,
             lock_wait: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             suspended: false,
             victim: false,
             deadlock_mark: false,
@@ -854,7 +857,10 @@ impl LockState {
             return Ok(Req::Granted);
         }
         entry.lock_wait = true;
-        entry.suspended = false;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            entry.suspended = false;
+        }
         entry.victim = false;
         entry.wait_seq += 1;
         trace!(trx = %trx_id, "lock wait");
@@ -1750,10 +1756,13 @@ impl LockWait {
                 self.done = true;
                 return Ok(());
             };
-            entry.suspended = true;
             let notify = entry.notify.clone();
-            if let Some(f) = &st.on_suspend {
-                f();
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                entry.suspended = true;
+                if let Some(f) = &st.on_suspend {
+                    f();
+                }
             }
             notify
         };
@@ -2638,6 +2647,7 @@ impl LockSys {
     /// Number of transactions suspended in a lock wait. With
     /// [`LockSys::on_suspend`], tests use it to know who waits without
     /// looking at the clock.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn n_suspended(&self) -> usize {
         let st = self.shared.state.lock();
         st.trxs.values().filter(|e| e.lock_wait && e.suspended).count()
@@ -2645,6 +2655,7 @@ impl LockSys {
 
     /// Calls `f` whenever a transaction is suspended in a lock wait. For
     /// tests. The lock mutex is held, so `f` must not use the lock system.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn on_suspend(&self, f: impl Fn() + Send + Sync + 'static) {
         self.shared.state.lock().on_suspend = Some(Box::new(f));
     }
