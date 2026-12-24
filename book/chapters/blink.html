@@ -29,6 +29,8 @@
 <p>A father can be full too. Then it is cut in the same way, and gets its new pointer in that same step. Its own father hears about it later. If the root is full, its rows first move to a new page below it. The root itself always stays where it is.</p>
 <p>The flag has to survive a second split. Suppose that page 8 is cut again before page 5 knows about page 9. The newest page is then right beside page 8, and page 9 comes after it. So the newest page takes over the flag for page 9, and page 8 gets one for the newest page.</p>
 
+<p>Why are so few latches enough, when today's split needs so many? The next page takes that question apart: <a href="one-latch.html">One latch at a time</a>.</p>
+
 <h3>If the power fails in between</h3>
 <p>Then the second step is missing. After <a href="recovery.html">recovery</a>, the tree gives right answers all the same, only with a detour. The flag is still there, and the next writer that comes across it can do the second step. Everything it needs is on the page. The high key is the key of the missing pointer, and the link says where it should lead.</p>
 <p>It doesn't matter if two threads try this at the same time. Whoever comes second finds no flag any more, and has nothing to do.</p>
@@ -76,6 +78,7 @@
 </div>
 <script src="js/kit.js"></script>
 <script src="js/crabkit.js"></script>
+<script src="js/blinkkit.js"></script>
 <script src="js/blink.js"></script>
 <script src="js/shell.js"></script>
 </body>
