@@ -63,6 +63,8 @@ pub(crate) mod disk {
         pub sys: TrxSys,
         /// The transactions recovered from the undo logs at startup.
         pub recovered: Vec<Arc<Trx>>,
+        /// `dict_operation` and `table_id` of each, before the rollback.
+        pub marks: Vec<(crate::trx::trx0types::TrxDictOp, u64)>,
         pub row: RowEnv,
         pub dict: DictSys,
         pub ad: DictAdapters,
@@ -195,7 +197,23 @@ pub(crate) mod disk {
                 )),
             );
             let ad = DictAdapters::new(row.clone(), fil.clone());
-            DiskDb { fil, log, stack, lock_sys, sys, recovered, row, dict, ad }
+            let mark = |t: &Arc<Trx>| {
+                let i = t.lock_inner();
+                (i.dict_operation, i.table_id)
+            };
+            let marks = recovered.iter().map(mark).collect();
+            DiskDb {
+                fil,
+                log,
+                stack,
+                lock_sys,
+                sys,
+                recovered,
+                marks,
+                row,
+                dict,
+                ad,
+            }
         }
 
         /// The page environment.
@@ -760,11 +778,7 @@ mod ddl_tests {
             .rollback_or_clean_recovered(&db.recovered, &mut undo)
             .await
             .unwrap();
-        for t in &db.recovered {
-            let (op, id) = {
-                let i = t.lock_inner();
-                (i.dict_operation, i.table_id)
-            };
+        for &(op, id) in &db.marks {
             let latch = db.dict.lock_data_dictionary().await;
             let trx = db.ad.new_dict_trx().await.unwrap();
             ddl(&db, false)
@@ -990,14 +1004,7 @@ mod ddl_tests {
         db.crash().await;
 
         let db = reopen(dir.path()).await;
-        assert_eq!(db.recovered.len(), 1);
-        {
-            let i = db.recovered[0].lock_inner();
-            assert_eq!(
-                (i.dict_operation, i.table_id),
-                (TrxDictOp::Table, t.id)
-            );
-        }
+        assert_eq!(db.marks, [(TrxDictOp::Table, t.id)]);
         assert!(load(&db, "db/x").await.is_none());
         assert!(load(&db, "db/y").await.is_none());
         assert_eq!(rows(&db, SYS_TABLES).await.len(), n_tables);

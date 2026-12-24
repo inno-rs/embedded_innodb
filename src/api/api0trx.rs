@@ -31,7 +31,10 @@ use crate::{
         Srv,
         srv0dict::{SrvDdl, build_index},
     },
-    trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
+    trx::{
+        trx0trx::Trx as ITrx,
+        trx0types::{TrxDictOp, TrxState as ITrxState},
+    },
 };
 
 /// Dictionary latch held by a transaction (`trx->dict_operation_lock_mode`).
@@ -676,6 +679,10 @@ impl Trx {
         let table_id = self.lock_table_ddl(&table, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
+        // The mark of an earlier CREATE or DROP TABLE stays.
+        if t.lock_inner().dict_operation == TrxDictOp::None {
+            t.set_dict_operation(TrxDictOp::Index, 0);
+        }
         let name = table.name.to_string();
         let proto = index_proto(&name, schema, false, srv.cfg.key_format);
         let r = ops.ddl().create_index(&latch, &ops.dtrx, proto).await;

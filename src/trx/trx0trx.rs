@@ -379,11 +379,11 @@ impl Trx {
         undo_type: TrxUndoType,
     ) -> Result<(), DbErr> {
         let trx_id = self.id();
-        let (xid, support_xa, dict_operation, table_id) = {
+        let (xid, support_xa) = {
             let i = self.inner.lock();
-            (i.xid, i.support_xa, i.dict_operation, i.table_id)
+            (i.xid, i.support_xa)
         };
-        let mut undo = match trx_undo_reuse_cached(
+        let undo = match trx_undo_reuse_cached(
             io, rseg, undo_type, trx_id, xid, support_xa,
         )
         .await?
@@ -394,16 +394,6 @@ impl Trx {
                     .await?
             }
         };
-        match dict_operation {
-            TrxDictOp::None => {}
-            TrxDictOp::Index => {
-                trx_undo_mark_as_dict_operation(io, &mut undo, 0).await?
-            }
-            TrxDictOp::Table => {
-                trx_undo_mark_as_dict_operation(io, &mut undo, table_id)
-                    .await?
-            }
-        }
         match undo_type {
             TrxUndoType::Insert => {
                 rseg.insert_undo_list.insert(0, undo.id);
@@ -456,6 +446,18 @@ impl Trx {
                 TrxUndoType::Update => logs.update_undo.as_mut(),
             }
             .ok_or(DbErr::Corruption)?;
+            // The mark for recovery, also in a log from before the DDL
+            // (1.0.6 marks only a new one). The first table id stays.
+            let (op, table_id) = {
+                let i = self.inner.lock();
+                (i.dict_operation, i.table_id)
+            };
+            let id = if op == TrxDictOp::Table { table_id } else { 0 };
+            if op != TrxDictOp::None
+                && (!undo.dict_operation || (undo.table_id == 0 && id != 0))
+            {
+                trx_undo_mark_as_dict_operation(&mut m, undo, id).await?;
+            }
             let mut del_marks = false;
             let r = trx_undo_report(
                 &mut m,
@@ -638,6 +640,8 @@ impl Trx {
             inner.rseg_id = None;
             self.set_undo_no(&mut inner, 0);
             inner.last_sql_stat_start = TrxSavept::default();
+            inner.dict_operation = TrxDictOp::None;
+            inner.table_id = 0;
             sys.state().trx_list.remove(&id);
         }
         // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
@@ -876,18 +880,26 @@ pub(crate) async fn trx_lists_init_at_db_start(
                     i.no = undo.trx_id;
                 }
             }
-            if undo.dict_operation {
-                i.dict_operation = TrxDictOp::Table;
+        }
+        trx
+    };
+    // Either log can have the mark. The table id of the update undo log is
+    // taken last and wins: a DROP writes only there, and its table needs
+    // the clean-up.
+    let take_mark = |i: &mut TrxInner, undo: &TrxUndo| {
+        if undo.dict_operation {
+            i.dict_operation = TrxDictOp::Table;
+            if undo.table_id != 0 {
                 i.table_id = undo.table_id;
             }
         }
-        trx
     };
     for (rseg_id, rec) in recovered {
         for undo in rec.insert {
             let trx = new_trx(rseg_id, &undo);
             {
                 let mut i = trx.inner.lock();
+                take_mark(&mut i, &undo);
                 if !undo.empty {
                     let n = undo.top_undo_no + 1;
                     trx.set_undo_no(&mut i, n);
@@ -907,6 +919,7 @@ pub(crate) async fn trx_lists_init_at_db_start(
             };
             {
                 let mut i = trx.inner.lock();
+                take_mark(&mut i, &undo);
                 if !undo.empty && undo.top_undo_no >= i.undo_no {
                     let n = undo.top_undo_no + 1;
                     trx.set_undo_no(&mut i, n);

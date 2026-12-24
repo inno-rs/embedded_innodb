@@ -20,8 +20,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 |---|---|---|---|---|
 | none | 28 | 20 | 2 | 50 |
 | by luck | 21 | 4 | 1 | 26 |
-| known bug | 6 | 1 | 0 | 7 |
-| covered | 9 | 2 | 0 | 11 |
+| known bug | 5 | 1 | 0 | 6 |
+| covered | 10 | 2 | 0 | 12 |
 | Sum | 64 | 27 | 3 | 94 |
 
 ## A. Writing the log and group commit
@@ -478,7 +478,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 8.
 
 ### I5. An unfinished CREATE INDEX after recovery
-- Coverage: known bug (`bug_unfinished_index_after_recovery`) | Risk: high | Tool: Sim
+- Coverage: covered by `crash_undoes_a_ddl_and_rows_of_another_table` for a finished build (it was the known bug `bug_unfinished_index_after_recovery`) | Risk: high | Tool: Sim
 - What meets what: a crash before the DDL transaction commits.
 - Rule: the index isn't used and its pages are free.
 
