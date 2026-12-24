@@ -73,6 +73,9 @@ set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
   the record of a whole insert.
 - The slice must start where the struct does. `of` panics if it is too short; use
   `ref_from_prefix` where that has to be an error.
+- The base and the nodes of a file list are `ListBase` and `ListNode`. Give an
+  address field a `FilAddr`, as in `set!(node, ListNode, next, addr)`. It is
+  written as two records, the page number and the offset.
 - Header structs must not derive `IntoBytes`. Without it a mutable view does not
   compile, so no write can miss its redo record.
 - On a page that may be compressed, use the functions that also change the
