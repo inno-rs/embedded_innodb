@@ -51,6 +51,11 @@ use crate::{
     },
     ut::ut0probe::probe,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 
 /// The [`RowPurge`] of a [`RowEnv`].
 pub struct RowPurger {
@@ -188,6 +193,10 @@ impl Node<'_> {
             };
             #[cfg(test)]
             let old_has = old_has && !is_planted(Plant::PurgeForgetsVersions);
+            #[cfg(all(test, innodb_shuttle))]
+            let old_has = old_has
+                && !(mode == BTR_MODIFY_TREE
+                    && bug_is_planted(row0shuttle_tests::NOT_LOOKED_AGAIN));
             if old_has {
                 return Ok(true);
             }
@@ -216,6 +225,9 @@ impl Node<'_> {
         if let Some(key) = pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &index.def, &key).await?;
         }
+        // Before the next try, others may change the row or the entry.
+        #[cfg(all(test, innodb_shuttle))]
+        pause(300).await;
         r
     }
 

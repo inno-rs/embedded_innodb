@@ -161,6 +161,22 @@ impl Env {
         }
     }
 
+    /// An environment on the system pages in `sys` and the trees in `io`.
+    #[cfg(innodb_shuttle)]
+    pub async fn over(sys: PageEnv, io: PageEnv, lock_sys: LockSys) -> Self {
+        let (sys, _) = TrxSys::open(sys, lock_sys.clone()).await.unwrap();
+        Env {
+            sys,
+            lock_sys,
+            io,
+            row_ids: Arc::new(RowIdAlloc::new(512, None)),
+            pool: None,
+            next_index_id: 1000,
+            key_format: KeyFormat::default(),
+            page_format: PageFormat::from_env(),
+        }
+    }
+
     /// Shut the pool-backed environment down normally
     /// ([`PoolFixture::shutdown`]); returns the directory of its files.
     pub async fn shutdown(self) -> tempfile::TempDir {

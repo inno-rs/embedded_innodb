@@ -57,6 +57,11 @@ pub async fn set_rec_lock<IO: BtrIo + ?Sized>(
             index.is_clust() || !is_planted(Plant::SecondaryLocksForgotten)
         });
         holder = holder_id.and_then(|id| impl_lock_holder(rt.sys, rt.trx, id));
+        // The holder may commit now. The tests with Shuttle wait for that.
+        #[cfg(all(test, innodb_shuttle))]
+        if holder.is_some() {
+            crate::tests::test0shuttle_disk::pause(100).await;
+        }
     }
     let me = trx_handle(rt.trx);
     let lidx = index.lock_index();
