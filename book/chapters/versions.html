@@ -42,6 +42,9 @@
 <h2>Where the old versions are kept</h2>
 <p>This chapter drew the undo log as one long row of versions. In fact it consists of pages, and there is more than one way to organise them. <a href="undo-log.html">One log per transaction</a> shows what the engine does, down to the undo pages. <a href="undo-per-page.html">Undo pages per data page</a> is another design, which isn't built here. <a href="undo-compare.html">Side by side</a> gives both the same work and counts the pages.</p>
 
+<h2>Choosing an earlier moment</h2>
+<p>The views in this chapter show the moment they were opened. With this engine you can also ask for an earlier one, as long as its versions are still there. <a href="past.html">Reading the past</a> shows how.</p>
+
 <p class="more">The reference covers this in <a href="concepts/undo-mvcc.html">Undo logs, MVCC and read views</a> and <a href="architecture/row-trx-lock.html">row, trx, lock: rows and transactions</a>.</p>
 </main>
 </div>

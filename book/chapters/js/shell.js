@@ -28,6 +28,7 @@ const CHAPTERS = [
   ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
   ["undo-per-page.html", "Undo pages per data page", "Another design: the past next to the page", "sub"],
   ["undo-compare.html", "Side by side", "The same work on both, counted", "sub"],
+  ["past.html", "Reading the past", "The table as it was at an earlier moment", "sub"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
