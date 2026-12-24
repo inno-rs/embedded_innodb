@@ -9,6 +9,7 @@ const CHAPTERS = [
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
   ["latches.html", "Latch crabbing", "Many threads in one tree, and nobody gets lost", "sub"],
   ["blink.html", "Splits that let others pass", "", "deep"],
+  ["one-latch.html", "One latch at a time", "", "deep"],
   ["keys.html", "Normalised keys", "Encode a key once, then compare nothing but bytes", "sub"],
   ["key-integers.html", "Integers", "", "deep"],
   ["key-floats.html", "Floats", "", "deep"],
