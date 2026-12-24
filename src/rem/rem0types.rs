@@ -36,6 +36,9 @@ pub const DICT_UNIQUE: u32 = 2;
 pub const DICT_UNIVERSAL: u32 = 4;
 /// `DICT_IBUF`: the insert buffer tree.
 pub const DICT_IBUF: u32 = 8;
+/// Not in 1.0.6: the key fields hold normalised keys
+/// ([`rem0key`](crate::rem::rem0key)), so `memcmp` orders the records.
+pub const DICT_NORMALIZED: u32 = 16;
 
 /// One field of an index: `dict_field_t` plus the `dict_col_t` it is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +233,11 @@ impl IndexDef {
     /// `dict_index_is_unique`.
     pub fn is_unique(&self) -> bool {
         self.type_ & DICT_UNIQUE != 0
+    }
+
+    /// Whether the key fields hold normalised keys ([`DICT_NORMALIZED`]).
+    pub fn is_normalized(&self) -> bool {
+        self.type_ & DICT_NORMALIZED != 0
     }
 
     /// `dict_index_is_ibuf`.
