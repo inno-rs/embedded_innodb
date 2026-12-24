@@ -15,6 +15,9 @@ pub const BTR_CONT_MODIFY_TREE: usize = 34;
 pub const BTR_SEARCH_PREV: usize = 35;
 /// `BTR_MODIFY_PREV`: X-latch the leaf and its left sibling.
 pub const BTR_MODIFY_PREV: usize = 36;
+/// Latches the page on the wanted level X, and keeps the index latch, which
+/// is shared: for a split in steps (btr0blink.rs).
+pub const BTR_MODIFY_SPLIT: usize = 37;
 
 /// `BTR_INSERT`: the search is for an insert (OR-ed to the latch mode).
 pub const BTR_INSERT: usize = 512;

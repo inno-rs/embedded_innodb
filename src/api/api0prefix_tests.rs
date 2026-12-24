@@ -8,11 +8,18 @@ use rstest::rstest;
 
 use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
 use crate::{
-    btr::btr0btr::btr_validate_index,
+    btr::btr0btr::{
+        btr_node_ptr_get_child_page_no, btr_page_get_next, btr_page_get_prev,
+        btr_validate_index,
+    },
     dict::dict0mem::{FILE_FORMAT_PREFIX_PAGES, file_format_is_known},
+    fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
-    page::page0page::{page_get_infimum_rec, page_rec_get_next},
+    page::page0page::{
+        page_get_infimum_rec, page_get_level, page_is_unfinished,
+        page_rec_get_next,
+    },
     rem::{
         rem0rec::rec_get_offsets,
         rem0types::{
@@ -20,17 +27,35 @@ use crate::{
             PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
         },
     },
-    srv::{KeyFormat, PageFormat, Srv},
+    srv::{KeyFormat, PageFormat, PageSplit, Srv, SrvConfig},
+    tests::test0rules::{Plant, plant},
     trx::trx0sys::{TRX_SYS_PAGE_NO, TrxSysHeader},
 };
 
 const PREFIX: u32 = DICT_NORMALIZED | DICT_PREFIX_PAGES;
 
 async fn start(dir: &Path, page: PageFormat, key: KeyFormat) -> Engine {
+    start_cfg(dir, |cfg| {
+        cfg.page_format = page;
+        cfg.key_format = key;
+    })
+    .await
+}
+
+/// With the prefix format, and `split` as `INNODB_PAGE_SPLIT`.
+async fn start_with(dir: &Path, split: PageSplit) -> Engine {
+    start_cfg(dir, |cfg| {
+        cfg.page_format = PageFormat::Prefix;
+        cfg.key_format = KeyFormat::Normalized;
+        cfg.page_split = split;
+    })
+    .await
+}
+
+async fn start_cfg(dir: &Path, change: impl FnOnce(&mut SrvConfig)) -> Engine {
     let mut c = config_in(dir);
     let mut s = srv_startup(&c, 1).unwrap();
-    s.cfg.page_format = page;
-    s.cfg.key_format = key;
+    change(&mut s.cfg);
     let srv = Srv::startup(s).await.unwrap();
     c.mark_started();
     let inner = super::api0eng::EngineInner {
@@ -401,6 +426,148 @@ async fn limit_for_keys_of_existing_rows() {
     let r = create_index(&e, "db/t", "long", "k", 1600).await;
     assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
     assert_eq!(types(&e, "db/t").await.len(), 2);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The key and the length of `b` for the row `id` in tests of splits.
+fn split_row(id: u32) -> ([u8; 400], usize) {
+    ([(id % 251) as u8; 400], 700)
+}
+
+/// Whether the clustered index of `table` has exactly the rows `ids`.
+async fn check_ids(
+    e: &Engine,
+    table: &str,
+    ids: impl IntoIterator<Item = u32>,
+) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    let mut found = vec![];
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        found.push(row.read_u32(0).unwrap().unwrap());
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+    assert!(ids.into_iter().eq(found));
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// How many leaves of all indexes have a link to the page before that names
+/// another page, and how many have an unfinished split.
+async fn leaves(e: &Engine, table: &str) -> (usize, usize) {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap();
+    let rt = srv.adapters.row_env().table(id.0).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    let (mut inexact, mut unfinished) = (0, 0);
+    for index in &rt.indexes {
+        let def = &index.def;
+        let mut page_no = def.page;
+        loop {
+            let p = io.page(def.space, page_no).await.unwrap();
+            if page_get_level(p) == 0 {
+                break;
+            }
+            let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+            let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+            page_no =
+                btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
+        }
+        let mut before = FILL_NULL;
+        while page_no != FILL_NULL {
+            let p = io.page(def.space, page_no).await.unwrap();
+            inexact += usize::from(btr_page_get_prev(p) != before);
+            unfinished += usize::from(page_is_unfinished(p));
+            (before, page_no) = (page_no, btr_page_get_next(p));
+        }
+        io.commit().await.unwrap();
+    }
+    (inexact, unfinished)
+}
+
+/// Tasks that insert side by side into a table with a secondary index, with
+/// both ways to split. Only a split in steps leaves inexact links to the page
+/// before. All rows are there, also after a crash.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn inserts_split_side_by_side(
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+) {
+    const TASKS: u32 = 8;
+    const ROWS: u32 = 1600;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), split).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    let tasks: Vec<_> = (0..TASKS)
+        .map(|t| {
+            let e = e.clone();
+            tokio::spawn(async move {
+                for i in (t..ROWS).step_by(TASKS as usize) {
+                    let id = i * 677 % ROWS;
+                    let (k, b) = split_row(id);
+                    insert(&e, "db/t", id, &k, b).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    types(&e, "db/t").await;
+    let (inexact, unfinished) = leaves(&e, "db/t").await;
+    assert_eq!(inexact > 0, split == PageSplit::New, "{inexact}");
+    assert_eq!(unfinished, 0);
+
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = start_with(dir.path(), split).await;
+    types(&e, "db/t").await;
+    assert_eq!(leaves(&e, "db/t").await, (inexact, 0));
+    check_ids(&e, "db/t", 0..ROWS).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Splits that a crash has left behind are finished by later inserts, also if
+/// these split pages in the old way. Until then all rows are found.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_inserts_finish_splits(
+    #[values(PageSplit::Old, PageSplit::New)] later: PageSplit,
+) {
+    const ROWS: u32 = 1200;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), PageSplit::New).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    let id = |i: u32| i * 677 % ROWS;
+    for i in 0..ROWS / 3 {
+        // The inserts run on this thread, like the plant.
+        plant((i > 100).then_some(Plant::SplitsLeftBehind));
+        let (k, b) = split_row(id(i));
+        insert(&e, "db/t", id(i), &k, b).await.unwrap();
+    }
+    plant(None);
+    let left = leaves(&e, "db/t").await.1;
+    assert!(left > 5, "{left}");
+
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = start_with(dir.path(), later).await;
+    types(&e, "db/t").await;
+    assert_eq!(leaves(&e, "db/t").await.1, left);
+    let mut ids: Vec<u32> = (0..ROWS / 3).map(id).collect();
+    ids.sort();
+    check_ids(&e, "db/t", ids).await;
+    for i in ROWS / 3..ROWS {
+        let (k, b) = split_row(id(i));
+        insert(&e, "db/t", id(i), &k, b).await.unwrap();
+    }
+    assert_eq!(leaves(&e, "db/t").await.1, 0);
+    types(&e, "db/t").await;
+    check_ids(&e, "db/t", 0..ROWS).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

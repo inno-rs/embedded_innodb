@@ -700,6 +700,7 @@ pub(crate) async fn row_upd_step_low<IO: BtrIo + ?Sized>(
     }
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    rt.page_split = env.page_split;
     let r = row_upd_boxed(io, &mut rt, &fx, node).await;
     let r = r.and(io.commit().await);
     (r, rt.wait.take())

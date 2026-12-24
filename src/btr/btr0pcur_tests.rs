@@ -758,8 +758,9 @@ mod tests {
 
         block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
             .unwrap();
-        if !on_infimum {
-            // The page has only records from the end of the new keys.
+        if !on_infimum && !index.has_prefix_pages() {
+            // The page has only records from the end of the new keys. (In the
+            // prefix format, these go to the new page.)
             assert_eq!(pcur.page(), page);
         }
         let mut got = vec![];

@@ -250,6 +250,9 @@ pub enum Plant {
     /// A search that is decided by a prefix doesn't count the shared prefix
     /// of the page as matched.
     SharedPrefixNotMatched,
+    /// Nobody finishes a split in steps, as if a crash came after the first
+    /// step.
+    SplitsLeftBehind,
     /// Nobody makes room in a full log.
     NoLogMargin,
     /// The space before a checkpoint is free as soon as that is written.

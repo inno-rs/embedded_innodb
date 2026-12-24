@@ -861,6 +861,7 @@ impl Srv {
             })),
         });
         row.rollback_on_timeout = s.rollback_on_timeout;
+        row.page_split = cfg.page_split;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
         }
