@@ -18,6 +18,7 @@ use crate::{
     },
     fil::fil0types::{FIL_PAGE_NEXT, FilHeader},
     fsp::fsp0types::FSEG_HDR_PAGE_NO,
+    fut::fut0lst::{FilAddr, ListBase, ListNode},
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
         log0apply::{RecvRecord, recv_recover_page},
@@ -300,6 +301,52 @@ async fn set_is_the_write_call_of_the_field_width() {
     check!(IndexPage, page.index_id, 0x0102_0304_0506_0708u64, write_u64, id);
     let seg = PAGE_HEADER + PAGE_BTR_SEG_TOP + FSEG_HDR_PAGE_NO;
     check!(IndexPage, page.seg_top.page_no, 77u32, write_u32, seg);
+}
+
+/// `set!` on the list nodes inside a larger structure. A file address gives
+/// the two records of `flst_write_addr`.
+#[tokio::test]
+async fn set_writes_nested_list_nodes() {
+    #[repr(C)]
+    struct Outer {
+        fil: FilHeader,
+        base: ListBase,
+        node: ListNode,
+    }
+    const BASE: usize = 38;
+    const NODE: usize = 38 + 16;
+    const ADDR: FilAddr = FilAddr::new(0xDEAD_BEEF, 0x1234);
+
+    macro_rules! check_addr {
+        ($($field:ident).+, $off:expr) => {
+            let by_set = written(|p| set!(p, Outer, $($field).+, ADDR)).await;
+            let by_call = written(|p| {
+                p.write_u32($off, 0xDEAD_BEEF);
+                p.write_u16($off + 4, 0x1234);
+            })
+            .await;
+            assert_eq!(by_set, by_call);
+            assert_ne!(by_set.0[..], initial_page(3)[..]);
+        };
+    }
+    check_addr!(base.first, BASE + 4);
+    check_addr!(base.last, BASE + 10);
+    check_addr!(node.prev, NODE);
+    check_addr!(node.next, NODE + 6);
+
+    let by_set = written(|p| {
+        set!(p, Outer, base.len, 7u32);
+        set!(p, Outer, node.next.page_no, 8u32);
+        set!(p, Outer, node.next.byte_off, 9u16);
+    })
+    .await;
+    let by_call = written(|p| {
+        p.write_u32(BASE, 7);
+        p.write_u32(NODE + 6, 8);
+        p.write_u16(NODE + 10, 9);
+    })
+    .await;
+    assert_eq!(by_set, by_call);
 }
 
 /// Higher-level records go through `logged` / `log_record` unchanged and

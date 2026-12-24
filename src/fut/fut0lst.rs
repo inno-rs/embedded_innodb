@@ -16,6 +16,13 @@
 //! `flst_write_addr` is an `MLOG_4BYTES` (page) plus an `MLOG_2BYTES`
 //! (offset) record, the length an `MLOG_4BYTES` record.
 
+use std::mem::{offset_of, size_of};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U32},
+};
+
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
     fut::fut0fut::FilePages,
@@ -23,7 +30,7 @@ use crate::{
     mach::mach0data::{
         mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
     },
-    page::page0types::{PageWrite, be, checked_range},
+    page::page0types::{HeaderField, PageWrite, be, checked_range},
 };
 
 /// Offset of the page number in a file address.
@@ -50,6 +57,77 @@ pub const FLST_BASE_NODE_SIZE: usize = 4 + 2 * FIL_ADDR_SIZE;
 
 /// Size of a list node: PREV (6) + NEXT (6).
 pub const FLST_NODE_SIZE: usize = 2 * FIL_ADDR_SIZE;
+
+/// A file address as it is stored in a page (`fil_faddr_t`); [`FilAddr`] is
+/// its value.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct StoredAddr {
+    /// `FIL_ADDR_PAGE`.
+    pub page_no: U32,
+    /// `FIL_ADDR_BYTE`.
+    pub byte_off: U16,
+}
+
+/// A list base node (`flst_base_node_t`).
+///
+/// Like [`FilHeader`](crate::fil::fil0types::FilHeader), these structs must
+/// not derive `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct ListBase {
+    /// `FLST_LEN`: number of nodes.
+    pub len: U32,
+    /// `FLST_FIRST`.
+    pub first: StoredAddr,
+    /// `FLST_LAST`.
+    pub last: StoredAddr,
+}
+
+/// A list node (`flst_node_t`).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct ListNode {
+    /// `FLST_PREV`.
+    pub prev: StoredAddr,
+    /// `FLST_NEXT`.
+    pub next: StoredAddr,
+}
+
+const _: () = {
+    assert!(offset_of!(StoredAddr, page_no) == FIL_ADDR_PAGE);
+    assert!(offset_of!(StoredAddr, byte_off) == FIL_ADDR_BYTE);
+    assert!(size_of::<StoredAddr>() == FIL_ADDR_SIZE);
+    assert!(offset_of!(ListBase, len) == FLST_LEN);
+    assert!(offset_of!(ListBase, first) == FLST_FIRST);
+    assert!(offset_of!(ListBase, last) == FLST_LAST);
+    assert!(size_of::<ListBase>() == FLST_BASE_NODE_SIZE);
+    assert!(offset_of!(ListNode, prev) == FLST_PREV);
+    assert!(offset_of!(ListNode, next) == FLST_NEXT);
+    assert!(size_of::<ListNode>() == FLST_NODE_SIZE);
+};
+
+impl StoredAddr {
+    /// The address.
+    pub fn get(&self) -> FilAddr {
+        FilAddr { page_no: self.page_no.get(), byte_off: self.byte_off.get() }
+    }
+}
+
+impl From<FilAddr> for StoredAddr {
+    fn from(a: FilAddr) -> Self {
+        StoredAddr { page_no: a.page_no.into(), byte_off: a.byte_off.into() }
+    }
+}
+
+/// `flst_write_addr`: the page number as `MLOG_4BYTES`, then the offset as
+/// `MLOG_2BYTES`.
+impl HeaderField for StoredAddr {
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
+        w.write_u32(off + FIL_ADDR_PAGE, self.page_no.get());
+        w.write_u16(off + FIL_ADDR_BYTE, self.byte_off.get());
+    }
+}
 
 /// A file address (`fil_addr_t`): page number and byte offset in the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
