@@ -25,20 +25,18 @@ use crate::{
         UNIV_PAGE_SIZE,
     },
     page::page0page::{
-        MovedRecs, PAGE_DIR, PAGE_DIR_SLOT_MAX_N_OWNED,
+        IndexPage, MovedRecs, PAGE_DIR, PAGE_DIR_SLOT_MAX_N_OWNED,
         PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIR_SLOT_SIZE, PAGE_DIRECTION,
-        PAGE_FREE, PAGE_HEAP_NO_USER_LOW, PAGE_HEAP_TOP, PAGE_LAST_INSERT,
-        PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS, PAGE_NEW_INFIMUM,
-        PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END,
-        PAGE_RIGHT, ReorgMap, page_dir_balance_slot, page_dir_find_owner_slot,
-        page_dir_get_n_slots, page_dir_set_n_heap, page_dir_set_n_slots,
-        page_dir_slot_get_n_owned, page_dir_slot_get_rec,
-        page_dir_slot_set_n_owned, page_dir_slot_set_rec, page_dir_split_slot,
-        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
-        page_header_get_field, page_header_set_field,
-        page_header_set_field_zip, page_is_comp, page_is_leaf,
-        page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
-        page_rec_find_owner_rec, page_rec_get_n_recs_before,
+        PAGE_HEAP_NO_USER_LOW, PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION,
+        PAGE_N_RECS, PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END,
+        PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap,
+        page_dir_balance_slot, page_dir_find_owner_slot, page_dir_get_n_slots,
+        page_dir_set_n_heap, page_dir_set_n_slots, page_dir_slot_get_n_owned,
+        page_dir_slot_get_rec, page_dir_slot_set_n_owned,
+        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
+        page_get_n_recs, page_get_supremum_rec, page_header_set_field_zip,
+        page_is_comp, page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap,
+        page_mem_free, page_rec_find_owner_rec, page_rec_get_n_recs_before,
         page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
         page_rec_set_next, page_zip_reorganize,
     },
@@ -66,7 +64,7 @@ use crate::{
         log0recv::{InsertRec, MlogBody},
     },
     mtr::mtr0types::MlogType,
-    page::page0types::PageRedo,
+    page::page0types::{PageRedo, PageWrite, Unlogged, set},
 };
 
 /// The body of `MLOG_(COMP_)REC_INSERT` / one short insert of
@@ -419,7 +417,7 @@ pub fn page_cur_insert_rec_low(
     let rec_size = offsets.size();
 
     // 2. Space from the free list or the heap.
-    let free_rec = page_header_get_field(p, PAGE_FREE);
+    let free_rec = usize::from(IndexPage::of(p).page.free.get());
     let mut alloc = None;
     if free_rec != 0 {
         let foffsets = rec_get_offsets(p, free_rec, index, usize::MAX)?;
@@ -448,30 +446,32 @@ pub fn page_cur_insert_rec_low(
     page_rec_set_next(p, insert_rec, next_rec);
     page_rec_set_next(p, current_rec, insert_rec);
     let n = page_get_n_recs(p);
-    page_header_set_field(p, PAGE_N_RECS, n + 1);
+    set!(Unlogged(p), IndexPage, page.n_recs, (n + 1) as u16);
 
     // 5. n_owned and heap_no.
     rec_set_n_owned(p, insert_rec, comp, 0);
     rec_set_heap_no(p, insert_rec, comp, heap_no);
 
     // 6. The last insertion info.
-    let last_insert = page_header_get_field(p, PAGE_LAST_INSERT);
-    let direction = page_header_get_field(p, PAGE_DIRECTION);
-    let n_direction = page_header_get_field(p, PAGE_N_DIRECTION);
+    let h = &IndexPage::of(p).page;
+    let last_insert = usize::from(h.last_insert.get());
+    let direction = usize::from(h.direction.get());
+    let n_direction = usize::from(h.n_direction.get());
+    let mut w = Unlogged(&mut *p);
     if last_insert == 0 {
-        page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-        page_header_set_field(p, PAGE_N_DIRECTION, 0);
+        set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
+        set!(w, IndexPage, page.n_direction, 0u16);
     } else if last_insert == current_rec && direction != PAGE_LEFT {
-        page_header_set_field(p, PAGE_DIRECTION, PAGE_RIGHT);
-        page_header_set_field(p, PAGE_N_DIRECTION, n_direction + 1);
+        set!(w, IndexPage, page.direction, PAGE_RIGHT as u16);
+        set!(w, IndexPage, page.n_direction, (n_direction + 1) as u16);
     } else if next_rec == last_insert && direction != PAGE_RIGHT {
-        page_header_set_field(p, PAGE_DIRECTION, PAGE_LEFT);
-        page_header_set_field(p, PAGE_N_DIRECTION, n_direction + 1);
+        set!(w, IndexPage, page.direction, PAGE_LEFT as u16);
+        set!(w, IndexPage, page.n_direction, (n_direction + 1) as u16);
     } else {
-        page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-        page_header_set_field(p, PAGE_N_DIRECTION, 0);
+        set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
+        set!(w, IndexPage, page.n_direction, 0u16);
     }
-    page_header_set_field(p, PAGE_LAST_INSERT, insert_rec);
+    set!(w, IndexPage, page.last_insert, insert_rec as u16);
 
     // 7./8. The owner record; split its slot if it owns too many.
     let owner = page_rec_find_owner_rec(p, insert_rec)?;
@@ -645,7 +645,7 @@ pub fn page_cur_insert_rec_zip(
         );
     }
 
-    let mut free_rec = page_header_get_field(p, PAGE_FREE);
+    let mut free_rec = usize::from(IndexPage::of(p).page.free.get());
     let mut alloc = None;
     if free_rec != 0 {
         // Try to allocate from the head of the free list.
@@ -732,9 +732,10 @@ pub fn page_cur_insert_rec_zip(
     );
 
     // 6. The last insertion info.
-    let last_insert = page_header_get_field(p, PAGE_LAST_INSERT);
-    let direction = page_header_get_field(p, PAGE_DIRECTION);
-    let n_direction = page_header_get_field(p, PAGE_N_DIRECTION);
+    let h = &IndexPage::of(p).page;
+    let last_insert = usize::from(h.last_insert.get());
+    let direction = usize::from(h.direction.get());
+    let n_direction = usize::from(h.n_direction.get());
     let (dir, n_dir) = if last_insert == 0 {
         (PAGE_NO_DIRECTION, 0)
     } else if last_insert == *current_rec && direction != PAGE_LEFT {
@@ -921,12 +922,13 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     page_dir_slot_set_rec(dst, 1 + slot_index, sup);
     page_dir_slot_set_n_owned(dst, None, 1 + slot_index, count + 1);
     page_dir_set_n_slots(dst, 2 + slot_index);
-    page_header_set_field(dst, PAGE_HEAP_TOP, heap_top);
+    set!(Unlogged(dst), IndexPage, page.heap_top, heap_top as u16);
     page_dir_set_n_heap(dst, PAGE_HEAP_NO_USER_LOW + n_recs);
-    page_header_set_field(dst, PAGE_N_RECS, n_recs);
-    page_header_set_field(dst, PAGE_LAST_INSERT, 0);
-    page_header_set_field(dst, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-    page_header_set_field(dst, PAGE_N_DIRECTION, 0);
+    let mut w = Unlogged(&mut *dst);
+    set!(w, IndexPage, page.n_recs, n_recs as u16);
+    set!(w, IndexPage, page.last_insert, 0u16);
+    set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
+    set!(w, IndexPage, page.n_direction, 0u16);
     if r.enabled() {
         r.log(
             if index.comp {
