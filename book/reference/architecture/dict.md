@@ -107,19 +107,18 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   a `TRX_DICT_OP_TABLE` transaction, recovery drops what is left of the table
   (`cleanup_after_rollback`).
 
-  The DDL code reaches the rest of the engine through these traits, which the
-  integration step implements:
+  The DDL code reaches the rest of the engine through these traits, which
+  `DictAdapters` (below) implements unless another type is named:
   - `SysTableWriter`: row insert, delete-mark and update with undo, plus the
     in-place `PAGE_NO` write;
   - `BtreeOps`: tree create and free. `BtrBtreeOps` implements it over the
     B-tree code;
-  - `DictTrx`: the transaction;
+  - `DictTrx`: the transaction. `EngineDictTrx` implements it;
   - `DdlFil` / `DictFil`: single-table tablespaces;
   - `DictHeaderOps`: id allocation. `FspDictHeader` implements it.
 
   `MemSysTables` (with a per-transaction undo journal), `MemDictTrx` and
-  `MemFil` implement the traits in memory for the tests. The API stubs carry
-  `INTEGRATION(dict)` markers that name the call each stub becomes.
+  `MemFil` implement the traits in memory for the tests.
 - `dict0adapt.rs`: `DictAdapters`, the integration traits over a real engine.
   `DictAdapters::new(row_env, fil)` takes the row environment (its page
   environment, the buffer pool with the redo log, holds the system tables)
@@ -177,6 +176,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
 has no autoinc field, and the embedded API has no autoinc calls.
 
 ## Target design
+
+This is the original design. It is built, as described above, except that a table in
+use is not refused: as in 1.0.6, it goes to the background drop list and is dropped
+after its last handle is closed.
 
 - **Dictionary header** page in the system tablespace with the row id, table id,
   index id and space id counters and the root pages of the system indexes, laid

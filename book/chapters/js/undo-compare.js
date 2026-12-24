@@ -1,4 +1,4 @@
-// Chapter 7.3: the same work on both designs. `run` carries it out and
+// Chapter 7.4: the same work on both designs. `run` carries it out and
 // counts; the figure only shows what `run` has recorded.
 "use strict";
 

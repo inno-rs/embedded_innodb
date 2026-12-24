@@ -786,8 +786,8 @@ impl Engine {
         }
     }
 
-    /// `ib_database_drop`: drops every table of the database, each in its
-    /// own transaction. `DB_INVALID_INPUT` for an empty name.
+    /// `ib_database_drop`: drops every table of the database, all in one
+    /// transaction. `DB_INVALID_INPUT` for an empty name.
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rollback segments | InnoDB, page by page</title>
+<meta name="description" content="What a rollback segment is, why a single one makes all writers wait, and how purge keeps the order of the commits when there are many.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Rollback segments</h1>
+<p class="lead">Every transaction writes <a href="undo-log.html">undo logs of its own</a>. But somebody has to know where all these logs are, and only one thread at a time may change that knowledge. If it is all kept in one place, everybody who writes meets there.</p>
+
+<h2>A page that knows the undo logs</h2>
+<p>A <strong>rollback segment</strong> is a group of undo logs. In the data file it begins with a single page, which holds two things: a table with 1024 slots, and the start of the <em>history list</em>.</p>
+<figure id="inside"></figure>
+<p>A slot belongs to an undo log that is in use or waits for its next owner. <a href="recovery.html">After a crash</a> the engine goes through the slots, and so it finds the transactions that never committed.</p>
+<p>The history list holds the logs of committed updates and deletes. Readers may still need them, and <a href="purge.html">purge</a> clears them away later.</p>
+
+<h2>One mutex for each segment</h2>
+<p>Two threads must not take the same slot, or add to the list at the same moment. So each segment has a <strong>mutex</strong>. Only one thread can hold it, and the others wait in a queue.</p>
+<p>A transaction needs it more often than one might think. It takes the mutex for every undo record, and keeps it while it writes that record into the undo page. It takes it again for the commit, and keeps it until the commit is in the memory of <a href="redo.html">the log</a>.</p>
+<p>InnoDB 1.0.6 only ever creates one segment. In the figure, eight writers work on different rows and have no other reason to wait for each other. Begin with one segment, and then try four.</p>
+<figure id="spread"></figure>
+<p>With one segment it hardly matters how many writers there are. Most of them stand in the queue. And while a thread waits there, it still holds the <a href="latches.html">latch</a> on the page with its row, so it can be in the way of others too.</p>
+<p>This was measured before the engine had more segments. When 8 threads inserted small rows in random order, they spent 88 % of their time waiting for this one mutex. The <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/split-cost.md">report</a> tells how that was found out.</p>
+
+<h2>Taking turns</h2>
+<p>With several segments, each transaction gets the next one when it starts: the first, the second, the third, and after the last one the first again. Nobody looks for the shortest queue. Handing them out in turn is simple, and it spreads the transactions evenly.</p>
+<p>A transaction keeps its segment until it ends. The pointer in a row says which segment its undo record belongs to, so readers find old versions as before.</p>
+<p>Several segments don't remove every queue. Two transactions can still get the same segment, and there are other things that all of them share, such as the counter that gives out their numbers.</p>
+
+<h2>Many lists, one order</h2>
+<p>Now there is a history list in every segment. But purge still has to take the logs in the order of the commits, as if there were only one list.</p>
+<p>The reason is how purge remembers its place. It keeps one number, and everything below it is done. It doesn't keep a list of exceptions. The <a href="versions.html">readers</a> set a limit of the same kind: what is below it is needed by nobody.</p>
+<p>So every commit that leaves old versions behind gets a number from one counter. Within a segment the logs are in the right order by themselves. To find the oldest log of all, purge has to compare the segments.</p>
+<p>It could lock them one after the other and look. That would mean 64 mutexes for each step, and the writers would meet purge everywhere. Instead, each segment shows a <strong>note</strong> with the number of its oldest log that purge hasn't read yet. Anybody can read the note without the mutex. To change it, one has to hold the mutex.</p>
+<figure id="order"></figure>
+<p>In the engine, the note is a single number in memory:</p>
+<pre><code class="language-rust">// The oldest log of all segments. No mutex is taken here.
+let oldest = self
+    .sys
+    .rseg_hints()
+    .map(|(id, hint)| (hint.oldest.load(Ordering::Acquire), id))
+    .min();</code></pre>
+<p>A second note says whether a segment has logs that purge has read but not yet cut off. So the cleaning, too, only locks the segments where there is something to do.</p>
+
+<h2>A lower number may still come</h2>
+<p>One trap is left. A transaction gets its number first, and its log joins the list a moment later. With one segment that makes no difference, because the transaction holds the mutex in between. With several, another transaction can overtake it.</p>
+<figure id="late"></figure>
+<p>So purge asks first and looks afterwards. Before each batch it opens a view, which knows all transactions that are still in the middle of their commit. Purge only takes logs below the lowest of their numbers. All of those are in their lists already, and in the notes as well, so none can be overlooked.</p>
+<p>The code of 1.0.6 doesn't have this limit. It could run into the trap if it had several segments, but it only creates one.</p>
+
+<h2>How many</h2>
+<div class="table"><table style="min-width: 0">
+<tr><th>64</th><td>The default. Segments that are missing are created when the engine starts, in an older database too. If there is a crash in between, the next start creates the rest.</td></tr>
+<tr><th>128</th><td>The most that is possible. The file has room for 256, but the pointer in a row has only 7 bits for the segment.</td></tr>
+<tr><th>1</th><td>As in InnoDB 1.0.6. A new database gets the same rollback segment as there, and no others.</td></tr>
+</table></div>
+<p>The number is set by an environment variable:</p>
+<pre><code class="language-sh"># Four segments instead of 64
+INNODB_ROLLBACK_SEGMENTS=4 ./my-program
+
+# A new database with the files of InnoDB 1.0.6, which also needs the old key format
+INNODB_ROLLBACK_SEGMENTS=1 INNODB_KEY_FORMAT=typed ./my-program</code></pre>
+<p>A segment is never removed, because its history may still be needed. So a lower number changes nothing in a database that already has more.</p>
+<p>The first segment is special. As soon as there are others, new transactions no longer use it. With 64 segments, 63 share the work, and 2 are no better than 1.</p>
+<p>InnoDB 1.0.6 never creates a second segment, but it uses all that it finds. So more segments don't keep it from opening the files.</p>
+<p>The price is a little space. Each segment takes one page, and keeps some undo pages for the next transactions.</p>
+
+<p class="more">The figures leave out much. In the second one, the time a writer needs for its row and for the undo record is made up, so its numbers say nothing about the engine's speed. In the last two, a log leaves its list as soon as purge has read it. The engine cuts it off a little later. The numbers in them are those of the commits, which are not the ones that transactions get at their start. The code is in <code>src/trx/trx0rseg.rs</code> (segments and their notes, called <code>RsegHint</code>), <code>src/trx/trx0sys.rs</code> (<code>assign_rseg</code>, <code>trx_sys_create_rsegs</code>) and <code>src/trx/trx0purge.rs</code> (<code>choose_next_log</code>). The reference has more about <a href="concepts/undo-mvcc.html">undo logs</a>, <a href="concepts/purge.html">purge</a> and the <a href="architecture/srv.html">settings</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/rollback-segments.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -11,7 +11,7 @@ The old pool (`buf0buf.rs`, `buf0types.rs`, `buf0lru.rs`, `buf0flu.rs`,
 `buf0dblwr.rs`, `buf0rea.rs`: `BufBlock`, `Request`, `Arc<RwLock<BufBlock>>`)
 was deleted in P5, together with the legacy mini-transaction and
 `legacy_block_on`. The engine has one buffer pool, `buf::pool::BufPool`, an
-enum over the implementations (`HashPool`, `VmPool`, or one from outside)
+enum over the implementations (`HashPool`, `VmPool`, `ArrayPool`, or one from outside)
 that implements the `BufferPool` trait. How a pool is put together, and how
 to add one, is in [Buffer pool redesign](buf-design.md#a-pool-is-put-together-from-parts). Its design is in
 [Buffer pool redesign](buf-design.md) and `docs/design/buffer-pool.md`.
@@ -25,7 +25,7 @@ flusher enforces the WAL rule (`RedoWal`), and `Mtr::start` runs
 `log_free_check` with the pool as `Preflush`.
 
 `BufPool::new(cfg, deps)` builds the pool the configuration selects
-(`pool_impl = Hash | VmCache | Auto | Custom`, `eviction = Lru | Clock | Auto`). Everything above the pool reaches it
+(`pool_impl = Hash | VmCache | Array | Auto | Custom`, `eviction = Lru | Clock | Auto`). Everything above the pool reaches it
 through a `PageEnv` (`mtr::mtr0env`): `PageEnv::Pool` bundles the `BufPool`,
 the log sink and the `MtrEnv` (a `PoolStack`), and each operation of the
 transaction system, the row layer and the dictionary opens its own

@@ -5,10 +5,11 @@ specifically fixing.
 
 ## Unsafe policy
 
-- `unsafe` is allowed only in a small number of low-level modules: frame
-  allocation and access in `buf`, raw latch implementation in `sync`, and the C ABI
-  shim. Everything above `buf` — `fsp`, `page`, `rem`, `btr`, `row`, `trx`, `lock`,
-  `dict` — must be safe Rust.
+- `unsafe` is allowed only in a small number of low-level modules: frames and
+  latches in `buf::pool`, reads and writes on raw memory in `os` and `fil`, the
+  calls to zlib in `page0zip_zlib.rs`, and the C ABI shim (`capi`). Everything else
+  above `buf` — `fsp`, `page`, `rem`, `btr`, `row`, `trx`, `lock`, `dict` — must be
+  safe Rust.
 - Every `unsafe` block has a `// SAFETY:` comment explaining which invariant makes
   it sound.
 - No `unsafe impl Send`/`Sync` without a written argument in the type's docs.
@@ -21,23 +22,23 @@ specifically fixing.
 ## No manual pin/latch pairs
 
 - Do not write code that calls "fix" and later "unfix", or "latch" and later
-  "unlatch". Acquire a guard (`PageReadGuard`, `PageWriteGuard`, `PageFix`) or ask
+  "unlatch". Acquire a guard (`PageReadGuard`, `PageWriteGuard`) or ask
   the mtr for one; release happens on drop or at mtr commit.
 - Do not keep a page's frame reference beyond the guard; the borrow checker will
   stop you if the view types are used.
-- Release a latch early only through the mtr's savepoint APIs, which check that the
+- Release a latch early only through the mtr (`Mtr::release`), which checks that the
   page was not modified.
 - Do not mark pages dirty or add them to the flush list by hand; the mtr does it at
   commit for every written guard.
 
 ## Every page write is logged
 
-- Modify pages only through the mtr's `PageWriter` (or higher-level helpers built
-  on it). A write that bypasses it will not be redone after a crash.
+- Modify pages only through the `MtrPage` that `Mtr::page_mut` returns (or
+  higher-level helpers built on it). A write that bypasses it will not be redone after a crash.
 - If you add a new kind of modification, add its `MLOG_*` record writer *and* its
   parser/applier for recovery in the same PR, with a test that applies the log to
   a copy of the page and compares bytes.
-- `MtrLogMode::None` is only for pages that are about to be fully initialised and
+- `MtrLogMode::MtrLogNone` is only for pages that are about to be fully initialised and
   logged in another way (and for tests); justify it in a comment.
 
 ## Big-endian via `mach_*`
@@ -47,12 +48,8 @@ point column values). Always use `mach_read_from_n` / `mach_write_to_n` and the
 compressed-integer helpers in `mach0data`. Do not use `to_le_bytes`,
 `from_le_bytes`, or `to_ne_bytes` for on-disk data.
 
-At the time of writing, little-endian encoding is still used for on-disk fields in
-`buf0flu.rs` (page LSN and checksum stamping), `fut0lst.rs` (file list nodes),
-`btr0btr.rs` (node pointer child page numbers),
-`fil0fil.rs` (space id on tablespace creation) and `log0log.rs` (log block
-headers). These are compatibility bugs to fix during the respective rewrites;
-`grep -rn "_le_bytes" src/` is a quick audit.
+`grep -rn "_le_bytes" src/` is a quick audit: outside of tests it finds only the
+values of floating point columns.
 
 ## Header fields
 
@@ -93,8 +90,10 @@ set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
 Acquire latches in InnoDB's order: dictionary latch → index tree latch → B+tree
 pages top-down and left-to-right → FSP space latch → FSP header page → inode
 pages → extent descriptor pages → the page being allocated. Undo and
-rollback-segment pages come after index pages. Debug builds check the order; do
-not suppress the check.
+rollback-segment pages come after index pages. Nothing checks this order while the
+engine runs, so think it through for every new latch. For the locks inside the
+buffer pool (`LockLevel` in `src/buf/pool/sync.rs`), debug builds do check the
+order; do not suppress that check.
 
 ## Errors and assertions
 

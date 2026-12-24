@@ -24,7 +24,8 @@ and `page_validate`. `src/page/page0cur.rs` is the page cursor:
 numbers from `PAGE_N_HEAP`, the `PAGE_LAST_INSERT` and direction fields, slot
 splits), `page_copy_rec_list_end_to_created_page` and `page_cur_delete_rec`.
 Pages built by these functions are byte-identical to the pages 1.0.6 builds for
-the same operations. Writes are not yet redo-logged.
+the same operations. The functions write the frame and don't log; the B-tree
+layer logs each operation through `MtrPage`.
 
 ## `btr` — current state
 
@@ -121,6 +122,8 @@ merged pages against C's byte for byte, both for C's buffered entries merged
 by us and for ours merged by C.
 
 ## Target design
+
+This is the original design. It is built, as described above.
 
 - **Search** (`btr_cur_search_to_nth_level`): take the index tree latch in S
   (or X for pessimistic modifications), descend with latch coupling using mtr

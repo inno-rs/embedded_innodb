@@ -6,16 +6,22 @@ These layers turn B+tree operations into transactional row operations.
 
 ### `trx`
 
-- `trx0trx.rs` — `Trx` with an id, a query-thread state, a wait-lock reference and
-  a deadlock mark; used mainly by `lock`.
-- `trx0undo.rs` — `UndoPage` (undo page header accessors) and `TrxUndo`
-  (navigating undo records within a page).
+- `trx0sys.rs` — `TrxSys`: the transaction system header, the transaction ids and
+  numbers, and the list of active transactions.
+- `trx0trx.rs` — `Trx`: start, commit and prepare, the isolation level, the undo
+  logs and the read view of a transaction.
+- `trx0rseg.rs` — the rollback segment: its header page and its object in memory.
+- `trx0undo.rs` — undo log pages, segments and logs (`UndoPage`, `UndoLogHeader`,
+  `TrxUndo`).
 - `trx0rec.rs` — undo records: writing them (`trx_undo_page_report_insert`,
   `trx_undo_page_report_modify`) and reading them.
-- `trx0sys.rs` — the transaction system tablespace constant.
+- `trx0roll.rs` — rollback, savepoints, and the rollback of transactions that
+  recovery finds.
+- `trx0purge.rs` — purge: the history list and the background task.
+- `trx0finish.rs` — operations that end even if their caller drops them.
 
-There is no transaction system header, no rollback segment, no id allocation,
-no commit or rollback, and no read views.
+The read views are in `src/read`: `read0read.rs` opens them and decides what is
+visible, and `row0vers.rs` walks the undo log back to an older version of a record.
 
 ### `lock`
 
@@ -51,7 +57,14 @@ held across an `.await`.
 
 ### `row` and `que`
 
-`row0ins.rs` has the skeleton of `row_ins_index_entry_low`. `que` has only types.
+- `row0ins.rs` inserts, `row0updn.rs` updates and deletes (`row0upd.rs` has the
+  update vectors), and `row0sel.rs` reads, with or without locks.
+- `row0undo.rs` rolls back a record, and `row0purge.rs` purges one.
+- `row0vers.rs` answers questions about older versions of a record.
+- `row0env.rs` has `RowEnv`, what the row operations run against: the pages, the
+  transaction system, the locks and the tables.
+
+The API calls these operations directly. `que` has only types, which nothing uses.
 
 Foreign key constraints are enforced as in 1.0.6 `row0ins.c` / `row0upd.c`.
 `row_ins_check_foreign_constraints` runs before every index entry insert.
@@ -79,6 +92,8 @@ cannot be modified (`DB_ERROR`). `Trx::set_check_foreigns(false)` turns the
 checks off (`trx->check_foreigns`).
 
 ## Target design
+
+This is the original design. It is built, as described above.
 
 - **trx**: a `TrxSys` that persists `max_trx_id` in the transaction system header
   (with 1.0.6's write margin), owns the rollback segment, and tracks active

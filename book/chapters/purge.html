@@ -16,7 +16,7 @@
 
 <figure id="history"></figure>
 
-<p>The belt is the <em>history list</em>. When a transaction that changed or deleted rows commits, its undo log joins the list, so the list is in commit order. Purge is a background task that works on it from the oldest end.</p>
+<p>The belt is the <em>history list</em>. When a transaction that changed or deleted rows commits, its undo log joins the list, so the list is in commit order. Purge is a background task that works on it from the oldest end. The engine keeps several such lists, and <a href="rollback-segments.html">Rollback segments</a> shows how purge still finds the oldest log of all.</p>
 <p>How far it may go depends on the readers. Before each batch, purge looks at all open read views. A version may go only if every one of them can already see the change that replaced it. Every later view can see that change too, so nobody needs the version.</p>
 
 <h2>One slow reader holds up everyone</h2>
