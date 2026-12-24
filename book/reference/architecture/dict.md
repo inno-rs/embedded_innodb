@@ -29,7 +29,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   - `mutex_enter` (`dict_sys->mutex`), an async mutex that serializes loading
     and DDL;
   - `lock_data_dictionary` / `freeze_data_dictionary` (`dict_operation_lock`
-    in X / S mode).
+    in X / S mode). Purge and rollback hold it in S mode for each undo
+    record, so that DDL can't free a tree they work in. 1.0.6 takes X for a
+    rollback. If the transaction holds the latch itself, its rollback uses
+    that one.
 
   Adding a duplicate table fails with `DB_DUPLICATE_KEY` and leaves the cached
   table untouched.

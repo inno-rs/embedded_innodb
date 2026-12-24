@@ -245,7 +245,9 @@ pub struct RecoveryUndoer<'a> {
 impl<'a> RecoveryUndoer<'a> {
     /// For `srv`, whose exclusive dictionary latch is `latch`.
     pub fn new(srv: &'a Srv, latch: &'a DictLatch) -> Self {
-        RecoveryUndoer { srv, latch, undo: srv.row_env().undoer() }
+        // Without the dictionary: `latch` covers the whole rollback.
+        let undo = srv.adapters.row_env().undoer();
+        RecoveryUndoer { srv, latch, undo }
     }
 
     /// Registers table `id` with the row layer. Without a row in

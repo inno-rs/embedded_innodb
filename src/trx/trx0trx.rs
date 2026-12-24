@@ -148,6 +148,8 @@ pub struct Trx {
     /// The dictionary latch the transaction holds
     /// (`trx->dict_operation_lock_mode`).
     dict_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
+    /// The dictionary latch its owner (the API handle) holds for it.
+    schema_latch: Mutex<std::sync::Weak<()>>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -199,6 +201,7 @@ impl Trx {
             undo: AsyncMutex::new(TrxUndoLogs::default()),
             check_foreigns: AtomicBool::new(true),
             dict_latch: Mutex::new(None),
+            schema_latch: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -293,6 +296,22 @@ impl Trx {
         latch: Option<crate::dict::dict0dict::DictLatch>,
     ) -> Option<crate::dict::dict0dict::DictLatch> {
         std::mem::replace(&mut *self.dict_latch.lock(), latch)
+    }
+
+    /// Notes that the owner of the transaction holds `latch` for it. It
+    /// counts until the latch is dropped, wherever that happens.
+    pub fn note_schema_latch(
+        &self,
+        latch: &crate::dict::dict0dict::DictLatch,
+    ) {
+        *self.schema_latch.lock() = latch.held();
+    }
+
+    /// Whether the transaction or its owner holds the dictionary latch, in
+    /// either mode.
+    pub fn holds_dict_latch(&self) -> bool {
+        self.dict_latch.lock().is_some()
+            || self.schema_latch.lock().strong_count() > 0
     }
 
     /// `trx->support_xa`: reserve XID space in the undo log headers so

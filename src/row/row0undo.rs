@@ -2,6 +2,8 @@
 //! `row/row0umod.c`): [`RowUndoer`] implements the transaction system's
 //! [`RowUndo`].
 
+use std::sync::Arc;
+
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -18,6 +20,7 @@ use crate::{
         },
     },
     data::data0types::DTuple,
+    dict::dict0dict::DictLatch,
     innodb::innodb0types::DbErr,
     row::{
         row0env::RowEnv,
@@ -457,13 +460,44 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
 }
 
 impl RowUndoer {
+    /// The table of an undo record of `trx`, and the dictionary latch for
+    /// the undo of the record: in S mode, unless the transaction holds the
+    /// latch already. DROP TABLE and the other DDL hold it in X mode, so
+    /// they can't free the trees meanwhile. 1.0.6 (`row_undo`) takes it in
+    /// X mode. A second S latch would wait behind a waiting X latch.
+    ///
+    /// `None` if the table is dropped or has no tablespace or index: there
+    /// is nothing to undo. An environment without a dictionary is one of
+    /// the dictionary itself, which holds the X latch, or of a test.
+    async fn table_of(
+        &self,
+        trx: &Trx,
+        id: u64,
+    ) -> Option<(Arc<RowTable>, Option<DictLatch>)> {
+        let Some(d) = &self.env.dict else {
+            return self.env.table(id).map(|t| (t, None));
+        };
+        let latch = if trx.holds_dict_latch() {
+            None
+        } else {
+            Some(d.sys.freeze_data_dictionary().await)
+        };
+        let t = d.sys.table_get_on_id_in_cache(id)?;
+        if t.ibd_file_missing || t.indexes.is_empty() {
+            return None;
+        }
+        Some((self.env.row_table(&t), latch))
+    }
+
     /// `row_undo_ins`.
     pub async fn undo_insert_rec(
         &self,
         trx: &Trx,
         rec: &UndoRecToApply,
     ) -> Result<(), DbErr> {
-        let Some(table) = self.env.table(rec.pars.table_id) else {
+        let Some((table, _latch)) =
+            self.table_of(trx, rec.pars.table_id).await
+        else {
             return Ok(());
         };
         let clust = table.clust();
@@ -512,7 +546,9 @@ impl RowUndoer {
         trx: &Trx,
         rec: &UndoRecToApply,
     ) -> Result<(), DbErr> {
-        let Some(table) = self.env.table(rec.pars.table_id) else {
+        let Some((table, _latch)) =
+            self.table_of(trx, rec.pars.table_id).await
+        else {
             return Ok(());
         };
         let clust = table.clust();
