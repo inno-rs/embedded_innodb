@@ -60,6 +60,8 @@ mod tests {
         /// page -> (frame, oldest unflushed modification, newest)
         pages: Mutex<BTreeMap<u32, Frame>>,
         n_batches: Mutex<usize>,
+        /// The next calls of `sync_data_files` that fail.
+        n_failures: Mutex<usize>,
     }
 
     impl Preflush for Pool {
@@ -96,7 +98,16 @@ mod tests {
         }
 
         fn sync_data_files(&self) -> PreflushFuture<'_, ()> {
-            Box::pin(async move { self.store.flush().await })
+            Box::pin(async move {
+                {
+                    let mut n = self.n_failures.lock();
+                    if *n > 0 {
+                        *n -= 1;
+                        return Err(DbErr::IoError);
+                    }
+                }
+                self.store.flush().await
+            })
         }
     }
 
@@ -151,6 +162,7 @@ mod tests {
             store,
             pages: Mutex::new(pages),
             n_batches: Mutex::new(0),
+            n_failures: Mutex::new(0),
         });
         pool.log.make_checkpoint_at(&*pool, None, true).await.unwrap();
         pool
@@ -202,11 +214,14 @@ mod tests {
         }
     }
 
+    /// The background task syncs the log and checkpoints, also after a few
+    /// checkpoints that fail.
     #[tokio::test]
     async fn background_task_syncs_and_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
         let pool = pool(dir.path(), LogGroupGeometry::new(2, 1 << 20)).await;
         let mut rng = ChaCha8Rng::seed_from_u64(2);
+        *pool.n_failures.lock() = 2;
         let task = LogBackgroundTask::spawn(
             pool.log.clone(),
             pool.clone(),

@@ -1210,7 +1210,7 @@ impl Shared {
 /// and sync the log buffer about once a second
 /// (`srv_sync_log_buffer_in_background`) and checkpoint about every ten
 /// seconds (`log_checkpoint(TRUE, FALSE)`), keeping the margins
-/// (`log_free_check`) in between.
+/// (`log_free_check`) in between. It tries again after an error.
 pub struct LogBackgroundTask {
     stop: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<(), DbErr>>,
@@ -1228,17 +1228,25 @@ impl LogBackgroundTask {
         let handle = tokio::spawn(async move {
             let mut sync = tokio::time::interval(sync_period);
             let mut checkpoint = tokio::time::interval(checkpoint_period);
+            let mut last = Ok(());
             loop {
-                tokio::select! {
-                    _ = stopped.changed() => return Ok(()),
-                    _ = sync.tick() => {
+                let result = tokio::select! {
+                    _ = stopped.changed() => return last,
+                    _ = sync.tick() => async {
                         log.flush_up_to(log.get_lsn()).await?;
-                        log.free_check(&*pool).await?;
-                    }
+                        log.free_check(&*pool).await
+                    }.await,
                     _ = checkpoint.tick() => {
-                        log.checkpoint_at_oldest(&*pool, true, false).await?;
+                        log.checkpoint_at_oldest(&*pool, true, false)
+                            .await
+                            .map(|_| ())
                     }
+                };
+                // Not each time: a log that failed once fails forever.
+                if let (Err(e), Ok(())) = (&result, &last) {
+                    error!("the background log task failed: {e}");
                 }
+                last = result;
             }
         });
         Self { stop, handle }
@@ -1252,7 +1260,8 @@ impl LogBackgroundTask {
         Self::spawn(log, pool, Duration::from_secs(1), Duration::from_secs(10))
     }
 
-    /// Stop the task and wait for it; returns its first error, if any.
+    /// Stop the task and wait for it; returns the error of its last work,
+    /// if that failed.
     pub async fn stop(self) -> Result<(), DbErr> {
         let _ = self.stop.send(true);
         self.handle.await.map_err(|_| DbErr::Panic)?
