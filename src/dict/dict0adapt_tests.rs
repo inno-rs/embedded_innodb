@@ -1126,6 +1126,45 @@ mod ddl_tests {
         db.shutdown().await;
     }
 
+    /// A crash that loses the last mini-transaction of CREATE INDEX: the
+    /// tree and `SYS_INDEXES.PAGE_NO` are written together, so the pages of
+    /// the tree don't stay allocated without a row that names them (tables
+    /// C1).
+    #[tokio::test]
+    async fn crash_mid_create_index_leaks_no_page() {
+        use crate::fsp::fsp0fsp::{
+            XDES_FREE_BIT, xdes_at, xdes_get_descriptor,
+        };
+        async fn is_free(db: &DiskDb, page: u32) -> bool {
+            let io = db.io();
+            let mut m = io.mtr().await.unwrap();
+            let x = xdes_get_descriptor(&mut m, 0, page).await.unwrap();
+            let x = xdes_at(&mut m, 0, x.unwrap()).await.unwrap();
+            let free = x.bit(XDES_FREE_BIT, page as usize % 64);
+            m.commit().await.unwrap();
+            free
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = new_db(dir.path()).await;
+        let latch = db.dict.lock_data_dictionary().await;
+        let trx = db.ad.new_dict_trx().await.unwrap();
+        let d = ddl(&db, false);
+        d.create_table(&latch, &trx, table("db/x", false)).await.unwrap();
+        let i = indexes("db/x").remove(0);
+        let root = d.create_index(&latch, &trx, i).await.unwrap().page;
+        assert!(!is_free(&db, root).await);
+        let end = db.log.get_lsn();
+        drop(trx);
+        drop(latch);
+        db.crash().await;
+        lose_last_mtr(dir.path(), end);
+
+        let db = reopen(dir.path()).await;
+        assert!(load(&db, "db/x").await.is_none());
+        assert!(is_free(&db, root).await, "page {root} is leaked");
+        db.shutdown().await;
+    }
+
     /// A crash in the middle of RENAME TABLE (system tablespace): the
     /// rename is rolled back and the table loads under its old name with
     /// its rows.

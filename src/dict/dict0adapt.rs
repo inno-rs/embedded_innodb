@@ -56,7 +56,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     btr::{
-        btr0btr::{btr_free_but_not_root, btr_free_root},
+        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root},
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
         btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
@@ -885,6 +885,35 @@ impl SysTableWriter for DictAdapters {
         .await;
         m.commit().await?;
         if res? { Ok(()) } else { Err(DictErr::RecordNotFound) }
+    }
+
+    async fn create_index_tree<B: BtreeOps>(
+        &self,
+        _btr: &B,
+        sys_indexes: &DictTable,
+        row: &SysIndexesRow,
+        comp: bool,
+    ) -> DictResult<PageNo> {
+        let rt = self.row_table(sys_indexes);
+        let r = sys_indexes_key(&rt, row.table_id, row.id);
+        let def = &rt.clust().def;
+        let mut m = self.io().mtr().await?;
+        let res = async {
+            let Some((page, rec, offsets)) =
+                sys_indexes_rec(&mut m, def, &r).await?
+            else {
+                return Err(DbErr::RecordNotFound);
+            };
+            let root = btr_create(&mut m, row.type_, row.space, row.id, comp)
+                .await?
+                .unwrap_or(FIL_NULL);
+            page_rec_write_index_page_no(&mut m, page, rec, &offsets, root)
+                .await?;
+            Ok(root)
+        }
+        .await;
+        m.commit().await?;
+        res.map_err(row_err)
     }
 
     async fn drop_index_tree<B: BtreeOps>(

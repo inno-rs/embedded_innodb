@@ -123,7 +123,9 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     row layer rolls back the insert of a SYS_INDEXES row, it calls
     `dict_drop_index_tree`, as `row_undo_ins_remove_clust_rec` does. This
     frees the tree and writes `PAGE_NO = FIL_NULL`, the root free and the
-    write in one mini-transaction.
+    write in one mini-transaction. `create_index_tree` likewise creates
+    the tree and writes its `PAGE_NO` in one, as `dict_create_index_tree_step`
+    does.
   - `DictTrx`: `EngineDictTrx` (`ad.dict_trx(trx)` / `ad.new_dict_trx()`)
     wraps a real `Trx`. It sets `trx->dict_operation` / `table_id`, which go
     into the undo log headers, also of a log that is older than the DDL.

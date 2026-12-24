@@ -97,6 +97,32 @@ pub trait SysTableWriter: SysTableReader {
         page_no: PageNo,
     ) -> impl Future<Output = DictResult<()>> + Send;
 
+    /// `dict_create_index_tree_step`: creates the tree of SYS_INDEXES
+    /// record `row` in `row.space` and writes its `PAGE_NO`; `FIL_NULL` if
+    /// the space is full. The engine does both in one mini-transaction:
+    /// after a crash in between, no record would name the tree. This
+    /// default does it in two steps, for tables in memory.
+    fn create_index_tree<B: BtreeOps>(
+        &self,
+        btr: &B,
+        sys_indexes: &DictTable,
+        row: &SysIndexesRow,
+        comp: bool,
+    ) -> impl Future<Output = DictResult<PageNo>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let page = btr
+                .create_tree(row.type_, row.space, row.id, comp)
+                .await?
+                .unwrap_or(FIL_NULL);
+            self.write_index_page_no(sys_indexes, row.table_id, row.id, page)
+                .await?;
+            Ok(page)
+        }
+    }
+
     /// `dict_drop_index_tree`: frees the tree of SYS_INDEXES record `row`
     /// and writes `PAGE_NO = FIL_NULL`. The engine frees the root page in
     /// the mini-transaction of the write: after a crash in between, the
@@ -510,19 +536,17 @@ where
         // dict_build_field_def_step
         let sf = self.sys_table(SYS_FIELDS)?;
         for i in 0..index.n_fields {
-            let row = SysFieldsRow::from_index(&index, i);
-            self.store.insert(trx.id(), &sf, row.to_rec(sc)).await?;
+            let field = SysFieldsRow::from_index(&index, i);
+            self.store.insert(trx.id(), &sf, field.to_rec(sc)).await?;
         }
         // INDEX_ADD_TO_CACHE
-        let (type_, space, id) = (index.type_, index.space, index.id);
+        let id = index.id;
         self.sys.index_add_to_cache(table.id, index, FIL_NULL, true)?;
         // INDEX_CREATE_INDEX_TREE (dict_create_index_tree_step)
         let page = self
-            .btr
-            .create_tree(type_, space, id, table.is_comp())
-            .await?
-            .unwrap_or(FIL_NULL);
-        self.store.write_index_page_no(&si, table.id, id, page).await?;
+            .store
+            .create_index_tree(self.btr, &si, &row, table.is_comp())
+            .await?;
         if page == FIL_NULL {
             self.sys.index_remove_from_cache(table.id, id)?;
             return Err(DictErr::OutOfFileSpace);
