@@ -2,7 +2,7 @@
 
 Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/pool/`.
 
-**How to read the tables.** Coverage is `covered` (a test really produces the situation and would notice a mistake), `by luck` (a test can hit it but neither forces nor steers it, or hits it without checking the rule), or `none`. "Sim" is the simulated machine in `the branch `turmoil-tests`` (`tests/test0sim_engine.rs`), which is not merged. Where only Sim reaches a scenario, I call that `by luck`. "Sim+events" means the simulated disk with chosen events (#332). An `X` number refers to the section on suspected bugs at the end. Everything here comes from reading. I ran no test and reproduced nothing.
+**How to read the tables.** Coverage is `covered` (a test really produces the situation and would notice a mistake), `by luck` (a test can hit it but neither forces nor steers it, or hits it without checking the rule), `known bug` (an ignored test shows the engine failing), or `none`. "Sim" is the simulated machine in `the branch `turmoil-tests`` (`tests/test0sim_engine.rs`), which is not merged. Where only Sim reaches a scenario, I call that `by luck`. "Sim+events" means the simulated disk with chosen events (#332). An `X` number refers to the section on suspected bugs at the end. Everything here comes from reading. I ran no test and reproduced nothing.
 
 **What Shuttle needs here.** The pool, its page latches and the index latches use `ut0sync`, which switches them to Shuttle's types:
 
@@ -77,7 +77,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D11 | **Crash between doublewrite fsync, home writes and home fsync.** | Every page is whole after the restore, and the checkpoint isn't newer than any lost page. | covered: `power_failures_at_moments` (`CopiesSynced`, `PagesWritten`, `PagesSynced`), and `finds_a_missing_fsync_of_the_doublewrite_buffer` | Sim+events | high |
 | D12 | **fsync fails for one of two batches on the same file** (`Fil::flush`, `fil/fil0fil.rs:803`). The kernel reports a failed write-back once per open file, so the other batch gets "ok". | After a failed fsync no page of that file may be marked clean until it was written again. | none. See **X5** | P4 with the semantics of Linux | high |
 | D13 | **A home write fails with `ENOSPC`.** Files are extended with `set_len` (`fil0fil.rs:1018`), so they are sparse, and a full disk only shows up here, long after the commit. 1.0.6 writes zeros. | The page stays dirty, the checkpoint stands still, and the log isn't overwritten before the space is there again. | none | P4 | high |
-| D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on. Above the log capacity, `close` only prints an error (`log0log.rs:445`). | The log from the checkpoint on is never overwritten; writers wait or fail instead. | none: `log_margins_flush_the_pool_and_recovery_runs_over_it` has only small mtrs, none of which keeps a latch. See **X6** | Sim+events; P4 | high |
+| D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on. Above the log capacity, `close` only prints an error (`log0log.rs:445`). | The log from the checkpoint on is never overwritten; writers wait or fail instead. | known bug for a page that stays latched: `bug_a_value_larger_than_the_log`. Pages that stay dirty because of I/O errors have no test. In all other work the rule `needed_log_stays` checks every write of the log in the simulation. See **X6** | Sim+events; P4 | high |
 | D15 | **The margin loop with pages that can't be written.** `Preflush::flush_list` always says `true` (`preflush.rs:39`), and `checkpoint_margin` (`log0log.rs:1004`) goes round again. `preflush` (`backend.rs:1135`) sleeps 1 ms per round, so this is slow and not a busy loop. | The loop ends once the page is released; it doesn't wait for a page that its own task holds. | none | Shuttle (P1) or real threads | medium |
 | D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
@@ -156,7 +156,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | I6 | **It fails in the middle of a value** (`OutOfFileSpace` after k pages). | Rollback frees the k pages. | covered: the same test, with longer values | the same | high |
 | I7 | **A reader meets a value that is written or freed.** The reader has no latch on the row while it copies (`btr0blob.rs:939`). | A consistent read gets a whole value. Its read view must hold purge back. | covered: `readers_see_only_whole_values` (4 formats, real threads, values longer than the log buffer) | Shuttle (P2) for the rare orders | high |
 | I8 | **READ UNCOMMITTED meets a value that is being written.** | Documented: it may get a part of it. | none that must pass: `a_dirty_read_gets_whole_values` (harness `isolation.rs:190`) is ignored | — | medium |
-| I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change, and nothing checks the margin (`btr0blob.rs:512`). | The log since the checkpoint is never overwritten, or the insert is refused. | none: the largest test value is about 4 MB with 8 MB of log. See **X6** | unit test that compares the age with the capacity; crash in Sim | high |
+| I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change, and nothing checks the margin (`btr0blob.rs:512`). | The log since the checkpoint is never overwritten, or the insert is refused. | known bug: `bug_a_value_larger_than_the_log` (a value of 5 MB with 4 MB of log). See **X6** | Sim+events | high |
 | I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | none on main. Known bugs of #327, fixed on the branch in `the branch `turmoil-tests``, with sequential and random tests; without a crash between the steps | Sim with key changes of rows with values | high |
 | I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | by luck: the test of I7 | Shuttle (P2) | high |
 
@@ -242,11 +242,13 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 
 **X5. An fsync error can be lost between two batches (high; plausible, depends on the kernel).** On Linux a failed write-back is reported once per open file, and both batches use the same handle. Batch A gets `EIO`; batch B, whose pages failed too, gets "ok", marks them clean and advances `flush_counter`. The checkpoint may pass them.
 
-**X6. A large value, or many merges, can overwrite the log that recovery needs (high; sure that nothing prevents it).** The record's page stays latched in X for the whole value, and each page's mini-transaction changes the reference on it, so the oldest change stays where it was, and no checkpoint can pass it. `btr_store_big_rec_extern_fields` never checks the margin, and `LogState::close` only prints "the age of the last checkpoint … exceeds the log group capacity".
+**X6. A large value, or many merges, can overwrite the log that recovery needs (high; confirmed for a large value).** The record's page stays latched in X for the whole value, and each page's mini-transaction changes the reference on it, so the oldest change stays where it was, and no checkpoint can pass it. `btr_store_big_rec_extern_fields` never checks the margin, and `LogState::close` only prints "the age of the last checkpoint … exceeds the log group capacity".
 1. The log has its default size of 2 × 16 MB (`srv0conf.rs:284-285`).
 2. A row with a value of more than about 30 MB is inserted.
 3. The process is killed before the next checkpoint. The checkpoint's LSN points into log that was overwritten.
 4. Recovery finds no valid log there: changes are lost or the database doesn't open.
+
+`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `bug_a_large_value_loses_commits_of_others` the power fails while the value is being stored. The next start succeeds, but 100 rows that another transaction committed before are gone. The only sign is the message "the log scan stopped at lsn …, below the checkpoint lsn …". The bug is not fixed (#366). For many merges it is still a suspicion.
 
 As far as I can tell, 1.0.6 has the same limit. The shutdown merge (K16) has the weaker form that the background task checks only once a second.
 
@@ -307,5 +309,6 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 |---|---|---|---|---|
 | covered | 34 | 14 | 1 | 49 |
 | by luck | 20 | 17 | 4 | 41 |
-| none | 24 | 15 | 6 | 45 |
+| known bug | 2 | 0 | 0 | 2 |
+| none | 22 | 15 | 6 | 43 |
 | Sum | 78 | 46 | 11 | 135 |

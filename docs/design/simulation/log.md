@@ -19,8 +19,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 25 | 17 | 1 | 43 |
-| by luck | 9 | 6 | 1 | 16 |
-| covered | 31 | 4 | 1 | 36 |
+| by luck | 8 | 6 | 1 | 15 |
+| covered | 32 | 4 | 1 | 37 |
 | Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
@@ -134,9 +134,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `power_failures_at_moments` cuts the power in this write (`CheckpointBlock`), so that it is lost or not. It is never torn: the block is one sector of 512 bytes. For a damaged block there is the unit test `max_checkpoint_picks_highest_valid_and_prefers_slot_2_on_tie` in `log0group.rs`.
 
 ### B4. Old log is overwritten before the new checkpoint is durable
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: `complete_checkpoint` (639) frees log space for appenders after the fsync of slot N.
 - Rule: at no moment does the only durable checkpoint point into overwritten log. `nosync` gives this up by design.
+- Now: the rule `needed_log_stays` compares every write of the log with the last checkpoint that is durable, in every run of the simulation. In `power_failures_with_a_small_log` the log is often full. One planted mistake is a checkpoint that is not synced, the other is that nobody makes room in the log. A value that is larger than the log breaks the rule, see trees X6.
 
 ### B5. Writing the checkpoint fails and is retried
 - Coverage: none | Risk: high | Tool: Sim+err

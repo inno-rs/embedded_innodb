@@ -1082,3 +1082,68 @@ fn many_inserts_that_need_a_row_id() {
         });
     });
 }
+
+/// Commits a value of 5 MB, which is more than the log holds, unless the
+/// engine refuses it. The page of its row stays latched until all of it is
+/// stored, so no checkpoint can pass the first change.
+async fn commit_large_value(e: Engine) {
+    let trx = begin(&e).await;
+    {
+        let mut c = e.open_table(SHARED[0].0, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, 1).unwrap();
+        row.col_set_value(1, Some(b"00000001")).unwrap();
+        row.col_set_value(2, Some(&vec![1; 5 << 20])).unwrap();
+        let _ = c.insert_row(&row).await;
+    }
+    trx.commit().await.unwrap();
+}
+
+#[test]
+#[ignore = "BUG of the engine (#366): overwrites log that is still needed"]
+fn bug_a_value_larger_than_the_log() {
+    Machine::run(|m| {
+        m.live(commit_large_value);
+        test0rules::check(&m.events.trace());
+    });
+}
+
+/// The power fails while such a value is being stored. What others have
+/// committed must be there, or the engine must refuse to start.
+#[test]
+#[ignore = "BUG of the engine (#366): committed rows are gone, without an error"]
+fn bug_a_large_value_loses_commits_of_others() {
+    Machine::run(|m| {
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(10..110, 1000), false).await;
+            now = w.now;
+            let full = e.current_lsn().unwrap() + (9 << 19);
+            let stored = m.events.pause_at(move |c: &ChangesCommitted| {
+                c.lsns.is_some_and(|(_, end)| end > full)
+            });
+            tokio::select! {
+                _stopped = stored.reached() => m.disk.cut_power(),
+                () = commit_large_value(e) => m.disk.cut_power(),
+            }
+        });
+        let mut found = None;
+        let start = AssertUnwindSafe(|| {
+            m.live(async |e| found = Some(recovered(e).await.unwrap()));
+        });
+        match catch_unwind(start) {
+            Ok(()) => {
+                let (mut found, want) = (found.unwrap(), as_found(&now));
+                // The large one may be there or not.
+                found.get_mut(SHARED[0].0).unwrap().1.remove(&1);
+                assert!(found == want, "{}", difference(&want, &found));
+            }
+            Err(e) => {
+                let why = e.downcast_ref::<String>();
+                assert!(why.is_some_and(|w| w.starts_with("startup: ")));
+            }
+        }
+    });
+}

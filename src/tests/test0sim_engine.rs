@@ -165,6 +165,8 @@ struct Model {
     /// When the power failed during the work.
     failed_at: Option<Instant>,
     n_commits: usize,
+    /// To fill the log faster.
+    large_values: bool,
     /// How often the power failed at the [`Moment`] of the run.
     n_moments: usize,
 }
@@ -311,14 +313,14 @@ pub(super) fn difference(want: &Found, got: &Found) -> String {
 // ---------------------------------------------------------------------
 // Operations through the API.
 
-fn config(mode: u64, flush_method: &str) -> Config {
+fn config(mode: u64, flush_method: &str, log_file_size: u64) -> Config {
     let mut c = Config::new();
     let home = format!("{HOME}/");
     c.set_text("data_home_dir", &home).unwrap();
     c.set_text("log_group_home_dir", &home).unwrap();
     c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
     c.set_text("flush_method", flush_method).unwrap();
-    c.set_int("log_file_size", LOG_FILE_SIZE).unwrap();
+    c.set_int("log_file_size", log_file_size).unwrap();
     c.set_int("buffer_pool_size", 5 << 20).unwrap();
     c.set_int("lock_wait_timeout", 2).unwrap();
     c.set_int("flush_log_at_trx_commit", mode).unwrap();
@@ -347,8 +349,10 @@ fn b_of(seed: u64) -> Option<Vec<u8>> {
     Some((0..len as usize).map(|i| s.wrapping_add(i * 31) as u8).collect())
 }
 
-fn new_row(rng: &mut Rng) -> Row {
-    (rng.next(), if rng.below(4) == 0 { 0 } else { rng.next() })
+/// With `large`, half of the values in `b` have several pages.
+fn new_row(rng: &mut Rng, large: bool) -> Row {
+    let row = (rng.next(), if rng.below(4) == 0 { 0 } else { rng.next() });
+    if large && row.1 % 2 == 0 { (row.0, row.1 / 6 * 6) } else { row }
 }
 
 pub(super) async fn begin(e: &Engine) -> Trx {
@@ -559,6 +563,7 @@ async fn commit(e: &Engine, m: &Shared, k: usize, trx: Trx, ops: Vec<Op>) {
 
 /// Transactions of task `k` on its rows of the shared tables.
 async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
+    let large = m.lock().large_values;
     let mut tables = m.lock().tasks[k as usize].base.clone();
     for _ in 0..n_trx {
         let trx = begin(&e).await;
@@ -576,12 +581,12 @@ async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
                 (0..=4, _) | (_, None) => {
                     let id = rng.below(100_000) as u32 * DML_TASKS + k;
                     (
-                        Op::Put(table, id, new_row(&mut rng)),
+                        Op::Put(table, id, new_row(&mut rng, large)),
                         mine.contains_key(&id),
                     )
                 }
                 (5..=7, Some((id, old))) => {
-                    let new = new_row(&mut rng);
+                    let new = new_row(&mut rng, large);
                     // One column or both.
                     let row = [(new.0, old.1), (old.0, new.1), new]
                         [rng.below(3) as usize];
@@ -666,7 +671,8 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
             (3..=4, Some(name)) => {
                 let next = tables[&name].1.len() as u32;
                 for id in next..next + 5 + rng.below(20) as u32 {
-                    let op = Op::Put(name.clone(), id, new_row(&mut rng));
+                    let op =
+                        Op::Put(name.clone(), id, new_row(&mut rng, false));
                     dml(&e, &trx, &op, false).await.unwrap();
                     ops.push(op);
                 }
@@ -717,12 +723,18 @@ struct Setup {
     readers: bool,
     /// Shut down before the work of each round, not only of some.
     shutdown: bool,
+    /// [`Options::small_log`].
+    small_log: bool,
 }
 
 impl Setup {
+    fn log_file_size(&self) -> u64 {
+        if self.small_log { LOG_FILE_SIZE / 2 } else { LOG_FILE_SIZE }
+    }
+
     async fn start(&self) -> Engine {
         Engine::startup_with_backend(
-            config(self.mode, self.flush_method),
+            config(self.mode, self.flush_method, self.log_file_size()),
             Some("Barracuda"),
             PoolImpl::Hash,
             self.disk.backend(),
@@ -798,6 +810,9 @@ impl Setup {
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
         let checkpoints = tokio::spawn(async move {
+            if self.small_log {
+                return;
+            }
             loop {
                 let ms = 100 + rng.below(max_ms);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -873,6 +888,7 @@ fn simulate(seed: u64, opts: Options) -> String {
         events.print();
     }
     let model = Shared::default();
+    model.lock().large_values = opts.small_log;
     model.lock().tasks.resize_with(DDL_TASK + 1, Task::default);
     for t in &mut model.lock().tasks[..DDL_TASK] {
         for (name, _) in SHARED {
@@ -886,6 +902,8 @@ fn simulate(seed: u64, opts: Options) -> String {
         let last = round > ROUNDS;
         // Short lives often end in recovery.
         let max = 1 << (3 + rng.below(10));
+        // The log is only full in long ones.
+        let max = if opts.small_log { 1 << 12 } else { max };
         if round > 0 && !last {
             disk.fail_after(1 + rng.below(max));
         }
@@ -895,6 +913,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             disk: disk.clone(),
             readers: opts.readers,
             shutdown: opts.at_moment && moment.is_in_shutdown(),
+            small_log: opts.small_log,
         };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
@@ -1006,6 +1025,7 @@ impl Machine {
             disk,
             readers: false,
             shutdown: false,
+            small_log: false,
         }
     }
 
@@ -1058,8 +1078,9 @@ mod tests {
         let only = if opts.only_contents { "OnlyContents" } else { "" };
         let readers = if opts.readers { "Readers" } else { "" };
         let at_moment = if opts.at_moment { "AtMoment" } else { "" };
+        let small_log = if opts.small_log { "SmallLog" } else { "" };
         format!(
-            "{:?} {:?} {:?} {only} {readers} {at_moment}",
+            "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log}",
             opts.skip, opts.reveal, opts.plant
         )
     }
@@ -1081,12 +1102,15 @@ mod tests {
                 Plant::PurgeIgnoresViews,
                 Plant::RecoveryWithoutCopies,
                 Plant::RecoveryWithoutLogSync,
+                Plant::NoLogMargin,
+                Plant::CheckpointNotSynced,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
             only_contents: has("OnlyContents"),
             readers: has("Readers"),
             at_moment: has("AtMoment"),
+            small_log: has("SmallLog"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
             no_hash: false,
         }
@@ -1223,6 +1247,14 @@ mod tests {
         a_rule_finds(opts, seeds, "startup: DB_CORRUPTION");
     }
 
+    /// The same with a log that is often full: the engine has to make room
+    /// before it writes over the old part.
+    #[test]
+    fn power_failures_with_a_small_log() {
+        let opts = Options { small_log: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(8), opts);
+    }
+
     /// The same seed gives the same operations and files; another one does
     /// not.
     #[test]
@@ -1318,6 +1350,18 @@ mod tests {
         assert_eq!(moment, Moment::LogOfKilledProcess);
         let seeds = (first as u64..).step_by(MOMENTS.len());
         a_rule_finds(opts, seeds, "but the log is only synced up to");
+    }
+
+    #[test]
+    fn a_rule_finds_writes_over_log_that_is_still_needed() {
+        for (plant, first) in
+            [(Plant::NoLogMargin, 1), (Plant::CheckpointNotSynced, 5)]
+        {
+            let plant = Some(plant);
+            let opts =
+                Options { plant, small_log: true, ..Default::default() };
+            a_rule_finds(opts, first.., "but recovery would start");
+        }
     }
 
     #[test]
@@ -1502,7 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = config(1, "fsync");
+        let mut c = config(1, "fsync", LOG_FILE_SIZE);
         let home = format!("{}/", dir.path().display());
         c.set_text("data_home_dir", &home).unwrap();
         c.set_text("log_group_home_dir", &home).unwrap();

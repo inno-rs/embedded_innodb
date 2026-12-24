@@ -255,6 +255,20 @@ pub(crate) struct LogSynced {
     pub(crate) up_to: Lsn,
 }
 
+/// A write to the log files has replaced older log, the newest of which
+/// ended here. Read from the log blocks that the disk was given.
+#[derive(Debug, Clone)]
+pub(crate) struct LogOverwritten {
+    pub(crate) up_to: Lsn,
+}
+
+/// This checkpoint is durable: from now on recovery starts here or later.
+/// Read from what the disk was given.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointSynced {
+    pub(crate) lsn: Lsn,
+}
+
 /// The engine has died. If the power failed, what was not synced is lost, or
 /// left in part. If only the process was killed, all that it wrote is there,
 /// but no more durable than before.

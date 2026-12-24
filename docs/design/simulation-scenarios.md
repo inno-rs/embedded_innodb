@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 95 | 36 | 16 | 0 | 43 | 65 |
+| Log | 95 | 37 | 15 | 0 | 43 | 65 |
 | Transactions | 114 | 61 | 14 | 1 | 38 | 71 |
-| Trees | 135 | 49 | 41 | 0 | 45 | 78 |
+| Trees | 135 | 49 | 41 | 2 | 43 | 78 |
 | Tables | 141 | 41 | 19 | 0 | 81 | 88 |
 | Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **502** | **191** | **90** | **4** | **217** | **310** |
+| **Sum** | **502** | **192** | **89** | **6** | **215** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -68,6 +68,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
+| A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 
 ## What the missing tests need
 
@@ -86,7 +87,7 @@ Most gaps come from a few missing tools, so these come first:
 - **A crash during DDL, a start, or the creation of files** (tables C3, C8 to C10, C14; trees H8; between N3; log D7, F1, F4, F5, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
 - **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, A26, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
 - **A shutdown while calls run, and a second start** (transactions T-C16; tables B9, D11, D12, D20, G4). They are a task of their own.
-- **A full log** (trees D14, log B4) is still open, and the risk is high. No test compares each log write with the last durable checkpoint. A rule in `src/tests/test0rules.rs` could do that in every run of the simulation. For log A5, Shuttle has `log_wraps_during_checkpoints`.
+- **A full log** (trees D14, log B4) has a rule in `src/tests/test0rules.rs` instead, which checks every run of the simulation. Pages that stay dirty because of I/O errors (trees D14) belong to #366.
 - **Large values and undo records that are too big** (trees I4, between N10). They belong to the tests of large values.
 - **Not worth a test of their own:**
   - trees J3 and J7: `a_crash_in_a_split_or_a_merge` lets a file grow and frees pages, but no test says that a crash hit exactly these steps. A mistake there loses pages and no rows.
