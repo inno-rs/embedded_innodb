@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 94 | 25 | 20 | 0 | 49 | 64 |
 | Transactions | 114 | 44 | 23 | 1 | 46 | 71 |
-| Trees | 135 | 30 | 53 | 2 | 50 | 78 |
+| Trees | 135 | 32 | 53 | 0 | 50 | 78 |
 | Tables | 141 | 34 | 21 | 1 | 85 | 88 |
 | Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **501** | **136** | **118** | **7** | **240** | **309** |
+| **Sum** | **501** | **138** | **118** | **5** | **240** | **309** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.

@@ -425,8 +425,7 @@ mod tests {
     /// reference to a part of the value, or an empty one if not even the
     /// first page was written.
     #[tokio::test]
-    #[ignore = "BUG, as in 1.0.6: the rollback needs a free extent, too"]
-    async fn bug_a_value_that_does_not_fit_stays() {
+    async fn a_value_that_does_not_fit_is_undone() {
         let mut e = Env::new(KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(Format::Dynamic.flags()).await);
         let PageEnv::Mem(pages) = &e.io else { unreachable!() };
