@@ -23,9 +23,10 @@
 //! by `ib_shutdown`; every C call that awaits runs on the calling thread
 //! with `block_on`. C callbacks (visitors, the logger) are therefore
 //! called on the thread that made the C call, except for log messages
-//! emitted by background tasks. Calling the C ABI from inside a Tokio
-//! runtime is not supported (`block_on` would panic; the call returns
-//! `DB_ERROR`).
+//! emitted by background tasks. A thread with little stack left gets a
+//! larger one for the time of the call. A thread that is inside another
+//! Tokio runtime can't wait for this one, so a helper thread runs the call
+//! and its callbacks while the calling thread waits.
 //!
 //! # Ownership of handles
 //!
