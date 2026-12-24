@@ -50,7 +50,7 @@ fn val(key: u32, len: usize) -> Option<Vec<u8>> {
 
 /// Deletes the row `key` and doesn't look whether the leaf is worth
 /// merging, like the new scheme, in which that is done later.
-fn delete_only(io: &mut MemBtr, index: &IndexDef, key: u32) {
+pub(super) fn delete_only(io: &mut MemBtr, index: &IndexDef, key: u32) {
     let mut cur = BtrCur::for_index(index);
     assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
     block(frame_mut(io, cur.page))

@@ -713,12 +713,13 @@ both are right as long as the modify clock of the page is the same, so **a split
 raises the lower limit of a page has to increment its clock**, even if it moves no
 record.
 
-One case still follows `prev`: a scan that doesn't know the limit, because it came to
-its page through `next` or opened the cursor to go forward, and then turns round.
-Without `prev` it would need a second search. In the new format, the high key of the
-page before is the limit, so `move_to_next_page` has to keep it. For a cursor that was
-opened to go forward, the search has to keep the limit too, or a second search has to
-do.
+A scan doesn't know the limit if it came to its page through `next`, or if it opened
+the cursor to go forward, and then turns round. The older formats follow `prev` then.
+In the new format the scan first searches for the row it stands before, with
+`PAGE_CUR_L`. For an empty leaf that is its high key, and for an empty last leaf the
+right end of the tree. After this search it knows the limit, and goes on as above. So
+turning round can cost a second search, once. `move_to_next_page` could keep the high
+key of the page before instead, but every forward scan would pay for that.
 
 But scans aren't the only ones, as the issue suggests. These follow `prev` or check
 it:
@@ -727,7 +728,7 @@ it:
 |---|---|
 | `btr0pcur.rs:425`, forward scan | drop the check (done) |
 | `btr0pcur.rs:271,501` | only ask whether it is `FIL_NULL`, which stays right |
-| `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above (done, but for the case above) |
+| `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above (done; the older formats still follow `prev` when a scan turns round) |
 | `btr0cur.rs:306-331`, `BTR_MODIFY_TREE` latches the left neighbour | find it through the tree: the child of the pointer before, or the last page below the pointer before in an ancestor. The index latch is exclusive, so it can't change (done) |
 | `btr0cur.rs:1810`, `btr_cur_pess_upd_restore_supremum` | the same way through the tree (done) |
 | `btr0btr.rs:1199,1606,1817,2038`, split, level list, merge, discard | the same way through the tree, `btr_page_before` (done) |

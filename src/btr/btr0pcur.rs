@@ -446,10 +446,11 @@ impl BtrPcur {
     /// previous page isn't used.
     ///
     /// The limit isn't known if the cursor came to the page from the left,
-    /// or by a search that didn't keep it. Then it does what 1.0.6 does: it
-    /// stores the position and restores it with `BTR_SEARCH_PREV` /
-    /// `BTR_MODIFY_PREV`, which follows the link. A second search would do
-    /// without the link, but one search for each page has to be enough.
+    /// or by a search that didn't keep it. In the prefix format the link can
+    /// be wrong, so it searches for the limit first (`find_low`). In the
+    /// other formats it does what 1.0.6 does: it stores the position and
+    /// restores it with `BTR_SEARCH_PREV` / `BTR_MODIFY_PREV`, which follows
+    /// the link.
     pub async fn move_backward_from_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -468,6 +469,14 @@ impl BtrPcur {
         self.btr_cur.keep_low = true;
         if let Some(low) = self.btr_cur.low.take() {
             return self.move_below(io, index, &low).await;
+        }
+        if page_has_prefixes(frame(io, self.btr_cur.page).await?) {
+            if self.find_low(io, index).await?
+                && let Some(low) = self.btr_cur.low.take()
+            {
+                self.move_below(io, index, &low).await?;
+            }
+            return Ok(());
         }
         self.store_position(io, index).await?;
         io.commit().await?;
@@ -495,6 +504,36 @@ impl BtrPcur {
         self.latch_mode = latch_mode;
         self.stored = None;
         Ok(())
+    }
+
+    /// Searches again for the infimum that the cursor is on, so that the
+    /// limit of its page gets known. Commits the mini-transaction first.
+    /// Returns whether the cursor is on an infimum again. If not, others have
+    /// inserted rows or merged the page in between, and it is on the last
+    /// record before its old position.
+    async fn find_low<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<bool, DbErr> {
+        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
+        self.store_position(io, index).await?;
+        let stored = self.stored.take().ok_or(DbErr::Corruption)?;
+        io.commit().await?;
+        if let Some(next) = &stored.old_rec {
+            // The first record, or the high key of an empty leaf.
+            self.open_with_no_init(io, index, next, PAGE_CUR_L, latch_mode)
+                .await?;
+        } else {
+            // The last leaf, and it is empty.
+            self.open_at_index_side(io, false, index, latch_mode).await?;
+            let p = frame(io, self.btr_cur.page).await?;
+            if page_get_n_recs(p) == 0 {
+                self.btr_cur.rec = page_get_infimum_rec(p);
+            }
+        }
+        self.search_mode = search_mode;
+        Ok(self.is_before_first_on_page())
     }
 
     /// The step of [`move_backward_from_page`](Self::move_backward_from_page)
