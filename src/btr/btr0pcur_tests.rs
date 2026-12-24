@@ -9,7 +9,10 @@ mod tests {
 
     use crate::{
         btr::{
-            btr0btr::{btr_page_get_prev, btr_page_set_prev},
+            btr0btr::{
+                btr_node_ptr_get_child_page_no, btr_page_get_next,
+                btr_page_get_prev, btr_page_set_prev,
+            },
             btr0btr_tests::tests::{
                 SPACE, new_tree, new_tree_sized, tree_delete, tree_insert,
                 validate,
@@ -27,9 +30,15 @@ mod tests {
                 page_cur_lcg_next, page_cur_open_on_nth_rnd_user_rec,
                 page_cur_open_on_rnd_user_rec,
             },
-            page0page::{page_get_infimum_rec, page_get_level},
+            page0page::{
+                page_get_infimum_rec, page_get_level, page_is_leaf,
+                page_rec_get_next,
+            },
         },
-        rem::rem0types::{DICT_NORMALIZED, IndexDef},
+        rem::{
+            rem0rec::rec_get_offsets,
+            rem0types::{DICT_NORMALIZED, IndexDef},
+        },
         tests::test0utils::{kv_key, kv_rec_key},
     };
 
@@ -457,29 +466,85 @@ mod tests {
         firsts
     }
 
-    /// Makes `prev` of every page lead to the root, except where it is
-    /// `FIL_NULL`.
-    fn break_prev(io: &mut MemBtr, index: &IndexDef) {
-        let mut firsts = first_keys(io, index);
-        firsts.push(u32::MAX);
-        for k in firsts {
-            let mut cur = BtrCur::for_index(index);
-            block(btr_cur_search_to_nth_level(
-                io,
-                index,
-                0,
-                &kv_key(index, k),
-                PAGE_CUR_LE,
-                BTR_MODIFY_LEAF,
-                &mut cur,
-            ))
-            .unwrap();
-            let mut p = block(io.page_mut(SPACE, cur.page.page_no)).unwrap();
-            if btr_page_get_prev(p.bytes()) != FILL_NULL {
-                btr_page_set_prev(&mut p, index.page);
+    /// Sets `prev` of all pages on all levels: to the page before, or to
+    /// the root if `wrong`. `FIL_NULL` stays. Returns the number of levels.
+    fn set_prevs(io: &mut MemBtr, index: &IndexDef, wrong: bool) -> usize {
+        let mut levels = 1;
+        let mut first = index.page;
+        loop {
+            let (mut page_no, mut before) = (first, FILL_NULL);
+            while page_no != FILL_NULL {
+                let mut p = block(io.page_mut(SPACE, page_no)).unwrap();
+                if btr_page_get_prev(p.bytes()) != FILL_NULL {
+                    let prev = if wrong { index.page } else { before };
+                    btr_page_set_prev(&mut p, prev);
+                }
+                before = page_no;
+                page_no = btr_page_get_next(p.bytes());
+                block(io.commit()).unwrap();
             }
+            let p = block(io.page(SPACE, first)).unwrap();
+            if page_is_leaf(p) {
+                block(io.commit()).unwrap();
+                return levels;
+            }
+            let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+            let offsets = rec_get_offsets(p, rec, index, usize::MAX).unwrap();
+            first = btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
             block(io.commit()).unwrap();
+            levels += 1;
         }
+    }
+
+    /// Splits, merges and removals don't follow `prev`: with wrong links on
+    /// all levels the tree stays right, except for links that nobody has
+    /// written since. Grows a tree to three levels and empties it again.
+    #[rstest]
+    fn changes_do_not_follow_prev(
+        #[values(false, true)] comp: bool,
+        #[values(0, 1, 2)] order: u32,
+    ) {
+        const N: u32 = 4000;
+        let (mut io, index) = new_tree_sized(comp, 6000);
+        // Rising, falling, or mixed.
+        let key = |i: u32| match order {
+            0 => i,
+            1 => N - 1 - i,
+            _ => i * 677 % N,
+        };
+        let mut model = BTreeSet::new();
+        let mut levels = 0;
+        for (delete, i) in
+            (0..N).map(|i| (false, i)).chain((0..N).map(|i| (true, i)))
+        {
+            let k = key(i);
+            if delete {
+                assert!(tree_delete(&mut io, &index, k).unwrap());
+                model.remove(&k);
+            } else {
+                let v = vec![k as u8; 6000 + (k * 37 % 1900) as usize];
+                tree_insert(&mut io, &index, k, Some(&v)).unwrap();
+                model.insert(k);
+            }
+            if i % 20 == 0 {
+                levels = levels.max(set_prevs(&mut io, &index, true));
+            }
+            if i % 1000 == 0 {
+                for forward in [true, false] {
+                    let latch = BTR_SEARCH_LEAF;
+                    let (mut got, ..) = scan(&mut io, &index, forward, latch);
+                    if !forward {
+                        got.reverse();
+                    }
+                    assert!(got.iter().eq(&model));
+                }
+                set_prevs(&mut io, &index, false);
+                validate(&mut io, &index);
+            }
+        }
+        assert_eq!(levels, 3);
+        assert_eq!(set_prevs(&mut io, &index, false), 1);
+        validate(&mut io, &index);
     }
 
     /// Scans don't follow `prev`: they are right when it is wrong. A
@@ -514,7 +579,7 @@ mod tests {
             }
         }
         validate(&mut io, &index);
-        break_prev(&mut io, &index);
+        set_prevs(&mut io, &index, true);
 
         let (got, leaves, _) = scan(&mut io, &index, true, latch);
         assert_eq!(got, keys);
