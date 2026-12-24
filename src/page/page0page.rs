@@ -617,22 +617,29 @@ pub fn page_rec_set_next(p: &mut [u8], rec: usize, next: usize) {
 // ---------------------------------------------------------------------------
 // Directory.
 
-/// `page_dir_get_nth_slot`: the page offset of slot `n`.
+/// The size of a directory slot of `p`. (All page formats have the same
+/// slots so far; docs/design/page-format.md changes that.)
 #[inline]
-pub fn page_dir_get_nth_slot(n: SlotId) -> usize {
-    UNIV_PAGE_SIZE - PAGE_DIR - (n + 1) * PAGE_DIR_SLOT_SIZE
+pub fn page_dir_slot_size(_p: &[u8]) -> usize {
+    PAGE_DIR_SLOT_SIZE
+}
+
+/// `page_dir_get_nth_slot`: the page offset of slot `n` of `p`.
+#[inline]
+pub fn page_dir_get_nth_slot(p: &[u8], n: SlotId) -> usize {
+    UNIV_PAGE_SIZE - PAGE_DIR - (n + 1) * page_dir_slot_size(p)
 }
 
 /// `page_dir_slot_get_rec`.
 #[inline]
 pub fn page_dir_slot_get_rec(p: &[u8], n: SlotId) -> usize {
-    rd2(p, page_dir_get_nth_slot(n))
+    rd2(p, page_dir_get_nth_slot(p, n))
 }
 
 /// `page_dir_slot_set_rec`.
 #[inline]
 pub fn page_dir_slot_set_rec(p: &mut [u8], n: SlotId, rec: usize) {
-    wr2(p, page_dir_get_nth_slot(n), rec)
+    wr2(p, page_dir_get_nth_slot(p, n), rec)
 }
 
 /// `page_dir_slot_get_n_owned`.
@@ -659,10 +666,21 @@ pub fn page_dir_slot_set_n_owned(
     }
 }
 
-/// `page_dir_calc_reserved_space`.
+/// `page_dir_calc_reserved_space`: the directory space that `n_recs`
+/// records can need on `p`.
 #[inline]
-pub fn page_dir_calc_reserved_space(n_recs: usize) -> usize {
-    (PAGE_DIR_SLOT_SIZE * n_recs).div_ceil(PAGE_DIR_SLOT_MIN_N_OWNED)
+pub fn page_dir_calc_reserved_space(p: &[u8], n_recs: usize) -> usize {
+    page_dir_calc_reserved_space_low(page_dir_slot_size(p), n_recs)
+}
+
+/// [`page_dir_calc_reserved_space`] without a page, for slots of
+/// `slot_size` bytes.
+#[inline]
+pub fn page_dir_calc_reserved_space_low(
+    slot_size: usize,
+    n_recs: usize,
+) -> usize {
+    (slot_size * n_recs).div_ceil(PAGE_DIR_SLOT_MIN_N_OWNED)
 }
 
 /// `page_rec_find_owner_rec`.
@@ -740,7 +758,7 @@ pub fn page_dir_delete_slot(
         let rec = page_dir_slot_get_rec(p, i);
         page_dir_slot_set_rec(p, i - 1, rec);
     }
-    wr2(p, page_dir_get_nth_slot(n_slots - 1), 0);
+    wr2(p, page_dir_get_nth_slot(p, n_slots - 1), 0);
     page_dir_set_n_slots_zip(p, page_zip, n_slots - 1);
 }
 
@@ -753,12 +771,10 @@ pub fn page_dir_add_slot(
     let n_slots = page_dir_get_n_slots(p);
     debug_assert!(start < n_slots - 1);
     page_dir_set_n_slots_zip(p, page_zip, n_slots + 1);
-    let dst = page_dir_get_nth_slot(n_slots);
-    let len = (n_slots - 1 - start) * PAGE_DIR_SLOT_SIZE;
-    p.copy_within(
-        dst + PAGE_DIR_SLOT_SIZE..dst + PAGE_DIR_SLOT_SIZE + len,
-        dst,
-    );
+    let dst = page_dir_get_nth_slot(p, n_slots);
+    let slot_size = page_dir_slot_size(p);
+    let len = (n_slots - 1 - start) * slot_size;
+    p.copy_within(dst + slot_size..dst + slot_size + len, dst);
 }
 
 /// `page_dir_split_slot`: splits a slot that owns
@@ -828,9 +844,16 @@ pub fn page_dir_balance_slot(
 // ---------------------------------------------------------------------------
 // Space accounting.
 
-/// `page_get_free_space_of_empty`.
+/// `page_get_free_space_of_empty`: the space for records that `p` would
+/// have if it were empty.
 #[inline]
-pub fn page_get_free_space_of_empty(comp: bool) -> usize {
+pub fn page_get_free_space_of_empty(p: &[u8]) -> usize {
+    page_get_free_space_of_empty_low(page_is_comp(p))
+}
+
+/// [`page_get_free_space_of_empty`] without a page.
+#[inline]
+pub fn page_get_free_space_of_empty_low(comp: bool) -> usize {
     let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
     UNIV_PAGE_SIZE - end - PAGE_DIR - 2 * PAGE_DIR_SLOT_SIZE
 }
@@ -854,8 +877,8 @@ pub fn page_get_max_insert_size(p: &[u8], n_recs: usize) -> usize {
     let comp = page_is_comp(p);
     let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
     let occupied = usize::from(IndexPage::of(p).page.heap_top.get()) - end
-        + page_dir_calc_reserved_space(n_recs + page_dir_get_n_heap(p) - 2);
-    page_get_free_space_of_empty(comp).saturating_sub(occupied)
+        + page_dir_calc_reserved_space(p, n_recs + page_dir_get_n_heap(p) - 2);
+    page_get_free_space_of_empty(p).saturating_sub(occupied)
 }
 
 /// `page_get_max_insert_size_after_reorganize`.
@@ -864,8 +887,8 @@ pub fn page_get_max_insert_size_after_reorganize(
     n_recs: usize,
 ) -> usize {
     let occupied = page_get_data_size(p)
-        + page_dir_calc_reserved_space(n_recs + page_get_n_recs(p));
-    page_get_free_space_of_empty(page_is_comp(p)).saturating_sub(occupied)
+        + page_dir_calc_reserved_space(p, n_recs + page_get_n_recs(p));
+    page_get_free_space_of_empty(p).saturating_sub(occupied)
 }
 
 /// `page_rec_needs_ext`: whether a record of `rec_size` bytes must store
@@ -873,7 +896,7 @@ pub fn page_get_max_insert_size_after_reorganize(
 #[inline]
 pub fn page_rec_needs_ext(rec_size: usize, comp: bool) -> bool {
     rec_size >= crate::rem::rem0rec::REC_MAX_DATA_SIZE
-        || rec_size >= page_get_free_space_of_empty(comp) / 2
+        || rec_size >= page_get_free_space_of_empty_low(comp) / 2
 }
 
 /// `page_mem_alloc_heap`: `need` bytes from the top of the heap. Returns
@@ -1802,10 +1825,10 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
         return Err(format!("nonsensical number {n_slots} of page dir slots"));
     }
     let heap_top = usize::from(IndexPage::of(p).page.heap_top.get());
-    if heap_top > page_dir_get_nth_slot(n_slots - 1) {
+    if heap_top > page_dir_get_nth_slot(p, n_slots - 1) {
         return Err(format!(
             "record heap and dir overlap on a page, heap top {heap_top}, dir {}",
-            page_dir_get_nth_slot(n_slots - 1)
+            page_dir_get_nth_slot(p, n_slots - 1)
         ));
     }
     if page_dir_slot_get_rec(p, 0) != page_infimum_for(comp) {

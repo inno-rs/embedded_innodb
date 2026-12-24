@@ -44,7 +44,7 @@ use crate::{
         ibuf_index,
     },
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_SQL_NULL},
-    page::page0page::page_dir_calc_reserved_space,
+    page::page0page::{PAGE_DIR_SLOT_SIZE, page_dir_calc_reserved_space_low},
     rem::{
         rem0cmp::dtype_get_charset_coll,
         rem0rec::{
@@ -401,7 +401,10 @@ impl<'a> IbufRec<'a> {
             IbufRecFormat::New { comp: true } => {
                 let (entry, dummy) = self.build_entry()?;
                 return Ok(rec_get_converted_size(&dummy, &entry, 0)?
-                    + page_dir_calc_reserved_space(1));
+                    + page_dir_calc_reserved_space_low(
+                        PAGE_DIR_SLOT_SIZE,
+                        1,
+                    ));
             }
             IbufRecFormat::Old => 2,
             IbufRecFormat::New { comp: false } => 4,
@@ -417,7 +420,7 @@ impl<'a> IbufRec<'a> {
         }
         Ok(data_size
             + rec_get_converted_extra_size(data_size, n, 0)
-            + page_dir_calc_reserved_space(1))
+            + page_dir_calc_reserved_space_low(PAGE_DIR_SLOT_SIZE, 1))
     }
 }
 

@@ -1021,7 +1021,7 @@ fn btr_page_get_sure_split_rec(
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
     let insert_size = rec_get_converted_size_for(index, tuple, n_ext)?;
-    let mut free_space = page_get_free_space_of_empty(page_is_comp(p));
+    let mut free_space = page_get_free_space_of_empty(p);
     if zip_size != 0 {
         // Estimate the free space of an empty compressed page.
         free_space =
@@ -1029,7 +1029,8 @@ fn btr_page_get_sure_split_rec(
     }
     let total_data = page_get_data_size(p) + insert_size;
     let total_n_recs = page_get_n_recs(p) + 1;
-    let total_space = total_data + page_dir_calc_reserved_space(total_n_recs);
+    let total_space =
+        total_data + page_dir_calc_reserved_space(p, total_n_recs);
     let mut n = 0;
     let mut incl_data = 0;
     // `None` denotes the tuple.
@@ -1050,11 +1051,11 @@ fn btr_page_get_sure_split_rec(
             }
         }
         n += 1;
-        if incl_data + page_dir_calc_reserved_space(n) >= total_space / 2 {
+        if incl_data + page_dir_calc_reserved_space(p, n) >= total_space / 2 {
             break;
         }
     }
-    if incl_data + page_dir_calc_reserved_space(n) <= free_space {
+    if incl_data + page_dir_calc_reserved_space(p, n) <= free_space {
         let next_rec = match rec {
             Some(r) if r == ins_rec => return Ok(None),
             None => page_rec_get_next(p, ins_rec)?,
@@ -1087,7 +1088,7 @@ fn btr_page_insert_fits(
     n_ext: usize,
 ) -> Result<bool, DbErr> {
     let insert_size = rec_get_converted_size_for(index, tuple, n_ext)?;
-    let free_space = page_get_free_space_of_empty(page_is_comp(p));
+    let free_space = page_get_free_space_of_empty(p);
     let mut total_data = page_get_data_size(p) + insert_size;
     let mut total_n_recs = page_get_n_recs(p) + 1;
     let (mut rec, end_rec) = match split_rec {
@@ -1104,13 +1105,14 @@ fn btr_page_insert_fits(
             }
         }
     };
-    if total_data + page_dir_calc_reserved_space(total_n_recs) <= free_space {
+    if total_data + page_dir_calc_reserved_space(p, total_n_recs) <= free_space
+    {
         return Ok(true);
     }
     while rec != end_rec {
         total_data -= rec_get_offsets(p, rec, index, usize::MAX)?.size();
         total_n_recs -= 1;
-        if total_data + page_dir_calc_reserved_space(total_n_recs)
+        if total_data + page_dir_calc_reserved_space(p, total_n_recs)
             <= free_space
         {
             return Ok(true);
