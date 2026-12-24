@@ -26,9 +26,9 @@ use crate::{
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
-            page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
-            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
-            page_rec_is_supremum,
+            page_get_high_key_rec, page_get_infimum_rec, page_get_n_recs,
+            page_get_supremum_rec, page_has_prefixes, page_rec_get_next,
+            page_rec_get_prev, page_rec_is_infimum, page_rec_is_supremum,
         },
     },
     rem::{
@@ -503,7 +503,8 @@ impl BtrPcur {
     /// It ends on the same record as 1.0.6, because it matters for locking
     /// reads: with READ COMMITTED they lock a supremum that they pass. If the
     /// first record of the page has the key `low`, 1.0.6 ends on the last
-    /// record of the previous page, otherwise on its supremum.
+    /// record of the previous page, otherwise on its supremum. On an empty
+    /// page it ends on the supremum, because that has the lock of the gap.
     async fn move_below<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -513,13 +514,17 @@ impl BtrPcur {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
         let p = frame(io, self.btr_cur.page).await?;
         let first = page_rec_get_next(p, self.btr_cur.rec)?;
-        let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
-        let on_supremum = cmp_dtuple_rec(low, p, first, &offsets) != 0;
+        let on_supremum = page_rec_is_supremum(first) || {
+            let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
+            cmp_dtuple_rec(low, p, first, &offsets) != 0
+        };
         io.commit().await?;
         self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
         self.search_mode = search_mode;
-        if on_supremum && self.is_on_user_rec() {
-            let p = frame(io, self.btr_cur.page).await?;
+        let p = frame(io, self.btr_cur.page).await?;
+        if page_get_n_recs(p) == 0 {
+            self.btr_cur.rec = page_get_supremum_rec(p);
+        } else if on_supremum && self.is_on_user_rec() {
             let next = page_rec_get_next(p, self.btr_cur.rec)?;
             if page_rec_is_supremum(next) {
                 self.btr_cur.rec = next;
@@ -549,13 +554,32 @@ impl BtrPcur {
         let p = frame(io, page).await?;
         let mut rec = self.btr_cur.rec;
         if page_get_n_recs(p) == 0 {
+            // An empty leaf in the prefix format: before its high key.
+            if page_has_prefixes(p)
+                && let Some(high_key) = page_get_high_key_rec(p)
+            {
+                let n = index.n_unique_in_tree();
+                let old_rec =
+                    rec_copy_prefix_to_dtuple(p, high_key, index, n)?;
+                let modify_clock = io.modify_clock(page);
+                self.stored = Some(Stored {
+                    old_rec: Some(old_rec),
+                    rel_pos: RelPos::Before,
+                    page,
+                    modify_clock,
+                });
+                return Ok(());
+            }
             // An empty tree: no modify clock; restoring always searches.
+            // The last leaf in the prefix format can also be empty. Then the
+            // position is after the last record.
+            let has_prev = btr_page_get_prev(p) != FILL_NULL;
             if btr_page_get_next(p) != FILL_NULL
-                || btr_page_get_prev(p) != FILL_NULL
+                || (has_prev && !page_has_prefixes(p))
             {
                 return Err(DbErr::Corruption);
             }
-            let rel_pos = if page_rec_is_supremum(rec) {
+            let rel_pos = if has_prev || page_rec_is_supremum(rec) {
                 RelPos::AfterLastInTree
             } else {
                 RelPos::BeforeFirstInTree

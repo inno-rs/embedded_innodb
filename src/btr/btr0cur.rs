@@ -35,6 +35,7 @@ use crate::{
             page_ref,
         },
         btr0io::{BtrIo, PageLatch},
+        btr0merge::btr_merge_if_useful,
         btr0types::*,
     },
     data::data0types::{
@@ -600,7 +601,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
     let latch_mode =
         latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
-    debug_assert!(level == 0 || mode == PAGE_CUR_LE);
+    // `PAGE_CUR_L` finds the father of an empty leaf by its high key.
+    debug_assert!(level == 0 || matches!(mode, PAGE_CUR_L | PAGE_CUR_LE));
     debug_assert!(level == 0 || latch_mode == BTR_CONT_MODIFY_TREE);
     cursor.up_match = MATCH_UNDEFINED;
     cursor.low_match = MATCH_UNDEFINED;
@@ -1449,6 +1451,12 @@ pub fn btr_cur_compress_if_useful<'a, IO: BtrIo + ?Sized>(
 ) -> crate::buf::pool::runtime::BoxFuture<'a, Result<bool, DbErr>> {
     Box::pin(async move {
         debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+        let p = frame(io, cursor.page).await?;
+        if page_has_prefixes(p) {
+            let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
+            let key = dict_index_build_node_ptr(index, p, first, 0, 0)?;
+            return btr_merge_if_useful(io, index, cursor.page, &key).await;
+        }
         Ok(btr_cur_compress_recommendation(io, cursor, index).await?
             && btr_compress(io, cursor, index).await?)
     })
@@ -1596,6 +1604,16 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
             io, index, page, cursor.rec, &offsets, rb_ctx,
         )
         .await?;
+    }
+    let p = frame(io, page).await?;
+    if page_has_prefixes(p) {
+        // The last record goes too, and leaves an empty page if that can't
+        // be merged.
+        debug_assert_eq!(level, 0);
+        let key = dict_index_build_node_ptr(index, p, cursor.rec, 0, 0)?;
+        lock_update_delete(io, page, cursor.rec).await?;
+        cursor_delete_rec(io, cursor, index, &offsets).await?;
+        return btr_merge_if_useful(io, index, page, &key).await;
     }
     if n_recs < 2 && index.page != page.page_no {
         // The last record: drop the whole page.

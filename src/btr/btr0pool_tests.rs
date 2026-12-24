@@ -524,6 +524,10 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
             "RecClustDeleteMark",
             "RecUpdateInPlace",
         ] {
+            if t == "RecMinMark" && index.has_prefix_pages() {
+                // Merges never delete the first node pointer of a page.
+                continue;
+            }
             want.push(match t {
                 "PageCreate" if index.has_prefix_pages() => {
                     "MLogPageCreatePrefix".into()

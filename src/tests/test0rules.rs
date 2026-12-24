@@ -239,6 +239,11 @@ pub enum Plant {
     PrefixBehindKey,
     /// Reorganising a page loses its high key.
     HighKeyLost,
+    /// A page that takes over the rows of its right neighbour keeps its own
+    /// high key.
+    MergeLeavesHighKey,
+    /// A secondary leaf keeps its free bits when it takes over rows.
+    MergeKeepsFreeBits,
     /// A search key that ends within a prefix is only filled up with zeros,
     /// so it is below all records that begin with it.
     ShortKeyFilledWithZerosOnly,

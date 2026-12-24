@@ -4,7 +4,7 @@ use proptest::prelude::*;
 
 use crate::{
     btr::{
-        btr0btr::{btr_create, btr_validate_index},
+        btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0cur::*,
         btr0io::MemBtr,
         btr0types::*,
@@ -22,8 +22,11 @@ use crate::{
             page_is_leaf, page_rec_is_user_rec,
         },
     },
-    rem::rem0types::IndexDef,
-    tests::test0utils::{block, format_bits, kv_index, kv_rec_key, kv_tuple},
+    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
+    tests::{
+        test0rules::{Plant, plant},
+        test0utils::{block, format_bits, kv_index, kv_rec_key, kv_tuple},
+    },
 };
 
 #[test]
@@ -283,6 +286,49 @@ fn splits_set_both_halves_and_deletes_update() {
         block(btr_validate_index(&mut io, &index)).unwrap();
         block(io.commit()).unwrap();
     }
+}
+
+/// In the prefix format, an empty leaf takes over the rows of a full one.
+/// Its free bits said that it has room.
+fn merge_into_an_empty_leaf() -> Result<(), String> {
+    let mut io = MemBtr::new();
+    io.spaces.create_space(SPACE, 256);
+    block(fsp_header_init(&mut io, SPACE, 256, 0)).unwrap();
+    let type_ = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    let fields = vec![kv_index(true).fields[0].clone(), FieldDef::encoded(0)];
+    let mut index = IndexDef::new(11, SPACE, 0, true, type_, 2, fields);
+    index.page = block(btr_create_index(&mut io, index.type_, SPACE, &index))
+        .unwrap()
+        .unwrap();
+    block(io.commit()).unwrap();
+    for k in 0..400 {
+        insert(&mut io, &index, k, 150);
+    }
+    let mut lowered = false;
+    let mut old = leaves(&mut io, &index);
+    for k in 0..200 {
+        delete(&mut io, &index, k, 150).unwrap();
+        let new = leaves(&mut io, &index);
+        // Without inserts, only a merge lowers them.
+        lowered |= old.iter().zip(&new).any(|(o, n)| n.1 < o.1);
+        for &(id, bits, free) in &new {
+            if bits > free {
+                return Err(format!("{id}: bits {bits} > free {free}"));
+            }
+        }
+        old = new;
+    }
+    assert!(lowered);
+    Ok(())
+}
+
+#[test]
+fn merges_lower_the_free_bits() {
+    merge_into_an_empty_leaf().unwrap();
+    plant(Some(Plant::MergeKeepsFreeBits));
+    let found = merge_into_an_empty_leaf();
+    plant(None);
+    assert!(found.is_err());
 }
 
 proptest! {
