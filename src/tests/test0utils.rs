@@ -1,6 +1,7 @@
 use std::{mem::discriminant, sync::Arc};
 
 use crate::{
+    buf::pool::PoolImpl,
     data::data0types::{
         DATA_NOT_NULL, DField, DFieldBuilder, DTYPE_DECIMAL, DTYPE_DOUBLE,
         DTYPE_FLOAT, DTYPE_INT, DTYPE_INT_UNSIGNED, DTYPE_VARCHAR, DTuple,
@@ -20,7 +21,7 @@ use crate::{
         rem0rec::{RecOffsets, rec_get_offsets},
         rem0types::{FieldDef, IndexDef},
     },
-    srv::srv0srv::Config,
+    srv::{KeyFormat, srv0srv::Config},
     ut::ut0dbg::ut_a,
 };
 
@@ -652,4 +653,20 @@ pub fn block<F: std::future::Future>(fut: F) -> F::Output {
                 .expect("test runtime");
     }
     RT.with(|rt| rt.block_on(fut))
+}
+
+/// Whether `INNODB_FULL_TESTS` is set: the slow tests that do less in a
+/// normal run then run all their seeds, combinations and rounds.
+pub fn full_tests() -> bool {
+    std::env::var_os("INNODB_FULL_TESTS").is_some()
+}
+
+/// The key formats that a slow test runs with `pool`: one, or both in a
+/// full run ([`full_tests`]).
+pub fn key_formats(pool: PoolImpl) -> &'static [KeyFormat] {
+    match pool {
+        _ if full_tests() => &[KeyFormat::Typed, KeyFormat::Normalized],
+        PoolImpl::Hash => &[KeyFormat::Typed],
+        _ => &[KeyFormat::Normalized],
+    }
 }

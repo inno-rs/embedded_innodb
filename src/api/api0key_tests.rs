@@ -16,7 +16,7 @@ use rand_chacha::ChaCha8Rng;
 use super::*;
 use crate::{
     btr::btr0btr::btr_validate_index, row::row0test::validate_extern_pages,
-    srv::KeyFormat,
+    srv::KeyFormat, tests::test0utils::full_tests,
 };
 
 type Value = Option<Vec<u8>>;
@@ -670,8 +670,8 @@ async fn same_results(seed: u64) {
     norm.engine.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Runs `INNODB_KEY_SEEDS` (default 16) random tables from
-/// `INNODB_KEY_SEED` (default 0) on.
+/// Runs `INNODB_KEY_SEEDS` (default 16, or 32 in a full run) random tables
+/// from `INNODB_KEY_SEED` (default 0) on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_and_normalized_databases_agree() {
     let var = |name: &str, default: u64| {
@@ -679,7 +679,8 @@ async fn typed_and_normalized_databases_agree() {
     };
     let first = var("INNODB_KEY_SEED", 0);
     let mut set = tokio::task::JoinSet::new();
-    for seed in first..first + var("INNODB_KEY_SEEDS", 16) {
+    let n = var("INNODB_KEY_SEEDS", if full_tests() { 32 } else { 16 });
+    for seed in first..first + n {
         if set.len() == 8 {
             set.join_next().await.unwrap().unwrap();
         }

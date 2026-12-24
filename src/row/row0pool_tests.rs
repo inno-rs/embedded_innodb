@@ -38,6 +38,7 @@ mod tests {
             row0vers::{pcur_user_rec, row_vers_impl_x_locked},
         },
         srv::KeyFormat,
+        tests::test0utils::{full_tests, key_formats},
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -681,12 +682,15 @@ mod tests {
         )
     }
 
-    /// Each pool runs six seeds, two of them with each of the formats.
+    /// Each pool runs six seeds, two of them with each of the formats, or
+    /// all with each in a full run.
     async fn crash_matrix(imp: PoolImpl, formats: Formats) {
         let all = [TYPED, NORMALIZED, PREFIX];
         let i = all.iter().position(|f| *f == formats).unwrap() as u64;
         for kind in [Crash::Lost, Crash::Torn, Crash::Checkpoint] {
-            for seed in [2 * i + 1, 2 * i + 2] {
+            let seeds =
+                if full_tests() { 1..=6 } else { 2 * i + 1..=2 * i + 2 };
+            for seed in seeds {
                 let line = crash_and_recover(imp, kind, seed, formats).await;
                 println!("{line}");
             }
@@ -976,14 +980,17 @@ mod tests {
     /// page, and find the page split, merged or gone. The rows that nobody
     /// deletes appear in every scan, each once and in order.
     #[rstest]
-    #[case(PoolImpl::Hash, KeyFormat::Typed)]
-    #[case(PoolImpl::VmCache, KeyFormat::Normalized)]
-    #[case(PoolImpl::Array, KeyFormat::Normalized)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn backward_locking_scans_meet_changes(
-        #[case] imp: PoolImpl,
-        #[case] format: KeyFormat,
+        #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+        imp: PoolImpl,
     ) {
+        for &format in key_formats(imp) {
+            backward_locking_scans(imp, format).await;
+        }
+    }
+
+    async fn backward_locking_scans(imp: PoolImpl, format: KeyFormat) {
         use std::time::Duration;
         const ROWS: u32 = 1500;
         const RR: IsolationLevel = IsolationLevel::RepeatableRead;
@@ -1005,7 +1012,7 @@ mod tests {
             tokio::spawn(async move {
                 let purge = TrxPurge::new(&e.sys);
                 let mut rng = Rng(0x51_7CC1_B727_220A);
-                for round in 0..12 {
+                for round in 0..if full_tests() { 25 } else { 12 } {
                     let from = rng.below(u64::from(ROWS)) as u32;
                     let mut run: Vec<u32> =
                         (from..from + 100).filter(|c| c % 8 != 0).collect();

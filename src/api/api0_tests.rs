@@ -9,7 +9,9 @@ use super::{
     api0eng::{EngineInner, TableMeta},
     *,
 };
-use crate::{buf::pool::api::PoolImpl, srv::KeyFormat};
+use crate::{
+    buf::pool::api::PoolImpl, srv::KeyFormat, tests::test0utils::key_formats,
+};
 
 #[test]
 fn db_err_values_match_db0err_h() {
@@ -773,14 +775,17 @@ async fn transactions_and_ddl(
 /// and a restart, are merged when the leaves are read, and both trees
 /// stay valid. Then a normal shutdown merges what is left.
 #[rstest]
-#[case(PoolImpl::Hash, KeyFormat::Typed)]
-#[case(PoolImpl::VmCache, KeyFormat::Normalized)]
-#[case(PoolImpl::Array, KeyFormat::Normalized)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ibuf_survives_restart(
-    #[case] pool: PoolImpl,
-    #[case] format: KeyFormat,
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
 ) {
+    for &format in key_formats(pool) {
+        ibuf_restart(pool, format).await;
+    }
+}
+
+async fn ibuf_restart(pool: PoolImpl, format: KeyFormat) {
     const N: u32 = 12_000;
     // A permutation of 0..N: secondary keys arrive in random order.
     let key = |i: u32| (i.wrapping_mul(7919) % N, i);

@@ -40,7 +40,7 @@ mod tests {
             rem0rec::rec_get_offsets,
             rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
         },
-        tests::test0utils::{kv_key, kv_rec_key},
+        tests::test0utils::{full_tests, kv_key, kv_rec_key},
     };
 
     fn tree(
@@ -537,6 +537,7 @@ mod tests {
         };
         let mut model = BTreeSet::new();
         let mut levels = 0;
+        let every = if full_tests() { 20 } else { 200 };
         for (delete, i) in
             (0..N).map(|i| (false, i)).chain((0..N).map(|i| (true, i)))
         {
@@ -549,7 +550,7 @@ mod tests {
                 tree_insert(&mut io, &index, k, Some(&v)).unwrap();
                 model.insert(k);
             }
-            if i % 200 == 0 {
+            if i % every == 0 {
                 levels = levels.max(set_prevs(&mut io, &index, true));
             }
             if i % 1000 == 0 {

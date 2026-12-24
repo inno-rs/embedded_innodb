@@ -109,6 +109,16 @@ jobs:
         CARGO_PROFILE_DEV_OPT_LEVEL: "2"
         TURMOIL_SEEDS: "300"
       run: cargo test --lib test0sim_engine
+    # The tests that do less in a normal run, with all they can do. They are
+    # here because this job has an optimised engine already.
+    - name: Slow tests in full
+      if: github.event_name == 'push'
+      env:
+        CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+        INNODB_FULL_TESTS: "1"
+      run: >-
+        cargo test --lib -- row0pool_tests api0lsn_model_tests api0key_tests
+        api0cancel_tests ibuf_survives_restart changes_do_not_follow_prev
 
   # Nothing of the events, hooks and libraries of the simulation tests may be
   # in a release build.
