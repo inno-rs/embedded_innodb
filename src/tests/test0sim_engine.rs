@@ -1,0 +1,1123 @@
+//! The whole engine on a simulated machine ([`super::test0sim`]): start,
+//! work, power failure, restart, check.
+//!
+//! A run is a function of its seed. It creates a database and then, in
+//! several rounds, starts the engine on what the last power failure left,
+//! checks the contents, and works until the power fails at a random step of
+//! its I/O. That can be in recovery, in the check or in the shutdown too.
+//! In the last round the engine finishes its work, shuts down and is
+//! checked once more.
+//!
+//! The work: [`DML_TASKS`] tasks run transactions of inserts, updates and
+//! deletes on rows they own in two shared tables, with `BLOB`s of several
+//! pages, a secondary index and rollbacks (some because of deadlocks and
+//! timeouts, since their gaps interleave). A DDL task creates, fills,
+//! indexes, renames and drops tables, and another forces checkpoints.
+//!
+//! What must hold after a power failure ([`Model::check`]):
+//!
+//! * The rows of each task are what its first `n` commits made, for some
+//!   `n`: no commit is there in part, nothing of a rolled-back or open
+//!   transaction, and no commit without the ones before it.
+//! * With `flush_log_at_trx_commit = 1` no commit that returned is missing.
+//!   With 0 and 2 none is that returned [`MAX_LOSS`] before the failure.
+//! * With every setting, no commit is missing that the engine called
+//!   durable (`flushed_to_disk_lsn`), or that is older than one that
+//!   survived, in any task.
+//! * Every index holds the rows of the clustered index, and every tree and
+//!   tablespace is valid.
+//!
+//! Each run is a process of its own (this binary, executed again), since
+//! Tokio seeds `select!` from a counter of the process. See "Simulated
+//! power failures" in book/reference/contributing/testing.md.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    pin::Pin,
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+
+use parking_lot::Mutex;
+use tokio::time::Instant;
+
+use super::test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread};
+use crate::{
+    api::{
+        CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine, Error,
+        LckMode, ShutdownMode, SrchMode, TableSchema, TblFmt, Trx, TrxLevel,
+        Tuple,
+    },
+    buf::pool::PoolImpl,
+    innodb::innodb0types::Lsn,
+    log::log0log::Log,
+    trx::trx0types::TrxDictOp,
+};
+
+/// The seeds of a normal run are 1 to this, or `TURMOIL_SEEDS`.
+const DEFAULT_SEEDS: u64 = 40;
+/// Power failures of a run.
+const ROUNDS: u64 = 6;
+const HOME: &str = "/data";
+/// The shared tables.
+const SHARED: [(&str, TblFmt); 2] =
+    [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
+/// Task `k` owns the rows whose id is `k` modulo this.
+const DML_TASKS: u32 = 3;
+const DDL_TASK: usize = DML_TASKS as usize;
+/// With `flush_log_at_trx_commit` 0 and 2 the log is flushed about once a
+/// second.
+const MAX_LOSS: Duration = Duration::from_secs(3);
+
+// ---------------------------------------------------------------------
+// The model.
+
+/// A row as the seeds of its columns `v` and `b` (0: NULL).
+type Row = (u64, u64);
+type Rows = BTreeMap<u32, Row>;
+/// Tables by name, each with whether it has the index `by_v10`.
+type Tables = BTreeMap<String, (bool, Rows)>;
+
+#[derive(Debug, Clone)]
+enum Op {
+    Put(String, u32, Row),
+    Del(String, u32),
+    Create(String),
+    Index(String),
+    Rename(String, String),
+    Drop(String),
+}
+
+fn apply(t: &mut Tables, op: &Op) {
+    match op {
+        Op::Put(n, id, row) => {
+            t.get_mut(n).unwrap().1.insert(*id, *row);
+        }
+        Op::Del(n, id) => {
+            t.get_mut(n).unwrap().1.remove(id);
+        }
+        Op::Create(n) => {
+            t.insert(n.clone(), (false, Rows::new()));
+        }
+        Op::Index(n) => t.get_mut(n).unwrap().0 = true,
+        Op::Rename(from, to) => {
+            let x = t.remove(from).unwrap();
+            t.insert(to.clone(), x);
+        }
+        Op::Drop(n) => {
+            t.remove(n);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Commit {
+    ops: Vec<Op>,
+    /// The LSN before the commit, which is less than the commit's.
+    before: Lsn,
+    /// The LSN of the commit and the time it returned, if it did.
+    done: Option<(Lsn, Instant)>,
+}
+
+/// What one task did.
+#[derive(Debug, Default)]
+struct Task {
+    /// Its tables, or its part of the shared ones, after the last check.
+    base: Tables,
+    commits: Vec<Commit>,
+    /// The table that an uncommitted transaction is dropping. If that is
+    /// lost, recovery drops the table all the same, as 1.0.6
+    /// (`trx_rollback_active`).
+    dropping: Option<String>,
+}
+
+#[derive(Default)]
+struct Model {
+    /// The number in the name of the next table. A name is used once: as
+    /// with 1.0.6, a `CREATE TABLE` that the power cuts short leaves its
+    /// file, and then no table of that name can be created.
+    next_table: u32,
+    tasks: Vec<Task>,
+    /// The log of the engine that did the work.
+    log: Option<Arc<Log>>,
+    /// When the power failed during the work.
+    failed_at: Option<Instant>,
+    n_commits: usize,
+}
+
+type Shared = Arc<Mutex<Model>>;
+
+/// What was read back: like [`Tables`], with the contents hashed.
+type Found = BTreeMap<String, (bool, BTreeMap<u32, u64>)>;
+
+fn hash_row(v: &[u8], b: Option<&[u8]>) -> u64 {
+    let mut h = Hash(b.is_some() as u64);
+    h.add_bytes(v);
+    h.add_bytes(b.unwrap_or_default());
+    h.0
+}
+
+fn as_found(t: &Tables) -> Found {
+    t.iter()
+        .map(|(name, (indexed, rows))| {
+            let hashes = rows.iter().map(|(id, r)| {
+                (*id, hash_row(&v_of(r.0), b_of(r.1).as_deref()))
+            });
+            (name.clone(), (*indexed, hashes.collect()))
+        })
+        .collect()
+}
+
+impl Model {
+    /// Checks `found`, read after a restart, against the commits since the
+    /// last check, and starts a new list of them.
+    fn check(&mut self, mut found: Found, mode: u64) {
+        // Each task's part of what was found.
+        let mut parts: Vec<Found> = vec![Found::new(); DDL_TASK];
+        for (name, _) in SHARED {
+            let (indexed, rows) = found.remove(name).expect("shared table");
+            for (k, part) in parts.iter_mut().enumerate() {
+                let mine = rows
+                    .iter()
+                    .filter(|(id, _)| *id % DML_TASKS == k as u32)
+                    .map(|(id, r)| (*id, *r));
+                part.insert(name.into(), (indexed, mine.collect()));
+            }
+        }
+        parts.push(found);
+
+        // For each task, the fewest and the most commits that explain it.
+        let mut survived = Vec::new();
+        for (k, (task, part)) in self.tasks.iter_mut().zip(&parts).enumerate()
+        {
+            let mut state = task.base.clone();
+            let mut fits: Option<(usize, usize, Tables)> = None;
+            for n in 0..=task.commits.len() {
+                if n > 0 {
+                    for op in &task.commits[n - 1].ops {
+                        apply(&mut state, op);
+                    }
+                }
+                let mut s = state.clone();
+                let mut fit = as_found(&s) == *part;
+                // The next transaction can be a lost DROP TABLE.
+                let dropped = match task.commits.get(n).map(|c| &c.ops[..]) {
+                    Some([Op::Drop(t)]) => Some(t),
+                    Some(_) => None,
+                    None => task.dropping.as_ref(),
+                };
+                if !fit && let Some(t) = dropped {
+                    s.remove(t);
+                    fit = as_found(&s) == *part;
+                }
+                if fit {
+                    let first = fits.as_ref().map_or(n, |f| f.0);
+                    fits = Some((first, n, s));
+                }
+            }
+            let Some((min, max, state)) = fits else {
+                panic!(
+                    "task {k}: no prefix of its {} commits explains the \
+                     contents: {}",
+                    task.commits.len(),
+                    difference(&as_found(&state), part)
+                );
+            };
+            task.base = state;
+            survived.push((min, max));
+        }
+
+        // The log is a prefix too: what must be in it?
+        let flushed = self.log.as_ref().map_or(0, |l| l.flushed_to_disk_lsn());
+        let newest = self
+            .tasks
+            .iter()
+            .zip(&survived)
+            .filter(|(_, (min, _))| *min > 0)
+            .map(|(t, (min, _))| t.commits[min - 1].before)
+            .max()
+            .unwrap_or(0);
+        for (k, (t, (_, max))) in self.tasks.iter().zip(&survived).enumerate()
+        {
+            for (n, c) in t.commits.iter().enumerate().skip(*max) {
+                let Some((lsn, at)) = c.done else { continue };
+                let what = format!(
+                    "task {k}: commit {n} of {} at LSN {lsn} is lost",
+                    t.commits.len()
+                );
+                assert!(mode != 1, "{what}, but it had returned");
+                assert!(lsn > flushed, "{what}, but {flushed} was flushed");
+                assert!(lsn > newest, "{what}, but not one after {newest}");
+                let age = self.failed_at.map_or(Duration::MAX, |now| now - at);
+                assert!(age <= MAX_LOSS, "{what}, {age:?} after it returned");
+            }
+        }
+        for t in &mut self.tasks {
+            t.commits.clear();
+            t.dropping = None;
+        }
+        self.failed_at = None;
+    }
+}
+
+fn difference(want: &Found, got: &Found) -> String {
+    let names: BTreeSet<_> = want.keys().chain(got.keys()).collect();
+    for n in names {
+        let (Some(w), Some(g)) = (want.get(n), got.get(n)) else {
+            return format!(
+                "after all of them {n} exists: {}, but found: {}",
+                want.contains_key(n),
+                got.contains_key(n)
+            );
+        };
+        if w != g {
+            let ids: BTreeSet<_> = w.1.keys().chain(g.1.keys()).collect();
+            let ids: Vec<_> =
+                ids.into_iter().filter(|i| w.1.get(i) != g.1.get(i)).collect();
+            return format!(
+                "{n} differs from the state after all of them in the rows \
+                 {ids:?} (index {} and {})",
+                w.0, g.0
+            );
+        }
+    }
+    "nothing differs".into()
+}
+
+// ---------------------------------------------------------------------
+// Operations through the API.
+
+fn config(mode: u64, flush_method: &str) -> Config {
+    let mut c = Config::new();
+    let home = format!("{HOME}/");
+    c.set_text("data_home_dir", &home).unwrap();
+    c.set_text("log_group_home_dir", &home).unwrap();
+    c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
+    c.set_text("flush_method", flush_method).unwrap();
+    c.set_int("log_file_size", 2 << 20).unwrap();
+    c.set_int("buffer_pool_size", 5 << 20).unwrap();
+    c.set_int("lock_wait_timeout", 2).unwrap();
+    c.set_int("flush_log_at_trx_commit", mode).unwrap();
+    c.set_bool_on("file_per_table").unwrap();
+    c
+}
+
+/// `v`: a random secondary key and a filler.
+fn v_of(seed: u64) -> Vec<u8> {
+    let mut r = Rng::new(seed);
+    let k = r.below(100_000_000);
+    let mut v = format!("{k:08}").into_bytes();
+    v.resize(8 + r.below(240) as usize, b'a' + (k % 26) as u8);
+    v
+}
+
+/// `b`: NULL, a short value, or (one seed in 6) one of several pages.
+fn b_of(seed: u64) -> Option<Vec<u8>> {
+    if seed == 0 {
+        return None;
+    }
+    let mut r = Rng::new(seed);
+    let len =
+        if seed % 6 == 0 { 9_000 + r.below(30_000) } else { r.below(300) };
+    let s = r.next() as usize;
+    Some((0..len as usize).map(|i| s.wrapping_add(i * 31) as u8).collect())
+}
+
+fn new_row(rng: &mut Rng) -> Row {
+    (rng.next(), if rng.below(4) == 0 { 0 } else { rng.next() })
+}
+
+async fn begin(e: &Engine) -> Trx {
+    e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
+}
+
+async fn create_table(
+    trx: &Trx,
+    name: &str,
+    fmt: TblFmt,
+) -> Result<(), Error> {
+    let mut s = TableSchema::new(name, fmt, 0)?;
+    let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+    s.add_col("id", ColType::Int, attr, 0, 4)?;
+    s.add_varchar_col("v", 400)?;
+    s.add_blob_col("b")?;
+    {
+        let mut pk = s.add_index("PRIMARY")?;
+        pk.add_col("id", 0)?;
+        pk.set_clustered();
+    }
+    s.add_index("by_v")?.add_col("v", 0)?;
+    trx.table_create(&s).await.map(drop)
+}
+
+fn fill(t: &mut Tuple, id: u32, r: Row) -> Result<(), Error> {
+    t.write_u32(0, id)?;
+    t.col_set_value(1, Some(&v_of(r.0)))?;
+    t.col_set_value(2, b_of(r.1).as_deref())
+}
+
+/// Positions `c` (X-locking) on row `id`, which must exist.
+async fn seek(c: &mut Cursor<'_>, id: u32) -> Result<(), Error> {
+    c.set_lock_mode(LckMode::X).await?;
+    let mut k = c.clust_search_tuple_create();
+    k.write_u32(0, id)?;
+    let r = c.moveto(&k, SrchMode::Ge).await.into_result()?;
+    assert_eq!(r, 0, "row {id} not found");
+    Ok(())
+}
+
+/// Runs a [`Op::Put`] or [`Op::Del`]; `exists` tells an update from an
+/// insert.
+async fn dml(
+    e: &Engine,
+    trx: &Trx,
+    op: &Op,
+    exists: bool,
+) -> Result<(), Error> {
+    let (Op::Put(table, id, _) | Op::Del(table, id)) = op else {
+        unreachable!("{op:?}")
+    };
+    let mut c = e.open_table(table, Some(trx)).await?;
+    c.lock(LckMode::Ix).await?;
+    if exists {
+        seek(&mut c, *id).await?;
+    }
+    let Op::Put(_, _, row) = op else { return c.delete_row().await };
+    let mut new = c.clust_read_tuple_create();
+    fill(&mut new, *id, *row)?;
+    if !exists {
+        return c.insert_row(&new).await;
+    }
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await?;
+    c.update_row(&old, &new).await
+}
+
+/// The rows of `table` read through `index` (`None`: the clustered one).
+async fn scan(
+    e: &Engine,
+    trx: &Trx,
+    table: &str,
+    index: Option<&str>,
+) -> BTreeMap<u32, u64> {
+    let mut rows = BTreeMap::new();
+    let cur = e.open_table(table, Some(trx)).await.unwrap();
+    let name = index.unwrap_or(cur.index_name());
+    let mut c = cur.open_index_using_name(name).await.unwrap();
+    if index.is_some() {
+        c.set_cluster_access();
+    }
+    let mut t = cur.clust_read_tuple_create();
+    let mut last = Vec::new();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut t).await.unwrap();
+        let id = t.read_u32(0).unwrap().unwrap();
+        let v = t.col_get_value(1).unwrap().unwrap();
+        let key = match index {
+            Some(_) => v[..8].to_vec(),
+            None => id.to_be_bytes().to_vec(),
+        };
+        assert!(last <= key, "{table} {index:?}: not in key order");
+        last = key;
+        let row = hash_row(v, t.col_get_value(2).unwrap());
+        assert!(rows.insert(id, row).is_none(), "{table} {index:?}: {id}");
+        t.clear();
+        r = c.next().await;
+    }
+    let err = r.unwrap_err().code();
+    assert!(
+        matches!(err, DbErr::EndOfIndex | DbErr::RecordNotFound),
+        "{table} {index:?}: {err:?}"
+    );
+    rows
+}
+
+/// Reads every table through every index. With `validate` (when nothing
+/// else runs) also checks the trees and tablespaces.
+async fn read_all(e: &Engine, validate: bool) -> Found {
+    // The shared ones at once, while transactions that recovery found open
+    // are still rolled back.
+    let mut found = Found::new();
+    let shared = SHARED.map(|(name, _)| name.to_owned());
+    read_tables(e, shared.into(), validate, &mut found).await;
+
+    // The names of the others are only right after the rollback, as with
+    // 1.0.6: the dictionary has no versions.
+    e.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
+    let mut names = Vec::new();
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.schema_tables_iterate(&mut |n| {
+        if n.starts_with("db/d") {
+            names.push(n.to_owned());
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .await
+    .unwrap();
+    trx.commit().await.unwrap();
+    read_tables(e, names, validate, &mut found).await;
+    found
+}
+
+async fn read_tables(
+    e: &Engine,
+    names: Vec<String>,
+    validate: bool,
+    found: &mut Found,
+) {
+    let srv = e.srv().unwrap();
+    let trx = begin(e).await;
+    for table in names {
+        let rows = scan(e, &trx, &table, None).await;
+        let id = e.table_get_id(&table).await.unwrap();
+        let rt = srv.adapters.row_env().table(id.0).unwrap();
+        let mut indexed = false;
+        for index in &rt.indexes {
+            if validate {
+                let mut io = srv.io.mtr().await.unwrap();
+                crate::btr::btr0btr::btr_validate_index(&mut io, &index.def)
+                    .await
+                    .unwrap_or_else(|m| panic!("{table}: {m}"));
+            }
+            if !index.dict.is_clust() {
+                let name = index.dict.name.to_string();
+                indexed |= name == "by_v10";
+                let sec = scan(e, &trx, &table, Some(&name)).await;
+                assert!(sec == rows, "{table}.{name} differs from the rows");
+            }
+        }
+        if validate {
+            let mut m = srv.io.mtr().await.unwrap();
+            crate::fsp::fsp0fsp::fsp_validate(&mut m, rt.dict.space)
+                .await
+                .unwrap_or_else(|m| panic!("{table}: fsp_validate: {m:?}"));
+            m.commit().await.unwrap();
+        }
+        found.insert(table, (indexed, rows));
+    }
+    trx.commit().await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// The work.
+
+/// Commits `trx`, which did `ops`, and tells the model.
+async fn commit(e: &Engine, m: &Shared, k: usize, trx: Trx, ops: Vec<Op>) {
+    let before = e.current_lsn().unwrap();
+    let c = Commit { ops, before, done: None };
+    m.lock().tasks[k].commits.push(c);
+    let lsn = trx.commit_with_lsn().await.unwrap().unwrap_or(before);
+    let mut m = m.lock();
+    m.n_commits += 1;
+    let t = &mut m.tasks[k];
+    t.commits.last_mut().unwrap().done = Some((lsn, Instant::now()));
+    t.dropping = None;
+}
+
+/// Transactions of task `k` on its rows of the shared tables.
+async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
+    let mut tables = m.lock().tasks[k as usize].base.clone();
+    for _ in 0..n_trx {
+        let trx = begin(&e).await;
+        let mut after = tables.clone();
+        let mut ops = Vec::new();
+        let mut conflict = false;
+        for _ in 0..1 + rng.below(6) {
+            let table = SHARED[usize::from(rng.below(4) == 0)].0.to_owned();
+            let mine = &after[&table].1;
+            let pick = (!mine.is_empty()).then(|| {
+                let n = rng.below(mine.len() as u64) as usize;
+                mine.iter().nth(n).map(|(id, r)| (*id, *r)).unwrap()
+            });
+            let (op, exists) = match (rng.below(10), pick) {
+                (0..=4, _) | (_, None) => {
+                    let id = rng.below(100_000) as u32 * DML_TASKS + k;
+                    (
+                        Op::Put(table, id, new_row(&mut rng)),
+                        mine.contains_key(&id),
+                    )
+                }
+                (5..=7, Some((id, old))) => {
+                    let new = new_row(&mut rng);
+                    // One column or both.
+                    let row = [(new.0, old.1), (old.0, new.1), new]
+                        [rng.below(3) as usize];
+                    (Op::Put(table, id, row), true)
+                }
+                (_, Some((id, _))) => (Op::Del(table, id), true),
+            };
+            match dml(&e, &trx, &op, exists).await {
+                Ok(()) => {
+                    apply(&mut after, &op);
+                    ops.push(op);
+                }
+                Err(err) => match err.code() {
+                    DbErr::Deadlock | DbErr::LockWaitTimeout => {
+                        conflict = true;
+                        break;
+                    }
+                    _ => panic!("task {k}: {op:?}: {err:?}"),
+                },
+            }
+        }
+        if conflict || rng.below(5) == 0 {
+            trx.rollback().await.unwrap();
+        } else {
+            commit(&e, &m, k as usize, trx, ops).await;
+            tables = after;
+        }
+        if rng.below(4) == 0 {
+            tokio::time::sleep(Duration::from_millis(rng.below(50))).await;
+        }
+    }
+}
+
+/// Creates, fills, indexes, renames and drops tables of its own.
+async fn ddl_task(
+    e: Engine,
+    m: Shared,
+    mut rng: Rng,
+    n_trx: u64,
+    mark_dict_trx: bool,
+) {
+    let mut tables = m.lock().tasks[DDL_TASK].base.clone();
+    for _ in 0..n_trx {
+        tokio::time::sleep(Duration::from_millis(rng.below(200))).await;
+        let new = {
+            let mut m = m.lock();
+            m.next_table += 1;
+            format!("db/d{}", m.next_table)
+        };
+        let pick = (!tables.is_empty()).then(|| {
+            let n = rng.below(tables.len() as u64) as usize;
+            tables.keys().nth(n).unwrap().clone()
+        });
+        let trx = begin(&e).await;
+        let mut ops = Vec::new();
+        let kind = rng.below(8);
+        if mark_dict_trx && matches!(kind, 5 | 6) {
+            trx.itrx().unwrap().set_dict_operation(TrxDictOp::Index, 0);
+        }
+        match (kind, pick) {
+            (0..=2, _) | (_, None) => {
+                let per_table = CfgValue::Bool(rng.below(3) > 0);
+                e.cfg_set("file_per_table", per_table).unwrap();
+                trx.schema_lock_exclusive().await.unwrap();
+                let fmt = SHARED[rng.below(2) as usize].1;
+                create_table(&trx, &new, fmt).await.unwrap();
+                ops.push(Op::Create(new));
+            }
+            (3..=4, Some(name)) => {
+                let next = tables[&name].1.len() as u32;
+                for id in next..next + 5 + rng.below(20) as u32 {
+                    let op = Op::Put(name.clone(), id, new_row(&mut rng));
+                    dml(&e, &trx, &op, false).await.unwrap();
+                    ops.push(op);
+                }
+            }
+            (5, Some(name)) if !tables[&name].0 => {
+                trx.schema_lock_exclusive().await.unwrap();
+                let mut i =
+                    trx.index_schema_create("by_v10", &name).await.unwrap();
+                i.add_col("v", 10).unwrap();
+                trx.index_create(&i).await.unwrap();
+                ops.push(Op::Index(name));
+            }
+            (6, Some(name)) => {
+                trx.schema_lock_exclusive().await.unwrap();
+                if let Err(x) = trx.table_rename(&name, &new).await {
+                    // As with 1.0.6, a rename that the power cut short
+                    // leaves the file with the new name.
+                    assert_eq!(x.code(), DbErr::Error);
+                    trx.rollback().await.unwrap();
+                    continue;
+                }
+                ops.push(Op::Rename(name, new));
+            }
+            (_, Some(name)) => {
+                trx.schema_lock_exclusive().await.unwrap();
+                m.lock().tasks[DDL_TASK].dropping = Some(name.clone());
+                trx.table_drop(&name).await.unwrap();
+                ops.push(Op::Drop(name));
+            }
+        }
+        for op in &ops {
+            apply(&mut tables, op);
+        }
+        commit(&e, &m, DDL_TASK, trx, ops).await;
+    }
+}
+
+/// The settings of a run.
+#[derive(Clone)]
+struct Setup {
+    mode: u64,
+    flush_method: &'static str,
+    disk: Disk,
+}
+
+impl Setup {
+    async fn start(&self) -> Engine {
+        Engine::startup_with_backend(
+            config(self.mode, self.flush_method),
+            Some("Barracuda"),
+            PoolImpl::Hash,
+            self.disk.backend(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("startup: {e:?}"))
+    }
+
+    /// Creates the database and the shared tables.
+    async fn create_database(self) {
+        let e = self.start().await;
+        e.database_create("db").await.unwrap();
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        for (name, fmt) in SHARED {
+            create_table(&trx, name, fmt).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+
+    /// One start of the engine, until the power fails, or (`last`) until
+    /// its work is done.
+    async fn round(self, m: Shared, mut rng: Rng, last: bool) {
+        let mode = self.mode;
+        let mut e = self.start().await;
+        // At once, while recovered transactions may be rolled back.
+        let found = read_all(&e, false).await;
+        m.lock().check(found, mode);
+        if last || rng.below(3) == 0 {
+            e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+            e = self.start().await;
+            let found = read_all(&e, true).await;
+            m.lock().check(found, mode);
+        }
+
+        m.lock().log = Some(e.srv().unwrap().log.clone());
+        let n_trx = if last { 30 } else { u64::MAX };
+        let mut tasks = Vec::new();
+        for k in 0..DML_TASKS {
+            let rng = Rng::new(rng.next());
+            tasks.push(tokio::spawn(dml_task(
+                e.clone(),
+                m.clone(),
+                k,
+                rng,
+                n_trx,
+            )));
+        }
+        let ddl_rng = Rng::new(rng.next());
+        tasks.push(tokio::spawn(ddl_task(
+            e.clone(),
+            m.clone(),
+            ddl_rng,
+            n_trx,
+            !self.disk.reveals(Reveal::DictTrx),
+        )));
+        let srv = e.srv().unwrap().clone();
+        // The bugs behind these two need a long log after the checkpoint.
+        let rare = self.disk.reveals(Reveal::LogTail)
+            || self.disk.reveals(Reveal::OldCopies);
+        let max_ms = if rare { 2000 } else { 500 };
+        let checkpoints = tokio::spawn(async move {
+            loop {
+                let ms = 100 + rng.below(max_ms);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                srv.log
+                    .make_checkpoint_at(&srv.stack.pool, None, true)
+                    .await
+                    .unwrap();
+            }
+        });
+        for t in tasks {
+            t.await.unwrap();
+        }
+        checkpoints.abort();
+        let _ = checkpoints.await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        let e = self.start().await;
+        let found = read_all(&e, true).await;
+        // Nothing may be missing after a shutdown.
+        m.lock().check(found, 1);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------
+// Runs.
+
+/// Runs `seed` on this thread, which must be new. Panics if a check fails.
+fn simulate(seed: u64, opts: Options) -> String {
+    seed_thread(seed);
+    let mut rng = Rng::new(seed);
+    let mode = [1, 1, 1, 0, 2][rng.below(5) as usize];
+    let flush_method = ["fsync", "fsync", "O_DSYNC"][rng.below(3) as usize];
+    let disk = Disk::new(seed, Path::new(HOME), opts);
+    let model = Shared::default();
+    model.lock().tasks.resize_with(DDL_TASK + 1, Task::default);
+    for t in &mut model.lock().tasks[..DDL_TASK] {
+        for (name, _) in SHARED {
+            t.base.insert(name.into(), (false, Rows::new()));
+        }
+    }
+    // The first round creates the database, without a power failure: as with
+    // 1.0.6, half a database does not start.
+    for round in 0..=ROUNDS + 1 {
+        let last = round > ROUNDS;
+        // Short lives often end in recovery.
+        let max = 1 << (3 + rng.below(10));
+        if round > 0 && !last {
+            disk.fail_after(1 + rng.below(max));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let _g = disk.enter();
+        let setup = Setup { mode, flush_method, disk: disk.clone() };
+        let work_rng = Rng::new(rng.next());
+        let mut work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
+            Box::pin(setup.create_database())
+        } else {
+            Box::pin(setup.round(model.clone(), work_rng, last))
+        };
+        rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = disk.failed() => {
+                    // (Unless it was in the check after an earlier one.)
+                    let mut m = model.lock();
+                    m.failed_at = m.failed_at.or(Some(Instant::now()));
+                }
+                _ = &mut work => {}
+                // Everything waits for something that never comes.
+                _ = tokio::time::sleep(Duration::from_secs(3600)) => {
+                    panic!("hangs in round {round}")
+                }
+            }
+        });
+        // What was running stops where it is: dropping it would run code
+        // that a machine without power does not.
+        std::mem::forget((rt, work));
+        disk.power_off();
+    }
+    format!(
+        "seed {seed}: hash {:016x}, {} steps, {} commits, \
+         flush_log_at_trx_commit={mode}, {flush_method}",
+        disk.hash(),
+        disk.steps(),
+        model.lock().n_commits
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seed of a run, for [`child`].
+    const RUN_ENV: &str = "TURMOIL_RUN";
+
+    fn env(name: &str) -> Option<u64> {
+        let v = std::env::var(name).ok()?;
+        Some(v.parse().unwrap_or_else(|_| panic!("{name}={v}: not a number")))
+    }
+
+    /// `opts` as the value of `TURMOIL_OPTS`.
+    fn opts_to_env(opts: Options) -> String {
+        format!("{:?} {:?}", opts.skip, opts.reveal)
+    }
+
+    fn opts_from_env() -> Options {
+        let v = std::env::var("TURMOIL_OPTS").unwrap_or_default();
+        let has = |x: &str| v.contains(x);
+        Options {
+            skip: [Skip::Log, Skip::Data, Skip::Doublewrite]
+                .into_iter()
+                .find(|s| has(&format!("{:?}", Some(s)))),
+            reveal: [
+                Reveal::Names,
+                Reveal::Sizes,
+                Reveal::Logs,
+                Reveal::LogTail,
+                Reveal::OldCopies,
+                Reveal::DictTrx,
+            ]
+            .into_iter()
+            .find(|s| has(&format!("{:?}", Some(s)))),
+            trace: std::env::var_os("TURMOIL_TRACE").is_some(),
+        }
+    }
+
+    /// Binds this process to one processor. The engine sizes some of its
+    /// tables by their number, and a run must be the same on any machine.
+    fn use_one_processor(seed: u64) {
+        let size = size_of::<libc::cpu_set_t>();
+        // SAFETY: the set is plain bytes and `size` is its size.
+        unsafe {
+            let mut all: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(libc::sched_getaffinity(0, size, &mut all), 0);
+            let ours: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+                .filter(|c| libc::CPU_ISSET(*c, &all))
+                .collect();
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(ours[seed as usize % ours.len()], &mut one);
+            assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
+        }
+        assert_eq!(std::thread::available_parallelism().unwrap().get(), 1);
+    }
+
+    /// The process of one run; does nothing in a normal test run.
+    #[test]
+    fn child() {
+        let Some(seed) = env(RUN_ENV) else { return };
+        let opts = opts_from_env();
+        use_one_processor(seed);
+        // A panic in any task ends the run.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            println!("\nFAILED {info}");
+            hook(info);
+            std::process::exit(101);
+        }));
+        // Time does not pass in a simulation while a task runs in circles.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(120));
+            println!("\nFAILED no end after 120 s: a busy loop?");
+            std::process::exit(101);
+        });
+        let run = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || simulate(seed, opts))
+            .unwrap();
+        println!("\nPASSED {}", run.join().unwrap());
+    }
+
+    /// Runs `seed` in a process of its own; returns its result, or its
+    /// output if it failed.
+    fn run(seed: u64, opts: Options) -> Result<String, String> {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "tests::test0sim_engine::tests::child"]);
+        c.args(["--nocapture", "--test-threads=1"]);
+        c.env(RUN_ENV, seed.to_string());
+        c.env("TURMOIL_OPTS", opts_to_env(opts));
+        let out = c.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        match text.lines().find_map(|l| l.strip_prefix("PASSED ")) {
+            Some(l) if out.status.success() => Ok(l.to_owned()),
+            _ => Err(text + &String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+
+    /// The line of the output of a failed run that says why.
+    fn reason(out: &str) -> &str {
+        let i = out.find("\nFAILED ").expect("a run that failed a check");
+        out[i + 1..].split("\n\n").next().unwrap()
+    }
+
+    /// Runs seeds 1 to `n`, or `TURMOIL_SEED` alone, on several processors.
+    /// Fails if one fails.
+    fn run_all(n: u64, opts: Options) {
+        let seeds = match env("TURMOIL_SEED") {
+            Some(s) => s..=s,
+            None => 1..=n,
+        };
+        let next = Mutex::new(seeds);
+        let failed = Mutex::new(BTreeSet::new());
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get());
+        std::thread::scope(|s| {
+            for _ in 0..n.min(8) {
+                s.spawn(|| {
+                    loop {
+                        let Some(seed) = next.lock().next() else { return };
+                        match run(seed, opts) {
+                            Ok(line) => println!("{line}"),
+                            Err(out) => {
+                                println!("seed {seed} failed:\n{out}");
+                                failed.lock().insert(seed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let failed = failed.into_inner();
+        assert!(
+            failed.is_empty(),
+            "seeds {failed:?} failed; run one again with TURMOIL_SEED"
+        );
+    }
+
+    #[test]
+    fn power_failures() {
+        let n = env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS);
+        run_all(n, Options::default());
+    }
+
+    /// The same seed gives the same operations and files; another one does
+    /// not.
+    #[test]
+    fn a_run_is_a_function_of_its_seed() {
+        let mut results = BTreeSet::new();
+        for seed in 1..=4 {
+            let first = run(seed, Options::default()).unwrap();
+            assert_eq!(run(seed, Options::default()).unwrap(), first);
+            let hash = first.split("hash ").nth(1).unwrap();
+            assert!(results.insert(hash[..16].to_owned()), "{first}");
+        }
+    }
+
+    /// Leaving out an fsync is found: `seed` fails, twice in the same way,
+    /// and only without the fsync.
+    fn finds(skip: Skip, seed: u64) {
+        let opts = Options { skip: Some(skip), ..Options::default() };
+        let out = run(seed, opts).expect_err("not found");
+        println!("{skip:?}, seed {seed}: {}", reason(&out));
+        assert_eq!(reason(&run(seed, opts).unwrap_err()), reason(&out));
+        run(seed, Options::default()).unwrap();
+    }
+
+    #[test]
+    fn finds_a_missing_fsync_of_the_log() {
+        finds(Skip::Log, 1);
+    }
+
+    #[test]
+    fn finds_a_missing_fsync_of_the_data_files() {
+        finds(Skip::Data, 1);
+    }
+
+    #[test]
+    fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
+        finds(Skip::Doublewrite, 14);
+    }
+
+    /// Runs `seed` with something that other runs are spared.
+    fn with(reveal: Reveal, seed: u64) {
+        let opts = Options { reveal: Some(reveal), ..Options::default() };
+        if let Err(out) = run(seed, opts) {
+            panic!("{out}");
+        }
+    }
+
+    /// `write_up_to_task` (log0log.rs) fsyncs only the log files that its
+    /// own write was to, not those of earlier writes without an fsync. When
+    /// the log goes on in the next file, the end of the last one may never
+    /// be fsynced. Recovery stops there: all commits after it are lost, and
+    /// data files with later changes are damaged. 1.0.6 fsyncs all files of
+    /// the log (`fil_flush`).
+    #[test]
+    #[ignore = "BUG of the engine: a log file is left without an fsync"]
+    fn bug_log_file_without_fsync() {
+        with(Reveal::Logs, 12);
+    }
+
+    /// `Fil::extend_space_to_desired_size` does not fsync the longer file,
+    /// as 1.0.6 does. A log record can then survive that gives the
+    /// tablespace a size that its file does not have, and recovery does not
+    /// repair it.
+    #[test]
+    #[ignore = "BUG of the engine: the new size of a file is not fsynced"]
+    fn bug_extended_file_without_fsync() {
+        with(Reveal::Sizes, 3);
+    }
+
+    /// A `DROP TABLE` that a crash interrupts leaves a table that cannot be
+    /// opened, and recovery finishes the drop. It looks for the table by
+    /// its id, but `load_table_on_id` (dict0load.rs, as 1.0.6) looks only
+    /// at the first entry of that id. After a rename that is the old name,
+    /// marked as deleted until purge removes it. The table stays, and
+    /// opening it always fails with `DB_CORRUPTION`. (The seed is one with
+    /// `LogTail`, which has nothing to do with it.)
+    #[test]
+    #[ignore = "BUG of the engine: a renamed, half dropped table stays"]
+    fn bug_unfinished_drop_after_rename() {
+        with(Reveal::LogTail, 3556);
+    }
+
+    /// The pool uses the two blocks of the doublewrite buffer in any order,
+    /// so that the first can have an older copy of a page than the second.
+    /// `DblwrArea::restore_pages` restores the first copy that it finds. If
+    /// that is older than the checkpoint, changes are missing. In 1.0.6
+    /// the newest batch always comes first.
+    #[test]
+    #[ignore = "BUG of the engine: an old copy of a torn page is restored"]
+    fn bug_old_copy_in_doublewrite_buffer() {
+        with(Reveal::OldCopies, 232);
+    }
+
+    /// `Trx::index_create` does not mark its transaction as one on the
+    /// dictionary, as 1.0.6 does (`TRX_DICT_OP_INDEX`). After a crash it is
+    /// then rolled back when the tables are already loaded. The index is
+    /// deleted, but the loaded table still has it, with a tree whose pages
+    /// are free: reads find nothing in it.
+    #[test]
+    #[ignore = "BUG of the engine: an index that was rolled back is used"]
+    fn bug_unfinished_index_after_recovery() {
+        with(Reveal::DictTrx, 1634);
+    }
+
+    /// The same with `Trx::table_rename`: the loaded table keeps the new
+    /// name, and opening it by its right name fails with
+    /// `DB_DUPLICATE_KEY`. 1.0.6 does not mark that transaction either, but
+    /// loads a table only when it is used.
+    #[test]
+    #[ignore = "BUG of the engine: a table keeps a name that was rolled back"]
+    fn bug_unfinished_rename_after_recovery() {
+        with(Reveal::DictTrx, 4114);
+    }
+
+    /// `Log::checkpoint_at_oldest` tries the lock of the checkpoint, and if
+    /// it is taken waits for it, lets go of it and is called again. With
+    /// two tasks waiting, the lock always goes to one of them, so that none
+    /// ever gets it at the first try: all run in circles. (The simulation
+    /// found it in a run with few checkpoints, where the tasks waited in
+    /// `free_check`.)
+    #[tokio::test]
+    #[ignore = "BUG of the engine: tasks wait forever for a checkpoint"]
+    async fn bug_checkpoint_livelock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config(1, "fsync");
+        let home = format!("{}/", dir.path().display());
+        c.set_text("data_home_dir", &home).unwrap();
+        c.set_text("log_group_home_dir", &home).unwrap();
+        let e = Engine::startup(c, None).await.unwrap();
+        let srv = e.srv().unwrap().clone();
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let srv = srv.clone();
+                tokio::spawn(async move {
+                    let pool = &srv.stack.pool;
+                    for _ in 0..100 {
+                        srv.log
+                            .make_checkpoint_at(pool, None, true)
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            let end = tokio::time::timeout(Duration::from_secs(10), t).await;
+            end.expect("a checkpoint takes forever").unwrap();
+        }
+        drop(srv);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+
+    /// The engine, as 1.0.6, never fsyncs a directory. ext4, XFS and Btrfs
+    /// keep a new file whose contents were fsynced, but POSIX does not say
+    /// so.
+    #[test]
+    #[ignore = "fails: the engine does not fsync directories"]
+    fn directories_without_fsync() {
+        with(Reveal::Names, 1);
+    }
+}

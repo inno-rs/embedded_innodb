@@ -50,6 +50,44 @@
 6. **Scenario tests** — end-to-end tests with several sessions, lock waits and
    crashes that read like a story. See [Scenario tests](scenarios.md).
 
+## Simulated power failures
+
+`src/tests/test0sim_engine.rs` runs the whole engine on a simulated machine
+with the file system of [turmoil](https://github.com/tokio-rs/turmoil)
+(`turmoil-fs`), on Linux only. A run starts the engine through its public API,
+lets three tasks run transactions and one create, index, rename and drop
+tables, and cuts the power at a random step of the I/O. It then restarts the
+engine on what survived, checks it, and goes on, six times in a row; the power
+can also fail during recovery. The head of the file says what is checked.
+
+A write survives a power failure only if it was fsynced. Other writes are lost,
+or survive in part and in any order. Everything in a run follows from its seed:
+the work, the order of the tasks, the time (which is simulated), and what
+survives.
+
+```sh
+cargo test --lib test0sim_engine                     # the normal run
+TURMOIL_SEEDS=1000 cargo test --lib power_failures   # more seeds
+TURMOIL_SEED=17 cargo test --lib power_failures -- --nocapture   # one seed
+TURMOIL_SEED=17 TURMOIL_TRACE=1 cargo test --lib power_failures  # and its I/O
+```
+
+A failure prints the seed, the check that failed and the log of the engine. A
+run that has not ended after two minutes counts as failed. The same seed fails
+in the same way until the engine or the test does its I/O differently. After
+such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
+leave out an fsync on purpose and name a seed that notices; they need a new
+seed then, too.
+
+The simulation does not cover the thread pool and `io_uring` I/O, several
+threads at once, the vmcache pool, failing reads and writes, or a full disk.
+
+The ignored tests `bug_*` show known bugs of the engine, each with a seed.
+`Reveal` in `src/tests/test0sim.rs` lists what a normal run is spared, mostly
+because of these bugs, which would hide all others. Whoever fixes one removes
+its test and its entry in `Reveal`, with the code that depends on it, since the
+normal run then covers it.
+
 ## Rules
 
 - **Tests must pass in parallel.** `cargo test` runs tests on many threads, and

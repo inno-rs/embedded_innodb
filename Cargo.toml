@@ -27,6 +27,12 @@ rstest = { version = "0.26.1" }
 criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
 proptest = { version = "1.7.0" }
+# Paused time for the simulation of crashes (src/tests/test0sim.rs), and its
+# file system.
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+turmoil-fs = { version = "0.1.0" }
 
 # Model checking of the page latch (src/buf/pool, design 6.3). Enabled with
 # RUSTFLAGS="--cfg bufpool_loom" (not `loom`: Tokio reacts to that cfg).

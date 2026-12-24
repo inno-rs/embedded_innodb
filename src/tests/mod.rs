@@ -20,3 +20,11 @@ pub(crate) mod test0fsync;
 /// Runs a test under many thread schedules with Shuttle.
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;
+
+/// A simulated machine whose power can fail, on `turmoil-fs`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test0sim;
+
+/// The whole engine on it.
+#[cfg(all(test, target_os = "linux"))]
+mod test0sim_engine;
