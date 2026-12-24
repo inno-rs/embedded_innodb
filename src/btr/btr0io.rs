@@ -15,6 +15,8 @@
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 pub use crate::fut::fut0fut::PageLatch;
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::pool::{BufferPool, meta::ModifyClock},
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
@@ -454,6 +456,10 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
             buf::pool::LatchMode,
             ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE},
         };
+        #[cfg(test)]
+        if is_planted(Plant::FreeBitsNotLowered) {
+            return Ok(());
+        }
         let zip_size = FilePages::space_zip_size(self, page.space_id)?;
         let bm = ibuf0bitmap::ibuf_bitmap_page_id(zip_size, page);
         match self.latch_of(bm) {

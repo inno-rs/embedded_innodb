@@ -54,7 +54,7 @@ use super::{
     test0event::Recorder,
     test0moments::{self, MOMENTS, Moment},
     test0rules,
-    test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
+    test0sim::{Disk, Files, Hash, Options, Reveal, Rng, Skip, seed_thread},
 };
 use crate::{
     api::{
@@ -74,10 +74,10 @@ const ROUNDS: u64 = 6;
 /// With [`Options::at_moment`] the power fails after so many steps if the
 /// moment doesn't come.
 const MOMENT_STEPS: u64 = 2500;
-const HOME: &str = "/data";
+pub(super) const HOME: &str = "/data";
 const LOG_FILE_SIZE: u64 = 2 << 20;
 /// The shared tables.
-const SHARED: [(&str, TblFmt); 2] =
+pub(super) const SHARED: [(&str, TblFmt); 2] =
     [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
 /// Tasks that read, with [`Options::readers`].
 const READERS: usize = 2;
@@ -92,13 +92,13 @@ const MAX_LOSS: Duration = Duration::from_secs(3);
 // The model.
 
 /// A row as the seeds of its columns `v` and `b` (0: NULL).
-type Row = (u64, u64);
-type Rows = BTreeMap<u32, Row>;
+pub(super) type Row = (u64, u64);
+pub(super) type Rows = BTreeMap<u32, Row>;
 /// Tables by name, each with whether it has the index `by_v10`.
-type Tables = BTreeMap<String, (bool, Rows)>;
+pub(super) type Tables = BTreeMap<String, (bool, Rows)>;
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(super) enum Op {
     Put(String, u32, Row),
     Del(String, u32),
     Create(String),
@@ -107,7 +107,7 @@ enum Op {
     Drop(String),
 }
 
-fn apply(t: &mut Tables, op: &Op) {
+pub(super) fn apply(t: &mut Tables, op: &Op) {
     match op {
         Op::Put(n, id, row) => {
             t.get_mut(n).unwrap().1.insert(*id, *row);
@@ -172,7 +172,7 @@ struct Model {
 type Shared = Arc<Mutex<Model>>;
 
 /// What was read back: like [`Tables`], with the contents hashed.
-type Found = BTreeMap<String, (bool, BTreeMap<u32, u64>)>;
+pub(super) type Found = BTreeMap<String, (bool, BTreeMap<u32, u64>)>;
 
 fn hash_row(v: &[u8], b: Option<&[u8]>) -> u64 {
     let mut h = Hash(b.is_some() as u64);
@@ -181,7 +181,7 @@ fn hash_row(v: &[u8], b: Option<&[u8]>) -> u64 {
     h.0
 }
 
-fn as_found(t: &Tables) -> Found {
+pub(super) fn as_found(t: &Tables) -> Found {
     t.iter()
         .map(|(name, (indexed, rows))| {
             let hashes = rows.iter().map(|(id, r)| {
@@ -284,7 +284,7 @@ impl Model {
     }
 }
 
-fn difference(want: &Found, got: &Found) -> String {
+pub(super) fn difference(want: &Found, got: &Found) -> String {
     let names: BTreeSet<_> = want.keys().chain(got.keys()).collect();
     for n in names {
         let (Some(w), Some(g)) = (want.get(n), got.get(n)) else {
@@ -351,7 +351,7 @@ fn new_row(rng: &mut Rng) -> Row {
     (rng.next(), if rng.below(4) == 0 { 0 } else { rng.next() })
 }
 
-async fn begin(e: &Engine) -> Trx {
+pub(super) async fn begin(e: &Engine) -> Trx {
     e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
 }
 
@@ -392,7 +392,7 @@ async fn seek(c: &mut Cursor<'_>, id: u32) -> Result<(), Error> {
 
 /// Runs a [`Op::Put`] or [`Op::Del`]; `exists` tells an update from an
 /// insert.
-async fn dml(
+pub(super) async fn dml(
     e: &Engine,
     trx: &Trx,
     op: &Op,
@@ -418,7 +418,7 @@ async fn dml(
 }
 
 /// The rows of `table` read through `index` (`None`: the clustered one).
-async fn scan(
+pub(super) async fn scan(
     e: &Engine,
     trx: &Trx,
     table: &str,
@@ -460,7 +460,7 @@ async fn scan(
 /// Reads every table through every index. With `validate` (when nothing
 /// else runs) also checks the trees and tablespaces. A table in `drops` that
 /// cannot be opened counts as dropped.
-async fn read_all(
+pub(super) async fn read_all(
     e: &Engine,
     validate: bool,
     drops: &BTreeSet<String>,
@@ -960,27 +960,54 @@ fn simulate(seed: u64, opts: Options) -> String {
 /// A machine for tests that say themselves when the power fails, with a
 /// database that has the shared tables.
 #[derive(Clone)]
-struct Machine {
-    disk: Disk,
+pub(super) struct Machine {
+    pub(super) disk: Disk,
     /// What happened on it so far.
-    events: Recorder,
+    pub(super) events: Recorder,
 }
 
 impl Machine {
     /// Calls `test` with a new machine, on a thread of its own.
-    fn run(test: impl FnOnce(Machine) + Send) {
+    pub(super) fn run(test: impl FnOnce(Machine) + Send) {
+        Self::run_on(None, test);
+    }
+
+    /// The same with a machine that has these `files`.
+    pub(super) fn run_on(
+        files: Option<&Files>,
+        test: impl FnOnce(Machine) + Send,
+    ) {
         let test = || {
             seed_thread(1);
-            let disk = Disk::new(1, Path::new(HOME), Options::default());
+            let home = Path::new(HOME);
+            let disk = match files {
+                Some(files) => Disk::with_files(home, files),
+                None => {
+                    let opts = Options { no_hash: true, ..Options::default() };
+                    Disk::new(1, home, opts)
+                }
+            };
             let m = Machine { disk, events: Recorder::default() };
             let _listening = m.events.listen();
-            live(&m.disk, &m.events, m.setup().create_database(), false);
+            if files.is_none() {
+                live(&m.disk, &m.events, m.setup().create_database(), false);
+            }
             test(m);
         };
         std::thread::scope(|s| {
             let thread = std::thread::Builder::new().stack_size(64 << 20);
-            thread.spawn_scoped(s, test).unwrap().join().unwrap();
+            let r = thread.spawn_scoped(s, test).unwrap().join();
+            r.unwrap_or_else(|e| std::panic::resume_unwind(e));
         });
+    }
+
+    /// Another machine, on the same thread.
+    pub(super) fn new_disk(&self) -> Machine {
+        let opts = Options { no_hash: true, ..Options::default() };
+        let disk = Disk::new(1, Path::new(HOME), opts);
+        let m = Machine { disk, events: self.events.clone() };
+        live(&m.disk, &m.events, m.setup().create_database(), false);
+        m
     }
 
     fn setup(&self) -> Setup {
@@ -997,7 +1024,7 @@ impl Machine {
     /// Switches the machine on, starts the engine, and does `work` until it
     /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
     /// is not shut down.
-    fn live(&self, work: impl AsyncFnOnce(Engine)) {
+    pub(super) fn live(&self, work: impl AsyncFnOnce(Engine)) {
         live(
             &self.disk,
             &self.events,
@@ -1063,6 +1090,7 @@ mod tests {
             readers: has("Readers"),
             at_moment: has("AtMoment"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
+            no_hash: false,
         }
     }
 

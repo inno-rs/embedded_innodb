@@ -94,6 +94,13 @@ pub(crate) struct PageChanged {
     pub(crate) end: Lsn,
 }
 
+/// A mini-transaction has committed and released its pages. `lsns` are the
+/// start and the end of its log, if it has changed anything.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangesCommitted {
+    pub(crate) lsns: Option<(Lsn, Lsn)>,
+}
+
 /// The buffer pool forgets the changes of a page without writing them,
 /// because its tablespace is gone.
 #[derive(Debug, Clone)]
@@ -183,6 +190,11 @@ pub(crate) struct UndoLogFreed {
 pub(crate) struct DeletedRowRestored {
     pub(crate) trx: u64,
 }
+
+/// A merge has deleted an entry from the insert buffer in a mini-transaction
+/// of its own, after the one that inserted it into its page.
+#[derive(Debug, Clone)]
+pub(crate) struct MergedEntryDeleted;
 
 // ---------------------------------------------------------------------
 // What the simulated disk reports.

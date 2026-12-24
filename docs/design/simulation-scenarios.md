@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 94 | 34 | 16 | 0 | 44 | 64 |
-| Transactions | 114 | 44 | 23 | 1 | 46 | 71 |
-| Trees | 135 | 44 | 44 | 0 | 47 | 78 |
+| Transactions | 114 | 52 | 18 | 1 | 43 | 71 |
+| Trees | 135 | 48 | 41 | 0 | 46 | 78 |
 | Tables | 141 | 34 | 21 | 1 | 85 | 88 |
 | Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **501** | **159** | **105** | **5** | **232** | **309** |
+| **Sum** | **501** | **171** | **97** | **5** | **228** | **309** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.

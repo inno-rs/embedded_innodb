@@ -222,6 +222,9 @@ pub(crate) struct Options {
     pub(crate) only_contents: bool,
     /// Print every operation.
     pub(crate) trace: bool,
+    /// Leave the files out of the hash, which takes time. For tests that
+    /// don't compare runs.
+    pub(crate) no_hash: bool,
 }
 
 /// How far the log is durable, from the headers of the blocks written.
@@ -326,6 +329,9 @@ struct Inner {
     power: Notify,
 }
 
+/// The contents of all files.
+pub(crate) type Files = BTreeMap<PathBuf, Vec<u8>>;
+
 /// See the module docs. Clones share the disk.
 #[derive(Clone)]
 pub(crate) struct Disk(Arc<Inner>);
@@ -384,6 +390,41 @@ impl Disk {
         }))
     }
 
+    /// The files, as they are now.
+    pub(crate) fn files(&self) -> Files {
+        let _g = self.0.fs.enter();
+        let mut files = Files::new();
+        self.walk(|path, _| {
+            files.insert(path.to_owned(), fs::read(path).unwrap());
+        });
+        files
+    }
+
+    /// A new disk with `files`, all of them durable.
+    pub(crate) fn with_files(home: &Path, files: &Files) -> Disk {
+        let opts = Options { no_hash: true, ..Options::default() };
+        let disk = Disk::new(1, home, opts);
+        let _g = disk.enter();
+        for (path, contents) in files {
+            fs::create_dir_all(parent(path)).unwrap();
+            let file = fs::File::create(path).unwrap();
+            file.set_len(contents.len() as u64).unwrap();
+            // Most of it was never written.
+            let empty = [0; UNIV_PAGE_SIZE];
+            for (i, page) in contents.chunks(UNIV_PAGE_SIZE).enumerate() {
+                if page != &empty[..page.len()] {
+                    let at = (i * UNIV_PAGE_SIZE) as u64;
+                    file.write_all_at(page, at).unwrap();
+                }
+            }
+            file.sync_all().unwrap();
+            for dir in path.ancestors().skip(1) {
+                fs::sync_dir(dir).unwrap();
+            }
+        }
+        disk.clone()
+    }
+
     /// Enters the disk's file system on this thread.
     pub(crate) fn enter(&self) -> turmoil_fs::FsEnterGuard {
         self.0.fs.enter()
@@ -434,7 +475,7 @@ impl Disk {
     }
 
     fn restart(&self, killed: bool) {
-        let hash = self.hash_files();
+        let hash = if self.0.opts.no_hash { 0 } else { self.hash_files() };
         let mut st = self.0.st.lock();
         st.hash.add(hash);
         st.fail_at = u64::MAX;

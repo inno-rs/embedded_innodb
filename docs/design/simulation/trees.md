@@ -109,7 +109,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | F3 | **The commit is cancelled while it waits for a full log buffer** (`append_with`, `log0log.rs:845`). | The group is appended with all its pages noted, or the engine stops. | none. See **X2** | Shuttle (P1 and the log), or P4 with a slow log | high |
 | F4 | **The commit gets a log error** (`mtr0mtr.rs:1148`). The latches are released, and the frames have changes that no log covers. | No page with such a change is ever written. This relies on the log's sticky `failed` flag. | none | P4 | high |
 | F5 | **Kill or power failure between two groups.** | Recovery applies whole groups only. | covered: engine_crash; `row0pool_tests` `Lost`; Sim | Sim | high |
-| F6 | **A nested mtr commits before its outer one, and the crash comes between.** Free bits (`btr/btr0io.rs:441`), the ibuf bitmap (`ibuf0ibuf.rs:637`), the undo page. | Whatever the nested one says must be safe without the outer one: free bits are too low, never too high. | none: no crash is aimed there, and no test compares bits and space after recovery | Sim+events (crash between the two groups) | high |
+| F6 | **A nested mtr commits before its outer one, and the crash comes between.** Free bits (`btr/btr0io.rs:441`), the ibuf bitmap (`ibuf0ibuf.rs:637`), the undo page. | Whatever the nested one says must be safe without the outer one: free bits are too low, never too high. | covered for the free bits and the bit for buffered entries: `a_crash_in_a_split_or_a_merge` lets the engine die after every 41st mini-transaction of inserts, deletes and purge, and compares the bits with the space of each leaf after recovery; `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges. The undo page is not tested | Sim+events (crash between the two groups) | high |
 | F7 | **`commit_to_savepoint` and somebody who waits for a page of the group** (`mtr0mtr.rs:1087`). | The older latches are kept and the page notes are right. | covered: `commit_to_savepoint_keeps_the_older_latches`, blob tests | — | high |
 | F8 | **The index latch: a nested mtr asks for it again**, with a writer waiting. Tokio's lock is fair, so the second S waits for ever. | No task asks for the latch of an index twice through two mtrs. | by luck: `key_update_after_a_lock_wait_does_not_block_the_tree`, `implicit_lock_check_releases_the_clustered_leaf` force two such paths | Shuttle (P2), or a debug assertion per task | medium |
 
@@ -180,15 +180,15 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 |---|---|---|---|---|---|
 | K1 | **An entry is buffered while its page is read.** The insert looks at `peek` with the bitmap page in X (`ibuf0ibuf.rs:647`); the reader publishes the page, and then its hook reads the bit (`ibuf0merge.rs:119`). | Either the insert sees the page, or the merge sees the entry. | by luck: the workload tests with a small pool; nothing steers it | **Shuttle (P3)** | high |
 | K2 | **The bitmap latch is released before the entry is in the tree** (`bm.commit()`, `ibuf0ibuf.rs:676`). A reader then sees the bit, and must wait for the ibuf leaf. | It finds the entry. Its search must end on a page that the insert holds. | none | Shuttle (P3) | high |
-| K3 | **The insert only gets as far as the bit** (`Fail`, error, crash). | A set bit without an entry is harmless; an entry without a bit never happens. | by luck: `buffered_entries_survive_a_crash` crashes after the work, not between the mtrs | Sim+events | high |
+| K3 | **The insert only gets as far as the bit** (`Fail`, error, crash). | A set bit without an entry is harmless; an entry without a bit never happens. | covered for the crash: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges | Sim+events | high |
 | K4 | **The merge fails:** error or no frame when it reads the bitmap or the ibuf tree (`ibuf0merge.rs:119`, `:170`). The hook only writes a message (`:581`), and the page is there for everybody. | A page with buffered entries is never seen without them. | none. See **X4** | P4: fail the read of the bitmap page | high |
 | K5 | **It fails after some entries were inserted** (`?` at `:214`, `:219`). | As F2. | none. Part of X2 | P4 | high |
-| K6 | **Crash between inserting an entry and deleting it from the ibuf tree** (pessimistic path, `ibuf0merge.rs:235-236`). | Merging it again changes nothing. | by luck: `buffered_entries_survive_a_crash` is at a boundary | Sim+events | high |
+| K6 | **Crash between inserting an entry and deleting it from the ibuf tree** (pessimistic path, `ibuf0merge.rs:235-236`). | Merging it again changes nothing. | covered: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges, and at least one entry is deleted on its own | Sim+events | high |
 | K7 | **Two merges of one page:** the background merge takes a resident page (`ibuf0ibuf.rs:862`) while the page is being read again. | Every entry is applied once. | by luck: `shutdown_merge_and_background_...` has no other task | Shuttle (P3) | high |
 | K8 | **A page is freed and gets a new use while the merge is under way** (`page_created`, `ibuf0ibuf.rs:911`; `contract_ext` reads the list of pages to merge earlier, `:750`). | No entry of the old index gets into the new page. | by luck: `creating_a_page_deletes_stale_entries` is sequential | Shuttle (P3) | high |
 | K9 | **A space is dropped while merges or inserts for it run** (`ibuf0merge.rs:418`). Inserts don't look at `dropping`. | Nothing is buffered for the space afterwards, since its id could come back. | none: `discarded_space_entries_are_deleted` has no other task | Shuttle (P3) | medium |
 | K10 | **`drop_space` is cancelled in its wait loop.** The mark in `dropping` stays. | The mark goes, or the drop can be repeated. | none | cancellation | low |
-| K11 | **Free bits against the real space.** `ibuf_update_free_bits_if_full` counts on the page latch; two pages need `IBUF_BITMAP_MUTEX` (`ibuf0bitmap.rs:352`). | At each moment, and after each crash, the bits promise at most the space there is. | by luck: `check_merged` compares at the end, without a crash in between | Sim+events; Shuttle (P3) | high |
+| K11 | **Free bits against the real space.** `ibuf_update_free_bits_if_full` counts on the page latch; two pages need `IBUF_BITMAP_MUTEX` (`ibuf0bitmap.rs:352`). | At each moment, and after each crash, the bits promise at most the space there is. | covered for a crash: `a_crash_in_a_split_or_a_merge` lets the engine die after every 41st mini-transaction of inserts, deletes and purge, and compares the bits with the space of each leaf after recovery. It finds bits that are not lowered. Two tasks at the same time are left to Shuttle | Sim+events; Shuttle (P3) | high |
 | K12 | **Two tasks latch two bitmap pages** (a split whose halves have different bitmap pages). | No circle. | none | Shuttle (P3), pages 16383 and 16385 | medium |
 | K13 | **The insert buffer is full and contracts inside an insert** (`ibuf0ibuf.rs:563`, `:819`). The caller holds its index latch and a non-leaf page while other pages are read and latched in X. | No circle; no page of the same index that waits for the caller. | none | Shuttle (P3) with a small `max_size` | medium |
 | K14 | **The free list becomes empty during a pessimistic delete** (`btr0btr.rs:497` calls that corruption). `enough_free_for_insert` is an estimate. | It never becomes empty, also with several merges at once. | by luck: `check_sizes` in sequential tests | Shuttle (P3) | medium |
@@ -305,13 +305,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 30 | 14 | 0 | 44 |
-| by luck | 23 | 17 | 4 | 44 |
-| none | 25 | 15 | 7 | 47 |
-| Sum |
-|---|---|---|---|---|
-| covered | 28 | 14 | 0 | 42 |
-| by luck | 23 | 17 | 4 | 44 |
-| known bug | 2 | 0 | 0 | 2 |
-| none | 25 | 15 | 7 | 47 |
+| covered | 34 | 14 | 0 | 48 |
+| by luck | 20 | 17 | 4 | 41 |
+| none | 24 | 15 | 7 | 46 |
 | Sum | 78 | 46 | 11 | 135 |

@@ -14,6 +14,8 @@
 
 use std::{future::Future, sync::Arc};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
@@ -817,7 +819,13 @@ impl TrxPurge {
                 if *rx.borrow() {
                     return Ok(());
                 }
-                purge.run_until_idle(&mut row).await?;
+                #[cfg(test)]
+                if is_planted(Plant::PurgeNotStopped) {
+                    purge.run_until_idle(&mut row).await?;
+                }
+                if purge.run_batch(&mut row).await? > 0 {
+                    continue;
+                }
                 tokio::select! {
                     _ = rx.changed() => {}
                     _ = n.notified() => {}

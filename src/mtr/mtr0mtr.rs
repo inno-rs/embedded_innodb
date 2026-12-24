@@ -72,7 +72,10 @@ use crate::{
         page0types::{Page, PageRedo, PageWrite},
         page0zip::PageZipDes,
     },
-    ut::ut0sync::{AsyncRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard},
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AsyncRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard},
+    },
 };
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -1095,7 +1098,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         &mut self,
         savepoint: usize,
     ) -> Result<(), DbErr> {
-        self.commit_log().await?;
+        let _lsns = self.commit_log().await?;
         while self.memo.len() > savepoint {
             drop(self.memo.pop());
         }
@@ -1105,6 +1108,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                     PageState { zip_size: st.zip_size, ..Default::default() };
             }
         }
+        probe!(ChangesCommitted { lsns: _lsns });
         Ok(())
     }
 
@@ -1115,6 +1119,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         let lsns = self.commit_log().await?;
         let kept = self.take_kept(keep);
         self.release_all();
+        probe!(ChangesCommitted { lsns });
         Ok((lsns, kept))
     }
 
