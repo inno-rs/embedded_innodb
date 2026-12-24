@@ -80,7 +80,7 @@ use crate::{
         log0recv::{MlogBody, MlogRecord},
     },
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
-    page::page0types::{PageWrite, Sub, be, checked_range, set},
+    page::page0types::{PageWrite, Sub, Unlogged, be, checked_range, set},
 };
 
 pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
@@ -420,45 +420,43 @@ impl<B: AsRef<[u8]>> FspHeader<B> {
         Ok(FspHeader { page })
     }
 
-    fn field(&self, off: usize) -> u32 {
-        be::u32_at(self.page.as_ref(), FSP_HEADER_OFFSET + off)
-            .expect("space header fields lie inside the page")
+    fn fsp(&self) -> &SpaceHeader {
+        &SpacePage::ref_from_prefix(self.page.as_ref()).expect("sized").0.fsp
     }
 
     /// `FSP_SPACE_ID`.
     pub fn space_id(&self) -> SpaceId {
-        self.field(FSP_SPACE_ID)
+        self.fsp().space_id.get()
     }
 
     /// `FSP_NOT_USED`.
     pub fn not_used(&self) -> u32 {
-        self.field(FSP_NOT_USED)
+        self.fsp().not_used.get()
     }
 
     /// `FSP_SIZE`.
     pub fn size(&self) -> u32 {
-        self.field(FSP_SIZE)
+        self.fsp().size.get()
     }
 
     /// `FSP_FREE_LIMIT`.
     pub fn free_limit(&self) -> u32 {
-        self.field(FSP_FREE_LIMIT)
+        self.fsp().free_limit.get()
     }
 
     /// `FSP_SPACE_FLAGS`.
     pub fn space_flags(&self) -> u32 {
-        self.field(FSP_SPACE_FLAGS)
+        self.fsp().space_flags.get()
     }
 
     /// `FSP_FRAG_N_USED`.
     pub fn frag_n_used(&self) -> u32 {
-        self.field(FSP_FRAG_N_USED)
+        self.fsp().frag_n_used.get()
     }
 
     /// `FSP_SEG_ID`: the next segment id.
     pub fn seg_id(&self) -> u64 {
-        be::u64_at(self.page.as_ref(), FSP_HEADER_OFFSET + FSP_SEG_ID)
-            .expect("space header fields lie inside the page")
+        self.fsp().seg_id.get()
     }
 
     /// The base node of `list`.
@@ -481,36 +479,32 @@ impl<B: AsRef<[u8]>> FspHeader<B> {
 }
 
 impl<B: PageWrite> FspHeader<B> {
-    fn set_field(&mut self, off: usize, v: u32) {
-        self.page.write_u32(FSP_HEADER_OFFSET + off, v)
-    }
-
     pub fn set_space_id(&mut self, v: SpaceId) {
-        self.set_field(FSP_SPACE_ID, v)
+        set!(self.page, SpacePage, fsp.space_id, v)
     }
 
     pub fn set_not_used(&mut self, v: u32) {
-        self.set_field(FSP_NOT_USED, v)
+        set!(self.page, SpacePage, fsp.not_used, v)
     }
 
     pub fn set_size(&mut self, v: u32) {
-        self.set_field(FSP_SIZE, v)
+        set!(self.page, SpacePage, fsp.size, v)
     }
 
     pub fn set_free_limit(&mut self, v: u32) {
-        self.set_field(FSP_FREE_LIMIT, v)
+        set!(self.page, SpacePage, fsp.free_limit, v)
     }
 
     pub fn set_space_flags(&mut self, v: u32) {
-        self.set_field(FSP_SPACE_FLAGS, v)
+        set!(self.page, SpacePage, fsp.space_flags, v)
     }
 
     pub fn set_frag_n_used(&mut self, v: u32) {
-        self.set_field(FSP_FRAG_N_USED, v)
+        set!(self.page, SpacePage, fsp.frag_n_used, v)
     }
 
     pub fn set_seg_id(&mut self, v: u64) {
-        self.page.write_u64(FSP_HEADER_OFFSET + FSP_SEG_ID, v)
+        set!(self.page, SpacePage, fsp.seg_id, v)
     }
 
     /// The base node of `list`, mutably.
@@ -546,9 +540,13 @@ impl<B: AsRef<[u8]>> Xdes<B> {
         Ok(Xdes { buf })
     }
 
+    fn descr(&self) -> &ExtentDescr {
+        ExtentDescr::ref_from_prefix(self.buf.as_ref()).expect("sized").0
+    }
+
     /// `XDES_ID`.
     pub fn id(&self) -> u64 {
-        be::u64_at(self.buf.as_ref(), XDES_ID).expect("sized")
+        self.descr().id.get()
     }
 
     /// The list node (`XDES_FLST_NODE`).
@@ -559,7 +557,7 @@ impl<B: AsRef<[u8]>> Xdes<B> {
 
     /// `XDES_STATE` (0 if never initialized).
     pub fn state(&self) -> u32 {
-        be::u32_at(self.buf.as_ref(), XDES_STATE).expect("sized")
+        self.descr().state.get()
     }
 
     /// `xdes_get_bit`: bit `bit` (`XDES_FREE_BIT` / `XDES_CLEAN_BIT`) of
@@ -616,13 +614,13 @@ impl<B: AsRef<[u8]>> Xdes<B> {
 impl<B: PageWrite> Xdes<B> {
     /// `XDES_ID` (`MLOG_8BYTES`).
     pub fn set_id(&mut self, id: u64) {
-        self.buf.write_u64(XDES_ID, id)
+        set!(self.buf, ExtentDescr, id, id)
     }
 
     /// `xdes_set_state` (`MLOG_4BYTES`).
     pub fn set_state(&mut self, state: u32) {
         debug_assert!((XDES_FREE..=XDES_FSEG).contains(&state));
-        self.buf.write_u32(XDES_STATE, state)
+        set!(self.buf, ExtentDescr, state, state)
     }
 
     /// `xdes_set_bit`: rewrites the bitmap byte (`MLOG_1BYTE`).
@@ -665,14 +663,18 @@ impl<B: AsRef<[u8]>> Inode<B> {
         Ok(Inode { buf })
     }
 
+    fn inode(&self) -> &SegInode {
+        SegInode::ref_from_prefix(self.buf.as_ref()).expect("sized").0
+    }
+
     /// `FSEG_ID` (0: unused slot).
     pub fn id(&self) -> u64 {
-        be::u64_at(self.buf.as_ref(), FSEG_ID).expect("sized")
+        self.inode().id.get()
     }
 
     /// `FSEG_NOT_FULL_N_USED`.
     pub fn not_full_n_used(&self) -> u32 {
-        be::u32_at(self.buf.as_ref(), FSEG_NOT_FULL_N_USED).expect("sized")
+        self.inode().not_full_n_used.get()
     }
 
     /// The base node of `list`.
@@ -683,14 +685,12 @@ impl<B: AsRef<[u8]>> Inode<B> {
 
     /// `FSEG_MAGIC_N`.
     pub fn magic(&self) -> u32 {
-        be::u32_at(self.buf.as_ref(), FSEG_MAGIC_N).expect("sized")
+        self.inode().magic.get()
     }
 
     /// `fseg_get_nth_frag_page_no`.
     pub fn frag_page(&self, n: usize) -> PageNo {
-        debug_assert!(n < FSEG_FRAG_ARR_N_SLOTS);
-        be::u32_at(self.buf.as_ref(), FSEG_FRAG_ARR + n * FSEG_FRAG_SLOT_SIZE)
-            .expect("sized")
+        self.inode().frag_arr[n].get()
     }
 
     /// The used fragment pages, in slot order.
@@ -724,17 +724,17 @@ impl<B: AsRef<[u8]>> Inode<B> {
 impl<B: PageWrite> Inode<B> {
     /// `FSEG_ID` (`MLOG_8BYTES`).
     pub fn set_id(&mut self, id: u64) {
-        self.buf.write_u64(FSEG_ID, id)
+        set!(self.buf, SegInode, id, id)
     }
 
     /// `FSEG_NOT_FULL_N_USED` (`MLOG_4BYTES`).
     pub fn set_not_full_n_used(&mut self, v: u32) {
-        self.buf.write_u32(FSEG_NOT_FULL_N_USED, v)
+        set!(self.buf, SegInode, not_full_n_used, v)
     }
 
     /// `FSEG_MAGIC_N` (`MLOG_4BYTES`).
     pub fn set_magic(&mut self, v: u32) {
-        self.buf.write_u32(FSEG_MAGIC_N, v)
+        set!(self.buf, SegInode, magic, v)
     }
 
     /// `fseg_set_nth_frag_page_no` (`MLOG_4BYTES`).
@@ -1090,10 +1090,9 @@ pub fn ibuf_bitmap_page_init(p: &mut MtrPage<'_>) {
 /// `fsp_header_init_fields`: writes only the space id and flags (used past
 /// the buffer pool when `fil` creates a new `.ibd` file).
 pub fn fsp_header_init_fields(page: &mut [u8], space: SpaceId, flags: u32) {
-    be::set_u32(page, FSP_HEADER_OFFSET + FSP_SPACE_ID, space)
-        .expect("page sized");
-    be::set_u32(page, FSP_HEADER_OFFSET + FSP_SPACE_FLAGS, flags)
-        .expect("page sized");
+    let mut p = Unlogged(page);
+    set!(p, SpacePage, fsp.space_id, space);
+    set!(p, SpacePage, fsp.space_flags, flags);
 }
 
 /// `fsp_header_get_space_id`: the space id stored on a first page, or
