@@ -253,16 +253,16 @@ impl Srv {
     /// handles are now closed, each in a transaction of its own. Returns
     /// the number of tables still waiting.
     pub async fn drop_tables_in_background(&self) -> Result<usize, DbErr> {
-        for name in self.dict.background_drop_list() {
+        for id in self.dict.background_drop_list() {
             let latch = self.dict.lock_data_dictionary().await;
             let g = latch.mutex_guard().expect("exclusive");
             let t = self
                 .loader()
-                .table_get_low(g, name.as_bytes())
+                .table_get_on_id(g, id)
                 .await
                 .map_err(crate::srv::dict_err)?;
             let Some(t) = t else {
-                self.dict.remove_from_background_drop_list(&name);
+                self.dict.remove_from_background_drop_list(id);
                 continue;
             };
             if t.shared.n_handles_opened() > 0 {
@@ -274,7 +274,7 @@ impl Srv {
             let ops = SrvDdl::new(self, &trx).await?;
             let r = ops
                 .ddl()
-                .drop_table(&latch, &ops.dtrx, name.as_bytes(), false)
+                .drop_table(&latch, &ops.dtrx, t.name.as_bytes(), false)
                 .await;
             trx.commit().await?;
             drop(latch);
@@ -282,8 +282,10 @@ impl Srv {
             self.log.flush_up_to(self.log.get_lsn()).await?;
             self.refresh_row_table(t.id);
             match r {
-                Ok(()) => self.dict.remove_from_background_drop_list(&name),
-                Err(e) => warn!("background drop of {name} failed: {e:?}"),
+                Ok(()) => self.dict.remove_from_background_drop_list(id),
+                Err(e) => {
+                    warn!("background drop of {} failed: {e:?}", t.name)
+                }
             }
         }
         Ok(self.dict.background_drop_list().len())

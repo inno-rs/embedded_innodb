@@ -172,7 +172,7 @@ where
         if table.shared.n_handles_opened() > 0
             || table.shared.n_foreign_key_checks_running() > 0
         {
-            return if self.sys.add_to_background_drop_list(&table.name) {
+            return if self.sys.add_to_background_drop_list(table.id) {
                 Ok(())
             } else {
                 Err(DictErr::TablespaceDeleted)
@@ -640,13 +640,11 @@ where
         &self,
         new_trx: impl Fn() -> T,
     ) -> DictResult<usize> {
-        for name in self.sys.background_drop_list() {
+        for id in self.sys.background_drop_list() {
             let latch = self.sys.lock_data_dictionary().await;
             let g = Self::x(&latch)?;
-            let Some(t) =
-                self.loader().table_get_low(g, name.as_bytes()).await?
-            else {
-                self.sys.remove_from_background_drop_list(&name);
+            let Some(t) = self.loader().table_get_on_id(g, id).await? else {
+                self.sys.remove_from_background_drop_list(id);
                 continue;
             };
             if t.shared.n_handles_opened() > 0 {
@@ -654,10 +652,10 @@ where
             }
             let trx = new_trx();
             let r =
-                self.drop_table(&latch, &trx, name.as_bytes(), false).await;
+                self.drop_table(&latch, &trx, t.name.as_bytes(), false).await;
             trx.commit().await?;
             if r.is_ok() {
-                self.sys.remove_from_background_drop_list(&name);
+                self.sys.remove_from_background_drop_list(id);
             }
         }
         Ok(self.sys.background_drop_list().len())

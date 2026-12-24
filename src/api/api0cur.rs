@@ -401,7 +401,9 @@ impl<'t> Cursor<'t> {
         if !rt.clust().is_unique() {
             srv.reserve_row_id().await?;
         }
-        if self.is_stale(&srv) {
+        if srv.row_table(rt.id()).is_none()
+            && srv.dict.table_get_on_id_in_cache(rt.id()).is_none()
+        {
             return Err(Error::new(DbErr::TableNotFound));
         }
         row_insert_for_client(&srv.row_env(), t, &mut node)
