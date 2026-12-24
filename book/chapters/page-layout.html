@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The page, byte by byte | InnoDB, page by page</title>
+<meta name="description" content="A map of a real index page of InnoDB with every field in it, one record and its header up close, and the places a search touches.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The page, byte by byte</h1>
+<p class="lead">The <a href="page.html">chapter before this one</a> shows how a page works, with a drawing that isn't to scale. This one is the map. Every byte on it has its real place, and every number comes from a real page.</p>
+<p>The page belongs to the accounts table. This engine wrote it: 304 rows went in, in no particular order, and 4 of them were deleted again. The key is the id. The table is small enough for a single page, so this page is the root of its tree and a leaf at the same time.</p>
+
+<h2>The map</h2>
+<p>There are three views of the same page. The first shows all of it, with a small block for each row. The other two show the beginning and the end, where the fields are only a few bytes long, with the bytes written in hexadecimal. What you select turns <span class="k new">yellow</span>. If it points to something else in the page, that turns white.</p>
+<figure id="map"></figure>
+<p>The two headers, infimum and supremum take 120 bytes, and the trailer takes 8. All the rest is for rows and the directory. The rows grow from the top and the directory from the bottom, so neither needs a limit of its own.</p>
+<p>All numbers are stored with their largest part first. So the two bytes 00 38 are the number 56, and that is how many slots the directory has.</p>
+
+<h2>One record</h2>
+<p>A row on a page is called a record. Its position is the byte where the key begins. Everything that is needed to read it lies in front of that position, and the columns lie behind it. So a search can compare the key without looking at the rest first.</p>
+<figure id="record"></figure>
+<p>An empty owner and an owner that is <code>NULL</code> are not the same, and the record keeps them apart. The empty one has a length of 0. For <code>NULL</code> there is only a bit.</p>
+<p>The key is a <a href="keys.html">normalised key</a>, so comparing it with another one takes nothing but its bytes. The third example shows what happens to a name with a space at the end. The key drops the space, and the restore field remembers it.</p>
+<p>The link to the next record is a distance and not a position. The transaction and the roll pointer lead to <a href="versions.html">old versions</a> of the row.</p>
+
+<h2>From a slot to a record</h2>
+<p>A slot in the directory is as small as it can be. It has two bytes, and they say where in the page a record is. They don't say anything about its key.</p>
+<figure id="slots"></figure>
+<p>This makes the directory cheap. A new row in the middle of the key order moves no other row, and usually no slot either. A slot is only added when a group has grown to more than eight records.</p>
+
+<h2>What a search touches</h2>
+<p>A search halves the directory until only one group is left, and then walks through that group. Since a slot has no key in it, every step has to go to a record and look there. Here is one search, with all the places it reads.</p>
+<figure id="search"></figure>
+<p>Reading a few bytes from memory isn't slow in itself. But a processor can calculate a hundred times or more while it waits for one piece of main memory. It keeps pieces it used lately in a small, fast cache, and it fetches the next ones early if it can guess them. Here it can't guess. Where a step leads is only known when the comparison before it is finished.</p>
+<p>In a page that has been used just now, all of this is in the cache, and a search is quick. In a large table most pages aren't. Then the squares have to come from main memory, one after another.</p>
+<p>So it would help if the first steps could stay in one place. The next page describes <a href="page-prefixes.html">a plan for that</a>.</p>
+
+<p class="more">The offsets are the constants in <code>src/fil/fil0types.rs</code>, <code>src/page/page0page.rs</code> and <code>src/rem/rem0rec.rs</code>, and the search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>. The figures compare the same records as the engine does on this page, for each of its 300 keys. The third record is from the index on owner, in the same file. The figures show the compact format. The reference also describes the older one, and has tables of everything: <a href="on-disk/index-page.html">index page layout</a>, <a href="on-disk/fil-page.html">file header and trailer</a>, and <a href="on-disk/records.html">record format</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/page-bytes.js"></script>
+<script src="js/pagekit.js"></script>
+<script src="js/page-layout.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

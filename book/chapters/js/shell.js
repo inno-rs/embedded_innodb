@@ -3,6 +3,8 @@
 
 const CHAPTERS = [
   ["page.html", "A page", "16 KiB, and where every byte of it goes"],
+  ["page-layout.html", "The page, byte by byte", "A map of a real page, and what a search touches", "sub"],
+  ["page-prefixes.html", "Key prefixes", "A plan: find a row with fewer jumps", "sub"],
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
   ["latches.html", "Latch crabbing", "Many threads in one tree, and nobody gets lost", "sub"],
   ["keys.html", "Normalised keys", "Encode a key once, then compare nothing but bytes", "sub"],

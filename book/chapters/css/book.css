@@ -153,6 +153,49 @@ thead th { border: 0; color: var(--quiet); }
 @media (max-width: 700px) { .keycol { grid-template-columns: 1fr 1fr; } .keytype { grid-column: 1 / -1; } }
 @media (prefers-reduced-motion: reduce) { .keybytes i { animation: none; } }
 
+/* The map of a page: bytes that can be chosen, and what is known about them. */
+.bytehint { font-size: .75rem; text-align: center; color: var(--quiet); margin: 0 0 8px; }
+.bytemap { padding: 6px 14px 14px; color: #a993d1; font-size: .75rem; line-height: 1.3; }
+.bytecap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 2ch; margin: 14px 0 8px; }
+.bytecap > :first-child { color: #efe6ff; font-size: .8125rem; }
+.byte { --bg: #432a72; --fg: #efe6ff; background: var(--bg); color: var(--fg); fill: var(--bg); }
+.byte.fil { --bg: #8f5df0; --fg: #f6f0ff; }
+.byte.idx { --bg: #5b2fae; }
+.byte.seg { --bg: #4b3079; }
+.byte.sys { --bg: #b79aef; --fg: #2a1747; }
+.byte.rec { --bg: #cdb7f6; --fg: #2a1747; }
+.byte.key { --bg: #f6f0ff; --fg: #2a1747; }
+.byte.gone { --bg: #6a4a9f; }
+.byte.free { --bg: #2c1a4d; }
+.byte.dir { --bg: #a77bff; --fg: #2a1747; }
+.byte.end { --bg: #1f1138; --fg: #cdb7f6; box-shadow: inset 0 0 0 1px #a993d1; }
+.byte.to { --bg: #fff; --fg: #2a1747; }
+.byte.free.to { --bg: #5d3f97; }
+.byte.on { --bg: var(--yellow); --fg: #2a1747; }
+.whole { display: grid; grid-template-columns: 7ch 1fr; }
+.whole svg { width: 100%; min-width: 0; height: 288px; cursor: pointer; }
+.scale { display: grid; grid-template-rows: repeat(4, 72px); }
+.bytes { display: grid; grid-template-columns: 7ch repeat(var(--cols), minmax(0, 1fr)); gap: 3px 0; }
+.bytes .off { grid-column: 1; align-self: center; }
+.bytemap button { display: block; min-width: 0; min-height: 42px; margin: 0 1px; padding: 4px 0 3px; border: 0; border-radius: 4px; font: inherit; line-height: 1.35; cursor: pointer; }
+.bytemap button:focus-visible { outline-color: #fff; outline-offset: 1px; position: relative; }
+.bytemap button > :first-child { display: block; min-height: 1.35em; padding: 0 4px; overflow: hidden; white-space: nowrap; font-size: .6875rem; }
+.hx { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); font-size: .8125rem; }
+.hx i { font-style: normal; text-align: center; }
+.bits { display: grid; grid-template-columns: repeat(40, minmax(0, 1fr)); }
+.bits .hx { font-size: .75rem; }
+.bytelegend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 18px 0 0; }
+.bytelegend span { display: flex; align-items: center; gap: 7px; }
+.bytelegend i { width: 13px; height: 13px; border-radius: 3px; }
+.byte.free, .bytelegend .free { stroke: #432a72; box-shadow: inset 0 0 0 1px #432a72; }
+.bytecard { margin: 12px 2px 0; min-height: 10.4em; font-size: .9375rem; line-height: 1.7; color: #efe6ff; }
+.bytecard > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 2ch; }
+.bytecard b { color: var(--yellow); font-size: 1.125rem; }
+.bytecard b + span { font-size: .8125rem; color: #b9a5dd; overflow-wrap: anywhere; }
+.bytecard code { background: var(--well); color: #efe6ff; }
+.bytecard p { margin: 6px 0 0; }
+@media (max-width: 700px) { .bytemap { padding: 2px 8px 10px; } .bytecard { min-height: 17em; } .bits .hx, .bits button > :first-child { font-size: .625rem; padding: 0; } .bytes .off { font-size: .625rem; } .bytes { grid-template-columns: 5ch repeat(var(--cols), minmax(0, 1fr)); } }
+
 /* Reference pages, made from Markdown by book/src/main.rs. */
 .reference h1 { font-size: clamp(1.875rem, 5vw, 2.5rem); line-height: 1.2; }
 .reference h2 { margin-top: 52px; }
