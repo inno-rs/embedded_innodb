@@ -48,9 +48,8 @@ the 24 pass.
   and checkpoints; MVCC read views, undo logging, rollback, savepoints and purge;
   table and record locking (gap and next-key) with deadlock detection; a
   persistent data dictionary with DDL; and checkpoint-based crash recovery.
-- **Async-first, no blocked threads.** Built on Tokio with cancellation-safe
-  engine futures and async-aware page latches, so a B-tree descent awaits a page
-  read instead of parking a thread. Background work — the flusher, checkpoints
+- **Async-first, no blocked threads.** Built on Tokio with async-aware page
+  latches, so a B-tree descent awaits a page read instead of parking a thread. Background work — the flusher, checkpoints
   and purge — runs as tasks rather than dedicated OS threads.
 - **Benchmarks included.** YCSB-core (workloads A–F, uniform or Zipfian) and a
   faithful-core TPC-C driver, written in C against the ABI and run from `cargo`.
@@ -179,8 +178,10 @@ the book.
 
 The design points that differ from the C code:
 
-- **Async-first.** The engine is built on Tokio. Engine futures are
-  cancellation-safe: dropping one leaves no page latched and no mtr half-applied.
+- **Async-first.** The engine is built on Tokio. Futures that only read can be
+  dropped at any time. Let those that change data run to their end for now:
+  dropping one can damage the table
+  ([#353](https://github.com/inno-rs/embedded_innodb/issues/353)).
 - **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
   default is positional I/O on a thread pool; an `io_uring` backend on Linux is
   planned.

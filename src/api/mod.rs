@@ -155,6 +155,8 @@ mod api0types;
 #[cfg(test)]
 mod api0_tests;
 #[cfg(test)]
+mod api0cancel_tests;
+#[cfg(test)]
 mod api0key_tests;
 #[cfg(test)]
 mod api0lsn_model_tests;

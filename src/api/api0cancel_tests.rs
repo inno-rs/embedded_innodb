@@ -1,0 +1,1031 @@
+//! Dropped futures of the public API: whatever the await at which an
+//! operation is dropped, the engine must be as if it had never started or
+//! had completed.
+
+use std::{collections::BTreeMap, path::Path, time::Duration};
+
+use rstest::rstest;
+
+use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
+use crate::{
+    btr::btr0btr::btr_validate_index,
+    fil::fil0types::FilHeader,
+    fsp::fsp0fsp::fsp_validate,
+    fut::fut0fut::{FilePages, PageLatch},
+    page::page0types::{PageWrite, set},
+    row::row0test::scan,
+    srv::Srv,
+    tests::{
+        test0cancel::{Cut, drop_at},
+        test0crash::CrashIo,
+    },
+};
+
+/// `k`, `v`, and the length and the bytes of `b`.
+type Row = (u32, u32, usize, u8);
+
+/// The names of the indexes and the rows by `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Table {
+    indexes: Vec<String>,
+    rows: BTreeMap<u32, Row>,
+}
+
+/// `v` is a wide key, so that a page of its index has few entries.
+fn wide(v: u32) -> Vec<u8> {
+    format!("{v:0700}").into_bytes()
+}
+
+fn row(id: u32) -> Row {
+    (id + 1000, id * 7 % 100, 900, id as u8)
+}
+
+struct Db {
+    engine: Engine,
+    io: CrashIo,
+    dir: tempfile::TempDir,
+}
+
+/// `CREATE TABLE <name> (id INT UNSIGNED PRIMARY KEY, k INT UNSIGNED,
+/// v VARBINARY(700), b BLOB, UNIQUE KEY by_k (k), KEY by_v (v))`.
+fn schema(name: &str) -> TableSchema {
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_u32_col("k").unwrap();
+    s.add_col("v", ColType::Varbinary, ColAttr::NONE, 0, 700).unwrap();
+    s.add_blob_col("b").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    let mut by_k = s.add_index("by_k").unwrap();
+    by_k.add_col("k", 0).unwrap();
+    by_k.set_unique();
+    s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+    s
+}
+
+fn write(t: &mut Tuple, id: u32, (k, v, len, fill): Row) {
+    t.write_u32(0, id).unwrap();
+    t.write_u32(1, k).unwrap();
+    t.col_set_value(2, Some(&wide(v))).unwrap();
+    t.col_set_value(3, Some(&vec![fill; len])).unwrap();
+}
+
+async fn read(c: &mut Cursor<'_>) -> Result<(u32, Row)> {
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await?;
+    let v = std::str::from_utf8(t.col_get_value(2)?.unwrap()).unwrap();
+    let b = t.col_get_value(3)?.unwrap();
+    assert!(b.iter().all(|x| *x == b[0]), "mixed bytes in b");
+    let k = t.read_u32(1)?.unwrap();
+    let row = (k, v.parse().unwrap(), b.len(), b[0]);
+    Ok((t.read_u32(0)?.unwrap(), row))
+}
+
+/// A cursor for changes on row `id` of `db/t`.
+async fn at<'t>(e: &Engine, trx: &'t Trx, id: u32) -> Cursor<'t> {
+    let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, id).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    c
+}
+
+async fn insert(e: &Engine, trx: &Trx, id: u32, r: Row) -> Result<()> {
+    let mut c = e.open_table("db/t", Some(trx)).await?;
+    c.lock(LckMode::Ix).await?;
+    let mut t = c.clust_read_tuple_create();
+    write(&mut t, id, r);
+    c.insert_row(&t).await
+}
+
+async fn update(c: &mut Cursor<'_>, new: Row) -> Result<()> {
+    let (id, old) = read(c).await?;
+    let mut o = c.clust_read_tuple_create();
+    let mut n = c.clust_read_tuple_create();
+    write(&mut o, id, old);
+    write(&mut n, id, new);
+    c.update_row(&o, &n).await
+}
+
+impl Db {
+    /// The engine on the files in `dir`, with every I/O a `Pending`.
+    async fn open(dir: tempfile::TempDir, frames: u64) -> Db {
+        let io = CrashIo::new();
+        let mut c = config_in(dir.path());
+        c.set_int("lock_wait_timeout", 5).unwrap();
+        c.set_text("file_format", "Barracuda").unwrap();
+        let mut s = srv_startup(&c, 1).unwrap();
+        s.cfg.buf_pool_size = frames * 16384;
+        s.cfg.print_verbose_log = false;
+        let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+        srv.wait_for_recovered_rollback().await.unwrap();
+        c.mark_started();
+        let inner = super::api0eng::EngineInner {
+            config: parking_lot::Mutex::new(c),
+            srv: Some(srv),
+        };
+        io.suspend();
+        Db { engine: Engine { inner: std::sync::Arc::new(inner) }, io, dir }
+    }
+
+    /// The files of a database with `db/t`, which has rows with the `ids`.
+    async fn files(t: &Table) -> tempfile::TempDir {
+        let db = Db::open(tempfile::tempdir().unwrap(), 512).await;
+        let e = &db.engine;
+        e.database_create("db").await.unwrap();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_create(&schema("db/t")).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        for (id, row) in &t.rows {
+            insert(e, &trx, *id, *row).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+        db.dir
+    }
+
+    async fn on_copy(files: &Path, frames: u64) -> Db {
+        let dir = tempfile::tempdir().unwrap();
+        let r = std::process::Command::new("cp")
+            .args(["-r", "--sparse=always"])
+            .arg(files.join("."))
+            .arg(dir.path())
+            .status();
+        assert!(r.unwrap().success());
+        Db::open(dir, frames).await
+    }
+
+    async fn begin(&self) -> Trx {
+        self.engine.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
+    }
+
+    /// What is in table `name`, by every index.
+    async fn table(&self, name: &str) -> Option<Table> {
+        let e = &self.engine;
+        let trx = self.begin().await;
+        let id = match e.table_get_id(name).await {
+            Ok(id) => id,
+            Err(e) if e.code() == DbErr::TableNotFound => return None,
+            Err(e) => panic!("{e}"),
+        };
+        drop(e.open_table(name, Some(&trx)).await.unwrap());
+        let rt = e.srv().unwrap().row_table(id.0).unwrap();
+        let mut found: Option<Table> = None;
+        for i in &rt.indexes {
+            let ix = i.dict.name.to_string();
+            let t = e.open_table(name, Some(&trx)).await.unwrap();
+            let mut c = t.open_index_using_name(&ix).await.unwrap();
+            c.set_cluster_access();
+            let mut rows = BTreeMap::new();
+            let mut r = c.first().await;
+            while r.is_ok() {
+                let (id, row) = read(&mut c).await.unwrap();
+                assert_eq!(rows.insert(id, row), None, "{ix}: {id} twice");
+                r = c.next().await;
+            }
+            // A scan follows the leaves, a search the node pointers.
+            for (id, (k, v, ..)) in &rows {
+                let mut key = c.sec_search_tuple_create();
+                match &*ix {
+                    "PRIMARY" => {
+                        key = c.clust_search_tuple_create();
+                        key.write_u32(0, *id).unwrap();
+                    }
+                    "by_k" => key.write_u32(0, *k).unwrap(),
+                    _ => key.col_set_value(0, Some(&wide(*v))).unwrap(),
+                }
+                let found = c.moveto(&key, SrchMode::Ge).await;
+                found.into_result().unwrap();
+                let (_, (k2, v2, ..)) = read(&mut c).await.unwrap();
+                let same = if ix == "by_k" { k2 == *k } else { v2 == *v };
+                assert!(same, "{ix}: a search doesn't find {id}");
+            }
+            let e = r.unwrap_err().code();
+            let end = matches!(e, DbErr::EndOfIndex | DbErr::RecordNotFound);
+            assert!(end, "{ix}: {e:?} after {} rows", rows.len());
+            match &mut found {
+                None => found = Some(Table { indexes: vec![ix], rows }),
+                Some(t) => {
+                    let missing = differing(&t.rows, &rows);
+                    assert!(missing.is_empty(), "{ix} lacks {missing:?}");
+                    t.indexes.push(ix);
+                }
+            }
+        }
+        trx.commit().await.unwrap();
+        found
+    }
+
+    async fn validate(&self, name: &str) {
+        let srv = self.engine.srv().unwrap();
+        let Ok(id) = self.engine.table_get_id(name).await else { return };
+        let rt = srv.row_table(id.0).unwrap();
+        let mut io = srv.io.mtr().await.unwrap();
+        for i in &rt.indexes {
+            btr_validate_index(&mut io, &i.def).await.unwrap();
+        }
+        for space in [0, rt.clust().def.space] {
+            fsp_validate(&mut io, space).await.unwrap();
+            io.commit().await.unwrap();
+        }
+    }
+
+    /// Changes every row, and takes it back.
+    async fn write_all(&self, name: &str) {
+        let trx = self.begin().await;
+        let mut c = self.engine.open_table(name, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            let (id, (k, v, len, fill)) = read(&mut c).await.unwrap();
+            if id <= 120 || id % 10 == 0 {
+                let new = (k + 10_000, v + 1, len, fill);
+                update(&mut c, new).await.unwrap();
+            }
+            r = c.next().await;
+        }
+        let e = r.unwrap_err().code();
+        assert!(matches!(e, DbErr::EndOfIndex | DbErr::RecordNotFound), "{e}");
+        drop(c);
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.rollback().await.unwrap();
+    }
+
+    /// After a normal restart, which purges: every index has a record for
+    /// each row and no others.
+    async fn count_records(&self, name: &str) {
+        let srv = self.engine.srv().unwrap();
+        let Ok(id) = self.engine.table_get_id(name).await else { return };
+        let rt = srv.row_table(id.0).unwrap();
+        let mut io = srv.io.mtr().await.unwrap();
+        let mut counts = Vec::new();
+        for i in &rt.indexes {
+            let recs = scan(&mut io, i).await;
+            assert!(recs.iter().all(|r| !r.is_deleted()), "not purged");
+            counts.push(recs.len());
+        }
+        assert!(counts.iter().all(|n| *n == counts[0]), "{counts:?} records");
+    }
+
+    /// Everything that is wrong with the database, in which table `name`
+    /// must be one of `allowed`.
+    async fn check(
+        self,
+        name: &str,
+        allowed: &[Option<Table>],
+        crash: bool,
+    ) -> Vec<String> {
+        let mut bad = Vec::new();
+        let srv = self.engine.srv().unwrap().clone();
+        // The rollback of a dropped transaction runs in the background.
+        let ended = async {
+            while !srv.trx_sys.state().trx_list.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        if tokio::time::timeout(LIMIT, ended).await.is_err() {
+            let n = srv.trx_sys.state().trx_list.len();
+            bad.push(format!("{n} transactions left"));
+        }
+        let n = srv.lock_sys.n_locks();
+        if n > 0 {
+            bad.push(format!("{n} locks left"));
+        }
+        for space in 0..4 {
+            let n = srv.stack.env.n_reserved_extents(space);
+            if n > 0 {
+                bad.push(format!("{n} extents of space {space} reserved"));
+            }
+        }
+        let live = part(&mut bad, "read", self.table(name)).await;
+        if let Some(live) = &live {
+            compare(&mut bad, "", live, allowed);
+        }
+        part(&mut bad, "validate", self.validate(name)).await;
+        if matches!(live, Some(Some(_))) {
+            part(&mut bad, "write", self.write_all(name)).await;
+        }
+        let Db { engine, io, dir } = self;
+        if crash {
+            io.crash_now();
+        }
+        let down = async {
+            let r = engine.shutdown(ShutdownMode::Normal).await;
+            assert!(crash || r.is_ok(), "{r:?}");
+        };
+        let what = if crash { "crash" } else { "shutdown" };
+        if part(&mut bad, what, down).await.is_none() {
+            return bad;
+        }
+        drop(srv);
+        let Some(db) = part(&mut bad, "restart", Db::open(dir, 512)).await
+        else {
+            return bad;
+        };
+        if let Some(t) = part(&mut bad, "reread", db.table(name)).await {
+            match &live {
+                Some(live) if !crash => {
+                    let live = std::slice::from_ref(live);
+                    compare(&mut bad, "after the restart ", &t, live)
+                }
+                _ => compare(&mut bad, "after the restart ", &t, allowed),
+            }
+        }
+        part(&mut bad, "revalidate", db.validate(name)).await;
+        if !crash {
+            part(&mut bad, "count", db.count_records(name)).await;
+        }
+        let r = db.engine.shutdown(ShutdownMode::NoBufpoolFlush);
+        part(&mut bad, "end", async { r.await.unwrap() }).await;
+        bad
+    }
+}
+
+/// More than any wait in the engine. The clock is Tokio's paused one, so
+/// that it costs no time.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs a part of the check, noting a panic or a timeout.
+async fn part<T>(
+    bad: &mut Vec<String>,
+    what: &str,
+    f: impl Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(LIMIT, drop_at(f, usize::MAX)).await {
+        Ok(Cut::Done(t)) => return Some(t),
+        Ok(Cut::Panicked(p)) => {
+            let line = p.lines().collect::<Vec<_>>().join(" ");
+            bad.push(format!("{what}: {line}"));
+        }
+        _ => bad.push(format!("{what}: hangs")),
+    }
+    None
+}
+
+fn differing(a: &BTreeMap<u32, Row>, b: &BTreeMap<u32, Row>) -> Vec<u32> {
+    let ids = a.keys().chain(b.keys()).filter(|id| a.get(id) != b.get(id));
+    ids.copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn compare(
+    bad: &mut Vec<String>,
+    when: &str,
+    t: &Option<Table>,
+    allowed: &[Option<Table>],
+) {
+    if allowed.contains(t) {
+        return;
+    }
+    let what = allowed.iter().map(|a| match (a, t) {
+        (Some(a), Some(t)) if a.indexes == t.indexes => {
+            format!("rows {:?}", differing(&a.rows, &t.rows))
+        }
+        (Some(a), Some(t)) => format!("{:?} not {:?}", t.indexes, a.indexes),
+        (a, _) => format!("existence, not {}", a.is_some()),
+    });
+    bad.push(format!(
+        "{when}differs: {}",
+        what.collect::<Vec<_>>().join(" / ")
+    ));
+}
+
+/// Runs one operation of a scenario up to its `n`-th `Pending`.
+struct Knife {
+    n: usize,
+    completed: bool,
+    panic: Option<String>,
+}
+
+impl Knife {
+    /// The result of `f`, if it completed.
+    async fn run<T>(&mut self, f: impl Future<Output = T>) -> Option<T> {
+        match drop_at(f, self.n).await {
+            Cut::Done(t) => {
+                self.completed = true;
+                return Some(t);
+            }
+            Cut::Dropped => {}
+            // Debug builds panic if a mini-transaction is dropped after it
+            // has changed a page.
+            Cut::Panicked(p) => self.panic = Some(p),
+        }
+        None
+    }
+}
+
+/// What a sweep runs on.
+struct Setup {
+    files: tempfile::TempDir,
+    /// The table that the operation may change.
+    name: &'static str,
+    /// Frames of the pool. It is empty when a scenario starts.
+    frames: u64,
+    /// End with a crash instead of a shutdown.
+    crash: bool,
+}
+
+impl Setup {
+    /// A database with `t`, and a pool that is too small for all of it.
+    async fn new(t: &Table, crash: bool) -> Setup {
+        Setup { files: Db::files(t).await, name: "db/t", frames: 64, crash }
+    }
+}
+
+/// Runs `scenario` on copies of the files, dropping its operation at the
+/// first `Pending`, at the second and so on until it completes. The
+/// scenario returns what the table may be afterwards. Panics if anything
+/// else was found, or if there were fewer than `at_least` drop points.
+async fn sweep(
+    s: &Setup,
+    at_least: usize,
+    scenario: impl AsyncFn(&Db, &mut Knife) -> Vec<Option<Table>>,
+) {
+    let mut found = Vec::new();
+    for n in 0.. {
+        let db = Db::on_copy(s.files.path(), s.frames).await;
+        let mut knife = Knife { n, completed: false, panic: None };
+        let mut bad = Vec::new();
+        let r = part(&mut bad, "scenario", scenario(&db, &mut knife)).await;
+        bad.extend(knife.panic.take().map(|p| format!("panic: {p}")));
+        bad.extend(db.check(s.name, &r.unwrap_or_default(), s.crash).await);
+        if !bad.is_empty() {
+            found.push(format!("{n}: {bad:#?}"));
+        }
+        if knife.completed {
+            let bad = found.len();
+            assert!(bad == 0, "{bad} of {n} bad:\n{}", found.join("\n"));
+            assert!(n >= at_least, "only {n} drop points");
+            return;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Stmt {
+    Insert(u32, Row),
+    Update(u32, Row),
+    Delete(u32),
+}
+
+impl Stmt {
+    async fn run(
+        self,
+        db: &Db,
+        trx: &Trx,
+        knife: &mut Knife,
+    ) -> Option<Result<()>> {
+        let e = &db.engine;
+        match self {
+            Stmt::Insert(id, r) => {
+                let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+                c.lock(LckMode::Ix).await.unwrap();
+                let mut t = c.clust_read_tuple_create();
+                write(&mut t, id, r);
+                knife.run(c.insert_row(&t)).await
+            }
+            Stmt::Update(id, new) => {
+                let mut c = at(e, trx, id).await;
+                knife.run(update(&mut c, new)).await
+            }
+            Stmt::Delete(id) => {
+                let mut c = at(e, trx, id).await;
+                knife.run(c.delete_row()).await
+            }
+        }
+    }
+
+    fn apply(self, t: &Table) -> Table {
+        let mut t = t.clone();
+        match self {
+            Stmt::Insert(id, r) | Stmt::Update(id, r) => t.rows.insert(id, r),
+            Stmt::Delete(id) => t.rows.remove(&id),
+        };
+        t
+    }
+}
+
+/// Runs the whole of `stmts`, and returns the table after them.
+async fn run_all(db: &Db, trx: &Trx, stmts: &[Stmt], t: &Table) -> Table {
+    let mut t = t.clone();
+    for s in stmts {
+        let mut knife = Knife { n: usize::MAX, completed: false, panic: None };
+        s.run(db, trx, &mut knife).await.unwrap().unwrap();
+        t = s.apply(&t);
+    }
+    t
+}
+
+fn table(rows: impl Iterator<Item = (u32, Row)>) -> Table {
+    Table {
+        indexes: ["PRIMARY", "by_k", "by_v"].map(String::from).to_vec(),
+        rows: rows.collect(),
+    }
+}
+
+/// 60 rows with even ids.
+fn small() -> Table {
+    table((1..=60).map(|i| (i * 2, row(i * 2))))
+}
+
+/// More pages than [`Setup::new`] has frames, and an index `by_v` with
+/// three levels whose pages are full.
+fn deep() -> Table {
+    let ids = (1..=700).map(|i| i * 2);
+    table(ids.map(|id| (id, (id + 1000, id, 100, id as u8))))
+}
+
+/// 150 rows. The last page of each index has room for another row.
+fn roomy() -> Table {
+    let rows = deep().rows.into_iter();
+    table(rows.take_while(|(id, _)| *id <= 300))
+}
+
+/// Ends `trx` after an operation that would change `old` to `new`, and
+/// that was `done` or dropped. Returns what the table may be then.
+async fn end(
+    trx: Trx,
+    commit: bool,
+    done: bool,
+    old: &Table,
+    new: Table,
+) -> Vec<Option<Table>> {
+    if !commit {
+        trx.rollback().await.unwrap();
+        return vec![Some(old.clone())];
+    }
+    trx.commit().await.unwrap();
+    if done { vec![Some(new)] } else { vec![Some(old.clone()), Some(new)] }
+}
+
+/// Drops `s` in a transaction that has already done `first`, and ends the
+/// transaction.
+async fn drop_statement(
+    setup: &Setup,
+    at_least: usize,
+    old: &Table,
+    first: &[Stmt],
+    s: Stmt,
+    commit: bool,
+) {
+    sweep(setup, at_least, async |db, knife| {
+        let trx = db.begin().await;
+        let some = run_all(db, &trx, first, old).await;
+        let r = s.run(db, &trx, knife).await;
+        r.unwrap_or(Ok(())).unwrap();
+        let new = s.apply(&some);
+        if commit {
+            end(trx, commit, knife.completed, &some, new).await
+        } else {
+            end(trx, commit, knife.completed, old, new).await
+        }
+    })
+    .await;
+}
+
+/// Changes of every kind. They split pages, and their rollback merges them.
+fn many() -> Vec<Stmt> {
+    let mut v: Vec<_> =
+        (30..45).map(|i| Stmt::Insert(2 * i + 1, row(2 * i + 1))).collect();
+    v.push(Stmt::Update(10, (5000, 99, 40_000, 9)));
+    v.push(Stmt::Delete(20));
+    v
+}
+
+/// The first changes of a transaction, which make its undo logs.
+const FIRST: [Stmt; 2] =
+    [Stmt::Insert(1, (1, 1, 10, 1)), Stmt::Update(2, (2, 2, 10, 2))];
+
+// ---------------------------------------------------------------------
+// What works
+// ---------------------------------------------------------------------
+
+/// A statement that is dropped while it reads a page is undone with its
+/// transaction.
+#[rstest]
+#[case(Stmt::Insert(999, (3, 999, 10, 1)))]
+#[case(Stmt::Update(200, (3, 999, 10, 1)))]
+#[case(Stmt::Delete(200))]
+#[tokio::test(start_paused = true)]
+async fn dropped_statement_is_rolled_back(#[case] s: Stmt) {
+    let old = roomy();
+    let setup = Setup::new(&old, false).await;
+    drop_statement(&setup, 2, &old, &FIRST, s, false).await;
+}
+
+/// The lock wait of an insert that has changed nothing yet: another
+/// transaction has inserted the same id.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn insert_dropped_at_its_first_lock_wait(
+    #[values((true, false), (false, false), (true, true))] (commit, crash): (
+        bool,
+        bool,
+    ),
+) {
+    let old = small();
+    let setup = Setup::new(&old, crash).await;
+    sweep(&setup, 2, async |db, knife| {
+        let t1 = db.begin().await;
+        run_all(db, &t1, &[Stmt::Insert(61, row(61))], &old).await;
+        let t2 = db.begin().await;
+        let s = Stmt::Insert(61, row(63));
+        if let Some(r) = s.run(db, &t2, knife).await {
+            assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+        }
+        t1.rollback().await.unwrap();
+        end(t2, commit, true, &old, old.clone()).await
+    })
+    .await;
+}
+
+/// A locking read waits for the lock of an update.
+#[tokio::test(start_paused = true)]
+async fn dropped_locking_read() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 2, async |db, knife| {
+        let t1 = db.begin().await;
+        let s = Stmt::Update(60, (5000, 99, 900, 9));
+        let new = run_all(db, &t1, &[s], &old).await;
+        let t2 = db.begin().await;
+        let mut c = db.engine.open_table("db/t", Some(&t2)).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, 60).unwrap();
+        if let Some(r) = knife.run(c.moveto(&key, SrchMode::Ge)).await {
+            let e = r.into_result().unwrap_err().code();
+            assert_eq!(e, DbErr::LockWaitTimeout);
+        }
+        drop(c);
+        t1.commit().await.unwrap();
+        end(t2, true, true, &old, new).await
+    })
+    .await;
+}
+
+/// If its pages are in the pool, a commit waits for the first time when it
+/// writes the log, and by then the transaction has ended.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn commit_dropped_at_the_log_write(#[values(false, true)] crash: bool) {
+    let old = small();
+    let setup = Setup::new(&old, crash).await;
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        let new = run_all(db, &trx, &many(), &old).await;
+        match knife.run(trx.commit()).await {
+            Some(r) => {
+                r.unwrap();
+                vec![Some(new)]
+            }
+            None => vec![Some(old.clone()), Some(new)],
+        }
+    })
+    .await;
+}
+
+/// DDL waits for the row lock of another transaction, or for its schema
+/// latch.
+#[rstest]
+#[case("index")]
+#[case("truncate")]
+#[case("latch")]
+#[tokio::test(start_paused = true)]
+async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
+    let old = small();
+    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
+    sweep(&setup, 2, async |db, knife| {
+        let t1 = db.begin().await;
+        let s = Stmt::Update(60, (5000, 99, 900, 9));
+        let new = run_all(db, &t1, &[s], &old).await;
+        if what == "latch" {
+            t1.schema_lock_shared().await.unwrap();
+            // It has no timeout.
+            knife.completed = knife.n == 2;
+        }
+        let t2 = db.begin().await;
+        match what {
+            "index" => {
+                t2.schema_lock_exclusive().await.unwrap();
+                let s = by_v_k(&t2).await;
+                if let Some(r) = knife.run(t2.index_create(&s)).await {
+                    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+                }
+            }
+            "truncate" => {
+                let f = db.engine.table_truncate("db/t");
+                if let Some(r) = knife.run(f).await {
+                    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+                }
+            }
+            _ => {
+                let f = tokio::time::timeout(
+                    Duration::from_secs(9),
+                    t2.schema_lock_exclusive(),
+                );
+                assert!(!matches!(knife.run(f).await, Some(Ok(_))));
+            }
+        }
+        t1.commit().await.unwrap();
+        end(t2, true, true, &old, new).await
+    })
+    .await;
+}
+
+/// A definition of an index `by_v_k` on `(v, k)`.
+async fn by_v_k(trx: &Trx) -> IndexSchema {
+    let mut s = trx.index_schema_create("by_v_k", "db/t").await.unwrap();
+    s.add_col("v", 0).unwrap();
+    s.add_col("k", 0).unwrap();
+    s
+}
+
+/// Plants an error for every part of [`Db::check`].
+#[rstest]
+#[case("nothing", &[])]
+#[case("another row", &["differs", "after the restart differs"])]
+#[case("open transaction", &["1 transactions left", "write: DB_LOCK_WAIT"])]
+#[case("empty index", &["read: by_x lacks", "reread: by_x lacks", "count"])]
+#[case("tree", &["validate", "revalidate"])]
+#[case("latch", &["read: hangs", "validate: hangs"])]
+#[case("reserved", &["1 extents of space 0 reserved"])]
+#[tokio::test(start_paused = true)]
+async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap();
+    db.table("db/t").await;
+    let root = srv.row_table(id.0).unwrap().indexes[1].def.root_page_id();
+    let trx = db.begin().await;
+    let mut allowed = old.clone();
+    let mut io = srv.io.mtr().await.unwrap();
+    match what {
+        "another row" => _ = allowed.rows.insert(1, row(1)),
+        "open transaction" => _ = at(&db.engine, &trx, 60).await,
+        "empty index" => {
+            // A unique index over duplicate values stays empty.
+            trx.schema_lock_exclusive().await.unwrap();
+            let mut s = trx.index_schema_create("by_x", "db/t").await.unwrap();
+            s.add_col("v", 0).unwrap();
+            s.set_unique();
+            trx.index_create(&s).await.unwrap();
+        }
+        "tree" => {
+            io.latch_page(root, PageLatch::X).await.unwrap();
+            let mut p =
+                io.page_mut(root.space_id, root.page_no).await.unwrap();
+            set!(p, FilHeader, prev, 7u32);
+            io.commit().await.unwrap();
+        }
+        "latch" => io.latch_page(root, PageLatch::X).await.unwrap(),
+        "reserved" => {
+            assert!(srv.stack.env.reserve_free_extents(0, 100, 1));
+        }
+        _ => {}
+    }
+    let mut open = Some(trx);
+    if what != "open transaction" {
+        open.take().unwrap().commit().await.unwrap();
+    }
+    let crash = what == "another row";
+    let bad = db.check("db/t", &[Some(allowed)], crash).await;
+    assert_eq!(bad.is_empty(), expected.is_empty(), "{bad:#?}");
+    for e in expected {
+        assert!(bad.iter().any(|b| b.starts_with(e)), "{e}: {bad:#?}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// What doesn't. A fix has to make these pass.
+// ---------------------------------------------------------------------
+
+/// The statement waits for the uncommitted row 63, which has the same `k`,
+/// after it has changed the clustered index. If it is dropped there and the
+/// transaction commits, the clustered index has 61 rows (62 for the insert)
+/// and the others one less: `by_k` and `by_v` lack the row, and nobody has
+/// checked that its `k` is unique. If it is dropped later, in the rollback
+/// after a timeout of the wait, the same happens to the row 1, which the
+/// transaction had inserted before.
+#[rstest]
+#[case(Stmt::Insert(61, (7000, 5, 900, 1)))]
+#[case(Stmt::Update(60, (7000, 5, 900, 1)))]
+#[ignore = "a statement dropped at a lock wait can be committed half done"]
+#[tokio::test(start_paused = true)]
+async fn bug_statement_dropped_at_a_lock_wait(#[case] s: Stmt) {
+    let old = small();
+    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
+    sweep(&setup, 1, async |db, knife| {
+        // So that nothing waits for a read.
+        db.table("db/t").await;
+        let t1 = db.begin().await;
+        let other = Stmt::Insert(63, (7000, 50, 900, 1));
+        run_all(db, &t1, &[other], &old).await;
+        let t2 = db.begin().await;
+        let some = run_all(db, &t2, &FIRST, &old).await;
+        if let Some(r) = s.run(db, &t2, knife).await {
+            assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+        }
+        t1.rollback().await.unwrap();
+        // A timeout rolls back the whole transaction.
+        end(t2, true, false, &old, some).await
+    })
+    .await;
+}
+
+/// The same without another transaction. The update is dropped while it
+/// reads a page of `by_v`, which then lacks the row 200: 151, 151 and 150
+/// records.
+#[rstest]
+#[ignore = "a statement dropped at an I/O can be committed half done"]
+#[tokio::test(start_paused = true)]
+async fn bug_statement_dropped_at_an_io(#[values(false, true)] crash: bool) {
+    let s = Stmt::Update(200, (3, 999, 10, 1));
+    let old = roomy();
+    let setup = Setup::new(&old, crash).await;
+    drop_statement(&setup, 2, &old, &FIRST, s, true).await;
+}
+
+/// `savepoint_rollback` takes an undo record off the log before it applies
+/// it. If it is dropped in between, nothing undoes that change any more:
+/// here the update of row 10, whose large value has to be freed. 2 of 3
+/// drop points. The row has its new value, also after `rollback`, and
+/// `by_k` and `by_v` lack it: 76, 75 and 75 records.
+#[rstest]
+#[ignore = "a change is never undone after a dropped savepoint_rollback"]
+#[tokio::test(start_paused = true)]
+async fn bug_dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        let some = run_all(db, &trx, &FIRST, &old).await;
+        trx.savepoint_take(b"s").await.unwrap();
+        let all = run_all(db, &trx, &many(), &some).await;
+        let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
+        r.unwrap_or(Ok(())).unwrap();
+        match (commit, knife.completed) {
+            (true, true) => end(trx, true, true, &all, some).await,
+            (true, false) => end(trx, true, false, &all, some).await,
+            (false, _) => end(trx, false, true, &old, some).await,
+        }
+    })
+    .await;
+}
+
+/// The transaction and its two table and row locks stay until the engine
+/// restarts, and every writer of a row gets a timeout. 2 of 4 drop points:
+/// while it undoes a change, not at the write of the log at the end.
+#[ignore = "a dropped rollback leaves an open transaction without a handle"]
+#[tokio::test(start_paused = true)]
+async fn bug_dropped_rollback() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        run_all(db, &trx, &many(), &old).await;
+        let r = knife.run(trx.rollback()).await;
+        r.unwrap_or(Ok(())).unwrap();
+        vec![Some(old.clone())]
+    })
+    .await;
+}
+
+/// The same for a commit. It waits for the rollback segment, which another
+/// transaction holds while it writes an undo record.
+#[ignore = "a dropped commit leaves an open transaction without a handle"]
+#[tokio::test(start_paused = true)]
+async fn bug_dropped_commit() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let trx = db.begin().await;
+    let s = Stmt::Delete(60);
+    let new = run_all(&db, &trx, &[s], &old).await;
+    let rsegs = srv.trx_sys.rseg_ids().iter();
+    let mut held = Vec::new();
+    for r in rsegs {
+        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
+    }
+    assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
+    drop(held);
+    let bad = db.check("db/t", &[Some(old), Some(new)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The row is in the clustered index with an empty reference to its large
+/// value, and the first page of the value isn't there yet. The rollback
+/// takes that for corruption, and the transaction and its locks stay.
+/// 3 of 9 drop points for the insert, 1 of 8 for the update.
+#[rstest]
+#[case(Stmt::Insert(999, (3, 999, 40_000, 1)))]
+#[case(Stmt::Update(200, (3, 999, 40_000, 1)))]
+#[ignore = "a statement dropped before its large value can't be rolled back"]
+#[tokio::test(start_paused = true)]
+async fn bug_statement_dropped_before_its_large_value(#[case] s: Stmt) {
+    let old = roomy();
+    let setup = Setup::new(&old, false).await;
+    drop_statement(&setup, 2, &old, &FIRST, s, false).await;
+}
+
+/// The pages keep changes that aren't in the log; a debug build panics. The
+/// delete is dropped while it makes an undo log segment (pages 0 and 2 of
+/// the system tablespace, and 2 extents stay reserved). The insert is
+/// dropped while it splits the father of a leaf of `by_v`: the root points
+/// to the new page, which is still empty, and from then on reading the
+/// table gives `DB_CORRUPTION`.
+#[rstest]
+#[case(small(), Stmt::Delete(60))]
+#[case(deep(), Stmt::Insert(711, (1, 711, 100, 1)))]
+#[ignore = "a dropped mini-transaction leaves unlogged changes in the pages"]
+#[tokio::test(start_paused = true)]
+async fn bug_statement_dropped_in_a_mini_transaction(
+    #[case] old: Table,
+    #[case] s: Stmt,
+) {
+    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
+    drop_statement(&setup, 2, &old, &[], s, false).await;
+}
+
+/// The insert has to split a page of `by_v`. It reserves three extents,
+/// and is dropped while it reads a page, before it has changed one. The
+/// extents stay reserved until the engine restarts.
+#[ignore = "a dropped insert keeps extents reserved"]
+#[tokio::test(start_paused = true)]
+async fn bug_dropped_insert_keeps_extents() {
+    let mut old = deep();
+    old.rows.retain(|id, _| !(980..1020).contains(id) || id % 4 == 0);
+    let setup = Setup::new(&old, false).await;
+    let first = [Stmt::Insert(1, (3, 1, 10, 1)), Stmt::Delete(1400)];
+    let s = Stmt::Insert(1001, (1, 1001, 10, 1));
+    drop_statement(&setup, 2, &old, &first, s, false).await;
+}
+
+/// The transaction of a dropped DDL can be committed (that of `truncate`
+/// is rolled back). Bad are 9 of 14 drop points for `create`, 16 of 17 for
+/// `index`, 7 of 10 for `drop` and 14 of 17 (15 with a crash) for
+/// `truncate`. For `index` the new index lacks rows, or after a restart
+/// `db/t` can't be opened (`DB_CORRUPTION`) and its 60 rows are lost; for
+/// `truncate` they are lost and the table is gone or damaged.
+#[rstest]
+#[case("create")]
+#[case("index")]
+#[case("drop")]
+#[case("truncate")]
+#[ignore = "a dropped DDL can be committed half done and destroys the table"]
+#[tokio::test(start_paused = true)]
+async fn bug_dropped_ddl(
+    #[case] what: &str,
+    #[values(false, true)] crash: bool,
+) {
+    let old = small();
+    let mut setup = Setup::new(&old, crash).await;
+    if what == "create" {
+        setup.name = "db/n";
+    }
+    let empty = table(std::iter::empty());
+    let mut more = old.clone();
+    more.indexes.push("by_v_k".into());
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        if what != "truncate" {
+            trx.schema_lock_exclusive().await.unwrap();
+        }
+        let r = match what {
+            "create" => {
+                let s = schema("db/n");
+                knife.run(trx.table_create(&s)).await.map(|r| r.map(drop))
+            }
+            "index" => {
+                let s = by_v_k(&trx).await;
+                knife.run(trx.index_create(&s)).await.map(|r| r.map(drop))
+            }
+            "drop" => knife.run(trx.table_drop("db/t")).await,
+            _ => {
+                let f = db.engine.table_truncate("db/t");
+                knife.run(f).await.map(|r| r.map(drop))
+            }
+        };
+        r.unwrap_or(Ok(())).unwrap();
+        trx.commit().await.unwrap();
+        let (old, new) = match what {
+            "create" => (None, Some(empty.clone())),
+            "index" => (Some(old.clone()), Some(more.clone())),
+            "drop" => (Some(old.clone()), None),
+            _ => (Some(old.clone()), Some(empty.clone())),
+        };
+        if knife.completed { vec![new] } else { vec![old, new] }
+    })
+    .await;
+}
