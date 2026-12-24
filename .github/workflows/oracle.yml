@@ -46,6 +46,10 @@ jobs:
     # the manual conformance.yml workflow).
     - name: Native conformance runner (inventory)
       run: cargo test -p innodb-capi-ctest --features c-oracle --test original_programs
+    # Small programs on the whole API, built against the C library and
+    # against our C ABI: their outputs must be the same.
+    - name: API comparison (C library vs our C ABI)
+      run: cargo test -p innodb-capi-ctest --features c-oracle --test api_diff
     # Differential test: the reference model (harness::ModelEngine) against
     # the C library, on random schemas and operation sequences, plus the
     # scenarios ported from the 1.0.6 test programs. This validates the

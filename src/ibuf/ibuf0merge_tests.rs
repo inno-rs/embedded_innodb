@@ -3,7 +3,14 @@
 //! discarded tablespace; and across a crash. The secondary index after
 //! the merge holds what it would hold had nothing been buffered.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use proptest::prelude::*;
 
@@ -308,6 +315,62 @@ async fn a_full_insert_buffer_is_contracted_by_inserts() {
     fx.shutdown().await;
 }
 
+/// An insert buffer that is a bit over its maximum size still takes entries,
+/// but whoever inserts one that needs a new page merges others for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_buffer_over_its_size_stops_growing() {
+    let n = 9000;
+    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let keys: Vec<u32> =
+        (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3).collect();
+    ibuf.set_max_size(2);
+    let mut largest = 0;
+    for &k in &keys {
+        sec_insert(&fx.stack, &index, k, 200, true).await;
+        largest = largest.max(ibuf.data().size);
+    }
+    // Beyond that it would take nothing.
+    assert!(largest < 2 + IBUF_CONTRACT_DO_NOT_INSERT, "{largest} pages");
+
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    let inserts: Vec<_> = keys.iter().map(|&k| (k, 200)).collect();
+    assert_same(&sorted(&rows), &expected(n, &inserts));
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+/// The background merge follows a change of `io_capacity`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_higher_io_capacity_speeds_up_the_background() {
+    let n = 9000;
+    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let keys = (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(8);
+    ibuf.set_max_size(1000);
+    buffer(&fx.stack, &index, keys).await;
+    let io_capacity = Arc::new(AtomicU64::new(1));
+    let bg = ibuf.spawn_background(io_capacity.clone());
+    let merged = || ibuf.data().n_merges;
+    let start = merged();
+    while merged() == start {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    io_capacity.store(100_000, Ordering::Relaxed);
+    // One batch a second would need more than ten seconds.
+    let all = async {
+        while !ibuf.data().empty {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let r = tokio::time::timeout(Duration::from_secs(6), all).await;
+    assert!(r.is_ok(), "{:?}", ibuf.data());
+    bg.stop().await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_merge_and_background_empty_the_insert_buffer() {
     let n = 3000;
@@ -333,7 +396,7 @@ async fn shutdown_merge_and_background_empty_the_insert_buffer() {
         (0..800u32).map(|i| (i * 7919 % 800) * 4 + 4801).collect();
     let b2 = buffer(&fx.stack, &index, more.iter().copied()).await;
     assert!(!b2.is_empty());
-    let bg = ibuf.spawn_background(200);
+    let bg = ibuf.spawn_background(Arc::new(AtomicU64::new(200)));
     for _ in 0..600 {
         if ibuf_contents(&fx.stack, &ibuf).await.0.is_empty() {
             break;

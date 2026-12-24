@@ -26,19 +26,21 @@ pub(crate) mod tests {
         innodb::innodb0types::{DbErr, PageId},
         mtr::mtr0mtr::redo_verified_pages,
         page::{
-            page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
+            page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
             page0page::{
                 PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
-                page_create_prefix_logged, page_get_infimum_rec,
-                page_get_level, page_get_n_recs, page_get_user_recs,
-                page_has_prefixes, page_is_leaf, page_rec_get_heap_no,
-                page_rec_get_next, page_rec_is_supremum,
+                page_copy_rec_list_end, page_create_prefix_logged,
+                page_get_infimum_rec, page_get_level, page_get_n_recs,
+                page_get_user_recs, page_has_prefixes, page_is_leaf,
+                page_rec_get_heap_no, page_rec_get_next, page_rec_is_supremum,
                 page_set_index_id_logged, page_set_level_logged,
                 page_validate,
             },
         },
         rem::{
-            rem0rec::{rec_get_nth_field, rec_get_offsets},
+            rem0rec::{
+                REC_INFO_MIN_REC_FLAG, rec_get_nth_field, rec_get_offsets,
+            },
             rem0types::{
                 DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef,
             },
@@ -1339,6 +1341,78 @@ pub(crate) mod tests {
         let got: Vec<u32> =
             scan(&mut io, &index).into_iter().map(|(k, _)| k).collect();
         assert_eq!(got, vec![n - 3, n - 2, n - 1]);
+    }
+
+    /// Moves the root's records to a new page below it, as a split of the
+    /// root begins (`btr_root_raise_and_insert`).
+    fn raise_root(io: &mut MemBtr, index: &IndexDef) {
+        block(io.lock_index(index.root_page_id(), true)).unwrap();
+        let root = block(btr_root_block_get(io, index)).unwrap();
+        let copy = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
+        let level = page_get_level(&copy);
+        let new =
+            block(btr_page_alloc(io, index, 0, Direction::FspNoDir, level))
+                .unwrap()
+                .unwrap();
+        block(btr_page_create(io, new, index, level)).unwrap();
+        let mut p = block(frame_mut(io, new)).unwrap();
+        btr_page_set_prev(&mut p, FILL_NULL);
+        btr_page_set_next(&mut p, FILL_NULL);
+        let inf = page_get_infimum_rec(&copy);
+        p.redo_zip(|p, z, r| {
+            page_copy_rec_list_end(p, z, &copy, inf, index, r)
+        })
+        .unwrap()
+        .unwrap();
+        let p = block(io.page(SPACE, new.page_no)).unwrap();
+        let first = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        let mut ptr =
+            dict_index_build_node_ptr(index, p, first, new.page_no, level)
+                .unwrap();
+        ptr.info_bits |= REC_INFO_MIN_REC_FLAG as usize;
+        block(btr_page_empty(io, root, index, level + 1)).unwrap();
+        let mut p = block(frame_mut(io, root)).unwrap();
+        p.redo_zip(|p, z, r| {
+            let mut inf = page_get_infimum_rec(p);
+            page_cur_tuple_insert(p, z, &mut inf, index, &ptr, 0, r)
+        })
+        .unwrap()
+        .unwrap();
+        block(io.commit()).unwrap();
+    }
+
+    /// The only leaf of a tree with three levels, below the only page of the
+    /// level above it, is lifted. The leaf that is left must belong to the
+    /// segment of the leaves, or it can't be freed later.
+    #[test]
+    fn the_only_leaf_of_a_high_tree_is_lifted() {
+        let (mut io, index) = new_tree(true);
+        for k in 0..10 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
+        }
+        raise_root(&mut io, &index);
+        raise_root(&mut io, &index);
+        validate(&mut io, &index);
+        assert_eq!(height(&mut io, &index), 3);
+        let rows = scan(&mut io, &index);
+
+        let mut cur = BtrCur::for_index(&index);
+        assert!(position(&mut io, &index, 5, BTR_MODIFY_TREE, &mut cur));
+        assert!(block(btr_compress(&mut io, &mut cur, &index)).unwrap());
+        block(io.commit()).unwrap();
+        validate(&mut io, &index);
+        assert_eq!(height(&mut io, &index), 2);
+        assert_eq!(scan(&mut io, &index), rows);
+
+        for k in 10..400 {
+            tree_insert(&mut io, &index, k, Some(&val(k, 100))).unwrap();
+        }
+        for k in 0..400 {
+            assert!(tree_delete(&mut io, &index, k).unwrap());
+        }
+        validate(&mut io, &index);
+        assert_eq!(height(&mut io, &index), 1);
+        block(fsp_validate(&mut io, SPACE)).unwrap();
     }
 
     /// The segments that the root of `index` names.

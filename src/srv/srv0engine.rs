@@ -169,7 +169,7 @@ pub struct SrvVars {
     /// `ses_rollback_on_timeout`.
     pub rollback_on_timeout: AtomicBool,
     /// `srv_io_capacity`.
-    pub io_capacity: AtomicU64,
+    pub io_capacity: Arc<AtomicU64>,
     /// `srv_print_verbose_log`: the startup and shutdown messages are
     /// printed.
     pub print_verbose_log: AtomicBool,
@@ -198,7 +198,7 @@ impl SrvVars {
         SrvVars {
             file_per_table: AtomicBool::new(s.file_per_table),
             rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
-            io_capacity: AtomicU64::new(c.io_capacity),
+            io_capacity: Arc::new(AtomicU64::new(c.io_capacity)),
             print_verbose_log: AtomicBool::new(c.print_verbose_log),
             status_file: AtomicBool::new(c.status_file),
             stats_sample_pages: AtomicU64::new(c.stats_sample_pages),
@@ -941,7 +941,8 @@ impl Srv {
                 Arc::new(StackPreflush(stack)),
             )
         });
-        let ibuf_task = srv.ibuf.spawn_background(cfg_io_capacity(&srv));
+        let ibuf_task =
+            srv.ibuf.spawn_background(srv.vars.io_capacity.clone());
         *srv.tasks.lock() = Some(Tasks {
             log: log_task,
             purge: Some(purge_task),
