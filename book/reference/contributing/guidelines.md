@@ -79,6 +79,9 @@ set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
 - In `src/fsp` the structs are `SpaceHeader` (`SpacePage` from the start of page
   0), `ExtentDescr`, `SegInode` and `SegHeader`. Use them through the views
   `FspHeader`, `Xdes`, `Inode` and `FsegHeader`, which check the length once.
+- In `src/trx` the structs are `UndoFrame` (an undo log page from its start),
+  `UlogHeader`, `RsegPage` and `TrxSysPage`. Use them through the views `UndoPage`,
+  `UndoLogHeader`, `RsegHeader` and `TrxSysHeader`.
 - Header structs must not derive `IntoBytes`. Without it a mutable view does not
   compile, so no write can miss its redo record. The structs of the log files in
   `log0types.rs` do derive it: they are not pages, and writing them is not logged.

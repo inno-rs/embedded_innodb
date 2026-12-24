@@ -46,6 +46,7 @@ mod tests {
             },
             rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef, IndexDef},
         },
+        trx::trx0undo::*,
     };
 
     // -----------------------------------------------------------------
