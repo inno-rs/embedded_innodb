@@ -740,6 +740,21 @@ fn null_handles() {
     }
 }
 
+/// Sets the files of the next start.
+fn set_dir(dir: &str) {
+    let dir = std::ffi::CString::new(dir).unwrap();
+    // SAFETY: valid arguments throughout.
+    unsafe {
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), dir.as_ptr()), SUCCESS);
+        }
+        assert_eq!(
+            cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
+            SUCCESS
+        );
+    }
+}
+
 /// A second `ib_startup` while the first one runs is refused, also for
 /// another database (tables G1). The callback of the first one makes it, as
 /// it runs in the middle of the start of an existing database.
@@ -747,20 +762,6 @@ fn null_handles() {
 fn startup_during_a_startup_is_refused() {
     static SECOND: AtomicUsize = AtomicUsize::new(0);
     static OTHER: Mutex<String> = Mutex::new(String::new());
-    /// Sets the files of the next start.
-    fn set_dir(dir: &str) {
-        let dir = std::ffi::CString::new(dir).unwrap();
-        // SAFETY: valid arguments throughout.
-        unsafe {
-            for var in [c"data_home_dir", c"log_group_home_dir"] {
-                assert_eq!(cfg_set(var.as_ptr(), dir.as_ptr()), SUCCESS);
-            }
-            assert_eq!(
-                cfg_set(c"log_file_size".as_ptr(), (4 << 20) as c_ulong),
-                SUCCESS
-            );
-        }
-    }
     unsafe extern "C" fn start_other() {
         let r = std::thread::spawn(|| {
             set_dir(&OTHER.lock());
@@ -788,6 +789,153 @@ fn startup_during_a_startup_is_refused() {
         assert_eq!(ib_startup(null()), SUCCESS);
         assert_eq!(SECOND.load(Ordering::SeqCst), code(DbErr::Error) as usize);
         assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// Handles that are used after `ib_shutdown`, and after the next
+/// `ib_startup` (tables G4). They get errors, closing them works, and
+/// nothing of it reaches the files or the new engine.
+#[test]
+fn handles_outlive_the_engine() {
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    let home = format!("{}/", dir.path().display());
+    let files = || {
+        let mut files: Vec<_> = walk(dir.path())
+            .into_iter()
+            .map(|f| (std::fs::read(&f).unwrap(), f))
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    };
+    // SAFETY: valid arguments; each handle is freed once.
+    unsafe {
+        assert_eq!(insert_one(1), SUCCESS);
+        let handles = [(); 2].map(|()| open_and_insert());
+        assert_eq!(ib_shutdown(0), SUCCESS);
+        let before = files();
+        use_old_handles(handles[0], false);
+        assert!(files() == before, "a file has changed");
+
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&home);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        use_old_handles(handles[1], true);
+        assert_eq!(all_rows(), [1]);
+        assert_eq!(insert_one(2), SUCCESS);
+        assert_eq!(all_rows(), [1, 2]);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// All files below `dir`.
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A transaction, a cursor on `test/t` and a tuple. The transaction has
+/// inserted a row of its own and is open.
+unsafe fn open_and_insert() -> (ib_trx_t, ib_crsr_t, ib_tpl_t) {
+    static NEXT: AtomicUsize = AtomicUsize::new(100);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed) as u32;
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"test/t".as_ptr(), trx, &mut crsr),
+            SUCCESS
+        );
+        assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
+        assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        (trx, crsr, tpl)
+    }
+}
+
+/// Reads, writes and commits with handles whose engine is gone.
+/// `running` says whether another engine runs.
+unsafe fn use_old_handles(
+    (trx, crsr, tpl): (ib_trx_t, ib_crsr_t, ib_tpl_t),
+    running: bool,
+) {
+    let error = code(DbErr::Error);
+    // SAFETY: the handles are live, and freed here.
+    unsafe {
+        assert_eq!(ib_cursor_first(crsr), error);
+        assert_eq!(ib_tuple_write_u32(tpl, 0, 7), SUCCESS);
+        assert_eq!(ib_cursor_insert_row(crsr, tpl), error);
+        let mut new: ib_crsr_t = null_mut();
+        let t = c"test/t".as_ptr();
+        assert_ne!(ib_cursor_open_table(t, trx, &mut new), SUCCESS);
+        if running {
+            // A cursor of the new engine with the old transaction.
+            assert_eq!(ib_cursor_open_table(t, null_mut(), &mut new), SUCCESS);
+            ib_cursor_attach_trx(new, trx);
+            assert_eq!(ib_cursor_insert_row(new, tpl), error);
+            assert_eq!(ib_cursor_close(new), SUCCESS);
+        }
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), error);
+        ib_tuple_delete(tpl);
+    }
+}
+
+/// Inserts a row into `test/t` and commits.
+unsafe fn insert_one(n: u32) -> ib_err_t {
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"test/t".as_ptr(), trx, &mut crsr),
+            SUCCESS
+        );
+        assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
+        assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        ib_trx_commit(trx)
+    }
+}
+
+/// The rows of `test/t`.
+unsafe fn all_rows() -> Vec<u32> {
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table(c"test/t".as_ptr(), trx, &mut crsr),
+            SUCCESS
+        );
+        let tpl = ib_clust_read_tuple_create(crsr);
+        let mut rows = Vec::new();
+        let mut err = ib_cursor_first(crsr);
+        while err == SUCCESS {
+            assert_eq!(ib_cursor_read_row(crsr, tpl), SUCCESS);
+            let mut v = 0u32;
+            assert_eq!(ib_tuple_read_u32(tpl, 0, &mut v), SUCCESS);
+            rows.push(v);
+            err = ib_cursor_next(crsr);
+        }
+        assert_eq!(err, code(DbErr::EndOfIndex));
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        rows
     }
 }
 

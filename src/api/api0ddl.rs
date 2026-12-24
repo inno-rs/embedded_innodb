@@ -102,6 +102,9 @@ pub(crate) async fn with_open_table<T>(
     key: Lookup<'_>,
     open: impl FnOnce(Arc<RowTable>) -> Result<T>,
 ) -> Result<T> {
+    if let Some(t) = trx {
+        t.require_engine(srv)?;
+    }
     let mutex = match trx {
         Some(t) if t.schema_lock_is_exclusive() => None,
         _ => Some(srv.dict.mutex_enter().await),

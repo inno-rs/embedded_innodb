@@ -292,6 +292,9 @@ impl<'t> Cursor<'t> {
                 "cursor already has a trx",
             ));
         }
+        if self.live.is_some() {
+            trx.require_engine(self.engine.srv()?)?;
+        }
         let past = trx.as_of_lsn().is_some();
         if self.past || past {
             self.clear_prebuilt();
