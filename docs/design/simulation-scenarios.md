@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 95 | 39 | 15 | 1 | 40 | 65 |
 | Transactions | 114 | 66 | 15 | 1 | 32 | 71 |
 | Trees | 136 | 52 | 43 | 2 | 39 | 78 |
-| Tables | 141 | 54 | 17 | 1 | 69 | 88 |
+| Tables | 141 | 55 | 17 | 1 | 68 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **217** | **90** | **9** | **187** | **310** |
+| **Sum** | **503** | **218** | **90** | **9** | **186** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -75,6 +75,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
 | A cursor on a dropped index misses rows without an error | tables B5 | #427 |
+| `ib_shutdown` during `ib_startup` says `DB_SUCCESS`, and the engine runs on | tables G2 | #427 |
 | A transaction of an engine that was shut down writes into the next one, and nothing can undo it | tables G4 | #427 |
 | A rename replaces a file that belongs to no table | tables H23 | #427 |
 | After a rename that a crash undid, the table can't be renamed | tables B10 | #366 |

@@ -71,8 +71,8 @@ pub unsafe extern "C" fn ib_cfg_shutdown() -> ib_err_t {
     })
 }
 
-/// Held during `ib_startup`: a second one then fails, as it does later.
-static STARTING: Mutex<()> = Mutex::new(());
+/// Held during `ib_startup` and `ib_shutdown`: another one then fails.
+static START_STOP: Mutex<()> = Mutex::new(());
 
 /// `ib_startup`. `format` may be NULL (Antelope). An unknown format is
 /// `DB_UNSUPPORTED`, as in 1.0.6.
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn ib_startup(format: *const c_char) -> ib_err_t {
                 }
             }
         };
-        let starting = STARTING.try_lock();
+        let starting = START_STOP.try_lock();
         let config = {
             let g = GLOBAL.lock();
             if starting.is_none() || g.engine.is_some() {
@@ -120,11 +120,18 @@ pub unsafe extern "C" fn ib_startup(format: *const c_char) -> ib_err_t {
 
 /// `ib_shutdown`: shuts the engine down (if one started), then drops the
 /// configuration and stops the runtime. Without a started engine this is
-/// `DB_SUCCESS`, as in 1.0.6.
+/// `DB_SUCCESS`, as in 1.0.6. It is `DB_ERROR` while an `ib_startup` or
+/// another `ib_shutdown` runs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_shutdown(flag: ib_shutdown_t) -> ib_err_t {
     err_guard("ib_shutdown", || {
         let mode: ShutdownMode = c_enum(flag)?;
+        let Some(_running) = START_STOP.try_lock() else {
+            return Err(Error::with_context(
+                DbErr::Error,
+                "ib_startup() or ib_shutdown() is running",
+            ));
+        };
         let engine = GLOBAL.lock().engine.take();
         let result = match engine {
             Some(e) => block_on(e.shutdown(mode)).and_then(|r| r),
