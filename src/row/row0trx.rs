@@ -301,8 +301,11 @@ impl RowTrx<'_> {
         let field_u64 = |i: usize| {
             rec_get_nth_field(b, rec, offsets, i).map_or(0, mach_read_be)
         };
+        let restore = clust.restore_pos();
         let ord_part = (0..n)
-            .map(|i| table.dict.cols[clust.col_no(i)].ord_part)
+            .map(|i| {
+                Some(i) != restore && table.dict.cols[clust.col_no(i)].ord_part
+            })
             .collect();
         let ord_fields = table
             .dict
@@ -310,6 +313,7 @@ impl RowTrx<'_> {
             .iter()
             .filter(|c| c.ord_part)
             .filter_map(|c| clust.col_pos(c.ind))
+            .chain(restore)
             .collect();
         let mrec = ModifyRec {
             fields,

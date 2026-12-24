@@ -27,8 +27,7 @@ use crate::{
             row_search_index_entry,
         },
         row0types::{
-            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
-            tuple_of,
+            RecCopy, RowIndex, RowTable, data_field, null_field, tuple_of,
         },
         row0upd::{
             Upd, row_upd_build_sec_rec_difference_binary,
@@ -56,7 +55,7 @@ pub struct RowUndoer {
 }
 
 /// `trx_undo_rec_get_row_ref`: the clustered index reference stored in
-/// an undo record, typed with the clustered index field types.
+/// an undo record, which are stored fields.
 pub fn row_ref_from_undo(
     table: &RowTable,
     fields: &[UndoField<'_>],
@@ -67,7 +66,7 @@ pub fn row_ref_from_undo(
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let t = col_dtype(&table.dict.cols[clust.col_no(i)]);
+                let t = clust.stored_dtype(i);
                 match f.data {
                     Some(d) => data_field(t, d),
                     None => null_field(t),

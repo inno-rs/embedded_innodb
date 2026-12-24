@@ -9,6 +9,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::mtr::mtr0env::EnvMtr;
+    use rstest::rstest;
+
     use crate::{
         lock::lock0trx::IsolationLevel,
         row::{
@@ -19,6 +21,7 @@ mod tests {
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -85,8 +88,11 @@ mod tests {
         trx.mark_sql_stat_end();
     }
 
-    async fn setup(n: u32) -> (Env, Arc<RowTable>, RowEnv, TrxPurge) {
-        setup_in(Env::new().await, n).await
+    async fn setup(
+        n: u32,
+        format: KeyFormat,
+    ) -> (Env, Arc<RowTable>, RowEnv, TrxPurge) {
+        setup_in(Env::new(format).await, n).await
     }
 
     async fn setup_in(
@@ -124,9 +130,12 @@ mod tests {
         out
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_removes_deleted_rows_once_no_view_needs_them() {
-        let (e, t, env, purge) = setup(200).await;
+    async fn purge_removes_deleted_rows_once_no_view_needs_them(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, purge) = setup(200, format).await;
         // An old reader keeps the deleted rows alive.
         let reader =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
@@ -153,9 +162,12 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_removes_old_secondary_entries_of_updates() {
-        let (e, t, env, purge) = setup(20).await;
+    async fn purge_removes_old_secondary_entries_of_updates(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, purge) = setup(20, format).await;
         let trx =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         // c2 and c3 change: the old entries are delete-marked.
@@ -198,9 +210,12 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_keeps_a_row_inserted_again() {
-        let (e, t, env, purge) = setup(10).await;
+    async fn purge_keeps_a_row_inserted_again(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, purge) = setup(10, format).await;
         let trx =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         delete(&e, &env, &trx, &t, 4).await;
@@ -213,9 +228,12 @@ mod tests {
         assert_eq!(counts(&e, &t).await, [(10, 0); 3]);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_frees_replaced_blobs() {
-        let (e, t, env, purge) = setup(3).await;
+    async fn purge_frees_replaced_blobs(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, purge) = setup(3, format).await;
         let big1 = vec![1u8; 30_000];
         let big2 = vec![2u8; 30_000];
         let trx =
@@ -310,15 +328,21 @@ mod tests {
         io.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_of_a_replaced_blob_is_idempotent_in_memory() {
-        purge_of_a_replaced_blob_is_idempotent(Env::new().await).await;
+    async fn purge_of_a_replaced_blob_is_idempotent_in_memory(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        purge_of_a_replaced_blob_is_idempotent(Env::new(format).await).await;
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn purge_of_a_replaced_blob_is_idempotent_on_the_pool() {
+    async fn purge_of_a_replaced_blob_is_idempotent_on_the_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         purge_of_a_replaced_blob_is_idempotent(
-            Env::new_pool(crate::buf::pool::PoolImpl::Hash).await,
+            Env::new_pool(crate::buf::pool::PoolImpl::Hash, format).await,
         )
         .await;
     }

@@ -188,7 +188,10 @@ pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
             if rec_del != vers_del {
                 return Ok(Some(trx_id));
             }
-            set_types_binary(&mut entry);
+            entry.n_fields_cmp = entry.n_fields;
+            if !index.def.is_normalized() {
+                set_types_binary(&mut entry);
+            }
             if cmp(&entry) != 0 {
                 return Ok(Some(trx_id));
             }
@@ -273,10 +276,10 @@ async fn vers_needs_entry(
     Ok(dtuple_coll_eq(index, &entry, ientry))
 }
 
-/// `dtuple_coll_cmp(entry, ientry) == 0` on all fields.
+/// `dtuple_coll_cmp(entry, ientry) == 0` on all fields that are compared.
 fn dtuple_coll_eq(index: &RowIndex, a: &DTuple, b: &DTuple) -> bool {
     a.n_fields == b.n_fields
-        && (0..a.n_fields).all(|i| {
+        && (0..a.n_fields_cmp).all(|i| {
             let (x, y) = (&a.fields[i], &b.fields[i]);
             let xd = (x.len != UNIV_SQL_NULL).then(|| &x.data[..x.len]);
             let yd = (y.len != UNIV_SQL_NULL).then(|| &y.data[..y.len]);

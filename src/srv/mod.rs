@@ -7,6 +7,6 @@ pub mod srv0srv;
 pub mod srv0start;
 mod srv0start_tests;
 
-pub use srv0conf::{DataFilePath, FlushMethod, SrvConfig};
+pub use srv0conf::{DataFilePath, FlushMethod, KeyFormat, SrvConfig};
 pub use srv0engine::{Srv, SrvShutdown, SrvStartup, dict_err};
 mod srv0engine_tests;

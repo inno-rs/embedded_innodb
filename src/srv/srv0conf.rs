@@ -252,6 +252,19 @@ pub struct SrvConfig {
     /// are safe. Toggled by `INNODB_REDO_LOG` in the C/Rust API path.
     /// Default `true` (redo logging on).
     pub redo_log: bool,
+    /// Extension (not in 1.0.6): the key format of new indexes of user
+    /// tables. Set by `INNODB_KEY_FORMAT` in the C/Rust API path.
+    pub key_format: KeyFormat,
+}
+
+/// How an index stores its keys (docs/design/normalized-keys.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyFormat {
+    /// Encoded so that they compare as plain bytes.
+    #[default]
+    Normalized,
+    /// The column values, as in 1.0.6.
+    Typed,
 }
 
 impl SrvConfig {
@@ -291,6 +304,7 @@ impl SrvConfig {
             adaptive_flushing: true,
             btr_search_enabled: true,
             redo_log: true,
+            key_format: KeyFormat::default(),
         }
     }
 

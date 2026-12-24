@@ -19,8 +19,8 @@ use crate::{
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
-        DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
-        srv0dict::SrvDdl,
+        DataFilePath, FlushMethod, KeyFormat, Srv, SrvConfig, SrvShutdown,
+        SrvStartup, srv0dict::SrvDdl,
     },
 };
 
@@ -464,6 +464,10 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             std::env::var("INNODB_REDO_LOG").as_deref(),
             Ok("0") | Ok("off") | Ok("OFF") | Ok("false") | Ok("no")
         ),
+        key_format: match std::env::var("INNODB_KEY_FORMAT").as_deref() {
+            Ok("typed") => KeyFormat::Typed,
+            _ => KeyFormat::Normalized,
+        },
     };
     Ok(SrvStartup {
         cfg,
@@ -511,7 +515,7 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, pool, None).await
+        Self::startup_impl(config, file_format, pool, None, None).await
     }
 
     /// [`Engine::startup`] forcing redo logging off (no-WAL mode),
@@ -521,7 +525,20 @@ impl Engine {
         config: Config,
         file_format: Option<&str>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, None, Some(false)).await
+        Self::startup_impl(config, file_format, None, Some(false), None).await
+    }
+
+    /// [`Engine::startup_with_pool`] with a given key format for new
+    /// indexes, regardless of `INNODB_KEY_FORMAT`. For tests.
+    #[doc(hidden)]
+    pub async fn startup_with_key_format(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
+        key_format: KeyFormat,
+    ) -> Result<Engine> {
+        Self::startup_impl(config, file_format, pool, None, Some(key_format))
+            .await
     }
 
     async fn startup_impl(
@@ -529,6 +546,7 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
         redo_log: Option<bool>,
+        key_format: Option<KeyFormat>,
     ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
@@ -552,6 +570,9 @@ impl Engine {
         }
         if let Some(r) = redo_log {
             startup.cfg.redo_log = r;
+        }
+        if let Some(k) = key_format {
+            startup.cfg.key_format = k;
         }
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")

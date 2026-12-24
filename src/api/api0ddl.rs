@@ -19,8 +19,9 @@ use crate::{
             DICT_UNIQUE, DictIndex, DictTable,
         },
     },
+    rem::rem0types::DICT_NORMALIZED,
     row::row0types::RowTable,
-    srv::Srv,
+    srv::{KeyFormat, Srv},
 };
 
 /// `GEN_CLUST_INDEX`.
@@ -234,8 +235,10 @@ pub(crate) fn index_proto(
     table_name: &str,
     s: &IndexSchema,
     clustered: bool,
+    format: KeyFormat,
 ) -> DictIndex {
     let mut type_ = if s.is_unique() { DICT_UNIQUE } else { 0 };
+    type_ |= key_format_type(format);
     if clustered {
         type_ |= DICT_CLUSTERED;
     }
@@ -253,8 +256,20 @@ pub(crate) fn index_proto(
 }
 
 /// The `GEN_CLUST_INDEX` prototype (`ib_create_default_cluster_index`).
-pub(crate) fn gen_clust_proto(table_name: &str) -> DictIndex {
-    DictIndex::new_proto(table_name, GEN_CLUST, 0, DICT_CLUSTERED, 0)
+pub(crate) fn gen_clust_proto(
+    table_name: &str,
+    format: KeyFormat,
+) -> DictIndex {
+    let type_ = DICT_CLUSTERED | key_format_type(format);
+    DictIndex::new_proto(table_name, GEN_CLUST, 0, type_, 0)
+}
+
+/// The index type bit of a key format.
+fn key_format_type(format: KeyFormat) -> u32 {
+    match format {
+        KeyFormat::Normalized => DICT_NORMALIZED,
+        KeyFormat::Typed => 0,
+    }
 }
 
 /// The packed id of an index (table id in the high 32 bits).

@@ -490,7 +490,7 @@ async fn insert_to_index_page(
             page_cur_search_with_match(p, dummy, entry, PAGE_CUR_LE, &mut m)?;
         (rec, m.low_fields)
     };
-    if low_match == entry.n_fields {
+    if low_match == entry.n_fields_cmp {
         // btr_cur_del_unmark_for_ibuf.
         let cur = BtrCur::new(page, rec);
         btr_cur_del_mark_set_sec_rec(

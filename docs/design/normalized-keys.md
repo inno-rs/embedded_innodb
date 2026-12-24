@@ -12,7 +12,7 @@ once, when a key is encoded, and not in every comparison.
 | **normalised** (default) | `KeyCol::encode` of the value (`rem0key`) | `cmp_key`: one `memcmp` | every new index of a user table |
 | **typed** (1.0.6) | the value | field by field, by type (`rem0cmp`) | files of 1.0.6, the system tables, the insert buffer tree |
 
-The engine setting `key_format` (environment: `INNODB_KEY_FORMAT`,
+The engine setting `SrvConfig::key_format` (environment: `INNODB_KEY_FORMAT`,
 `normalized` or `typed`) chooses the format of *new* indexes. Existing indexes
 keep theirs, so both kinds can be open at once. 1.0.6 refuses to load an index
 with the flag.
@@ -23,13 +23,23 @@ An index keeps its fields and their positions. For a normalised index:
 
 - **Key fields** hold encoded values: the first `n_uniq` fields of a clustered
   index, and all fields of a secondary index. SQL NULL is encoded, so a key
-  field is never NULL in the record header. In the `IndexDef` they are
-  `DATA_BINARY`, `NOT NULL`, with `fixed_len = KeyCol::fixed_len()`.
+  field is never NULL in the record header. In the `IndexDef`
+  (`FieldDef::encoded`) they are `NOT NULL` and either `DATA_INT` of
+  `KeyCol::fixed_len()` bytes or, if the length varies, `DATA_BLOB` with
+  `DATA_BINARY_TYPE`. The typed comparison pads neither, as it would
+  `DATA_BINARY`, so it agrees with `memcmp` for a prefix of a value too.
+  `DATA_INT` can't be used for variable lengths: the insert buffer, the record
+  validation and the tuple conversion derive a fixed length from it.
 - **Other fields** of a clustered index hold the plain value, as before.
 - If a key column is lossy (`KeyCol::is_lossy`), leaf records have **one more
   field at the end**, the *restore* field: the restore bytes of all key columns
   in order, trimmed (`trim_restore`). It is never compared and is not in node
-  pointers. `DictIndex::fields` does not list it; `IndexDef::fields` does.
+  pointers. `DictIndex::fields` does not list it; `IndexDef::fields` does
+  (`IndexDef::restore`).
+
+The encoding of a column must not change while an index exists. So a `KeyCol`
+does not see the charset in `prtype`: it is 0 in a new table, but the
+dictionary fills it in when it loads the table again.
 
 The encodings are self-delimiting and the fields are contiguous, so the key
 fields of a record compare as one byte string, starting at the record origin,
@@ -47,4 +57,45 @@ records and the insert buffer. Conversions happen only
 - between two indexes, where the same column may be encoded differently:
   secondary record to clustered reference, foreign key checks.
 
-"Does the key contain NULL" must look at the encoding (`KeyCol::is_null`).
+`row0key` has these conversions. "Does the key contain NULL" must look at the
+encoding (`RowIndex::is_null`).
+
+## Searches
+
+A search tuple holds plain values; `SearchKey` encodes them for the index
+searched. Two kinds of value have no exact encoding:
+
+- One that can't be in the column (a wrong length in a fixed-length column,
+  NULL in a `NOT NULL` one). The key ends at that field, and the search mode is
+  adjusted by which side of the matching records the value sorts on.
+- A prefix of the last value (`ExactPrefix`). The search is positioned with the
+  encoded prefix; whether a record matches is decided on its decoded value.
+
+## Updates and undo
+
+`UpdNode::update` holds **plain** values: it is applied to rows, and to
+clustered records, whose non-key fields are plain. A change of any byte of a
+clustered key column, also from `'a'` to `'a  '`, is a delete mark and an
+insert, never an update in place. A cascade may list a key field whose value
+stays the same; `stored_update` leaves it out.
+
+Undo records hold **stored** fields: the row reference is the encoded key, and
+the old values are copied from the record. Only when an insert reuses the
+delete-marked record of an equal key does an update contain the restore field
+(`TRX_UNDO_UPD_DEL_REC`); its old value is then in the undo record, so that
+rollback and old versions get the old key value back. The restore field is
+always among the ordering fields that purge reads.
+
+## Long keys
+
+An encoding may be longer than its value: at worst twice as long and 3 bytes.
+The size checks when an index is created look at the values. An insert whose
+encoded key is so long that two node pointers don't fit on a page fails with
+`DB_TOO_BIG_RECORD`.
+
+## Redo log and insert buffer
+
+A redo index description with one field after the unique ones is that of a
+secondary index with a restore field (a clustered index has at least two, the
+system columns). An insert buffer record marks the restore field with a bit in
+its type info. Neither can be read by 1.0.6, which refuses the index anyway.

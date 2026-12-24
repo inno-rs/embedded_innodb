@@ -1,0 +1,324 @@
+//! Column values and stored fields of an index.
+//!
+//! An index with normalised keys ([`rem0key`](crate::rem::rem0key)) stores
+//! encodings of its key columns and, at the end of a leaf record, what
+//! restores the values. This module converts between the two: entries and
+//! records on one side, rows, API tuples and search tuples on the other.
+//! For a typed index a stored field is the column value.
+
+use crate::{
+    data::data0types::{DField, DTuple, DType},
+    innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
+    page::page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
+    rem::{
+        rem0cmp::{
+            cmp_data_data, cmp_dtuple_is_prefix_of_rec, cmp_dtuple_rec,
+            is_whole_field, key_pad_char,
+        },
+        rem0key::{KeyKind, trim_restore},
+    },
+    row::row0types::{
+        RecCopy, RowIndex, col_dtype, data_field, dfield_bytes, null_field,
+        tuple_of,
+    },
+};
+
+/// The column values of a record ([`RowIndex::values`]).
+pub struct Values<'a> {
+    rec: &'a RecCopy,
+    keys: Vec<Option<Vec<u8>>>,
+}
+
+impl Values<'_> {
+    /// The value of field `i`, `None` for SQL NULL.
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        match self.keys.get(i) {
+            Some(v) => v.as_deref(),
+            None => self.rec.field(i),
+        }
+    }
+}
+
+impl RowIndex {
+    /// The type of field `i` as it is stored.
+    pub fn stored_dtype(&self, i: usize) -> DType {
+        self.def.fields[i].dtype()
+    }
+
+    /// The position of the restore field, if the index has one.
+    pub fn restore_pos(&self) -> Option<usize> {
+        self.def.restore.then(|| self.def.fields.len() - 1)
+    }
+
+    /// Whether `f`, field `i` of an entry of the index, is SQL NULL.
+    pub fn is_null(&self, i: usize, f: &DField) -> bool {
+        match self.keys.get(i) {
+            Some(k) => k.is_null(&f.data[..f.len]),
+            None => f.len == UNIV_SQL_NULL,
+        }
+    }
+
+    /// Field `i` of an entry for the column value `v`; what the encoding
+    /// loses is appended to `restore`.
+    pub fn stored_field(
+        &self,
+        i: usize,
+        v: Option<&[u8]>,
+        restore: &mut Vec<u8>,
+    ) -> Result<DField, DbErr> {
+        let dtype = self.stored_dtype(i);
+        let Some(k) = self.keys.get(i) else {
+            return Ok(match v {
+                Some(d) => data_field(dtype, d),
+                None => null_field(dtype),
+            });
+        };
+        let mut data = Vec::with_capacity(v.map_or(0, <[u8]>::len) + 3);
+        k.encode(v, &mut data, restore)?;
+        Ok(DField { len: data.len(), data, ext: false, dtype })
+    }
+
+    /// The restore field of an entry, if the index has one.
+    pub fn restore_field(&self, mut restore: Vec<u8>) -> Option<DField> {
+        let pos = self.restore_pos()?;
+        trim_restore(&mut restore);
+        Some(data_field(self.stored_dtype(pos), &restore))
+    }
+
+    /// The column values of the encoded fields of a leaf record or entry
+    /// whose fields are given by `field`; empty for a typed index.
+    pub fn decode_keys<'a>(
+        &self,
+        field: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Result<Vec<Option<Vec<u8>>>, DbErr> {
+        let mut restore = self.restore_pos().and_then(&field).unwrap_or(&[]);
+        let decode = |(i, k): (usize, &crate::rem::rem0key::KeyCol)| {
+            k.decode(field(i).ok_or(DbErr::Corruption)?, &mut restore)
+        };
+        self.keys.iter().enumerate().map(decode).collect()
+    }
+
+    /// The column values of `rec`.
+    pub fn values<'a>(&self, rec: &'a RecCopy) -> Result<Values<'a>, DbErr> {
+        Ok(Values { rec, keys: self.decode_keys(|i| rec.field(i))? })
+    }
+
+    /// The first `n` column values, typed as the columns, of a record or
+    /// entry whose fields are given by `field`.
+    pub fn value_tuple<'a>(
+        &self,
+        n: usize,
+        field: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Result<DTuple, DbErr> {
+        let mut keys = self.decode_keys(&field)?;
+        let value = |i: usize| {
+            let dtype = col_dtype(self.dict.fields[i].col());
+            let v = match keys.get_mut(i) {
+                Some(v) => v.take(),
+                None => field(i).map(<[u8]>::to_vec),
+            };
+            v.map_or_else(
+                || null_field(dtype.clone()),
+                |data| DField {
+                    len: data.len(),
+                    data,
+                    ext: false,
+                    dtype: dtype.clone(),
+                },
+            )
+        };
+        Ok(tuple_of((0..n).map(value).collect()))
+    }
+}
+
+/// A tuple of column values to search for, with the key that finds it in
+/// one index.
+///
+/// In a typed index the values are the key. In an index with normalised
+/// keys a value may have no encoding, because it can't be in the column: a
+/// wrong length in a fixed-length column, NULL in a `NOT NULL` one. The key
+/// then ends at that field, and `side` tells whether the values sort before
+/// or after all records that start with the key.
+pub struct SearchKey<'a> {
+    index: &'a RowIndex,
+    values: &'a DTuple,
+    /// `None` for a typed index.
+    key: Option<DTuple>,
+    side: i32,
+}
+
+impl<'a> SearchKey<'a> {
+    /// The key of the first `n_fields_cmp` fields of `values`.
+    pub fn new(
+        index: &'a RowIndex,
+        values: &'a DTuple,
+    ) -> Result<Self, DbErr> {
+        if !index.def.is_normalized() {
+            return Ok(SearchKey { index, values, key: None, side: 0 });
+        }
+        let mut fields = Vec::with_capacity(values.n_fields_cmp);
+        let mut side = 0;
+        for (i, f) in values.fields[..values.n_fields_cmp].iter().enumerate() {
+            let mut v = dfield_bytes(f);
+            let fitted;
+            if let Some(k) = index.keys.get(i) {
+                match (v, k.kind) {
+                    (None, _) if !k.nullable => {
+                        side = -1;
+                        break;
+                    }
+                    (Some(d), KeyKind::Raw(n)) if d.len() != n as usize => {
+                        let (m, p) = cmp_type(f);
+                        (fitted, side) =
+                            fit(d, n as usize, key_pad_char(m, p));
+                        v = Some(&fitted);
+                    }
+                    _ => {}
+                }
+            }
+            fields.push(index.stored_field(i, v, &mut Vec::new())?);
+            if side != 0 {
+                break;
+            }
+        }
+        Ok(SearchKey { index, values, key: Some(tuple_of(fields)), side })
+    }
+
+    /// The tuple to position a cursor with, in the mode
+    /// [`Self::page_cur_mode`].
+    pub fn tuple(&self) -> &DTuple {
+        self.key.as_ref().unwrap_or(self.values)
+    }
+
+    /// The `PAGE_CUR_*` mode that finds with [`Self::tuple`] what `mode`
+    /// finds with the values.
+    pub fn page_cur_mode(&self, mode: usize) -> usize {
+        match (self.side, mode) {
+            (..=-1, PAGE_CUR_G) => PAGE_CUR_GE,
+            (..=-1, PAGE_CUR_LE) => PAGE_CUR_L,
+            (1.., PAGE_CUR_GE) => PAGE_CUR_G,
+            (1.., PAGE_CUR_L) => PAGE_CUR_LE,
+            _ => mode,
+        }
+    }
+
+    /// Whether a record that matches `n` fields of [`Self::tuple`] equals
+    /// the values.
+    pub fn is_match(&self, n: usize) -> bool {
+        self.side == 0 && n >= self.tuple().n_fields
+    }
+
+    /// Compares the values with `rec`, a record of the index.
+    pub fn cmp(&self, rec: &RecCopy) -> i32 {
+        let r = cmp_dtuple_rec(
+            self.index.def.cmp,
+            self.tuple(),
+            &rec.buf,
+            rec.origin,
+            &rec.offsets,
+        );
+        if r == 0 { self.side } else { r }
+    }
+
+    /// `cmp_dtuple_is_prefix_of_rec`: whether the values equal those of
+    /// `rec`, a record of the index, or do so but for the last one, which
+    /// is a prefix.
+    pub fn is_prefix_of(&self, rec: &RecCopy) -> Result<bool, DbErr> {
+        let Some(key) = &self.key else {
+            return Ok(cmp_dtuple_is_prefix_of_rec(
+                self.index.def.cmp,
+                self.values,
+                &rec.buf,
+                rec.origin,
+                &rec.offsets,
+            ));
+        };
+        if self.cmp(rec) == 0 {
+            return Ok(true);
+        }
+        let last = self.values.n_fields_cmp - 1;
+        let same = |i: usize| {
+            key.fields.get(i).is_some_and(|f| dfield_bytes(f) == rec.field(i))
+        };
+        let f = &self.values.fields[last];
+        let Some(v) = dfield_bytes(f) else { return Ok(false) };
+        let cut = self.side != 0 && key.n_fields <= last;
+        if cut || !(0..last).all(same) {
+            return Ok(false);
+        }
+        // What the encoding loses makes no difference to a prefix.
+        let r = match self.index.keys.get(last) {
+            Some(k) => k.decode(
+                rec.field(last).ok_or(DbErr::Corruption)?,
+                &mut &[][..],
+            )?,
+            None => rec.field(last).map(<[u8]>::to_vec),
+        };
+        let (mtype, prtype) = cmp_type(f);
+        Ok(match r {
+            Some(r) if !is_whole_field(mtype, prtype) => {
+                let pad = key_pad_char(mtype, prtype);
+                let matches = |(i, b)| r.get(i).copied().or(pad) == Some(b);
+                // 1.0.6 wants the comparison to end right after `v`, not
+                // at a later byte, after spaces of `r` that equal padding.
+                v.iter().copied().enumerate().all(matches)
+                    && r.get(v.len()).is_none_or(|&b| Some(b) != pad)
+            }
+            _ => v.is_empty(),
+        })
+    }
+
+    /// Compares the values with the first fields of `rec`, a record of the
+    /// clustered index `clust`, whichever columns those are (as 1.0.6 does
+    /// when it fetches the clustered record of a secondary index record).
+    pub fn cmp_clust(
+        &self,
+        clust: &RowIndex,
+        rec: &RecCopy,
+    ) -> Result<i32, DbErr> {
+        let values = clust.values(rec)?;
+        for (i, f) in
+            self.values.fields[..self.values.n_fields_cmp].iter().enumerate()
+        {
+            if rec.is_ext(i) {
+                break;
+            }
+            let (mtype, prtype) = cmp_type(f);
+            let r = cmp_data_data(
+                self.index.def.cmp,
+                mtype,
+                prtype,
+                dfield_bytes(f),
+                values.get(i),
+            );
+            if r != 0 {
+                return Ok(r);
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// The type `f` is compared with in `cmp_dtuple_rec_with_match`, which
+/// narrows `prtype` to 16 bits.
+fn cmp_type(f: &DField) -> (u16, u32) {
+    (f.dtype.m_type, f.dtype.pr_type as u32 & 0xFFFF)
+}
+
+/// Makes `v` a value of `n` bytes, by padding or cutting it. Also returns
+/// how `v` compares with the values of `n` bytes that start like the
+/// result: 0 if it equals the result.
+fn fit(v: &[u8], n: usize, pad: Option<u8>) -> (Vec<u8>, i32) {
+    let mut out = v[..v.len().min(n)].to_vec();
+    out.resize(n, pad.unwrap_or(0));
+    let side = match pad {
+        None if v.len() < n => -1,
+        None => 1,
+        Some(p) => v
+            .iter()
+            .skip(n)
+            .find(|&&b| b != p)
+            .map_or(0, |&b| if b < p { -1 } else { 1 }),
+    };
+    (out, side)
+}

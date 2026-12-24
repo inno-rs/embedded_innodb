@@ -8,6 +8,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         btr::{
             btr0cur::{
@@ -31,6 +33,7 @@ mod tests {
             row0types::RowTable,
             row0vers::pcur_user_rec,
         },
+        srv::KeyFormat,
         trx::trx0trx::Trx,
     };
 
@@ -53,10 +56,13 @@ mod tests {
         Some(v.to_be_bytes().to_vec())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn inserts_and_duplicate_keys() {
+    async fn inserts_and_duplicate_keys(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for comp in [false, true] {
-            let mut e = Env::new().await;
+            let mut e = Env::new(format).await;
             let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
             let trx =
@@ -118,9 +124,12 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn rollback_removes_inserted_rows() {
-        let mut e = Env::new().await;
+    async fn rollback_removes_inserted_rows(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut e = Env::new(format).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let trx =
@@ -150,10 +159,13 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn externally_stored_column() {
+    async fn externally_stored_column(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for comp in [false, true] {
-            let mut e = Env::new().await;
+            let mut e = Env::new(format).await;
             let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
             let trx =
@@ -176,13 +188,17 @@ mod tests {
                 .unwrap();
             assert_eq!(full, big);
             let sec = scan(&mut io, &t.indexes[2]).await;
-            assert_eq!(sec[0].field(0), Some(&big[..10]));
+            let sec = t.indexes[2].values(&sec[0]).unwrap();
+            assert_eq!(sec.get(0), Some(&big[..10]));
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn generated_row_ids() {
-        let mut e = Env::new().await;
+    async fn generated_row_ids(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut e = Env::new(format).await;
         let mut d = DictTable::new("db/t2", SPACE, 1, 0);
         d.id = 22;
         d.add_col("a", DATA_INT as u32, 0, 4);
@@ -214,9 +230,12 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn duplicate_check_waits_for_the_inserter() {
-        let mut e = Env::new().await;
+    async fn duplicate_check_waits_for_the_inserter(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut e = Env::new(format).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         for commit in [true, false] {
@@ -327,10 +346,13 @@ mod tests {
         assert!(rt.wait.is_none());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn insert_over_delete_marked_record_and_rollback() {
+    async fn insert_over_delete_marked_record_and_rollback(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for comp in [false, true] {
-            let mut e = Env::new().await;
+            let mut e = Env::new(format).await;
             let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
             let trx =

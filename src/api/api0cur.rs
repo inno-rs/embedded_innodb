@@ -932,13 +932,14 @@ async fn read_tuple(
     let ri = &rt.indexes[ix];
     let by_col = tuple.kind() == TupleKind::Row;
     let n = rec.n_fields().min(ri.dict.fields.len());
+    let values = ri.values(rec)?;
     let mut ext_io = None;
     for i in 0..n {
         let dst = if by_col { ri.col_no(i) } else { i };
         if dst >= tuple.n_cols() {
             continue;
         }
-        let v = match rec.field(i) {
+        let v = match values.get(i) {
             Some(d) if rec.is_ext(i) => {
                 if ext_io.is_none() {
                     ext_io = Some(srv.io.mtr().await?);

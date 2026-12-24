@@ -8,6 +8,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
@@ -21,6 +23,7 @@ mod tests {
             row0types::{RowTable, tuple_of},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -117,13 +120,16 @@ mod tests {
         out
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn random_operations_match_the_model() {
+    async fn random_operations_match_the_model(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for (seed, comp) in
             [(0x9e37_79b9_7f4a_7c15u64, true), (0x2545_f491_4f6c_dd1d, false)]
         {
             let mut rng = Rng(seed);
-            let mut e = Env::new().await;
+            let mut e = Env::new(format).await;
             let t = Arc::new(e.t1(comp).await);
             let env = e.row_env(&[&t]);
             let purge = TrxPurge::new(&e.sys);

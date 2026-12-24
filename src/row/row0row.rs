@@ -19,7 +19,7 @@ use crate::{
     },
     row::{
         row0ext::{ExternRead, RowExt},
-        row0types::{RecCopy, RowIndex, RowTable, col_dtype, dfield_bytes},
+        row0types::{RecCopy, RowIndex, RowTable, dfield_bytes},
     },
 };
 
@@ -28,8 +28,9 @@ pub use crate::data::data0type::dtype_get_at_most_n_mbchars;
 /// `row_build_index_entry`: the entry of `index` for `row` (a tuple of
 /// all table columns, indexed by column number). Column prefixes are cut;
 /// for a secondary index, externally stored columns are replaced by their
-/// prefixes from `ext`. Returns `None` if a needed prefix is not
-/// available (the BLOB is not written yet).
+/// prefixes from `ext`. The key fields of an index with normalised keys
+/// are encoded. Returns `None` if a needed prefix is not available (the
+/// BLOB is not written yet) or a value can't be in the column.
 pub fn row_build_index_entry(
     row: &DTuple,
     ext: Option<&RowExt>,
@@ -46,7 +47,8 @@ pub fn row_build_index_entry(
         }
         index.n_unique_in_tree()
     };
-    let mut fields = Vec::with_capacity(entry_len);
+    let mut fields = Vec::with_capacity(index.def.n_fields());
+    let mut restore = Vec::new();
     for i in 0..entry_len {
         let col_no = index.col_no(i);
         let mut f = row.fields[col_no].clone();
@@ -84,11 +86,15 @@ pub fn row_build_index_entry(
             f.data.truncate(n);
             f.ext = false;
         }
+        if i < index.keys.len() {
+            f = index.stored_field(i, dfield_bytes(&f), &mut restore).ok()?;
+        }
         fields.push(f);
     }
+    fields.extend(index.restore_field(restore));
     Some(DTuple {
         info_bits: 0,
-        n_fields: entry_len,
+        n_fields: fields.len(),
         n_fields_cmp: n_cmp,
         fields,
     })
@@ -108,11 +114,12 @@ pub async fn row_build(
     let mut row = table.row_template();
     row.info_bits = rec.info_bits() as usize;
     let mut ext_cols = Vec::new();
-    for i in 0..rec.n_fields() {
+    let values = index.values(rec)?;
+    for i in 0..index.n_fields() {
         let col_no = index.col_no(i);
         let f = &mut row.fields[col_no];
         if index.prefix_len(i) == 0 {
-            match rec.field(i) {
+            match values.get(i) {
                 Some(d) => {
                     f.data = d.to_vec();
                     f.len = d.len();
@@ -140,8 +147,9 @@ pub async fn row_build(
 }
 
 /// `row_rec_to_index_entry` (`ROW_COPY_DATA`): the record as an entry
-/// typed with the index field types, with its info bits. Returns the
-/// number of externally stored fields too.
+/// typed with the index field types, with its info bits: the stored
+/// fields, not the column values. Returns the number of externally stored
+/// fields too.
 pub fn row_rec_to_index_entry(
     rec: &RecCopy,
     index: &RowIndex,
@@ -150,7 +158,7 @@ pub fn row_rec_to_index_entry(
     let mut n_ext = 0;
     let mut fields = Vec::with_capacity(n);
     for i in 0..n {
-        let dtype = col_dtype(index.dict.fields[i].col());
+        let dtype = index.stored_dtype(i);
         let mut f = match rec.field(i) {
             Some(d) => crate::row::row0types::data_field(dtype, d),
             None => crate::row::row0types::null_field(dtype),
@@ -203,24 +211,43 @@ pub fn row_build_row_ref(
     let clust = table.clust();
     let ref_len = clust.n_unique();
     let mut fields = Vec::with_capacity(ref_len);
+    let mut values = None;
     for i in 0..ref_len {
         let pos = index
             .dict
             .nth_field_pos(&clust.dict, i)
             .ok_or(DbErr::Corruption)?;
-        let dtype = col_dtype(clust.dict.fields[i].col());
-        let mut f = match rec.field(pos) {
-            Some(d) => crate::row::row0types::data_field(dtype, d),
-            None => crate::row::row0types::null_field(dtype),
-        };
+        if clust.keys.get(i) == index.keys.get(pos)
+            && clust.prefix_len(i) == index.prefix_len(pos)
+        {
+            // Stored the same way in both.
+            let dtype = clust.stored_dtype(i);
+            fields.push(match rec.field(pos) {
+                Some(d) => crate::row::row0types::data_field(dtype, d),
+                None => crate::row::row0types::null_field(dtype),
+            });
+            continue;
+        }
+        if values.is_none() {
+            values =
+                Some(index.value_tuple(index.n_fields(), |i| rec.field(i))?);
+        }
+        let mut f = values.as_ref().expect("set").fields[pos].clone();
         cut_to_clust_prefix(clust, i, &mut f);
-        fields.push(f);
+        fields.push(clust.stored_field(
+            i,
+            dfield_bytes(&f),
+            &mut Vec::new(),
+        )?);
     }
     Ok(crate::row::row0types::tuple_of(fields))
 }
 
 /// `row_build_row_ref_from_row`: the clustered index key of `row`.
-pub fn row_build_row_ref_from_row(table: &RowTable, row: &DTuple) -> DTuple {
+pub fn row_build_row_ref_from_row(
+    table: &RowTable,
+    row: &DTuple,
+) -> Result<DTuple, DbErr> {
     let clust = table.clust();
     let ref_len = clust.n_unique();
     let mut fields = Vec::with_capacity(ref_len);
@@ -229,9 +256,13 @@ pub fn row_build_row_ref_from_row(table: &RowTable, row: &DTuple) -> DTuple {
         let mut f = row.fields[col_no].clone();
         f.ext = false;
         cut_to_clust_prefix(clust, i, &mut f);
-        fields.push(f);
+        fields.push(clust.stored_field(
+            i,
+            dfield_bytes(&f),
+            &mut Vec::new(),
+        )?);
     }
-    crate::row::row0types::tuple_of(fields)
+    Ok(crate::row::row0types::tuple_of(fields))
 }
 
 /// Reads a big-endian unsigned integer of up to 8 bytes.
@@ -290,8 +321,8 @@ pub fn row_set_sys_col(
 }
 
 /// `row_search_index_entry`: positions `pcur` with `PAGE_CUR_LE` on
-/// `entry` and tells whether a record with all the entry's fields equal
-/// was found.
+/// `entry` and tells whether a record equal in all the fields the entry
+/// compares was found.
 pub async fn row_search_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -301,7 +332,8 @@ pub async fn row_search_index_entry<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode).await?;
     let _ = io;
-    Ok(!page_rec_is_infimum(pcur.rec()) && pcur.low_match() == entry.n_fields)
+    Ok(!page_rec_is_infimum(pcur.rec())
+        && pcur.low_match() == entry.n_fields_cmp)
 }
 
 /// The bytes of a field as an [`UndoField`](crate::trx::trx0rec::UndoField).

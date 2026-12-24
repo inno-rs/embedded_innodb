@@ -52,7 +52,7 @@ use crate::{
     innodb::innodb0types::{DbErr, Lsn, TrxId, UNIV_PAGE_SIZE},
     log::log0recv::{
         DATA_ROLL_PTR_LEN, DATA_TRX_ID_LEN, IndexDesc, InsertInfo, InsertRec,
-        MlogBody, MlogRecord, SysVals, UpdVector,
+        MlogBody, MlogRecord, SysVals, UpdVector, desc_has_restore,
     },
     mach::mach0data::{
         mach_read_from_2, mach_read_from_8, mach_write_to_2, mach_write_to_4,
@@ -129,7 +129,8 @@ fn corrupt<T>(why: &'static str) -> AResult<T> {
 /// bit 15; for a redundant record (`desc == None`) an index of one
 /// field, which the redundant record format never consults. The index is
 /// clustered iff `n_uniq != n`, and then the two fields after the unique
-/// ones are `DB_TRX_ID` and `DB_ROLL_PTR`.
+/// ones are `DB_TRX_ID` and `DB_ROLL_PTR`. (Not in 1.0.6: a single field
+/// after them is the restore field of a secondary index.)
 ///
 /// ref: mtr/mtr0log.c `mlog_parse_index`.
 pub fn mlog_parse_index(desc: Option<&IndexDesc>) -> IndexDef {
@@ -152,8 +153,10 @@ pub fn mlog_parse_index(desc: Option<&IndexDesc>) -> IndexDef {
             FieldDef::new(mtype as u16, prtype as u32, col_len, true)
         })
         .collect();
-    let type_ = if n_uniq != n { DICT_CLUSTERED } else { 0 };
+    let restore = desc_has_restore(desc.n_uniq, n as u16);
+    let type_ = if n_uniq != n && !restore { DICT_CLUSTERED } else { 0 };
     let mut index = IndexDef::new(0, 0, 0, true, type_, n_uniq, Vec::new());
+    index.restore = restore;
     // `dict_index_add_col` counted the nullable columns as logged.
     index.n_nullable = fields.iter().filter(|f| f.nullable()).count();
     if n_uniq != n && n_uniq + 2 <= n {

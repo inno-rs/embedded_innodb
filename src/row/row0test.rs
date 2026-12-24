@@ -30,6 +30,7 @@ use crate::{
     innodb::innodb0types::DbErr,
     lock::lock0lock::LockSys,
     mtr::mtr0env::PageEnv,
+    rem::rem0types::DICT_NORMALIZED,
     row::{
         row0env::RowEnv,
         row0row::RowIdAlloc,
@@ -38,6 +39,7 @@ use crate::{
         },
         row0vers::pcur_user_rec,
     },
+    srv::KeyFormat,
     tests::test0pool::{PoolFixture, PoolOpts},
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
@@ -67,11 +69,13 @@ pub struct Env {
     /// The buffer pool, files and redo log of a pool-backed environment.
     pub pool: Option<PoolFixture>,
     next_index_id: u64,
+    /// The key format of the indexes of new tables.
+    pub key_format: KeyFormat,
 }
 
 impl Env {
     /// A fresh in-memory environment.
-    pub async fn new() -> Self {
+    pub async fn new(key_format: KeyFormat) -> Self {
         let mut sp = MemSpaces::new();
         sp.create_space(0, SYS_PAGES);
         create_system_tablespace(&mut sp, SYS_PAGES).await.unwrap();
@@ -91,19 +95,23 @@ impl Env {
             row_ids: Arc::new(RowIdAlloc::new(512, None)),
             pool: None,
             next_index_id: 100,
+            key_format,
         }
     }
 
     /// A fresh environment in one buffer pool of kind `imp` (undo logs
     /// and trees share it), with the redo log and the commit-time redo
     /// self-check.
-    pub async fn new_pool(imp: PoolImpl) -> Self {
-        Self::new_pool_with(PoolOpts::new(imp, 512)).await
+    pub async fn new_pool(imp: PoolImpl, key_format: KeyFormat) -> Self {
+        Self::new_pool_with(PoolOpts::new(imp, 512), key_format).await
     }
 
     /// [`new_pool`](Self::new_pool) with the pool, log and I/O backend of
     /// `opts` (its lock system is replaced).
-    pub async fn new_pool_with(mut opts: PoolOpts) -> Self {
+    pub async fn new_pool_with(
+        mut opts: PoolOpts,
+        key_format: KeyFormat,
+    ) -> Self {
         let lock_sys = LockSys::new();
         opts.lock_sys = Some(lock_sys.clone());
         let fx = PoolFixture::create(
@@ -128,6 +136,7 @@ impl Env {
             row_ids: Arc::new(RowIdAlloc::new(512, None)),
             pool: Some(fx),
             next_index_id: 100,
+            key_format,
         }
     }
 
@@ -178,10 +187,19 @@ impl Env {
                 row_ids: Arc::new(RowIdAlloc::new(512, None)),
                 pool: Some(fx),
                 next_index_id: 1000,
+                key_format: KeyFormat::default(),
             },
             report,
             recovered,
         ))
+    }
+
+    /// The index type `type_` in the environment's key format.
+    pub fn index_type(&self, type_: u32) -> u32 {
+        match self.key_format {
+            KeyFormat::Normalized => type_ | DICT_NORMALIZED,
+            KeyFormat::Typed => type_,
+        }
     }
 
     /// Creates `table` with indexes `(name, type, [(column, prefix)])`
@@ -193,11 +211,12 @@ impl Env {
     ) -> RowTable {
         table.add_system_columns();
         for (name, type_, fields) in indexes {
+            let type_ = self.index_type(*type_);
             let mut p = DictIndex::new_proto(
                 table.name.clone(),
                 *name,
                 SPACE,
-                *type_,
+                type_,
                 fields.len(),
             );
             for (f, pre) in fields.iter() {
@@ -207,7 +226,7 @@ impl Env {
             p.id = self.next_index_id;
             let mut io = self.io.mtr().await.unwrap();
             let root =
-                btr_create(&mut io, *type_, SPACE, p.id, table.is_comp())
+                btr_create(&mut io, type_, SPACE, p.id, table.is_comp())
                     .await
                     .unwrap()
                     .unwrap();
@@ -333,7 +352,7 @@ pub async fn scan<IO: BtrIo + ?Sized>(
     out
 }
 
-/// `(first field, deleted)` of the records of `index`.
+/// `(first column value, deleted)` of the records of `index`.
 pub async fn keys<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
@@ -341,7 +360,10 @@ pub async fn keys<IO: BtrIo + ?Sized>(
     scan(io, index)
         .await
         .iter()
-        .map(|r| (r.field(0).map(<[u8]>::to_vec), r.is_deleted()))
+        .map(|r| {
+            let v = index.values(r).unwrap();
+            (v.get(0).map(<[u8]>::to_vec), r.is_deleted())
+        })
         .collect()
 }
 

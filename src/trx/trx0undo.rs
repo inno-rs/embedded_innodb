@@ -1428,6 +1428,7 @@ where
     W: FnMut(&mut [u8], u64) -> Result<Option<usize>, DbErr> + Send,
 {
     let mut page_no = undo.last_page_no;
+    let mut added = false;
     loop {
         let mut page = io.page_mut(undo.space, page_no).await?;
         let no = *undo_no;
@@ -1477,6 +1478,11 @@ where
         if page_no != undo.last_page_no {
             return Err(DbErr::Corruption);
         }
+        // 1.0.6 adds pages until the tablespace is full.
+        if added {
+            return Err(DbErr::TooBigRecord);
+        }
+        added = true;
         page_no = trx_undo_add_page(io, rseg, undo).await?;
         if page_no == FILL_NULL {
             return Err(DbErr::OutOfFileSpace);

@@ -118,7 +118,7 @@ fn cmp_collate(code: u8) -> u8 {
 /// Whether the type is compared as a whole field (numbers, decimals,
 /// client types) rather than byte by byte.
 #[inline]
-fn is_whole_field(mtype: u16, prtype: u32) -> bool {
+pub(crate) fn is_whole_field(mtype: u16, prtype: u32) -> bool {
     mtype as usize >= DATA_FLOAT
         || (mtype as usize == DATA_BLOB
             && prtype & DATA_BINARY_TYPE as u32 == 0

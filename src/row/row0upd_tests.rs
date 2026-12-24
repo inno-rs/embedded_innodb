@@ -7,6 +7,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
@@ -18,6 +20,7 @@ mod tests {
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::trx0trx::Trx,
     };
 
@@ -129,8 +132,11 @@ mod tests {
         r
     }
 
-    async fn setup(comp: bool) -> (Env, Arc<RowTable>, RowEnv, Vec<Row>) {
-        let mut e = Env::new().await;
+    async fn setup(
+        comp: bool,
+        format: KeyFormat,
+    ) -> (Env, Arc<RowTable>, RowEnv, Vec<Row>) {
+        let mut e = Env::new(format).await;
         let t = Arc::new(e.t1(comp).await);
         let env = e.row_env(&[&t]);
         let rows = (1..=40u32)
@@ -154,10 +160,13 @@ mod tests {
         trx.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn updates_and_rollback() {
+    async fn updates_and_rollback(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for comp in [false, true] {
-            let (e, t, env, base) = setup(comp).await;
+            let (e, t, env, base) = setup(comp, format).await;
             load(&e, &env, &t, &base).await;
             let trx =
                 e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
@@ -217,9 +226,12 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn delete_marks_all_entries() {
-        let (e, t, env, base) = setup(true).await;
+    async fn delete_marks_all_entries(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, base) = setup(true, format).await;
         load(&e, &env, &t, &base[..3]).await;
         let trx =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
@@ -239,9 +251,12 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn delete_waits_for_the_updater() {
-        let (e, t, env, base) = setup(true).await;
+    async fn delete_waits_for_the_updater(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env, base) = setup(true, format).await;
         load(&e, &env, &t, &base[..3]).await;
         let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let new = (20, base[1].1.clone(), s(b"by a"));

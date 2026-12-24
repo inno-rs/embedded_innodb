@@ -31,8 +31,9 @@ mod tests {
             row0ext::{ExternRead, RowExt},
             row0row::*,
             row0test::{Env, key1, t1_row},
-            row0types::{RecCopy, dfield_bytes},
+            row0types::{RecCopy, RowIndex, dfield_bytes},
         },
+        srv::KeyFormat,
     };
 
     fn bytes(t: &DTuple) -> Vec<Option<Vec<u8>>> {
@@ -42,14 +43,24 @@ mod tests {
             .collect()
     }
 
+    /// The column values of an entry of `index`.
+    fn values(index: &RowIndex, e: &DTuple) -> Vec<Option<Vec<u8>>> {
+        let n = index.n_fields();
+        let v = index.value_tuple(n, |i| dfield_bytes(&e.fields[i]));
+        bytes(&v.unwrap())
+    }
+
     fn b(s: &[u8]) -> Option<Vec<u8>> {
         Some(s.to_vec())
     }
 
     #[rstest]
     #[tokio::test]
-    async fn index_entries(#[values(false, true)] comp: bool) {
-        let mut env = Env::new().await;
+    async fn index_entries(
+        #[values(false, true)] comp: bool,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut env = Env::new(format).await;
         let t = env.t1(comp).await;
         let mut row = t1_row(&t, 7, Some(b"seven"), Some(b"0123456789abcdef"));
         row_set_sys_col(&t, &mut row, DATA_ROW_ID, 1);
@@ -70,9 +81,15 @@ mod tests {
         );
         let sec = row_build_index_entry(&row, None, &t.indexes[1]).unwrap();
         assert_eq!(sec.n_fields_cmp, 2);
-        assert_eq!(bytes(&sec), vec![b(b"seven"), b(&[0, 0, 0, 7])]);
+        assert_eq!(
+            values(&t.indexes[1], &sec),
+            vec![b(b"seven"), b(&[0, 0, 0, 7])]
+        );
         let pre = row_build_index_entry(&row, None, &t.indexes[2]).unwrap();
-        assert_eq!(bytes(&pre), vec![b(b"0123456789"), b(&[0, 0, 0, 7])]);
+        assert_eq!(
+            values(&t.indexes[2], &pre),
+            vec![b(b"0123456789"), b(&[0, 0, 0, 7])]
+        );
 
         // row_build is the inverse on the clustered record.
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 0).unwrap();
@@ -94,7 +111,7 @@ mod tests {
         let r = row_build_row_ref(&t, &t.indexes[2], &srec).unwrap();
         assert_eq!(bytes(&r), vec![b(&[0, 0, 0, 7])]);
         assert_eq!(
-            bytes(&row_build_row_ref_from_row(&t, &row)),
+            bytes(&row_build_row_ref_from_row(&t, &row).unwrap()),
             vec![b(&[0, 0, 0, 7])]
         );
         let (e, n_ext) = row_rec_to_index_entry(&srec, &t.indexes[2]);
@@ -104,7 +121,7 @@ mod tests {
         // NULLs stay NULL; a NULL never gets a prefix.
         let row = t1_row(&t, 8, None, None);
         let pre = row_build_index_entry(&row, None, &t.indexes[2]).unwrap();
-        assert_eq!(bytes(&pre), vec![None, b(&[0, 0, 0, 8])]);
+        assert_eq!(values(&t.indexes[2], &pre), vec![None, b(&[0, 0, 0, 8])]);
     }
 
     struct FakeBlobs;
@@ -130,9 +147,12 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn externally_stored_prefixes() {
-        let mut env = Env::new().await;
+    async fn externally_stored_prefixes(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut env = Env::new(format).await;
         let t = env.t1(true).await;
         // A clustered entry whose c3 is stored externally with a 2-byte
         // local prefix and a non-zero BLOB pointer.
@@ -156,7 +176,10 @@ mod tests {
         assert_eq!(ext.lookup(2).unwrap().unwrap().len(), 768);
         let e =
             row_build_index_entry(&row2, Some(&ext), &t.indexes[2]).unwrap();
-        assert_eq!(bytes(&e), vec![b(b"abxxxxxxxx"), b(&[0, 0, 0, 1])]);
+        assert_eq!(
+            values(&t.indexes[2], &e),
+            vec![b(b"abxxxxxxxx"), b(&[0, 0, 0, 1])]
+        );
         assert!(!e.fields[0].ext);
 
         // A BLOB pointer that is not written yet: the entry cannot be
@@ -187,8 +210,11 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn search_index_entry(#[values(false, true)] comp: bool) {
-        let mut env = Env::new().await;
+    async fn search_index_entry(
+        #[values(false, true)] comp: bool,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut env = Env::new(format).await;
         let t = env.t1(comp).await;
         let index = &t.indexes[1].def;
         let mut io = env.io.mtr().await.unwrap();

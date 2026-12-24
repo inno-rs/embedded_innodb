@@ -51,6 +51,7 @@ use crate::{
             DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_DELETE_SET_NULL,
             DICT_FOREIGN_ON_UPDATE_CASCADE, DICT_FOREIGN_ON_UPDATE_SET_NULL,
             DictForeign, DictName, DictTable, TableShared,
+            page_free_space_of_empty,
         },
         dict0rec::DATA_CLIENT_BINARY_CHARSET_COLL,
     },
@@ -66,17 +67,20 @@ use crate::{
         rem0cmp::{
             cmp_dtuple_rec, cmp_dtuple_rec_with_match, dtype_get_charset_coll,
         },
-        rem0rec::rec_get_offsets,
+        rem0rec::{REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE, rec_get_offsets},
     },
     row::{
         row0env::{RowDict, RowEnv},
+        row0key::SearchKey,
         row0lock::set_rec_lock,
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_index_entry,
-            row_build_row_ref, row_rec_to_index_entry, row_set_sys_col,
+            row_build_row_ref, row_set_sys_col,
         },
         row0trx::{RowTrx, lock_status, trx_handle},
-        row0types::{RecCopy, RowIndex, RowTable, col_dtype, null_field},
+        row0types::{
+            RecCopy, RowIndex, RowTable, col_dtype, dfield_bytes, null_field,
+        },
         row0upd::{
             Upd, UpdField, dfield_datas_are_binary_equal,
             row_upd_build_difference_binary,
@@ -149,7 +153,7 @@ fn dupl_error_with_rec(
         return false;
     }
     if !index.is_clust()
-        && entry.fields[..n_unique].iter().any(|f| f.len == UNIV_SQL_NULL)
+        && (0..n_unique).any(|i| index.is_null(i, &entry.fields[i]))
     {
         return false;
     }
@@ -226,7 +230,7 @@ async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
     entry: &mut DTuple,
 ) -> Result<(), DbErr> {
     let n_unique = index.n_unique();
-    if entry.fields[..n_unique].iter().any(|f| f.len == UNIV_SQL_NULL) {
+    if (0..n_unique).any(|i| index.is_null(i, &entry.fields[i])) {
         return Ok(());
     }
     let saved = entry.n_fields_cmp;
@@ -437,6 +441,25 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     Ok(true)
 }
 
+/// Two node pointers must fit on a page. `dict_index_too_big_for_tree`
+/// ensures it for the column values, but escaping can make an encoding
+/// longer than its value. (`btr_cur_optimistic_insert` checks compressed
+/// pages.)
+fn check_key_size(index: &RowIndex, entry: &DTuple) -> Result<(), DbErr> {
+    if !index.def.is_normalized() {
+        return Ok(());
+    }
+    let key = &entry.fields[..index.n_unique_in_tree()];
+    // At most 2 bytes for each length.
+    let size = REC_N_OLD_EXTRA_BYTES
+        + REC_NODE_PTR_SIZE
+        + key.iter().map(|f| f.len + 2).sum::<usize>();
+    if size >= page_free_space_of_empty(index.def.comp) / 2 {
+        return Err(DbErr::TooBigRecord);
+    }
+    Ok(())
+}
+
 /// `row_ins_index_entry`: the foreign key constraints of the index (with
 /// `fk`), then an optimistic and a pessimistic insert.
 pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
@@ -446,6 +469,7 @@ pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     entry: &mut DTuple,
     fk: Option<&FkCtx<'_>>,
 ) -> Result<(), DbErr> {
+    check_key_size(index, entry)?;
     if let Some(ctx) = fk {
         row_ins_check_foreign_constraints(io, ctx, rt.table, index, entry)
             .await?;
@@ -706,9 +730,20 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
             .sys
             .table_check_if_in_cache(f.referenced_table_name.as_bytes())
             .map(|rt| FkCheckRunning::new(&rt));
-        let r =
-            check_foreign_constraint_boxed(io, ctx, true, &f, table, entry)
-                .await;
+        let r = async {
+            let mut values = index
+                .value_tuple(f.n_fields, |i| dfield_bytes(&entry.fields[i]))?;
+            check_foreign_constraint_boxed(
+                io,
+                ctx,
+                true,
+                &f,
+                table,
+                &mut values,
+            )
+            .await
+        }
+        .await;
         drop(running);
         fk_unfreeze(ctx.trx, frozen);
         r?;
@@ -731,8 +766,8 @@ pub fn row_upd_index_is_referenced(
 }
 
 /// `row_upd_changes_first_fields_binary`: the update changes one of the
-/// first `n` fields of `entry` (an entry of `index`, without column
-/// prefixes in those fields).
+/// first `n` fields of `entry` (the column values of an entry of `index`,
+/// without column prefixes in those fields).
 fn row_upd_changes_first_fields_binary(
     table: &RowTable,
     entry: &DTuple,
@@ -764,20 +799,22 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     let Some((dict, t)) = fk_dict(ctx.env, table)? else { return Ok(()) };
     let node = ctx.node.ok_or(DbErr::Error)?.node;
-    let (mut entry, _) = row_rec_to_index_entry(rec, index);
     let frozen = fk_freeze(dict, ctx.trx).await;
     let r = async {
         let (_, referenced) = dict.sys.table_foreigns(&t);
         for f in referenced {
-            if f.referenced_index.as_ref() != Some(&index.dict.name)
-                || !(node.is_delete
-                    || row_upd_changes_first_fields_binary(
-                        table,
-                        &entry,
-                        index,
-                        &node.update,
-                        f.n_fields,
-                    ))
+            if f.referenced_index.as_ref() != Some(&index.dict.name) {
+                continue;
+            }
+            let mut entry = index.value_tuple(f.n_fields, |i| rec.field(i))?;
+            if !(node.is_delete
+                || row_upd_changes_first_fields_binary(
+                    table,
+                    &entry,
+                    index,
+                    &node.update,
+                    f.n_fields,
+                ))
             {
                 continue;
             }
@@ -823,10 +860,10 @@ fn fk_lock_table(
 }
 
 /// `row_ins_check_foreign_constraint`: with `check_ref`, a row matching
-/// the first `n_fields` fields of `entry` (an entry of the foreign index,
-/// of `table`) must exist in the referenced index; otherwise (`entry` is
-/// an entry of the referenced index of `table` being removed or
-/// changed) no child row may match, or the `ON DELETE` / `ON UPDATE`
+/// the first `n_fields` fields of `entry` (the column values of an entry
+/// of the foreign index, of `table`) must exist in the referenced index;
+/// otherwise (`entry` is from the referenced index of `table` and being
+/// removed or changed) no child row may match, or the `ON DELETE` / `ON UPDATE`
 /// action of the constraint is applied to each one. Sets shared locks
 /// that keep the result valid, waiting (and retrying) for them here.
 /// Returns `DB_NO_REFERENCED_ROW`, `DB_ROW_IS_REFERENCED` or the error of
@@ -933,7 +970,9 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
     let mut rt =
         RowTrx::new(ctx.trx, &env.sys, env.sys.lock_sys(), check_table);
     let mut pcur = BtrPcur::new(&check_index.def);
-    pcur.open(io, &check_index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF)
+    let key = SearchKey::new(check_index, entry)?;
+    let mode = key.page_cur_mode(PAGE_CUR_GE);
+    pcur.open(io, &check_index.def, key.tuple(), mode, BTR_SEARCH_LEAF)
         .await?;
     let r = async {
         loop {
@@ -945,14 +984,7 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                     None
                 } else {
                     let r = rec_at(io, check_index, page, rec).await?;
-                    let cmp = cmp_dtuple_rec(
-                        check_index.def.cmp,
-                        entry,
-                        &r.buf,
-                        r.origin,
-                        &r.offsets,
-                    );
-                    Some((cmp, r))
+                    Some((key.cmp(&r), r))
                 };
                 let gap_mode = match &r {
                     None => LOCK_ORDINARY,

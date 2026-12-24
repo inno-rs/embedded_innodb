@@ -35,6 +35,7 @@ use crate::{
         },
     },
     innodb::innodb0types::SpaceId,
+    rem::rem0types::DICT_NORMALIZED,
 };
 
 /// Which records of an index a [`SysTableReader`] scan returns.
@@ -292,7 +293,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             }
             let row = SysIndexesRow::from_rec(rec)?;
             let is_clust = row.type_ & DICT_CLUSTERED != 0;
-            if row.type_ & !(DICT_CLUSTERED | DICT_UNIQUE) != 0 {
+            let known = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
+            if row.type_ & !known != 0 {
                 return Err(DictErr::Unsupported);
             } else if row.page_no == FIL_NULL {
                 // The index tree has been freed.

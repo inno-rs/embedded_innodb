@@ -4,6 +4,8 @@
 //! B-tree needs live in [`btr0upd`](crate::btr::btr0upd); this module
 //! has the row-level parts.
 
+use std::borrow::Cow;
+
 use crate::{
     data::data0types::{DField, DTuple},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
@@ -131,7 +133,7 @@ pub async fn row_upd_index_replace_new_col_vals_index_pos(
     mut ext: Option<&mut dyn ExternRead>,
 ) -> Result<(), DbErr> {
     entry.info_bits = update.info_bits;
-    let n = if order_only { index.n_unique() } else { index.n_fields() };
+    let n = if order_only { index.n_unique() } else { index.def.n_fields() };
     for i in 0..n {
         if let Some(uf) = update.field_by_field_no(i) {
             row_upd_index_replace_new_col_val(
@@ -157,7 +159,7 @@ pub fn row_upd_index_replace_new_col_vals_index_pos_no_ext(
     order_only: bool,
 ) -> Result<(), DbErr> {
     entry.info_bits = update.info_bits;
-    let n = if order_only { index.n_unique() } else { index.n_fields() };
+    let n = if order_only { index.n_unique() } else { index.def.n_fields() };
     for i in 0..n {
         if let Some(uf) = update.field_by_field_no(i) {
             replace_new_col_val(&mut entry.fields[i], index, i, uf, None)?;
@@ -226,16 +228,23 @@ pub fn row_upd_build_sec_rec_difference_binary(
 /// record, for the clustered index of `table`: the old values of the
 /// updated fields plus the old `DB_TRX_ID` and `DB_ROLL_PTR`, with the
 /// old info bits.
+///
+/// The values are stored fields, which only differ from column values in
+/// the key fields and the restore field. An update never changes a key
+/// field of an index with normalised keys (see [`stored_update`]), and
+/// changes the restore field only when an insert reuses a delete-marked
+/// record (`TRX_UNDO_UPD_DEL_REC`). So the update of a
+/// `TRX_UNDO_UPD_EXIST_REC` can be applied to a row as well.
 pub fn row_upd_from_undo(
     table: &crate::row::row0types::RowTable,
     undo: &crate::trx::trx0rec::UndoRec<'_>,
 ) -> Result<Upd, DbErr> {
     use crate::{
         data::data0types::{DATA_ROLL_PTR, DATA_TRX_ID},
-        row::{row0row::mach_write_be, row0types::col_dtype},
+        row::row0row::mach_write_be,
     };
     let clust = table.clust();
-    let dtype_of = |pos: usize| col_dtype(&table.dict.cols[clust.col_no(pos)]);
+    let dtype_of = |pos: usize| clust.stored_dtype(pos);
     let mut upd =
         Upd { info_bits: undo.info_bits as usize, fields: Vec::new() };
     for (ty, v, n) in
@@ -255,7 +264,7 @@ pub fn row_upd_from_undo(
         });
     }
     for (pos, f) in &undo.update {
-        if *pos >= clust.n_fields() {
+        if *pos >= clust.def.n_fields() {
             return Err(DbErr::Corruption);
         }
         let new_val = match f.data {
@@ -279,6 +288,19 @@ pub fn row_upd_from_undo(
         });
     }
     Ok(upd)
+}
+
+/// The update of a clustered index record of `clust` in place that sets
+/// the column values of `update`, which changes no key column: the same
+/// fields without those of the normalised key, whose values stay equal.
+pub fn stored_update<'a>(clust: &RowIndex, update: &'a Upd) -> Cow<'a, Upd> {
+    let is_key = |uf: &UpdField| uf.field_no < clust.keys.len();
+    if !update.fields.iter().any(is_key) {
+        return Cow::Borrowed(update);
+    }
+    let mut stored = update.clone();
+    stored.fields.retain(|uf| !is_key(uf));
+    Cow::Owned(stored)
 }
 
 /// `dfield_datas_are_binary_equal`.

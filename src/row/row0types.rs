@@ -17,11 +17,12 @@ use crate::{
     dict::dict0mem::{DictCol, DictIndex, DictTable},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     rem::{
+        rem0key::KeyCol,
         rem0rec::{
             REC_INFO_DELETED_FLAG, RecOffsets, rec_convert_dtuple_to_owned,
             rec_get_info_bits, rec_get_nth_field, rec_get_offsets,
         },
-        rem0types::{FieldDef, IndexDef},
+        rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
     },
 };
 
@@ -139,13 +140,16 @@ pub struct RowIndex {
     pub dict: Arc<DictIndex>,
     /// The record format and comparison descriptor.
     pub def: IndexDef,
+    /// The encodings of the first fields: the key fields of an index with
+    /// normalised keys, none for a typed one.
+    pub keys: Vec<KeyCol>,
 }
 
 impl RowIndex {
     /// Builds the descriptor of `index` of `table`.
     pub fn new(table: &DictTable, index: Arc<DictIndex>) -> Self {
         let comp = table.is_comp();
-        let fields = index
+        let mut fields: Vec<FieldDef> = index
             .fields
             .iter()
             .map(|f| {
@@ -163,6 +167,23 @@ impl RowIndex {
                 fd
             })
             .collect();
+        let mut keys = Vec::new();
+        let mut restore = false;
+        if index.type_ & DICT_NORMALIZED != 0 {
+            for f in &mut fields[..index.n_unique_in_tree()] {
+                // Without the charset, which the comparison of typed
+                // records does not see either: it is not set yet in a new
+                // table, only when the dictionary loads the table again.
+                f.prtype &= 0xFFFF;
+                let k = KeyCol::of(f);
+                *f = FieldDef::encoded(k.fixed_len());
+                keys.push(k);
+            }
+            restore = keys.iter().any(KeyCol::is_lossy);
+            if restore {
+                fields.push(FieldDef::encoded(0));
+            }
+        }
         let mut def = IndexDef::new(
             index.id,
             index.space,
@@ -173,9 +194,10 @@ impl RowIndex {
             fields,
         );
         def.table_id = table.id;
+        def.restore = restore;
         def.format_zip =
             table.format() >= crate::dict::dict0mem::DICT_TF_FORMAT_ZIP;
-        RowIndex { dict: index, def }
+        RowIndex { dict: index, def, keys }
     }
 
     /// `dict_index_is_clust`.
@@ -188,7 +210,7 @@ impl RowIndex {
         self.dict.is_unique()
     }
 
-    /// `dict_index_get_n_fields`.
+    /// `dict_index_get_n_fields`: without the restore field.
     pub fn n_fields(&self) -> usize {
         self.dict.n_fields
     }
@@ -210,7 +232,7 @@ impl RowIndex {
 
     /// The prefix length of field `n` (0 for the whole column).
     pub fn prefix_len(&self, n: usize) -> usize {
-        self.dict.fields[n].prefix_len
+        self.dict.fields.get(n).map_or(0, |f| f.prefix_len)
     }
 
     /// `dict_index_get_nth_col_pos`: the position of the field on the

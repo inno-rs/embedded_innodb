@@ -5,6 +5,7 @@
 //!   descriptors.
 //! * [`row0row`]: building index entries and rows, row references, the
 //!   system columns, row ids.
+//! * [`row0key`]: column values and stored fields, search keys.
 //! * [`row0ext`]: prefixes of externally stored columns.
 //! * [`row0upd`]: update vectors.
 //! * [`row0trx`]: the transaction side of B-tree modifications (record
@@ -14,6 +15,7 @@ pub mod row0ext;
 mod row0fk_tests;
 pub mod row0ins;
 mod row0ins_tests;
+pub mod row0key;
 pub mod row0lock;
 mod row0model_tests;
 mod row0pool_tests;
