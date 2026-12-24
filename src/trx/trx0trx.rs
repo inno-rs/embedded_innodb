@@ -115,8 +115,9 @@ pub struct TrxInner {
     /// For a read-only transaction as of a past LSN, that LSN: the read
     /// view is of then, and the transaction cannot be started again.
     pub as_of_lsn: Option<Lsn>,
-    /// See [`Trx::failure`].
-    pub failure: Option<DbErr>,
+    /// See [`Trx::failure`]; and the undo number down to which a rollback has
+    /// to go to repair it.
+    pub failure: Option<(DbErr, UndoNo)>,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }

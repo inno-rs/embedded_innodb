@@ -112,7 +112,7 @@ impl<T: Send + 'static> Drop for Finish<T> {
                 && trx.state() == TrxState::NotStarted
             {
                 // A deadlock or a timeout has rolled back everything.
-                trx.lock_inner().failure = Some(e);
+                trx.lock_inner().failure = Some((e, 0));
             }
             drop(abandoned);
         });
@@ -184,13 +184,14 @@ impl Trx {
     }
 
     /// The error of an earlier operation that the caller has to hear of:
-    /// once if it has ended the transaction, else until a rollback has
-    /// repaired it.
+    /// once if it has ended the transaction, else until a rollback that goes
+    /// far enough has repaired it.
     pub(crate) fn failure(&self) -> Option<DbErr> {
         let mut i = self.lock_inner();
-        match i.state {
+        let f = match i.state {
             TrxState::NotStarted => i.failure.take(),
             _ => i.failure.clone(),
-        }
+        };
+        f.map(|(e, _)| e)
     }
 }

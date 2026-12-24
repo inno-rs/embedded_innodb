@@ -222,7 +222,8 @@ impl Trx {
 
     /// `trx_general_rollback`: rolls back the whole transaction
     /// (`savept == None`, then commits it, releasing its locks) or back to
-    /// `savept` (keeping the locks).
+    /// `savept` (keeping the locks). After a failure, one that doesn't go as
+    /// far back gives the same error and undoes nothing.
     pub async fn general_rollback<R: RowUndo>(
         &self,
         savept: Option<TrxSavept>,
@@ -235,15 +236,27 @@ impl Trx {
             _ => return Err(DbErr::Error),
         }
         let limit = savept.map_or(0, |s| s.least_undo_no);
-        let r = self.undo_down_to(limit, row).await;
-        // What is half undone can't be committed.
-        self.lock_inner().failure = r.as_ref().err().cloned();
-        r?;
-        row.finish(self).await;
-        if savept.is_none() {
-            self.commit().await?;
+        // What an earlier rollback left half undone can't be committed. Only
+        // one that goes as far back repairs it.
+        if let Some((e, l)) = &self.lock_inner().failure
+            && limit > *l
+        {
+            return Err(e.clone());
         }
-        Ok(())
+        let r = async {
+            self.undo_down_to(limit, row).await?;
+            row.finish(self).await;
+            if savept.is_none() { self.commit().await } else { Ok(()) }
+        }
+        .await;
+        let mut i = self.lock_inner();
+        i.failure = match &r {
+            Err(e) if i.state != TrxState::NotStarted => {
+                Some((e.clone(), limit))
+            }
+            _ => None,
+        };
+        r
     }
 
     /// Undoes the changes from the last one down to number `limit`.

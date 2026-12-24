@@ -813,6 +813,103 @@ async fn failed_savepoint_rollback(
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// What follows a rollback that has failed in [`failed_far_back`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Commit,
+    /// To the savepoint of the failed rollback, then a commit.
+    AsFar,
+    /// To an earlier savepoint, then a commit.
+    Farther,
+}
+
+/// A rollback fails at a change from before savepoint `c`. It is that of the
+/// whole transaction after a lock timeout, or one to `b`, which removes `c`.
+/// A rollback to `c` has nothing left to undo, but it doesn't repair that: it
+/// gives the error again, and so does a commit, which rolls back everything.
+/// Only a rollback that goes as far back as the failed one allows a commit.
+#[rstest]
+#[case(true, After::Commit)]
+#[case(false, After::Commit)]
+#[case(false, After::AsFar)]
+#[case(false, After::Farther)]
+#[tokio::test(start_paused = true)]
+async fn failed_far_back(#[case] whole: bool, #[case] after: After) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    // The first read that fails far enough back.
+    for n in (5..).step_by(5) {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        if fail_far_back(db, &old, n, whole, after).await {
+            return;
+        }
+    }
+}
+
+/// [`failed_far_back`] with the failure of read `n`. `false` if that is too
+/// early, after savepoint `c`.
+async fn fail_far_back(
+    db: Db,
+    old: &Table,
+    n: u64,
+    whole: bool,
+    after: After,
+) -> bool {
+    let t1 = db.begin().await;
+    run_all(&db, &t1, &[Stmt::Insert(3, row(3))], old).await;
+    let trx = db.begin().await;
+    let itrx = trx.itrx().unwrap().clone();
+    let at_a = run_all(&db, &trx, &FIRST[..1], old).await;
+    trx.savepoint_take(b"a").await.unwrap();
+    let at_b = run_all(&db, &trx, &FIRST[1..], &at_a).await;
+    trx.savepoint_take(b"b").await.unwrap();
+    let at_c = run_all(&db, &trx, &scattered(), &at_b).await;
+    trx.savepoint_take(b"c").await.unwrap();
+    let c = itrx.get_undo_no();
+    run_all(&db, &trx, &[Stmt::Insert(1401, row(1401))], &at_c).await;
+
+    let r = if whole {
+        // The insert waits for t1, and the timeout rolls back everything.
+        let wait = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            db.io.fail_read(n);
+        };
+        tokio::join!(insert(&db.engine, &trx, 3, row(3)), wait).0
+    } else {
+        db.io.fail_read(n);
+        trx.savepoint_rollback(Some(b"b")).await
+    };
+    assert_eq!(r.unwrap_err().code(), DbErr::Error, "read {n}");
+    let left = itrx.get_undo_no();
+    assert!(left > 0);
+    if left >= c {
+        return false;
+    }
+    t1.rollback().await.unwrap();
+
+    let r = trx.savepoint_rollback(Some(b"c")).await;
+    let to_c = r.map_err(|e| e.code());
+    let allowed = match after {
+        After::Commit => old.clone(),
+        After::AsFar => {
+            trx.savepoint_rollback(Some(b"b")).await.unwrap();
+            at_b
+        }
+        After::Farther => {
+            trx.savepoint_rollback(Some(b"a")).await.unwrap();
+            at_a
+        }
+    };
+    let commit = trx.commit().await.map_err(|e| e.code());
+    // In memory and after a restart.
+    let bad = db.check("db/t", &[Some(allowed)], false).await;
+    let error = Err(DbErr::Error);
+    let c = if whole { error } else { Err(DbErr::NoSavepoint) };
+    let expected = if after == After::Commit { error } else { Ok(()) };
+    assert_eq!((to_c, commit, bad), (c, expected, vec![]));
+    true
+}
+
 /// The rollback runs to its end, and no lock stays.
 #[rstest]
 #[tokio::test(start_paused = true)]
