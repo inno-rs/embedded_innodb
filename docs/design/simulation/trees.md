@@ -158,7 +158,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | I7 | **A reader meets a value that is written or freed.** The reader has no latch on the row while it copies (`btr0blob.rs:939`). | A consistent read gets a whole value. Its read view must hold purge back. | covered: `readers_see_only_whole_values` (4 formats, real threads, values longer than the log buffer) | Shuttle (P2) for the rare orders | high |
 | I8 | **READ UNCOMMITTED meets a value that is being written.** | Documented: it may get a part of it. | none that must pass: `a_dirty_read_gets_whole_values` (harness `isolation.rs:190`) is ignored | — | medium |
 | I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change, and nothing checks the margin (`btr0blob.rs:512`). | The log since the checkpoint is never overwritten, or the insert is refused. | known bug: `bug_a_value_larger_than_the_log` (a value of 5 MB with 4 MB of log). See **X6** | Sim+events | high |
-| I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | none on main. Known bugs of #327, fixed on the branch in `the branch `turmoil-tests``, with sequential and random tests; without a crash between the steps | Sim with key changes of rows with values | high |
+| I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | covered: `a_value_moves_to_another_key`, also for the rollback, purge and a crash at the end of the transaction. A crash between the steps stays in #366 | Sim with key changes of rows with values | high |
 | I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | by luck: the test of I7 | Shuttle (P2) | high |
 
 ## J. Space management
@@ -310,8 +310,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 35 | 14 | 1 | 50 |
+| covered | 36 | 14 | 1 | 51 |
 | by luck | 20 | 17 | 4 | 41 |
 | known bug | 2 | 0 | 0 | 2 |
-| none | 21 | 15 | 6 | 42 |
+| none | 20 | 15 | 6 | 41 |
 | Sum | 78 | 46 | 11 | 135 |

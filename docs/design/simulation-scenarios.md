@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 37 | 15 | 0 | 43 | 65 |
-| Transactions | 114 | 61 | 14 | 1 | 38 | 71 |
-| Trees | 136 | 51 | 42 | 2 | 41 | 78 |
-| Tables | 141 | 46 | 18 | 1 | 76 | 88 |
-| Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **503** | **199** | **89** | **7** | **208** | **310** |
+| Transactions | 114 | 66 | 15 | 1 | 32 | 71 |
+| Trees | 136 | 52 | 42 | 2 | 40 | 78 |
+| Tables | 141 | 50 | 17 | 1 | 73 | 88 |
+| Between | 17 | 5 | 0 | 4 | 8 | 8 |
+| **Sum** | **503** | **210** | **89** | **8** | **196** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -70,6 +70,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
+| After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
 | A cursor on a dropped index misses rows without an error | tables B5 | #427 |
