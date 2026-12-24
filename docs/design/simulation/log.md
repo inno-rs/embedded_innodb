@@ -20,8 +20,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 |---|---|---|---|---|
 | none | 26 | 17 | 1 | 44 |
 | by luck | 9 | 6 | 1 | 16 |
-| covered | 29 | 4 | 1 | 34 |
-| Sum | 64 | 27 | 3 | 94 |
+| covered | 30 | 4 | 1 | 35 |
+| Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
 
@@ -334,9 +334,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `power_failures_at_moments` interrupts recovery at each of its steps, up to five times in a row: while it restores torn pages (`TornPages`), when it has read the log (`LogRead`), at one of its writes (`RecoveredPages`), and at its end (`PagesRecovered`). The planted bug `RecoveryWithoutCopies` is found this way. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
 
 ### E4. The process is killed, recovery runs, then the power fails
-- Coverage: covered | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim+kill
 - See suspected bug 3. The rule is that recovery makes the log it read durable before it writes any page from it.
-- Now: fixed. `log0recovery_tests::the_log_is_durable_after_recovery`, and Sim, where one failure in four is only a kill.
+- Now: fixed. `log0recovery_tests::the_log_is_durable_after_recovery`, and `power_failures_at_moments` (`LogOfKilledProcess`): the process is killed while its log is not synced, and the power fails while recovery writes pages. The planted bug `RecoveryWithoutLogSync` is found this way. In the random runs one failure in four is only a kill, but this combination came up in just one of 40.
 
 ### E5. The power fails after recovery and before the rollback of open transactions ends
 - Coverage: covered | Risk: high | Tool: Sim+events
@@ -389,6 +389,12 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: the checkpoint LSN and the LSN stamped into the data files.
 - Rule: equal LSNs mean no recovery, and unequal ones mean recovery.
 - Now: `clean_shutdown_needs_no_recovery` checks both.
+
+### E15. A killed process leaves pages that it has not synced
+- Coverage: covered | Risk: high | Tool: Sim+kill
+- What meets what: recovery finds the changes in the files already, so it doesn't write these pages. The next checkpoint lets go of their log, and then the power fails.
+- Rule: the pages are synced before that checkpoint.
+- Now: the engine is right, because `FilePageStore::flush` syncs all data files at the start, not only those that recovery has written. `a_killed_process_leaves_pages_that_are_not_synced` fails if it syncs only the latter, and `power_failures_at_moments` cuts the power after this checkpoint (`PagesOfKilledProcess`). Seven seeds of that moment did not find the same mistake: recovery nearly always writes to every file.
 
 ## F. Creating the database and the log files
 

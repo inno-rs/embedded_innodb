@@ -933,7 +933,11 @@ fn simulate(seed: u64, opts: Options) -> String {
         } else {
             work
         };
-        let kill = round > 0 && !last && !opts.at_moment && rng.below(4) == 0;
+        let kill = if opts.at_moment {
+            round % 2 == 1 && !last && moment.is_after_kill()
+        } else {
+            round > 0 && !last && rng.below(4) == 0
+        };
         if let Some(now) = live(&disk, &events, work, kill) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
@@ -1025,13 +1029,22 @@ impl Machine {
     /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
     /// is not shut down.
     pub(super) fn live(&self, work: impl AsyncFnOnce(Engine)) {
+        self.live_until(work, false);
+    }
+
+    /// [`Machine::live`], but only the process ends, and the power stays on.
+    fn live_and_kill(&self, work: impl AsyncFnOnce(Engine)) {
+        self.live_until(work, true);
+    }
+
+    fn live_until(&self, work: impl AsyncFnOnce(Engine), kill: bool) {
         live(
             &self.disk,
             &self.events,
             async {
                 work(self.setup().start().await).await;
             },
-            false,
+            kill,
         );
     }
 }
@@ -1083,6 +1096,7 @@ mod tests {
                 Plant::CheckpointTooFar,
                 Plant::PurgeIgnoresViews,
                 Plant::RecoveryWithoutCopies,
+                Plant::RecoveryWithoutLogSync,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
@@ -1218,7 +1232,7 @@ mod tests {
         let plant = Some(Plant::RecoveryWithoutCopies);
         let opts = Options { plant, at_moment: true, ..Default::default() };
         // One seed in three of this moment finds it.
-        let first = 93;
+        let first = 84;
         let moment = MOMENTS[first % MOMENTS.len()];
         assert_eq!(moment, Moment::RecoveredPages);
         let seeds = (first as u64..).step_by(MOMENTS.len());
@@ -1307,6 +1321,21 @@ mod tests {
         a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
     }
 
+    /// Only after a kill can recovery read log that is not synced. (Of 40
+    /// random runs only one had a power failure soon after that.)
+    #[test]
+    fn a_rule_finds_a_recovery_that_does_not_sync_the_log() {
+        let plant = Some(Plant::RecoveryWithoutLogSync);
+        let opts = Options { plant, at_moment: true, ..Default::default() };
+        // One seed in eight of this moment finds it: the unsynced log must be
+        // in the second file, because recovery syncs the first one anyway.
+        let first = 112;
+        let moment = MOMENTS[first % MOMENTS.len()];
+        assert_eq!(moment, Moment::LogOfKilledProcess);
+        let seeds = (first as u64..).step_by(MOMENTS.len());
+        a_rule_finds(opts, seeds, "but the log is only synced up to");
+    }
+
     #[test]
     fn a_rule_finds_a_purge_that_ignores_views() {
         let plant = Some(Plant::PurgeIgnoresViews);
@@ -1383,6 +1412,42 @@ mod tests {
                 m.disk.cut_power();
                 let now = m.events.trace().all::<CheckpointDone>().count();
                 assert_eq!(now, done);
+            });
+            m.live(async |e| assert_eq!(ids(&e).await, [1]));
+        });
+    }
+
+    /// The process is killed when it has written pages but not synced them.
+    /// Recovery finds their changes in the files already and writes nothing.
+    /// It must still sync them, because the next checkpoint lets go of their
+    /// log, and then a power failure would take them.
+    #[test]
+    fn a_killed_process_leaves_pages_that_are_not_synced() {
+        Machine::run(|m| {
+            m.live_and_kill(async |e| {
+                insert(e.clone(), 1).await;
+                let srv = e.srv().unwrap().clone();
+                // Both pages of the table that the insert has changed. If
+                // one were missing, recovery would write it, and sync the
+                // file for that reason alone.
+                let mut n = 0;
+                let written = m.events.pause_at(move |w: &PageWritten| {
+                    n += u32::from(w.page.space_id != 0);
+                    n == 2
+                });
+                tokio::spawn(async move {
+                    let pool = &srv.stack.pool;
+                    srv.log.make_checkpoint_at(pool, None, true).await
+                });
+                let _stopped = written.reached().await;
+                m.disk.cut_power();
+            });
+            m.live(async |e| {
+                assert_eq!(ids(&e).await, [1]);
+                let srv = e.srv().unwrap().clone();
+                let pool = &srv.stack.pool;
+                srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+                m.disk.cut_power();
             });
             m.live(async |e| assert_eq!(ids(&e).await, [1]));
         });

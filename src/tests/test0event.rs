@@ -252,6 +252,8 @@ pub(crate) struct LogSynced {
 pub(crate) struct EngineDied {
     /// The next start can read log that is not durable.
     pub(crate) unsynced_log: bool,
+    /// The next start can read pages that are not durable.
+    pub(crate) unsynced_pages: bool,
 }
 
 // ---------------------------------------------------------------------

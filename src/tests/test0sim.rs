@@ -482,7 +482,8 @@ impl Disk {
         st.failed = false;
         st.alive.clear();
         let unsynced_log = !st.log.unsynced.is_empty();
-        probe!(locked, EngineDied { unsynced_log });
+        let unsynced_pages = st.unsynced_pages.values().any(|p| !p.is_empty());
+        probe!(locked, EngineDied { unsynced_log, unsynced_pages });
         if self.0.opts.trace {
             let why = if killed { "kill" } else { "power off" };
             println!("{} {why}, files {hash:016x}", st.steps);
