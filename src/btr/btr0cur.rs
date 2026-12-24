@@ -21,6 +21,7 @@ use crate::{
         upd_sys_vals_dummy,
     },
     btr::{
+        btr0blink::{btr_page_high_key, btr_search_goes_right},
         btr0btr::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
@@ -57,9 +58,10 @@ use crate::{
             page_get_free_space_of_empty, page_get_infimum_rec,
             page_get_level, page_get_max_insert_size,
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
-            page_get_supremum_rec, page_is_comp, page_is_leaf,
-            page_rec_get_heap_no, page_rec_get_next, page_rec_get_prev,
-            page_rec_is_infimum, page_update_max_trx_id_zip,
+            page_get_supremum_rec, page_has_prefixes, page_is_comp,
+            page_is_leaf, page_rec_get_heap_no, page_rec_get_next,
+            page_rec_get_prev, page_rec_is_infimum,
+            page_update_max_trx_id_zip,
         },
         page0zip::{
             page_zip_available, page_zip_compress, page_zip_empty_size,
@@ -303,7 +305,8 @@ impl BtrTrx for LockOnlyTrx {
 
 /// `btr_cur_latch_leaves`: latches the leaf `page` (and siblings) as
 /// `latch_mode` requires, left to right. For `BTR_MODIFY_TREE`, `before` is
-/// the page before it, which the caller has found through the tree: the
+/// the page before it, which the caller has found through the tree, or a
+/// page further left if the ones in between have no node pointer: the
 /// link to it isn't used or checked. The index latch must be held
 /// (S or X), so the sibling links cannot change; 1.0.6 reads the left
 /// sibling's number from the buffer-fixed, unlatched page. Here a page
@@ -324,11 +327,24 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
             io.latch_page(page, PageLatch::from_rw(latch_mode)).await?;
         }
         BTR_MODIFY_TREE => {
-            if let Some(lp) = before {
+            let mut left = before;
+            while let Some(lp) = left {
+                let held = io.page_latch(lp).is_some();
                 io.latch_page(lp, PageLatch::X).await?;
-                if btr_page_get_next(frame(io, lp).await?) != page.page_no {
+                let p = frame(io, lp).await?;
+                let next = btr_page_get_next(p);
+                if next == page.page_no {
+                    break;
+                }
+                // The pages in between have no node pointer yet
+                // (btr0blink.rs).
+                if !page_has_prefixes(p) || next == FILL_NULL {
                     return Err(DbErr::Corruption);
                 }
+                if !held {
+                    io.release_page(lp);
+                }
+                left = Some(PageId { space_id: space, page_no: next });
             }
             io.latch_page(page, PageLatch::X).await?;
             let right = btr_page_get_next(frame(io, page).await?);
@@ -475,6 +491,59 @@ impl Descent {
         Ok(())
     }
 
+    /// The descent goes on with `next`, the page to the right of `page` at
+    /// `height`, on which the search was so far. Like on the way down, `page`
+    /// is only given back when `next` is latched. Returns the new page and
+    /// whether this descent took its latch.
+    async fn right<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        page: PageId,
+        taken: bool,
+        next: PageNo,
+        height: usize,
+        cursor: &mut BtrCur,
+    ) -> Result<(PageId, bool), DbErr> {
+        let next = PageId { space_id: page.space_id, page_no: next };
+        let taken = match (height, self.latch_mode) {
+            (0, BTR_MODIFY_TREE) => {
+                // `page` is the left sibling now, and `next` is latched.
+                let right = btr_page_get_next(frame(io, next).await?);
+                if right != FILL_NULL {
+                    let rp =
+                        PageId { space_id: page.space_id, page_no: right };
+                    io.latch_page(rp, PageLatch::X).await?;
+                }
+                false
+            }
+            (0, BTR_SEARCH_PREV | BTR_MODIFY_PREV) => {
+                let latch = match self.latch_mode {
+                    BTR_SEARCH_PREV => PageLatch::S,
+                    _ => PageLatch::X,
+                };
+                io.latch_page(next, latch).await?;
+                if let Some(left) = cursor.left_page.replace(page) {
+                    io.release_page(left);
+                }
+                false
+            }
+            _ => {
+                if taken && !self.modify_tree {
+                    self.coupled = Some(page);
+                }
+                if self.latch_mode == BTR_MODIFY_TREE {
+                    self.before = Some((page.page_no, height));
+                }
+                self.enter(io, next, Some(height)).await?
+            }
+        };
+        let p = frame(io, next).await?;
+        if !page_has_prefixes(p) || page_get_level(p) != height {
+            return Err(DbErr::Corruption);
+        }
+        Ok((next, taken))
+    }
+
     /// `page` is the leaf: latch it (and its siblings) for the mode.
     async fn leaf<IO: BtrIo + ?Sized>(
         &mut self,
@@ -578,7 +647,8 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             io.release_index(root);
             return Ok(());
         }
-        let taken = d.enter(io, page, height).await?;
+        let mut page = page;
+        let mut taken = d.enter(io, page, height).await?;
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
             return Err(DbErr::Corruption);
@@ -602,15 +672,28 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             }
             page_mode = mode;
         }
+        let rec = loop {
+            let p = frame(io, page).await?;
+            let rec = page_cur_search_with_key(
+                p,
+                index,
+                tuple,
+                key.as_ref(),
+                page_mode,
+                &mut m,
+            )?;
+            let Some(next) = btr_search_goes_right(
+                p, index, tuple, page_mode, rec, &mut m,
+            )?
+            else {
+                break rec;
+            };
+            if h == 0 && cursor.keep_low {
+                cursor.low = Some(btr_page_high_key(p, index)?);
+            }
+            (page, taken) = d.right(io, page, taken, next, h, cursor).await?;
+        };
         let p = frame(io, page).await?;
-        let rec = page_cur_search_with_key(
-            p,
-            index,
-            tuple,
-            key.as_ref(),
-            page_mode,
-            &mut m,
-        )?;
         cursor.page = page;
         cursor.rec = rec;
         if level == h {
@@ -709,7 +792,8 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     let mut d = Descent::new(latch_mode);
     loop {
         let page = PageId { space_id: index.space, page_no };
-        let taken = d.enter(io, page, height).await?;
+        let mut page = page;
+        let mut taken = d.enter(io, page, height).await?;
         let h = match height {
             Some(h) => h,
             None => {
@@ -723,6 +807,18 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
             if !d.modify_tree {
                 io.release_index(root);
             }
+        }
+        // The last node pointer may lead to a page that was split since.
+        loop {
+            let p = frame(io, page).await?;
+            let next = btr_page_get_next(p);
+            if from_left || next == FILL_NULL || !page_has_prefixes(p) {
+                break;
+            }
+            if h == 0 && cursor.keep_low {
+                cursor.low = Some(btr_page_high_key(p, index)?);
+            }
+            (page, taken) = d.right(io, page, taken, next, h, cursor).await?;
         }
         let p = frame(io, page).await?;
         cursor.page = page;

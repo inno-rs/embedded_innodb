@@ -1,4 +1,6 @@
 //! The B-tree index layer (`btr/`).
+pub mod btr0blink;
+mod btr0blink_tests;
 pub mod btr0blob;
 mod btr0blob_tests;
 #[cfg(all(test, not(bufpool_loom)))]

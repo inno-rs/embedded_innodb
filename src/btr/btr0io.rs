@@ -143,6 +143,9 @@ pub struct MemBtr {
     /// The pages latched so far, in order, also those released again.
     #[cfg(test)]
     pub(crate) latched: Vec<PageId>,
+    /// Those of them that were latched while no other page was.
+    #[cfg(test)]
+    pub(crate) latched_alone: Vec<PageId>,
     lock_sys: Option<LockSys>,
 }
 
@@ -193,7 +196,12 @@ impl FilePages for MemBtr {
             }
             None => {
                 #[cfg(test)]
-                self.latched.push(page);
+                {
+                    self.latched.push(page);
+                    if !self.memo.iter().any(|m| matches!(m, Memo::Page(..))) {
+                        self.latched_alone.push(page);
+                    }
+                }
                 self.memo.push(Memo::Page(page, latch));
                 Ok(())
             }
