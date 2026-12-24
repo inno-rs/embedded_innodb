@@ -87,7 +87,7 @@ use crate::{
     },
     os::{
         os0file::{CreateMode, OsErrorKind},
-        os0io::{FlaggedBackend, IoBackend, default_backend},
+        os0io::{FlaggedBackend, IoBackend, default_backend, find_ibd_files},
     },
     page::page0types::{PageWrite, Unlogged, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
@@ -474,22 +474,8 @@ async fn find_single_table_spaces(
     backend: &dyn IoBackend,
     data_dir: &std::path::Path,
 ) -> Vec<(PathBuf, SpaceId, u32, usize)> {
-    let mut paths = Vec::new();
-    let Ok(dbs) = std::fs::read_dir(data_dir) else { return Vec::new() };
-    for db in dbs.flatten() {
-        let db = db.path();
-        if !db.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&db) else { continue };
-        for f in entries.flatten() {
-            let p = f.path();
-            if p.extension().is_some_and(|e| e == "ibd") {
-                paths.push(p);
-            }
-        }
-    }
-    paths.sort();
+    let paths =
+        find_ibd_files(backend, data_dir, true).await.unwrap_or_default();
     let mut out = Vec::new();
     for p in paths {
         let Ok(file) = backend.open(p.clone(), CreateMode::OsFileOpen).await
@@ -499,7 +485,7 @@ async fn find_single_table_spaces(
         // The space id and flags are in the first bytes of page 0, which
         // is only zip_size bytes in a compressed space (a new 1K or 2K one
         // is smaller than UNIV_PAGE_SIZE).
-        let bytes = std::fs::metadata(&p).map_or(0, |m| m.len());
+        let bytes = file.size().await.unwrap_or(0);
         let Ok(page) =
             file.read_exact_at(vec![0u8; PAGE_ZIP_MIN_SIZE], 0).await
         else {
@@ -547,7 +533,7 @@ impl Srv {
             cfg.flush_method.data_open_flags(),
         );
         let data_dir = cfg.data_dir();
-        if !data_dir.is_dir() {
+        if backend.read_dir(data_dir.clone()).await.is_err() {
             error!(
                 "data home directory {} does not exist",
                 data_dir.display()

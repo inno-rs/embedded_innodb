@@ -18,6 +18,7 @@ use crate::{
     buf::pool::{Eviction, PoolImpl, api::BufferPool},
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
+    os::os0io::{IoBackend, default_backend},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, Srv, SrvConfig, SrvShutdown,
         SrvStartup, srv0dict::SrvDdl,
@@ -464,7 +465,26 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, pool, None, None).await
+        Self::startup_impl(config, file_format, pool, None, None, None).await
+    }
+
+    /// [`Engine::startup_with_pool`] doing its file I/O through `backend`.
+    #[cfg(test)]
+    pub(crate) async fn startup_with_backend(
+        config: Config,
+        file_format: Option<&str>,
+        pool: crate::buf::pool::api::PoolImpl,
+        backend: Arc<dyn IoBackend>,
+    ) -> Result<Engine> {
+        Self::startup_impl(
+            config,
+            file_format,
+            Some(pool),
+            None,
+            None,
+            Some(backend),
+        )
+        .await
     }
 
     /// [`Engine::startup`] forcing redo logging off (no-WAL mode),
@@ -474,7 +494,8 @@ impl Engine {
         config: Config,
         file_format: Option<&str>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, None, Some(false), None).await
+        Self::startup_impl(config, file_format, None, Some(false), None, None)
+            .await
     }
 
     /// [`Engine::startup_with_pool`] with a given key format for new
@@ -486,8 +507,15 @@ impl Engine {
         pool: Option<crate::buf::pool::api::PoolImpl>,
         key_format: KeyFormat,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, pool, None, Some(key_format))
-            .await
+        Self::startup_impl(
+            config,
+            file_format,
+            pool,
+            None,
+            Some(key_format),
+            None,
+        )
+        .await
     }
 
     pub(super) async fn startup_impl(
@@ -496,6 +524,7 @@ impl Engine {
         pool: Option<crate::buf::pool::api::PoolImpl>,
         redo_log: Option<bool>,
         key_format: Option<KeyFormat>,
+        backend: Option<Arc<dyn IoBackend>>,
     ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
@@ -523,9 +552,12 @@ impl Engine {
         if let Some(k) = key_format {
             startup.cfg.key_format = k;
         }
-        let srv = Srv::startup(startup).await.map_err(|e| {
-            Error::with_context(Error::from(e).code(), "ib_startup failed")
-        })?;
+        let backend = backend.unwrap_or_else(default_backend);
+        let srv = Srv::startup_with_backend(startup, backend).await.map_err(
+            |e| {
+                Error::with_context(Error::from(e).code(), "ib_startup failed")
+            },
+        )?;
         config.mark_started();
         Ok(Engine {
             inner: Arc::new(EngineInner {
@@ -762,7 +794,7 @@ impl Engine {
         let r = ops.ddl().drop_database(&ops.dtrx, db.as_bytes()).await;
         if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
             let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
-            let _ = std::fs::remove_dir(dir);
+            let _ = srv.backend.remove_dir(dir).await;
         }
         for t in srv.dict.tables_lru() {
             srv.refresh_row_table(t.id);

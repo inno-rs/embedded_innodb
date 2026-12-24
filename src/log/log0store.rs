@@ -26,7 +26,7 @@ use crate::{
     mach::mach0data::mach_read_from_4,
     os::{
         os0file::CreateMode,
-        os0io::{IoBackend, IoFile},
+        os0io::{IoBackend, IoFile, find_ibd_files},
     },
 };
 
@@ -337,21 +337,10 @@ impl FilePageStore {
             );
         }
         store.add_space(0, sys).await?;
-        let mut ibds = Vec::new();
-        for db in std::fs::read_dir(data_dir).map_err(|_| DbErr::IoError)? {
-            let db = db.map_err(|_| DbErr::IoError)?.path();
-            if !db.is_dir() {
-                continue;
-            }
-            for f in std::fs::read_dir(&db).map_err(|_| DbErr::IoError)? {
-                let path = f.map_err(|_| DbErr::IoError)?.path();
-                if path.extension().is_some_and(|e| e == "ibd") {
-                    ibds.push(path);
-                }
-            }
-        }
-        ibds.sort();
-        for path in ibds {
+        for path in find_ibd_files(backend, data_dir, false)
+            .await
+            .map_err(|_| DbErr::IoError)?
+        {
             let file =
                 backend.open(path.clone(), CreateMode::OsFileOpen).await?;
             if file.size().await? < UNIV_PAGE_SIZE as u64 {
