@@ -55,14 +55,49 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 </ul>
 <p>The last one costs nothing. If all threads sleep and none can wake another, Shuttle sees that and reports it. That is how it would find the lost wake-up above.</p>
 
-<h2>Playing it again</h2>
-<p>When a test fails, Shuttle prints the order it had chosen, as a long string of characters. Hand the string back, and the test takes exactly the same turns:</p>
-<pre><code>SHUTTLE_REPLAY=9102... shuttle_test timeout_meets_grant</code></pre>
-<p>The string fits only the code that it came from, since one more lock moves every turn after it. So we don't keep the strings. A bug that was found gets a small test of its own, and that stays.</p>
+<h2>What a test looks like</h2>
+<p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>
+<pre><code>#[test]
+fn timeout_meets_grant() {
+    check(|| {
+        block_on(async {
+            let sys = LockSys::with_lock_wait_timeout(timeout);
+            let (a, b) = (trx(1), trx(2));
+            assert!(lock_x(&amp;sys, &amp;a).is_granted());
 
-<h2>Testing the test</h2>
-<p>One of our tests breaks the engine on purpose. When a wait runs out, the engine has to check and give up in one go, without letting go of its lock. The broken version lets go for a moment in between, and the lock can be granted right there. The transaction then reports that it gave up, and holds the lock all the same.</p>
-<p>The test demands that Shuttle finds this, and that the printed string shows it a second time. If that ever stops working, we'll know that the other tests have gone blind too.</p>
+            // Three things at once, in any order:
+            let waiter = spawn(lock_x(&amp;sys, &amp;b).wait());
+            let timer = spawn(async { trigger_timeouts(|_| true) });
+            sys.release(a.id());
+
+            // Whatever happened, the answer has to fit the lock table.
+            let result = waiter.await.unwrap();
+            let granted = !sys.rec_locks_on(page().page_id, REC).is_empty();
+            match result {
+                Ok(()) =&gt; assert!(granted, "no lock after a granted wait"),
+                Err(DbErr::LockWaitTimeout) =&gt; {
+                    assert!(!granted, "the wait timed out, but has the lock")
+                }
+                Err(e) =&gt; panic!("{e:?}"),
+            }
+            // (Then it cleans up, and checks that no lock is left.)
+        })
+    });
+}</code></pre>
+<p><code>check</code> runs what is inside it again and again, each time in another order. Apart from that, it is ordinary code. It has three parts, like nearly all such tests: set the scene, let things happen at the same time, and state what must be true at the end.</p>
+
+<h2>When it fails</h2>
+<p>To see a failure, we break the engine on purpose. When a wait runs out, the engine has to check and give up in one go, without letting go of its own lock. The broken version lets go for a moment in between, and the row can be granted right there. After 500 orders, in a tenth of a second, Shuttle has found it:</p>
+<pre><code>failing schedule:
+"
+9102219de9dcc7fea8cd86d001000000922449a0246040120000
+"
+the wait timed out, but has the lock</code></pre>
+<p>The string is the order that Shuttle had chosen. Hand it back, and the test takes exactly the same turns, once, and fails in the same way:</p>
+<pre><code>SHUTTLE_REPLAY=9102219de9dcc7fea8cd86d001000000922449a0246040120000 \
+    shuttle_test timeout_meets_grant</code></pre>
+<p>The string fits only the code that it came from, since one more lock moves every turn after it. So we don't keep the strings. A bug that was found gets a small test of its own, and that stays.</p>
+<p>The broken version stays too, but only in test builds. A test demands that Shuttle finds it, and that the printed string shows it a second time. If that ever stops working, we'll know that the other tests have gone blind too.</p>
 
 <h2>What it doesn't see</h2>
 <p>Shuttle only knows the locks that go through it. An ordinary lock left in the tested code hides its orders, silently. And Shuttle treats memory as if all threads always agreed on it, which real processors don't promise. For that we have loom.</p>
