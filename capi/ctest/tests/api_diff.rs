@@ -9,8 +9,9 @@
 //! ```
 //!
 //! The program prints only what the API returns (error codes, ids, values,
-//! tuple layouts), so stdout and the exit status are compared exactly;
-//! stderr (engine log lines) is not. Set `INNODB_API_DIFF_OUT=<dir>` to
+//! tuple layouts), so stdout and the exit status are compared, except for
+//! the bytes that [`comparable`] leaves out; stderr (engine log lines) is
+//! not. Set `INNODB_API_DIFF_OUT=<dir>` to
 //! keep both outputs of every scenario there.
 //!
 //! Steps on which the C library crashes, hangs or has undefined behaviour
@@ -196,6 +197,41 @@ fn run(exe: &Path, test: &str) -> String {
     s
 }
 
+/// `out` without the bytes in which the engines differ on purpose, or in
+/// which the C library is undefined.
+fn comparable(test: &str, out: &str) -> String {
+    out.lines().map(|l| comparable_line(test, l) + "\n").collect()
+}
+
+fn comparable_line(test: &str, line: &str) -> String {
+    let Some((column, val)) = line.split_once(" val=") else {
+        return line.to_owned();
+    };
+    // DB_ROLL_PTR: the insert flag with the number of the rollback segment,
+    // the undo page, and the offset on it. 1.0.6 has one rollback segment,
+    // and we have 64, so the segment and the page differ.
+    if column.contains(" type=8 len=7 ") && val.len() == 14 {
+        let insert = u8::from_str_radix(&val[..2], 16).unwrap() >> 7;
+        return format!("{column} insert={insert} offset={}", &val[10..]);
+    }
+    // The scenario sets 3 of the 6 bytes. The C library stores a record
+    // that is too short, and reads whatever comes after it. We store zeros.
+    if test == "char_any_insert" && column.contains("col2 type=13 len=6 ") {
+        return format!("{column} val={}", val.get(..6).unwrap_or(val));
+    }
+    line.to_owned()
+}
+
+/// Only the parts of a line that must differ are left out.
+#[test]
+fn roll_pointers_keep_flag_and_offset() {
+    let line = |val| format!("  col5 type=8 len=7 attr=1 val={val}");
+    let masked = |val| comparable_line("ids", &line(val));
+    assert_eq!(masked("800000002d0084"), masked("83000000f30084"));
+    assert_ne!(masked("800000002d0084"), masked("03000000f30084"));
+    assert_ne!(masked("800000002d0084"), masked("83000000f30085"));
+}
+
 fn first_diff(a: &str, b: &str) -> String {
     let (al, bl): (Vec<&str>, Vec<&str>) =
         (a.lines().collect(), b.lines().collect());
@@ -226,6 +262,7 @@ fn api_diff(test: &str) {
         fs::write(dir.join(format!("{test}.rs")), &r).unwrap();
     }
     assert!(c.ends_with("END\n[exit status: 0]\n"), "C run of {test}:\n{c}");
+    let (c, r) = (comparable(test, &c), comparable(test, &r));
     let expected = EXPECTED_DIFF.iter().find(|(n, _)| *n == test);
     match expected {
         None => assert!(c == r, "{test}: {}", first_diff(&c, &r)),
