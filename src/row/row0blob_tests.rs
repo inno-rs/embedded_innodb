@@ -482,6 +482,54 @@ mod tests {
         e.validate(&t).await;
     }
 
+    /// An update of the key that has to wait for a row lock reads the old
+    /// row again, which owns its off-page columns no more. The new row
+    /// must own them nevertheless, or nobody frees them.
+    #[rstest]
+    #[tokio::test]
+    async fn a_moved_value_is_freed_after_a_lock_wait(
+        #[values(Format::Compact, Format::Dynamic)] format: Format,
+        // Without and with the index on the value.
+        #[values(2, 3)] n_indexes: usize,
+    ) {
+        let opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = e.t1_with_indexes(format.flags(), n_indexes).await;
+        let t = Arc::new(t);
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let big = noise(1, 60_000);
+        let trx = begin().await.unwrap();
+        insert(&env, &trx, &t, 1, &big).await;
+        trx.commit().await.unwrap();
+
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 2, b"short").await;
+        let b = begin().await.unwrap();
+        let mut node = node_on(&e, &t, 1).await;
+        node.update = row_upd_calc_diff(
+            &t,
+            &t1_row(&t, 1, Some(&c2(1)), Some(&big)),
+            &t1_row(&t, 2, Some(&c2(1)), Some(&big)),
+        );
+        let (moved, ()) =
+            tokio::join!(row_update_for_client(&env, &b, &mut node), async {
+                while e.lock_sys.n_suspended() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                a.rollback(&mut env.undoer()).await.unwrap();
+            });
+        moved.unwrap();
+        b.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+
+        let trx = begin().await.unwrap();
+        delete(&e, &env, &trx, &t, 2).await;
+        trx.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+        assert!(e.scan(t.clust()).await.is_empty());
+    }
+
     /// Several values of a few hundred bytes go off-page, too. A longer
     /// column prefix index has the whole value.
     #[rstest]

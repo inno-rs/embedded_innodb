@@ -390,10 +390,8 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
     // but they are inherited so that a rollback keeps them. 1.0.6 does this
     // only if an off-page column is indexed (`node->upd_ext`), and frees
     // the others twice.
-    if node.upd_ext.is_some() {
-        btr_cur_unmark_dtuple_extern_fields(&mut entry);
-        btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
-    }
+    btr_cur_unmark_dtuple_extern_fields(&mut entry);
+    btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
     let ctx = fx.ctx(node);
     row_ins_index_entry(io, rt, clust, &mut entry, Some(&ctx)).await
 }
