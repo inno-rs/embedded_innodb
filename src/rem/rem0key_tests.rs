@@ -201,7 +201,7 @@ mod tests {
     fn a_key_that_loses_nothing_needs_no_restore_bytes() {
         let f = FieldDef::new(DATA_VARCHAR as u16, 0, 20, true);
         let row = [Some(b"plain".to_vec())];
-        assert_eq!(encode(&[f.clone()], &row).1, b"");
+        assert_eq!(encode(std::slice::from_ref(&f), &row).1, b"");
         let row = [Some(b"plain  ".to_vec())];
         assert_eq!(encode(&[f], &row).1, [2]);
     }
