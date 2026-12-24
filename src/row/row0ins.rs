@@ -141,7 +141,6 @@ fn dupl_error_with_rec(
     let n_unique = index.n_unique();
     let (mut mf, mut mb) = (0, 0);
     cmp_dtuple_rec_with_match(
-        index.def.cmp,
         entry,
         &rec.buf,
         rec.origin,
@@ -253,13 +252,8 @@ async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
                 .await?;
                 if !page_rec_is_supremum(rec) {
                     let r = rec_at(io, index, page, rec).await?;
-                    let cmp = cmp_dtuple_rec(
-                        index.def.cmp,
-                        entry,
-                        &r.buf,
-                        r.origin,
-                        &r.offsets,
-                    );
+                    let cmp =
+                        cmp_dtuple_rec(entry, &r.buf, r.origin, &r.offsets);
                     if cmp == 0 && dupl_error_with_rec(index, entry, &r) {
                         return Err(DbErr::DuplicateKey);
                     }

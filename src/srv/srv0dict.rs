@@ -141,13 +141,7 @@ pub async fn build_index(
         let n = index.n_unique();
         let cmp = |a: &DTuple, b: &DTuple| {
             (0..n)
-                .map(|i| {
-                    cmp_dfield_dfield(
-                        index.def.cmp,
-                        &a.fields[i],
-                        &b.fields[i],
-                    )
-                })
+                .map(|i| cmp_dfield_dfield(&a.fields[i], &b.fields[i]))
                 .find(|c| *c != 0)
                 .unwrap_or(0)
         };

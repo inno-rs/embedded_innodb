@@ -175,15 +175,8 @@ pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
         if !sys.trx_is_active(trx_id) {
             return Ok(None);
         }
-        let cmp = |e: &DTuple| {
-            cmp_dtuple_rec(
-                index.def.cmp,
-                e,
-                &rec.buf,
-                rec.origin,
-                &rec.offsets,
-            )
-        };
+        let cmp =
+            |e: &DTuple| cmp_dtuple_rec(e, &rec.buf, rec.origin, &rec.offsets);
         if cmp(&entry) == 0 {
             if rec_del != vers_del {
                 return Ok(Some(trx_id));
@@ -284,7 +277,6 @@ fn dtuple_coll_eq(index: &RowIndex, a: &DTuple, b: &DTuple) -> bool {
             let xd = (x.len != UNIV_SQL_NULL).then(|| &x.data[..x.len]);
             let yd = (y.len != UNIV_SQL_NULL).then(|| &y.data[..y.len]);
             crate::rem::rem0cmp::cmp_data_data(
-                index.def.cmp,
                 x.dtype.m_type,
                 x.dtype.pr_type as u32,
                 xd,

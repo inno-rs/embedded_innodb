@@ -333,7 +333,7 @@ fn sec_rec_is_for_clust_rec(
         } else {
             col.prtype
         };
-        if cmp_data_data(index.def.cmp, col.mtype as u16, prtype, c, s) != 0 {
+        if cmp_data_data(col.mtype as u16, prtype, c, s) != 0 {
             return Ok(false);
         }
     }

@@ -4,8 +4,9 @@
 //!
 //! - SQL NULL is smaller than any other value;
 //! - `DATA_FLOAT`, `DATA_DOUBLE` and `DATA_DECIMAL` compare as numbers,
-//!   `DATA_VARCLIENT`, `DATA_CLIENT` and non-binary `DATA_BLOB` through
-//!   the client compare function (`ib_client_compare`, [`ClientCmp`]);
+//!   `DATA_VARCLIENT`, `DATA_CLIENT` and non-binary `DATA_BLOB` byte by
+//!   byte, a value before the longer ones it begins (the default
+//!   `ib_client_compare`, which programs can't replace here);
 //! - everything else compares byte by byte, the shorter value padded with
 //!   the type's pad character (a space for character types), or, if the
 //!   type has none, the shorter value being smaller. The latin1 collation
@@ -40,21 +41,6 @@ use crate::{
 pub const DATA_CLIENT_LATIN1_SWEDISH_CHARSET_COLL: u32 = 8;
 /// `DATA_CLIENT_BINARY_CHARSET_COLL`.
 pub const DATA_CLIENT_BINARY_CHARSET_COLL: u32 = 63;
-
-/// `ib_client_compare`: compares two non-NULL values of a client type
-/// `(mtype, prtype)`.
-pub type ClientCmp =
-    fn(mtype: u16, prtype: u32, a: &[u8], b: &[u8]) -> Ordering;
-
-/// `ib_default_compare`: `memcmp` on the common prefix, then the length.
-pub fn default_client_cmp(
-    _mtype: u16,
-    _prtype: u32,
-    a: &[u8],
-    b: &[u8],
-) -> Ordering {
-    a.cmp(b)
-}
 
 /// `dtype_get_charset_coll`.
 #[inline]
@@ -125,13 +111,7 @@ fn sign(o: Ordering) -> i32 {
 }
 
 /// `cmp_whole_field`.
-fn cmp_whole_field(
-    cmp: ClientCmp,
-    mtype: u16,
-    prtype: u32,
-    a: &[u8],
-    b: &[u8],
-) -> i32 {
+fn cmp_whole_field(mtype: u16, prtype: u32, a: &[u8], b: &[u8]) -> i32 {
     match mtype as usize {
         DATA_DECIMAL => cmp_decimal(a, b),
         DATA_DOUBLE => {
@@ -164,7 +144,7 @@ fn cmp_whole_field(
                 0
             }
         }
-        _ => sign(cmp(mtype, prtype, a, b)),
+        _ => sign(a.cmp(b)),
     }
 }
 
@@ -207,7 +187,6 @@ fn cmp_decimal(mut a: &[u8], mut b: &[u8]) -> i32 {
 /// `cmp_data_data_slow`: compares two fields of type `(mtype, prtype)`;
 /// `None` is SQL NULL.
 pub fn cmp_data_data(
-    cmp: ClientCmp,
     mtype: u16,
     prtype: u32,
     a: Option<&[u8]>,
@@ -220,7 +199,7 @@ pub fn cmp_data_data(
         (Some(a), Some(b)) => (a, b),
     };
     if is_whole_field(mtype, prtype) {
-        return cmp_whole_field(cmp, mtype, prtype, a, b);
+        return cmp_whole_field(mtype, prtype, a, b);
     }
     let pad = dtype_get_pad_char(mtype, prtype);
     let mut i = 0;
@@ -313,7 +292,6 @@ fn cmp_bytes_from(
 /// as the tuple is greater, equal or smaller (equal also when an
 /// externally stored field is reached).
 pub fn cmp_dtuple_rec_with_match(
-    cmp: ClientCmp,
     dtuple: &DTuple,
     b: &[u8],
     rec: usize,
@@ -362,7 +340,7 @@ pub fn cmp_dtuple_rec_with_match(
             let rec_f = rec_f.unwrap_or(&[]);
             let tup_f = &f.data[..f.len.min(f.data.len())];
             if is_whole_field(mtype, prtype) {
-                let r = cmp_whole_field(cmp, mtype, prtype, tup_f, rec_f);
+                let r = cmp_whole_field(mtype, prtype, tup_f, rec_f);
                 if r != 0 {
                     cur_bytes = 0;
                     break 'resolved r;
@@ -391,20 +369,18 @@ pub fn cmp_dtuple_rec_with_match(
 
 /// `cmp_dtuple_rec`.
 pub fn cmp_dtuple_rec(
-    cmp: ClientCmp,
     dtuple: &DTuple,
     b: &[u8],
     rec: usize,
     offsets: &RecOffsets,
 ) -> i32 {
     let (mut f, mut by) = (0, 0);
-    cmp_dtuple_rec_with_match(cmp, dtuple, b, rec, offsets, &mut f, &mut by)
+    cmp_dtuple_rec_with_match(dtuple, b, rec, offsets, &mut f, &mut by)
 }
 
 /// `cmp_dtuple_is_prefix_of_rec`: whether `dtuple` is a prefix of the
 /// record (its last field may be a prefix of the record's field).
 pub fn cmp_dtuple_is_prefix_of_rec(
-    cmp: ClientCmp,
     dtuple: &DTuple,
     b: &[u8],
     rec: usize,
@@ -415,7 +391,7 @@ pub fn cmp_dtuple_is_prefix_of_rec(
         return false;
     }
     let (mut mf, mut mb) = (0, 0);
-    cmp_dtuple_rec_with_match(cmp, dtuple, b, rec, offsets, &mut mf, &mut mb);
+    cmp_dtuple_rec_with_match(dtuple, b, rec, offsets, &mut mf, &mut mb);
     if mf == n_fields {
         return true;
     }
@@ -485,7 +461,7 @@ pub fn cmp_rec_rec_with_match(
             let f1 = f1.unwrap_or(&[]);
             let f2 = f2.unwrap_or(&[]);
             if is_whole_field(mtype, prtype) {
-                let r = cmp_whole_field(index.cmp, mtype, prtype, f1, f2);
+                let r = cmp_whole_field(mtype, prtype, f1, f2);
                 if r != 0 {
                     cur_bytes = 0;
                     break 'resolved r;
@@ -525,13 +501,12 @@ pub fn cmp_rec_rec(
 /// `cmp_dfield_dfield`-like helper: compares two tuple fields of the
 /// type of `a`.
 pub fn cmp_dfield_dfield(
-    cmp: ClientCmp,
     a: &crate::data::data0types::DField,
     b: &crate::data::data0types::DField,
 ) -> i32 {
     let da = if a.dfield_is_null() { None } else { Some(&a.data[..a.len]) };
     let db = if b.dfield_is_null() { None } else { Some(&b.data[..b.len]) };
-    cmp_data_data(cmp, a.dtype.m_type, a.dtype.pr_type as u32, da, db)
+    cmp_data_data(a.dtype.m_type, a.dtype.pr_type as u32, da, db)
 }
 
 /// The key bytes of a search tuple of a normalised index: its first

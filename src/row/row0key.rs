@@ -242,13 +242,8 @@ impl<'a> SearchKey<'a> {
 
     /// Compares the values with `rec`, a record of the index.
     pub fn cmp_rec(&self, rec: &RecCopy) -> i32 {
-        let r = cmp_dtuple_rec(
-            self.index.def.cmp,
-            self.tuple(),
-            &rec.buf,
-            rec.origin,
-            &rec.offsets,
-        );
+        let r =
+            cmp_dtuple_rec(self.tuple(), &rec.buf, rec.origin, &rec.offsets);
         if r == 0 { self.side } else { r }
     }
 
@@ -258,7 +253,6 @@ impl<'a> SearchKey<'a> {
     pub fn is_prefix_of(&self, rec: &RecCopy) -> Result<bool, DbErr> {
         let Some(key) = &self.key else {
             return Ok(cmp_dtuple_is_prefix_of_rec(
-                self.index.def.cmp,
                 self.values,
                 &rec.buf,
                 rec.origin,
@@ -316,13 +310,8 @@ impl<'a> SearchKey<'a> {
                 break;
             }
             let (mtype, prtype) = self.cmp_type(f);
-            let r = cmp_data_data(
-                self.index.def.cmp,
-                mtype,
-                prtype,
-                dfield_bytes(f),
-                values.get(i)?,
-            );
+            let r =
+                cmp_data_data(mtype, prtype, dfield_bytes(f), values.get(i)?);
             if r != 0 {
                 return Ok(r);
             }

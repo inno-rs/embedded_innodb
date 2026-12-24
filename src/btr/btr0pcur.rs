@@ -595,7 +595,6 @@ impl BtrPcur {
                         )?;
                         debug_assert_eq!(
                             cmp_dtuple_rec(
-                                index.cmp,
                                 &old_rec,
                                 p,
                                 self.btr_cur.rec,
@@ -623,14 +622,7 @@ impl BtrPcur {
             let p = frame(io, self.btr_cur.page).await?;
             let offsets =
                 rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
-            if cmp_dtuple_rec(
-                index.cmp,
-                &old_rec,
-                p,
-                self.btr_cur.rec,
-                &offsets,
-            ) == 0
-            {
+            if cmp_dtuple_rec(&old_rec, p, self.btr_cur.rec, &offsets) == 0 {
                 // Keep the stored record, with the new page and clock.
                 let page = self.btr_cur.page;
                 let modify_clock = io.modify_clock(page);

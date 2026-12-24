@@ -10,11 +10,7 @@ mod tests {
             DATA_DOUBLE, DATA_FLOAT, DATA_INT, DATA_NOT_NULL, DATA_VARCHAR,
             DATA_VARCLIENT,
         },
-        rem::{
-            rem0cmp::{cmp_data_data, default_client_cmp},
-            rem0key::*,
-            rem0types::FieldDef,
-        },
+        rem::{rem0cmp::cmp_data_data, rem0key::*, rem0types::FieldDef},
     };
 
     type Val = Option<Vec<u8>>;
@@ -135,13 +131,7 @@ mod tests {
         defs.iter()
             .zip(a.iter().zip(b))
             .map(|(f, (x, y))| {
-                cmp_data_data(
-                    default_client_cmp,
-                    f.mtype,
-                    f.prtype,
-                    x.as_deref(),
-                    y.as_deref(),
-                )
+                cmp_data_data(f.mtype, f.prtype, x.as_deref(), y.as_deref())
             })
             .find(|c| *c != 0)
             .unwrap_or(0)

@@ -178,7 +178,7 @@ pub(super) fn search_typed(
         let (mut cf, mut cb) = pair_min(low, up);
         let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
-            index.cmp, tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
+            tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );
         if cmp > 0 || (cmp == 0 && low_on_equal) {
             low_slot = mid;
@@ -203,7 +203,7 @@ pub(super) fn search_typed(
         let (mut cf, mut cb) = pair_min(low, up);
         let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
-            index.cmp, tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
+            tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );
         if cmp > 0 || (cmp == 0 && low_on_equal) {
             low_rec = mid_rec;

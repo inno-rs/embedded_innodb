@@ -24,7 +24,7 @@ mod tests {
         a: Option<&[u8]>,
         b: Option<&[u8]>,
     ) -> i32 {
-        cmp_data_data(default_client_cmp, mtype as u16, prtype as u32, a, b)
+        cmp_data_data(mtype as u16, prtype as u32, a, b)
     }
 
     /// Byte strings of the padded types compare as if the shorter one
@@ -111,9 +111,8 @@ mod tests {
         let offsets = rec_get_offsets(&b, r, &index, usize::MAX).unwrap();
         let run = |t: &DTuple| {
             let (mut f, mut by) = (0, 0);
-            let c = cmp_dtuple_rec_with_match(
-                index.cmp, t, &b, r, &offsets, &mut f, &mut by,
-            );
+            let c =
+                cmp_dtuple_rec_with_match(t, &b, r, &offsets, &mut f, &mut by);
             (c, f, by)
         };
         assert_eq!(
@@ -142,9 +141,7 @@ mod tests {
         let (mut f, mut by) = (0, 0);
         let t = kv_tuple(&index, 0, None);
         assert_eq!(
-            cmp_dtuple_rec_with_match(
-                index.cmp, &t, &b2, r, &offsets, &mut f, &mut by
-            ),
+            cmp_dtuple_rec_with_match(&t, &b2, r, &offsets, &mut f, &mut by),
             1
         );
     }
@@ -182,21 +179,18 @@ mod tests {
             rec(&index, &kv_tuple(&index, 5, Some(b"prefix-and-more")));
         let offsets = rec_get_offsets(&b, r, &index, usize::MAX).unwrap();
         assert!(cmp_dtuple_is_prefix_of_rec(
-            index.cmp,
             &kv_tuple(&index, 5, Some(b"prefix")),
             &b,
             r,
             &offsets
         ));
         assert!(!cmp_dtuple_is_prefix_of_rec(
-            index.cmp,
             &kv_tuple(&index, 5, Some(b"prefiz")),
             &b,
             r,
             &offsets
         ));
         assert!(!cmp_dtuple_is_prefix_of_rec(
-            index.cmp,
             &kv_tuple(&index, 6, Some(b"p")),
             &b,
             r,
