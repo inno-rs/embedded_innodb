@@ -135,6 +135,12 @@
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
 //! | 110 | `ib_exec_sql` | [`Engine::exec_sql`] | unsupported (deferred, see ROADMAP; 1.0.6 asserts on most input) |
 //! | 111 | `ib_exec_ddl_sql` | [`Engine::exec_ddl_sql`] | unsupported (deferred) |
+//!
+//! Extensions, not in 1.0.6, for reads as of a past LSN
+//! (`docs/design/read-at-lsn.md`): [`Engine::trx_begin_at_lsn`],
+//! [`Engine::current_lsn`], [`Engine::readable_lsns`],
+//! [`Engine::set_history_retention`], [`Engine::trim_history`],
+//! [`Trx::commit_with_lsn`], [`Trx::as_of_lsn`].
 
 mod api0cfg;
 mod api0cur;

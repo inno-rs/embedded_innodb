@@ -279,6 +279,121 @@ check_schema_and_tuples(void)
 	return(0);
 }
 
+/* Sets column v of the only row of test/lsn (inserts it if v is 1) and
+returns the commit LSN in *lsn. */
+static int
+commit_v(ib_u32_t v, ib_u64_t* lsn)
+{
+	ib_crsr_t	crsr;
+	ib_tpl_t	old_tpl;
+	ib_tpl_t	tpl;
+	ib_trx_t	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+
+	CHECK(trx != NULL);
+	CHECK_ERR(ib_cursor_open_table("test/lsn", trx, &crsr), DB_SUCCESS);
+	CHECK_ERR(ib_cursor_lock(crsr, IB_LOCK_IX), DB_SUCCESS);
+	tpl = ib_clust_read_tuple_create(crsr);
+	old_tpl = ib_clust_read_tuple_create(crsr);
+	CHECK(tpl != NULL && old_tpl != NULL);
+	CHECK_ERR(ib_tuple_write_u32(tpl, 0, 7), DB_SUCCESS);
+	CHECK_ERR(ib_tuple_write_u32(tpl, 1, v), DB_SUCCESS);
+	if (v == 1) {
+		CHECK_ERR(ib_cursor_insert_row(crsr, tpl), DB_SUCCESS);
+	} else {
+		CHECK_ERR(ib_cursor_set_lock_mode(crsr, IB_LOCK_X),
+			  DB_SUCCESS);
+		CHECK_ERR(ib_cursor_first(crsr), DB_SUCCESS);
+		CHECK_ERR(ib_cursor_read_row(crsr, old_tpl), DB_SUCCESS);
+		CHECK_ERR(ib_cursor_update_row(crsr, old_tpl, tpl),
+			  DB_SUCCESS);
+	}
+	ib_tuple_delete(old_tpl);
+	ib_tuple_delete(tpl);
+	CHECK_ERR(ib_cursor_close(crsr), DB_SUCCESS);
+	CHECK_ERR(ib_trx_commit_with_lsn(trx, lsn), DB_SUCCESS);
+	CHECK(*lsn > 0);
+
+	return(0);
+}
+
+/* Reads as of a past LSN (extensions to 1.0.6). */
+static int
+check_reads_at_lsn(void)
+{
+	ib_tbl_sch_t	sch = NULL;
+	ib_idx_sch_t	idx = NULL;
+	ib_id_t		id;
+	ib_crsr_t	crsr;
+	ib_tpl_t	tpl;
+	ib_trx_t	trx;
+	ib_u64_t	lsns[3];
+	ib_u64_t	oldest;
+	ib_u64_t	current;
+	ib_u32_t	v;
+	int		line;
+	int		i;
+
+	CHECK_ERR(ib_history_set_retention(IB_HISTORY_KEEP_ALL), DB_SUCCESS);
+
+	CHECK_ERR(ib_table_schema_create("test/lsn", &sch, IB_TBL_COMPACT, 0),
+		  DB_SUCCESS);
+	CHECK_ERR(ib_tbl_sch_add_u32_col(sch, "id"), DB_SUCCESS);
+	CHECK_ERR(ib_tbl_sch_add_u32_col(sch, "v"), DB_SUCCESS);
+	CHECK_ERR(ib_table_schema_add_index(sch, "PK", &idx), DB_SUCCESS);
+	CHECK_ERR(ib_index_schema_add_col(idx, "id", 0), DB_SUCCESS);
+	CHECK_ERR(ib_index_schema_set_clustered(idx), DB_SUCCESS);
+	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	CHECK(trx != NULL);
+	CHECK_ERR(ib_schema_lock_exclusive(trx), DB_SUCCESS);
+	CHECK_ERR(ib_table_create(trx, sch, &id), DB_SUCCESS);
+	CHECK_ERR(ib_trx_commit(trx), DB_SUCCESS);
+	ib_table_schema_delete(sch);
+
+	for (i = 0; i < 3; ++i) {
+		if ((line = commit_v(i + 1, &lsns[i])) != 0) {
+			return(line);
+		}
+	}
+	CHECK(lsns[0] < lsns[1] && lsns[1] < lsns[2]);
+	CHECK_ERR(ib_lsn_readable(&oldest, &current), DB_SUCCESS);
+	CHECK(oldest < lsns[0] && lsns[2] <= current);
+
+	for (i = 0; i < 3; ++i) {
+		CHECK_ERR(ib_trx_begin_at_lsn(lsns[i], &trx), DB_SUCCESS);
+		CHECK(ib_trx_state(trx) == IB_TRX_ACTIVE);
+		CHECK_ERR(ib_cursor_open_table("test/lsn", trx, &crsr),
+			  DB_SUCCESS);
+		tpl = ib_clust_read_tuple_create(crsr);
+		CHECK(tpl != NULL);
+		CHECK_ERR(ib_cursor_first(crsr), DB_SUCCESS);
+		CHECK_ERR(ib_cursor_read_row(crsr, tpl), DB_SUCCESS);
+		CHECK_ERR(ib_tuple_read_u32(tpl, 1, &v), DB_SUCCESS);
+		CHECK(v == (ib_u32_t) i + 1);
+		CHECK_ERR(ib_cursor_insert_row(crsr, tpl), DB_READONLY);
+		CHECK_ERR(ib_cursor_lock(crsr, IB_LOCK_IX), DB_READONLY);
+		CHECK_ERR(ib_cursor_next(crsr), DB_END_OF_INDEX);
+		ib_tuple_delete(tpl);
+		CHECK_ERR(ib_cursor_close(crsr), DB_SUCCESS);
+		CHECK_ERR(ib_schema_lock_exclusive(trx), DB_READONLY);
+		/* It wrote nothing. */
+		CHECK_ERR(ib_trx_commit_with_lsn(trx, &current), DB_SUCCESS);
+		CHECK(current == 0);
+	}
+
+	CHECK_ERR(ib_history_trim(lsns[1]), DB_SUCCESS);
+	CHECK_ERR(ib_lsn_readable(&oldest, &current), DB_SUCCESS);
+	CHECK(oldest == lsns[1]);
+	CHECK_ERR(ib_trx_begin_at_lsn(lsns[0], &trx), DB_MISSING_HISTORY);
+	CHECK(trx == NULL);
+	CHECK_ERR(ib_trx_begin_at_lsn(current + 1000000, &trx),
+		  DB_INVALID_INPUT);
+	CHECK_ERR(ib_trx_begin_at_lsn(lsns[1], &trx), DB_SUCCESS);
+	CHECK_ERR(ib_trx_rollback(trx), DB_SUCCESS);
+	CHECK_ERR(ib_history_set_retention(0), DB_SUCCESS);
+
+	return(0);
+}
+
 int
 capi_c_smoke(const char* dir)
 {
@@ -337,6 +452,9 @@ capi_c_smoke(const char* dir)
 	CHECK_ERR(ib_exec_ddl_sql("x", 1, 42), DB_UNSUPPORTED);
 
 	if ((line = check_schema_and_tuples()) != 0) {
+		return(line);
+	}
+	if ((line = check_reads_at_lsn()) != 0) {
 		return(line);
 	}
 
