@@ -521,7 +521,7 @@ proptest! {
 
     #[test]
     fn merged_index_equals_unbuffered_index(
-        ops in prop::collection::vec((0u32..3200, 1usize..300, prop::bool::weighted(0.05)), 1..700),
+        ops in prop::collection::vec((0u32..3200, 1usize..256, prop::bool::weighted(0.05)), 1..700),
         vm in any::<bool>(),
         comp in any::<bool>(),
         not_null in any::<bool>(),

@@ -39,10 +39,13 @@ pub(crate) mod tests {
         },
         rem::{
             rem0rec::{rec_get_nth_field, rec_get_offsets},
-            rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, IndexDef},
+            rem0types::{
+                DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef,
+            },
         },
         tests::test0utils::{
-            kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+            format_bits, kv_index_sys, kv_key, kv_rec_key, kv_tuple,
+            kv_val_field,
         },
     };
 
@@ -60,12 +63,21 @@ pub(crate) mod tests {
         comp: bool,
         n_pages: u32,
     ) -> (MemBtr, IndexDef) {
+        new_tree_of(comp, n_pages, format_bits(comp))
+    }
+
+    /// [`new_tree_sized`] with the type bits `format`.
+    pub(crate) fn new_tree_of(
+        comp: bool,
+        n_pages: u32,
+        format: u32,
+    ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, n_pages);
         block(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
         let root = block(btr_create(
             &mut io,
-            crate::rem::rem0types::DICT_CLUSTERED,
+            DICT_CLUSTERED | format,
             SPACE,
             7,
             comp,
@@ -74,6 +86,7 @@ pub(crate) mod tests {
         .unwrap();
         block(io.commit()).unwrap();
         let mut index = kv_index_sys(comp);
+        index.type_ |= format;
         index.space = SPACE;
         index.page = root;
         (io, index)
@@ -847,7 +860,7 @@ pub(crate) mod tests {
         // A secondary-style index whose two fields are both compared.
         let (mut io, mut index) = new_tree(true);
         index.n_uniq = 2;
-        index.type_ = 0;
+        index.type_ = format_bits(index.comp);
         for i in 0..800u32 {
             let k = i % 10;
             tree_insert(&mut io, &index, k, Some(&i.to_be_bytes())).unwrap();
@@ -863,7 +876,7 @@ pub(crate) mod tests {
     #[test]
     fn too_big_record_is_rejected() {
         let (mut io, mut index) = new_tree(true);
-        index.type_ = 0;
+        index.type_ = format_bits(index.comp);
         index.n_uniq = 2;
         let big = vec![b'x'; 9000];
         let mut entry = kv_tuple(&index, 1, Some(&big));
@@ -1288,7 +1301,7 @@ pub(crate) mod tests {
         // A non-unique index on both fields has node pointers as big as
         // its records, so a few thousand keys give a three-level tree.
         index.n_uniq = 2;
-        index.type_ = 0;
+        index.type_ = format_bits(index.comp);
         let n = 3000u32;
         for k in 0..n {
             tree_insert(&mut io, &index, k, Some(&val(k, 390))).unwrap();
@@ -1387,10 +1400,9 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         block(io.commit()).unwrap();
-        let root =
-            block(btr_create(&mut io, DICT_CLUSTERED, SPACE, old.id, comp))
-                .unwrap()
-                .unwrap();
+        let root = block(btr_create(&mut io, old.type_, SPACE, old.id, comp))
+            .unwrap()
+            .unwrap();
         block(io.commit()).unwrap();
         assert_eq!(root, old.page);
 
@@ -1409,14 +1421,16 @@ pub(crate) mod tests {
         #[test]
         fn random_inserts_keep_tree_valid(
             comp in any::<bool>(),
-            normalized in any::<bool>(),
+            format in 0usize..3,
             ops in proptest::collection::vec((0u32..100_000, 0usize..400), 1..1500),
         ) {
-            let (mut io, mut index) = new_tree(comp);
-            if normalized {
-                // The key of the index is its own normalised form.
-                index.type_ |= DICT_NORMALIZED;
-            }
+            // The key of the index is its own normalised form.
+            let format = match format {
+                0 => 0,
+                2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+                _ => DICT_NORMALIZED,
+            };
+            let (mut io, index) = new_tree_of(comp, 64, format);
             let mut model = BTreeMap::new();
             for (k, len) in ops {
                 if model.contains_key(&k) {
@@ -1437,14 +1451,16 @@ pub(crate) mod tests {
         #[test]
         fn random_ops_keep_tree_valid(
             comp in any::<bool>(),
-            normalized in any::<bool>(),
+            format in 0usize..3,
             ops in proptest::collection::vec((0u8..3, 0u32..3000, 0usize..400), 1..2500),
         ) {
-            let (mut io, mut index) = new_tree(comp);
-            if normalized {
-                // The key of the index is its own normalised form.
-                index.type_ |= DICT_NORMALIZED;
-            }
+            // The key of the index is its own normalised form.
+            let format = match format {
+                0 => 0,
+                2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+                _ => DICT_NORMALIZED,
+            };
+            let (mut io, index) = new_tree_of(comp, 64, format);
             let mut model = BTreeMap::new();
             for (i, (op, k, len)) in ops.into_iter().enumerate() {
                 match (op, model.contains_key(&k)) {

@@ -511,19 +511,18 @@ pub async fn btr_page_create<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
-/// Makes `p` an empty page in the page format of `index`. Only this function
-/// chooses the format of a new page.
-///
-/// TODO(#304, step 4 of docs/design/page-format.md): an index with
-/// `DICT_PREFIX_PAGES` still gets pages in the old format. Create them in the
-/// prefix format here (`index.has_prefix_pages()`). Databases made until then
-/// have the provisional number `FILE_FORMAT_PREFIX_PAGES`.
+/// An empty page in the format of `index`. The only place that chooses it:
+/// the other functions see it on the page.
 fn btr_page_create_in_format(
     p: &mut [u8],
     index: &IndexDef,
     r: &mut dyn PageRedo,
 ) -> Result<(), DbErr> {
-    page_create_logged(p, index.comp, r)
+    if index.has_prefix_pages() {
+        page_create_prefix_logged(p, r)
+    } else {
+        page_create_logged(p, index.comp, r)
+    }
 }
 
 /// The page part of `btr_page_create` (and of `btr_create`): an empty
@@ -2333,6 +2332,9 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
                 "page {page_no} has index id {}",
                 page_get_index_id(&p)
             ));
+        }
+        if page_has_prefixes(&p) != index.has_prefix_pages() {
+            return Err(format!("page {page_no} has the wrong format"));
         }
         if btr_page_get_prev(&p) != prev_no {
             return Err(format!(

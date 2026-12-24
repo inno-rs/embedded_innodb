@@ -46,7 +46,7 @@ use crate::{
         },
         row0vers::pcur_user_rec,
     },
-    srv::KeyFormat,
+    srv::{KeyFormat, PageFormat},
     tests::test0pool::{PoolFixture, PoolOpts, zip_space_flags},
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
@@ -63,6 +63,15 @@ const SPACE_PAGES: u32 = 2048;
 /// An index: name, type flags and `(column, prefix length)` fields.
 pub type IndexSpec<'a> = (&'a str, u32, &'a [(&'a str, usize)]);
 
+/// The key format and the page format of the indexes of a test.
+pub type Formats = (KeyFormat, PageFormat);
+/// Today's pages with the column values of 1.0.6.
+pub const TYPED: Formats = (KeyFormat::Typed, PageFormat::Plain);
+/// Today's pages with normalised keys.
+pub const NORMALIZED: Formats = (KeyFormat::Normalized, PageFormat::Plain);
+/// The prefix page format.
+pub const PREFIX: Formats = (KeyFormat::Normalized, PageFormat::Prefix);
+
 /// A transaction system and a B-tree tablespace.
 pub struct Env {
     /// The transaction system (undo logs in space 0).
@@ -78,6 +87,8 @@ pub struct Env {
     next_index_id: u64,
     /// The key format of the indexes of new tables.
     pub key_format: KeyFormat,
+    /// The page format of those indexes that can have it.
+    pub page_format: PageFormat,
 }
 
 impl Env {
@@ -103,6 +114,7 @@ impl Env {
             pool: None,
             next_index_id: 100,
             key_format,
+            page_format: PageFormat::from_env(),
         }
     }
 
@@ -145,6 +157,7 @@ impl Env {
             pool: Some(fx),
             next_index_id: 100,
             key_format,
+            page_format: PageFormat::from_env(),
         }
     }
 
@@ -201,17 +214,24 @@ impl Env {
                 pool: Some(fx),
                 next_index_id: 1000,
                 key_format: KeyFormat::default(),
+                page_format: PageFormat::from_env(),
             },
             report,
             recovered,
         ))
     }
 
-    /// The index type `type_` in the environment's key format.
-    pub fn index_type(&self, type_: u32) -> u32 {
-        match self.key_format {
+    /// The type `type_` of an index of `table` with the bits of the
+    /// environment's formats.
+    pub fn index_type(&self, table: &DictTable, type_: u32) -> u32 {
+        let type_ = match self.key_format {
             KeyFormat::Normalized => type_ | DICT_NORMALIZED,
             KeyFormat::Typed => type_,
+        };
+        if table.can_have_prefix_pages(type_) {
+            type_ | self.page_format.index_type()
+        } else {
+            type_
         }
     }
 
@@ -224,7 +244,7 @@ impl Env {
     ) -> RowTable {
         table.add_system_columns();
         for (name, type_, fields) in indexes {
-            let type_ = self.index_type(*type_);
+            let type_ = self.index_type(&table, *type_);
             let mut p = DictIndex::new_proto(
                 table.name.clone(),
                 *name,

@@ -400,9 +400,6 @@ async fn limit_for_keys_of_existing_rows() {
     create_index(&e, "db/t", "short", "k", 1500).await.unwrap();
     let r = create_index(&e, "db/t", "long", "k", 1600).await;
     assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
-    // Not before a restart, see `bug_failed_index_build_and_rollbacks`.
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
-    let e = start_prefix(dir.path()).await;
     assert_eq!(types(&e, "db/t").await.len(), 2);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
