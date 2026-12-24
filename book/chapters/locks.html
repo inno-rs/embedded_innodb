@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Locks | InnoDB, page by page</title>
+<meta name="description" content="Row locks, gap locks and next-key locks in InnoDB, and how it finds and breaks a deadlock.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Locks</h1>
+<p class="lead">Readers can use old versions of a row, but two writers can't both change the newest one. A writer locks the row first, and keeps the lock until its transaction ends.</p>
+<p>A <span class="k held">lock</span> protects a row for a whole transaction, which could be minutes. Don't mix it up with a latch, which protects a page in memory only for the moment it takes to read or change it. <a href="latches.html">Latch crabbing</a> tells more about those.</p>
+
+<h2>Locking a row that isn't there</h2>
+<p>Suppose a transaction reads every row from 20 to 30, and later reads them again. Locking the rows it found doesn't stop someone from adding row 25 in between. So InnoDB can also lock the gap before a row.</p>
+<p>Choose what A locks, and send others against it. A request that bounces is <span class="k new">waiting</span>.</p>
+<figure id="gaps"></figure>
+<p>The surprise is usually the button that says "lock the gap". Two transactions can both lock the same gap, even exclusively, because a gap lock has only one purpose, which is to keep inserts out. Inserts don't wait for each other either, so rows 25 and 27 can go in at the same time.</p>
+<p>The machine takes added rows out again to make room for the next try. In a real page, the gap after the last row needs an owner too. That is one of the jobs of supremum, the record that sorts after every key.</p>
+
+<h2>What a lock costs</h2>
+<p>Very little. Locks live in memory only, and one lock structure covers one transaction, one page and one kind of lock. It has a bitmap with a bit for each record, so locking a hundred rows on a page takes a hundred bits. When a page splits and its records move, their locks move with them.</p>
+<p>An insert usually creates no lock at all. The new row carries the id of the transaction that wrote it, and while that transaction is active, this counts as a lock. If someone else wants the row, they first create the real lock on the owner's behalf, and then wait behind it.</p>
+<p>The table gets a lock as well, called an intention lock. It says that some rows in the table are going to be locked. Intention locks never conflict with each other. They are there for someone who wants the whole table, and has to know that rows in it are in use.</p>
+
+<h2>Waiting in a circle</h2>
+<p>A transaction that waits keeps the locks it already has, so two of them can end up waiting for each other. Every time a request has to wait, InnoDB follows who waits for whom. If that leads back to the start, it rolls one of them back.</p>
+<figure id="deadlock"></figure>
+<p>The scale weighs undo records and locks, which is roughly the work that would be lost. Give both the same weight, and B has to go, because its request closed the circle. If the chain of waits gets too long to follow, InnoDB treats it as a deadlock too, and rolls back the one that asked.</p>
+<p>A wait that isn't part of a circle can still take too long. After 60 seconds, the default of <code>lock_wait_timeout</code>, the request fails with <code>DB_LOCK_WAIT_TIMEOUT</code>, and by default the whole transaction is rolled back.</p>
+<p>A program that writes to InnoDB should expect <code>DB_DEADLOCK</code> and be ready to run the transaction again. Changing rows in the same order everywhere makes it rare.</p>
+
+<p class="more">For the full set of lock modes and the code behind them, see <a href="concepts/locking.html">Locking</a> and <a href="architecture/row-trx-lock.html">row, trx, lock</a> in the reference. The rules in the first figure come from <code>rec_has_to_wait</code> in <code>src/lock/lock0lock.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/locks.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

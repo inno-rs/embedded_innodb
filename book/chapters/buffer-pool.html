@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The buffer pool | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB keeps pages in memory, which ones it evicts, and what a large scan does to them.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The buffer pool</h1>
+<p class="lead">InnoDB never works on the disk directly. It first brings a page into the buffer pool, a fixed number of page-sized frames in memory. The pool is usually smaller than the data, so the question is which pages get to stay.</p>
+<figure id="lru"></figure>
+<p>This is a small pool with room for 16 pages. The <span class="k page">light sheets</span> are five busy pages that users ask for all the time, and the dim ones have not been needed lately. As long as the busy pages are in memory, almost nobody waits.</p>
+<p>Now run a big scan and watch the hit rate. Then set <code>lru_block_access_recency</code> to 1000 ms, give the busy pages a moment to settle, and run the scan again.</p>
+
+<h2>Why the list has two parts</h2>
+<p>A plain list of recently used pages has a weakness. One query that reads a large table once fills the pool with pages nobody will need again, and pushes out the ones everybody was using.</p>
+<p>So InnoDB cuts the list in two, about 5/8 young and 3/8 old. A page from the disk enters in the middle, at the head of the old part. It has to earn a place among the young pages before it reaches the end and drops out.</p>
+<p>The setting says how a page earns it. With 0, any use will do, and reading a page for a query already counts as a use. Each <span class="k new">scanned page</span> enters in the middle and jumps to the head a moment later. With 1000, the page has to be used again at least a second after its first use, and a scan is done with it long before that.</p>
+<p>The default is 0, in this engine and in InnoDB 1.0.6, and it protects very little. If your workload mixes scans with short lookups, set it to something like 1000. We tried it on the real engine with 1,024 frames, 100 warm pages and a scan of 2,000 pages. With 0, none of the 100 pages survived. With only 50 ms, all of them did.</p>
+<p>Reads from the disk are shown in slow motion so that you can follow them, but the 1000 ms are not: at speed 1x, a second in the figure is a real second. The hit rate leaves out the scan's own requests.</p>
+
+<h2>If you try it on a real pool</h2>
+<ul>
+<li>The old part exists only once 512 pages are in the pool, which is 8 MiB. In a smaller pool every new page enters at the head, and the setting makes no difference. With 300 frames, our test lost all 100 pages either way.</li>
+<li>Nothing moves up until the pool has begun to evict. With 0, the first moves come after evictions add up to about 16% of the frames.</li>
+<li>A page near the head isn't moved again on each use. It may drift by the same 16% first, which saves a lot of work on the list.</li>
+</ul>
+
+<h2>Other ways to choose</h2>
+<p>The list is one answer to the question of which page goes next. A rule like that is called an eviction policy, and there are simpler and cheaper ones.</p>
+<p>The simplest throws out the page that came in first. It ignores how a page is used, so busy pages go as often as the rest. An <strong>LRU list</strong> throws out the page that has gone unused the longest. For that, a used page moves to the front, and the list needs a lock while it changes.</p>
+<p>A <strong>clock</strong> gets close to that without a list. Pages stay where they are, and each has one lamp. Using the page switches the lamp on. When a frame is needed, a hand goes round: it switches off every lamp that is on and takes the first page whose lamp was already off.</p>
+<figure id="policies"></figure>
+<p>Now send nine pages in a circle through the eight frames, and wait until the hit rates have settled. Both fall to zero, because both always throw out the page that is needed soonest.</p>
+<p>InnoDB improves on the plain list with its middle entry, as in the first figure. This engine's clock borrows the idea: a page from the disk can be marked as old, and the hand takes an old page even if its lamp is on.</p>
+<p>You can run the engine with either one. We compared them in the same pool of 4,096 pages:</p>
+<ul>
+<li><strong>Hit rate.</strong> With the data at four times the size of the pool and some pages far busier than others, the list served 79.9% of requests from memory and the clock 79.3%.</li>
+<li><strong>With scans.</strong> At the default setting of 0, both came to 63.6%. With 1000 ms, the list reached 72.0% and the clock 66.7%.</li>
+<li><strong>Speed.</strong> Hits cost the same. Misses did too, up to 16 threads. With 32 threads, the clock got through 1.6 times as many.</li>
+<li><strong>The whole engine.</strong> In the YCSB benchmark there was no real difference. Something other than the pool sets the pace there.</li>
+</ul>
+<p>So the list stays the default. To try the clock, start the engine with <code>INNODB_POOL_EVICTION=clock</code>.</p>
+
+<h2>Two ways to hold a page</h2>
+<p>A transaction that works on a page needs two promises: the page stays in its frame, and its contents don't change while they are being read. InnoDB keeps these apart. A <em>fix</em> is a count of users, and a page with a count above zero is never evicted. A <em>latch</em> protects the contents. Many readers can share it, and a writer has it alone.</p>
+<figure id="access"></figure>
+<p>In C, every fix and latch has to be given back by hand, and forgetting one slowly jams the pool. Here they belong to a guard value, so Rust gives them back when the guard goes out of scope.</p>
+
+<p>How the engine gets from a page number to the right frame is <a href="translation.html">a story of its own</a>.</p>
+
+<h2>Three lists</h2>
+<p>The list in the first figure is the LRU list, for least recently used. The pool keeps two more.</p>
+<ul>
+<li>The <strong>free list</strong> has the frames that hold no page.</li>
+<li>The <strong>LRU list</strong> has the frames that do.</li>
+<li>The <strong>flush list</strong> has only the dirty pages, the ones with <span class="k new">changes</span> that aren't on disk yet, ordered by their oldest such change. A dirty page is on this list and on the LRU list.</li>
+</ul>
+<p>When the free list runs out, a page at the end of the LRU list has to go. If it is dirty, it is written first.</p>
+
+<h2>Reading ahead</h2>
+<p>A scan in key order is predictable, so the pool helps it along. The file is divided into areas of up to 64 pages. When a scan reaches the edge of an area and has used nearly every page of it in order, the next area is read in the background. Those pages enter in the middle of the list too.</p>
+
+<p class="more">The reference has more on <a href="concepts/buffer-pool.html">the buffer pool's rules</a> and on <a href="architecture/buf.html">how this engine implements them</a>. The first figure follows the default pool, which is built on a hash table and uses the list. An optional pool based on virtual memory uses the clock unless told otherwise. The setting protects less with a clock: when the busy pages stood idle during a long scan, they were dropped with the setting on too. All measurements are in the <a href="performance/log.html">results log</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/buffer-pool.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

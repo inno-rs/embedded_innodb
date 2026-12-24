@@ -85,7 +85,7 @@ space; doublewrite writes over page 0 (ON_DISK.md section 10 row 5). There are a
   `TRX_SYS_DOUBLEWRITE_BLOCK1=64`/`BLOCK2=128`. We do **not** reuse its
   `Arc<tokio::sync::RwLock<FrameBuf>>` per block or its `'static` `Owned*` guards (see D3 and D4 for
   why).
-- **Target mtr** (`book/src/architecture/mtr-log.md`): `Mtr<'p>` owns its guards in `memo:
+- **Target mtr** (`book/reference/architecture/mtr-log.md`): `Mtr<'p>` owns its guards in `memo:
   Vec<MemoEntry<'p>>` and its commit protocol sets LSNs while holding the log mutex. This design
   keeps that shape.
 
@@ -772,7 +772,7 @@ The flusher or `ensure_free` scans the LRU tail under L2 and collects up to 64 c
 
 > **Added later:** `ArrayPool` (`src/buf/pool/array.rs`, `PoolImpl::Array`), a third backend that
 > finds frames through an array per tablespace. It is described in its module documentation and in
-> the reference book (`book/src/architecture/buf-design.md`).
+> the book (`book/reference/architecture/buf-design.md`).
 
 ## 5. `VmPool` (vmcache)
 
@@ -1066,7 +1066,7 @@ torn writes, and the WAL is a `MockWal`.
 
 ## 8. Phased implementation plan
 
-Each phase is one PR, occasionally two. Every PR keeps `cargo test`, clippy and `mdbook test` green.
+Each phase is one PR, occasionally two. Every PR keeps `cargo test`, clippy and `cargo test -p book` green.
 
 **CI note.** `rust.yml` triggers only on PRs into `main`. Before stacking PRs, widen the trigger,
 for example `pull_request: branches: [main, "stack/**"]`. Otherwise each PR must be rebased onto

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Normalised keys | InnoDB, page by page</title>
+<meta name="description" content="How index keys can be written so that comparing two of them is only a comparison of bytes, and what has to be done for text, numbers and NULL.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Normalised keys</h1>
+<p class="lead">Everything in a tree is found by asking one question again and again: which of these two keys is smaller? This chapter is about making that question easy to answer.</p>
+<p>InnoDB answers it by looking at the types of the columns, every time. There is another way. A key can be written so that its plain bytes already have the right order. Such a key is called <strong>normalised</strong>. It is a second format for the keys of an index, next to the one from InnoDB 1.0.6, and each index says which of the two it has.</p>
+
+<h2>What one comparison takes</h2>
+<p>Take the accounts table from the first chapter, and an index on the owner and the balance. A search has a key with two values, and a record on the page has two values as well.</p>
+<figure id="typed"></figure>
+<p>None of these steps is difficult. But they depend on the types, so the engine has to decide what to do for each field before it can do it. And all of this happens again for the next record.</p>
+<p>A search in <a href="page.html">a page</a> with a few hundred records looks at about ten of them, and it does so in every page on its way down <a href="tree.html">the tree</a>. InnoDB does save some work. It remembers how many fields and bytes were equal on both sides, and skips those in the next record. Still, it has to find out where the fields begin every time.</p>
+
+<h2>Do it once</h2>
+<p>The types don't change between one record and the next. So the work that depends on them can be done once, when a key is written. The value is turned into bytes that sort by themselves. This is called encoding the key.</p>
+<p>After that, a comparison doesn't need to know any types. It goes through two strings of bytes until they differ, and the smaller byte belongs to the smaller key. The C library has a function for this, called <strong>memcmp</strong>, and processors are good at it, because they can compare 8 bytes at once.</p>
+<p>Here is the same search both ways.</p>
+<figure id="race"></figure>
+<p>Both ways look at the same records and always give the same answer. Only the work for each record is different. The steps tell how much there is to do, but not how long it takes, because not all of them take the same time.</p>
+<p>The search key has to be encoded too. That happens once, before the search begins.</p>
+
+<h2>Numbers</h2>
+<p>Each type needs its own way to turn a value into bytes that sort. Whole numbers are the easiest. The figure shows the bytes in hexadecimal, two digits for each byte. They run from 00 to FF.</p>
+<figure id="ints"></figure>
+<p>MySQL gives its integers to InnoDB in this form already. So the encoding has nothing to do, and copies the bytes. The same goes for all other values with a fixed length, such as <code>CHAR(4)</code> or the hidden columns of a row.</p>
+<p>Embedded InnoDB 1.0.6 has a surprise here. Its API flips the bit too, but for <code>UNSIGNED</code> columns, which don't need it, and not for signed ones, which do. So in a signed column -1 comes after 1, and in an unsigned one, numbers above about two billion come before 0. This engine does the same, because it has to work with the same files. The new format must not change the order of an index, so it copies those bytes as well.</p>
+<p>Numbers with a fraction take one step more. They are stored as floats, and those have a separate sign.</p>
+<figure id="floats"></figure>
+<p>There is one odd case. A float can be minus zero, which is a different number to the processor but equal to zero in a comparison. Both are encoded as zero. What was lost is noted elsewhere, and we will come to that.</p>
+
+<h2>Several columns</h2>
+<p>A comparison without types also doesn't know where a column ends. For numbers that is no problem, since they always have the same length. For text it is.</p>
+<figure id="glue"></figure>
+<p>An encoding that shows its own end like this is called <em>self-delimiting</em>. No encoded value is the beginning of another one. So if two keys differ, they already differ inside the first column that isn't the same, and what comes later can't have any influence.</p>
+<p>That is what makes the whole idea work. The columns of a key lie next to each other in the record, so they can be compared as one long string. Nobody has to find out where the second column begins.</p>
+<p>The rule with 00 is used for plain bytes, such as a <code>BLOB</code>. A <code>VARCHAR</code> needs another one.</p>
+
+<h2>Text, and the trouble with spaces</h2>
+<p>In InnoDB, spaces at the end of a <code>VARCHAR</code> don't count. 'Mira' and 'Mira ' are equal. The rule behind this is that the shorter text is filled up with spaces before the two are compared.</p>
+<p>It sounds harmless, but it means that the end of a text doesn't come before everything else. It sorts like a space. Some characters are smaller than a space, for example a tab.</p>
+<figure id="pad"></figure>
+<p>So why three cases? The end of the text stands for spaces without end. When a real space is compared with it, the two are the same so far, and what follows has to decide. There are only two ways it can go on. Either the next character that isn't a space is smaller than a space, or it is larger. A space that sees something smaller gets 00, one that sees something larger gets 02, and the end is 01, between the two.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Bytes</th><th>Meaning</th></tr>
+<tr><td>20 00</td><td>a space, and then something smaller than a space</td></tr>
+<tr><td>20 01</td><td>the end of the text</td></tr>
+<tr><td>20 02</td><td>a space, and then something larger than a space</td></tr>
+</table></div>
+<p>There is no fourth case. Spaces with nothing behind them are dropped before the text is encoded.</p>
+
+<h2>Decimals and NULL</h2>
+<p>A <code>DECIMAL</code> is stored as text here, and is compared by its sign, then its length, then its digits. The encoding puts them in that order.</p>
+<figure id="decimal"></figure>
+<p>Leading zeros and the plus sign don't count, so they are left out as well. A decimal point is treated like a digit. This follows the comparison in InnoDB 1.0.6, which expects that all numbers in a column have the same number of digits after the point.</p>
+<p>The last thing to encode is <code>NULL</code>. It is smaller than every value. If a column may be <code>NULL</code>, each of its values gets one more byte in front: 00 for <code>NULL</code>, and nothing follows it, or 01 and then the value.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Owner</th><th>Bytes</th></tr>
+<tr><td>NULL</td><td>00</td></tr>
+<tr><td>'' (empty)</td><td>01 20 01</td></tr>
+<tr><td>'Ada'</td><td>01 41 64 61 20 01</td></tr>
+</table></div>
+
+<h2>What gets lost</h2>
+<p>An index doesn't only sort. Queries read values from it. If 'Mira ' and 'Mira' have the same bytes, the space must be kept somewhere else, or it is gone for good.</p>
+<figure id="restore"></figure>
+<p>Three kinds of columns need this. For text, the restore field holds the number of spaces that were dropped. For floats, it holds a 1 if the zero was a minus zero. For decimals, it holds the characters in front of the first digit that counts. Integers and plain bytes can be read back from the key alone.</p>
+
+<h2>Try it</h2>
+<p>Choose up to three columns and type two keys. The bytes light up in the order in which they are compared. Those after the <span class="k new">yellow</span> pair are pale, because the comparison never gets there. For bytes that are hard to type, write <code>\t</code> for a tab, <code>\0</code> for a zero, or <code>\x1F</code> for any other.</p>
+<figure id="encoder"></figure>
+
+<h2>What it costs</h2>
+<p>A normalised key is often longer, and then fewer of them fit in a page.</p>
+<div class="table"><table>
+<tr><th>Column</th><th>Bytes added</th></tr>
+<tr><td>Integers, floats, <code>CHAR(n)</code></td><td>none</td></tr>
+<tr><td>Text</td><td>2, and 1 for each space inside it. Spaces at the end move to the restore field</td></tr>
+<tr><td>Plain bytes</td><td>2, and 1 for each zero</td></tr>
+<tr><td>Decimals</td><td>3. The sign and leading zeros move to the restore field</td></tr>
+<tr><td>May be <code>NULL</code></td><td>1</td></tr>
+</table></div>
+<p>So names and numbers cost little. Long sentences cost more, and a column full of zeros can take almost twice the room.</p>
+<p>Reading a value from the index takes a little more work as well, because it has to be decoded.</p>
+<p>And there is a limit. The order of the bytes has to be the order of the values. For the text here it is, since the engine compares text by its bytes. Many languages want more than that, for example that é stands next to e, or that upper and lower case are equal. A set of such rules is called a <em>collation</em>. To support one, the key would have to hold bytes made for sorting, a <em>sort key</em>, and the text itself would have to be kept beside it.</p>
+<p>InnoDB 1.0.6 also let a program bring its own function to compare some types of text. memcmp can't call such a function, so this engine no longer has <code>ib_set_client_compare</code>, the call that installed one.</p>
+
+<h2>Is it faster?</h2>
+<p>Finding a record in a page takes about a third of the time it took. But that is only one part of reading a row. In a table of 15 million rows with a number as its key, whole reads became 4 to 7 percent faster. Updates stayed about the same, and long scans may have become slightly slower, because they search once and then only read.</p>
+
+<h2>Two formats side by side</h2>
+<p>An index can't change its format without being built again, because every record in it would have to be written anew. So both formats exist at the same time. A flag in the entry of each index in the data dictionary, <code>DICT_NORMALIZED</code>, says which one it has.</p>
+<ul>
+<li><strong>Indexes of your tables</strong> can have either format. A setting called <code>key_format</code> chooses the one for new indexes. They get normalised keys unless it says otherwise.</li>
+<li><strong>Files from InnoDB 1.0.6</strong> don't have the flag, and their indexes stay typed. The other way round, 1.0.6 refuses to load an index that has the flag.</li>
+<li><strong>The system tables</strong>, in which the engine keeps its own list of tables, stay typed. The engine has to read them before it knows anything about the flags.</li>
+<li><strong>The insert buffer</strong> stays typed too. It is a tree in which changes to other indexes wait for their page. The entries in it are written the way their own index needs them.</li>
+</ul>
+<p>In a table's own tree only the key is encoded. The other columns of a row are stored as before, because nobody compares them.</p>
+
+<h2>What others do</h2>
+<p>MySQL's InnoDB still compares keys by the types of their columns. MyRocks is another storage engine for MySQL, built on RocksDB, and its keys are written so that memcmp can sort them. It keeps what is lost in the key in a separate piece of data, called <code>unpack_info</code>. Its text encoding also uses three flags for smaller than a space, the end, and larger than a space. They come after each piece of several characters, rather than after each space.</p>
+
+<p class="more">The format is described in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/normalized-keys.md"><code>docs/design/normalized-keys.md</code></a>, and the encodings are in <code>src/rem/rem0key.rs</code>. The bytes on this page were checked against them. The typed comparison is in <code>src/rem/rem0cmp.rs</code>, and the search in a page is in <code>src/page/page0cur.rs</code>. The figure with the two searches leaves out the page directory and simply halves the list of records. For the others, see MySQL's <a href="https://github.com/mysql/mysql-server/blob/8.0/storage/innobase/rem/rem0cmp.cc"><code>rem0cmp.cc</code></a> and the <a href="https://github.com/facebook/mysql-5.6/wiki/MyRocks-record-format">record format of MyRocks</a>. The reference has a <a href="architecture/normalized-keys.html">short version of this chapter</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keys.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
