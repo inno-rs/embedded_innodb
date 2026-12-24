@@ -45,9 +45,19 @@ pub(super) enum Action {
         rows: Vec<Row>,
     },
     IndexesValid,
+    Crash(Crash),
+    Restart,
     MayStayOpen {
         session: String,
     },
+}
+
+/// How the engine goes down. Another kind, such as a power failure, is
+/// another variant here and is carried out in `run.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Crash {
+    /// The process ends at once and does nothing more.
+    ProcessKilled,
 }
 
 /// A statement of a session.
@@ -78,6 +88,9 @@ pub(super) enum Expected {
 pub(super) enum End {
     Passed,
     Failed,
+    /// The engine must now crash and start again, and the story goes on at
+    /// the step with this number.
+    CrashBefore(usize),
 }
 
 /// Why a step failed, or what the player can't go on from.
@@ -142,13 +155,25 @@ pub(super) fn explain(f: &Failure) -> [String; 2] {
     ]
 }
 
-/// Plays the steps on `engine` and gives the story to `say` line by line.
+/// The tables that are given in `steps`.
+pub(super) fn tables<'a>(
+    steps: &'a [(&'static str, Step)],
+) -> impl Iterator<Item = &'a Table> {
+    steps.iter().filter_map(|(_, step)| match &step.action {
+        Action::Create(table) => Some(table),
+        _ => None,
+    })
+}
+
+/// Plays the steps from number `from` on `engine`, which has just started,
+/// and gives the story to `say` line by line.
 ///
 /// If nothing happens for `limit`, the scenario fails. It is only there to
 /// notice a hang: the threads of the sessions are then left behind, and
 /// that is why the engine must live for ever.
 pub(super) fn play(
     steps: &[(&'static str, Step)],
+    from: usize,
     engine: &'static dyn SharedEngine,
     limit: Duration,
     say: &mut dyn FnMut(String),
@@ -163,7 +188,7 @@ pub(super) fn play(
     }
     let mut player = Player {
         engine,
-        tables: HashMap::new(),
+        tables: tables(&steps[..from]).map(|t| (t.name.as_str(), t)).collect(),
         sessions: BTreeMap::new(),
         events,
         sender,
@@ -185,9 +210,20 @@ pub(super) fn play(
                 false
             }
         };
-    for (word, step) in steps {
-        if !tell(word, &step.text, player.step(&step.action)) {
+    for (n, (word, step)) in steps.iter().enumerate().skip(from) {
+        let after_crash = from > 0 && n == from;
+        let result = match (after_crash, &step.action) {
+            (true, Action::Restart) => Ok("ok".into()),
+            (true, _) => {
+                Err(failure("the_engine_restarts()", "a crashed engine"))
+            }
+            (false, action) => player.step(action),
+        };
+        if !tell(word, &step.text, result) {
             return End::Failed;
+        }
+        if let Action::Crash(_) = step.action {
+            return End::CrashBefore(n + 1);
         }
     }
     match player.end() {
@@ -233,6 +269,9 @@ impl<'a> Player<'a> {
                 }
                 Ok("ok".into())
             }
+            // The caller does it.
+            Action::Crash(_) => Ok("ok".into()),
+            Action::Restart => Err(wrong("an engine that runs")),
             Action::MayStayOpen { session } => {
                 self.session(session).may_stay_open = true;
                 Ok(String::new())

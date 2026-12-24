@@ -44,7 +44,7 @@ fn failure_on(
 ) -> String {
     let mut story = Vec::new();
     let engine = Box::leak(Box::new(engine));
-    let end = play(&scenario.steps, engine, limit, &mut |l| story.push(l));
+    let end = play(&scenario.steps, 0, engine, limit, &mut |l| story.push(l));
     assert_eq!(end, End::Failed, "{story:#?}");
     story.split_off(story.len() - 3).join("\n")
 }
@@ -365,5 +365,43 @@ fn an_expected_wait_must_come() {
   when   ana deletes accounts 1                   FAILED
            expected a wait for a lock
            found    ok";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn a_crash_is_followed_by_a_restart() {
+    let told = report(
+        scenario("no restart")
+            .given(accounts())
+            .when(the_engine_crashes())
+            .then(all_indexes_are_valid()),
+    );
+    let expected = "\
+no restart   [model]
+  given  accounts with 2 rows
+  when   the engine crashes                       ok
+  then   all indexes are valid                    FAILED
+           expected the_engine_restarts()
+           found    a crashed engine";
+    assert_eq!(told, expected);
+    let told =
+        failure(scenario("").given(accounts()).when(the_engine_restarts()));
+    assert!(told.ends_with("found    an engine that runs"), "{told}");
+}
+
+#[test]
+fn a_story_goes_on_after_a_crash() {
+    let ben = session("ben");
+    let told = failure_of_wait(
+        ben_waits("")
+            .when(the_engine_crashes())
+            .when(the_engine_restarts())
+            .when(ben.updates("accounts", 1, (1, "Ada", 90)))
+            .then(the_table("accounts").has([(1, "Ada", 80)])),
+    );
+    let expected = "  \
+  then   the table accounts has the rows          FAILED
+           expected (1, \"Ada\", 80)
+           found    (1, \"Ada\", 90), (2, \"Mira\", 100)";
     assert_eq!(told, expected);
 }

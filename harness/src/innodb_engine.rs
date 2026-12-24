@@ -380,10 +380,19 @@ impl InnodbShared {
         InnodbShared { db: Arc::new(Db::start()) }
     }
 
-    /// Starts an engine on the files in `dir`, or on new ones.
-    pub fn open(dir: &Path) -> OpResult<InnodbShared> {
+    /// Starts an engine on the files in `dir`, which have `tables`, or on
+    /// new ones. After a crash, the open transactions are rolled back when
+    /// this returns.
+    pub fn open(dir: &Path, tables: &[TableSchema]) -> OpResult<InnodbShared> {
         let db = Db::start_in(dir);
-        db.engine()?;
+        let srv = db.engine()?.srv().expect("a running engine");
+        db.rt
+            .block_on(srv.wait_for_recovered_rollback())
+            .map_err(|e| code(ib::Error::from(e)))?;
+        db.tables
+            .lock()
+            .unwrap()
+            .extend(tables.iter().map(|t| (t.name().to_owned(), t.clone())));
         Ok(InnodbShared { db: Arc::new(db) })
     }
 }

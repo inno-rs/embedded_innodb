@@ -44,7 +44,7 @@ pub use self::{
     table::{NO_ROWS, NULL, Table, Type, Values, table},
 };
 use self::{
-    play::{Action, Expected, Op, error_name},
+    play::{Action, Crash, Expected, Op, error_name},
     table::{count, show_key, show_row},
 };
 pub use crate::{
@@ -391,6 +391,21 @@ impl TheTable {
         let text = format!("the table {} has the rows", self.name);
         Step::new(text, Action::Contents { table: self.name, rows })
     }
+}
+
+/// The engine crashes: its process is killed. What the process gave to the
+/// operating system stays, as after a real crash of a program; this is not
+/// a power failure. Statements that wait and open transactions are gone.
+///
+/// [`the_engine_restarts`] must be the next step.
+pub fn the_engine_crashes() -> Step {
+    Step::new("the engine crashes", Action::Crash(Crash::ProcessKilled))
+}
+
+/// The engine starts again after a crash, and recovery is complete: the
+/// transactions that were open are rolled back.
+pub fn the_engine_restarts() -> Step {
+    Step::new("the engine restarts", Action::Restart)
 }
 
 /// Every index of every table has the rows of its table, and our engine

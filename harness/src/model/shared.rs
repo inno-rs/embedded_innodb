@@ -164,6 +164,16 @@ impl State {
     }
 }
 
+impl ModelShared {
+    /// What a crash and a restart do: the open transactions are undone.
+    pub fn crash(&self) {
+        let mut state = self.0.lock().unwrap();
+        for (_, trx) in std::mem::take(&mut state.trxs) {
+            state.latest.undo(&trx.changes);
+        }
+    }
+}
+
 impl SharedEngine for ModelShared {
     fn name(&self) -> String {
         "model".into()

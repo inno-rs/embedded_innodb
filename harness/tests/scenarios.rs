@@ -20,6 +20,26 @@ fn accounts() -> Table {
         .index("by_owner", ["owner"])
 }
 
+/// Words of these tests, built from those of the language.
+trait Transfers {
+    /// Moves money between Ada's account 1 and Mira's account 2, which
+    /// have 100 each.
+    fn transfers(&self, amount: i32, from: i32, to: i32) -> [Step; 4];
+}
+
+impl Transfers for Session {
+    fn transfers(&self, amount: i32, from: i32, to: i32) -> [Step; 4] {
+        let account =
+            |id, balance| (id, if id == 1 { "Ada" } else { "Mira" }, balance);
+        [
+            self.begins(RepeatableRead),
+            self.updates("accounts", from, account(from, 100 - amount)),
+            self.updates("accounts", to, account(to, 100 + amount)),
+            self.commits(),
+        ]
+    }
+}
+
 #[test]
 fn a_reader_keeps_its_view() {
     let [ana, ben] = sessions(["ana", "ben"]);
@@ -248,5 +268,96 @@ fn a_lock_wait_timeout_rolls_the_transaction_back() {
         )
         .when(ana.commits())
         .then(the_table("accounts").has([(1, "Ada", 80), (2, "Mira", 100)]))
+        .run();
+}
+
+#[test]
+fn a_committed_transfer_survives_a_crash() {
+    let ana = session("ana");
+
+    scenario("a committed transfer survives a crash, an open one doesn't")
+        .given(accounts().rows([(1, "Ada", 100), (2, "Mira", 100)]))
+        .when(ana.transfers(20, 1, 2))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.deletes("accounts", 2))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .then(the_table("accounts").has([(1, "Ada", 80), (2, "Mira", 120)]))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+#[test]
+fn recovery_undoes_what_reached_the_log() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("a crash undoes an open transaction that reached the log")
+        .given(accounts().rows([(1, "Ada", 100), (2, "Mira", 100)]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Zoe", 80)))
+        .when(ana.deletes("accounts", 2))
+        .when(ana.inserts("accounts", (3, "Cem", 5)))
+        // Ben's commit writes the log, and with it what Ana did before.
+        .when(ben.inserts("accounts", (4, "Ben", 7)))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .then(the_table("accounts").has([
+            (1, "Ada", 100),
+            (2, "Mira", 100),
+            (4, "Ben", 7),
+        ]))
+        .then(all_indexes_are_valid())
+        // Ana's locks are gone, too.
+        .when(ben.deletes("accounts", 2))
+        .run();
+}
+
+/// Letters with a body of any length.
+fn letters() -> Table {
+    table("letters").column("id", Int).column("body", Blob).primary_key(["id"])
+}
+
+/// A text of `len` bytes that begins with `first`.
+fn body(len: usize, first: u8) -> Vec<u8> {
+    (0..len).map(|i| first + (i % 23) as u8).collect()
+}
+
+#[test]
+fn a_large_blob_survives_a_crash() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    // The first two need several pages of 16 KiB each.
+    let long = body(150_000, b'a');
+    let other = body(100_000, b'A');
+    let short = body(50, b'a');
+
+    scenario("a value of many pages survives a crash, an open change doesn't")
+        .given(letters().rows([(1, short.clone())]))
+        .when(ana.inserts("letters", (2, long.clone())))
+        .when(ana.updates("letters", 1, (1, other.clone())))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("letters", 2, (2, other.clone())))
+        .when(ana.deletes("letters", 1))
+        .when(ben.inserts("letters", (3, short.clone())))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .then(the_table("letters").has([(1, other), (2, long), (3, short)]))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+/// `btr_store_big_rec_extern_fields` writes all pages of a value in one
+/// mini-transaction, whose log must be smaller than half of the log buffer
+/// (384 KiB). 1.0.6 has a mini-transaction for each page, and the C
+/// library stores this value.
+#[test]
+#[ignore = "engine bug: a value over about 190 KB panics, mtr log too big"]
+fn a_blob_can_be_larger_than_the_log_buffer() {
+    let ana = session("ana");
+    let long = body(500_000, b'a');
+
+    scenario("a value can be larger than the log buffer")
+        .given(letters())
+        .when(ana.inserts("letters", (1, long.clone())))
+        .then(the_table("letters").has([(1, long)]))
         .run();
 }

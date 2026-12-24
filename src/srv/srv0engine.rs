@@ -981,6 +981,16 @@ impl Srv {
         r
     }
 
+    /// Waits until the transactions that recovery found open are rolled
+    /// back, which happens in the background. For tests.
+    pub async fn wait_for_recovered_rollback(&self) -> Result<(), DbErr> {
+        let task = self.tasks.lock().as_mut().and_then(|t| t.rollback.take());
+        match task {
+            Some(task) => task.await.unwrap_or(Err(DbErr::Error)),
+            None => Ok(()),
+        }
+    }
+
     /// The row layer environment with the current `rollback_on_timeout`.
     pub fn row_env(&self) -> RowEnv {
         let mut env = self.row.clone();

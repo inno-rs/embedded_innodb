@@ -5,6 +5,8 @@
 //! process, so it runs in a child process: this test binary, started again
 //! with the same test. There `run` finds in the environment that it is the
 //! child, plays the scenario and prints the story, which the test reads.
+//! At a crash the test kills the child and starts another one, which goes
+//! on with the next step on the same files.
 
 use std::{
     env,
@@ -17,8 +19,10 @@ use std::{
 };
 
 use super::{
-    Scenario,
-    play::{Action, End, Expected, Failure, explain, line, play},
+    Scenario, Step, Table,
+    play::{
+        Action, Crash, End, Expected, Failure, explain, line, play, tables,
+    },
 };
 use crate::{
     InnodbShared, ModelShared,
@@ -35,11 +39,14 @@ const LIMIT: Duration = Duration::from_secs(60);
 const SCENARIO_ENV: &str = "SCENARIO";
 const ENGINE_ENV: &str = "SCENARIO_ENGINE";
 const DIR_ENV: &str = "SCENARIO_DIR";
+/// The number of the step to begin with, after a crash.
+const FROM_ENV: &str = "SCENARIO_FROM";
 
 /// What a child prints before a line of the story, and at the end.
 const STORY: &str = "scenario| ";
 const PASSED: &str = "scenario: passed";
 const FAILED: &str = "scenario: failed";
+const CRASHED: &str = "scenario: crashed before step ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum On {
@@ -89,9 +96,14 @@ impl Scenario {
             }
             _ => false,
         });
+        let crashes = self
+            .steps
+            .iter()
+            .any(|(_, step)| matches!(step.action, Action::Crash(_)));
         match on {
             On::Model if waits => Some("it has no locks to wait for"),
             On::CLibrary if waits => Some("it does not tell who waits"),
+            On::CLibrary if crashes => Some("only our engine is killed"),
             _ => None,
         }
     }
@@ -127,12 +139,13 @@ impl Scenario {
             let end = match on {
                 On::Model => {
                     let model: &ModelShared = Box::leak(Box::default());
-                    play(&self.steps, model, LIMIT, &mut |l| story.push(l))
+                    self.play_on(model, &mut story)
                 }
-                On::Innodb(format) => {
-                    run_child(format, "innodb", test, &id, &mut story)
+                On::Innodb(format) => self
+                    .play_in_children(format, "innodb", test, &id, &mut story),
+                On::CLibrary => {
+                    self.play_in_children(&TYPED, "c", test, &id, &mut story)
                 }
-                On::CLibrary => run_child(&TYPED, "c", test, &id, &mut story),
             };
             if end == End::Failed {
                 panic!(
@@ -146,16 +159,77 @@ impl Scenario {
         }
     }
 
+    fn play_on(
+        &self,
+        model: &'static ModelShared,
+        story: &mut Vec<String>,
+    ) -> End {
+        let mut from = 0;
+        loop {
+            let say = &mut |line| story.push(line);
+            match play(&self.steps, from, model, LIMIT, say) {
+                End::CrashBefore(next) => {
+                    model.crash();
+                    from = next;
+                }
+                end => return end,
+            }
+        }
+    }
+
+    /// Plays the scenario, which is `id` in the test `test`, in child
+    /// processes, one after each crash, and adds their lines to `story`.
+    fn play_in_children(
+        &self,
+        format: &Format,
+        engine: &str,
+        test: &str,
+        id: &str,
+        story: &mut Vec<String>,
+    ) -> End {
+        let dir = tempfile::tempdir().expect("a directory for the engine");
+        let mut from = 0;
+        loop {
+            let mut child = format
+                .command(test)
+                .env(SCENARIO_ENV, id)
+                .env(ENGINE_ENV, engine)
+                .env(DIR_ENV, dir.path())
+                .env(FROM_ENV, from.to_string())
+                // The C library puts its files there.
+                .env("TMPDIR", dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("a child process");
+            let end = read_story(&lines_of(&mut child), LIMIT * 2, story);
+            // Also at the end of the story, where nothing is left to do.
+            child.kill().expect("the child is ours");
+            child.wait().expect("the child is ours");
+            let End::CrashBefore(next) = end else { return end };
+            let Action::Crash(how) = self.steps[next - 1].1.action else {
+                unreachable!("only that step ends a child like this");
+            };
+            match how {
+                // Another kind of crash would change the files here.
+                Crash::ProcessKilled => {}
+            }
+            from = next;
+        }
+    }
+
     /// Plays the scenario in a child process, which then waits to be
     /// killed, or for the end of the test's process.
     fn play_as_child(&self) -> ! {
         // The test harness has begun a line with the name of the test.
         println!();
         let mut say = |line| println!("{STORY}{line}");
-        let end = match start_engine() {
-            Ok(engine) => play(&self.steps, engine, LIMIT, &mut say),
+        let from: usize = env::var(FROM_ENV)
+            .map_or(0, |n| n.parse().expect("set by the test"));
+        let end = match start_engine(&self.steps[..from]) {
+            Ok(engine) => play(&self.steps, from, engine, LIMIT, &mut say),
             Err(found) => {
-                say(line("given", "a running engine", "FAILED"));
+                say(line("then", "the engine starts", "FAILED"));
                 let expected = "the engine to start".into();
                 explain(&Failure { expected, found })
                     .into_iter()
@@ -166,50 +240,29 @@ impl Scenario {
         match end {
             End::Passed => println!("{PASSED}"),
             End::Failed => println!("{FAILED}"),
+            End::CrashBefore(next) => println!("{CRASHED}{next}"),
         }
         let _ = std::io::stdin().read(&mut [0]);
         std::process::exit(0);
     }
 }
 
-/// The engine of a child process. It lives until the process ends.
-fn start_engine() -> Result<&'static dyn SharedEngine, String> {
+/// The engine of a child process, on files that have the tables of the
+/// steps `before`. It lives until the process ends.
+fn start_engine(
+    before: &[(&'static str, Step)],
+) -> Result<&'static dyn SharedEngine, String> {
     #[cfg(feature = "c-oracle")]
     if env::var(ENGINE_ENV).as_deref() == Ok("c") {
         return Ok(Box::leak(Box::new(crate::COracleShared::new())));
     }
     let dir = env::var(DIR_ENV).expect("set by the test");
-    match InnodbShared::open(Path::new(&dir)) {
+    let tables: Result<Vec<_>, _> =
+        tables(before).map(Table::schema).collect();
+    match InnodbShared::open(Path::new(&dir), &tables?) {
         Ok(engine) => Ok(Box::leak(Box::new(engine))),
         Err(e) => Err(e.name().into()),
     }
-}
-
-/// Plays the scenario `id` of `test` in a child process and adds its lines
-/// to `story`.
-fn run_child(
-    format: &Format,
-    engine: &str,
-    test: &str,
-    id: &str,
-    story: &mut Vec<String>,
-) -> End {
-    let dir = tempfile::tempdir().expect("a directory for the engine");
-    let mut child = format
-        .command(test)
-        .env(SCENARIO_ENV, id)
-        .env(ENGINE_ENV, engine)
-        .env(DIR_ENV, dir.path())
-        // The C library puts its files there.
-        .env("TMPDIR", dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("a child process");
-    let end = read_story(&lines_of(&mut child), LIMIT * 2, story);
-    child.kill().expect("the child is ours");
-    child.wait().expect("the child is ours");
-    end
 }
 
 /// The lines that the child prints, read by a thread so that waiting for
@@ -237,6 +290,10 @@ fn read_story(
         let found = match lines.recv_timeout(limit) {
             Ok(line) if line == PASSED => return End::Passed,
             Ok(line) if line == FAILED => return End::Failed,
+            Ok(line) if line.starts_with(CRASHED) => {
+                let next = line[CRASHED.len()..].parse().expect("a number");
+                return End::CrashBefore(next);
+            }
             Ok(line) => {
                 story.extend(line.strip_prefix(STORY).map(str::to_owned));
                 continue;
