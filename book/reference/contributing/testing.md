@@ -79,6 +79,22 @@ such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
 leave out an fsync on purpose and name a seed that notices; they need a new
 seed then, too.
 
+**Events.** The engine reports what it has done with `probe!` (`src/ut/ut0probe.rs`),
+and the simulated disk reports its writes, syncs and power failures. After each life of
+the engine, the rules in `src/tests/test0rules.rs` are checked against these events, so a
+broken rule is found also when it does no harm. A failure shows the events that belong to
+it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
+
+- A page is written only after its log is synced.
+- When a commit returns, its log is synced, and so is everything that the engine calls
+  durable. Recovery finds all of it.
+- A checkpoint passes no change whose page is not synced. This looks at changes since the
+  last start, not at those that recovery repeats.
+
+A test can also stop the engine at an event and cut the power there, see
+`a_crash_between_the_log_and_the_answer`. In a release build `probe!` expands to nothing.
+`.github/check-release.sh` checks that no name of an event is in the release library.
+
 The simulation does not cover the thread pool and `io_uring` I/O, several
 threads at once, the vmcache pool, failing reads and writes, or a full disk.
 

@@ -31,7 +31,6 @@
 </ol>
 <p>The checks are rules again. No transaction is there by half. No confirmed commit is missing. If a commit survived, so did those before it. Every index agrees with its table.</p>
 <p>Here, too, we break the engine to test the test. It has to notice when we leave out the sync of the log, of the data files, or of the <a href="recovery.html">doublewrite area</a>.</p>
-<p><b>Under construction.</b> The simulated machine is being finished in <a href="https://github.com/inno-rs/embedded_innodb/issues/310">issue 310</a>. The events below come after it.</p>
 
 <h2>What a test looks like</h2>
 <p>There is no list of steps to write down, because the seed makes them up. The test has a worker and a check, and between the two a <em>model</em>: a plain list in memory of what the engine was asked to do and what it answered. This is the heart of the worker, a little shortened:</p>
@@ -60,24 +59,39 @@ for commit in &amp;task.commits[n..] {
 task 0: commit 0 of 19 at LSN 54983 is lost, but it had returned</code></pre>
 <p>Run seed 1 again, and it is the same commit at the same LSN. Put the sync back, and seed 1 passes.</p>
 
-<h2>Planned: the engine tells what it did</h2>
-<p>Looking at the rows afterwards leaves two questions open. Did the engine follow its rules on the way, or did it get away with breaking them? And did the interesting case come up at all? A test of torn pages in which no page was ever torn proves nothing.</p>
-<p>So the engine will report events, right where things happen, each with the facts that a check needs:</p>
+<h2>The engine tells what it did</h2>
+<p>Looking at the rows afterwards leaves a question open. Did the engine follow its rules on the way, or did it break one and get away with it?</p>
+<p>So the engine reports events, right where things happen, each with the facts that a check needs:</p>
 <pre><code class="language-rust">shared.state.lock().complete_checkpoint();
-probe!(CheckpointDone { lsn: oldest }).await;</code></pre>
-<p>The test writes them all down. The list belongs to the test and not to the engine, so it survives the power cut. Afterwards the test reads it and checks the rules:</p>
-<pre><code class="language-rust">// No page may reach the disk before its log.
-trace.each(|PageWritten { page, lsn }, before| {
-    before.any(|LogDurable { up_to }| up_to &gt;= lsn)
-        .or_fail(format!("{page} was written before its log"))
-});
+probe!(CheckpointDone { lsn: oldest });</code></pre>
+<p>The test writes them all down. The list belongs to the test and not to the engine, so it survives the power cut. After each life of the engine, the test goes through the list and checks the rules. This one, a little shortened, is what <a href="redo.html">Log first</a> is about:</p>
+<pre><code class="language-rust">// No page may be written before its log is synced.
+trace.each(|write: &amp;DiskWrite, before| {
+    let log = synced_log(before);
+    match write.pages.iter().find(|page| page.lsn &gt; log) {
+        None =&gt; Ok(()),
+        Some(early) =&gt; Err(format!("{} was written before its log", early.page)),
+    }
+});</code></pre>
+<p>A page that breaks this rule does no harm unless the power fails in that very moment. With events, the test sees the mistake every time, also when the power stays on. There are two more rules like it. When a commit returns, its log has to be safe. And a <a href="recovery.html">checkpoint</a> may not skip a change whose page isn't on the disk yet.</p>
+<p>Again we break the engine to test the test, once for each rule. Here a commit returns without waiting for the sync. The first seed finds it, before the power has failed even once:</p>
+<pre><code class="language-text">seed 1: FAILED
+transaction 768 has committed at LSN 44699, but the log is only synced up to 37816
+  life 1, 0.193 s: LogSynced { up_to: 37816 }
+  life 1, 0.194 s: TrxCommitted { trx: 768, lsn: Some(44699), flush_mode: 1 }</code></pre>
+<p>There is one trap. If the engine forgets a sync, its own report “the log is safe” is wrong as well. That is why <code>LogSynced</code> comes from the simulated disk. It looks into the blocks of the log that it was given, and knows how far they are really synced.</p>
 
-// Was a torn page ever repaired, in any of the runs?
-trace.across_all_seeds().must_contain::&lt;TornPageRestored&gt;();</code></pre>
-<p>The first rule is the one that <a href="redo.html">Log first</a> is about. A page that breaks it does no harm unless the power fails in that very moment. With events, the test sees the mistake in every run, also when the power stays on.</p>
-<p>An event can also be a place to stop. The test holds the engine exactly there, between one step and the next, and cuts the power. A moment that random cuts hit once in many thousand runs is then hit every time.</p>
-<p>There is one trap. If the engine forgets a sync, its own report “the log is safe” is wrong as well. So the simulated disk reports what was really synced, and the test compares the two.</p>
-<p>None of this will be in a release build. There, <code>probe!</code> stands for nothing at all: no call, no question whether anyone is listening, and not even the facts are gathered. The steps are in <a href="https://github.com/inno-rs/embedded_innodb/issues/332">issue 332</a>.</p>
+<h2>Stop right there</h2>
+<p>An event is also a place to stop. The test holds the engine exactly there, between one step and the next, and cuts the power. This moment is short: the log of a commit is on the disk, but the client has no answer yet.</p>
+<pre><code class="language-rust">let end = e.current_lsn().unwrap();
+let durable = events.pause_at(move |log: &amp;LogDurable| log.up_to &gt; end);
+tokio::spawn(insert(e, 2));
+
+let _stopped = durable.reached().await;
+disk.cut_power();</code></pre>
+<p>After the restart, row 2 is there. A random cut has to be lucky to hit this moment. This test hits it every time.</p>
+<p>None of this is in a release build. There, <code>probe!</code> stands for nothing at all: no call, no question whether anyone is listening, and not even the facts are gathered. A check looks into the finished library for the names of the events, and fails if it finds one.</p>
+<p>One question is still open: did the interesting case come up at all? A test of torn pages in which no page was ever torn proves nothing. Counting such cases over all runs is one of the next steps in <a href="https://github.com/inno-rs/embedded_innodb/issues/332">issue 332</a>.</p>
 
 <h2>What it doesn't see</h2>
 <p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. Disks that report errors or are full are not simulated yet, and neither are the engine's faster ways to do I/O, which go around the simulated files. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
