@@ -561,19 +561,28 @@ impl Trx {
         let name = table.name.to_string();
         let table_id = self.lock_table_ddl(table, LockMode::X).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        let ops = SrvDdl::new(&srv, &t).await?;
         // Not `table`: during the lock wait it may have been replaced.
         let shared = match srv.dict.table_get_on_id_in_cache(table_id) {
             Some(t) => t.shared.clone(),
             None => table.shared.clone(),
         };
-        shared.set_truncate_lsn(u64::MAX);
-        let r =
-            ops.ddl().truncate_table(&latch, &ops.dtrx, name.as_bytes()).await;
-        shared.set_truncate_lsn(srv.current_lsn());
-        self.restore_latch(latch);
-        srv.refresh_row_table(table_id);
-        r.map_err(ddl_err)?;
+        let (s, n) = (srv.clone(), name.clone());
+        let ddl = async move {
+            shared.set_truncate_lsn(u64::MAX);
+            let r = match SrvDdl::new(&s, &t).await {
+                Ok(ops) => ops
+                    .ddl()
+                    .truncate_table(&latch, &ops.dtrx, n.as_bytes())
+                    .await
+                    .map_err(ddl_err),
+                Err(e) => Err(e.into()),
+            };
+            shared.set_truncate_lsn(s.current_lsn());
+            s.refresh_row_table(table_id);
+            t.set_owner_latch(latch);
+            r
+        };
+        keep_table_lock(&srv, self.itrx()?, table_id, ddl).await?;
         let new = lookup_table(&srv, Some(self), Lookup::Name(&name))
             .await?
             .ok_or(DbErr::TableNotFound)?;

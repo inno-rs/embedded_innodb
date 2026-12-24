@@ -72,6 +72,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
+| A change that waits behind a TRUNCATE goes on in the old table, and its rollback is lost | tables A16 | #427 |
 
 ## What the missing tests need
 
