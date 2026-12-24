@@ -16,6 +16,8 @@
 <figure id="machine"></figure>
 <p>Look at the two sums. After a power cut the data file is often wrong. After the restart it never is, and by the last chapter you will know why.</p>
 <p>The machine follows the engine's own rules, with one shortcut: it keeps the old values it needs for undo next to the log. The real engine keeps them in pages of their own.</p>
+<h2>Where it comes from</h2>
+<p>The engine is called <b>inno-rs</b>. It began as a port of Embedded InnoDB 1.0.6, the version of InnoDB that is a library without SQL, from C to Rust. It is still compatible: C programs written for Embedded InnoDB work with inno-rs, with <a href="api/c-abi.html">one exception</a>, and inno-rs opens its files. The other way round needs a setting, because new indexes have <a href="keys.html">keys in a faster format</a> that the original can't read.</p>
 <h2>Chapters</h2>
 <ol class="chapters"></ol>
 <h2>Reference</h2>

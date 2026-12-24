@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When the power fails | InnoDB, page by page</title>
+<meta name="description" content="A simulated disk that forgets what was never synced, an engine that has to live with it, and events that show what happened on the way.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>When the power fails</h1>
+<p class="lead">“Written” doesn't mean what it says. Until it is synced, a write may be on the disk, or half of it, or none.</p>
+
+<p>When a program writes to a file, the operating system says “done” and keeps the data in memory for a while. Only an <code>fsync</code> makes it certain. If you kill just the program, the system still has the data and writes it later. So a test that kills programs can't see a missing <code>fsync</code>. Everything looks fine until a real machine loses power.</p>
+
+<figure id="power"></figure>
+
+<p>Each stack is the log of one commit, in four blocks. With the sync in place, a commit is confirmed only when its blocks are safe, so whatever is lost was never promised. Now forget the sync. The engine is faster, everything seems to work, and the next power cut breaks promises.</p>
+<p>A commit that was <em>not</em> confirmed may still survive. That is allowed. The client got no answer, so it can't know either way.</p>
+
+<h2>A machine in a test</h2>
+<p>We build this machine around the whole engine. All file access goes through one narrow opening in the code, and there we connect a simulated disk, based on <a href="https://github.com/tokio-rs/turmoil">Turmoil</a>. It keeps what is synced apart from what is only written. When the power goes, it throws dice for each of the rest: lost, torn, or whole.</p>
+<p>Everything runs on a single thread, with a simulated clock, from one seed. A run goes like this:</p>
+<ol>
+<li>Start the engine, and let several tasks insert, change and delete rows, and create and drop tables.</li>
+<li>Cut the power at a random step. The engine gets no chance to tidy up.</li>
+<li>Start it again on what is left, and check it. The power may fail during this too.</li>
+<li>Go on working, six power cuts in a row.</li>
+</ol>
+<p>The checks are rules again. No transaction is there by half. No confirmed commit is missing. If a commit survived, so did those before it. Every index agrees with its table.</p>
+<p>Here, too, we break the engine to test the test. It has to notice when we leave out the sync of the log, of the data files, or of the <a href="recovery.html">doublewrite area</a>.</p>
+<p><b>Under construction.</b> The simulated machine is being finished in <a href="https://github.com/inno-rs/embedded_innodb/issues/310">issue 310</a>. The events below come after it.</p>
+
+<h2>Planned: the engine tells what it did</h2>
+<p>Looking at the rows afterwards leaves two questions open. Did the engine follow its rules on the way, or did it get away with breaking them? And did the interesting case come up at all? A test of torn pages in which no page was ever torn proves nothing.</p>
+<p>So the engine will report events, right where things happen, each with the facts that a check needs:</p>
+<pre><code>shared.state.lock().complete_checkpoint();
+probe!(CheckpointDone { lsn: oldest }).await;</code></pre>
+<p>The test writes them all down. The list belongs to the test and not to the engine, so it survives the power cut. Afterwards the test reads it and checks the rules:</p>
+<pre><code>// No page may reach the disk before its log.
+trace.each(|PageWritten { page, lsn }, before| {
+    before.any(|LogDurable { up_to }| up_to &gt;= lsn)
+        .or_fail(format!("{page} was written before its log"))
+});
+
+// Was a torn page ever repaired, in any of the runs?
+trace.across_all_seeds().must_contain::&lt;TornPageRestored&gt;();</code></pre>
+<p>The first rule is the one that <a href="redo.html">Log first</a> is about. A page that breaks it does no harm unless the power fails in that very moment. With events, the test sees the mistake in every run, also when the power stays on.</p>
+<p>An event can also be a place to stop. The test holds the engine exactly there, between one step and the next, and cuts the power. A moment that random cuts hit once in many thousand runs is then hit every time.</p>
+<p>There is one trap. If the engine forgets a sync, its own report “the log is safe” is wrong as well. So the simulated disk reports what was really synced, and the test compares the two.</p>
+<p>None of this will be in a release build. There, <code>probe!</code> stands for nothing at all: no call, no question whether anyone is listening, and not even the facts are gathered. The steps are in <a href="https://github.com/inno-rs/embedded_innodb/issues/332">issue 332</a>.</p>
+
+<h2>What it doesn't see</h2>
+<p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. Disks that report errors or are full are not simulated yet, and neither are the engine's faster ways to do I/O, which go around the simulated files. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
+
+<p class="more">For what the engine does after the power comes back, see <a href="recovery.html">After the crash</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/sim-power.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Every order of threads | InnoDB, page by page</title>
+<meta name="description" content="How Shuttle takes over the choice of which thread runs next, finds the one order that goes wrong, and plays it again.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Every order of threads</h1>
+<p class="lead">Two threads with two steps each can meet in six ways. Five of them are fine. A normal test sees one of the five, every time.</p>
+
+<p>A transaction wants a row that another one has <a href="locks.html">locked</a>. It looks at the lock, sees that it is taken, and goes to sleep until somebody rings. The other one gives the lock back, and rings. What could go wrong?</p>
+
+<figure id="orders"></figure>
+
+<p>Move the threads yourself and find the bad order. The bell rings after the first thread has looked, but before it is asleep. Nobody hears it, and it never rings again.</p>
+<p>This is called a lost wake-up. The gap is a few billionths of a second wide, so on a real machine you may run into it once a month. When you do, there is no error and no crash. One transaction just never comes back.</p>
+<p>Now switch to “sign up first”. The thread puts its name on the list for the bell <em>before</em> it looks. If the bell rings in the gap, that is remembered, and the thread doesn't fall asleep. The engine's lock waits work in this way. It is the same code in another order, and nobody reading it quickly would notice the difference.</p>
+
+<h2>Who runs next?</h2>
+<p><a href="https://github.com/awslabs/shuttle">Shuttle</a> is a library that takes this decision over. It runs only one thread at a time. Each time that thread takes a lock, touches a shared number or waits for something, Shuttle stops it and chooses who goes on. Between those points a thread can't affect the others, so nothing is missed by not stopping there.</p>
+<p>That works because the tested code gets its locks from one place in the engine. A test build puts Shuttle's locks there, and every other build has the ordinary ones:</p>
+<pre><code>#[cfg(not(innodb_shuttle))]
+pub(crate) use parking_lot::Mutex;
+#[cfg(innodb_shuttle)]
+pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
+<p>The choice is made when the engine is compiled. In a release build, there is nothing left to switch, and Shuttle isn't even downloaded.</p>
+
+<h2>Why not simply try them all?</h2>
+<p>With six orders, we could. But the number explodes:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Threads</th><th>Steps each</th><th>Orders</th></tr></thead>
+<tbody>
+<tr><td>2</td><td>2</td><td>6</td></tr>
+<tr><td>2</td><td>10</td><td>184,756</td></tr>
+<tr><td>3</td><td>10</td><td>5,550,996,791,340</td></tr>
+</tbody></table></div>
+<p>At a million orders a second, the last line takes more than two months. A tool called loom does try them all, cleverly leaving out those that make no difference, and we use it for the latch of a single page. For anything larger we have to choose, and there are two good ways.</p>
+<p><b>At random.</b> At every stop, any thread may be next. This mixes the threads thoroughly, and finds bugs that need many small changes of turn.</p>
+<p><b>With few changes.</b> Each thread gets a random rank, and the highest one that can run does so. Only at a few random moments the running thread drops to the lowest rank. That sounds too tame, but it has a reason. Most bugs need only two or three things to happen in the wrong order. A thread that is held up at one bad moment, for a long time, is just what random mixing hardly ever produces. The method is called PCT.</p>
+<p>Every test runs with both, 20,000 orders each.</p>
+
+<h2>What the tests ask</h2>
+<p>So far, Shuttle tests the engine's <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
+<ul>
+<li>No two transactions have locks that exclude each other.</li>
+<li>In a deadlock, somebody has to give up, but never everybody.</li>
+<li>If a wait runs out just as the lock is granted, it is one or the other: you have the lock, or you gave up and left nothing behind.</li>
+<li>If a waiting transaction is cancelled, the next in line still gets its turn.</li>
+<li>Every wait ends.</li>
+</ul>
+<p>The last one costs nothing. If all threads sleep and none can wake another, Shuttle sees that and reports it. That is how it would find the lost wake-up above.</p>
+
+<h2>Playing it again</h2>
+<p>When a test fails, Shuttle prints the order it had chosen, as a long string of characters. Hand the string back, and the test takes exactly the same turns:</p>
+<pre><code>SHUTTLE_REPLAY=9102... shuttle_test timeout_meets_grant</code></pre>
+<p>The string fits only the code that it came from, since one more lock moves every turn after it. So we don't keep the strings. A bug that was found gets a small test of its own, and that stays.</p>
+
+<h2>Testing the test</h2>
+<p>One of our tests breaks the engine on purpose. When a wait runs out, the engine has to check and give up in one go, without letting go of its lock. The broken version lets go for a moment in between, and the lock can be granted right there. The transaction then reports that it gave up, and holds the lock all the same.</p>
+<p>The test demands that Shuttle finds this, and that the printed string shows it a second time. If that ever stops working, we'll know that the other tests have gone blind too.</p>
+
+<h2>What it doesn't see</h2>
+<p>Shuttle only knows the locks that go through it. An ordinary lock left in the tested code hides its orders, silently. And Shuttle treats memory as if all threads always agreed on it, which real processors don't promise. For that we have loom.</p>
+
+<p class="more">For the commands and how to write such a test, see <a href="contributing/testing.html">Testing</a> in the reference. Shuttle's second method comes from the paper <a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/sim-threads.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
