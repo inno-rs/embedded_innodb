@@ -26,7 +26,7 @@ built() {
 library=$(cargo build --release -p embedded_innodb --message-format json |
     built 'libinnodb[^/"]*\.rlib')
 tests=$(cargo test -p embedded_innodb --lib --no-run --message-format json |
-    built 'deps/innodb-[0-9a-f]*')
+    built '/innodb-[0-9a-f]*')
 
 failed=0
 for name in $names; do
