@@ -669,6 +669,7 @@ pub(crate) struct TrxSysShared {
     /// The runtime of [`TrxSys::spawn`], and its tasks.
     pub(crate) runtime: Option<tokio::runtime::Handle>,
     pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Unfinished>,
+    pub(crate) closing: crate::trx::trx0finish::Closing,
 }
 
 /// The transaction system (`trx_sys`): transaction ids and numbers, the
@@ -790,6 +791,7 @@ impl TrxSys {
                 flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
                 runtime: tokio::runtime::Handle::try_current().ok(),
                 unfinished: Default::default(),
+                closing: Default::default(),
             }),
         };
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(

@@ -412,6 +412,7 @@ impl<'t> Cursor<'t> {
         let s = srv.clone();
         t.clone()
             .finish(async move {
+                s.trx_sys.check_open()?;
                 if !rt.clust().is_unique() {
                     node.row_id = Some(s.new_row_id().await?);
                 }
@@ -974,6 +975,7 @@ async fn update_or_delete(
 ) -> std::result::Result<(), crate::innodb::innodb0types::DbErr> {
     let (srv, t) = (srv.clone(), trx.clone());
     trx.finish(async move {
+        srv.trx_sys.check_open()?;
         row_update_for_client(&srv.row_env(), &t, &mut node).await
     })
     .await

@@ -11,17 +11,21 @@
 //!   [`DbErr::Interrupted`], and the statement is rolled back
 //!   ([`Trx::is_abandoned`]);
 //! * the next operation of the transaction waits for the task
-//!   ([`Trx::wait_unfinished`]), and so does a shutdown;
+//!   ([`Trx::wait_unfinished`]);
 //! * if the task ends with more than its own statement undone, nobody has
 //!   heard of that, so the next operation returns the error
 //!   ([`Trx::failure`]).
+//!
+//! A shutdown waits for all operations, dropped or not
+//! ([`TrxSys::close`]), or they would change pages after it. It ends their
+//! lock waits like those of a dropped one.
 
 use std::{
     future::Future,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -34,7 +38,7 @@ use crate::{
     trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxState},
 };
 
-/// Counts the tasks that finish an operation.
+/// Counts operations, or the tasks that finish them.
 #[derive(Debug, Default)]
 pub struct Unfinished {
     n: AtomicUsize,
@@ -43,7 +47,7 @@ pub struct Unfinished {
 
 impl Unfinished {
     fn any(&self) -> bool {
-        self.n.load(Ordering::Acquire) > 0
+        self.n.load(Ordering::SeqCst) > 0
     }
 
     /// Waits until there is none.
@@ -59,19 +63,27 @@ impl Unfinished {
     }
 
     fn enter(self: &Arc<Self>) -> Entered {
-        self.n.fetch_add(1, Ordering::AcqRel);
+        self.n.fetch_add(1, Ordering::SeqCst);
         Entered(self.clone())
     }
 }
 
 /// One of [`Unfinished`], until it is dropped.
-struct Entered(Arc<Unfinished>);
+pub(crate) struct Entered(Arc<Unfinished>);
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        self.0.n.fetch_sub(1, Ordering::AcqRel);
-        self.0.done.notify_waiters();
+        if self.0.n.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.done.notify_waiters();
+        }
     }
+}
+
+/// Whether a shutdown has begun.
+#[derive(Debug, Default)]
+pub struct Closing {
+    begun: AtomicBool,
+    notify: Notify,
 }
 
 /// The future of [`Trx::finish`] and [`TrxSys::finish`].
@@ -81,6 +93,8 @@ pub struct Finish<T: Send + 'static> {
     trx: Option<Arc<Trx>>,
     /// `None` once it has ended.
     f: Option<BoxFuture<'static, Result<T, DbErr>>>,
+    /// A shutdown waits for this.
+    _running: Option<Entered>,
 }
 
 impl<T: Send + 'static> Future for Finish<T> {
@@ -129,7 +143,7 @@ impl TrxSys {
             tracing::error!("no runtime to finish an operation on");
             return;
         };
-        let running = self.shared.unfinished.enter();
+        let running = self.enter();
         rt.spawn(async move {
             f.await;
             drop(running);
@@ -142,12 +156,50 @@ impl TrxSys {
         &self,
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
     ) -> Finish<T> {
-        Finish { sys: Some(self.clone()), trx: None, f: Some(Box::pin(f)) }
+        Finish {
+            sys: Some(self.clone()),
+            trx: None,
+            f: Some(Box::pin(f)),
+            _running: Some(self.enter()),
+        }
     }
 
-    /// Waits for the tasks of [`TrxSys::spawn`].
-    pub(crate) async fn wait_unfinished(&self) {
+    fn enter(&self) -> Entered {
+        self.shared.unfinished.enter()
+    }
+
+    /// Begins an operation that a shutdown waits for, until the result is
+    /// dropped. `DB_ERROR` once a shutdown has begun.
+    pub(crate) fn begin_operation(&self) -> Result<Entered, DbErr> {
+        let running = self.enter();
+        self.check_open()?;
+        Ok(running)
+    }
+
+    /// `DB_ERROR` once a shutdown has begun.
+    pub(crate) fn check_open(&self) -> Result<(), DbErr> {
+        match self.shared.closing.begun.load(Ordering::SeqCst) {
+            true => Err(DbErr::Error),
+            false => Ok(()),
+        }
+    }
+
+    /// Lets no new operation begin, ends the lock waits, and waits for the
+    /// operations that run.
+    pub(crate) async fn close(&self) {
+        self.shared.closing.begun.store(true, Ordering::SeqCst);
+        self.shared.closing.notify.notify_waiters();
         self.shared.unfinished.wait().await;
+    }
+
+    /// Ends when a shutdown begins.
+    pub(crate) async fn closing(&self) {
+        let begins = self.shared.closing.notify.notified();
+        tokio::pin!(begins);
+        begins.as_mut().enable();
+        if self.check_open().is_ok() {
+            begins.await;
+        }
     }
 }
 
@@ -159,7 +211,13 @@ impl Trx {
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
     ) -> Finish<T> {
         let sys = self.sys_handle().ok().cloned();
-        Finish { sys, trx: Some(self.clone()), f: Some(Box::pin(f)) }
+        let running = sys.as_ref().map(TrxSys::enter);
+        Finish {
+            sys,
+            trx: Some(self.clone()),
+            f: Some(Box::pin(f)),
+            _running: running,
+        }
     }
 
     /// Whether the caller of an operation has dropped it, and a task still

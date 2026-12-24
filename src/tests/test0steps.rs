@@ -846,6 +846,156 @@ fn a_drop_during_a_page_write() {
     finds(Plant::DropDuringWrite, "TablespaceDeleted", a_drop_meets_a_write);
 }
 
+/// The shutdown comes after a change of a transaction, in the middle of a
+/// statement or of the commit. It waits for that call, and the next one
+/// gets an error.
+fn a_shutdown_in_a_transaction(m: Machine) {
+    let mut n_committed = 0;
+    let mut n_refused = 0;
+    for (i, mode) in MODES.into_iter().enumerate() {
+        for step in (i + 1..).step_by(5) {
+            let m = m.new_disk();
+            let mut now = None;
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(1..21, 1000), false).await;
+                let ops = [put(1..4, 2000), put(30..34, 2000)].concat();
+                let start = e.current_lsn().unwrap();
+                let mut left = step;
+                let pause = m.events.pause_at(move |c: &ChangesCommitted| {
+                    if c.lsns.is_some_and(|(_, end)| end > start) {
+                        left -= 1;
+                    }
+                    left == 0
+                });
+                let (e2, ops2) = (e.clone(), ops.clone());
+                let mut user = tokio::spawn(async move {
+                    let trx = begin(&e2).await;
+                    for (i, op) in ops2.iter().enumerate() {
+                        dml(&e2, &trx, op, i < 3).await?;
+                    }
+                    trx.commit().await
+                });
+                let stopped = tokio::select! {
+                    biased;
+                    stopped = pause.reached() => stopped,
+                    r = &mut user => return r.unwrap().unwrap(),
+                };
+                let mut end = tokio::spawn(e.shutdown(mode));
+                let early = timeout(Duration::from_secs(60), &mut end).await;
+                assert!(early.is_err(), "{mode:?} doesn't wait at {step}");
+                drop(stopped);
+                end.await.unwrap().unwrap();
+                match user.await.unwrap() {
+                    Ok(()) => {
+                        ops.iter().for_each(|op| apply(&mut w.now, op));
+                        n_committed += 1;
+                    }
+                    Err(e) => {
+                        assert_eq!(e.code(), DbErr::Error);
+                        n_refused += 1;
+                    }
+                }
+                check_quiet(&m).await;
+                now = Some(w.now);
+            });
+            // The transaction has fewer steps.
+            let Some(now) = now else { break };
+            m.live(async |e| Work::new(e, now).check().await);
+        }
+    }
+    assert!(n_committed > 0 && n_refused > 0);
+}
+
+#[test]
+fn a_shutdown_waits_for_running_calls() {
+    check(a_shutdown_in_a_transaction);
+    let bug = Plant::StatementsNotAwaited;
+    finds(bug, "doesn't wait at", a_shutdown_in_a_transaction);
+}
+
+/// Calls wait for a row and for a table, whose transaction does nothing. It
+/// has the schema latch, too, which one of the calls had before its wait.
+fn a_shutdown_in_a_lock_wait(m: Machine) {
+    let mut now = no_rows();
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&put(1..5, 1000), false).await;
+        let idle = begin(&e).await;
+        w.change(&idle, &put(1..2, 2000), true).await;
+        let (e1, e2, e3) = (e.clone(), e.clone(), e.clone());
+        let change = tokio::spawn(async move {
+            let trx = begin(&e1).await;
+            trx.schema_lock_shared().await.unwrap();
+            dml(&e1, &trx, &put(1..2, 3000)[0], true).await
+        });
+        let read = tokio::spawn(async move {
+            let trx = begin(&e2).await;
+            let mut c = e2.open_table(SHARED[0].0, Some(&trx)).await.unwrap();
+            c.set_lock_mode(LckMode::S).await.unwrap();
+            c.first().await
+        });
+        let table = e.table_get_id(SHARED[0].0).await.unwrap();
+        let lock = tokio::spawn(async move {
+            let trx = begin(&e3).await;
+            trx.lock_table_wait(table.0, LockMode::X).await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        idle.schema_lock_exclusive().await.unwrap();
+        let end = e.shutdown(ShutdownMode::Normal);
+        let end = timeout(Duration::from_secs(5), end).await;
+        end.expect("the shutdown waits for a lock").unwrap();
+        for call in [change, read, lock] {
+            let err = call.await.unwrap().unwrap_err();
+            assert_eq!(err.code(), DbErr::Interrupted);
+        }
+        check_quiet(&m).await;
+        drop(idle);
+        now = w.now;
+    });
+    m.live(async |e| Work::new(e, now).check().await);
+}
+
+#[test]
+fn a_shutdown_ends_lock_waits() {
+    check(a_shutdown_in_a_lock_wait);
+}
+
+/// The handle of a transaction is dropped where there is no runtime, and
+/// the shutdown comes during its rollback.
+fn a_shutdown_after_a_dropped_handle(m: Machine) {
+    for mode in MODES {
+        let m = m.new_disk();
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..21, 1000), false).await;
+            let trx = begin(&e).await;
+            w.change(&trx, &put(1..5, 2000), true).await;
+            w.change(&trx, &put(30..34, 2000), false).await;
+            let first = m.events.pause_at(|c: &ChangeUndone| !c.recovered);
+            std::thread::spawn(move || drop(trx)).join().unwrap();
+            let stopped = first.reached().await;
+            let mut end = tokio::spawn(e.shutdown(mode));
+            let early = timeout(Duration::from_secs(60), &mut end).await;
+            assert!(early.is_err(), "{mode:?} doesn't wait for the rollback");
+            drop(stopped);
+            end.await.unwrap().unwrap();
+            check_quiet(&m).await;
+            now = w.now;
+        });
+        m.live(async |e| Work::new(e, now).check().await);
+    }
+}
+
+#[test]
+fn a_shutdown_waits_for_the_rollback_of_a_dropped_handle() {
+    check(a_shutdown_after_a_dropped_handle);
+    let bug = Plant::StatementsNotAwaited;
+    let why = "doesn't wait for the rollback";
+    finds(bug, why, a_shutdown_after_a_dropped_handle);
+}
+
 /// The write of a transaction id to the header hangs while others go on.
 /// After a crash, none of their ids is given out again.
 #[test]

@@ -1216,7 +1216,13 @@ impl Srv {
             info!("starting shutdown");
         }
         probe!(ShutdownStarted {});
-        self.trx_sys.wait_unfinished().await;
+        #[cfg(test)]
+        let wait = !is_planted(Plant::StatementsNotAwaited);
+        #[cfg(not(test))]
+        let wait = true;
+        if wait {
+            self.trx_sys.close().await;
+        }
         let tasks = self.tasks.lock().take();
         let mut first_err = Ok(());
         let mut note = |r: Result<(), DbErr>| {

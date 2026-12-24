@@ -31,6 +31,7 @@ use crate::{
         srv0dict::{SrvDdl, build_index},
     },
     trx::{
+        trx0finish::Entered,
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
@@ -134,6 +135,7 @@ impl Trx {
         level: TrxLevel,
     ) -> Result<Trx> {
         let srv = engine.srv()?.clone();
+        let _running = srv.trx_sys.begin_operation()?;
         let trx = srv.trx_sys.trx_allocate();
         trx.set_isolation_level(isolation(level));
         // First the handle, which ends the transaction if this is dropped.
@@ -230,6 +232,7 @@ impl Trx {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
         t.set_isolation_level(isolation(level));
+        let _running = self.engine.srv()?.trx_sys.begin_operation()?;
         t.start().await.map_err(Error::from)
     }
 
@@ -271,6 +274,7 @@ impl Trx {
         let latch = t.take_owner_latch();
         t.clone()
             .finish(async move {
+                srv.trx_sys.check_open()?;
                 let wrote = t.state() != ITrxState::NotStarted;
                 let r = t.commit_with_lsn().await;
                 drop(latch);
@@ -299,9 +303,12 @@ impl Trx {
     /// `Drop` tries again.
     async fn rollback_low(&self) -> Result<()> {
         let t = self.itrx()?.clone();
-        let mut undo = self.engine.srv()?.row_env().undoer();
+        let srv = self.engine.srv()?.clone();
         t.clone()
-            .finish(async move { t.rollback(&mut undo).await })
+            .finish(async move {
+                srv.trx_sys.check_open()?;
+                t.rollback(&mut srv.row_env().undoer()).await
+            })
             .await
             .map_err(Error::from)
     }
@@ -337,9 +344,11 @@ impl Trx {
         if t.state() == ITrxState::NotStarted {
             self.ready().await?;
         }
-        let mut undo = self.engine.srv()?.row_env().undoer();
+        let srv = self.engine.srv()?.clone();
         let (t, name) = (t.clone(), name.map(<[u8]>::to_vec));
         let done = t.clone().finish(async move {
+            srv.trx_sys.check_open()?;
+            let mut undo = srv.row_env().undoer();
             t.savepoint_rollback(name.as_deref(), &mut undo).await
         });
         match done.await? {
@@ -369,6 +378,7 @@ impl Trx {
         mode: LockMode,
     ) -> Result<()> {
         let srv = self.engine.srv()?;
+        let _running = srv.trx_sys.begin_operation()?;
         t.start_if_not_started().await?;
         let handle = trx_handle(t);
         let r = loop {
@@ -378,16 +388,7 @@ impl Trx {
                     // srv_suspend_user_thread: the dictionary latch is not
                     // held during the wait. The lock's owner may need the
                     // dictionary mutex to finish.
-                    let had = self.take_latch().map(|l| l.is_exclusive());
-                    let r = w.wait().await;
-                    if let Some(x) = had {
-                        self.restore_latch(if x {
-                            srv.dict.lock_data_dictionary().await
-                        } else {
-                            srv.dict.freeze_data_dictionary().await
-                        });
-                    }
-                    if let Err(e) = r {
+                    if let Err(e) = srv.row_env().suspend(t, Some(w)).await {
                         break Err(e);
                     }
                 }
@@ -500,13 +501,15 @@ impl Trx {
         }
     }
 
-    /// The engine and the transaction, started, for a DDL operation.
-    async fn ddl_ctx(&self) -> Result<(Arc<Srv>, Arc<ITrx>)> {
+    /// The engine and the transaction, started, for a DDL operation, for
+    /// whose end a shutdown waits.
+    async fn ddl_ctx(&self) -> Result<(Arc<Srv>, Arc<ITrx>, Entered)> {
         self.ready().await?;
         let srv = self.engine.srv()?.clone();
+        let running = srv.trx_sys.begin_operation()?;
         let t = self.itrx()?.clone();
         t.start_if_not_started().await?;
-        Ok((srv, t))
+        Ok((srv, t, running))
     }
 
     /// The table `name`, looked up under this transaction's latch.
@@ -546,7 +549,7 @@ impl Trx {
         &self,
         table: &DictTable,
     ) -> Result<TableId> {
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let name = table.name.to_string();
         let table_id = self.lock_table_ddl(table, LockMode::X).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
@@ -608,7 +611,7 @@ impl Trx {
         if schema.format() == TblFmt::Compressed {
             zip_btree_pending()?;
         }
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let r = create_table_low(&srv, self, &t, &latch, schema).await;
         self.restore_latch(latch);
@@ -636,7 +639,7 @@ impl Trx {
         if !self.schema_lock_is_exclusive() {
             self.schema_lock_exclusive().await?;
         }
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let id = self.lookup(old_name).await?.ok_or(DbErr::TableNotFound)?.id;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
@@ -665,7 +668,7 @@ impl Trx {
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         self.require_exclusive()?;
         let name = &*normalize_table_name(name);
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let table =
             lookup_any_table(&srv, Some(self), Lookup::Name(name)).await?;
         let id = table.as_ref().map(|t| t.id);
@@ -736,7 +739,7 @@ impl Trx {
                 "ib_index_create of a clustered index (table rebuild)",
             ));
         }
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let Some(table) = self.lookup(schema.table_name()).await? else {
             return Err(Error::new(DbErr::TableNotFound));
         };
@@ -794,7 +797,7 @@ impl Trx {
     /// `DB_TABLE_NOT_FOUND` if the table or the index does not exist.
     pub async fn index_drop(&self, index_id: IndexId) -> Result<()> {
         self.require_exclusive()?;
-        let (srv, t) = self.ddl_ctx().await?;
+        let (srv, t, _running) = self.ddl_ctx().await?;
         let table_id = index_id.0 >> 32;
         let id = index_id.0 & 0xFFFF_FFFF;
         let found = lookup_table(&srv, Some(self), Lookup::Id(table_id))
@@ -952,6 +955,7 @@ impl Drop for Trx {
         }
         // ib_trx_release of an active transaction: roll it back.
         let Ok(srv) = self.engine.srv().cloned() else { return };
+        let Ok(_running) = srv.trx_sys.begin_operation() else { return };
         srv.trx_sys.clone().spawn(async move {
             t.wait_unfinished().await;
             let mut undo = srv.row_env().undoer();

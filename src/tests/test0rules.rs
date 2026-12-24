@@ -248,6 +248,8 @@ pub enum Plant {
     DropDuringWrite,
     /// A shutdown goes on while recovery's rollback still runs.
     RollbackNotAwaited,
+    /// A shutdown doesn't wait for the statements and rollbacks that run.
+    StatementsNotAwaited,
     /// A shutdown has to wait until purge has nothing left to do.
     PurgeNotStopped,
 }
