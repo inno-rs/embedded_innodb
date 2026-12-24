@@ -905,12 +905,13 @@ mod tests {
         out
     }
 
-    /// The locks of a backward locking read are those of 1.0.6: with READ
-    /// COMMITTED it locks the supremum of a page if the first record of the
-    /// page after it is gone, and otherwise doesn't pass the supremum.
+    /// With READ COMMITTED, the locks of a backward locking read are those of
+    /// 1.0.6: it locks the supremum of a page if the first record of the page
+    /// after it is gone, and otherwise doesn't pass the supremum. With
+    /// REPEATABLE READ it locks the end of every page, unlike 1.0.6.
     #[rstest]
     #[tokio::test]
-    async fn backward_locking_reads_lock_as_before(
+    async fn backward_locking_reads_lock_the_ends_of_pages(
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
         #[values(false, true)] delete_firsts: bool,
         #[values(
@@ -955,10 +956,9 @@ mod tests {
             .filter(|l| l.heap_nos.contains(&PAGE_HEAP_NO_SUPREMUM))
             .count();
         let want = match level {
-            IsolationLevel::ReadCommitted if delete_firsts => firsts.len() + 1,
             // The one at the end of the index.
-            IsolationLevel::ReadCommitted => 1,
-            _ => 0,
+            IsolationLevel::ReadCommitted if !delete_firsts => 1,
+            _ => firsts.len() + 1,
         };
         assert_eq!(on_supremum, want);
         trx.commit().await.unwrap();
