@@ -140,8 +140,10 @@ impl Trx {
         let srv = engine.srv()?.clone();
         let trx = srv.trx_sys.trx_allocate();
         trx.set_isolation_level(isolation(level));
-        trx.start().await?;
-        Ok(Trx { engine, trx: Some(trx), latch: Mutex::new(None) })
+        // First the handle, which ends the transaction if this is dropped.
+        let trx = Trx { engine, trx: Some(trx), latch: Mutex::new(None) };
+        trx.itrx()?.start().await?;
+        Ok(trx)
     }
 
     /// A handle with no transaction behind it (tests of the calls that
@@ -244,14 +246,12 @@ impl Trx {
     /// by deadlock or timeout. An active transaction is rolled back first.
     pub async fn release(mut self) -> Result<()> {
         self.wait_unfinished().await;
-        let Some(t) = self.trx.take() else { return Ok(()) };
-        if t.state() != ITrxState::NotStarted {
-            let srv = self.engine.srv()?;
-            let mut undo = srv.row_env().undoer();
-            t.rollback(&mut undo).await?;
+        if self.state() != TrxState::NotStarted {
+            self.rollback_low().await?;
         }
         // Not before the rollback: others would see half of an undone DDL.
         self.unlatch();
+        self.trx = None;
         Ok(())
     }
 
@@ -272,27 +272,42 @@ impl Trx {
         }
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
-        let wrote = t.state() != ITrxState::NotStarted;
-        let r = t.commit_with_lsn().await;
-        self.unlatch();
-        let lsn = r?;
-        if wrote {
-            srv.commit_log_write().await?;
-            srv.wake_purge();
-        }
-        Ok(lsn)
+        let latch = self.latch.lock().take();
+        t.clone()
+            .finish(async move {
+                let wrote = t.state() != ITrxState::NotStarted;
+                let r = t.commit_with_lsn().await;
+                drop(latch);
+                let lsn = r?;
+                if wrote {
+                    srv.commit_log_write().await?;
+                    srv.wake_purge();
+                }
+                Ok(lsn)
+            })
+            .await
+            .map_err(Error::from)
     }
 
     /// `ib_trx_rollback`: rolls back the whole transaction, releases the
     /// schema latch and frees the handle.
     pub async fn rollback(mut self) -> Result<()> {
         self.wait_unfinished().await;
-        let srv = self.engine.srv()?.clone();
-        let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
-        let mut undo = srv.row_env().undoer();
-        let r = t.rollback(&mut undo).await;
+        self.rollback_low().await?;
         self.unlatch();
-        r.map_err(Error::from)
+        self.trx = None;
+        Ok(())
+    }
+
+    /// Rolls back. The handle keeps the transaction, so that if this fails,
+    /// `Drop` tries again.
+    async fn rollback_low(&self) -> Result<()> {
+        let t = self.itrx()?.clone();
+        let mut undo = self.engine.srv()?.row_env().undoer();
+        t.clone()
+            .finish(async move { t.rollback(&mut undo).await })
+            .await
+            .map_err(Error::from)
     }
 
     /// `ib_savepoint_take`: replaces any savepoint with the same name
@@ -326,9 +341,12 @@ impl Trx {
         if t.state() == ITrxState::NotStarted {
             self.ready().await?;
         }
-        let srv = self.engine.srv()?;
-        let mut undo = srv.row_env().undoer();
-        match t.savepoint_rollback(name, &mut undo).await? {
+        let mut undo = self.engine.srv()?.row_env().undoer();
+        let (t, name) = (t.clone(), name.map(<[u8]>::to_vec));
+        let done = t.clone().finish(async move {
+            t.savepoint_rollback(name.as_deref(), &mut undo).await
+        });
+        match done.await? {
             true => Ok(()),
             false => Err(Error::new(DbErr::NoSavepoint)),
         }

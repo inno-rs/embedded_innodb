@@ -242,6 +242,19 @@ impl RowEnv {
         err: DbErr,
         savept: Option<TrxSavept>,
     ) -> DbErr {
+        let (env, t) = (self.clone(), trx.clone());
+        let r = trx.finish(async move {
+            Err::<(), _>(env.handle_error_low(&t, err, savept).await)
+        });
+        r.await.unwrap_err()
+    }
+
+    async fn handle_error_low(
+        &self,
+        trx: &Trx,
+        err: DbErr,
+        savept: Option<TrxSavept>,
+    ) -> DbErr {
         let mut undo = self.undoer();
         let r = match err {
             DbErr::LockWaitTimeout if self.rollback_on_timeout => {
@@ -272,10 +285,7 @@ impl RowEnv {
         };
         match r {
             Ok(()) => err,
-            Err(e) => {
-                trx.set_failure(e.clone());
-                e
-            }
+            Err(e) => e,
         }
     }
 

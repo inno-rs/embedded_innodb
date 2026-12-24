@@ -74,10 +74,11 @@ impl Drop for Entered {
     }
 }
 
-/// The future of [`Trx::finish`].
+/// The future of [`Trx::finish`] and [`TrxSys::finish`].
 #[must_use = "a dropped operation runs in the background"]
 pub struct Finish<T: Send + 'static> {
-    trx: Arc<Trx>,
+    sys: Option<TrxSys>,
+    trx: Option<Arc<Trx>>,
     /// `None` once it has ended.
     f: Option<BoxFuture<'static, Result<T, DbErr>>>,
 }
@@ -102,15 +103,16 @@ impl<T: Send + 'static> Future for Finish<T> {
 impl<T: Send + 'static> Drop for Finish<T> {
     fn drop(&mut self) {
         let Some(f) = self.f.take() else { return };
-        let Ok(sys) = self.trx.sys_handle() else { return };
-        let trx = self.trx.clone();
-        let abandoned = trx.unfinished.enter();
+        let Some(sys) = self.sys.take() else { return };
+        let trx = self.trx.take();
+        let abandoned = trx.as_ref().map(|t| t.unfinished.enter());
         sys.spawn(async move {
             if let Err(e) = f.await
+                && let Some(trx) = trx
                 && trx.state() == TrxState::NotStarted
             {
                 // A deadlock or a timeout has rolled back everything.
-                trx.set_failure(e);
+                trx.lock_inner().failure = Some(e);
             }
             drop(abandoned);
         });
@@ -134,6 +136,15 @@ impl TrxSys {
         });
     }
 
+    /// The operation `f` of no transaction, which ends even if the
+    /// returned future is dropped.
+    pub(crate) fn finish<T: Send + 'static>(
+        &self,
+        f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
+    ) -> Finish<T> {
+        Finish { sys: Some(self.clone()), trx: None, f: Some(Box::pin(f)) }
+    }
+
     /// Waits for the tasks of [`TrxSys::spawn`].
     pub(crate) async fn wait_unfinished(&self) {
         self.shared.unfinished.wait().await;
@@ -147,7 +158,8 @@ impl Trx {
         self: &Arc<Self>,
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
     ) -> Finish<T> {
-        Finish { trx: self.clone(), f: Some(Box::pin(f)) }
+        let sys = self.sys_handle().ok().cloned();
+        Finish { sys, trx: Some(self.clone()), f: Some(Box::pin(f)) }
     }
 
     /// Whether the caller of an operation has dropped it, and a task still
@@ -169,11 +181,6 @@ impl Trx {
     /// Waits for the operations whose caller has dropped them.
     pub(crate) async fn wait_unfinished(&self) {
         self.unfinished.wait().await;
-    }
-
-    /// Sets the error that the next operation returns.
-    pub(crate) fn set_failure(&self, e: DbErr) {
-        self.lock_inner().failure = Some(e);
     }
 
     /// The error of an earlier operation that the caller has to hear of:

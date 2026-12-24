@@ -808,15 +808,19 @@ impl TrxSys {
     /// `trx_sys_flush_max_trx_id`: writes `id` to `TRX_SYS_TRX_ID_STORE`
     /// (`MLOG_8BYTES`) unless a larger value was written already.
     pub async fn flush_max_trx_id(&self, id: u64) -> Result<(), DbErr> {
-        let _g = self.shared.flush_lock.lock().await;
-        let mut m = self.shared.io.mtr().await?;
-        {
-            let mut h = trx_sys_header(&mut m).await?;
-            if h.trx_id_store() < id {
-                h.set_trx_id_store(id);
+        let sys = self.clone();
+        self.finish(async move {
+            let _g = sys.shared.flush_lock.lock().await;
+            let mut m = sys.shared.io.mtr().await?;
+            {
+                let mut h = trx_sys_header(&mut m).await?;
+                if h.trx_id_store() < id {
+                    h.set_trx_id_store(id);
+                }
             }
-        }
-        m.commit().await
+            m.commit().await
+        })
+        .await
     }
 
     /// A new transaction id or number ([`TrxSys::new_trx_id_low`] and the

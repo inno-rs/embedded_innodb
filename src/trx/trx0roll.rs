@@ -235,6 +235,23 @@ impl Trx {
             _ => return Err(DbErr::Error),
         }
         let limit = savept.map_or(0, |s| s.least_undo_no);
+        let r = self.undo_down_to(limit, row).await;
+        // What is half undone can't be committed.
+        self.lock_inner().failure = r.as_ref().err().cloned();
+        r?;
+        row.finish(self).await;
+        if savept.is_none() {
+            self.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// Undoes the changes from the last one down to number `limit`.
+    async fn undo_down_to<R: RowUndo>(
+        &self,
+        limit: u64,
+        row: &mut R,
+    ) -> Result<(), DbErr> {
         self.undo_logs().await.pages_undone = 0;
         while let Some(rec) = self.roll_top_rec(limit).await? {
             if rec.pars.rec_type == crate::trx::trx0rec::TRX_UNDO_INSERT_REC {
@@ -243,11 +260,6 @@ impl Trx {
                 row.undo_modify(self, &rec).await?;
             }
             self.roll_pop_rec(&rec).await?;
-        }
-        row.finish(self).await;
-        self.lock_inner().failure = None;
-        if savept.is_none() {
-            self.commit().await?;
         }
         Ok(())
     }
