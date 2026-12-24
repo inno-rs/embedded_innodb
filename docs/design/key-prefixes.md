@@ -6,9 +6,11 @@ search follows fewer pointers to records. This page has the measurements that
 decide whether to build it. The engine has none of this: the prefixes exist only
 in a benchmark.
 
-**Recommendation: stop.** With a prefix per slot, a whole read of YCSB C would get
-about 1 % faster, and with a prefix per record about 1.6 %. That is too little for
-a new page format.
+**Result:** with a prefix per slot, a whole read of YCSB C would get about 1 % faster,
+and with a prefix per record about 1.6 %. That is little for a new page format, so
+these measurements alone speak against it. They only cover rows of 1 KB, though. The
+idea is kept, and the next step is to measure whole reads with small rows and
+through secondary indexes.
 
 ## Step 1: what there is to gain
 
@@ -250,12 +252,12 @@ The costs are not subtracted:
 
 ## Conclusion
 
-**Don't build it now.** The search in a page does get faster, but it is only 5 to 7 % of a
+**For reads of large rows it is not worth it.** The search in a page does get faster, but it is only 5 to 7 % of a
 read, and with one layout for all pages, the prefixes save a quarter to a third of that
 at best. Against 1 to 2 % stand a page format of its own, new redo rules, and changes to all
 code that writes the directory.
 
-It would be worth another look if
+It can be worth it if
 
 - **the rest of a read gets much cheaper.** The gain is about 0.3 to 0.5 µs per read
   with uniform keys. At 30 µs that is little; at 8 µs it would be 4 to 6 %.
