@@ -6,6 +6,7 @@
 //! others do what meets it there, and look at the result.
 
 use std::{
+    any::Any,
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -17,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::timeout;
+use tokio::{task::Id, time::timeout};
 
 use crate::{
     api::{DbErr, Engine, LckMode, ShutdownMode, Trx},
@@ -500,6 +501,135 @@ fn others_meet_the_rollback_after_recovery() {
     finds(bug, "a scan of by_v", a_slow_rollback_after_recovery);
 }
 
+/// What a transaction does to a row while purge is at an older version of
+/// it.
+#[derive(Debug, Clone, Copy)]
+struct Meeting {
+    /// The old version was deleted, not updated.
+    deleted: bool,
+    /// The old values are back before purge starts, not at its stop.
+    before: bool,
+    /// What ends the transaction, at the stop of purge or after its end.
+    end: End,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Commit,
+    Rollback,
+    LateRollback,
+}
+
+/// Purge stops before it handles a row and after each of its changes, and
+/// somebody else brings the old values of the row back.
+fn purge_meets_a_change(m: Machine) {
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        let mut meetings = Vec::new();
+        for deleted in [true, false] {
+            for before in [true, false] {
+                for end in [End::Commit, End::Rollback, End::LateRollback] {
+                    meetings.push(Meeting { deleted, before, end });
+                }
+            }
+        }
+        let purge = purge_task(&m, &mut w).await;
+        let mut id = 1;
+        for meeting in meetings {
+            let mut step = 0;
+            loop {
+                id += 1;
+                let old = put(id..id + 1, 1000);
+                w.run(&old, false).await;
+                // Keeps purge away.
+                let view = begin(&e).await;
+                scan(&e, &view, SHARED[0].0, None).await;
+                if meeting.deleted {
+                    w.run(&del(id..id + 1), true).await;
+                } else {
+                    w.run(&put(id..id + 1, 9000), true).await;
+                }
+                let trx = begin(&e).await;
+                if meeting.before {
+                    w.change(&trx, &old, !meeting.deleted).await;
+                }
+                let stop = purge_stops(&m, purge, step);
+                view.commit().await.unwrap();
+                // It looks for work every second.
+                let time = Duration::from_secs(3);
+                let Ok(stopped) = timeout(time, stop).await else {
+                    trx.rollback().await.unwrap();
+                    break;
+                };
+                step += 1;
+                let mut late = None;
+                let mut meet = Box::pin(async {
+                    if !meeting.before {
+                        w.change(&trx, &old, !meeting.deleted).await;
+                    }
+                    match meeting.end {
+                        End::Commit => w.commit(trx, &old).await,
+                        End::Rollback => trx.rollback().await.unwrap(),
+                        End::LateRollback => late = Some(trx),
+                    }
+                });
+                // Purge can hold a mutex that the other one needs.
+                let done = timeout(Duration::from_secs(1), &mut meet).await;
+                drop(stopped);
+                if done.is_err() {
+                    meet.await;
+                } else {
+                    drop(meet);
+                }
+                tokio::time::sleep(time).await;
+                if let Some(trx) = late {
+                    trx.rollback().await.unwrap();
+                }
+            }
+            assert!(step > 1, "{meeting:?}: only {step} steps");
+        }
+        w.check().await;
+    });
+}
+
+/// The task that purges in the background.
+async fn purge_task(m: &Machine, w: &mut Work) -> Id {
+    let (tell, told) = mpsc::channel();
+    let purges = m.events.pause_at(move |_: &UndoRecPurged| {
+        tell.send(tokio::task::id()).unwrap();
+        true
+    });
+    w.run(&put(1..2, 1000), false).await;
+    w.run(&del(1..2), true).await;
+    purges.reached().await;
+    told.recv().unwrap()
+}
+
+/// Waits until `purge` is about to handle a row (`step` 0), or has made its
+/// change number `step`.
+async fn purge_stops(m: &Machine, purge: Id, step: usize) -> Box<dyn Any> {
+    let is_purge = move || tokio::task::try_id() == Some(purge);
+    if step == 0 {
+        let stop = m.events.pause_at(move |_: &UndoRecPurged| is_purge());
+        return Box::new(stop.reached().await);
+    }
+    let mut left = step;
+    let stop = m.events.pause_at(move |c: &ChangesCommitted| {
+        if c.lsns.is_some() && is_purge() {
+            left -= 1;
+        }
+        left == 0
+    });
+    Box::new(stop.reached().await)
+}
+
+#[test]
+fn others_change_what_purge_removes() {
+    check(purge_meets_a_change);
+    finds(Plant::PurgeTakesNewRow, "by_v has", purge_meets_a_change);
+    finds(Plant::PurgeForgetsVersions, "by_v differs", purge_meets_a_change);
+}
+
 /// After a shutdown nothing changes any more.
 async fn check_quiet(m: &Machine) {
     let n_changes = || {
@@ -665,4 +795,49 @@ fn a_page_write_during_a_rename() {
         });
         m.live(async |e| assert_eq!(renamed_row(&e).await, row));
     });
+}
+
+/// A table is dropped while a batch writes its pages. The checkpoint goes on
+/// without them, and so does the next one.
+fn a_drop_meets_a_write(m: Machine) {
+    let table = SHARED[0].0;
+    let mut now = no_rows();
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&put(1..100, 1000), false).await;
+        let asked = m.events.pause_at(|w: &WriteAsked| is_ibd(&w.file));
+        let writer = tokio::spawn(checkpoint(e.clone()));
+        let asked = asked.reached().await;
+        let its_engine = e.clone();
+        let dropper = tokio::spawn(async move {
+            let trx = begin(&its_engine).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_drop(table).await.unwrap();
+            trx.commit().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(asked);
+        dropper.await.unwrap();
+        writer.await.unwrap().unwrap();
+        // The other table still works.
+        let op = Op::Put(SHARED[1].0.into(), 1, (1, 0));
+        w.run(&[op], false).await;
+        checkpoint(e).await.unwrap();
+        now = w.now;
+        m.disk.cut_power();
+    });
+    m.live(async |e| {
+        assert!(e.open_table(table, None).await.is_err());
+        let trx = begin(&e).await;
+        let other = SHARED[1].0;
+        let rows = scan(&e, &trx, other, None).await;
+        trx.commit().await.unwrap();
+        assert!(rows == as_found(&now)[other].1);
+    });
+}
+
+#[test]
+fn a_drop_during_a_page_write() {
+    check(a_drop_meets_a_write);
+    finds(Plant::DropDuringWrite, "TablespaceDeleted", a_drop_meets_a_write);
 }

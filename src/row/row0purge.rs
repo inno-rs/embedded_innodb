@@ -8,6 +8,8 @@
 //! entries of changed ordering fields are removed the same way, and
 //! externally stored columns the update replaced are freed.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blob::{
@@ -98,7 +100,11 @@ impl Node<'_> {
                 .await?
                 .ok_or(DbErr::Corruption)?;
             // Modified again after the delete marking: not ours to purge.
-            if row_get_rec_roll_ptr(self.table, &rec)? != self.roll_ptr {
+            let ours =
+                row_get_rec_roll_ptr(self.table, &rec)? == self.roll_ptr;
+            #[cfg(test)]
+            let ours = ours || is_planted(Plant::PurgeTakesNewRow);
+            if !ours {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
@@ -172,6 +178,8 @@ impl Node<'_> {
             } else {
                 false
             };
+            #[cfg(test)]
+            let old_has = old_has && !is_planted(Plant::PurgeForgetsVersions);
             if old_has {
                 return Ok(true);
             }

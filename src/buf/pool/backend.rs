@@ -55,6 +55,8 @@ use super::{
     wal::{LsnSource, NoRedo, WalFlush},
     word::{PageWord, TryLock},
 };
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -1251,6 +1253,9 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                     #[cfg(all(test, innodb_shuttle))]
                     let written = written
                         && !bug_is_planted(shuttle_tests::DROP_WRITTEN);
+                    #[cfg(test)]
+                    let written =
+                        written && !is_planted(Plant::DropDuringWrite);
                     if written {
                         base.core.release(b, LatchMode::Exclusive);
                         base.rt.sleep(Duration::from_millis(1)).await;
