@@ -61,8 +61,8 @@ scenario. They skip it, and the output says so:
 
 | Engine | Skips |
 |---|---|
-| Model | scenarios in which somebody waits for a lock, because it has no locks |
-| C library | the same, because its API does not tell who waits, and scenarios with a crash |
+| Model | scenarios in which somebody waits for a lock, because it has no locks, truncates a table, or reads [the past](#the-past) |
+| C library | scenarios in which somebody waits, because its API does not tell who, scenarios with a crash, and those that read the past |
 
 Our engine and the C library run in child processes, which are the test binary started
 again with the same test. The code of the test before `.run()` therefore runs several
@@ -94,6 +94,7 @@ own.
 | `ana.inserts(table, row)` | inserts a row |
 | `ana.updates(table, key, row)` | puts a whole row in the place of the one with this primary key |
 | `ana.deletes(table, key)` | deletes the row with this primary key |
+| `ana.truncates(table)` | removes all rows at once; not possible inside a transaction |
 | `ana.sees(table, key, row)`, `ana.sees_nothing(table, key)` | reads by the primary key |
 | `ana.finds(table, index, key, rows)` | reads by a secondary index; the key may be only its first columns |
 | `ana.sees_all(table, rows)`, `ana.sees_all_by(table, index, rows)` | reads the whole table, in the order of the primary key or of an index |
@@ -104,7 +105,7 @@ transaction keeps the view of its first statement until it ends, even with
 `ReadCommitted`; 1.0.6 does the same.
 
 **Errors.** `step.fails_with(error)` expects an error: `DuplicateKey`, `RecordNotFound`,
-`Deadlock`, `LockWaitTimeout` or any other `DbErr`. A deadlock and a lock wait timeout roll
+`Deadlock`, `LockWaitTimeout`, `MissingHistory`, `Readonly` or any other `DbErr`. A deadlock and a lock wait timeout roll
 the whole transaction back, and it is over. A step without `fails_with` must succeed.
 
 **Waiting.** `step.has_to_wait()` says that a statement waits for a lock and still waits
@@ -117,6 +118,50 @@ complete when the restart is done.
 **The state of the database.** `the_table(name).has(rows)` compares the committed rows.
 `all_indexes_are_valid()` compares every index with its table and checks each tree with
 `btr_validate_index`.
+
+## The past
+
+A transaction can read the database [as it was at an earlier
+commit](../concepts/read-at-lsn.md). A scenario gives that commit a name, and never sees
+its LSN:
+
+```rust
+#[test]
+fn a_report_of_yesterday() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("a report shows yesterday, although a row has changed since")
+        .given(accounts())
+        .given(the_engine_keeps_history())
+        .given(ana.begins(RepeatableRead))
+        .given(ana.inserts("accounts", (1, "Ada", 100)))
+        .given(ana.commits().remembered_as("yesterday"))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ben.begins_as_of("yesterday"))
+        .then(ben.sees("accounts", 1, (1, "Ada", 100)))
+        .when(ben.commits())
+        .then(ben.sees("accounts", 1, (1, "Ada", 80)))
+        .run();
+}
+```
+
+| Word | Meaning |
+|---|---|
+| `the_engine_keeps_history()` | from now on old versions of rows are kept |
+| `ana.commits().remembered_as(moment)` | gives the moment of this commit a name |
+| `ana.begins_as_of(moment)` | begins a transaction that reads as of that moment |
+| `the_engine_trims_history_before(moment)` | forgets what is older, except what an open transaction needs; the moment itself stays readable |
+
+- `the_engine_keeps_history()` must come before the first moment. Without it, the
+  background purge would decide whether the moment can still be read.
+- The transaction must have changed something, or its commit has no moment. A name
+  belongs to one commit.
+- `ana.begins_as_of(moment).fails_with(MissingHistory)` says that the moment is gone:
+  trimmed, or before a crash. After a restart, history must be kept again.
+- Reading a table that was truncated since then also `fails_with(MissingHistory)`, and a
+  write in the past `fails_with(Readonly)`. The transaction goes on after both.
+
+These scenarios run only on our engine.
 
 ## How steps are ordered
 

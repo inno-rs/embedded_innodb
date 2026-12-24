@@ -50,7 +50,8 @@ use self::{
 pub use crate::{
     engine::{
         DbErr::{
-            self, Deadlock, DuplicateKey, LockWaitTimeout, RecordNotFound,
+            self, Deadlock, DuplicateKey, LockWaitTimeout, MissingHistory,
+            Readonly, RecordNotFound,
         },
         TrxLevel::{
             self, ReadCommitted, ReadUncommitted, RepeatableRead, Serializable,
@@ -93,6 +94,20 @@ impl Step {
             panic!("only a statement can wait, not \"{}\"", self.text);
         };
         *waits = true;
+        self
+    }
+
+    /// Remembers the moment of this commit under a name, for
+    /// [`Session::begins_as_of`]. The transaction must have changed
+    /// something, and [`the_engine_keeps_history`] must come before.
+    #[track_caller]
+    pub fn remembered_as(mut self, moment: &str) -> Step {
+        let Action::Statement { op: Op::Commit(name), .. } = &mut self.action
+        else {
+            panic!("only a commit can be remembered, not \"{}\"", self.text);
+        };
+        *name = Some(moment.into());
+        self.text += &format!(", remembered as {moment}");
         self
     }
 }
@@ -207,9 +222,16 @@ impl Session {
         self.does(text, Op::Begin(level), Expected::Done)
     }
 
+    /// Begins a transaction that reads the database as it was at a moment
+    /// ([`Step::remembered_as`]), and can't write.
+    pub fn begins_as_of(&self, moment: &str) -> Step {
+        let text = format!("begins as of {moment}");
+        self.does(text, Op::BeginAsOf(moment.into()), Expected::Done)
+    }
+
     /// Commits the open transaction.
     pub fn commits(&self) -> Step {
-        self.does("commits".into(), Op::Commit, Expected::Done)
+        self.does("commits".into(), Op::Commit(None), Expected::Done)
     }
 
     /// Rolls the open transaction back.
@@ -265,6 +287,12 @@ impl Session {
             Op::Delete { table: table.into(), key },
             Expected::Done,
         )
+    }
+
+    /// Removes all rows of a table at once, outside a transaction.
+    pub fn truncates(&self, table: &str) -> Step {
+        let text = format!("truncates {table}");
+        self.does(text, Op::Truncate(table.into()), Expected::Done)
     }
 
     /// Reads the row with the primary key `key`, which must be `row`.
@@ -406,6 +434,20 @@ pub fn the_engine_crashes() -> Step {
 /// transactions that were open are rolled back.
 pub fn the_engine_restarts() -> Step {
     Step::new("the engine restarts", Action::Restart)
+}
+
+/// From now on the engine keeps the old versions of all rows, until
+/// [`the_engine_trims_history_before`] or a crash.
+pub fn the_engine_keeps_history() -> Step {
+    Step::new("the engine keeps history", Action::KeepHistory)
+}
+
+/// The engine forgets what was before a moment ([`Step::remembered_as`]),
+/// except what an open transaction still needs. The moment itself can still
+/// be read.
+pub fn the_engine_trims_history_before(moment: &str) -> Step {
+    let text = format!("the engine trims history before {moment}");
+    Step::new(text, Action::TrimHistory { before: moment.into() })
 }
 
 /// Every index of every table has the rows of its table, and our engine
