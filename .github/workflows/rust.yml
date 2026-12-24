@@ -6,6 +6,12 @@ on:
   # Every PR, including PRs stacked on another feature branch.
   pull_request:
 
+# A newer run on the same branch or PR replaces an older one, which would
+# only keep it waiting.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -146,11 +152,12 @@ jobs:
         tool: cargo-tarpaulin
     - name: Generate code coverage
       env:
-        # The timeout below is for a test, and these are slow when traced.
+        # These are slow when traced. The timeout below is for one test; the
+        # crash tests of the harness need more than two minutes.
         TURMOIL_SEEDS: "5"
       # The C oracle crates need the git submodule; they are tested by
       # oracle.yml instead. The models in spec/ have no engine code to cover.
-      run: cargo tarpaulin --verbose --workspace --exclude innodb-oracle --exclude innodb-oracle-sys --exclude spec --timeout 120 --out Xml
+      run: cargo tarpaulin --verbose --workspace --exclude innodb-oracle --exclude innodb-oracle-sys --exclude spec --timeout 600 --out Xml
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
       with:

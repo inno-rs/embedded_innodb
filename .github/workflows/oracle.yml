@@ -11,6 +11,12 @@ on:
   # Every PR, including PRs stacked on another feature branch.
   pull_request:
 
+# A newer run on the same branch or PR replaces an older one, which would
+# only keep it waiting.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
