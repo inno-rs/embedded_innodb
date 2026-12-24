@@ -276,6 +276,12 @@ impl Ibuf {
         self.hold_merges.store(on, Ordering::Release);
     }
 
+    /// Tests: the size at which the insert buffer stops growing.
+    #[cfg(test)]
+    pub(crate) fn set_max_size(&self, pages: usize) {
+        self.data.lock().max_size = pages;
+    }
+
     /// Whether buffered entries may be merged now: merges enabled and
     /// `force_recovery` below
     /// [`RECOVERY_NO_IBUF_MERGE`](crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE).

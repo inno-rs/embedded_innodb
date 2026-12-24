@@ -264,6 +264,50 @@ async fn an_empty_leaf_with_prefixes_takes_entries() {
     fx.shutdown().await;
 }
 
+/// An insert buffer that is far beyond its maximum size takes nothing more,
+/// and gets merged by those who insert, until it is small enough. No row is
+/// lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_insert_buffer_is_contracted_by_inserts() {
+    let n = 9000;
+    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let mut keys = (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3);
+    let mut inserts = vec![];
+    let limit = 2 + IBUF_CONTRACT_DO_NOT_INSERT;
+    ibuf.set_max_size(1000);
+    while ibuf.data().size < limit {
+        let k = keys.next().expect("the insert buffer doesn't grow");
+        sec_insert(&fx.stack, &index, k, 200, true).await;
+        inserts.push((k, 200));
+    }
+    let merged = ibuf.data().n_merged_recs;
+    ibuf.set_max_size(2);
+    let mut refused = 0;
+    for k in keys {
+        let before = ibuf.data();
+        let buffered = sec_insert(&fx.stack, &index, k, 200, true).await;
+        let after = ibuf.data();
+        // Pages are also merged in the background, which can make room.
+        let shrunk = after.n_merged_recs > before.n_merged_recs
+            || after.size < before.size;
+        if before.size >= limit {
+            assert!(!buffered || shrunk, "{before:?} {after:?}");
+            refused += usize::from(!buffered);
+        }
+        inserts.push((k, 200));
+    }
+    assert!(refused > 0);
+    let d = ibuf.data();
+    assert!(d.size < limit && d.n_merged_recs > merged, "{d:?}");
+
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    assert_same(&sorted(&rows), &expected(n, &inserts));
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_merge_and_background_empty_the_insert_buffer() {
     let n = 3000;

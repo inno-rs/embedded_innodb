@@ -780,19 +780,13 @@ fn startup_during_a_startup_is_refused() {
     }
 }
 
-/// `ib_cursor_reset` keeps the cursor's position, as 1.0.6's
-/// `row_prebuilt_reset` does: `ib_perf1` copies a table in batches, one
-/// transaction each, with a cursor that it resets and re-attaches between
-/// batches and never repositions.
-#[test]
-fn cursor_reset_keeps_position() {
-    const ROWS: u32 = 250;
-    const BATCH: u32 = 100;
-    let _serial = SERIAL.lock();
+/// Starts the engine on a new directory, with the table
+/// `test/t (c1 INT UNSIGNED PRIMARY KEY)`.
+fn start_with_table() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
     // SAFETY: valid arguments and live handles throughout.
     unsafe {
         assert_eq!(ib_init(), SUCCESS);
-        let dir = tempfile::tempdir().unwrap();
         let home =
             std::ffi::CString::new(format!("{}/", dir.path().display()))
                 .unwrap();
@@ -806,7 +800,6 @@ fn cursor_reset_keeps_position() {
         assert_eq!(ib_startup(c"Barracuda".as_ptr()), SUCCESS);
         assert_eq!(ib_database_create(c"test".as_ptr()), IB_TRUE);
 
-        // CREATE TABLE test/t (c1 INT UNSIGNED PRIMARY KEY).
         let mut sch: ib_tbl_sch_t = null_mut();
         assert_eq!(
             ib_table_schema_create(c"test/t".as_ptr(), &mut sch, 1, 0),
@@ -830,6 +823,22 @@ fn cursor_reset_keeps_position() {
         assert_eq!(ib_table_create(trx, sch, &mut id), SUCCESS);
         assert_eq!(ib_trx_commit(trx), SUCCESS);
         ib_table_schema_delete(sch);
+    }
+    dir
+}
+
+/// `ib_cursor_reset` keeps the cursor's position, as 1.0.6's
+/// `row_prebuilt_reset` does: `ib_perf1` copies a table in batches, one
+/// transaction each, with a cursor that it resets and re-attaches between
+/// batches and never repositions.
+#[test]
+fn cursor_reset_keeps_position() {
+    const ROWS: u32 = 250;
+    const BATCH: u32 = 100;
+    let _serial = SERIAL.lock();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let _dir = start_with_table();
 
         let trx = ib_trx_begin(2);
         let mut crsr: ib_crsr_t = null_mut();
@@ -883,6 +892,149 @@ fn cursor_reset_keeps_position() {
         ib_tuple_delete(tpl);
         assert_eq!(ib_cursor_close(crsr), SUCCESS);
         assert_eq!(seen, (0..ROWS).collect::<Vec<_>>());
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// A row's and an index's life through the calls that nothing else here
+/// uses.
+#[test]
+fn rows_indexes_and_savepoints() {
+    unsafe extern "C" fn count_index(
+        arg: *mut c_void,
+        name: *const c_char,
+        _clustered: ib_bool_t,
+        _unique: ib_bool_t,
+        _n_cols: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Vec<String>`, and names are C strings.
+        unsafe {
+            let names = &mut *arg.cast::<Vec<String>>();
+            names.push(CStr::from_ptr(name).to_str().unwrap().into());
+        }
+        0
+    }
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        let (mut table, mut index): (ib_id_t, ib_id_t) = (0, 0);
+        let name = c"test/t".as_ptr();
+        assert_eq!(ib_table_get_id(name, &mut table), SUCCESS);
+        assert_eq!(ib_table_lock(trx, table, 1), SUCCESS);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(
+            ib_cursor_open_table_using_id(table, trx, &mut crsr),
+            SUCCESS
+        );
+        assert_eq!(ib_cursor_set_lock_mode(crsr, 3), SUCCESS);
+        let row = ib_clust_read_tuple_create(crsr);
+        let insert = |v: u32| {
+            assert_eq!(ib_tuple_write_u32(row, 0, v), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, row), SUCCESS);
+        };
+        let read = |crsr| {
+            let mut v = 0u32;
+            assert_eq!(ib_cursor_read_row(crsr, row), SUCCESS);
+            assert_eq!(ib_tuple_read_u32(row, 0, &mut v), SUCCESS);
+            v
+        };
+        insert(10);
+        insert(20);
+        ib_savepoint_take(trx, c"s".as_ptr().cast(), 1);
+        insert(30);
+        assert_eq!(ib_cursor_last(crsr), SUCCESS);
+        assert_eq!(read(crsr), 30);
+        assert_eq!(
+            ib_savepoint_rollback(trx, c"s".as_ptr().cast(), 1),
+            SUCCESS
+        );
+        assert_eq!(
+            ib_savepoint_rollback(trx, c"x".as_ptr().cast(), 1),
+            code(DbErr::NoSavepoint)
+        );
+        assert_eq!(ib_cursor_last(crsr), SUCCESS);
+        assert_eq!(read(crsr), 20);
+        assert_eq!(ib_cursor_prev(crsr), SUCCESS);
+        assert_eq!(read(crsr), 10);
+
+        // The smallest row that isn't below 11.
+        let key = ib_clust_search_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(key, 0, 11), SUCCESS);
+        let mut res = 0;
+        assert_eq!(ib_cursor_moveto(crsr, key, 2, &mut res), SUCCESS);
+        assert!(res < 0, "{res}");
+        assert_eq!(read(crsr), 20);
+        assert_eq!(ib_cursor_delete_row(crsr), SUCCESS);
+        ib_tuple_delete(key);
+        ib_tuple_delete(row);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+
+        // An index is made, used by its id, shown and dropped.
+        let trx = ib_trx_begin(2);
+        assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+        let mut sch: ib_idx_sch_t = null_mut();
+        let by_c1 = c"by_c1".as_ptr();
+        assert_eq!(
+            ib_index_schema_create(trx, by_c1, name, &mut sch),
+            SUCCESS
+        );
+        assert_eq!(ib_index_schema_add_col(sch, c"c1".as_ptr(), 0), SUCCESS);
+        assert_eq!(ib_index_schema_set_unique(sch), SUCCESS);
+        let mut id: ib_id_t = 0;
+        assert_eq!(ib_index_create(sch, &mut id), SUCCESS);
+        ib_index_schema_delete(sch);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        assert_eq!(ib_index_get_id(name, by_c1, &mut index), SUCCESS);
+        assert_eq!(index, id);
+
+        let indexes = |trx| {
+            let mut names = Vec::<String>::new();
+            let visitor = ib_schema_visitor_t {
+                version: 3, // IB_SCHEMA_VISITOR_TABLE_AND_INDEX
+                table: None,
+                table_col: None,
+                index: Some(count_index),
+                index_col: None,
+            };
+            let arg = (&raw mut names).cast();
+            assert_eq!(
+                ib_table_schema_visit(trx, name, &visitor, arg),
+                SUCCESS
+            );
+            names
+        };
+        let trx = ib_trx_begin(2);
+        assert_eq!(ib_cursor_open_index_using_id(id, trx, &mut crsr), SUCCESS);
+        let row = ib_sec_read_tuple_create(crsr);
+        assert_eq!(ib_cursor_first(crsr), SUCCESS);
+        let mut v = 0u32;
+        assert_eq!(ib_cursor_read_row(crsr, row), SUCCESS);
+        assert_eq!(ib_tuple_read_u32(row, 0, &mut v), SUCCESS);
+        assert_eq!(v, 10);
+        assert_eq!(ib_cursor_next(crsr), code(DbErr::EndOfIndex));
+        ib_tuple_delete(row);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_schema_lock_is_shared(trx), IB_FALSE);
+        assert_eq!(ib_schema_lock_shared(trx), SUCCESS);
+        assert_eq!(ib_schema_lock_is_shared(trx), IB_TRUE);
+        assert_eq!(ib_schema_unlock(trx), SUCCESS);
+        assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+        assert_eq!(indexes(trx), ["PRIMARY", "by_c1"]);
+        assert_eq!(ib_index_drop(trx, id), SUCCESS);
+        assert_eq!(indexes(trx), ["PRIMARY"]);
+        assert_eq!(ib_table_rename(trx, name, c"test/u".as_ptr()), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        let mut renamed: ib_id_t = 0;
+        assert_eq!(ib_table_get_id(c"test/u".as_ptr(), &mut renamed), SUCCESS);
+        assert_eq!(renamed, table);
+        assert_eq!(ib_database_drop(c"test".as_ptr()), SUCCESS);
+        assert_eq!(
+            ib_table_get_id(c"test/u".as_ptr(), &mut renamed),
+            code(DbErr::TableNotFound)
+        );
         assert_eq!(ib_shutdown(0), SUCCESS);
     }
 }

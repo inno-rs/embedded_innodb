@@ -603,6 +603,49 @@ mod tests {
         fx.no_checks_running();
     }
 
+    /// A key that becomes NULL can't be cascaded to a `NOT NULL` column: the
+    /// update of the parent is refused, and nothing has changed.
+    #[rstest]
+    #[tokio::test]
+    async fn null_is_not_cascaded_to_a_not_null_column(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let on_update = DICT_FOREIGN_ON_UPDATE_CASCADE;
+        let mut fx = parent_child(None, on_update, format).await;
+        for (name, prtype) in [("db/n1", NULLABLE), ("db/n2", NN)] {
+            fx.table(
+                name,
+                &[("id", NN), ("pr", prtype)],
+                &[
+                    ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("id", 0)]),
+                    ("k", 0, &[("pr", 0)]),
+                ],
+            )
+            .await;
+            let id = format!("{name}_fk");
+            fx.fk(&id, name, &["pr"], "db/p", &["r"], on_update);
+        }
+        let trx = fx.begin().await;
+        for name in ["db/n1", "db/n2"] {
+            fx.insert(&trx, name, &[Some(5), Some(10)]).await.unwrap();
+        }
+        let (old, null) = ([Some(1), Some(10)], [Some(1), None]);
+        assert_eq!(
+            fx.update(&trx, "db/p", &old, &null).await,
+            Err(DbErr::RowIsReferenced)
+        );
+        for name in ["db/n1", "db/n2"] {
+            assert_eq!(fx.rows(name).await, [[Some(5), Some(10)]]);
+        }
+        assert_eq!(fx.rows("db/p").await[0], old);
+        // Without the second table the first one gets the NULL.
+        fx.delete(&trx, "db/n2", 5).await.unwrap();
+        fx.update(&trx, "db/p", &old, &null).await.unwrap();
+        trx.commit().await.unwrap();
+        assert_eq!(fx.rows("db/n1").await, [[Some(5), None]]);
+        fx.no_checks_running();
+    }
+
     /// Cascades go 15 update nodes deep at most
     /// (`row_ins_cascade_n_ancestors(cascade) >= 15`).
     #[rstest]
