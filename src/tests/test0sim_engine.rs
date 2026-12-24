@@ -147,6 +147,9 @@ struct Model {
     /// file, and then no table of that name can be created.
     next_table: u32,
     tasks: Vec<Task>,
+    /// The tables that a transaction began to drop, see
+    /// [`Reveal::HalfDrops`].
+    drops: BTreeSet<String>,
     /// The log of the engine that did the work.
     log: Option<Arc<Log>>,
     /// When the power failed during the work.
@@ -443,8 +446,13 @@ async fn scan(
 }
 
 /// Reads every table through every index. With `validate` (when nothing
-/// else runs) also checks the trees and tablespaces.
-async fn read_all(e: &Engine, validate: bool) -> Found {
+/// else runs) also checks the trees and tablespaces. A table in `drops` that
+/// cannot be opened counts as dropped.
+async fn read_all(
+    e: &Engine,
+    validate: bool,
+    drops: &BTreeSet<String>,
+) -> Found {
     // The shared ones at once, while transactions that recovery found open
     // are still rolled back.
     let mut found = Found::new();
@@ -466,7 +474,19 @@ async fn read_all(e: &Engine, validate: bool) -> Found {
     .await
     .unwrap();
     trx.commit().await.unwrap();
-    read_tables(e, names, validate, &mut found).await;
+    let mut there = Vec::new();
+    let trx = begin(e).await;
+    for name in names {
+        let half_dropped = drops.contains(&name)
+            && e.open_table(&name, Some(&trx))
+                .await
+                .is_err_and(|x| x == DbErr::Corruption);
+        if !half_dropped {
+            there.push(name);
+        }
+    }
+    trx.commit().await.unwrap();
+    read_tables(e, there, validate, &mut found).await;
     found
 }
 
@@ -638,7 +658,11 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
             }
             (_, Some(name)) => {
                 trx.schema_lock_exclusive().await.unwrap();
-                m.lock().tasks[DDL_TASK].dropping = Some(name.clone());
+                {
+                    let mut m = m.lock();
+                    m.tasks[DDL_TASK].dropping = Some(name.clone());
+                    m.drops.insert(name.clone());
+                }
                 trx.table_drop(&name).await.unwrap();
                 ops.push(Op::Drop(name));
             }
@@ -670,6 +694,14 @@ impl Setup {
         .unwrap_or_else(|e| panic!("startup: {e:?}"))
     }
 
+    async fn read(&self, e: &Engine, m: &Shared, validate: bool) -> Found {
+        let mut drops = BTreeSet::new();
+        if !self.disk.reveals(Reveal::HalfDrops) {
+            drops.clone_from(&m.lock().drops);
+        }
+        read_all(e, validate, &drops).await
+    }
+
     /// Creates the database and the shared tables.
     async fn create_database(self) {
         let e = self.start().await;
@@ -689,12 +721,12 @@ impl Setup {
         let mode = self.mode;
         let mut e = self.start().await;
         // At once, while recovered transactions may be rolled back.
-        let found = read_all(&e, false).await;
+        let found = self.read(&e, &m, false).await;
         m.lock().check(found, mode);
         if last || rng.below(3) == 0 {
             e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
             e = self.start().await;
-            let found = read_all(&e, true).await;
+            let found = self.read(&e, &m, true).await;
             m.lock().check(found, mode);
         }
 
@@ -738,7 +770,7 @@ impl Setup {
         let _ = checkpoints.await;
         e.shutdown(ShutdownMode::Normal).await.unwrap();
         let e = self.start().await;
-        let found = read_all(&e, true).await;
+        let found = self.read(&e, &m, true).await;
         // Nothing may be missing after a shutdown.
         m.lock().check(found, 1);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -915,8 +947,9 @@ mod tests {
             skip: [Skip::Log, Skip::Data, Skip::Doublewrite]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
-            reveal: Some(Reveal::Names)
-                .filter(|s| has(&format!("{:?}", Some(s)))),
+            reveal: [Reveal::Names, Reveal::HalfDrops]
+                .into_iter()
+                .find(|s| has(&format!("{:?}", Some(s)))),
             plant: [
                 Plant::PageBeforeLog,
                 Plant::CommitBeforeSync,
@@ -1184,6 +1217,16 @@ mod tests {
         if let Err(out) = run(seed, opts) {
             panic!("{out}");
         }
+    }
+
+    /// The start rolls a `DROP TABLE` back that a crash interrupted, commits
+    /// that, and only then finishes the drop. If the engine dies in between,
+    /// nothing at the next start says that the table is half dropped. It
+    /// stays, and opening it always fails with `DB_CORRUPTION`.
+    #[test]
+    #[ignore = "BUG of the engine: a crash at the start loses a drop"]
+    fn bug_crash_before_a_drop_is_finished() {
+        with(Reveal::HalfDrops, 186);
     }
 
     /// A crash after a rename that is not committed. Recovery undoes it

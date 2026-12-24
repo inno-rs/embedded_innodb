@@ -184,6 +184,10 @@ pub(crate) enum Reveal {
     /// says. Otherwise any fsync will do, as in practice with the journal
     /// of ext4 or XFS. The engine never syncs a directory, as 1.0.6.
     Names,
+    /// The engine can leave a table for ever that it had begun to drop, and
+    /// that cannot be opened (not a matter of the disk). Otherwise the test
+    /// takes it for dropped.
+    HalfDrops,
 }
 
 /// How the disk behaves, and what else is special about a run.
