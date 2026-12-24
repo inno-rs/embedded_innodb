@@ -157,6 +157,12 @@ impl DictSys {
         DictLatch::Shared(s, Arc::new(()))
     }
 
+    /// Whether anyone holds the operation latch, in either mode.
+    #[cfg(test)]
+    pub fn is_operation_latched(&self) -> bool {
+        self.operation_lock.try_write().is_err()
+    }
+
     /// Sets the row id counter (`dict_boot`).
     pub async fn set_row_id(&self, row_id: u64) {
         *self.row_id.lock().await = row_id;
