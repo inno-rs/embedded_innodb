@@ -139,7 +139,7 @@ pub fn page_cur_search_with_match(
 
 /// [`page_cur_search_with_match`] for a caller that searches several
 /// pages for `tuple`: `key` is its [`TupleKey::new`].
-pub(crate) fn page_cur_search_with_key(
+pub fn page_cur_search_with_key(
     p: &[u8],
     index: &IndexDef,
     tuple: &DTuple,

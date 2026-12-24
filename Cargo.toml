@@ -76,3 +76,7 @@ harness = false
 [[bench]]
 name = "page_search"
 harness = false
+
+[[bench]]
+name = "key_prefix_search"
+harness = false
