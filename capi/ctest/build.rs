@@ -248,7 +248,8 @@ fn main() {
     writeln!(code, "pub fn linked() -> Vec<(&'static str, usize)> {{ vec![")
         .unwrap();
     for n in &linked {
-        writeln!(code, "    ({n:?}, refprog_{n}_main as usize),").unwrap();
+        writeln!(code, "    ({n:?}, refprog_{n}_main as *const () as usize),")
+            .unwrap();
     }
     writeln!(code, "] }}").unwrap();
     writeln!(code, "/// Programs that did not compile, with the first error.")
