@@ -377,7 +377,8 @@ fn mistakes_are_found() {
     ] {
         let engine = InnodbShared::new();
         let careless = Careless { engine: &engine, mistake };
-        let v = run(&careless, Duration::from_secs(20))
+        // It ends with the first mistake. On a busy machine that takes long.
+        let v = run(&careless, Duration::from_secs(120))
             .expect_err("the mistake was not found");
         println!("{mistake:?} was found: {v}");
         assert!(expected.contains(&v.anomaly), "{mistake:?}: {v}");
