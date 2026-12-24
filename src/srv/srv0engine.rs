@@ -1309,7 +1309,10 @@ impl Srv {
             }
         }
         note(self.fil.flush_file_spaces(FilType::FilTablespace).await);
-        self.data_lock.lock().take();
+        let lock = self.data_lock.lock().take();
+        if let Some(file) = lock {
+            note(file.unlock().await.map_err(DbErr::from));
+        }
         first_err
     }
 

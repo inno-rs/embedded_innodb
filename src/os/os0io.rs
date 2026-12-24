@@ -103,6 +103,11 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     fn try_lock(&self) -> IoFuture<'static, ()> {
         Box::pin(std::future::ready(Ok(())))
     }
+
+    /// Gives the lock back ([`OsFile::unlock`]).
+    fn unlock(&self) -> IoFuture<'static, ()> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// A file system: creates, opens and deletes [`IoFile`]s.
@@ -551,6 +556,11 @@ impl IoFile for StdIoFile {
     fn try_lock(&self) -> IoFuture<'static, ()> {
         let f = self.file.clone();
         Box::pin(run_blocking(move || f.try_lock()))
+    }
+
+    fn unlock(&self) -> IoFuture<'static, ()> {
+        let f = self.file.clone();
+        Box::pin(run_blocking(move || f.unlock()))
     }
 }
 
