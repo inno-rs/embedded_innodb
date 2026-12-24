@@ -43,6 +43,7 @@ use crate::{
     fil::{fil0fil::Fil, fil0types::FilHeader},
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    ut::ut0probe::probe,
 };
 
 /// The flush list: dirty pages ordered by `oldest_modification` (D8).
@@ -95,6 +96,7 @@ impl FlushList {
             m.set_flag(F_IN_FLUSH_LIST);
             set.insert((start, b));
         }
+        probe!(locked, PageChanged { page: m.page_id().unwrap(), start, end });
     }
 
     /// Up to `n` dirty pages with `oldest_modification < lsn`, oldest
@@ -146,6 +148,7 @@ impl FlushList {
             set.remove(&(m.oldest(), b));
             m.oldest_modification.store(0, Ordering::Release);
             m.clear_flag(F_IN_FLUSH_LIST);
+            probe!(locked, PageDropped { page: m.page_id().unwrap() });
         }
     }
 }
@@ -334,6 +337,7 @@ impl FlushCtx {
                     &staging[i * UNIV_PAGE_SIZE..i * UNIV_PAGE_SIZE + len],
                 )
                 .await?;
+            probe!(PageWritten { page: s.id, lsn: s.newest });
             spaces.insert(s.id.space_id, ());
         }
         for &space in spaces.keys() {

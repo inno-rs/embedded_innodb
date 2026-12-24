@@ -42,10 +42,10 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <p>At a million orders a second, the last line takes more than two months. A tool called loom does try them all, cleverly leaving out those that make no difference, and we use it for the latch of a single page. For anything larger we have to choose, and there are two good ways.</p>
 <p><b>At random.</b> At every stop, any thread may be next. This mixes the threads thoroughly, and finds bugs that need many small changes of turn.</p>
 <p><b>With few changes.</b> Each thread gets a random rank, and the highest one that can run does so. Only at a few random moments the running thread drops to the lowest rank. That sounds too tame, but it has a reason. Most bugs need only two or three things to happen in the wrong order. A thread that is held up at one bad moment, for a long time, is just what random mixing hardly ever produces. The method is called PCT.</p>
-<p>Every test runs with both, 20,000 orders each.</p>
+<p>Every test runs with both, 20,000 orders each, or 2,000 if one order takes long.</p>
 
 <h2>What the tests ask</h2>
-<p>So far, Shuttle tests the engine's <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
+<p>Shuttle tests two parts of the engine. The first is the <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
 <ul>
 <li>No two transactions have locks that exclude each other.</li>
 <li>In a deadlock, somebody has to give up, but never everybody.</li>
@@ -54,6 +54,13 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>Every wait ends.</li>
 </ul>
 <p>The last one costs nothing. If all threads sleep and none can wake another, Shuttle sees that and reports it. That is how it would find the lost wake-up above.</p>
+<p>The second part is about <a href="versions.html">old versions</a>. Writers change rows and commit, readers open their <em>views</em>, each of which must keep seeing the rows as they were at one moment, and <a href="purge.html">purge</a> throws away what nobody needs any more. In every order, these must hold:</p>
+<ul>
+<li>A view sees the commits before its moment, also those that were just being finished, and none after it.</li>
+<li>Purge never throws away a version that an open view still needs.</li>
+<li>If a reader asks for a moment in the past, it gets the rows of that moment or a clear “that is gone”, never a mixture.</li>
+</ul>
+<p>The transactions and purge are the real ones. Only the table is replaced, by a simple map. These tests found a real bug: when the setting for how much history to keep was changed at a bad moment, history that had been promised could be thrown away.</p>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>

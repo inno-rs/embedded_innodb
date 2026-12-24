@@ -21,6 +21,15 @@ pub(crate) mod test0cancel;
 #[cfg(test)]
 pub(crate) mod test0fsync;
 
+/// Events that the engine reports to a test, which checks them or stops
+/// the engine there.
+#[cfg(test)]
+pub(crate) mod test0event;
+
+/// The rules that the events of a simulation are checked against.
+#[cfg(test)]
+pub(crate) mod test0rules;
+
 /// Runs a test under many thread schedules with Shuttle.
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;

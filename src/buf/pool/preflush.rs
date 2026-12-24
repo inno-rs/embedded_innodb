@@ -7,6 +7,8 @@
 //! `buf_pool_get_oldest_modification`, `fil_flush_file_spaces`.
 
 use super::api::BufferPool;
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     fil::fil0types::FilType,
     innodb::innodb0types::Lsn,
@@ -15,6 +17,10 @@ use crate::{
 
 impl<P: BufferPool> Preflush for P {
     fn oldest_modification(&self) -> Option<Lsn> {
+        #[cfg(test)]
+        if is_planted(Plant::CheckpointTooFar) {
+            return None;
+        }
         BufferPool::oldest_modification(self)
     }
 

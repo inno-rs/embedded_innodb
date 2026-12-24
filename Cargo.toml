@@ -22,6 +22,11 @@ members = [".", "book", "spec", "harness", "capi", "capi/abi", "capi/ctest", "or
 default-members = [".", "harness", "capi", "capi/abi", "capi/ctest"]
 resolver = "3"
 
+[features]
+# What tests in other crates need to look into the engine
+# (`LockSys::on_suspend`). Only `harness` turns it on.
+test-hooks = []
+
 [dev-dependencies]
 rstest = { version = "0.26.1" }
 criterion = { version = "0.7.0" }

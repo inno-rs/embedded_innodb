@@ -109,6 +109,19 @@ jobs:
         TURMOIL_SEEDS: "300"
       run: cargo test --lib test0sim_engine
 
+  # Nothing of the events, hooks and libraries of the simulation tests may be
+  # in a release build.
+  release-without-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: release-without-tests
+    - name: Look for test code in the release library
+      run: .github/check-release.sh
+
   # The C ABI (capi/): Rust tests of the extern "C" functions, the C smoke
   # test, the compile-and-link check of the original 1.0.6 test programs
   # (needs the oracle submodule for their sources), and a C program linked

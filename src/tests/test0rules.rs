@@ -1,0 +1,161 @@
+//! The rules that the engine has to keep while it runs, checked in the
+//! [`Trace`] of a simulation.
+//!
+//! A look at the tables after a crash shows a broken rule only if the power
+//! failed at the one moment when it mattered. The trace shows it whenever it
+//! was broken.
+//!
+//! What is durable is the word of the simulated disk, never the engine's.
+//! For each rule there is a planted bug ([`Plant`]) that it must find.
+
+use std::{cell::Cell, collections::BTreeMap};
+
+use crate::{
+    innodb::innodb0types::{Lsn, PageId},
+    tests::test0event::{
+        Before, CheckpointStarted, DiskWrite, FileSynced, LogDurable,
+        LogRecovered, LogSynced, OrFail, PageChanged, PageDropped, PowerOff,
+        Trace, TrxCommitted,
+    },
+};
+
+/// Checks all rules. Panics if one was broken.
+pub(crate) fn check(trace: &Trace) {
+    log_first(trace);
+    durable_means_synced(trace);
+    checkpoints_pass_nothing(trace);
+}
+
+/// How much of the log is certainly on the disk.
+fn synced_log(before: &Before<'_>) -> Lsn {
+    let synced = before.last::<LogSynced>().map_or(0, |e| e.up_to);
+    // What recovery has read after a power failure is there.
+    let found = before.last::<LogRecovered>().map_or(0, |e| e.up_to);
+    synced.max(found)
+}
+
+/// No page is written, not even to the doublewrite buffer, before the log
+/// of its changes is synced. Otherwise a crash could leave changes that
+/// recovery doesn't know and can't undo.
+fn log_first(trace: &Trace) {
+    trace.each(|w: &DiskWrite, before| {
+        let log = synced_log(before);
+        match w.pages.iter().find(|p| p.lsn > log) {
+            None => Ok(()),
+            Some(early) => Err(format!(
+                "{} was written with changes up to LSN {}, but the log is \
+                 only synced up to {log}",
+                early.page, early.lsn
+            )),
+        }
+    });
+}
+
+/// The log of a commit is synced before the commit returns, if
+/// `flush_log_at_trx_commit` is 1, and so is all that the engine calls
+/// durable. After a power failure, recovery finds it.
+fn durable_means_synced(trace: &Trace) {
+    trace.each(|c: &TrxCommitted, before| {
+        let Some(lsn) = c.lsn.filter(|_| c.flush_mode == 1) else {
+            return Ok(());
+        };
+        let log = synced_log(before);
+        (lsn <= log).or_fail(|| {
+            format!(
+                "transaction {} has committed at LSN {lsn}, but the log is \
+                 only synced up to {log}",
+                c.trx
+            )
+        })
+    });
+    trace.each(|d: &LogDurable, before| {
+        let log = synced_log(before);
+        (d.up_to <= log).or_fail(|| {
+            format!(
+                "the engine takes the log for durable up to LSN {}, but it \
+                 is only synced up to {log}",
+                d.up_to
+            )
+        })
+    });
+    trace.each(|r: &LogRecovered, before| {
+        let log = before.last::<LogSynced>().map_or(0, |e| e.up_to);
+        (r.up_to >= log).or_fail(|| {
+            format!(
+                "recovery read the log up to LSN {}, but it was synced up \
+                 to {log}",
+                r.up_to
+            )
+        })
+    });
+}
+
+/// A checkpoint at LSN `c` lets recovery ignore the log before `c`. So all
+/// changes that begin before `c` must be in pages that are synced, even
+/// before the checkpoint is written: it may reach the disk at once.
+///
+/// Only changes since the last start are looked at, not those that recovery
+/// repeats.
+fn checkpoints_pass_nothing(trace: &Trace) {
+    // For each page the changes that are not on the disk, and their places
+    // in the trace.
+    let mut unsynced = BTreeMap::<_, Vec<(usize, &PageChanged)>>::new();
+    let key = |p: PageId| (p.space_id, p.page_no);
+    for (i, event) in trace.iter() {
+        if let Some(c) = event.downcast_ref::<PageChanged>() {
+            let changes = unsynced.entry(key(c.page)).or_default();
+            changes.push((i, c));
+        } else if let Some(s) = event.downcast_ref::<FileSynced>() {
+            for image in &s.pages {
+                if let Some(changes) = unsynced.get_mut(&key(image.page)) {
+                    changes.retain(|(_, c)| c.end > image.lsn);
+                }
+            }
+        } else if let Some(d) = event.downcast_ref::<PageDropped>() {
+            unsynced.remove(&key(d.page));
+        } else if event.is::<PowerOff>() {
+            unsynced.clear();
+        } else if let Some(c) = event.downcast_ref::<CheckpointStarted>() {
+            let passed = unsynced
+                .values()
+                .filter_map(|changes| changes.first())
+                .find(|(_, change)| change.start < c.lsn);
+            if let Some(&(place, change)) = passed {
+                let why = format!(
+                    "the checkpoint at LSN {} passes a change at LSN {} of \
+                     {}, which is not synced",
+                    c.lsn, change.start, change.page
+                );
+                trace.fail(&why, [place, i].into());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Planted bugs.
+
+/// A bug that a test switches on in the engine, to see that a rule finds
+/// it. The engine asks for it under `#[cfg(test)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Plant {
+    /// The flush of a page doesn't wait for the log.
+    PageBeforeLog,
+    /// A commit writes the log, but returns without the fsync.
+    CommitBeforeSync,
+    /// A checkpoint is made as if no page had changes to write.
+    CheckpointTooFar,
+}
+
+thread_local! {
+    static PLANTED: Cell<Option<Plant>> = const { Cell::new(None) };
+}
+
+/// Switches `bug` on for this thread.
+pub(crate) fn plant(bug: Option<Plant>) {
+    PLANTED.set(bug);
+}
+
+pub(crate) fn is_planted(bug: Plant) -> bool {
+    PLANTED.get() == Some(bug)
+}

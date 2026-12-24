@@ -10,6 +10,10 @@
 //! simulated thread and takes a random simulated time, so that tasks
 //! interleave and the power can fail while an operation is running.
 //!
+//! The disk reports its writes, syncs and power failures as events, to the
+//! recorder of the thread that uses it ([`super::test0event`]). They say
+//! what is really durable, whatever the engine believes.
+//!
 //! # What differs from the files of `turmoil-fs` 0.1
 //!
 //! * It is kinder than a real disk in the ways of [`Reveal`]. Most of them
@@ -43,13 +47,18 @@ use crate::{
         FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID as FIL_PAGE_SPACE_ID, FIL_PAGE_LSN,
         FIL_PAGE_OFFSET,
     },
-    innodb::innodb0types::UNIV_PAGE_SIZE,
-    log::log0types::{LOG_BLOCK_SIZE, LOG_FILE_HDR_SIZE},
+    innodb::innodb0types::{Lsn, PageId, UNIV_PAGE_SIZE},
+    log::{
+        log0block::{log_block_get_data_len, log_block_get_hdr_no},
+        log0types::{LOG_BLOCK_SIZE, LOG_FILE_HDR_SIZE},
+    },
     mach::mach0data::{mach_read_from_4, mach_read_from_8},
     os::{
         os0file::{CreateMode, OpenFlags, OsError, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
+    tests::{test0event::PageImage, test0rules::Plant},
+    ut::ut0probe::probe,
 };
 
 // ---------------------------------------------------------------------
@@ -197,13 +206,84 @@ pub(crate) enum Reveal {
     DictTrx,
 }
 
-/// How the disk behaves.
+/// How the disk behaves, and what else is special about a run.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Options {
     pub(crate) skip: Option<Skip>,
     pub(crate) reveal: Option<Reveal>,
+    /// A bug to switch on in the engine.
+    pub(crate) plant: Option<Plant>,
+    /// Check only the contents of the tables, not the rules.
+    pub(crate) only_contents: bool,
     /// Print every operation.
     pub(crate) trace: bool,
+}
+
+/// How far the log is durable, from the headers of the blocks written.
+#[derive(Debug, Default)]
+struct LogProgress {
+    /// The blocks not synced since they were last written, by the LSN of
+    /// their start.
+    unsynced: BTreeMap<Lsn, UnsyncedBlock>,
+    /// The end of the log in the last block written.
+    written: Lsn,
+    /// All of the log up to here is durable.
+    synced: Lsn,
+}
+
+#[derive(Debug)]
+struct UnsyncedBlock {
+    file: PathBuf,
+    /// How much of the block an earlier sync made durable.
+    synced: Lsn,
+}
+
+impl LogProgress {
+    /// Whole blocks were written to `file`.
+    fn write(&mut self, file: &Path, blocks: &[u8]) {
+        for block in blocks.chunks_exact(LOG_BLOCK_SIZE) {
+            // Blocks are numbered from 1. (The number starts again after
+            // 2^30 blocks, which no test writes.) An engine that has lost
+            // its log can write an empty one.
+            let no = Lsn::from(log_block_get_hdr_no(block));
+            let Some(n) = no.checked_sub(1) else { continue };
+            let start = n * LOG_BLOCK_SIZE as Lsn;
+            let end = start + log_block_get_data_len(block) as Lsn;
+            let synced = self.synced.clamp(start, end);
+            self.unsynced
+                .entry(start)
+                .or_insert(UnsyncedBlock { file: file.to_owned(), synced });
+            self.written = end;
+        }
+    }
+
+    /// The files for which `is_it` holds were synced.
+    fn sync(&mut self, is_it: impl Fn(&Path) -> bool) {
+        self.unsynced.retain(|_, b| !is_it(&b.file));
+        let first = self.unsynced.values().next();
+        self.synced = first.map_or(self.written, |b| b.synced);
+    }
+
+    /// Only what was synced is sure to be left.
+    fn power_off(&mut self) {
+        self.unsynced.clear();
+        self.written = self.synced;
+    }
+}
+
+/// The pages in a write to a data file. Empty ones don't count.
+fn pages_in(buf: &[u8]) -> Vec<PageImage> {
+    let field = |page: &[u8], at| mach_read_from_4(&page[at..]);
+    buf.chunks_exact(UNIV_PAGE_SIZE)
+        .map(|page| PageImage {
+            page: PageId {
+                space_id: field(page, FIL_PAGE_SPACE_ID),
+                page_no: field(page, FIL_PAGE_OFFSET),
+            },
+            lsn: mach_read_from_8(&page[FIL_PAGE_LSN..]),
+        })
+        .filter(|image| image.lsn > 0)
+        .collect()
 }
 
 #[derive(Debug)]
@@ -229,6 +309,9 @@ struct State {
     old_tail: bool,
     /// Whether the last write to `ibdata1` was to the doublewrite buffer.
     in_dblwr: bool,
+    /// For each data file, the pages written since it was last synced.
+    unsynced_pages: BTreeMap<PathBuf, Vec<PageImage>>,
+    log: LogProgress,
 }
 
 struct Inner {
@@ -290,6 +373,8 @@ impl Disk {
                 alive: BTreeMap::new(),
                 old_tail: false,
                 in_dblwr: false,
+                unsynced_pages: BTreeMap::new(),
+                log: LogProgress::default(),
             }),
             power: Notify::new(),
         }))
@@ -309,6 +394,12 @@ impl Disk {
     pub(crate) fn fail_after(&self, n: u64) {
         let mut st = self.0.st.lock();
         st.fail_at = st.steps + n;
+    }
+
+    /// Fails the power now.
+    pub(crate) fn cut_power(&self) {
+        self.0.st.lock().failed = true;
+        self.0.power.notify_waiters();
     }
 
     /// Waits for the power to fail.
@@ -334,6 +425,9 @@ impl Disk {
         st.names.clear();
         st.alive.clear();
         st.old_tail = !self.reveals(Reveal::LogTail);
+        st.unsynced_pages.clear();
+        st.log.power_off();
+        probe!(locked, PowerOff {});
         if self.0.opts.trace {
             println!("{} power off, files {hash:016x}", st.steps);
         }
@@ -629,6 +723,7 @@ impl IoBackend for Disk {
                 d.unlink_handles(&path);
                 let mut st = d.0.st.lock();
                 st.sizes.remove(&path);
+                st.unsynced_pages.remove(&path);
                 st.names.insert(path);
             }
             d.end(0).await;
@@ -672,6 +767,9 @@ impl IoBackend for Disk {
                     if let Some(size) = m.remove(&from) {
                         m.insert(to.clone(), size);
                     }
+                }
+                if let Some(pages) = st.unsynced_pages.remove(&from) {
+                    st.unsynced_pages.insert(to, pages);
                 }
             }
             d.end(0).await;
@@ -751,12 +849,57 @@ impl Handle {
                 let page = offset / UNIV_PAGE_SIZE as u64;
                 self.disk.0.st.lock().in_dblwr = DBLWR_PAGES.contains(&page);
             }
+            self.report_write(buf, offset);
         }
         self.disk.end(2).await;
         if self.sync {
             self.sync_now()?;
         }
         Ok(())
+    }
+
+    fn report_write(&self, buf: &[u8], offset: u64) {
+        let mut st = self.disk.0.st.lock();
+        let mut pages = Vec::new();
+        if name_is(&self.path, "ib_logfile") {
+            if offset >= LOG_FILE_HDR_SIZE as u64 {
+                st.log.write(&self.path, buf);
+            }
+        } else {
+            pages = pages_in(buf);
+            // In `ibdata1` they can also be copies, in the doublewrite
+            // buffer.
+            let first = (offset / UNIV_PAGE_SIZE as u64) as u32;
+            let places = first..first + (buf.len() / UNIV_PAGE_SIZE) as u32;
+            let copies = name_is(&self.path, "ibdata");
+            let at_home = pages.iter().filter(|image| {
+                let PageId { space_id, page_no } = image.page;
+                places.contains(&page_no) && (!copies || space_id == 0)
+            });
+            let file = self.path.clone();
+            st.unsynced_pages.entry(file).or_default().extend(at_home);
+        }
+        probe!(
+            locked,
+            DiskWrite {
+                file: self.path.clone(),
+                offset,
+                len: buf.len(),
+                pages
+            }
+        );
+    }
+
+    fn report_sync(&self) {
+        let mut st = self.disk.0.st.lock();
+        let pages = st.unsynced_pages.remove(&self.path).unwrap_or_default();
+        probe!(locked, FileSynced { file: self.path.clone(), pages });
+        if name_is(&self.path, "ib_logfile") {
+            // See `Reveal::Logs`.
+            let all = !self.disk.reveals(Reveal::Logs);
+            st.log.sync(|file| all || file == self.path);
+            probe!(locked, LogSynced { up_to: st.log.synced });
+        }
     }
 
     async fn fsync(&self) -> OsResult<()> {
@@ -785,6 +928,7 @@ impl Handle {
             self.disk.sync_logs(parent(&self.path));
         }
         self.disk.commit_journal();
+        self.report_sync();
         Ok(())
     }
 

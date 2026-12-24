@@ -56,7 +56,10 @@ use crate::{
             trx_undo_set_state_at_finish, trx_undo_set_state_at_prepare,
         },
     },
-    ut::ut0sync::{AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard},
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard},
+    },
 };
 
 /// A named savepoint (`trx_named_savept_t`).
@@ -670,6 +673,11 @@ impl Trx {
         if wrote {
             sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
         }
+        probe!(TrxCommitted {
+            trx: id,
+            lsn: commit_lsn,
+            flush_mode: sys.flush_log_at_trx_commit()
+        });
         Ok(commit_lsn)
     }
 
