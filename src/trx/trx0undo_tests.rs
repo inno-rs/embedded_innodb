@@ -11,13 +11,15 @@ mod tests {
             fsp0sys::create_system_tablespace,
         },
         innodb::innodb0types::{DbErr, PageNo},
-        page::page0types::be,
+        mtr::mtr0mtr::MtrPage,
+        page::page0types::{PageWrite, be},
         trx::{
             trx0rec::{
                 RollPtr, UndoField, trx_undo_page_report_insert,
                 trx_undo_rec_get_undo_no, trx_undo_rec_parse,
             },
             trx0rseg::{RsegHeader, TrxRseg, trx_rseg_mem_create},
+            trx0sys::{RsegSlot, TrxSysHeader},
             trx0undo::*,
         },
     };
@@ -871,5 +873,190 @@ mod tests {
         let t = commit_and_replay(&mut io, before).await;
         assert_eq!(t, vec![MLogUndoHdrDiscard]);
         fsp_validate(&mut io, 0).await.unwrap();
+    }
+
+    /// The bytes of page 3 and the redo records after `f` wrote to it.
+    async fn written(f: impl FnOnce(MtrPage<'_>)) -> (Vec<u8>, Vec<u8>) {
+        let mut io = MemSpaces::new();
+        io.create_space(0, 64);
+        f(io.page_mut(0, 3).await.unwrap());
+        io.commit().await.unwrap();
+        let page = io.page(0, 3).await.unwrap().to_vec();
+        (page, io.committed.pop().expect("a record group"))
+    }
+
+    /// The setters of the header views give the page and the redo records
+    /// of the write calls at the offsets of 1.0.6.
+    #[tokio::test]
+    async fn header_setters_log_the_field_writes() {
+        const TRX_ID: u64 = 0x0102_0304_0506_0708;
+        const LOG: usize = 300;
+        let xid = Xid {
+            format_id: 0x1122_3344,
+            gtrid_length: 5,
+            bqual_length: 6,
+            data: std::array::from_fn(|i| i as u8),
+        };
+        let by_view = written(|p| {
+            let mut p = UndoPage::new_checked(p).unwrap();
+            p.set_page_start(0x0123);
+            p.set_page_free(0x0456);
+            p.set_seg_state(TrxUndoState::Prepared);
+            p.set_last_log(0x0789);
+            let mut h = p.log_header_mut(LOG).unwrap();
+            h.set_trx_id(TRX_ID);
+            h.set_trx_no(TRX_ID + 1);
+            h.set_del_marks(true);
+            h.set_log_start(0x0ABC);
+            h.set_xid_exists(true);
+            h.set_dict_trans(true);
+            h.set_table_id(TRX_ID + 2);
+            h.set_next_log(0x0DEF);
+            h.set_prev_log(0x1234);
+            h.write_xid(&xid).unwrap();
+        })
+        .await;
+        let by_call = written(|mut p| {
+            p.write_u16(40, 0x0123);
+            p.write_u16(42, 0x0456);
+            p.write_u16(56, 5);
+            p.write_u16(58, 0x0789);
+            p.write_u64(LOG, TRX_ID);
+            p.write_u64(LOG + 8, TRX_ID + 1);
+            p.write_u16(LOG + 16, 1);
+            p.write_u16(LOG + 18, 0x0ABC);
+            p.write_u8(LOG + 20, 1);
+            p.write_u8(LOG + 21, 1);
+            p.write_u64(LOG + 22, TRX_ID + 2);
+            p.write_u16(LOG + 30, 0x0DEF);
+            p.write_u16(LOG + 32, 0x1234);
+            p.write_u32(LOG + 46, 0x1122_3344);
+            p.write_u32(LOG + 50, 5);
+            p.write_u32(LOG + 54, 6);
+            p.write_bytes(LOG + 58, &xid.data);
+        })
+        .await;
+        assert_eq!(by_view, by_call);
+        let p = UndoPage::new_checked(&by_view.0[..]).unwrap();
+        assert_eq!((p.page_start(), p.page_free()), (0x0123, 0x0456));
+        assert_eq!(p.seg_state().unwrap(), TrxUndoState::Prepared);
+        assert_eq!(p.last_log(), 0x0789);
+        let h = p.log_header(LOG).unwrap();
+        assert_eq!((h.trx_id(), h.trx_no()), (TRX_ID, TRX_ID + 1));
+        assert!(h.del_marks() && h.xid_exists() && h.dict_trans());
+        assert_eq!((h.log_start(), h.table_id()), (0x0ABC, TRX_ID + 2));
+        assert_eq!((h.next_log(), h.prev_log()), (0x0DEF, 0x1234));
+        assert_eq!(h.xid().unwrap(), xid);
+
+        let by_view = written(|p| {
+            let mut h = RsegHeader::new_checked(p).unwrap();
+            h.set_max_size(0x0102_0304);
+            h.set_history_size(7);
+            h.set_undo_slot(1023, 9);
+        })
+        .await;
+        let by_call = written(|mut p| {
+            p.write_u32(38, 0x0102_0304);
+            p.write_u32(42, 7);
+            p.write_u32(72 + 1023 * 4, 9);
+        })
+        .await;
+        assert_eq!(by_view, by_call);
+        let h = RsegHeader::new_checked(&by_view.0[..]).unwrap();
+        assert_eq!((h.max_size(), h.history_size()), (0x0102_0304, 7));
+        assert_eq!((h.undo_slot(1022), h.undo_slot(1023)), (0, 9));
+
+        let slot = RsegSlot { space: 0x0A0B_0C0D, page_no: 0x0E0F_1011 };
+        let by_view = written(|p| {
+            let mut h = TrxSysHeader::new_checked(p).unwrap();
+            h.set_trx_id_store(TRX_ID);
+            h.set_rseg(255, slot);
+            h.set_file_format(0);
+        })
+        .await;
+        let by_call = written(|mut p| {
+            p.write_u64(38, TRX_ID);
+            p.write_u32(56 + 255 * 8, 0x0A0B_0C0D);
+            p.write_u32(60 + 255 * 8, 0x0E0F_1011);
+            p.write_u64(16384 - 16, 2745987765 << 32 | 3645922177);
+        })
+        .await;
+        assert_eq!(by_view, by_call);
+        let h = TrxSysHeader::new_checked(&by_view.0[..]).unwrap();
+        assert_eq!((h.trx_id_store(), h.rseg(255)), (TRX_ID, slot));
+        assert_eq!(h.file_format_id(), Some(0));
+    }
+
+    /// The compound undo page operations change exactly the bytes that
+    /// they changed when they wrote the fields by offset.
+    #[test]
+    fn compound_operations_write_the_same_bytes() {
+        use crate::{innodb::innodb0types::TrxId, log::log0apply};
+        fn put(p: &mut [u8], changes: &[(usize, &[u8])]) {
+            for &(off, b) in changes {
+                p[off..off + b.len()].copy_from_slice(b);
+            }
+        }
+        const ID: TrxId = TrxId(0x0102_0304_0506_0708);
+        const ID_BYTES: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8];
+        let mut p: Vec<u8> = (0..16384).map(|i| (i * 7) as u8).collect();
+        let mut want = p.clone();
+
+        log0apply::trx_undo_page_init(&mut p, 1);
+        put(&mut want, &[(24, &[0, 2]), (38, &[0, 1, 0, 56, 0, 56])]);
+        assert!(p == want, "init");
+
+        // The first log header, at 86. Its records start at 132.
+        put(&mut p, &[(42, &[0, 86]), (58, &[0, 0])]);
+        put(&mut want, &[(42, &[0, 86]), (58, &[0, 0])]);
+        assert_eq!(log0apply::trx_undo_header_create(&mut p, ID), Ok(86));
+        put(
+            &mut want,
+            &[
+                (40, &[0, 132, 0, 132]),
+                (56, &[0, 1, 0, 86]),
+                (86, ID_BYTES),
+                (102, &[0, 1, 0, 132, 0, 0]),
+                (116, &[0, 0, 0, 0]),
+            ],
+        );
+        assert!(p == want, "first header");
+
+        log0apply::trx_undo_page_add_undo_rec(&mut p, b"rec").unwrap();
+        put(&mut want, &[(42, &[0, 139]), (132, b"\0\x8brec\0\x84")]);
+        assert!(p == want, "record");
+
+        // The second log header, at 139, linked to the first.
+        assert_eq!(log0apply::trx_undo_header_create(&mut p, ID), Ok(139));
+        put(
+            &mut want,
+            &[
+                (40, &[0, 185, 0, 185]),
+                (58, &[0, 139]),
+                (116, &[0, 139]),
+                (139, ID_BYTES),
+                (155, &[0, 1, 0, 185, 0, 0]),
+                (169, &[0, 0, 0, 86]),
+            ],
+        );
+        assert!(p == want, "second header");
+
+        log0apply::trx_undo_discard_latest_update_undo(&mut p).unwrap();
+        put(
+            &mut want,
+            &[(40, &[0, 132, 0, 139]), (56, &[0, 2, 0, 86]), (116, &[0, 0])],
+        );
+        assert!(p == want, "discard");
+
+        assert_eq!(
+            log0apply::trx_undo_insert_header_reuse(&mut p, ID),
+            Ok(86)
+        );
+        put(&mut want, &[(40, &[0, 132, 0, 132]), (56, &[0, 1])]);
+        assert!(p == want, "reuse");
+
+        log0apply::trx_undo_erase_page_end(&mut p).unwrap();
+        want[132..16376].fill(0xFF);
+        assert!(p == want, "erase");
     }
 }
