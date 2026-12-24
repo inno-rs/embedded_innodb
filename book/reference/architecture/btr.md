@@ -89,8 +89,8 @@ levels.
 `src/btr/btr0pcur.rs` is the persistent cursor: open (by search or at either
 end), moves within a page and across pages in both directions with the 1.0.6
 latch coupling, and `store_position`/`restore_position`, which restores without
-a search when the page's modify clock is unchanged and otherwise searches for
-the stored ordering prefix. To latch left to right, a backward move commits and
+a search when the page is still in the same frame with the same modify clock, and
+otherwise searches for the stored ordering prefix. To latch left to right, a backward move commits and
 then searches again. Unlike 1.0.6, it searches for the last key below the lower
 limit of its page, which is the key of the node pointer that the last search
 followed, so it doesn't need the link to the previous page. If the limit isn't

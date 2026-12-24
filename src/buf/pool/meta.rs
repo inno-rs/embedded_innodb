@@ -12,6 +12,11 @@ use crate::innodb::innodb0types::{Lsn, PageId};
 /// Index into a descriptor table.
 pub type DescId = u32;
 
+/// A frame and its [`FrameMeta::modify_clock`]. If they are the same as
+/// before, the page has been in the pool all the time and no record of it
+/// has moved. The clock alone doesn't tell: every frame has its own.
+pub type ModifyClock = (DescId, u64);
+
 /// Encoded "no page" value of [`FrameMeta::page_id`].
 pub const NO_PAGE: u64 = u64::MAX;
 

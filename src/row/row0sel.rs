@@ -38,9 +38,10 @@ use crate::{
         },
     },
     read::read0read::ReadView,
-    rem::rem0cmp::cmp_data_data,
+    rem::{rem0cmp::cmp_data_data, rem0rec::BTR_EXTERN_FIELD_REF_SIZE},
     row::{
         row0env::RowEnv,
+        row0ext::{BtrExtern, ExternRead},
         row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
         row0row::{
@@ -295,7 +296,8 @@ async fn sel_restore_position<IO: BtrIo + ?Sized>(
 
 /// `row_sel_sec_rec_is_for_clust_rec`: could the secondary index record
 /// `sec` be an entry of the clustered index record (version) `clust`?
-fn sec_rec_is_for_clust_rec(
+async fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
     table: &RowTable,
     index: &RowIndex,
     sec: &RecCopy,
@@ -315,9 +317,29 @@ fn sec_rec_is_for_clust_rec(
         let mut c = clust_values.get(pos)?;
         let s = sec_values.get(i)?;
         let prefix = index.prefix_len(i);
+        let fetched;
         if prefix > 0
-            && let Some(d) = c
+            && let Some(mut d) = c
         {
+            if clust.is_ext(pos) {
+                let local = d.len() - BTR_EXTERN_FIELD_REF_SIZE;
+                if local < prefix {
+                    // row_sel_sec_rec_is_for_blob. 1.0.6 cuts the value to
+                    // the length of the key, so a key "ab" fits a value
+                    // "abc", too.
+                    fetched =
+                        BtrExtern { io: &mut *io, index: &table.clust().def }
+                            .ext_prefix(d, prefix)
+                            .await?;
+                    if fetched.is_empty() {
+                        // Not written yet, or being freed.
+                        return Ok(false);
+                    }
+                    d = &fetched;
+                } else {
+                    d = &d[..local];
+                }
+            }
             let len = dtype_get_at_most_n_mbchars(
                 col.prtype,
                 col.mbminlen,
@@ -432,7 +454,7 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         if (old_vers
             || iso == IsolationLevel::ReadUncommitted
             || sec.is_deleted())
-            && !sec_rec_is_for_clust_rec(&table, index, sec, &c)?
+            && !sec_rec_is_for_clust_rec(io, &table, index, sec, &c).await?
         {
             return Ok(None);
         }

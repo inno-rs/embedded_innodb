@@ -28,17 +28,22 @@ mod tests {
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_SHIFT, DICT_UNIQUE, DictTable,
         },
         fil::fil0types::FILL_NULL,
+        innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
+        mtr::mtr0env::PageEnv,
         row::{
             row0env::RowEnv,
             row0ext::{BtrExtern, ExternRead},
-            row0ins::{InsNode, row_insert_for_client},
+            row0ins::{InsNode, row_ins_step, row_insert_for_client},
             row0sel::{
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
             row0test::{Env, SPACE, key1, t1_row, validate_extern_pages},
             row0types::{RowTable, col_dtype, data_field},
-            row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+            row0updn::{
+                UpdNode, row_upd_calc_diff, row_upd_step,
+                row_update_for_client,
+            },
         },
         srv::KeyFormat,
         tests::{test0crash::CrashIo, test0pool::PoolOpts},
@@ -416,6 +421,69 @@ mod tests {
         assert!(n_failed > 3, "only {n_failed} rollbacks failed");
     }
 
+    /// The tablespace is full. The rollback of the statement finds a
+    /// reference to a part of the value, or an empty one if not even the
+    /// first page was written.
+    #[tokio::test]
+    #[ignore = "BUG, as in 1.0.6: the rollback needs a free extent, too"]
+    async fn bug_a_value_that_does_not_fit_stays() {
+        let mut e = Env::new(KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(Format::Dynamic.flags()).await);
+        let PageEnv::Mem(pages) = &e.io else { unreachable!() };
+        pages.lock().await.spaces.set_max_size(SPACE, Some(0));
+        let env = e.row_env(&[&t]);
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let short = b"short".to_vec();
+        insert(&env, &trx, &t, 1, &short).await;
+        let mut before = vec![(1, short.clone())];
+
+        // The first page in the reference after each failure.
+        let mut found = vec![];
+        for len in [300_000, 75_000, 15_000] {
+            loop {
+                let c1 = before.len() as u32 + 1;
+                let value = noise(c1.into(), len);
+                let mut node = InsNode::new(t.clone());
+                node.row = t1_row(&t, c1, Some(&c2(c1)), Some(&value));
+                let savept = trx.savept_take();
+                let mut io = e.io.mtr().await.unwrap();
+                let (r, _) =
+                    row_ins_step(&mut io, &env, &trx, &mut node).await;
+                drop(io);
+                if r.is_ok() {
+                    before.push((c1, value));
+                    continue;
+                }
+                assert_eq!(r, Err(DbErr::OutOfFileSpace));
+                found.push(reference(&e, &t, c1).await.map(|(no, _)| no));
+                let undo = &mut env.undoer();
+                trx.general_rollback(Some(savept), undo).await.unwrap();
+                assert!(rows(&e, &t).await == before, "insert of {len}");
+                break;
+            }
+            let mut node = node_on(&e, &t, 1).await;
+            node.update = row_upd_calc_diff(
+                &t,
+                &t1_row(&t, 1, Some(&c2(1)), Some(&short)),
+                &t1_row(&t, 1, Some(&c2(1)), Some(&noise(1, len))),
+            );
+            let savept = trx.savept_take();
+            let mut io = e.io.mtr().await.unwrap();
+            let (r, _) = row_upd_step(&mut io, &env, &trx, &mut node).await;
+            drop(io);
+            assert_eq!(r, Err(DbErr::OutOfFileSpace));
+            found.push(reference(&e, &t, 1).await.map(|(no, _)| no));
+            let undo = &mut env.undoer();
+            trx.general_rollback(Some(savept), undo).await.unwrap();
+            assert!(rows(&e, &t).await == before, "update to {len}");
+        }
+        trx.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+        assert!(found.contains(&Some(0)), "{found:?}");
+        assert!(found.iter().flatten().any(|no| *no != 0), "{found:?}");
+    }
+
     /// Freeing a value logs little for each page, but a value of enough
     /// pages would not fit in one mini-transaction either.
     #[tokio::test]
@@ -543,6 +611,84 @@ mod tests {
             assert!(r.await.unwrap() > 0);
         }
         e.validate(&t).await;
+    }
+
+    /// The keys of the rows that `trx` finds with the index on `c3`.
+    async fn keys_by_c3(
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+    ) -> Vec<u32> {
+        let mut pb = Prebuilt::new(t.clone(), 2);
+        pb.need_to_access_clustered = true;
+        let mut keys = vec![];
+        let mut op = CurOp::MoveTo;
+        loop {
+            let r = row_search_for_client(
+                env,
+                trx,
+                &mut pb,
+                SrchMode::G,
+                MatchMode::Default,
+                op,
+            )
+            .await;
+            match r {
+                Ok(()) => {
+                    let c1 = pb.current().unwrap().field(0).unwrap();
+                    keys.push(u32::from_be_bytes(c1.try_into().unwrap()));
+                    pb.row_cache.next();
+                }
+                Err(DbErr::EndOfIndex | DbErr::RecordNotFound) => return keys,
+                Err(e) => panic!("{e:?}"),
+            }
+            op = CurOp::Next;
+        }
+    }
+
+    /// A scan by the prefix index on an off-page column finds each row once,
+    /// also if it has to compare the entry with the value of the row.
+    #[rstest]
+    #[tokio::test]
+    async fn a_scan_by_an_off_page_column_finds_every_row(
+        #[values(Format::Compact, Format::Dynamic, Format::Compressed(8192))]
+        format: Format,
+    ) {
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 512);
+        opts.zip_size = format.zip_size();
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        let env = e.row_env(&[&t]);
+        let begin = |level| e.sys.trx_begin(level);
+        let (big, big2) = (noise(1, 20_000), noise(2, 20_000));
+        let trx = begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &trx, &t, 1, &big).await;
+        insert(&env, &trx, &t, 2, &big2).await;
+        trx.commit().await.unwrap();
+
+        let old = begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let all = keys_by_c3(&env, &old, &t).await;
+        assert_eq!(all.len(), 2);
+
+        // Another column of row 1 changes, and the value of row 2 becomes
+        // the beginning of the old one.
+        let trx = begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut node = node_on(&e, &t, 1).await;
+        node.update = row_upd_calc_diff(
+            &t,
+            &t1_row(&t, 1, Some(&c2(1)), Some(&big)),
+            &t1_row(&t, 1, Some(b"new"), Some(&big)),
+        );
+        row_update_for_client(&env, &trx, &mut node).await.unwrap();
+        trx.mark_sql_stat_end();
+        update(&e, &env, &trx, &t, 2, &big2, &big2[..4]).await;
+        trx.commit().await.unwrap();
+
+        assert_eq!(keys_by_c3(&env, &old, &t).await, all);
+        let dirty = begin(IsolationLevel::ReadUncommitted).await.unwrap();
+        assert_eq!(keys_by_c3(&env, &dirty, &t).await, all);
+        dirty.commit().await.unwrap();
+        old.commit().await.unwrap();
     }
 
     /// An update of the key that has to wait for a row lock reads the old

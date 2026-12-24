@@ -2,10 +2,10 @@
 //!
 //! A [`BtrPcur`] is a tree cursor that can give up its latches between
 //! mini-transactions: [`BtrPcur::store_position`] remembers the ordering
-//! prefix of the record under the cursor and the modify clock of its
-//! page, and [`BtrPcur::restore_position`] gets back to it — on the same
-//! page without a search if the page has not changed since (the modify
-//! clock is the same), otherwise by searching the tree.
+//! prefix of the record under the cursor and the frame and modify clock of
+//! its page, and [`BtrPcur::restore_position`] gets back to it — on the same
+//! page without a search if the page has not changed since (the frame and
+//! the modify clock are the same), otherwise by searching the tree.
 
 use crate::{
     btr::{
@@ -17,6 +17,7 @@ use crate::{
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
+    buf::pool::meta::ModifyClock,
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
@@ -74,7 +75,7 @@ struct Stored {
     old_rec: Option<DTuple>,
     rel_pos: RelPos,
     page: PageId,
-    modify_clock: u64,
+    modify_clock: ModifyClock,
 }
 
 /// `btr_pcur_t`: a persistent cursor.
@@ -546,8 +547,9 @@ impl BtrPcur {
             } else {
                 RelPos::BeforeFirstInTree
             };
+            let modify_clock = (0, 0);
             self.stored =
-                Some(Stored { old_rec: None, rel_pos, page, modify_clock: 0 });
+                Some(Stored { old_rec: None, rel_pos, page, modify_clock });
             return Ok(());
         }
         let rel_pos = if page_rec_is_supremum(rec) {

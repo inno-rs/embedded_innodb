@@ -526,9 +526,10 @@ impl Db {
     }
 
     /// Scans of all indexes both ways, with and without the clustered
-    /// rows.
+    /// rows. With them, each index must give the same rows.
     async fn scan(&self, trx: &Trx, t: &Table) -> Vec<Vec<String>> {
         let mut out = Vec::new();
+        let mut all: Option<Vec<String>> = None;
         for index in 0..t.indexes.len() {
             for (forward, clust) in
                 [(true, false), (false, false), (true, true), (false, true)]
@@ -543,7 +544,16 @@ impl Db {
                     forward,
                     steps: usize::MAX,
                 };
-                out.push(self.search(trx, t, &s, None).await);
+                let found = self.search(trx, t, &s, None).await;
+                if clust {
+                    let found = found.iter().filter(|r| r.contains('['));
+                    let mut rows: Vec<_> = found.cloned().collect();
+                    rows.sort();
+                    let index = &t.indexes[index].name;
+                    let all = all.get_or_insert_with(|| rows.clone());
+                    assert!(rows == *all, "index {index} of {t:?}");
+                }
+                out.push(found);
             }
         }
         out

@@ -223,6 +223,7 @@ crate::conformance_suite!(@t FifoFactory;
     concurrent_misses_read_once,
     read_errors_never_panic,
     concurrent_waiters_on_failed_read,
+    a_waiter_leaves_a_page_that_is_gone,
     eviction_clean_under_pressure,
     exhaustion_times_out_then_recovers,
     flush_list_order_and_wal,

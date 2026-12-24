@@ -16,7 +16,7 @@ use std::{collections::HashMap, future::Future, sync::Arc};
 
 pub use crate::fut::fut0fut::PageLatch;
 use crate::{
-    buf::pool::BufferPool,
+    buf::pool::{BufferPool, meta::ModifyClock},
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::FilePages,
     ibuf::IbufHooks,
@@ -73,9 +73,9 @@ pub trait BtrIo: FspIo {
         savepoint: usize,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
-    /// `buf_block_get_modify_clock` of a page this mini-transaction
-    /// holds.
-    fn modify_clock(&self, page: PageId) -> u64;
+    /// The frame of a page this mini-transaction holds and its
+    /// `buf_block_get_modify_clock`.
+    fn modify_clock(&self, page: PageId) -> ModifyClock;
 
     /// `buf_block_modify_clock_inc`: invalidates optimistic restores of
     /// persistent cursors on the page (X-latched by this
@@ -356,8 +356,8 @@ impl BtrIo for MemBtr {
         Ok(())
     }
 
-    fn modify_clock(&self, page: PageId) -> u64 {
-        self.clocks.get(&page).copied().unwrap_or(0)
+    fn modify_clock(&self, page: PageId) -> ModifyClock {
+        (0, self.clocks.get(&page).copied().unwrap_or(0))
     }
 
     fn modify_clock_inc(&mut self, page: PageId) {
@@ -407,8 +407,8 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         Mtr::commit_to_savepoint(self, savepoint).await
     }
 
-    fn modify_clock(&self, page: PageId) -> u64 {
-        self.slot_of(page).map_or(0, |s| Mtr::modify_clock(self, s))
+    fn modify_clock(&self, page: PageId) -> ModifyClock {
+        self.slot_of(page).map_or((0, 0), |s| Mtr::modify_clock(self, s))
     }
 
     fn modify_clock_inc(&mut self, page: PageId) {

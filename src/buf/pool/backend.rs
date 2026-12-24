@@ -556,9 +556,12 @@ impl<B: PoolBackend> Pool<B> {
             if self.holds(page, id) {
                 core.debug_assert_not_held(page.b);
             }
-            if core.lot.latch(page.word, latch).await.is_err() {
+            let meta = core.meta(page.b);
+            let wait = core.lot.latch_page(page.word, latch, meta, id);
+            if wait.await.is_err() {
                 // Evicted while we waited (failed read, eviction): look it
-                // up again.
+                // up again, once a page that is just coming in is complete.
+                tokio::task::yield_now().await;
                 continue;
             }
             drop(pin);

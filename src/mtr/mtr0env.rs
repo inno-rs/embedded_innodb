@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::{
     btr::btr0io::{BtrIo, MemBtr},
-    buf::pool::BufPool,
+    buf::pool::{BufPool, meta::ModifyClock},
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, Lsn, PageId, PageNo, SpaceId},
@@ -376,7 +376,7 @@ impl BtrIo for EnvMtr<'_> {
         each!(self, m => BtrIo::commit_to_savepoint(m, savepoint).await)
     }
 
-    fn modify_clock(&self, page: PageId) -> u64 {
+    fn modify_clock(&self, page: PageId) -> ModifyClock {
         each_ref!(self, m => BtrIo::modify_clock(m, page))
     }
 
