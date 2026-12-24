@@ -34,6 +34,7 @@ mod tests {
         mach::mach0data::{mach_read_from_8, mach_write_to_4},
         mtr::mtr0types::MlogType,
         os::os0io::default_backend,
+        tests::test0fsync::FsyncCounter,
         trx::trx0sys::{
             TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
             TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
@@ -449,6 +450,25 @@ mod tests {
             recover(dir.path(), &db.store, &cfg()).await.unwrap();
         assert_eq!(report.recovered_lsn, end);
         db.assert_pages_recovered(&db.store);
+    }
+
+    /// A killed process can leave log that is not durable. Recovery makes
+    /// it so, in every file.
+    #[tokio::test]
+    async fn the_log_is_durable_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::create(dir.path(), 9, true).await;
+        let end = db.mtr(3).await;
+        db.log().write_to(end, false).await.unwrap();
+        db.log = None;
+        let io = FsyncCounter::default();
+        let files = LogFiles::open(&io, dir.path(), 2).await.unwrap();
+        recv_recovery_from_checkpoint_start(files, &db.store, &cfg())
+            .await
+            .unwrap();
+        for name in ["ib_logfile0", "ib_logfile1"] {
+            assert!(io.fsyncs(|f| f == name) > 0, "{name}");
+        }
     }
 
     /// The log file and the offset in it of the block at `lsn`.

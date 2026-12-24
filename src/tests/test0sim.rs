@@ -5,6 +5,7 @@
 //! fsynced, and a new file name until its directory is. [`Disk::power_off`]
 //! drops what is pending, except that a random prefix (whole blocks) of
 //! each pending write may survive: writes can be lost, torn and reordered.
+//! [`Disk::kill`] ends the process only, and keeps it all pending.
 //!
 //! [`Disk`] is an [`IoBackend`] over it. Every operation runs inline on the
 //! simulated thread and takes a random simulated time, so that tasks
@@ -390,18 +391,33 @@ impl Disk {
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
         self.replay_journal();
+        {
+            let mut st = self.0.st.lock();
+            st.names.clear();
+            st.unsynced_pages.clear();
+            st.log.power_off();
+        }
+        self.restart(false);
+    }
+
+    /// Kills the process instead: all that it wrote is still there, but no
+    /// more durable than before.
+    pub(crate) fn kill(&self) {
+        self.restart(true);
+    }
+
+    fn restart(&self, killed: bool) {
         let hash = self.hash_files();
         let mut st = self.0.st.lock();
         st.hash.add(hash);
         st.fail_at = u64::MAX;
         st.failed = false;
-        st.names.clear();
         st.alive.clear();
-        st.unsynced_pages.clear();
-        st.log.power_off();
-        probe!(locked, PowerOff {});
+        let unsynced_log = !st.log.unsynced.is_empty();
+        probe!(locked, EngineDied { unsynced_log });
         if self.0.opts.trace {
-            println!("{} power off, files {hash:016x}", st.steps);
+            let why = if killed { "kill" } else { "power off" };
+            println!("{} {why}, files {hash:016x}", st.steps);
         }
     }
 

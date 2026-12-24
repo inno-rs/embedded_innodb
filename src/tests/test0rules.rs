@@ -13,8 +13,8 @@ use std::{cell::Cell, collections::BTreeMap};
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     tests::test0event::{
-        Before, CheckpointStarted, DiskWrite, FileSynced, LogDurable,
-        LogRecovered, LogSynced, OrFail, PageChanged, PageDropped, PowerOff,
+        Before, CheckpointStarted, DiskWrite, EngineDied, FileSynced,
+        LogDurable, LogRecovered, LogSynced, OrFail, PageChanged, PageDropped,
         Trace, TrxCommitted,
     },
 };
@@ -29,9 +29,16 @@ pub(crate) fn check(trace: &Trace) {
 /// How much of the log is certainly on the disk.
 fn synced_log(before: &Before<'_>) -> Lsn {
     let synced = before.last::<LogSynced>().map_or(0, |e| e.up_to);
-    // What recovery has read after a power failure is there.
-    let found = before.last::<LogRecovered>().map_or(0, |e| e.up_to);
-    synced.max(found)
+    // What recovery has read is there, unless a killed process left log that
+    // it had not synced.
+    let mut recovery = before.split::<LogRecovered>();
+    while let Some((found, earlier)) = recovery {
+        if earlier.last::<EngineDied>().is_none_or(|d| !d.unsynced_log) {
+            return synced.max(found.up_to);
+        }
+        recovery = earlier.split();
+    }
+    synced
 }
 
 /// No page is written, not even to the doublewrite buffer, before the log
@@ -115,7 +122,7 @@ fn checkpoints_pass_nothing(trace: &Trace) {
             }
         } else if let Some(d) = event.downcast_ref::<PageDropped>() {
             unsynced.remove(&key(d.page));
-        } else if event.is::<PowerOff>() {
+        } else if event.is::<EngineDied>() {
             unsynced.clear();
         } else if let Some(c) = event.downcast_ref::<CheckpointStarted>() {
             let passed = unsynced

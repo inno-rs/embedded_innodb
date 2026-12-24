@@ -58,7 +58,8 @@ with the file system of [turmoil](https://github.com/tokio-rs/turmoil)
 lets three tasks run transactions and one create, index, rename and drop
 tables, and cuts the power at a random step of the I/O. It then restarts the
 engine on what survived, checks it, and goes on, six times in a row; the power
-can also fail during recovery. The head of the file says what is checked.
+can also fail during recovery. One time in four only the process is killed. The
+head of the file says what is checked.
 
 A write survives a power failure only if it was fsynced. Other writes are lost,
 or survive in part and in any order. Everything in a run follows from its seed:
@@ -99,8 +100,8 @@ The simulation does not cover the thread pool and `io_uring` I/O, several
 threads at once, the vmcache pool, failing reads and writes, or a full disk.
 
 The ignored tests `bug_*` show known bugs of the engine, each with a seed.
-`Reveal` in `src/tests/test0sim.rs` lists what a normal run is spared, mostly
-because of these bugs, which would hide all others. Whoever fixes one removes
+`Reveal` in `src/tests/test0sim.rs` lists what a normal run is spared, for
+example because of such a bug, which would hide all others. Whoever fixes one removes
 its test and its entry in `Reveal`, with the code that depends on it, since the
 normal run then covers it.
 

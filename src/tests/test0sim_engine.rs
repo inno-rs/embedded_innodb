@@ -5,8 +5,9 @@
 //! several rounds, starts the engine on what the last power failure left,
 //! checks the contents, and works until the power fails at a random step of
 //! its I/O. That can be in recovery, in the check or in the shutdown too.
-//! In the last round the engine finishes its work, shuts down and is
-//! checked once more.
+//! Some of the failures are only kills of the process, which lose nothing
+//! but make the next power failure harder to survive. In the last round the
+//! engine finishes its work, shuts down and is checked once more.
 //!
 //! The work: [`DML_TASKS`] tasks run transactions of inserts, updates and
 //! deletes on rows they own in two shared tables, with `BLOB`s of several
@@ -748,11 +749,12 @@ impl Setup {
 // Runs.
 
 /// Lets the machine run `work` until that is done or the power fails, whose
-/// time it returns, and then turns it off.
+/// time it returns, and then turns it off. If `kill`, only the process ends.
 fn live(
     disk: &Disk,
     events: &Recorder,
     work: impl Future<Output = ()>,
+    kill: bool,
 ) -> Option<Instant> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -776,7 +778,11 @@ fn live(
     // What was running stops where it is: dropping it would run code that a
     // machine without power does not.
     std::mem::forget((rt, work));
-    disk.power_off();
+    if kill {
+        disk.kill();
+    } else {
+        disk.power_off();
+    }
     failed_at
 }
 
@@ -816,7 +822,8 @@ fn simulate(seed: u64, opts: Options) -> String {
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
-        if let Some(now) = live(&disk, &events, work) {
+        let kill = round > 0 && !last && rng.below(4) == 0;
+        if let Some(now) = live(&disk, &events, work, kill) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
         }
@@ -850,7 +857,7 @@ impl Machine {
             let disk = Disk::new(1, Path::new(HOME), Options::default());
             let m = Machine { disk, events: Recorder::default() };
             let _listening = m.events.listen();
-            live(&m.disk, &m.events, m.setup().create_database());
+            live(&m.disk, &m.events, m.setup().create_database(), false);
             test(m);
         };
         std::thread::scope(|s| {
@@ -868,9 +875,14 @@ impl Machine {
     /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
     /// is not shut down.
     fn live(&self, work: impl AsyncFnOnce(Engine)) {
-        live(&self.disk, &self.events, async {
-            work(self.setup().start().await).await;
-        });
+        live(
+            &self.disk,
+            &self.events,
+            async {
+                work(self.setup().start().await).await;
+            },
+            false,
+        );
     }
 }
 
@@ -903,11 +915,8 @@ mod tests {
             skip: [Skip::Log, Skip::Data, Skip::Doublewrite]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
-            reveal: [
-                Reveal::Names,
-            ]
-            .into_iter()
-            .find(|s| has(&format!("{:?}", Some(s)))),
+            reveal: Some(Reveal::Names)
+                .filter(|s| has(&format!("{:?}", Some(s)))),
             plant: [
                 Plant::PageBeforeLog,
                 Plant::CommitBeforeSync,
@@ -1054,7 +1063,7 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_log() {
-        finds(Skip::Log, 1);
+        finds(Skip::Log, 2);
     }
 
     #[test]

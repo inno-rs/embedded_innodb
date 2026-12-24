@@ -332,7 +332,7 @@ impl LogState {
         st.buf_free = (lsn % LOG_BLOCK_SIZE as Lsn) as usize;
         st.buf_next_to_write = st.buf_free;
         st.written_to_all_lsn = lsn;
-        // The log up to `lsn` is in the files: nothing to fsync for it.
+        // Recovery fsynced the log that it found.
         st.flushed_to_disk_lsn = lsn;
         st.write_lsn = lsn;
         st.current_flush_lsn = lsn;
