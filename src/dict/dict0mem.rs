@@ -92,16 +92,13 @@ pub const DICT_TF_FORMAT_MAX: u32 = DICT_TF_FORMAT_ZIP;
 /// Not in 1.0.6: the file format number of a database that has or had an
 /// index with [`DICT_PREFIX_PAGES`]. No table has it in its flags.
 ///
-/// This is "Zebra", the last number that 1.0.6 has a name for, and marks a
-/// database of an unfinished build. When the format is final (step 5 of
-/// docs/design/page-format.md), the number becomes 2. The finished engine
-/// then refuses the databases made before.
-pub const FILE_FORMAT_PREFIX_PAGES: u32 = 25;
+/// While the format was in work, the number was 25. Such databases have pages
+/// without high keys and are refused.
+pub const FILE_FORMAT_PREFIX_PAGES: u32 = 2;
 
-/// Whether this build can open a database with file format number `id`.
-/// Only test builds know [`FILE_FORMAT_PREFIX_PAGES`] so far.
+/// Whether this engine can open a database with file format number `id`.
 pub fn file_format_is_known(id: u32) -> bool {
-    id <= DICT_TF_FORMAT_MAX || cfg!(test) && id == FILE_FORMAT_PREFIX_PAGES
+    id <= FILE_FORMAT_PREFIX_PAGES
 }
 /// `DICT_TF2_SHIFT`: shift of the additional flags in `table->flags`.
 pub const DICT_TF2_SHIFT: u32 = DICT_TF_BITS;

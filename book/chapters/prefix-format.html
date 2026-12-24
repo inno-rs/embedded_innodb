@@ -12,7 +12,7 @@
 <main>
 <h1>The prefix format</h1>
 <p class="lead">The last page was a plan. This is what came out of it: a new format for index pages, which keeps a part of each key at hand and knows where the page ends.</p>
-<p><span class="k new">This is in work.</span> <strong>You can't create an index in this format yet.</strong> The page itself comes first, then the search, and then the tree that uses it. Until all of that is done, only the engine's own tests make such pages, and the format may still change. <a href="page-layout.html">The page, byte by byte</a> describes the pages that your data is in today.</p>
+<p><strong>New indexes get this format if you set <code>page_format</code> to <code>prefix</code>.</strong> The default is still the old one. Before you try it on data that you want to keep: after the first such index, older versions of the engine refuse to open the database, even if you drop the index again. Don't try it with Embedded InnoDB 1.0.6: when it refuses, it writes into the log, and rows can be lost. <a href="page-layout.html">The page, byte by byte</a> describes the pages that your data is in otherwise.</p>
 
 <h2>What is different from the plan</h2>
 <div class="table"><table style="min-width: 0">

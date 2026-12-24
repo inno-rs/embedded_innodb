@@ -26,10 +26,21 @@ pub struct Format {
 pub const TYPED: Format =
     Format { name: "typed", env: &[("INNODB_KEY_FORMAT", "typed")] };
 
+/// Normalised keys on pages in the prefix format. The C engine doesn't start
+/// with a database that has such an index.
+pub const PREFIX: Format = Format {
+    name: "prefix",
+    env: &[
+        ("INNODB_KEY_FORMAT", "normalized"),
+        ("INNODB_PAGE_FORMAT", "prefix"),
+    ],
+};
+
 /// Every format. A new page version is one more line here.
 pub const FORMATS: &[Format] = &[
     TYPED,
     Format { name: "normalized", env: &[("INNODB_KEY_FORMAT", "normalized")] },
+    PREFIX,
 ];
 
 impl Format {

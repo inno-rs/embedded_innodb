@@ -5,12 +5,15 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rstest::rstest;
 
+use super::api0prefix_tests::start as start_with;
 use super::{
     api0eng::{EngineInner, TableMeta},
     *,
 };
 use crate::{
-    buf::pool::api::PoolImpl, srv::KeyFormat, tests::test0utils::key_formats,
+    buf::pool::api::PoolImpl,
+    srv::{KeyFormat, PageFormat},
+    tests::test0utils::key_formats,
 };
 
 #[test]
@@ -917,32 +920,55 @@ async fn inserts_that_nearly_fill_a_page(
 
 /// A key may be longer when normalised than the value is: one for which
 /// two node pointers no longer fit on a page is an error, and the row is
-/// not inserted.
+/// not inserted. In the prefix page format, a node pointer has at most 3,072
+/// bytes, so fewer columns are enough, and an index on the columns of the
+/// other cases can't be created.
 #[rstest]
+#[case(KeyFormat::Typed, PageFormat::Plain, 6)]
+#[case(KeyFormat::Normalized, PageFormat::Plain, 6)]
+#[case(KeyFormat::Normalized, PageFormat::Prefix, 3)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn too_long_keys_are_rejected(
-    #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    #[case] format: KeyFormat,
+    #[case] page: PageFormat,
+    #[case] n_cols: usize,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let e = start(config_in(dir.path()), format).await.unwrap();
+    let e = start_with(dir.path(), page, format).await;
     e.database_create("db").await.unwrap();
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
-    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
-    for i in 0..7 {
-        let name = format!("c{i}");
-        s.add_col(&name, ColType::VarcharAnycharset, ColAttr::NONE, 0, 700)
+    let schema = |name: &str, n_cols: usize| {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        for i in 0..=n_cols {
+            let name = format!("c{i}");
+            s.add_col(
+                &name,
+                ColType::VarcharAnycharset,
+                ColAttr::NONE,
+                0,
+                700,
+            )
             .unwrap();
-        if i == 0 {
-            s.add_index("PRIMARY").unwrap().set_clustered();
-            s.index_mut("PRIMARY").unwrap().add_col("c0", 0).unwrap();
-            s.add_index("all").unwrap();
-        } else {
-            s.index_mut("all").unwrap().add_col(&name, 0).unwrap();
+            if i == 0 {
+                s.add_index("PRIMARY").unwrap().set_clustered();
+                s.index_mut("PRIMARY").unwrap().add_col("c0", 0).unwrap();
+                s.add_index("all").unwrap();
+            } else {
+                s.index_mut("all").unwrap().add_col(&name, 0).unwrap();
+            }
         }
-    }
-    trx.table_create(&s).await.unwrap();
+        s
+    };
+    trx.table_create(&schema("db/t", n_cols)).await.unwrap();
     trx.commit().await.unwrap();
+    if page == PageFormat::Prefix {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        let r = trx.table_create(&schema("db/six", 6)).await;
+        assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
+        trx.rollback().await.unwrap();
+    }
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
@@ -950,7 +976,7 @@ async fn too_long_keys_are_rejected(
     for (k, fill) in [(b"a", b'x'), (b"b", 0)] {
         let mut row = c.clust_read_tuple_create();
         row.col_set_value(0, Some(k)).unwrap();
-        for i in 1..7 {
+        for i in 1..=n_cols {
             row.col_set_value(i, Some(&[fill; 700])).unwrap();
         }
         let r = c.insert_row(&row).await;
@@ -1467,18 +1493,23 @@ async fn stamp_file_format(srv: &crate::srv::srv0engine::Srv, id: u32) {
     m.commit().await.unwrap();
 }
 
-/// `trx_sys_file_format_max_check`: a system tablespace stamped with a
-/// format newer than Barracuda is refused (`DB_ERROR`).
+/// `trx_sys_file_format_max_check`: a system tablespace with an unknown
+/// file format number is refused (`DB_ERROR`): 3, or 25, which builds had
+/// before the prefix page format was finished.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn newer_file_format_is_refused() {
+async fn newer_file_format_is_refused(
+    #[values((2, None), (3, Some(DbErr::Error)), (25, Some(DbErr::Error)))]
+    (id, refused): (u32, Option<DbErr>),
+) {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
         .await
         .unwrap();
-    stamp_file_format(e.srv().unwrap(), 2).await;
+    stamp_file_format(e.srv().unwrap(), id).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let r = Engine::startup(config_in(dir.path()), Some("Barracuda")).await;
-    assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+    assert_eq!(r.err().map(|e| e.code()), refused);
 }
 
 /// A database in a newer file format is refused before anything in its files
@@ -1495,7 +1526,9 @@ async fn newer_file_format_is_refused_before_recovery(
     use crate::buf::buf0checksum::buf_flush_init_for_writing;
     const PAGE: usize = crate::innodb::innodb0types::UNIV_PAGE_SIZE;
     let dir = tempfile::tempdir().unwrap();
-    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    // Creating a table in the other format would write a lower number.
+    let plain = PageFormat::Plain;
+    let e = start_with(dir.path(), plain, KeyFormat::default()).await;
     let srv = e.srv().unwrap().clone();
     stamp_file_format(&srv, 3).await;
     srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();

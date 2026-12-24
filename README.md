@@ -247,7 +247,10 @@ existing table also returns `DB_UNSUPPORTED`.
 opened. Indexes created with the default settings hold normalised keys, which
 1.0.6 cannot read. `INNODB_KEY_FORMAT=typed` keeps the old key format for new
 indexes; that format is tested against the original C library (see
-[`docs/compat/ON_DISK.md`](docs/compat/ON_DISK.md)).
+[`docs/compat/ON_DISK.md`](docs/compat/ON_DISK.md)). The configuration variable
+`page_format` can be set to `prefix`, for new indexes with key prefixes in their
+pages. Neither 1.0.6 nor older versions of this engine open a database that has had
+one (see [`docs/compat/API.md`](docs/compat/API.md#8-configuration-variables-api0cfgc-36-entries)).
 
 **Not yet guaranteed:** API and on-disk stability (pre-1.0).
 

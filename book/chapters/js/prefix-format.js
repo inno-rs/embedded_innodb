@@ -1,4 +1,4 @@
-// Chapter 1.3: the prefix format, in work (docs/design/page-format.md, and
+// Chapter 1.3: the prefix format (docs/design/page-format.md, and
 // PageTail in src/page/page0page.rs). The slots are those of the real page in
 // page-bytes.js, whose keys are of type INT.
 "use strict";

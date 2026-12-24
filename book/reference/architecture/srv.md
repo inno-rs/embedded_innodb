@@ -55,8 +55,18 @@ on page 0). On the next start the engine resets the log files to that LSN
 recovery, so a clean shutdown followed by a restart opens a consistent,
 complete database. The mode must not be switched on and off across restarts
 of the same database. It is an internal `SrvConfig` flag, not an `ib_cfg`
-variable, so the C ABI still exposes exactly the 36 configuration variables
+variable, so `ib_cfg_get_all` still lists exactly the 36 configuration variables
 of 1.0.6.
+
+## Page format
+
+`page_format`, `plain` by default or `prefix`, is the page format of new indexes. It is
+the one extension that is an `ib_cfg` variable, but `ib_cfg_get_all` doesn't list it.
+`INNODB_PAGE_FORMAT` in the environment overrides it, for tests and benchmarks. Existing
+indexes keep their format. The first index in the prefix format raises the file format
+number of the database to 2, and from then on 1.0.6 and older versions of this engine
+refuse to start with it. That stays so when the index is dropped. Even the attempt with
+1.0.6 can destroy committed rows, because it writes into the log when it refuses.
 
 ## Rollback segments
 

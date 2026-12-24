@@ -261,7 +261,8 @@ pub struct SrvConfig {
     /// the C/Rust API path.
     pub rollback_segments: usize,
     /// Extension (not in 1.0.6): the page format of new indexes of user
-    /// tables.
+    /// tables. The variable `page_format` in the C/Rust API path. Ignored
+    /// for typed keys, and for REDUNDANT and compressed tables.
     pub page_format: PageFormat,
     /// Extension (not in 1.0.6): how inserts split pages in the prefix
     /// format. Set by `INNODB_PAGE_SPLIT` in the C/Rust API path.
@@ -309,27 +310,32 @@ pub enum PageFormat {
     /// As in 1.0.6.
     #[default]
     Plain,
-    /// With key prefixes and a high key. Only in test builds until step 5 of
-    /// the design is done, because the format isn't final before.
-    #[cfg(test)]
+    /// With key prefixes and a high key. 1.0.6 and older versions of this
+    /// engine refuse a database that has or had such an index.
     Prefix,
 }
 
 impl PageFormat {
-    /// The setting `INNODB_PAGE_FORMAT`: `plain` (the default) or `prefix`.
+    /// The format called `s`, if any: `plain` or `prefix`.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "plain" => PageFormat::Plain,
+            "prefix" => PageFormat::Prefix,
+            _ => return None,
+        })
+    }
+
+    /// The format that the environment asks for, for tests without the API.
     #[cfg(test)]
     pub fn from_env() -> Self {
-        match std::env::var("INNODB_PAGE_FORMAT").as_deref() {
-            Ok("prefix") => PageFormat::Prefix,
-            _ => PageFormat::Plain,
-        }
+        std::env::var("INNODB_PAGE_FORMAT")
+            .map_or(PageFormat::Plain, |s| Self::parse(&s).unwrap())
     }
 
     /// The bit of `SYS_INDEXES.TYPE` for this format.
     pub fn index_type(self) -> u32 {
         match self {
             PageFormat::Plain => 0,
-            #[cfg(test)]
             PageFormat::Prefix => crate::rem::rem0types::DICT_PREFIX_PAGES,
         }
     }

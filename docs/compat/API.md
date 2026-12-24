@@ -406,6 +406,27 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | use_sys_malloc | IBOOL | yes | — | FALSE | missing |
 | version | TEXT | **RO** (set gives `DB_READONLY`) | — | `"1.0.6.6750"` | missing |
 
+One more variable is an extension and not in 1.0.6. `ib_cfg_get_all` doesn't list it.
+
+| Name | Type | Settable after startup | Validation | Default |
+|---|---|---|---|---|
+| page_format | TEXT | RO-after | `plain` or `prefix`, else `DB_INVALID_INPUT` | `"plain"` |
+
+It is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
+
+* `prefix` is ignored for typed keys (`INNODB_KEY_FORMAT=typed`), and for `REDUNDANT` and
+  compressed tables. Existing indexes keep their format, and both kinds work with both
+  settings.
+* **The first index in the prefix format changes the database for good:** 1.0.6 and older
+  versions of this engine refuse to start with it, also after the index is dropped. The
+  attempt with 1.0.6 can destroy committed rows
+  ([ON_DISK.md](ON_DISK.md#the-prefix-format-not-in-106)).
+* Keys and rows have lower limits in such an index: 3,072 bytes for a key with its page
+  number, and 6,500 bytes for the part of a row that is not stored externally. A larger one
+  gives `DB_TOO_BIG_RECORD`.
+* `INNODB_PAGE_FORMAT` in the environment overrides the variable at startup. It is meant for
+  tests and benchmarks. A wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
+
 Notes:
 * Text values are stored **by reference**, not copied. `data_file_path` and `log_group_home_dir` are parsed into srv structures at set time.
 * Numeric validation is inclusive min..max.

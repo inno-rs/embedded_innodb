@@ -1,6 +1,7 @@
 //! Configuration variables: `ib_cfg_*` (`api/api0cfg.c` in 1.0.6).
 //!
-//! [`Config`] holds the 36 variables of 1.0.6 with their types, defaults
+//! [`Config`] holds the 36 variables of 1.0.6 and [`page_format`], an
+//! extension, with their types, defaults
 //! (the values in effect after `ib_init`) and validation rules. It is a
 //! plain value: `Config::new()` is `ib_init` + `ib_cfg_init`, setting
 //! variables before [`crate::api::Engine::startup`] is `ib_cfg_set`, and
@@ -8,10 +9,20 @@
 //! read-only-after-startup reject changes with `DB_READONLY`.
 //!
 //! Sizes are in **bytes**, as in the C API.
+//!
+//! `page_format` is the page format of new indexes: `plain` (the default), or
+//! `prefix`, which 1.0.6 can't read. It can't be changed after the startup.
+//! `INNODB_PAGE_FORMAT` in the environment overrides it, for tests and
+//! benchmarks.
+//! [`Config::get_all`] doesn't list it, because programs written for 1.0.6 may
+//! rely on the 36 names.
+//!
+//! [`page_format`]: crate::srv::PageFormat
 
 use std::fmt;
 
 use super::{CfgType, DbErr, Error, INNODB_VERSION_STR, Result};
+use crate::srv::PageFormat;
 
 /// Callback stored in a `IB_CFG_CB` variable (`ib_cb_t`).
 pub type CfgCallback = fn();
@@ -98,6 +109,7 @@ enum Check {
     NonEmpty,
     FileFormat,
     FlushMethod,
+    PageFormat,
 }
 
 struct CfgDef {
@@ -129,8 +141,11 @@ fn text(s: &str) -> CfgValue {
     CfgValue::Text(s.to_owned())
 }
 
-/// The 36 variables in 1.0.6 table order.
-static DEFS: [CfgDef; 36] = [
+/// The number of variables of 1.0.6.
+const N_1_0_6: usize = 36;
+
+/// The variables of 1.0.6 in its table order, then the extension.
+static DEFS: [CfgDef; N_1_0_6 + 1] = [
     def!(
         "adaptive_hash_index",
         Ibool,
@@ -299,6 +314,7 @@ static DEFS: [CfgDef; 36] = [
         Check::None,
         text(INNODB_VERSION_STR)
     ),
+    def!("page_format", Text, RO_AFTER, Check::PageFormat, text("plain")),
 ];
 
 /// Names accepted by `file_format`, indexed by format id.
@@ -392,9 +408,15 @@ impl Config {
         self.started = true;
     }
 
-    /// `ib_cfg_get_all`: the 36 names in table order.
+    /// `ib_cfg_get_all`: the 36 names of 1.0.6 in table order.
     pub fn get_all() -> Vec<&'static str> {
-        DEFS.iter().map(|d| d.name).collect()
+        DEFS[..N_1_0_6].iter().map(|d| d.name).collect()
+    }
+
+    /// The name of the variable `name` as it is in the table.
+    /// `DB_NOT_FOUND` for an unknown name.
+    pub fn var_get_name(name: &str) -> Result<&'static str> {
+        Ok(def(name)?.name)
     }
 
     /// `ib_cfg_var_get_type`. `DB_NOT_FOUND` for an unknown name
@@ -490,6 +512,9 @@ impl Config {
             }
             (CfgValue::Text(s), Check::FlushMethod) => {
                 FLUSH_METHODS.contains(&s.as_str())
+            }
+            (CfgValue::Text(s), Check::PageFormat) => {
+                PageFormat::parse(s).is_some()
             }
             _ => false,
         };
