@@ -20,10 +20,12 @@
 //! No pool-structure lock is held across any `.await` (L-IO).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{Arc, atomic::Ordering},
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use super::shuttle_tests;
 use super::{
     core::{Counters, PoolCore},
     dblwr::DoubleWrite,
@@ -32,6 +34,8 @@ use super::{
     wal::WalFlush,
     word::TryLock,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::{
         buf0checksum::buf_flush_init_for_writing,
@@ -43,7 +47,7 @@ use crate::{
     fil::{fil0fil::Fil, fil0types::FilHeader},
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
-    ut::ut0probe::probe,
+    ut::{ut0probe::probe, ut0sync::Mutex},
 };
 
 /// The flush list: dirty pages ordered by `oldest_modification` (D8).
@@ -56,7 +60,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct FlushList {
     // Not the loom-switchable mutex: only the latch core is model-checked.
-    set: parking_lot::Mutex<BTreeSet<(Lsn, DescId)>>,
+    set: Mutex<BTreeSet<(Lsn, DescId)>>,
 }
 
 impl FlushList {
@@ -124,6 +128,12 @@ impl FlushList {
         copied_newest: Lsn,
     ) -> bool {
         let m = core.meta(b);
+        #[cfg(all(test, innodb_shuttle))]
+        let copied_newest = if bug_is_planted(shuttle_tests::CLEAN_CHANGED) {
+            m.newest()
+        } else {
+            copied_newest
+        };
         let clean = {
             let (_t, mut set) = self.lock();
             if m.newest() == copied_newest && m.oldest() != 0 {
@@ -232,6 +242,9 @@ impl FlushCtx {
             let claimed = m.flags.fetch_or(F_BEING_WRITTEN, Ordering::AcqRel)
                 & F_BEING_WRITTEN
                 == 0;
+            #[cfg(all(test, innodb_shuttle))]
+            let claimed =
+                claimed || bug_is_planted(shuttle_tests::WRITTEN_TWICE);
             match id {
                 Some(id) if claimed && m.oldest() != 0 => {
                     let i = guard.pages.len();
@@ -325,9 +338,11 @@ impl FlushCtx {
             }
             None => None,
         };
+        #[cfg(all(test, innodb_shuttle))]
+        let slot = slot.filter(|_| !bug_is_planted(shuttle_tests::SLOT_EARLY));
 
         // 5. Home writes, then fsync every touched space.
-        let mut spaces: HashMap<u32, ()> = HashMap::new();
+        let mut spaces = BTreeSet::new();
         for (i, s) in guard.pages.iter().enumerate() {
             let len = fsp_page_size(s.zip_size);
             self.fil
@@ -339,9 +354,15 @@ impl FlushCtx {
                 )
                 .await?;
             probe!(PageWritten { page: s.id, lsn: s.newest });
-            spaces.insert(s.id.space_id, ());
+            spaces.insert(s.id.space_id);
         }
-        for &space in spaces.keys() {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::CLEAN_EARLY) {
+            for s in &guard.pages {
+                self.list.complete(core, s.b, s.newest);
+            }
+        }
+        for space in spaces {
             self.fil.flush(space).await?;
         }
         drop(slot);

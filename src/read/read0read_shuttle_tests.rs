@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// A schedule takes some milliseconds, most of them for the undo logs.
-const SCHEDULES: usize = 2_000;
+const SCHEDULES: usize = 1_500;
 
 /// Each writer has a row of its own, so writers never wait for a row lock.
 const ROWS: usize = 2;
@@ -112,7 +112,7 @@ fn new_database() -> &'static [(PageNo, Vec<u8>)] {
         });
         let image = io.image(0).unwrap();
         (0..)
-            .zip(image.chunks_exact(UNIV_PAGE_SIZE))
+            .zip(image.as_chunks::<UNIV_PAGE_SIZE>().0)
             .filter(|(_, page)| page.iter().any(|&b| b != 0))
             .map(|(no, page)| (no, page.to_vec()))
             .collect()
@@ -371,7 +371,7 @@ fn spawn_writers(db: &Arc<Db>, last: usize) -> Vec<JoinHandle<()>> {
 /// Lets the other tasks go on for a while. Without it the readers are
 /// often done before the first commit.
 async fn pause() {
-    for _ in 0..thread_rng().gen_range(0..40) {
+    for _ in 0..thread_rng().gen_range(0..100) {
         yield_now().await;
     }
 }

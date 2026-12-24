@@ -5,9 +5,14 @@
 //! (e.g. by the flusher's candidate scan); their writers are documented
 //! per field.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicU32 as StdAtomicU32, AtomicU64 as StdAtomicU64,
+};
 
-use crate::innodb::innodb0types::{Lsn, PageId};
+use crate::{
+    innodb::innodb0types::{Lsn, PageId},
+    ut::ut0sync::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+};
 
 /// Index into a descriptor table.
 pub type DescId = u32;
@@ -41,7 +46,8 @@ pub fn decode_page_id(v: u64) -> Option<PageId> {
         .then_some(PageId { space_id: (v >> 32) as u32, page_no: v as u32 })
 }
 
-/// Metadata of one resident page.
+/// Metadata of one resident page. The fields with the types of `std` are
+/// hints or only used under the page latch, so Shuttle needs no switch there.
 #[derive(Debug)]
 pub struct FrameMeta {
     /// Encoded page id; valid while resident. Written under X (miss claim,
@@ -55,7 +61,7 @@ pub struct FrameMeta {
     pub newest_modification: AtomicU64,
     /// `buf_block_modify_clock`: bumped under X on structural changes,
     /// used by optimistic cursor restore.
-    pub modify_clock: AtomicU64,
+    pub modify_clock: StdAtomicU64,
     /// `HashPool` fix count: tasks that found the frame in the page hash
     /// and are waiting for its latch. Eviction requires 0.
     pub fix: AtomicU32,
@@ -64,12 +70,12 @@ pub struct FrameMeta {
     /// `MidpointLru`: value of the pool's freed-page clock when the page
     /// was last added at the head of the LRU list (`freed_page_clock`,
     /// `buf_page_peek_if_too_old`); 0 for a page read in at the midpoint.
-    pub lru_clock: AtomicU64,
+    pub lru_clock: StdAtomicU64,
     /// `access_time`: [`PoolCore::now_ms`](super::core::PoolCore::now_ms)
     /// of the first access since the page entered the pool, 0 if it has
     /// not been accessed (a read-ahead page). Written by whoever latches
     /// the page first; races only lose a first-access time, as in 1.0.6.
-    pub access_time: AtomicU32,
+    pub access_time: StdAtomicU32,
 }
 
 impl Default for FrameMeta {
@@ -78,11 +84,11 @@ impl Default for FrameMeta {
             page_id: AtomicU64::new(NO_PAGE),
             oldest_modification: AtomicU64::new(0),
             newest_modification: AtomicU64::new(0),
-            modify_clock: AtomicU64::new(0),
+            modify_clock: StdAtomicU64::new(0),
             fix: AtomicU32::new(0),
             flags: AtomicU8::new(0),
-            lru_clock: AtomicU64::new(0),
-            access_time: AtomicU32::new(0),
+            lru_clock: StdAtomicU64::new(0),
+            access_time: StdAtomicU32::new(0),
         }
     }
 }

@@ -7,11 +7,9 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicU64, Ordering},
     },
 };
-
-use tokio::sync::Notify;
 
 #[cfg(not(test))]
 use std::time::Instant;
@@ -33,6 +31,7 @@ use super::{
 use crate::{
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     page::page0zip::PageZipDes,
+    ut::ut0sync::{AtomicUsize, Notify},
 };
 
 /// The compressed image of the page of a descriptor, for a page of a

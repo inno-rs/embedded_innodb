@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 94 | 25 | 20 | 0 | 49 | 64 |
+| Log | 94 | 34 | 16 | 0 | 44 | 64 |
 | Transactions | 114 | 44 | 23 | 1 | 46 | 71 |
-| Trees | 135 | 32 | 53 | 0 | 50 | 78 |
+| Trees | 135 | 44 | 44 | 0 | 47 | 78 |
 | Tables | 141 | 34 | 21 | 1 | 85 | 88 |
 | Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **501** | **138** | **118** | **5** | **240** | **309** |
+| **Sum** | **501** | **159** | **105** | **5** | **232** | **309** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -71,7 +71,7 @@ Most gaps come from a few missing tools, so these come first:
 2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
 3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure.
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
-5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer and the latches of the pool have to use the locks from `ut0sync`.
+5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches and the index latches run under Shuttle now. The insert buffer and the space management still use other locks.
 
 ## Rules for a new test
 

@@ -12,35 +12,36 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - **Sim+kill** is the simulated disk with a process kill that keeps unsynced writes, optionally followed by a power failure.
 - **Sim+cancel** is the simulated disk with dropped futures, where a blocking write that has started still finishes later.
 - **Sim+events** is the simulated disk with the events of #332, to crash or pause at a named step.
-- **Shuttle** needs `log/log0log.rs` (state mutex, `writer`, `checkpointer`, `failed`), `buf/pool/flush.rs` (`FlushList.set`), `buf/pool/dblwr.rs` (`locks`) and `fil/fil0fil.rs` (`std::sync::Mutex`) switched to `ut0sync`. Today only `lock/lock0lock.rs` uses it. It also needs an `IoBackend` that doesn't use `spawn_blocking`.
+- **Shuttle** runs the log, the buffer pool (`HashPool` only), the flush lists, the doublewrite buffer and the index latches, on the disk in memory of `src/tests/test0shuttle_disk.rs`. The mutexes in `fil/fil0fil.rs` are not switched to `ut0sync`: they are never held across an `.await`, so tasks only switch at the reads and writes of the disk.
 
 ## Totals
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 27 | 20 | 2 | 49 |
-| by luck | 14 | 5 | 1 | 20 |
-| covered | 23 | 2 | 0 | 25 |
+| none | 26 | 17 | 1 | 44 |
+| by luck | 9 | 6 | 1 | 16 |
+| covered | 29 | 4 | 1 | 34 |
 | Sum | 64 | 27 | 3 | 94 |
 
 ## A. Writing the log and group commit
 
 ### A1. A commit queues behind a running log write
-- Coverage: by luck | Risk: high | Tool: Shuttle
+- Coverage: covered | Risk: high | Tool: Shuttle
 - What meets what: task 1 is in `write_up_to_task` (log/log0log.rs:1143) and holds `writer`. Tasks 2 and 3 have appended later groups and wait for the same mutex.
 - Rule: `commit_flush_up_to(lsn)` returns Ok only when an fsync that began after the write of `lsn` has finished. Task 3 does no second write if task 2's write covered it.
-- Now: `log0log_tests::group_commit` runs 64 tasks on 4 threads without steering them. It also compares with the log's own counter, not with what the disk has synced.
+- Now: `log0log::shuttle_tests::commits_are_durable`, on a disk in memory that knows what is synced. The planted mistake is a commit that doesn't wait for the write of somebody else. `log0log_tests::group_commit` also runs 64 tasks on 4 threads.
 
 ### A2. An append during a running write, then the buffer moves down
-- Coverage: by luck | Risk: high | Tool: Shuttle, or loom on `LogState` alone
+- Coverage: covered | Risk: high | Tool: Shuttle, or loom on `LogState` alone
 - What meets what: `prepare_write` (504) has copied the area to write; another task appends into the same last block; `complete_write` (595) moves the tail to the start of the buffer.
 - Rule: the bytes scanned from the files equal the appended groups, in LSN order, for every interleaving.
-- Now: `group_commit` could reach it, but its 64 KiB buffer is never half full with those groups, so the move probably never happens there. `full_buffer_is_written_out` moves the buffer with a single task.
+- Now: `log0log::shuttle_tests::commits_are_durable`. Its buffer is so small that the rest is moved after every write. The planted mistakes are a tail that isn't moved, and a flushed LSN that counts what was appended meanwhile.
 
 ### A3. Several tasks append while the buffer is full
-- Coverage: none | Risk: medium | Tool: Shuttle
+- Coverage: covered | Risk: medium | Tool: Shuttle
 - What meets what: several tasks in `append_with` (845) get `BufferFull`, await `write_to`, and retry. Meanwhile others fill the buffer again.
 - Rule: each group is appended exactly once, its note closure runs once and under the log mutex, and no task retries forever.
+- Now: `log0log::shuttle_tests::commits_are_durable`. The planted mistake is a group that waited for room and is then not appended.
 
 ### A4. One write covers the end of one log file and the start of the next
 - Coverage: covered | Risk: high | Tool: Sim+events
@@ -52,6 +53,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: by luck | Risk: high | Tool: Shuttle, then Sim+events
 - What meets what: the log writer writes header and blocks to `files[0]` under `writer`; the checkpointer writes a slot of the same file under `checkpointer` (911). The two mutexes don't exclude each other.
 - Rule: both writes survive, and neither fsync is taken as covering the other's write unless it began later.
+- Now: `log0log::shuttle_tests::log_wraps_during_checkpoints` lets both happen in many schedules and checks what is durable, but no planted mistake shows that it would notice a wrong fsync.
 
 ### A6. The last, partly filled block is rewritten and the rewrite is torn or lost
 - Coverage: by luck | Risk: high | Tool: Sim
@@ -81,9 +83,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `harness/tests/engine_durability.rs` covers the process kill for one transaction in each mode. The "last ones in order" part and the one-second bound under a power failure are checked by nobody except Sim at random.
 
 ### A11. The mode is changed while commits run
-- Coverage: none | Risk: medium | Tool: Shuttle or Sim
+- Coverage: by luck | Risk: medium | Tool: Shuttle or Sim
 - What meets what: `ib_cfg_set("flush_log_at_trx_commit")` between a commit's append and its `commit_log_write` (trx/trx0trx.rs:648).
 - Rule: a commit that begins after the change to 1 is durable when it returns, including all earlier log that it depends on. This meets A7.
+- Now: `log0log::shuttle_tests::commits_are_durable` mixes commits with and without an fsync. It doesn't change the option of a running engine.
 
 ### A12. The background log task meets an error
 - Coverage: none | Risk: high | Tool: Sim+err
@@ -119,9 +122,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `log0margin_tests::checkpoint_does_not_pass_a_concurrent_append` appends from another thread exactly between the two reads.
 
 ### B2. Pages finish between the sync of the data files and the choice of the LSN
-- Coverage: by luck | Risk: high | Tool: Shuttle with a fake disk
+- Coverage: covered | Risk: high | Tool: Shuttle with a fake disk
 - What meets what: `sync_data_files` ends; a batch then writes, syncs and completes its pages; only afterwards does the checkpoint read `oldest`.
 - Rule: every page that left the flush list was synced by its own batch. The order in `write_batch` (fsync at flush.rs:339, completion at 345) guarantees it, and a test must fail if the two are swapped.
+- Now: `pool::shuttle_tests::pages_are_written_in_order`. The planted mistake is the swapped order. A checkpoint that reads the oldest page before the end of the log is another one.
 
 ### B3. The checkpoint block is torn or lost
 - Coverage: covered | Risk: high | Tool: Sim+events
@@ -156,9 +160,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the same as for B6, for the largest possible number of nested mtrs within one outer one.
 
 ### B9. Two checkpoints with `write_always` at the same time
-- Coverage: none | Risk: low | Tool: Shuttle
+- Coverage: covered | Risk: low | Tool: Shuttle
 - What meets what: `checkpoint(oldest, true)` queues on `checkpointer` with an LSN chosen before. An older one can be written after a newer one.
 - Rule: the last checkpoint LSN never goes down. In production `write_always` is used only at creation and shutdown, so this is a guard for later callers.
+- Now: `log0log::shuttle_tests::log_wraps_during_checkpoints`. The planted mistake writes the LSN that the checkpoint came with.
 
 ### B10. A forced checkpoint during DML, DDL and a crash
 - Coverage: by luck | Risk: high | Tool: Sim
@@ -175,15 +180,16 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `mtr0mtr_tests::wal_rule_end_to_end` uses the real log, and Sim's `finds_a_missing_fsync_of_the_log` shows that the rule is checked under power failures.
 
 ### C2. A page is changed again while its copy is being written
-- Coverage: by luck | Risk: high | Tool: Shuttle with a fake disk, or Sim+events
+- Coverage: covered | Risk: high | Tool: Shuttle with a fake disk, or Sim+events
 - What meets what: the flusher has released S and is writing; a writer gets X and raises `newest`; `complete` (118) compares.
 - Rule: the page stays dirty with its old `oldest_modification`, and the new change reaches the disk later.
-- Now: the comment in `conformance::redirty_during_write_stays_dirty` says itself that it can only race.
+- Now: `pool::shuttle_tests::pages_are_written_in_order`. The planted mistake is a `complete` that doesn't compare the LSNs.
 
 ### C3. Two batches want the same page
-- Coverage: by luck | Risk: high | Tool: Shuttle
+- Coverage: covered | Risk: high | Tool: Shuttle
 - What meets what: `flush_list_up_to` from a user task and `evict_round` (buf/pool/backend.rs:990) from another. `F_BEING_WRITTEN` decides (flush.rs:228).
 - Rule: at most one write of a page is under way at any time.
+- Now: `pool::shuttle_tests::pages_are_written_in_order`. The disk refuses two writes to one page at the same time. The planted mistake ignores `F_BEING_WRITTEN`.
 
 ### C4. A flush is cancelled while its page write runs
 - Coverage: covered: `write_of_a_cancelled_flush_ends_late` | Risk: high | Tool: Sim+cancel
@@ -197,9 +203,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
 
 ### C6. Both doublewrite blocks are busy
-- Coverage: none | Risk: medium | Tool: Shuttle
+- Coverage: covered | Risk: medium | Tool: Shuttle
 - What meets what: three or more batches in `write_block` (buf/pool/dblwr.rs:283); the third waits in `select!` on both locks; one holder fails or is dropped.
 - Rule: every batch gets a block, nobody waits forever, and no block has two owners.
+- Now: `pool::shuttle_tests::batches_share_two_blocks` with four batches, and `a_cancelled_batch_leaves_no_block_locked`. The planted mistakes are a block that is given back too early, and a batch that waits for the first block only.
 
 ### C7. The power fails while the doublewrite block itself is written
 - Coverage: covered | Risk: high | Tool: Sim+events
@@ -241,12 +248,13 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: by luck | Risk: medium | Tool: Shuttle
 - What meets what: `make_free` (backend.rs:704), a full pool and slow writes.
 - Rule: a frame is freed, or the caller gets an error after `alloc_wait`.
-- Now: `exhaustion_times_out_then_recovers` latches all pages and covers that part. Slow and failing writes aren't covered.
+- Now: `exhaustion_times_out_then_recovers` latches all pages and covers that part. `pool::shuttle_tests::evicted_pages_come_back` has five pages, room for three, and a disk that takes its time, but nothing checks how often the pool is full of dirty pages. Failing writes aren't covered.
 
 ### C15. A tablespace is dropped while a batch writes its pages
-- Coverage: none | Risk: high | Tool: Shuttle or Sim+events
+- Coverage: covered | Risk: high | Tool: Shuttle or Sim+events
 - What meets what: `drop_space` (backend.rs:1184) waits for `F_BEING_WRITTEN` and then discards the page; the batch still has to sync the file that is about to be deleted.
 - Rule: the batch completes its pages of other tables, no error reaches other users, and no write goes to a new file under the old path. After a cancelled flush (C4) the flag no longer shows the running write.
+- Now: `pool::shuttle_tests::a_tablespace_is_dropped_during_flushes`. The disk refuses writes to a file that is gone. The planted mistake drops the pages without waiting for a write.
 
 ## D. Data files
 

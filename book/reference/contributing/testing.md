@@ -242,7 +242,13 @@ less. So far it covers:
 
 - the lock table: `src/lock/lock0lock_shuttle_tests.rs`;
 - read views, reads as of an LSN and purge:
-  `src/read/read0read_shuttle_tests.rs`, see [below](#transactions-and-purge).
+  `src/read/read0read_shuttle_tests.rs`, see [below](#transactions-and-purge);
+- the log: `src/log/log0log_shuttle_tests.rs`;
+- the page latches, the flush list, the doublewrite buffer, eviction and dropped
+  tablespaces: `src/buf/pool/shuttle_tests.rs`;
+- searches and scans of a B-tree during splits and merges:
+  `src/btr/btr0shuttle_tests.rs`. The last three are described
+  [below](#log-buffer-pool-and-b-tree).
 
 **Run.** The tests exist only under a cfg of their own. Normal builds don't use
 or download Shuttle. The separate target directory keeps your normal build, and
@@ -254,12 +260,13 @@ shuttle_test() {
         cargo test --config 'profile.dev.package."*".opt-level=2' \
         -p inno-rs --lib "$@"
 }
-shuttle_test shuttle_tests                              # under a minute
+shuttle_test shuttle_tests                              # one to two minutes
 SHUTTLE_ITERATIONS=1000000 shuttle_test shuttle_tests   # a longer run
 ```
 
 `SHUTTLE_ITERATIONS` is the number of schedules for each test and each scheduler. By
-default it is 20,000 for the lock table and 2,000 for the slower tests of transactions.
+default it is 20,000 for the lock table and between 500 and 10,000 for the other tests,
+which are slower.
 Every test runs with two: one picks the next task at random, the other (PCT)
 switches tasks only a few times, which finds other bugs.
 
@@ -269,6 +276,9 @@ back to the same test, and it runs only that schedule:
 ```sh
 SHUTTLE_REPLAY=9102... shuttle_test deadlocks_and_timeouts -- --nocapture
 ```
+
+If the string is too long for the shell, write it into a file and give
+`SHUTTLE_REPLAY` the name of that file.
 
 The string fits only the code that printed it. After a change that adds or
 removes a lock or an `.await`, search for a new one. Keep a bug that was found as
@@ -295,7 +305,9 @@ fn my_test() {
   hangs if a task waits on such a type.
 - Create everything inside the closure. A `static` or `thread_local!` keeps its
   value from one schedule to the next, and then a replay may not fail.
-- Take random numbers from `shuttle::rand`, so that a replay repeats them.
+- Take random numbers from `shuttle::rand`, so that a replay repeats them. Nothing may
+  depend on the order of a `HashMap` or on an address: give a buffer pool one bucket
+  for its latches (`lot_buckets`) and one shard for its pages (`hash_shards`).
 - There is no clock. A timeout ends when the test calls
   `shuttle_tokio::time::trigger_timeouts`, usually from a task of its own.
 - Atomics behave as if every access were `SeqCst`. Shuttle doesn't find an
@@ -330,8 +342,35 @@ Not covered:
 
 - the B-tree and secondary indexes, and the removal of real records by purge;
 - rollback, prepared transactions, recovery and the views of cursors;
-- switches inside the buffer pool and the log. Their locks are not Shuttle's, so a
-  mini-transaction is only interrupted where the transaction system takes a lock.
+- waits for the log and the disk, because this pool has neither.
+
+### Log, buffer pool and B-tree
+
+The log and the buffer pool are the real ones. The disk is in memory
+(`src/tests/test0shuttle_disk.rs`). It knows which writes a power failure would keep:
+an fsync covers only the writes that ended before it began. It also fails the test if
+two writes to one place overlap, if an older page replaces a newer one, or if a page is
+written home without a durable copy in the doublewrite buffer. The rules of the
+simulated power failures are checked here too.
+
+| Test | Checks | Planted bugs |
+|---|---|---|
+| `commits_are_durable` | A commit returns when its log and all log before it are synced, also when the log buffer is full | A commit doesn't wait for a write in progress. The flushed LSN is too high. What was appended during a write is lost. A group that waited for room is not appended |
+| `waiters_wake_up` | Who waits for an LSN wakes up | The LSN is only sent to those who wait already |
+| `log_wraps_during_checkpoints` | The log goes round during checkpoints, and the checkpoint never goes back | A checkpoint that waited writes its old LSN |
+| `pages_are_written_in_order` | The log is written before the page, a checkpoint passes no dirty page, a page is written once at a time, and no change is lost | The page is written before its log. The checkpoint goes too far. A page counts as clean before the fsync, or although it was changed again. Two batches write one page. The doublewrite block is given back too early |
+| `evicted_pages_come_back` | A page that was evicted has all its changes when it is read again | A page is evicted although it is dirty |
+| `batches_share_two_blocks`, `a_cancelled_batch_leaves_no_block_locked` | Every batch gets a doublewrite block, and has it for itself | A batch waits for one block only |
+| `a_created_page_is_not_read` | After a page is created, nobody sees the old one | The old bytes stay |
+| `a_tablespace_is_dropped_during_flushes` | Nothing of a dropped tablespace is written or stays in the pool | The drop doesn't wait for a write. Pages can still be read |
+| `latches` | No page latch is held twice, and nobody waits for ever, with cancelled waits and evictions | A cancelled waiter wakes nobody. An eviction wakes nobody. The waiter bits of another page are cleared |
+| `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
+
+Not covered:
+
+- `ArrayPool` and `VmPool`, which can't run under Shuttle;
+- the insert buffer, compressed pages, read-ahead by itself and the background flusher;
+- I/O errors, and most cancelled calls.
 
 ## Isolation checks
 

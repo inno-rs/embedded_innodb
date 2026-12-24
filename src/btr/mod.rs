@@ -12,5 +12,7 @@ pub mod btr0pcur;
 mod btr0pcur_tests;
 #[cfg(all(test, not(bufpool_loom)))]
 mod btr0pool_tests;
+#[cfg(all(test, innodb_shuttle))]
+mod btr0shuttle_tests;
 pub mod btr0types;
 pub mod btr0upd;

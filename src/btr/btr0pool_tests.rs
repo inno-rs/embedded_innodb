@@ -96,7 +96,7 @@ impl Fixture {
 }
 
 /// Space 0 and an empty tree of `index` (the root is set).
-async fn create_tree<IO: BtrIo>(
+pub(super) async fn create_tree<IO: BtrIo>(
     io: &mut IO,
     index: &mut IndexDef,
     init_space: bool,
@@ -166,7 +166,7 @@ async fn store_big_rec<IO: BtrIo>(
 
 /// `row_ins_index_entry_low`: optimistic under `BTR_MODIFY_LEAF`, else
 /// pessimistic under `BTR_MODIFY_TREE`.
-async fn insert<IO: BtrIo>(
+pub(super) async fn insert<IO: BtrIo>(
     io: &mut IO,
     index: &IndexDef,
     key: u32,
@@ -226,7 +226,7 @@ async fn insert<IO: BtrIo>(
     store_big_rec(io, index, key, big_rec).await
 }
 
-async fn delete<IO: BtrIo>(
+pub(super) async fn delete<IO: BtrIo>(
     io: &mut IO,
     index: &IndexDef,
     key: u32,
@@ -293,7 +293,7 @@ async fn update<IO: BtrIo>(
 }
 
 /// The value of `key`, if present (a `BTR_SEARCH_LEAF` read).
-async fn get<IO: BtrIo>(
+pub(super) async fn get<IO: BtrIo>(
     io: &mut IO,
     index: &IndexDef,
     key: u32,
@@ -340,7 +340,7 @@ async fn get_ext<IO: BtrIo>(
     out
 }
 
-async fn validate<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
+pub(super) async fn validate<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
     if let Err(e) = btr_validate_index(io, index).await {
         panic!("btr_validate_index: {e}");
     }

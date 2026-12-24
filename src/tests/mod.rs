@@ -42,6 +42,10 @@ pub(crate) mod test0moments;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;
 
+/// A disk in memory for those tests, which knows what is durable.
+#[cfg(all(test, innodb_shuttle))]
+pub(crate) mod test0shuttle_disk;
+
 /// A simulated machine whose power can fail, on `turmoil-fs`. (Its events are
 /// only recorded in the tests of this crate.)
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]

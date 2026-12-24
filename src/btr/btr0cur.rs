@@ -76,6 +76,8 @@ use crate::{
         rem0types::IndexDef,
     },
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{btr::btr0shuttle_tests, tests::test0shuttle::bug_is_planted};
 
 /// `ULINT_UNDEFINED` for the match fields of a cursor not positioned by
 /// a leaf-level search.
@@ -373,6 +375,11 @@ async fn left_sibling<IO: BtrIo + ?Sized>(
     page: PageId,
 ) -> Result<crate::innodb::innodb0types::PageNo, DbErr> {
     if io.page_latch(page).is_some() {
+        return Ok(btr_page_get_prev(frame(io, page).await?));
+    }
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(btr0shuttle_tests::LEFT_LAST) {
+        io.latch_page(page, PageLatch::X).await?;
         return Ok(btr_page_get_prev(frame(io, page).await?));
     }
     io.latch_page(page, PageLatch::S).await?;
