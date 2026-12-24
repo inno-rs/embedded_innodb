@@ -224,6 +224,18 @@ A tuple is `{type: TPL_ROW|TPL_KEY, index, dtuple, heap}`. Integers are stored b
 
 All of these are missing in Rust.
 
+### Extensions
+
+Five functions that 1.0.6 does not have, for reads as of a past LSN ([design](../design/read-at-lsn.md)). They are not counted in the 111. No 1.0.6 function changes, except that a transaction of `ib_trx_begin_at_lsn` gets `DB_READONLY` from calls that write or lock.
+
+| C signature | Semantics |
+|---|---|
+| `ib_err_t ib_trx_commit_with_lsn(ib_trx_t ib_trx, ib_u64_t* lsn)` | `ib_trx_commit` that also gives the commit LSN, 0 if the transaction wrote nothing. |
+| `ib_err_t ib_trx_begin_at_lsn(ib_u64_t lsn, ib_trx_t* ib_trx)` | Starts a read-only transaction that sees the database as of `lsn`. Errors: `DB_MISSING_HISTORY` (purged, or before the startup), `DB_INVALID_INPUT` (above the current LSN); `*ib_trx` is then NULL. |
+| `ib_err_t ib_lsn_readable(ib_u64_t* oldest, ib_u64_t* current)` | The LSNs that can be read at now. |
+| `ib_err_t ib_history_set_retention(ib_u64_t log_bytes)` | Keeps the history of the last `log_bytes` bytes of log; 0 (default) none, `IB_HISTORY_KEEP_ALL` all until a trim. |
+| `ib_err_t ib_history_trim(ib_u64_t lsn)` | Removes the history that only reads before `lsn` need. |
+
 ---
 
 ## 7. Types, enums and constants (C ABI values)

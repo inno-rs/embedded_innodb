@@ -24,7 +24,7 @@ mod tests {
                 ModifyOp, ModifyRec, NoExtern, RollPtr,
                 UPD_NODE_NO_ORD_CHANGE, UndoField, UndoRec,
             },
-            trx0sys::TrxSys,
+            trx0sys::{CommitEntry, TrxSys},
             trx0trx::Trx,
         },
     };
@@ -224,6 +224,31 @@ mod tests {
         assert_eq!(p.trx_ids, vec![a.id(), 1]);
         assert_eq!((p.up_limit_id, p.low_limit_id), (1, b.id()));
         c.commit().await.unwrap();
+    }
+
+    /// Between its entry in the commit log and the end of its commit, a
+    /// view as of its LSN sees a transaction and an ordinary view does not:
+    /// purge must keep what the ordinary one needs.
+    #[tokio::test]
+    async fn purge_view_with_a_commit_in_progress() {
+        let sys = sys().await;
+        let a = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        sys.state().log_commit(CommitEntry {
+            lsn: 100,
+            trx_id: a.id(),
+            trx_no: a.id() + 1,
+        });
+        let (_, before) = sys.history_hold(99);
+        assert!(!before.sees_trx_id(a.id()));
+        drop(before);
+        let (_, past) = sys.history_hold(100);
+        assert!(past.sees_trx_id(a.id()));
+        let p = sys.purge_view_open();
+        assert!(!p.sees_trx_id(a.id()));
+        assert_eq!(sys.state().history_floor, 0);
+        a.commit().await.unwrap();
+        assert!(sys.purge_view_open().sees_trx_id(a.id()));
+        assert_eq!(sys.state().history_floor, 100);
     }
 
     // -------------------------------------------------------------------

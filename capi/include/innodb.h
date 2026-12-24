@@ -750,6 +750,40 @@ configuration only. */
 ib_err_t ib_cfg_init(void);
 ib_err_t ib_cfg_shutdown(void);
 
+/* ---------------------------------------------------------------------
+ * Extensions, not in 1.0.6: reads as of a past LSN. An LSN is only valid
+ * until ib_shutdown().
+ * ------------------------------------------------------------------- */
+
+/* Commits like ib_trx_commit() and sets *lsn to the commit LSN, or to 0 if
+the transaction wrote nothing. */
+ib_err_t ib_trx_commit_with_lsn(
+	ib_trx_t	ib_trx,
+	ib_u64_t*	lsn) UNIV_NO_IGNORE;
+
+/* Starts a read-only transaction that sees the transactions committed at or
+below lsn. DB_MISSING_HISTORY if their history is gone, DB_INVALID_INPUT if
+lsn is above the current LSN. Writes, locks and DDL give DB_READONLY. */
+ib_err_t ib_trx_begin_at_lsn(
+	ib_u64_t	lsn,
+	ib_trx_t*	ib_trx) UNIV_NO_IGNORE;
+
+/* The oldest LSN that can be read at now, and the current one. */
+ib_err_t ib_lsn_readable(
+	ib_u64_t*	oldest,
+	ib_u64_t*	current) UNIV_NO_IGNORE;
+
+/* For ib_history_set_retention(): keep all until ib_history_trim(). */
+#define IB_HISTORY_KEEP_ALL	((ib_u64_t) -1)
+
+/* Keeps the history of the last log_bytes bytes of log. The default is 0:
+none that no open transaction needs. */
+ib_err_t ib_history_set_retention(ib_u64_t log_bytes) UNIV_NO_IGNORE;
+
+/* Removes the history that only reads as of an LSN before lsn need, but
+nothing that an open transaction needs. */
+ib_err_t ib_history_trim(ib_u64_t lsn) UNIV_NO_IGNORE;
+
 #ifdef __cplusplus
 }
 #endif

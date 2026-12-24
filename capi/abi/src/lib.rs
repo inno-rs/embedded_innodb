@@ -91,6 +91,7 @@
 
 mod cfg;
 mod cursor;
+mod lsn;
 mod misc;
 mod schema;
 mod state;
@@ -101,6 +102,7 @@ mod variadic;
 
 pub use cfg::*;
 pub use cursor::*;
+pub use lsn::*;
 pub use misc::*;
 pub use schema::*;
 pub use trx::*;

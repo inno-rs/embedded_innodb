@@ -16,6 +16,9 @@
   so the ABI is exercised by the [conformance suite](../contributing/conformance.md),
   not only by Rust tests.
 
+Five more functions, for [reads as of a past LSN](../concepts/read-at-lsn.md),
+are extensions.
+
 ## Crates and files
 
 | Path | What |

@@ -7,7 +7,10 @@
 //! *detached* engine (the C ABI before `ib_startup`) has no storage and
 //! returns `DB_UNSUPPORTED` from every call that needs it.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    ops::RangeInclusive,
+    sync::{Arc, atomic::Ordering},
+};
 
 use parking_lot::Mutex;
 
@@ -23,8 +26,8 @@ use crate::{
 
 use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
-    IndexId, LckMode, Result, ShutdownMode, TableId, TableSchema, TblFmt, Trx,
-    TrxLevel,
+    HistoryRetention, IndexId, LckMode, Result, ShutdownMode, TableId,
+    TableSchema, TblFmt, Trx, TrxLevel,
     api0cfg::{FILE_FORMATS, file_format_id},
     api0ddl::{
         Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
@@ -487,7 +490,7 @@ impl Engine {
             .await
     }
 
-    async fn startup_impl(
+    pub(super) async fn startup_impl(
         config: Config,
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
@@ -666,6 +669,56 @@ impl Engine {
     /// extension, not in 1.0.6.
     pub fn current_lsn(&self) -> Result<Lsn> {
         Ok(self.inner.srv()?.current_lsn())
+    }
+
+    /// The LSNs that [`Self::trx_begin_at_lsn`] can read at now: from the
+    /// history floor, which moves up as purge removes history, to the
+    /// current LSN. An extension, not in 1.0.6.
+    pub fn readable_lsns(&self) -> Result<RangeInclusive<Lsn>> {
+        let srv = self.inner.srv()?;
+        let floor = srv.trx_sys.state().history_floor;
+        Ok(floor..=srv.current_lsn())
+    }
+
+    /// Starts a read-only transaction whose cursors see the database as
+    /// of `lsn`: the transactions whose commit LSN is at or below it. Purge
+    /// keeps what it needs until it ends. `DB_MISSING_HISTORY` if purge has
+    /// passed `lsn` or the engine started after it, `DB_INVALID_INPUT` if
+    /// `lsn` is still to come. Writes, locks and DDL give `DB_READONLY`.
+    /// The dictionary is that of now, but reading a table truncated, or
+    /// an index created, after `lsn` gives `DB_MISSING_HISTORY`. An
+    /// extension, not in 1.0.6.
+    ///
+    /// LSNs are only valid within one run of the engine.
+    pub async fn trx_begin_at_lsn(&self, lsn: Lsn) -> Result<Trx> {
+        let srv = self.inner.srv()?;
+        if lsn > srv.current_lsn() {
+            return Err(Error::with_context(
+                DbErr::InvalidInput,
+                "the LSN is still to come",
+            ));
+        }
+        let trx = srv.trx_sys.trx_begin_at_lsn(lsn).await?;
+        Ok(Trx {
+            engine: self.inner.clone(),
+            trx: Some(trx),
+            latch: Mutex::new(None),
+        })
+    }
+
+    /// Sets how much history purge keeps for [`Self::trx_begin_at_lsn`];
+    /// by default none. What is purged already does not come back. An
+    /// extension, not in 1.0.6.
+    pub fn set_history_retention(&self, r: HistoryRetention) -> Result<()> {
+        self.inner.srv()?.purge.set_history_retention(r);
+        Ok(())
+    }
+
+    /// Removes the history that only reads as of an LSN before `lsn` need,
+    /// whatever the retention, but nothing an open transaction needs.
+    /// Returns the undo pages handled. An extension, not in 1.0.6.
+    pub async fn trim_history(&self, lsn: Lsn) -> Result<u64> {
+        Ok(self.inner.srv()?.trim_mvcc_below_lsn(lsn).await?)
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name

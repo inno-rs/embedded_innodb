@@ -37,12 +37,15 @@ Purge does not change the on-disk *format*, but it changes on-disk *contents*.
 A database left by the C library may contain delete-marked records and a non-empty
 history list; this port must read and eventually purge them correctly.
 
-## LSN-keyed history trim (extension)
+## Keeping and trimming history (extension)
 
-A non-1.0.6 extension (`Srv::trim_mvcc_below_lsn`) reclaims MVCC history on
-demand up to a given LSN, in addition to the ordinary background purge. The
-engine keeps the commit LSN of each transaction that wrote something in memory.
-For a trim, it builds the read view as of the LSN from this list and holds it
-open while the normal purge runs, so purge stops there. It is **reader-safe**: purge
-respects all open read views, so a trim never removes history an active
-consistent read still needs.
+This project can [read as of a past LSN](read-at-lsn.md). For that,
+`Engine::set_history_retention` makes purge keep more history than open
+transactions need, and `Engine::trim_history(lsn)` (`Srv::trim_mvcc_below_lsn`)
+removes the history that only reads before `lsn` need.
+
+The engine keeps the commit LSN of each transaction that wrote something in
+memory. For a trim, it builds the read view as of the LSN from this list and
+holds it open while the normal purge runs, so purge stops there. The retention
+holds such a view all the time. Both are **reader-safe**: purge respects all open
+read views, so neither removes history an active consistent read still needs.

@@ -157,6 +157,23 @@ fn all_110_functions_are_exported() {
 }
 
 #[test]
+fn extensions_are_exported_and_check_their_arguments() {
+    // SAFETY: NULL or valid pointers; no engine is started.
+    unsafe {
+        let (mut trx, mut lsn) = (null_mut(), 0);
+        let invalid = code(DbErr::InvalidInput);
+        assert_eq!(ib_trx_begin_at_lsn(1, null_mut()), invalid);
+        assert_ne!(ib_trx_begin_at_lsn(1, &mut trx), SUCCESS);
+        assert!(trx.is_null());
+        assert_eq!(ib_trx_commit_with_lsn(null_mut(), &mut lsn), invalid);
+        assert_eq!(ib_lsn_readable(null_mut(), &mut lsn), invalid);
+        assert_ne!(ib_lsn_readable(&mut lsn, &mut lsn), SUCCESS);
+        assert_ne!(ib_history_set_retention(0), SUCCESS);
+        assert_ne!(ib_history_trim(0), SUCCESS);
+    }
+}
+
+#[test]
 fn version_and_strerror() {
     assert_eq!(ib_api_version(), 3 << 32);
     for e in DbErr::ALL {

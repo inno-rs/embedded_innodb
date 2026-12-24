@@ -77,6 +77,8 @@ pub struct Cursor<'t> {
     pub(crate) cluster_access: bool,
     pub(crate) simple_select: bool,
     pub(crate) positioned: bool,
+    /// Whether the last transaction attached reads as of a past LSN.
+    past: bool,
     /// `None` for a detached cursor (no storage).
     pub(crate) live: Option<Live>,
 }
@@ -142,6 +144,7 @@ impl<'t> Cursor<'t> {
             cluster_access: false,
             simple_select: false,
             positioned: false,
+            past: trx.is_some_and(|t| t.as_of_lsn().is_some()),
             live: None,
         }
     }
@@ -273,6 +276,10 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_attach_trx`: resets the statement state as
     /// [`Self::reset`] does and attaches `trx`. 1.0.6 asserts that no
     /// transaction is attached; here that is `DB_ERROR`.
+    ///
+    /// If this or the last transaction reads as of a past LSN, the
+    /// position is not kept: it and the rows read ahead are of another
+    /// state of the table.
     pub fn attach_trx(&mut self, trx: &'t Trx) -> Result<()> {
         if self.trx.is_some() {
             return Err(Error::with_context(
@@ -280,6 +287,11 @@ impl<'t> Cursor<'t> {
                 "cursor already has a trx",
             ));
         }
+        let past = trx.as_of_lsn().is_some();
+        if self.past || past {
+            self.clear_prebuilt();
+        }
+        self.past = past;
         self.reset_prebuilt();
         self.trx = Some(trx);
         if let Some(l) = &mut self.live {
@@ -289,6 +301,35 @@ impl<'t> Cursor<'t> {
             self.assign_read_view(trx);
         }
         Ok(())
+    }
+
+    /// The transaction of a call that writes or locks.
+    fn require_writable(&self) -> Result<&'t Trx> {
+        let trx = self.require_trx()?;
+        trx.require_writable()?;
+        Ok(trx)
+    }
+
+    /// Whether a read as of a past LSN was right, called after it: rows it
+    /// saw may have gone in a TRUNCATE since the LSN or the drop of the
+    /// index, which read views know nothing of.
+    fn check_past_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
+        let (Some(lsn), Some(l)) = (trx.as_of_lsn(), &self.live) else {
+            return Ok(());
+        };
+        let table = &l.rt.dict;
+        if table.shared.truncate_lsn() > lsn {
+            return Err(Error::with_context(
+                DbErr::MissingHistory,
+                "the table was truncated after the LSN",
+            ));
+        }
+        let index = l.rt.indexes[self.index].dict.id;
+        let now = srv.dict.table_get_on_id_in_cache(table.id);
+        match now.as_ref().and_then(|t| t.index_on_id(index)) {
+            Some(i) if !i.to_be_dropped => Ok(()),
+            _ => Err(Error::new(DbErr::TableNotFound)),
+        }
     }
 
     fn require_trx(&self) -> Result<&'t Trx> {
@@ -340,7 +381,7 @@ impl<'t> Cursor<'t> {
     /// Errors include `DB_DATA_MISMATCH` (NULL in a NOT NULL column),
     /// `DB_DUPLICATE_KEY` and lock errors.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
-        let trx = self.require_trx()?;
+        let trx = self.require_writable()?;
         let rt = self.live()?.rt.clone();
         let srv = self.srv()?;
         let mut node = InsNode::new(rt.clone());
@@ -396,7 +437,7 @@ impl<'t> Cursor<'t> {
         old: &Tuple,
         new: &Tuple,
     ) -> Result<()> {
-        let trx = self.require_trx()?;
+        let trx = self.require_writable()?;
         let pcur = self.clust_pcur()?;
         let rt = self.live()?.rt.clone();
         if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
@@ -431,7 +472,7 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_delete_row`: delete-marks the row the cursor is on.
     /// `DB_RECORD_NOT_FOUND` if not positioned.
     pub async fn delete_row(&mut self) -> Result<()> {
-        let trx = self.require_trx()?;
+        let trx = self.require_writable()?;
         let pcur = self.clust_pcur()?;
         if !pcur_is_positioned(&pcur) {
             return Err(Error::new(DbErr::RecordNotFound));
@@ -490,7 +531,8 @@ impl<'t> Cursor<'t> {
     /// cursor without cluster access, a secondary row tuple with cluster
     /// access); here the record is decoded with its own index.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
-        self.require_trx()?;
+        let trx = self.require_trx()?;
+        let past = self.past;
         let srv = self.srv()?;
         let index = self.index;
         let l = self.live()?;
@@ -498,7 +540,9 @@ impl<'t> Cursor<'t> {
         let need_clust = index != 0 && l.pb.need_to_access_clustered;
         let rec = if let Some(rec) = l.pb.row_cache.get() {
             Some((rec.clone(), l.cache_ix))
-        } else if !pcur_is_positioned(&l.pb.pcur) {
+        } else if past || !pcur_is_positioned(&l.pb.pcur) {
+            // The record at the position is as it is now, not as of a
+            // past LSN; after a search that found a row it is cached.
             None
         } else {
             let (ix, p) = if need_clust && row.kind() == TupleKind::Row {
@@ -524,8 +568,13 @@ impl<'t> Cursor<'t> {
             }
         };
         match rec {
-            Some((rec, ix)) if !rec.is_deleted() => {
-                read_tuple(&srv, &rt, ix, &rec, row).await
+            // The search found the row, but an entry of a secondary index
+            // is as it is now: it may be delete-marked since. 1.0.6 does
+            // not find the row then; a read as of a past LSN has to.
+            Some((rec, ix)) if past || !rec.is_deleted() => {
+                let r = read_tuple(&srv, &rt, ix, &rec, row).await;
+                self.check_past_read(&srv, trx)?;
+                r
             }
             _ => Err(Error::new(DbErr::RecordNotFound)),
         }
@@ -556,6 +605,10 @@ impl<'t> Cursor<'t> {
             index
         };
         let result = l.pb.result;
+        if let Err(e) = self.check_past_read(&srv, trx) {
+            self.clear_prebuilt();
+            return Err(e);
+        }
         if let Err(e) = r {
             if !matches!(
                 e,
@@ -715,7 +768,7 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_truncate`: needs the exclusive schema latch; closes the
     /// cursor and returns the new table id.
     pub async fn truncate(self) -> Result<TableId> {
-        let trx = self.require_trx()?;
+        let trx = self.require_writable()?;
         if !trx.schema_lock_is_exclusive() {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
@@ -739,7 +792,7 @@ impl<'t> Cursor<'t> {
     /// in 1.0.6 every mode is accepted, `IB_LOCK_NONE` included (see
     /// `LockMode::compatible` for what such a lock conflicts with).
     pub async fn lock(&mut self, mode: LckMode) -> Result<()> {
-        let trx = self.require_trx()?;
+        let trx = self.require_writable()?;
         self.live()?;
         trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await
     }

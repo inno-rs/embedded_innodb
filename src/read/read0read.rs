@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::{
-    innodb::innodb0types::Lsn,
+    innodb::innodb0types::{DbErr, Lsn},
     trx::{
         trx0sys::{TrxSys, TrxSysState},
         trx0trx::Trx,
@@ -267,6 +267,29 @@ impl TrxSys {
         v
     }
 
+    /// Opens a view as of `lsn`: it sees exactly the transactions whose
+    /// commit LSN is at or below it. `MissingHistory` if purge may have
+    /// removed something the view needs, `Error` if `lsn` is still to come.
+    pub async fn read_view_open_at_lsn(
+        &self,
+        lsn: Lsn,
+    ) -> Result<ReadViewHandle, DbErr> {
+        if self.current_lsn().is_none_or(|now| lsn > now) {
+            return Err(DbErr::Error);
+        }
+        // A commit is logged before its rollback segment is released. So
+        // after this the commits at or below `lsn` are all in the log.
+        for &id in self.rseg_ids() {
+            drop(self.rseg(id).ok_or(DbErr::Corruption)?.lock().await);
+        }
+        let mut st = self.state();
+        if lsn < st.history_floor {
+            return Err(DbErr::MissingHistory);
+        }
+        let v = ReadView::as_of(&st, lsn);
+        Ok(self.register_view(&mut st, v))
+    }
+
     /// Opens a view as of `lsn`, or as of the history floor if that is
     /// higher, to keep purge from going past it. Returns its LSN too.
     pub(crate) fn history_hold(&self, lsn: Lsn) -> (Lsn, ReadViewHandle) {
@@ -301,13 +324,11 @@ impl Trx {
     /// opened at the first consistent read and kept until commit (or, at
     /// READ COMMITTED, until [`Trx::close_read_view_for_read_committed`]).
     /// The transaction must be active.
-    pub fn assign_read_view(
-        &self,
-    ) -> Result<Arc<ReadView>, crate::innodb::innodb0types::DbErr> {
+    pub fn assign_read_view(&self) -> Result<Arc<ReadView>, DbErr> {
         let sys = self.sys_handle()?;
         let mut i = self.lock_inner();
         if i.state != TrxState::Active {
-            return Err(crate::innodb::innodb0types::DbErr::Error);
+            return Err(DbErr::Error);
         }
         if let Some(v) = &i.read_view {
             return Ok(v.view().clone());

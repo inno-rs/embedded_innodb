@@ -64,7 +64,7 @@ pub unsafe extern "C" fn ib_trx_state(ib_trx: ib_trx_t) -> ib_trx_state_t {
 /// # Safety
 ///
 /// `p` is NULL or a live handle, not used afterwards.
-unsafe fn take(p: ib_trx_t) -> Result<Box<ib_trx_struct>, Error> {
+pub(crate) unsafe fn take(p: ib_trx_t) -> Result<Box<ib_trx_struct>, Error> {
     if p.is_null() {
         return Err(invalid("ib_trx is NULL"));
     }

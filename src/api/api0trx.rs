@@ -183,10 +183,28 @@ impl Trx {
         }
     }
 
+    /// The LSN a transaction reads at, if it was begun at a past LSN.
+    pub fn as_of_lsn(&self) -> Option<Lsn> {
+        self.trx.as_ref().and_then(|t| t.as_of_lsn())
+    }
+
+    /// `DB_READONLY` for a transaction begun at a past LSN, which can only
+    /// read.
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.as_of_lsn().is_some() {
+            return Err(Error::with_context(
+                DbErr::Readonly,
+                "the transaction reads as of a past LSN",
+            ));
+        }
+        Ok(())
+    }
+
     /// `ib_trx_start`: restarts a handle in `IB_TRX_NOT_STARTED` state
     /// (for example after the deadlock detector rolled it back).
     /// `DB_ERROR` if it is already active.
     pub async fn start(&self, level: TrxLevel) -> Result<()> {
+        self.require_writable()?;
         if self.state() != TrxState::NotStarted {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
@@ -289,6 +307,7 @@ impl Trx {
         table_id: u64,
         mode: LockMode,
     ) -> Result<()> {
+        self.require_writable()?;
         let t = self.itrx()?.clone();
         self.lock_table_wait_low(&t, table_id, mode).await
     }
@@ -373,6 +392,7 @@ impl Trx {
     /// `ib_schema_lock_exclusive`. `DB_SCHEMA_NOT_LOCKED` if the shared
     /// latch is held.
     pub async fn schema_lock_exclusive(&self) -> Result<()> {
+        self.require_writable()?;
         match self.schema_latch() {
             SchemaLatch::Shared => Err(Error::new(DbErr::SchemaNotLocked)),
             SchemaLatch::Exclusive => Ok(()),
@@ -404,6 +424,7 @@ impl Trx {
     }
 
     fn require_exclusive(&self) -> Result<()> {
+        self.require_writable()?;
         if !self.schema_lock_is_exclusive() {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
@@ -471,8 +492,15 @@ impl Trx {
         let table_id = self.lock_table_ddl(table, LockMode::X).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
+        // Not `table`: during the lock wait it may have been replaced.
+        let shared = match srv.dict.table_get_on_id_in_cache(table_id) {
+            Some(t) => t.shared.clone(),
+            None => table.shared.clone(),
+        };
+        shared.set_truncate_lsn(u64::MAX);
         let r =
             ops.ddl().truncate_table(&latch, &ops.dtrx, name.as_bytes()).await;
+        shared.set_truncate_lsn(srv.current_lsn());
         self.restore_latch(latch);
         srv.refresh_row_table(table_id);
         r.map_err(ddl_err)?;

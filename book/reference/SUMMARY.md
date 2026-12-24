@@ -14,6 +14,7 @@
   - [Undo logs, MVCC and read views](concepts/undo-mvcc.md)
   - [Locking](concepts/locking.md)
   - [Purge](concepts/purge.md)
+  - [Reading as of an LSN](concepts/read-at-lsn.md)
   - [Crash recovery](concepts/recovery.md)
   - [The data dictionary](concepts/dictionary.md)
 

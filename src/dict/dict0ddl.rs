@@ -281,6 +281,13 @@ where
             .into_iter()
             .find(|r| r.u64(1).ok() == Some(index_id))
             .ok_or(DictErr::RecordNotFound)?;
+        // Before the tree goes: a read as of a past LSN checks it.
+        self.sys.update_table(table_id, |t| {
+            for i in t.indexes.iter_mut().filter(|i| i.id == index_id) {
+                std::sync::Arc::make_mut(i).to_be_dropped = true;
+            }
+            Ok(())
+        })?;
         self.delete_index_rows(trx, &rec).await?;
         self.sys.table_replace_index_in_foreign_list(table_id, &index.name);
         self.sys.index_remove_from_cache(table_id, index_id)?;
