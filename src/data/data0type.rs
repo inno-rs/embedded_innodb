@@ -42,9 +42,11 @@ pub fn dtype_get_at_most_n_mbchars(
     str: &[u8],
 ) -> usize {
     assert_ne!(data_len, crate::innodb::innodb0types::UNIV_SQL_NULL);
-    debug_assert!(mbmaxlen == 0 || prefix_len % mbmaxlen as usize == 0);
+    debug_assert!(
+        mbmaxlen == 0 || prefix_len.is_multiple_of(mbmaxlen as usize)
+    );
     if mbminlen != mbmaxlen {
-        assert!(mbmaxlen != 0 && prefix_len % mbmaxlen as usize == 0);
+        assert!(mbmaxlen != 0 && prefix_len.is_multiple_of(mbmaxlen as usize));
         // `ib_ucode_get_charset(dtype_get_charset_coll(prtype))` is NULL.
         return ib_ucode_get_storage_size(prefix_len, data_len, str);
     }

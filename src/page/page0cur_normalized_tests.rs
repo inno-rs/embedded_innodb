@@ -486,7 +486,9 @@ mod tests {
             for rec in [0u16, 1, 5, 0x3FFF, 0x4000, 0xFFFF] {
                 let mut p = page.clone();
                 for slot in p[UNIV_PAGE_SIZE - 100..UNIV_PAGE_SIZE - 8]
-                    .chunks_exact_mut(2)
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
                 {
                     slot.copy_from_slice(&rec.to_be_bytes());
                 }

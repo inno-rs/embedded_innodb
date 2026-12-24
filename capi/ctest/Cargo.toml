@@ -2,7 +2,7 @@
 name = "innodb-capi-ctest"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "C-language tests of the innodb-capi C ABI: a smoke test, a link check of the original 1.0.6 test programs, and the native conformance runner that runs them against the C library and against ours"
 publish = false
 build = "build.rs"

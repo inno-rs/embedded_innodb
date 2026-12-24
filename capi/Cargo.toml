@@ -2,7 +2,7 @@
 name = "innodb-capi"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "The C library: libinnodb.a / libinnodb.so (.dylib) exporting the ib_* C ABI of Embedded InnoDB 1.0.6"
 publish = false
 

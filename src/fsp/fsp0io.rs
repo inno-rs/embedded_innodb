@@ -308,10 +308,12 @@ impl MemSpaces {
     /// page is ignored), for example an `ibdata1` written by 1.0.6.
     pub fn load_space(&mut self, space: SpaceId, image: &[u8]) {
         let pages = image
-            .chunks_exact(UNIV_PAGE_SIZE)
+            .as_chunks::<UNIV_PAGE_SIZE>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, p)| p.iter().any(|&b| b != 0))
-            .map(|(no, p)| (no as PageNo, Box::<[u8]>::from(p)))
+            .map(|(no, p)| (no as PageNo, Box::<[u8]>::from(p.as_slice())))
             .collect();
         let size = (image.len() / UNIV_PAGE_SIZE) as u32;
         self.spaces

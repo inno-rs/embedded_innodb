@@ -2,7 +2,7 @@
 name = "innodb-oracle"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "Safe-ish wrapper around the original Embedded InnoDB 1.0.6 C library, used as a test oracle"
 # Links the GPLv2 C library statically; never published.
 license = "GPL-2.0-only"

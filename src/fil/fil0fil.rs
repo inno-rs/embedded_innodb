@@ -628,8 +628,8 @@ impl Fil {
         byte_offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, DbErr> {
-        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
-        ut_a!(len % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
+        ut_a!(len.is_multiple_of(IB_FILE_BLOCK_SIZE));
         self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, len).await?;
@@ -666,8 +666,8 @@ impl Fil {
         byte_offset: usize,
         buf: &[u8],
     ) -> Result<(), DbErr> {
-        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
-        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
+        ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
         let (space, idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         // Mark the node modified before the write is issued (and again after
@@ -702,8 +702,8 @@ impl Fil {
         byte_offset: usize,
         buf: RawBuf,
     ) -> Result<(), DbErr> {
-        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
-        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
+        ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
         self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
@@ -730,8 +730,8 @@ impl Fil {
         byte_offset: usize,
         buf: RawBuf,
     ) -> Result<(), DbErr> {
-        ut_a!(byte_offset % IB_FILE_BLOCK_SIZE == 0);
-        ut_a!(buf.len() % IB_FILE_BLOCK_SIZE == 0);
+        ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
+        ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
         let (space, idx, file, offset) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         self.mark_modified(&space, idx);

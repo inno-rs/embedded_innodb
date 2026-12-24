@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - A Rust toolchain. The repository pins one in `rust-toolchain.toml`
-  (currently 1.89.0 with `clippy` and `rustfmt`); `rustup` will install it
+  (currently 1.101.0 with `clippy` and `rustfmt`); `rustup` will install it
   automatically the first time you run `cargo` in the checkout.
 - Linux or macOS.
 

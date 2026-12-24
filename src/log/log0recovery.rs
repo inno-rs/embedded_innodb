@@ -321,12 +321,12 @@ impl RecvSys {
         start_lsn: Lsn,
         contiguous_lsn: &mut Lsn,
     ) -> ScanStep {
-        debug_assert!(start_lsn % LOG_BLOCK_SIZE as Lsn == 0);
+        debug_assert!(start_lsn.is_multiple_of(LOG_BLOCK_SIZE as Lsn));
         let mut finished = false;
         let mut more_data = false;
         let mut start_crash_recovery = false;
         let mut scanned_lsn = start_lsn;
-        for block in buf.chunks_exact(LOG_BLOCK_SIZE) {
+        for block in buf.as_chunks::<LOG_BLOCK_SIZE>().0 {
             let no = log_block_get_hdr_no(block);
             if no != log_block_convert_lsn_to_no(scanned_lsn)
                 || !log_block_checksum_is_ok_or_old_format(block)

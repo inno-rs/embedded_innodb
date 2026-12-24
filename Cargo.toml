@@ -2,7 +2,7 @@
 name = "embedded_innodb"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "A Rust port of Embedded InnoDB 1.0.6, the embeddable InnoDB storage engine (early development)"
 repository = "https://github.com/inno-rs/embedded_innodb"
 documentation = "https://inno-rs.github.io/embedded_innodb/"
@@ -63,7 +63,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bufpool_loom)", "cfg(innod
 ctor = { version = "0.4.2" }
 derive_builder = { version = "0.20.2" }
 fixedbitset = { version = "0.5.7" }
-intrusive-collections = { version = "0.9.7" }
 libc = { version = "0.2.172" }
 # zlib for compressed pages (page0zip): the same crate, version and
 # features as oracle/innodb-oracle-sys, so that both link one zlib.
@@ -77,7 +76,6 @@ tempfile = { version = "3.20.0" }
 tokio = { version = "1", features = ["full"] }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 
 

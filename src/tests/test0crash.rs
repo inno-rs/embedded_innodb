@@ -270,9 +270,10 @@ impl CrashFile {
             .copy_from_slice(buf);
         let mut ov = self.st.overlay.lock();
         let o = ov.entry(self.path.clone()).or_default();
-        for (i, chunk) in cur.chunks_exact(SECTOR as usize).enumerate() {
-            o.sectors
-                .insert(first + i as u64, Box::new(chunk.try_into().unwrap()));
+        for (i, chunk) in
+            cur.as_chunks::<{ SECTOR as usize }>().0.iter().enumerate()
+        {
+            o.sectors.insert(first + i as u64, Box::new(*chunk));
         }
         Ok(())
     }
