@@ -368,6 +368,8 @@ simulated power failures are checked here too.
 | `a_tablespace_is_dropped_during_flushes` | Nothing of a dropped tablespace is written or stays in the pool | The drop doesn't wait for a write. Pages can still be read |
 | `latches` | No page latch is held twice, and nobody waits for ever, with cancelled waits and evictions | A cancelled waiter wakes nobody. An eviction wakes nobody. The waiter bits of another page are cleared |
 | `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
+| `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
+| `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it | None. It failed before the search looked at the level again |
 
 Not covered:
 

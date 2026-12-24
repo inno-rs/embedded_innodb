@@ -19,6 +19,10 @@
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    btr::btr0blink_shuttle_tests, tests::test0shuttle::bug_is_planted,
+};
 use crate::{
     btr::{
         btr0btr::{
@@ -98,6 +102,10 @@ pub(crate) fn btr_search_goes_right(
     if !page_has_prefixes(p) {
         return Ok(None);
     }
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(btr0blink_shuttle_tests::NEVER_RIGHT) {
+        return Ok(None);
+    }
     let above = match mode {
         PAGE_CUR_G | PAGE_CUR_GE => rec,
         _ => page_rec_get_next(p, rec)?,
@@ -164,6 +172,10 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     let (_, wanted) = btr_page_get_split_rec(&p, cursor.rec, index, tuple)?;
     let split_rec =
         btr_page_fit_split_rec(&p, cursor.rec, wanted, index, tuple, n_ext)?;
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(btr0blink_shuttle_tests::ALLOC_LATCHES_ROOT) {
+        crate::btr::btr0btr::btr_root_block_get(io, index).await?;
+    }
     let new =
         btr_page_alloc(io, index, page.page_no + 1, Direction::FspUp, level)
             .await?
@@ -227,6 +239,11 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     btr_page_set_next(&mut np, btr_page_get_next(&p));
     btr_page_set_next(&mut frame_mut(io, page).await?, new.page_no);
     let flags = if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
+    #[cfg(all(test, innodb_shuttle))]
+    let flags = match bug_is_planted(btr0blink_shuttle_tests::FLAG_LOST) {
+        true => 0,
+        false => flags,
+    };
     let key = HighKey { bytes: &high_key.0, header: high_key.1 };
     if !btr_set_high_key(io, index, new, page_get_high_key(&p), flags).await?
         || !btr_set_high_key(io, index, page, Some(key), PAGE_UNFINISHED)
@@ -298,6 +315,8 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     }
     let offsets = rec_get_offsets(p, father.rec, index, usize::MAX)?;
     let mut page_no = btr_node_ptr_get_child_page_no(p, father.rec, &offsets)?;
+    #[cfg(all(test, innodb_shuttle))]
+    let child = PageId { space_id: index.space, page_no };
 
     // From there to the page that ends at the key.
     let mut before = None;
@@ -344,6 +363,16 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
                 btr_blink_split(io, &mut father, index, &node_ptr, 0).await?;
             Some(split)
         }
+    };
+    #[cfg(all(test, innodb_shuttle))]
+    let (left, p) = if child != left
+        && bug_is_planted(btr0blink_shuttle_tests::FLAG_OF_CHILD)
+    {
+        io.release_page(left);
+        io.latch_page(child, PageLatch::X).await?;
+        (child, frame(io, child).await?.to_vec())
+    } else {
+        (left, p)
     };
     if !btr_set_high_key(io, index, left, page_get_high_key(&p), 0).await? {
         return Err(DbErr::Corruption);

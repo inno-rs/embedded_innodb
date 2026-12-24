@@ -1,5 +1,7 @@
 //! The B-tree index layer (`btr/`).
 pub mod btr0blink;
+#[cfg(all(test, innodb_shuttle))]
+mod btr0blink_shuttle_tests;
 mod btr0blink_tests;
 pub mod btr0blob;
 mod btr0blob_tests;
