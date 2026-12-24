@@ -58,9 +58,23 @@ struct State {
     crashed: AtomicBool,
     lost: AtomicU64,
     tear_seed: AtomicU64,
+    suspends: AtomicBool,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
     /// Per file: sector -> contents, and the volatile length.
     overlay: parking_lot::Mutex<HashMap<PathBuf, Overlay>>,
+}
+
+impl State {
+    /// The future of an operation that has been done, with result `r`.
+    fn done<T: Send + 'static>(&self, r: OsResult<T>) -> IoFuture<'static, T> {
+        let suspends = self.suspends.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if suspends {
+                tokio::task::yield_now().await;
+            }
+            r
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -103,6 +117,12 @@ impl CrashIo {
         self.0.tear_seed.store(seed, Ordering::SeqCst);
         self.0.data_only.store(data_only, Ordering::SeqCst);
         self.0.crash_at.store(now + n.max(1), Ordering::SeqCst);
+    }
+
+    /// From now on the future of every operation returns `Pending` once,
+    /// after the operation is done.
+    pub fn suspend(&self) {
+        self.0.suspends.store(true, Ordering::SeqCst);
     }
 
     /// Crash now: every later write is lost (nothing is torn).
@@ -286,7 +306,7 @@ impl IoFile for CrashFile {
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
         let r = self.read(&mut buf, offset).map(|()| buf);
-        Box::pin(async move { r })
+        self.st.done(r)
     }
 
     fn write_all_at(
@@ -295,7 +315,7 @@ impl IoFile for CrashFile {
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
         let r = self.write(&buf, offset).map(|()| buf);
-        Box::pin(async move { r })
+        self.st.done(r)
     }
 
     unsafe fn read_exact_at_raw(
@@ -309,7 +329,7 @@ impl IoFile for CrashFile {
         let s =
             unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) };
         let r = self.read(s, offset);
-        RawIoFuture::from_polled(Box::pin(async move { r }))
+        RawIoFuture::from_polled(self.st.done(r))
     }
 
     unsafe fn write_all_at_raw(
@@ -321,12 +341,12 @@ impl IoFile for CrashFile {
         // the returned future completes; the write completes here.
         let s = unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
         let r = self.write(s, offset);
-        RawIoFuture::from_polled(Box::pin(async move { r }))
+        RawIoFuture::from_polled(self.st.done(r))
     }
 
     fn size(&self) -> IoFuture<'static, u64> {
         let r = self.len();
-        Box::pin(async move { r })
+        self.st.done(r)
     }
 
     fn set_len(&self, size: u64) -> IoFuture<'static, ()> {
@@ -339,11 +359,11 @@ impl IoFile for CrashFile {
         } else {
             self.file.set_len(size).map_err(|e| err("set_len", &self.path, e))
         };
-        Box::pin(async move { r })
+        self.st.done(r)
     }
 
     fn fsync(&self) -> IoFuture<'static, ()> {
-        Box::pin(async { Ok(()) })
+        self.st.done(Ok(()))
     }
 }
 
@@ -374,12 +394,12 @@ impl IoBackend for CrashIo {
             Arc::new(CrashFile { file, path, st: self.0.clone() })
                 as Arc<dyn IoFile>
         });
-        Box::pin(async move { r })
+        self.0.done(r)
     }
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         let r =
             std::fs::remove_file(&path).map_err(|e| err("delete", &path, e));
-        Box::pin(async move { r })
+        self.0.done(r)
     }
 }

@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::Notify;
+
 use crate::{
     buf::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
@@ -61,13 +63,23 @@ pub(crate) fn pid(n: u32) -> PageId {
 // Fault-injecting I/O backend
 // ---------------------------------------------------------------------
 
+/// Holds back one write.
+#[derive(Debug, Default)]
+pub(crate) struct WriteGate {
+    pub(crate) reached: Notify,
+    pub(crate) open: Notify,
+    pub(crate) written: Notify,
+}
+
 /// Wraps [`StdIoBackend`]: counts raw reads per (file, offset) and can
-/// delay them.
+/// delay them, and can hold back a write.
 #[derive(Debug, Default)]
 pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
+    /// For the next write.
+    pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
 }
 
@@ -102,7 +114,20 @@ impl IoFile for FaultyFile {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
-        self.inner.write_all_at(buf, offset)
+        let write = self.inner.write_all_at(buf, offset);
+        let Some(gate) = self.backend.write_gate.lock().take() else {
+            return write;
+        };
+        // A task: as with [`StdIoBackend`], the write goes on if its future
+        // is dropped.
+        let write = tokio::spawn(async move {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+            let r = write.await;
+            gate.written.notify_one();
+            r
+        });
+        Box::pin(async move { write.await.unwrap() })
     }
 
     unsafe fn read_exact_at_raw(
@@ -313,7 +338,7 @@ pub(crate) trait PoolFactory: 'static {
     fn quiescent(p: &Self::P) -> impl Future<Output = ()> + Send;
 }
 
-fn cfg(frames: usize) -> BufPoolConfig {
+pub(crate) fn cfg(frames: usize) -> BufPoolConfig {
     BufPoolConfig {
         alloc_wait: Duration::from_secs(10),
         ..BufPoolConfig::with_frames(frames)
@@ -324,7 +349,7 @@ fn payload(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[PAYLOAD..PAYLOAD + 4].try_into().unwrap())
 }
 
-fn counter(b: &[u8]) -> u64 {
+pub(crate) fn counter(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[COUNTER..COUNTER + 8].try_into().unwrap())
 }
 
@@ -332,7 +357,7 @@ fn be32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes(b[off..off + 4].try_into().unwrap())
 }
 
-async fn get<P: BufferPool>(
+pub(crate) async fn get<P: BufferPool>(
     p: &P,
     n: u32,
     l: LatchMode,
@@ -341,7 +366,11 @@ async fn get<P: BufferPool>(
 }
 
 /// Modify page `n` under X: bump the counter, note the modification.
-async fn bump<P: BufferPool>(env: &Env, p: &P, n: u32) -> Result<(), DbErr> {
+pub(crate) async fn bump<P: BufferPool>(
+    env: &Env,
+    p: &P,
+    n: u32,
+) -> Result<(), DbErr> {
     let mut g = get(p, n, LatchMode::Exclusive).await?.into_write();
     let c = counter(g.as_ref()) + 1;
     g.as_mut()[COUNTER..COUNTER + 8].copy_from_slice(&c.to_be_bytes());

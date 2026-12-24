@@ -362,7 +362,7 @@ fn boolean(c: &Config, name: &str) -> Result<bool> {
 
 /// The `srv_*` settings of `innobase_start_or_create` from the `ib_cfg_*`
 /// variables.
-fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
+pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
     let bad = |what: &str| {
         Error::with_context(DbErr::InvalidInput, format!("invalid {what}"))
     };

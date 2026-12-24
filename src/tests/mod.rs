@@ -13,6 +13,10 @@ pub(crate) mod test0pool;
 #[cfg(test)]
 pub(crate) mod test0crash;
 
+/// Drops a future at its n-th `Pending`.
+#[cfg(test)]
+pub(crate) mod test0cancel;
+
 /// An I/O backend that counts fsyncs and records open flags.
 #[cfg(test)]
 pub(crate) mod test0fsync;
