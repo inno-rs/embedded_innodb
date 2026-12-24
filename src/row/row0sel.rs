@@ -747,7 +747,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         let mut r = rec_copy(io, index, page, rec).await?;
         let not_found = match st.match_mode {
             MatchMode::Exact => {
-                let result = key.cmp(&r);
+                let result = key.cmp_rec(&r);
                 if pb.row_cache.is_empty() {
                     pb.result = result;
                 }
@@ -785,7 +785,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 && st.direction == CurOp::MoveTo
                 && tuple.n_fields_cmp == index.n_unique()
                 && {
-                    result = key.cmp(&r);
+                    result = key.cmp_rec(&r);
                     result == 0
                 }
             {
@@ -822,7 +822,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             .0;
             if !view.sec_rec_visible(max_trx_id) {
                 if st.direction == CurOp::MoveTo && pb.row_cache.is_empty() {
-                    pb.result = key.cmp(&r);
+                    pb.result = key.cmp_rec(&r);
                 }
                 requires_clust = true;
             }
@@ -841,7 +841,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 continue;
             } else if st.direction == CurOp::MoveTo && pb.row_cache.is_empty()
             {
-                pb.result = key.cmp(&r);
+                pb.result = key.cmp_rec(&r);
             }
         }
         let result_rec = if requires_clust
@@ -872,7 +872,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             if pb.need_to_access_clustered { c } else { r }
         } else {
             if pb.row_cache.is_empty() {
-                pb.result = key.cmp(&r);
+                pb.result = key.cmp_rec(&r);
             }
             r
         };

@@ -984,7 +984,7 @@ async fn fk_scan<IO: BtrIo + ?Sized>(
                     None
                 } else {
                     let r = rec_at(io, check_index, page, rec).await?;
-                    Some((key.cmp(&r), r))
+                    Some((key.cmp_rec(&r), r))
                 };
                 let gap_mode = match &r {
                     None => LOCK_ORDINARY,

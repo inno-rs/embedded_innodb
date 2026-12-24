@@ -71,7 +71,8 @@ mod tests {
     }
 
     /// An index of 1 to 3 columns, clustered (with a nullable column and
-    /// a restore field after the key) or not, and sorted distinct keys.
+    /// a restore field after the key) or secondary (with a restore field
+    /// if a column needs one), and sorted distinct keys.
     fn index_and_keys() -> impl Strategy<Value = (IndexDef, Vec<Key>)> {
         (prop::collection::vec(column(), 1..4), any::<bool>(), any::<bool>())
             .prop_flat_map(|(cols, comp, clust)| {
@@ -109,17 +110,7 @@ mod tests {
     fn index_def(cols: &[FieldDef], comp: bool, clust: bool) -> IndexDef {
         let mut fields: Vec<_> = cols
             .iter()
-            .map(|f| {
-                let fixed = KeyCol::of(f).fixed_len();
-                // Compared byte by byte without padding (rem0cmp), so
-                // that the slow search is right for prefixes too.
-                let len = if fixed != 0 { fixed } else { 2 * f.col_len };
-                let not_null = DATA_NOT_NULL as u32;
-                let mut d =
-                    FieldDef::new(DATA_INT as u16, not_null, len, comp);
-                d.fixed_len = fixed;
-                d
-            })
+            .map(|f| FieldDef::encoded(KeyCol::of(f).fixed_len()))
             .collect();
         let n = fields.len();
         let mut type_ = DICT_NORMALIZED;
@@ -130,7 +121,13 @@ mod tests {
             fields.push(FieldDef::new(varchar, 0, 300, comp));
             fields.push(FieldDef::new(varchar, binary, 300, comp));
         }
-        IndexDef::new(7, 0, 3, comp, type_, n, fields)
+        let restore = !clust && cols.iter().any(|f| KeyCol::of(f).is_lossy());
+        if restore {
+            fields.push(FieldDef::encoded(0));
+        }
+        let mut index = IndexDef::new(7, 0, 3, comp, type_, n, fields);
+        index.restore = restore;
+        index
     }
 
     fn field(data: Option<&[u8]>, dtype: DType) -> DField {

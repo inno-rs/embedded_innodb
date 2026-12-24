@@ -209,7 +209,7 @@ impl<'a> SearchKey<'a> {
     }
 
     /// Compares the values with `rec`, a record of the index.
-    pub fn cmp(&self, rec: &RecCopy) -> i32 {
+    pub fn cmp_rec(&self, rec: &RecCopy) -> i32 {
         let r = cmp_dtuple_rec(
             self.index.def.cmp,
             self.tuple(),
@@ -233,7 +233,7 @@ impl<'a> SearchKey<'a> {
                 &rec.offsets,
             ));
         };
-        if self.cmp(rec) == 0 {
+        if self.cmp_rec(rec) == 0 {
             return Ok(true);
         }
         let last = self.values.n_fields_cmp - 1;
