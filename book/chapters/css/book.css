@@ -227,6 +227,7 @@ main hr { border: 0; border-top: 1px solid var(--line); margin: 48px 0; }
 .turn a { text-decoration: none; }
 .turn a:hover { text-decoration: underline; }
 .turn .next { margin-left: auto; text-align: right; white-space: nowrap; }
+@media (max-width: 500px) { .turn .next { white-space: normal; } }
 
 /* Cover */
 .cover .layout { grid-template-columns: minmax(0, 760px); }

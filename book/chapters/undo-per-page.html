@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undo pages per data page | InnoDB, page by page</title>
+<meta name="description" content="A design that this engine doesn't have: each data page has undo pages of its own, with only its own old versions.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Undo pages per data page</h1>
+<p class="lead">A report that looks back jumps from undo page to undo page, because the old versions are in the order they were written. What if they were kept next to the data page they came from?</p>
+<p><span class="k new">This is only a design.</span> <strong>This engine doesn't have it, and nobody has built it here.</strong> The engine keeps <a href="undo-log.html">one log per transaction</a>. This page is here so that you can see what that choice gives, and what it costs.</p>
+
+<h2>The same transaction</h2>
+<p>There are several ways to do this. To keep things simple, we choose one and stay with it:</p>
+<ul>
+<li>A data page gets an undo page when one of its rows is changed for the first time. It remembers the number.</li>
+<li>If the undo page is full, a new one is put in front of it and refers to it. So a page's history is a chain of undo pages, with the newest first.</li>
+<li>The undo records say the same as in the engine, and they are written before the row changes, too.</li>
+</ul>
+<figure id="beside"></figure>
+<p>Every undo page that is touched has to be latched, logged and written to the disk some time later. The more data pages a transaction changes, the more undo pages come along. In the engine they all share one.</p>
+
+<h2>What it is good at</h2>
+<p>Here is the report that had to make nine trips.</p>
+<figure id="reach"></figure>
+<p>In the engine, the versions of a row are found one after another. Here a reader would have them all at once, and for all rows of the page. It could build the whole page as it was, and then read it like any other. The next page counts this with more pages and more rows.</p>
+
+<h2>Cleaning up</h2>
+<p>The engine's <a href="purge.html">purge</a> works through the history list. Here there would be no such list. But there is something in its place: whoever comes to a data page can clean up its history right there.</p>
+<figure id="clean"></figure>
+<p>This suits a database in which the same pages are changed again and again. Their undo pages would never get long, and the work is done by someone who has the page in memory already. It is less suited to pages that are changed once and then left alone.</p>
+<p>A deleted row takes a little more. Its entries in the other indexes have to go as well, and those are in other pages. So the visitor would leave that to the background purge, or go on a longer trip.</p>
+<p>The record of an insert would have to wait for the clean-up as well. The engine can release its insert log at the commit, because there is nothing else in it. Here the record is in the middle of a page with others that are still needed.</p>
+
+<h2>Finding the way back</h2>
+<p>A transaction that rolls back has to find its own records. In the engine they are all in one place. Here they are spread over the undo pages of everything it changed.</p>
+<figure id="find"></figure>
+<p>The chain has to be in the undo records, and not only in memory. After a crash, <a href="recovery.html">recovery</a> must be able to follow it too. The transaction itself still needs a small place on the disk that says whether it has committed, and where its chain begins.</p>
+
+<h2>When a data page splits</h2>
+<p>In the engine, a split doesn't concern the undo log. Here it does, because half of the rows leave the page that their history belongs to.</p>
+<figure id="cut"></figure>
+<p>In our variant the old undo page stays where it is, and two data pages share it for a while. The other way would be to split the undo page as well. Then every page would have its history to itself again, but the records would get new addresses. All pointers to them would have to be corrected: those in the rows, those in other undo records, and the chains of transactions that are still running.</p>
+
+<h2>Space</h2>
+<p>An undo page is 16 KiB, like any other page. If a transaction changes one row in each of a thousand data pages, there would be a thousand undo pages with one small record each. The engine would fit all of them into a few pages.</p>
+<p>Smaller undo pages would help, or keeping the first few records in the data page itself. Each of these would make the design more complicated, and data pages would have less room for rows.</p>
+
+<h2>Good at, bad at</h2>
+<ul>
+<li><strong>Reading the past</strong> is the strong point. One data page, one short chain of undo pages.</li>
+<li><strong>Cleaning up</strong> comes along for free on pages that are changed often.</li>
+<li><strong>Writing</strong> costs an extra page for each data page that is changed.</li>
+<li><strong>Rollback</strong> has to visit all these pages again.</li>
+<li><strong>Pages left alone</strong> need a list and a purge that comes to them.</li>
+<li><strong>Splits</strong> need extra care.</li>
+<li><strong>Space</strong> is wasted if changes are spread thinly.</li>
+</ul>
+<p>Which side weighs more depends on the work. The <a href="undo-compare.html">next page</a> gives both designs the same work and counts.</p>
+
+<p class="more">Nothing on this page describes code. The figures follow the rules above, and their numbers are counted from what you see, not measured. The rules for the engine, which they are compared with, are on <a href="undo-log.html">the last page</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/undokit.js"></script>
+<script src="js/undo-per-page.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
