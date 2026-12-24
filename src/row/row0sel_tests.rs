@@ -83,7 +83,7 @@ mod tests {
         pb: &mut Prebuilt,
         up: bool,
     ) -> Vec<(u32, Vec<u8>)> {
-        pb.search_tuple = tuple_of(Vec::new());
+        pb.search_tuple = tuple_of(Vec::new()).into();
         let (mode, dir) = if up {
             (SrchMode::G, CurOp::Next)
         } else {
@@ -156,7 +156,8 @@ mod tests {
             // Twice: the second time a consistent read may take the
             // shortcut (the read view exists).
             for _ in 0..2 {
-                pb.search_tuple = key1(&t, 0, Some(&70u32.to_be_bytes()));
+                pb.search_tuple =
+                    key1(&t, 0, Some(&70u32.to_be_bytes())).into();
                 row_search_for_client(
                     &env,
                     &trx,
@@ -170,7 +171,7 @@ mod tests {
                 assert_eq!(row_of(&pb), (70, b"k0007".to_vec()));
                 assert_eq!(pb.result, 0);
             }
-            pb.search_tuple = key1(&t, 0, Some(&75u32.to_be_bytes()));
+            pb.search_tuple = key1(&t, 0, Some(&75u32.to_be_bytes())).into();
             assert_eq!(
                 row_search_for_client(
                     &env,
@@ -212,7 +213,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 1);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 1, Some(b"k0033"));
+            pb.search_tuple = key1(&t, 1, Some(b"k0033")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -231,7 +232,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 2);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 2, Some(b"prefix0010"));
+            pb.search_tuple = key1(&t, 2, Some(b"prefix0010")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -245,7 +246,7 @@ mod tests {
             let mut got = vec![c1_of(&pb)];
             for _ in 0..2 {
                 pb.row_cache.next();
-                pb.search_tuple = tuple_of(Vec::new());
+                pb.search_tuple = tuple_of(Vec::new()).into();
                 row_search_for_client(
                     &env,
                     &trx,
@@ -267,7 +268,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 1);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 1, Some(b"k002"));
+            pb.search_tuple = key1(&t, 1, Some(b"k002")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -279,7 +280,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(c1_of(&pb), 200);
-            pb.search_tuple = key1(&t, 1, Some(b"k009"));
+            pb.search_tuple = key1(&t, 1, Some(b"k009")).into();
             assert_eq!(
                 row_search_for_client(
                     &env,
@@ -305,7 +306,7 @@ mod tests {
         let reader =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
-        pb.search_tuple = key1(&t, 0, Some(&10u32.to_be_bytes()));
+        pb.search_tuple = key1(&t, 0, Some(&10u32.to_be_bytes())).into();
         row_search_for_client(
             &env,
             &reader,
@@ -387,7 +388,7 @@ mod tests {
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.select_lock_type = LockMode::S;
         // c1 >= 40, next-key locked up to 60.
-        pb.search_tuple = key1(&t, 0, Some(&40u32.to_be_bytes()));
+        pb.search_tuple = key1(&t, 0, Some(&40u32.to_be_bytes())).into();
         row_search_for_client(
             &env,
             &a,
@@ -459,7 +460,7 @@ mod tests {
             let mut pb = Prebuilt::new(t2.clone(), 1);
             pb.select_lock_type = LockMode::X;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t2, 1, Some(b"w"));
+            pb.search_tuple = key1(&t2, 1, Some(b"w")).into();
             let res = row_search_for_client(
                 &env2,
                 &r2,

@@ -180,6 +180,9 @@ mod tests {
                 let c = KeyCol::of(f);
                 prop_assert_eq!(&c.decode(k, &mut r).unwrap(), v);
                 prop_assert_eq!(c.is_null(k), v.is_none());
+                if let Some(raw) = c.raw_value(k) {
+                    prop_assert_eq!(raw.unwrap(), v.as_deref());
+                }
                 if c.fixed_len() != 0 {
                     prop_assert_eq!(k.len(), c.fixed_len() as usize);
                 }

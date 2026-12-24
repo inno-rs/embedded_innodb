@@ -189,7 +189,7 @@ mod tests {
             assert_eq!(full, big);
             let sec = scan(&mut io, &t.indexes[2]).await;
             let sec = t.indexes[2].values(&sec[0]).unwrap();
-            assert_eq!(sec.get(0), Some(&big[..10]));
+            assert_eq!(sec.get(0).unwrap(), Some(&big[..10]));
         }
     }
 

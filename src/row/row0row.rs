@@ -119,7 +119,7 @@ pub async fn row_build(
         let col_no = index.col_no(i);
         let f = &mut row.fields[col_no];
         if index.prefix_len(i) == 0 {
-            match values.get(i) {
+            match values.get(i)? {
                 Some(d) => {
                     f.data = d.to_vec();
                     f.len = d.len();

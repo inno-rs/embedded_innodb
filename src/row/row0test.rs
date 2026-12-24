@@ -362,7 +362,7 @@ pub async fn keys<IO: BtrIo + ?Sized>(
         .iter()
         .map(|r| {
             let v = index.values(r).unwrap();
-            (v.get(0).map(<[u8]>::to_vec), r.is_deleted())
+            (v.get(0).unwrap().map(<[u8]>::to_vec), r.is_deleted())
         })
         .collect()
 }

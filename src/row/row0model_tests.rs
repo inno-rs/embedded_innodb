@@ -71,7 +71,7 @@ mod tests {
     ) -> Model {
         let mut pb = Prebuilt::new(t.clone(), index);
         pb.need_to_access_clustered = true;
-        pb.search_tuple = tuple_of(Vec::new());
+        pb.search_tuple = tuple_of(Vec::new()).into();
         let mut out = Model::new();
         let mut r = row_search_for_client(
             env,

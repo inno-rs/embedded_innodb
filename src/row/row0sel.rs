@@ -189,7 +189,7 @@ pub struct Prebuilt {
     pub clust_pcur: BtrPcur,
     /// The column values to search for (fields of `index`); empty to start
     /// from an end.
-    pub search_tuple: DTuple,
+    pub search_tuple: Arc<DTuple>,
     /// `LockMode::None` (consistent read), `S` or `X`.
     pub select_lock_type: LockMode,
     /// The next search starts a statement: assign the read view or lock
@@ -222,7 +222,7 @@ impl Prebuilt {
             index,
             pcur,
             clust_pcur,
-            search_tuple: crate::row::row0types::tuple_of(Vec::new()),
+            search_tuple: crate::row::row0types::tuple_of(Vec::new()).into(),
             select_lock_type: LockMode::None,
             sql_stat_start: true,
             need_to_access_clustered: index == 0,
@@ -312,8 +312,8 @@ fn sec_rec_is_for_clust_rec(
             return Ok(false);
         };
         let col = &table.dict.cols[col_no];
-        let mut c = clust_values.get(pos);
-        let s = sec_values.get(i);
+        let mut c = clust_values.get(pos)?;
+        let s = sec_values.get(i)?;
         let prefix = index.prefix_len(i);
         if prefix > 0
             && let Some(d) = c
@@ -504,6 +504,17 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<Outcome, DbErr> {
+    if pb.resume.is_none()
+        && pb.index_usable
+        && direction != CurOp::MoveTo
+        && direction == pb.row_cache.direction
+        && !pb.row_cache.is_empty()
+    {
+        // The row was fetched with an earlier one.
+        pb.result = -1;
+        pb.new_rec_locks = 0;
+        return Ok(Outcome::Done(Ok(())));
+    }
     let table = pb.table.clone();
     let index = &table.indexes[pb.index];
     let def = &index.def;
@@ -543,8 +554,6 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                         return Ok(Outcome::Done(Err(DbErr::Error)));
                     }
                     pb.row_cache.reset();
-                } else if !pb.row_cache.is_empty() {
-                    return Ok(Outcome::Done(Ok(())));
                 } else if pb.row_cache.fetch_in_progress() {
                     // The cache was not full when filled: no more rows.
                     return Ok(Outcome::Done(Err(DbErr::RecordNotFound)));

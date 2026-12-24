@@ -557,7 +557,9 @@ mod tests {
         let mut got = Vec::new();
         for r in scan(&mut io, c.clust()).await {
             let v = c.clust().values(&r).unwrap();
-            got.push(v.get(c.clust_pos(1).unwrap()).map(<[u8]>::to_vec));
+            got.push(
+                v.get(c.clust_pos(1).unwrap()).unwrap().map(<[u8]>::to_vec),
+            );
         }
         // An update to an equal key is cascaded too.
         let want = [None, Some(&b"d\0 "[..]), Some(b"c  "), None];

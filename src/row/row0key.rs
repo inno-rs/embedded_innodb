@@ -16,7 +16,7 @@ use crate::{
             cmp_data_data, cmp_dtuple_is_prefix_of_rec, cmp_dtuple_rec,
             is_whole_field, key_pad_char,
         },
-        rem0key::{KeyKind, trim_restore},
+        rem0key::{KeyCol, KeyKind, trim_restore},
     },
     row::row0types::{
         RecCopy, RowIndex, col_dtype, data_field, dfield_bytes, null_field,
@@ -27,15 +27,24 @@ use crate::{
 /// The column values of a record ([`RowIndex::values`]).
 pub struct Values<'a> {
     rec: &'a RecCopy,
-    keys: Vec<Option<Vec<u8>>>,
+    cols: &'a [KeyCol],
+    /// The decoded key columns; empty if all can be read in place
+    /// ([`KeyCol::raw_value`]).
+    decoded: Vec<Option<Vec<u8>>>,
 }
 
 impl Values<'_> {
     /// The value of field `i`, `None` for SQL NULL.
-    pub fn get(&self, i: usize) -> Option<&[u8]> {
-        match self.keys.get(i) {
-            Some(v) => v.as_deref(),
-            None => self.rec.field(i),
+    pub fn get(&self, i: usize) -> Result<Option<&[u8]>, DbErr> {
+        if let Some(v) = self.decoded.get(i) {
+            return Ok(v.as_deref());
+        }
+        let f = self.rec.field(i);
+        match self.cols.get(i) {
+            Some(k) => k
+                .raw_value(f.ok_or(DbErr::Corruption)?)
+                .ok_or(DbErr::Corruption)?,
+            None => Ok(f),
         }
     }
 }
@@ -93,15 +102,25 @@ impl RowIndex {
         field: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> Result<Vec<Option<Vec<u8>>>, DbErr> {
         let mut restore = self.restore_pos().and_then(&field).unwrap_or(&[]);
-        let decode = |(i, k): (usize, &crate::rem::rem0key::KeyCol)| {
+        let decode = |(i, k): (usize, &KeyCol)| {
             k.decode(field(i).ok_or(DbErr::Corruption)?, &mut restore)
         };
         self.keys.iter().enumerate().map(decode).collect()
     }
 
     /// The column values of `rec`.
-    pub fn values<'a>(&self, rec: &'a RecCopy) -> Result<Values<'a>, DbErr> {
-        Ok(Values { rec, keys: self.decode_keys(|i| rec.field(i))? })
+    pub fn values<'a>(
+        &'a self,
+        rec: &'a RecCopy,
+    ) -> Result<Values<'a>, DbErr> {
+        let in_place =
+            self.keys.iter().all(|k| matches!(k.kind, KeyKind::Raw(_)));
+        let decoded = if in_place {
+            Vec::new()
+        } else {
+            self.decode_keys(|i| rec.field(i))?
+        };
+        Ok(Values { rec, cols: &self.keys, decoded })
     }
 
     /// The first `n` column values, typed as the columns, of a record or
@@ -302,7 +321,7 @@ impl<'a> SearchKey<'a> {
                 mtype,
                 prtype,
                 dfield_bytes(f),
-                values.get(i),
+                values.get(i)?,
             );
             if r != 0 {
                 return Ok(r);

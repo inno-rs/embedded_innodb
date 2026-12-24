@@ -622,7 +622,7 @@ impl<'t> Cursor<'t> {
 
     fn empty_search_tuple(&mut self) -> Result<()> {
         let l = self.live()?;
-        l.pb.search_tuple = tuple_of(Vec::new());
+        l.pb.search_tuple = tuple_of(Vec::new()).into();
         Ok(())
     }
 
@@ -697,7 +697,7 @@ impl<'t> Cursor<'t> {
         }
         let mut t = tuple_of(fields);
         t.n_fields_cmp = n;
-        l.pb.search_tuple = t;
+        l.pb.search_tuple = t.into();
         self.search(row_srch(mode), match_mode, CurOp::MoveTo).await?;
         Ok(())
     }
@@ -939,7 +939,7 @@ async fn read_tuple(
         if dst >= tuple.n_cols() {
             continue;
         }
-        let v = match values.get(i) {
+        let v = match values.get(i)? {
             Some(d) if rec.is_ext(i) => {
                 if ext_io.is_none() {
                     ext_io = Some(srv.io.mtr().await?);

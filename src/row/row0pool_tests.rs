@@ -656,7 +656,7 @@ mod tests {
         // conflicts with another trx", about 1 run in 16).
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.select_lock_type = LockMode::X;
-        pb.search_tuple = key1(t, 0, Some(&c1.to_be_bytes()));
+        pb.search_tuple = key1(t, 0, Some(&c1.to_be_bytes())).into();
         let r = row_search_for_client(
             env,
             trx,

@@ -239,6 +239,24 @@ impl KeyCol {
         }))
     }
 
+    /// The value whose encoding is `key`, if it is there as it is: that of
+    /// a `Raw` column. `None` for other columns.
+    #[inline]
+    pub fn raw_value<'a>(
+        &self,
+        key: &'a [u8],
+    ) -> Option<Result<Option<&'a [u8]>, DbErr>> {
+        let KeyKind::Raw(n) = self.kind else { return None };
+        let v = match key.split_first() {
+            _ if self.is_null(key) => return Some(Ok(None)),
+            Some((&NOT_NULL, v)) if self.nullable => v,
+            _ if !self.nullable => key,
+            _ => return Some(Err(DbErr::Corruption)),
+        };
+        let fits = v.len() == n as usize;
+        Some(if fits { Ok(Some(v)) } else { Err(DbErr::Corruption) })
+    }
+
     /// Whether `key`, an encoding of this column, is SQL NULL.
     pub fn is_null(&self, key: &[u8]) -> bool {
         self.nullable && key == [NULL]
