@@ -19,9 +19,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 29 | 20 | 2 | 51 |
-| by luck | 21 | 4 | 1 | 26 |
+| by luck | 20 | 4 | 1 | 25 |
 | known bug | 4 | 1 | 0 | 5 |
-| covered | 10 | 2 | 0 | 12 |
+| covered | 11 | 2 | 0 | 13 |
 | Sum | 64 | 27 | 3 | 94 |
 
 ## A. Writing the log and group commit
@@ -184,13 +184,14 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: at most one write of a page is under way at any time.
 
 ### C4. A flush is cancelled while its page write runs
-- Coverage: by luck | Risk: high | Tool: Sim+cancel
+- Coverage: covered: `write_of_a_cancelled_flush_ends_late` | Risk: high | Tool: Sim+cancel
 - See suspected bug 1. The rule is the same as for C3, and it includes writes whose caller is gone.
 - Now: `conformance::random_cancellation_leaves_pool_consistent` cancels flushes at random, but it never compares the byte that it changes. A lost update would pass that test.
 
 ### C5. The doublewrite block is reused while home writes still run
 - Coverage: none | Risk: high | Tool: Sim+cancel, Sim+err
 - What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
+- Now: a cancelled caller no longer releases the slot (the test of C4). A failed home write still does.
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
 
 ### C6. Both doublewrite blocks are busy
@@ -535,7 +536,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 They are ordered by how much I think they matter. "Sure" refers to the code path. How often it would happen is stated separately.
 
-**1. A cancelled flush can bring back an old page (C4, C5).** I'm fairly sure.
+**1. A cancelled flush can bring back an old page (C4, C5).** I'm fairly sure. **Fixed** (#353): each batch runs in a task that the pool owns.
 1. A user's operation flushes pages in `free_check` or in eviction, in its own task. Page P is copied at version 1 and its home write goes to the blocking pool.
 2. The application drops the operation, for example with `tokio::time::timeout`. `StagedGuard::drop` (flush.rs:195) clears `F_BEING_WRITTEN` and the doublewrite block is released, but `run_blocking` (os/os0io.rs:179) lets the write continue.
 3. Another task changes P to version 2. A second batch writes and syncs it and marks it clean.

@@ -1102,6 +1102,7 @@ impl Srv {
         if self.verbose() {
             info!("starting shutdown");
         }
+        self.trx_sys.wait_unfinished().await;
         let tasks = self.tasks.lock().take();
         let mut first_err = Ok(());
         let mut note = |r: Result<(), DbErr>| {

@@ -1,10 +1,13 @@
 //! Rollback and savepoints (`trx/trx0roll.c`, `ib_savepoint_*` in
 //! `api/api0api.c`).
 //!
-//! A rollback pops the undo records of the transaction from the newest
+//! A rollback takes the undo records of the transaction from the newest
 //! (highest undo number, across the insert and update undo logs) down to
 //! the savepoint, and hands each to the row layer through [`RowUndo`]
-//! (`row_undo_ins` / `row_undo_mod` in 1.0.6). Emptied undo pages are
+//! (`row_undo_ins` / `row_undo_mod` in 1.0.6). A record leaves the log
+//! only after it was applied: if that fails, or the rollback is dropped,
+//! the next rollback applies the record again (1.0.6 stops the server on
+//! an error, so it pops the record first). Emptied undo pages are
 //! freed as the rollback goes (`trx_roll_try_truncate`). A full rollback
 //! ends with a commit (`trx_finish_rollback_off_kernel`), which releases
 //! the locks; a partial one keeps them.
@@ -44,10 +47,15 @@ pub struct UndoRecToApply {
     pub pars: UndoRecPars,
     /// Its roll pointer.
     pub roll_ptr: RollPtr,
+    /// The record before it in the same undo log, with its undo number.
+    prev: Option<(UndoRecPos, u64)>,
 }
 
 /// What the row layer does with each undo record during a rollback. The
 /// row layer implements it; the transaction subsystem only drives it.
+///
+/// A record may be handed over again after an error, a dropped future or a
+/// crash, also if it was applied in part or completely.
 pub trait RowUndo: Send {
     /// `row_undo_ins`: undo the insert of a row: remove its clustered
     /// index record and all its secondary index entries. The record is a
@@ -102,44 +110,30 @@ async fn try_truncate(
     r
 }
 
-/// `trx_roll_pop_top_rec`: moves the top of `undo` to the previous record
-/// and returns the position of the old top.
-async fn pop_top_rec<IO: FspIo + ?Sized>(
+/// The record before `top` in `undo`, with its undo number.
+async fn prev_rec<IO: FspIo + ?Sized>(
     io: &mut IO,
-    pages_undone: &mut u32,
-    undo: &mut TrxUndo,
-) -> Result<UndoRecPos, DbErr> {
-    let top =
-        UndoRecPos { page_no: undo.top_page_no, offset: undo.top_offset };
-    match trx_undo_get_prev_rec(
+    undo: &TrxUndo,
+    top: UndoRecPos,
+) -> Result<Option<(UndoRecPos, u64)>, DbErr> {
+    let prev = trx_undo_get_prev_rec(
         io,
         undo.space,
         top,
         undo.hdr_page_no,
         undo.hdr_offset,
     )
-    .await?
-    {
-        None => undo.empty = true,
-        Some(prev) => {
-            if prev.page_no != top.page_no {
-                *pages_undone += 1;
-            }
-            let rec = trx_undo_rec_copy(io, undo.space, prev).await?;
-            undo.top_page_no = prev.page_no;
-            undo.top_offset = prev.offset;
-            undo.top_undo_no = trx_undo_rec_get_undo_no(&rec)?;
-        }
-    }
-    Ok(top)
+    .await?;
+    let Some(prev) = prev else { return Ok(None) };
+    let rec = trx_undo_rec_copy(io, undo.space, prev).await?;
+    Ok(Some((prev, trx_undo_rec_get_undo_no(&rec)?)))
 }
 
 impl Trx {
-    /// `trx_roll_pop_top_rec_of_trx`: the undo record with the highest
-    /// undo number `>= limit` over both undo logs, removed from the log
-    /// (the undo number of the transaction becomes its number), or `None`
-    /// when the rollback is complete (the logs are then truncated).
-    pub async fn roll_pop_top_rec(
+    /// The undo record with the highest undo number `>= limit` over both
+    /// undo logs, or `None` when the rollback is complete (the logs are
+    /// then truncated). It stays in the log until [`Self::roll_pop_rec`].
+    async fn roll_top_rec(
         &self,
         limit: u64,
     ) -> Result<Option<UndoRecToApply>, DbErr> {
@@ -173,36 +167,63 @@ impl Trx {
             try_truncate(sys, self, &mut logs).await?;
             return Ok(None);
         };
-        let logs = &mut *logs;
-        let mut pages_undone = logs.pages_undone;
         let undo = if use_update == Some(true) {
-            logs.update_undo.as_mut()
+            logs.update_undo.as_ref()
         } else {
-            logs.insert_undo.as_mut()
+            logs.insert_undo.as_ref()
         }
         .ok_or(DbErr::Corruption)?;
-        let roll_ptr = undo.roll_ptr(undo.top_page_no, undo.top_offset);
+        let pos =
+            UndoRecPos { page_no: undo.top_page_no, offset: undo.top_offset };
+        let roll_ptr = undo.roll_ptr(pos.page_no, pos.offset);
         let mut m = sys.io().mtr().await?;
         let r = async {
-            let pos = pop_top_rec(&mut m, &mut pages_undone, undo).await?;
-            trx_undo_rec_copy(&mut m, undo.space, pos).await
+            let prev = prev_rec(&mut m, undo, pos).await?;
+            let rec = trx_undo_rec_copy(&mut m, undo.space, pos).await?;
+            Ok::<_, DbErr>((rec, prev))
         }
         .await;
         m.commit().await?;
-        let rec = r?;
-        logs.pages_undone = pages_undone;
+        let (rec, prev) = r?;
         let pars = trx_undo_rec_get_pars(&rec)?;
-        let mut inner = self.lock_inner();
-        if pars.undo_no != top_no || pars.undo_no + 1 != inner.undo_no {
+        if pars.undo_no != top_no
+            || pars.undo_no + 1 != self.lock_inner().undo_no
+        {
             return Err(DbErr::Corruption);
         }
-        self.set_undo_no_pub(&mut inner, pars.undo_no);
-        Ok(Some(UndoRecToApply { rec, pars, roll_ptr }))
+        Ok(Some(UndoRecToApply { rec, pars, roll_ptr, prev }))
+    }
+
+    /// `trx_roll_pop_top_rec_of_trx`: removes `rec`, the top record, from
+    /// its log. The undo number of the transaction becomes its number.
+    async fn roll_pop_rec(&self, rec: &UndoRecToApply) -> Result<(), DbErr> {
+        let mut logs = self.undo_logs().await;
+        let logs = &mut *logs;
+        let undo = if rec.roll_ptr.is_insert {
+            logs.insert_undo.as_mut()
+        } else {
+            logs.update_undo.as_mut()
+        }
+        .ok_or(DbErr::Corruption)?;
+        match rec.prev {
+            None => undo.empty = true,
+            Some((prev, undo_no)) => {
+                if prev.page_no != undo.top_page_no {
+                    logs.pages_undone += 1;
+                }
+                undo.top_page_no = prev.page_no;
+                undo.top_offset = prev.offset;
+                undo.top_undo_no = undo_no;
+            }
+        }
+        self.set_undo_no_pub(&mut self.lock_inner(), rec.pars.undo_no);
+        Ok(())
     }
 
     /// `trx_general_rollback`: rolls back the whole transaction
     /// (`savept == None`, then commits it, releasing its locks) or back to
-    /// `savept` (keeping the locks).
+    /// `savept` (keeping the locks). After a failure, one that doesn't go as
+    /// far back gives the same error and undoes nothing.
     pub async fn general_rollback<R: RowUndo>(
         &self,
         savept: Option<TrxSavept>,
@@ -215,17 +236,43 @@ impl Trx {
             _ => return Err(DbErr::Error),
         }
         let limit = savept.map_or(0, |s| s.least_undo_no);
+        // What an earlier rollback left half undone can't be committed. Only
+        // one that goes as far back repairs it.
+        if let Some((e, l)) = &self.lock_inner().failure
+            && limit > *l
+        {
+            return Err(e.clone());
+        }
+        let r = async {
+            self.undo_down_to(limit, row).await?;
+            row.finish(self).await;
+            if savept.is_none() { self.commit().await } else { Ok(()) }
+        }
+        .await;
+        let mut i = self.lock_inner();
+        i.failure = match &r {
+            Err(e) if i.state != TrxState::NotStarted => {
+                Some((e.clone(), limit))
+            }
+            _ => None,
+        };
+        r
+    }
+
+    /// Undoes the changes from the last one down to number `limit`.
+    async fn undo_down_to<R: RowUndo>(
+        &self,
+        limit: u64,
+        row: &mut R,
+    ) -> Result<(), DbErr> {
         self.undo_logs().await.pages_undone = 0;
-        while let Some(rec) = self.roll_pop_top_rec(limit).await? {
+        while let Some(rec) = self.roll_top_rec(limit).await? {
             if rec.pars.rec_type == crate::trx::trx0rec::TRX_UNDO_INSERT_REC {
                 row.undo_insert(self, &rec).await?;
             } else {
                 row.undo_modify(self, &rec).await?;
             }
-        }
-        row.finish(self).await;
-        if savept.is_none() {
-            self.commit().await?;
+            self.roll_pop_rec(&rec).await?;
         }
         Ok(())
     }

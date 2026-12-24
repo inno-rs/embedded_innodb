@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 94 | 12 | 26 | 5 | 51 | 64 |
-| Transactions | 114 | 33 | 24 | 1 | 56 | 71 |
-| Trees | 135 | 16 | 57 | 0 | 62 | 78 |
-| Tables | 140 | 21 | 21 | 0 | 98 | 87 |
+| Log | 94 | 13 | 25 | 5 | 51 | 64 |
+| Transactions | 114 | 39 | 24 | 1 | 50 | 71 |
+| Trees | 135 | 21 | 57 | 0 | 57 | 78 |
+| Tables | 140 | 25 | 21 | 0 | 94 | 87 |
 | Between | 17 | 1 | 1 | 2 | 13 | 8 |
-| **Sum** | **500** | **83** | **129** | **8** | **280** | **308** |
+| **Sum** | **500** | **99** | **128** | **8** | **265** | **308** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -41,6 +41,11 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A crash after dropping one table and indexing another deletes the second one | between R1 | #346 |
 | A crash after dropping two tables leaves the second one damaged | between R3 | #346 |
 | A savepoint rollback over a drop leaves a damaged table | between R4 | #346 |
+| A rollback step that fails or is dropped is never repeated | transactions B2, tables B20 | #353 |
+| A dropped commit or rollback leaves a transaction that nobody can end | transactions B4, tables B16 | #353 |
+| A dropped statement can be committed half done, or leaves a page half changed | transactions B1, B3, trees X9, tables B15 | #353 |
+| The page write of a cancelled flush can overwrite a newer page | trees X1, log 1 | #353 |
+| A cancelled `drop_space` leaves a page latched | trees X10 | #353 |
 
 ## What the missing tests need
 

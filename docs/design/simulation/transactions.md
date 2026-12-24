@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the same with real B-trees below it. It does not exist, and needs the latches of the pool or of `MemSpaces`, the rollback segment mutex and the undo mutex to be Shuttle's. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 32 covered, 24 by luck, 56 none, and 2 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 38 covered, 24 by luck, 50 none, and 2 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -21,6 +21,8 @@ These come from reading the code. Nothing was reproduced on the whole engine. Fo
 
 ### B1. A statement that is dropped while it waits for a lock stays half done, and can be committed
 
+**Fixed** (#353): the statement owns its work (`trx/trx0finish.rs`). If it is dropped, a task takes it over: it stops waiting and rolls the statement back, and the next call of the transaction waits for it (`statement_dropped_at_a_lock_wait`). What follows is the old behavior.
+
 1. T1 inserts a row with the value `k` in a unique secondary index, and stays open.
 2. T2 calls `insert_row` with another primary key and the same `k`. The clustered record is inserted and its mini-transaction committed. Then the duplicate check waits for T1 (`row/row0ins.rs:225`, `row_insert_for_client` 540).
 3. The caller gives up, for example with `timeout(1 s, cursor.insert_row(..))`. The future is dropped. `LockWait::drop` removes the request (`lock/lock0lock.rs:1782`), but nobody rolls back the statement: only `handle_error` does that (`row/row0env.rs:183`), and it is not reached.
@@ -29,6 +31,8 @@ These come from reading the code. Nothing was reproduced on the whole engine. Fo
 The row is now committed without its secondary entry. A scan of the primary key finds it, a scan of the secondary index doesn't, and uniqueness was never checked. An update (`row/row0updn.rs:711`) and a cascade behave alike. *Sure: high.* No mini-transaction is open during the wait, so the debug assertion of B3 does not fire either.
 
 ### B2. A rollback step that fails or is dropped is never repeated, and its change gets committed
+
+**Fixed** (#353): the record leaves the log only after it was applied, so the next rollback applies it again. `row/row0undo.rs` says why that is harmless for every kind of record, and `a_failed_rollback_is_repeated` tests it with failed reads. A dropped rollback runs to its end in a task, and after a failed one a commit gives the error and rolls back everything (`failed_savepoint_rollback`). What follows is the old behavior.
 
 1. `roll_pop_top_rec` (`trx/trx0roll.rs:137`) takes undo record N off the log in memory and lowers `undo_no` to N.
 2. `row.undo_insert` / `undo_modify` (lines 216, 218) returns an error (failed read, `OutOfFileSpace`), or the future is dropped in it.
@@ -40,11 +44,15 @@ There is a second form: `pop_top_rec` can set the new top and then fail to read 
 
 ### B3. A future dropped inside a mini-transaction leaves unlogged changes in the pages
 
+**Fixed for insert, update and delete** (#353): the task of B1 runs the mini-transaction to its end (`statement_dropped_in_a_mini_transaction`). What follows is the old behavior.
+
 `Mtr::drop` (`mtr/mtr0mtr.rs:1190`) logs an error and lets go of the latches. A debug build panics, and `dropping_modified_mtr_is_a_debug_error` expects that. In a release build the frames keep changes that are not in the redo log, and others see them.
 
 One way: an insert splits a page, has moved records, and waits for the read of a sibling or for a new extent. The caller's timeout drops the future. The tree in memory is now half split. Later changes to these pages are logged against a state that recovery doesn't have. The same goes for the undo page mini-transactions in `Trx::report` (`trx/trx0trx.rs:422`), for `commit_with_lsn` (577) and for `try_truncate`. The only existing cancellation test, `cancelled_mtr_releases_everything`, drops a mini-transaction that has changed nothing. *Sure: high that it can happen, not measured how often.*
 
 ### B4. A commit or rollback that is dropped, or a rollback that fails, leaves a transaction nobody can end
+
+**Fixed** (#353), except for a commit that fails: a dropped commit or rollback runs to its end in a task, and a failed rollback is tried once more in the background. What follows is the old behavior.
 
 `Trx::commit_with_lsn`, `rollback` and `release` of the API take the inner transaction out of the handle before they await (`api/api0trx.rs:223-267`). If the future is dropped then, `Drop for Trx` (870) finds nothing to roll back.
 
@@ -159,14 +167,14 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-C3 | The power fails after the commit mini-transaction, before its log is flushed (`trx0trx.rs:594` to 648). | The transaction is there as a whole or not at all, and it is there if `commit` returned with mode 1. | covered: `power_failures` on the simulation branch checks every task's commits as a prefix. On main `crash_recovery_on_*` tears the same write. | Sim, on the branch | high |
 | T-C4 | Modes 0 and 2, and the power fails within the second before the flush. | Only the newest commits are missing, no older one than a survivor. | covered: the model of the simulation checks it for modes 0 and 2. `engine_durability.rs` only kills a process. | Sim, on the branch | high |
 | T-C5 | T2 reads a row of T1 after T1 let its locks go (`trx0trx.rs:621`) but before T1's log is flushed (648), then T2 returns it to a client, and the power fails. | T2's own commit is durable only together with T1's. A read-only T2 may have shown a value that is lost, and this should be written down. | by luck: the simulation checks commit order, but its tasks never read rows of others. | Sim with a reader that records what it saw | medium |
-| T-C6 | The future of `commit` is dropped at any await: undo mutex, segment mutex, `flush_max_trx_id`, page reads, insert undo cleanup, log write. | The transaction ends as committed or as rolled back, all its locks go, and the list is empty. [B4] | none | cancel on `Trx::commit`, then check `n_locks`, `trx_list`, rows | high |
-| T-C7 | The future of `rollback` or `release` is dropped, or it fails with a read error. | A later rollback finishes the job, and no lock stays. [B2] [B4] | none | cancel, and Sim with read errors | high |
+| T-C6 | The future of `commit` is dropped at any await: undo mutex, segment mutex, `flush_max_trx_id`, page reads, insert undo cleanup, log write. | The transaction ends as committed or as rolled back, all its locks go, and the list is empty. [B4] | covered: `dropped_commit`, `commit_dropped_at_the_log_write` (also with a crash) | cancel on `Trx::commit`, then check `n_locks`, `trx_list`, rows | high |
+| T-C7 | The future of `rollback` or `release` is dropped, or it fails with a read error. | A later rollback finishes the job, and no lock stays. [B2] [B4] | covered: `dropped_rollback`, `failed_rollback` | cancel, and Sim with read errors | high |
 | T-C8 | The commit mini-transaction can't be appended (`commit_lsn().await?`, log failed), after undo states were changed in the frames. | The engine stops taking changes, or the transaction is still whole. Memory (`undo.state`, still `Active`) and pages must not differ. | none | Sim with an error on log writes | high |
 | T-C9 | The insert undo log is marked finished, then the read of the update undo page fails, and the mini-transaction is committed all the same (`trx0trx.rs:577-594`). | After a crash the transaction is not half committed, half active. | none | Sim with a read error on undo pages | high |
 | T-C10 | The crash comes after the commit, before the insert undo segment is freed. | Recovery frees it, and neither loses the rows nor rolls them back. | covered: `committed_in_memory_is_cleaned_at_startup` builds that state by hand. No real crash hits it on purpose. | Sim | medium |
 | T-C11 | Freeing the insert undo segment after the commit fails with an error, which `commit` returns although the commit is done. | The caller can tell "committed" from "not committed". The entry must leave the list. | none | Sim with errors | medium |
 | T-C12 | The write of the transaction id (each 256) is late, dropped or fails, while others go on with higher ids, and the power fails. | No id is used twice in the life of a database. [B14] | none: `trx_ids_are_flushed_every_margin` runs one transaction at a time. | Shuttle-trx with a copy of the header at each step; or Sim | high |
-| T-C13 | `trx_begin` is dropped or fails in that write, after the entry is in the list. | Nothing stays in `trx_list`. | none | cancel on the exact id | medium |
+| T-C13 | `trx_begin` is dropped or fails in that write, after the entry is in the list. | Nothing stays in `trx_list`. | covered for the drop: `dropped_begin` | cancel on the exact id | medium |
 | T-C14 | An active handle is dropped with no runtime, or just before `shutdown`. The rollback is a task that nobody waits for (`api0trx.rs:870-885`), and `shutdown` (`srv0engine.rs:1107`) doesn't ask for it. | After the shutdown the files are consistent, and the next start rolls back what is left. The task must not touch the pool after its shutdown. | none: `crash_during_drop_table_finishes_the_drop` drops a handle after the shutdown, where `engine.srv()` refuses. | ordinary test first, then Shuttle at the level of the engine | medium |
 | T-C15 | A dropped handle's rollback runs in the background while the next transaction of the same task updates the same row. | The next one waits for the lock and never sees half of the rollback. | none | Shuttle-row, or an ordinary test with a slow pool | medium |
 | T-C16 | User transactions are still running when `shutdown` starts (checkpoint, pool shutdown). | They get an error or are waited for, and no change comes after the last checkpoint without log. | none | Sim+events: shutdown at a random step | high |
@@ -181,9 +189,9 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 
 | ID | What meets what | Must hold | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
-| T-S1 | A statement is dropped while it waits for a lock, after it has changed the clustered index (`row0ins.rs:540`, `row0env.rs:135`). | The statement is undone or finished, in all indexes, whatever the caller does next. [B1] | none: `dropped_wait_future_removes_request` only looks at the lock system. | cancel, plus a check that all indexes agree | high |
-| T-S2 | A statement is dropped inside a mini-transaction (split, BLOB page, undo page). | The pages are as before, or the change is in the log. [B3] | none: `cancelled_mtr_releases_everything` changes no page. | cancel at every poll in a release build, then crash and compare | high |
-| T-S3 | A savepoint rollback is dropped or fails in the middle, and then the transaction is committed or rolled back. | No change since the savepoint survives. [B2] | none, and `rollback_error_from_row_layer_is_returned` asserts the opposite. | cancel and Sim with errors | high |
+| T-S1 | A statement is dropped while it waits for a lock, after it has changed the clustered index (`row0ins.rs:540`, `row0env.rs:135`). | The statement is undone or finished, in all indexes, whatever the caller does next. [B1] | covered: `statement_dropped_at_a_lock_wait` | cancel, plus a check that all indexes agree | high |
+| T-S2 | A statement is dropped inside a mini-transaction (split, BLOB page, undo page). | The pages are as before, or the change is in the log. [B3] | covered: `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_an_io` (also with a crash) | cancel at every poll in a release build, then crash and compare | high |
+| T-S3 | A savepoint rollback is dropped or fails in the middle, and then the transaction is committed or rolled back. | No change since the savepoint survives. [B2] | covered: `dropped_savepoint_rollback`, `failed_savepoint_rollback`, `failed_far_back`, `a_failed_rollback_is_repeated` | cancel and Sim with errors | high |
 | T-S4 | A statement fails with a read error or `Corruption` after a part of it is done. | The part is undone, or the transaction can't be committed. [B11] | none | Sim with read errors | high |
 | T-S5 | A statement fails because the disk is full, and its rollback needs space too (`row0undo.rs`, the pessimistic update of `del_unmark_sec_and_undo_update` returns `OutOfFileSpace`). | The rollback succeeds, or everything is refused until a restart. [B2] | none | Sim with a full disk | high |
 | T-S6 | An update that moves a row to another key has marked the old record deleted and waits for a lock in the insert. The state is `InsertClustered` (`row0updn.rs:322`). | After the wait it goes on where it was. After a timeout or deadlock the old row is back. | covered for "goes on": `key_update_after_a_lock_wait_does_not_block_the_tree`. The timeout and the deadlock in this state: none. | ordinary test; Shuttle-row for the order | high |

@@ -421,6 +421,7 @@ impl From<crate::innodb::innodb0types::DbErr> for Error {
             E::ForeignDuplicateKey => DbErr::ForeignDuplicateKey,
             E::CannotAddConstraint => DbErr::CannotAddConstraint,
             E::LockTableFull => DbErr::LockTableFull,
+            E::Interrupted => DbErr::Interrupted,
         };
         match e {
             E::IoError => Error::with_context(code, "I/O error"),

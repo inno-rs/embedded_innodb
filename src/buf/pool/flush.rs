@@ -189,7 +189,7 @@ struct Staged {
 }
 
 /// Clears `BEING_WRITTEN` of every staged page not completed, so a failed
-/// or cancelled batch leaves its pages dirty and selectable again.
+/// batch leaves its pages dirty and selectable again.
 struct StagedGuard<'a> {
     core: &'a PoolCore,
     pages: Vec<Staged>,
@@ -206,7 +206,8 @@ impl Drop for StagedGuard<'_> {
 impl FlushCtx {
     /// Write one batch of at most 64 candidate pages (module docs).
     /// Candidates that are latched X, already being written, clean or
-    /// evicted are skipped.
+    /// evicted are skipped. Must not be dropped before it ends, because a
+    /// write goes on without its future: the pool runs it in a task.
     pub async fn write_batch(
         &self,
         core: &PoolCore,

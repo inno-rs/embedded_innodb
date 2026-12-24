@@ -434,12 +434,15 @@ struct Setup {
     frames: u64,
     /// End with a crash instead of a shutdown.
     crash: bool,
+    /// The first drop point.
+    from: usize,
 }
 
 impl Setup {
     /// A database with `t`, and a pool that is too small for all of it.
     async fn new(t: &Table, crash: bool) -> Setup {
-        Setup { files: Db::files(t).await, name: "db/t", frames: 64, crash }
+        let files = Db::files(t).await;
+        Setup { files, name: "db/t", frames: 64, crash, from: 0 }
     }
 }
 
@@ -453,7 +456,7 @@ async fn sweep(
     scenario: impl AsyncFn(&Db, &mut Knife) -> Vec<Option<Table>>,
 ) {
     let mut found = Vec::new();
-    for n in 0.. {
+    for n in s.from.. {
         let db = Db::on_copy(s.files.path(), s.frames).await;
         let mut knife = Knife { n, completed: false, panic: None };
         let mut bad = Vec::new();
@@ -603,6 +606,13 @@ fn many() -> Vec<Stmt> {
     v
 }
 
+/// Changes of [`deep`] on more pages than the pool has, so that their
+/// rollback has to read.
+fn scattered() -> Vec<Stmt> {
+    let ids = (1..=60).map(|i| i * 22);
+    ids.map(|id| Stmt::Update(id, (id + 5000, 1400 - id, 100, 9))).collect()
+}
+
 /// The first changes of a transaction, which make its undo logs.
 const FIRST: [Stmt; 2] =
     [Stmt::Insert(1, (1, 1, 10, 1)), Stmt::Update(2, (2, 2, 10, 2))];
@@ -611,17 +621,372 @@ const FIRST: [Stmt; 2] =
 // What works
 // ---------------------------------------------------------------------
 
-/// A statement that is dropped while it reads a page is undone with its
-/// transaction.
+/// A statement that is dropped while it reads or writes a page is done or
+/// undone as a whole, in all indexes, and the transaction can be ended
+/// either way.
 #[rstest]
-#[case(Stmt::Insert(999, (3, 999, 10, 1)))]
-#[case(Stmt::Update(200, (3, 999, 10, 1)))]
+#[case(Stmt::Insert(999, (3, 999, 20_000, 1)))]
+#[case(Stmt::Update(200, (3, 999, 20_000, 1)))]
 #[case(Stmt::Delete(200))]
 #[tokio::test(start_paused = true)]
-async fn dropped_statement_is_rolled_back(#[case] s: Stmt) {
+async fn statement_dropped_at_an_io(
+    #[case] s: Stmt,
+    #[values((true, false), (true, true), (false, false))] (commit, crash): (
+        bool,
+        bool,
+    ),
+) {
+    let old = roomy();
+    let setup = Setup::new(&old, crash).await;
+    drop_statement(&setup, 2, &old, &FIRST, s, commit).await;
+}
+
+/// The statement is dropped in the middle of a mini-transaction: the
+/// delete while it makes an undo log segment, the insert while it splits
+/// the father of a leaf of `by_v`. The mini-transaction goes on, and no
+/// extent stays reserved.
+#[rstest]
+#[case(small(), Stmt::Delete(60))]
+#[case(deep(), Stmt::Insert(711, (1, 711, 100, 1)))]
+#[tokio::test(start_paused = true)]
+async fn statement_dropped_in_a_mini_transaction(
+    #[case] old: Table,
+    #[case] s: Stmt,
+) {
+    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
+    drop_statement(&setup, 2, &old, &[], s, true).await;
+}
+
+/// The statement has changed the clustered index, and waits for the
+/// uncommitted row 63, which has the same `k`. If it is dropped, it stops
+/// at once and is undone, but not what the transaction did before. If it
+/// is dropped later, while a timeout rolls back the whole transaction, the
+/// commit says so.
+#[rstest]
+#[case(Stmt::Insert(61, (7000, 5, 900, 1)))]
+#[case(Stmt::Update(60, (7000, 5, 900, 1)))]
+#[tokio::test(start_paused = true)]
+async fn statement_dropped_at_a_lock_wait(#[case] s: Stmt) {
+    let old = small();
+    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
+    let ends = std::cell::RefCell::new(Vec::new());
+    sweep(&setup, 1, async |db, knife| {
+        // So that nothing waits for a read.
+        db.table("db/t").await;
+        let t1 = db.begin().await;
+        let other = Stmt::Insert(63, (7000, 50, 900, 1));
+        run_all(db, &t1, &[other], &old).await;
+        let t2 = db.begin().await;
+        let some = run_all(db, &t2, &FIRST, &old).await;
+        let r = s.run(db, &t2, knife).await;
+        let timeout = DbErr::LockWaitTimeout;
+        if let Some(r) = r {
+            assert_eq!(r.unwrap_err().code(), timeout);
+        }
+        let start = tokio::time::Instant::now();
+        let r = t2.commit().await.map_err(|e| e.code());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        t1.rollback().await.unwrap();
+        ends.borrow_mut().push(r);
+        match r {
+            Ok(()) if !knife.completed => vec![Some(some)],
+            Err(e) => {
+                assert_eq!((e, knife.completed), (timeout, false));
+                vec![Some(old.clone())]
+            }
+            Ok(()) => vec![Some(old.clone())],
+        }
+    })
+    .await;
+    let ends = ends.into_inner();
+    let missed = ends.iter().filter(|r| r.is_err()).count();
+    assert!(ends[1].is_ok() && missed > 0, "{ends:?}");
+}
+
+/// The next statement of the transaction waits until the dropped one is
+/// undone, or it would be undone with it.
+#[tokio::test(start_paused = true)]
+async fn next_statement_after_a_dropped_one() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&Setup { from: 1, ..setup }, 2, async |db, knife| {
+        let t1 = db.begin().await;
+        let other = Stmt::Insert(63, (7000, 50, 900, 1));
+        run_all(db, &t1, &[other], &old).await;
+        let t2 = db.begin().await;
+        let s = Stmt::Insert(61, (7000, 5, 40_000, 1));
+        let start = tokio::time::Instant::now();
+        s.run(db, &t2, knife).await;
+        if start.elapsed() > Duration::from_secs(1) {
+            // The lock wait was the drop point before, and this is the
+            // rollback after its timeout.
+            knife.completed = true;
+            return vec![Some(old.clone())];
+        }
+        let next = [Stmt::Insert(75, row(75)), Stmt::Delete(60)];
+        let new = run_all(db, &t2, &next, &old).await;
+        t1.rollback().await.unwrap();
+        end(t2, true, true, &old, new).await
+    })
+    .await;
+}
+
+/// So does a shutdown, and for the rollback of the transaction.
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_a_dropped_statement() {
     let old = roomy();
     let setup = Setup::new(&old, false).await;
-    drop_statement(&setup, 2, &old, &FIRST, s, false).await;
+    let s = Stmt::Update(200, (3, 999, 20_000, 1));
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let srv = db.engine.srv().unwrap().clone();
+        let mut knife = Knife { n, completed: false, panic: None };
+        let trx = db.begin().await;
+        s.run(&db, &trx, &mut knife).await.unwrap_or(Ok(())).unwrap();
+        drop(trx);
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+        assert!(srv.trx_sys.trx_list().is_empty(), "{n}");
+        let db = Db::open(db.dir, 512).await;
+        assert_eq!(db.table("db/t").await, Some(old.clone()), "{n}");
+        db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        if knife.completed {
+            assert!(n > 5, "only {n} drop points");
+            return;
+        }
+    }
+}
+
+/// The savepoint rollback runs to its end, whether the transaction is
+/// committed or rolled back afterwards.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
+    let old = small();
+    // From the first poll on, it can't be as if it had never been called.
+    let setup = Setup { from: 1, ..Setup::new(&old, false).await };
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        let some = run_all(db, &trx, &FIRST, &old).await;
+        trx.savepoint_take(b"s").await.unwrap();
+        run_all(db, &trx, &many(), &some).await;
+        let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
+        r.unwrap_or(Ok(())).unwrap();
+        end(trx, commit, true, &old, some).await
+    })
+    .await;
+}
+
+/// A savepoint rollback that fails can be repeated. If it isn't, a commit
+/// gives the error and rolls back everything.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn failed_savepoint_rollback(
+    #[values(true, false)] repeat: bool,
+    #[values(true, false)] dropped: bool,
+) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let trx = db.begin().await;
+    let some = run_all(&db, &trx, &FIRST, &old).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    run_all(&db, &trx, &scattered(), &some).await;
+    db.io.fail_read(0);
+    let r = drop_at(
+        trx.savepoint_rollback(Some(b"s")),
+        if dropped { 1 } else { usize::MAX },
+    )
+    .await;
+    match r {
+        Cut::Done(r) => assert_eq!(r.unwrap_err().code(), DbErr::Error),
+        r => assert!(dropped, "{r:?}"),
+    }
+    if repeat {
+        trx.savepoint_rollback(Some(b"s")).await.unwrap();
+        trx.commit().await.unwrap();
+    } else {
+        assert_eq!(trx.commit().await.unwrap_err().code(), DbErr::Error);
+    }
+    assert!(db.io.read_failed());
+    let allowed = if repeat { some } else { old };
+    let bad = db.check("db/t", &[Some(allowed)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// What follows a rollback that has failed in [`failed_far_back`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Commit,
+    /// To the savepoint of the failed rollback, then a commit.
+    AsFar,
+    /// To an earlier savepoint, then a commit.
+    Farther,
+}
+
+/// A rollback fails at a change from before savepoint `c`. It is that of the
+/// whole transaction after a lock timeout, or one to `b`, which removes `c`.
+/// A rollback to `c` has nothing left to undo, but it doesn't repair that: it
+/// gives the error again, and so does a commit, which rolls back everything.
+/// Only a rollback that goes as far back as the failed one allows a commit.
+#[rstest]
+#[case(true, After::Commit)]
+#[case(false, After::Commit)]
+#[case(false, After::AsFar)]
+#[case(false, After::Farther)]
+#[tokio::test(start_paused = true)]
+async fn failed_far_back(#[case] whole: bool, #[case] after: After) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    // The first read that fails far enough back.
+    for n in (5..).step_by(5) {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        if fail_far_back(db, &old, n, whole, after).await {
+            return;
+        }
+    }
+}
+
+/// [`failed_far_back`] with the failure of read `n`. `false` if that is too
+/// early, after savepoint `c`.
+async fn fail_far_back(
+    db: Db,
+    old: &Table,
+    n: u64,
+    whole: bool,
+    after: After,
+) -> bool {
+    let t1 = db.begin().await;
+    run_all(&db, &t1, &[Stmt::Insert(3, row(3))], old).await;
+    let trx = db.begin().await;
+    let itrx = trx.itrx().unwrap().clone();
+    let at_a = run_all(&db, &trx, &FIRST[..1], old).await;
+    trx.savepoint_take(b"a").await.unwrap();
+    let at_b = run_all(&db, &trx, &FIRST[1..], &at_a).await;
+    trx.savepoint_take(b"b").await.unwrap();
+    let at_c = run_all(&db, &trx, &scattered(), &at_b).await;
+    trx.savepoint_take(b"c").await.unwrap();
+    let c = itrx.get_undo_no();
+    run_all(&db, &trx, &[Stmt::Insert(1401, row(1401))], &at_c).await;
+
+    let r = if whole {
+        // The insert waits for t1, and the timeout rolls back everything.
+        let wait = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            db.io.fail_read(n);
+        };
+        tokio::join!(insert(&db.engine, &trx, 3, row(3)), wait).0
+    } else {
+        db.io.fail_read(n);
+        trx.savepoint_rollback(Some(b"b")).await
+    };
+    assert_eq!(r.unwrap_err().code(), DbErr::Error, "read {n}");
+    let left = itrx.get_undo_no();
+    assert!(left > 0);
+    if left >= c {
+        return false;
+    }
+    t1.rollback().await.unwrap();
+
+    let r = trx.savepoint_rollback(Some(b"c")).await;
+    let to_c = r.map_err(|e| e.code());
+    let allowed = match after {
+        After::Commit => old.clone(),
+        After::AsFar => {
+            trx.savepoint_rollback(Some(b"b")).await.unwrap();
+            at_b
+        }
+        After::Farther => {
+            trx.savepoint_rollback(Some(b"a")).await.unwrap();
+            at_a
+        }
+    };
+    let commit = trx.commit().await.map_err(|e| e.code());
+    // In memory and after a restart.
+    let bad = db.check("db/t", &[Some(allowed)], false).await;
+    let error = Err(DbErr::Error);
+    let c = if whole { error } else { Err(DbErr::NoSavepoint) };
+    let expected = if after == After::Commit { error } else { Ok(()) };
+    assert_eq!((to_c, commit, bad), (c, expected, vec![]));
+    true
+}
+
+/// The rollback runs to its end, and no lock stays.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_rollback(#[values(false, true)] release: bool) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        run_all(db, &trx, &many(), &old).await;
+        let r = match release {
+            true => knife.run(trx.release()).await,
+            false => knife.run(trx.rollback()).await,
+        };
+        r.unwrap_or(Ok(())).unwrap();
+        vec![Some(old.clone())]
+    })
+    .await;
+}
+
+/// A rollback that fails is tried once more, because nobody else can.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn failed_rollback(#[values(false, true)] dropped: bool) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let trx = db.begin().await;
+    run_all(&db, &trx, &scattered(), &old).await;
+    db.io.fail_read(0);
+    let n = if dropped { 1 } else { usize::MAX };
+    match drop_at(trx.rollback(), n).await {
+        Cut::Done(r) => assert_eq!(r.unwrap_err().code(), DbErr::Error),
+        r => assert!(dropped, "{r:?}"),
+    }
+    let io = db.io.clone();
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(io.read_failed());
+}
+
+/// The commit runs to its end. It waits for the rollback segment, which
+/// another transaction holds while it writes an undo record.
+#[tokio::test(start_paused = true)]
+async fn dropped_commit() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let trx = db.begin().await;
+    let new = run_all(&db, &trx, &[Stmt::Delete(60)], &old).await;
+    let mut held = Vec::new();
+    for r in srv.trx_sys.rseg_ids() {
+        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
+    }
+    assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
+    drop(held);
+    let bad = db.check("db/t", &[Some(new)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Every 256th transaction id is written to a page. If the begin is
+/// dropped while it waits for another such write, the transaction ends.
+#[tokio::test(start_paused = true)]
+async fn dropped_begin() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    while srv.trx_sys.state().max_trx_id % 256 != 0 {
+        db.begin().await.commit().await.unwrap();
+    }
+    let writes = srv.trx_sys.shared.flush_lock.lock().await;
+    assert!(matches!(drop_at(db.begin(), 1).await, Cut::Dropped));
+    assert_eq!(srv.trx_sys.state().trx_list.len(), 1);
+    drop(writes);
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// The lock wait of an insert that has changed nothing yet: another
@@ -673,6 +1038,40 @@ async fn dropped_locking_read() {
         end(t2, true, true, &old, new).await
     })
     .await;
+}
+
+/// The same after other changes, so that a timeout has something to roll
+/// back. If the read is dropped in that rollback, the commit says so.
+#[tokio::test(start_paused = true)]
+async fn locking_read_dropped_in_the_rollback() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let missed = std::cell::Cell::new(0);
+    sweep(&setup, 4, async |db, knife| {
+        let t1 = db.begin().await;
+        run_all(db, &t1, &[Stmt::Update(100, row(100))], &old).await;
+        let t2 = db.begin().await;
+        let new = run_all(db, &t2, &many(), &old).await;
+        let mut c = db.engine.open_table("db/t", Some(&t2)).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, 100).unwrap();
+        knife.run(c.moveto(&key, SrchMode::Ge)).await;
+        drop(c);
+        let r = t2.commit().await;
+        t1.rollback().await.unwrap();
+        match r {
+            Ok(()) if !knife.completed => vec![Some(new)],
+            Ok(()) => vec![Some(old.clone())],
+            Err(e) => {
+                assert_eq!(e.code(), DbErr::LockWaitTimeout);
+                missed.set(missed.get() + 1);
+                vec![Some(old.clone())]
+            }
+        }
+    })
+    .await;
+    assert!(missed.get() > 0);
 }
 
 /// If its pages are in the pool, a commit waits for the first time when it
@@ -812,168 +1211,6 @@ async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
 // ---------------------------------------------------------------------
 // What doesn't. A fix has to make these pass.
 // ---------------------------------------------------------------------
-
-/// The statement waits for the uncommitted row 63, which has the same `k`,
-/// after it has changed the clustered index. If it is dropped there and the
-/// transaction commits, the clustered index has 61 rows (62 for the insert)
-/// and the others one less: `by_k` and `by_v` lack the row, and nobody has
-/// checked that its `k` is unique. If it is dropped later, in the rollback
-/// after a timeout of the wait, the same happens to the row 1, which the
-/// transaction had inserted before.
-#[rstest]
-#[case(Stmt::Insert(61, (7000, 5, 900, 1)))]
-#[case(Stmt::Update(60, (7000, 5, 900, 1)))]
-#[ignore = "a statement dropped at a lock wait can be committed half done"]
-#[tokio::test(start_paused = true)]
-async fn bug_statement_dropped_at_a_lock_wait(#[case] s: Stmt) {
-    let old = small();
-    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
-    sweep(&setup, 1, async |db, knife| {
-        // So that nothing waits for a read.
-        db.table("db/t").await;
-        let t1 = db.begin().await;
-        let other = Stmt::Insert(63, (7000, 50, 900, 1));
-        run_all(db, &t1, &[other], &old).await;
-        let t2 = db.begin().await;
-        let some = run_all(db, &t2, &FIRST, &old).await;
-        if let Some(r) = s.run(db, &t2, knife).await {
-            assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
-        }
-        t1.rollback().await.unwrap();
-        // A timeout rolls back the whole transaction.
-        end(t2, true, false, &old, some).await
-    })
-    .await;
-}
-
-/// The same without another transaction. The update is dropped while it
-/// reads a page of `by_v`, which then lacks the row 200: 151, 151 and 150
-/// records.
-#[rstest]
-#[ignore = "a statement dropped at an I/O can be committed half done"]
-#[tokio::test(start_paused = true)]
-async fn bug_statement_dropped_at_an_io(#[values(false, true)] crash: bool) {
-    let s = Stmt::Update(200, (3, 999, 10, 1));
-    let old = roomy();
-    let setup = Setup::new(&old, crash).await;
-    drop_statement(&setup, 2, &old, &FIRST, s, true).await;
-}
-
-/// `savepoint_rollback` takes an undo record off the log before it applies
-/// it. If it is dropped in between, nothing undoes that change any more:
-/// here the update of row 10, whose large value has to be freed. 2 of 3
-/// drop points. The row has its new value, also after `rollback`, and
-/// `by_k` and `by_v` lack it: 76, 75 and 75 records.
-#[rstest]
-#[ignore = "a change is never undone after a dropped savepoint_rollback"]
-#[tokio::test(start_paused = true)]
-async fn bug_dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
-    let old = small();
-    let setup = Setup::new(&old, false).await;
-    sweep(&setup, 2, async |db, knife| {
-        let trx = db.begin().await;
-        let some = run_all(db, &trx, &FIRST, &old).await;
-        trx.savepoint_take(b"s").await.unwrap();
-        let all = run_all(db, &trx, &many(), &some).await;
-        let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
-        r.unwrap_or(Ok(())).unwrap();
-        match (commit, knife.completed) {
-            (true, true) => end(trx, true, true, &all, some).await,
-            (true, false) => end(trx, true, false, &all, some).await,
-            (false, _) => end(trx, false, true, &old, some).await,
-        }
-    })
-    .await;
-}
-
-/// The transaction and its two table and row locks stay until the engine
-/// restarts, and every writer of a row gets a timeout. 2 of 4 drop points:
-/// while it undoes a change, not at the write of the log at the end.
-#[ignore = "a dropped rollback leaves an open transaction without a handle"]
-#[tokio::test(start_paused = true)]
-async fn bug_dropped_rollback() {
-    let old = small();
-    let setup = Setup::new(&old, false).await;
-    sweep(&setup, 2, async |db, knife| {
-        let trx = db.begin().await;
-        run_all(db, &trx, &many(), &old).await;
-        let r = knife.run(trx.rollback()).await;
-        r.unwrap_or(Ok(())).unwrap();
-        vec![Some(old.clone())]
-    })
-    .await;
-}
-
-/// The same for a commit. It waits for the rollback segment, which another
-/// transaction holds while it writes an undo record.
-#[ignore = "a dropped commit leaves an open transaction without a handle"]
-#[tokio::test(start_paused = true)]
-async fn bug_dropped_commit() {
-    let old = small();
-    let setup = Setup::new(&old, false).await;
-    let db = Db::on_copy(setup.files.path(), 512).await;
-    let srv = db.engine.srv().unwrap().clone();
-    let trx = db.begin().await;
-    let s = Stmt::Delete(60);
-    let new = run_all(&db, &trx, &[s], &old).await;
-    let rsegs = srv.trx_sys.rseg_ids().iter();
-    let mut held = Vec::new();
-    for r in rsegs {
-        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
-    }
-    assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
-    drop(held);
-    let bad = db.check("db/t", &[Some(old), Some(new)], false).await;
-    assert!(bad.is_empty(), "{bad:#?}");
-}
-
-/// The row is in the clustered index with an empty reference to its large
-/// value, and the first page of the value isn't there yet. The rollback
-/// takes that for corruption, and the transaction and its locks stay.
-/// 3 of 9 drop points for the insert, 1 of 8 for the update.
-#[rstest]
-#[case(Stmt::Insert(999, (3, 999, 40_000, 1)))]
-#[case(Stmt::Update(200, (3, 999, 40_000, 1)))]
-#[ignore = "a statement dropped before its large value can't be rolled back"]
-#[tokio::test(start_paused = true)]
-async fn bug_statement_dropped_before_its_large_value(#[case] s: Stmt) {
-    let old = roomy();
-    let setup = Setup::new(&old, false).await;
-    drop_statement(&setup, 2, &old, &FIRST, s, false).await;
-}
-
-/// The pages keep changes that aren't in the log; a debug build panics. The
-/// delete is dropped while it makes an undo log segment (pages 0 and 2 of
-/// the system tablespace, and 2 extents stay reserved). The insert is
-/// dropped while it splits the father of a leaf of `by_v`: the root points
-/// to the new page, which is still empty, and from then on reading the
-/// table gives `DB_CORRUPTION`.
-#[rstest]
-#[case(small(), Stmt::Delete(60))]
-#[case(deep(), Stmt::Insert(711, (1, 711, 100, 1)))]
-#[ignore = "a dropped mini-transaction leaves unlogged changes in the pages"]
-#[tokio::test(start_paused = true)]
-async fn bug_statement_dropped_in_a_mini_transaction(
-    #[case] old: Table,
-    #[case] s: Stmt,
-) {
-    let setup = Setup { frames: 512, ..Setup::new(&old, false).await };
-    drop_statement(&setup, 2, &old, &[], s, false).await;
-}
-
-/// The insert has to split a page of `by_v`. It reserves three extents,
-/// and is dropped while it reads a page, before it has changed one. The
-/// extents stay reserved until the engine restarts.
-#[ignore = "a dropped insert keeps extents reserved"]
-#[tokio::test(start_paused = true)]
-async fn bug_dropped_insert_keeps_extents() {
-    let mut old = deep();
-    old.rows.retain(|id, _| !(980..1020).contains(id) || id % 4 == 0);
-    let setup = Setup::new(&old, false).await;
-    let first = [Stmt::Insert(1, (3, 1, 10, 1)), Stmt::Delete(1400)];
-    let s = Stmt::Insert(1001, (1, 1001, 10, 1));
-    drop_statement(&setup, 2, &old, &first, s, false).await;
-}
 
 /// The transaction of a dropped DDL can be committed (that of `truncate`
 /// is rolled back). Bad are 9 of 14 drop points for `create`, 16 of 17 for

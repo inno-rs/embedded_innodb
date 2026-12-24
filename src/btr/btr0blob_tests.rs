@@ -356,15 +356,12 @@ mod tests {
             )),
             Err(DbErr::Corruption)
         );
-        block(btr_free_externally_stored_field(
-            &mut io,
-            &index,
-            root,
-            fref,
-            None,
-            RbCtx::Recovery,
-        ))
-        .unwrap();
+        for ctx in [RbCtx::Recovery, RbCtx::Normal] {
+            block(btr_free_externally_stored_field(
+                &mut io, &index, root, fref, None, ctx,
+            ))
+            .unwrap();
+        }
         block(io.commit()).unwrap();
     }
 

@@ -808,8 +808,10 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             .iter()
             .all(|&b| b == 0)
         {
-            // The BLOB of an uncommitted insert that was never written.
-            if !matches!(rb_ctx, RbCtx::Recovery | RbCtx::RecoveryPurgeRec) {
+            // The BLOB of an uncommitted insert or update that was never
+            // written, because of a crash or an error. 1.0.6 allows only
+            // the crash, MySQL 5.5 every rollback.
+            if rb_ctx == RbCtx::None {
                 return Err(DbErr::Corruption);
             }
             return Ok(());

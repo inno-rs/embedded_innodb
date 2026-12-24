@@ -160,6 +160,7 @@ pub struct PoolBase {
     /// `buf_pool->freed_page_clock`: number of evictions so far.
     pub(crate) freed_clock: AtomicU64,
     free: Mutex<Vec<DescId>>,
+    /// Tasks that read a page or write a batch.
     in_flight: AtomicUsize,
     in_flight_done: Notify,
     shutdown: AtomicBool,
@@ -298,51 +299,6 @@ impl PoolBase {
                 return;
             }
             n.await;
-        }
-    }
-
-    async fn flush_list_up_to(
-        &self,
-        lsn: Lsn,
-        max_pages: usize,
-    ) -> Result<FlushReport, DbErr> {
-        let mut report = FlushReport::default();
-        let mut left = max_pages;
-        while left > 0 {
-            let cands = self.flush.list.candidates(
-                &self.core,
-                lsn,
-                left.min(self.cfg.flush_batch),
-            );
-            if cands.is_empty() {
-                break;
-            }
-            let r = self.flush.write_batch(&self.core, &cands).await?;
-            report.merge(r);
-            if r.pages_written == 0 {
-                break; // everything left is latched X; caller retries
-            }
-            left = left.saturating_sub(r.pages_written);
-        }
-        Ok(report)
-    }
-
-    async fn flush_all(&self) -> Result<(), DbErr> {
-        let mut last_progress = Instant::now();
-        loop {
-            if self.flush.list.is_empty() {
-                return Ok(());
-            }
-            let r = self.flush_list_up_to(Lsn::MAX, usize::MAX).await?;
-            if r.pages_written > 0 {
-                last_progress = Instant::now();
-            } else {
-                if last_progress.elapsed() > self.cfg.alloc_wait {
-                    error!("flush_all: dirty pages stay latched");
-                    return Err(DbErr::Error);
-                }
-                self.rt.sleep(Duration::from_millis(1)).await;
-            }
         }
     }
 }
@@ -716,7 +672,7 @@ impl<B: PoolBackend> Pool<B> {
             if free >= n {
                 return Ok(free);
             }
-            if evict_round(&*self.inner, n - free).await? > 0 {
+            if evict_round(&self.inner, n - free).await? > 0 {
                 continue;
             }
             // Nothing evictable: everything is latched, fixed or in I/O.
@@ -962,6 +918,79 @@ async fn read_in<B: PoolBackend>(
     }
 }
 
+/// Writes a batch of the pages `cands` ([`FlushCtx::write_batch`]) in a
+/// task of its own: a write that has begun can't be stopped, so if the
+/// caller is dropped, the pages stay `BEING_WRITTEN` and the doublewrite
+/// block stays reserved until the batch has ended.
+async fn write_batch<B: PoolBackend>(
+    inner: &Arc<B>,
+    cands: Vec<DescId>,
+) -> Result<FlushReport, DbErr> {
+    struct InFlight<B: PoolBackend>(Arc<B>);
+    impl<B: PoolBackend> Drop for InFlight<B> {
+        fn drop(&mut self) {
+            self.0.base().in_flight_dec();
+        }
+    }
+    inner.base().in_flight.fetch_add(1, Ordering::AcqRel);
+    let pool = InFlight(inner.clone());
+    let (tx, rx) = oneshot::channel();
+    inner.base().rt.spawn(Box::pin(async move {
+        let base = pool.0.base();
+        let r = base.flush.write_batch(&base.core, &cands).await;
+        drop(pool);
+        let _ = tx.send(r);
+    }));
+    rx.await.unwrap_or(Err(DbErr::IoError))
+}
+
+async fn flush_list_up_to<B: PoolBackend>(
+    inner: &Arc<B>,
+    lsn: Lsn,
+    max_pages: usize,
+) -> Result<FlushReport, DbErr> {
+    let base = inner.base();
+    let mut report = FlushReport::default();
+    let mut left = max_pages;
+    while left > 0 {
+        let cands = base.flush.list.candidates(
+            &base.core,
+            lsn,
+            left.min(base.cfg.flush_batch),
+        );
+        if cands.is_empty() {
+            break;
+        }
+        let r = write_batch(inner, cands).await?;
+        report.merge(r);
+        if r.pages_written == 0 {
+            break; // everything left is latched X; caller retries
+        }
+        left = left.saturating_sub(r.pages_written);
+    }
+    Ok(report)
+}
+
+async fn flush_all<B: PoolBackend>(inner: &Arc<B>) -> Result<(), DbErr> {
+    let base = inner.base();
+    let mut last_progress = Instant::now();
+    loop {
+        if base.flush.list.is_empty() {
+            return Ok(());
+        }
+        let r = flush_list_up_to(inner, Lsn::MAX, usize::MAX).await?;
+        if r.pages_written > 0 {
+            last_progress = Instant::now();
+        } else {
+            if last_progress.elapsed() > base.cfg.alloc_wait {
+                error!("flush_all: dirty pages stay latched");
+                return Err(DbErr::Error);
+            }
+            base.rt.sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 /// Background flusher (3.6): keeps free frames above the low watermark
 /// and dirty pages below `max_dirty_pct`. Holds only a `Weak`, so it never
 /// keeps a dropped pool alive.
@@ -985,7 +1014,7 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
             base.flusher_done();
             return;
         }
-        flusher_round(&*inner).await;
+        flusher_round(&inner).await;
         base.flusher_done();
     }
 }
@@ -994,7 +1023,7 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
 /// there aren't enough clean ones. Returns how many it freed. It never
 /// waits for a latch.
 async fn evict_round<B: PoolBackend>(
-    inner: &B,
+    inner: &Arc<B>,
     want: usize,
 ) -> Result<usize, DbErr> {
     let (base, evictor) = (inner.base(), inner.evictor());
@@ -1004,7 +1033,7 @@ async fn evict_round<B: PoolBackend>(
     let unused = |b: &DescId| evictor.still_victim(base, *b);
     let mut freed = inner.evict(clean.into_iter().filter(unused));
     if freed < want && !dirty.is_empty() {
-        base.flush.write_batch(&base.core, &dirty).await?;
+        write_batch(inner, dirty.clone()).await?;
         freed += inner.evict(dirty.into_iter());
     }
     Counters::add(&base.core.counters.evicted, freed as u64);
@@ -1012,7 +1041,7 @@ async fn evict_round<B: PoolBackend>(
     Ok(freed)
 }
 
-async fn flusher_round<B: PoolBackend>(inner: &B) {
+async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
     let base = inner.base();
     let low = base.cfg.free_low_watermark;
     let free = base.free_len();
@@ -1024,7 +1053,7 @@ async fn flusher_round<B: PoolBackend>(inner: &B) {
     let dirty = base.flush.list.len();
     if dirty * 100 > base.core.len() * base.cfg.max_dirty_pct
         && let Err(e) =
-            base.flush_list_up_to(Lsn::MAX, base.cfg.flush_batch).await
+            flush_list_up_to(inner, Lsn::MAX, base.cfg.flush_batch).await
     {
         warn!("background flusher: flush failed: {e}");
     }
@@ -1135,7 +1164,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         lsn: Lsn,
         max_pages: usize,
     ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_ {
-        self.base().flush_list_up_to(lsn, max_pages)
+        flush_list_up_to(&self.inner, lsn, max_pages)
     }
 
     fn preflush(
@@ -1144,7 +1173,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         async move {
             let base = self.base();
-            let r = base.flush_list_up_to(lsn, usize::MAX).await?;
+            let r = flush_list_up_to(&self.inner, lsn, usize::MAX).await?;
             if r.pages_written == 0
                 && base.flush.list.oldest().is_some_and(|o| o < lsn)
             {
@@ -1164,7 +1193,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn flush_all(
         &self,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
-        self.base().flush_all()
+        flush_all(&self.inner)
     }
 
     fn fil(&self) -> &Arc<Fil> {
@@ -1194,15 +1223,22 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         async move {
             let base = self.base();
             for id in base.pages_of(space) {
-                let l = self.latch_resident(id, LatchMode::Exclusive).await;
-                let Some(Place { b, .. }) = l else { continue };
-                // A write copied before our X may still be in flight.
-                while base.core.meta(b).has_flag(F_BEING_WRITTEN) {
-                    base.rt.sleep(Duration::from_millis(1)).await;
+                while let Some(Place { b, .. }) =
+                    self.latch_resident(id, LatchMode::Exclusive).await
+                {
+                    // A write copied before our X may still be in flight.
+                    // Wait for it without the latch, which would stay if
+                    // this future were dropped.
+                    if base.core.meta(b).has_flag(F_BEING_WRITTEN) {
+                        base.core.release(b, LatchMode::Exclusive);
+                        base.rt.sleep(Duration::from_millis(1)).await;
+                        continue;
+                    }
+                    base.flush.list.discard(&base.core, b);
+                    self.inner.discard(b);
+                    Counters::inc(&base.core.counters.evicted);
+                    break;
                 }
-                base.flush.list.discard(&base.core, b);
-                self.inner.discard(b);
-                Counters::inc(&base.core.counters.evicted);
             }
             self.inner.space_dropped(space);
             Ok(())
@@ -1264,7 +1300,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         assert_eq!(
             base.in_flight.load(Ordering::Acquire),
             0,
-            "reads in flight"
+            "reads or writes in flight"
         );
         assert_eq!(
             core.debug_held_count(),
@@ -1300,7 +1336,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             base.stop_flusher().await;
             base.wait_in_flight().await;
             if mode == ShutdownFlush::Normal {
-                base.flush_all().await?;
+                flush_all(&self.inner).await?;
             }
             Ok(())
         }

@@ -114,6 +114,8 @@ mod tests {
     struct FakeRow {
         undone: Vec<(u8, u64, Vec<u8>, RollPtr)>,
         fail_at: Option<usize>,
+        /// The commit after the undo fails.
+        fail_commit: bool,
     }
 
     impl FakeRow {
@@ -154,6 +156,11 @@ mod tests {
             assert_ne!(rec.pars.rec_type, TRX_UNDO_INSERT_REC);
             assert!(!rec.roll_ptr.is_insert);
             self.push(rec)
+        }
+        async fn finish(&mut self, trx: &Trx) {
+            if self.fail_commit {
+                trx.lock_inner().rseg_id = None;
+            }
         }
     }
 
@@ -568,11 +575,67 @@ mod tests {
         let mut row = FakeRow { fail_at: Some(1), ..FakeRow::default() };
         assert_eq!(t.rollback(&mut row).await, Err(DbErr::Error));
         assert_eq!(t.state(), TrxState::Active);
-        // Retrying continues where it stopped (record 0 was popped).
+        // A retry goes on with the record that failed.
         let mut row = FakeRow::default();
         t.rollback(&mut row).await.unwrap();
-        assert!(row.undone.is_empty());
+        assert_eq!(row.undo_nos(), [0]);
         assert_eq!(t.state(), TrxState::NotStarted);
+    }
+
+    /// Only a rollback that goes as far back as the one that failed repairs
+    /// it. Others give its error and undo nothing.
+    #[tokio::test]
+    async fn a_shorter_rollback_does_not_repair_a_failed_one() {
+        let (sys, _) =
+            open(crate::mtr::mtr0env::PageEnv::from(fresh_io().await)).await;
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        for i in 0..10u8 {
+            insert(&t, &[b'a' + i]).await;
+        }
+        let to =
+            |n| Some(crate::trx::trx0types::TrxSavept { least_undo_no: n });
+        let mut fails = FakeRow { fail_at: Some(3), ..FakeRow::default() };
+        let r = t.general_rollback(to(2), &mut fails).await;
+        assert_eq!(r, Err(DbErr::Error));
+        let left = t.get_undo_no();
+        assert!(2 < left && left < 9, "{left}");
+        // One that could fail doesn't replace the limit either.
+        for limit in [9, left, 3] {
+            let mut row = FakeRow { fail_at: Some(0), ..FakeRow::default() };
+            let r = t.general_rollback(to(limit), &mut row).await;
+            assert_eq!(r, Err(DbErr::Error), "{limit}");
+            assert_eq!((row.undone.len(), t.get_undo_no()), (0, left));
+            assert_eq!(t.failure(), Some(DbErr::Error));
+        }
+        // One that goes farther and fails does.
+        let mut fails = FakeRow { fail_at: Some(1), ..FakeRow::default() };
+        let r = t.general_rollback(to(1), &mut fails).await;
+        assert_eq!(r, Err(DbErr::Error));
+        let mut row = FakeRow::default();
+        let r = t.general_rollback(to(2), &mut row).await;
+        assert_eq!(r, Err(DbErr::Error));
+        t.general_rollback(to(1), &mut row).await.unwrap();
+        assert_eq!((t.get_undo_no(), t.failure()), (1, None));
+        t.commit().await.unwrap();
+    }
+
+    /// The same if everything was undone, but the commit at the end failed:
+    /// the transaction is still there, without its changes.
+    #[tokio::test]
+    async fn a_failed_commit_of_a_rollback_is_remembered() {
+        let (sys, _) =
+            open(crate::mtr::mtr0env::PageEnv::from(fresh_io().await)).await;
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&t, b"a").await;
+        let rseg = t.lock_inner().rseg_id;
+        let mut row = FakeRow { fail_commit: true, ..FakeRow::default() };
+        assert_eq!(t.rollback(&mut row).await, Err(DbErr::Corruption));
+        assert_eq!((t.state(), t.get_undo_no()), (TrxState::Active, 0));
+        assert_eq!(t.failure(), Some(DbErr::Corruption));
+        t.lock_inner().rseg_id = rseg;
+        row.fail_commit = false;
+        t.rollback(&mut row).await.unwrap();
+        assert_eq!((t.state(), t.failure()), (TrxState::NotStarted, None));
     }
 
     #[tokio::test]

@@ -54,6 +54,7 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     srv::Srv,
+    trx::trx0trx::Trx as ITrx,
 };
 
 /// The storage side of a cursor on a table of the engine.
@@ -386,6 +387,7 @@ impl<'t> Cursor<'t> {
     /// `DB_DUPLICATE_KEY` and lock errors.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
         let trx = self.require_writable()?;
+        trx.ready().await?;
         let rt = self.live()?.rt.clone();
         let srv = self.srv()?;
         let mut node = InsNode::new(rt.clone());
@@ -401,16 +403,20 @@ impl<'t> Cursor<'t> {
             node.row.fields[i] = field_of(&rt, i, v);
         }
         srv.trx_sys.delay_dml_if_needed().await;
-        let t = trx.itrx()?;
-        if !rt.clust().is_unique() {
-            srv.reserve_row_id().await?;
-        }
+        let t = trx.itrx()?.clone();
         if srv.row_table(rt.id()).is_none()
             && srv.dict.table_get_on_id_in_cache(rt.id()).is_none()
         {
             return Err(Error::new(DbErr::TableNotFound));
         }
-        row_insert_for_client(&srv.row_env(), t, &mut node)
+        let s = srv.clone();
+        t.clone()
+            .finish(async move {
+                if !rt.clust().is_unique() {
+                    s.reserve_row_id().await?;
+                }
+                row_insert_for_client(&s.row_env(), &t, &mut node).await
+            })
             .await
             .map_err(|e| self.op_err(&srv, e))?;
         srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
@@ -444,6 +450,7 @@ impl<'t> Cursor<'t> {
         new: &Tuple,
     ) -> Result<()> {
         let trx = self.require_writable()?;
+        trx.ready().await?;
         let pcur = self.clust_pcur()?;
         let rt = self.live()?.rt.clone();
         if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
@@ -468,7 +475,7 @@ impl<'t> Cursor<'t> {
         node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
         let srv = self.srv()?;
         srv.trx_sys.delay_dml_if_needed().await;
-        row_update_for_client(&srv.row_env(), trx.itrx()?, &mut node)
+        update_or_delete(&srv, trx.itrx()?, node)
             .await
             .map_err(|e| self.op_err(&srv, e))?;
         srv.stats.rows_updated.fetch_add(1, Ordering::Relaxed);
@@ -479,6 +486,7 @@ impl<'t> Cursor<'t> {
     /// `DB_RECORD_NOT_FOUND` if not positioned.
     pub async fn delete_row(&mut self) -> Result<()> {
         let trx = self.require_writable()?;
+        trx.ready().await?;
         let pcur = self.clust_pcur()?;
         if !pcur_is_positioned(&pcur) {
             return Err(Error::new(DbErr::RecordNotFound));
@@ -503,7 +511,7 @@ impl<'t> Cursor<'t> {
         node.is_delete = true;
         node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
         srv.trx_sys.delay_dml_if_needed().await;
-        row_update_for_client(&srv.row_env(), trx.itrx()?, &mut node)
+        update_or_delete(&srv, trx.itrx()?, node)
             .await
             .map_err(|e| self.op_err(&srv, e))?;
         srv.stats.rows_deleted.fetch_add(1, Ordering::Relaxed);
@@ -538,6 +546,7 @@ impl<'t> Cursor<'t> {
     /// access); here the record is decoded with its own index.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         let trx = self.require_trx()?;
+        trx.ready().await?;
         let past = self.past;
         let srv = self.srv()?;
         let index = self.index;
@@ -593,6 +602,7 @@ impl<'t> Cursor<'t> {
         dir: CurOp,
     ) -> Result<i32> {
         let trx = self.require_trx()?;
+        trx.ready().await?;
         let srv = self.srv()?;
         let index = self.index;
         let l = self.live()?;
@@ -954,6 +964,19 @@ fn field_of(
         }
         None => null_field(ty),
     }
+}
+
+/// Runs `node`, also if the returned future is dropped.
+async fn update_or_delete(
+    srv: &Arc<Srv>,
+    trx: &Arc<ITrx>,
+    mut node: UpdNode,
+) -> std::result::Result<(), crate::innodb::innodb0types::DbErr> {
+    let (srv, t) = (srv.clone(), trx.clone());
+    trx.finish(async move {
+        row_update_for_client(&srv.row_env(), &t, &mut node).await
+    })
+    .await
 }
 
 /// `btr_pcur_restore_position` + the record: the record of index `ix`

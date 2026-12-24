@@ -150,14 +150,19 @@ impl RowEnv {
 
     /// `srv_suspend_user_thread`: waits for the lock request `wait`
     /// (`Ok`: retry), releasing the dictionary latch `trx` holds for the
-    /// duration of the wait and taking it again afterwards.
+    /// duration of the wait and taking it again afterwards. If the caller
+    /// has dropped the statement, it doesn't wait (`Interrupted`).
     pub async fn suspend(
         &self,
         trx: &Trx,
         wait: Option<LockWait>,
     ) -> Result<(), DbErr> {
         let had = trx.set_dict_latch(None).map(|l| l.is_exclusive());
-        let r = Self::wait_lock(wait).await;
+        let r = tokio::select! {
+            biased;
+            r = Self::wait_lock(wait) => r,
+            () = trx.abandoned() => Err(DbErr::Interrupted),
+        };
         if let (Some(x), Some(d)) = (had, &self.dict) {
             let l = if x {
                 d.sys.lock_data_dictionary().await
@@ -237,6 +242,19 @@ impl RowEnv {
         err: DbErr,
         savept: Option<TrxSavept>,
     ) -> DbErr {
+        let (env, t) = (self.clone(), trx.clone());
+        let r = trx.finish(async move {
+            Err::<(), _>(env.handle_error_low(&t, err, savept).await)
+        });
+        r.await.unwrap_err()
+    }
+
+    async fn handle_error_low(
+        &self,
+        trx: &Trx,
+        err: DbErr,
+        savept: Option<TrxSavept>,
+    ) -> DbErr {
         let mut undo = self.undoer();
         let r = match err {
             DbErr::LockWaitTimeout if self.rollback_on_timeout => {
@@ -257,7 +275,13 @@ impl RowEnv {
             DbErr::Deadlock | DbErr::LockTableFull => {
                 trx.general_rollback(None, &mut undo).await
             }
-            _ => Ok(()),
+            _ => match savept {
+                // Nobody will hear of the error.
+                Some(s) if trx.is_abandoned() => {
+                    trx.general_rollback(Some(s), &mut undo).await
+                }
+                _ => Ok(()),
+            },
         };
         match r {
             Ok(()) => err,
