@@ -3148,3 +3148,61 @@ async fn ids_are_found_before_the_commit() {
     other.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The trees of a truncated table have other file segments than before. All
+/// tables are in the system tablespace, and a table that was dropped just
+/// before leaves free inodes and pages in front of those of the truncated
+/// one. The truncated table is filled again, through a cursor opened anew:
+/// `btr_page_alloc` compares the segments it has in memory with the root
+/// (in debug builds), and both trees have to be valid.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_trees_have_new_segments(
+    #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+) {
+    const N: u32 = 3000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(config_in(dir.path()), format).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    let srv = e.srv().unwrap().clone();
+    let row_table = async || {
+        let id = e.table_get_id("db/t").await.unwrap();
+        srv.adapters.row_env().table(id.0).unwrap()
+    };
+    create_ab(&e, "db/first", N).await;
+    create_filled_table(&e, N).await;
+    let before = row_table().await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/first").await.unwrap();
+    trx.commit().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..N {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        row.write_u32(1, i % 13).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(count_rows(&e, None).await, N);
+    assert_eq!(count_rows(&e, Some("by_b")).await, N);
+    let after = row_table().await;
+    for (old, new) in before.indexes.iter().zip(&after.indexes) {
+        assert_eq!((old.def.space, new.def.space), (0, 0));
+        assert_eq!(old.def.id, new.def.id);
+        let segs = new.def.segs.get();
+        assert!(segs.is_some());
+        assert_ne!(old.def.segs.get(), segs);
+        let mut io = srv.io.mtr().await.unwrap();
+        crate::btr::btr0btr::btr_validate_index(&mut io, &new.def)
+            .await
+            .unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

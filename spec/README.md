@@ -208,7 +208,7 @@ There is no deadlock, and a split never holds more than one page that others can
 wait for. Four mistakes lead to a deadlock:
 
 - **Allocating the new page reads the segment headers from the root,** as
-  `btr_page_alloc` does today. The split holds the leaf and waits for the root.
+  `btr_page_alloc` does in 1.0.6. The split holds the leaf and waits for the root.
   A search that keeps the root until it has the leaf waits for the split. If
   searches let go of the root first there is no deadlock, but the split still
   holds two pages.

@@ -48,7 +48,9 @@ optimistic (delete and insert on the page) and pessimistic (split) updates of
 through the `BtrTrx` trait, which the row layer implements.
 
 `src/btr/btr0btr.rs` has the tree structure: `btr_create`, `btr_free_but_not_root`
-and `btr_free_root` on the two file segments of a tree, page allocation and
+and `btr_free_root` on the two file segments of a tree, page allocation (which
+takes the segments from `IndexDef::segs`, where the first search has put them,
+and so doesn't latch the root as 1.0.6 does) and
 freeing, node pointers (`dict_index_build_node_ptr` and the father lookups),
 page reorganization, the root raise and the page split with the 1.0.6 split
 point heuristics (`PAGE_LAST_INSERT` for sequential inserts to the right and
@@ -86,11 +88,14 @@ levels.
 
 `src/btr/btr0pcur.rs` is the persistent cursor: open (by search or at either
 end), moves within a page and across pages in both directions with the 1.0.6
-latch coupling (the backward move stores the position, commits and restores
-with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` to latch left to right), and
-`store_position`/`restore_position`, which restores without a search when the
-page's modify clock is unchanged and otherwise searches for the stored ordering
-prefix.
+latch coupling, and `store_position`/`restore_position`, which restores without
+a search when the page's modify clock is unchanged and otherwise searches for
+the stored ordering prefix. To latch left to right, a backward move commits and
+then searches again. Unlike 1.0.6, it searches for the last key below the lower
+limit of its page, which is the key of the node pointer that the last search
+followed, so it doesn't need the link to the previous page. If the limit isn't
+known, for example because the cursor came to the page from the left, it
+restores the position with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` as 1.0.6 does.
 
 `src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
 index records that would take more than half a page: `dtuple_convert_big_rec`

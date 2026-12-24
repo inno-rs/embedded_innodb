@@ -2112,6 +2112,20 @@ pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
     res
 }
 
+/// [`fseg_alloc_free_page_general`] for the segment of `inode`, without
+/// looking at its header. The caller has reserved extents.
+pub async fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    inode: InodeRef,
+    hint: PageNo,
+    direction: Direction,
+) -> Result<PageNo, DbErr> {
+    ibuf_free_excess_pages_if_first(io, space).await?;
+    fsp_lock_space(io, space).await?;
+    fseg_alloc_free_page_low(io, space, inode, hint, direction).await
+}
+
 /// `fseg_alloc_free_page`.
 pub async fn fseg_alloc_free_page<IO: FspIo + ?Sized>(
     io: &mut IO,

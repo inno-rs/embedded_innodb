@@ -27,9 +27,10 @@ use crate::{
             btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
-            btr_page_tuple_insert, btr_root_raise_and_insert,
-            btr_set_min_rec_mark, debug_zip_validate,
-            dict_index_build_node_ptr, frame, frame_mut, page_ref,
+            btr_page_tuple_insert, btr_root_note_segs,
+            btr_root_raise_and_insert, btr_set_min_rec_mark,
+            debug_zip_validate, dict_index_build_node_ptr, frame, frame_mut,
+            page_ref,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -67,10 +68,11 @@ use crate::{
     rem::{
         rem0cmp::TupleKey,
         rem0rec::{
-            REC_N_NEW_EXTRA_BYTES, REC_NODE_PTR_SIZE, RecOffsets,
-            btr_rec_set_deleted_flag, rec_get_converted_size,
-            rec_get_converted_size_comp_prefix, rec_get_deleted_flag,
-            rec_get_nth_field, rec_get_offsets,
+            REC_INFO_MIN_REC_FLAG, REC_N_NEW_EXTRA_BYTES, REC_NODE_PTR_SIZE,
+            RecOffsets, btr_rec_set_deleted_flag, rec_copy_prefix_to_dtuple,
+            rec_get_converted_size, rec_get_converted_size_comp_prefix,
+            rec_get_deleted_flag, rec_get_info_bits, rec_get_nth_field,
+            rec_get_offsets,
         },
         rem0types::IndexDef,
     },
@@ -102,6 +104,16 @@ pub struct BtrCur {
     /// `left_block`: the left sibling latched by `BTR_SEARCH_PREV` /
     /// `BTR_MODIFY_PREV`.
     pub left_page: Option<PageId>,
+    /// Whether searches fill in [`low`](Self::low). Only backward scans
+    /// need it.
+    pub keep_low: bool,
+    /// The lower limit of the leaf: the key of the node pointer that the
+    /// last search followed to it. All keys on the pages before are below
+    /// it. `None` if it isn't known, or if the leaf is the first one.
+    ///
+    /// It is right as long as the modify clock of the leaf stays the same,
+    /// because a split that raises the limit increments the clock.
+    pub low: Option<DTuple>,
     /// The transaction of `cursor->thr`: a `BTR_INSERT` search buffers
     /// the entry in the insert buffer (stamped with this id) only when it
     /// is set.
@@ -121,6 +133,8 @@ impl BtrCur {
             low_match: MATCH_UNDEFINED,
             low_bytes: 0,
             left_page: None,
+            keep_low: false,
+            low: None,
             thr_trx_id: None,
         }
     }
@@ -494,6 +508,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     cursor.low_match = MATCH_UNDEFINED;
     cursor.flag = BtrCurFlag::Binary;
     cursor.left_page = None;
+    cursor.low = None;
 
     let root = index.root_page_id();
     match latch_mode {
@@ -542,6 +557,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         let h = match height {
             Some(h) => h,
             None => {
+                btr_root_note_segs(p, index);
                 let h = page_get_level(p);
                 cursor.tree_height = h + 1;
                 h
@@ -581,6 +597,9 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         height = Some(h - 1);
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        if h == 1 && cursor.keep_low {
+            cursor.low = node_ptr_key(p, rec, index, &offsets)?;
+        }
         d.leave(page, taken);
     }
     if level == 0 {
@@ -590,6 +609,21 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         cursor.up_bytes = m.up_bytes;
     }
     Ok(())
+}
+
+/// The key of the node pointer `rec`, without the child page number, or
+/// `None` for the first one of a level: its page has no lower limit, and
+/// the key stored there means nothing.
+fn node_ptr_key(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    offsets: &RecOffsets,
+) -> Result<Option<DTuple>, DbErr> {
+    if rec_get_info_bits(p, rec, index.comp) & REC_INFO_MIN_REC_FLAG != 0 {
+        return Ok(None);
+    }
+    rec_copy_prefix_to_dtuple(p, rec, index, offsets.n_fields() - 1).map(Some)
 }
 
 /// The `BUF_GET_IF_IN_POOL` step of a `BTR_INSERT` search on the leaf
@@ -640,6 +674,7 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
         io.lock_index(root, false).await?;
     }
     cursor.left_page = None;
+    cursor.low = None;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
     let mut d = Descent::new(latch_mode);
@@ -677,6 +712,9 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
         };
         let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        if h == 1 && cursor.keep_low {
+            cursor.low = node_ptr_key(p, rec, index, &offsets)?;
+        }
         height = Some(h - 1);
         d.leave(page, taken);
     }
@@ -700,6 +738,7 @@ pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
     let root = index.root_page_id();
     io.lock_index(root, latch_mode == BTR_MODIFY_TREE).await?;
     cursor.left_page = None;
+    cursor.low = None;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
     let mut d = Descent::new(latch_mode);

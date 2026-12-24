@@ -138,6 +138,9 @@ pub struct MemBtr {
     pub spaces: MemSpaces,
     clocks: HashMap<PageId, u64>,
     memo: Vec<Memo>,
+    /// The pages latched so far, in order, also those released again.
+    #[cfg(test)]
+    pub(crate) latched: Vec<PageId>,
     lock_sys: Option<LockSys>,
 }
 
@@ -187,6 +190,8 @@ impl FilePages for MemBtr {
                 Err(DbErr::Error)
             }
             None => {
+                #[cfg(test)]
+                self.latched.push(page);
                 self.memo.push(Memo::Page(page, latch));
                 Ok(())
             }
@@ -260,6 +265,8 @@ impl FspIo for MemBtr {
             return Err(DbErr::Error);
         }
         if self.page_latch(id).is_none() {
+            #[cfg(test)]
+            self.latched.push(id);
             self.memo.push(Memo::Page(id, PageLatch::X));
         }
         self.spaces.page_create(space, page_no).await

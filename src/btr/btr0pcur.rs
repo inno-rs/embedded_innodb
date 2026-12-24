@@ -421,22 +421,25 @@ impl BtrPcur {
         }
         let next = PageId { space_id: page.space_id, page_no: next_no };
         io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
-        let np = frame(io, next).await?;
-        if btr_page_get_prev(np) != page.page_no {
-            return Err(DbErr::Corruption);
-        }
-        let inf = page_get_infimum_rec(np);
+        let inf = page_get_infimum_rec(frame(io, next).await?);
         io.release_page(page);
+        self.btr_cur.low = None;
         self.btr_cur.page = next;
         self.btr_cur.rec = inf;
         Ok(())
     }
 
     /// `btr_pcur_move_backward_from_page`: from the infimum of a page to
-    /// the supremum of the previous one. To latch the pages left to right
-    /// it stores the position, commits the mini-transaction and restores
-    /// the position with `BTR_SEARCH_PREV` / `BTR_MODIFY_PREV`, which
-    /// latches the left sibling too.
+    /// the previous one. Pages must be latched left to right, so it commits
+    /// the mini-transaction first. Then it searches for the last key below
+    /// the lower limit of the page ([`BtrCur::low`]). The link to the
+    /// previous page isn't used.
+    ///
+    /// The limit isn't known if the cursor came to the page from the left,
+    /// or by a search that didn't keep it. Then it does what 1.0.6 does: it
+    /// stores the position and restores it with `BTR_SEARCH_PREV` /
+    /// `BTR_MODIFY_PREV`, which follows the link. A second search would do
+    /// without the link, but one search for each page has to be enough.
     pub async fn move_backward_from_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -452,6 +455,10 @@ impl BtrPcur {
             BTR_MODIFY_LEAF => BTR_MODIFY_PREV,
             _ => return Err(DbErr::Error),
         };
+        self.btr_cur.keep_low = true;
+        if let Some(low) = self.btr_cur.low.take() {
+            return self.move_below(io, index, &low).await;
+        }
         self.store_position(io, index).await?;
         io.commit().await?;
         self.restore_position(io, index, latch_mode2).await?;
@@ -462,6 +469,7 @@ impl BtrPcur {
             if self.is_before_first_on_page() {
                 io.release_page(page);
                 let sup = page_get_supremum_rec(frame(io, left).await?);
+                self.btr_cur.low = None;
                 self.btr_cur.page = left;
                 self.btr_cur.rec = sup;
             } else {
@@ -472,6 +480,37 @@ impl BtrPcur {
         }
         self.latch_mode = latch_mode;
         self.stored = None;
+        Ok(())
+    }
+
+    /// The step of [`move_backward_from_page`](Self::move_backward_from_page)
+    /// for a page with the lower limit `low`.
+    ///
+    /// It ends on the same record as 1.0.6, because it matters for locking
+    /// reads: with READ COMMITTED they lock a supremum that they pass. If the
+    /// first record of the page has the key `low`, 1.0.6 ends on the last
+    /// record of the previous page, otherwise on its supremum.
+    async fn move_below<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        low: &DTuple,
+    ) -> Result<(), DbErr> {
+        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
+        let p = frame(io, self.btr_cur.page).await?;
+        let first = page_rec_get_next(p, self.btr_cur.rec)?;
+        let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
+        let on_supremum = cmp_dtuple_rec(low, p, first, &offsets) != 0;
+        io.commit().await?;
+        self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
+        self.search_mode = search_mode;
+        if on_supremum && self.is_on_user_rec() {
+            let p = frame(io, self.btr_cur.page).await?;
+            let next = page_rec_get_next(p, self.btr_cur.rec)?;
+            if page_rec_is_supremum(next) {
+                self.btr_cur.rec = next;
+            }
+        }
         Ok(())
     }
 
