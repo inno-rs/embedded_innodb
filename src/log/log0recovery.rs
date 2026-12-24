@@ -813,6 +813,10 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             // If only the process ended, the log may not be durable yet. It
             // must be before a page that is made from it.
             for f in &files.files {
+                #[cfg(test)]
+                if is_planted(Plant::RecoveryWithoutLogSync) {
+                    break;
+                }
                 f.fsync().await?;
             }
             doublewrite = trx_sys_doublewrite_init_or_restore_pages(

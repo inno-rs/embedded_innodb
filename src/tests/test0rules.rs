@@ -208,6 +208,8 @@ pub enum Plant {
     /// Recovery writes the repaired pages without copies in the doublewrite
     /// buffer.
     RecoveryWithoutCopies,
+    /// Recovery doesn't sync the log that a killed process has left.
+    RecoveryWithoutLogSync,
     /// Recovery commits the transactions that it finds open.
     RecoveryCommitsOpenTrx,
     /// Nobody looks whether two transactions wait for each other.

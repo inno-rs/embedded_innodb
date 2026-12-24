@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 94 | 34 | 16 | 0 | 44 | 64 |
+| Log | 95 | 35 | 16 | 0 | 44 | 65 |
 | Transactions | 114 | 52 | 18 | 1 | 43 | 71 |
 | Trees | 135 | 48 | 41 | 0 | 46 | 78 |
 | Tables | 141 | 34 | 21 | 1 | 85 | 88 |
 | Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **501** | **171** | **97** | **5** | **228** | **309** |
+| **Sum** | **502** | **172** | **97** | **5** | **228** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -69,7 +69,7 @@ Most gaps come from a few missing tools, so these come first:
 
 1. **Cancelled futures.** A wrapper polls an operation `n` times and then drops it, for every `n`. Afterwards the test checks the trees and the rows. It needs no simulator, and it covers statements, commits, rollbacks and DDL. The README promises that dropping an engine future is safe.
 2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
-3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure.
+3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure. (Done: log E4 and E15.)
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
 5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches and the index latches run under Shuttle now. The insert buffer and the space management still use other locks.
 

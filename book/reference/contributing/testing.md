@@ -113,7 +113,10 @@ is most dangerous, such as the write of a checkpoint. `power_failures_at_moments
 such a moment and cuts the power right there. The moments are in
 `src/tests/test0moments.rs`; seed `n` uses moment `n % MOMENTS.len()` for all its power
 failures. It runs half of the seeds, and fails if a moment was never reached although at
-least 8 of its seeds ran. CI has that many, a normal local run doesn't.
+least 7 of its seeds ran. CI has that many, a normal local run doesn't.
+
+In two of the moments the power fails after a process kill. The killed process has left log
+or pages that it had not synced: the next start can read them, but they are not durable yet.
 
 A test of its own can do the same: `Recorder::pause_at` stops the engine at an event, and
 `Disk::cut_power` ends it there. See `a_crash_between_the_log_and_the_answer`.

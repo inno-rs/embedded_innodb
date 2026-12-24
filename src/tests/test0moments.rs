@@ -17,10 +17,10 @@ use crate::{
     log::log0types::LOG_FILE_HDR_SIZE,
     tests::{
         test0event::{
-            ChangeUndone, CheckpointDone, DiskWrite, Event, FileCreated,
-            FileSynced, LogRecovered, LogSynced, PageWritten, PagesRecovered,
-            Recorder, ShutdownStarted, Stopped, TornPageRestored,
-            UndoLogFreed, UndoRecPurged,
+            ChangeUndone, CheckpointDone, DiskWrite, EngineDied, Event,
+            FileCreated, FileSynced, LogRecovered, LogSynced, PageWritten,
+            PagesRecovered, Recorder, ShutdownStarted, Stopped,
+            TornPageRestored, UndoLogFreed, UndoRecPurged,
         },
         test0sim::{DBLWR_PAGES, Rng, name_is},
     },
@@ -64,10 +64,16 @@ pub(crate) enum Moment {
     /// The last checkpoint of the shutdown is done, and the data files are
     /// being marked as closed.
     FilesClosed,
+    /// Recovery writes pages with changes from log that a killed process had
+    /// not synced.
+    LogOfKilledProcess,
+    /// The first checkpoint is done after a start that has found pages which
+    /// a killed process had not synced.
+    PagesOfKilledProcess,
 }
 
 /// All moments.
-pub(crate) const MOMENTS: [Moment; 17] = [
+pub(crate) const MOMENTS: [Moment; 19] = [
     Moment::LogGoesOnInNextFile,
     Moment::CheckpointBlock,
     Moment::CopiesWritten,
@@ -85,6 +91,8 @@ pub(crate) const MOMENTS: [Moment; 17] = [
     Moment::NewFile,
     Moment::Shutdown,
     Moment::FilesClosed,
+    Moment::LogOfKilledProcess,
+    Moment::PagesOfKilledProcess,
 ];
 
 fn to_log(w: &DiskWrite) -> bool {
@@ -152,8 +160,19 @@ impl Moment {
             Moment::TornPages => Moment::PagesWritten,
             // It leaves an open transaction with changes in the log.
             Moment::RecoveredRollback => Moment::Rollback,
+            Moment::LogOfKilledProcess => Moment::LogGoesOnInNextFile,
+            Moment::PagesOfKilledProcess => Moment::PagesWritten,
             _ => self,
         }
+    }
+
+    /// Whether only the process is killed at [`Moment::prepared_by`], and the
+    /// power stays on.
+    pub(crate) fn is_after_kill(self) -> bool {
+        matches!(
+            self,
+            Moment::LogOfKilledProcess | Moment::PagesOfKilledProcess
+        )
     }
 
     /// Whether the engine must shut down before its work.
@@ -174,6 +193,18 @@ impl Moment {
         // Up to 2, 4, 8 or 16: the first ones are not always the best.
         let max = 2 << rng.below(4);
         let mut some = || 1 + rng.below(max);
+        // What a killed process has left for this start.
+        let left = events.trace();
+        let left = left.iter().filter_map(|(_, e)| e.downcast_ref()).last();
+        let left = |is_it: fn(&EngineDied) -> bool| left.is_some_and(is_it);
+        let has_come = match self {
+            Moment::LogOfKilledProcess => left(|d| d.unsynced_log),
+            Moment::PagesOfKilledProcess => left(|d| d.unsynced_pages),
+            _ => true,
+        };
+        if !has_come {
+            std::future::pending::<()>().await;
+        }
         match self {
             Moment::LogGoesOnInNextFile => {
                 s.next(move |w: &DiskWrite| {
@@ -210,7 +241,7 @@ impl Moment {
             Moment::LogRead => {
                 s.next(|r: &LogRecovered| r.up_to > r.checkpoint).await;
             }
-            Moment::RecoveredPages => {
+            Moment::RecoveredPages | Moment::LogOfKilledProcess => {
                 s.next(|r: &LogRecovered| r.up_to > r.checkpoint).await;
                 s.nth(some(), |_: &DiskWrite| true).await;
             }
@@ -257,6 +288,9 @@ impl Moment {
                 s.next(|_: &CheckpointDone| true).await;
                 s.next(|w: &DiskWrite| to_ibdata(w) && w.offset == 0).await;
             }
+            Moment::PagesOfKilledProcess => {
+                s.next(|_: &CheckpointDone| true).await;
+            }
         }
         s.at
     }
@@ -265,7 +299,7 @@ impl Moment {
 /// With so many runs for each moment, one of them must get there. Most
 /// moments come in every run, [`Moment::TornPages`] in about half of them: a
 /// third of the simulated disks never tear a write.
-const ENOUGH_RUNS: usize = 8;
+const ENOUGH_RUNS: usize = 7;
 
 /// Panics if the power failed at one of [`MOMENTS`] in none of `runs`, if
 /// these are enough. Each is the line that a run ends with.
