@@ -39,6 +39,9 @@
 <p>Rollback goes through a transaction's undo records from newest to oldest and puts each old value back. For an inserted row the record holds only the key, because undoing an insert means deleting the row.</p>
 <p>Nobody can want the version before an insert, so that kind of undo is released at commit. Undo for updates is <span class="k held">held</span> as long as some view may need it. You saw that above: when the oldest reader closed, the end of the chain went with it. The part of the engine that does this is <a href="purge.html">Purge</a>.</p>
 
+<h2>Where the old versions are kept</h2>
+<p>This chapter drew the undo log as one long row of versions. In fact it consists of pages, and there is more than one way to organise them. <a href="undo-log.html">One log per transaction</a> shows what the engine does, down to the undo pages. <a href="undo-per-page.html">Undo pages per data page</a> is another design, which isn't built here. <a href="undo-compare.html">Side by side</a> gives both the same work and counts the pages.</p>
+
 <p class="more">The reference covers this in <a href="concepts/undo-mvcc.html">Undo logs, MVCC and read views</a> and <a href="architecture/row-trx-lock.html">row, trx, lock: rows and transactions</a>.</p>
 </main>
 </div>

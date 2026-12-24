@@ -16,9 +16,10 @@ be seen by anyone.
 ## The purge view and history list
 
 Committed transactions' update undo logs are linked into the rollback segment's
-**history list** in commit order. Purge creates its own read view equal to the
-*oldest* read view still open. Any undo log whose transaction is older than that
-view is no longer needed by any reader.
+**history list** in commit order. Purge creates its own read view, which sees a
+transaction only if every open read view sees it. The undo log of such a
+transaction is no longer needed by any reader. (1.0.6 copies the *oldest* open
+view, which is the same as long as views are opened in the order of time.)
 
 For each such undo record, purge:
 
@@ -39,11 +40,9 @@ history list; this port must read and eventually purge them correctly.
 ## LSN-keyed history trim (extension)
 
 A non-1.0.6 extension (`Srv::trim_mvcc_below_lsn`) reclaims MVCC history on
-demand up to a given LSN, in addition to the ordinary background purge. Each
-read-write transaction's commit LSN is recorded in memory against its
-transaction number; a trim translates the LSN into a transaction-number
-horizon and drives the normal purge machinery up to it. It is **reader-safe**:
-the horizon is clamped to the oldest open read view, so a trim never removes
-history an active consistent read still needs (no `DB_MISSING_HISTORY`).
-History strictly below the horizon is freed; the single log at the exact
-horizon may remain.
+demand up to a given LSN, in addition to the ordinary background purge. The
+engine keeps the commit LSN of each transaction that wrote something in memory.
+For a trim, it builds the read view as of the LSN from this list and holds it
+open while the normal purge runs, so purge stops there. It is **reader-safe**: purge
+respects all open read views, so a trim never removes history an active
+consistent read still needs.

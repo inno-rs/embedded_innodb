@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One log per transaction | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB keeps old row versions: each transaction writes undo logs of its own, and rollback, readers and purge follow them.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>One log per transaction</h1>
+<p class="lead">Old versions have to be kept somewhere. A transaction may change rows all over the database, and at the end it either commits or takes everything back. So InnoDB keeps the old versions by transaction, and not by page.</p>
+<p>This is how the engine works, and it is what <a href="versions.html">the last chapter</a> calls the undo log. There it was a row of old versions. Here you see the pages behind it. The next page shows <a href="undo-per-page.html">another way to do it</a>, and <a href="undo-compare.html">the one after that</a> compares the two.</p>
+
+<h2>First the old value, then the new one</h2>
+<p>Every change begins with an <strong>undo record</strong>. It says what has to be done to take the change back.</p>
+<figure id="write"></figure>
+<p>An undo record names its row by the primary key. For an update, it also holds the old values of the columns that change, together with the transaction that wrote them and the old pointer. Columns that are part of some index may be saved as well, because <a href="purge.html">purge</a> needs them to find entries in the other indexes. For an insert, the key is enough.</p>
+<p>The pointer in the row is called a <strong>roll pointer</strong>. Above all, it holds the number of an undo page and a position in it. One more bit says whether the record belongs to an insert. If the bit is set, there is no older version, and a reader doesn't have to look.</p>
+
+<h2>Undo needs protection too</h2>
+<p>Undo pages are ordinary pages. They live in the buffer pool and are written to the data file some time later. What makes them safe is <a href="redo.html">the log</a>: every undo record is logged like any other change, and always before the change to the row. So after a crash, <a href="recovery.html">recovery</a> gets the undo pages back first. Then it can use them to take back what never committed.</p>
+<p>The words are easy to mix up. The <em>redo log</em> is a file that says how to repeat changes to pages. An <em>undo log</em> is a list of records in undo pages, and it says how to take changes back.</p>
+
+<h2>Two logs, because they end differently</h2>
+<p>A transaction gets its undo logs only when it needs them: one for inserts, and one for updates and deletes. They are kept apart because of what happens at the commit.</p>
+<ul>
+<li>The log for <strong>inserts</strong> has done its work. The version before an insert is “no such row”, and readers know that without the record.</li>
+<li>The log for <strong>updates</strong> holds old versions that readers may still want. So it joins the <em>history list</em> and stays there until <a href="purge.html">purge</a> has passed it.</li>
+</ul>
+
+<h2>Small transactions share a page</h2>
+<p>Most transactions change only a few rows. A page of 16 KiB for each of them would be a waste. So a page that isn't full goes to the next transaction.</p>
+<figure id="share"></figure>
+<p>An undo page belongs to one running transaction at a time. The others in it have already ended. Transactions that run side by side write to different undo pages.</p>
+<p>The rule applies when a transaction ends. If its log fits in one page and less than three quarters of that page are used, the page is kept for the next transaction. Otherwise an insert log is freed at once, and an update log waits for purge.</p>
+
+<h2>Rollback reads the log backwards</h2>
+<p>To take everything back, a transaction reads its own logs from the end. The undo numbers run through both, so it always knows which record is next.</p>
+<figure id="back"></figure>
+<p>Finding the records is easy. The work is in the table: for each record, the engine searches the tree for the row by its key, and puts the old version back. It makes sure that the row really points to this undo record. If it doesn't, there is nothing to take back.</p>
+
+<h2>Rows can move</h2>
+<p>When a <a href="tree.html">data page splits</a>, half of its rows move to a new page. For the undo log, nothing happens. The rows take their roll pointers along, and these still name the same undo page and position. The undo records name their rows by key, and a key doesn't depend on the page.</p>
+<p>Entries in the other indexes have no roll pointer at all. A reader that isn't sure about one <a href="versions.html">goes to the row in the table</a> and follows the pointer from there.</p>
+
+<h2>The price: looking back</h2>
+<p>The log is in the order that suits the writer. A reader who wants the past of one data page needs records that many transactions wrote, at different times. Each may be in a different undo page.</p>
+<figure id="past"></figure>
+<p>As long as the undo pages are in memory, a trip is short. If they have already been thrown out of the <a href="buffer-pool.html">buffer pool</a>, each one can mean a read from the disk. This is why a report that runs for hours gets slower the more others write in the meantime.</p>
+<p>The versions of a row have to be visited one after another, too. The first undo record tells where the second one is, so nobody can fetch them all at once.</p>
+
+<h2>Good at, bad at</h2>
+<ul>
+<li><strong>Writing</strong> is cheap. Whatever a transaction changes, the undo goes to the end of one page.</li>
+<li><strong>Rollback</strong> finds everything in one place.</li>
+<li><strong>Purge</strong> takes whole logs in the order of the commits. If a log contains no deletes and no changes to indexed or very large columns, purge doesn't even have to read its records.</li>
+<li><strong>Space</strong> is used well, because undo pages fill up, whichever rows were changed.</li>
+<li><strong>Reading the past</strong> is what suffers. The history of a page is scattered over the undo pages.</li>
+</ul>
+
+<p class="more">The undo pages in the figures hold only a few records. In a real one there is room for hundreds of small ones. The figures count trips and pages, and say nothing about time. The code is in <code>src/trx/trx0undo.rs</code> (pages and logs), <code>src/trx/trx0rec.rs</code> (records), <code>src/trx/trx0trx.rs</code> (commit) and <code>src/trx/trx0roll.rs</code> (rollback). The three quarters are <code>TRX_UNDO_PAGE_REUSE_LIMIT</code>. The reference has <a href="concepts/undo-mvcc.html">more about undo logs</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/undokit.js"></script>
+<script src="js/undo-log.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

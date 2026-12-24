@@ -17,7 +17,7 @@
 <figure id="history"></figure>
 
 <p>The belt is the <em>history list</em>. When a transaction that changed or deleted rows commits, its undo log joins the list, so the list is in commit order. Purge is a background task that works on it from the oldest end.</p>
-<p>How far it may go depends on the readers. Before each batch, purge takes a copy of the oldest open read view. A version may go only if that view can already see the change that replaced it. Every later view can see that change too, so nobody needs the version.</p>
+<p>How far it may go depends on the readers. Before each batch, purge looks at all open read views. A version may go only if every one of them can already see the change that replaced it. Every later view can see that change too, so nobody needs the version.</p>
 
 <h2>One slow reader holds up everyone</h2>
 <p>A reader needs one version of each row: the one that was current when it began. The <span class="k held">dark sheets</span> on the belt are read by nobody. They stay anyway, because purge doesn't ask who needs each version. It has a single limit, set by the oldest view, and it stops there.</p>
@@ -33,7 +33,7 @@
 <p>The machine simplifies one thing. The real list doesn't always get shorter as soon as purge has done its work: logs it is finished with can stay on the list until another transaction commits.</p>
 <p>This project adds something that 1.0.6 doesn't have. <code>Srv::trim_mvcc_below_lsn</code> purges on demand, up to a log position you choose. It obeys the same limit, so it never takes a version that an open reader may need.</p>
 
-<p class="more">The reference has the details of <a href="concepts/purge.html">purge</a> and of <a href="concepts/undo-mvcc.html">undo logs and read views</a>. The code is in <code>src/trx/trx0purge.rs</code> and <code>src/row/row0purge.rs</code>.</p>
+<p class="more">The reference has the details of <a href="concepts/purge.html">purge</a> and of <a href="concepts/undo-mvcc.html">undo logs and read views</a>. What a transaction's undo log looks like, and when its pages are free again, is in <a href="undo-log.html">One log per transaction</a>. The code is in <code>src/trx/trx0purge.rs</code> and <code>src/row/row0purge.rs</code>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

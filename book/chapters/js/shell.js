@@ -25,6 +25,9 @@ const CHAPTERS = [
   ["predict.html", "Predictive translation", "Guess the frame, and check afterwards", "sub"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
+  ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
+  ["undo-per-page.html", "Undo pages per data page", "Another design: the past next to the page", "sub"],
+  ["undo-compare.html", "Side by side", "The same work on both, counted", "sub"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
@@ -87,7 +90,7 @@ const NUMBERS = CHAPTERS.map(([, , , level]) => {
   turn.setAttribute("aria-label", "Chapters");
   if (i > 0) turn.append(el("a", { href: CHAPTERS[i - 1][0], textContent: "<- " + CHAPTERS[i - 1][1], rel: "prev" }));
   turn.append(i + 1 < CHAPTERS.length
-    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], textContent: CHAPTERS[i + 1][1] + " ->", rel: "next" })
+    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], rel: "next" }, CHAPTERS[i + 1][1] + " ", el("span", { textContent: "->" }))
     : el("a", { className: "next", href: "index.html", textContent: "cover ->" }));
   document.querySelector("main").append(turn);
 })();
