@@ -1769,6 +1769,9 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 	term_arg_t* targs;
 	pthread_t* tids;
 	double t0, elapsed;
+	/* Leading subcommand: load | run, or both. */
+	int do_load = argc < 2 || strcmp(argv[1], "run") != 0;
+	int do_run = argc < 2 || strcmp(argv[1], "load") != 0;
 	uint64_t total = 0, committed[TX_N], aborted = 0;
 	int i, k;
 
@@ -1801,8 +1804,17 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 
 	wl_startup(data_dir);
 	wl_create_database(TPCC_DB);
-	create_all_tables();
-	load_all();
+	if (do_load) {
+		create_all_tables();
+		load_all();
+	} else {
+		/* Above all ids of the load phase. */
+		g_hist_id = (uint64_t) 1 << 40;
+	}
+	if (!do_run) {
+		wl_shutdown();
+		return 0;
+	}
 
 	/* Run phase. */
 	for (k = 0; k < TX_N; ++k) {

@@ -26,6 +26,23 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 ./target/debug/tpcc --warehouses 1 --threads 4 --duration 30
 ```
 
+## All of it in one round
+
+`benches/round.py` runs the comparisons and sweeps of
+[issue #341](https://github.com/inno-rs/embedded_innodb/issues/341) one after
+the other, for some hours on a machine that has nothing else to do:
+
+```sh
+python3 benches/round.py --disk DIR --plan   # what would run, and how long
+python3 benches/round.py --disk DIR
+```
+
+`DIR` is on a real disk and is only used to measure `fsync`. Everything else is
+in `/dev/shm`, or in the directory given with `--data`. The script builds the
+commits that it compares, repeats and alternates the runs, and writes the
+tables to `target/bench-round/report.md`. The results of all runs are beside it,
+one file for each step.
+
 ## Method
 
 - **Build profile.** State it in the entry. The engine and the drivers build

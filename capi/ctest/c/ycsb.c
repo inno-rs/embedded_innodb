@@ -17,6 +17,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <unistd.h>
 
 #include "workload.h"
 
@@ -51,6 +52,8 @@ static const char* const op_name[N_OP] = {
 
 static uint64_t		g_records = 100000;
 static uint64_t		g_ops = 100000;
+static int		g_seconds = 0;		/* > 0: run by time */
+static int		g_warmup = 0;		/* seconds, not counted */
 static int		g_threads = 4;
 static char		g_workload = 'a';
 static int		g_fields = 10;
@@ -60,6 +63,10 @@ static ib_trx_level_t	g_level = IB_TRX_REPEATABLE_READ;
 
 /* Cumulative operation-selection thresholds in [0,1], indexed by OP_*. */
 static double		g_cum[N_OP];
+
+/* What the threads do in a run by time. */
+enum { WARM_UP, MEASURE, STOP };
+static int		g_phase = MEASURE;
 
 /* Monotonically increasing source of fresh insert keys (records + n). */
 static uint64_t		g_insert_counter = 0;
@@ -480,7 +487,9 @@ worker(void* arg)
 	c->fieldbuf = (char*) malloc((size_t) g_fieldlen);
 	assert(c->key_tpl && c->row_tpl && c->wr_tpl && c->fieldbuf);
 
-	for (i = 0; i < c->ops; ++i) {
+	for (i = 0; g_seconds > 0 || i < c->ops; ++i) {
+		int		phase = __atomic_load_n(&g_phase,
+							__ATOMIC_RELAXED);
 		int		op = pick_op(&c->rng);
 		uint64_t	key;
 		uint64_t	aux = 0;
@@ -488,6 +497,9 @@ worker(void* arg)
 		op_fn		fn;
 		double		t0, t1;
 
+		if (phase == STOP) {
+			break;
+		}
 		switch (op) {
 		case OP_READ:
 			fn = op_read; is_write = 0;
@@ -520,7 +532,12 @@ worker(void* arg)
 		t0 = wl_now();
 		run_txn(c, is_write, fn, key, aux);
 		t1 = wl_now();
-		stats_record(&c->stats, op, t1 - t0);
+		/* Only what began and ended while it was measured. */
+		if (phase == MEASURE
+		    && __atomic_load_n(&g_phase, __ATOMIC_RELAXED)
+		       == MEASURE) {
+			stats_record(&c->stats, op, t1 - t0);
+		}
 	}
 
 	ib_tuple_delete(c->key_tpl);
@@ -758,6 +775,10 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 			g_records = strtoull(v, NULL, 10);
 		} else if (want_arg(argc, argv, &i, "--ops", &v)) {
 			g_ops = strtoull(v, NULL, 10);
+		} else if (want_arg(argc, argv, &i, "--seconds", &v)) {
+			g_seconds = (int) strtol(v, NULL, 10);
+		} else if (want_arg(argc, argv, &i, "--warmup", &v)) {
+			g_warmup = (int) strtol(v, NULL, 10);
 		} else if (want_arg(argc, argv, &i, "--threads", &v)) {
 			g_threads = (int) strtol(v, NULL, 10);
 		} else if (want_arg(argc, argv, &i, "--workload", &v)) {
@@ -820,8 +841,15 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 			stats_init(&ctx[i].stats);
 		}
 
-		printf("[ycsb] running %llu ops across %d threads...\n",
-			(unsigned long long) g_ops, g_threads);
+		if (g_seconds > 0) {
+			g_phase = WARM_UP;
+			printf("[ycsb] running %d threads for %d s, after a "
+				"warm-up of %d s...\n",
+				g_threads, g_seconds, g_warmup);
+		} else {
+			printf("[ycsb] running %llu ops across %d threads...\n",
+				(unsigned long long) g_ops, g_threads);
+		}
 
 		run_secs = wl_now();
 		for (i = 0; i < g_threads; ++i) {
@@ -829,10 +857,20 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 						&ctx[i]);
 			assert(rc == 0);
 		}
+		if (g_seconds > 0) {
+			sleep((unsigned) g_warmup);
+			run_secs = wl_now();
+			__atomic_store_n(&g_phase, MEASURE, __ATOMIC_RELAXED);
+			sleep((unsigned) g_seconds);
+			__atomic_store_n(&g_phase, STOP, __ATOMIC_RELAXED);
+			run_secs = wl_now() - run_secs;
+		}
 		for (i = 0; i < g_threads; ++i) {
 			pthread_join(tids[i], NULL);
 		}
-		run_secs = wl_now() - run_secs;
+		if (g_seconds <= 0) {
+			run_secs = wl_now() - run_secs;
+		}
 
 		/* Merge per-thread stats. */
 		stats_init(&merged);

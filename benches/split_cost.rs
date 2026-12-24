@@ -20,6 +20,14 @@
 //! * `RSEGS`: rollback segments. With 1 all transactions share one.
 //! * `READS`: percentage of operations that read a row by its key.
 //!
+//! Two environment variables change what is loaded, and have to be the same
+//! for `load` and `run`:
+//!
+//! * `SPLIT_COST_LOAD_MB`: user bytes loaded before the measurement, 200 MB
+//!   if not set.
+//! * `SPLIT_COST_INDEX=1`: the table has a secondary index, and reads go
+//!   through it.
+//!
 //! `run` changes the files in `DIR`: give it a copy. It measures every
 //! thread count of the list in turn, on the same growing tables. Every
 //! operation is a transaction, as in YCSB.
@@ -40,8 +48,6 @@ use innodb::api::{
 use rand::Rng;
 use tokio::runtime::Handle;
 
-/// User bytes of the rows loaded before the measurement.
-const LOADED_BYTES: u64 = 200 << 20;
 const MAX_LOADED_ROWS: u64 = 1_000_000;
 const WARM_UP: Duration = Duration::from_millis(150);
 
@@ -56,6 +62,10 @@ struct Workload {
     rising: bool,
     row: usize,
     tables: usize,
+    /// User bytes of the rows loaded before the measurement.
+    loaded_bytes: u64,
+    /// Whether there is a secondary index, for the reads.
+    index: bool,
 }
 
 impl Workload {
@@ -65,13 +75,22 @@ impl Workload {
             rising: a[0] == "rising",
             row: a[1].parse().unwrap(),
             tables: a[2].parse().unwrap(),
+            loaded_bytes: std::env::var("SPLIT_COST_LOAD_MB")
+                .map_or(200, |mb| mb.parse::<u64>().unwrap())
+                << 20,
+            index: std::env::var_os("SPLIT_COST_INDEX").is_some(),
         }
     }
 
     /// Rows loaded into each table.
     fn loaded(&self) -> u64 {
-        (LOADED_BYTES / self.row as u64).min(MAX_LOADED_ROWS)
+        (self.loaded_bytes / self.row as u64).min(MAX_LOADED_ROWS)
             / self.tables as u64
+    }
+
+    /// Bytes of a row beside its keys.
+    fn payload(&self) -> usize {
+        self.row - if self.index { 16 } else { 8 }
     }
 
     /// The key of the `i`th row. The mixing (the finalizer of SplitMix64)
@@ -84,6 +103,11 @@ impl Workload {
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
+}
+
+/// The key in the secondary index of the row with `key`.
+fn index_key(key: u64) -> u64 {
+    key.reverse_bits()
 }
 
 fn table_name(t: usize) -> String {
@@ -109,6 +133,8 @@ async fn start(dir: &Path) -> Engine {
 struct Session<'e> {
     engine: &'e Engine,
     cursor: Cursor<'static>,
+    /// On the secondary index, if there is one.
+    index: Option<Cursor<'static>>,
     row: Tuple,
     key: Tuple,
     payload: Vec<u8>,
@@ -118,12 +144,21 @@ impl<'e> Session<'e> {
     async fn new(engine: &'e Engine, table: usize, w: Workload) -> Self {
         let cursor = engine.open_table(&table_name(table), None).await;
         let cursor = cursor.unwrap();
+        let mut key = cursor.clust_search_tuple_create();
+        let mut index = None;
+        if w.index {
+            let mut c = cursor.open_index_using_name("s").await.unwrap();
+            c.set_cluster_access();
+            key = c.sec_search_tuple_create();
+            index = Some(c);
+        }
         Session {
             engine,
             row: cursor.clust_read_tuple_create(),
-            key: cursor.clust_search_tuple_create(),
+            key,
             cursor,
-            payload: vec![b'x'; w.row - 8],
+            index,
+            payload: vec![b'x'; w.payload()],
         }
     }
 
@@ -135,20 +170,33 @@ impl<'e> Session<'e> {
         // below, and a panic before that ends the process (`main`).
         let t: &'static Trx = unsafe { &*std::ptr::from_ref(&*trx) };
         self.cursor.attach_trx(t).unwrap();
+        if let Some(c) = &mut self.index {
+            c.attach_trx(t).unwrap();
+        }
         for (key, insert) in ops {
             if insert {
                 self.row.write_u64(0, key).unwrap();
                 self.row.col_set_value(1, Some(&self.payload)).unwrap();
+                if self.index.is_some() {
+                    self.row.write_u64(2, index_key(key)).unwrap();
+                }
                 self.cursor.insert_row(&self.row).await.unwrap();
             } else {
-                self.key.write_u64(0, key).unwrap();
-                let m = self.cursor.moveto(&self.key, SrchMode::Ge).await;
+                let (cursor, k) = match &mut self.index {
+                    Some(c) => (c, index_key(key)),
+                    None => (&mut self.cursor, key),
+                };
+                self.key.write_u64(0, k).unwrap();
+                let m = cursor.moveto(&self.key, SrchMode::Ge).await;
                 m.status.unwrap();
-                self.cursor.read_row(&mut self.row).await.unwrap();
+                cursor.read_row(&mut self.row).await.unwrap();
                 assert_eq!(self.row.read_u64(0).unwrap(), Some(key));
             }
         }
         self.cursor.reset().await.unwrap();
+        if let Some(c) = &mut self.index {
+            c.reset().await.unwrap();
+        }
         trx.commit().await.unwrap();
     }
 }
@@ -159,11 +207,15 @@ async fn create_tables(engine: &Engine, w: Workload) {
         let name = table_name(t);
         let mut s = TableSchema::new(&name, TblFmt::Compact, 0).unwrap();
         s.add_u64_notnull_col("k").unwrap();
-        let len = (w.row - 8) as u32;
+        let len = w.payload() as u32;
         s.add_col("v", ColType::Varbinary, ColAttr::NONE, 0, len).unwrap();
         let mut key = s.add_index("PRIMARY").unwrap();
         key.add_col("k", 0).unwrap();
         key.set_clustered();
+        if w.index {
+            s.add_u64_notnull_col("s").unwrap();
+            s.add_index("s").unwrap().add_col("s", 0).unwrap();
+        }
         let trx = engine.trx_begin(TrxLevel::Serializable).await.unwrap();
         trx.schema_lock_exclusive().await.unwrap();
         trx.table_create(&s).await.unwrap();
