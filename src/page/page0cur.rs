@@ -14,6 +14,9 @@
 //!   the insert pattern that the B-tree split heuristics use;
 //! - the owner of the new record's directory slot gets one more record,
 //!   and a slot owning more than `PAGE_DIR_SLOT_MAX_N_OWNED` is split.
+//!
+//! On a page in the prefix format, the search first counts the slots whose
+//! prefixes are below and above the key (docs/design/page-format.md).
 
 use std::cmp::Ordering;
 
@@ -26,19 +29,19 @@ use crate::{
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
     },
     page::page0page::{
-        IndexPage, MovedRecs, PAGE_DIR_SLOT_MAX_N_OWNED,
-        PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION, PAGE_HEAP_NO_USER_LOW,
-        PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS,
-        PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION,
-        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, PageDir, ReorgMap,
-        page_dir_balance_slot, page_dir_find_owner_slot, page_dir_get_n_slots,
-        page_dir_set_n_heap, page_dir_set_n_slots, page_dir_set_prefixes,
-        page_dir_slot_get_n_owned, page_dir_slot_get_rec,
-        page_dir_slot_set_n_owned, page_dir_slot_set_ptr,
-        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
-        page_get_n_recs, page_get_supremum_rec, page_has_prefixes,
-        page_header_set_field_zip, page_is_comp, page_is_leaf,
-        page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
+        IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
+        PAGE_DIR_SLOT_MAX_N_OWNED, PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION,
+        PAGE_HEAP_NO_USER_LOW, PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION,
+        PAGE_N_RECS, PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END,
+        PAGE_NO_DIRECTION, PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, PageDir,
+        PageTail, ReorgMap, page_dir_balance_slot, page_dir_find_owner_slot,
+        page_dir_get_n_slots, page_dir_set_n_heap, page_dir_set_n_slots,
+        page_dir_set_prefixes, page_dir_slot_get_n_owned,
+        page_dir_slot_get_rec, page_dir_slot_set_n_owned,
+        page_dir_slot_set_ptr, page_dir_slot_set_rec, page_dir_split_slot,
+        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
+        page_has_prefixes, page_header_set_field_zip, page_is_comp,
+        page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
         page_rec_find_owner_rec, page_rec_get_n_recs_before,
         page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
         page_rec_set_next, page_shared_prefix_add, page_zip_reorganize,
@@ -222,6 +225,164 @@ pub(super) fn search_typed(
     Ok(if mode <= PAGE_CUR_GE { up_rec } else { low_rec })
 }
 
+/// A page with fewer slots is searched without the prefixes in them.
+const PAGE_MIN_SLOTS_FOR_PREFIXES: usize = 8;
+
+/// The slots that can still be the limits of a search, and the bytes of the
+/// key that match those of their records whose prefix has decided.
+struct SlotRange {
+    low_slot: usize,
+    up_slot: usize,
+    low: Option<usize>,
+    up: Option<usize>,
+}
+
+/// What the prefixes in the directory say about `key`, on a page in the
+/// prefix format. `None` if they say nothing.
+///
+/// A key may have fewer fields than the records, and its last field may be
+/// cut off. Then it stands for all records that begin with it, so it is
+/// compared twice: filled up with zeros, and with `FF`. A slot with an equal
+/// prefix isn't decided.
+fn search_prefixes(
+    p: &[u8],
+    dir: PageDir,
+    n_slots: usize,
+    key: &[u8],
+) -> Option<SlotRange> {
+    let shared = PageTail::of(p).shared_prefix();
+    let (order, matched) = cmp_key(key, shared);
+    // The slots between infimum and supremum. They go down in the page.
+    let n = n_slots - 2;
+    if matched < shared.len() {
+        // On one side of all records, or a beginning of the shared prefix.
+        let (low_slot, low, up) = match order {
+            Ordering::Less => (0, None, Some(matched)),
+            Ordering::Greater => (n, Some(matched), None),
+            Ordering::Equal => return None,
+        };
+        return Some(SlotRange { low_slot, up_slot: low_slot + 1, low, up });
+    }
+    let rest = &key[shared.len()..];
+    let bound = |fill| {
+        let mut b = [fill; 4];
+        let n = rest.len().min(4);
+        b[..n].copy_from_slice(&rest[..n]);
+        u32::from_be_bytes(b)
+    };
+    let (lo, hi) = (bound(0), bound(0xFF));
+    #[cfg(test)]
+    let hi =
+        if is_planted(Plant::ShortKeyFilledWithZerosOnly) { lo } else { hi };
+    let slots = &p[dir.nth_slot(n)..dir.nth_slot(0)];
+    let slots = slots.as_chunks::<PAGE_DIR_PREFIX_SLOT_SIZE>().0;
+    let (below, above) = count_prefixes(slots, lo, hi);
+    // `slots[n - i]` is slot `i`.
+    let matched = |i: usize, bound: u32| {
+        let differ = slot_prefix(&slots[n - i]) ^ bound;
+        let n = (differ.leading_zeros() / 8) as usize;
+        #[cfg(test)]
+        if is_planted(Plant::SharedPrefixNotMatched) {
+            return n;
+        }
+        shared.len() + n
+    };
+    let (low_slot, up_slot) = (below, n + 1 - above);
+    Some(SlotRange {
+        low_slot,
+        up_slot,
+        low: (below > 0).then(|| matched(low_slot, lo)),
+        up: (above > 0).then(|| matched(up_slot, hi)),
+    })
+}
+
+/// The prefix in a slot, as a number.
+#[inline]
+fn slot_prefix(slot: &[u8; PAGE_DIR_PREFIX_SLOT_SIZE]) -> u32 {
+    u32::from_be_bytes([slot[0], slot[1], slot[2], slot[3]])
+}
+
+/// Counts the slots with a prefix below `lo`, and those with one above `hi`.
+fn count_prefixes(
+    slots: &[[u8; PAGE_DIR_PREFIX_SLOT_SIZE]],
+    lo: u32,
+    hi: u32,
+) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { count_prefixes_avx2(slots, lo, hi) };
+    }
+    count_prefixes_plain(slots, lo, hi)
+}
+
+fn count_prefixes_plain(
+    slots: &[[u8; PAGE_DIR_PREFIX_SLOT_SIZE]],
+    lo: u32,
+    hi: u32,
+) -> (usize, usize) {
+    let (mut below, mut above) = (0, 0);
+    for slot in slots {
+        let x = slot_prefix(slot);
+        below += usize::from(x < lo);
+        above += usize::from(x > hi);
+    }
+    (below, above)
+}
+
+/// [`count_prefixes_plain`] for 8 slots at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn count_prefixes_avx2(
+    slots: &[[u8; PAGE_DIR_PREFIX_SLOT_SIZE]],
+    lo: u32,
+    hi: u32,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    // There is only a signed comparison, so flip the sign bits.
+    let flip = _mm256_set1_epi32(i32::MIN);
+    let lo8 = _mm256_xor_si256(_mm256_set1_epi32(lo as i32), flip);
+    let hi8 = _mm256_xor_si256(_mm256_set1_epi32(hi as i32), flip);
+    // 16 bytes hold two whole slots. These take their prefixes out as
+    // little-endian numbers, to the lower or to the upper half; -1 gives 0.
+    // The last 16 bytes of the chunk begin 4 bytes before their first slot.
+    let (a, b) = (0x00_01_02_03, 0x06_07_08_09);
+    let (c, d) = (0x04_05_06_07, 0x0A_0B_0C_0D);
+    let to_lower = _mm256_setr_epi32(a, b, -1, -1, a, b, -1, -1);
+    let to_upper = _mm256_setr_epi32(-1, -1, a, b, -1, -1, c, d);
+
+    let (chunks, rest) = slots.as_chunks::<8>();
+    let (mut below, mut above) =
+        (_mm256_setzero_si256(), _mm256_setzero_si256());
+    for chunk in chunks {
+        let bytes: &[u8] = chunk.as_flattened();
+        let load = |at: usize| {
+            let b: &[u8; 16] = bytes[at..].first_chunk().expect("48 bytes");
+            // SAFETY: `b` has 16 bytes, and the load needs no alignment.
+            unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
+        };
+        let x = _mm256_or_si256(
+            _mm256_shuffle_epi8(_mm256_set_m128i(load(24), load(0)), to_lower),
+            _mm256_shuffle_epi8(
+                _mm256_set_m128i(load(32), load(12)),
+                to_upper,
+            ),
+        );
+        let x = _mm256_xor_si256(x, flip);
+        // A lane of a comparison is -1 where it holds.
+        below = _mm256_sub_epi32(below, _mm256_cmpgt_epi32(lo8, x));
+        above = _mm256_sub_epi32(above, _mm256_cmpgt_epi32(x, hi8));
+    }
+    let sum = |x: __m256i| {
+        let mut lanes = [0u32; 8];
+        // SAFETY: `lanes` has 32 bytes, and the store needs no alignment.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), x) };
+        lanes.iter().sum::<u32>() as usize
+    };
+    let (rest_below, rest_above) = count_prefixes_plain(rest, lo, hi);
+    (sum(below) + rest_below, sum(above) + rest_above)
+}
+
 /// The search in a normalised index. It gives the record and matches of
 /// [`search_typed`], but compares the key as one byte string and needs no
 /// record offsets.
@@ -268,16 +429,26 @@ fn search_normalized(
     if !(2..=dir.max_slots()).contains(&n_slots) {
         return Err(DbErr::Corruption);
     }
-    let mut low_slot = 0;
-    let mut up_slot = n_slots - 1;
+    // `low` and `up` are the bytes matched with the limit records, if they
+    // are not those of the caller.
+    let mut range =
+        SlotRange { low_slot: 0, up_slot: n_slots - 1, low: None, up: None };
+    if page_has_prefixes(p)
+        && n_slots >= PAGE_MIN_SLOTS_FOR_PREFIXES
+        && !tuple_is_min
+        && let Some(r) = search_prefixes(p, dir, n_slots, bytes)
+    {
+        range = r;
+    }
+    let SlotRange { mut low_slot, mut up_slot, mut low, mut up } = range;
     let mut low_rec = dir.slot_get_rec(p, low_slot);
     let mut up_rec = dir.slot_get_rec(p, up_slot);
-    if low_rec < REC_N_OLD_EXTRA_BYTES || low_rec > p.len() {
+    if [low_rec, up_rec]
+        .iter()
+        .any(|&rec| rec < REC_N_OLD_EXTRA_BYTES || rec > p.len())
+    {
         return Err(DbErr::Corruption);
     }
-    // Bytes matched with the limit records, if they are not those of the
-    // caller.
-    let (mut low, mut up) = (None, None);
     let mut steps = 0;
     // First halve the directory, then walk through the slot that is left.
     // One loop, so that the comparison is inlined.
@@ -1062,4 +1233,45 @@ pub fn page_cur_delete_rec(
         page_dir_balance_slot(p, page_zip, cur_slot_no, index)?;
     }
     Ok(next_rec)
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::*;
+
+    /// All numbers of slots around those that AVX2 takes at once, and
+    /// prefixes with the top bit set, which are above the others.
+    #[test]
+    fn both_ways_to_count_agree() {
+        let rng = &mut ChaCha8Rng::seed_from_u64(304);
+        let values = [0, 1, 77, (1 << 31) - 1, 1 << 31, u32::MAX];
+        for n in 0..40 {
+            for _ in 0..200 {
+                let mut pick = || match rng.random_range(0..12) {
+                    i @ 0..6 => values[i],
+                    _ => rng.random(),
+                };
+                let (a, b) = (pick(), pick());
+                let (lo, hi) = (a.min(b), a.max(b));
+                let xs: Vec<u32> = (0..n).map(|_| pick()).collect();
+                // The pointers must not count.
+                let slots: Vec<_> = xs
+                    .iter()
+                    .map(|x| {
+                        let [a, b, c, d] = x.to_be_bytes();
+                        [a, b, c, d, 0xFF, 0x80]
+                    })
+                    .collect();
+                let want = (
+                    xs.iter().filter(|&&x| x < lo).count(),
+                    xs.iter().filter(|&&x| x > hi).count(),
+                );
+                assert_eq!(count_prefixes_plain(&slots, lo, hi), want);
+                assert_eq!(count_prefixes(&slots, lo, hi), want);
+            }
+        }
+    }
 }
