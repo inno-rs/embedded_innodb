@@ -30,7 +30,7 @@ use crate::{
     mach::mach0data::{
         mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
     },
-    page::page0types::{HeaderField, PageWrite, be, checked_range},
+    page::page0types::{HeaderField, PageWrite, be, checked_range, set},
 };
 
 /// Offset of the page number in a file address.
@@ -151,13 +151,6 @@ impl FilAddr {
         mach_write_to_2(&mut buf[offset + FIL_ADDR_BYTE..], self.byte_off);
     }
 
-    /// `flst_write_addr` into a [`PageWrite`] view: the page number as
-    /// `MLOG_4BYTES`, the offset as `MLOG_2BYTES`.
-    pub fn write_to<W: PageWrite + ?Sized>(self, w: &mut W, offset: usize) {
-        w.write_u32(offset + FIL_ADDR_PAGE, self.page_no);
-        w.write_u16(offset + FIL_ADDR_BYTE, self.byte_off);
-    }
-
     /// Reads an address from `buf[offset..offset + 6]` (big-endian).
     pub fn read(buf: &[u8], offset: usize) -> FilAddr {
         let page_no = mach_read_from_4(&buf[offset + FIL_ADDR_PAGE..]);
@@ -203,9 +196,13 @@ impl<B: AsRef<[u8]>> FlstBase<B> {
         Ok(FlstBase { buf })
     }
 
+    fn base(&self) -> &ListBase {
+        ListBase::ref_from_prefix(self.buf.as_ref()).expect("sized").0
+    }
+
     /// `FLST_LEN`.
     pub fn len(&self) -> u32 {
-        mach_read_from_4(&self.buf.as_ref()[FLST_LEN..])
+        self.base().len.get()
     }
 
     /// True if `FLST_LEN` is 0.
@@ -215,29 +212,29 @@ impl<B: AsRef<[u8]>> FlstBase<B> {
 
     /// `FLST_FIRST`.
     pub fn first(&self) -> FilAddr {
-        FilAddr::read(self.buf.as_ref(), FLST_FIRST)
+        self.base().first.get()
     }
 
     /// `FLST_LAST`.
     pub fn last(&self) -> FilAddr {
-        FilAddr::read(self.buf.as_ref(), FLST_LAST)
+        self.base().last.get()
     }
 }
 
 impl<B: PageWrite> FlstBase<B> {
     /// Sets `FLST_LEN` (`MLOG_4BYTES`).
     pub fn set_len(&mut self, len: u32) {
-        self.buf.write_u32(FLST_LEN, len);
+        set!(self.buf, ListBase, len, len);
     }
 
     /// Sets `FLST_FIRST`.
     pub fn set_first(&mut self, addr: FilAddr) {
-        addr.write_to(&mut self.buf, FLST_FIRST);
+        set!(self.buf, ListBase, first, addr);
     }
 
     /// Sets `FLST_LAST`.
     pub fn set_last(&mut self, addr: FilAddr) {
-        addr.write_to(&mut self.buf, FLST_LAST);
+        set!(self.buf, ListBase, last, addr);
     }
 
     /// `flst_init`: an empty list.
@@ -263,26 +260,30 @@ impl<B: AsRef<[u8]>> FlstNode<B> {
         Ok(FlstNode { buf })
     }
 
+    fn node(&self) -> &ListNode {
+        ListNode::ref_from_prefix(self.buf.as_ref()).expect("sized").0
+    }
+
     /// `FLST_PREV`.
     pub fn prev(&self) -> FilAddr {
-        FilAddr::read(self.buf.as_ref(), FLST_PREV)
+        self.node().prev.get()
     }
 
     /// `FLST_NEXT`.
     pub fn next(&self) -> FilAddr {
-        FilAddr::read(self.buf.as_ref(), FLST_NEXT)
+        self.node().next.get()
     }
 }
 
 impl<B: PageWrite> FlstNode<B> {
     /// Sets `FLST_PREV`.
     pub fn set_prev(&mut self, addr: FilAddr) {
-        addr.write_to(&mut self.buf, FLST_PREV);
+        set!(self.buf, ListNode, prev, addr);
     }
 
     /// Sets `FLST_NEXT`.
     pub fn set_next(&mut self, addr: FilAddr) {
-        addr.write_to(&mut self.buf, FLST_NEXT);
+        set!(self.buf, ListNode, next, addr);
     }
 }
 
@@ -314,7 +315,7 @@ async fn write_addr<P: FilePages + ?Sized>(
     addr.check()?;
     let mut page = io.page_mut(space, at.page_no).await?;
     checked_range(page.bytes().len(), at.off() + field, FIL_ADDR_SIZE)?;
-    addr.write_to(&mut page, at.off() + field);
+    StoredAddr::from(addr).write_to(&mut page, at.off() + field);
     Ok(())
 }
 
