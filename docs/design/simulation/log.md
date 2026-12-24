@@ -18,9 +18,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 26 | 17 | 1 | 44 |
+| none | 25 | 17 | 1 | 43 |
 | by luck | 9 | 6 | 1 | 16 |
-| covered | 30 | 4 | 1 | 35 |
+| covered | 31 | 4 | 1 | 36 |
 | Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
@@ -499,7 +499,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `crash_mid_rename_is_rolled_back` covers only a table in the system tablespace.
 
 ### I4. RENAME while a batch writes the table's pages
-- Coverage: none | Risk: high | Tool: Shuttle, or Sim+events
+- Coverage: covered by `a_rename_during_a_page_write` and `a_page_write_during_a_rename` | Risk: high | Tool: Shuttle, or Sim+events
 - See suspected bug 8.
 
 ### I5. An unfinished CREATE INDEX after recovery
@@ -594,6 +594,8 @@ The next flushing log write to the same file closes the window. If the recovered
 1. `rename_tablespace` flushes the space. A batch then writes a page to it.
 2. Rename takes the handle out of the node (fil0fil.rs:1141). The batch calls `Fil::flush`, which skips nodes without a handle (815-817) and returns Ok, so the page becomes clean without an fsync.
 3. The checkpoint's sync skips the node for the same reason until someone opens the file again. A power failure after that checkpoint loses the page.
+
+Confirmed and fixed: a rename and the I/O of the space now wait for each other (*tables* B24).
 
 In another order, the batch finds the old space object without nodes, fails with "outside the tablespace bounds", and that error can end the background task (bug 5).
 

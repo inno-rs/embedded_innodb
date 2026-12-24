@@ -219,6 +219,16 @@ pub(crate) struct FileCreated {
     pub(crate) file: PathBuf,
 }
 
+/// The engine has asked for a write, and nothing of it has happened yet.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteAsked {
+    pub(crate) file: PathBuf,
+}
+
+/// The disk has renamed a file, and the engine doesn't know yet.
+#[derive(Debug, Clone)]
+pub(crate) struct FileRenamed;
+
 /// A write to a file has begun: from now on some of it may be on the disk.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskWrite {

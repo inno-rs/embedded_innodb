@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 95 | 35 | 16 | 0 | 44 | 65 |
+| Log | 95 | 36 | 16 | 0 | 43 | 65 |
 | Transactions | 114 | 54 | 17 | 1 | 42 | 71 |
 | Trees | 135 | 48 | 41 | 0 | 46 | 78 |
-| Tables | 141 | 34 | 21 | 1 | 85 | 88 |
+| Tables | 141 | 36 | 21 | 1 | 83 | 88 |
 | Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **502** | **175** | **95** | **5** | **227** | **310** |
+| **Sum** | **502** | **178** | **95** | **5** | **224** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -64,6 +64,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | In a full tablespace, the insert of a large value can't be rolled back | trees X8 | #338 |
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
+| A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 
 ## What the missing tests need
 

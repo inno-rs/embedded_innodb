@@ -774,6 +774,7 @@ impl IoBackend for Disk {
                     st.unsynced_pages.insert(to, pages);
                 }
             }
+            probe!(FileRenamed {});
             d.end(0).await;
             Ok(())
         })
@@ -838,6 +839,7 @@ impl Handle {
     async fn write(&self, buf: &[u8], offset: u64) -> OsResult<()> {
         let mut h = Hash(offset);
         h.add_bytes(buf);
+        probe!(WriteAsked { file: self.path.clone() });
         self.disk.begin("write", &self.path, h.0).await;
         if self.alive() {
             self.err("write", self.file.write_all_at(buf, offset))?;

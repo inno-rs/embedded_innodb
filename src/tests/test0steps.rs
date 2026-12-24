@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,13 +29,14 @@ use crate::{
         ibuf0ibuf::mtr_on,
         ibuf0types::IBUF_BITMAP_FREE,
     },
-    innodb::innodb0types::{Lsn, PageId},
+    innodb::innodb0types::{self, Lsn, PageId},
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
     tests::{
         test0event::{
-            ChangeUndone, ChangesCommitted, MergedEntryDeleted, PageWritten,
-            Trace, UndoRecPurged,
+            ChangeUndone, ChangesCommitted, DiskWrite, FileRenamed,
+            FileSynced, MergedEntryDeleted, PageWritten, Trace, UndoRecPurged,
+            WriteAsked,
         },
         test0rules::{self, Plant},
         test0sim::Files,
@@ -574,4 +576,93 @@ fn a_shutdown_in_a_purge(m: Machine) {
 fn a_shutdown_stops_purge_after_a_batch() {
     check(a_shutdown_in_a_purge);
     finds(Plant::PurgeNotStopped, "purge doesn't stop", a_shutdown_in_a_purge);
+}
+
+async fn checkpoint(e: Engine) -> Result<(), innodb0types::DbErr> {
+    let srv = e.srv().unwrap();
+    srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await
+}
+
+/// Renames the first shared table, and commits.
+async fn rename(e: Engine) {
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename(SHARED[0].0, "db/renamed").await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// Row 1 of the renamed table.
+async fn renamed_row(e: &Engine) -> u64 {
+    let trx = begin(e).await;
+    let rows = scan(e, &trx, "db/renamed", None).await;
+    trx.commit().await.unwrap();
+    rows[&1]
+}
+
+/// Commits row 1, writes it to its file, and changes a column that no index
+/// has. So only one page of the table is dirty. Returns the row.
+async fn one_dirty_page(e: &Engine) -> u64 {
+    let table = SHARED[0].0;
+    let mut w = Work::new(e.clone(), no_rows());
+    w.run(&[Op::Put(table.into(), 1, (1, 1))], false).await;
+    checkpoint(e.clone()).await.unwrap();
+    w.run(&[Op::Put(table.into(), 1, (1, 2))], true).await;
+    as_found(&w.now)[table].1[&1]
+}
+
+fn is_ibd(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "ibd")
+}
+
+/// A page write is asked for before a rename, and ends after it, if the
+/// rename doesn't wait. If the rename had synced the file before the write
+/// reached it, nobody would sync it again, and the checkpoint would lose the
+/// page.
+#[test]
+fn a_rename_during_a_page_write() {
+    Machine::run(|m| {
+        let mut row = 0;
+        m.live(async |e| {
+            row = one_dirty_page(&e).await;
+            let asked = m.events.pause_at(|w: &WriteAsked| is_ibd(&w.file));
+            let writer = tokio::spawn(checkpoint(e.clone()));
+            let asked = asked.reached().await;
+            let synced = m.events.pause_at(|s: &FileSynced| is_ibd(&s.file));
+            let renamer = tokio::spawn(rename(e.clone()));
+            let synced = timeout(Duration::from_secs(1), synced.reached());
+            let synced = synced.await;
+            let written = m.events.pause_at(|w: &DiskWrite| is_ibd(&w.file));
+            drop(asked);
+            let written = written.reached().await;
+            drop(synced);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(written);
+            renamer.await.unwrap();
+            writer.await.unwrap().unwrap();
+            checkpoint(e).await.unwrap();
+            m.disk.cut_power();
+        });
+        m.live(async |e| assert_eq!(renamed_row(&e).await, row));
+    });
+}
+
+/// A page is written between the rename of the file and that of the space.
+#[test]
+fn a_page_write_during_a_rename() {
+    Machine::run(|m| {
+        let mut row = 0;
+        m.live(async |e| {
+            row = one_dirty_page(&e).await;
+            let renamed = m.events.pause_at(|_: &FileRenamed| true);
+            let renamer = tokio::spawn(rename(e.clone()));
+            let renamed = renamed.reached().await;
+            let writer = tokio::spawn(checkpoint(e.clone()));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(renamed);
+            renamer.await.unwrap();
+            writer.await.unwrap().unwrap();
+            m.disk.cut_power();
+        });
+        m.live(async |e| assert_eq!(renamed_row(&e).await, row));
+    });
 }
