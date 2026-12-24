@@ -24,14 +24,21 @@ number, offset). Following roll pointers from a record gives its chain of older
 versions.
 
 Undo records live in **undo log segments**, which are allocated from a **rollback
-segment** whose header has slots for active undo logs. Embedded InnoDB 1.0.6 uses
-a single rollback segment in the system tablespace. Insert undo and update undo
+segment** whose header has slots for active undo logs. Insert undo and update undo
 are kept in separate logs because insert undo can be discarded immediately at
 commit (no one can need an older version of a row that did not exist), while
 update undo must be kept until no read view needs it.
 
 Undo pages are ordinary pages modified under mtrs, so the undo log is itself
 protected by redo. That is what makes rollback after a crash possible.
+
+### Rollback segments
+
+A commit holds the mutex of its rollback segment until its log records are in the log
+buffer, so two commits in one segment take turns. Embedded InnoDB 1.0.6 only creates one
+segment. This engine creates 64 by default; `INNODB_ROLLBACK_SEGMENTS` sets another
+number, see [srv](../architecture/srv.md#rollback-segments). Transactions take turns
+with all segments but the first, which is only used if it is the only one.
 
 ## Rollback
 

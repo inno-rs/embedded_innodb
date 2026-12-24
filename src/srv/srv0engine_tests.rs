@@ -3,9 +3,18 @@
 mod tests {
     use std::path::Path;
 
+    use rstest::rstest;
+
     use crate::{
-        innodb::innodb0types::UNIV_PAGE_SIZE,
+        fil::fil0types::FILL_NULL,
+        fsp::fsp0fsp::{
+            FSEG_PAGE_DATA, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
+            fsp_validate,
+        },
+        fsp::fsp0types::Direction,
+        innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
         srv::{Srv, SrvConfig, SrvShutdown, SrvStartup},
+        tests::test0crash::CrashIo,
     };
 
     fn startup(dir: &Path) -> SrvStartup {
@@ -23,6 +32,26 @@ mod tests {
             max_purge_lag: 0,
             pre_rollback_hook: None,
         }
+    }
+
+    /// [`startup`] with `n` rollback segments.
+    fn startup_rsegs(dir: &Path, n: usize) -> SrvStartup {
+        let mut s = startup(dir);
+        s.cfg.rollback_segments = n;
+        s
+    }
+
+    /// Starts and stops the engine; returns the number of rollback segments
+    /// it had.
+    async fn count_rsegs(s: SrvStartup) -> usize {
+        let srv = Srv::startup(s).await.unwrap();
+        let n = srv.trx_sys.rseg_ids().len();
+        {
+            let mut m = srv.io.mtr().await.unwrap();
+            fsp_validate(&mut m, 0).await.unwrap();
+        }
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        n
     }
 
     fn flushed_lsn(dir: &Path) -> u64 {
@@ -69,6 +98,102 @@ mod tests {
         assert!(!srv.created);
         assert!(srv.dict.table_check_if_in_cache(b"SYS_INDEXES").is_some());
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
+    }
+
+    /// The missing rollback segments are created, in an old database too, and
+    /// none is ever removed. There may be more of them than frames.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rollback_segments_are_created(
+        #[values(true, false)] redo_log: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |n| {
+            let mut s = startup_rsegs(dir.path(), n);
+            s.cfg.redo_log = redo_log;
+            // The segments write more redo than fits.
+            s.cfg.log_file_size = 1 << 20;
+            s
+        };
+        assert_eq!(count_rsegs(with(1)).await, 1);
+        assert_eq!(count_rsegs(with(5)).await, 5);
+        assert_eq!(count_rsegs(with(2)).await, 5);
+        let mut forced = with(8);
+        forced.cfg.force_recovery = 1;
+        assert_eq!(count_rsegs(forced).await, 5);
+        assert_eq!(count_rsegs(with(1000)).await, 128);
+        let mut small = with(1);
+        small.cfg.buf_pool_size = 64 * UNIV_PAGE_SIZE as u64;
+        assert_eq!(count_rsegs(small).await, 128);
+    }
+
+    /// Without space for more rollback segments the engine starts with those
+    /// it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rollback_segments_need_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = |n| {
+            let mut s = startup_rsegs(dir.path(), n);
+            s.cfg.data_files =
+                crate::srv::DataFilePath::parse("ibdata1:10M").unwrap();
+            s
+        };
+        let srv = Srv::startup(full(1)).await.unwrap();
+        let offset = FSEG_PAGE_DATA;
+        let mut m = srv.io.mtr().await.unwrap();
+        let page = fseg_create(&mut m, 0, 0, offset).await.unwrap().unwrap();
+        m.commit().await.unwrap();
+        drop(m);
+        loop {
+            let mut m = srv.io.mtr().await.unwrap();
+            let hdr = FsegHeaderRef { page_no: page, off: offset };
+            let up = Direction::FspUp;
+            let new = fseg_alloc_free_page(&mut m, 0, hdr, 0, up).await;
+            m.commit().await.unwrap();
+            if matches!(new, Ok(FILL_NULL) | Err(DbErr::OutOfFileSpace)) {
+                break;
+            }
+            new.unwrap();
+        }
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        drop(srv);
+        assert_eq!(count_rsegs(full(5)).await, 1);
+    }
+
+    /// After a crash while the rollback segments are created, the database
+    /// has some of them, each complete. The next start creates the others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_while_rollback_segments_are_created() {
+        const N: usize = 64;
+        let old = tempfile::tempdir().unwrap();
+        assert_eq!(count_rsegs(startup_rsegs(old.path(), 1)).await, 1);
+        let mut partly = 0;
+        for crash_at in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            for f in std::fs::read_dir(old.path()).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), dir.path().join(f.file_name()))
+                    .unwrap();
+            }
+            let io = CrashIo::new();
+            io.crash_after(crash_at, crash_at, false);
+            let s = startup_rsegs(dir.path(), N);
+            let srv =
+                Srv::startup_with_backend(s, io.backend()).await.unwrap();
+            let crashed = io.crashed();
+            io.crash_now();
+            srv.shutdown(SrvShutdown::NoBufpoolFlush).await.unwrap();
+            drop(srv);
+
+            let left = count_rsegs(startup_rsegs(dir.path(), 1)).await;
+            println!("crash at write {crash_at}: {left} segments");
+            partly += usize::from(1 < left && left < N);
+            assert_eq!(count_rsegs(startup_rsegs(dir.path(), N)).await, N);
+            if !crashed {
+                break;
+            }
+        }
+        assert!(partly > 0, "no crash was between two creations");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

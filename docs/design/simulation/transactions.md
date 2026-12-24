@@ -152,6 +152,8 @@ A begin that is dropped in that write also leaves an active entry that nobody ow
 
 `choose_next_log` (`trx/trx0purge.rs:320`) looks at the segments one after the other. A log with number 10 can come into segment A after A was looked at, while number 11 in B is chosen. If the batch ends in the middle of 11, `truncate_history` (500) uses the limit 11 for all segments and drops number 10 unpurged. *Sure: medium.* Today there is only one segment, so this matters for #339. `views_meet_purge` runs with three segments, but its assertions are about views, and nothing counts logs that were dropped without being purged.
 
+**Fixed** (#339): purge only chooses a log below the `low_limit_no` of its view, where no lower number can come any more (`purge_misses_no_lower_number_in_another_rseg`).
+
 ### B17. An undo page leaks with 500 open undo logs (as in 1.0.6)
 
 A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523`), and purge frees only `ToPurge`. The page and its slot are lost. *Sure: high. Risk: low.*
@@ -264,7 +266,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-P5 | Purge and a rollback of another transaction work on entries of the same secondary page. | No entry is removed twice, and none is forgotten. | by luck: engine crash test, simulation. | Shuttle-row | high |
 | T-P6 | A commit adds to the history (`trx0purge.rs:53`) while purge truncates its end (556) in the same segment. | The list and `history_len` agree. | covered: `views_meet_purge` runs commits against purge under schedules. It notices a length below zero, but compares the list and the length nowhere. | Shuttle-trx, plus a check at the end | high |
 | T-P7 | A cached update undo segment gets a new log header while purge stands on the last record of the log before it (`next_rec_from_next_page` reads `next_log`). | Purge doesn't read records of the new log as part of the old one, and skips none. | by luck: the Shuttle writers reuse cached segments, but only what views see is judged. One order is tested: `cached_segment_logs_are_purged_one_by_one`. | Shuttle-trx: record what purge got | high |
-| T-P8 | Several segments: numbers become visible out of order while purge picks the next log (320), and a batch ends in the middle of a log. | No log is truncated before it is purged. [B16] | by luck: `views_meet_purge` has three segments, but nothing checks which logs were purged. | Shuttle-trx: count purged records against written ones | high |
+| T-P8 | Several segments: numbers become visible out of order while purge picks the next log (320), and a batch ends in the middle of a log. | No log is truncated before it is purged. [B16] | covered: `purge_meets_commits` checks the order, and that all is purged, with two planted bugs. | Shuttle-trx: count purged records against written ones | high |
 | T-P9 | Purge gets an error once: a failed read, a full pool. | It tries again later. No record is skipped. [B8] | none: `row_purge_error_stops_the_batch` stops after the error. | Sim with errors, then wait for the history to shrink | medium |
 | T-P10 | `trim_history` is dropped by its caller in the middle of a batch. | The next batch goes on where it was, and the history is truncated. [B9] | none | cancel | medium |
 | T-P11 | A trim by a caller meets the background task (`run_lock`, 660). | They take turns, and none waits forever. | covered: `views_meet_retention_and_trim`; `concurrent_past_reads_match_the_model` with the real task. | exists | medium |

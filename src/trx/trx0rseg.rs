@@ -3,7 +3,10 @@
 //!
 //! The header fields are written with `MLOG_4BYTES`, as in 1.0.6.
 
-use std::mem::{offset_of, size_of};
+use std::{
+    mem::{offset_of, size_of},
+    sync::Arc,
+};
 
 use zerocopy::{
     FromBytes, Immutable, KnownLayout, Unaligned, big_endian::U32,
@@ -22,6 +25,7 @@ use crate::{
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::page0types::{PageWrite, set},
     trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
+    ut::ut0sync::{AtomicBool, AtomicU64, Ordering},
 };
 
 /// `TRX_RSEG`: the header starts after the FIL header.
@@ -193,6 +197,21 @@ pub async fn trx_rseg_header_create<IO: FspIo + ?Sized>(
 // ---------------------------------------------------------------------------
 // The memory object.
 
+/// What purge reads of a rollback segment without its mutex, to find out
+/// which segments it has to lock. It is only changed with the mutex held,
+/// together with what it describes. So a log is never overlooked: purge
+/// opens its view first, and all logs below the view's `low_limit_no` were
+/// put into their history list, and into the hint, before that.
+#[derive(Debug)]
+pub(crate) struct RsegHint {
+    /// The number of the oldest log in the history that purge has not read
+    /// ([`TrxRseg::last_trx_no`]), `u64::MAX` if it has read all.
+    pub(crate) oldest: AtomicU64,
+    /// The history may have logs to cut off: purge has read a log, or a
+    /// newer one has come, since it was last truncated.
+    pub(crate) truncate: AtomicBool,
+}
+
 /// A rollback segment memory object (`trx_rseg_t`). The trx system keeps
 /// it behind a mutex (the reference's `rseg->mutex`).
 ///
@@ -229,6 +248,8 @@ pub struct TrxRseg {
     pub last_trx_no: u64,
     /// Its `TRX_UNDO_DEL_MARKS`.
     pub last_del_marks: bool,
+    /// Tells purge about the fields above.
+    pub(crate) hint: Arc<RsegHint>,
 }
 
 impl TrxRseg {
@@ -254,7 +275,22 @@ impl TrxRseg {
             last_offset: 0,
             last_trx_no: 0,
             last_del_marks: false,
+            hint: Arc::new(RsegHint {
+                oldest: AtomicU64::new(u64::MAX),
+                truncate: AtomicBool::new(false),
+            }),
         }
+    }
+
+    /// Brings the hint in line with `last_page_no` and `last_trx_no`. To be
+    /// called after each change of them.
+    pub(crate) fn update_hint(&self) {
+        let oldest = match self.last_page_no {
+            FILL_NULL => u64::MAX,
+            _ => self.last_trx_no,
+        };
+        self.hint.truncate.store(true, Ordering::Release);
+        self.hint.oldest.store(oldest, Ordering::Release);
     }
 }
 
@@ -330,6 +366,7 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
         let h = p.log_header(off)?;
         rseg.last_trx_no = h.trx_no();
         rseg.last_del_marks = h.del_marks();
+        rseg.update_hint();
     }
     Ok((rseg, recovered, hist_len))
 }

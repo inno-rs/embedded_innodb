@@ -255,7 +255,15 @@ pub struct SrvConfig {
     /// Extension (not in 1.0.6): the key format of new indexes of user
     /// tables. Set by `INNODB_KEY_FORMAT` in the C/Rust API path.
     pub key_format: KeyFormat,
+    /// Extension (not in 1.0.6): the number of rollback segments, 1 to 128.
+    /// The startup creates the missing ones and never removes any. With 1
+    /// the files are as those of 1.0.6. Set by `INNODB_ROLLBACK_SEGMENTS` in
+    /// the C/Rust API path.
+    pub rollback_segments: usize,
 }
+
+/// The default of [`SrvConfig::rollback_segments`].
+pub const DEFAULT_ROLLBACK_SEGMENTS: usize = 64;
 
 /// How an index stores its keys (docs/design/normalized-keys.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -305,6 +313,7 @@ impl SrvConfig {
             btr_search_enabled: true,
             redo_log: true,
             key_format: KeyFormat::default(),
+            rollback_segments: DEFAULT_ROLLBACK_SEGMENTS,
         }
     }
 

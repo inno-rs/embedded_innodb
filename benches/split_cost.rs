@@ -17,8 +17,7 @@
 //! * `ROW`: bytes of a row, the 8 bytes of the key included.
 //! * `TABLES`: 1 (all threads share one table), or a number of tables;
 //!   thread `i` then uses table `i` only.
-//! * `RSEGS`: rollback segments. With 1 (what the engine creates) all
-//!   transactions share one; `load` adds the others.
+//! * `RSEGS`: rollback segments. With 1 all transactions share one.
 //! * `READS`: percentage of operations that read a row by its key.
 //!
 //! `run` changes the files in `DIR`: give it a copy. It measures every
@@ -34,12 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use innodb::{
-    api::{
-        ColAttr, ColType, Config, Cursor, Engine, ShutdownMode, SrchMode,
-        TableSchema, TblFmt, Trx, TrxLevel, Tuple,
-    },
-    trx::trx0rseg::trx_rseg_header_create,
+use innodb::api::{
+    ColAttr, ColType, Config, Cursor, Engine, ShutdownMode, SrchMode,
+    TableSchema, TblFmt, Trx, TrxLevel, Tuple,
 };
 use rand::Rng;
 use tokio::runtime::Handle;
@@ -213,17 +209,6 @@ fn load(rt: &Handle, engine: &Engine, w: Workload) {
     });
 }
 
-/// Creates rollback segments until there are `n` besides the system one.
-async fn add_rsegs(engine: &Engine, n: usize) {
-    let sys = &engine.srv().unwrap().trx_sys;
-    for _ in 0..n {
-        let mut m = sys.io().mtr().await.unwrap();
-        let r = trx_rseg_header_create(&mut m, 0, 0xFFFF_FFFE).await;
-        assert!(r.unwrap().is_some(), "no room for a rollback segment");
-        m.commit().await.unwrap();
-    }
-}
-
 /// Reads a few rows of every page, so that the pages are in the buffer pool.
 fn warm_up(rt: &Handle, engine: &Engine, w: Workload) {
     const THREADS: usize = 32;
@@ -352,6 +337,10 @@ fn main() {
         hook(p);
         std::process::exit(101);
     }));
+    // `run` takes the rollback segments that `load` has created.
+    let rsegs = if args[0] == "load" { &args[5] } else { "1" };
+    // SAFETY: there is no other thread yet.
+    unsafe { std::env::set_var("INNODB_ROLLBACK_SEGMENTS", rsegs) };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(16 << 20)
@@ -364,12 +353,7 @@ fn main() {
     let n = |i: usize| args[i].parse::<usize>().unwrap();
     if args[0] == "load" {
         load(rt.handle(), &engine, w);
-        rt.block_on(async {
-            if n(5) > 1 {
-                add_rsegs(&engine, n(5)).await; // used from the next start on
-            }
-            engine.shutdown(ShutdownMode::Normal).await.unwrap();
-        });
+        rt.block_on(engine.shutdown(ShutdownMode::Normal)).unwrap();
         return;
     }
     assert_eq!(args[0], "run");
