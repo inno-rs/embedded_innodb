@@ -61,6 +61,7 @@ use crate::{
         trx0rec::{UPD_NODE_NO_ORD_CHANGE, UPD_NODE_NO_SIZE_CHANGE},
         trx0trx::Trx,
     },
+    ut::ut0probe::probe,
 };
 
 /// `upd_node_t::state`.
@@ -647,6 +648,7 @@ async fn row_upd<IO: BtrIo + ?Sized>(
                     &node.update,
                 )
             {
+                probe!(NextIndex { pos: node.index_pos });
                 sec_index_entry_boxed(io, rt, fx, node, index).await?;
             }
             node.index_pos += 1;

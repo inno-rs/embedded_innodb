@@ -96,6 +96,7 @@ use crate::{
     },
     srv::PageSplit,
     trx::trx0trx::Trx,
+    ut::ut0probe::probe,
 };
 
 /// `ins_node_t::state`.
@@ -577,6 +578,7 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
         }
         while node.index_pos < table.indexes.len() {
             let index = &table.indexes[node.index_pos];
+            probe!(NextIndex { pos: node.index_pos });
             let mut entry = row_build_index_entry(&node.row, None, index)
                 .ok_or(DbErr::Corruption)?;
             let ctx = FkCtx { env, trx, node: None };

@@ -1,0 +1,444 @@
+//! Sessions that meet: statements against the DDL of others, and statements
+//! that fail in the middle.
+
+use std::time::Duration;
+
+use rstest::rstest;
+use tokio::{sync::oneshot, task::JoinHandle};
+
+use super::{api0lsn_tests::config_in, *};
+use crate::{
+    btr::btr0btr::btr_validate_index,
+    fsp::fsp0fsp::fsp_validate,
+    tests::test0event::{DdlCommitted, NextIndex, PurgeHasTable, Recorder},
+};
+
+/// A row of a table of [`create`].
+type Row = (u32, u32, usize);
+
+async fn start(dir: &std::path::Path) -> Engine {
+    let e = Engine::startup(config_in(dir), Some("Barracuda")).await.unwrap();
+    e.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
+    e
+}
+
+async fn begin(e: &Engine) -> Trx {
+    e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
+}
+
+/// `CREATE TABLE <name> (a INT UNSIGNED PRIMARY KEY, b INT UNSIGNED,
+/// v BLOB, KEY by_b (b))` with the rows (i, i, 0) for each i below `n`.
+/// `unique`: whether `by_b` is.
+async fn create(e: &Engine, name: &str, unique: bool, n: u32) {
+    e.database_create("db").await.ok();
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new(name, TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    s.add_blob_col("v").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    {
+        let mut by_b = s.add_index("by_b").unwrap();
+        by_b.add_col("b", 0).unwrap();
+        if unique {
+            by_b.set_unique();
+        }
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = begin(e).await;
+    for i in 0..n {
+        insert(e, &trx, name, (i, i, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+}
+
+fn fill(t: &mut Tuple, (a, b, len): Row) {
+    t.write_u32(0, a).unwrap();
+    t.write_u32(1, b).unwrap();
+    t.col_set_value(2, Some(&vec![a as u8; len])).unwrap();
+}
+
+async fn insert(e: &Engine, trx: &Trx, name: &str, row: Row) -> Result<()> {
+    insert_with(&mut e.open_table(name, Some(trx)).await?, row).await
+}
+
+/// Without a lock of its own: the insert takes it.
+async fn insert_with(c: &mut Cursor<'_>, row: Row) -> Result<()> {
+    let mut t = c.clust_read_tuple_create();
+    fill(&mut t, row);
+    c.insert_row(&t).await
+}
+
+/// Positions `c` on the row with the key `a`, and locks it.
+async fn find(c: &mut Cursor<'_>, a: u32) -> Result<()> {
+    c.lock(LckMode::Ix).await?;
+    c.set_lock_mode(LckMode::X).await?;
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, a)?;
+    c.set_match_mode(MatchMode::Exact);
+    c.moveto(&key, SrchMode::Ge).await.into_result().map(drop)
+}
+
+/// Changes `a` and `b` of the row with the key `from`.
+async fn update_with(
+    c: &mut Cursor<'_>,
+    from: u32,
+    (a, b): (u32, u32),
+) -> Result<()> {
+    find(c, from).await?;
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await?;
+    let mut new = c.clust_read_tuple_create();
+    c.read_row(&mut new).await?;
+    new.write_u32(0, a)?;
+    new.write_u32(1, b)?;
+    c.update_row(&old, &new).await
+}
+
+async fn delete_with(c: &mut Cursor<'_>, a: u32) -> Result<()> {
+    find(c, a).await?;
+    c.delete_row().await
+}
+
+fn row_of(t: &Tuple) -> Row {
+    let (a, b) =
+        (t.read_u32(0).unwrap().unwrap(), t.read_u32(1).unwrap().unwrap());
+    (a, b, t.col_get_value(2).unwrap().map_or(0, <[u8]>::len))
+}
+
+/// The rows for a new transaction. The trees and the tablespace are valid,
+/// and every index has the same rows.
+async fn rows(e: &Engine, name: &str) -> Vec<Row> {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(name).await.unwrap().0;
+    let table = srv.adapters.row_env().table(id).unwrap();
+    let trx = begin(e).await;
+    let mut all = Vec::new();
+    for index in &table.indexes {
+        let mut m = srv.io.mtr().await.unwrap();
+        btr_validate_index(&mut m, &index.def).await.unwrap();
+        m.commit().await.unwrap();
+        let c = e.open_table(name, Some(&trx)).await.unwrap();
+        let index = index.dict.name.to_string();
+        let mut c = c.open_index_using_name(&index).await.unwrap();
+        c.set_cluster_access();
+        let mut found = Vec::new();
+        let mut t = c.clust_read_tuple_create();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            c.read_row(&mut t).await.unwrap();
+            let v = t.col_get_value(2).unwrap().unwrap_or_default();
+            let row = row_of(&t);
+            assert!(v.windows(2).all(|w| w[0] == w[1]), "{row:?}");
+            found.push(row);
+            r = c.next().await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        found.sort();
+        all.push(found);
+    }
+    trx.commit().await.unwrap();
+    let mut m = srv.io.mtr().await.unwrap();
+    fsp_validate(&mut m, table.dict.space).await.unwrap();
+    m.commit().await.unwrap();
+    let first = all.swap_remove(0);
+    assert!(all.iter().all(|i| *i == first), "{first:?} {all:?}");
+    first
+}
+
+/// Whether `task` waits for a lock, as number `n` of those who do. Else it
+/// has ended.
+async fn waits<T>(e: &Engine, task: &JoinHandle<T>, n: usize) -> bool {
+    let locks = &e.srv().unwrap().lock_sys;
+    while !task.is_finished() {
+        if locks.n_suspended() == n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
+
+async fn index_id(e: &Engine, table: &str, index: &str) -> IndexId {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap().0;
+    let t = srv.dict.table_get_on_id_in_cache(id).unwrap();
+    let index = t.indexes.iter().find(|i| i.name == index).unwrap();
+    IndexId(id << 32 | index.id)
+}
+
+async fn ddl(e: &Engine) -> Trx {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx
+}
+
+/// Row `(20, 20)` is inserted, or row 5 is changed or deleted.
+async fn change(e: &Engine, trx: &Trx, what: &str) -> Result<()> {
+    change_with(&mut e.open_table("db/t", Some(trx)).await?, what).await
+}
+
+async fn change_with(c: &mut Cursor<'_>, what: &str) -> Result<()> {
+    match what {
+        "insert" => insert_with(c, (20, 20, 0)).await,
+        "update" => update_with(c, 5, (5, 50)).await,
+        _ => delete_with(c, 5).await,
+    }
+}
+
+/// [`change`] in a task and a transaction of its own.
+fn changes(e: &Engine, what: &'static str) -> JoinHandle<Result<()>> {
+    let e = e.clone();
+    tokio::spawn(async move {
+        let trx = begin(&e).await;
+        change(&e, &trx, what).await?;
+        trx.commit().await
+    })
+}
+
+/// [`change`] with a cursor that is open already, once the sender says so. The
+/// transaction then commits or rolls back.
+async fn changes_later(
+    e: &Engine,
+    what: &'static str,
+    commit: bool,
+) -> (oneshot::Sender<()>, JoinHandle<Result<()>>) {
+    let (go, wait) = oneshot::channel();
+    let (opened, is_open) = oneshot::channel();
+    let e = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e).await;
+        let r = {
+            let mut c = e.open_table("db/t", Some(&trx)).await?;
+            opened.send(()).unwrap();
+            wait.await.unwrap();
+            change_with(&mut c, what).await
+        };
+        if commit {
+            trx.commit().await?
+        } else {
+            trx.rollback().await?
+        }
+        r
+    });
+    is_open.await.unwrap();
+    (go, task)
+}
+
+/// The rows (i, i) below 10, after [`change`].
+fn changed(what: &str) -> Vec<Row> {
+    let mut rows: Vec<Row> = (0..10).map(|i| (i, i, 0)).collect();
+    match what {
+        "insert" => rows.push((20, 20, 0)),
+        "update" => rows[5].1 = 50,
+        _ => drop(rows.remove(5)),
+    }
+    rows
+}
+
+/// Drops `by_b` of `db/t` in a task.
+async fn drops(e: &Engine) -> JoinHandle<Result<()>> {
+    let id = index_id(e, "db/t", "by_b").await;
+    let e = e.clone();
+    tokio::spawn(async move {
+        let d = ddl(&e).await;
+        d.index_drop(id).await?;
+        d.commit().await
+    })
+}
+
+async fn n_indexes(e: &Engine) -> usize {
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let srv = e.srv().unwrap();
+    srv.dict.table_get_on_id_in_cache(id).unwrap().indexes.len()
+}
+
+/// A change is about to write into the index that is dropped (tables A4).
+/// The drop waits until the transaction has ended.
+#[rstest]
+#[tokio::test]
+async fn an_index_drop_waits_for_a_running_change(
+    #[values("insert", "update", "delete")] what: &'static str,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let stopped = events.pause_at(|i: &NextIndex| i.pos > 0);
+    let task = changes(&e, what);
+    let stopped = stopped.reached().await;
+    let dropping = drops(&e).await;
+    assert!(waits(&e, &dropping, 1).await);
+    drop(stopped);
+    task.await.unwrap().unwrap();
+    dropping.await.unwrap().unwrap();
+    assert_eq!(n_indexes(&e).await, 1);
+    assert_eq!(rows(&e, "db/t").await, changed(what));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Purge is about to remove the entries of a row, and holds no lock. The
+/// drop gets the schema latch only after that.
+#[tokio::test]
+async fn an_index_drop_waits_for_purge() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let dropping = drops(&e);
+    let stopped = events.pause_at(move |p: &PurgeHasTable| p.table == id);
+    changes(&e, "delete").await.unwrap().unwrap();
+    e.srv().unwrap().wake_purge();
+    let stopped = stopped.reached().await;
+    let dropping = dropping.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!dropping.is_finished());
+    assert_eq!(n_indexes(&e).await, 2);
+    drop(stopped);
+    dropping.await.unwrap().unwrap();
+    assert_eq!(rows(&e, "db/t").await, changed("delete"));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction that has changed the table stays open, and the drop gives
+/// up. The index is as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_drop_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    let idle = begin(&e).await;
+    change(&e, &idle, "insert").await.unwrap();
+    let r = drops(&e).await.await.unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    assert_eq!(n_indexes(&e).await, 2);
+    idle.commit().await.unwrap();
+    changes(&e, "update").await.unwrap().unwrap();
+    let mut want = changed("update");
+    want.push((20, 20, 0));
+    assert_eq!(rows(&e, "db/t").await, want);
+    drops(&e).await.await.unwrap().unwrap();
+    assert_eq!(rows(&e, "db/t").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// While a drop waits, the transaction that it waits for runs another
+/// statement and commits: the schema latch is free. Others may drop the
+/// index or the table before the first one goes on.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_index_drop_is_in_nobodys_way(
+    #[values("", "index", "table")] also: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let idle = begin(&e).await;
+    change(&e, &idle, "insert").await.unwrap();
+    let first = drops(&e).await;
+    assert!(waits(&e, &first, 1).await);
+    let mut second = None;
+    if also == "index" {
+        let task = drops(&e).await;
+        assert!(waits(&e, &task, 2).await);
+        second = Some(task);
+    } else if also == "table" {
+        // Put off, as for an open cursor.
+        let d = ddl(&e).await;
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+    }
+    idle.schema_lock_shared().await.unwrap();
+    idle.schema_unlock().await.unwrap();
+    change(&e, &idle, "delete").await.unwrap();
+    idle.commit().await.unwrap();
+    first.await.unwrap().unwrap();
+    if let Some(task) = second {
+        let r = task.await.unwrap();
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    }
+    if also == "table" {
+        while e.table_get_id("db/t").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else {
+        let mut want = changed("delete");
+        want.push((20, 20, 0));
+        assert_eq!(rows(&e, "db/t").await, want);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The transaction of the drop has changed the table itself. It waits for
+/// others only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_drop_after_own_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let other = begin(&e).await;
+    change(&e, &other, "delete").await.unwrap();
+    let id = index_id(&e, "db/t", "by_b").await;
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let d = begin(&e2).await;
+        change(&e2, &d, "insert").await?;
+        d.schema_lock_exclusive().await?;
+        d.index_drop(id).await?;
+        d.commit().await
+    });
+    assert!(waits(&e, &task, 1).await);
+    other.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    let mut want = changed("delete");
+    want.push((20, 20, 0));
+    assert_eq!(rows(&e, "db/t").await, want);
+    assert_eq!(n_indexes(&e).await, 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A change waits for a drop, which commits its transaction before it frees
+/// the tree. The change waits until the drop is done, also if the caller
+/// of the drop gives it up.
+#[rstest]
+#[tokio::test]
+async fn a_change_waits_for_the_end_of_an_index_drop(
+    #[values("insert", "update", "delete")] what: &'static str,
+    #[values(true, false)] give_up: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let (go, task) = changes_later(&e, what, true).await;
+    let committed = events.pause_at(|_: &DdlCommitted| true);
+    let dropping = drops(&e).await;
+    let committed = committed.reached().await;
+    go.send(()).unwrap();
+    assert!(waits(&e, &task, 1).await);
+    if give_up {
+        dropping.abort();
+        assert!(dropping.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(waits(&e, &task, 1).await);
+        drop(committed);
+    } else {
+        drop(committed);
+        dropping.await.unwrap().unwrap();
+    }
+    task.await.unwrap().unwrap();
+    assert_eq!(n_indexes(&e).await, 1);
+    assert_eq!(rows(&e, "db/t").await, changed(what));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

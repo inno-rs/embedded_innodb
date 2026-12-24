@@ -47,6 +47,7 @@ use crate::{
         },
         trx0sys::TrxSys,
     },
+    ut::ut0probe::probe,
 };
 
 /// The [`RowPurge`] of a [`RowEnv`].
@@ -387,6 +388,7 @@ impl RowPurger {
             None => None,
         };
         let Some(table) = self.env.table(pars.table_id) else { return Ok(()) };
+        probe!(PurgeHasTable { table: pars.table_id });
         let clust = table.clust();
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
         let upd: Upd = row_upd_from_undo(&table, &undo)?;

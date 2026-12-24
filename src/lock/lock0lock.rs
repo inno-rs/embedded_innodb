@@ -1977,6 +1977,30 @@ impl LockSys {
         st.trxs.contains_key(&trx_id) && st.table_has(trx_id, table_id, mode)
     }
 
+    /// Gives the S and X locks that `from` has on table `table_id` to `to`,
+    /// which can keep them when `from` commits. They stay where they are in
+    /// the queue, so nobody who waits gets in between.
+    pub fn hand_over_table_locks(
+        &self,
+        from: TrxId,
+        to: &TrxHandle,
+        table_id: u64,
+    ) {
+        let mut st = self.shared.state.lock();
+        let to = st.ensure_trx(to);
+        for id in st.table_locks(table_id).to_vec() {
+            let l = st.locks.get_mut(&id).expect("lock in queue");
+            if l.trx_id == from
+                && !l.is_wait()
+                && matches!(l.mode(), LockMode::S | LockMode::X)
+            {
+                l.trx_id = to;
+                st.trx_mut(from).locks.retain(|i| *i != id);
+                st.trx_mut(to).locks.push(id);
+            }
+        }
+    }
+
     /// `lock_is_table_exclusive`: the table is locked only by `trx_id`,
     /// with IX and possibly AUTO_INC.
     pub fn is_table_exclusive(&self, table_id: u64, trx_id: TrxId) -> bool {
