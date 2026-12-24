@@ -151,9 +151,14 @@ pub(crate) struct LogSynced {
     pub(crate) up_to: Lsn,
 }
 
-/// The power failed: what was not synced is lost, or left in part.
+/// The engine has died. If the power failed, what was not synced is lost, or
+/// left in part. If only the process was killed, all that it wrote is there,
+/// but no more durable than before.
 #[derive(Debug, Clone)]
-pub(crate) struct PowerOff;
+pub(crate) struct EngineDied {
+    /// The next start can read log that is not durable.
+    pub(crate) unsynced_log: bool,
+}
 
 // ---------------------------------------------------------------------
 // Recording.
@@ -437,6 +442,17 @@ impl<'a> Before<'a> {
             .find(|&&i| is_it(self.trace.get(i).unwrap()))?;
         self.used.borrow_mut().insert(*i);
         self.trace.get(*i)
+    }
+
+    /// The last `E`, and the events before it.
+    pub(crate) fn split<E: Event>(&self) -> Option<(&'a E, Before<'a>)> {
+        let places = self.trace.places::<E>();
+        let n = places.partition_point(|&i| i < self.end);
+        let end = *places[..n].last()?;
+        self.used.borrow_mut().insert(end);
+        let before =
+            Before { trace: self.trace, end, used: RefCell::default() };
+        Some((self.trace.get(end).unwrap(), before))
     }
 
     /// The last `E`.

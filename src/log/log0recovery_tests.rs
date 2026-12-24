@@ -3,7 +3,10 @@
 //! exactly as the workload left it in memory.
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, path::Path};
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    };
 
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -31,6 +34,7 @@ mod tests {
         mach::mach0data::{mach_read_from_8, mach_write_to_4},
         mtr::mtr0types::MlogType,
         os::os0io::default_backend,
+        tests::test0fsync::FsyncCounter,
         trx::trx0sys::{
             TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
             TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
@@ -448,6 +452,104 @@ mod tests {
         db.assert_pages_recovered(&db.store);
     }
 
+    /// A killed process can leave log that is not durable. Recovery makes
+    /// it so, in every file.
+    #[tokio::test]
+    async fn the_log_is_durable_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::create(dir.path(), 9, true).await;
+        let end = db.mtr(3).await;
+        db.log().write_to(end, false).await.unwrap();
+        db.log = None;
+        let io = FsyncCounter::default();
+        let files = LogFiles::open(&io, dir.path(), 2).await.unwrap();
+        recv_recovery_from_checkpoint_start(files, &db.store, &cfg())
+            .await
+            .unwrap();
+        for name in ["ib_logfile0", "ib_logfile1"] {
+            assert!(io.fsyncs(|f| f == name) > 0, "{name}");
+        }
+    }
+
+    /// The log file and the offset in it of the block at `lsn`.
+    fn log_block_at(
+        dir: &Path,
+        geometry: LogGroupGeometry,
+        lsn: Lsn,
+    ) -> (PathBuf, usize) {
+        let header = std::fs::read(dir.join("ib_logfile0")).unwrap();
+        let (cp, _) =
+            recv_find_max_checkpoint(&header[..LOG_FILE_HDR_SIZE]).unwrap();
+        let off = geometry.calc_lsn_offset(lsn, cp.lsn, u64::from(cp.offset));
+        let (file, at) = geometry.file_and_offset(off);
+        (dir.join(format!("ib_logfile{file}")), at as usize)
+    }
+
+    /// Log that an earlier recovery left behind, because a block before it
+    /// was missing, is still in the files. When the new log has grown up to
+    /// it and its own next block was lost, the old one must not be taken
+    /// for it.
+    #[tokio::test]
+    async fn log_of_before_the_last_recovery_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::create(dir.path(), 8, true).await;
+        db.run(40).await;
+        db.flush_pages(1.0).await;
+        db.checkpoint().await;
+        let mid = db.log().get_lsn();
+        let mut states = vec![(mid, db.pages.clone())];
+        while db.log().get_lsn() < mid + 40 * LOG_BLOCK_SIZE as Lsn {
+            let end = db.mtr(3).await;
+            db.log().flush_up_to(end).await.unwrap();
+            states.push((end, db.pages.clone()));
+        }
+        let geometry = db.log().geometry();
+        db.log = None;
+        // The first block after `mid` is missing.
+        let block_size = LOG_BLOCK_SIZE as Lsn;
+        let first = mid - mid % block_size + block_size;
+        let (path, at) = log_block_at(dir.path(), geometry, first);
+        let mut f = std::fs::read(&path).unwrap();
+        f[at..at + LOG_BLOCK_SIZE].fill(0);
+        std::fs::write(&path, &f).unwrap();
+
+        let (log, report) =
+            recover(dir.path(), &db.store, &cfg()).await.unwrap();
+        states.retain(|(end, _)| *end <= report.recovered_lsn);
+        db.pages = states.last().unwrap().1.clone();
+        db.pages.values_mut().for_each(|m| m.oldest = None);
+        db.log = Some(log);
+        // The new log grows over the first of the old blocks.
+        let mut end = report.recovered_lsn;
+        while end < first + 2 * block_size {
+            end = db.mtr(1).await;
+            states.push((end, db.pages.clone()));
+        }
+        let last = end - end % block_size;
+        let (path, at) = log_block_at(dir.path(), geometry, last);
+        let mut old = std::fs::read(&path).unwrap();
+        let old = old.drain(at..at + LOG_BLOCK_SIZE).collect::<Vec<_>>();
+        assert_eq!(log_block_get_data_len(&old), LOG_BLOCK_SIZE);
+        db.log().flush_up_to(end).await.unwrap();
+        db.log = None;
+        // All of that write but its last block survives.
+        let mut f = std::fs::read(&path).unwrap();
+        f[at..at + LOG_BLOCK_SIZE].copy_from_slice(&old);
+        std::fs::write(&path, &f).unwrap();
+
+        let (_log, report) =
+            recover(dir.path(), &db.store, &cfg()).await.unwrap();
+        let (want_lsn, want_pages) = states
+            .iter()
+            .rev()
+            .find(|(e, _)| *e <= last + LOG_BLOCK_HDR_SIZE as Lsn)
+            .unwrap();
+        assert!(!report.found_corrupt_log);
+        assert_eq!(report.recovered_lsn, *want_lsn);
+        db.pages = want_pages.clone();
+        db.assert_pages_recovered(&db.store);
+    }
+
     #[tokio::test]
     async fn torn_log_block_ends_the_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -467,18 +569,11 @@ mod tests {
         let geometry = db.log().geometry();
         db.log = None;
         // Tear the second block after `mid`.
-        let header = std::fs::read(dir.path().join("ib_logfile0")).unwrap();
-        let (cp, _) =
-            recv_find_max_checkpoint(&header[..LOG_FILE_HDR_SIZE]).unwrap();
         let block_lsn =
             mid - mid % LOG_BLOCK_SIZE as Lsn + LOG_BLOCK_SIZE as Lsn;
-        let off =
-            geometry.calc_lsn_offset(block_lsn, cp.lsn, u64::from(cp.offset));
-        let (file, in_file) = geometry.file_and_offset(off);
-        let path = dir.path().join(format!("ib_logfile{file}"));
+        let (path, at) = log_block_at(dir.path(), geometry, block_lsn);
         let mut f = std::fs::read(&path).unwrap();
-        let block =
-            &mut f[in_file as usize..in_file as usize + LOG_BLOCK_SIZE];
+        let block = &mut f[at..at + LOG_BLOCK_SIZE];
         assert_eq!(log_block_get_data_len(block), LOG_BLOCK_SIZE);
         block[100] ^= 0xFF; // the checksum no longer matches
         std::fs::write(&path, &f).unwrap();

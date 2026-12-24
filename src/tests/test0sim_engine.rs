@@ -5,8 +5,9 @@
 //! several rounds, starts the engine on what the last power failure left,
 //! checks the contents, and works until the power fails at a random step of
 //! its I/O. That can be in recovery, in the check or in the shutdown too.
-//! In the last round the engine finishes its work, shuts down and is
-//! checked once more.
+//! Some of the failures are only kills of the process, which lose nothing
+//! but make the next power failure harder to survive. In the last round the
+//! engine finishes its work, shuts down and is checked once more.
 //!
 //! The work: [`DML_TASKS`] tasks run transactions of inserts, updates and
 //! deletes on rows they own in two shared tables, with `BLOB`s of several
@@ -146,6 +147,9 @@ struct Model {
     /// file, and then no table of that name can be created.
     next_table: u32,
     tasks: Vec<Task>,
+    /// The tables that a transaction began to drop, see
+    /// [`Reveal::HalfDrops`].
+    drops: BTreeSet<String>,
     /// The log of the engine that did the work.
     log: Option<Arc<Log>>,
     /// When the power failed during the work.
@@ -442,8 +446,13 @@ async fn scan(
 }
 
 /// Reads every table through every index. With `validate` (when nothing
-/// else runs) also checks the trees and tablespaces.
-async fn read_all(e: &Engine, validate: bool) -> Found {
+/// else runs) also checks the trees and tablespaces. A table in `drops` that
+/// cannot be opened counts as dropped.
+async fn read_all(
+    e: &Engine,
+    validate: bool,
+    drops: &BTreeSet<String>,
+) -> Found {
     // The shared ones at once, while transactions that recovery found open
     // are still rolled back.
     let mut found = Found::new();
@@ -465,7 +474,19 @@ async fn read_all(e: &Engine, validate: bool) -> Found {
     .await
     .unwrap();
     trx.commit().await.unwrap();
-    read_tables(e, names, validate, &mut found).await;
+    let mut there = Vec::new();
+    let trx = begin(e).await;
+    for name in names {
+        let half_dropped = drops.contains(&name)
+            && e.open_table(&name, Some(&trx))
+                .await
+                .is_err_and(|x| x == DbErr::Corruption);
+        if !half_dropped {
+            there.push(name);
+        }
+    }
+    trx.commit().await.unwrap();
+    read_tables(e, there, validate, &mut found).await;
     found
 }
 
@@ -637,7 +658,11 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
             }
             (_, Some(name)) => {
                 trx.schema_lock_exclusive().await.unwrap();
-                m.lock().tasks[DDL_TASK].dropping = Some(name.clone());
+                {
+                    let mut m = m.lock();
+                    m.tasks[DDL_TASK].dropping = Some(name.clone());
+                    m.drops.insert(name.clone());
+                }
                 trx.table_drop(&name).await.unwrap();
                 ops.push(Op::Drop(name));
             }
@@ -669,6 +694,14 @@ impl Setup {
         .unwrap_or_else(|e| panic!("startup: {e:?}"))
     }
 
+    async fn read(&self, e: &Engine, m: &Shared, validate: bool) -> Found {
+        let mut drops = BTreeSet::new();
+        if !self.disk.reveals(Reveal::HalfDrops) {
+            drops.clone_from(&m.lock().drops);
+        }
+        read_all(e, validate, &drops).await
+    }
+
     /// Creates the database and the shared tables.
     async fn create_database(self) {
         let e = self.start().await;
@@ -688,12 +721,12 @@ impl Setup {
         let mode = self.mode;
         let mut e = self.start().await;
         // At once, while recovered transactions may be rolled back.
-        let found = read_all(&e, false).await;
+        let found = self.read(&e, &m, false).await;
         m.lock().check(found, mode);
         if last || rng.below(3) == 0 {
             e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
             e = self.start().await;
-            let found = read_all(&e, true).await;
+            let found = self.read(&e, &m, true).await;
             m.lock().check(found, mode);
         }
 
@@ -718,10 +751,8 @@ impl Setup {
             n_trx,
         )));
         let srv = e.srv().unwrap().clone();
-        // The bugs behind these two need a long log after the checkpoint.
-        let rare = self.disk.reveals(Reveal::LogTail)
-            || self.disk.reveals(Reveal::OldCopies);
-        let max_ms = if rare { 2000 } else { 500 };
+        // Some bugs need a long log after the checkpoint.
+        let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
         let checkpoints = tokio::spawn(async move {
             loop {
                 let ms = 100 + rng.below(max_ms);
@@ -739,7 +770,7 @@ impl Setup {
         let _ = checkpoints.await;
         e.shutdown(ShutdownMode::Normal).await.unwrap();
         let e = self.start().await;
-        let found = read_all(&e, true).await;
+        let found = self.read(&e, &m, true).await;
         // Nothing may be missing after a shutdown.
         m.lock().check(found, 1);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -750,11 +781,12 @@ impl Setup {
 // Runs.
 
 /// Lets the machine run `work` until that is done or the power fails, whose
-/// time it returns, and then turns it off.
+/// time it returns, and then turns it off. If `kill`, only the process ends.
 fn live(
     disk: &Disk,
     events: &Recorder,
     work: impl Future<Output = ()>,
+    kill: bool,
 ) -> Option<Instant> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -778,7 +810,11 @@ fn live(
     // What was running stops where it is: dropping it would run code that a
     // machine without power does not.
     std::mem::forget((rt, work));
-    disk.power_off();
+    if kill {
+        disk.kill();
+    } else {
+        disk.power_off();
+    }
     failed_at
 }
 
@@ -818,7 +854,8 @@ fn simulate(seed: u64, opts: Options) -> String {
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
-        if let Some(now) = live(&disk, &events, work) {
+        let kill = round > 0 && !last && rng.below(4) == 0;
+        if let Some(now) = live(&disk, &events, work, kill) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
         }
@@ -852,7 +889,7 @@ impl Machine {
             let disk = Disk::new(1, Path::new(HOME), Options::default());
             let m = Machine { disk, events: Recorder::default() };
             let _listening = m.events.listen();
-            live(&m.disk, &m.events, m.setup().create_database());
+            live(&m.disk, &m.events, m.setup().create_database(), false);
             test(m);
         };
         std::thread::scope(|s| {
@@ -870,9 +907,14 @@ impl Machine {
     /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
     /// is not shut down.
     fn live(&self, work: impl AsyncFnOnce(Engine)) {
-        live(&self.disk, &self.events, async {
-            work(self.setup().start().await).await;
-        });
+        live(
+            &self.disk,
+            &self.events,
+            async {
+                work(self.setup().start().await).await;
+            },
+            false,
+        );
     }
 }
 
@@ -905,15 +947,9 @@ mod tests {
             skip: [Skip::Log, Skip::Data, Skip::Doublewrite]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
-            reveal: [
-                Reveal::Names,
-                Reveal::Sizes,
-                Reveal::Logs,
-                Reveal::LogTail,
-                Reveal::OldCopies,
-            ]
-            .into_iter()
-            .find(|s| has(&format!("{:?}", Some(s)))),
+            reveal: [Reveal::Names, Reveal::HalfDrops]
+                .into_iter()
+                .find(|s| has(&format!("{:?}", Some(s)))),
             plant: [
                 Plant::PageBeforeLog,
                 Plant::CommitBeforeSync,
@@ -1044,15 +1080,19 @@ mod tests {
         }
     }
 
-    /// Leaving out an fsync is found in the contents of the tables: `seed`
-    /// fails, twice in the same way, and only without the fsync.
-    fn finds(skip: Skip, seed: u64) {
+    /// Leaving out an fsync is found in the contents of the tables: a run
+    /// fails, twice in the same way, and only without the fsync. `first` is
+    /// the seed of such a run. After a change of the I/O order it can be a
+    /// later one, which takes longer to find.
+    fn finds(skip: Skip, first: u64) {
         let opts = Options {
             skip: Some(skip),
             only_contents: true,
             ..Options::default()
         };
-        let out = run(seed, opts).expect_err("not found");
+        let (seed, out) = (first..first + 100)
+            .find_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .expect("not found");
         println!("{skip:?}, seed {seed}: {}", reason(&out));
         assert_eq!(reason(&run(seed, opts).unwrap_err()), reason(&out));
         run(seed, Options::default()).unwrap();
@@ -1060,7 +1100,7 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_log() {
-        finds(Skip::Log, 1);
+        finds(Skip::Log, 2);
     }
 
     #[test]
@@ -1070,7 +1110,7 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
-        finds(Skip::Doublewrite, 11);
+        finds(Skip::Doublewrite, 9);
     }
 
     /// A rule finds in `seed` what `opts` breaks, and says `why`.
@@ -1183,37 +1223,14 @@ mod tests {
         }
     }
 
-    /// `write_up_to_task` (log0log.rs) fsyncs only the log files that its
-    /// own write was to, not those of earlier writes without an fsync. When
-    /// the log goes on in the next file, the end of the last one may never
-    /// be fsynced. Recovery stops there: all commits after it are lost, and
-    /// data files with later changes are damaged. 1.0.6 fsyncs all files of
-    /// the log (`fil_flush`).
+    /// The start rolls a `DROP TABLE` back that a crash interrupted, commits
+    /// that, and only then finishes the drop. If the engine dies in between,
+    /// nothing at the next start says that the table is half dropped. It
+    /// stays, and opening it always fails with `DB_CORRUPTION`.
     #[test]
-    #[ignore = "BUG of the engine: a log file is left without an fsync"]
-    fn bug_log_file_without_fsync() {
-        with(Reveal::Logs, 12);
-    }
-
-    /// `Fil::extend_space_to_desired_size` does not fsync the longer file,
-    /// as 1.0.6 does. A log record can then survive that gives the
-    /// tablespace a size that its file does not have, and recovery does not
-    /// repair it.
-    #[test]
-    #[ignore = "BUG of the engine: the new size of a file is not fsynced"]
-    fn bug_extended_file_without_fsync() {
-        with(Reveal::Sizes, 3);
-    }
-
-    /// The pool uses the two blocks of the doublewrite buffer in any order,
-    /// so that the first can have an older copy of a page than the second.
-    /// `DblwrArea::restore_pages` restores the first copy that it finds. If
-    /// that is older than the checkpoint, changes are missing. In 1.0.6
-    /// the newest batch always comes first.
-    #[test]
-    #[ignore = "BUG of the engine: an old copy of a torn page is restored"]
-    fn bug_old_copy_in_doublewrite_buffer() {
-        with(Reveal::OldCopies, 232);
+    #[ignore = "BUG of the engine: a crash at the start loses a drop"]
+    fn bug_crash_before_a_drop_is_finished() {
+        with(Reveal::HalfDrops, 186);
     }
 
     /// A crash after a rename that is not committed. Recovery undoes it
@@ -1226,15 +1243,11 @@ mod tests {
         run(4114, Options::default()).unwrap();
     }
 
-    /// `Log::checkpoint_at_oldest` tries the lock of the checkpoint, and if
-    /// it is taken waits for it, lets go of it and is called again. With
-    /// two tasks waiting, the lock always goes to one of them, so that none
-    /// ever gets it at the first try: all run in circles. (The simulation
-    /// found it in a run with few checkpoints, where the tasks waited in
-    /// `free_check`.)
+    /// Tasks that wait for each other's checkpoint all come to an end. (The
+    /// simulation found that they did not, in a run with few checkpoints,
+    /// where the tasks waited in `free_check`.)
     #[tokio::test]
-    #[ignore = "BUG of the engine: tasks wait forever for a checkpoint"]
-    async fn bug_checkpoint_livelock() {
+    async fn concurrent_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = config(1, "fsync");
         let home = format!("{}/", dir.path().display());

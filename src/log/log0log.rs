@@ -332,7 +332,7 @@ impl LogState {
         st.buf_free = (lsn % LOG_BLOCK_SIZE as Lsn) as usize;
         st.buf_next_to_write = st.buf_free;
         st.written_to_all_lsn = lsn;
-        // The log up to `lsn` is in the files: nothing to fsync for it.
+        // Recovery fsynced the log that it found.
         st.flushed_to_disk_lsn = lsn;
         st.write_lsn = lsn;
         st.current_flush_lsn = lsn;
@@ -616,6 +616,9 @@ impl LogState {
     /// Start a checkpoint at `oldest_lsn`; `None` if not needed. Returns
     /// the block and the offset in file 0 to write it to.
     ///
+    /// The caller may have waited for a newer checkpoint. The log before
+    /// that one can be overwritten, so this one is never before it.
+    ///
     /// ref: log/log0log.c `log_checkpoint`, `log_group_checkpoint`.
     pub(crate) fn prepare_checkpoint(
         &mut self,
@@ -625,6 +628,7 @@ impl LogState {
         if !write_always && self.last_checkpoint_lsn >= oldest_lsn {
             return None;
         }
+        let oldest_lsn = oldest_lsn.max(self.last_checkpoint_lsn);
         self.next_checkpoint_lsn = oldest_lsn;
         let cp = Checkpoint::new(
             self.next_checkpoint_no,
@@ -648,8 +652,9 @@ struct Shared {
     state: Mutex<LogState>,
     /// Log files, `None` for a detached log.
     files: Option<Vec<Arc<dyn IoFile>>>,
-    /// Serializes file writes (the reference allows one at a time).
-    writer: AsyncMutex<()>,
+    /// Serializes file writes (the reference allows one at a time). For
+    /// each file, whether it was written since its last fsync in a flush.
+    writer: AsyncMutex<Vec<bool>>,
     /// Serializes checkpoint writes.
     checkpointer: AsyncMutex<()>,
     /// Broadcasts `flushed_to_disk_lsn`.
@@ -697,11 +702,12 @@ impl Log {
         files: Option<Vec<Arc<dyn IoFile>>>,
     ) -> Self {
         let (flushed_tx, _) = watch::channel(state.flushed_to_disk_lsn);
+        let unsynced = vec![false; files.as_ref().map_or(0, Vec::len)];
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(state),
                 files,
-                writer: AsyncMutex::new(()),
+                writer: AsyncMutex::new(unsynced),
                 checkpointer: AsyncMutex::new(()),
                 flushed_tx,
                 failed: Mutex::new(false),
@@ -724,6 +730,7 @@ impl Log {
             let path = dir.join(format!("ib_logfile{i}"));
             let f = backend.open(path, CreateMode::OsFileCreate).await?;
             f.set_len(geometry.file_size).await?;
+            f.fsync().await?;
             files.push(f);
         }
         Ok(Self::with_files(files, geometry, buf_size))
@@ -925,7 +932,10 @@ impl Log {
             else {
                 return Ok(false);
             };
-            probe!(CheckpointStarted { lsn: oldest });
+            // (It can be newer than `oldest`.)
+            probe!(CheckpointStarted {
+                lsn: shared.state.lock().next_checkpoint_lsn
+            });
             if let Some(files) = &shared.files {
                 files[0].write_all_at(block.to_vec(), slot as u64).await?;
                 // ref: log_io_complete (checkpoint write).
@@ -934,7 +944,9 @@ impl Log {
                 }
             }
             shared.state.lock().complete_checkpoint();
-            probe!(CheckpointDone { lsn: oldest });
+            probe!(CheckpointDone {
+                lsn: shared.state.lock().last_checkpoint_lsn
+            });
             Ok(true)
         })
         .await
@@ -1062,8 +1074,8 @@ impl Log {
 
     /// Write a checkpoint at the buffer pool's oldest modification (or the
     /// current LSN if the pool is clean): the data files are synced and
-    /// the log flushed up to that LSN first. Returns `false` if another
-    /// checkpoint write was running (if `sync`, after it finished).
+    /// the log flushed up to that LSN first. If another checkpoint is
+    /// being written, waits for it if `sync`, and else returns `false`.
     ///
     /// ref: log/log0log.c `log_checkpoint`.
     pub async fn checkpoint_at_oldest<P: Preflush + ?Sized>(
@@ -1086,19 +1098,17 @@ impl Log {
         if !write_always && self.last_checkpoint_lsn() >= oldest {
             return Ok(true);
         }
-        let Ok(guard) = self.shared.checkpointer.try_lock() else {
-            if sync {
-                drop(self.shared.checkpointer.lock().await);
-            }
+        if !sync && self.shared.checkpointer.try_lock().is_err() {
             return Ok(false);
-        };
-        drop(guard);
+        }
+        // 1.0.6 waits and then starts again. That can go on forever if
+        // several tasks wait, because one of them always has the lock.
         self.checkpoint(Some(oldest), write_always).await?;
         Ok(true)
     }
 
     /// Flush the buffer pool up to `lsn` (`None`: everything) and write a
-    /// checkpoint, retrying until both succeed.
+    /// checkpoint.
     ///
     /// ref: log/log0log.c `log_make_checkpoint_at`.
     pub async fn make_checkpoint_at<P: Preflush + ?Sized>(
@@ -1108,7 +1118,7 @@ impl Log {
         write_always: bool,
     ) -> Result<(), DbErr> {
         while !pool.flush_list(lsn.unwrap_or(Lsn::MAX), true).await? {}
-        while !self.checkpoint_at_oldest(pool, true, write_always).await? {}
+        self.checkpoint_at_oldest(pool, true, write_always).await?;
         Ok(())
     }
 
@@ -1123,7 +1133,7 @@ impl Log {
         pool: &P,
     ) -> Result<(), DbErr> {
         self.set_fsp_free_limit(limit_mb);
-        while !self.checkpoint_at_oldest(pool, true, true).await? {}
+        self.checkpoint_at_oldest(pool, true, true).await?;
         Ok(())
     }
 
@@ -1149,7 +1159,7 @@ impl Shared {
         lsn: Lsn,
         flush: bool,
     ) -> Result<(), DbErr> {
-        let _w = self.writer.lock().await;
+        let mut unsynced = self.writer.lock().await;
         if *self.failed.lock() {
             return Err(DbErr::IoError);
         }
@@ -1162,16 +1172,18 @@ impl Shared {
         };
         let files = self.files.as_ref().expect("log with files");
         let result = async {
-            let mut touched = vec![false; files.len()];
             for op in ops {
-                touched[op.file] = true;
+                unsynced[op.file] = true;
                 files[op.file].write_all_at(op.bytes, op.offset).await?;
             }
             // ref: log_write_up_to: O_DSYNC files need no fsync.
             if flush && self.flush_method.lock().fsync_log_writes() {
-                for (f, t) in files.iter().zip(touched) {
-                    if t {
+                // Also the files of earlier writes that were not flushes:
+                // ref: `fil_flush` of the whole group.
+                for (f, unsynced) in files.iter().zip(unsynced.iter_mut()) {
+                    if *unsynced {
                         f.fsync().await?;
+                        *unsynced = false;
                     }
                 }
             }
@@ -1199,7 +1211,7 @@ impl Shared {
 /// and sync the log buffer about once a second
 /// (`srv_sync_log_buffer_in_background`) and checkpoint about every ten
 /// seconds (`log_checkpoint(TRUE, FALSE)`), keeping the margins
-/// (`log_free_check`) in between.
+/// (`log_free_check`) in between. It tries again after an error.
 pub struct LogBackgroundTask {
     stop: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<(), DbErr>>,
@@ -1217,17 +1229,25 @@ impl LogBackgroundTask {
         let handle = tokio::spawn(async move {
             let mut sync = tokio::time::interval(sync_period);
             let mut checkpoint = tokio::time::interval(checkpoint_period);
+            let mut last = Ok(());
             loop {
-                tokio::select! {
-                    _ = stopped.changed() => return Ok(()),
-                    _ = sync.tick() => {
+                let result = tokio::select! {
+                    _ = stopped.changed() => return last,
+                    _ = sync.tick() => async {
                         log.flush_up_to(log.get_lsn()).await?;
-                        log.free_check(&*pool).await?;
-                    }
+                        log.free_check(&*pool).await
+                    }.await,
                     _ = checkpoint.tick() => {
-                        log.checkpoint_at_oldest(&*pool, true, false).await?;
+                        log.checkpoint_at_oldest(&*pool, true, false)
+                            .await
+                            .map(|_| ())
                     }
+                };
+                // Not each time: a log that failed once fails forever.
+                if let (Err(e), Ok(())) = (&result, &last) {
+                    error!("the background log task failed: {e}");
                 }
+                last = result;
             }
         });
         Self { stop, handle }
@@ -1241,7 +1261,8 @@ impl LogBackgroundTask {
         Self::spawn(log, pool, Duration::from_secs(1), Duration::from_secs(10))
     }
 
-    /// Stop the task and wait for it; returns its first error, if any.
+    /// Stop the task and wait for it; returns the error of its last work,
+    /// if that failed.
     pub async fn stop(self) -> Result<(), DbErr> {
         let _ = self.stop.send(true);
         self.handle.await.map_err(|_| DbErr::Panic)?

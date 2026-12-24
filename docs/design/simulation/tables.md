@@ -80,7 +80,7 @@ Common plumbing that is missing, in order of value:
 | C11 | CREATE INDEX cut in the build or before the commit (known: `bug_unfinished_index_after_recovery`) | The index is gone from the loaded table too | before the commit: covered by `crash_undoes_a_ddl_and_rows_of_another_table`; in the build: ignored test on the sim branch | sim | high |
 | C12 | DROP INDEX cut before the first commit, between it and the freed tree, after it | `drop_all_temp_indexes` finishes it, table loads | covered at the end point: `crash_during_drop_index_drops_the_temp_index`; none for the others (engine_crash and sim never drop an index) | sim+ev | high |
 | C13 | DROP INDEX in a transaction with earlier changes: its internal commit (`dict0ddl.rs:277`) makes them permanent before the user commits | Documented; user rollback afterwards undoes nothing of them | none | real | medium |
-| C14 | Second crash during recovery's own clean-up (`rollback_recovered_dict_trxs` `srv0engine.rs:907`, `drop_all_temp_*` `:945`, `cleanup_after_rollback`) | Each of them can be repeated | by luck (sim: "Short lives often end in recovery") | sim+ev | high |
+| C14 | Second crash during recovery's own clean-up (`rollback_recovered_dict_trxs` `srv0engine.rs:907`, `drop_all_temp_*` `:945`, `cleanup_after_rollback`) | Each of them can be repeated | known bug for a drop: `bug_crash_before_a_drop_is_finished` in Sim; by luck for the others (sim: "Short lives often end in recovery") | sim+ev | high |
 | C15 | New space id used and synced, dictionary header id not yet; or ids of files whose tables were rolled back | No two tables get one space id after a restart | covered for ids in SYS_TABLES: `space_ids_start_above_sys_tables`; by luck for orphan files | sim | high |
 | C16 | Row id and table id counters (`reserve_row_id` `srv0engine.rs:1047`, `get_new_id`) handed out before the crash | No id is used twice by surviving rows | by luck (no crash test has a table without primary key) | sim | high |
 | C17 | `file_format_max_upgrade` (`srv0engine.rs:874`) lost after the table creation committed: it runs after the DDL and before the commit | The stamp is never lower than the formats in use | none | sim | low |
@@ -122,7 +122,7 @@ Common plumbing that is missing, in order of value:
 | E2 | **Log task ends for good at its first error** (`log/log0log.rs:1240` loop): no write each second, no checkpoint. B14 | With `flush_log_at_trx_commit` 0 and 2 at most about a second is lost, also after a passing data file error | none | sim+err | high |
 | E3 | Panic in a background task (debug assertion, corrupt page) | Visible to the user; shutdown reports it | none | sim | medium |
 | E4 | Pool flusher retries a batch that always fails (`buf/pool/backend.rs:962`) | No busy loop; users get an error instead of waiting | none | sim+err | medium |
-| E5 | Several tasks at the checkpoint lock (known: `bug_checkpoint_livelock`) | Each gets its checkpoint | covered (ignored test on the sim branch) | sim | medium |
+| E5 | Several tasks at the checkpoint lock (fixed) | Each gets its checkpoint | covered (`concurrent_checkpoints`) | sim | medium |
 | E6 | Log task's `free_check`, users in `check_margins`, dirty page X-latched by a user that itself waits for log space in `append` with latches held | Someone goes on | by luck (`free_check_keeps_the_log_from_overwriting_itself`, sim with 2 MB logs) | Shuttle (log and pool locks to `ut0sync`) | medium |
 | E7 | Insert buffer task against shutdown's own merge and against purge | Each entry merged once | by luck; `shutdown_merge_and_background_empty_the_insert_buffer` runs them one after the other | sim | high |
 | E8 | Purge task and `trim_mvcc_below_lsn` or the final `run_until_idle` at once | Each record purged once, no view loses a version | by luck: `trim_below_lsn_is_reader_safe_and_reclaims` calls the trim while the task is alive, but nothing makes the two overlap | Shuttle (the purge tests of the other branch) | high |
@@ -189,7 +189,7 @@ Nothing in main or in the sim branch makes a write, fsync, open, extend, rename 
 | H15 | **Disk full at extension of a data file.** `set_len` makes a sparse file (`os/os0file.rs:325`, `fil0fil.rs:973`), so the shortage shows at the page flush. B23 | The statement gets `DB_OUT_OF_FILE_SPACE`; the engine goes on after space was freed | none | sim+err with a byte budget and sparse files; real check on a small tmpfs | medium |
 | H16 | Disk full with the log files, also sparse at creation (`srv0start.rs:107`): first use of a log block fails, the log is then dead | Space of the log is there from the start | none | as H15 | medium |
 | H17 | `set_len` itself fails (quota, `EFBIG`): `OutOfFileSpace`, statement rolled back, and the rollback needs undo or space pages | Rollback works without new space | none | sim+err | high |
-| H18 | Extension succeeded, its log record not durable or the reverse (known: `bug_extended_file_without_fsync`) | File at least as long as the logged size | covered (ignored test on the sim branch) | sim | high |
+| H18 | Extension succeeded, its log record not durable or the reverse (fixed) | File at least as long as the logged size | covered (`extended_file_is_fsynced`) | sim | high |
 | H19 | `open` fails (`EMFILE`, `EACCES`) for an existing `.ibd` (`fil0fil.rs:423`) | Error for this statement, later ones work; the background tasks do not end (E1, E2) | none | sim+err | medium |
 | H20 | `open_files` limit reached, all files dirty or in use (`prepare_for_open` `fil0fil.rs:532`), many tasks at once | No hang; no fsync is skipped by closing a file | by luck: `open_files_limit_closes_idle_tablespace_files` and `a_file_with_io_in_flight_is_not_closed` are sequential | Shuttle (`Fil.state`, `nodes`) | high |
 | H21 | **Rename against a running page write**: `mark_modified` (`fil0fil.rs:748`) marks the old, emptied `FilSpace` after `rename_tablespace` moved its nodes (`:1160`). B24 | A finished write is always seen by the next `flush` | none | Shuttle or sim+ev, then power failure | high |
@@ -238,7 +238,7 @@ None of these was executed; "sure" is how sure I am from reading that the steps 
 * **B16 – A dropped `commit()` or `rollback()` future leaves the transaction open for ever**, with its locks. **Fixed** (#353). Sure: high. Steps: `timeout(.., trx.rollback())` ends early; another transaction then waits for one of its rows until its timeout.
 * **B23 – A full disk is noticed too late.** Sure: high that the files are sparse; 1.0.6 writes zeros when it extends. Inserts succeed and commit, then page flushes fail with ENOSPC, checkpoints stop, and once the log is full everything waits or fails.
 
-Known from the sim branch, not counted here as new: `bug_log_file_without_fsync`, `bug_extended_file_without_fsync`, `bug_old_log_after_the_end`, `bug_old_copy_in_doublewrite_buffer`, `bug_unfinished_index_after_recovery`, `bug_unfinished_rename_after_recovery`, `bug_checkpoint_livelock`, `directories_without_fsync`.
+Known from the sim branch, not counted here as new: `directories_without_fsync`, and seven that are fixed (the rename of C7, and A7, B7, C9, D1, E2 and I5 of `log.md`).
 
 ## Not looked at, or only in part
 

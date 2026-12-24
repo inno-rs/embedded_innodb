@@ -5,6 +5,7 @@
 //! fsynced, and a new file name until its directory is. [`Disk::power_off`]
 //! drops what is pending, except that a random prefix (whole blocks) of
 //! each pending write may survive: writes can be lost, torn and reordered.
+//! [`Disk::kill`] ends the process only, and keeps it all pending.
 //!
 //! [`Disk`] is an [`IoBackend`] over it. Every operation runs inline on the
 //! simulated thread and takes a random simulated time, so that tasks
@@ -16,8 +17,9 @@
 //!
 //! # What differs from the files of `turmoil-fs` 0.1
 //!
-//! * It is kinder than a real disk in the ways of [`Reveal`]. Most of them
-//!   hide a bug of the engine, which would otherwise hide all others.
+//! * It is kinder than a real disk in the way of [`Reveal::Names`].
+//! * The size that a file was given is durable after the next fsync of any
+//!   file, as with the journal of ext4 or XFS.
 //! * An fsync makes everything written to the file durable, also what was
 //!   written after the fsync began.
 //! * A rename is durable at once: `turmoil-fs` loses sight of writes to a
@@ -182,24 +184,10 @@ pub(crate) enum Reveal {
     /// says. Otherwise any fsync will do, as in practice with the journal
     /// of ext4 or XFS. The engine never syncs a directory, as 1.0.6.
     Names,
-    /// The size set with `set_len` is only durable after the next fsync of
-    /// any file, as with the journal of ext4 or XFS. Otherwise it is at
-    /// once.
-    Sizes,
-    /// An fsync of a log file is only for that file. Otherwise it is for
-    /// all log files.
-    Logs,
-    /// After a power failure the log files still have, behind the end of
-    /// the log, what was written there before. Otherwise the disk erases it
-    /// when the log goes on. `scan_log_recs` (log0recovery.rs) can read on
-    /// into such old blocks when the log has grown up to them: like 1.0.6,
-    /// it accepts a checkpoint number lower than the last one. A run with
-    /// an earlier version of this disk lost log that way; no seed is known
-    /// that does now.
-    LogTail,
-    /// After a power failure the doublewrite buffer can have an old and a
-    /// new copy of a page. Otherwise the disk erases the old one.
-    OldCopies,
+    /// The engine can leave a table for ever that it had begun to drop, and
+    /// that cannot be opened (not a matter of the disk). Otherwise the test
+    /// takes it for dropped.
+    HalfDrops,
 }
 
 /// How the disk behaves, and what else is special about a run.
@@ -253,9 +241,9 @@ impl LogProgress {
         }
     }
 
-    /// The files for which `is_it` holds were synced.
-    fn sync(&mut self, is_it: impl Fn(&Path) -> bool) {
-        self.unsynced.retain(|_, b| !is_it(&b.file));
+    /// `file` was synced.
+    fn sync(&mut self, file: &Path) {
+        self.unsynced.retain(|_, b| b.file != file);
         let first = self.unsynced.values().next();
         self.synced = first.map_or(self.written, |b| b.synced);
     }
@@ -301,8 +289,6 @@ struct State {
     /// For each name, whether the file it stands for still exists. Shared
     /// with the open handles.
     alive: BTreeMap<PathBuf, Arc<AtomicBool>>,
-    /// Whether the log was not written since the last power failure.
-    old_tail: bool,
     /// Whether the last write to `ibdata1` was to the doublewrite buffer.
     in_dblwr: bool,
     /// For each data file, the pages written since it was last synced.
@@ -367,7 +353,6 @@ impl Disk {
                 sizes: BTreeMap::new(),
                 journal: BTreeMap::new(),
                 alive: BTreeMap::new(),
-                old_tail: false,
                 in_dblwr: false,
                 unsynced_pages: BTreeMap::new(),
                 log: LogProgress::default(),
@@ -410,22 +395,33 @@ impl Disk {
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
         self.replay_journal();
-        if !self.reveals(Reveal::OldCopies) {
-            self.erase_old_copies();
+        {
+            let mut st = self.0.st.lock();
+            st.names.clear();
+            st.unsynced_pages.clear();
+            st.log.power_off();
         }
+        self.restart(false);
+    }
+
+    /// Kills the process instead: all that it wrote is still there, but no
+    /// more durable than before.
+    pub(crate) fn kill(&self) {
+        self.restart(true);
+    }
+
+    fn restart(&self, killed: bool) {
         let hash = self.hash_files();
         let mut st = self.0.st.lock();
         st.hash.add(hash);
         st.fail_at = u64::MAX;
         st.failed = false;
-        st.names.clear();
         st.alive.clear();
-        st.old_tail = !self.reveals(Reveal::LogTail);
-        st.unsynced_pages.clear();
-        st.log.power_off();
-        probe!(locked, PowerOff {});
+        let unsynced_log = !st.log.unsynced.is_empty();
+        probe!(locked, EngineDied { unsynced_log });
         if self.0.opts.trace {
-            println!("{} power off, files {hash:016x}", st.steps);
+            let why = if killed { "kill" } else { "power off" };
+            println!("{} {why}, files {hash:016x}", st.steps);
         }
     }
 
@@ -443,82 +439,6 @@ impl Disk {
             true
         });
         st.sizes = st.journal.clone();
-    }
-
-    /// Erases each copy of a page in the doublewrite buffer that has a
-    /// newer one there: makes it an unused page of the buffer.
-    fn erase_old_copies(&self) {
-        let _g = self.0.fs.enter();
-        let mut files = Vec::new();
-        self.walk(|path, _| {
-            if name_is(path, "ibdata") {
-                files.push(path.to_owned());
-            }
-        });
-        for path in files {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let mut newest = BTreeMap::new();
-            for n in DBLWR_PAGES {
-                let mut page = vec![0; UNIV_PAGE_SIZE];
-                let at = n * UNIV_PAGE_SIZE as u64;
-                if file.read_exact_at(&mut page, at).is_err() {
-                    return;
-                }
-                let lsn = mach_read_from_8(&page[FIL_PAGE_LSN..]);
-                // A torn copy does not count.
-                let end = UNIV_PAGE_SIZE - 4;
-                if lsn as u32 != mach_read_from_4(&page[end..]) {
-                    continue;
-                }
-                let id = (
-                    mach_read_from_4(&page[FIL_PAGE_SPACE_ID..]),
-                    mach_read_from_4(&page[FIL_PAGE_OFFSET..]),
-                );
-                let Some((old_lsn, old)) = newest.insert(id, (lsn, n)) else {
-                    continue;
-                };
-                let old = if old_lsn > lsn {
-                    newest.insert(id, (old_lsn, old));
-                    n
-                } else {
-                    old
-                };
-                let at = old * UNIV_PAGE_SIZE as u64;
-                let unused = |field: usize, x: u32| {
-                    file.write_all_at(&x.to_be_bytes(), at + field as u64)
-                        .unwrap();
-                };
-                unused(FIL_PAGE_SPACE_ID, 0);
-                unused(FIL_PAGE_OFFSET, old as u32);
-            }
-            file.sync_all().unwrap();
-        }
-    }
-
-    /// Erases what follows the log, whose next write is at `offset` of
-    /// `path`.
-    fn erase_old_tail(&self, path: &Path, offset: u64) {
-        // More than one mini-transaction or write has, and less than the
-        // engine keeps free.
-        let mut left = 512 << 10;
-        let mut path = path.to_owned();
-        // The first block can have the end of the log.
-        let mut at = offset + LOG_BLOCK_SIZE as u64;
-        while left > 0 {
-            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-            let len = file.metadata().unwrap().len();
-            let n = left.min(len.saturating_sub(at));
-            file.write_all_at(&vec![0; n as usize], at).unwrap();
-            file.sync_all().unwrap();
-            left -= n;
-            at = LOG_FILE_HDR_SIZE as u64;
-            let other = if name_is(&path, "ib_logfile0") { 1 } else { 0 };
-            path.set_file_name(format!("ib_logfile{other}"));
-        }
     }
 
     /// Commits the changes of names and sizes to the journal.
@@ -624,16 +544,6 @@ impl Disk {
         fs::sync_dir(dir).unwrap();
         let mut st = self.0.st.lock();
         st.names.retain(|p| parent(p) != dir);
-    }
-
-    /// Makes the log files in `dir` durable.
-    fn sync_logs(&self, dir: &Path) {
-        for e in fs::read_dir(dir).unwrap() {
-            let path = e.unwrap().path();
-            if name_is(&path, "ib_logfile") {
-                fs::File::open(path).unwrap().sync_all().unwrap();
-            }
-        }
     }
 
     /// `path` stands for another file, or none, from now on.
@@ -834,12 +744,6 @@ impl Handle {
         h.add_bytes(buf);
         self.disk.begin("write", &self.path, h.0).await;
         if self.alive() {
-            if name_is(&self.path, "ib_logfile")
-                && offset >= LOG_FILE_HDR_SIZE as u64
-                && std::mem::take(&mut self.disk.0.st.lock().old_tail)
-            {
-                self.disk.erase_old_tail(&self.path, offset);
-            }
             self.err("write", self.file.write_all_at(buf, offset))?;
             if name_is(&self.path, "ibdata") {
                 let page = offset / UNIV_PAGE_SIZE as u64;
@@ -891,9 +795,7 @@ impl Handle {
         let pages = st.unsynced_pages.remove(&self.path).unwrap_or_default();
         probe!(locked, FileSynced { file: self.path.clone(), pages });
         if name_is(&self.path, "ib_logfile") {
-            // See `Reveal::Logs`.
-            let all = !self.disk.reveals(Reveal::Logs);
-            st.log.sync(|file| all || file == self.path);
+            st.log.sync(&self.path);
             probe!(locked, LogSynced { up_to: st.log.synced });
         }
     }
@@ -920,9 +822,6 @@ impl Handle {
             return Ok(());
         }
         self.err("fsync", self.file.sync_all())?;
-        if is_log && !self.disk.reveals(Reveal::Logs) {
-            self.disk.sync_logs(parent(&self.path));
-        }
         self.disk.commit_journal();
         self.report_sync();
         Ok(())
@@ -938,9 +837,6 @@ impl Handle {
             self.err("set_len", self.file.set_len(size))?;
             let mut st = self.disk.0.st.lock();
             st.sizes.insert(self.path.clone(), size);
-            if !self.disk.reveals(Reveal::Sizes) {
-                st.journal.insert(self.path.clone(), size);
-            }
         }
         self.disk.end(0).await;
         Ok(())

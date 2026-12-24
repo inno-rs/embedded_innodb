@@ -105,6 +105,7 @@ pub async fn srv_open_or_create_log_files(
                     path.display()
                 );
                 f.set_len(cfg.file_size).await?;
+                f.fsync().await?;
                 created.push(f);
             }
             Err(e) if e.kind == OsErrorKind::AlreadyExists => {

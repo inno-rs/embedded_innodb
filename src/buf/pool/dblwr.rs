@@ -22,6 +22,8 @@
 //! magic is present, and [`DoubleWrite::new`] takes the block locations
 //! explicitly (tests, or a caller that reserved the pages itself).
 
+use std::cmp::Reverse;
+
 use tokio::sync::{Mutex, MutexGuard};
 use tracing::{error, info};
 
@@ -114,7 +116,7 @@ impl DblwrArea {
     }
 
     /// Restore every page whose home copy is corrupt (a write torn by a
-    /// crash) while its copy in the area is intact. If
+    /// crash) from its newest intact copy in the area. If
     /// `reset_space_ids`, the copies' space id fields are first zeroed (a
     /// pre-4.1.1 area). Returns the number of pages restored.
     ///
@@ -122,7 +124,8 @@ impl DblwrArea {
     /// (`exit(1)`); here it is [`DbErr::Corruption`].
     ///
     /// ref: trx/trx0sys.c `trx_sys_doublewrite_init_or_restore_pages` (the
-    /// loop).
+    /// loop; it takes the first copy, because its area always starts with
+    /// the newest batch).
     pub async fn restore_pages<S: PageStore>(
         &self,
         store: &S,
@@ -130,7 +133,14 @@ impl DblwrArea {
         reset_space_ids: bool,
         use_checksums: bool,
     ) -> Result<usize, DbErr> {
-        let mut restored = 0;
+        let corrupt = |space_id, p: &[u8; UNIV_PAGE_SIZE]| {
+            // A compressed page is the first zip_size bytes of its slot.
+            match store.zip_size(space_id) {
+                0 => buf_page_is_corrupted(p, use_checksums),
+                n => buf_page_is_corrupted_zip(&p[..n], use_checksums),
+            }
+        };
+        let mut copies = Vec::new();
         for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
             let source_page_no = self.page_no(i);
             // The area's pages are copies of other pages: read them from
@@ -161,21 +171,27 @@ impl DblwrArea {
                 // An unwritten doublewrite page.
                 continue;
             }
+            let copy_is_corrupt = corrupt(space_id, &page);
+            let lsn = FilHeader::of(&page[..]).lsn.get();
+            copies.push((
+                copy_is_corrupt,
+                Reverse(lsn),
+                space_id,
+                page_no,
+                page,
+            ));
+        }
+        // A page can have an older copy in the other block. The newest
+        // intact copy comes first; the page is then intact for the others.
+        copies.sort_by_key(|c| (c.0, c.1));
+        let mut restored = 0;
+        for (copy_is_corrupt, _, space_id, page_no, page) in copies {
             let home = store.read_page(space_id, page_no).await?;
-            // A compressed page is the first zip_size bytes of its slot.
-            let zip_size = store.zip_size(space_id);
-            let corrupted = |p: &[u8; UNIV_PAGE_SIZE]| {
-                if zip_size == 0 {
-                    buf_page_is_corrupted(p, use_checksums)
-                } else {
-                    buf_page_is_corrupted_zip(&p[..zip_size], use_checksums)
-                }
-            };
-            if corrupted(&home) {
+            if corrupt(space_id, &home) {
                 info!(
                     "restoring space {space_id} page {page_no} from the doublewrite buffer"
                 );
-                if corrupted(&page) {
+                if copy_is_corrupt {
                     error!(
                         "space {space_id} page {page_no} is corrupt in the data file \
                          and in the doublewrite buffer"
