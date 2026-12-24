@@ -372,6 +372,10 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
             )
             .await?;
         }
+    } else {
+        // Release the leaf that `clust_step` latched: the insert waits for
+        // the tree latch, whose holder may be waiting for the leaf.
+        io.commit().await?;
     }
     node.state = UpdState::InsertClustered;
     let upd_row = node.upd_row.as_ref().ok_or(DbErr::Corruption)?;

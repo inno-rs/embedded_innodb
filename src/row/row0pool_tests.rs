@@ -16,7 +16,9 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
+        btr::btr0io::BtrIo,
         buf::pool::PoolImpl,
+        fut::fut0fut::{FilePages, PageLatch},
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         mtr::mtr0mtr::redo_verified_pages,
         row::{
@@ -29,6 +31,7 @@ mod tests {
             row0test::{Env, key1, t1_row},
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+            row0vers::row_vers_impl_x_locked,
         },
         srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
@@ -681,6 +684,92 @@ mod tests {
         let r = row_update_for_client(env, trx, &mut node).await;
         trx.mark_sql_stat_end();
         r
+    }
+
+    /// An update of the primary key waits for a row lock in its insert.
+    /// When it goes on, it must not wait for the tree latch with the leaf
+    /// latched: the holder of the tree latch (here the test, otherwise
+    /// purge or a page split) latches leaves (#322).
+    #[tokio::test]
+    async fn key_update_after_a_lock_wait_does_not_block_the_tree() {
+        use std::time::Duration;
+
+        let mut e = Env::new_pool(PoolImpl::Hash, KeyFormat::Typed).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let v = |c1| (c2_of(c1, 0), b"v".to_vec());
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 1, &v(1)).await;
+        insert(&env, &a, &t, 2, &v(2)).await;
+        a.commit().await.unwrap();
+
+        // B moves row 1 to key 2, which A has deleted.
+        let a = begin().await.unwrap();
+        let b = begin().await.unwrap();
+        delete(&e, &env, &a, &t, 2).await;
+        let mut node = node_on(&e, &t, 1).await;
+        node.update = row_upd_calc_diff(
+            &t,
+            &t1_row(&t, 1, Some(&v(1).0), Some(&v(1).1)),
+            &t1_row(&t, 2, Some(&v(2).0), Some(&v(2).1)),
+        );
+        let update = tokio::spawn({
+            let (env, b) = (env.clone(), b.clone());
+            async move { row_update_for_client(&env, &b, &mut node).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!update.is_finished(), "B must wait for A's row lock");
+
+        let root = t.clust().def.root_page_id();
+        let mut io = e.io.mtr().await.unwrap();
+        io.lock_index(root, true).await.unwrap();
+        a.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!update.is_finished(), "B must wait for the tree latch");
+        // The tree has one page: its root is the leaf B has changed.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            io.latch_page(root, PageLatch::X),
+        )
+        .await
+        .expect("deadlock: B waits for the tree latch and holds the leaf")
+        .unwrap();
+        io.commit().await.unwrap();
+        drop(io);
+        update.await.unwrap().unwrap();
+        b.commit().await.unwrap();
+
+        TrxPurge::new(&e.sys).run_until_idle(&mut env.purger()).await.unwrap();
+        e.validate(&t).await;
+        let (rows, _) = contents(&e, &t).await;
+        assert_eq!(rows, Model::from([(2, v(2))]));
+    }
+
+    /// The search for the implicit lock on a secondary index record leaves
+    /// no page of the clustered index latched, because the caller may wait
+    /// for the tree latch of that index next (#322).
+    #[tokio::test]
+    async fn implicit_lock_check_releases_the_clustered_leaf() {
+        let mut e = Env::new_pool(PoolImpl::Hash, KeyFormat::Typed).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &a, &t, 1, &(c2_of(1, 0), b"v".to_vec())).await;
+        let sec = &t.indexes[1];
+        let rec = e.scan(sec).await.remove(0);
+        let mut io = e.io.mtr().await.unwrap();
+        for holder in [Some(a.id()), None] {
+            let found = row_vers_impl_x_locked(&mut io, &e.sys, &t, sec, &rec)
+                .await
+                .unwrap();
+            assert_eq!(found, holder);
+            assert_eq!(io.page_latch(t.clust().def.root_page_id()), None);
+            if holder.is_some() {
+                a.commit().await.unwrap();
+            }
+        }
+        io.commit().await.unwrap();
     }
 
     /// Transactions of several tasks on a multi-threaded runtime update

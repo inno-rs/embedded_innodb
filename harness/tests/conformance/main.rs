@@ -84,18 +84,22 @@ macro_rules! single {
     };
 }
 
-/// Tests of a concurrent port: `c-oracle` and `innodb`.
+/// Tests of a concurrent port: `c-oracle` and `innodb`, with a time limit.
 macro_rules! shared {
     ($run:path => $c:ident, $ours:ident) => {
         #[cfg(feature = "c-oracle")]
         #[test]
         fn $c() {
-            $run(&COracleShared::new());
+            common::time_limited(stringify!($c), || {
+                $run(&COracleShared::new())
+            });
         }
         #[test]
         fn $ours() {
             if !rerun_in(FORMATS, stringify!($ours)) {
-                $run(&harness::InnodbShared::new());
+                common::time_limited(stringify!($ours), || {
+                    $run(&harness::InnodbShared::new())
+                });
             }
         }
     };

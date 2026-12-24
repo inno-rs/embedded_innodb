@@ -1,7 +1,14 @@
 //! Helpers shared by the ports (the Rust side of `test0aux.c`, written
 //! from scratch).
 
-use std::sync::Barrier;
+use std::{
+    io::Write,
+    sync::{
+        Barrier,
+        mpsc::{RecvTimeoutError, channel},
+    },
+    time::Duration,
+};
 
 use harness::{DbErr, Engine, OpResult, Row, ScanSpec, SharedEngine, Value};
 use rand::{Rng, SeedableRng};
@@ -85,4 +92,24 @@ pub fn workers(
                 .expect("spawn worker");
         }
     });
+}
+
+/// How long a multithreaded test may take. They take seconds.
+const TIME_LIMIT: Duration = Duration::from_secs(180);
+
+/// Runs `f`, the test `name`. If it takes longer than [`TIME_LIMIT`], says
+/// so and ends the process: threads that hang can't be stopped otherwise.
+pub fn time_limited(name: &'static str, f: impl FnOnce()) {
+    let (_running, ended) = channel::<()>();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(TIME_LIMIT) == Err(RecvTimeoutError::Timeout) {
+            // Not `eprintln!`: the test harness would capture it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "{name} hangs: not finished after {TIME_LIMIT:?}"
+            );
+            std::process::exit(1);
+        }
+    });
+    f();
 }
