@@ -212,6 +212,18 @@ impl Trx {
         self.trx.as_ref().and_then(|t| t.as_of_lsn())
     }
 
+    /// An error unless the transaction belongs to `srv`. The locks and the
+    /// undo log of another engine are no use there.
+    pub(crate) fn require_engine(&self, srv: &Srv) -> Result<()> {
+        if !std::ptr::eq(&**self.engine.srv()?, srv) {
+            return Err(Error::with_context(
+                DbErr::InvalidInput,
+                "the transaction belongs to another engine",
+            ));
+        }
+        Ok(())
+    }
+
     /// `DB_READONLY` for a transaction begun at a past LSN, which can only
     /// read.
     pub(crate) fn require_writable(&self) -> Result<()> {

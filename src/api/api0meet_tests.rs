@@ -1214,3 +1214,33 @@ async fn a_value_moves_to_another_key(
     assert_eq!(left, [(0, 0, 0), (1, 1, 0), (2, 2, 0), (4, 4, 200_000)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A cursor takes no transaction of another engine (tables G4). Its writes
+/// would have no undo log in the engine of the cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_of_another_engine_is_refused() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let (a, b) = (start(dirs[0].path()).await, start(dirs[1].path()).await);
+    create(&a, "db/t", false, 1).await;
+    create(&b, "db/t", false, 1).await;
+    let trx = begin(&a).await;
+    // With its latch, `b` would be opened without a latch at all.
+    for exclusive in [false, true] {
+        if exclusive {
+            trx.schema_lock_exclusive().await.unwrap();
+        }
+        let r = b.open_table("db/t", Some(&trx)).await;
+        assert_eq!(r.err().unwrap(), DbErr::InvalidInput);
+        let mut c = b.open_table("db/t", None).await.unwrap();
+        assert_eq!(c.attach_trx(&trx).unwrap_err(), DbErr::InvalidInput);
+        assert_eq!(
+            insert_with(&mut c, (9, 9, 0)).await.unwrap_err(),
+            DbErr::Error
+        );
+    }
+    trx.rollback().await.unwrap();
+    assert_eq!(rows(&b, "db/t").await.len(), 1);
+    for e in [a, b] {
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
