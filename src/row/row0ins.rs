@@ -692,13 +692,14 @@ impl Drop for FkCheckRunning {
 /// holds the dictionary latch (`trx->dict_operation_lock_mode == 0`), so
 /// that it never waits for itself; `true` if it was frozen here (to be
 /// undone with [`fk_unfreeze`]).
-async fn fk_freeze(dict: &RowDict, trx: &Trx) -> bool {
-    if trx.holds_dict_latch() {
-        return false;
+async fn fk_freeze(ctx: &FkCtx<'_>, dict: &RowDict) -> Result<bool, DbErr> {
+    if ctx.trx.holds_dict_latch() {
+        return Ok(false);
     }
-    let l = dict.sys.freeze_data_dictionary().await;
-    trx.set_dict_latch(Some(l));
-    true
+    let give_up = ctx.env.sys.no_latch_any_more(false);
+    let l = dict.sys.freeze_data_dictionary_or(give_up).await?;
+    ctx.trx.set_dict_latch(Some(l));
+    Ok(true)
 }
 
 /// `dict_unfreeze_data_dictionary` after [`fk_freeze`].
@@ -775,6 +776,7 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
             continue;
         }
         let mut f = f;
+        let frozen = fk_freeze(ctx, dict).await?;
         if f.referenced_index.is_none() {
             // dict_table_get(referenced_table_name): loading the table
             // links the constraint.
@@ -783,7 +785,6 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
                 f = g;
             }
         }
-        let frozen = fk_freeze(dict, ctx.trx).await;
         let running = dict
             .sys
             .table_check_if_in_cache(f.referenced_table_name.as_bytes())
@@ -857,7 +858,7 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     let Some((dict, t)) = fk_dict(ctx.env, table)? else { return Ok(()) };
     let node = ctx.node.ok_or(DbErr::Error)?.node;
-    let frozen = fk_freeze(dict, ctx.trx).await;
+    let frozen = fk_freeze(ctx, dict).await?;
     let r = async {
         let (_, referenced) = dict.sys.table_foreigns(&t);
         for f in referenced {
@@ -1466,7 +1467,8 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         && let Some(d) = &ctx.env.dict
     {
         ctx.trx.set_dict_latch(None);
-        let l = d.sys.freeze_data_dictionary().await;
+        let give_up = ctx.env.sys.no_latch_any_more(false);
+        let l = d.sys.freeze_data_dictionary_or(give_up).await?;
         ctx.trx.set_dict_latch(Some(l));
     }
     pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;

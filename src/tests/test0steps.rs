@@ -26,6 +26,7 @@ use crate::{
         TableSchema, TblFmt, Trx,
     },
     btr::{btr0btr::frame, btr0io::PageLatch},
+    dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::fil0types::{FilHeader, FilPageType},
     fut::fut0fut::FilePages,
     ibuf::{
@@ -39,7 +40,7 @@ use crate::{
     lock::lock0types::LockMode,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
-    srv::srv0engine::SrvShutdown,
+    srv::{srv0dict::SrvDdl, srv0engine::SrvShutdown},
     tests::{
         test0event::{
             ChangeUndone, ChangesCommitted, CheckpointStarted, DiskWrite,
@@ -713,6 +714,351 @@ fn a_shutdown_in_a_purge(m: Machine) {
 fn a_shutdown_stops_purge_after_a_batch() {
     check(a_shutdown_in_a_purge);
     finds(Plant::PurgeNotStopped, "purge doesn't stop", a_shutdown_in_a_purge);
+}
+
+/// A transaction that keeps the schema latch and does nothing.
+async fn idle_with_the_latch(e: &Engine) -> Trx {
+    let idle = begin(e).await;
+    idle.schema_lock_exclusive().await.unwrap();
+    idle
+}
+
+/// The shutdown ends while `idle` keeps the latch, and nothing changes after
+/// it, not even when the latch is free again.
+async fn stop_without_the_latch(
+    m: &Machine,
+    e: Engine,
+    mode: ShutdownMode,
+    idle: Trx,
+) {
+    let end = timeout(Duration::from_secs(60), e.shutdown(mode)).await;
+    end.expect("the shutdown waits for the latch").unwrap();
+    drop(idle);
+    check_quiet(m).await;
+}
+
+/// The undo records that purge has begun with, in their order.
+fn purged(m: &Machine) -> Vec<(u64, u64)> {
+    let trace = m.events.trace();
+    trace.all::<UndoRecPurged>().map(|r| (r.trx_no, r.undo_no)).collect()
+}
+
+/// Commits rows and deletes some, whose history a view keeps from purge.
+async fn deletes_for_purge(w: &mut Work) -> Trx {
+    w.run(&put(1..21, 1000), false).await;
+    let view = begin(&w.e).await;
+    scan(&w.e, &view, SHARED[0].0, None).await;
+    for id in 1..11 {
+        w.run(&del(id..id + 1), true).await;
+    }
+    view
+}
+
+/// Purge waits for the schema latch of an idle transaction (which has
+/// created a table) when the shutdown comes. The next start purges the rest.
+fn a_shutdown_when_purge_waits_for_the_latch(m: Machine) {
+    for mode in MODES {
+        let m = m.new_disk();
+        let mut now = no_rows();
+        let mut at = None;
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            let view = deletes_for_purge(&mut w).await;
+            let idle = idle_with_the_latch(&e).await;
+            let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+            s.add_varchar_col("v", 10).unwrap();
+            idle.table_create(&s).await.unwrap();
+            let before = purged(&m).len();
+            view.commit().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            at = purged(&m).get(before).copied();
+            assert_eq!(purged(&m).len(), before + 1, "purge doesn't wait");
+            stop_without_the_latch(&m, e, mode, idle).await;
+            now = w.now;
+        });
+        let before = purged(&m).len();
+        m.live(async |e| {
+            Work::new(e.clone(), now).check().await;
+            assert!(e.open_table("db/n", None).await.is_err());
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let again = purged(&m).split_off(before);
+        assert!(again.contains(&at.unwrap()), "{mode:?} passed {at:?} over");
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_purge_waits_for_the_latch() {
+    check(a_shutdown_when_purge_waits_for_the_latch);
+}
+
+/// The latch gets free when purge has given up, and a normal shutdown purges
+/// what is left. It must not free the log of the record that purge was at.
+fn the_latch_gets_free_in_a_shutdown(m: Machine) {
+    let mut now = no_rows();
+    let mut at = None;
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        let view = deletes_for_purge(&mut w).await;
+        let idle = idle_with_the_latch(&e).await;
+        let before = purged(&m).len();
+        view.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        at = purged(&m).get(before).copied();
+        let next = m.events.pause_at(|_: &UndoRecPurged| true);
+        let end = tokio::spawn(e.shutdown(ShutdownMode::Normal));
+        let stopped = next.reached().await;
+        drop(idle);
+        drop(stopped);
+        end.await.unwrap().unwrap();
+        assert!(purged(&m).len() >= before + 10, "{:?}", purged(&m));
+        now = w.now;
+    });
+    let before = purged(&m).len();
+    m.live(async |e| {
+        Work::new(e.clone(), now).check().await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+    let again = purged(&m).split_off(before);
+    assert!(again.contains(&at.unwrap()), "passed {at:?} over");
+}
+
+#[test]
+fn a_purge_that_gave_up_passes_no_record_over() {
+    check(the_latch_gets_free_in_a_shutdown);
+}
+
+/// Purge waits for a DDL that runs when the shutdown comes. That one ends, so
+/// a normal shutdown purges everything.
+fn a_shutdown_when_purge_waits_for_a_ddl(m: Machine) {
+    let mut now = no_rows();
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        let view = deletes_for_purge(&mut w).await;
+        let trx = idle_with_the_latch(&e).await;
+        let step = m.events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+        let ddl = tokio::spawn(async move {
+            let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+            s.add_varchar_col("v", 10).unwrap();
+            trx.table_create(&s).await.map(drop)
+        });
+        let stopped = step.reached().await;
+        view.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut end = tokio::spawn(e.shutdown(ShutdownMode::Normal));
+        let early = timeout(Duration::from_secs(60), &mut end).await;
+        assert!(early.is_err(), "the shutdown doesn't wait for the DDL");
+        drop(stopped);
+        end.await.unwrap().unwrap();
+        let _ = ddl.await.unwrap();
+        check_quiet(&m).await;
+        now = w.now;
+    });
+    let first = purged(&m);
+    m.live(async |e| {
+        Work::new(e.clone(), now).check().await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+    let again = purged(&m).split_off(first.len());
+    let twice: Vec<_> = again.iter().filter(|r| first.contains(r)).collect();
+    assert!(twice.is_empty(), "purge gave up at {twice:?}");
+}
+
+#[test]
+fn a_normal_shutdown_purges_after_a_running_ddl() {
+    check(a_shutdown_when_purge_waits_for_a_ddl);
+}
+
+/// The background drop of a table waits for the latch. The list of these
+/// drops is only in memory, so that the next start finds the whole table.
+fn a_shutdown_when_a_drop_waits_for_the_latch(m: Machine) {
+    for mode in MODES {
+        let m = m.new_disk();
+        let table = SHARED[0].0;
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..21, 1000), false).await;
+            now = w.now;
+            let cur = e.open_table(table, None).await.unwrap();
+            let trx = idle_with_the_latch(&e).await;
+            trx.table_drop(table).await.unwrap();
+            trx.commit().await.unwrap();
+            let dict = e.srv().unwrap().dict.clone();
+            assert_eq!(dict.background_drop_list().len(), 1);
+            let idle = idle_with_the_latch(&e).await;
+            drop(cur);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(dict.background_drop_list().len(), 1);
+            stop_without_the_latch(&m, e, mode, idle).await;
+        });
+        m.live(async |e| {
+            Work::new(e, now).check().await;
+        });
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_a_drop_waits_for_the_latch() {
+    check(a_shutdown_when_a_drop_waits_for_the_latch);
+}
+
+/// The rollback after recovery waits for the latch.
+fn a_shutdown_when_recovery_waits_for_the_latch(m: Machine) {
+    for mode in MODES {
+        let m = m.new_disk();
+        let now = die_with_an_open_transaction(&m);
+        let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
+        m.live(async |e| {
+            let stopped = first.reached().await;
+            let idle = idle_with_the_latch(&e).await;
+            drop(stopped);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            stop_without_the_latch(&m, e, mode, idle).await;
+        });
+        m.live(async |e| Work::new(e, now).check().await);
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_recovery_waits_for_the_latch() {
+    check(a_shutdown_when_recovery_waits_for_the_latch);
+}
+
+/// The rollback of a dropped handle waits for the latch, also to undo a DDL
+/// whose latch was given back.
+fn a_shutdown_when_a_rollback_waits_for_the_latch(m: Machine) {
+    for (mode, ddl) in MODES.into_iter().flat_map(|m| [(m, false), (m, true)])
+    {
+        let m = m.new_disk();
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..21, 1000), false).await;
+            let trx = begin(&e).await;
+            w.change(&trx, &put(1..5, 2000), true).await;
+            w.change(&trx, &put(30..34, 2000), false).await;
+            if ddl {
+                trx.schema_lock_exclusive().await.unwrap();
+                trx.table_rename(SHARED[1].0, "db/renamed").await.unwrap();
+                trx.schema_unlock().await.unwrap();
+            }
+            let idle = idle_with_the_latch(&e).await;
+            drop(trx);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            stop_without_the_latch(&m, e, mode, idle).await;
+            now = w.now;
+        });
+        m.live(async |e| Work::new(e, now).check().await);
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_a_rollback_waits_for_the_latch() {
+    check(a_shutdown_when_a_rollback_waits_for_the_latch);
+}
+
+/// The second shared table gets a foreign key to the first one, with
+/// `ON DELETE CASCADE`.
+async fn add_foreign_key(e: &Engine) {
+    let trx = idle_with_the_latch(e).await;
+    let srv = e.srv().unwrap();
+    let ops = SrvDdl::new(srv, trx.itrx().unwrap()).await.unwrap();
+    let latch = trx.take_latch().unwrap();
+    let mut spec = ForeignKeySpec::new(&["id"], SHARED[0].0, &["id"]);
+    spec.on_delete = FkAction::Cascade;
+    ops.ddl()
+        .add_foreign_constraints(
+            &latch,
+            &ops.dtrx,
+            SHARED[1].0.as_bytes(),
+            &[spec],
+        )
+        .await
+        .unwrap();
+    trx.restore_latch(latch);
+    drop(ops);
+    trx.commit().await.unwrap();
+}
+
+/// A statement waits for the latch before a foreign key check: the insert of
+/// a child or the delete of a parent. Or it does so after the first cascade,
+/// where it lets others at the latch.
+fn a_shutdown_when_a_check_waits_for_the_latch(m: Machine) {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum At {
+        Insert,
+        Delete,
+        Cascade,
+    }
+    for at in [At::Insert, At::Delete, At::Cascade] {
+        let m = m.new_disk();
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            add_foreign_key(&e).await;
+            w.run(&put(1..3, 1000), false).await;
+            let child = Op::Put(SHARED[1].0.into(), 1, (1000, 1));
+            w.run(&[child], false).await;
+            let (opened, open) = tokio::sync::oneshot::channel();
+            let (go, start) = tokio::sync::oneshot::channel();
+            let e2 = e.clone();
+            let statement = tokio::spawn(async move {
+                let trx = begin(&e2).await;
+                let table = SHARED[usize::from(at == At::Insert)].0;
+                let mut c = e2.open_table(table, Some(&trx)).await.unwrap();
+                c.lock(LckMode::Ix).await.unwrap();
+                let mut row = c.clust_read_tuple_create();
+                row.write_u32(0, 2).unwrap();
+                row.col_set_value(1, Some(&v_of(1000))).unwrap();
+                if at != At::Insert {
+                    c.set_lock_mode(LckMode::X).await.unwrap();
+                    c.first().await.unwrap();
+                }
+                opened.send(()).unwrap();
+                start.await.unwrap();
+                match at {
+                    At::Insert => c.insert_row(&row).await,
+                    _ => c.delete_row().await,
+                }
+            });
+            open.await.unwrap();
+            let idle = if at == At::Cascade {
+                let dict = e.srv().unwrap().dict.clone();
+                let first = m.events.pause_at(move |c: &ChangesCommitted| {
+                    c.lsns.is_some() && dict.is_operation_latched()
+                });
+                go.send(()).unwrap();
+                let stopped = first.reached().await;
+                let e2 = e.clone();
+                let idle =
+                    tokio::spawn(
+                        async move { idle_with_the_latch(&e2).await },
+                    );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(!idle.is_finished(), "the check has no latch");
+                drop(stopped);
+                idle.await.unwrap()
+            } else {
+                let idle = idle_with_the_latch(&e).await;
+                go.send(()).unwrap();
+                idle
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(!statement.is_finished(), "{at:?} doesn't wait");
+            let mode = ShutdownMode::Normal;
+            stop_without_the_latch(&m, e, mode, idle).await;
+            let err = statement.await.unwrap().unwrap_err();
+            assert_eq!(err.code(), DbErr::Interrupted, "{at:?}");
+            now = w.now;
+        });
+        m.live(async |e| Work::new(e, now).check().await);
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_a_check_waits_for_the_latch() {
+    check(a_shutdown_when_a_check_waits_for_the_latch);
 }
 
 async fn checkpoint(e: Engine) -> Result<(), innodb0types::DbErr> {

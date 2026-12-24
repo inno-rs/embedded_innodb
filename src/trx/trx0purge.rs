@@ -729,7 +729,11 @@ impl TrxPurge {
                     let undo_no = rec.pars.undo_no;
                     probe!(UndoRecPurged { trx_no: rec.trx_no, undo_no });
                     let r = row.purge(&rec, &view).await;
-                    self.rec_release(rec.trx_no, undo_no).await;
+                    // A shutdown came. The record isn't released, so that no
+                    // later batch frees its log and the next start finds it.
+                    if r != Err(DbErr::Interrupted) {
+                        self.rec_release(rec.trx_no, undo_no).await;
+                    }
                     r?;
                 }
             }

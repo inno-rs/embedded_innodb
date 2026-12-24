@@ -377,7 +377,8 @@ impl RowPurger {
         // clustered index is skipped.
         let _frozen = match &self.env.dict {
             Some(d) => {
-                let latch = d.sys.freeze_data_dictionary().await;
+                let give_up = self.env.sys.no_latch_any_more(true);
+                let latch = d.sys.freeze_data_dictionary_or(give_up).await?;
                 match d.sys.table_get_on_id_in_cache(pars.table_id) {
                     Some(t)
                         if !t.ibd_file_missing && !t.indexes.is_empty() => {}

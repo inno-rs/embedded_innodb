@@ -617,6 +617,11 @@ impl Engine {
     /// Waits for the calls that still read or change data. A future of such a
     /// call must be polled to its end or dropped meanwhile. A task that has
     /// polled it once, keeps it, and awaits the shutdown waits for ever.
+    ///
+    /// It doesn't wait for idle transactions. If one keeps the schema latch,
+    /// what needs the latch (purge, the drop of a table that was in use) is
+    /// not done, not even by `IB_SHUTDOWN_NORMAL`. The next start purges the
+    /// rest, but it finds such a table again.
     pub async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
         let srv = self.inner.srv()?.clone();
         let mode = match mode {

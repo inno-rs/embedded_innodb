@@ -1079,6 +1079,7 @@ impl Srv {
         recovered: Vec<Arc<Trx>>,
     ) -> Result<(), DbErr> {
         let mut undo = self.row.undoer();
+        undo.background = true;
         let r = self
             .trx_sys
             .rollback_or_clean_recovered(&recovered, &mut undo)
@@ -1241,28 +1242,45 @@ impl Srv {
             }
         };
         if let Some(mut t) = tasks {
+            // What needs the dictionary latch is left to the next start if an
+            // idle transaction keeps it.
+            let unless_latched = |what, r| match r {
+                Err(DbErr::Interrupted) => {
+                    warn!(
+                        "{what} is not done, because a transaction keeps the \
+                         schema latch"
+                    );
+                    Ok(())
+                }
+                r => r,
+            };
             if let Some(d) = t.drop.take() {
                 d.stop().await;
             }
-            // The tables whose handles are closed by now
-            // (`srv_master_thread` drops them before it stops).
-            if !self.dict.background_drop_list().is_empty() {
-                note(self.drop_tables_in_background().await.map(|_| ()));
-            }
+            self.trx_sys.calls_have_ended();
             #[cfg(test)]
             t.rollback.take_if(|_| is_planted(Plant::RollbackNotAwaited));
             if let Some(h) = t.rollback.take() {
-                note(h.await.unwrap_or(Err(DbErr::Error)));
+                let r = h.await.unwrap_or(Err(DbErr::Error));
+                note(unless_latched("the rollback after recovery", r));
             }
             if mode == SrvShutdown::Normal {
                 self.purge.set_history_retention(HistoryRetention::None);
             }
             if let Some(p) = t.purge.take() {
-                note(p.shutdown().await);
+                note(unless_latched("the purge", p.shutdown().await));
+            }
+            // The tables whose handles are closed by now
+            // (`srv_master_thread` drops them before it stops). After the
+            // tasks above, which have the latch from time to time.
+            if !self.dict.background_drop_list().is_empty() {
+                let r = self.drop_tables_in_background().await.map(|_| ());
+                note(unless_latched("the drop of a table", r));
             }
             if mode == SrvShutdown::Normal {
                 let mut purger = self.row.purger();
-                note(self.purge.run_until_idle(&mut purger).await);
+                let r = self.purge.run_until_idle(&mut purger).await;
+                note(unless_latched("the purge", r));
             }
             if let Some(b) = t.ibuf.take() {
                 b.stop().await;

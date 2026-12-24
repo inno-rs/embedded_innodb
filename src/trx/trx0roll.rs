@@ -81,8 +81,11 @@ pub trait RowUndo: Send {
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
     /// All records are undone, but the transaction still has its locks.
-    fn finish(&mut self, _trx: &Trx) -> impl Future<Output = ()> + Send {
-        async {}
+    fn finish(
+        &mut self,
+        _trx: &Trx,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        async { Ok(()) }
     }
 }
 
@@ -249,7 +252,7 @@ impl Trx {
         }
         let r = async {
             self.undo_down_to(limit, row).await?;
-            row.finish(self).await;
+            row.finish(self).await?;
             if savept.is_none() { self.commit().await } else { Ok(()) }
         }
         .await;
