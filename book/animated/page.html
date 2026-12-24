@@ -23,6 +23,7 @@
 <figure id="records"></figure>
 <p>Insert the next key a few times and watch the last group. It grows to eight, counting supremum, and a ninth member splits it into four and five. The first group never grows, because it belongs to infimum alone.</p>
 <p>The number on a slot is how many rows its group has. The page keeps that number in the last row of the group, in a field called <code>n_owned</code>. The slot itself is only two bytes: the position of that row.</p>
+<p>The figure counts comparisons, and with numbers each one is simple. A key can also have several columns of different types. <a href="keys.html">Normalised keys</a> is about that.</p>
 
 <h2>What a row carries</h2>
 <p>In the compact format, each row has five bytes in front of it. They hold the link to the next row, the row's arrival number, the group count and a few flags. One flag marks the row as deleted. A deleted row stays where it is until <a href="purge.html">purge</a> takes it out, and then a new row can use its space.</p>

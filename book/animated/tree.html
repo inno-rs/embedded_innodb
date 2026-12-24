@@ -20,6 +20,7 @@
 <p>Most inserts change one leaf. A full leaf is cut: part of its rows slide out into a new page, and a pointer to that page climbs to the page above. If that one is full as well, it is cut too, so a split can travel upwards.</p>
 <p>At the top something else happens. The root pushes everything it holds down into a new page, and that page is cut instead. The root itself is page 3 forever, so the engine always knows where to start.</p>
 <p>The first pointer on each level says “min”. It counts as smaller than any key, so a row that sorts before all others still has somewhere to go.</p>
+<p>On the way down, a search compares its key with many others. <a href="keys.html">Normalised keys</a> shows what one such comparison takes, and how to make it simpler.</p>
 
 <h2>Where to cut</h2>
 <p>Let the machine fill up at random, then switch it to “in order”, and compare the two bars.</p>

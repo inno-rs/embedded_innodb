@@ -28,6 +28,7 @@
   - [mtr and log: mini-transactions and redo](architecture/mtr-log.md)
   - [fsp: space management](architecture/fsp.md)
   - [page and btr: index pages and B+trees](architecture/btr.md)
+  - [Normalised keys](architecture/normalized-keys.md)
   - [dict: the data dictionary](architecture/dict.md)
   - [row, trx, lock: rows and transactions](architecture/row-trx-lock.md)
   - [srv and recovery: startup and shutdown](architecture/srv.md)
