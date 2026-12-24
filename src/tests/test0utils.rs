@@ -550,6 +550,30 @@ pub fn kv_index_sys(comp: bool) -> IndexDef {
     index
 }
 
+/// [`kv_index_sys`] with normalised keys and pages in the prefix format. With
+/// `long_keys` the keys are those of [`kv_key_bytes`].
+pub fn kv_index_prefix(long_keys: bool) -> IndexDef {
+    use crate::rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES};
+    let mut index = kv_index_sys(true);
+    index.type_ |= DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    if long_keys {
+        index.fields[0] = FieldDef::encoded(0);
+    }
+    index
+}
+
+/// The key of a row: `key`, and if the field has no fixed length, more
+/// bytes. One key in four has up to 2,500 of them, the others up to 30.
+pub fn kv_key_bytes(index: &IndexDef, key: u32) -> Vec<u8> {
+    let mut bytes = key.to_be_bytes().to_vec();
+    if index.fields[0].col_len == 0 {
+        let h = key.wrapping_mul(2_654_435_761) >> 8;
+        let len = if h % 4 == 0 { h / 4 % 2500 } else { h % 30 };
+        bytes.resize(4 + len as usize, key as u8);
+    }
+    bytes
+}
+
 /// Position of the value field of a [`kv_index`] or [`kv_index_sys`].
 pub fn kv_val_field(index: &IndexDef) -> usize {
     if index
@@ -570,9 +594,10 @@ pub fn kv_tuple(index: &IndexDef, key: u32, val: Option<&[u8]>) -> DTuple {
     });
     let n = if sys { 4 } else { 2 };
     let mut t = DTuple::new(n);
+    let key = kv_key_bytes(index, key);
     t.fields[0] = DFieldBuilder::default()
-        .data(key.to_be_bytes().to_vec())
-        .len(4)
+        .len(key.len())
+        .data(key)
         .dtype(index.fields[0].dtype())
         .build()
         .expect("all fields set");
@@ -612,7 +637,7 @@ pub fn kv_rec_key(frame: &[u8], index: &IndexDef, rec: usize) -> u32 {
         rec_get_offsets(frame, rec, index, usize::MAX).expect("valid record");
     let f = crate::rem::rem0rec::rec_get_nth_field(frame, rec, &offsets, 0)
         .expect("not null");
-    u32::from_be_bytes(f.try_into().expect("4 bytes"))
+    u32::from_be_bytes(f[..4].try_into().expect("4 bytes"))
 }
 
 /// Runs `fut` to completion on this thread's current-thread runtime: the

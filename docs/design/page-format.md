@@ -354,7 +354,7 @@ a key, a slot or the tail. Purge deletes with `page_cur_delete_rec`.
 | 429, 774 | `btr_page_create_low`, `btr_page_empty` | create in the format of the index |
 | 713 | `btr_page_reorganize_low` | in `log0apply.rs:458`: keep the format, the high key and the flags |
 | 871 | `btr_root_raise_and_insert` | the new page has no high key, nor has the root |
-| 1015, 1081 | `btr_page_get_sure_split_rec`, `btr_page_insert_fits` | the new high key of the left page counts, and the old one on the right |
+| 1015, 1081 | `btr_page_get_sure_split_rec`, `btr_page_insert_fits` | nothing. The new `btr_page_fit_split_rec` takes the split point that they and the heuristics chose, and moves it to the nearest one at which both halves have room. The new high key of the left page counts, and the old one on the right |
 | 1275 | `btr_page_split_and_insert` | sets both high keys. In a split to the left, the *new* page gets the new one, and the old page keeps its own |
 | 1725 | `btr_lift_page_up` | the page that takes the records has no high key |
 | 1803, 2028 | `btr_compress`, `btr_discard_page` | [the rules for merges](#merges) |
