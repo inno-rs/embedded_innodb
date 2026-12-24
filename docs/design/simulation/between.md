@@ -6,10 +6,10 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 
 | | high | medium | low | all |
 |---|---|---|---|---|
-| none | 5 | 4 | 2 | 11 |
+| none | 4 | 4 | 2 | 10 |
 | by luck | 0 | 1 | 0 | 1 |
 | known bug | 2 | 1 | 0 | 3 |
-| covered | 1 | 1 | 0 | 2 |
+| covered | 2 | 1 | 0 | 3 |
 | all | 8 | 7 | 2 | 17 |
 
 # New scenarios
@@ -39,7 +39,7 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 |---|---|---|---|---|---|
 | N10 | **An undo record that doesn't fit into an empty page, and a crash before the statement is rolled back.** `trx_undo_report` adds a page, finds that the record doesn't fit there either and returns `TooBigRecord` (`trx/trx0undo.rs:1615`); `report` commits the mini-transaction all the same (`trx0trx.rs:482`). Recovery looks only at the last page and takes the log for empty (`trx0undo.rs:1149`). [R8] | Recovery undoes every change of an open transaction. An undo log with an empty last page isn't an empty log. | none: no test of the undo log or the row layer expects `TooBigRecord` from an undo record | unit test on the restart code with an empty last page; Sim+events for the window | high |
 | N11 | **An undo log grows or shrinks, and the operation fails half way.** `trx_undo_add_page` sets `last_page_no` before the page is initialised and in the list (`trx0undo.rs:1245-1255`); `trx_undo_free_page` and `free_page_in_rollback` change `curr_size` and `size` page by page while the caller may still fail (`:1265-1305`). The transaction then goes on, or is rolled back, with memory that doesn't fit the pages. *Trx T-C17/T-C18* are the creation and the reuse, *tables H3* asks only about the pages. | After each error the rollback of the transaction works, or the engine stops; a restart gives the state before the transaction. | none | Sim+err on undo pages, and cancel | medium |
-| N12 | **A reader with an old view, a prefix index on a column that is stored off-page, and an update of another column.** For an old version `sec_rec_is_for_clust_rec` compares the key of the secondary index with the bytes in the record (`row0sel.rs:298-341`). In a DYNAMIC table these are only the 20 bytes of the reference. The same check runs for READ UNCOMMITTED and for delete-marked entries. [R9] | A scan by the index returns the same rows as a scan by the primary key, for each view. | none: `readers_see_only_whole_values` reads by the primary key, and the random test of `api0key_tests.rs` stores nothing off-page | ordinary test with two transactions | high |
+| N12 | **A reader with an old view, a prefix index on a column that is stored off-page, and an update of another column.** For an old version `sec_rec_is_for_clust_rec` compares the key of the secondary index with the value in the row, and has to read its beginning from the BLOB pages. The same check runs for READ UNCOMMITTED and for delete-marked entries. [R9] | A scan by the index returns the same rows as a scan by the primary key, for each view. | covered: `a_scan_by_an_off_page_column_finds_every_row`, and the random test of `api0key_tests.rs` compares the scans of all indexes | ordinary test with two transactions | high |
 | N13 | **The rollback of an insert over a delete-marked row is cut between its two mini-transactions**: the old version is back (`row0undo.rs:617`), the removal is missing (`:628-645`). The second rollback finds an older roll pointer and does nothing, and purge may have passed the old delete already. This is the crash twin of *trx T-P4*. | After recovery and a full purge no delete-marked record is left that nobody will remove. | none | Sim+events, then purge and count the records | low |
 
 ## Host and configuration
@@ -83,9 +83,9 @@ The drop writes only update undo records, so the insert undo log is made by the 
 
 The window is short, but it stays open if the statement rollback fails or its future is dropped. 1.0.6 has the same restart code, but doesn't return this error: it goes on adding pages.
 
-**R9. A row is missing from a scan by a prefix index (N12). High (wrong result); sure of the comparison.** Steps: a DYNAMIC table with a BLOB of 10,000 bytes and an index on its first 100 bytes. Reader R opens a view. A writer changes another, unindexed column and commits. R reads by the BLOB index: the old version is built, its 20-byte reference is compared with the 100-byte key, and the row is left out without an error. In COMPACT tables 768 bytes are in the record, so the comparison works. 1.0.6 has `row_sel_sec_rec_is_for_blob` (`row/row0sel.c:87`) for exactly this case, and the port doesn't.
+**R9. A row is missing from a scan by a prefix index (N12). High (wrong result); sure of the comparison.** **Fixed** (#338). What follows is the old behavior. Steps: a DYNAMIC table with a BLOB of 10,000 bytes and an index on its first 100 bytes. Reader R opens a view. A writer changes another, unindexed column and commits. R reads by the BLOB index: the old version is built, its 20-byte reference is compared with the 100-byte key, and the row is left out without an error. In COMPACT tables 768 bytes are in the record, so the comparison works. 1.0.6 has `row_sel_sec_rec_is_for_blob` (`row/row0sel.c:87`) for exactly this case, and the port didn't. It cuts the value to the length of the key, so it also takes the key `ab` for an entry of the value `abc`. The port cuts it to the length of the prefix.
 
-**Known, but only from comments in tests:** deleting such a row, or changing an indexed column of it, fails with `Corruption`, because nothing fills `ExtPrefixes` (`row/row0trx.rs:122`). `row0blob_tests.rs` ("can't delete or change an off-page value that has one yet") and the head of `api0key_tests.rs` say so. As long as that is so, workloads with off-page columns in DYNAMIC tables must leave out indexes on them. A statement that fails with `Corruption` isn't rolled back either (*tables B19*).
+**Deleting such a row, or changing an indexed column of it,** failed with `Corruption`, because nothing filled `ExtPrefixes` (`row/row0trx.rs`). Fixed before this list was made (#327): the row layer passes on the prefixes that it reads for the index entries. `row0blob_tests.rs` and the random test of `api0key_tests.rs` cover it.
 
 # Pairs of activities
 

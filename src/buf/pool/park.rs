@@ -29,10 +29,11 @@ use std::{
 };
 
 use super::{
+    meta::FrameMeta,
     sync::{AtomicU64, CachePadded, LockLevel, Mutex, OrderToken, Ordering},
     word::{L_EVICTED, PageWord, TryLock, WordState},
 };
-use crate::buf::pool::api::LatchMode;
+use crate::{buf::pool::api::LatchMode, innodb::innodb0types::PageId};
 
 /// A waiter entry.
 #[derive(Debug)]
@@ -136,7 +137,25 @@ impl ParkingLot {
         word: &'a PageWord,
         mode: LatchMode,
     ) -> LatchFuture<'a> {
-        LatchFuture { lot: self, word, x: mode.is_x(), state: State::Init }
+        let x = mode.is_x();
+        LatchFuture { lot: self, word, x, page: None, state: State::Init }
+    }
+
+    /// [`latch`](Self::latch) for the page `id`, whose frame `meta`
+    /// describes. The pin of a waiter doesn't keep a page from being
+    /// discarded, so another page can take the frame before the waiter runs.
+    /// The future never waits for that page: it resolves to `Err(Evicted)`.
+    /// If it gets the latch, the caller has to check the page.
+    pub(crate) fn latch_page<'a>(
+        &'a self,
+        word: &'a PageWord,
+        mode: LatchMode,
+        meta: &'a FrameMeta,
+        id: PageId,
+    ) -> LatchFuture<'a> {
+        let mut wait = self.latch(word, mode);
+        wait.page = Some((meta, id));
+        wait
     }
 
     /// Called after a release whose previous word had `W`: wake per the
@@ -188,10 +207,19 @@ pub struct LatchFuture<'a> {
     lot: &'a ParkingLot,
     word: &'a PageWord,
     x: bool,
+    /// The page to wait for ([`ParkingLot::latch_page`]).
+    page: Option<(&'a FrameMeta, PageId)>,
     state: State,
 }
 
 impl LatchFuture<'_> {
+    /// Whether the frame holds another page, or none. A page that takes the
+    /// frame is entered in `meta` before its word is claimed, so this is
+    /// right for the state of the word that was loaded before.
+    fn page_is_gone(&self) -> bool {
+        self.page.is_some_and(|(meta, id)| meta.page_id() != Some(id))
+    }
+
     fn try_acquire(&self, granted: bool) -> TryLock {
         if self.x {
             self.word.try_lock_x()
@@ -264,6 +292,9 @@ impl Future for LatchFuture<'_> {
                         }
                     }
                 }
+                if this.page_is_gone() {
+                    break Some(Err(Evicted));
+                }
                 match this.word.set_waiting(cur, this.x) {
                     Ok(()) => break None,
                     Err(now) => cur = now,
@@ -277,7 +308,8 @@ impl Future for LatchFuture<'_> {
                     let (any, x) = b.has_key(key);
                     this.word.set_waiter_bits(any, x);
                     if r.is_err() {
-                        // Make sure the rest of the queue also learns.
+                        // Make sure the rest of the queue also learns, and
+                        // pass on a notification that was for this page.
                         b.notify(key, true, &mut wake_after);
                     }
                     this.state = State::Done;

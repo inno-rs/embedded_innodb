@@ -106,10 +106,7 @@ impl RowExt {
         for &c in cols {
             let f = &row.fields[c];
             debug_assert!(f.ext);
-            let local = dfield_bytes(f).ok_or_else(|| {
-                eprintln!("CORRUPT {}:{}", file!(), line!());
-                DbErr::Corruption
-            })?;
+            let local = dfield_bytes(f).ok_or(DbErr::Corruption)?;
             // row_ext_cache_fill
             if ext_ref_is_zero(local) {
                 // The BLOB pointer is not set: the record was written and

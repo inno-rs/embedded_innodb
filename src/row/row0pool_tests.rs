@@ -17,12 +17,12 @@ mod tests {
 
     use crate::{
         btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
-        buf::pool::PoolImpl,
+        buf::pool::{BufferPool, PoolImpl},
         fut::fut0fut::{FilePages, PageLatch},
-        innodb::innodb0types::{DbErr, TrxId},
+        innodb::innodb0types::{DbErr, PageId, TrxId},
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         mtr::mtr0mtr::redo_verified_pages,
-        page::page0page::PAGE_HEAP_NO_SUPREMUM,
+        page::{page0cur::PAGE_CUR_LE, page0page::PAGE_HEAP_NO_SUPREMUM},
         row::{
             row0env::RowEnv,
             row0ext::{BtrExtern, ExternRead},
@@ -33,7 +33,7 @@ mod tests {
             row0test::{Env, key1, t1_row},
             row0types::{RecCopy, RowTable},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-            row0vers::row_vers_impl_x_locked,
+            row0vers::{pcur_user_rec, row_vers_impl_x_locked},
         },
         srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
@@ -115,6 +115,81 @@ mod tests {
         );
         row_update_for_client(env, trx, &mut node).await.unwrap();
         trx.mark_sql_stat_end();
+    }
+
+    /// A stored position isn't trusted if the page has left the pool and
+    /// come back in another frame, whose modify clock happens to be the same.
+    #[rstest]
+    #[tokio::test]
+    async fn a_position_in_another_frame_is_searched_again(
+        #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+        imp: PoolImpl,
+    ) {
+        let mut e = Env::new_pool(imp, KeyFormat::default()).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let trx = begin().await.unwrap();
+        for c1 in 1..=20 {
+            let v = (c2_of(c1, 0), b"v".to_vec());
+            insert(&env, &trx, &t, c1, &v).await;
+        }
+        trx.commit().await.unwrap();
+
+        // The rows are in the root page. Its frame has seen more changes
+        // than the others.
+        let def = &t.clust().def;
+        let root = def.root_page_id();
+        let mut io = e.io.mtr().await.unwrap();
+        io.latch_page(root, PageLatch::X).await.unwrap();
+        for _ in 0..1000 {
+            io.modify_clock_inc(root);
+        }
+        io.commit().await.unwrap();
+        let key = |c1: u32| key1(&t, 0, Some(&c1.to_be_bytes()));
+        let mut pcur = BtrPcur::new(def);
+        pcur.open(&mut io, def, &key(10), PAGE_CUR_LE, BTR_SEARCH_LEAF)
+            .await
+            .unwrap();
+        pcur.store_position(&mut io, def).await.unwrap();
+        let (frame, clock) = io.modify_clock(root);
+        pcur.commit_specify_mtr(&mut io).await.unwrap();
+
+        let trx = begin().await.unwrap();
+        delete(&e, &env, &trx, &t, 10).await;
+        trx.commit().await.unwrap();
+        let purge = TrxPurge::new(&e.sys);
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+
+        let pool = &e.pool.as_ref().unwrap().stack.pool;
+        pool.flush_all().await.unwrap();
+        for others in 1.. {
+            pool.drop_space(root.space_id).await.unwrap();
+            for n in 0..others {
+                let latch = PageLatch::S;
+                let id = PageId { page_no: 1000 + n, ..root };
+                io.latch_page(id, latch).await.unwrap();
+            }
+            io.commit().await.unwrap();
+            io.latch_page(root, PageLatch::X).await.unwrap();
+            let (other, now) = io.modify_clock(root);
+            if other != frame {
+                assert!(now < clock);
+                for _ in now..clock {
+                    io.modify_clock_inc(root);
+                }
+                assert_eq!(io.modify_clock(root).1, clock);
+                io.commit().await.unwrap();
+                break;
+            }
+            io.commit().await.unwrap();
+        }
+
+        let found = pcur.restore_position(&mut io, def, BTR_SEARCH_LEAF).await;
+        assert!(!found.unwrap(), "row 10 is gone");
+        let rec = pcur_user_rec(&mut io, t.clust(), &pcur).await.unwrap();
+        assert_eq!(rec.unwrap().field(0), Some(&9u32.to_be_bytes()[..]));
+        io.commit().await.unwrap();
     }
 
     async fn delete(

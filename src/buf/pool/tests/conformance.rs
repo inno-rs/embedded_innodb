@@ -589,6 +589,39 @@ pub(crate) async fn concurrent_waiters_on_failed_read<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// While a task waits for a page, the page leaves the pool, and another one
+/// takes its frame and the state word before the task runs. The task must
+/// not wait for that page: its holder may be waiting for the task.
+pub(crate) async fn a_waiter_leaves_a_page_that_is_gone<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(8), env.deps()));
+    // Another task has it, because no task may latch a page twice.
+    let q = p.clone();
+    let holder = tokio::spawn(async move {
+        q.get_owned(pid(1), LatchMode::Exclusive, GetMode::Always).await
+    });
+    let holder = holder.await.unwrap().unwrap().unwrap().into_write();
+    let frame = holder.desc();
+    let mut waiter = std::pin::pin!(get(&*p, 1, LatchMode::Shared));
+    tokio::select! {
+        biased;
+        _ = &mut waiter => panic!("the page is latched"),
+        () = std::future::ready(()) => {}
+    }
+    drop(holder);
+    p.drop_space(SPACE).await.unwrap();
+    // `VmPool` gives the memory of the dropped space to the next one.
+    p.space_added(SPACE + 1, SPACE_PAGES).unwrap();
+    let other = PageId { space_id: SPACE + 1, page_no: 1 };
+    let other = p.create(other).await.unwrap();
+    assert_eq!(other.desc(), frame);
+    let page = tokio::time::timeout(Duration::from_secs(20), waiter).await;
+    let page = page.expect("waits for the other page").unwrap();
+    assert_eq!(payload(page.as_ref()), 1 ^ 0xA5A5_0000);
+    drop((page, other));
+    F::quiescent(&p).await;
+}
+
 // ---------------------------------------------------------------------
 // Eviction
 // ---------------------------------------------------------------------
@@ -1202,6 +1235,7 @@ macro_rules! conformance_suite {
             concurrent_misses_read_once,
             read_errors_never_panic,
             concurrent_waiters_on_failed_read,
+            a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
             exhaustion_times_out_then_recovers,
             flush_list_order_and_wal,
