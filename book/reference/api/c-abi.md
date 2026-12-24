@@ -52,8 +52,9 @@ The Rust API is async; the C API is synchronous. The C layer owns a
 multi-threaded Tokio runtime, created by `ib_init` (or by the first call that
 needs it) and shut down by `ib_shutdown`. Every C call that awaits runs the
 future on the calling thread with `block_on`, so C callbacks (schema
-visitors) run on the thread that made the call. Calling the C ABI from inside a Tokio runtime is not supported: the call returns
-`DB_ERROR`.
+visitors) run on the thread that made the call. The exception is a call from
+inside another Tokio runtime, see
+[Threads and the runtime](#threads-and-the-runtime).
 
 Process-wide state (the configuration before startup, the started engine,
 the logger) lives in the C layer, as it does in 1.0.6. The Rust API itself
@@ -116,12 +117,17 @@ arguments exactly as `innodb::api` does (`ib_database_create("a/b")` is
 
 ## Threads and the runtime
 
-Each call runs the engine's future to completion on a helper thread with a
-32 MiB stack while the calling thread waits: application threads may have
-small stacks (512 KiB for a secondary pthread on macOS), and debug builds of
-the engine need more. A C callback that calls back into the library from
-inside a call (a schema visitor calling `ib_table_schema_visit`) runs its
-call on that helper thread. The library installs a `tracing` subscriber that
+Each call runs the engine's future to completion on the calling thread. The
+deepest call, a delete that cascades through 15 tables, needs about 270 KiB of
+stack in an optimised build, and all others need less than 70 KiB. A debug
+build needs up to 1.5 MiB. If the calling thread has less than 384 KiB left
+(4 MiB in a debug build), the call runs on a new stack of 8 MiB, which is freed
+when the call returns. A program that makes many calls from a thread should
+therefore give it a larger stack than that. A C callback that calls back into
+the library from inside a call (a schema visitor calling
+`ib_table_schema_visit`) runs its call on the same thread. A thread that is
+inside another Tokio runtime can't wait for the library's runtime, so a helper
+thread runs each of its calls, and the callbacks, while it waits. The library installs a `tracing` subscriber that
 forwards the engine's log to the `ib_logger_set` callback (`INNODB_LOG` sets
 the level, default `warn`). `INNODB_REDO_VERIFY=0` turns off the redo
 self-check of debug builds.

@@ -1225,3 +1225,144 @@ fn rows_indexes_and_savepoints() {
         assert_eq!(ib_shutdown(0), SUCCESS);
     }
 }
+
+/// Runs `f` on a new thread with a stack of 256 KiB, half of what a second
+/// thread has on macOS.
+fn on_small_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|s| {
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        small.spawn_scoped(s, f).unwrap().join().unwrap()
+    })
+}
+
+/// Inserts a row of `test/t` in a transaction of its own.
+fn insert_row(v: u32) {
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let trx = ib_trx_begin(2);
+        assert!(!trx.is_null());
+        let mut crsr: ib_crsr_t = null_mut();
+        let name = c"test/t".as_ptr();
+        assert_eq!(ib_cursor_open_table(name, trx, &mut crsr), SUCCESS);
+        let row = ib_clust_read_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(row, 0, v), SUCCESS);
+        assert_eq!(ib_cursor_insert_row(crsr, row), SUCCESS);
+        ib_tuple_delete(row);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+    }
+}
+
+/// The library can be called from threads with small stacks, and from
+/// threads that belong to another Tokio runtime.
+#[test]
+fn calls_from_all_kinds_of_threads() {
+    let _serial = SERIAL.lock();
+    let _dir = on_small_stack(start_with_table);
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            s.spawn(move || {
+                on_small_stack(|| (0..20).for_each(|i| insert_row(t * 20 + i)))
+            });
+        }
+    });
+    let one = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    one.block_on(async { insert_row(1000) });
+    let many = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    many.block_on(async { tokio::spawn(async { insert_row(1001) }).await })
+        .unwrap();
+    // SAFETY: a valid flag.
+    on_small_stack(|| assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS));
+}
+
+/// Callbacks run on the thread that made the call, and can call the library.
+#[test]
+fn callbacks_run_on_the_callers_thread() {
+    struct Seen {
+        trx: ib_trx_t,
+        threads: Vec<std::thread::ThreadId>,
+    }
+    unsafe extern "C" fn inner(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _format: ib_tbl_fmt_t,
+        _page_size: ib_ulint_t,
+        _n_cols: c_int,
+        _n_indexes: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Seen`.
+        let seen = unsafe { &mut *arg.cast::<Seen>() };
+        seen.threads.push(std::thread::current().id());
+        0
+    }
+    unsafe extern "C" fn outer(
+        arg: *mut c_void,
+        name: *const c_char,
+        _len: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Seen` with a live transaction.
+        unsafe {
+            let seen = &mut *arg.cast::<Seen>();
+            if CStr::from_ptr(name) != c"test/t" {
+                return 0;
+            }
+            seen.threads.push(std::thread::current().id());
+            let visitor = ib_schema_visitor_t {
+                version: 1, // IB_SCHEMA_VISITOR_TABLE
+                table: Some(inner),
+                table_col: None,
+                index: None,
+                index_col: None,
+            };
+            let trx = seen.trx;
+            let r =
+                ib_table_schema_visit(trx, c"test/t".as_ptr(), &visitor, arg);
+            assert_eq!(r, SUCCESS);
+        }
+        0
+    }
+    let visit = || {
+        // SAFETY: valid arguments and live handles throughout.
+        unsafe {
+            let trx = ib_trx_begin(2);
+            assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+            let mut seen = Seen { trx, threads: vec![] };
+            let arg = (&raw mut seen).cast();
+            assert_eq!(
+                ib_schema_tables_iterate(trx, Some(outer), arg),
+                SUCCESS
+            );
+            assert_eq!(ib_trx_commit(trx), SUCCESS);
+            assert_eq!(seen.threads, [std::thread::current().id(); 2]);
+        }
+    };
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    visit();
+    on_small_stack(visit);
+    // SAFETY: a valid flag.
+    assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
+}
+
+/// A panic in a call doesn't cross the C boundary, also if the call has a
+/// stack of its own, and the thread can go on calling the library.
+#[test]
+fn a_panic_in_a_call_is_an_error() {
+    let _serial = SERIAL.lock();
+    let calls = || {
+        let r = state::err_guard("test", || {
+            state::block_on(async { panic!("boom") })
+        });
+        assert_eq!(r, code(DbErr::Error));
+        // In another runtime, this would fail if the thread were still
+        // marked as one that runs a call.
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        let r = rt.unwrap().block_on(async { state::block_on(async { 7 }) });
+        assert_eq!(r.unwrap(), 7);
+    };
+    calls();
+    on_small_stack(calls);
+}

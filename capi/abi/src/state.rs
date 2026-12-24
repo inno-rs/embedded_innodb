@@ -4,9 +4,11 @@
 //! conversion).
 
 use std::{
+    cell::Cell,
     ffi::{CStr, CString, c_char},
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     sync::{Arc, Once},
     time::Duration,
 };
@@ -188,41 +190,76 @@ pub(crate) fn shutdown_runtime() {
     }
 }
 
-/// Stack of the threads that run the API's futures: debug builds of the
-/// engine need more than the 512 KiB a secondary pthread gets on macOS.
-const BLOCK_ON_STACK: usize = 32 << 20;
+/// The stack that a call must have. If the caller has less left, the call
+/// runs on a new stack of [`CALL_STACK`] bytes.
+///
+/// The deepest call is a delete that cascades through 15 tables: it needs
+/// less than 272 KiB in an optimised build, and less than 1.5 MiB in a debug
+/// build. All others need less than 70 KiB, or 510 KiB in a debug build.
+const MIN_STACK: usize =
+    if cfg!(debug_assertions) { 4 << 20 } else { 384 << 10 };
+const CALL_STACK: usize = 8 << 20;
 
 thread_local! {
-    /// Whether this thread was made by [`block_on`] (its stack is big).
-    static BIG_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread is running a call of the library ([`block_on`]).
+    static IN_CALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets [`IN_CALL`] until it is dropped.
+struct InCall(bool);
+
+impl InCall {
+    fn enter() -> Self {
+        InCall(IN_CALL.replace(true))
+    }
+}
+
+impl Drop for InCall {
+    fn drop(&mut self) {
+        IN_CALL.set(self.0);
+    }
 }
 
 /// Runs a future of the async API to completion and returns its output.
 ///
-/// The future runs on a helper thread with a [`BLOCK_ON_STACK`] stack
-/// (the calling thread is an application thread of unknown, possibly
-/// small, stack size); the caller waits for it. A C callback calling
-/// back into the API from inside a call (a schema visitor) runs its call
-/// on the helper thread it is on, outside the outer runtime context.
+/// The future runs on the calling thread, on a new stack if the thread has
+/// less than [`MIN_STACK`] left. A C callback calling back into the API from
+/// inside a call (a schema visitor) runs its call there, too, outside the
+/// outer runtime context. Only a thread that belongs to another Tokio runtime
+/// can't wait for ours: a helper thread runs the call for it.
 pub(crate) fn block_on<F>(f: F) -> Result<F::Output>
 where
     F: Future + Send,
     F::Output: Send,
 {
     let rt = runtime()?;
-    if BIG_STACK.with(|b| b.get()) {
-        return Ok(if tokio::runtime::Handle::try_current().is_ok() {
+    // Tokio moves the future several times, and it can be 8 KiB large.
+    let f = pin!(f);
+    let in_runtime = tokio::runtime::Handle::try_current().is_ok();
+    if in_runtime && !IN_CALL.get() {
+        return block_on_helper_thread(&rt, f);
+    }
+    Ok(stacker::maybe_grow(MIN_STACK, CALL_STACK, || {
+        let _in_call = InCall::enter();
+        if in_runtime {
             tokio::task::block_in_place(|| rt.block_on(f))
         } else {
             rt.block_on(f)
-        });
-    }
+        }
+    }))
+}
+
+fn block_on_helper_thread<F>(rt: &Runtime, f: F) -> Result<F::Output>
+where
+    F: Future + Send,
+    F::Output: Send,
+{
     std::thread::scope(|s| {
         let h = std::thread::Builder::new()
             .name("innodb-capi-call".into())
-            .stack_size(BLOCK_ON_STACK)
+            .stack_size(CALL_STACK)
             .spawn_scoped(s, || {
-                BIG_STACK.with(|b| b.set(true));
+                let _in_call = InCall::enter();
                 rt.block_on(f)
             })
             .map_err(|e| {
@@ -237,13 +274,13 @@ where
 }
 
 /// A future that calls C callbacks (schema visitors) declared `Send`
-/// for [`block_on`]: the calling thread waits while the helper thread
-/// runs it, so the callbacks and their argument are used by one thread
-/// at a time, as with a direct call.
+/// for [`block_on`]: the calling thread runs it, or waits while a helper
+/// thread runs it, so the callbacks and their argument are used by one
+/// thread at a time, as with a direct call.
 pub(crate) struct CallbackFuture<F>(pub F);
 
-// SAFETY: see the type's docs; the C thread is blocked in `block_on`
-// while the future runs.
+// SAFETY: see the type's docs; the C thread is in `block_on` while the
+// future runs.
 unsafe impl<F> Send for CallbackFuture<F> {}
 
 impl<F: Future> Future for CallbackFuture<F> {
