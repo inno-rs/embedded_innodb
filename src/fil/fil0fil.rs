@@ -22,6 +22,9 @@
 //! race to open the same node, the first one to re-lock installs its handle
 //! and the other one's handle is dropped.
 //!
+//! A third lock, `FilSpace::io`, is held across awaits: shared by all I/O on
+//! the pages of a space, and exclusively by a rename.
+//!
 //! # Open files
 //!
 //! At most `max_n_open` files are kept open (`open_files`): before a file
@@ -66,8 +69,14 @@ use crate::{
     },
     page::page0types::{PageWrite, Unlogged, set},
     srv::srv0srv::Config,
-    ut::ut0dbg::ut_a,
+    ut::{
+        ut0dbg::ut_a,
+        ut0sync::{AsyncRwLock, OwnedRwLockReadGuard},
+    },
 };
+
+/// Shared hold of [`FilSpace::io`].
+type IoGuard = OwnedRwLockReadGuard<()>;
 
 /// A file belonging to a tablespace.
 ///
@@ -157,6 +166,9 @@ pub struct FilSpace {
     pub magic_n: usize,
     /// Set by [`Fil::start_delete`]: pages can no longer be read.
     is_being_deleted: AtomicBool,
+    /// Held shared during I/O and by who opens a file, exclusively by a
+    /// rename (`stop_ios` and `n_pending` in 1.0.6).
+    io: Arc<AsyncRwLock<()>>,
     /// The node chain.
     nodes: Mutex<SpaceNodes>,
 }
@@ -287,6 +299,7 @@ impl Fil {
             tablespace_version: st.tablespace_version,
             magic_n: FIL_SPACE_MAGIC_N,
             is_being_deleted: AtomicBool::new(false),
+            io: Arc::default(),
             nodes: Mutex::new(SpaceNodes::default()),
         });
         st.by_name.insert(name.to_string(), space_id);
@@ -401,19 +414,35 @@ impl Fil {
     ///
     /// ref: fil/fil0fil.c `fil_space_get_size`.
     pub async fn space_get_size(&self, space_id: SpaceId) -> usize {
-        let Some(space) = self.space_get_by_id(space_id) else {
+        let Some((space, _io)) = self.space_for_io(space_id).await else {
             return 0;
         };
+        self.open_for_size(&space).await
+    }
+
+    async fn open_for_size(&self, space: &FilSpace) -> usize {
         let needs_open = {
             let nodes = space.nodes();
             nodes.size_in_pages == 0
                 && space.fil_type == FilType::FilTablespace
                 && nodes.nodes.len() == 1
         };
-        if needs_open && let Err(e) = self.node_file(&space, 0).await {
-            error!("space_get_size: cannot open space {space_id}: {e}");
+        if needs_open && let Err(e) = self.node_file(space, 0).await {
+            error!("space_get_size: cannot open space {}: {e}", space.id);
         }
         space.size_in_pages()
+    }
+
+    /// The space `space_id`, which is not renamed as long as the guard is
+    /// held.
+    async fn space_for_io(
+        &self,
+        space_id: SpaceId,
+    ) -> Option<(Arc<FilSpace>, IoGuard)> {
+        let io = self.space_get_by_id(space_id)?.io.clone();
+        let guard = io.read_owned().await;
+        // A rename that we waited for has replaced the object.
+        Some((self.space_get_by_id(space_id)?, guard))
     }
 
     /// Return the open handle of node `idx` of `space`, opening the file if
@@ -570,8 +599,9 @@ impl Fil {
         page_no: PageNo,
         byte_offset: usize,
         len: usize,
-    ) -> Result<(Arc<FilSpace>, usize, Arc<dyn IoFile>, u64), DbErr> {
-        let Some(space) = self.space_get_by_id(space_id) else {
+    ) -> Result<(Arc<FilSpace>, usize, Arc<dyn IoFile>, u64, IoGuard), DbErr>
+    {
+        let Some((space, io)) = self.space_for_io(space_id).await else {
             error!(
                 space_id,
                 page_no,
@@ -582,7 +612,7 @@ impl Fil {
         if space.size_in_pages() == 0 {
             // A single-table space registered with an unknown size: open
             // it to learn the size (fil_node_prepare_for_io).
-            self.space_get_size(space_id).await;
+            self.open_for_size(&space).await;
         }
         let page_size = space.page_size();
         let (idx, rel_page) = {
@@ -614,7 +644,7 @@ impl Fil {
         };
         let file = self.node_file(&space, idx).await?;
         let offset = (rel_page * page_size + byte_offset) as u64;
-        Ok((space, idx, file, offset))
+        Ok((space, idx, file, offset, io))
     }
 
     /// Read `len` bytes from page `page_no` of `space_id`, starting
@@ -631,7 +661,7 @@ impl Fil {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(len.is_multiple_of(IB_FILE_BLOCK_SIZE));
         self.check_not_deleting(space_id)?;
-        let (_space, _idx, file, offset) =
+        let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, len).await?;
         file.read_exact_at(vec![0u8; len], offset).await.map_err(|e| {
             error!("{e}");
@@ -668,7 +698,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
-        let (space, idx, file, offset) =
+        let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         // Mark the node modified before the write is issued (and again after
         // it completes): a write that is cancelled mid-way can then only
@@ -705,7 +735,7 @@ impl Fil {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
         self.check_not_deleting(space_id)?;
-        let (_space, _idx, file, offset) =
+        let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         // SAFETY: forwarded from this function's contract.
         let fut = unsafe { file.read_exact_at_raw(buf, offset) };
@@ -732,7 +762,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
-        let (space, idx, file, offset) =
+        let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         self.mark_modified(&space, idx);
         // SAFETY: forwarded from this function's contract.
@@ -976,7 +1006,7 @@ impl Fil {
         space_id: SpaceId,
         size_after_extend: usize,
     ) -> bool {
-        let Some(space) = self.space_get_by_id(space_id) else {
+        let Some((space, _io)) = self.space_for_io(space_id).await else {
             return false;
         };
         let last = {
@@ -1113,6 +1143,13 @@ impl Fil {
         new_name: &str,
     ) -> bool {
         ut_a!(id != 0);
+        // Waits for running I/O: a page write that ended after the flush
+        // below would never be synced.
+        let io = self.space_get_by_id(id).map(|s| s.io.clone());
+        let _no_io = match io {
+            Some(io) => Some(io.write_owned().await),
+            None => None,
+        };
         let Some(space) = self.space_get_by_id(id) else {
             error!(id, "cannot find space id in the tablespace memory cache");
             return false;
@@ -1172,6 +1209,7 @@ impl Fil {
             is_being_deleted: AtomicBool::new(
                 old.is_being_deleted.load(Ordering::SeqCst),
             ),
+            io: old.io.clone(),
             nodes: Mutex::new(nodes),
         });
         st.by_name.remove(&old.name);
