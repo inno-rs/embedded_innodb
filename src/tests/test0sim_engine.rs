@@ -971,17 +971,32 @@ pub(super) struct Machine {
     pub(super) disk: Disk,
     /// What happened on it so far.
     pub(super) events: Recorder,
+    /// [`Options::small_log`].
+    small_log: bool,
 }
 
 impl Machine {
     /// Calls `test` with a new machine, on a thread of its own.
     pub(super) fn run(test: impl FnOnce(Machine) + Send) {
-        Self::run_on(None, test);
+        Self::run_with(None, false, test);
+    }
+
+    /// The same with a log of half the size.
+    pub(super) fn run_with_small_log(test: impl FnOnce(Machine) + Send) {
+        Self::run_with(None, true, test);
     }
 
     /// The same with a machine that has these `files`.
     pub(super) fn run_on(
         files: Option<&Files>,
+        test: impl FnOnce(Machine) + Send,
+    ) {
+        Self::run_with(files, false, test);
+    }
+
+    fn run_with(
+        files: Option<&Files>,
+        small_log: bool,
         test: impl FnOnce(Machine) + Send,
     ) {
         let test = || {
@@ -994,7 +1009,8 @@ impl Machine {
                     Disk::new(1, home, opts)
                 }
             };
-            let m = Machine { disk, events: Recorder::default() };
+            let events = Recorder::default();
+            let m = Machine { disk, events, small_log };
             let _listening = m.events.listen();
             if files.is_none() {
                 live(&m.disk, &m.events, m.setup().create_database(), false);
@@ -1012,7 +1028,8 @@ impl Machine {
     pub(super) fn new_disk(&self) -> Machine {
         let opts = Options { no_hash: true, ..Options::default() };
         let disk = Disk::new(1, Path::new(HOME), opts);
-        let m = Machine { disk, events: self.events.clone() };
+        let events = self.events.clone();
+        let m = Machine { disk, events, small_log: self.small_log };
         live(&m.disk, &m.events, m.setup().create_database(), false);
         m
     }
@@ -1025,7 +1042,7 @@ impl Machine {
             disk,
             readers: false,
             shutdown: false,
-            small_log: false,
+            small_log: self.small_log,
         }
     }
 

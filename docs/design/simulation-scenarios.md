@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 37 | 15 | 0 | 43 | 65 |
 | Transactions | 114 | 61 | 14 | 1 | 38 | 71 |
-| Trees | 135 | 49 | 42 | 2 | 42 | 78 |
+| Trees | 135 | 50 | 42 | 2 | 41 | 78 |
 | Tables | 141 | 42 | 19 | 0 | 80 | 88 |
 | Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **502** | **193** | **90** | **6** | **213** | **310** |
+| **Sum** | **502** | **194** | **90** | **6** | **212** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -70,6 +70,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
+| Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 
 ## What the missing tests need
 
