@@ -30,7 +30,9 @@ mod tests {
             row0sel::{
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
-            row0test::{Env, key1, t1_row},
+            row0test::{
+                Env, Formats, NORMALIZED, PREFIX, TYPED, key1, t1_row,
+            },
             row0types::{RecCopy, RowTable},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
             row0vers::{pcur_user_rec, row_vers_impl_x_locked},
@@ -240,9 +242,10 @@ mod tests {
         (rows, sec)
     }
 
-    async fn workload(imp: PoolImpl, format: KeyFormat) {
+    async fn workload(imp: PoolImpl, formats: Formats) {
         let verified = redo_verified_pages();
-        let mut e = Env::new_pool(imp, format).await;
+        let mut e = Env::new_pool(imp, formats.0).await;
+        e.page_format = formats.1;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let purge = TrxPurge::new(&e.sys);
@@ -320,25 +323,25 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn row_workload_on_the_hash_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        workload(PoolImpl::Hash, format).await;
+        workload(PoolImpl::Hash, formats).await;
     }
 
     #[rstest]
     #[tokio::test]
     async fn row_workload_on_the_vm_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        workload(PoolImpl::VmCache, format).await;
+        workload(PoolImpl::VmCache, formats).await;
     }
 
     #[rstest]
     #[tokio::test]
     async fn row_workload_on_the_array_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        workload(PoolImpl::Array, format).await;
+        workload(PoolImpl::Array, formats).await;
     }
 
     /// The dictionary header (`MLOG_8BYTES` id counters) and index tree
@@ -455,7 +458,7 @@ mod tests {
         imp: PoolImpl,
         kind: Crash,
         seed: u64,
-        format: KeyFormat,
+        formats: Formats,
     ) -> String {
         use crate::{
             log::log0log::Preflush,
@@ -471,7 +474,8 @@ mod tests {
         // mini-transaction, as in 1.0.6: create with a large pool.)
         let mut create = opts.clone();
         create.frames = 512;
-        let mut e = Env::new_pool_with(create, format).await;
+        let mut e = Env::new_pool_with(create, formats.0).await;
+        e.page_format = formats.1;
         let t = Arc::new(e.t1(true).await);
         let dir = e.shutdown().await;
         let (e, report, recovered) =
@@ -677,10 +681,10 @@ mod tests {
         )
     }
 
-    async fn crash_matrix(imp: PoolImpl, format: KeyFormat) {
+    async fn crash_matrix(imp: PoolImpl, formats: Formats) {
         for kind in [Crash::Lost, Crash::Torn, Crash::Checkpoint] {
             for seed in 1..=6u64 {
-                let line = crash_and_recover(imp, kind, seed, format).await;
+                let line = crash_and_recover(imp, kind, seed, formats).await;
                 println!("{line}");
             }
         }
@@ -689,25 +693,25 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn crash_recovery_on_the_hash_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        crash_matrix(PoolImpl::Hash, format).await;
+        crash_matrix(PoolImpl::Hash, formats).await;
     }
 
     #[rstest]
     #[tokio::test]
     async fn crash_recovery_on_the_vm_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        crash_matrix(PoolImpl::VmCache, format).await;
+        crash_matrix(PoolImpl::VmCache, formats).await;
     }
 
     #[rstest]
     #[tokio::test]
     async fn crash_recovery_on_the_array_pool(
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(TYPED, NORMALIZED, PREFIX)] formats: Formats,
     ) {
-        crash_matrix(PoolImpl::Array, format).await;
+        crash_matrix(PoolImpl::Array, formats).await;
     }
 
     // -----------------------------------------------------------------

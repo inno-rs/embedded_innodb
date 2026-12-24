@@ -55,7 +55,8 @@ use crate::{
     tests::{
         test0pool::PoolFixture,
         test0utils::{
-            kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+            format_bits, kv_index_sys, kv_key, kv_rec_key, kv_tuple,
+            kv_val_field,
         },
     },
 };
@@ -106,6 +107,7 @@ pub(super) async fn create_tree<IO: BtrIo>(
         io.commit().await.unwrap();
     }
     index.space = SP;
+    index.type_ |= format_bits(index.comp);
     index.page = btr_create(io, index.type_, SP, index.id, index.comp)
         .await
         .unwrap()
@@ -396,7 +398,7 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
         create_tree(&mut m, &mut index, true).await;
         let mut sec = kv_index_sys(comp);
         sec.id = 8;
-        sec.type_ = 0;
+        sec.type_ = format_bits(sec.comp);
         create_tree(&mut m, &mut sec, false).await;
 
         let mut model: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
@@ -522,7 +524,12 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
             "RecClustDeleteMark",
             "RecUpdateInPlace",
         ] {
-            want.push(format!("MLog{c}{t}"));
+            want.push(match t {
+                "PageCreate" if index.has_prefix_pages() => {
+                    "MLogPageCreatePrefix".into()
+                }
+                _ => format!("MLog{c}{t}"),
+            });
         }
         for t in &want {
             assert!(types.contains(t), "{t} not emitted: {types:?}");

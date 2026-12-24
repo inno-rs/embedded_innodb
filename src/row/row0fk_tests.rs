@@ -96,7 +96,7 @@ mod tests {
             t.id = self.next_id;
             let t = self.dict.table_add_to_cache(t).unwrap();
             for (iname, type_, fields) in indexes {
-                let type_ = self.e.index_type(*type_);
+                let type_ = self.e.index_type(&t, *type_);
                 let mut p = DictIndex::new_proto(
                     name,
                     *iname,

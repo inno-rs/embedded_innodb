@@ -23,7 +23,7 @@ use crate::{
         },
     },
     rem::rem0types::IndexDef,
-    tests::test0utils::{block, kv_index, kv_rec_key, kv_tuple},
+    tests::test0utils::{block, format_bits, kv_index, kv_rec_key, kv_tuple},
 };
 
 #[test]
@@ -116,12 +116,13 @@ fn sec_tree(comp: bool) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 256);
     block(fsp_header_init(&mut io, SPACE, 256, 0)).unwrap();
-    let root =
-        block(btr_create(&mut io, 0, SPACE, 11, comp)).unwrap().unwrap();
+    let root = block(btr_create(&mut io, format_bits(comp), SPACE, 11, comp))
+        .unwrap()
+        .unwrap();
     block(io.commit()).unwrap();
     let mut index = kv_index(comp);
     index.id = 11;
-    index.type_ = 0;
+    index.type_ = format_bits(comp);
     index.n_uniq = 2;
     index.space = SPACE;
     index.page = root;

@@ -485,6 +485,19 @@ impl Format {
     }
 }
 
+/// The type bits of the indexes of B-tree tests: the formats that
+/// `INNODB_PAGE_FORMAT` asks for. The integer key of [`kv_index`] is its own
+/// normalised form.
+#[cfg(test)]
+pub fn format_bits(comp: bool) -> u32 {
+    match crate::srv::PageFormat::from_env().index_type() {
+        bit if comp && bit != 0 => {
+            bit | crate::rem::rem0types::DICT_NORMALIZED
+        }
+        _ => 0,
+    }
+}
+
 /// A two-field index for page and B-tree tests: `INT UNSIGNED NOT NULL`
 /// key, `VARCHAR(400)` nullable value; one unique field.
 pub fn kv_index(comp: bool) -> IndexDef {

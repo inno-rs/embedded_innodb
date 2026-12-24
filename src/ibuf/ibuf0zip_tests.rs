@@ -78,6 +78,7 @@ async fn cold_zip_db(
     delete_marked: &[u32],
 ) -> (PoolFixture, IndexDef) {
     let mut index = sec_index(true);
+    index.type_ = 0;
     let opts = PoolOpts::new(imp, 256);
     let fx = PoolFixture::create_zip(
         &opts,

@@ -291,6 +291,15 @@ pub enum PageFormat {
 }
 
 impl PageFormat {
+    /// The setting `INNODB_PAGE_FORMAT`: `plain` (the default) or `prefix`.
+    #[cfg(test)]
+    pub fn from_env() -> Self {
+        match std::env::var("INNODB_PAGE_FORMAT").as_deref() {
+            Ok("prefix") => PageFormat::Prefix,
+            _ => PageFormat::Plain,
+        }
+    }
+
     /// The bit of `SYS_INDEXES.TYPE` for this format.
     pub fn index_type(self) -> u32 {
         match self {

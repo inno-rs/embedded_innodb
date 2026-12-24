@@ -105,6 +105,7 @@ mod tests {
     ) {
         let (mut io, index) = blob_tree(comp, format_zip);
         let sizes = [10usize, 7000, 8200, 16_000, 20_000, 100_000];
+        let local_max = if index.has_prefix_pages() { 6400 } else { 8000 };
         for (k, &len) in sizes.iter().enumerate() {
             tree_insert(&mut io, &index, k as u32, Some(&val(k as u32, len)))
                 .unwrap();
@@ -120,8 +121,8 @@ mod tests {
             let (key, v, local_len, ext) = &got[k];
             assert_eq!(*key, k as u32);
             assert_eq!(v.as_deref(), Some(&val(k as u32, len)[..]), "key {k}");
-            // A record must fit in half a page.
-            let must_ext = len > 8000;
+            // A record must fit in half a page, or have at most 6,500 bytes.
+            let must_ext = len > local_max;
             assert_eq!(*ext, must_ext, "key {k} len {len}");
             if *ext {
                 assert_eq!(*local_len, local);
@@ -131,7 +132,7 @@ mod tests {
         let p = BLOB_PART_MAX_FOR_TEST;
         let blob_pages: usize = sizes
             .iter()
-            .filter(|&&l| l > 8000)
+            .filter(|&&l| l > local_max)
             .map(|&l| (l - (local - BTR_EXTERN_FIELD_REF_SIZE)).div_ceil(p))
             .sum();
         // The records fit in the root, which belongs to the non-leaf
@@ -420,7 +421,7 @@ mod tests {
             assert!(!t.fields[i].ext);
         }
         // A secondary index cannot store externally.
-        index.type_ = 0;
+        index.type_ = crate::tests::test0utils::format_bits(index.comp);
         let mut n_ext = 0;
         assert!(
             dtuple_convert_big_rec(&index, &mut t, &mut n_ext)

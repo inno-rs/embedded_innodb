@@ -253,8 +253,7 @@ synced. The number stays if the creation fails later or the index is dropped. Th
 number of a table's format, in its flags, stays 0 or 1.
 
 **Until step 5 is merged, the number is 25 and not 2.** Before that, the pages of an
-index with the bit are unfinished: first they have today's format, and then no high
-keys. The finished engine would accept a 2 and take them for its own. It doesn't know
+index with the bit are unfinished: they have no high keys. The finished engine would accept a 2 and take them for its own. It doesn't know
 25, and neither do 1.0.6 and all versions before, so all of them refuse such a
 database. (25 is "Zebra", the last name in 1.0.6. Greater numbers count as garbage and
 are overwritten.) Step 5 changes the constant `FILE_FORMAT_PREFIX_PAGES` to 2.

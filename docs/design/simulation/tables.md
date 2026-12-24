@@ -203,7 +203,7 @@ Nothing in main or in the sim branch makes a write, fsync, open, extend, rename 
 | H28 | Pool has no free frame for `alloc_wait`: `DB_OUT_OF_MEMORY` (`backend.rs:704`) in user calls | The statement fails whole (see H2, F10), later ones work | covered in the pool: `exhaustion_times_out_then_recovers`; none for the engine | sim with a tiny pool and latches held | high |
 | H29 | Same in background tasks, recovery, `Trx::rollback` | E1, D5 and F11 with this cause | none | as H28 | high |
 | H30 | Index build holds the whole table's leaves latched in one mtr and all rows in memory: table larger than the pool | Works or fails with a clear error; pool usable afterwards | none | real, small pool | medium |
-| H31 | Failure in the index build (I/O, lock timeout): `drop_index` commits the user's transaction (`api0trx.rs:703`), its own result is ignored | Earlier changes of the transaction are not committed; no half-dropped index stays | known bug for a key that is too long: `bug_failed_index_build_and_rollbacks`; none for I/O and timeouts | sim+err | high |
+| H31 | Failure in the index build (I/O, lock timeout): `drop_index` commits the user's transaction, before and after it frees the tree (1.0.6: only before), its own result is ignored | No half-dropped index stays, also if the user then rolls back | covered for a key that is too long: `a_rollback_does_not_bring_back_a_dropped_index`; none for I/O and timeouts | sim+err | high |
 
 ## Suspected real bugs
 

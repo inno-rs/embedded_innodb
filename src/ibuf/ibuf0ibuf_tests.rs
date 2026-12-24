@@ -34,15 +34,18 @@ use crate::{
     rem::rem0types::IndexDef,
     tests::{
         test0pool::{PoolFixture, PoolOpts},
-        test0utils::{kv_index, kv_tuple},
+        test0utils::{format_bits, kv_index, kv_tuple},
     },
 };
 
 pub(crate) const SP: u32 = 7;
 const TRX: TrxId = TrxId(77);
 
+/// A value of `len` < 256 bytes. Those of the same key begin differently, so
+/// that none is the beginning of another: normalised keys rely on that.
 pub(crate) fn val(k: u32, len: usize) -> Vec<u8> {
-    (0..len).map(|i| (k as usize * 7 + i) as u8).collect()
+    assert!(len < 256);
+    (0..len).map(|i| (k as usize * 7 + len + i) as u8).collect()
 }
 
 /// Inserts `(k, val)` into the secondary `index`; with `ibuf`, through
@@ -125,7 +128,7 @@ pub(crate) async fn sec_insert(
 pub(crate) fn sec_index(comp: bool) -> IndexDef {
     let mut index = kv_index(comp);
     index.id = 31;
-    index.type_ = 0;
+    index.type_ = format_bits(comp);
     index.n_uniq = 2;
     index.space = SP;
     index
@@ -160,7 +163,7 @@ pub(crate) async fn cold_db_with(
         fsp_header_init(&mut mtr, SP, 640, 0).await.unwrap();
         mtr.commit().await.unwrap();
         let mut mtr = fx.stack.mtr().await.unwrap();
-        index.page = btr_create(&mut mtr, 0, SP, index.id, comp)
+        index.page = btr_create(&mut mtr, index.type_, SP, index.id, comp)
             .await
             .unwrap()
             .unwrap();

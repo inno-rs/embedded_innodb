@@ -14,8 +14,8 @@ mod tests {
                 btr_page_get_prev, btr_page_set_prev,
             },
             btr0btr_tests::tests::{
-                SPACE, new_tree, new_tree_sized, tree_delete, tree_insert,
-                validate,
+                SPACE, new_tree, new_tree_of, new_tree_sized, tree_delete,
+                tree_insert, validate,
             },
             btr0cur::{BtrCur, btr_cur_search_to_nth_level},
             btr0io::{BtrIo, MemBtr, PageLatch},
@@ -37,7 +37,7 @@ mod tests {
         },
         rem::{
             rem0rec::rec_get_offsets,
-            rem0types::{DICT_NORMALIZED, IndexDef},
+            rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
         },
         tests::test0utils::{kv_key, kv_rec_key},
     };
@@ -522,7 +522,7 @@ mod tests {
                 assert!(tree_delete(&mut io, &index, k).unwrap());
                 model.remove(&k);
             } else {
-                let v = vec![k as u8; 6000 + (k * 37 % 1900) as usize];
+                let v = vec![k as u8; 5500 + (k * 37 % 900) as usize];
                 tree_insert(&mut io, &index, k, Some(&v)).unwrap();
                 model.insert(k);
             }
@@ -554,17 +554,19 @@ mod tests {
     #[rstest]
     fn scans_do_not_follow_prev(
         #[values(false, true)] comp: bool,
-        #[values(false, true)] normalized: bool,
+        #[values(0, 1, 2)] format: usize,
         #[values(false, true)] three_levels: bool,
         #[values(false, true)] delete_firsts: bool,
         #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF)] latch: usize,
     ) {
-        let (mut io, mut index) = new_tree_sized(comp, 4096);
-        if normalized {
-            index.type_ |= DICT_NORMALIZED;
-        }
+        let format = match format {
+            0 => 0,
+            2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+            _ => DICT_NORMALIZED,
+        };
+        let (mut io, index) = new_tree_of(comp, 4096, format);
         // Two rows for each leaf, or many.
-        let (n, len) = if three_levels { (4000, 7400) } else { (1500, 120) };
+        let (n, len) = if three_levels { (4000, 6200) } else { (1500, 120) };
         let mut keys: Vec<u32> = (0..n).collect();
         for &k in &keys {
             tree_insert(&mut io, &index, k, Some(&vec![k as u8; len]))

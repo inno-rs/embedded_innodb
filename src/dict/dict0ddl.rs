@@ -289,6 +289,10 @@ where
             Ok(())
         })?;
         self.delete_index_rows(trx, &rec).await?;
+        // 1.0.6 leaves this to the caller. But the tree is gone, and a
+        // rollback would bring back its row, with which the table can't be
+        // loaded.
+        trx.commit().await?;
         self.sys.table_replace_index_in_foreign_list(table_id, &index.name);
         self.sys.index_remove_from_cache(table_id, index_id)?;
         Ok(())

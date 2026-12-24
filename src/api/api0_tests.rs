@@ -3259,13 +3259,11 @@ async fn truncated_trees_have_new_segments(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A failed index build drops the index, and the drop commits in the middle.
-/// A rollback then brings the row of the freed tree back to SYS_INDEXES. The
-/// next rollback of a DDL loads the table again and can't, so the table is
-/// gone (`DB_CORRUPTION`) until the engine starts again.
-#[ignore = "known bug"]
+/// Dropping an index frees its tree, so a rollback after it, or after a
+/// failed index build, must not bring its row back. If it did, the next
+/// rollback of a DDL, which loads the table again, would lose the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bug_failed_index_build_and_rollbacks() {
+async fn a_rollback_does_not_bring_back_a_dropped_index() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(config_in(dir.path()), KeyFormat::Normalized).await.unwrap();
     e.database_create("db").await.unwrap();
@@ -3287,22 +3285,32 @@ async fn bug_failed_index_build_and_rollbacks() {
     let mut row = c.clust_read_tuple_create();
     row.write_u32(0, 1).unwrap();
     // Every zero takes two bytes in a key.
-    row.col_set_value(1, Some(&[0; 2500])).unwrap();
-    row.col_set_value(2, Some(&[0; 2500])).unwrap();
+    row.col_set_value(1, Some(&[0; 1200])).unwrap();
+    row.col_set_value(2, Some(&[0; 3000])).unwrap();
     c.insert_row(&row).await.unwrap();
     drop(c);
     trx.commit().await.unwrap();
 
-    for (name, cols, fits) in
-        [("too_long", &["a", "b"][..], false), ("fits", &["a"][..], true)]
-    {
-        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    for (name, cols, fits) in [
+        ("too_long", &["a", "b"][..], false),
+        ("fits", &["a"][..], true),
+        ("dropped", &["a"][..], true),
+        ("fits", &["a"][..], true),
+    ] {
+        let mut trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
         trx.schema_lock_exclusive().await.unwrap();
         let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
         for c in cols {
             s.add_col(c, 0).unwrap();
         }
-        assert_eq!(trx.index_create(&s).await.is_ok(), fits);
+        let r = trx.index_create(&s).await;
+        assert_eq!(r.is_ok(), fits);
+        if name == "dropped" {
+            trx.commit().await.unwrap();
+            trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.index_drop(r.unwrap()).await.unwrap();
+        }
         trx.rollback().await.unwrap();
     }
     e.open_table("db/t", None).await.unwrap();

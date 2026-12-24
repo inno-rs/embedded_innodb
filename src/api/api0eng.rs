@@ -432,10 +432,7 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         #[cfg(not(test))]
         page_format: PageFormat::Plain,
         #[cfg(test)]
-        page_format: match std::env::var("INNODB_PAGE_FORMAT").as_deref() {
-            Ok("prefix") => PageFormat::Prefix,
-            _ => PageFormat::Plain,
-        },
+        page_format: PageFormat::from_env(),
     };
     Ok(SrvStartup {
         cfg,
