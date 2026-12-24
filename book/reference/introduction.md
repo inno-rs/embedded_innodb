@@ -1,6 +1,6 @@
 # Introduction
 
-`embedded_innodb` is a Rust port of **Embedded InnoDB 1.0.6**, the stand-alone,
+`inno-rs` is a Rust port of **Embedded InnoDB 1.0.6**, the stand-alone,
 library form of the InnoDB storage engine that was published by Innobase/Oracle
 (and later continued as HailDB). Embedded InnoDB gives an application a
 transactional, crash-safe, B+tree based key/row store with no SQL layer and no
