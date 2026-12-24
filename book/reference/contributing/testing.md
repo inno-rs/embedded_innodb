@@ -343,9 +343,28 @@ one row each and commit at the same time, in two rollback segments.
 
 Not covered:
 
-- the B-tree and secondary indexes, and the removal of real records by purge;
-- rollback, prepared transactions, recovery and the views of cursors;
+- the B-tree and secondary indexes, the removal of real records by purge, and
+  rollbacks, which the tests of the rows below have;
+- prepared transactions, recovery and the views of cursors;
 - waits for the log and the disk, because this pool has neither.
+
+### Rows
+
+The table, its trees, the record locks, the transactions and purge are the real ones,
+on the same buffer pool. A leaf has room for few rows, so that changes split and merge
+pages all the time. All transactions work on a few rows next to each other.
+
+| Test | Checks | Planted bugs |
+|---|---|---|
+| `record_locks_meet_splits_and_merges`, `…_of_prefix_pages` | Rows and gaps that a transaction has locked stay as they are, no committed update is lost, and everybody who waits for a lock gets it, while others split and merge the pages | A split loses the requests that wait. A split or a merge opens a locked gap. A transaction that has committed gets a lock. A cursor goes on at its old place on a changed page |
+| `views_meet_purge_and_rollbacks`, `…_in_prefix_pages` | A transaction sees the same rows each time, through both indexes, and as they were committed. In the end purge has removed all old versions and nothing else | A new index entry doesn't raise the highest transaction id of the page. A read releases the page before it builds the old version. Purge removes an entry that a later version has again, or a row that was inserted again |
+| `purge_meets_a_value_that_comes_back` | Purge looks again whether an index entry is needed when it tries a second time | The second try doesn't look again |
+
+Not covered:
+
+- unique secondary keys, values stored off the page, and isolation levels other than
+  REPEATABLE READ;
+- the insert buffer, and pages that leave the pool.
 
 ### Log, buffer pool and B-tree
 

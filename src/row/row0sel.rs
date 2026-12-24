@@ -15,6 +15,12 @@
 
 use std::sync::Arc;
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    btr::btr0io::PageLatch,
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk},
+};
 use crate::{
     btr::{
         btr0io::BtrIo,
@@ -858,6 +864,12 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         } else if index.is_clust() {
             let view = view.as_deref().ok_or(DbErr::Error)?;
             if !view.changes_visible(row_get_rec_trx_id(&table, &r)?) {
+                #[cfg(all(test, innodb_shuttle))]
+                if bug_is_planted(row0shuttle_tests::ROW_NOT_LATCHED) {
+                    io.commit().await?;
+                    test0shuttle_disk::pause(500).await;
+                    io.latch_page(page, PageLatch::S).await?;
+                }
                 match row_vers_build_for_consistent_read(
                     rt.sys, &table, &r, view,
                 )

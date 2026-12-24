@@ -10,6 +10,7 @@
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
+    row::row0shuttle_tests,
     tests::test0shuttle::bug_is_planted,
 };
 use crate::{
@@ -711,7 +712,14 @@ impl BtrPcur {
         if latch_mode == BTR_SEARCH_LEAF || latch_mode == BTR_MODIFY_LEAF {
             // `buf_page_optimistic_get`: the same page, unchanged.
             io.latch_page(stored.page, PageLatch::from_rw(latch_mode)).await?;
-            if io.modify_clock(stored.page) == stored.modify_clock {
+            let same = io.modify_clock(stored.page) == stored.modify_clock;
+            #[cfg(all(test, innodb_shuttle))]
+            if !same && bug_is_planted(row0shuttle_tests::OLD_POSITION) {
+                self.pos_state = PosState::IsPositioned;
+                self.latch_mode = latch_mode;
+                return Ok(stored.rel_pos == RelPos::On);
+            }
+            if same {
                 self.pos_state = PosState::IsPositioned;
                 self.latch_mode = latch_mode;
                 debug_assert_eq!(self.btr_cur.page, stored.page);

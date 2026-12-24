@@ -75,8 +75,6 @@ use tracing::{debug, trace, warn};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
-#[cfg(all(test, innodb_shuttle))]
-use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::{DbErr, PageId, TrxId},
     lock::{
@@ -89,6 +87,10 @@ use crate::{
     },
     page::page0page::{PAGE_HEAP_NO_INFIMUM, PAGE_HEAP_NO_SUPREMUM},
     ut::ut0sync::{AtomicU64, Instant, Mutex, Notify, Ordering, timeout_at},
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests as row_tests, tests::test0shuttle::bug_is_planted,
 };
 
 /// `BTR_NO_LOCKING_FLAG`: the caller asks for no locking at all.
@@ -1084,6 +1086,12 @@ impl LockState {
                 let (index, trx_id) = (lock.index(), lock.trx_id);
                 if type_mode & LOCK_WAIT != 0 && lock.is_wait() {
                     self.reset_lock_and_trx_wait(id);
+                }
+                #[cfg(all(test, innodb_shuttle))]
+                if type_mode & LOCK_WAIT != 0
+                    && bug_is_planted(row_tests::WAITERS_LOST)
+                {
+                    continue;
                 }
                 self.rec_add_to_queue(
                     type_mode,
@@ -2117,7 +2125,10 @@ impl LockSys {
         // lock_rec_convert_impl_to_expl checks trx_is_active under the
         // kernel mutex: the holder may have committed (and released its
         // locks) since the caller read the record.
-        if !impl_trx.is_active() {
+        let active = impl_trx.is_active();
+        #[cfg(all(test, innodb_shuttle))]
+        let active = active || bug_is_planted(row_tests::LOCK_AFTER_COMMIT);
+        if !active {
             return;
         }
         let impl_id = st.ensure_trx(impl_trx);
@@ -2421,6 +2432,10 @@ impl LockSys {
             PAGE_HEAP_NO_SUPREMUM,
             PAGE_HEAP_NO_SUPREMUM,
         );
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row_tests::SPLIT_OPENS_GAP) {
+            return;
+        }
         // The left supremum inherits from the first record of the right.
         st.rec_inherit_to_gap(
             left,
@@ -2479,6 +2494,13 @@ impl LockSys {
         let mut st = self.shared.state.lock();
         if let Some(next) = left_next_heap_no {
             debug_assert!(next != PAGE_HEAP_NO_SUPREMUM);
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(row_tests::MERGE_OPENS_GAP) {
+                st.rec_reset_and_release_wait(
+                    left.page_id,
+                    PAGE_HEAP_NO_SUPREMUM,
+                );
+            }
             st.rec_inherit_to_gap(
                 left,
                 left.page_id,

@@ -97,6 +97,8 @@ use crate::{
     trx::trx0trx::Trx,
     ut::ut0probe::probe,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{row::row0shuttle_tests, tests::test0shuttle::bug_is_planted};
 
 /// `ins_node_t::state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +463,11 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
+        #[cfg(all(test, innodb_shuttle))]
+        let trx_id = match bug_is_planted(row0shuttle_tests::OLD_MAX_TRX_ID) {
+            true => crate::innodb::innodb0types::TrxId(0),
+            false => trx_id,
+        };
         frame_mut(io, cur.page).await?.redo_zip(|p, z, r| {
             crate::page::page0page::page_update_max_trx_id_zip(p, z, trx_id, r)
         });
