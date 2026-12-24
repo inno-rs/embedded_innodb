@@ -14,8 +14,6 @@ names=$(
     # (The names of the test modules themselves are there: the compiler notes
     # which modules it has left out.)
     echo turmoil on_suspend n_suspended
-    # The page format that isn't final (docs/design/page-format.md).
-    echo INNODB_PAGE_FORMAT
 )
 
 # The path of the last file in the messages of Cargo that ends in $1.

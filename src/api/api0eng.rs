@@ -434,11 +434,8 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             }
             Err(_) => PageSplit::default(),
         },
-        // Users can't choose it before the format is final.
-        #[cfg(not(test))]
-        page_format: PageFormat::Plain,
-        #[cfg(test)]
-        page_format: PageFormat::from_env(),
+        page_format: PageFormat::parse(&text(c, "page_format")?)
+            .ok_or_else(|| bad("page_format"))?,
     };
     Ok(SrvStartup {
         cfg,
@@ -563,6 +560,10 @@ impl Engine {
             .set_text("file_format", file_format.unwrap_or(FILE_FORMATS[0]))?;
         let format = file_format_id(&text(&config, "file_format")?)
             .expect("checked when set");
+        // For tests and benchmarks. It is stronger than the setting.
+        if let Ok(s) = std::env::var("INNODB_PAGE_FORMAT") {
+            config.set_text("page_format", &s)?;
+        }
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;

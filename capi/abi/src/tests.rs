@@ -329,6 +329,17 @@ fn config_lifecycle() {
         assert_eq!(CStr::from_ptr(*names.add(9)).to_bytes(), b"file_format");
         libc_free(names.cast());
 
+        // An extension, which is not among the names.
+        let page_format = c"page_format".as_ptr();
+        assert_eq!(cfg_set(page_format, c"prefix".as_ptr()), SUCCESS);
+        let mut text: *const c_char = null();
+        assert_eq!(ib_cfg_get(page_format, (&raw mut text).cast()), SUCCESS);
+        assert_eq!(CStr::from_ptr(text), c"prefix");
+        assert_eq!(
+            cfg_set(page_format, c"new".as_ptr()),
+            code(DbErr::InvalidInput)
+        );
+
         // ib_cfg_init resets to the defaults.
         assert_eq!(ib_cfg_init(), SUCCESS);
         assert_eq!(

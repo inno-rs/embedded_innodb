@@ -251,12 +251,12 @@ The page header starts at `PAGE_HEADER = 38` (`include/page0page.h:52-100`). Off
 
 Leaf pages hold full records (clustered index) or key plus PK (secondary index).
 
-### The prefix format (not in 1.0.6, in work)
+### The prefix format (not in 1.0.6)
 
 A second format for index pages, designed in [`page-format.md`](../design/page-format.md).
-**Only the engine's own tests can create it so far, and it may still change.** 1.0.6 can't
-read it. The page header, the records and the heap are as above. Only the end of the page
-is different:
+New indexes get it if the setting `page_format` is `prefix`. The default is `plain`, the
+format above. 1.0.6 can't read it. The page header, the records and the heap are as above.
+Only the end of the page is different:
 
 | Offset | Size | Content |
 |---|---|---|
@@ -308,7 +308,18 @@ refuses such a table with `DB_UNSUPPORTED`.
 
 **The database's mark**: the file format number in the system tablespace is raised before the
 first index of this kind is created, so 1.0.6 and older versions of this engine refuse to
-start. It is 25 while the format is in work, and will be 2 when it is final.
+start. It is 2, and it stays when the last such index is dropped. (While the format was in
+work it was 25. Such databases are refused.)
+
+**Don't let 1.0.6 open such a database, not even to see it refuse. Committed rows can be
+lost.** 1.0.6 checks the number before recovery, but then it shuts down in the normal way
+(`srv_startup_abort`), as if its log were new. It writes checkpoint 0 into the first
+checkpoint slot, an empty block over the first block of the log, and the flushed lsn into
+the system tablespace. It changes no other page. As long as the log has never wrapped
+around, recovery can start from the checkpoint in the second slot. Afterwards, the first
+block can be in the middle of the log that is needed, and recovery ends there without an
+error. This also happens after a clean shutdown, if the newest checkpoint was in the first
+slot. Whoever has to try it should do so with a copy.
 
 **Redo records**, in addition to those of [section 6](#6-redo-log):
 

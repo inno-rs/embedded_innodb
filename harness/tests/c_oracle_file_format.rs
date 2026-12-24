@@ -20,6 +20,9 @@
 //! Key format: typed ([`TYPED`]) only, because page bytes are compared
 //! and the C engine opens the files we wrote.
 //!
+//! The last test is about the prefix page format ([`PREFIX`]): the C engine
+//! must refuse a database that has an index in it.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_file_format
 //! ```
@@ -27,11 +30,11 @@
 
 use std::{ffi::CStr, path::Path, process::Command};
 
-use harness::formats::{TYPED, rerun_in};
+use harness::formats::{PREFIX, TYPED, rerun_in};
 use innodb::{
     api::{
-        CfgValue, Config, Engine, ShutdownMode, TableSchema as RTableSchema,
-        TblFmt, TrxLevel,
+        CfgValue, Config, DbErr, Engine, LckMode, ShutdownMode,
+        TableSchema as RTableSchema, TblFmt, TrxLevel,
     },
     trx::trx0sys::{TRX_SYS_FILE_FORMAT_TAG, TRX_SYS_PAGE_NO},
 };
@@ -114,13 +117,17 @@ fn child_entry() {
     child();
 }
 
-fn run_child(role: &str, dir: &Path) -> String {
-    let out = Command::new(std::env::current_exe().unwrap())
+fn child_command(role: &str, dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
         .env(ROLE_ENV, role)
-        .env(DIR_ENV, dir)
-        .output()
-        .unwrap();
+        .env(DIR_ENV, dir);
+    command
+}
+
+fn run_child(role: &str, dir: &Path) -> String {
+    let out = child_command(role, dir).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success() && stdout.contains("DONE"),
@@ -167,6 +174,37 @@ async fn r_create_dynamic(e: &Engine, name: &str) {
     }
     trx.table_create(&s).await.unwrap();
     trx.commit().await.unwrap();
+}
+
+/// Inserts the keys `ids` in one transaction.
+async fn r_insert(e: &Engine, name: &str, ids: std::ops::Range<u32>) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for id in ids {
+        row.clear();
+        row.write_u32(0, id).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// The number of rows.
+async fn r_count(e: &Engine, name: &str) -> u32 {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+    let mut n = 0;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        n += 1;
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+    drop(c);
+    trx.commit().await.unwrap();
+    n
 }
 
 #[test]
@@ -226,4 +264,51 @@ fn file_format_tag_matches_c() {
     // The C engine opens the files this engine stamped.
     let out = run_child("open", &r);
     assert!(out.contains("FORMAT Barracuda"), "{out}");
+}
+
+/// The C engine doesn't start with a database that has an index in the prefix
+/// page format, not even after a crash, and changes none of its pages.
+/// It starts as long as there is no such index.
+#[test]
+fn c_refuses_the_prefix_format() {
+    if rerun_in(&[PREFIX], "c_refuses_the_prefix_format") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for mode in [ShutdownMode::Normal, ShutdownMode::NoBufpoolFlush] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        rt.block_on(async {
+            start(dir).await.shutdown(ShutdownMode::Normal).await.unwrap()
+        });
+        run_child("open", dir);
+        rt.block_on(async {
+            let e = start(dir).await;
+            r_create_dynamic(&e, "oracle/dyn").await;
+            r_insert(&e, "oracle/dyn", 0..500).await;
+            e.shutdown(mode).await.unwrap();
+        });
+        let names = ["ibdata1", "oracle/dyn.ibd"];
+        let files =
+            || names.map(|name| std::fs::read(dir.join(name)).unwrap());
+        let before = files();
+        let out = child_command("open", dir).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains("ib_startup"), "{err}");
+        // Its shutdown writes into the log and the flushed lsn (ON_DISK.md).
+        let mut after = files();
+        after[0][26..34].copy_from_slice(&before[0][26..34]);
+        assert!(after == before, "the C engine changed a page");
+        // This engine still opens it.
+        rt.block_on(async {
+            let e = start(dir).await;
+            assert_eq!(r_count(&e, "oracle/dyn").await, 500, "{mode:?}");
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+    }
 }

@@ -322,13 +322,13 @@ fn a_crash_in_a_split_or_a_merge() {
             async |w| {
                 w.die(true);
                 let trx = begin(&w.e).await;
-                let ops = put(1..150, 1000);
+                let ops = put(1..200, 1000);
                 w.change(&trx, &ops, false).await;
                 w.commit(trx, &ops).await;
                 let trx = begin(&w.e).await;
                 let table = SHARED[0].0;
                 let ops: Vec<_> =
-                    (10..150).map(|id| Op::Del(table.into(), id)).collect();
+                    (10..200).map(|id| Op::Del(table.into(), id)).collect();
                 w.change(&trx, &ops, true).await;
                 w.commit(trx, &ops).await;
                 let srv = w.e.srv().unwrap();

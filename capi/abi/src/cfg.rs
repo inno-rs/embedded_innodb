@@ -238,7 +238,7 @@ pub unsafe extern "C" fn innodb_capi_cfg_set(
         };
         let ty = c_enum::<CfgType>(type_)?;
         let r = cfg_set(name, value);
-        let key = canonical_name(name)?;
+        let key = Config::var_get_name(name)?;
         {
             let mut g = GLOBAL.lock();
             if key == "flush_method" {
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn ib_cfg_get(
             CfgValue::Bool(b) => {
                 // A value other than 0 and 1 reads back as given, as in
                 // 1.0.6 (but adaptive_hash_index is computed).
-                let key = canonical_name(name)?;
+                let key = Config::var_get_name(name)?;
                 let raw = GLOBAL
                     .lock()
                     .raw_bool
@@ -306,7 +306,7 @@ pub unsafe extern "C" fn ib_cfg_get(
                 *(value as *mut c_ulong) = n as c_ulong;
             },
             CfgValue::Text(s) => {
-                let key = canonical_name(name)?;
+                let key = Config::var_get_name(name)?;
                 // 1.0.6 reads data_file_path and log_group_home_dir back
                 // as NULL (its getters do not return the parsed value).
                 let null =
@@ -328,17 +328,9 @@ pub unsafe extern "C" fn ib_cfg_get(
     })
 }
 
-/// The variable's name as listed by `ib_cfg_get_all`.
-fn canonical_name(name: &str) -> Result<&'static str> {
-    Config::get_all()
-        .into_iter()
-        .find(|n| n.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::new(DbErr::NotFound))
-}
-
 /// A C string for a text value that stays valid until the value changes.
 fn text_ptr(name: &str, s: &str) -> Result<*const c_char> {
-    let key = canonical_name(name)?;
+    let key = Config::var_get_name(name)?;
     let mut g = GLOBAL.lock();
     if let Some((_, c)) = g.text.iter().find(|(k, _)| *k == key)
         && c.as_bytes() == s.as_bytes()

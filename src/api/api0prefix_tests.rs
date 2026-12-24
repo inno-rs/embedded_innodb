@@ -12,7 +12,7 @@ use crate::{
         btr_node_ptr_get_child_page_no, btr_page_get_next, btr_page_get_prev,
         btr_validate_index,
     },
-    dict::dict0mem::{FILE_FORMAT_PREFIX_PAGES, file_format_is_known},
+    dict::dict0mem::FILE_FORMAT_PREFIX_PAGES,
     fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
@@ -34,7 +34,12 @@ use crate::{
 
 const PREFIX: u32 = DICT_NORMALIZED | DICT_PREFIX_PAGES;
 
-async fn start(dir: &Path, page: PageFormat, key: KeyFormat) -> Engine {
+/// An engine with these formats, whatever the environment asks for.
+pub(super) async fn start(
+    dir: &Path,
+    page: PageFormat,
+    key: KeyFormat,
+) -> Engine {
     start_cfg(dir, |cfg| {
         cfg.page_format = page;
         cfg.key_format = key;
@@ -339,13 +344,81 @@ async fn an_older_build_refuses_the_table() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// The number of unfinished builds isn't 2, which the finished engine will
-/// accept.
-#[test]
-fn the_number_is_provisional() {
-    let known: Vec<u32> =
-        (0..30).filter(|n| file_format_is_known(*n)).collect();
-    assert_eq!(known, [0, 1, 25]);
+/// The setting for users: its values, and that it can't be changed after the
+/// startup. The tables get the flag by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_setting() {
+    if std::env::var("INNODB_PAGE_FORMAT").is_ok() {
+        // It is stronger than the setting.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    for wrong in ["", "Prefix", "2"] {
+        let r = c.set_text("page_format", wrong);
+        assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    }
+    assert!(!Config::get_all().contains(&"page_format"));
+    let pk = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
+    for (name, format, want) in
+        [("db/a", "plain", pk), ("db/b", "prefix", pk | DICT_PREFIX_PAGES)]
+    {
+        c.set_text("PAGE_FORMAT", format).unwrap();
+        let e = Engine::startup(c.clone(), None).await.unwrap();
+        let value = CfgValue::Text(format.into());
+        assert_eq!(e.cfg_get("page_format").unwrap(), value);
+        let r = e.cfg_set("page_format", value);
+        assert_eq!(r.unwrap_err(), DbErr::Readonly);
+        create(&e, &schema(name, TblFmt::Compact)).await.unwrap();
+        assert_eq!(types(&e, name).await, [want]);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// The new format in a database that has plain indexes. Nothing changes until
+/// the first index in the new format, and then only the number: the old
+/// indexes keep their format. Both kinds work with both settings, also after
+/// a crash, and the number stays when the last such index is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_database_is_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
+    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    create(&e, &schema("db/old", TblFmt::Compact)).await.unwrap();
+    for id in 0..200 {
+        insert(&e, "db/old", id, &[id as u8; 100], 300).await.unwrap();
+    }
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+
+    let e = start_prefix(dir.path()).await;
+    assert_eq!(types(&e, "db/old").await, [plain]);
+    insert(&e, "db/old", 200, b"k", 10).await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert!(number_in_file(dir.path()).is_none_or(|n| n <= 1));
+
+    let e = start_prefix(dir.path()).await;
+    create_index(&e, "db/old", "by_k", "k", 500).await.unwrap();
+    create(&e, &schema("db/new", TblFmt::Dynamic)).await.unwrap();
+    assert_eq!(number_in_file(dir.path()), Some(2));
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+
+    for (id, page) in [(201, PageFormat::Plain), (202, PageFormat::Prefix)] {
+        let e = start(dir.path(), page, KeyFormat::Normalized).await;
+        for table in ["db/old", "db/new"] {
+            insert(&e, table, id, b"k", 3000).await.unwrap();
+        }
+        assert_eq!(types(&e, "db/old").await, [plain, PREFIX]);
+        assert_eq!(types(&e, "db/new").await, [plain | PREFIX]);
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    }
+
+    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    let trx = exclusive(&e).await;
+    trx.table_drop("db/old").await.unwrap();
+    trx.table_drop("db/new").await.unwrap();
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(number_in_file(dir.path()), Some(2));
 }
 
 /// Keys: a node pointer of 3,072 bytes is the longest. With other formats, the

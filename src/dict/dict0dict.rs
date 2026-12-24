@@ -34,10 +34,8 @@ use crate::{
 };
 
 /// The bits of `SYS_INDEXES.TYPE` that this build knows.
-const KNOWN_INDEX_TYPES: u32 = DICT_CLUSTERED
-    | DICT_UNIQUE
-    | DICT_NORMALIZED
-    | if cfg!(test) { DICT_PREFIX_PAGES } else { 0 };
+const KNOWN_INDEX_TYPES: u32 =
+    DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED | DICT_PREFIX_PAGES;
 
 /// `DICT_TABLES_ID`..`DICT_FIELDS_ID`: ids up to this one are the system
 /// tables that are always cached (`dict_table_get_on_id`).

@@ -1,6 +1,6 @@
 # One page format for key prefixes and the B-link split
 
-Status: **a design, implemented up to step 3 of [the steps](#the-steps).** This is step 3 of
+Status: **implemented, see [the steps](#the-steps).** This is step 3 of
 [#304](https://github.com/inno-rs/embedded_innodb/issues/304) and step 5 of
 [#308](https://github.com/inno-rs/embedded_innodb/issues/308). It builds on
 [key-prefixes.md](key-prefixes.md), which has the measurements, and on
@@ -252,11 +252,9 @@ number is in the file and not only in the log. Without a redo log
 synced. The number stays if the creation fails later or the index is dropped. The
 number of a table's format, in its flags, stays 0 or 1.
 
-**Until step 5 is merged, the number is 25 and not 2.** Before that, the pages of an
-index with the bit are unfinished: they have no high keys. The finished engine would accept a 2 and take them for its own. It doesn't know
-25, and neither do 1.0.6 and all versions before, so all of them refuse such a
-database. (25 is "Zebra", the last name in 1.0.6. Greater numbers count as garbage and
-are overwritten.) Step 5 changes the constant `FILE_FORMAT_PREFIX_PAGES` to 2.
+**While the format was in work, the number was 25 and not 2.** Such databases have pages
+without high keys, and only unit tests could create them. The finished engine doesn't
+know 25 and refuses them, as 1.0.6 does.
 
 The dictionary checks both ways: an index with the bit can't be created or loaded as
 long as the number is lower. That would be `DB_CORRUPTION`, because older versions
@@ -271,13 +269,16 @@ There is one gap, and it can't be closed for versions that exist already:
   stops with a warning at the first record type that it doesn't know, and only then
   refuses. By then it may have damaged pages. After a clean shutdown there is nothing
   to replay, and it refuses cleanly.
+- **The refusal of 1.0.6 isn't harmless.** Its shutdown after the check overwrites a
+  checkpoint and the first block of the log. Committed rows can be lost, even after a clean
+  shutdown. [`ON_DISK.md`](../compat/ON_DISK.md#the-prefix-format-not-in-106) describes it.
 
 The check is now before recovery (step 1, done). If the page with the number is torn,
 it also looks at the copy in the doublewrite buffer. A number that is only in the log
 is refused after recovery, which is harmless: because of the checkpoint, there are no
 pages in the new format yet. The release with this check should come before the one
-that can create the format. The manual has to say that going back to an older version
-needs a clean shutdown, and dropping these indexes first.
+that can create the format. There is no way back to an older version: the number
+stays when the last of these indexes is dropped.
 
 **Who keeps today's format**
 
@@ -289,16 +290,13 @@ needs a clean shutdown, and dropping these indexes first.
 | The insert buffer tree, and the dictionary's tables | are created without the setting. The dictionary's tables are `REDUNDANT`, too |
 | Normalised indexes that exist already | the format is fixed when an index is created |
 
-The setting is `page_format` in `SrvConfig`, `plain` or `prefix`, from
-`INNODB_PAGE_FORMAT`. It works like `key_format` (`src/srv/srv0conf.rs:257`,
-`src/api/api0eng.rs:416`, `new_index_format` in `src/api/api0ddl.rs`). An index whose
-type has the bit where the table above doesn't allow it is refused with `Unsupported`,
-when it is created and when it is loaded.
-
-Until step 5, only the unit tests of the engine (`cfg(test)`) know the setting, the bit
-and the number. A cargo feature isn't enough, because cargo joins the features of all
-packages that it builds together. `harness` turns on `test-hooks`, so a plain
-`cargo build --release` in the root would have it in the C library, too.
+The setting is `page_format`, `plain` (the default) or `prefix`. It is a variable of
+`Config` and `ib_cfg_set`, and a field of `SrvConfig`. It can't be changed after the
+startup. `INNODB_PAGE_FORMAT` in the environment overrides it, so that tests and
+benchmarks can run every program with both formats. `ib_cfg_get_all` doesn't list it,
+because it returns the 36 names of 1.0.6. An index whose type has the bit where the
+table above doesn't allow it is refused with `Unsupported`, when it is created and when
+it is loaded.
 
 ## What changes in the code
 
@@ -765,7 +763,7 @@ created in the new format.
 | 1 | **Check the file format before recovery.** Done | – | Stamp a database with 3, add log records, kill it. The start is refused and no file has changed | Check after recovery, as today |
 | 2 | **Pass the page** to the functions for slots and free space. No new behaviour | – | The existing tests, and the golden bytes of an empty page | – (nothing new) |
 | 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests. Done | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
-| 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
+| 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet. Done | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
 | 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
 | 6 | **The search** with prefixes. Done | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
 | 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag. The backward scans and the segment headers in memory are done | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
@@ -773,10 +771,8 @@ created in the new format.
 | 9 | **The book and `ON_DISK.md`** | 6, 8 | – | – |
 
 Pages that were made in step 4 have no high keys, and step 5 would find them wrong. So
-**step 4 must not be released without step 5.** Until then the setting exists only in
-test builds. The same goes for the file format: it is final when the setting becomes
-public. Step 5 therefore ends with changing the number from 25 to 2, and with taking
-the `cfg(test)` away from the setting, the bit and the number.
+the setting existed only in test builds until steps 5 to 8 were done, and the number was
+25. The format is final since the setting is public.
 
 **What can be done at the same time**
 
