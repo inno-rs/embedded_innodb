@@ -410,7 +410,9 @@ impl Srv {
                 self.dict.remove_from_background_drop_list(id);
                 continue;
             };
-            if t.shared.n_handles_opened() > 0 {
+            if t.shared.n_handles_opened() > 0
+                || t.shared.n_foreign_key_checks_running() > 0
+            {
                 continue;
             }
             self.unregister_table(t.id);
