@@ -1080,15 +1080,19 @@ mod tests {
         }
     }
 
-    /// Leaving out an fsync is found in the contents of the tables: `seed`
-    /// fails, twice in the same way, and only without the fsync.
-    fn finds(skip: Skip, seed: u64) {
+    /// Leaving out an fsync is found in the contents of the tables: a run
+    /// fails, twice in the same way, and only without the fsync. `first` is
+    /// the seed of such a run. After a change of the I/O order it can be a
+    /// later one, which takes longer to find.
+    fn finds(skip: Skip, first: u64) {
         let opts = Options {
             skip: Some(skip),
             only_contents: true,
             ..Options::default()
         };
-        let out = run(seed, opts).expect_err("not found");
+        let (seed, out) = (first..first + 100)
+            .find_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .expect("not found");
         println!("{skip:?}, seed {seed}: {}", reason(&out));
         assert_eq!(reason(&run(seed, opts).unwrap_err()), reason(&out));
         run(seed, Options::default()).unwrap();
@@ -1106,7 +1110,7 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
-        finds(Skip::Doublewrite, 11);
+        finds(Skip::Doublewrite, 9);
     }
 
     /// A rule finds in `seed` what `opts` breaks, and says `why`.

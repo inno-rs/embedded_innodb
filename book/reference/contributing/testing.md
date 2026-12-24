@@ -77,8 +77,8 @@ A failure prints the seed, the check that failed and the log of the engine. A
 run that has not ended after two minutes counts as failed. The same seed fails
 in the same way until the engine or the test does its I/O differently. After
 such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
-leave out an fsync on purpose and name a seed that notices; they need a new
-seed then, too.
+leave out an fsync on purpose. They search on from their seed if it no longer
+notices that; give them the new one, so that they stay fast.
 
 **Events.** The engine reports what it has done with `probe!` (`src/ut/ut0probe.rs`),
 and the simulated disk reports its writes, syncs and power failures. After each life of
