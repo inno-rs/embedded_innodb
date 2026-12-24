@@ -30,6 +30,7 @@ use crate::{
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{TrxRseg, trx_rseg_header_create},
+    ut::ut0sync::{AsyncMutex, Mutex, MutexGuard},
 };
 
 /// The tablespace where the transaction system is stored.
@@ -538,7 +539,7 @@ pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
 /// A rollback segment memory object behind its mutex (`rseg->mutex`). A
 /// Tokio mutex: it is held across the page accesses of undo log creation,
 /// reuse, growth and freeing, as in 1.0.6.
-pub type RsegMutex = std::sync::Arc<tokio::sync::Mutex<TrxRseg>>;
+pub type RsegMutex = std::sync::Arc<AsyncMutex<TrxRseg>>;
 
 /// A transaction in the transaction list, as read views and purge see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,9 +607,9 @@ pub(crate) struct TrxSysShared {
     /// Where the undo, rollback segment and trx sys pages are.
     pub(crate) io: PageEnv,
     /// Serializes the writes of the stored max trx id.
-    pub(crate) flush_lock: tokio::sync::Mutex<()>,
+    pub(crate) flush_lock: AsyncMutex<()>,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
-    pub(crate) state: parking_lot::Mutex<TrxSysState>,
+    pub(crate) state: Mutex<TrxSysState>,
     /// Rollback segments by id (`trx_sys->rseg_array`).
     pub(crate) rsegs: Vec<Option<RsegMutex>>,
     /// Ids of the rollback segments in creation order (`rseg_list`).
@@ -701,8 +702,7 @@ impl TrxSys {
                 let (rseg, rec, hist) =
                     trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?;
                 history_len += hist as u64;
-                rsegs[i] =
-                    Some(std::sync::Arc::new(tokio::sync::Mutex::new(rseg)));
+                rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
                 rseg_list.push(i);
                 recovered_undo.push((i, rec));
             }
@@ -718,9 +718,9 @@ impl TrxSys {
         let sys = TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
-                flush_lock: tokio::sync::Mutex::new(()),
+                flush_lock: AsyncMutex::new(()),
                 lock_sys,
-                state: parking_lot::Mutex::new(TrxSysState {
+                state: Mutex::new(TrxSysState {
                     max_trx_id,
                     rseg_history_len: history_len,
                     history_floor,
@@ -767,7 +767,7 @@ impl TrxSys {
     }
 
     /// The trx system mutex and the state it protects.
-    pub fn state(&self) -> parking_lot::MutexGuard<'_, TrxSysState> {
+    pub fn state(&self) -> MutexGuard<'_, TrxSysState> {
         self.shared.state.lock()
     }
 

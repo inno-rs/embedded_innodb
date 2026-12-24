@@ -36,8 +36,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
-use parking_lot::{Mutex, MutexGuard};
-
 use crate::{
     fsp::fsp0io::FspIo,
     innodb::innodb0types::{DbErr, Lsn, TrxId},
@@ -58,6 +56,7 @@ use crate::{
             trx_undo_set_state_at_finish, trx_undo_set_state_at_prepare,
         },
     },
+    ut::ut0sync::{AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard},
 };
 
 /// A named savepoint (`trx_named_savept_t`).
@@ -143,7 +142,7 @@ pub struct Trx {
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
-    undo: tokio::sync::Mutex<TrxUndoLogs>,
+    undo: AsyncMutex<TrxUndoLogs>,
     /// `trx->check_foreigns`.
     check_foreigns: AtomicBool,
     /// The dictionary latch the transaction holds
@@ -197,7 +196,7 @@ impl Trx {
                 no: u64::MAX,
                 ..TrxInner::default()
             }),
-            undo: tokio::sync::Mutex::new(TrxUndoLogs::default()),
+            undo: AsyncMutex::new(TrxUndoLogs::default()),
             check_foreigns: AtomicBool::new(true),
             dict_latch: Mutex::new(None),
         }
@@ -216,7 +215,7 @@ impl Trx {
     }
 
     /// The undo mutex and the undo logs it protects.
-    pub async fn undo_logs(&self) -> tokio::sync::MutexGuard<'_, TrxUndoLogs> {
+    pub async fn undo_logs(&self) -> AsyncMutexGuard<'_, TrxUndoLogs> {
         self.undo.lock().await
     }
 

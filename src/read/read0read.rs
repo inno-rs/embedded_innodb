@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::{DbErr, Lsn},
     trx::{
@@ -15,6 +17,10 @@ use crate::{
         trx0types::{TrxState, UndoNo},
     },
 };
+
+#[cfg(all(test, innodb_shuttle))]
+#[path = "read0read_shuttle_tests.rs"]
+mod shuttle_tests;
 
 /// `VIEW_NORMAL` / `VIEW_HIGH_GRANULARITY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +180,10 @@ impl ReadView {
     /// each view sees all that the views opened before it see. The
     /// creators of the open views are not seen either.
     fn for_purge(st: &TrxSysState) -> Self {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::OLDEST_VIEW) {
+            return shuttle_tests::oldest_view(st);
+        }
         let mut v = ReadView::open_now(st, 0, ReadViewType::Normal, 0);
         for (_, o) in &st.view_list {
             v.low_limit_no = v.low_limit_no.min(o.low_limit_no);
@@ -255,6 +265,10 @@ impl TrxSys {
     /// floor: from then on a view may only be opened if it sees everything
     /// the purge view sees.
     pub fn purge_view_open(&self) -> Arc<ReadView> {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::LATE_FLOOR) {
+            return shuttle_tests::purge_view_open_in_two_steps(self);
+        }
         let mut st = self.state();
         // How much DML must be delayed to reduce the purge lag.
         self.compute_dml_needed_delay(&st);
@@ -280,6 +294,10 @@ impl TrxSys {
         // A commit is logged before its rollback segment is released. So
         // after this the commits at or below `lsn` are all in the log.
         for &id in self.rseg_ids() {
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::NO_WAIT) {
+                break;
+            }
             drop(self.rseg(id).ok_or(DbErr::Corruption)?.lock().await);
         }
         let mut st = self.state();

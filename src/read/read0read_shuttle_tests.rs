@@ -1,0 +1,555 @@
+//! Shuttle tests of read views, the commit log, the history floor and purge.
+//! How to run them and replay a failure:
+//! book/reference/contributing/testing.md.
+//!
+//! The transactions, undo logs, history lists and purge are real, on a real
+//! buffer pool that only counts LSNs. The table is not: it is a map behind a
+//! latch, which stands for the leaf page of a clustered index.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex as StdMutex, OnceLock},
+    time::Duration,
+};
+
+use shuttle::{
+    future::block_on,
+    rand::{Rng, thread_rng},
+};
+use shuttle_tokio::{
+    sync::Mutex as Latch,
+    task::{JoinHandle, spawn, yield_now},
+};
+
+use super::*;
+use crate::{
+    buf::pool::{
+        BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
+        runtime::{BoxFuture, Sleeper, Spawner},
+    },
+    fil::{fil0fil::Fil, fil0types::FilType},
+    fsp::{
+        fsp0fsp::fsp_header_init,
+        fsp0io::{FspIo, MemSpaces},
+        fsp0sys::ibuf_tree_create,
+    },
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
+    lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    mtr::{
+        mtr0env::{PageEnv, PoolStack},
+        mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
+    },
+    page::page0types::PageWrite,
+    read::{
+        read0read_tests::tests::{Row, Rows, insert, modify},
+        row0vers::row_vers_build_for_consistent_read,
+    },
+    tests::test0shuttle::{assert_bug_is_found, check_n},
+    trx::{
+        trx0purge::{HistoryRetention, PurgeRec, RowPurge, TrxPurge},
+        trx0rec::{TRX_UNDO_DEL_MARK_REC, trx_undo_rec_parse},
+        trx0rseg::trx_rseg_header_create,
+        trx0sys::trx_sysf_create,
+    },
+};
+
+/// A schedule takes some milliseconds, most of them for the undo logs.
+const SCHEDULES: usize = 2_000;
+
+/// Each writer has a row of its own, so writers never wait for a row lock.
+const ROWS: usize = 2;
+
+/// The versions of a row: 0 is no row, then it is inserted, updated and
+/// deleted, each by a transaction of its own.
+const DELETED: usize = 3;
+
+const LOST: &str = "the history of an open view was purged";
+const BROKEN_PROMISE: &str = "history was purged that the retention keeps";
+const WRONG_VERSION: &str = "the view sees the wrong version";
+
+/// Runs the background work of the pool, which only reads pages, at once.
+#[derive(Debug)]
+struct Inline;
+
+impl Spawner for Inline {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        block_on(f)
+    }
+}
+
+impl Sleeper for Inline {
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Pages of the system tablespace.
+const PAGES: u32 = 640;
+
+/// The pages of a new database with three rollback segments. They never
+/// change, so all schedules can use the same.
+fn new_database() -> &'static [(PageNo, Vec<u8>)] {
+    static IMAGE: OnceLock<Vec<(PageNo, Vec<u8>)>> = OnceLock::new();
+    IMAGE.get_or_init(|| {
+        let mut io = MemSpaces::new();
+        io.create_space(0, PAGES);
+        block_on(async {
+            fsp_header_init(&mut io, 0, PAGES, 0).await.unwrap();
+            ibuf_tree_create(&mut io).await.unwrap();
+            trx_sysf_create(&mut io).await.unwrap();
+            for _ in 0..2 {
+                let max_size = u32::MAX - 1;
+                trx_rseg_header_create(&mut io, 0, max_size).await.unwrap();
+            }
+            io.commit().await.unwrap();
+        });
+        let image = io.image(0).unwrap();
+        (0..)
+            .zip(image.chunks_exact(UNIV_PAGE_SIZE))
+            .filter(|(_, page)| page.iter().any(|&b| b != 0))
+            .map(|(no, page)| (no, page.to_vec()))
+            .collect()
+    })
+}
+
+/// A new transaction system. With three rollback segments, transactions use
+/// two of them (not the system one), and can commit at the same time.
+async fn trx_sys() -> TrxSys {
+    // The self-check of the redo log takes most of the time.
+    set_redo_verify(false);
+    let fil = Arc::new(Fil::new(10));
+    assert!(fil.space_create("sys", 0, 0, FilType::FilTablespace));
+    // There is no such file. The pool is large enough to keep all pages.
+    assert!(fil.node_create("none", PAGES as usize, 0, false));
+    let mut config = BufPoolConfig::with_frames(64);
+    config.pool_impl = PoolImpl::Hash;
+    let lsn = Arc::new(LsnSource::default());
+    let deps = PoolDeps {
+        fil: fil.clone(),
+        wal: Arc::new(NoRedo::new(lsn.clone())),
+        doublewrite: None,
+        runtime: Arc::new(Inline),
+        background_flusher: false,
+    };
+    let pool = BufPool::new(config, deps).unwrap();
+    let lock_sys = LockSys::with_lock_wait_timeout(None);
+    let env = MtrEnv::new(fil, None, Some(lock_sys.clone()));
+    let io = PageEnv::from(Arc::new(PoolStack::new(
+        pool,
+        LogSink::NoRedo(lsn),
+        env,
+    )));
+    let mut m = io.mtr().await.unwrap();
+    for (page_no, bytes) in new_database() {
+        let mut page = m.page_create(0, *page_no).await.unwrap();
+        page.write_bytes(0, bytes);
+    }
+    m.commit().await.unwrap();
+    drop(m);
+    TrxSys::open(io, lock_sys).await.unwrap().0
+}
+
+/// What the test knows about the transactions of one row. Index `v - 1` is
+/// the transaction that wrote version `v`.
+#[derive(Default)]
+struct Commits {
+    started: usize,
+    /// The commit LSNs, added when the commit has returned.
+    lsns: Vec<Lsn>,
+}
+
+/// What the retention promises to keep.
+#[derive(Default)]
+struct Promise {
+    /// Everything from here on. Nothing is promised without it.
+    from: Option<Lsn>,
+    /// Only so many bytes of log.
+    bytes: Option<u64>,
+}
+
+impl Promise {
+    fn keeps(&self, lsn: Lsn, now: Lsn) -> bool {
+        self.from.is_some_and(|from| lsn >= from)
+            && self.bytes.is_none_or(|n| lsn >= now.saturating_sub(n))
+    }
+}
+
+struct Db {
+    sys: TrxSys,
+    purge: TrxPurge,
+    rows: Latch<BTreeMap<u8, Row>>,
+    // `std` mutexes: these are not part of what is tested, and need no
+    // schedules of their own.
+    commits: StdMutex<[Commits; ROWS]>,
+    max_floor: StdMutex<Lsn>,
+    promise: StdMutex<Promise>,
+}
+
+/// The rows a read returned.
+type Seen = [Option<u8>; ROWS];
+
+/// What a read returns that sees version `v` of a row.
+fn visible(v: usize) -> Option<u8> {
+    (1..DELETED).contains(&v).then_some(v as u8)
+}
+
+impl Db {
+    async fn new() -> Arc<Self> {
+        let sys = trx_sys().await;
+        Arc::new(Db {
+            purge: TrxPurge::new(&sys),
+            sys,
+            rows: Latch::default(),
+            commits: StdMutex::default(),
+            max_floor: StdMutex::default(),
+            promise: StdMutex::default(),
+        })
+    }
+
+    /// The history floor. It must never be lower than before, nor above
+    /// what the retention keeps.
+    fn floor(&self) -> Lsn {
+        let st = self.sys.state();
+        let mut max = self.max_floor.lock().unwrap();
+        assert!(st.history_floor >= *max, "the history floor moved down");
+        *max = st.history_floor;
+        let kept = self.promise.lock().unwrap().keeps(*max - 1, self.now());
+        assert!(!kept, "{BROKEN_PROMISE}");
+        *max
+    }
+
+    fn now(&self) -> Lsn {
+        self.sys.current_lsn().unwrap()
+    }
+
+    /// Writes the versions of row `row` up to `last`.
+    async fn write(&self, row: usize, last: usize) {
+        let key = row as u8;
+        for v in 1..=last {
+            let level = IsolationLevel::RepeatableRead;
+            let trx = self.sys.trx_begin(level).await.unwrap();
+            {
+                let mut rows = self.rows.lock().await;
+                let val = [v as u8];
+                let new = match rows.get(&key) {
+                    None => insert(&trx, &[key], &val).await,
+                    Some(r) => {
+                        let val = (v < DELETED).then_some(&val[..]);
+                        modify(&trx, r, val).await
+                    }
+                };
+                rows.insert(key, new);
+            }
+            self.commits.lock().unwrap()[row].started = v;
+            let lsn = trx.commit_with_lsn().await.unwrap().unwrap();
+            self.commits.lock().unwrap()[row].lsns.push(lsn);
+        }
+    }
+
+    /// Reads all rows in `view`.
+    async fn read(&self, view: &ReadView) -> Seen {
+        let mut seen = Seen::default();
+        for (key, seen) in seen.iter_mut().enumerate() {
+            let rows = self.rows.lock().await;
+            let Some(r) = rows.get(&(key as u8)) else { continue };
+            let version = if view.changes_visible(r.trx_id) {
+                Some(r.clone())
+            } else {
+                row_vers_build_for_consistent_read(
+                    &self.sys, &mut Rows, r, view,
+                )
+                .await
+                .expect(LOST)
+            };
+            *seen = version.filter(|r| !r.deleted).map(|r| r.val[0]);
+        }
+        seen
+    }
+
+    /// Opens a view as of `lsn` and reads twice in it. `None` if the
+    /// history is gone.
+    async fn read_at(&self, lsn: Lsn) -> Option<(Lsn, Seen)> {
+        let view = match self.sys.read_view_open_at_lsn(lsn).await {
+            Ok(view) => view,
+            Err(e) => {
+                assert_eq!(e, DbErr::MissingHistory);
+                assert!(lsn < self.floor(), "refused {lsn} without a reason");
+                return None;
+            }
+        };
+        let seen = self.read(&view).await;
+        assert_eq!(self.read(&view).await, seen, "{WRONG_VERSION}");
+        assert!(self.floor() <= lsn, "{LOST}");
+        Some((lsn, seen))
+    }
+
+    /// Checks reads as of an LSN, once all writers are done.
+    fn check_reads(&self, reads: &[(Lsn, Seen)]) {
+        let commits = self.commits.lock().unwrap();
+        for (lsn, seen) in reads {
+            for (c, &seen) in commits.iter().zip(seen) {
+                let v = c.lsns.partition_point(|l| l <= lsn);
+                assert_eq!(
+                    seen,
+                    visible(v),
+                    "{WRONG_VERSION} as of {lsn}, commits {:?}",
+                    c.lsns
+                );
+            }
+        }
+    }
+
+    /// Reads twice in an ordinary transaction. It sees all commits that had
+    /// returned before its view was opened, and none that started after.
+    async fn read_now(&self) {
+        pause().await;
+        let level = IsolationLevel::RepeatableRead;
+        let trx = self.sys.trx_begin(level).await.unwrap();
+        let first =
+            self.commits.lock().unwrap().each_ref().map(|c| c.lsns.len());
+        let view = trx.assign_read_view().unwrap();
+        let last = self.commits.lock().unwrap().each_ref().map(|c| c.started);
+        let seen = self.read(&view).await;
+        for row in 0..ROWS {
+            assert!(
+                (first[row]..=last[row]).any(|v| visible(v) == seen[row]),
+                "{WRONG_VERSION}: {seen:?}, not {first:?} to {last:?}"
+            );
+        }
+        assert_eq!(self.read(&view).await, seen, "{WRONG_VERSION}");
+        trx.commit().await.unwrap();
+    }
+
+    async fn purge(self: Arc<Self>) {
+        for _ in 0..3 {
+            pause().await;
+            let mut rows = PurgeRows(self.clone());
+            self.purge.run_batch(&mut rows).await.unwrap();
+            self.floor();
+        }
+    }
+}
+
+/// Removes deleted rows, as `row_purge_del_mark`.
+struct PurgeRows(Arc<Db>);
+
+impl RowPurge for PurgeRows {
+    async fn purge(
+        &mut self,
+        rec: &PurgeRec,
+        _: &ReadView,
+    ) -> Result<(), DbErr> {
+        if rec.pars.rec_type == TRX_UNDO_DEL_MARK_REC {
+            let undo = trx_undo_rec_parse(&rec.rec, 1)?;
+            let key = undo.row_ref[0].data.unwrap()[0];
+            let mut rows = self.0.rows.lock().await;
+            if rows[&key].roll_ptr == rec.roll_ptr.to_u64() {
+                rows.remove(&key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Starts a writer for each row, see [`Db::write`].
+fn spawn_writers(db: &Arc<Db>, last: usize) -> Vec<JoinHandle<()>> {
+    (0..ROWS)
+        .map(|row| {
+            let db = db.clone();
+            spawn(async move { db.write(row, last).await })
+        })
+        .collect()
+}
+
+/// Lets the other tasks go on for a while. Without it the readers are
+/// often done before the first commit.
+async fn pause() {
+    for _ in 0..thread_rng().gen_range(0..40) {
+        yield_now().await;
+    }
+}
+
+/// A view as of an LSN sees the commits up to that LSN, also those that are
+/// not finished when it is opened.
+#[test]
+fn views_meet_commits() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let writers = spawn_writers(&db, DELETED);
+            let mut reads = Vec::new();
+            for _ in 0..3 {
+                pause().await;
+                reads.push(db.read_at(db.now()).await.unwrap());
+            }
+            for w in writers {
+                w.await.unwrap();
+            }
+            db.check_reads(&reads);
+        })
+    });
+}
+
+/// The floor only moves up, also if a commit gets into the commit log after
+/// one with a higher LSN. That takes a switch at one exact moment, which only
+/// the PCT scheduler hits often enough.
+#[test]
+fn floor_meets_commits() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let writers = spawn_writers(&db, 1);
+            for _ in 0..3 {
+                db.sys.purge_view_open();
+                db.floor();
+            }
+            for w in writers {
+                w.await.unwrap();
+            }
+            db.sys.purge_view_open();
+            let last =
+                db.commits.lock().unwrap().each_ref().map(|c| c.lsns[0]);
+            assert_eq!(Some(db.floor()), last.into_iter().max());
+        })
+    });
+}
+
+/// Purge keeps what the open views need, whatever the order they are opened
+/// in. A view whose history is gone is refused.
+#[test]
+fn views_meet_purge() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let mut tasks = spawn_writers(&db, DELETED);
+            tasks.push(spawn(db.clone().purge()));
+            let db2 = db.clone();
+            tasks.push(spawn(async move { db2.read_now().await }));
+            let mut reads = Vec::new();
+            for _ in 0..2 {
+                pause().await;
+                let lsn = thread_rng().gen_range(db.floor()..=db.now());
+                reads.extend(db.read_at(lsn).await);
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_reads(&reads);
+        })
+    });
+}
+
+/// Changes the retention and trims a few times. A promise is taken back
+/// before purge may go on, and given when the retention is in place.
+async fn change_retention(db: Arc<Db>) {
+    let promise = &db.promise;
+    for _ in 0..3 {
+        match thread_rng().gen_range(0..4) {
+            0 => {
+                *promise.lock().unwrap() = Promise::default();
+                db.purge.set_history_retention(HistoryRetention::None);
+            }
+            1 => {
+                let n = thread_rng().gen_range(0..1000);
+                {
+                    let mut p = promise.lock().unwrap();
+                    p.bytes = Some(p.bytes.map_or(n, |old| old.min(n)));
+                }
+                let policy = HistoryRetention::LogBytes(n);
+                db.purge.set_history_retention(policy);
+                let floor = db.floor();
+                *promise.lock().unwrap() =
+                    Promise { from: Some(floor), bytes: Some(n) };
+            }
+            2 => {
+                let policy = HistoryRetention::UntilTrimmed;
+                db.purge.set_history_retention(policy);
+                let floor = db.floor();
+                *promise.lock().unwrap() =
+                    Promise { from: Some(floor), bytes: None };
+            }
+            _ => {
+                let lsn = thread_rng().gen_range(db.floor()..=db.now());
+                if let Some(from) = &mut promise.lock().unwrap().from {
+                    *from = lsn.max(*from);
+                }
+                let mut rows = PurgeRows(db.clone());
+                db.purge.trim_below_lsn(&mut rows, lsn).await.unwrap();
+            }
+        }
+        db.floor();
+    }
+}
+
+/// Views as of an LSN that the retention keeps can be opened, while it
+/// changes and history is trimmed.
+#[test]
+fn views_meet_retention_and_trim() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let mut tasks = spawn_writers(&db, DELETED);
+            tasks.push(spawn(db.clone().purge()));
+            tasks.push(spawn(change_retention(db.clone())));
+            let mut reads = Vec::new();
+            for _ in 0..3 {
+                pause().await;
+                let lsn = thread_rng().gen_range(db.floor()..=db.now());
+                reads.extend(db.read_at(lsn).await);
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_reads(&reads);
+        })
+    });
+}
+
+// -------------------------------------------------------------------
+// Bugs planted on purpose, to show that Shuttle finds such things.
+// -------------------------------------------------------------------
+
+/// A view as of an LSN doesn't wait for the commits in progress.
+pub(super) const NO_WAIT: &str = "no_wait";
+/// Purge copies the oldest view, as 1.0.6 does.
+pub(super) const OLDEST_VIEW: &str = "oldest_view";
+/// The history floor is moved after the purge view was published.
+pub(super) const LATE_FLOOR: &str = "late_floor";
+
+/// `read_view_oldest_copy_or_open_new`.
+pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
+    let Some((_, oldest)) = st.view_list.first() else {
+        return ReadView::open_now(st, 0, ReadViewType::Normal, 0);
+    };
+    let mut v = ReadView { creator_trx_id: 0, ..(**oldest).clone() };
+    if oldest.creator_trx_id != 0 {
+        v.trx_ids.push(oldest.creator_trx_id);
+    }
+    v.normalize()
+}
+
+pub(super) fn purge_view_open_in_two_steps(sys: &TrxSys) -> Arc<ReadView> {
+    let v = Arc::new(ReadView::for_purge(&sys.state()));
+    sys.state().purge_view = Some(v.clone());
+    sys.state().advance_history_floor(&v);
+    v
+}
+
+#[test]
+fn planted_no_wait_is_found() {
+    let test = concat!(module_path!(), "::views_meet_commits");
+    assert_bug_is_found(test, NO_WAIT, WRONG_VERSION);
+}
+
+#[test]
+fn planted_oldest_view_is_found() {
+    let test = concat!(module_path!(), "::views_meet_purge");
+    assert_bug_is_found(test, OLDEST_VIEW, LOST);
+}
+
+#[test]
+fn planted_late_floor_is_found() {
+    let test = concat!(module_path!(), "::views_meet_purge");
+    assert_bug_is_found(test, LATE_FLOOR, LOST);
+}

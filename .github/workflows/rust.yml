@@ -67,7 +67,7 @@ jobs:
         CARGO_PROFILE_DEV_OPT_LEVEL: "2"
       run: cargo test --lib buf::pool::loom_tests
 
-  # Runs the lock table under many random schedules with Shuttle
+  # Runs the lock table and transactions under many random schedules with Shuttle
   # (book/reference/contributing/testing.md). A failure prints the schedule
   # that replays it.
   shuttle:

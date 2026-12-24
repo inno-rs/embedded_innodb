@@ -14,8 +14,6 @@
 
 use std::{future::Future, sync::Arc};
 
-use tokio::sync::Mutex;
-
 use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
@@ -43,6 +41,7 @@ use crate::{
             undo_page, undo_page_mut,
         },
     },
+    ut::ut0sync::{AsyncMutex, Mutex},
 };
 
 /// `trx_purge_add_update_undo_to_history`: puts the update undo log of a
@@ -173,12 +172,12 @@ struct PurgeInner {
 #[derive(Clone)]
 pub struct TrxPurge {
     sys: TrxSys,
-    inner: Arc<Mutex<PurgeInner>>,
+    inner: Arc<AsyncMutex<PurgeInner>>,
     /// Serializes whole purge batches so an on-demand trim
     /// ([`TrxPurge::trim_below_lsn`]) cannot corrupt the batch state of the
     /// background purge; they interleave only at batch boundaries.
-    run_lock: Arc<Mutex<()>>,
-    retention: Arc<parking_lot::Mutex<Retention>>,
+    run_lock: Arc<AsyncMutex<()>>,
+    retention: Arc<Mutex<Retention>>,
 }
 
 /// How much history purge keeps for reads as of a past LSN.
@@ -231,9 +230,9 @@ impl TrxPurge {
         let view = sys.purge_view_open();
         TrxPurge {
             sys: sys.clone(),
-            run_lock: Arc::new(Mutex::new(())),
+            run_lock: Arc::new(AsyncMutex::new(())),
             retention: Arc::default(),
-            inner: Arc::new(Mutex::new(PurgeInner {
+            inner: Arc::new(AsyncMutex::new(PurgeInner {
                 state: PurgeState::Stop,
                 view,
                 next_stored: false,

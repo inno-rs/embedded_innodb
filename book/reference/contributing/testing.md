@@ -89,7 +89,11 @@ itself, at every lock, atomic and `.await`, which task goes on. It finds races
 that a normal test meets only by luck, and it can repeat the schedule that
 failed. `loom` tries every schedule and is used for the page latch. Shuttle tries
 random ones, so it also works for larger parts, but a test that passes proves
-less. So far it covers the lock table: `src/lock/lock0lock_shuttle_tests.rs`.
+less. So far it covers:
+
+- the lock table: `src/lock/lock0lock_shuttle_tests.rs`;
+- read views, reads as of an LSN and purge:
+  `src/read/read0read_shuttle_tests.rs`, see [below](#transactions-and-purge).
 
 **Run.** The tests exist only under a cfg of their own. Normal builds don't use
 or download Shuttle. The separate target directory keeps your normal build, and
@@ -101,11 +105,12 @@ shuttle_test() {
         cargo test --config 'profile.dev.package."*".opt-level=2' \
         -p embedded_innodb --lib "$@"
 }
-shuttle_test shuttle_tests                              # about 30 seconds
+shuttle_test shuttle_tests                              # under a minute
 SHUTTLE_ITERATIONS=1000000 shuttle_test shuttle_tests   # a longer run
 ```
 
-`SHUTTLE_ITERATIONS` is the number of schedules for each test and each scheduler.
+`SHUTTLE_ITERATIONS` is the number of schedules for each test and each scheduler. By
+default it is 20,000 for the lock table and 2,000 for the slower tests of transactions.
 Every test runs with two: one picks the next task at random, the other (PCT)
 switches tasks only a few times, which finds other bugs.
 
@@ -120,7 +125,8 @@ The string fits only the code that printed it. After a change that adds or
 removes a lock or an `.await`, search for a new one. Keep a bug that was found as
 a small test of its own, not as a string.
 
-**Write.** Wrap the test in `check` from `src/tests/test0shuttle.rs`:
+**Write.** Wrap the test in `check` from `src/tests/test0shuttle.rs`, or in `check_n` if a
+schedule takes long:
 
 ```rust,ignore
 #[test]
@@ -148,9 +154,34 @@ fn my_test() {
 - A task that waits for ever is reported as a deadlock, so a test without
   timeouts also checks for lost wakeups.
 
-`planted_bug_is_found_and_replayed` shows that this works. It switches on a bug in
-the timeout of a lock wait, expects `timeout_meets_grant` to fail, and replays the
-schedule that was printed.
+- Check how long a reader or a background task waits before it starts. If it is
+  always done before the interesting part, a test passes and says nothing.
+
+**Prove that it finds something.** The tests named `planted_...` switch on a bug,
+expect another test to fail, and replay the schedule that was printed.
+`assert_bug_is_found` does all of that. The bug itself is a few lines in the engine
+under `#[cfg(all(test, innodb_shuttle))]`, which ask `bug_is_planted`.
+
+### Transactions and purge
+
+The transactions, undo logs, history lists, read views and purge are the real ones,
+on a real buffer pool that only counts LSNs. The table is a map behind a latch, in
+place of the leaf page of a clustered index. Two writers insert, update and delete
+one row each and commit at the same time, in two rollback segments.
+
+| Test | Checks | Planted bugs |
+|---|---|---|
+| `views_meet_commits` | A view as of `L` sees the commits up to `L`, also those still in progress | No wait for the rollback segments |
+| `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
+| `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
+| `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
+
+Not covered:
+
+- the B-tree and secondary indexes, and the removal of real records by purge;
+- rollback, prepared transactions, recovery and the views of cursors;
+- switches inside the buffer pool and the log. Their locks are not Shuttle's, so a
+  mini-transaction is only interrupted where the transaction system takes a lock.
 
 ## Isolation checks
 
