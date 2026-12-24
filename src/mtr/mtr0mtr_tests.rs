@@ -17,8 +17,17 @@ use crate::{
         wal::{LsnSource, RedoWal},
     },
     fil::fil0types::{FIL_PAGE_NEXT, FilHeader},
-    fsp::fsp0types::FSEG_HDR_PAGE_NO,
-    fut::fut0lst::{FilAddr, ListBase, ListNode},
+    fsp::{
+        fsp0fsp::{
+            ExtentDescr, FSEG_FULL, FSP_FREE_FRAG, FSP_HEADER_OFFSET,
+            SegInode, SpacePage, XDES_FLST_NODE,
+        },
+        fsp0types::FSEG_HDR_PAGE_NO,
+    },
+    fut::fut0lst::{
+        FLST_FIRST, FLST_LAST, FLST_NEXT, FLST_PREV, FilAddr, ListBase,
+        ListNode,
+    },
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
         log0apply::{RecvRecord, recv_recover_page},
@@ -318,8 +327,9 @@ async fn set_writes_nested_list_nodes() {
     const ADDR: FilAddr = FilAddr::new(0xDEAD_BEEF, 0x1234);
 
     macro_rules! check_addr {
-        ($($field:ident).+, $off:expr) => {
-            let by_set = written(|p| set!(p, Outer, $($field).+, ADDR)).await;
+        ($header:ty, $($field:ident).+, $off:expr) => {
+            let by_set =
+                written(|p| set!(p, $header, $($field).+, ADDR)).await;
             let by_call = written(|p| {
                 p.write_u32($off, 0xDEAD_BEEF);
                 p.write_u16($off + 4, 0x1234);
@@ -329,10 +339,16 @@ async fn set_writes_nested_list_nodes() {
             assert_ne!(by_set.0[..], initial_page(3)[..]);
         };
     }
-    check_addr!(base.first, BASE + 4);
-    check_addr!(base.last, BASE + 10);
-    check_addr!(node.prev, NODE);
-    check_addr!(node.next, NODE + 6);
+    check_addr!(Outer, base.first, BASE + 4);
+    check_addr!(Outer, base.last, BASE + 10);
+    check_addr!(Outer, node.prev, NODE);
+    check_addr!(Outer, node.next, NODE + 6);
+    let free_frag = FSP_HEADER_OFFSET + FSP_FREE_FRAG;
+    check_addr!(SpacePage, fsp.free_frag.first, free_frag + FLST_FIRST);
+    check_addr!(SpacePage, fsp.free_frag.last, free_frag + FLST_LAST);
+    check_addr!(SegInode, full.last, FSEG_FULL + FLST_LAST);
+    check_addr!(ExtentDescr, node.prev, XDES_FLST_NODE + FLST_PREV);
+    check_addr!(ExtentDescr, node.next, XDES_FLST_NODE + FLST_NEXT);
 
     let by_set = written(|p| {
         set!(p, Outer, base.len, 7u32);

@@ -44,8 +44,13 @@
 //! allocation in space 0, `btr_search_drop_page_hash_when_freed`, and the
 //! log free-limit checkpoint (`log_fsp_current_free_limit_set_and_checkpoint`).
 
+use std::mem::{offset_of, size_of};
+
 use tracing::error;
-use zerocopy::FromBytes;
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U32, U64},
+};
 
 use crate::{
     fil::fil0types::{
@@ -64,8 +69,9 @@ use crate::{
     fut::{
         fut0fut::{FilePages, PageLatch},
         fut0lst::{
-            FilAddr, FlstBase, FlstNode, flst_add_last, flst_collect,
-            flst_get_first, flst_get_len, flst_remove, flst_validate,
+            FilAddr, FlstBase, FlstNode, ListBase, ListNode, flst_add_last,
+            flst_collect, flst_get_first, flst_get_len, flst_remove,
+            flst_validate,
         },
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
@@ -119,6 +125,70 @@ pub const FSP_HEADER_SIZE: usize = 32 + 5 * FLST_BASE_NODE_SIZE;
 /// `FSP_FREE_ADD`: extents added to the free list at a time.
 pub const FSP_FREE_ADD: u32 = 4;
 
+/// The space header (`fsp_header_t`). [`SpacePage`] has it at its place in
+/// page 0.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SpaceHeader {
+    /// `FSP_SPACE_ID`.
+    pub space_id: U32,
+    /// `FSP_NOT_USED`.
+    pub not_used: U32,
+    /// `FSP_SIZE`: current size of the space in pages.
+    pub size: U32,
+    /// `FSP_FREE_LIMIT`: the first page not yet added to the free lists.
+    pub free_limit: U32,
+    /// `FSP_SPACE_FLAGS`.
+    pub space_flags: U32,
+    /// `FSP_FRAG_N_USED`: used pages in the `FSP_FREE_FRAG` extents.
+    pub frag_n_used: U32,
+    /// `FSP_FREE`: the free extents.
+    pub free: ListBase,
+    /// `FSP_FREE_FRAG`: the extents with free fragment pages.
+    pub free_frag: ListBase,
+    /// `FSP_FULL_FRAG`: the full fragment extents.
+    pub full_frag: ListBase,
+    /// `FSP_SEG_ID`: the next segment id.
+    pub seg_id: U64,
+    /// `FSP_SEG_INODES_FULL`: the full inode pages.
+    pub seg_inodes_full: ListBase,
+    /// `FSP_SEG_INODES_FREE`: the inode pages with free slots.
+    pub seg_inodes_free: ListBase,
+}
+
+/// The headers of page 0 of a space, from the start of the page to
+/// `XDES_ARR_OFFSET`.
+///
+/// Like [`FilHeader`], the header structs of this module must not derive
+/// `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SpacePage {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// The space header.
+    pub fsp: SpaceHeader,
+}
+
+const _: () = {
+    assert!(offset_of!(SpaceHeader, space_id) == FSP_SPACE_ID);
+    assert!(offset_of!(SpaceHeader, not_used) == FSP_NOT_USED);
+    assert!(offset_of!(SpaceHeader, size) == FSP_SIZE);
+    assert!(offset_of!(SpaceHeader, free_limit) == FSP_FREE_LIMIT);
+    assert!(offset_of!(SpaceHeader, space_flags) == FSP_SPACE_FLAGS);
+    assert!(offset_of!(SpaceHeader, frag_n_used) == FSP_FRAG_N_USED);
+    assert!(offset_of!(SpaceHeader, free) == FSP_FREE);
+    assert!(offset_of!(SpaceHeader, free_frag) == FSP_FREE_FRAG);
+    assert!(offset_of!(SpaceHeader, full_frag) == FSP_FULL_FRAG);
+    assert!(offset_of!(SpaceHeader, seg_id) == FSP_SEG_ID);
+    assert!(offset_of!(SpaceHeader, seg_inodes_full) == FSP_SEG_INODES_FULL);
+    assert!(offset_of!(SpaceHeader, seg_inodes_free) == FSP_SEG_INODES_FREE);
+    assert!(size_of::<SpaceHeader>() == FSP_HEADER_SIZE);
+    assert!(offset_of!(SpacePage, fil) == 0);
+    assert!(offset_of!(SpacePage, fsp) == FSP_HEADER_OFFSET);
+    assert!(size_of::<SpacePage>() == XDES_ARR_OFFSET);
+};
+
 // ---------------------------------------------------------------------------
 // Segment inode pages and inodes.
 
@@ -171,6 +241,37 @@ pub const FSEG_FREE_LIST_LIMIT: u32 = 40;
 /// `FSEG_FREE_LIST_MAX_LEN`.
 pub const FSEG_FREE_LIST_MAX_LEN: u32 = 4;
 
+/// A segment inode (`fseg_inode_t`).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SegInode {
+    /// `FSEG_ID`: 0 means the slot is unused.
+    pub id: U64,
+    /// `FSEG_NOT_FULL_N_USED`: used pages in the `FSEG_NOT_FULL` extents.
+    pub not_full_n_used: U32,
+    /// `FSEG_FREE`: the free extents.
+    pub free: ListBase,
+    /// `FSEG_NOT_FULL`: the partly used extents.
+    pub not_full: ListBase,
+    /// `FSEG_FULL`: the full extents.
+    pub full: ListBase,
+    /// `FSEG_MAGIC_N`.
+    pub magic: U32,
+    /// `FSEG_FRAG_ARR`: the fragment pages, `FIL_NULL` in free slots.
+    pub frag_arr: [U32; FSEG_FRAG_ARR_N_SLOTS],
+}
+
+const _: () = {
+    assert!(offset_of!(SegInode, id) == FSEG_ID);
+    assert!(offset_of!(SegInode, not_full_n_used) == FSEG_NOT_FULL_N_USED);
+    assert!(offset_of!(SegInode, free) == FSEG_FREE);
+    assert!(offset_of!(SegInode, not_full) == FSEG_NOT_FULL);
+    assert!(offset_of!(SegInode, full) == FSEG_FULL);
+    assert!(offset_of!(SegInode, magic) == FSEG_MAGIC_N);
+    assert!(offset_of!(SegInode, frag_arr) == FSEG_FRAG_ARR);
+    assert!(size_of::<SegInode>() == FSEG_INODE_SIZE);
+};
+
 // ---------------------------------------------------------------------------
 // Extent descriptors.
 
@@ -199,6 +300,28 @@ pub const XDES_FSEG: u32 = 4;
 /// `XDES_SIZE` = 40.
 pub const XDES_SIZE: usize =
     XDES_BITMAP + (FSP_EXTENT_SIZE * XDES_BITS_PER_PAGE).div_ceil(8);
+/// An extent descriptor (`xdes_t`).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct ExtentDescr {
+    /// `XDES_ID`: the owning segment id, if the state is `XDES_FSEG`.
+    pub id: U64,
+    /// `XDES_FLST_NODE`.
+    pub node: ListNode,
+    /// `XDES_STATE`.
+    pub state: U32,
+    /// `XDES_BITMAP`: 2 bits per page. See [`Xdes::bit`].
+    pub bitmap: [u8; XDES_SIZE - XDES_BITMAP],
+}
+
+const _: () = {
+    assert!(offset_of!(ExtentDescr, id) == XDES_ID);
+    assert!(offset_of!(ExtentDescr, node) == XDES_FLST_NODE);
+    assert!(offset_of!(ExtentDescr, state) == XDES_STATE);
+    assert!(offset_of!(ExtentDescr, bitmap) == XDES_BITMAP);
+    assert!(size_of::<ExtentDescr>() == XDES_SIZE);
+};
+
 /// `XDES_ARR_OFFSET`: the descriptor array on a descriptor page.
 pub const XDES_ARR_OFFSET: usize = FSP_HEADER_OFFSET + FSP_HEADER_SIZE;
 /// Descriptors on one descriptor page (uncompressed).
