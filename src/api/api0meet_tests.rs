@@ -9,7 +9,9 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use super::{api0lsn_tests::config_in, *};
 use crate::{
     btr::btr0btr::btr_validate_index,
+    dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
+    srv::srv0dict::SrvDdl,
     tests::test0event::{DdlCommitted, NextIndex, PurgeHasTable, Recorder},
 };
 
@@ -628,5 +630,81 @@ async fn bug_a_rename_after_an_undone_one() {
     d.table_rename("db/t", "db/n").await.unwrap();
     d.commit().await.unwrap();
     assert_eq!(rows(&e, "db/n").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn delete(e: &Engine, trx: &Trx, name: &str, a: u32) -> Result<()> {
+    delete_with(&mut e.open_table(name, Some(trx)).await?, a).await
+}
+
+/// `ALTER TABLE <child> ADD FOREIGN KEY (b) REFERENCES db/p (a) ON DELETE
+/// CASCADE`, for which the API has no call.
+async fn cascade(e: &Engine, child: &str) {
+    let d = ddl(e).await;
+    {
+        let srv = e.srv().unwrap().clone();
+        let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
+        let latch = d.take_latch().unwrap();
+        let mut spec = ForeignKeySpec::new(&["b"], "p", &["a"]);
+        spec.on_delete = FkAction::Cascade;
+        ops.ddl()
+            .add_foreign_constraints(
+                &latch,
+                &ops.dtrx,
+                child.as_bytes(),
+                &[spec],
+            )
+            .await
+            .unwrap();
+        d.restore_latch(latch);
+    }
+    d.commit().await.unwrap();
+}
+
+/// Waits until the table `name` is gone.
+async fn dropped(e: &Engine, name: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while e.table_get_id(name).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the drop is never done");
+}
+
+/// The child is dropped while the delete of a parent waits for a lock on a
+/// row of it (tables A13, A14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_during_a_cascade() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    let holder = begin(&e).await;
+    {
+        let mut c = e.open_table("db/c", Some(&holder)).await.unwrap();
+        find(&mut c, 5).await.unwrap();
+    }
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = delete(&e2, &trx, "db/p", 5).await;
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 1).await);
+    let d = ddl(&e).await;
+    d.table_drop("db/c").await.unwrap();
+    d.commit().await.unwrap();
+    // The background task looks each second, and finds the check running.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    e.table_get_id("db/c").await.unwrap();
+    assert!(!task.is_finished());
+    holder.commit().await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(20), task).await;
+    r.expect("hangs").unwrap().unwrap();
+    assert_eq!(rows(&e, "db/p").await.len(), 9);
+    dropped(&e, "db/c").await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
