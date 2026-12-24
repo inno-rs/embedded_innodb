@@ -252,7 +252,7 @@ optimizing the dependencies makes the tests about five times as fast.
 shuttle_test() {
     RUSTFLAGS="--cfg innodb_shuttle" CARGO_TARGET_DIR=target/shuttle \
         cargo test --config 'profile.dev.package."*".opt-level=2' \
-        -p embedded_innodb --lib "$@"
+        -p inno-rs --lib "$@"
 }
 shuttle_test shuttle_tests                              # under a minute
 SHUTTLE_ITERATIONS=1000000 shuttle_test shuttle_tests   # a longer run

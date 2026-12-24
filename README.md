@@ -89,7 +89,7 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 Options and tunables are documented in
 [`capi/ctest/WORKLOADS.md`](capi/ctest/WORKLOADS.md).
 
-The library crate is named `innodb` (package `embedded_innodb`); it is not
+The library crate is named `innodb` (package `inno-rs`); it is not
 published on crates.io. Logging uses `tracing` — set `RUST_LOG` (for example
 `RUST_LOG=debug cargo test`) to see it.
 

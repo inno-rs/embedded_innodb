@@ -19,7 +19,7 @@ copied into this repository: they come from the git submodule, and the build
 compiles a copy inside Cargo's `OUT_DIR`. The two oracle crates link that
 code statically, so they are marked `publish = false` and
 `license = "GPL-2.0-only"`. They are test-only tools: nothing in the
-`embedded_innodb` crate depends on them, and they must never become a
+`inno-rs` crate depends on them, and they must never become a
 dependency of it.
 
 ## Running

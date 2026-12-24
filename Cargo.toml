@@ -1,5 +1,5 @@
 [package]
-name = "embedded_innodb"
+name = "inno-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
@@ -15,7 +15,7 @@ publish = false
 # The oracle crates build the GPLv2 Embedded InnoDB 1.0.6 C library from a git
 # submodule. They are workspace members (so `cargo test -p innodb-oracle`
 # works) but not default members: a plain `cargo build`/`cargo test` at the
-# root only builds `embedded_innodb` and `harness` (the differential test
+# root only builds `inno-rs` and `harness` (the differential test
 # harness) and needs neither the submodule nor the C build. The harness
 # uses the oracle only with `--features c-oracle`.
 members = [".", "book", "spec", "harness", "capi", "capi/abi", "capi/ctest", "oracle/innodb-oracle-sys", "oracle/innodb-oracle"]

@@ -23,9 +23,9 @@ built() {
     grep -o "\"/[^\"]*$1\"" | tail -n 1 | tr -d '"'
 }
 # Only this package: `harness` turns on the feature `test-hooks`.
-library=$(cargo build --release -p embedded_innodb --message-format json |
+library=$(cargo build --release -p inno-rs --message-format json |
     built 'libinnodb[^/"]*\.rlib')
-tests=$(cargo test -p embedded_innodb --lib --no-run --message-format json |
+tests=$(cargo test -p inno-rs --lib --no-run --message-format json |
     built '/innodb-[0-9a-f]*')
 
 failed=0
@@ -40,7 +40,7 @@ for name in $names; do
         failed=1
     fi
 done
-if cargo tree -p embedded_innodb -e normal,build --target all --prefix none |
+if cargo tree -p inno-rs -e normal,build --target all --prefix none |
     grep -i turmoil; then
     echo "is a dependency of the release build"
     failed=1

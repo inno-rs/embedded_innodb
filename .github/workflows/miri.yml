@@ -36,4 +36,4 @@ jobs:
         FILTER: ${{ inputs.filter }}
       # Only the main crate: the C ABI crates need a C toolchain Miri
       # cannot use.
-      run: cargo miri test -p embedded_innodb --lib -- $FILTER
+      run: cargo miri test -p inno-rs --lib -- $FILTER

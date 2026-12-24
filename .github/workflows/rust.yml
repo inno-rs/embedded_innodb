@@ -91,7 +91,7 @@ jobs:
       # as fast, while optimizing the engine too takes minutes to compile.
       run: >-
         cargo test --config 'profile.dev.package."*".opt-level=2'
-        -p embedded_innodb --lib shuttle_tests
+        -p inno-rs --lib shuttle_tests
 
   # Runs the whole engine on a simulated disk through power failures, with
   # more seeds than `cargo test` (book/reference/contributing/testing.md).
