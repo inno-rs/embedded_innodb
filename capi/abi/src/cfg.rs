@@ -12,6 +12,7 @@ use std::{
 use innodb::api::{
     CfgType, CfgValue, Config, DbErr, Error, Result, ShutdownMode,
 };
+use parking_lot::Mutex;
 
 use crate::{
     state::{
@@ -70,6 +71,9 @@ pub unsafe extern "C" fn ib_cfg_shutdown() -> ib_err_t {
     })
 }
 
+/// Held during `ib_startup`: a second one then fails, as it does later.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// `ib_startup`. `format` may be NULL (Antelope). An unknown format is
 /// `DB_UNSUPPORTED`, as in 1.0.6.
 #[unsafe(no_mangle)]
@@ -89,9 +93,10 @@ pub unsafe extern "C" fn ib_startup(format: *const c_char) -> ib_err_t {
                 }
             }
         };
+        let starting = STARTING.try_lock();
         let config = {
             let g = GLOBAL.lock();
-            if g.engine.is_some() {
+            if starting.is_none() || g.engine.is_some() {
                 return Err(Error::with_context(
                     DbErr::Error,
                     "ib_startup() called twice",

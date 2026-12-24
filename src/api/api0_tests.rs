@@ -563,6 +563,24 @@ async fn startup_and_shutdown() {
     assert!(dir.path().join("ibdata1").exists());
 }
 
+/// A database is open once (tables D19), and free again after a shutdown,
+/// even if a handle of the engine is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_in_use_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || Engine::startup(config_in(dir.path()), None);
+    let e = start().await.unwrap();
+    assert_eq!(start().await.err().unwrap(), DbErr::Error);
+    create_ab(&e, "db/t", 5).await;
+    let clone = e.clone();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start().await.unwrap();
+    drop(clone);
+    assert_eq!(start().await.err().unwrap(), DbErr::Error);
+    assert_eq!(rows_of(&e, "db/t").await.unwrap(), 5);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 #[tokio::test]
 async fn restart_in_a_relative_directory() {
     let dir = tempfile::tempdir_in("target").unwrap();
@@ -2119,12 +2137,12 @@ async fn waiting_insert_maintains_a_new_index() {
 }
 
 /// A drop that was queued must not take a new table of the same name,
-/// whether the queued one was dropped at once by a second call or renamed.
-/// A renamed one is still dropped.
+/// whether the queued one was dropped at once by a second call or with its
+/// database, or renamed (tables B-1 to B-3). A renamed one is still dropped.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_drop_spares_a_new_table_of_that_name(
-    #[values(false, true)] rename: bool,
+    #[values("drop", "rename", "database")] how: &str,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
@@ -2138,13 +2156,15 @@ async fn queued_drop_spares_a_new_table_of_that_name(
     let c = e.open_table("db/t", None).await.unwrap();
     drop_table().await;
     drop(c);
-    if rename {
-        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        ddl.schema_lock_exclusive().await.unwrap();
-        ddl.table_rename("db/t", "db/old").await.unwrap();
-        ddl.commit().await.unwrap();
-    } else {
-        drop_table().await;
+    match how {
+        "drop" => drop_table().await,
+        "rename" => {
+            let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+            ddl.schema_lock_exclusive().await.unwrap();
+            ddl.table_rename("db/t", "db/old").await.unwrap();
+            ddl.commit().await.unwrap();
+        }
+        _ => e.database_drop("db").await.unwrap(),
     }
     table_without_index(&e).await;
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
@@ -2988,25 +3008,16 @@ async fn a_reloaded_definition_keeps_its_state() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A foreign key is checked as before after a rename of one of its tables,
-/// or a new index on it, is rolled back.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rollback_of_a_ddl_keeps_the_foreign_keys(
-    #[values("db/a", "db/c")] table: &str,
-    #[values("rename", "index")] ddl: &str,
-) {
+/// Creates the empty table db/c, whose column `b` references db/a.a.
+async fn reference_a(e: &Engine) {
     use crate::{dict::dict0crea::ForeignKeySpec, srv::srv0dict::SrvDdl};
-    let dir = tempfile::tempdir().unwrap();
-    let e = start_with_a(dir.path()).await;
-    create_ab(&e, "db/c", 0).await;
+    create_ab(e, "db/c", 0).await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
     let mut idx = trx.index_schema_create("fk", "db/c").await.unwrap();
     idx.add_col("b", 0).unwrap();
     trx.index_create(&idx).await.unwrap();
     {
-        // db/c.b references db/a.a.
         let srv = e.srv().unwrap().clone();
         let ops = SrvDdl::new(&srv, trx.itrx().unwrap()).await.unwrap();
         let latch = trx.take_latch().unwrap();
@@ -3018,6 +3029,19 @@ async fn rollback_of_a_ddl_keeps_the_foreign_keys(
         trx.restore_latch(latch);
     }
     trx.commit().await.unwrap();
+}
+
+/// A foreign key is checked as before after a rename of one of its tables,
+/// or a new index on it, is rolled back.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_of_a_ddl_keeps_the_foreign_keys(
+    #[values("db/a", "db/c")] table: &str,
+    #[values("rename", "index")] ddl: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    reference_a(&e).await;
 
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
@@ -3051,6 +3075,34 @@ async fn rollback_of_a_ddl_keeps_the_foreign_keys(
         assert_eq!(r.unwrap_err().code(), DbErr::RowIsReferenced);
     }
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A DROP that is refused while another transaction rolls back doesn't make
+/// it skip rows of the table (tables A6). Before the drop is refused, the
+/// table is unregistered for a moment, which lasts longer here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_drop_leaves_a_rollback_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    reference_a(&e).await;
+    let before = all_ab(&e, "db/a").await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    for change in ["insert", "update", "delete"] {
+        change_ab(&e, &trx, "db/a", change).await;
+    }
+    let srv = e.srv().unwrap().clone();
+    let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    ddl.schema_lock_exclusive().await.unwrap();
+    let id = e.table_get_id("db/a").await.unwrap();
+    srv.unregister_table(id.0);
+    let rollback = tokio::spawn(trx.rollback());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let r = ddl.table_drop("db/a").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::CannotDropConstraint);
+    ddl.commit().await.unwrap();
+    no_deadlock(rollback).await.unwrap().unwrap();
+    assert_eq!(all_ab(&e, "db/a").await, before);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

@@ -15,7 +15,10 @@ and its lifecycle:
 **Startup** (`ib_startup`):
 
 1. Validate configuration (`ib_cfg_*` variables, same names and defaults as 1.0.6).
-2. Open or create the system tablespace files and the redo log files.
+2. Open or create the system tablespace files and the redo log files. The first
+   data file is locked until the shutdown, so a second engine can't open the
+   database, neither in this process nor in another one. The 1.0.6 C library
+   uses another kind of lock and doesn't see this one.
 3. If the data files are new: create the FSP header, the doublewrite buffer, the
    transaction system and rollback segment, and bootstrap the dictionary.
 4. Otherwise run [crash recovery](../concepts/recovery.md): doublewrite restore,

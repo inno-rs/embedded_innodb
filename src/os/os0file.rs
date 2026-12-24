@@ -335,6 +335,18 @@ impl OsFile {
         self.file.sync_all().map_err(|e| OsError::new("fsync", &self.path, e))
     }
 
+    /// Lock the file until it is closed. Fails if another open file has the
+    /// lock, in this process or another one.
+    ///
+    /// ref: os/os0file.c `os_file_lock`, whose `fcntl` lock is not seen by
+    /// the own process, and is lost when the process closes any other
+    /// descriptor of the file.
+    pub fn try_lock(&self) -> OsResult<()> {
+        self.file
+            .try_lock()
+            .map_err(|e| OsError::new("lock", &self.path, e.into()))
+    }
+
     /// Flush file data (not necessarily metadata) to stable storage
     /// (`fdatasync`).
     pub fn sync_data(&self) -> OsResult<()> {

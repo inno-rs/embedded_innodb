@@ -96,6 +96,13 @@ pub trait IoFile: Send + Sync + fmt::Debug {
 
     /// Flush data and metadata to stable storage (`fsync`).
     fn fsync(&self) -> IoFuture<'static, ()>;
+
+    /// Lock the file until it is closed; an error if it is locked already
+    /// ([`OsFile::try_lock`]). Files that only one process can see
+    /// (simulated ones) have no locks.
+    fn try_lock(&self) -> IoFuture<'static, ()> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// A file system: creates, opens and deletes [`IoFile`]s.
@@ -539,6 +546,11 @@ impl IoFile for StdIoFile {
     fn fsync(&self) -> IoFuture<'static, ()> {
         let f = self.file.clone();
         Box::pin(run_blocking(move || f.fsync()))
+    }
+
+    fn try_lock(&self) -> IoFuture<'static, ()> {
+        let f = self.file.clone();
+        Box::pin(run_blocking(move || f.try_lock()))
     }
 }
 
