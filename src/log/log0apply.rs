@@ -40,6 +40,8 @@
 //! `recv_recover_page_func`; the `*_parse_*` function of each record type
 //! cited below.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     data::data0types::{
         DATA_BINARY, DATA_BLOB, DATA_FIXBINARY, DATA_NOT_NULL, DATA_SYS,
@@ -61,14 +63,16 @@ use crate::{
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
         page0page::{
-            PAGE_DATA, PAGE_DIRECTION, PAGE_HEADER, PAGE_LAST_INSERT,
+            HighKey, PAGE_DATA, PAGE_DIRECTION, PAGE_HEADER, PAGE_LAST_INSERT,
             PAGE_N_DIR_SLOTS, PAGE_N_DIRECTION, PAGE_N_RECS,
-            PAGE_NO_DIRECTION, ReorgMap, page_copy_rec_list_end_no_locks,
-            page_create, page_delete_rec_list_end, page_delete_rec_list_start,
-            page_get_infimum_rec, page_get_max_trx_id, page_get_supremum_rec,
+            PAGE_NO_DIRECTION, PageTail, ReorgMap,
+            page_copy_rec_list_end_no_locks, page_create, page_create_prefix,
+            page_delete_rec_list_end, page_delete_rec_list_start,
+            page_get_high_key, page_get_infimum_rec, page_get_max_trx_id,
+            page_get_supremum_rec, page_has_prefixes,
             page_header_set_field_zip, page_is_comp, page_is_leaf,
             page_rec_get_prev, page_rec_is_user_rec, page_reorg_map,
-            page_set_max_trx_id,
+            page_set_high_key, page_set_max_trx_id,
         },
         page0types::{NoLog, PageWrite, Unlogged, set},
         page0zip::{
@@ -445,14 +449,14 @@ pub fn btr_page_reorganize_low(p: &mut [u8], index: &IndexDef) -> AResult<()> {
 }
 
 /// The physical part of `btr_page_reorganize_low` on a page that may be
-/// compressed, without the redo record (`MLOG_(COMP_)PAGE_REORGANIZE`,
-/// which the caller writes first) and the lock table: copy the page
-/// aside, recreate it (`page_create`, which keeps the level, the index
-/// id and the segment headers), copy the records back in order and
-/// restore `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
-/// (`page_zip`) is then compressed (not logged); if it does not fit,
-/// the old page is restored and `None` is returned. Otherwise returns
-/// the heap number map for `lock_move_reorganize_page`.
+/// compressed, without the redo record (`MLOG_(COMP_)PAGE_REORGANIZE`, which
+/// the caller writes first) and the lock table: copy the page aside, recreate
+/// it in the same format (`page_create`, which keeps the level, the index id
+/// and the segment headers), copy the records back in order and restore the
+/// high key and `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
+/// (`page_zip`) is then compressed (not logged); if it does not fit, the old
+/// page is restored and `None` is returned. Otherwise returns the heap number
+/// map for `lock_move_reorganize_page`.
 ///
 /// ref: btr/btr0btr.c `btr_page_reorganize_low`.
 pub fn btr_page_reorganize_block(
@@ -461,7 +465,15 @@ pub fn btr_page_reorganize_block(
     index: &IndexDef,
 ) -> Result<Option<ReorgMap>, DbErr> {
     let temp = p.to_vec();
-    page_create(p, index.comp)?;
+    if page_has_prefixes(&temp) {
+        page_create_prefix(p)?;
+        let high_key = page_get_high_key(&temp);
+        #[cfg(test)]
+        let high_key = high_key.filter(|_| !is_planted(Plant::HighKeyLost));
+        page_set_high_key(p, high_key, PageTail::of(&temp).flags);
+    } else {
+        page_create(p, index.comp)?;
+    }
     page_copy_rec_list_end_no_locks(
         p,
         &temp,
@@ -907,14 +919,18 @@ pub fn recv_apply_log_rec_body_page(
             }
         }
         (MlogBody::Empty, ty) => match ty {
-            MLogPageCreate | MLogCompPageCreate => {
+            MLogPageCreate | MLogCompPageCreate | MLogPageCreatePrefix => {
                 // ref: page/page0page.c `page_parse_create`;
                 // ut_a(!page_zip): a compressed page is created with
                 // MLOG_ZIP_PAGE_COMPRESS.
                 if page_zip.is_some() {
                     return corrupt("page create: compressed page");
                 }
-                page_create(p, ty == MLogCompPageCreate)?;
+                if ty == MLogPageCreatePrefix {
+                    page_create_prefix(p)?;
+                } else {
+                    page_create(p, ty == MLogCompPageCreate)?;
+                }
             }
             MLogUndoEraseEnd => trx_undo_erase_page_end(p)?,
             MLogUndoHdrDiscard => trx_undo_discard_latest_update_undo(p)?,
@@ -940,6 +956,16 @@ pub fn recv_apply_log_rec_body_page(
             },
             _ => return corrupt("record without a page body"),
         },
+        (MlogBody::SetHighKey { flags, header, data }, _) => {
+            if !page_has_prefixes(p) || page_zip.is_some() {
+                return corrupt("set high key: page format");
+            }
+            let key = HighKey { bytes: data, header: *header as usize };
+            let key = (!data.is_empty()).then_some(key);
+            if !page_set_high_key(p, key, *flags) {
+                return corrupt("set high key: no room");
+            }
+        }
         // A file operation inside a multi-record mtr is hashed like a
         // page record (recv_parse_log_recs) and "applied" by parsing it
         // with space id 0, which replays nothing: the page is untouched,

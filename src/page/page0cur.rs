@@ -17,29 +17,31 @@
 
 use std::cmp::Ordering;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     data::data0types::DTuple,
     innodb::innodb0types::{
         DbErr,
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
-        UNIV_PAGE_SIZE,
     },
     page::page0page::{
-        IndexPage, MovedRecs, PAGE_DIR, PAGE_DIR_SLOT_MAX_N_OWNED,
+        IndexPage, MovedRecs, PAGE_DIR_SLOT_MAX_N_OWNED,
         PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION, PAGE_HEAP_NO_USER_LOW,
         PAGE_LAST_INSERT, PAGE_LEFT, PAGE_N_DIRECTION, PAGE_N_RECS,
         PAGE_NEW_INFIMUM, PAGE_NEW_SUPREMUM_END, PAGE_NO_DIRECTION,
-        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, ReorgMap, page_dir_balance_slot,
-        page_dir_find_owner_slot, page_dir_get_n_slots, page_dir_set_n_heap,
-        page_dir_set_n_slots, page_dir_slot_get_n_owned,
-        page_dir_slot_get_rec, page_dir_slot_set_n_owned,
-        page_dir_slot_set_rec, page_dir_slot_size, page_dir_split_slot,
-        page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
+        PAGE_OLD_SUPREMUM_END, PAGE_RIGHT, PageDir, ReorgMap,
+        page_dir_balance_slot, page_dir_find_owner_slot, page_dir_get_n_slots,
+        page_dir_set_n_heap, page_dir_set_n_slots, page_dir_set_prefixes,
+        page_dir_slot_get_n_owned, page_dir_slot_get_rec,
+        page_dir_slot_set_n_owned, page_dir_slot_set_ptr,
+        page_dir_slot_set_rec, page_dir_split_slot, page_get_infimum_rec,
+        page_get_n_recs, page_get_supremum_rec, page_has_prefixes,
         page_header_set_field_zip, page_is_comp, page_is_leaf,
         page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
         page_rec_find_owner_rec, page_rec_get_n_recs_before,
         page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
-        page_rec_set_next, page_zip_reorganize,
+        page_rec_set_next, page_shared_prefix_add, page_zip_reorganize,
     },
     page::page0zip::{
         PageZipDes, page_zip_available, page_zip_compress,
@@ -169,11 +171,12 @@ pub(super) fn search_typed(
     let mut up = (m.up_fields, m.up_bytes);
     let mut low = (m.low_fields, m.low_bytes);
 
+    let dir = PageDir::of(p);
     let mut low_slot = 0;
     let mut up_slot = page_dir_get_n_slots(p) - 1;
     while up_slot - low_slot > 1 {
         let mid = (low_slot + up_slot) / 2;
-        let mid_rec = page_dir_slot_get_rec(p, mid);
+        let mid_rec = dir.slot_get_rec(p, mid);
         let (mut cf, mut cb) = pair_min(low, up);
         let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
@@ -187,8 +190,8 @@ pub(super) fn search_typed(
             up = (cf, cb);
         }
     }
-    let mut low_rec = page_dir_slot_get_rec(p, low_slot);
-    let mut up_rec = page_dir_slot_get_rec(p, up_slot);
+    let mut low_rec = dir.slot_get_rec(p, low_slot);
+    let mut up_rec = dir.slot_get_rec(p, up_slot);
     let mut steps = 0;
     loop {
         let mid_rec = page_rec_get_next(p, low_rec)?;
@@ -261,15 +264,14 @@ fn search_normalized(
     };
 
     let n_slots = page_dir_get_n_slots(p);
-    if !(2..=(UNIV_PAGE_SIZE - PAGE_DIR) / page_dir_slot_size(p))
-        .contains(&n_slots)
-    {
+    let dir = PageDir::of(p);
+    if !(2..=dir.max_slots()).contains(&n_slots) {
         return Err(DbErr::Corruption);
     }
     let mut low_slot = 0;
     let mut up_slot = n_slots - 1;
-    let mut low_rec = page_dir_slot_get_rec(p, low_slot);
-    let mut up_rec = page_dir_slot_get_rec(p, up_slot);
+    let mut low_rec = dir.slot_get_rec(p, low_slot);
+    let mut up_rec = dir.slot_get_rec(p, up_slot);
     if low_rec < REC_N_OLD_EXTRA_BYTES || low_rec > p.len() {
         return Err(DbErr::Corruption);
     }
@@ -285,7 +287,7 @@ fn search_normalized(
         let mid_rec = if in_slot {
             page_rec_get_next(p, low_rec)?
         } else {
-            page_dir_slot_get_rec(p, mid_slot)
+            dir.slot_get_rec(p, mid_slot)
         };
         if in_slot {
             if mid_rec == up_rec {
@@ -447,11 +449,20 @@ pub fn page_cur_insert_rec_low(
     // 3. Create the record.
     let insert_rec = rec_copy(p, insert_buf, src, rec, offsets)?;
 
+    let n = page_get_n_recs(p);
+    if page_has_prefixes(p) {
+        let cut = page_shared_prefix_add(p, insert_rec, index, n == 0)?;
+        #[cfg(test)]
+        let cut = cut && !is_planted(Plant::SlotsNotComputedAgain);
+        if cut {
+            page_dir_set_prefixes(p, index)?;
+        }
+    }
+
     // 4. Link it.
     let next_rec = page_rec_get_next(p, current_rec)?;
     page_rec_set_next(p, insert_rec, next_rec);
     page_rec_set_next(p, current_rec, insert_rec);
-    let n = page_get_n_recs(p);
     set!(Unlogged(p), IndexPage, page.n_recs, (n + 1) as u16);
 
     // 5. n_owned and heap_no.
@@ -485,7 +496,7 @@ pub fn page_cur_insert_rec_low(
     rec_set_n_owned(p, owner, comp, n_owned + 1);
     if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
         let slot = page_dir_find_owner_slot(p, owner)?;
-        page_dir_split_slot(p, None, slot)?;
+        page_dir_split_slot(p, None, slot, index)?;
     }
     Ok(Some(insert_rec))
 }
@@ -771,7 +782,7 @@ pub fn page_cur_insert_rec_zip(
     rec_set_n_owned_new(p, Some(&mut *page_zip), owner, n_owned + 1);
     if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
         let slot = page_dir_find_owner_slot(p, owner)?;
-        page_dir_split_slot(p, Some(&mut *page_zip), slot)?;
+        page_dir_split_slot(p, Some(&mut *page_zip), slot, index)?;
     }
 
     page_zip_write_rec(page_zip, p, insert_rec, index, offsets, true);
@@ -871,6 +882,7 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
 ) -> Result<MovedRecs, DbErr> {
     let mut recs = Vec::new();
     let comp = page_is_comp(dst);
+    let prefixes = page_has_prefixes(dst);
     if page_rec_is_infimum(rec) {
         rec = page_rec_get_next(src, rec)?;
     }
@@ -889,6 +901,9 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     loop {
         let offsets = rec_get_offsets(src, rec, index, usize::MAX)?;
         insert_rec = rec_copy(dst, heap_top, src, rec, &offsets)?;
+        if prefixes {
+            page_shared_prefix_add(dst, insert_rec, index, n_recs == 0)?;
+        }
         rec_set_next_offs(dst, prev_rec, comp, insert_rec);
         rec_set_n_owned(dst, insert_rec, comp, 0);
         rec_set_heap_no(dst, insert_rec, comp, PAGE_HEAP_NO_USER_LOW + n_recs);
@@ -900,7 +915,7 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
         n_recs += 1;
         if count == half {
             slot_index += 1;
-            page_dir_slot_set_rec(dst, slot_index, insert_rec);
+            page_dir_slot_set_ptr(dst, slot_index, insert_rec);
             page_dir_slot_set_n_owned(dst, None, slot_index, count);
             count = 0;
         }
@@ -925,9 +940,13 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     }
     let sup = page_get_supremum_rec(dst);
     rec_set_next_offs(dst, insert_rec, comp, sup);
-    page_dir_slot_set_rec(dst, 1 + slot_index, sup);
+    page_dir_slot_set_ptr(dst, 1 + slot_index, sup);
     page_dir_slot_set_n_owned(dst, None, 1 + slot_index, count + 1);
     page_dir_set_n_slots(dst, 2 + slot_index);
+    if prefixes {
+        // Only now is the shared prefix known.
+        page_dir_set_prefixes(dst, index)?;
+    }
     set!(Unlogged(dst), IndexPage, page.heap_top, heap_top as u16);
     page_dir_set_n_heap(dst, PAGE_HEAP_NO_USER_LOW + n_recs);
     let mut w = Unlogged(&mut *dst);
@@ -1026,7 +1045,7 @@ pub fn page_cur_delete_rec(
 
     // 4./5. The slot.
     if current_rec == page_dir_slot_get_rec(p, cur_slot_no) {
-        page_dir_slot_set_rec(p, cur_slot_no, prev_rec);
+        page_dir_slot_set_rec(p, cur_slot_no, prev_rec, index)?;
     }
     page_dir_slot_set_n_owned(
         p,
@@ -1040,7 +1059,7 @@ pub fn page_cur_delete_rec(
 
     // 7. Rebalance.
     if cur_n_owned <= PAGE_DIR_SLOT_MIN_N_OWNED {
-        page_dir_balance_slot(p, page_zip, cur_slot_no)?;
+        page_dir_balance_slot(p, page_zip, cur_slot_no, index)?;
     }
     Ok(next_rec)
 }

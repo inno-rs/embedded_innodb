@@ -191,6 +191,15 @@ mod tests {
                     })
                     .boxed()
             }
+            MLogPageSetHighKey => (0u8..2, vec(any::<u8>(), 0..40), 5u16..9)
+                .prop_map(|(flags, mut data, header)| {
+                    if data.len() <= header.into() {
+                        data.clear();
+                    }
+                    let header = if data.is_empty() { 0 } else { header };
+                    MlogBody::SetHighKey { flags, header, data }
+                })
+                .boxed(),
             _ => Just(MlogBody::Empty).boxed(),
         }
     }

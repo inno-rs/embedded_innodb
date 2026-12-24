@@ -212,6 +212,13 @@ pub enum Plant {
     RecoveryCommitsOpenTrx,
     /// Nobody looks whether two transactions wait for each other.
     NoDeadlockCheck,
+    /// An insert that cuts the shared prefix of a page leaves the prefixes
+    /// in the directory as they are.
+    SlotsNotComputedAgain,
+    /// A prefix in the directory goes on behind the end of a short key.
+    PrefixBehindKey,
+    /// Reorganising a page loses its high key.
+    HighKeyLost,
 }
 
 thread_local! {

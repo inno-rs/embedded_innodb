@@ -13,6 +13,14 @@
 //!   in key order. A slot's record *owns* (`n_owned`) the records after
 //!   the previous slot's record up to and including itself.
 //!
+//! A COMPACT page can also have the *prefix format* (`PAGE_N_HEAP &
+//! 0x4000`, docs/design/page-format.md): its slots have 6 bytes, the first
+//! 4 of them from the key, and [`PageTail`] lies between the directory and
+//! the trailer. A function that points a slot to a record needs the index
+//! there, to find the end of the key. It takes nothing else from it: redo
+//! and the insert buffer have only a made-up index, so the page alone says
+//! which format it has. So far only tests create such pages.
+//!
 //! The functions work on a page frame (`&[u8]` / `&mut [u8]` of
 //! `UNIV_PAGE_SIZE` bytes) and on record offsets inside it, like their
 //! 1.0.6 counterparts work on `page_t*` and `rec_t*`. They support both
@@ -36,6 +44,8 @@ use zerocopy::{
     big_endian::{U16, U64},
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     data::data0types::{
         DATA_ENGLISH, DATA_NOT_NULL, DATA_VARCHAR, DFieldBuilder, DTuple,
@@ -60,11 +70,14 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::cmp_rec_rec,
+        rem0cmp::{cmp_rec_rec, rec_key_len},
+        rem0key::cmp_key,
         rem0rec::{
-            REC_N_NEW_EXTRA_BYTES, REC_N_OLD_EXTRA_BYTES, REC_STATUS_INFIMUM,
-            REC_STATUS_SUPREMUM, RecOffsets, rec_convert_dtuple_to_rec,
-            rec_copy, rec_get_heap_no, rec_get_n_owned, rec_get_next_offs,
+            REC_INFO_MIN_REC_FLAG, REC_N_NEW_EXTRA_BYTES,
+            REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE, REC_STATUS_INFIMUM,
+            REC_STATUS_SUPREMUM, RecOffsets, rec_convert_dtuple_to_owned,
+            rec_convert_dtuple_to_rec, rec_copy, rec_get_heap_no,
+            rec_get_info_bits, rec_get_n_owned, rec_get_next_offs,
             rec_get_node_ptr_flag, rec_get_offsets, rec_get_start, rec_print,
             rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
             rec_set_next_offs, rec_validate,
@@ -124,8 +137,9 @@ pub struct PageHeader {
     pub n_dir_slots: U16,
     /// `PAGE_HEAP_TOP`: offset of the first byte past the record heap.
     pub heap_top: U16,
-    /// `PAGE_N_HEAP`: records in the heap; bit 15 = COMPACT format. See
-    /// [`page_dir_get_n_heap`] and [`page_is_comp`].
+    /// `PAGE_N_HEAP`: records in the heap; bit 15 = COMPACT format, bit 14
+    /// = prefix format. See [`page_dir_get_n_heap`], [`page_is_comp`] and
+    /// [`page_has_prefixes`].
     pub n_heap: U16,
     /// `PAGE_FREE`: head of the free record list.
     pub free: U16,
@@ -202,6 +216,57 @@ impl IndexPage {
     }
 }
 
+/// The end of a page in the prefix format, between the directory and the
+/// FIL trailer.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct PageTail {
+    /// What all keys of the page begin with, followed by zeros.
+    pub shared: [u8; PAGE_SHARED_PREFIX_MAX],
+    /// The length of the shared prefix.
+    pub shared_len: u8,
+    /// [`PAGE_UNFINISHED`]; the other bits are 0.
+    pub flags: u8,
+    /// The length of the high key, which ends where the tail begins, or 0
+    /// if there is none.
+    pub high_key_len: U16,
+    /// The size of the record header that the high key begins with.
+    pub high_key_header: U16,
+    /// Zeros.
+    pub reserved: [u8; 2],
+}
+
+/// The flag of a page whose right neighbour has no node pointer yet.
+pub const PAGE_UNFINISHED: u8 = 1;
+/// The longest high key: that of the longest node pointer, 3,072 bytes,
+/// without the child page number.
+pub const PAGE_HIGH_KEY_MAX: usize = 3072 - REC_NODE_PTR_SIZE;
+
+/// The longest shared prefix.
+pub const PAGE_SHARED_PREFIX_MAX: usize = 32;
+/// Where the [`PageTail`] begins.
+pub const PAGE_TAIL: usize = UNIV_PAGE_SIZE - PAGE_DIR - size_of::<PageTail>();
+
+const _: () = assert!(PAGE_TAIL == 16336);
+
+impl PageTail {
+    /// The tail of `p`, a page in the prefix format.
+    #[inline]
+    pub fn of(p: &[u8]) -> &Self {
+        match Self::ref_from_bytes(&p[PAGE_TAIL..UNIV_PAGE_SIZE - PAGE_DIR]) {
+            Ok(t) => t,
+            Err(_) => unreachable!("the range has the size of the struct"),
+        }
+    }
+
+    /// The shared prefix.
+    #[inline]
+    pub fn shared_prefix(&self) -> &[u8] {
+        let len = usize::from(self.shared_len).min(PAGE_SHARED_PREFIX_MAX);
+        &self.shared[..len]
+    }
+}
+
 /// `PAGE_OLD_INFIMUM`.
 pub const PAGE_OLD_INFIMUM: usize = PAGE_DATA + 1 + REC_N_OLD_EXTRA_BYTES;
 /// `PAGE_OLD_SUPREMUM`.
@@ -255,8 +320,9 @@ pub const PAGE_DIR_SLOT_MIN_N_OWNED: usize = 4;
 pub const PAGE_DIR: usize = FIL_PAGE_DATA_END;
 /// `PAGE_DIR_SLOT_SIZE`.
 pub const PAGE_DIR_SLOT_SIZE: usize = 2;
-/// `PAGE_EMPTY_DIR_START`.
-pub const PAGE_EMPTY_DIR_START: usize = PAGE_DIR + 2 * PAGE_DIR_SLOT_SIZE;
+/// The size of a slot in the prefix format: 4 bytes of the key, then the
+/// pointer.
+pub const PAGE_DIR_PREFIX_SLOT_SIZE: usize = 4 + PAGE_DIR_SLOT_SIZE;
 
 // ---------------------------------------------------------------------------
 // Small helpers.
@@ -315,17 +381,23 @@ pub fn page_is_comp(p: &[u8]) -> bool {
     IndexPage::of(p).page.n_heap.get() & 0x8000 != 0
 }
 
+/// Whether the page has the prefix format.
+#[inline]
+pub fn page_has_prefixes(p: &[u8]) -> bool {
+    IndexPage::of(p).page.n_heap.get() & 0x4000 != 0
+}
+
 /// `page_dir_get_n_heap`.
 #[inline]
 pub fn page_dir_get_n_heap(p: &[u8]) -> usize {
-    usize::from(IndexPage::of(p).page.n_heap.get()) & 0x7FFF
+    usize::from(IndexPage::of(p).page.n_heap.get()) & 0x3FFF
 }
 
-/// `page_dir_set_n_heap`: keeps the format flag.
+/// `page_dir_set_n_heap`: keeps the format flags.
 #[inline]
 pub fn page_dir_set_n_heap(p: &mut [u8], n: usize) {
-    let flag = usize::from(IndexPage::of(p).page.n_heap.get()) & 0x8000;
-    set!(Unlogged(p), IndexPage, page.n_heap, (flag | n) as u16);
+    let flags = usize::from(IndexPage::of(p).page.n_heap.get()) & 0xC000;
+    set!(Unlogged(p), IndexPage, page.n_heap, (flags | n) as u16);
 }
 
 /// `page_dir_set_n_heap` with a compressed page.
@@ -335,8 +407,8 @@ pub fn page_dir_set_n_heap_zip(
     page_zip: Option<&mut PageZipDes>,
     n: usize,
 ) {
-    let flag = usize::from(IndexPage::of(p).page.n_heap.get()) & 0x8000;
-    page_header_set_field_zip(p, page_zip, PAGE_N_HEAP, flag | n);
+    let flags = usize::from(IndexPage::of(p).page.n_heap.get()) & 0xC000;
+    page_header_set_field_zip(p, page_zip, PAGE_N_HEAP, flags | n);
 }
 
 /// `page_get_n_recs`.
@@ -617,29 +689,178 @@ pub fn page_rec_set_next(p: &mut [u8], rec: usize, next: usize) {
 // ---------------------------------------------------------------------------
 // Directory.
 
-/// The size of a directory slot of `p`. (All page formats have the same
-/// slots so far; docs/design/page-format.md changes that.)
+/// Where the directory of a page is, which depends on its format. A loop
+/// over slots asks for the format only once with this.
+#[derive(Debug, Clone, Copy)]
+pub struct PageDir {
+    /// The end of slot 0.
+    end: usize,
+    slot_size: usize,
+}
+
+impl PageDir {
+    /// The directory of `p`.
+    #[inline]
+    pub fn of(p: &[u8]) -> Self {
+        if page_has_prefixes(p) {
+            let high_key = usize::from(PageTail::of(p).high_key_len.get());
+            Self {
+                end: PAGE_TAIL.saturating_sub(high_key),
+                slot_size: PAGE_DIR_PREFIX_SLOT_SIZE,
+            }
+        } else {
+            Self {
+                end: UNIV_PAGE_SIZE - PAGE_DIR,
+                slot_size: PAGE_DIR_SLOT_SIZE,
+            }
+        }
+    }
+
+    /// The page offset of slot `n`.
+    #[inline]
+    pub fn nth_slot(self, n: SlotId) -> usize {
+        self.end - (n + 1) * self.slot_size
+    }
+
+    /// The record that slot `n` of `p` points to. The pointer is at the
+    /// end of the slot.
+    #[inline]
+    pub fn slot_get_rec(self, p: &[u8], n: SlotId) -> usize {
+        rd2(p, self.end - n * self.slot_size - PAGE_DIR_SLOT_SIZE)
+    }
+
+    /// The number of slots that fit on a page.
+    #[inline]
+    pub fn max_slots(self) -> usize {
+        self.end / self.slot_size
+    }
+}
+
+/// The size of a directory slot of `p`.
 #[inline]
-pub fn page_dir_slot_size(_p: &[u8]) -> usize {
-    PAGE_DIR_SLOT_SIZE
+pub fn page_dir_slot_size(p: &[u8]) -> usize {
+    PageDir::of(p).slot_size
 }
 
 /// `page_dir_get_nth_slot`: the page offset of slot `n` of `p`.
 #[inline]
 pub fn page_dir_get_nth_slot(p: &[u8], n: SlotId) -> usize {
-    UNIV_PAGE_SIZE - PAGE_DIR - (n + 1) * page_dir_slot_size(p)
+    PageDir::of(p).nth_slot(n)
 }
 
 /// `page_dir_slot_get_rec`.
 #[inline]
 pub fn page_dir_slot_get_rec(p: &[u8], n: SlotId) -> usize {
-    rd2(p, page_dir_get_nth_slot(p, n))
+    PageDir::of(p).slot_get_rec(p, n)
 }
 
-/// `page_dir_slot_set_rec`.
+/// `page_dir_slot_set_rec`. In the prefix format, the slot also gets the
+/// prefix of the record's key.
 #[inline]
-pub fn page_dir_slot_set_rec(p: &mut [u8], n: SlotId, rec: usize) {
-    wr2(p, page_dir_get_nth_slot(p, n), rec)
+pub fn page_dir_slot_set_rec(
+    p: &mut [u8],
+    n: SlotId,
+    rec: usize,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    page_dir_slot_set_ptr(p, n, rec);
+    if page_has_prefixes(p) {
+        page_dir_slot_set_prefix(p, n, index)?;
+    }
+    Ok(())
+}
+
+/// [`page_dir_slot_set_rec`] without the prefix: for infimum and supremum
+/// on a new page, or if [`page_dir_set_prefixes`] follows.
+#[inline]
+pub(crate) fn page_dir_slot_set_ptr(p: &mut [u8], n: SlotId, rec: usize) {
+    let end = page_dir_get_nth_slot(p, n) + page_dir_slot_size(p);
+    wr2(p, end - PAGE_DIR_SLOT_SIZE, rec)
+}
+
+/// The key of the user record `rec`: the fields that are unique in the
+/// tree, which are stored back to back. What follows them must not be used
+/// as a key, because it changes in place (`DB_TRX_ID`).
+fn page_rec_key<'a>(
+    p: &'a [u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<&'a [u8], DbErr> {
+    rec_key_len(p, rec, index, index.n_unique_in_tree())
+        .and_then(|len| p.get(rec..rec + len))
+        .map_or_else(|| corrupt("length of a key"), Ok)
+}
+
+/// The prefix in the slot of a record with `key`: the 4 bytes after the
+/// first `shared` ones, filled up with zeros.
+fn key_prefix(key: &[u8], shared: usize) -> [u8; 4] {
+    let mut prefix = [0; 4];
+    for (to, from) in prefix.iter_mut().zip(key.iter().skip(shared)) {
+        *to = *from;
+    }
+    prefix
+}
+
+/// Writes the prefix of slot `n` for the record that it points to. It is 0
+/// for infimum and supremum.
+fn page_dir_slot_set_prefix(
+    p: &mut [u8],
+    n: SlotId,
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    let rec = page_dir_slot_get_rec(p, n);
+    let shared = PageTail::of(p).shared_prefix().len();
+    let prefix = if page_rec_is_user_rec(rec) {
+        let key = page_rec_key(p, rec, index)?;
+        #[cfg(test)]
+        let key =
+            if is_planted(Plant::PrefixBehindKey) { &p[rec..] } else { key };
+        key_prefix(key, shared)
+    } else {
+        [0; 4]
+    };
+    let slot = page_dir_get_nth_slot(p, n);
+    p[slot..slot + 4].copy_from_slice(&prefix);
+    Ok(())
+}
+
+/// Writes the prefixes of all slots.
+pub(crate) fn page_dir_set_prefixes(
+    p: &mut [u8],
+    index: &IndexDef,
+) -> Result<(), DbErr> {
+    (1..page_dir_get_n_slots(p) - 1)
+        .try_for_each(|n| page_dir_slot_set_prefix(p, n, index))
+}
+
+/// Makes the shared prefix of a page in the prefix format right for `rec`,
+/// which is about to join the record list. The `first` record sets it to
+/// its own key, and any other one can only cut it. So the result doesn't
+/// depend on the order of the records. Returns whether it was cut: then
+/// the prefixes of all slots are wrong ([`page_dir_set_prefixes`]).
+pub(crate) fn page_shared_prefix_add(
+    p: &mut [u8],
+    rec: usize,
+    index: &IndexDef,
+    first: bool,
+) -> Result<bool, DbErr> {
+    let key = page_rec_key(p, rec, index)?;
+    let old = PageTail::of(p).shared_prefix();
+    let len = if first {
+        key.len().min(PAGE_SHARED_PREFIX_MAX)
+    } else {
+        cmp_key(key, old).1
+    };
+    if !first && len == old.len() {
+        return Ok(false);
+    }
+    let mut shared = [0; PAGE_SHARED_PREFIX_MAX];
+    shared[..len].copy_from_slice(&key[..len]);
+    p[PAGE_TAIL..PAGE_TAIL + PAGE_SHARED_PREFIX_MAX].copy_from_slice(&shared);
+    let mut w = Unlogged(p);
+    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
+    set!(tail, PageTail, shared_len, len as u8);
+    Ok(!first)
 }
 
 /// `page_dir_slot_get_n_owned`.
@@ -754,11 +975,10 @@ pub fn page_dir_delete_slot(
         slot_no + 1,
         n_owned + up,
     );
-    for i in slot_no + 1..n_slots {
-        let rec = page_dir_slot_get_rec(p, i);
-        page_dir_slot_set_rec(p, i - 1, rec);
-    }
-    wr2(p, page_dir_get_nth_slot(p, n_slots - 1), 0);
+    let last = page_dir_get_nth_slot(p, n_slots - 1);
+    let slot_size = page_dir_slot_size(p);
+    p.copy_within(last..page_dir_get_nth_slot(p, slot_no), last + slot_size);
+    p[last..last + slot_size].fill(0);
     page_dir_set_n_slots_zip(p, page_zip, n_slots - 1);
 }
 
@@ -783,6 +1003,7 @@ pub fn page_dir_split_slot(
     p: &mut [u8],
     mut page_zip: Option<&mut PageZipDes>,
     slot_no: SlotId,
+    index: &IndexDef,
 ) -> Result<(), DbErr> {
     debug_assert!(slot_no > 0);
     debug_assert!(page_zip.is_none() || page_is_comp(p));
@@ -792,7 +1013,7 @@ pub fn page_dir_split_slot(
         rec = page_rec_get_next(p, rec)?;
     }
     page_dir_add_slot(p, page_zip.as_deref_mut(), slot_no - 1);
-    page_dir_slot_set_rec(p, slot_no, rec);
+    page_dir_slot_set_rec(p, slot_no, rec, index)?;
     page_dir_slot_set_n_owned(
         p,
         page_zip.as_deref_mut(),
@@ -809,6 +1030,7 @@ pub fn page_dir_balance_slot(
     p: &mut [u8],
     mut page_zip: Option<&mut PageZipDes>,
     slot_no: SlotId,
+    index: &IndexDef,
 ) -> Result<(), DbErr> {
     debug_assert!(slot_no > 0);
     debug_assert!(page_zip.is_none() || page_is_comp(p));
@@ -833,12 +1055,120 @@ pub fn page_dir_balance_slot(
             rec_set_n_owned(p, old_rec, false, 0);
             rec_set_n_owned(p, new_rec, false, n_owned + 1);
         }
-        page_dir_slot_set_rec(p, slot_no, new_rec);
+        page_dir_slot_set_rec(p, slot_no, new_rec, index)?;
         page_dir_slot_set_n_owned(p, page_zip, slot_no + 1, up_n_owned - 1);
     } else {
         page_dir_delete_slot(p, page_zip, slot_no);
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The high key.
+
+/// The upper limit of a page in the prefix format: a node pointer without
+/// its last field, the child page number. In its header, `n_owned`, the
+/// heap number and `next` are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighKey<'a> {
+    /// The header and the key fields.
+    pub bytes: &'a [u8],
+    /// The size of the header, so where the key begins in `bytes`.
+    pub header: usize,
+}
+
+/// The bytes and the size of the header of the [`HighKey`] that is equal to
+/// the node pointer `node_ptr`.
+pub fn page_build_high_key(
+    index: &IndexDef,
+    node_ptr: &DTuple,
+) -> Result<(Vec<u8>, usize), DbErr> {
+    let (mut b, rec) = rec_convert_dtuple_to_owned(index, node_ptr, 0)?;
+    rec_set_n_owned(&mut b, rec, true, 0);
+    rec_set_heap_no(&mut b, rec, true, 0);
+    rec_set_next_offs(&mut b, rec, true, 0);
+    b.truncate(b.len() - REC_NODE_PTR_SIZE);
+    Ok((b, rec))
+}
+
+/// The high key of `p`, a page in the prefix format. The last page of a
+/// level has none.
+#[inline]
+pub fn page_get_high_key(p: &[u8]) -> Option<HighKey<'_>> {
+    let tail = PageTail::of(p);
+    let len = usize::from(tail.high_key_len.get());
+    let bytes = &p[PAGE_TAIL.checked_sub(len).filter(|_| len > 0)?..PAGE_TAIL];
+    Some(HighKey { bytes, header: tail.high_key_header.get().into() })
+}
+
+/// The offset of the key of the high key on the page. The functions that
+/// compare a key with a record take it like a record.
+#[inline]
+pub fn page_get_high_key_rec(p: &[u8]) -> Option<usize> {
+    page_get_high_key(p).map(|k| PAGE_TAIL - k.bytes.len() + k.header)
+}
+
+/// Whether the right neighbour of `p`, a page in the prefix format, has no
+/// node pointer yet.
+#[inline]
+pub fn page_is_unfinished(p: &[u8]) -> bool {
+    PageTail::of(p).flags & PAGE_UNFINISHED != 0
+}
+
+/// Sets the high key and the flags of a page in the prefix format, and
+/// moves the directory. Returns `false`, with nothing changed, if there is
+/// no room above the heap. Reorganising the page can give that room. The
+/// directory keeps its reserve, or it could happen that the page can't be
+/// reorganised any more.
+pub fn page_set_high_key(
+    p: &mut [u8],
+    key: Option<HighKey<'_>>,
+    flags: u8,
+) -> bool {
+    debug_assert!(page_has_prefixes(p));
+    let HighKey { bytes, header } =
+        key.unwrap_or(HighKey { bytes: &[], header: 0 });
+    let old = PageDir::of(p);
+    let new = PageDir { end: PAGE_TAIL - bytes.len(), ..old };
+    let heap_top = usize::from(IndexPage::of(p).page.heap_top.get());
+    // The slots of infimum and supremum aren't part of the reserve.
+    let used =
+        heap_top + page_dir_calc_reserved_space(p, page_dir_get_n_heap(p) - 2);
+    if used > new.nth_slot(1) {
+        return false;
+    }
+    let first = old.nth_slot(page_dir_get_n_slots(p) - 1);
+    p.copy_within(first..old.end, new.end - (old.end - first));
+    p[new.end..PAGE_TAIL].copy_from_slice(bytes);
+    let mut w = Unlogged(p);
+    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
+    set!(tail, PageTail, flags, flags);
+    set!(tail, PageTail, high_key_len, bytes.len() as u16);
+    set!(tail, PageTail, high_key_header, header as u16);
+    true
+}
+
+/// [`page_set_high_key`], described to `r` by `MLOG_PAGE_SET_HIGH_KEY` if
+/// there was room.
+pub fn page_set_high_key_logged(
+    p: &mut [u8],
+    key: Option<HighKey<'_>>,
+    flags: u8,
+    r: &mut dyn PageRedo,
+) -> bool {
+    let done = page_set_high_key(p, key, flags);
+    if done && r.enabled() {
+        let key = key.unwrap_or(HighKey { bytes: &[], header: 0 });
+        r.log(
+            MlogType::MLogPageSetHighKey,
+            MlogBody::SetHighKey {
+                flags,
+                header: key.header as u16,
+                data: key.bytes.to_vec(),
+            },
+        );
+    }
+    done
 }
 
 // ---------------------------------------------------------------------------
@@ -848,10 +1178,14 @@ pub fn page_dir_balance_slot(
 /// have if it were empty.
 #[inline]
 pub fn page_get_free_space_of_empty(p: &[u8]) -> usize {
+    if page_has_prefixes(p) {
+        return page_dir_get_nth_slot(p, 1) - PAGE_NEW_SUPREMUM_END;
+    }
     page_get_free_space_of_empty_low(page_is_comp(p))
 }
 
-/// [`page_get_free_space_of_empty`] without a page.
+/// [`page_get_free_space_of_empty`] without a page, for one that doesn't
+/// have the prefix format.
 #[inline]
 pub fn page_get_free_space_of_empty_low(comp: bool) -> usize {
     let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
@@ -993,11 +1327,33 @@ pub fn page_create_logged(
     page_create(p, comp)
 }
 
+/// [`page_create_prefix`], described to `r` by `MLOG_PAGE_CREATE_PREFIX`.
+pub fn page_create_prefix_logged(
+    p: &mut [u8],
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    r.log(MlogType::MLogPageCreatePrefix, MlogBody::Empty);
+    page_create_prefix(p)
+}
+
+/// [`page_create`] for a COMPACT page in the prefix format.
+pub fn page_create_prefix(p: &mut [u8]) -> Result<(), DbErr> {
+    page_create_low(p, true, true)
+}
+
 /// `page_create_low`: formats `p` as an empty index page of the given
 /// format. Like 1.0.6 it sets `FIL_PAGE_TYPE` and the page header but not
 /// `PAGE_LEVEL`, `PAGE_INDEX_ID`, the segment headers or the FIL
 /// prev/next links. The caller increments the block's modify clock.
 pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
+    page_create_low(p, comp, false)
+}
+
+fn page_create_low(
+    p: &mut [u8],
+    comp: bool,
+    prefixes: bool,
+) -> Result<(), DbErr> {
     if p.len() != UNIV_PAGE_SIZE {
         return Err(DbErr::Corruption);
     }
@@ -1044,11 +1400,9 @@ pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
     let mut w = Unlogged(&mut *p);
     set!(w, IndexPage, page.n_dir_slots, 2u16);
     set!(w, IndexPage, page.heap_top, heap_top as u16);
-    let n_heap = if comp {
-        0x8000 | PAGE_HEAP_NO_USER_LOW
-    } else {
-        PAGE_HEAP_NO_USER_LOW
-    };
+    let format =
+        if comp { 0x8000 } else { 0 } | if prefixes { 0x4000 } else { 0 };
+    let n_heap = format | PAGE_HEAP_NO_USER_LOW;
     set!(w, IndexPage, page.n_heap, n_heap as u16);
     set!(w, IndexPage, page.free, 0u16);
     set!(w, IndexPage, page.garbage, 0u16);
@@ -1057,10 +1411,10 @@ pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
     set!(w, IndexPage, page.n_direction, 0u16);
     set!(w, IndexPage, page.n_recs, 0u16);
     page_set_max_trx_id(p, TrxId(0));
-    p[heap_top..UNIV_PAGE_SIZE - PAGE_EMPTY_DIR_START].fill(0);
+    p[heap_top..UNIV_PAGE_SIZE - PAGE_DIR].fill(0);
 
-    page_dir_slot_set_rec(p, 0, infimum);
-    page_dir_slot_set_rec(p, 1, supremum);
+    page_dir_slot_set_ptr(p, 0, infimum);
+    page_dir_slot_set_ptr(p, 1, supremum);
     rec_set_next_offs(p, infimum, comp, supremum);
     rec_set_next_offs(p, supremum, comp, 0);
     Ok(())
@@ -1598,7 +1952,7 @@ pub fn page_delete_rec_list_end(
         .ok_or(DbErr::Corruption)?;
     let slot_index = page_dir_find_owner_slot(p, rec2)?;
     let sup = page_get_supremum_rec(p);
-    page_dir_slot_set_rec(p, slot_index, sup);
+    page_dir_slot_set_rec(p, slot_index, sup, index)?;
     page_dir_slot_set_n_owned(p, None, slot_index, n_owned);
     page_dir_set_n_slots(p, slot_index + 1);
 
@@ -1794,6 +2148,29 @@ fn page_rec_validate(
     Ok(())
 }
 
+/// Checks the key of the user record `rec` against the shared prefix, and
+/// if it owns records, against the prefix in its slot, `slot`.
+fn page_rec_validate_prefix(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    slot: SlotId,
+) -> Result<(), String> {
+    let key = page_rec_key(p, rec, index)
+        .map_err(|e| format!("key of rec {rec}: {e:?}"))?;
+    let shared = PageTail::of(p).shared_prefix();
+    if !key.starts_with(shared) {
+        return Err(format!("rec {rec} doesn't begin with the shared prefix"));
+    }
+    if rec_get_n_owned(p, rec, true) != 0 {
+        let at = page_dir_get_nth_slot(p, slot);
+        if p[at..at + 4] != key_prefix(key, shared.len()) {
+            return Err(format!("dir slot {slot} has a wrong prefix"));
+        }
+    }
+    Ok(())
+}
+
 /// `page_dir_slot_check`.
 fn page_dir_slot_check(p: &[u8], slot: SlotId) -> Result<(), String> {
     let n_slots = page_dir_get_n_slots(p);
@@ -1813,6 +2190,73 @@ fn page_dir_slot_check(p: &[u8], slot: SlotId) -> Result<(), String> {
     }
 }
 
+/// Whether a high key can have `len` bytes, `header` of them before the key.
+pub(crate) fn high_key_size_is_possible(len: usize, header: usize) -> bool {
+    match len {
+        0 => header == 0,
+        _ => {
+            len <= PAGE_HIGH_KEY_MAX
+                && (REC_N_NEW_EXTRA_BYTES..len).contains(&header)
+        }
+    }
+}
+
+/// Checks that the high key is as long as its header says, and above
+/// `last`, the last user record.
+fn page_high_key_validate(
+    p: &[u8],
+    index: &IndexDef,
+    last: Option<usize>,
+) -> Result<(), String> {
+    let Some(at) = page_get_high_key_rec(p) else { return Ok(()) };
+    let e = |e: DbErr| format!("high key: {e:?}");
+    let high = page_rec_key(p, at, index).map_err(e)?;
+    if at + high.len() != PAGE_TAIL {
+        return Err(format!("key of {} bytes in the high key", high.len()));
+    }
+    // The key of the leftmost node pointer doesn't count.
+    let last = last.filter(|&rec| {
+        rec_get_info_bits(p, rec, true) & REC_INFO_MIN_REC_FLAG == 0
+    });
+    if let Some(rec) = last
+        && page_rec_key(p, rec, index).map_err(e)? >= high
+    {
+        return Err(format!("rec {rec} isn't below the high key"));
+    }
+    Ok(())
+}
+
+/// The checks of the prefix format that don't need the index.
+fn page_tail_validate(p: &[u8]) -> Result<(), String> {
+    if !page_is_comp(p) {
+        return Err("prefix format on a redundant page".into());
+    }
+    let tail = PageTail::of(p);
+    let len = usize::from(tail.shared_len);
+    if len > PAGE_SHARED_PREFIX_MAX {
+        return Err(format!("shared prefix of {len} bytes"));
+    }
+    if tail.shared[len..].iter().chain(&tail.reserved).any(|&b| b != 0)
+        || tail.flags & !PAGE_UNFINISHED != 0
+    {
+        return Err("unused bytes at the end of the page aren't 0".into());
+    }
+    let len = usize::from(tail.high_key_len.get());
+    let header = usize::from(tail.high_key_header.get());
+    if !high_key_size_is_possible(len, header) {
+        return Err(format!(
+            "high key of {len} bytes, {header} in its header"
+        ));
+    }
+    for n in [0, page_dir_get_n_slots(p) - 1] {
+        let slot = page_dir_get_nth_slot(p, n);
+        if p[slot..slot + 4] != [0; 4] {
+            return Err(format!("slot {n} of infimum or supremum has a key"));
+        }
+    }
+    Ok(())
+}
+
 /// `page_simple_validate_old` / `_new`: structural checks that do not
 /// need the index.
 pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
@@ -1821,8 +2265,13 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
     }
     let comp = page_is_comp(p);
     let n_slots = page_dir_get_n_slots(p);
-    if !(2..=UNIV_PAGE_SIZE / 4).contains(&n_slots) {
+    if !(2..=UNIV_PAGE_SIZE / 4).contains(&n_slots)
+        || n_slots > PageDir::of(p).max_slots()
+    {
         return Err(format!("nonsensical number {n_slots} of page dir slots"));
+    }
+    if page_has_prefixes(p) {
+        page_tail_validate(p)?;
     }
     let heap_top = usize::from(IndexPage::of(p).page.heap_top.get());
     if heap_top > page_dir_get_nth_slot(p, n_slots - 1) {
@@ -1922,7 +2371,9 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
 /// structure, the order of the records, that records do not overlap,
 /// the directory, `PAGE_N_RECS`, the data size, the free list and
 /// `PAGE_N_HEAP`. Also checks (beyond 1.0.6) that every heap number below
-/// `PAGE_N_HEAP` is used exactly once.
+/// `PAGE_N_HEAP` is used exactly once, and in the prefix format, that the
+/// keys begin with the shared prefix (which may be shorter than possible)
+/// and are below the high key, and the slots have the right prefixes.
 pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
     let comp = page_is_comp(p);
     if comp != index.comp {
@@ -1967,6 +2418,9 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
         }
         if page_rec_is_user_rec(rec) {
             data_size += offsets.size();
+            if page_has_prefixes(p) {
+                page_rec_validate_prefix(p, rec, index, slot_no)?;
+            }
         }
         let start = rec_get_start(rec, &offsets);
         for b in &mut used[start..start + offsets.size()] {
@@ -1993,6 +2447,11 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
             }
         }
         if page_rec_is_supremum(rec) {
+            if page_has_prefixes(p) {
+                let last =
+                    old.map(|o| o.0).filter(|&r| page_rec_is_user_rec(r));
+                page_high_key_validate(p, index, last)?;
+            }
             break;
         }
         count += 1;

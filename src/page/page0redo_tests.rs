@@ -5,7 +5,7 @@
 //! free space and directory).
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rstest::rstest;
 
     use crate::{
@@ -23,19 +23,22 @@ mod tests {
             page0page::{
                 page_copy_rec_list_end_logged,
                 page_copy_rec_list_end_no_locks_logged,
-                page_copy_rec_list_start_logged, page_create,
-                page_create_logged, page_delete_rec_list_end_logged,
+                page_copy_rec_list_start_logged, page_create_logged,
+                page_create_prefix_logged, page_delete_rec_list_end_logged,
                 page_delete_rec_list_start_logged, page_get_infimum_rec,
-                page_get_supremum_rec, page_get_user_recs,
+                page_get_supremum_rec, page_get_user_recs, page_has_prefixes,
                 page_set_max_trx_id_logged, page_validate,
             },
             page0types::{NoLog, PageRedo},
         },
         rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
-        tests::test0utils::{kv_index, kv_index_sys, kv_key, kv_tuple},
+        tests::test0utils::{
+            Format::{self, Compact, Prefix, Redundant},
+            kv_index, kv_index_sys, kv_key, kv_tuple,
+        },
     };
 
-    type Recs = Vec<(MlogType, MlogBody)>;
+    pub(crate) type Recs = Vec<(MlogType, MlogBody)>;
 
     fn index(comp: bool, sys: bool) -> IndexDef {
         if sys {
@@ -54,9 +57,12 @@ mod tests {
     }
 
     /// A page of `index` with `keys` inserted (unlogged).
-    fn page(index: &IndexDef, keys: impl IntoIterator<Item = u32>) -> Vec<u8> {
-        let mut p = vec![0u8; UNIV_PAGE_SIZE];
-        page_create(&mut p, index.comp).unwrap();
+    fn page(
+        format: Format,
+        index: &IndexDef,
+        keys: impl IntoIterator<Item = u32>,
+    ) -> Vec<u8> {
+        let mut p = format.new_page();
         for k in keys {
             insert(&mut p, index, k, &mut NoLog);
         }
@@ -81,36 +87,45 @@ mod tests {
     /// Encodes `recs` for page (5, 9), parses them back and applies them
     /// to `before`; the result must be `after`. Returns the types.
     fn check(before: &[u8], after: &[u8], recs: Recs) -> Vec<MlogType> {
+        let types = recs.iter().map(|r| r.0).collect();
+        if let Some(diff) = replay_diff(before, after, recs) {
+            panic!("{types:?}: {diff}");
+        }
+        types
+    }
+
+    /// The first difference between `after` and what the replay of `recs`
+    /// makes of `before`.
+    pub(crate) fn replay_diff(
+        before: &[u8],
+        after: &[u8],
+        recs: Recs,
+    ) -> Option<String> {
         let mut bytes = Vec::new();
         for (ty, body) in recs {
             MlogRecord::new(ty, 5, 9, body).encode(&mut bytes);
         }
         let mut img = before.to_vec();
-        let mut types = Vec::new();
         let mut pos = 0;
         while pos < bytes.len() {
             let (r, len) = recv_parse_log_rec(&bytes[pos..]).unwrap();
             pos += len;
-            types.push(r.ty);
-            recv_apply_log_rec_body(&r, &mut img)
-                .unwrap_or_else(|e| panic!("{:?}: {e:?}", r.ty));
+            if let Err(e) = recv_apply_log_rec_body(&r, &mut img) {
+                return Some(format!("{:?}: {e:?}", r.ty));
+            }
         }
-        if let Some(i) = (0..UNIV_PAGE_SIZE).find(|&i| img[i] != after[i]) {
-            panic!(
-                "{types:?}: byte {i} differs (redo {} page {})",
-                img[i], after[i]
-            );
-        }
-        types
+        let i = (0..UNIV_PAGE_SIZE).find(|&i| img[i] != after[i])?;
+        Some(format!("byte {i} differs (redo {} page {})", img[i], after[i]))
     }
 
     #[rstest]
     fn insert_and_delete(
-        #[values(false, true)] comp: bool,
+        #[values(Redundant, Compact, Prefix)] format: Format,
         #[values(false, true)] sys: bool,
     ) {
+        let comp = format.comp();
         let index = index(comp, sys);
-        let before = page(&index, (0..60).map(|k| k * 3));
+        let before = page(format, &index, (0..60).map(|k| k * 3));
         let mut p = before.clone();
         let mut recs = Recs::new();
         // Inserts in the middle, at both ends and over freed space.
@@ -141,11 +156,12 @@ mod tests {
 
     #[rstest]
     fn list_deletes_and_copies(
-        #[values(false, true)] comp: bool,
+        #[values(Redundant, Compact, Prefix)] format: Format,
         #[values(false, true)] sys: bool,
     ) {
+        let comp = format.comp();
         let index = index(comp, sys);
-        let src = page(&index, 10..90);
+        let src = page(format, &index, 10..90);
         let mid = page_get_user_recs(&src).unwrap()[40];
 
         // LIST_END_DELETE / LIST_START_DELETE.
@@ -169,7 +185,7 @@ mod tests {
 
         // LIST_END_COPY_CREATED (empty page) and REC_INSERTs (not empty),
         // and the copy of a list start.
-        let empty = page(&index, []);
+        let empty = page(format, &index, []);
         let mut p = empty.clone();
         let mut recs = Recs::new();
         page_copy_rec_list_end_logged(&mut p, &src, mid, &index, &mut recs)
@@ -187,7 +203,8 @@ mod tests {
         for end in [true, false] {
             // The copied records go after the infimum (end) or after the
             // last record (start) of the destination.
-            let some = page(&index, if end { [1000, 1001] } else { [1, 2] });
+            let some =
+                page(format, &index, if end { [1000, 1001] } else { [1, 2] });
             let mut p = some.clone();
             let mut recs = Recs::new();
             if end {
@@ -206,7 +223,7 @@ mod tests {
             page_validate(&p, &index).unwrap();
             check(&some, &p, recs);
         }
-        let some = page(&index, [1000, 1001]);
+        let some = page(format, &index, [1000, 1001]);
         let mut p = some.clone();
         let mut recs = Recs::new();
         page_copy_rec_list_end_no_locks_logged(
@@ -221,13 +238,20 @@ mod tests {
     }
 
     #[rstest]
-    fn create_reorganize_and_header_fields(#[values(false, true)] comp: bool) {
+    fn create_reorganize_and_header_fields(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
+        let comp = format.comp();
         let index = index(comp, true);
-        let before = page(&index, 0..50);
+        let before = page(format, &index, 0..50);
         // PAGE_CREATE over a used page.
         let mut p = before.clone();
         let mut recs = Recs::new();
-        page_create_logged(&mut p, comp, &mut recs).unwrap();
+        match format {
+            Prefix => page_create_prefix_logged(&mut p, &mut recs),
+            _ => page_create_logged(&mut p, comp, &mut recs),
+        }
+        .unwrap();
         page_set_max_trx_id_logged(&mut p, TrxId(77), &mut recs);
         check(&before, &p, recs);
         // PAGE_REORGANIZE (btr_page_reorganize_low logs only the record).
@@ -242,6 +266,8 @@ mod tests {
         }
         let fragmented = p.clone();
         btr_page_reorganize_low(&mut p, &index).unwrap();
+        page_validate(&p, &index).unwrap();
+        assert_eq!(page_has_prefixes(&p), format == Prefix);
         let recs = vec![(
             if comp {
                 MlogType::MLogCompPageReorganize

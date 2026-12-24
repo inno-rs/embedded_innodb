@@ -14,8 +14,10 @@ mod tests {
         },
         rem::rem0types::IndexDef,
         tests::test0utils::{
-            FieldType, create_records, create_records_fmt, kv_index, kv_key,
-            kv_rec_key, kv_tuple,
+            FieldType,
+            Format::{self, Compact, Prefix, Redundant},
+            create_records, create_records_fmt, kv_index, kv_key, kv_rec_key,
+            kv_tuple,
         },
     };
 
@@ -57,18 +59,12 @@ mod tests {
         Ok(moved)
     }
 
-    fn new_page(comp: bool) -> Vec<u8> {
-        let mut frame = vec![0u8; UNIV_PAGE_SIZE];
-        page_create(&mut frame, comp).unwrap();
-        frame
-    }
-
     fn filled(
-        comp: bool,
+        format: Format,
         keys: impl IntoIterator<Item = u32>,
     ) -> (Vec<u8>, IndexDef) {
-        let index = kv_index(comp);
-        let mut p = new_page(comp);
+        let index = kv_index(format.comp());
+        let mut p = format.new_page();
         for k in keys {
             let cur =
                 page_cur_search(&p, &index, &kv_key(&index, k), PAGE_CUR_LE)
@@ -105,7 +101,7 @@ mod tests {
     /// writes them.
     #[test]
     fn empty_page_golden_bytes() {
-        let p = new_page(false);
+        let p = Redundant.new_page();
         assert_eq!(
             &p[PAGE_DATA..PAGE_OLD_SUPREMUM_END],
             &[
@@ -125,7 +121,7 @@ mod tests {
             &[0x00, 0x74, 0x00, 0x65]
         );
 
-        let p = new_page(true);
+        let p = Compact.new_page();
         assert_eq!(
             &p[PAGE_DATA..PAGE_NEW_SUPREMUM_END],
             &[
@@ -144,8 +140,9 @@ mod tests {
             &[0x00, 0x70, 0x00, 0x63]
         );
 
-        for comp in [false, true] {
-            let p = new_page(comp);
+        for format in [Redundant, Compact, Prefix] {
+            let comp = format.comp();
+            let p = format.new_page();
             assert_eq!(page_dir_get_n_slots(&p), 2);
             assert_eq!(
                 page_header_get_field(&p, PAGE_DIRECTION),
@@ -160,15 +157,21 @@ mod tests {
             validate(&p, &kv_index(comp));
             assert_eq!(
                 page_get_max_insert_size(&p, 1),
-                page_get_free_space_of_empty_low(comp) - 1
+                match format {
+                    // The 40 bytes and the 2 slots, and 2 for the record.
+                    Prefix => page_get_free_space_of_empty_low(comp) - 50,
+                    _ => page_get_free_space_of_empty_low(comp) - 1,
+                }
             );
         }
     }
 
     #[rstest]
-    fn middle_and_n_recs_before(#[values(false, true)] comp: bool) {
+    fn middle_and_n_recs_before(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
         for n in [1u32, 2, 3, 8, 9, 17, 100] {
-            let (p, index) = filled(comp, 0..n);
+            let (p, index) = filled(format, 0..n);
             let mid = page_get_middle_rec(&p).unwrap();
             // The record at list position (n + 2) / 2, counting the infimum.
             assert_eq!(kv_rec_key(&p, &index, mid), n / 2, "n={n}");
@@ -191,8 +194,10 @@ mod tests {
     }
 
     #[rstest]
-    fn find_rec_with_heap_no(#[values(false, true)] comp: bool) {
-        let (p, index) = filled(comp, (0..30).rev());
+    fn find_rec_with_heap_no(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
+        let (p, index) = filled(format, (0..30).rev());
         for r in page_get_user_recs(&p).unwrap() {
             let h = page_rec_get_heap_no(&p, r);
             assert_eq!(page_find_rec_with_heap_no(&p, h), Some(r));
@@ -217,11 +222,13 @@ mod tests {
     }
 
     #[rstest]
-    fn copy_end_to_created_page(#[values(false, true)] comp: bool) {
+    fn copy_end_to_created_page(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
         for n in [1u32, 3, 4, 5, 7, 8, 9, 12, 13, 50] {
             for split in [0, n / 2, n - 1] {
-                let (src, index) = filled(comp, 0..n);
-                let mut dst = new_page(comp);
+                let (src, index) = filled(format, 0..n);
+                let mut dst = format.new_page();
                 let rec = page_get_user_recs(&src).unwrap()[split as usize];
                 let (_, moved) = page_copy_rec_list_end_logged(
                     &mut dst, &src, rec, &index, &mut NoLog,
@@ -251,15 +258,17 @@ mod tests {
     }
 
     #[rstest]
-    fn move_end_and_start(#[values(false, true)] comp: bool) {
+    fn move_end_and_start(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
         // Move the upper half to a page that already has smaller keys.
-        let (mut src, index) = filled(comp, 100..160);
-        let (mut dst, _) = filled(comp, 0..10);
+        let (mut src, index) = filled(format, 100..160);
+        let (mut dst, _) = filled(format, 0..10);
         let split =
             page_cur_search(&src, &index, &kv_key(&index, 130), PAGE_CUR_GE)
                 .unwrap();
         // Records go to the start of the destination: give it larger keys.
-        let (mut dst_hi, _) = filled(comp, 500..510);
+        let (mut dst_hi, _) = filled(format, 500..510);
         let moved =
             page_move_rec_list_end(&mut dst_hi, &mut src, split, &index)
                 .unwrap();
@@ -290,10 +299,10 @@ mod tests {
     }
 
     #[rstest]
-    fn delete_lists(#[values(false, true)] comp: bool) {
+    fn delete_lists(#[values(Redundant, Compact, Prefix)] format: Format) {
         for n in [1u32, 5, 9, 40] {
             for cut in 0..n {
-                let (mut p, index) = filled(comp, 0..n);
+                let (mut p, index) = filled(format, 0..n);
                 let rec = page_get_user_recs(&p).unwrap()[cut as usize];
                 page_delete_rec_list_end(&mut p, None, rec, &index, None)
                     .unwrap();
@@ -319,7 +328,7 @@ mod tests {
                 .unwrap();
                 validate(&p, &index);
 
-                let (mut p, index) = filled(comp, 0..n);
+                let (mut p, index) = filled(format, 0..n);
                 let rec = page_get_user_recs(&p).unwrap()[cut as usize];
                 page_delete_rec_list_start(&mut p, None, rec, &index).unwrap();
                 validate(&p, &index);
@@ -327,7 +336,7 @@ mod tests {
             }
         }
         // Deleting from the infimum empties the page.
-        let (mut p, index) = filled(comp, 0..20);
+        let (mut p, index) = filled(format, 0..20);
         let inf = page_get_infimum_rec(&p);
         page_delete_rec_list_end(&mut p, None, inf, &index, None).unwrap();
         validate(&p, &index);
@@ -336,8 +345,10 @@ mod tests {
     }
 
     #[rstest]
-    fn validate_detects_corruption(#[values(false, true)] comp: bool) {
-        let (p, index) = filled(comp, 0..20);
+    fn validate_detects_corruption(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
+        let (p, index) = filled(format, 0..20);
         validate(&p, &index);
 
         let mut bad = p.clone();
@@ -356,7 +367,7 @@ mod tests {
         let mut bad = p.clone();
         let r = recs[7];
         let h = page_rec_get_heap_no(&bad, recs[8]);
-        crate::rem::rem0rec::rec_set_heap_no(&mut bad, r, comp, h);
+        crate::rem::rem0rec::rec_set_heap_no(&mut bad, r, format.comp(), h);
         assert!(page_validate(&bad, &index).is_err());
 
         let mut bad = p.clone();

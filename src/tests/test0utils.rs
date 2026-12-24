@@ -12,8 +12,8 @@ use crate::{
     page::{
         page0cur::page_cur_tuple_insert_logged,
         page0page::{
-            page_create, page_get_infimum_rec, page_get_user_recs,
-            page_validate,
+            page_create, page_create_prefix, page_get_infimum_rec,
+            page_get_user_recs, page_validate,
         },
     },
     rem::{
@@ -457,6 +457,32 @@ pub fn temp_data_home() -> (tempfile::TempDir, Arc<Config>) {
         ..Default::default()
     };
     (dir, Arc::new(config))
+}
+
+/// The formats of an uncompressed index page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Redundant,
+    Compact,
+    /// COMPACT with prefixes in the directory.
+    Prefix,
+}
+
+impl Format {
+    pub fn comp(self) -> bool {
+        self != Format::Redundant
+    }
+
+    /// An empty page.
+    pub fn new_page(self) -> Vec<u8> {
+        let mut p = vec![0u8; UNIV_PAGE_SIZE];
+        match self {
+            Format::Prefix => page_create_prefix(&mut p),
+            _ => page_create(&mut p, self.comp()),
+        }
+        .expect("page sized frame");
+        p
+    }
 }
 
 /// A two-field index for page and B-tree tests: `INT UNSIGNED NOT NULL`

@@ -1,6 +1,6 @@
 # One page format for key prefixes and the B-link split
 
-Status: **design, not implemented.** This is step 3 of
+Status: **a design, implemented up to step 3 of [the steps](#the-steps).** This is step 3 of
 [#304](https://github.com/inno-rs/embedded_innodb/issues/304) and step 5 of
 [#308](https://github.com/inno-rs/embedded_innodb/issues/308). It builds on
 [key-prefixes.md](key-prefixes.md), which has the measurements, and on
@@ -330,6 +330,11 @@ prefix, so it needs the index for the length of the key.
 | 1654 | `page_delete_rec_list_start` | nothing: single deletes |
 | 1795, 1902 | `page_simple_validate`, `page_validate` | see below |
 | new | `page_set_high_key` | writes high key and flags, and moves the directory |
+
+`page_set_high_key` changes nothing and says so if the key doesn't fit above the heap.
+The space that is reserved for the directory counts as used there. Otherwise the page
+could get so full that it can't be reorganised, because that inserts its records one by
+one and keeps the reserve.
 
 **`src/page/page0cur.rs`**
 
@@ -749,7 +754,7 @@ created in the new format.
 |---|---|---|---|---|
 | 1 | **Check the file format before recovery.** Done | – | Stamp a database with 3, add log records, kill it. The start is refused and no file has changed | Check after recovery, as today |
 | 2 | **Pass the page** to the functions for slots and free space. No new behaviour | – | The existing tests, and the golden bytes of an empty page | – (nothing new) |
-| 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
+| 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests. Done | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
 | 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
 | 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
 | 6 | **The search** with prefixes | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |

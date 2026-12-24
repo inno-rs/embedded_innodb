@@ -24,13 +24,17 @@ pub(crate) mod tests {
         fsp::fsp0types::Direction,
         fut::fut0fut::FilePages,
         innodb::innodb0types::{DbErr, PageId},
+        mtr::mtr0mtr::redo_verified_pages,
         page::{
             page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
             page0page::{
                 PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
-                page_get_infimum_rec, page_get_level, page_get_n_recs,
-                page_get_user_recs, page_rec_get_heap_no, page_rec_get_next,
-                page_rec_is_supremum,
+                page_create_prefix_logged, page_get_infimum_rec,
+                page_get_level, page_get_n_recs, page_get_user_recs,
+                page_has_prefixes, page_is_leaf, page_rec_get_heap_no,
+                page_rec_get_next, page_rec_is_supremum,
+                page_set_index_id_logged, page_set_level_logged,
+                page_validate,
             },
         },
         rem::{
@@ -1470,5 +1474,31 @@ pub(crate) mod tests {
             prop_assert_eq!(scan(&mut io, &index), model.into_iter().collect::<Vec<_>>());
             block(fsp_validate(&mut io, SPACE)).unwrap();
         }
+    }
+
+    /// The self-check at each commit of a mini-transaction covers the new
+    /// format: a tree whose root is created in it, until it splits.
+    #[test]
+    fn redo_self_check_of_a_page_with_prefixes() {
+        let (mut io, index) = new_tree(true);
+        let root = PageId { space_id: index.space, page_no: index.page };
+        block(io.page_mut(root.space_id, root.page_no)).unwrap().redo(
+            |p, r| {
+                page_create_prefix_logged(p, r).unwrap();
+                page_set_level_logged(p, 0, r);
+                page_set_index_id_logged(p, index.id, r);
+            },
+        );
+        block(io.commit()).unwrap();
+        let before = redo_verified_pages();
+        for i in 0..120u32 {
+            let key = i.wrapping_mul(7919) % 1000;
+            tree_insert(&mut io, &index, key, Some(&[7; 40])).unwrap();
+            let p = io.spaces.frame(root.space_id, root.page_no).unwrap();
+            assert!(page_has_prefixes(p) && page_is_leaf(p));
+            page_validate(p, &index).unwrap();
+            assert_eq!(page_get_n_recs(p), i as usize + 1);
+        }
+        assert!(redo_verified_pages() >= before + 120);
     }
 }
