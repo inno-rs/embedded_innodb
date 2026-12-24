@@ -388,7 +388,7 @@ impl RawIoFuture {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl RawIoFuture {
     /// Test backends: a raw future that touches the caller's memory only
     /// while it is being polled (so dropping it needs no wait).

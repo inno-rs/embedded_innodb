@@ -478,7 +478,7 @@ impl Engine {
     }
 
     /// [`Engine::startup_with_pool`] doing its file I/O through `backend`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn startup_with_backend(
         config: Config,
         file_format: Option<&str>,

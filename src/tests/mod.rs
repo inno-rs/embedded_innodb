@@ -23,11 +23,11 @@ pub(crate) mod test0fsync;
 
 /// Events that the engine reports to a test, which checks them or stops
 /// the engine there.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod test0event;
 
 /// The rules that the events of a simulation are checked against.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod test0rules;
 
 /// The rare cases that must come up in some of the simulations.
@@ -42,9 +42,15 @@ pub(crate) mod test0moments;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;
 
-/// A simulated machine whose power can fail, on `turmoil-fs`.
-#[cfg(all(test, target_os = "linux"))]
+/// A simulated machine whose power can fail, on `turmoil-fs`. (Its events are
+/// only recorded in the tests of this crate.)
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
+#[cfg_attr(not(test), allow(unused_assignments))]
 pub(crate) mod test0sim;
+
+/// That machine for tests in other crates.
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
+pub mod test0machine;
 
 /// The whole engine on it.
 #[cfg(all(test, target_os = "linux"))]

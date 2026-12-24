@@ -223,47 +223,70 @@ pub(crate) async fn read_rows(
     Ok(rows)
 }
 
-/// One engine instance, shared by connections.
-struct Db {
-    rt: Runtime,
+fn config(home: &str) -> OpResult<Config> {
+    let mut cfg = Config::new();
+    cfg.set_text("data_home_dir", home).map_err(code)?;
+    cfg.set_text("log_group_home_dir", home).map_err(code)?;
+    // The files of the C oracle, so that we can open them.
+    cfg.set_text("data_file_path", "ibdata1:16M:autoextend").map_err(code)?;
+    cfg.set_int("log_files_in_group", 2).map_err(code)?;
+    cfg.set_int("log_file_size", 4 << 20).map_err(code)?;
+    Ok(cfg)
+}
+
+/// One engine instance. Everything here waits as a future does, so it also
+/// works in a simulation, which has only one thread.
+pub(crate) struct Db {
     engine: Result<ib::Engine, DbErr>,
     /// The schemas of the tables, by name (`"db/table"`).
     tables: Mutex<HashMap<String, TableSchema>>,
-    /// The files' directory, unless the caller owns it.
-    _dir: Option<TempDir>,
 }
 
 impl Db {
-    fn start() -> Db {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::start_in(dir.path());
-        Db { _dir: Some(dir), ..db }
-    }
-
-    /// Starts an engine on the files in `dir`, or on new ones.
-    fn start_in(dir: &Path) -> Db {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        let engine = rt.block_on(async {
-            let mut cfg = Config::new();
-            let home = format!("{}/", dir.display());
-            cfg.set_text("data_home_dir", &home).map_err(code)?;
-            cfg.set_text("log_group_home_dir", &home).map_err(code)?;
-            // The files of the C oracle, so that we can open them.
-            cfg.set_text("data_file_path", "ibdata1:16M:autoextend")
-                .map_err(code)?;
-            cfg.set_int("log_files_in_group", 2).map_err(code)?;
-            cfg.set_int("log_file_size", 4 << 20).map_err(code)?;
-            let e = ib::Engine::startup(cfg, Some("Barracuda"))
-                .await
-                .map_err(code)?;
+    /// Starts an engine with `start` and creates the database `test`.
+    async fn start(
+        start: impl Future<Output = Result<ib::Engine, ib::Error>>,
+    ) -> Db {
+        let engine = async {
+            let e = start.await.map_err(code)?;
             e.database_create("test").await.map_err(code)?;
             Ok(e)
-        });
-        Db { rt, engine, tables: Mutex::default(), _dir: None }
+        };
+        Db { engine: engine.await, tables: Mutex::default() }
+    }
+
+    /// Starts an engine on the disk of `machine`, which has `tables`, or is
+    /// empty. The open transactions are rolled back when this returns.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn start_on(
+        machine: &innodb::tests::test0machine::Machine,
+        tables: &[TableSchema],
+    ) -> OpResult<Db> {
+        use innodb::tests::test0machine::Machine;
+
+        let mut cfg = config(&format!("{}/", Machine::HOME))?;
+        // Small files, because each start reads and writes them.
+        cfg.set_text("data_file_path", "ibdata1:10M:autoextend")
+            .map_err(code)?;
+        cfg.set_int("log_file_size", 2 << 20).map_err(code)?;
+        cfg.set_int("buffer_pool_size", 5 << 20).map_err(code)?;
+        let db = Db::start(machine.start(cfg)).await;
+        db.recovered(tables).await?;
+        Ok(db)
+    }
+
+    /// Waits until the transactions that a crash left open are rolled back.
+    /// The files have `tables`.
+    async fn recovered(&self, tables: &[TableSchema]) -> OpResult<()> {
+        let srv = self.engine()?.srv().expect("a running engine");
+        srv.wait_for_recovered_rollback()
+            .await
+            .map_err(|e| code(ib::Error::from(e)))?;
+        self.tables
+            .lock()
+            .unwrap()
+            .extend(tables.iter().map(|t| (t.name().to_owned(), t.clone())));
+        Ok(())
     }
 
     fn engine(&self) -> OpResult<&ib::Engine> {
@@ -281,67 +304,68 @@ impl Db {
 
     /// Runs `f` in a transaction holding the exclusive schema latch,
     /// committed on success and rolled back on failure.
-    fn ddl<T>(
+    async fn ddl<T>(
         &self,
         f: impl AsyncFnOnce(&ib::Trx) -> OpResult<T>,
     ) -> OpResult<T> {
         let engine = self.engine()?;
-        self.rt.block_on(async {
-            let trx = engine
-                .trx_begin(TrxLevel::RepeatableRead)
-                .await
-                .map_err(code)?;
-            trx.schema_lock_exclusive().await.map_err(code)?;
-            match f(&trx).await {
-                Ok(v) => {
-                    trx.commit().await.map_err(code)?;
-                    Ok(v)
-                }
-                Err(e) => {
-                    trx.rollback().await.map_err(code)?;
-                    Err(e)
-                }
+        let trx =
+            engine.trx_begin(TrxLevel::RepeatableRead).await.map_err(code)?;
+        trx.schema_lock_exclusive().await.map_err(code)?;
+        match f(&trx).await {
+            Ok(v) => {
+                trx.commit().await.map_err(code)?;
+                Ok(v)
             }
-        })
+            Err(e) => {
+                trx.rollback().await.map_err(code)?;
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn lock_sys(&self) -> Option<&LockSys> {
+        self.engine().ok()?.srv().map(|srv| &srv.lock_sys)
+    }
+
+    pub(crate) fn keep_history(&self) -> OpResult<()> {
+        self.engine()?
+            .set_history_retention(ib::HistoryRetention::UntilTrimmed)
+            .map_err(code)
+    }
+
+    pub(crate) async fn trim_history(&self, lsn: Lsn) -> OpResult<()> {
+        self.engine()?.trim_history(lsn).await.map(drop).map_err(code)
+    }
+
+    /// See [`SharedEngine::validate`].
+    pub(crate) async fn validate(&self, table: &str) -> Result<(), String> {
+        let engine = self.engine().map_err(|e| e.name())?;
+        let srv = engine.srv().expect("a running engine");
+        let id = engine.table_get_id(table).await;
+        let id = id.map_err(|e| format!("{table}: {e}"))?;
+        let row_table = srv.adapters.row_env().table(id.0);
+        let row_table = row_table.ok_or("the table is not loaded")?;
+        for index in &row_table.indexes {
+            let mut io = srv.io.mtr().await.map_err(|e| format!("{e:?}"))?;
+            btr_validate_index(&mut io, &index.def)
+                .await
+                .map_err(|e| format!("{table}.{}: {e}", index.dict.name))?;
+        }
+        Ok(())
     }
 }
 
-/// [`Engine`] over `innodb::api`: one connection (with its own
-/// transaction) to an engine instance. See the module docs.
-pub struct InnodbEngine {
+/// A connection to a [`Db`], with its own transaction: the operations of
+/// [`Engine`] as futures.
+pub(crate) struct Connection {
     db: Arc<Db>,
     trx: Option<ib::Trx>,
 }
 
-impl InnodbEngine {
-    /// Starts an engine in a fresh temporary directory. A startup failure
-    /// is kept and reported by every operation.
-    pub fn new() -> InnodbEngine {
-        InnodbEngine { db: Arc::new(Db::start()), trx: None }
-    }
-
-    /// Starts an engine on the files in `dir`, or on new ones. It knows
-    /// the tables of an earlier engine only for [`Self::dump`].
-    pub fn open(dir: &Path) -> InnodbEngine {
-        InnodbEngine { db: Arc::new(Db::start_in(dir)), trx: None }
-    }
-
-    /// The contents of the database.
-    pub fn dump(&self) -> Dump {
-        self.db.rt.block_on(Dump::of(self.db.engine().unwrap()))
-    }
-
-    /// Shuts the engine down. An open transaction stays open, so with
-    /// [`ib::ShutdownMode::NoBufpoolFlush`] this is a crash.
-    pub fn shutdown(mut self, mode: ib::ShutdownMode) {
-        std::mem::forget(self.trx.take());
-        let engine = self.db.engine().unwrap().clone();
-        self.db.rt.block_on(engine.shutdown(mode)).unwrap();
-    }
-
-    /// The startup error, if the engine did not start.
-    pub fn startup_error(&self) -> Option<DbErr> {
-        self.db.engine.as_ref().err().copied()
+impl Connection {
+    pub(crate) fn new(db: Arc<Db>) -> Connection {
+        Connection { db, trx: None }
     }
 
     fn ctx(
@@ -353,6 +377,227 @@ impl InnodbEngine {
         let schema = self.db.schema(table)?;
         Ok((engine, trx, schema))
     }
+
+    pub(crate) async fn create_table(
+        &mut self,
+        schema: &TableSchema,
+    ) -> OpResult<()> {
+        self.db
+            .ddl(async |trx| {
+                trx.table_create(schema).await.map(drop).map_err(code)
+            })
+            .await?;
+        self.db
+            .tables
+            .lock()
+            .unwrap()
+            .insert(schema.name().to_owned(), schema.clone());
+        Ok(())
+    }
+
+    pub(crate) async fn truncate_table(
+        &mut self,
+        table: &str,
+    ) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        engine.table_truncate(table).await.map(drop).map_err(code)
+    }
+
+    pub(crate) async fn begin(&mut self, level: TrxLevel) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        if self.trx.is_some() {
+            return Err(DbErr::Error);
+        }
+        self.trx = Some(engine.trx_begin(level).await.map_err(code)?);
+        Ok(())
+    }
+
+    pub(crate) async fn commit(&mut self) -> OpResult<()> {
+        self.db.engine()?;
+        let trx = self.trx.take().ok_or(DbErr::Error)?;
+        trx.commit().await.map_err(code)
+    }
+
+    pub(crate) async fn rollback(&mut self) -> OpResult<()> {
+        self.db.engine()?;
+        let trx = self.trx.take().ok_or(DbErr::Error)?;
+        trx.rollback().await.map_err(code)
+    }
+
+    pub(crate) async fn begin_at_lsn(&mut self, lsn: Lsn) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        if self.trx.is_some() {
+            return Err(DbErr::Error);
+        }
+        self.trx = Some(engine.trx_begin_at_lsn(lsn).await.map_err(code)?);
+        Ok(())
+    }
+
+    pub(crate) async fn commit_with_lsn(&mut self) -> OpResult<Option<Lsn>> {
+        self.db.engine()?;
+        let trx = self.trx.take().ok_or(DbErr::Error)?;
+        trx.commit_with_lsn().await.map_err(code)
+    }
+
+    pub(crate) async fn savepoint(&mut self, name: &[u8]) -> OpResult<()> {
+        self.db.engine()?;
+        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
+        trx.savepoint_take(name).await.map_err(code)
+    }
+
+    pub(crate) async fn rollback_to_savepoint(
+        &mut self,
+        name: &[u8],
+    ) -> OpResult<()> {
+        self.db.engine()?;
+        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
+        trx.savepoint_rollback(Some(name)).await.map_err(code)
+    }
+
+    pub(crate) async fn insert(
+        &mut self,
+        table: &str,
+        row: &Row,
+    ) -> OpResult<()> {
+        let (engine, trx, schema) = self.ctx(table)?;
+        let mut cur =
+            engine.open_table(table, Some(trx)).await.map_err(code)?;
+        let mut t = cur.clust_read_tuple_create();
+        fill_row(&mut t, &schema, row)?;
+        cur.insert_row(&t).await.map_err(code)
+    }
+
+    pub(crate) async fn update(
+        &mut self,
+        table: &str,
+        pk: &Key,
+        row: &Row,
+    ) -> OpResult<()> {
+        let (engine, trx, schema) = self.ctx(table)?;
+        let mut cur =
+            engine.open_table(table, Some(trx)).await.map_err(code)?;
+        cur.set_lock_mode(LckMode::X).await.map_err(code)?;
+        seek_pk(&mut cur, &schema, pk).await?;
+        let mut old = cur.clust_read_tuple_create();
+        cur.read_row(&mut old).await.map_err(code)?;
+        let mut new = cur.clust_read_tuple_create();
+        fill_row(&mut new, &schema, row)?;
+        cur.update_row(&old, &new).await.map_err(code)
+    }
+
+    pub(crate) async fn delete(
+        &mut self,
+        table: &str,
+        pk: &Key,
+    ) -> OpResult<()> {
+        let (engine, trx, schema) = self.ctx(table)?;
+        let mut cur =
+            engine.open_table(table, Some(trx)).await.map_err(code)?;
+        cur.set_lock_mode(LckMode::X).await.map_err(code)?;
+        seek_pk(&mut cur, &schema, pk).await?;
+        cur.delete_row().await.map_err(code)
+    }
+
+    pub(crate) async fn get(
+        &mut self,
+        table: &str,
+        index: Option<&str>,
+        key: &Key,
+    ) -> OpResult<Vec<Row>> {
+        let (engine, trx, schema) = self.ctx(table)?;
+        let matcher = crate::KeyMatcher::new(&schema, index, key)?;
+        let spec = ScanSpec {
+            index: index.map(str::to_owned),
+            start: Some((key.clone(), Mode::Ge)),
+            direction: Direction::Forward,
+            limit: None,
+        };
+        read_rows(engine, trx, &schema, &spec, true, &|r| !matcher.matches(r))
+            .await
+    }
+
+    pub(crate) async fn scan(
+        &mut self,
+        table: &str,
+        spec: &ScanSpec,
+    ) -> OpResult<Vec<Row>> {
+        let (engine, trx, schema) = self.ctx(table)?;
+        read_rows(engine, trx, &schema, spec, true, &|_| false).await
+    }
+}
+
+/// A [`Db`] with the threads that run it.
+struct Host {
+    rt: Runtime,
+    db: Arc<Db>,
+    /// The files' directory, unless the caller owns it.
+    _dir: Option<TempDir>,
+}
+
+impl Host {
+    fn start() -> Host {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let host = Host::start_in(dir.path());
+        Host { _dir: Some(dir), ..host }
+    }
+
+    /// Starts an engine on the files in `dir`, or on new ones.
+    fn start_in(dir: &Path) -> Host {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let cfg = config(&format!("{}/", dir.display()));
+        let cfg = cfg.expect("settings that exist");
+        let start = ib::Engine::startup(cfg, Some("Barracuda"));
+        let db = Arc::new(rt.block_on(Db::start(start)));
+        Host { rt, db, _dir: None }
+    }
+}
+
+/// [`Engine`] over `innodb::api`: one connection (with its own
+/// transaction) to an engine instance. See the module docs.
+pub struct InnodbEngine {
+    host: Arc<Host>,
+    c: Connection,
+}
+
+impl InnodbEngine {
+    /// Starts an engine in a fresh temporary directory. A startup failure
+    /// is kept and reported by every operation.
+    pub fn new() -> InnodbEngine {
+        InnodbEngine::on(Arc::new(Host::start()))
+    }
+
+    /// Starts an engine on the files in `dir`, or on new ones. It knows
+    /// the tables of an earlier engine only for [`Self::dump`].
+    pub fn open(dir: &Path) -> InnodbEngine {
+        InnodbEngine::on(Arc::new(Host::start_in(dir)))
+    }
+
+    fn on(host: Arc<Host>) -> InnodbEngine {
+        let c = Connection::new(host.db.clone());
+        InnodbEngine { host, c }
+    }
+
+    /// The contents of the database.
+    pub fn dump(&self) -> Dump {
+        self.host.rt.block_on(Dump::of(self.host.db.engine().unwrap()))
+    }
+
+    /// Shuts the engine down. An open transaction stays open, so with
+    /// [`ib::ShutdownMode::NoBufpoolFlush`] this is a crash.
+    pub fn shutdown(mut self, mode: ib::ShutdownMode) {
+        std::mem::forget(self.c.trx.take());
+        let engine = self.host.db.engine().unwrap().clone();
+        self.host.rt.block_on(engine.shutdown(mode)).unwrap();
+    }
+
+    /// The startup error, if the engine did not start.
+    pub fn startup_error(&self) -> Option<DbErr> {
+        self.host.db.engine.as_ref().err().copied()
+    }
 }
 
 impl Default for InnodbEngine {
@@ -363,37 +608,30 @@ impl Default for InnodbEngine {
 
 impl Drop for InnodbEngine {
     fn drop(&mut self) {
-        if let Some(trx) = self.trx.take() {
-            let _ = self.db.rt.block_on(trx.rollback());
+        if let Some(trx) = self.c.trx.take() {
+            let _ = self.host.rt.block_on(trx.rollback());
         }
     }
 }
 
 /// Several connections to one `innodb::api` engine.
 pub struct InnodbShared {
-    db: Arc<Db>,
+    host: Arc<Host>,
 }
 
 impl InnodbShared {
     /// Starts an engine in a fresh temporary directory.
     pub fn new() -> InnodbShared {
-        InnodbShared { db: Arc::new(Db::start()) }
+        InnodbShared { host: Arc::new(Host::start()) }
     }
 
     /// Starts an engine on the files in `dir`, which have `tables`, or on
     /// new ones. After a crash, the open transactions are rolled back when
     /// this returns.
     pub fn open(dir: &Path, tables: &[TableSchema]) -> OpResult<InnodbShared> {
-        let db = Db::start_in(dir);
-        let srv = db.engine()?.srv().expect("a running engine");
-        db.rt
-            .block_on(srv.wait_for_recovered_rollback())
-            .map_err(|e| code(ib::Error::from(e)))?;
-        db.tables
-            .lock()
-            .unwrap()
-            .extend(tables.iter().map(|t| (t.name().to_owned(), t.clone())));
-        Ok(InnodbShared { db: Arc::new(db) })
+        let host = Host::start_in(dir);
+        host.rt.block_on(host.db.recovered(tables))?;
+        Ok(InnodbShared { host: Arc::new(host) })
     }
 }
 
@@ -409,43 +647,23 @@ impl SharedEngine for InnodbShared {
     }
 
     fn connect(&self) -> Box<dyn Engine + '_> {
-        Box::new(InnodbEngine { db: self.db.clone(), trx: None })
+        Box::new(InnodbEngine::on(self.host.clone()))
     }
 
     fn lock_sys(&self) -> Option<&LockSys> {
-        let engine = self.db.engine().ok()?;
-        engine.srv().map(|srv| &srv.lock_sys)
+        self.host.db.lock_sys()
     }
 
     fn keep_history(&self) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        engine
-            .set_history_retention(ib::HistoryRetention::UntilTrimmed)
-            .map_err(code)
+        self.host.db.keep_history()
     }
 
     fn trim_history(&self, lsn: Lsn) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        self.db.rt.block_on(engine.trim_history(lsn)).map(drop).map_err(code)
+        self.host.rt.block_on(self.host.db.trim_history(lsn))
     }
 
     fn validate(&self, table: &str) -> Result<(), String> {
-        let engine = self.db.engine().map_err(|e| e.name())?;
-        self.db.rt.block_on(async {
-            let srv = engine.srv().expect("a running engine");
-            let id = engine.table_get_id(table).await;
-            let id = id.map_err(|e| format!("{table}: {e}"))?;
-            let row_table = srv.adapters.row_env().table(id.0);
-            let row_table = row_table.ok_or("the table is not loaded")?;
-            for index in &row_table.indexes {
-                let mut io =
-                    srv.io.mtr().await.map_err(|e| format!("{e:?}"))?;
-                btr_validate_index(&mut io, &index.def).await.map_err(
-                    |e| format!("{table}.{}: {e}", index.dict.name),
-                )?;
-            }
-            Ok(())
-        })
+        self.host.rt.block_on(self.host.db.validate(table))
     }
 }
 
@@ -455,34 +673,25 @@ impl Engine for InnodbEngine {
     }
 
     fn create_table(&mut self, schema: &TableSchema) -> OpResult<()> {
-        self.db.ddl(async |trx| {
-            trx.table_create(schema).await.map(drop).map_err(code)
-        })?;
-        self.db
-            .tables
-            .lock()
-            .unwrap()
-            .insert(schema.name().to_owned(), schema.clone());
-        Ok(())
+        self.host.rt.block_on(self.c.create_table(schema))
     }
 
     fn drop_table(&mut self, table: &str) -> OpResult<()> {
-        self.db.ddl(async |trx| trx.table_drop(table).await.map_err(code))?;
-        self.db.tables.lock().unwrap().remove(table);
+        let Host { rt, db, .. } = &*self.host;
+        rt.block_on(
+            db.ddl(async |trx| trx.table_drop(table).await.map_err(code)),
+        )?;
+        db.tables.lock().unwrap().remove(table);
         Ok(())
     }
 
     fn truncate_table(&mut self, table: &str) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        self.db
-            .rt
-            .block_on(engine.table_truncate(table))
-            .map(drop)
-            .map_err(code)
+        self.host.rt.block_on(self.c.truncate_table(table))
     }
 
     fn create_index(&mut self, table: &str, index: &IndexDef) -> OpResult<()> {
-        self.db.ddl(async |trx| {
+        let Host { rt, db, .. } = &*self.host;
+        rt.block_on(db.ddl(async |trx| {
             let mut idx = trx
                 .index_schema_create(&index.name, table)
                 .await
@@ -497,8 +706,8 @@ impl Engine for InnodbEngine {
                 idx.set_unique();
             }
             trx.index_create(&idx).await.map(drop).map_err(code)
-        })?;
-        let mut tables = self.db.tables.lock().unwrap();
+        }))?;
+        let mut tables = db.tables.lock().unwrap();
         let schema = tables.get(table).ok_or(DbErr::TableNotFound)?;
         let mut spec = crate::engine::spec_of(schema);
         spec.indexes.push(index.clone());
@@ -508,8 +717,8 @@ impl Engine for InnodbEngine {
     }
 
     fn create_database(&mut self, name: &str) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        self.db.rt.block_on(engine.database_create(name)).map_err(|e| {
+        let engine = self.host.db.engine()?;
+        self.host.rt.block_on(engine.database_create(name)).map_err(|e| {
             if e.code() == DbErr::InvalidInput {
                 DbErr::Error
             } else {
@@ -519,16 +728,16 @@ impl Engine for InnodbEngine {
     }
 
     fn drop_database(&mut self, name: &str) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        self.db.rt.block_on(engine.database_drop(name)).map_err(code)?;
+        let Host { rt, db, .. } = &*self.host;
+        rt.block_on(db.engine()?.database_drop(name)).map_err(code)?;
         let prefix = format!("{name}/");
-        self.db.tables.lock().unwrap().retain(|t, _| !t.starts_with(&prefix));
+        db.tables.lock().unwrap().retain(|t, _| !t.starts_with(&prefix));
         Ok(())
     }
 
     fn list_tables(&mut self, db: &str) -> OpResult<Vec<String>> {
         let prefix = format!("{db}/");
-        let names = self.db.ddl(async |trx| {
+        let names = self.host.rt.block_on(self.host.db.ddl(async |trx| {
             let mut names = Vec::new();
             trx.schema_tables_iterate(&mut |n| {
                 names.push(n.to_owned());
@@ -537,95 +746,48 @@ impl Engine for InnodbEngine {
             .await
             .map_err(code)?;
             Ok(names)
-        })?;
+        }))?;
         Ok(names.into_iter().filter(|n| n.starts_with(&prefix)).collect())
     }
 
     fn begin(&mut self, level: TrxLevel) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        if self.trx.is_some() {
-            return Err(DbErr::Error);
-        }
-        self.trx =
-            Some(self.db.rt.block_on(engine.trx_begin(level)).map_err(code)?);
-        Ok(())
+        self.host.rt.block_on(self.c.begin(level))
     }
 
     fn commit(&mut self) -> OpResult<()> {
-        self.db.engine()?;
-        let trx = self.trx.take().ok_or(DbErr::Error)?;
-        self.db.rt.block_on(trx.commit()).map_err(code)
+        self.host.rt.block_on(self.c.commit())
     }
 
     fn rollback(&mut self) -> OpResult<()> {
-        self.db.engine()?;
-        let trx = self.trx.take().ok_or(DbErr::Error)?;
-        self.db.rt.block_on(trx.rollback()).map_err(code)
+        self.host.rt.block_on(self.c.rollback())
     }
 
     fn begin_at_lsn(&mut self, lsn: Lsn) -> OpResult<()> {
-        let engine = self.db.engine()?;
-        if self.trx.is_some() {
-            return Err(DbErr::Error);
-        }
-        let trx = self.db.rt.block_on(engine.trx_begin_at_lsn(lsn));
-        self.trx = Some(trx.map_err(code)?);
-        Ok(())
+        self.host.rt.block_on(self.c.begin_at_lsn(lsn))
     }
 
     fn commit_with_lsn(&mut self) -> OpResult<Option<Lsn>> {
-        self.db.engine()?;
-        let trx = self.trx.take().ok_or(DbErr::Error)?;
-        self.db.rt.block_on(trx.commit_with_lsn()).map_err(code)
+        self.host.rt.block_on(self.c.commit_with_lsn())
     }
 
     fn savepoint(&mut self, name: &[u8]) -> OpResult<()> {
-        self.db.engine()?;
-        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
-        self.db.rt.block_on(trx.savepoint_take(name)).map_err(code)
+        self.host.rt.block_on(self.c.savepoint(name))
     }
 
     fn rollback_to_savepoint(&mut self, name: &[u8]) -> OpResult<()> {
-        self.db.engine()?;
-        let trx = self.trx.as_ref().ok_or(DbErr::Error)?;
-        self.db.rt.block_on(trx.savepoint_rollback(Some(name))).map_err(code)
+        self.host.rt.block_on(self.c.rollback_to_savepoint(name))
     }
 
     fn insert(&mut self, table: &str, row: &Row) -> OpResult<()> {
-        let (engine, trx, schema) = self.ctx(table)?;
-        self.db.rt.block_on(async {
-            let mut cur =
-                engine.open_table(table, Some(trx)).await.map_err(code)?;
-            let mut t = cur.clust_read_tuple_create();
-            fill_row(&mut t, &schema, row)?;
-            cur.insert_row(&t).await.map_err(code)
-        })
+        self.host.rt.block_on(self.c.insert(table, row))
     }
 
     fn update(&mut self, table: &str, pk: &Key, row: &Row) -> OpResult<()> {
-        let (engine, trx, schema) = self.ctx(table)?;
-        self.db.rt.block_on(async {
-            let mut cur =
-                engine.open_table(table, Some(trx)).await.map_err(code)?;
-            cur.set_lock_mode(LckMode::X).await.map_err(code)?;
-            seek_pk(&mut cur, &schema, pk).await?;
-            let mut old = cur.clust_read_tuple_create();
-            cur.read_row(&mut old).await.map_err(code)?;
-            let mut new = cur.clust_read_tuple_create();
-            fill_row(&mut new, &schema, row)?;
-            cur.update_row(&old, &new).await.map_err(code)
-        })
+        self.host.rt.block_on(self.c.update(table, pk, row))
     }
 
     fn delete(&mut self, table: &str, pk: &Key) -> OpResult<()> {
-        let (engine, trx, schema) = self.ctx(table)?;
-        self.db.rt.block_on(async {
-            let mut cur =
-                engine.open_table(table, Some(trx)).await.map_err(code)?;
-            cur.set_lock_mode(LckMode::X).await.map_err(code)?;
-            seek_pk(&mut cur, &schema, pk).await?;
-            cur.delete_row().await.map_err(code)
-        })
+        self.host.rt.block_on(self.c.delete(table, pk))
     }
 
     fn get(
@@ -634,33 +796,10 @@ impl Engine for InnodbEngine {
         index: Option<&str>,
         key: &Key,
     ) -> OpResult<Vec<Row>> {
-        let (engine, trx, schema) = self.ctx(table)?;
-        let matcher = crate::KeyMatcher::new(&schema, index, key)?;
-        let spec = ScanSpec {
-            index: index.map(str::to_owned),
-            start: Some((key.clone(), Mode::Ge)),
-            direction: Direction::Forward,
-            limit: None,
-        };
-        self.db.rt.block_on(read_rows(
-            engine,
-            trx,
-            &schema,
-            &spec,
-            true,
-            &|r| !matcher.matches(r),
-        ))
+        self.host.rt.block_on(self.c.get(table, index, key))
     }
 
     fn scan(&mut self, table: &str, spec: &ScanSpec) -> OpResult<Vec<Row>> {
-        let (engine, trx, schema) = self.ctx(table)?;
-        self.db.rt.block_on(read_rows(
-            engine,
-            trx,
-            &schema,
-            spec,
-            true,
-            &|_| false,
-        ))
+        self.host.rt.block_on(self.c.scan(table, spec))
     }
 }

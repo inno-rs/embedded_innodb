@@ -23,7 +23,9 @@
 //!
 //! A scenario is a list of steps. [`Scenario::run`] runs it on the model,
 //! on our engine in every key format, and with the feature `c-oracle` on
-//! the C library. The page "Scenario tests" of the book explains all the
+//! the C library. If the power fails in it ([`the_power_fails`]) or sessions
+//! do something [`at_the_same_time`], it also runs in a simulation, once for
+//! each of many seeds. The page "Scenario tests" of the book explains all the
 //! words and how to add new ones.
 //!
 //! A scenario that is not run is noticed by the compiler:
@@ -35,6 +37,8 @@
 
 mod play;
 mod run;
+#[cfg(target_os = "linux")]
+mod simulate;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -60,6 +64,9 @@ pub use crate::{
     },
     row,
 };
+/// A bug that [`Scenario::finds`] switches on in the engine.
+#[cfg(target_os = "linux")]
+pub use innodb::tests::test0machine::Plant as Mistake;
 
 /// One step of a scenario: something that happens, or something that must
 /// be true. Every step has an expected outcome.
@@ -95,6 +102,20 @@ impl Step {
             panic!("only a statement can wait, not \"{}\"", self.text);
         };
         *waits = true;
+        self
+    }
+
+    /// The statement may also fail with `error`. What happens then depends on
+    /// who was faster, so this is for [`at_the_same_time`]. If the error ends
+    /// the transaction, the session leaves out its other steps there.
+    #[track_caller]
+    pub fn may_fail_with(mut self, error: DbErr) -> Step {
+        match &mut self.action {
+            Action::Statement { expected: e @ Expected::Done, .. } => {
+                *e = Expected::DoneOr(error);
+            }
+            _ => panic!("only a write may fail, not \"{}\"", self.text),
+        }
         self
     }
 
@@ -144,6 +165,50 @@ impl From<Table> for Steps {
         let text = format!("{} with {rows}", table.name);
         Step::new(text, Action::Create(table)).into()
     }
+}
+
+/// Steps that happen at the same time, see [`at_the_same_time`].
+#[must_use = "a step does nothing until it is part of a scenario"]
+pub struct Together {
+    steps: Vec<Step>,
+    power_fails: bool,
+}
+
+impl Together {
+    /// Somebody else does these steps meanwhile.
+    pub fn and(mut self, steps: impl Into<Steps>) -> Together {
+        self.steps.extend(steps.into().0);
+        self
+    }
+}
+
+impl From<Together> for Steps {
+    fn from(Together { steps, power_fails }: Together) -> Steps {
+        let text = if power_fails {
+            "the power fails at some moment of"
+        } else {
+            "at the same time"
+        };
+        Step::new(text, Action::Together { steps, power_fails }).into()
+    }
+}
+
+/// Several sessions do their statements at the same time:
+/// `at_the_same_time(ana.transfers(20, 1, 2)).and(ben.deletes("accounts", 1))`.
+/// The steps of one session keep their order. What comes afterwards must be
+/// true whoever was faster.
+///
+/// In the simulation each seed has another order, always the same one.
+pub fn at_the_same_time(steps: impl Into<Steps>) -> Together {
+    Together { steps: steps.into().0, power_fails: false }
+}
+
+/// The power fails at a random moment while these steps happen, or right after
+/// them. As [`at_the_same_time`] otherwise.
+///
+/// [`the_engine_restarts`] must be the next step.
+pub fn the_power_fails_during(steps: impl Into<Steps>) -> Together {
+    Together { steps: steps.into().0, power_fails: true }
 }
 
 /// A test that is told in steps. See the module docs.
@@ -428,9 +493,32 @@ impl TheTable {
     /// The committed rows are exactly `rows`, in the order of the primary
     /// key.
     pub fn has(self, rows: impl IntoIterator<Item = impl Values>) -> Step {
-        let rows = rows.into_iter().map(Values::values).collect();
         let text = format!("the table {} has the rows", self.name);
-        Step::new(text, Action::Contents { table: self.name, rows })
+        self.contents(text, [rows])
+    }
+
+    /// The committed rows are those of one of the lists. In a simulation each
+    /// list must be the right one for some seed, or the test shows less than
+    /// it says.
+    pub fn has_one_of(
+        self,
+        lists: impl IntoIterator<Item = impl IntoIterator<Item = impl Values>>,
+    ) -> Step {
+        let text = format!("the table {} has one list of rows", self.name);
+        self.contents(text, lists)
+    }
+
+    fn contents(
+        self,
+        text: String,
+        lists: impl IntoIterator<Item = impl IntoIterator<Item = impl Values>>,
+    ) -> Step {
+        let values = |rows| Values::values(rows);
+        let lists = lists
+            .into_iter()
+            .map(|rows| rows.into_iter().map(values).collect())
+            .collect();
+        Step::new(text, Action::Contents { table: self.name, lists })
     }
 }
 
@@ -441,6 +529,14 @@ impl TheTable {
 /// [`the_engine_restarts`] must be the next step.
 pub fn the_engine_crashes() -> Step {
     Step::new("the engine crashes", Action::Crash(Crash::ProcessKilled))
+}
+
+/// The power fails now: what the engine wrote but didn't sync is lost, or left
+/// in part and in any order. See also [`the_power_fails_during`].
+///
+/// [`the_engine_restarts`] must be the next step.
+pub fn the_power_fails() -> Step {
+    Step::new("the power fails", Action::Crash(Crash::PowerFails))
 }
 
 /// The engine starts again after a crash, and recovery is complete: the

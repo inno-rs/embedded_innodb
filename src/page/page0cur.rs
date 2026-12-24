@@ -357,7 +357,7 @@ pub fn page_cur_lcg_next(x: u64) -> u64 {
 // ref: page/page0cur.c page_cur_lcg_prng
 pub fn page_cur_lcg_prng() -> u64 {
     // A simulation has a generator of its own, with a seed.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
     if let Some(x) = crate::tests::test0sim::lcg_step(page_cur_lcg_next) {
         return x;
     }

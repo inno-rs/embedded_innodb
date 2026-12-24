@@ -14,6 +14,8 @@
 
 use std::future::Future;
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     fsp::fsp0io::FspIo,
     innodb::innodb0types::DbErr,
@@ -375,6 +377,12 @@ impl TrxSys {
             match trx.state() {
                 TrxState::CommittedInMemory => {
                     trx.cleanup_at_db_startup().await?
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                TrxState::Active
+                    if is_planted(Plant::RecoveryCommitsOpenTrx) =>
+                {
+                    trx.commit().await?
                 }
                 TrxState::Active => trx.rollback(row).await?,
                 TrxState::Prepared | TrxState::NotStarted => {}

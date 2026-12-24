@@ -1017,6 +1017,7 @@ mod tests {
             ChangeUndone, CheckpointDone, LogDurable, PageWritten,
             TrxCommitted,
         },
+        test0machine::use_one_processor,
         test0rules::Plant,
     };
 
@@ -1063,24 +1064,6 @@ mod tests {
             at_moment: has("AtMoment"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
         }
-    }
-
-    /// Binds this process to one processor. The engine sizes some of its
-    /// tables by their number, and a run must be the same on any machine.
-    fn use_one_processor(seed: u64) {
-        let size = size_of::<libc::cpu_set_t>();
-        // SAFETY: the set is plain bytes and `size` is its size.
-        unsafe {
-            let mut all: libc::cpu_set_t = std::mem::zeroed();
-            assert_eq!(libc::sched_getaffinity(0, size, &mut all), 0);
-            let ours: Vec<_> = (0..libc::CPU_SETSIZE as usize)
-                .filter(|c| libc::CPU_ISSET(*c, &all))
-                .collect();
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(ours[seed as usize % ours.len()], &mut one);
-            assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
-        }
-        assert_eq!(std::thread::available_parallelism().unwrap().get(), 1);
     }
 
     /// The process of one run; does nothing in a normal test run.

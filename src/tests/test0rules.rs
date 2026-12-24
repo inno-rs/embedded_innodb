@@ -193,9 +193,10 @@ fn purged(event: &dyn Any) -> Option<u64> {
 // Planted bugs.
 
 /// A bug that a test switches on in the engine, to see that a rule finds
-/// it. The engine asks for it under `#[cfg(test)]`.
+/// it. The engine asks for it under `#[cfg(test)]`, or if a scenario of
+/// `harness` can switch it on, also with the feature `test-hooks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Plant {
+pub enum Plant {
     /// The flush of a page doesn't wait for the log.
     PageBeforeLog,
     /// A commit writes the log, but returns without the fsync.
@@ -207,6 +208,10 @@ pub(crate) enum Plant {
     /// Recovery writes the repaired pages without copies in the doublewrite
     /// buffer.
     RecoveryWithoutCopies,
+    /// Recovery commits the transactions that it finds open.
+    RecoveryCommitsOpenTrx,
+    /// Nobody looks whether two transactions wait for each other.
+    NoDeadlockCheck,
 }
 
 thread_local! {

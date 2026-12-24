@@ -7,24 +7,43 @@
 //! Who waits is asked from the lock system and never guessed from the time:
 //! nothing can happen any more when as many transactions are suspended in
 //! a lock wait as there are statements that have not ended.
+//!
+//! In a simulation ([`Stage::Simulated`]) the sessions are tasks and not
+//! threads, because the simulated machine has only one. The player is the
+//! same: it is written as a future, which never has to wait if the sessions
+//! are threads ([`play`]).
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
+    rc::Rc,
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
+
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    time::{Instant, sleep},
+};
+
+use innodb::lock::lock0lock::LockSys;
 
 use super::{
     Step,
     table::{Table, count, show_row},
 };
-use crate::engine::{
-    DbErr, Engine, Key, Lsn, OpResult, Row, ScanSpec, SharedEngine, TrxLevel,
+use crate::{
+    engine::{
+        DbErr, Engine, Key, Lsn, OpResult, Row, ScanSpec, SharedEngine,
+        TrxLevel,
+    },
+    innodb_engine::{self, Db},
 };
 
 /// What a step does.
@@ -37,15 +56,22 @@ pub(super) enum Action {
         expected: Expected,
         waits: bool,
     },
+    /// Statements of several sessions, each in the order of its session. If
+    /// `power_fails`, the power fails at a random moment meanwhile.
+    Together {
+        steps: Vec<Step>,
+        power_fails: bool,
+    },
     /// A statement that had to wait has ended: as it says itself, or with
     /// an error.
     WaitEnds {
         session: String,
         error: Option<DbErr>,
     },
+    /// The table has the rows of one of the lists.
     Contents {
         table: String,
-        rows: Vec<Row>,
+        lists: Vec<Vec<Row>>,
     },
     IndexesValid,
     Crash(Crash),
@@ -59,12 +85,14 @@ pub(super) enum Action {
     },
 }
 
-/// How the engine goes down. Another kind, such as a power failure, is
-/// another variant here and is carried out in `run.rs`.
+/// How the engine goes down, which is carried out in `run.rs` and
+/// `simulate.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Crash {
     /// The process ends at once and does nothing more.
     ProcessKilled,
+    /// And what was not synced is lost, or left in part.
+    PowerFails,
 }
 
 /// A statement of a session. A commit may have a name for its moment, which
@@ -94,6 +122,7 @@ pub(super) enum Expected {
     Done,
     Rows(Vec<Row>),
     Error(DbErr),
+    DoneOr(DbErr),
 }
 
 /// How the story went.
@@ -131,8 +160,144 @@ enum Event {
     Suspended,
 }
 
+/// What the scenario is played on.
+#[derive(Clone)]
+pub(super) enum Stage {
+    /// An engine whose statements block the thread. Each session has one.
+    Threads(&'static dyn SharedEngine),
+    /// An engine on a simulated machine, on whose thread everything runs.
+    Simulated(Arc<Db>, Rc<dyn Chance>),
+}
+
+/// What the seed of a simulation decides.
+pub(super) trait Chance {
+    /// A random number below `n`.
+    fn below(&self, n: u64) -> u64;
+    /// The power fails soon.
+    fn fail_soon(&self);
+}
+
+/// A connection of a session.
+enum Connection<'a> {
+    Blocking(Box<dyn Engine + 'a>),
+    Simulated(innodb_engine::Connection),
+}
+
+/// Calls a method that [`Engine`] and [`innodb_engine::Connection`] have.
+macro_rules! call {
+    ($c:ident.$method:ident($($arg:expr),*)) => {
+        match $c {
+            Connection::Blocking(c) => c.$method($($arg),*),
+            Connection::Simulated(c) => c.$method($($arg),*).await,
+        }
+    };
+}
+
+impl Stage {
+    fn connect(&self) -> Connection<'static> {
+        match self {
+            Stage::Threads(engine) => Connection::Blocking(engine.connect()),
+            Stage::Simulated(db, _) => Connection::Simulated(
+                innodb_engine::Connection::new(db.clone()),
+            ),
+        }
+    }
+
+    fn lock_sys(&self) -> Option<&LockSys> {
+        match self {
+            Stage::Threads(engine) => engine.lock_sys(),
+            Stage::Simulated(db, _) => db.lock_sys(),
+        }
+    }
+
+    fn keep_history(&self) -> OpResult<()> {
+        match self {
+            Stage::Threads(engine) => engine.keep_history(),
+            Stage::Simulated(db, _) => db.keep_history(),
+        }
+    }
+
+    async fn trim_history(&self, lsn: Lsn) -> OpResult<()> {
+        match self {
+            Stage::Threads(engine) => engine.trim_history(lsn),
+            Stage::Simulated(db, _) => db.trim_history(lsn).await,
+        }
+    }
+
+    async fn validate(&self, table: &str) -> Result<(), String> {
+        match self {
+            Stage::Threads(engine) => engine.validate(table),
+            Stage::Simulated(db, _) => db.validate(table).await,
+        }
+    }
+
+    /// Starts the thread or the task of a session.
+    fn start_session(
+        &self,
+        name: &str,
+        moments: Moments,
+        ops: UnboundedReceiver<(Op, Duration)>,
+        events: Sender<Event>,
+    ) {
+        match self {
+            Stage::Threads(engine) => {
+                let (engine, session) = (*engine, name.to_owned());
+                std::thread::Builder::new()
+                    .name(session.clone())
+                    .spawn(move || {
+                        run_session(engine, &session, &moments, ops, &events)
+                    })
+                    .expect("a thread for a session");
+            }
+            Stage::Simulated(..) => {
+                let session = name.to_owned();
+                tokio::task::spawn_local(simulate_session(
+                    self.connect(),
+                    session,
+                    moments,
+                    ops,
+                    events,
+                ));
+            }
+        }
+    }
+
+    /// The next event, unless none comes for `limit`. (The player has a
+    /// sender, so the channel is never closed.)
+    async fn next_event(
+        &self,
+        events: &Receiver<Event>,
+        limit: Duration,
+    ) -> Option<Event> {
+        match self {
+            Stage::Threads(_) => events.recv_timeout(limit).ok(),
+            Stage::Simulated(..) => {
+                // The time is simulated, so to sleep costs nothing.
+                let end = Instant::now() + limit;
+                loop {
+                    match events.try_recv() {
+                        Err(TryRecvError::Empty) if Instant::now() < end => {
+                            sleep(Duration::from_millis(1)).await;
+                        }
+                        event => return event.ok(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A random number below `n`. Threads are random enough themselves.
+    fn below(&self, n: usize) -> usize {
+        match self {
+            Stage::Threads(_) => 0,
+            Stage::Simulated(_, chance) => chance.below(n as u64) as usize,
+        }
+    }
+}
+
 struct SessionState<'a> {
-    ops: Sender<Op>,
+    /// Statements, each with the time to wait before it.
+    ops: UnboundedSender<(Op, Duration)>,
     /// It has a statement that has not ended.
     running: bool,
     /// How the statement that had to wait must end, until a step says that
@@ -145,7 +310,8 @@ struct SessionState<'a> {
 }
 
 struct Player<'a> {
-    engine: &'static dyn SharedEngine,
+    stage: Stage,
+    say: &'a mut dyn FnMut(String),
     /// The tables given so far.
     tables: HashMap<&'a str, &'a Table>,
     sessions: BTreeMap<&'a str, SessionState<'a>>,
@@ -180,13 +346,7 @@ pub(super) fn tables<'a>(
     })
 }
 
-/// Plays the steps from number `from` on `engine`, which has just started,
-/// and gives the story to `say` line by line. `moments` are those of the
-/// steps before, and get the new ones.
-///
-/// If nothing happens for `limit`, the scenario fails. It is only there to
-/// notice a hang: the threads of the sessions are then left behind, and
-/// that is why the engine must live for ever.
+/// [`play_on`] an engine whose statements block, on this thread.
 pub(super) fn play(
     steps: &[(&'static str, Step)],
     from: usize,
@@ -195,8 +355,35 @@ pub(super) fn play(
     limit: Duration,
     say: &mut dyn FnMut(String),
 ) -> End {
+    let stage = Stage::Threads(engine);
+    finish(play_on(steps, from, stage, moments, limit, say))
+}
+
+/// The result of a future that blocks where others would wait.
+fn finish<T>(future: impl Future<Output = T>) -> T {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("only a simulation waits"),
+    }
+}
+
+/// Plays the steps from number `from` on `stage`, whose engine has just started,
+/// and gives the story to `say` line by line. `moments` are those of the
+/// steps before, and get the new ones.
+///
+/// If nothing happens for `limit`, the scenario fails. It is only there to
+/// notice a hang: the threads of the sessions are then left behind, and
+/// that is why the engine must live for ever.
+pub(super) async fn play_on(
+    steps: &[(&'static str, Step)],
+    from: usize,
+    stage: Stage,
+    moments: &Moments,
+    limit: Duration,
+    say: &mut dyn FnMut(String),
+) -> End {
     let (sender, events) = channel();
-    if let Some(locks) = engine.lock_sys() {
+    if let Some(locks) = stage.lock_sys() {
         let sender = sender.clone();
         locks.on_suspend(move || {
             // Fails when the scenario is over.
@@ -204,7 +391,8 @@ pub(super) fn play(
         });
     }
     let mut player = Player {
-        engine,
+        stage,
+        say,
         tables: tables(&steps[..from]).map(|t| (t.name.as_str(), t)).collect(),
         sessions: BTreeMap::new(),
         moments: moments.clone(),
@@ -215,20 +403,6 @@ pub(super) fn play(
     };
     // A wait ends when the story says so.
     player.set_lock_wait_timeout(false);
-    // Says how a step went, and whether the story goes on.
-    let mut tell =
-        |word: &str, text: &str, result: Result<String, Failure>| match result
-        {
-            Ok(outcome) => {
-                say(line(word, text, &outcome));
-                true
-            }
-            Err(f) => {
-                say(line(word, text, "FAILED"));
-                explain(&f).into_iter().for_each(&mut *say);
-                false
-            }
-        };
     for (n, (word, step)) in steps.iter().enumerate().skip(from) {
         let after_crash = from > 0 && n == from;
         let result = match (after_crash, &step.action) {
@@ -236,9 +410,19 @@ pub(super) fn play(
             (true, _) => {
                 Err(failure("the_engine_restarts()", "a crashed engine"))
             }
-            (false, action) => player.step(action),
+            (false, Action::Together { steps, power_fails }) => {
+                (player.say)(line(word, &step.text, ""));
+                if !player.together(steps, *power_fails).await {
+                    return End::Failed;
+                }
+                if *power_fails {
+                    return End::CrashBefore(n + 1);
+                }
+                continue;
+            }
+            (false, action) => player.step(action).await,
         };
-        if !tell(word, &step.text, result) {
+        if !player.tell(word, &step.text, result) {
             return End::Failed;
         }
         if let Action::Crash(_) = step.action {
@@ -248,51 +432,73 @@ pub(super) fn play(
     match player.end() {
         Ok(()) => End::Passed,
         Err(f) => {
-            tell("end", "", Err(f));
+            player.tell("end", "", Err(f));
             End::Failed
         }
     }
 }
 
 impl<'a> Player<'a> {
+    /// Says how a step went, and returns whether the story goes on.
+    fn tell(
+        &mut self,
+        word: &str,
+        text: &str,
+        result: Result<String, Failure>,
+    ) -> bool {
+        match result {
+            Ok(outcome) => {
+                (self.say)(line(word, text, &outcome));
+                true
+            }
+            Err(f) => {
+                (self.say)(line(word, text, "FAILED"));
+                explain(&f).into_iter().for_each(&mut self.say);
+                false
+            }
+        }
+    }
+
     /// Does one step; its outcome in a word or two.
-    fn step(&mut self, action: &'a Action) -> Result<String, Failure> {
+    async fn step(&mut self, action: &'a Action) -> Result<String, Failure> {
         if !matches!(action, Action::WaitEnds { .. }) {
             self.nobody_went_on("this step")?;
         }
         match action {
             Action::Create(table) => {
                 self.create(table)
+                    .await
                     .map_err(|found| failure("a new table", found))?;
                 self.tables.insert(&table.name, table);
                 Ok(String::new())
             }
             Action::Statement { session, op, expected, waits } => {
-                self.statement(session, op, expected, *waits)
+                self.statement(session, op, expected, *waits).await
             }
             Action::WaitEnds { session, error } => {
                 self.wait_ends(session, *error)
             }
-            Action::Contents { table, rows } => {
+            Action::Contents { table, lists } => {
                 let t = self.table(table)?;
-                rows.iter().try_for_each(|r| t.check_row(r)).map_err(wrong)?;
-                let found = self.read(t, None).map_err(|e| {
-                    failure(show_rows(rows, rows).0, error_name(e))
-                })?;
-                compare(rows, &found)
+                let mut rows = lists.iter().flatten();
+                rows.try_for_each(|r| t.check_row(r)).map_err(wrong)?;
+                let found = self.read(t, None).await;
+                one_of(lists, found)
             }
             Action::IndexesValid => {
                 for table in self.tables.values() {
                     self.check_indexes(table)
+                        .await
                         .map_err(|found| failure("valid indexes", found))?;
                 }
                 Ok("ok".into())
             }
-            // The caller does it.
+            Action::Together { .. } => unreachable!("the caller does it"),
+            // The caller does the rest.
             Action::Crash(_) => Ok("ok".into()),
             Action::Restart => Err(wrong("an engine that runs")),
             Action::KeepHistory => {
-                self.engine
+                self.stage
                     .keep_history()
                     .map_err(|e| failure("ok", error_name(e)))?;
                 self.keeps_history = true;
@@ -300,8 +506,9 @@ impl<'a> Player<'a> {
             }
             Action::TrimHistory { before } => {
                 let lsn = self.moment(before)?;
-                self.engine
+                self.stage
                     .trim_history(lsn)
+                    .await
                     .map_err(|e| failure("ok", error_name(e)))?;
                 Ok("ok".into())
             }
@@ -360,40 +567,45 @@ impl<'a> Player<'a> {
         })
     }
 
-    fn create(&self, table: &Table) -> Result<(), String> {
+    async fn create(&self, table: &Table) -> Result<(), String> {
         let schema = table.schema()?;
         table.rows.iter().try_for_each(|r| table.check_row(r))?;
-        let mut c = self.engine.connect();
+        let c = &mut self.stage.connect();
         let name = table.full_name();
-        c.create_table(&schema)
-            .and_then(|()| c.begin(TrxLevel::RepeatableRead))
-            .map_err(error_name)?;
+        call!(c.create_table(&schema)).map_err(error_name)?;
+        call!(c.begin(TrxLevel::RepeatableRead)).map_err(error_name)?;
         for row in &table.rows {
-            c.insert(&name, row).map_err(|e| {
+            call!(c.insert(&name, row)).map_err(|e| {
                 format!("{} for {}", error_name(e), show_row(row))
             })?;
         }
-        c.commit().map_err(error_name)
+        call!(c.commit()).map_err(error_name)
     }
 
     /// The committed rows of a table, in the order of an index.
-    fn read(&self, table: &Table, index: Option<&str>) -> OpResult<Vec<Row>> {
-        let mut c = self.engine.connect();
-        c.begin(TrxLevel::RepeatableRead)?;
-        let rows = c.scan(&table.full_name(), &ScanSpec::full(index))?;
-        c.commit()?;
+    async fn read(
+        &self,
+        table: &Table,
+        index: Option<&str>,
+    ) -> OpResult<Vec<Row>> {
+        let c = &mut self.stage.connect();
+        call!(c.begin(TrxLevel::RepeatableRead))?;
+        let all = ScanSpec::full(index);
+        let rows = call!(c.scan(&table.full_name(), &all))?;
+        call!(c.commit())?;
         Ok(rows)
     }
 
-    fn check_indexes(&self, table: &Table) -> Result<(), String> {
-        let sorted = |index| {
-            let mut rows = self.read(table, index).map_err(error_name)?;
+    async fn check_indexes(&self, table: &Table) -> Result<(), String> {
+        let sorted = async |index| {
+            let rows = self.read(table, index).await;
+            let mut rows = rows.map_err(error_name)?;
             rows.sort();
             Ok::<_, String>(rows)
         };
-        let rows = sorted(None)?;
+        let rows = sorted(None).await?;
         for index in table.index_names() {
-            let entries = sorted(Some(index))?;
+            let entries = sorted(Some(index)).await?;
             if entries != rows {
                 let (rows, entries) = show_rows(&rows, &entries);
                 return Err(format!(
@@ -402,22 +614,17 @@ impl<'a> Player<'a> {
                 ));
             }
         }
-        self.engine.validate(&table.full_name())
+        self.stage.validate(&table.full_name()).await
     }
 
-    /// The state of a session, whose thread starts when it is first used.
+    /// The state of a session, whose thread or task starts when it is first
+    /// used.
     fn session(&mut self, name: &'a str) -> &mut SessionState<'a> {
         self.sessions.entry(name).or_insert_with(|| {
-            let (ops, todo) = channel();
-            let (engine, events) = (self.engine, self.sender.clone());
-            let moments = self.moments.clone();
-            let session = name.to_owned();
-            std::thread::Builder::new()
-                .name(session.clone())
-                .spawn(move || {
-                    run_session(engine, &session, &moments, &todo, &events)
-                })
-                .expect("a thread for a session");
+            let (ops, todo) = unbounded_channel();
+            let (moments, events) =
+                (self.moments.clone(), self.sender.clone());
+            self.stage.start_session(name, moments, todo, events);
             SessionState {
                 ops,
                 running: false,
@@ -429,13 +636,14 @@ impl<'a> Player<'a> {
         })
     }
 
-    fn statement(
+    /// Gives a session a statement, which it starts after `delay`.
+    fn start(
         &mut self,
         name: &'a str,
         op: &Op,
-        expected: &'a Expected,
-        waits: bool,
-    ) -> Result<String, Failure> {
+        expected: &Expected,
+        delay: Duration,
+    ) -> Result<(), Failure> {
         self.check_op(op, expected)?;
         let session = self.session(name);
         if session.running {
@@ -456,36 +664,141 @@ impl<'a> Player<'a> {
             }
             _ => {}
         }
+        session.running = true;
+        let sent = session.ops.send((op.clone(), delay));
+        sent.expect("the session waits for it");
+        Ok(())
+    }
+
+    /// Looks at the end of a statement; the outcome in a word or two.
+    fn ended(
+        &self,
+        op: &Op,
+        expected: &Expected,
+        answer: &Answer,
+    ) -> Result<String, Failure> {
+        let outcome = judge(expected, answer)?;
+        if let Op::Commit(Some(name)) = op
+            && self.moment(name).is_err()
+        {
+            return Err(failure(
+                "a transaction that changed something",
+                "one that changed nothing, and has no moment",
+            ));
+        }
+        Ok(outcome)
+    }
+
+    async fn statement(
+        &mut self,
+        name: &'a str,
+        op: &Op,
+        expected: &'a Expected,
+        waits: bool,
+    ) -> Result<String, Failure> {
         let times_out = !waits
             && matches!(expected, Expected::Error(DbErr::LockWaitTimeout));
         // Before the statement starts, because a wait reads it once.
         self.set_lock_wait_timeout(times_out);
-        let session = self.session(name);
-        session.running = true;
-        session.ops.send(op.clone()).expect("the session's thread waits");
-        self.settle(times_out.then_some(name))?;
+        self.start(name, op, expected, Duration::ZERO)?;
+        self.settle(times_out.then_some(name)).await?;
         self.set_lock_wait_timeout(false);
 
         let session = self.session(name);
         match (session.answer.take(), waits) {
-            (Some(answer), false) => {
-                let outcome = judge(expected, &answer)?;
-                if let Op::Commit(Some(name)) = op
-                    && self.moment(name).is_err()
-                {
-                    return Err(failure(
-                        "a transaction that changed something",
-                        "one that changed nothing, and has no moment",
-                    ));
-                }
-                Ok(outcome)
-            }
+            (Some(answer), false) => self.ended(op, expected, &answer),
             (None, true) => {
                 session.waits_for = Some(expected);
                 Ok("waits".into())
             }
             (Some(answer), true) => Err(failure(WAIT, show_answer(&answer))),
             (None, false) => Err(failure(show_expected(expected), WAIT)),
+        }
+    }
+
+    /// Plays [`Action::Together`]: every session begins its next statement
+    /// when its last one has ended, and in a simulation also waits for a
+    /// random time. Tells how each statement ended. Returns whether the story
+    /// goes on.
+    async fn together(
+        &mut self,
+        steps: &'a [Step],
+        power_fails: bool,
+    ) -> bool {
+        if let Err(f) = self.nobody_went_on("this step") {
+            return self.tell("", "", Err(f));
+        }
+        let mut todo = BTreeMap::<&str, VecDeque<&Step>>::new();
+        for step in steps {
+            let Action::Statement { session, waits: false, .. } = &step.action
+            else {
+                let found = "one that is no statement, or that has_to_wait()";
+                return self.tell("", &step.text, Err(wrong(found)));
+            };
+            todo.entry(session).or_default().push_back(step);
+        }
+        if power_fails && let Stage::Simulated(_, chance) = &self.stage {
+            chance.fail_soon();
+        }
+        // The sessions whose turn it is to begin a statement.
+        let mut free: Vec<&str> = todo.keys().copied().collect();
+        loop {
+            while !free.is_empty() {
+                let name = free.swap_remove(self.stage.below(free.len()));
+                let Some(step) = todo[name].front() else { continue };
+                let Action::Statement { op, expected, .. } = &step.action
+                else {
+                    unreachable!("only statements are in the list")
+                };
+                let delay = Duration::from_millis(self.stage.below(10) as u64);
+                if let Err(f) = self.start(name, op, expected, delay) {
+                    return self.tell("", &step.text, Err(f));
+                }
+            }
+            let busy: Vec<&str> = todo
+                .iter()
+                .filter_map(|(name, left)| (!left.is_empty()).then_some(*name))
+                .collect();
+            if busy.is_empty() {
+                return true;
+            }
+            let ended = if self.all_wait() {
+                let found = format!("{} wait for ever", busy.join(" and "));
+                Err(failure("somebody to go on", found))
+            } else {
+                self.next_event().await
+            };
+            let name = match ended {
+                Ok(Some(name)) => name,
+                Ok(None) => continue,
+                Err(f) => {
+                    return self.tell("", "everybody goes on", Err(f));
+                }
+            };
+            // (Not one that waited since before this step.)
+            let Some((name, left)) = todo
+                .iter_mut()
+                .find(|(n, left)| **n == name && !left.is_empty())
+            else {
+                continue;
+            };
+            let step = left.pop_front().expect("it is not empty");
+            let Action::Statement { op, expected, .. } = &step.action else {
+                unreachable!("only statements are in the list")
+            };
+            let session = self.session(name);
+            let answer = session.answer.take().expect("it has ended");
+            if let (Expected::DoneOr(_), Ok(Err(_))) = (expected, &answer)
+                && !session.open
+            {
+                // Its transaction is over, so it can't go on with it.
+                left.clear();
+            }
+            let result = self.ended(op, expected, &answer);
+            if !self.tell("", &step.text, result) {
+                return false;
+            }
+            free.push(name);
         }
     }
 
@@ -557,55 +870,60 @@ impl<'a> Player<'a> {
 
     /// Lock waits that start from now on end at once, or never.
     fn set_lock_wait_timeout(&self, at_once: bool) {
-        if let Some(locks) = self.engine.lock_sys() {
+        if let Some(locks) = self.stage.lock_sys() {
             let timeout = at_once.then_some(Duration::from_millis(1));
             locks.set_lock_wait_timeout(timeout);
         }
     }
 
+    fn running(&self) -> Vec<&'a str> {
+        let running = self.sessions.iter().filter(|(_, s)| s.running);
+        running.map(|(name, _)| *name).collect()
+    }
+
+    /// Every statement that has not ended waits for a lock.
+    fn all_wait(&self) -> bool {
+        let locks = self.stage.lock_sys();
+        locks.is_some_and(|l| l.n_suspended() == self.running().len())
+    }
+
     /// Waits until nothing can happen any more: every statement has ended
     /// or waits for a lock. The one of `must_end` has to end.
-    fn settle(&mut self, must_end: Option<&str>) -> Result<(), Failure> {
-        let locks = self.engine.lock_sys();
+    async fn settle(&mut self, must_end: Option<&str>) -> Result<(), Failure> {
         loop {
-            let running: Vec<&str> = self
-                .sessions
-                .iter()
-                .filter_map(|(name, s)| s.running.then_some(*name))
-                .collect();
-            let all_wait =
-                locks.is_some_and(|l| l.n_suspended() == running.len());
+            let running = self.running();
             let goes_on = must_end.is_some_and(|n| running.contains(&n));
-            if running.is_empty() || all_wait && !goes_on {
-                break;
+            if running.is_empty() || self.all_wait() && !goes_on {
+                return Ok(());
             }
-            match self.events.recv_timeout(self.limit) {
-                Ok(Event::Suspended) => {}
-                Ok(Event::Finished { session, answer, open }) => {
-                    let s = self
-                        .sessions
-                        .get_mut(session.as_str())
-                        .expect("only sessions send");
-                    s.running = false;
-                    s.answer = Some(answer);
-                    s.open = open;
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(failure(
-                        "an end or a wait for a lock",
-                        format!(
-                            "neither for {:?}: {} hangs",
-                            self.limit,
-                            running.join(" or ")
-                        ),
-                    ));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    unreachable!("the player has a sender")
-                }
-            }
+            self.next_event().await?;
         }
-        Ok(())
+    }
+
+    /// Waits for the next event. If a statement has ended, returns its
+    /// session.
+    async fn next_event(&mut self) -> Result<Option<String>, Failure> {
+        match self.stage.next_event(&self.events, self.limit).await {
+            Some(Event::Suspended) => Ok(None),
+            Some(Event::Finished { session, answer, open }) => {
+                let s = self
+                    .sessions
+                    .get_mut(session.as_str())
+                    .expect("only sessions send");
+                s.running = false;
+                s.answer = Some(answer);
+                s.open = open;
+                Ok(Some(session))
+            }
+            None => Err(failure(
+                "an end or a wait for a lock",
+                format!(
+                    "neither for {:?}: {} hangs",
+                    self.limit,
+                    self.running().join(" or ")
+                ),
+            )),
+        }
     }
 }
 
@@ -622,7 +940,10 @@ fn judge(expected: &Expected, answer: &Answer) -> Result<String, Failure> {
     match (expected, answer) {
         (Expected::Done, Ok(Ok(_))) => Ok("ok".into()),
         (Expected::Rows(rows), Ok(Ok(found))) => compare(rows, found),
-        (Expected::Error(e), Ok(Err(found))) if e == found => {
+        (Expected::DoneOr(_), Ok(Ok(_))) => Ok("ok".into()),
+        (Expected::Error(e) | Expected::DoneOr(e), Ok(Err(found)))
+            if e == found =>
+        {
             Ok(error_name(*e))
         }
         _ => Err(failure(show_expected(expected), show_answer(answer))),
@@ -646,11 +967,37 @@ fn compare(expected: &[Row], found: &[Row]) -> Result<String, Failure> {
     Err(failure(expected, found))
 }
 
+/// Compares the rows of a table with several lists, of which one must be
+/// right.
+fn one_of(
+    lists: &[Vec<Row>],
+    found: OpResult<Vec<Row>>,
+) -> Result<String, Failure> {
+    let expected = || {
+        let lists = lists.iter().map(|rows| show_rows(rows, rows).0);
+        lists.collect::<Vec<_>>().join(", or ")
+    };
+    let found = found.map_err(|e| failure(expected(), error_name(e)))?;
+    match lists {
+        [rows] => compare(rows, &found),
+        _ => match lists.iter().position(|rows| *rows == found) {
+            Some(n) => Ok(outcome_of(n)),
+            None => Err(failure(expected(), show_rows(&found, &found).0)),
+        },
+    }
+}
+
+/// The outcome if the rows are those of list number `n`, counted from 0.
+pub(super) fn outcome_of(n: usize) -> String {
+    format!("ok, as in list {}", n + 1)
+}
+
 fn show_expected(expected: &Expected) -> String {
     match expected {
         Expected::Done => "ok".into(),
         Expected::Rows(rows) => show_rows(rows, rows).0,
         Expected::Error(e) => error_name(*e),
+        Expected::DoneOr(e) => format!("ok or {}", error_name(*e)),
     }
 }
 
@@ -699,19 +1046,39 @@ fn run_session(
     engine: &'static dyn SharedEngine,
     session: &str,
     moments: &Moments,
-    ops: &Receiver<Op>,
+    mut ops: UnboundedReceiver<(Op, Duration)>,
     events: &Sender<Event>,
 ) {
-    let mut connection = engine.connect();
+    let mut connection = Connection::Blocking(engine.connect());
     let mut open = false;
-    for op in ops {
+    while let Some((op, _)) = ops.blocking_recv() {
         let answer = catch_unwind(AssertUnwindSafe(|| {
-            execute(connection.as_mut(), &op, moments, &mut open)
+            finish(execute(&mut connection, &op, moments, &mut open))
         }));
         let answer = answer.map_err(|p| panic_text(p.as_ref()));
         let session = session.to_owned();
         if events.send(Event::Finished { session, answer, open }).is_err() {
             return; // The scenario is over.
+        }
+    }
+}
+
+/// The task of a session in a simulation. (There a panic of any task ends
+/// the process.)
+async fn simulate_session(
+    mut connection: Connection<'static>,
+    session: String,
+    moments: Moments,
+    mut ops: UnboundedReceiver<(Op, Duration)>,
+    events: Sender<Event>,
+) {
+    let mut open = false;
+    while let Some((op, delay)) = ops.recv().await {
+        sleep(delay).await;
+        let answer = execute(&mut connection, &op, &moments, &mut open).await;
+        let (session, answer) = (session.clone(), Ok(answer));
+        if events.send(Event::Finished { session, answer, open }).is_err() {
+            return;
         }
     }
 }
@@ -724,8 +1091,8 @@ pub(super) fn panic_text(panic: &(dyn Any + Send)) -> String {
 }
 
 /// Runs one statement. Outside a transaction it gets one of its own.
-fn execute(
-    c: &mut dyn Engine,
+async fn execute(
+    c: &mut Connection<'_>,
     op: &Op,
     moments: &Moments,
     open: &mut bool,
@@ -733,67 +1100,74 @@ fn execute(
     let done = |()| Vec::new();
     match op {
         Op::Begin(level) => {
-            c.begin(*level)?;
+            call!(c.begin(*level))?;
             *open = true;
             return Ok(Vec::new());
         }
         Op::BeginAsOf(name) => {
             let lsn = moments.lock().unwrap()[name];
-            c.begin_at_lsn(lsn)?;
+            call!(c.begin_at_lsn(lsn))?;
             *open = true;
             return Ok(Vec::new());
         }
         Op::Commit(None) => {
             *open = false;
-            return c.commit().map(done);
+            return call!(c.commit()).map(done);
         }
         Op::Commit(Some(name)) => {
             *open = false;
-            if let Some(lsn) = c.commit_with_lsn()? {
+            if let Some(lsn) = call!(c.commit_with_lsn())? {
                 moments.lock().unwrap().insert(name.clone(), lsn);
             }
             return Ok(Vec::new());
         }
         // A transaction by itself.
         Op::Truncate(table) => {
-            return c.truncate_table(&format!("test/{table}")).map(done);
+            return call!(c.truncate_table(&format!("test/{table}")))
+                .map(done);
         }
         Op::Rollback => {
             *open = false;
-            return c.rollback().map(done);
+            return call!(c.rollback()).map(done);
         }
-        Op::Savepoint(name) => return c.savepoint(name.as_bytes()).map(done),
+        Op::Savepoint(name) => {
+            return call!(c.savepoint(name.as_bytes())).map(done);
+        }
         Op::RollbackTo(name) => {
-            return c.rollback_to_savepoint(name.as_bytes()).map(done);
+            return call!(c.rollback_to_savepoint(name.as_bytes())).map(done);
         }
         _ => {}
     }
     if !*open {
-        c.begin(TrxLevel::RepeatableRead)?;
+        call!(c.begin(TrxLevel::RepeatableRead))?;
     }
     let name = |table: &String| format!("test/{table}");
     let result = match op {
-        Op::Insert { table, row } => c.insert(&name(table), row).map(done),
-        Op::Update { table, key, row } => {
-            c.update(&name(table), key, row).map(done)
+        Op::Insert { table, row } => {
+            call!(c.insert(&name(table), row)).map(done)
         }
-        Op::Delete { table, key } => c.delete(&name(table), key).map(done),
+        Op::Update { table, key, row } => {
+            call!(c.update(&name(table), key, row)).map(done)
+        }
+        Op::Delete { table, key } => {
+            call!(c.delete(&name(table), key)).map(done)
+        }
         Op::Get { table, index, key } => {
-            c.get(&name(table), index.as_deref(), key)
+            call!(c.get(&name(table), index.as_deref(), key))
         }
         Op::Scan { table, index } => {
-            c.scan(&name(table), &ScanSpec::full(index.as_deref()))
+            call!(c.scan(&name(table), &ScanSpec::full(index.as_deref())))
         }
         _ => unreachable!("done above"),
     };
     if !*open {
         match result {
-            Ok(_) => c.commit()?,
-            Err(_) => c.rollback()?,
+            Ok(_) => call!(c.commit())?,
+            Err(_) => call!(c.rollback())?,
         }
     } else if let Err(DbErr::Deadlock | DbErr::LockWaitTimeout) = result {
         // The engine has rolled the transaction back; this ends it.
-        c.rollback()?;
+        call!(c.rollback())?;
         *open = false;
     }
     result

@@ -2,7 +2,8 @@
 
 A scenario is an end-to-end test that reads like a story: what is given, what
 happens, and what must be true afterwards. It is written in Rust with the words of
-`harness::scenario`. The tests are in `harness/tests/scenarios.rs`.
+`harness::scenario`. The tests are in `harness/tests/scenarios.rs`, and those in which
+the power fails or sessions run at the same time in `harness/tests/scenarios_sim.rs`.
 
 ## An example
 
@@ -56,13 +57,15 @@ cargo test -p harness --features c-oracle --test scenarios         # also the C 
 ```
 
 `run` plays the same steps on the reference model, on our engine in every key format,
-and with the feature `c-oracle` on the original C library. Some engines can't play every
-scenario. They skip it, and the output says so:
+and with the feature `c-oracle` on the original C library. If the seed of a
+[simulation](#power-failures-and-schedules) makes a difference, it also plays them there.
+Some engines can't play every scenario. They skip it, and the output says so:
 
 | Engine | Skips |
 |---|---|
-| Model | scenarios in which somebody waits for a lock, because it has no locks, truncates a table, or reads [the past](#the-past) |
-| C library | scenarios in which somebody waits, because its API does not tell who, scenarios with a crash, and those that read the past |
+| Model | scenarios in which somebody waits for a lock, because it has no locks, truncates a table, reads [the past](#the-past), or in which sessions do something at the same time |
+| Our engine on real files | scenarios in which the power fails |
+| C library | scenarios in which somebody waits or sessions do something at the same time, because its API does not tell who waits, scenarios with a crash or a power failure, and those that read the past |
 
 `.fails_on_the_c_library(why)` also skips the C library, for a scenario that shows a bug
 of 1.0.6.
@@ -117,7 +120,8 @@ when the next step starts. As soon as the wait has ended, the next step must say
 `ben.continues()` if the statement ended as expected, or `ben.fails_with(error)`.
 
 **Crash.** `the_engine_crashes()`, and then `the_engine_restarts()`. Recovery is
-complete when the restart is done.
+complete when the restart is done. For `the_power_fails()` and for steps that happen at the
+same time, see [below](#power-failures-and-schedules).
 
 **The state of the database.** `the_table(name).has(rows)` compares the committed rows.
 `all_indexes_are_valid()` compares every index with its table and checks each tree with
@@ -167,29 +171,137 @@ fn a_report_of_yesterday() {
 
 These scenarios run only on our engine.
 
+## Power failures and schedules
+
+A scenario can say that the power fails, at a step or at a random moment, and that several
+sessions do something at the same time. This is a complete example from
+`harness/tests/scenarios_sim.rs`:
+
+```rust
+fn a_transfer_is_whole_or_absent() -> Scenario {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("a power failure leaves a whole transfer, or nothing of it")
+        .given(accounts().rows([(1, "Ada", 100), (2, "Mira", 100)]))
+        .given(notes())
+        .when(the_power_fails_during(transfer(&ana)).and(other_work(&ben)))
+        .when(the_engine_restarts())
+        .then(the_table("accounts").has_one_of([
+            [(1, "Ada", 100), (2, "Mira", 100)],
+            [(1, "Ada", 80), (2, "Mira", 120)],
+        ]))
+        .then(all_indexes_are_valid())
+}
+
+#[test]
+fn a_transfer_is_whole_or_absent_after_a_power_failure() {
+    a_transfer_is_whole_or_absent().run();
+}
+
+#[test]
+fn a_transfer_is_whole_or_absent_finds_half_of_one() {
+    a_transfer_is_whole_or_absent().finds(
+        Mistake::RecoveryCommitsOpenTrx,
+        r#"found    (1, "Ada", 80), (2, "Mira", 100)"#,
+    );
+}
+```
+
+`transfer` and `other_work` are words of the test that return the steps of one session. The
+second test switches on a bug in the engine, and shows that the scenario finds it. Here the
+power failed while the log of Ben's first note was written, which has Ana's first change too:
+
+```text
+  given  accounts with 2 rows
+  given  notes with no rows
+  when   the power fails at some moment of
+         ana begins (repeatable read)             ok
+         ana updates accounts 1                   ok
+         the power fails                          at I/O step 2
+  when   the engine restarts                      ok
+  then   the table accounts has one list of rows  FAILED
+           expected (1, "Ada", 100), (2, "Mira", 100), or (1, "Ada", 80), (2, "Mira", 120)
+           found    (1, "Ada", 80), (2, "Mira", 100)
+```
+
+| Word | Meaning |
+|---|---|
+| `the_power_fails()` | the power fails between two steps |
+| `the_power_fails_during(steps).and(steps)` | the power fails at a random moment while these steps happen, or right after them |
+| `at_the_same_time(steps).and(steps)` | the sessions do their steps at the same time; each keeps the order of its own steps |
+| `step.may_fail_with(error)` | a write that succeeds or fails with this error, depending on who was faster; if the error ends the transaction, the session leaves out its other steps of the group |
+| `the_table(name).has_one_of([rows, …])` | the committed rows are those of one of the lists |
+| `scenario.finds(mistake, why)` | in place of `run()`: with this bug in the engine the scenario fails for some seed, and the story says `why` |
+
+`the_engine_restarts()` must follow a power failure. Only statements that don't
+`has_to_wait()` can be in a group. If all sessions of a group wait for each other, the
+scenario fails at once.
+
+**The simulation.** These scenarios run on the simulated machine of the
+[simulated power failures](testing.md#simulated-power-failures), whose disk loses what was
+not synced. They run once for each of 10 seeds and each key format, each time in a process of
+its own. The seed decides everything: when the power fails, what survives, how long
+the disk takes, and how long a session pauses before a statement of a group. The same seed
+always tells the same story. This works only on Linux.
+
+```sh
+cargo test -p harness --test scenarios_sim
+TURMOIL_SEEDS=300 cargo test -p harness --test scenarios_sim             # more seeds
+TURMOIL_SEED=17 cargo test -p harness --test scenarios_sim a_transfer    # one seed
+```
+
+A failure names its seed. If one of the lists of `has_one_of` was right for no seed, the test
+fails as well, because then it never got into the situation that it is about.
+
+A scenario with `at_the_same_time`, but without a power failure, also runs on real files with
+a thread for each session. A failure there can't be repeated with a seed.
+
+**What it can't find.** The simulated machine has one thread, which goes from one
+session to another only where a statement waits: for the disk, a lock or its pause. A race
+between two instructions is a matter for [Shuttle](testing.md#shuttle-tests). Shuttle can't run
+whole scenarios, because it must control every lock, timer and task:
+
+- Only the lock table and the transaction system take these from `src/ut/ut0sync.rs`. The
+  buffer pool, the log, the files and the dictionary use those of Tokio, `parking_lot` and
+  `std` directly.
+- The engine needs a running Tokio runtime for its background tasks, its timers and its file
+  I/O on other threads. In a Shuttle test there is none, so the start panics. If a test brings
+  its own, Shuttle takes the first wait for one of its threads for a deadlock.
+- Shuttle has no clock, but the background tasks of the engine wait for the time.
+
+**Mistakes.** Each of these scenarios needs a `finds` test. A mistake is a variant of `Plant` in
+`src/tests/test0rules.rs`. For a new one, ask `is_planted` in the engine under
+`#[cfg(any(test, feature = "test-hooks"))]`, and add it to the list in `simulate_as_child` in
+`harness/src/scenario/run.rs`.
+
 ## How steps are ordered
 
 The steps happen in exactly the written order. A step is over when every statement has
 either ended or waits for a lock. The lock system says who waits (`LockSys::on_suspend` and
 `LockSys::n_suspended`), so no step depends on how fast the machine is. If nothing happens
-for 60 seconds, the scenario fails and says who hangs. The two functions exist only with the
-feature `test-hooks`, which `harness` turns on.
+for 60 seconds, the scenario fails and says who hangs. The two functions and the simulated
+machine (`src/tests/test0machine.rs`) exist only with the feature `test-hooks`, which
+`harness` turns on.
+
+Only the steps in `at_the_same_time` and `the_power_fails_during` have no order among
+the sessions.
 
 Lock waits have no timeout of their own. A statement that `fails_with(LockWaitTimeout)` is
 the exception: its wait times out at once.
 
 ## What kind of crash it is
 
-The process of the engine is killed with `SIGKILL`. Whatever it gave to the operating
+With `the_engine_crashes()` the process of the engine is killed with `SIGKILL`. Whatever it gave to the operating
 system before is still there, so no write is lost or torn. It is the crash of a program,
-not a power failure.
+not a power failure. In a simulation the process is only stopped, with the same effect: what it
+wrote without a sync is there after the restart, but a later power failure can still take it.
 
 Changes of an open transaction are often still in the log buffer and vanish with the
 process. To test that recovery undoes them, let another session commit something before the
 crash: a commit writes the whole log up to it.
 
 Another kind of crash would be a variant of `Crash` in `harness/src/scenario/play.rs`,
-carried out in `play_in_children` in `run.rs`.
+carried out in `play_in_children` in `run.rs` and in `play_lives` in `simulate.rs`.
 
 ## Adding words
 
