@@ -12,7 +12,7 @@
 <main>
 <h1>Locks</h1>
 <p class="lead">Readers can use old versions of a row, but two writers can't both change the newest one. A writer locks the row first, and keeps the lock until its transaction ends.</p>
-<p>A <span class="k held">lock</span> protects a row for a whole transaction, which could be minutes. Don't mix it up with a latch, which protects a page in memory only for the moment it takes to read or change it.</p>
+<p>A <span class="k held">lock</span> protects a row for a whole transaction, which could be minutes. Don't mix it up with a latch, which protects a page in memory only for the moment it takes to read or change it. <a href="latches.html">Latch crabbing</a> tells more about those.</p>
 
 <h2>Locking a row that isn't there</h2>
 <p>Suppose a transaction reads every row from 20 to 30, and later reads them again. Locking the rows it found doesn't stop someone from adding row 25 in between. So InnoDB can also lock the gap before a row.</p>
