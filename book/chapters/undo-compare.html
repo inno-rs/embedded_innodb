@@ -26,6 +26,7 @@
 <h2>Trips and pages</h2>
 <p>Look at the report on the whole table, with a row changed in every page. The left side has fewer undo pages, and still the report makes four times as many trips. Which number matters depends on memory.</p>
 <p>As long as all undo pages fit into the <a href="buffer-pool.html">buffer pool</a>, each is read from the disk at most once, and the other trips only cost a search in memory. If they don't fit, a page may be gone by the time the report comes back to it. Then every trip can be a read from the disk. A report that walks the table in order doesn't have this problem on the right side. It is finished with an undo page before it goes on to the next data page.</p>
+<p>For the engine's own design, on the left, there is a measurement. A test changed 8,000 rows 25 times each and then <a href="past.html">read the past</a>, with everything in memory. Reading all rows as they are now took 17 milliseconds, and as they were before the changes 5.6 seconds. That is 0.7 milliseconds for each row, or about 28 microseconds for each step back. The machine was busy, so these are rough numbers. The design on the right can't be measured, because nobody has built it.</p>
 
 <h2>The whole comparison</h2>
 <div class="table"><table style="min-width: 0">
@@ -48,7 +49,7 @@
 <p>The undo logs could then be freed soon, even while a report runs for hours. The price is that these versions are written a second time, and that someone has to clean up the history store as well. It would only be worth it for versions that are kept for a long time.</p>
 <p>WiredTiger, the storage engine of MongoDB, has a table of this kind. Its key consists of the number of the tree, the key of the record, a start timestamp and a counter. The versions get there in another way, though: when a changed page is written out, its older versions go to the history store. WiredTiger's documentation <a href="https://source.wiredtiger.com/develop/arch-hs.html">describes it in detail</a>.</p>
 
-<p class="more">All numbers in the figures are counted by a small model that runs in this page, in <code>js/undo-compare.js</code>. It isn't the engine, and it says nothing about time. An undo page in it holds 8 records, and on the left it goes to the next transaction if fewer than 6 are in it, like the three quarters in the engine. The model leaves out what both designs need besides, such as the lists of free pages and the history list. The LSNs are made up. The comparison was planned in <a href="https://github.com/inno-rs/embedded_innodb/issues/309">issue 309</a>, where measurements are to follow.</p>
+<p class="more">All numbers in the figures are counted by a small model that runs in this page, in <code>js/undo-compare.js</code>. It isn't the engine, and it says nothing about time. An undo page in it holds 8 records, and on the left it goes to the next transaction if fewer than 6 are in it, like the three quarters in the engine. The model leaves out what both designs need besides, such as the lists of free pages and the history list. The LSNs are made up. The comparison was planned in <a href="https://github.com/inno-rs/embedded_innodb/issues/309">issue 309</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
