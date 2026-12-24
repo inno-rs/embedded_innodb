@@ -568,10 +568,10 @@ mod tests {
         let mut row = FakeRow { fail_at: Some(1), ..FakeRow::default() };
         assert_eq!(t.rollback(&mut row).await, Err(DbErr::Error));
         assert_eq!(t.state(), TrxState::Active);
-        // Retrying continues where it stopped (record 0 was popped).
+        // A retry goes on with the record that failed.
         let mut row = FakeRow::default();
         t.rollback(&mut row).await.unwrap();
-        assert!(row.undone.is_empty());
+        assert_eq!(row.undo_nos(), [0]);
         assert_eq!(t.state(), TrxState::NotStarted);
     }
 

@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 94 | 12 | 26 | 5 | 51 | 64 |
 | Transactions | 114 | 33 | 24 | 1 | 56 | 71 |
 | Trees | 135 | 16 | 57 | 0 | 62 | 78 |
-| Tables | 140 | 21 | 21 | 0 | 98 | 87 |
+| Tables | 140 | 22 | 21 | 0 | 97 | 87 |
 | Between | 17 | 1 | 1 | 2 | 13 | 8 |
-| **Sum** | **500** | **83** | **129** | **8** | **280** | **308** |
+| **Sum** | **500** | **84** | **129** | **8** | **279** | **308** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -41,6 +41,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A crash after dropping one table and indexing another deletes the second one | between R1 | #346 |
 | A crash after dropping two tables leaves the second one damaged | between R3 | #346 |
 | A savepoint rollback over a drop leaves a damaged table | between R4 | #346 |
+| A rollback step that fails or is dropped is never repeated | transactions B2, tables B20 | #353 |
 
 ## What the missing tests need
 

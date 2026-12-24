@@ -30,6 +30,8 @@ The row is now committed without its secondary entry. A scan of the primary key 
 
 ### B2. A rollback step that fails or is dropped is never repeated, and its change gets committed
 
+**Fixed** (#353): the record leaves the log only after it was applied, so the next rollback applies it again. `row/row0undo.rs` says why that is harmless for every kind of record, and `a_failed_rollback_is_repeated` tests it with failed reads. A savepoint rollback that is dropped and then *committed* is still half done (`bug_dropped_savepoint_rollback`). What follows is the old behavior.
+
 1. `roll_pop_top_rec` (`trx/trx0roll.rs:137`) takes undo record N off the log in memory and lowers `undo_no` to N.
 2. `row.undo_insert` / `undo_modify` (lines 216, 218) returns an error (failed read, `OutOfFileSpace`), or the future is dropped in it.
 3. The transaction is still active. The next rollback goes on with record N-1. At its end it truncates the undo log from N on and commits.
@@ -183,7 +185,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 |---|---|---|---|---|---|
 | T-S1 | A statement is dropped while it waits for a lock, after it has changed the clustered index (`row0ins.rs:540`, `row0env.rs:135`). | The statement is undone or finished, in all indexes, whatever the caller does next. [B1] | none: `dropped_wait_future_removes_request` only looks at the lock system. | cancel, plus a check that all indexes agree | high |
 | T-S2 | A statement is dropped inside a mini-transaction (split, BLOB page, undo page). | The pages are as before, or the change is in the log. [B3] | none: `cancelled_mtr_releases_everything` changes no page. | cancel at every poll in a release build, then crash and compare | high |
-| T-S3 | A savepoint rollback is dropped or fails in the middle, and then the transaction is committed or rolled back. | No change since the savepoint survives. [B2] | none, and `rollback_error_from_row_layer_is_returned` asserts the opposite. | cancel and Sim with errors | high |
+| T-S3 | A savepoint rollback is dropped or fails in the middle, and then the transaction is committed or rolled back. | No change since the savepoint survives. [B2] | covered if a rollback follows: `rollback_after_a_dropped_savepoint_rollback`, `a_failed_rollback_is_repeated`. If a commit follows: known bug, `bug_dropped_savepoint_rollback`. | cancel and Sim with errors | high |
 | T-S4 | A statement fails with a read error or `Corruption` after a part of it is done. | The part is undone, or the transaction can't be committed. [B11] | none | Sim with read errors | high |
 | T-S5 | A statement fails because the disk is full, and its rollback needs space too (`row0undo.rs`, the pessimistic update of `del_unmark_sec_and_undo_update` returns `OutOfFileSpace`). | The rollback succeeds, or everything is refused until a restart. [B2] | none | Sim with a full disk | high |
 | T-S6 | An update that moves a row to another key has marked the old record deleted and waits for a lock in the insert. The state is `InsertClustered` (`row0updn.rs:322`). | After the wait it goes on where it was. After a timeout or deadlock the old row is back. | covered for "goes on": `key_update_after_a_lock_wait_does_not_block_the_tree`. The timeout and the deadlock in this state: none. | ordinary test; Shuttle-row for the order | high |

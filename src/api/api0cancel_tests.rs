@@ -624,6 +624,36 @@ async fn dropped_statement_is_rolled_back(#[case] s: Stmt) {
     drop_statement(&setup, 2, &old, &FIRST, s, false).await;
 }
 
+/// The row is in the clustered index with an empty reference to its large
+/// value, and the first page of the value isn't there yet.
+#[rstest]
+#[case(Stmt::Insert(999, (3, 999, 40_000, 1)))]
+#[case(Stmt::Update(200, (3, 999, 40_000, 1)))]
+#[tokio::test(start_paused = true)]
+async fn dropped_large_value_is_rolled_back(#[case] s: Stmt) {
+    let old = roomy();
+    let setup = Setup::new(&old, false).await;
+    drop_statement(&setup, 7, &old, &FIRST, s, false).await;
+}
+
+/// A dropped `savepoint_rollback` has applied an undo record in part. The
+/// rollback applies it again.
+#[tokio::test(start_paused = true)]
+async fn rollback_after_a_dropped_savepoint_rollback() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        let some = run_all(db, &trx, &FIRST, &old).await;
+        trx.savepoint_take(b"s").await.unwrap();
+        run_all(db, &trx, &many(), &some).await;
+        let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
+        r.unwrap_or(Ok(())).unwrap();
+        end(trx, false, true, &old, some).await
+    })
+    .await;
+}
+
 /// The lock wait of an insert that has changed nothing yet: another
 /// transaction has inserted the same id.
 #[rstest]
@@ -859,15 +889,11 @@ async fn bug_statement_dropped_at_an_io(#[values(false, true)] crash: bool) {
     drop_statement(&setup, 2, &old, &FIRST, s, true).await;
 }
 
-/// `savepoint_rollback` takes an undo record off the log before it applies
-/// it. If it is dropped in between, nothing undoes that change any more:
-/// here the update of row 10, whose large value has to be freed. 2 of 3
-/// drop points. The row has its new value, also after `rollback`, and
-/// `by_k` and `by_v` lack it: 76, 75 and 75 records.
-#[rstest]
-#[ignore = "a change is never undone after a dropped savepoint_rollback"]
+/// Row 10 has its new value, and `by_k` and `by_v` lack it: 76, 75 and 75
+/// records. 2 of 3 drop points.
+#[ignore = "a dropped savepoint_rollback can be committed half done"]
 #[tokio::test(start_paused = true)]
-async fn bug_dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
+async fn bug_dropped_savepoint_rollback() {
     let old = small();
     let setup = Setup::new(&old, false).await;
     sweep(&setup, 2, async |db, knife| {
@@ -877,11 +903,7 @@ async fn bug_dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
         let all = run_all(db, &trx, &many(), &some).await;
         let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
         r.unwrap_or(Ok(())).unwrap();
-        match (commit, knife.completed) {
-            (true, true) => end(trx, true, true, &all, some).await,
-            (true, false) => end(trx, true, false, &all, some).await,
-            (false, _) => end(trx, false, true, &old, some).await,
-        }
+        end(trx, true, knife.completed, &all, some).await
     })
     .await;
 }
@@ -925,21 +947,6 @@ async fn bug_dropped_commit() {
     drop(held);
     let bad = db.check("db/t", &[Some(old), Some(new)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
-}
-
-/// The row is in the clustered index with an empty reference to its large
-/// value, and the first page of the value isn't there yet. The rollback
-/// takes that for corruption, and the transaction and its locks stay.
-/// 3 of 9 drop points for the insert, 1 of 8 for the update.
-#[rstest]
-#[case(Stmt::Insert(999, (3, 999, 40_000, 1)))]
-#[case(Stmt::Update(200, (3, 999, 40_000, 1)))]
-#[ignore = "a statement dropped before its large value can't be rolled back"]
-#[tokio::test(start_paused = true)]
-async fn bug_statement_dropped_before_its_large_value(#[case] s: Stmt) {
-    let old = roomy();
-    let setup = Setup::new(&old, false).await;
-    drop_statement(&setup, 2, &old, &FIRST, s, false).await;
 }
 
 /// The pages keep changes that aren't in the log; a debug build panics. The

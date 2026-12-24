@@ -59,6 +59,8 @@ struct State {
     lost: AtomicU64,
     tear_seed: AtomicU64,
     suspends: AtomicBool,
+    /// The number of the read that fails, counted down; 0: none.
+    fail_read: AtomicU64,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
     /// Per file: sector -> contents, and the volatile length.
     overlay: parking_lot::Mutex<HashMap<PathBuf, Overlay>>,
@@ -123,6 +125,16 @@ impl CrashIo {
     /// after the operation is done.
     pub fn suspend(&self) {
         self.0.suspends.store(true, Ordering::SeqCst);
+    }
+
+    /// One read fails, after `n` more.
+    pub fn fail_read(&self, n: u64) {
+        self.0.fail_read.store(n.saturating_add(1), Ordering::SeqCst);
+    }
+
+    /// Whether the read of [`CrashIo::fail_read`] has failed.
+    pub fn read_failed(&self) -> bool {
+        self.0.fail_read.load(Ordering::SeqCst) == 0
     }
 
     /// Crash now: every later write is lost (nothing is torn).
@@ -199,6 +211,17 @@ impl CrashFile {
     }
 
     fn read(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
+        let left = self.st.fail_read.load(Ordering::SeqCst);
+        if left > 0 {
+            self.st.fail_read.store(left - 1, Ordering::SeqCst);
+            if left == 1 {
+                return Err(err(
+                    "read",
+                    &self.path,
+                    std::io::Error::from_raw_os_error(5),
+                ));
+            }
+        }
         let end = offset + buf.len() as u64;
         if end > self.len()? {
             return Err(err(

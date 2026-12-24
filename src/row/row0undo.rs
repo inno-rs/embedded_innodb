@@ -1,6 +1,16 @@
 //! Rollback of row operations (`row/row0undo.c`, `row/row0uins.c`,
 //! `row/row0umod.c`): [`RowUndoer`] implements the transaction system's
 //! [`RowUndo`].
+//!
+//! A record can be applied again after an error, a drop or a crash. The
+//! secondary indexes come first and the clustered index record last, and
+//! every step does nothing if it was done before: a removed or marked entry
+//! is not found or marked again, a freed BLOB page has left the reference,
+//! and a clustered index record that was removed or restored doesn't have
+//! the roll pointer of the undo record any more ([`search_clust`]). Only
+//! the removal of a delete-marked record, after the undo of an insert that
+//! had reused it, isn't repeated. The record stays, as in 1.0.6 after a
+//! crash: reads skip it, and the next insert of the key reuses it.
 
 use std::sync::Arc;
 
@@ -579,8 +589,10 @@ impl RowUndoer {
             return Ok(());
         };
         for index in table.secondaries() {
-            // No entry: the clustered record lacks a BLOB (a crash
-            // during the insert); its secondary entries were never made.
+            // No entry: the clustered record lacks a BLOB. Either the
+            // insert was interrupted, and its secondary entries were never
+            // made, or an earlier try of this function was, and they are
+            // removed.
             if let Some(entry) =
                 row_build_index_entry(&found.row, found.ext.as_ref(), index)
             {
@@ -652,24 +664,20 @@ impl RowUndoer {
                         continue;
                     }
                     // No entry: the BLOB of the new version is
-                    // incomplete, because the server crashed while it
-                    // was written (the new entry was not inserted yet) or
-                    // while a rollback freed it (the entry was removed
-                    // before). 1.0.6 fails `ut_a(entry)`, later versions
-                    // skip it as here.
-                    match row_build_index_entry(
+                    // incomplete, because the update stopped while it was
+                    // written (the new entry was not inserted yet) or an
+                    // earlier rollback while it freed it (the entry was
+                    // removed before). 1.0.6 fails `ut_a(entry)`, later
+                    // versions skip it as here.
+                    if let Some(entry) = row_build_index_entry(
                         &found.row,
                         found.ext.as_ref(),
                         index,
                     ) {
-                        Some(entry) => {
-                            del_mark_or_remove_sec(
-                                io, sys, &table, &found.rec, index, &entry,
-                            )
-                            .await?
-                        }
-                        None if trx.lock_inner().is_recovered => {}
-                        None => return Err(DbErr::Corruption),
+                        del_mark_or_remove_sec(
+                            io, sys, &table, &found.rec, index, &entry,
+                        )
+                        .await?;
                     }
                     let entry = row_build_index_entry(
                         &undo_row,

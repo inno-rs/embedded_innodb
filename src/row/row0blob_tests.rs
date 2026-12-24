@@ -353,6 +353,69 @@ mod tests {
         assert!(incomplete >= 2, "only {incomplete} crashes hit the value");
     }
 
+    /// A failed read stops a rollback while it applies an undo record. The
+    /// next rollback applies it again, for every kind of record, and also
+    /// if some pages of a value are already free.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_rollback_is_repeated(
+        #[values(Format::Compact, Format::Dynamic, Format::Compressed(8192))]
+        format: Format,
+    ) {
+        let io = CrashIo::new();
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        opts.zip_size = format.zip_size();
+        let mut e =
+            Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        opts.frames = 48;
+        opts.backend = Some(io.backend());
+        let (e, ..) = Env::open(e.shutdown().await, opts).await.unwrap();
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let before = vec![(1, b"short 1".to_vec()), (2, noise(2, 60_000))];
+        let trx = begin().await.unwrap();
+        for (c1, c3) in &before {
+            insert(&env, &trx, &t, *c1, c3).await;
+        }
+        trx.commit().await.unwrap();
+        let n_pages = pages(&e, &t).await;
+        let mut n_failed = 0;
+        for n in (0..).step_by(11) {
+            let trx = begin().await.unwrap();
+            insert(&env, &trx, &t, 4, b"short 4").await;
+            trx.commit().await.unwrap();
+            let trx = begin().await.unwrap();
+            delete(&e, &env, &trx, &t, 4).await;
+            trx.commit().await.unwrap();
+
+            // Together more pages than the pool has frames.
+            let trx = begin().await.unwrap();
+            insert(&env, &trx, &t, 4, &noise(4, 200_000)).await;
+            update(&e, &env, &trx, &t, 1, &before[0].1, &noise(5, 200_000))
+                .await;
+            delete(&e, &env, &trx, &t, 2).await;
+            insert(&env, &trx, &t, 2, &noise(6, 200_000)).await;
+            insert(&env, &trx, &t, 3, &noise(3, 200_000)).await;
+            io.fail_read(n);
+            let r = trx.rollback(&mut env.undoer()).await;
+            let failed = io.read_failed();
+            io.fail_read(u64::MAX);
+            assert_eq!(r.is_err(), failed, "{n}: {r:?}");
+            if failed {
+                n_failed += 1;
+                trx.rollback(&mut env.undoer()).await.unwrap();
+            }
+            check_pages(&e, &env, &t).await;
+            assert!(rows(&e, &t).await == before, "{n}: rows");
+            assert_eq!(pages(&e, &t).await, n_pages, "{n}: pages");
+            if !failed {
+                break;
+            }
+        }
+        assert!(n_failed > 3, "only {n_failed} rollbacks failed");
+    }
+
     /// Freeing a value logs little for each page, but a value of enough
     /// pages would not fit in one mini-transaction either.
     #[tokio::test]
