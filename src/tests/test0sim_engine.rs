@@ -1259,13 +1259,19 @@ mod tests {
     /// not.
     #[test]
     fn a_run_is_a_function_of_its_seed() {
-        let mut results = BTreeSet::new();
-        for seed in 1..=4 {
-            let first = run(seed, Options::default()).unwrap();
-            assert_eq!(run(seed, Options::default()).unwrap(), first);
-            let hash = first.split("hash ").nth(1).unwrap();
-            assert!(results.insert(hash[..16].to_owned()), "{first}");
-        }
+        let results = Mutex::new(BTreeSet::new());
+        std::thread::scope(|s| {
+            for seed in 1..=4 {
+                let results = &results;
+                s.spawn(move || {
+                    let first = run(seed, Options::default()).unwrap();
+                    assert_eq!(run(seed, Options::default()).unwrap(), first);
+                    let hash = first.split("hash ").nth(1).unwrap();
+                    let new = results.lock().insert(hash[..16].to_owned());
+                    assert!(new, "{first}");
+                });
+            }
+        });
     }
 
     /// Leaving out an fsync is found in the contents of the tables: a run

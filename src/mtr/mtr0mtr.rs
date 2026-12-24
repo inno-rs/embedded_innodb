@@ -492,6 +492,16 @@ impl PageState {
     }
 }
 
+/// Where `a` and `b` of the same length differ first. The self-check runs
+/// after each change, and nearly always they are equal, which `==` sees much
+/// faster than a loop over the bytes in a build without optimisation.
+pub(crate) fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    if a == b {
+        return None;
+    }
+    a.iter().zip(b).position(|(a, b)| a != b)
+}
+
 /// Where the redo of a compressed index page does not reproduce it, if
 /// anywhere: compares `FIL_PAGE_PREV`, `FIL_PAGE_NEXT`, `FIL_PAGE_TYPE`
 /// and the index page (`PAGE_HEADER` up to the trailer) of the frame, and
@@ -515,11 +525,7 @@ fn zip_index_page_diff(
         PAGE_HEADER..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END,
     ];
     for r in frame_ranges {
-        if let Some(i) = img[r.clone()]
-            .iter()
-            .zip(&frame[r.clone()])
-            .position(|(a, b)| a != b)
-        {
+        if let Some(i) = first_difference(&img[r.clone()], &frame[r.clone()]) {
             let i = r.start + i;
             return Some(format!(
                 "frame byte {i} (frame {:#04x}, redo {:#04x})",
@@ -532,10 +538,8 @@ fn zip_index_page_diff(
         return Some("compressed page size".into());
     }
     for r in [FIL_PAGE_PREV..FIL_PAGE_LSN, FIL_PAGE_TYPE..n] {
-        if let Some(i) = zimg.data[r.clone()]
-            .iter()
-            .zip(&zip.data[r.clone()])
-            .position(|(a, b)| a != b)
+        if let Some(i) =
+            first_difference(&zimg.data[r.clone()], &zip.data[r.clone()])
         {
             let i = r.start + i;
             return Some(format!(
@@ -637,7 +641,7 @@ pub fn verify_redo_group<'a>(
             }
             continue;
         }
-        if let Some(i) = img.iter().zip(frame).position(|(a, b)| a != b) {
+        if let Some(i) = first_difference(&img, frame) {
             panic!(
                 "redo self-check: page {id} differs from its redo at byte \
                  {i} (frame {:#04x}, redo {:#04x}); records {:?}",

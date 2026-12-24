@@ -182,14 +182,11 @@ impl Hash {
     }
 
     pub(crate) fn add_bytes(&mut self, b: &[u8]) {
-        self.add(b.len() as u64);
-        let (words, rest) = b.as_chunks::<8>();
-        for w in words {
-            self.add(u64::from_le_bytes(*w));
-        }
-        for x in rest {
-            self.add(u64::from(*x));
-        }
+        // The hasher of the standard library is optimised, also in a build
+        // of ours without optimisation, and has the same keys in each run.
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hasher::write(&mut h, b);
+        self.add(std::hash::Hasher::finish(&h));
     }
 }
 

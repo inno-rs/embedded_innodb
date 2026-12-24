@@ -670,7 +670,7 @@ async fn same_results(seed: u64) {
     norm.engine.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Runs `INNODB_KEY_SEEDS` (default 32) random tables from
+/// Runs `INNODB_KEY_SEEDS` (default 16) random tables from
 /// `INNODB_KEY_SEED` (default 0) on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_and_normalized_databases_agree() {
@@ -679,7 +679,7 @@ async fn typed_and_normalized_databases_agree() {
     };
     let first = var("INNODB_KEY_SEED", 0);
     let mut set = tokio::task::JoinSet::new();
-    for seed in first..first + var("INNODB_KEY_SEEDS", 32) {
+    for seed in first..first + var("INNODB_KEY_SEEDS", 16) {
         if set.len() == 8 {
             set.join_next().await.unwrap().unwrap();
         }

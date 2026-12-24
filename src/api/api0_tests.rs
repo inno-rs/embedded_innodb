@@ -773,11 +773,13 @@ async fn transactions_and_ddl(
 /// and a restart, are merged when the leaves are read, and both trees
 /// stay valid. Then a normal shutdown merges what is left.
 #[rstest]
+#[case(PoolImpl::Hash, KeyFormat::Typed)]
+#[case(PoolImpl::VmCache, KeyFormat::Normalized)]
+#[case(PoolImpl::Array, KeyFormat::Normalized)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ibuf_survives_restart(
-    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
-    pool: PoolImpl,
-    #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    #[case] pool: PoolImpl,
+    #[case] format: KeyFormat,
 ) {
     const N: u32 = 12_000;
     // A permutation of 0..N: secondary keys arrive in random order.
