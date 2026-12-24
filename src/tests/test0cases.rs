@@ -5,15 +5,22 @@
 //! says which cases its [`Trace`] has, and the parent of the runs fails if
 //! one came up in none of them.
 
+use std::collections::BTreeMap;
+
 use crate::tests::test0event::{
     CheckpointDone, CheckpointRequested, CheckpointStarted, EngineDied,
-    LogRecovered, PagesRecovered, TornPageRestored, Trace,
+    LogRecovered, PagesRecovered, TornPageRestored, Trace, UndoRecPurged,
+    ViewClosed, ViewOpened,
 };
 
 /// The rare cases, each of which came up in a quarter or more of the first
 /// 300 runs.
-const CASES: [&str; 3] =
-    ["torn pages restored", "crashes in recovery", "crashes in a checkpoint"];
+const CASES: [&str; 4] = [
+    "torn pages restored",
+    "crashes in recovery",
+    "crashes in a checkpoint",
+    "views open during a purge",
+];
 
 /// So many runs must have every case. If the engine or the test changes, so
 /// that the seeds stand for other runs, the chance that one is missing just
@@ -22,9 +29,12 @@ const ENOUGH_RUNS: usize = 40;
 
 /// How often each of [`CASES`] came up.
 fn count(trace: &Trace) -> [usize; CASES.len()] {
-    let [mut torn, mut in_recovery, mut in_checkpoint] = [0; CASES.len()];
+    let [mut torn, mut in_recovery, mut in_checkpoint, mut views] =
+        [0; CASES.len()];
     // What has begun and not ended.
     let (mut recovery, mut checkpoint) = (false, false);
+    // The views open now, each with whether purge has removed something since.
+    let mut open = BTreeMap::new();
     for (_, event) in trace.iter() {
         if event.is::<TornPageRestored>() {
             torn += 1;
@@ -39,12 +49,19 @@ fn count(trace: &Trace) -> [usize; CASES.len()] {
             checkpoint = true;
         } else if event.is::<CheckpointDone>() {
             checkpoint = false;
+        } else if let Some(v) = event.downcast_ref::<ViewOpened>() {
+            open.insert(v.view, false);
+        } else if let Some(v) = event.downcast_ref::<ViewClosed>() {
+            views += usize::from(open.remove(&v.view) == Some(true));
+        } else if event.is::<UndoRecPurged>() {
+            open.values_mut().for_each(|purged| *purged = true);
         } else if event.is::<EngineDied>() {
+            open.clear();
             in_recovery += usize::from(std::mem::take(&mut recovery));
             in_checkpoint += usize::from(std::mem::take(&mut checkpoint));
         }
     }
-    [torn, in_recovery, in_checkpoint]
+    [torn, in_recovery, in_checkpoint, views]
 }
 
 /// How often each of [`CASES`] came up, as text for [`check`].
@@ -78,7 +95,7 @@ mod tests {
     /// 39 runs without a torn page, and `last`.
     fn check_with(last: &str) {
         let none = "seed 1; 0 torn pages restored, 10 crashes in recovery, \
-                    1 crashes in a checkpoint";
+                    1 crashes in a checkpoint, 1 views open during a purge";
         let mut runs = vec![none.to_owned(); 39];
         check(&runs);
         runs.push(last.to_owned());
@@ -89,7 +106,7 @@ mod tests {
     fn one_run_with_a_case_is_enough() {
         check_with(
             "seed 2; 1 torn pages restored, 0 crashes in recovery, \
-             0 crashes in a checkpoint",
+             0 crashes in a checkpoint, 0 views open during a purge",
         );
     }
 
@@ -98,7 +115,7 @@ mod tests {
     fn a_case_that_never_came_up_fails() {
         check_with(
             "seed 2; 0 torn pages restored, 0 crashes in recovery, \
-             0 crashes in a checkpoint",
+             0 crashes in a checkpoint, 0 views open during a purge",
         );
     }
 }

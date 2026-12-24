@@ -8,14 +8,15 @@
 //! What is durable is the word of the simulated disk, never the engine's.
 //! For each rule there is a planted bug ([`Plant`]) that it must find.
 
-use std::{cell::Cell, collections::BTreeMap};
+use std::{any::Any, cell::Cell, collections::BTreeMap};
 
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     tests::test0event::{
         Before, CheckpointStarted, DiskWrite, EngineDied, FileSynced,
         LogDurable, LogRecovered, LogSynced, OrFail, PageChanged, PageDropped,
-        Trace, TrxCommitted,
+        Trace, TrxCommitted, UndoLogFreed, UndoRecPurged, ViewClosed,
+        ViewOpened,
     },
 };
 
@@ -24,6 +25,7 @@ pub(crate) fn check(trace: &Trace) {
     log_first(trace);
     durable_means_synced(trace);
     checkpoints_pass_nothing(trace);
+    purge_leaves_what_views_need(trace);
 }
 
 /// How much of the log is certainly on the disk.
@@ -141,6 +143,52 @@ fn checkpoints_pass_nothing(trace: &Trace) {
     }
 }
 
+/// Purge removes nothing of a transaction whose undo log an open view may
+/// need, and no view is opened that needs what is gone already.
+fn purge_leaves_what_views_need(trace: &Trace) {
+    // The open views, and the newest transaction of which something is
+    // gone, each with its place in the trace.
+    let mut open = BTreeMap::new();
+    let mut gone: Option<(u64, usize)> = None;
+    for (i, event) in trace.iter() {
+        if let Some(v) = event.downcast_ref::<ViewOpened>() {
+            if let Some((trx_no, place)) = gone
+                && trx_no >= v.needs_from
+            {
+                let why = format!(
+                    "a view was opened that needs the undo logs from \
+                     transaction number {} on, but purge has been at {trx_no}",
+                    v.needs_from
+                );
+                trace.fail(&why, [place, i].into());
+            }
+            open.insert(v.view, (v.needs_from, i));
+        } else if let Some(v) = event.downcast_ref::<ViewClosed>() {
+            open.remove(&v.view);
+        } else if event.is::<EngineDied>() {
+            open.clear();
+            gone = None;
+        } else if let Some(trx_no) = purged(event) {
+            let needed = open.values().find(|(from, _)| trx_no >= *from);
+            if let Some(&(from, place)) = needed {
+                let why = format!(
+                    "purge removes something of transaction number \
+                     {trx_no}, but an open view needs the undo logs from \
+                     {from} on"
+                );
+                trace.fail(&why, [place, i].into());
+            }
+            gone = gone.max(Some((trx_no, i)));
+        }
+    }
+}
+
+/// The number of the transaction of which purge removes something.
+fn purged(event: &dyn Any) -> Option<u64> {
+    let rec = event.downcast_ref::<UndoRecPurged>().map(|e| e.trx_no);
+    rec.or_else(|| Some(event.downcast_ref::<UndoLogFreed>()?.trx_no))
+}
+
 // ---------------------------------------------------------------------
 // Planted bugs.
 
@@ -154,6 +202,8 @@ pub(crate) enum Plant {
     CommitBeforeSync,
     /// A checkpoint is made as if no page had changes to write.
     CheckpointTooFar,
+    /// Purge removes all that a view opened now would not need.
+    PurgeIgnoresViews,
 }
 
 thread_local! {

@@ -197,6 +197,8 @@ pub(crate) struct Options {
     pub(crate) reveal: Option<Reveal>,
     /// A bug to switch on in the engine.
     pub(crate) plant: Option<Plant>,
+    /// Read in old views during the work.
+    pub(crate) readers: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// Print every operation.

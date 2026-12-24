@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -16,6 +18,7 @@ use crate::{
         trx0trx::Trx,
         trx0types::{TrxState, UndoNo},
     },
+    ut::ut0probe::probe,
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -185,6 +188,10 @@ impl ReadView {
             return shuttle_tests::oldest_view(st);
         }
         let mut v = ReadView::open_now(st, 0, ReadViewType::Normal, 0);
+        #[cfg(test)]
+        if is_planted(Plant::PurgeIgnoresViews) {
+            return v;
+        }
         for (_, o) in &st.view_list {
             v.low_limit_no = v.low_limit_no.min(o.low_limit_no);
             v.low_limit_id = v.low_limit_id.min(o.low_limit_id);
@@ -236,6 +243,7 @@ impl Drop for ReadViewHandle {
     fn drop(&mut self) {
         let mut st = self.sys.state();
         st.view_list.retain(|(s, _)| *s != self.serial);
+        probe!(locked, ViewClosed { view: self.serial });
     }
 }
 
@@ -247,6 +255,10 @@ impl TrxSys {
     ) -> ReadViewHandle {
         st.next_view_serial += 1;
         let serial = st.next_view_serial;
+        probe!(
+            locked,
+            ViewOpened { view: serial, needs_from: view.low_limit_no }
+        );
         let view = Arc::new(view);
         st.view_list.push((serial, view.clone()));
         ReadViewHandle { sys: self.clone(), serial, view }

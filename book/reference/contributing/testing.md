@@ -91,10 +91,16 @@ it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
   durable. Recovery finds all of it.
 - A checkpoint passes no change whose page is not synced. This looks at changes since the
   last start, not at those that recovery repeats.
+- Purge removes nothing that an open read view may need, and no view is opened that needs
+  something already gone.
+
+`power_failures_with_old_views` adds two tasks that keep a view open for a while and read
+the tables in it again and again: they must see the same rows each time. It runs a quarter
+of the seeds.
 
 **Did it happen?** A run also counts the rare cases among its events (`CASES` in
 `src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
-recovery, and one during a checkpoint. `power_failures` adds them up over all seeds and
+recovery, one during a checkpoint, and a read view that is open while purge works. `power_failures` adds them up over all seeds and
 fails if one never came up, as the test would then not test what it is for. That takes 40
 runs: the normal local run has 40 and CI has 300, so both check it. With fewer, the counts
 are only printed. The same seeds always give the same counts, so this can fail only after

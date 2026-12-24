@@ -41,7 +41,10 @@ use crate::{
             undo_page, undo_page_mut,
         },
     },
-    ut::ut0sync::{AsyncMutex, Mutex},
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AsyncMutex, Mutex},
+    },
 };
 
 /// `trx_purge_add_update_undo_to_history`: puts the update undo log of a
@@ -593,6 +596,7 @@ impl TrxPurge {
             }
             let prev = flst_get_prev_addr(io, space, node).await?;
             n_removed += 1;
+            probe!(locked, UndoLogFreed { trx_no });
             if state == TrxUndoState::ToPurge.raw() && next_log == 0 {
                 Self::free_segment(io, rseg, node, off, n_removed).await?;
                 *removed += n_removed;
@@ -678,6 +682,7 @@ impl TrxPurge {
                 }
                 Fetched::Rec(rec) => {
                     let undo_no = rec.pars.undo_no;
+                    probe!(UndoRecPurged { trx_no: rec.trx_no, undo_no });
                     let r = row.purge(&rec, &view).await;
                     self.rec_release(rec.trx_no, undo_no).await;
                     r?;

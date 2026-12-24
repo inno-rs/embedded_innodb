@@ -13,7 +13,8 @@
 //! deletes on rows they own in two shared tables, with `BLOB`s of several
 //! pages, a secondary index and rollbacks (some because of deadlocks and
 //! timeouts, since their gaps interleave). A DDL task creates, fills,
-//! indexes, renames and drops tables, and another forces checkpoints.
+//! indexes, renames and drops tables, and another forces checkpoints. In some
+//! runs [`READERS`] more tasks read the shared tables in old views.
 //!
 //! What must hold after a power failure ([`Model::check`]):
 //!
@@ -72,6 +73,8 @@ const HOME: &str = "/data";
 /// The shared tables.
 const SHARED: [(&str, TblFmt); 2] =
     [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
+/// Tasks that read, with [`Options::readers`].
+const READERS: usize = 2;
 /// Task `k` owns the rows whose id is `k` modulo this.
 const DML_TASKS: u32 = 3;
 const DDL_TASK: usize = DML_TASKS as usize;
@@ -604,6 +607,28 @@ async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
     }
 }
 
+/// Reads the shared tables again and again in views that stay open for a
+/// while. A view sees the same rows each time, through every index, whatever
+/// is committed and purged in the meantime.
+async fn reader_task(e: Engine, mut rng: Rng, n_trx: u64) {
+    for _ in 0..n_trx {
+        let trx = begin(&e).await;
+        let mut seen = Vec::new();
+        for (table, _) in SHARED {
+            seen.push(scan(&e, &trx, table, None).await);
+        }
+        for _ in 0..1 + rng.below(3) {
+            tokio::time::sleep(Duration::from_millis(rng.below(1000))).await;
+            for ((table, _), seen) in SHARED.iter().zip(&seen) {
+                let index = [None, Some("by_v")][rng.below(2) as usize];
+                let now = scan(&e, &trx, table, index).await;
+                assert!(now == *seen, "{table} has changed in an old view");
+            }
+        }
+        trx.commit().await.unwrap();
+    }
+}
+
 /// Creates, fills, indexes, renames and drops tables of its own.
 async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
     let mut tables = m.lock().tasks[DDL_TASK].base.clone();
@@ -681,6 +706,7 @@ struct Setup {
     mode: u64,
     flush_method: &'static str,
     disk: Disk,
+    readers: bool,
 }
 
 impl Setup {
@@ -751,6 +777,13 @@ impl Setup {
             ddl_rng,
             n_trx,
         )));
+        if self.readers {
+            for _ in 0..READERS {
+                let rng = Rng::new(rng.next());
+                let n_trx = if last { 3 } else { u64::MAX };
+                tasks.push(tokio::spawn(reader_task(e.clone(), rng, n_trx)));
+            }
+        }
         let srv = e.srv().unwrap().clone();
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
@@ -848,7 +881,12 @@ fn simulate(seed: u64, opts: Options) -> String {
         if round > 0 && !last {
             disk.fail_after(1 + rng.below(max));
         }
-        let setup = Setup { mode, flush_method, disk: disk.clone() };
+        let setup = Setup {
+            mode,
+            flush_method,
+            disk: disk.clone(),
+            readers: opts.readers,
+        };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
             Box::pin(setup.create_database())
@@ -902,7 +940,7 @@ impl Machine {
 
     fn setup(&self) -> Setup {
         let disk = self.disk.clone();
-        Setup { mode: 1, flush_method: "fsync", disk }
+        Setup { mode: 1, flush_method: "fsync", disk, readers: false }
     }
 
     /// Switches the machine on, starts the engine, and does `work` until it
@@ -939,7 +977,11 @@ mod tests {
     /// `opts` as the value of `TURMOIL_OPTS`.
     fn opts_to_env(opts: Options) -> String {
         let only = if opts.only_contents { "OnlyContents" } else { "" };
-        format!("{:?} {:?} {:?} {only}", opts.skip, opts.reveal, opts.plant)
+        let readers = if opts.readers { "Readers" } else { "" };
+        format!(
+            "{:?} {:?} {:?} {only} {readers}",
+            opts.skip, opts.reveal, opts.plant
+        )
     }
 
     fn opts_from_env() -> Options {
@@ -956,10 +998,12 @@ mod tests {
                 Plant::PageBeforeLog,
                 Plant::CommitBeforeSync,
                 Plant::CheckpointTooFar,
+                Plant::PurgeIgnoresViews,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
             only_contents: has("OnlyContents"),
+            readers: has("Readers"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
         }
     }
@@ -1068,10 +1112,21 @@ mod tests {
         test0cases::check(&passed.into_inner());
     }
 
+    fn n_seeds() -> u64 {
+        env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS)
+    }
+
     #[test]
     fn power_failures() {
-        let n = env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS);
-        run_all(n, Options::default());
+        run_all(n_seeds(), Options::default());
+    }
+
+    /// The same with readers whose views are old, while purge removes what
+    /// others have deleted.
+    #[test]
+    fn power_failures_with_old_views() {
+        let opts = Options { readers: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(4), opts);
     }
 
     /// The same seed gives the same operations and files; another one does
@@ -1120,32 +1175,47 @@ mod tests {
         finds(Skip::Doublewrite, 9);
     }
 
-    /// A rule finds in `seed` what `opts` breaks, and says `why`.
-    fn a_rule_finds(opts: Options, seed: u64, why: &str) {
-        let out = run(seed, opts).expect_err("not found");
+    /// A rule finds what `opts` breaks, and says `why`, in the first of
+    /// `seeds`. After a change of the I/O order it can be a later one.
+    fn a_rule_finds(
+        opts: Options,
+        seeds: impl Iterator<Item = u64>,
+        why: &str,
+    ) {
+        let (seed, out) = seeds
+            .take(20)
+            .filter_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .find(|(_, out)| reason(out).contains(why))
+            .expect("not found");
         println!("seed {seed}: {}", reason(&out));
-        assert!(reason(&out).contains(why));
     }
 
     #[test]
     fn a_rule_finds_a_page_written_before_its_log() {
         let plant = Some(Plant::PageBeforeLog);
         let why = "but the log is only synced up to";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
     }
 
     #[test]
     fn a_rule_finds_a_commit_before_its_fsync() {
         let plant = Some(Plant::CommitBeforeSync);
         let why = "has committed at LSN";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
     }
 
     #[test]
     fn a_rule_finds_a_checkpoint_past_an_unwritten_change() {
         let plant = Some(Plant::CheckpointTooFar);
         let why = "passes a change at LSN";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
+    }
+
+    #[test]
+    fn a_rule_finds_a_purge_that_ignores_views() {
+        let plant = Some(Plant::PurgeIgnoresViews);
+        let opts = Options { plant, readers: true, ..Default::default() };
+        a_rule_finds(opts, 7.., "but an open view needs the undo logs from");
     }
 
     /// If the disk doesn't sync what the engine believes it did, the
@@ -1157,7 +1227,7 @@ mod tests {
             (Skip::Data, "which is not synced"),
         ] {
             let skip = Some(skip);
-            a_rule_finds(Options { skip, ..Default::default() }, 1, why);
+            a_rule_finds(Options { skip, ..Default::default() }, 1.., why);
         }
     }
 

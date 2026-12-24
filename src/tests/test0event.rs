@@ -130,6 +130,37 @@ pub(crate) struct CheckpointDone {
     pub(crate) lsn: Lsn,
 }
 
+/// A read view was opened. It doesn't see the changes of the transactions
+/// with number `needs_from` and above, and maybe not those of others.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewOpened {
+    pub(crate) view: u64,
+    /// The first transaction (by its number, which it gets at the commit)
+    /// whose undo log the view may need.
+    pub(crate) needs_from: u64,
+}
+
+/// A read view was closed.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewClosed {
+    pub(crate) view: u64,
+}
+
+/// Purge is about to remove the rows, index entries and large values that
+/// an undo record made obsolete.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoRecPurged {
+    /// The number of the transaction that wrote it.
+    pub(crate) trx_no: u64,
+    pub(crate) undo_no: u64,
+}
+
+/// Purge removes the undo log of a transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoLogFreed {
+    pub(crate) trx_no: u64,
+}
+
 // ---------------------------------------------------------------------
 // What the simulated disk reports.
 
