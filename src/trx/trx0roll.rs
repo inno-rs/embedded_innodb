@@ -245,6 +245,7 @@ impl Trx {
             self.roll_pop_rec(&rec).await?;
         }
         row.finish(self).await;
+        self.lock_inner().failure = None;
         if savept.is_none() {
             self.commit().await?;
         }

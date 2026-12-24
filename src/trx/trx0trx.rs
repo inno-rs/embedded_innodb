@@ -115,6 +115,8 @@ pub struct TrxInner {
     /// For a read-only transaction as of a past LSN, that LSN: the read
     /// view is of then, and the transaction cannot be started again.
     pub as_of_lsn: Option<Lsn>,
+    /// See [`Trx::failure`].
+    pub failure: Option<DbErr>,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -168,6 +170,8 @@ pub struct Trx {
     dict_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
     /// The dictionary latch its owner (the API handle) holds for it.
     schema_latch: Mutex<std::sync::Weak<HeldDictMutex>>,
+    /// The operations that their caller has dropped.
+    pub(crate) unfinished: Arc<crate::trx::trx0finish::Unfinished>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -220,6 +224,7 @@ impl Trx {
             check_foreigns: AtomicBool::new(true),
             dict_latch: Mutex::new(None),
             schema_latch: Mutex::new(std::sync::Weak::new()),
+            unfinished: Default::default(),
         }
     }
 
@@ -398,6 +403,7 @@ impl Trx {
             inner.no = u64::MAX;
             inner.rseg_id = Some(rseg_id);
             inner.state = TrxState::Active;
+            inner.failure = None;
             st.trx_list.insert(
                 id,
                 TrxListEntry {

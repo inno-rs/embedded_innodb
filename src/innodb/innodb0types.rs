@@ -133,7 +133,7 @@ impl PageFrame<'_> {
 /// InnoDB error codes.
 /// Most of the error codes are internal to the engine and will not be seen by user applications.
 /// The partial error codes reflect the substate of an operation within InnoDB.
-#[derive(Eq, PartialEq, Debug, Display)]
+#[derive(Clone, Eq, PartialEq, Debug, Display)]
 pub enum DbErr {
     /// Internal error cannot proceed.
     Panic,
@@ -194,6 +194,9 @@ pub enum DbErr {
     CannotAddConstraint,
     /// The lock table is full (`DB_LOCK_TABLE_FULL`).
     LockTableFull,
+    /// A lock wait ended because the caller has dropped the operation
+    /// (`DB_INTERRUPTED`).
+    Interrupted,
 }
 
 /// Defines the search modes used when positioning a cursor in the B-tree.

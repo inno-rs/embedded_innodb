@@ -1,0 +1,189 @@
+//! Operations that end even if their caller drops them (not in 1.0.6,
+//! where a call can't be given up).
+//!
+//! An operation that changes data can't stop just anywhere: its
+//! mini-transaction may have changed a part of the pages, and a statement
+//! may have changed only some of the indexes. [`Trx::finish`] therefore
+//! owns the operation. The caller polls it directly, without a task. If the
+//! caller drops it midway, a task takes it over:
+//!
+//! * it doesn't wait for a lock any more: the wait ends with
+//!   [`DbErr::Interrupted`], and the statement is rolled back
+//!   ([`Trx::is_abandoned`]);
+//! * the next operation of the transaction waits for the task
+//!   ([`Trx::wait_unfinished`]), and so does a shutdown;
+//! * if the task ends with more than its own statement undone, nobody has
+//!   heard of that, so the next operation returns the error
+//!   ([`Trx::failure`]).
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use tokio::sync::Notify;
+
+use crate::{
+    buf::pool::runtime::BoxFuture,
+    innodb::innodb0types::DbErr,
+    trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxState},
+};
+
+/// Counts the tasks that finish an operation.
+#[derive(Debug, Default)]
+pub struct Unfinished {
+    n: AtomicUsize,
+    done: Notify,
+}
+
+impl Unfinished {
+    fn any(&self) -> bool {
+        self.n.load(Ordering::Acquire) > 0
+    }
+
+    /// Waits until there is none.
+    pub async fn wait(&self) {
+        while self.any() {
+            let done = self.done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if self.any() {
+                done.await;
+            }
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Entered {
+        self.n.fetch_add(1, Ordering::AcqRel);
+        Entered(self.clone())
+    }
+}
+
+/// One of [`Unfinished`], until it is dropped.
+struct Entered(Arc<Unfinished>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.n.fetch_sub(1, Ordering::AcqRel);
+        self.0.done.notify_waiters();
+    }
+}
+
+/// The future of [`Trx::finish`].
+#[must_use = "a dropped operation runs in the background"]
+pub struct Finish<T: Send + 'static> {
+    trx: Arc<Trx>,
+    /// `None` once it has ended.
+    f: Option<BoxFuture<'static, Result<T, DbErr>>>,
+}
+
+impl<T: Send + 'static> Future for Finish<T> {
+    type Output = Result<T, DbErr>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Self::Output> {
+        // Taken out, so that nobody polls it again if it panics.
+        let mut f = self.f.take().expect("polled after it has ended");
+        let r = f.as_mut().poll(cx);
+        if r.is_pending() {
+            self.f = Some(f);
+        }
+        r
+    }
+}
+
+impl<T: Send + 'static> Drop for Finish<T> {
+    fn drop(&mut self) {
+        let Some(f) = self.f.take() else { return };
+        let Ok(sys) = self.trx.sys_handle() else { return };
+        let trx = self.trx.clone();
+        let abandoned = trx.unfinished.enter();
+        sys.spawn(async move {
+            if let Err(e) = f.await
+                && trx.state() == TrxState::NotStarted
+            {
+                // A deadlock or a timeout has rolled back everything.
+                trx.set_failure(e);
+            }
+            drop(abandoned);
+        });
+    }
+}
+
+impl TrxSys {
+    /// Runs `f` in a task that a shutdown waits for, on the runtime on
+    /// which the transaction system was opened: the caller may be outside
+    /// of any.
+    pub(crate) fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        let Some(rt) = self.shared.runtime.clone().or(rt) else {
+            tracing::error!("no runtime to finish an operation on");
+            return;
+        };
+        let running = self.shared.unfinished.enter();
+        rt.spawn(async move {
+            f.await;
+            drop(running);
+        });
+    }
+
+    /// Waits for the tasks of [`TrxSys::spawn`].
+    pub(crate) async fn wait_unfinished(&self) {
+        self.shared.unfinished.wait().await;
+    }
+}
+
+impl Trx {
+    /// The operation `f` of this transaction, which ends even if the
+    /// returned future is dropped (module docs).
+    pub(crate) fn finish<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
+    ) -> Finish<T> {
+        Finish { trx: self.clone(), f: Some(Box::pin(f)) }
+    }
+
+    /// Whether the caller of an operation has dropped it, and a task still
+    /// finishes it.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.unfinished.any()
+    }
+
+    /// Ends when the caller of the running operation has dropped it. It
+    /// needs no waker, because the task that takes the operation over polls
+    /// it at once.
+    pub(crate) async fn abandoned(&self) {
+        std::future::poll_fn(|_| {
+            if self.is_abandoned() { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    }
+
+    /// Waits for the operations whose caller has dropped them.
+    pub(crate) async fn wait_unfinished(&self) {
+        self.unfinished.wait().await;
+    }
+
+    /// Sets the error that the next operation returns.
+    pub(crate) fn set_failure(&self, e: DbErr) {
+        self.lock_inner().failure = Some(e);
+    }
+
+    /// The error of an earlier operation that the caller has to hear of:
+    /// once if it has ended the transaction, else until a rollback has
+    /// repaired it.
+    pub(crate) fn failure(&self) -> Option<DbErr> {
+        let mut i = self.lock_inner();
+        match i.state {
+            TrxState::NotStarted => i.failure.take(),
+            _ => i.failure.clone(),
+        }
+    }
+}

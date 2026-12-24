@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the same with real B-trees below it. It does not exist, and needs the latches of the pool or of `MemSpaces`, the rollback segment mutex and the undo mutex to be Shuttle's. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 32 covered, 24 by luck, 56 none, and 2 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 34 covered, 24 by luck, 54 none, and 2 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -20,6 +20,8 @@ These come from reading the code. Nothing was reproduced on the whole engine. Fo
 `README.md:183` promises: "Engine futures are cancellation-safe: dropping one leaves no page latched and no mtr half-applied." B1 to B4 break this promise, or what a caller will take it to mean. The C API can't drop futures. A Rust caller does it with every `tokio::time::timeout` or `select!`.
 
 ### B1. A statement that is dropped while it waits for a lock stays half done, and can be committed
+
+**Fixed** (#353): the statement owns its work (`trx/trx0finish.rs`). If it is dropped, a task takes it over: it stops waiting and rolls the statement back, and the next call of the transaction waits for it (`statement_dropped_at_a_lock_wait`). What follows is the old behavior.
 
 1. T1 inserts a row with the value `k` in a unique secondary index, and stays open.
 2. T2 calls `insert_row` with another primary key and the same `k`. The clustered record is inserted and its mini-transaction committed. Then the duplicate check waits for T1 (`row/row0ins.rs:225`, `row_insert_for_client` 540).
@@ -41,6 +43,8 @@ Change N stays in the table as if committed. The public ways to get there are `s
 There is a second form: `pop_top_rec` can set the new top and then fail to read it. From then on `pars.undo_no + 1 != inner.undo_no` gives `Corruption` at every attempt, and the transaction keeps its locks until a restart.
 
 ### B3. A future dropped inside a mini-transaction leaves unlogged changes in the pages
+
+**Fixed for insert, update and delete** (#353): the task of B1 runs the mini-transaction to its end (`statement_dropped_in_a_mini_transaction`). What follows is the old behavior.
 
 `Mtr::drop` (`mtr/mtr0mtr.rs:1190`) logs an error and lets go of the latches. A debug build panics, and `dropping_modified_mtr_is_a_debug_error` expects that. In a release build the frames keep changes that are not in the redo log, and others see them.
 
@@ -183,8 +187,8 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 
 | ID | What meets what | Must hold | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
-| T-S1 | A statement is dropped while it waits for a lock, after it has changed the clustered index (`row0ins.rs:540`, `row0env.rs:135`). | The statement is undone or finished, in all indexes, whatever the caller does next. [B1] | none: `dropped_wait_future_removes_request` only looks at the lock system. | cancel, plus a check that all indexes agree | high |
-| T-S2 | A statement is dropped inside a mini-transaction (split, BLOB page, undo page). | The pages are as before, or the change is in the log. [B3] | none: `cancelled_mtr_releases_everything` changes no page. | cancel at every poll in a release build, then crash and compare | high |
+| T-S1 | A statement is dropped while it waits for a lock, after it has changed the clustered index (`row0ins.rs:540`, `row0env.rs:135`). | The statement is undone or finished, in all indexes, whatever the caller does next. [B1] | covered: `statement_dropped_at_a_lock_wait` | cancel, plus a check that all indexes agree | high |
+| T-S2 | A statement is dropped inside a mini-transaction (split, BLOB page, undo page). | The pages are as before, or the change is in the log. [B3] | covered: `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_an_io` (also with a crash) | cancel at every poll in a release build, then crash and compare | high |
 | T-S3 | A savepoint rollback is dropped or fails in the middle, and then the transaction is committed or rolled back. | No change since the savepoint survives. [B2] | covered if a rollback follows: `rollback_after_a_dropped_savepoint_rollback`, `a_failed_rollback_is_repeated`. If a commit follows: known bug, `bug_dropped_savepoint_rollback`. | cancel and Sim with errors | high |
 | T-S4 | A statement fails with a read error or `Corruption` after a part of it is done. | The part is undone, or the transaction can't be committed. [B11] | none | Sim with read errors | high |
 | T-S5 | A statement fails because the disk is full, and its rollback needs space too (`row0undo.rs`, the pessimistic update of `del_unmark_sec_and_undo_update` returns `OutOfFileSpace`). | The rollback succeeds, or everything is refused until a restart. [B2] | none | Sim with a full disk | high |

@@ -150,14 +150,19 @@ impl RowEnv {
 
     /// `srv_suspend_user_thread`: waits for the lock request `wait`
     /// (`Ok`: retry), releasing the dictionary latch `trx` holds for the
-    /// duration of the wait and taking it again afterwards.
+    /// duration of the wait and taking it again afterwards. If the caller
+    /// has dropped the statement, it doesn't wait (`Interrupted`).
     pub async fn suspend(
         &self,
         trx: &Trx,
         wait: Option<LockWait>,
     ) -> Result<(), DbErr> {
         let had = trx.set_dict_latch(None).map(|l| l.is_exclusive());
-        let r = Self::wait_lock(wait).await;
+        let r = tokio::select! {
+            biased;
+            r = Self::wait_lock(wait) => r,
+            () = trx.abandoned() => Err(DbErr::Interrupted),
+        };
         if let (Some(x), Some(d)) = (had, &self.dict) {
             let l = if x {
                 d.sys.lock_data_dictionary().await
@@ -257,11 +262,20 @@ impl RowEnv {
             DbErr::Deadlock | DbErr::LockTableFull => {
                 trx.general_rollback(None, &mut undo).await
             }
-            _ => Ok(()),
+            _ => match savept {
+                // Nobody will hear of the error.
+                Some(s) if trx.is_abandoned() => {
+                    trx.general_rollback(Some(s), &mut undo).await
+                }
+                _ => Ok(()),
+            },
         };
         match r {
             Ok(()) => err,
-            Err(e) => e,
+            Err(e) => {
+                trx.set_failure(e.clone());
+                e
+            }
         }
     }
 

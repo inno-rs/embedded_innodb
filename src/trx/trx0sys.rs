@@ -623,6 +623,9 @@ pub(crate) struct TrxSysShared {
     /// `srv_flush_log_at_trx_commit` (0, 1 or 2; `ib_cfg`
     /// `flush_log_at_trx_commit`): how a commit or prepare writes the log.
     pub(crate) flush_log_at_trx_commit: std::sync::atomic::AtomicU64,
+    /// The runtime of [`TrxSys::spawn`], and its tasks.
+    pub(crate) runtime: Option<tokio::runtime::Handle>,
+    pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Unfinished>,
 }
 
 /// The transaction system (`trx_sys`): transaction ids and numbers, the
@@ -732,6 +735,8 @@ impl TrxSys {
                 max_purge_lag: std::sync::atomic::AtomicU64::new(0),
                 dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
                 flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
+                runtime: tokio::runtime::Handle::try_current().ok(),
+                unfinished: Default::default(),
             }),
         };
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(

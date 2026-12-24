@@ -158,6 +158,23 @@ impl Trx {
         })
     }
 
+    /// Waits for an operation that its caller has dropped. The error is
+    /// the one that the caller missed, if it has ended the transaction or
+    /// only a rollback can go on.
+    pub(crate) async fn ready(&self) -> Result<()> {
+        self.wait_unfinished().await;
+        match self.trx.as_ref().and_then(|t| t.failure()) {
+            Some(e) => Err(Error::from(e)),
+            None => Ok(()),
+        }
+    }
+
+    async fn wait_unfinished(&self) {
+        if let Some(t) = &self.trx {
+            t.wait_unfinished().await;
+        }
+    }
+
     /// The latch held, as an enum.
     pub(crate) fn schema_latch(&self) -> SchemaLatch {
         match &*self.latch.lock() {
@@ -209,10 +226,11 @@ impl Trx {
     /// `DB_ERROR` if it is already active.
     pub async fn start(&self, level: TrxLevel) -> Result<()> {
         self.require_writable()?;
+        let t = self.itrx()?;
+        t.wait_unfinished().await;
         if self.state() != TrxState::NotStarted {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
-        let t = self.itrx()?;
         t.set_isolation_level(isolation(level));
         t.start().await.map_err(Error::from)
     }
@@ -225,6 +243,7 @@ impl Trx {
     /// `ib_trx_release`: frees a handle, typically one already rolled back
     /// by deadlock or timeout. An active transaction is rolled back first.
     pub async fn release(mut self) -> Result<()> {
+        self.wait_unfinished().await;
         let Some(t) = self.trx.take() else { return Ok(()) };
         if t.state() != ITrxState::NotStarted {
             let srv = self.engine.srv()?;
@@ -247,6 +266,10 @@ impl Trx {
     /// if it wrote nothing. An extension, not in 1.0.6. LSNs are only
     /// comparable within one run of the engine.
     pub async fn commit_with_lsn(mut self) -> Result<Option<Lsn>> {
+        if let Err(e) = self.ready().await {
+            self.rollback().await?;
+            return Err(e);
+        }
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let wrote = t.state() != ITrxState::NotStarted;
@@ -263,6 +286,7 @@ impl Trx {
     /// `ib_trx_rollback`: rolls back the whole transaction, releases the
     /// schema latch and frees the handle.
     pub async fn rollback(mut self) -> Result<()> {
+        self.wait_unfinished().await;
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let mut undo = srv.row_env().undoer();
@@ -279,11 +303,13 @@ impl Trx {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
+        self.ready().await?;
         self.itrx()?.savepoint_take(name).map_err(Error::from)
     }
 
     /// `ib_savepoint_release`. `DB_NO_SAVEPOINT` if there is none.
     pub async fn savepoint_release(&self, name: &[u8]) -> Result<()> {
+        self.ready().await?;
         if self.itrx()?.savepoint_release(name) {
             Ok(())
         } else {
@@ -296,6 +322,10 @@ impl Trx {
     /// Errors: `DB_NO_SAVEPOINT`, `DB_ERROR` (trx not started).
     pub async fn savepoint_rollback(&self, name: Option<&[u8]>) -> Result<()> {
         let t = self.itrx()?;
+        self.wait_unfinished().await;
+        if t.state() == ITrxState::NotStarted {
+            self.ready().await?;
+        }
         let srv = self.engine.srv()?;
         let mut undo = srv.row_env().undoer();
         match t.savepoint_rollback(name, &mut undo).await? {
@@ -313,6 +343,7 @@ impl Trx {
         mode: LockMode,
     ) -> Result<()> {
         self.require_writable()?;
+        self.ready().await?;
         let t = self.itrx()?.clone();
         self.lock_table_wait_low(&t, table_id, mode).await
     }
@@ -385,6 +416,8 @@ impl Trx {
     /// `ib_schema_lock_shared`: always succeeds in 1.0.6, even when the
     /// exclusive latch is held (it then does nothing).
     pub async fn schema_lock_shared(&self) -> Result<()> {
+        // A dropped operation may take the latch, or rely on the one held.
+        self.wait_unfinished().await;
         if self.schema_latch() != SchemaLatch::None {
             return Ok(());
         }
@@ -398,6 +431,7 @@ impl Trx {
     /// latch is held.
     pub async fn schema_lock_exclusive(&self) -> Result<()> {
         self.require_writable()?;
+        self.wait_unfinished().await;
         match self.schema_latch() {
             SchemaLatch::Shared => Err(Error::new(DbErr::SchemaNotLocked)),
             SchemaLatch::Exclusive => Ok(()),
@@ -422,6 +456,7 @@ impl Trx {
 
     /// `ib_schema_unlock`. `DB_SCHEMA_NOT_LOCKED` if no latch is held.
     pub async fn schema_unlock(&self) -> Result<()> {
+        self.wait_unfinished().await;
         match self.latch.lock().take() {
             Some(_) => Ok(()),
             None => Err(Error::new(DbErr::SchemaNotLocked)),
@@ -453,6 +488,7 @@ impl Trx {
 
     /// The engine and the transaction, started, for a DDL operation.
     async fn ddl_ctx(&self) -> Result<(Arc<Srv>, Arc<ITrx>)> {
+        self.ready().await?;
         let srv = self.engine.srv()?.clone();
         let t = self.itrx()?.clone();
         t.start_if_not_started().await?;
@@ -896,20 +932,19 @@ impl Drop for Trx {
         // Kept until the rollback is done, as in `release`.
         let latch = self.take_latch();
         let Some(t) = self.trx.take() else { return };
-        if t.state() == ITrxState::NotStarted {
+        if t.state() == ITrxState::NotStarted && !t.is_abandoned() {
             return;
         }
         // ib_trx_release of an active transaction: roll it back.
         let Ok(srv) = self.engine.srv().cloned() else { return };
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move {
-                let mut undo = srv.row_env().undoer();
-                if let Err(e) = t.rollback(&mut undo).await {
-                    tracing::error!("rollback of a dropped trx: {e:?}");
-                }
-                drop(latch);
-            });
-        }
+        srv.trx_sys.clone().spawn(async move {
+            t.wait_unfinished().await;
+            let mut undo = srv.row_env().undoer();
+            if let Err(e) = t.rollback(&mut undo).await {
+                tracing::error!("rollback of a dropped trx: {e:?}");
+            }
+            drop(latch);
+        });
     }
 }
 

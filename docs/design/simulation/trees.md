@@ -138,7 +138,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | H3 | **A page is lifted into the root, or the last page of a level goes** (`btr0btr.rs:1725`, `:1982`), with a scan on it. | The scan waits or searches again. | none | Shuttle (P2) | high |
 | H4 | **A split fails half way:** no page (`btr_page_alloc`), I/O error, no frame, cancelled. The new page is linked in, and the father has a pointer, before the records move (`btr0btr.rs:1160`, `:1362-1400`). | The tree is as before, or the engine stops. | none. See **X2** | P4: fail the nth I/O or allocation, then `btr_validate_index` | high |
 | H5 | **The space runs out after the undo record was written** (`btr0cur.rs:1041-1060`). | `OutOfFileSpace`, and the rollback finds nothing to undo in the tree. | by luck: `out_of_space_returns_fil_null` is fsp only | real file with a maximum size | medium |
-| H6 | **The reservation isn't released** when the operation is cancelled between `btr0cur.rs:1050` and `:1088` (also `:1398`, `:1884`, `trx/trx0undo.rs:1184`, `:1227`). | After any end of the operation `n_reserved_extents` is 0. | none. See X9 | cancellation at each await | medium |
+| H6 | **The reservation isn't released** when the operation is cancelled between `btr0cur.rs:1050` and `:1088` (also `:1398`, `:1884`, `trx/trx0undo.rs:1184`, `:1227`). | After any end of the operation `n_reserved_extents` is 0. | covered: `statement_dropped_in_a_mini_transaction` splits a page and checks the reservation | cancellation at each await | medium |
 | H7 | **`btr_compress` fails after the records were copied** to the neighbour (`btr0btr.rs:1870-1960`). | No row twice. | none. Part of X2 | P4 | high |
 | H8 | **Crash between the mtrs that free a tree** (`btr_free_but_not_root`, `btr0btr.rs:629`, then `btr_free_root`). | A second drop goes on where the first stopped; no page is lost or freed twice. | by luck: engine_crash drops tables with random kills; Sim; `crash_after_drop_deleted_the_file` crashes after the last step | Sim+events | medium |
 | H9 | **`btr_create_index` gets the first segment and not the second** (`btr0btr.rs:597`). | No page or inode leaks (1.0.6 leaks). | none | unit test | low |
@@ -202,7 +202,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 |---|---|---|---|---|---|
 | L1 | **Any kill of the process, three pools.** | Rows as committed; trees and spaces valid. | covered: `engine_crash` | — | high |
 | L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). It has no counters that show which of the situations above it reached | Sim+events, and counters | high |
-| L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | none: no test in `row`, `api`, `srv` or the harness drops a running statement | **cancellation at the nth poll**, then validate; no new plumbing | high |
+| L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | covered: `statement_dropped_at_an_io`, `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_a_lock_wait` | **cancellation at the nth poll**, then validate; no new plumbing | high |
 | L4 | **An I/O error at any I/O, once.** | The statement fails or the engine stops; never a damaged tree. | none | **P4: fail the nth I/O**, then validate | high |
 | L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | by luck: crash tests with 32 and 48 frames have one task | real threads | high |
 
@@ -223,6 +223,8 @@ The same detached write can also hit after its doublewrite block was reused (a t
 2. It then inserts the pointer to the old page (`:1195`). If the father is full, that is another split, which reads and allocates pages. On a non-leaf level it also latches the neighbours (`:1206`, `:1213`). One of these fails: an I/O error, or no free frame within 10 s, or the future is dropped.
 3. **After an error** the callers commit the mini-transaction and then return the error (`io.commit().await?; r?`, for example `row0ins.rs:290`, `row0updn.rs:292`, `row0undo.rs`). So the half split is logged, and recovery repeats it. **After a cancellation**, or where `?` leaves the function directly (the ibuf merge), `Mtr::drop` (`mtr0mtr.rs:1191`) writes a message in release builds and releases the latches. The change isn't logged, and the next mini-transaction that touches the page writes it out.
 4. Either way, searches for the lower half end on an empty page.
+
+The cancellation is fixed for insert, update and delete (#353), because a task finishes the mini-transaction. The error isn't.
 
 The same holds for merges, list changes in fsp, ibuf merges, and a commit that is dropped while it waits for a full log buffer. As far as I know, 1.0.6 stops the process on such I/O errors, and it has no cancellation.
 
@@ -255,7 +257,7 @@ As far as I can tell, 1.0.6 has the same limit. The shutdown merge (K16) has the
 2. Allocating the first page fails: `OutOfFileSpace`, an I/O error or a cancellation.
 3. The rollback of the statement finds the zero reference. Outside recovery that is `DbErr::Corruption` (`btr0blob.rs:811`), so the rollback fails and the row stays.
 
-**X9. Reserved extents leak on cancellation (medium; sure).** `release_free_extents` is an ordinary call after the operation, and the count lives in memory until a restart. A few cancelled inserts in a small space with a maximum size lead to `OutOfFileSpace` with space left.
+**X9. Reserved extents leak on cancellation (medium; sure).** **Fixed for insert, update and delete** (#353): a dropped statement still runs to the release. Before: `release_free_extents` is an ordinary call after the operation, and the count lives in memory until a restart. A few cancelled inserts in a small space with a maximum size lead to `OutOfFileSpace` with space left.
 
 **X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever. The latch is fixed (#353); the other two remain, and only a table with compressed pages, which the API refuses, loses a block.
 
