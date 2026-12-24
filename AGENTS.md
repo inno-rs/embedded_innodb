@@ -14,7 +14,7 @@ Issues are the record of ongoing work. Agents may create and update them.
 - **Before you start,** make sure nobody else does the same work. Read the open issues,
   and look at the open PRs and the branches. A step marked as taken belongs to somebody:
   choose another one.
-- **Take a step** by adding `_Taken: branch \`name\`._` to its line in the issue. Remove it
+- **Take a step** by adding ``_Taken: branch `name`._`` to its line in the issue. Remove it
   if you stop. If a new issue overlaps with an older one, link the two and do the work once.
 - **Work in stages.** Keep the steps as a task list with checkboxes in the issue's text.
   After each stage, update it: tick what is done, and say what comes next. Tick only what
