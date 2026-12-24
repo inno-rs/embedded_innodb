@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     dict::{dict0dict::DictLatch, dict0mem::DictTable},
+    innodb::innodb0types::Lsn,
     lock::{
         lock0lock::LockStatus, lock0trx::IsolationLevel, lock0types::LockMode,
     },
@@ -215,18 +216,25 @@ impl Trx {
     /// `ib_trx_commit`: commits (writing and flushing the log as
     /// `flush_log_at_trx_commit` says), releases the schema latch and
     /// frees the handle.
-    pub async fn commit(mut self) -> Result<()> {
+    pub async fn commit(self) -> Result<()> {
+        self.commit_with_lsn().await.map(|_| ())
+    }
+
+    /// [`Self::commit`], returning the transaction's commit LSN, or `None`
+    /// if it wrote nothing. An extension, not in 1.0.6. LSNs are only
+    /// comparable within one run of the engine.
+    pub async fn commit_with_lsn(mut self) -> Result<Option<Lsn>> {
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let wrote = t.state() != ITrxState::NotStarted;
-        let r = t.commit().await;
+        let r = t.commit_with_lsn().await;
         self.unlatch();
-        r?;
+        let lsn = r?;
         if wrote {
             srv.commit_log_write().await?;
             srv.wake_purge();
         }
-        Ok(())
+        Ok(lsn)
     }
 
     /// `ib_trx_rollback`: rolls back the whole transaction, releases the

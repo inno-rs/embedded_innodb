@@ -40,7 +40,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::{
     fsp::fsp0io::FspIo,
-    innodb::innodb0types::{DbErr, TrxId},
+    innodb::innodb0types::{DbErr, Lsn, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
     trx::{
         trx0purge::trx_purge_add_update_undo_to_history,
@@ -49,7 +49,7 @@ use crate::{
             trx_undo_page_report_insert, trx_undo_page_report_modify,
         },
         trx0rseg::{RecoveredUndo, TrxRseg},
-        trx0sys::{TrxListEntry, TrxSys},
+        trx0sys::{CommitEntry, TrxListEntry, TrxSys},
         trx0types::{TrxDictOp, TrxQueState, TrxSavept, TrxState, UndoNo},
         trx0undo::{
             TrxUndo, TrxUndoState, TrxUndoType, Xid, trx_undo_create,
@@ -321,7 +321,11 @@ impl Trx {
             inner.state = TrxState::Active;
             st.trx_list.insert(
                 id,
-                TrxListEntry { no: u64::MAX, state: TrxState::Active },
+                TrxListEntry {
+                    no: u64::MAX,
+                    state: TrxState::Active,
+                    commit_lsn: None,
+                },
             );
             (id, flush)
         };
@@ -514,19 +518,28 @@ impl Trx {
     /// `trx_commit_off_kernel` (`ib_trx_commit`). Committing a transaction
     /// that is not started does nothing.
     pub async fn commit(&self) -> Result<(), DbErr> {
+        self.commit_with_lsn().await.map(|_| ())
+    }
+
+    /// [`Trx::commit`], returning the commit LSN: the end LSN of the
+    /// mini-transaction that made the changes committed. `None` if the
+    /// transaction wrote nothing (or its pages are in memory and have no
+    /// log).
+    pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
         let sys = self.sys()?.clone();
         let id = self.id();
         let mut logs = self.undo.lock().await;
         let (rseg_id, mut no) = {
             let inner = self.inner.lock();
             match inner.state {
-                TrxState::NotStarted => return Ok(()),
+                TrxState::NotStarted => return Ok(None),
                 TrxState::Active | TrxState::Prepared => {}
                 TrxState::CommittedInMemory => return Err(DbErr::Error),
             }
             (inner.rseg_id, inner.no)
         };
         let wrote = logs.any();
+        let mut commit_lsn = None;
         if wrote {
             let rseg = sys
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
@@ -568,15 +581,17 @@ impl Trx {
                 Ok::<_, DbErr>(())
             }
             .await;
-            let commit_lsns = m.commit_lsn().await?;
+            commit_lsn = m.commit_lsn().await?.map(|(_, end)| end);
             r?;
+            if let Some(lsn) = commit_lsn {
+                sys.state().log_commit(CommitEntry {
+                    lsn,
+                    trx_id: id,
+                    trx_no: no,
+                });
+            }
             if let Some(undo) = logs.update_undo.take() {
                 sys.state().rseg_history_len += 1;
-                // Remember this transaction's commit LSN so an LSN-keyed
-                // MVCC trim can later map an LSN to this trx-number horizon.
-                if let Some((_, end_lsn)) = commit_lsns {
-                    sys.record_commit_lsn(no, end_lsn);
-                }
                 rseg.update_undo_list.retain(|&i| i != undo.id);
                 if undo.state == TrxUndoState::Cached {
                     rseg.update_undo_cached.insert(0, undo);
@@ -624,7 +639,7 @@ impl Trx {
         if wrote {
             sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
         }
-        Ok(())
+        Ok(commit_lsn)
     }
 
     /// Closes the read view of the transaction (at commit).
@@ -882,7 +897,10 @@ pub(crate) async fn trx_lists_init_at_db_start(
     let mut st = sys.state();
     for t in &trxs {
         let i = t.inner.lock();
-        st.trx_list.insert(t.id(), TrxListEntry { no: i.no, state: i.state });
+        st.trx_list.insert(
+            t.id(),
+            TrxListEntry { no: i.no, state: i.state, commit_lsn: None },
+        );
     }
     trxs.sort_by_key(|t| std::cmp::Reverse(t.id()));
     trxs
