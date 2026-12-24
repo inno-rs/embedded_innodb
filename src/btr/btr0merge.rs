@@ -14,6 +14,10 @@
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    btr::btr0blink_shuttle_tests, tests::test0shuttle::bug_is_planted,
+};
 use crate::{
     btr::{
         btr0btr::*,
@@ -255,6 +259,12 @@ async fn merge<IO: BtrIo + ?Sized>(
     let (n_recs, size) = (page_get_n_recs(&r), page_get_data_size(&r));
     let high_key = page_get_high_key(&r);
     let flags = PageTail::of(&r).flags;
+    #[cfg(all(test, innodb_shuttle))]
+    let flags = match bug_is_planted(btr0blink_shuttle_tests::MERGE_LOSES_FLAG)
+    {
+        true => 0,
+        false => flags,
+    };
     let max_ins = {
         let l = frame(io, left).await?;
         let (need, room) = need_and_room(

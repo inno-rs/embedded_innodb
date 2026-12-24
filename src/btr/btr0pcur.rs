@@ -8,7 +8,10 @@
 //! the modify clock are the same), otherwise by searching the tree.
 
 #[cfg(all(test, innodb_shuttle))]
-use crate::{btr::btr0shuttle_tests, tests::test0shuttle::bug_is_planted};
+use crate::{
+    btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
+    tests::test0shuttle::bug_is_planted,
+};
 use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
@@ -520,6 +523,12 @@ impl BtrPcur {
         self.store_position(io, index).await?;
         let stored = self.stored.take().ok_or(DbErr::Corruption)?;
         io.commit().await?;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS) {
+            for _ in 0..20 {
+                crate::ut::ut0sync::yield_now().await;
+            }
+        }
         if let Some(next) = &stored.old_rec {
             // The first record, or the high key of an empty leaf.
             self.open_with_no_init(io, index, next, PAGE_CUR_L, latch_mode)
@@ -533,6 +542,11 @@ impl BtrPcur {
             }
         }
         self.search_mode = search_mode;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS) {
+            let p = frame(io, self.btr_cur.page).await?;
+            self.btr_cur.rec = page_get_infimum_rec(p);
+        }
         Ok(self.is_before_first_on_page())
     }
 
