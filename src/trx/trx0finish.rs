@@ -20,6 +20,10 @@
 //! ([`TrxSys::close`]), or they would change pages after it. It ends their
 //! lock waits like those of a dropped one. It also waits for reads
 //! ([`TrxSys::begin_read`]), which need the insert buffer.
+//!
+//! It doesn't wait for idle transactions, and they can have the dictionary
+//! latch. So whatever a shutdown waits for must not wait for the latch
+//! without an end ([`TrxSys::no_latch_any_more`]).
 
 use std::{
     future::Future,
@@ -98,10 +102,12 @@ impl Drop for Reading<'_> {
     }
 }
 
-/// Whether a shutdown has begun.
+/// How far a shutdown is.
 #[derive(Debug, Default)]
 pub struct Closing {
     begun: AtomicBool,
+    /// No call and no DDL runs any more ([`TrxSys::calls_have_ended`]).
+    calls_ended: AtomicBool,
     notify: Notify,
 }
 
@@ -221,11 +227,34 @@ impl TrxSys {
 
     /// Ends when a shutdown begins.
     pub(crate) async fn closing(&self) {
-        let begins = self.shared.closing.notify.notified();
-        tokio::pin!(begins);
-        begins.as_mut().enable();
-        if self.check_open().is_ok() {
-            begins.await;
+        self.wait_for(&self.shared.closing.begun).await;
+    }
+
+    /// The part of a shutdown after [`Self::close`], when the background
+    /// drop has stopped, too. Whoever still has the dictionary latch in X
+    /// mode is an idle transaction, which may keep it for ever.
+    pub(crate) fn calls_have_ended(&self) {
+        self.shared.closing.calls_ended.store(true, Ordering::SeqCst);
+        self.shared.closing.notify.notify_waiters();
+    }
+
+    /// When a wait for the dictionary latch has no hope any more. A call
+    /// gives up once a shutdown has begun, because nothing can commit then.
+    /// A background task still waits for the calls that run.
+    pub(crate) async fn no_latch_any_more(&self, background: bool) {
+        let c = &self.shared.closing;
+        let flag = if background { &c.calls_ended } else { &c.begun };
+        self.wait_for(flag).await;
+    }
+
+    async fn wait_for(&self, flag: &AtomicBool) {
+        while !flag.load(Ordering::SeqCst) {
+            let changed = self.shared.closing.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !flag.load(Ordering::SeqCst) {
+                changed.await;
+            }
         }
     }
 }

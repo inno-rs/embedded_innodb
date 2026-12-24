@@ -166,10 +166,11 @@ mod tests {
             assert!(!rec.roll_ptr.is_insert);
             self.push(rec)
         }
-        async fn finish(&mut self, trx: &Trx) {
+        async fn finish(&mut self, trx: &Trx) -> Result<(), DbErr> {
             if self.fail_commit {
                 trx.lock_inner().rseg_id = None;
             }
+            Ok(())
         }
     }
 

@@ -22,6 +22,7 @@ use crate::dict::dict0mem::{
     dict_tables_have_same_db, dtype_is_binary_string_type,
     dtype_is_non_binary_string_type,
 };
+use crate::trx::trx0types::DbErr;
 use crate::{
     const_assert,
     data::data0types::DATA_N_SYS_COLS,
@@ -137,6 +138,19 @@ impl DictLatch {
     }
 }
 
+/// Waits for `latch` until `give_up` ends.
+async fn unless<T>(
+    give_up: impl Future<Output = ()>,
+    latch: impl Future<Output = T>,
+) -> Result<T, DbErr> {
+    tokio::select! {
+        biased;
+        // Tokio's budget could make a free latch look taken.
+        l = tokio::task::unconstrained(latch) => Ok(l),
+        () = give_up => Err(DbErr::Interrupted),
+    }
+}
+
 impl Default for DictSys {
     fn default() -> Self {
         Self::new()
@@ -205,6 +219,28 @@ impl DictSys {
     pub async fn freeze_data_dictionary(&self) -> DictLatch {
         let s = self.operation_lock.clone().read_owned().await;
         DictLatch::Shared(s, Arc::new(None))
+    }
+
+    /// [`Self::lock_data_dictionary`], or `Interrupted` if the latch isn't
+    /// free when `give_up` ends.
+    pub async fn lock_data_dictionary_or(
+        &self,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<DictLatch, DbErr> {
+        let x = self.operation_lock.clone().write_owned();
+        let x = unless(give_up, x).await?;
+        // Nobody keeps the mutex alone.
+        let m = self.mutex_enter().await;
+        Ok(DictLatch::Exclusive(x, Arc::new(Some(m))))
+    }
+
+    /// [`Self::freeze_data_dictionary`], or `Interrupted` if the latch isn't
+    /// free when `give_up` ends.
+    pub async fn freeze_data_dictionary_or(
+        &self,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<DictLatch, DbErr> {
+        unless(give_up, self.freeze_data_dictionary()).await
     }
 
     /// Whether anyone holds the operation latch, in either mode.

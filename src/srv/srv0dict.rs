@@ -396,10 +396,12 @@ impl Srv {
     /// `ddl_drop_tables_in_background`: drops the tables of the background
     /// drop list (tables dropped while cursors had them open) whose
     /// handles are now closed, each in a transaction of its own. Returns
-    /// the number of tables still waiting.
+    /// the number of tables still waiting. Once a shutdown has begun, it only
+    /// goes on while the dictionary latch is free (else `Interrupted`).
     pub async fn drop_tables_in_background(&self) -> Result<usize, DbErr> {
         for id in self.dict.background_drop_list() {
-            let latch = self.dict.lock_data_dictionary().await;
+            let give_up = self.trx_sys.closing();
+            let latch = self.dict.lock_data_dictionary_or(give_up).await?;
             let g = latch.mutex_guard().expect("exclusive");
             let t = self
                 .loader()
