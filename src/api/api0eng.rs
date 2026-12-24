@@ -487,7 +487,7 @@ impl Engine {
             .await
     }
 
-    async fn startup_impl(
+    pub(super) async fn startup_impl(
         config: Config,
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,

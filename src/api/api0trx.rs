@@ -183,6 +183,11 @@ impl Trx {
         }
     }
 
+    /// The LSN a transaction reads at, if it was begun at a past LSN.
+    pub fn as_of_lsn(&self) -> Option<Lsn> {
+        self.trx.as_ref().and_then(|t| t.as_of_lsn())
+    }
+
     /// `ib_trx_start`: restarts a handle in `IB_TRX_NOT_STARTED` state
     /// (for example after the deadlock detector rolled it back).
     /// `DB_ERROR` if it is already active.

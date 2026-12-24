@@ -106,6 +106,9 @@ pub struct TrxInner {
     pub deadlock_mark: bool,
     /// The consistent read view (`trx->read_view`).
     pub read_view: Option<crate::read::read0read::ReadViewHandle>,
+    /// For a read-only transaction as of a past LSN, that LSN: the read
+    /// view is of then, and the transaction cannot be started again.
+    pub as_of_lsn: Option<Lsn>,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -242,6 +245,11 @@ impl Trx {
         self.inner.lock().state
     }
 
+    /// The LSN a transaction of [`TrxSys::trx_begin_at_lsn`] reads at.
+    pub fn as_of_lsn(&self) -> Option<Lsn> {
+        self.inner.lock().as_of_lsn
+    }
+
     /// `trx->undo_no`.
     pub fn get_undo_no(&self) -> UndoNo {
         self.undo_no.load(Ordering::Acquire)
@@ -309,7 +317,8 @@ impl Trx {
         let sys = self.sys()?;
         let (id, flush) = {
             let mut inner = self.inner.lock();
-            if inner.state != TrxState::NotStarted {
+            if inner.state != TrxState::NotStarted || inner.as_of_lsn.is_some()
+            {
                 return Err(DbErr::Error);
             }
             let mut st = sys.state();
@@ -816,6 +825,19 @@ impl TrxSys {
         let trx = self.trx_allocate();
         trx.set_isolation_level(level);
         trx.start().await?;
+        Ok(trx)
+    }
+
+    /// A started transaction whose consistent reads see the database as of
+    /// `lsn`. The caller must not write or lock with it. Errors as
+    /// [`TrxSys::read_view_open_at_lsn`].
+    pub async fn trx_begin_at_lsn(&self, lsn: Lsn) -> Result<Arc<Trx>, DbErr> {
+        let view = self.read_view_open_at_lsn(lsn).await?;
+        let trx = self.trx_begin(IsolationLevel::RepeatableRead).await?;
+        let mut i = trx.lock_inner();
+        i.read_view = Some(view);
+        i.as_of_lsn = Some(lsn);
+        drop(i);
         Ok(trx)
     }
 

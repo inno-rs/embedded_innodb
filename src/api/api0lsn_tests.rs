@@ -7,13 +7,18 @@ use crate::{
     innodb::innodb0types::Lsn, srv::Srv, trx::trx0purge::HistoryRetention,
 };
 
-async fn start(dir: &std::path::Path, redo: bool) -> Engine {
+pub(super) fn config_in(dir: &std::path::Path) -> Config {
     let mut c = Config::new();
     let home = format!("{}/", dir.display());
     c.set_text("data_home_dir", &home).unwrap();
     c.set_text("log_group_home_dir", &home).unwrap();
     c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
     c.set_int("log_file_size", 4 << 20).unwrap();
+    c
+}
+
+async fn start(dir: &std::path::Path, redo: bool) -> Engine {
+    let c = config_in(dir);
     if redo {
         Engine::startup(c, Some("Barracuda")).await.unwrap()
     } else {

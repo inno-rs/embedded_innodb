@@ -490,7 +490,7 @@ impl<'t> Cursor<'t> {
     /// cursor without cluster access, a secondary row tuple with cluster
     /// access); here the record is decoded with its own index.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
-        self.require_trx()?;
+        let past = self.require_trx()?.as_of_lsn().is_some();
         let srv = self.srv()?;
         let index = self.index;
         let l = self.live()?;
@@ -524,7 +524,10 @@ impl<'t> Cursor<'t> {
             }
         };
         match rec {
-            Some((rec, ix)) if !rec.is_deleted() => {
+            // The search found the row, but an entry of a secondary index
+            // is as it is now: it may be delete-marked since. 1.0.6 does
+            // not find the row then; a read as of a past LSN has to.
+            Some((rec, ix)) if past || !rec.is_deleted() => {
                 read_tuple(&srv, &rt, ix, &rec, row).await
             }
             _ => Err(Error::new(DbErr::RecordNotFound)),
