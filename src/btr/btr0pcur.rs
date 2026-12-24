@@ -426,7 +426,9 @@ impl BtrPcur {
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(btr0shuttle_tests::RELEASE_FIRST) {
             io.release_page(page);
-            crate::ut::ut0sync::yield_now().await;
+            for _ in 0..20 {
+                crate::ut::ut0sync::yield_now().await;
+            }
         }
         io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
         let inf = page_get_infimum_rec(frame(io, next).await?);
