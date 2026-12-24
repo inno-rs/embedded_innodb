@@ -14,6 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -25,7 +26,7 @@ use crate::{
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
             PoolDeps, ShutdownFlush,
-            runtime::{BoxFuture, TokioRuntime},
+            runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
             wal::{LsnSource, WalFlush},
         },
     },
@@ -671,6 +672,111 @@ pub(crate) async fn exhaustion_times_out_then_recovers<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Tokio without timers: a task that only a timer would wake sleeps for
+/// ever.
+#[derive(Debug)]
+struct NoTimer(Arc<TokioRuntime>);
+
+impl Spawner for NoTimer {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        self.0.spawn(f);
+    }
+}
+
+impl Sleeper for NoTimer {
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A pool of four frames without timers.
+fn pool_without_timers<F: PoolFactory>(env: &Env) -> F::P {
+    let mut deps = env.deps();
+    deps.runtime = Arc::new(NoTimer(TokioRuntime::current()));
+    F::make(env, cfg(4), deps)
+}
+
+/// Reads page 50 into a full pool. `free` makes a frame evictable, once the
+/// read waits for that. It has to wake it.
+async fn wakes_a_waiter<P: BufferPool>(p: &P, free: impl Future) {
+    let wait = Duration::from_secs(10);
+    let read = tokio::time::timeout(wait, get(p, 50, LatchMode::Shared));
+    let (r, _) = tokio::join!(read, async {
+        while p.stats().waited_for_free == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        free.await
+    });
+    drop(r.expect("nobody woke the waiter").unwrap());
+}
+
+/// All pages are being written by another task (trees C8).
+pub(crate) async fn end_of_a_flush_wakes_a_waiter<F: PoolFactory>() {
+    let env = Env::new();
+    let p = pool_without_timers::<F>(&env);
+    for n in 0..4 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    let read = async {
+        gate.reached.notified().await;
+        wakes_a_waiter(&p, async { gate.open.notify_one() }).await;
+    };
+    let (r, ()) = tokio::join!(p.flush_list_up_to(Lsn::MAX, 4), read);
+    assert_eq!(r.unwrap().pages_written, 4);
+    F::quiescent(&p).await;
+}
+
+/// A task that waits for the latch of a page is cancelled after the latch
+/// was released. Until then it keeps the page in the pool (trees C8).
+pub(crate) async fn cancelled_latch_wait_wakes_a_waiter<F: PoolFactory>() {
+    let env = Env::new();
+    let p = pool_without_timers::<F>(&env);
+    let mut held = Vec::new();
+    for n in 0..4 {
+        held.push(get(&p, n, LatchMode::Exclusive).await.unwrap());
+    }
+    let mut cancelled = Box::pin(get(&p, 3, LatchMode::Exclusive));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    let last = held.pop();
+    wakes_a_waiter(&p, async {
+        drop(last);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(cancelled);
+    })
+    .await;
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+/// The only page that isn't held is released just when another task finds no
+/// frame and begins to wait (trees C8).
+pub(crate) async fn release_meets_a_new_waiter<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(pool_without_timers::<F>(&env));
+    for i in 0..5_000u32 {
+        let mut held = Vec::new();
+        for n in 0..4 {
+            held.push(get(&*p, n, LatchMode::Shared).await.unwrap());
+        }
+        let p2 = p.clone();
+        let read = tokio::spawn(async move {
+            drop(get(&*p2, 50, LatchMode::Shared).await.unwrap());
+        });
+        for _ in 0..i % 1_000 {
+            std::hint::spin_loop();
+        }
+        held.pop();
+        let r = tokio::time::timeout(Duration::from_secs(10), read).await;
+        r.expect("nobody woke the waiter").unwrap();
+    }
+    assert!(p.stats().waited_for_free > 0);
+    F::quiescent(&p).await;
+}
+
 // ---------------------------------------------------------------------
 // Dirty tracking, flush, WAL, reopen
 // ---------------------------------------------------------------------
@@ -1238,6 +1344,9 @@ macro_rules! conformance_suite {
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
             exhaustion_times_out_then_recovers,
+            end_of_a_flush_wakes_a_waiter,
+            cancelled_latch_wait_wakes_a_waiter,
+            release_meets_a_new_waiter,
             flush_list_order_and_wal,
             write_flush_reopen_verify,
             no_flush_shutdown_discards,
