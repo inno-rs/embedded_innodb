@@ -115,6 +115,17 @@ impl PageEnv {
         })
     }
 
+    /// `log_free_check`: for a task that locks a rollback segment before it
+    /// starts its mini-transaction with [`PageEnv::mtr_nested`]. Whoever has
+    /// the segment must not wait for log space: a writer may wait for the
+    /// segment with the page latched that the checkpoint needs.
+    pub async fn free_check(&self) -> Result<(), DbErr> {
+        match self {
+            PageEnv::Mem(_) => Ok(()),
+            PageEnv::Pool(s) => s.log.log_free_check(&s.pool).await,
+        }
+    }
+
     /// `mtr_start` without `log_free_check`: for a mini-transaction that
     /// this task opens while it holds page latches of another one (the
     /// undo record written in the middle of a B-tree modification,

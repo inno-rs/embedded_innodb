@@ -649,6 +649,7 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
+            sys.io().free_check().await?;
             let mut rseg = rseg.lock().await;
             if logs.update_undo.is_some() {
                 // Number and transaction list entry change together, as in
@@ -669,7 +670,7 @@ impl Trx {
                 }
             }
             // One mini-transaction, as trx_commit_off_kernel.
-            let mut m = sys.io().mtr().await?;
+            let mut m = sys.io().mtr_nested().await?;
             let r = async {
                 if let Some(u) = logs.insert_undo.as_mut() {
                     trx_undo_set_state_at_finish(&mut m, &rseg, u).await?;
@@ -785,8 +786,9 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
+            sys.io().free_check().await?;
             let _rseg = rseg.lock().await;
-            let mut m = sys.io().mtr().await?;
+            let mut m = sys.io().mtr_nested().await?;
             let r = async {
                 if let Some(u) = logs.insert_undo.as_mut() {
                     trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
@@ -904,7 +906,8 @@ pub(crate) async fn trx_undo_insert_cleanup(
         if undo.state != TrxUndoState::ToFree {
             return Err(DbErr::Corruption);
         }
-        let mut m = sys.io().mtr().await?;
+        // The caller has locked the segment.
+        let mut m = sys.io().mtr_nested().await?;
         let r = trx_undo_seg_free(&mut m, rseg, &undo).await;
         m.commit().await?;
         r?;

@@ -290,6 +290,7 @@ impl TrxPurge {
         p: &mut PurgeInner,
     ) -> Result<(), DbErr> {
         let rseg = self.rseg(p.rseg_id)?;
+        self.sys.io().free_check().await?;
         let mut rseg = rseg.lock().await;
         if rseg.last_page_no == FILL_NULL {
             return Err(DbErr::Corruption);
@@ -298,7 +299,7 @@ impl TrxPurge {
         p.purge_undo_no = 0;
         p.next_stored = false;
         p.n_pages_handled += 1;
-        let mut io = self.sys.io().mtr().await?;
+        let mut io = self.sys.io().mtr_nested().await?;
         let prev = flst_get_prev_addr(
             &mut io,
             rseg.space,
@@ -538,6 +539,7 @@ impl TrxPurge {
                 continue;
             }
             let rseg = self.rseg(id)?;
+            self.sys.io().free_check().await?;
             let mut rseg = rseg.lock().await;
             let mut removed = 0;
             let r = self
@@ -577,7 +579,7 @@ impl TrxPurge {
         limit_undo_no: u64,
         removed: &mut u32,
     ) -> Result<(), DbErr> {
-        let mut io = self.sys.io().mtr().await?;
+        let mut io = self.sys.io().mtr_nested().await?;
         let r = Self::truncate_rseg_history_in(
             &mut io,
             rseg,
@@ -709,6 +711,7 @@ impl TrxPurge {
         self.advance_retention();
         let (old, view) = {
             let mut p = self.inner.lock().await;
+            let _latch = self.sys.shared.purge_latch.write().await;
             let v = self.sys.purge_view_open();
             p.view = v.clone();
             p.state = PurgeState::On;

@@ -5,24 +5,33 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use crate::{
+        buf::pool::PoolImpl,
         fil::fil0types::FILL_NULL,
         fsp::{
-            fsp0fsp::fsp_validate, fsp0io::MemSpaces,
+            fsp0fsp::fsp_validate,
+            fsp0io::{FspIo, MemSpaces},
             fsp0sys::create_system_tablespace,
         },
         fut::fut0lst::flst_get_len,
-        innodb::innodb0types::{DbErr, TrxId},
+        innodb::innodb0types::{DbErr, Lsn, TrxId},
         lock::{
             lock0lock::LockSys,
             lock0trx::{IsolationLevel, LockTrx, TrxHandle},
             lock0types::LockMode,
         },
+        log::log0log::Log,
+        mtr::mtr0env::PageEnv,
+        page::page0types::PageWrite,
+        read::read0read::ReadView,
+        tests::test0pool::{PoolFixture, PoolOpts},
         trx::{
+            trx0purge::{PurgeRec, RowPurge, TrxPurge},
             trx0rec::{
                 ModifyOp, ModifyRec, NoExtern, RollPtr, TRX_UNDO_DEL_MARK_REC,
                 TRX_UNDO_INSERT_REC, TRX_UNDO_UPD_EXIST_REC,
@@ -418,6 +427,133 @@ mod tests {
         // Rolling back a transaction that is not started does nothing.
         t.rollback(&mut row).await.unwrap();
         assert_eq!(row.undone.len(), 40);
+    }
+
+    /// A page that somebody has latched, and that keeps the checkpoint back.
+    struct FullLog {
+        io: PageEnv,
+        log: Arc<Log>,
+        oldest: Lsn,
+    }
+
+    impl FullLog {
+        const LEAF: u32 = 500;
+        const OTHER: u32 = 501;
+
+        async fn write(&self, page: u32) {
+            let mut m = self.io.mtr_nested().await.unwrap();
+            m.page_mut(0, page).await.unwrap().write_bytes(100, &[1; 8000]);
+            m.commit().await.unwrap();
+        }
+
+        /// Writes so much that nobody gets log space before the next
+        /// checkpoint.
+        async fn fill(&self) {
+            let max_age = self.log.ages().unwrap().max_checkpoint_age;
+            while self.log.get_lsn() - self.oldest <= max_age {
+                self.write(Self::OTHER).await;
+            }
+        }
+    }
+
+    impl RowUndo for FullLog {
+        async fn undo_insert(
+            &mut self,
+            _: &Trx,
+            _: &UndoRecToApply,
+        ) -> Result<(), DbErr> {
+            self.fill().await;
+            Ok(())
+        }
+        async fn undo_modify(
+            &mut self,
+            _: &Trx,
+            _: &UndoRecToApply,
+        ) -> Result<(), DbErr> {
+            unreachable!()
+        }
+    }
+
+    impl RowPurge for FullLog {
+        async fn purge(
+            &mut self,
+            _: &PurgeRec,
+            _: &ReadView,
+        ) -> Result<(), DbErr> {
+            self.fill().await;
+            Ok(())
+        }
+    }
+
+    /// Nobody waits for log space with the rollback segment locked. The
+    /// checkpoint may need a page that is latched by a writer, which waits
+    /// for the segment.
+    #[rstest]
+    #[tokio::test]
+    async fn a_full_log_does_not_block_the_rollback_segment(
+        #[values("commit", "prepare", "rollback", "purge")] op: &str,
+    ) {
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        opts.log_file_size = 1 << 20;
+        let fx = PoolFixture::create(&opts, &[(0, 640)]).await;
+        let io = fx.env();
+        let mut m = io.mtr().await.unwrap();
+        create_system_tablespace(&mut m, 640).await.unwrap();
+        m.commit().await.unwrap();
+        for page in [FullLog::LEAF, FullLog::OTHER] {
+            m.page_create(0, page).await.unwrap();
+            m.commit().await.unwrap();
+        }
+        let sys = open(io.clone()).await.0;
+        let begin = || sys.trx_begin(IsolationLevel::RepeatableRead);
+        let trx = begin().await.unwrap();
+        trx.set_support_xa(op == "prepare");
+        if op == "purge" {
+            update(&trx, b"a", b"o", true).await;
+            trx.commit().await.unwrap();
+        } else {
+            insert(&trx, b"a").await;
+        }
+        let writer = begin().await.unwrap();
+
+        let pool = &fx.stack.pool;
+        fx.log.make_checkpoint_at(pool, None, true).await.unwrap();
+        let oldest = fx.log.get_lsn();
+        let mut full = FullLog { io: io.clone(), log: fx.log.clone(), oldest };
+        full.write(FullLog::LEAF).await;
+        let mut leaf = io.mtr_nested().await.unwrap();
+        leaf.page_mut(0, FullLog::LEAF).await.unwrap();
+        let task = match op {
+            "commit" | "prepare" => {
+                full.fill().await;
+                let xa = op == "prepare";
+                tokio::spawn(async move {
+                    if xa {
+                        trx.prepare(Xid::default()).await
+                    } else {
+                        trx.commit().await
+                    }
+                })
+            }
+            "rollback" => {
+                tokio::spawn(async move { trx.rollback(&mut full).await })
+            }
+            _ => {
+                let purge = TrxPurge::new(&sys);
+                tokio::spawn(
+                    async move { purge.run_until_idle(&mut full).await },
+                )
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "it did not wait for log space");
+        let limit = Duration::from_secs(20);
+        tokio::time::timeout(limit, insert(&writer, b"b"))
+            .await
+            .expect("the rollback segment is locked");
+        leaf.commit().await.unwrap();
+        let end = tokio::time::timeout(limit, task).await;
+        end.expect("it waits forever").unwrap().unwrap();
     }
 
     #[tokio::test]

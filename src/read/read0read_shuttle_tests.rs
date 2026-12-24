@@ -47,7 +47,9 @@ use crate::{
     page::page0types::PageWrite,
     read::{
         read0read_tests::tests::{Row, Rows, insert, modify},
-        row0vers::row_vers_build_for_consistent_read,
+        row0vers::{
+            row_vers_build_for_consistent_read, trx_undo_prev_version_build,
+        },
     },
     tests::test0shuttle::{assert_bug_is_found, check_n},
     trx::{
@@ -72,6 +74,7 @@ const LOST: &str = "the history of an open view was purged";
 const BROKEN_PROMISE: &str = "history was purged that the retention keeps";
 const WRONG_VERSION: &str = "the view sees the wrong version";
 const WRONG_ORDER: &str = "purge went back to an older log";
+const REUSED: &str = "the undo page belongs to somebody else";
 const OVERLOOKED: &str = "purge has overlooked a log";
 
 /// Runs the background work of the pool, which only reads pages, at once.
@@ -557,6 +560,60 @@ fn purge_meets_commits() {
             assert!(db.rows.lock().await.is_empty(), "{OVERLOOKED}");
         })
     });
+}
+
+/// Reads an older version without a view of its own, as the search for an
+/// implicit lock does, while the writer commits, purge frees the undo log and
+/// another transaction uses its page.
+#[test]
+fn undo_reads_meet_purge() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let sys = trx_sys().await;
+            // So large that each update has an undo page of its own, which
+            // purge frees.
+            let val = |v: u8| vec![v; UNIV_PAGE_SIZE * 4 / 5];
+            let level = IsolationLevel::RepeatableRead;
+            let mut rows = Vec::new();
+            for key in 0..=1 {
+                let trx = sys.trx_begin(level).await.unwrap();
+                rows.push(insert(&trx, &[key], &val(key)).await);
+                trx.commit().await.unwrap();
+            }
+            let writer = sys.trx_begin(level).await.unwrap();
+            let rec = modify(&writer, &rows[0], Some(&[9])).await;
+            let sys2 = sys.clone();
+            let reader = spawn(async move {
+                trx_undo_prev_version_build(&sys2, &mut Rows, &rec).await
+            });
+            writer.commit().await.unwrap();
+            let purge = TrxPurge::new(&sys);
+            purge.run_until_idle(&mut NoRows).await.unwrap();
+            // The second one has the same rollback segment as the writer.
+            for _ in 0..2 {
+                let trx = sys.trx_begin(level).await.unwrap();
+                modify(&trx, &rows[1], Some(&[9])).await;
+                trx.commit().await.unwrap();
+            }
+            match reader.await.unwrap() {
+                Ok(prev) => assert_eq!(prev.unwrap().val, val(0), "{REUSED}"),
+                Err(e) => assert_eq!(e, DbErr::MissingHistory, "{REUSED}"),
+            }
+        })
+    });
+}
+
+/// There is nothing to purge in the table.
+struct NoRows;
+
+impl RowPurge for NoRows {
+    async fn purge(
+        &mut self,
+        _: &PurgeRec,
+        _: &ReadView,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
 }
 
 // -------------------------------------------------------------------

@@ -41,7 +41,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 use turmoil_fs::{Fs, FsConfig, shim::std::fs};
 
 use crate::{
@@ -453,6 +453,35 @@ impl Disk {
         if !self.0.st.lock().failed {
             failed.await;
         }
+    }
+
+    /// Runs `work` and everything it starts until it ends, or until the power
+    /// fails, which gives the time of that. Then all of it stops where it is.
+    pub(crate) fn live<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Instant> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let _files = self.enter();
+        let mut work = Box::pin(work);
+        let result = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.failed() => Err(Instant::now()),
+                result = &mut work => Ok(result),
+                // Everything waits for something that never comes.
+                _ = tokio::time::sleep(Duration::from_secs(3600)) => {
+                    panic!("the engine hangs")
+                }
+            }
+        });
+        // Dropping it would run code that a machine without power does not.
+        std::mem::forget((rt, work));
+        result
     }
 
     /// Drops what was not durable, and powers on again.
