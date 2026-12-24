@@ -53,7 +53,9 @@ fn log_first(trace: &Trace) {
 
 /// The log of a commit is synced before the commit returns, if
 /// `flush_log_at_trx_commit` is 1, and so is all that the engine calls
-/// durable. After a power failure, recovery finds it.
+/// durable. After a power failure, recovery finds it. (It needn't find all
+/// that was synced: a write can go on in the next log file, and if only the
+/// first part was synced, that ends in the middle of a mini-transaction.)
 fn durable_means_synced(trace: &Trace) {
     trace.each(|c: &TrxCommitted, before| {
         let Some(lsn) = c.lsn.filter(|_| c.flush_mode == 1) else {
@@ -79,10 +81,10 @@ fn durable_means_synced(trace: &Trace) {
         })
     });
     trace.each(|r: &LogRecovered, before| {
-        let log = before.last::<LogSynced>().map_or(0, |e| e.up_to);
+        let log = before.last::<LogDurable>().map_or(0, |e| e.up_to);
         (r.up_to >= log).or_fail(|| {
             format!(
-                "recovery read the log up to LSN {}, but it was synced up \
+                "recovery read the log up to LSN {}, but it was durable up \
                  to {log}",
                 r.up_to
             )
