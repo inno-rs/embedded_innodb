@@ -71,9 +71,10 @@ pub struct DictSys {
     /// `dict_sys->row_id`: the next row id for tables without a primary
     /// key. An async mutex, as the header flush is I/O.
     row_id: AsyncMutex<u64>,
-    /// `ddl_drop_list`: tables whose DROP waits for their handles to
-    /// close.
-    drop_list: Mutex<Vec<DictName>>,
+    /// `ddl_drop_list`: the ids of tables whose DROP waits for their
+    /// handles to close. 1.0.6 keeps names, and so drops a new table that
+    /// got the name of a queued one.
+    drop_list: Mutex<Vec<u64>>,
 }
 
 /// `dict_sys->mutex` held across `.await` points.
@@ -170,26 +171,26 @@ impl DictSys {
 
     /// `ddl_add_table_to_background_drop_list`: false if the table is
     /// already in the list.
-    pub fn add_to_background_drop_list(&self, name: &DictName) -> bool {
+    pub fn add_to_background_drop_list(&self, table_id: u64) -> bool {
         let mut l = self.drop_list.lock().unwrap_or_else(|p| p.into_inner());
-        if l.contains(name) {
+        if l.contains(&table_id) {
             return false;
         }
-        l.push(name.clone());
+        l.push(table_id);
         true
     }
 
-    /// The tables waiting to be dropped in the background.
-    pub fn background_drop_list(&self) -> Vec<DictName> {
+    /// The ids of the tables waiting to be dropped in the background.
+    pub fn background_drop_list(&self) -> Vec<u64> {
         self.drop_list.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Removes `name` from the background drop list.
-    pub fn remove_from_background_drop_list(&self, name: &DictName) {
+    /// Removes table `table_id` from the background drop list.
+    pub fn remove_from_background_drop_list(&self, table_id: u64) {
         self.drop_list
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|n| n != name);
+            .retain(|id| *id != table_id);
     }
 
     /// `dict_table_replace_index_in_foreign_list`: the constraints of
@@ -538,6 +539,10 @@ impl DictSys {
             }
         }
         c.tables.insert(new_id, Arc::new(t));
+        let mut l = self.drop_list.lock().unwrap_or_else(|p| p.into_inner());
+        for id in l.iter_mut().filter(|id| **id == table_id) {
+            *id = new_id;
+        }
         Ok(())
     }
 

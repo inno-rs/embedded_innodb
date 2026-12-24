@@ -1901,3 +1901,165 @@ async fn trim_below_lsn_is_reader_safe_and_reclaims() {
 
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// `db/t` with the columns `a` (the key) and `b`, the rows (0, 0) to (4, 4)
+/// and no index on `b`.
+async fn table_without_index(e: &Engine) {
+    e.database_create("db").await.ok();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    for i in 0..5 {
+        insert_ab(e, &trx, i, i).await;
+    }
+    trx.commit().await.unwrap();
+}
+
+async fn insert_ab(e: &Engine, trx: &Trx, a: u32, b: u32) {
+    let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, a).unwrap();
+    row.write_u32(1, b).unwrap();
+    c.insert_row(&row).await.unwrap();
+}
+
+async fn create_by_b(e: &Engine) {
+    let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    ddl.schema_lock_exclusive().await.unwrap();
+    let mut idx = ddl.index_schema_create("by_b", "db/t").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    ddl.index_create(&idx).await.unwrap();
+    ddl.commit().await.unwrap();
+}
+
+/// The values of `b` in the order of the index `by_b`.
+async fn by_b(e: &Engine) -> Vec<u32> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut found = Vec::new();
+    {
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut c = c.open_index_using_name("by_b").await.unwrap();
+        c.set_cluster_access();
+        let mut row = c.clust_read_tuple_create();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            c.read_row(&mut row).await.unwrap();
+            found.push(row.read_u32(1).unwrap().unwrap());
+            r = c.next().await;
+        }
+    }
+    trx.commit().await.unwrap();
+    found
+}
+
+/// Writes through a cursor that was opened before the index was created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_cursor_maintains_a_new_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    let trx = e.trx_begin(TrxLevel::ReadCommitted).await.unwrap();
+    {
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.first().await.unwrap();
+        create_by_b(&e).await;
+        c.lock(LckMode::Ix).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        c.first().await.unwrap();
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let mut new = c.clust_read_tuple_create();
+        new.write_u32(0, 0).unwrap();
+        new.write_u32(1, 77).unwrap();
+        c.update_row(&old, &new).await.unwrap();
+        c.next().await.unwrap();
+        c.delete_row().await.unwrap();
+        new.write_u32(0, 9).unwrap();
+        new.write_u32(1, 9).unwrap();
+        c.insert_row(&new).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    assert_eq!(by_b(&e).await, [2, 3, 4, 9, 77]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// An insert that waits for a table lock behind the creation of an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_insert_maintains_a_new_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    let locks = e.srv().unwrap().trx_sys.lock_sys().clone();
+    let wait_for = async |n| {
+        while locks.n_suspended() < n {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let holder = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    insert_ab(&e, &holder, 10, 10).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, 11).unwrap();
+    row.write_u32(1, 11).unwrap();
+    tokio::join!(create_by_b(&e), async {
+        wait_for(1).await;
+        tokio::join!(async { c.insert_row(&row).await.unwrap() }, async {
+            wait_for(2).await;
+            holder.commit().await.unwrap();
+        });
+    });
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(by_b(&e).await, [0, 1, 2, 3, 4, 10, 11]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A drop that was queued must not take a new table of the same name,
+/// whether the queued one was dropped at once by a second call or renamed.
+/// A renamed one is still dropped.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_drop_spares_a_new_table_of_that_name(
+    #[values(false, true)] rename: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    let drop_table = async || {
+        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        ddl.schema_lock_exclusive().await.unwrap();
+        ddl.table_drop("db/t").await.unwrap();
+        ddl.commit().await.unwrap();
+    };
+    let c = e.open_table("db/t", None).await.unwrap();
+    drop_table().await;
+    drop(c);
+    if rename {
+        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        ddl.schema_lock_exclusive().await.unwrap();
+        ddl.table_rename("db/t", "db/old").await.unwrap();
+        ddl.commit().await.unwrap();
+    } else {
+        drop_table().await;
+    }
+    table_without_index(&e).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert_eq!(count_rows(&e, None).await, 5);
+    assert_eq!(
+        e.table_get_id("db/old").await.unwrap_err().code(),
+        DbErr::TableNotFound
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

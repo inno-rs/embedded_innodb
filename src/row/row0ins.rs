@@ -497,28 +497,30 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> (Result<(), DbErr>, Option<crate::lock::lock0lock::LockWait>) {
+    let mut wait = None;
+    let locked = async {
+        trx.start_if_not_started().await?;
+        if node.state == InsState::SetIxLock {
+            if node.trx_id != trx.id() {
+                env.lock_table_ix(trx, &mut node.table, &mut wait)?;
+                node.trx_id = trx.id();
+            }
+            node.state = InsState::AllocRowId;
+        }
+        Ok(())
+    }
+    .await;
+    if locked.is_err() {
+        return (locked.and(io.commit().await), wait);
+    }
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
     let r = async {
-        trx.start_if_not_started().await?;
         row_set_sys_col(&table, &mut node.row, DATA_TRX_ID, trx.id());
         // row_ins_alloc_sys_fields: DB_ROLL_PTR has its 7 bytes from the
         // start (the undo log fills them in), so the size the B-tree
         // checks before the insert is the size of the record it inserts.
         row_set_sys_col(&table, &mut node.row, DATA_ROLL_PTR, 0);
-        if node.state == InsState::SetIxLock {
-            if node.trx_id != trx.id() {
-                let st = env.sys.lock_sys().lock_table(
-                    0,
-                    &trx_handle(trx),
-                    table.id(),
-                    LockMode::IX,
-                )?;
-                lock_status(st, &mut rt.wait)?;
-                node.trx_id = trx.id();
-            }
-            node.state = InsState::AllocRowId;
-        }
         if node.state == InsState::AllocRowId {
             if !table.clust().is_unique() {
                 let id = env.row_ids.next()?;

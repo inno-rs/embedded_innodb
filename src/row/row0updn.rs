@@ -35,7 +35,7 @@ use crate::{
     data::data0types::{DATA_TRX_ID, DTuple},
     dict::dict0mem::DictName,
     innodb::innodb0types::{DbErr, TrxId},
-    lock::{lock0lock::LockWait, lock0types::LockMode},
+    lock::lock0lock::LockWait,
     page::page0page::page_rec_get_heap_no,
     rem::rem0rec::rec_get_offsets,
     row::{
@@ -49,7 +49,7 @@ use crate::{
             row_build, row_build_index_entry, row_get_rec_trx_id,
             row_search_index_entry,
         },
-        row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
+        row0trx::{ExtPrefixes, RowTrx},
         row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{
             Upd, row_upd_changes_ord_field_binary, row_upd_replace,
@@ -682,26 +682,25 @@ pub(crate) async fn row_upd_step_low<IO: BtrIo + ?Sized>(
     parent: Option<&FkNode<'_>>,
 ) -> (Result<(), DbErr>, Option<LockWait>) {
     let fx = FkEnv { env, trx, parent };
-    let table = node.table.clone();
-    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
-    let r = async {
+    let mut wait = None;
+    let locked = async {
         trx.start_if_not_started().await?;
         // The client interface sets the IX lock when the cursor is
         // opened for a modifying read; take it here if it is missing
         // (the lock system requires it for record modify checks).
         if node.trx_id != trx.id() {
-            let st = env.sys.lock_sys().lock_table(
-                0,
-                &trx_handle(trx),
-                table.id(),
-                LockMode::IX,
-            )?;
-            lock_status(st, &mut rt.wait)?;
+            env.lock_table_ix(trx, &mut node.table, &mut wait)?;
             node.trx_id = trx.id();
         }
-        row_upd_boxed(io, &mut rt, &fx, node).await
+        Ok(())
     }
     .await;
+    if locked.is_err() {
+        return (locked.and(io.commit().await), wait);
+    }
+    let table = node.table.clone();
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    let r = row_upd_boxed(io, &mut rt, &fx, node).await;
     let r = r.and(io.commit().await);
     (r, rt.wait.take())
 }

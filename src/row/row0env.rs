@@ -10,9 +10,17 @@ use parking_lot::RwLock;
 use crate::{
     dict::{dict0dict::DictSys, dict0mem::DictTable},
     innodb::innodb0types::DbErr,
-    lock::lock0lock::{LockSys, LockWait},
+    lock::{
+        lock0lock::{LockSys, LockWait},
+        lock0types::LockMode,
+    },
     mtr::mtr0env::PageEnv,
-    row::{row0row::RowIdAlloc, row0types::RowTable, row0undo::RowUndoer},
+    row::{
+        row0row::RowIdAlloc,
+        row0trx::{lock_status, trx_handle},
+        row0types::RowTable,
+        row0undo::RowUndoer,
+    },
     trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxSavept},
 };
 
@@ -163,6 +171,38 @@ impl RowEnv {
     /// The table with id `id`.
     pub fn table(&self, id: u64) -> Option<Arc<RowTable>> {
         self.tables.read().get(&id).cloned()
+    }
+
+    /// Takes the IX lock on `table` for a statement of `trx` that modifies
+    /// its rows, then replaces `table` by its current definition: a cursor
+    /// can be older than an index, and an index can be created during the
+    /// wait for the lock, but not while the lock is held.
+    /// `DB_TABLESPACE_DELETED` if the table was rebuilt (truncated).
+    pub(crate) fn lock_table_ix(
+        &self,
+        trx: &Arc<Trx>,
+        table: &mut Arc<RowTable>,
+        wait: &mut Option<LockWait>,
+    ) -> Result<(), DbErr> {
+        let st = self.lock_sys().lock_table(
+            0,
+            &trx_handle(trx),
+            table.id(),
+            LockMode::IX,
+        )?;
+        lock_status(st, wait)?;
+        // A table that isn't registered is one of a test, or is being
+        // dropped.
+        if let Some(now) = self.table(table.id())
+            && !Arc::ptr_eq(&now, table)
+        {
+            let (a, b) = (&now.clust().def, &table.clust().def);
+            if (a.id, a.space, a.page) != (b.id, b.space, b.page) {
+                return Err(DbErr::TablespaceDeleted);
+            }
+            *table = now;
+        }
+        Ok(())
     }
 
     /// The [`RowUndo`](crate::trx::trx0roll::RowUndo) of this
