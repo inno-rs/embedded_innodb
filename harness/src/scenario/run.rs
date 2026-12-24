@@ -9,6 +9,7 @@
 //! on with the next step on the same files.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{BufRead, BufReader, Read},
     panic::Location,
@@ -21,7 +22,8 @@ use std::{
 use super::{
     Scenario, Step, Table,
     play::{
-        Action, Crash, End, Expected, Failure, explain, line, play, tables,
+        Action, Crash, End, Expected, Failure, Moments, Op, explain, line,
+        play, tables,
     },
 };
 use crate::{
@@ -39,6 +41,9 @@ const LIMIT: Duration = Duration::from_secs(60);
 const SCENARIO_ENV: &str = "SCENARIO";
 const ENGINE_ENV: &str = "SCENARIO_ENGINE";
 const DIR_ENV: &str = "SCENARIO_DIR";
+/// In that directory: the moments that were remembered before a crash, as
+/// lines of LSN and name. Only a file outlives the process.
+const MOMENTS_FILE: &str = "moments";
 /// The number of the step to begin with, after a crash.
 const FROM_ENV: &str = "SCENARIO_FROM";
 
@@ -100,7 +105,20 @@ impl Scenario {
             .steps
             .iter()
             .any(|(_, step)| matches!(step.action, Action::Crash(_)));
+        let truncates = self.steps.iter().any(|(_, step)| {
+            matches!(
+                step.action,
+                Action::Statement { op: Op::Truncate(_), .. }
+            )
+        });
+        // Without this step no moment can be remembered.
+        let past = self
+            .steps
+            .iter()
+            .any(|(_, step)| matches!(step.action, Action::KeepHistory));
         match on {
+            On::Model | On::CLibrary if past => Some("it can't read the past"),
+            On::Model if truncates => Some("it can't truncate a table"),
             On::Model if waits => Some("it has no locks to wait for"),
             On::CLibrary if waits => Some("it does not tell who waits"),
             On::CLibrary if crashes => Some("only our engine is killed"),
@@ -164,10 +182,11 @@ impl Scenario {
         model: &'static ModelShared,
         story: &mut Vec<String>,
     ) -> End {
+        let moments = Moments::default();
         let mut from = 0;
         loop {
             let say = &mut |line| story.push(line);
-            match play(&self.steps, from, model, LIMIT, say) {
+            match play(&self.steps, from, model, &moments, LIMIT, say) {
                 End::CrashBefore(next) => {
                     model.crash();
                     from = next;
@@ -226,8 +245,13 @@ impl Scenario {
         let mut say = |line| println!("{STORY}{line}");
         let from: usize = env::var(FROM_ENV)
             .map_or(0, |n| n.parse().expect("set by the test"));
+        let dir = env::var(DIR_ENV).expect("set by the test");
+        let file = Path::new(&dir).join(MOMENTS_FILE);
+        let moments = if from > 0 { load(&file) } else { Moments::default() };
         let end = match start_engine(&self.steps[..from]) {
-            Ok(engine) => play(&self.steps, from, engine, LIMIT, &mut say),
+            Ok(engine) => {
+                play(&self.steps, from, engine, &moments, LIMIT, &mut say)
+            }
             Err(found) => {
                 say(line("then", "the engine starts", "FAILED"));
                 let expected = "the engine to start".into();
@@ -240,11 +264,31 @@ impl Scenario {
         match end {
             End::Passed => println!("{PASSED}"),
             End::Failed => println!("{FAILED}"),
-            End::CrashBefore(next) => println!("{CRASHED}{next}"),
+            End::CrashBefore(next) => {
+                save(&moments, &file);
+                println!("{CRASHED}{next}");
+            }
         }
         let _ = std::io::stdin().read(&mut [0]);
         std::process::exit(0);
     }
+}
+
+fn save(moments: &Moments, file: &Path) {
+    let moments = moments.lock().unwrap();
+    let lines: String =
+        moments.iter().map(|(name, lsn)| format!("{lsn} {name}\n")).collect();
+    std::fs::write(file, lines).expect("the directory is ours");
+}
+
+fn load(file: &Path) -> Moments {
+    let lines = std::fs::read_to_string(file).expect("written at the crash");
+    let moment = |line: &str| {
+        let (lsn, name) = line.split_once(' ')?;
+        Some((name.to_owned(), lsn.parse().ok()?))
+    };
+    let moments = lines.lines().map(|l| moment(l).expect("a moment"));
+    Moments::new(moments.collect::<BTreeMap<_, _>>().into())
 }
 
 /// The engine of a child process, on files that have the tables of the

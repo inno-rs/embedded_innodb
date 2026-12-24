@@ -12,7 +12,10 @@ use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
     time::Duration,
 };
 
@@ -21,7 +24,7 @@ use super::{
     table::{Table, count, show_row},
 };
 use crate::engine::{
-    DbErr, Engine, Key, OpResult, Row, ScanSpec, SharedEngine, TrxLevel,
+    DbErr, Engine, Key, Lsn, OpResult, Row, ScanSpec, SharedEngine, TrxLevel,
 };
 
 /// What a step does.
@@ -47,6 +50,10 @@ pub(super) enum Action {
     IndexesValid,
     Crash(Crash),
     Restart,
+    KeepHistory,
+    TrimHistory {
+        before: String,
+    },
     MayStayOpen {
         session: String,
     },
@@ -60,20 +67,26 @@ pub(super) enum Crash {
     ProcessKilled,
 }
 
-/// A statement of a session.
+/// A statement of a session. A commit may have a name for its moment, which
+/// is then one of the [`Moments`].
 #[derive(Clone, Debug)]
 pub(super) enum Op {
     Begin(TrxLevel),
-    Commit,
+    BeginAsOf(String),
+    Commit(Option<String>),
     Rollback,
     Savepoint(String),
     RollbackTo(String),
     Insert { table: String, row: Row },
     Update { table: String, key: Key, row: Row },
     Delete { table: String, key: Key },
+    Truncate(String),
     Get { table: String, index: Option<String>, key: Key },
     Scan { table: String, index: Option<String> },
 }
+
+/// The LSNs of the commits that are remembered, by name.
+pub(super) type Moments = Arc<Mutex<BTreeMap<String, Lsn>>>;
 
 /// How a statement must end.
 #[derive(Clone, Debug)]
@@ -136,6 +149,8 @@ struct Player<'a> {
     /// The tables given so far.
     tables: HashMap<&'a str, &'a Table>,
     sessions: BTreeMap<&'a str, SessionState<'a>>,
+    moments: Moments,
+    keeps_history: bool,
     events: Receiver<Event>,
     /// For the threads of new sessions.
     sender: Sender<Event>,
@@ -166,7 +181,8 @@ pub(super) fn tables<'a>(
 }
 
 /// Plays the steps from number `from` on `engine`, which has just started,
-/// and gives the story to `say` line by line.
+/// and gives the story to `say` line by line. `moments` are those of the
+/// steps before, and get the new ones.
 ///
 /// If nothing happens for `limit`, the scenario fails. It is only there to
 /// notice a hang: the threads of the sessions are then left behind, and
@@ -175,6 +191,7 @@ pub(super) fn play(
     steps: &[(&'static str, Step)],
     from: usize,
     engine: &'static dyn SharedEngine,
+    moments: &Moments,
     limit: Duration,
     say: &mut dyn FnMut(String),
 ) -> End {
@@ -190,6 +207,8 @@ pub(super) fn play(
         engine,
         tables: tables(&steps[..from]).map(|t| (t.name.as_str(), t)).collect(),
         sessions: BTreeMap::new(),
+        moments: moments.clone(),
+        keeps_history: false,
         events,
         sender,
         limit,
@@ -272,6 +291,20 @@ impl<'a> Player<'a> {
             // The caller does it.
             Action::Crash(_) => Ok("ok".into()),
             Action::Restart => Err(wrong("an engine that runs")),
+            Action::KeepHistory => {
+                self.engine
+                    .keep_history()
+                    .map_err(|e| failure("ok", error_name(e)))?;
+                self.keeps_history = true;
+                Ok("ok".into())
+            }
+            Action::TrimHistory { before } => {
+                let lsn = self.moment(before)?;
+                self.engine
+                    .trim_history(lsn)
+                    .map_err(|e| failure("ok", error_name(e)))?;
+                Ok("ok".into())
+            }
             Action::MayStayOpen { session } => {
                 self.session(session).may_stay_open = true;
                 Ok(String::new())
@@ -315,6 +348,15 @@ impl<'a> Player<'a> {
     fn table(&self, name: &str) -> Result<&'a Table, Failure> {
         self.tables.get(name).copied().ok_or_else(|| {
             wrong(format!("no table {name} was given before this step"))
+        })
+    }
+
+    fn moment(&self, name: &str) -> Result<Lsn, Failure> {
+        let lsn = self.moments.lock().unwrap().get(name).copied();
+        lsn.ok_or_else(|| {
+            wrong(format!(
+                "no commit was remembered as {name} before this step"
+            ))
         })
     }
 
@@ -368,10 +410,13 @@ impl<'a> Player<'a> {
         self.sessions.entry(name).or_insert_with(|| {
             let (ops, todo) = channel();
             let (engine, events) = (self.engine, self.sender.clone());
+            let moments = self.moments.clone();
             let session = name.to_owned();
             std::thread::Builder::new()
                 .name(session.clone())
-                .spawn(move || run_session(engine, &session, &todo, &events))
+                .spawn(move || {
+                    run_session(engine, &session, &moments, &todo, &events)
+                })
                 .expect("a thread for a session");
             SessionState {
                 ops,
@@ -397,11 +442,11 @@ impl<'a> Player<'a> {
             return Err(wrong(format!("{name} still waits for a lock")));
         }
         match (op, session.open) {
-            (Op::Begin(_), true) => {
+            (Op::Begin(_) | Op::BeginAsOf(_) | Op::Truncate(_), true) => {
                 return Err(wrong(format!("{name} is in a transaction")));
             }
             (
-                Op::Commit
+                Op::Commit(_)
                 | Op::Rollback
                 | Op::Savepoint(_)
                 | Op::RollbackTo(_),
@@ -423,7 +468,18 @@ impl<'a> Player<'a> {
 
         let session = self.session(name);
         match (session.answer.take(), waits) {
-            (Some(answer), false) => judge(expected, &answer),
+            (Some(answer), false) => {
+                let outcome = judge(expected, &answer)?;
+                if let Op::Commit(Some(name)) = op
+                    && self.moment(name).is_err()
+                {
+                    return Err(failure(
+                        "a transaction that changed something",
+                        "one that changed nothing, and has no moment",
+                    ));
+                }
+                Ok(outcome)
+            }
             (None, true) => {
                 session.waits_for = Some(expected);
                 Ok("waits".into())
@@ -455,7 +511,8 @@ impl<'a> Player<'a> {
         judge(expected, &answer)
     }
 
-    /// Checks the statement against the definition of its table.
+    /// Checks the statement against the definition of its table, or its
+    /// moment against the story so far.
     fn check_op(&self, op: &Op, expected: &Expected) -> Result<(), Failure> {
         let (table, index, key, row) = match op {
             Op::Insert { table, row } => (table, None, None, Some(row)),
@@ -463,10 +520,23 @@ impl<'a> Player<'a> {
                 (table, None, Some(key), Some(row))
             }
             Op::Delete { table, key } => (table, None, Some(key), None),
+            Op::Truncate(table) => (table, None, None, None),
             Op::Get { table, index, key } => {
                 (table, index.as_deref(), Some(key), None)
             }
             Op::Scan { table, index } => (table, index.as_deref(), None, None),
+            Op::BeginAsOf(name) => return self.moment(name).map(drop),
+            Op::Commit(Some(_)) if !self.keeps_history => {
+                return Err(failure(
+                    "the_engine_keeps_history() before this step",
+                    "an engine that keeps no history",
+                ));
+            }
+            Op::Commit(Some(name)) if self.moment(name).is_ok() => {
+                return Err(wrong(format!(
+                    "an earlier commit is remembered as {name}"
+                )));
+            }
             _ => return Ok(()),
         };
         let table = self.table(table)?;
@@ -618,6 +688,8 @@ pub(super) fn error_name(e: DbErr) -> String {
         DbErr::LockWaitTimeout => "lock wait timeout".into(),
         DbErr::DuplicateKey => "duplicate key".into(),
         DbErr::RecordNotFound => "record not found".into(),
+        DbErr::MissingHistory => "missing history".into(),
+        DbErr::Readonly => "read-only".into(),
         e => e.name().into(),
     }
 }
@@ -626,6 +698,7 @@ pub(super) fn error_name(e: DbErr) -> String {
 fn run_session(
     engine: &'static dyn SharedEngine,
     session: &str,
+    moments: &Moments,
     ops: &Receiver<Op>,
     events: &Sender<Event>,
 ) {
@@ -633,7 +706,7 @@ fn run_session(
     let mut open = false;
     for op in ops {
         let answer = catch_unwind(AssertUnwindSafe(|| {
-            execute(connection.as_mut(), &op, &mut open)
+            execute(connection.as_mut(), &op, moments, &mut open)
         }));
         let answer = answer.map_err(|p| panic_text(p.as_ref()));
         let session = session.to_owned();
@@ -654,6 +727,7 @@ pub(super) fn panic_text(panic: &(dyn Any + Send)) -> String {
 fn execute(
     c: &mut dyn Engine,
     op: &Op,
+    moments: &Moments,
     open: &mut bool,
 ) -> OpResult<Vec<Row>> {
     let done = |()| Vec::new();
@@ -663,9 +737,26 @@ fn execute(
             *open = true;
             return Ok(Vec::new());
         }
-        Op::Commit => {
+        Op::BeginAsOf(name) => {
+            let lsn = moments.lock().unwrap()[name];
+            c.begin_at_lsn(lsn)?;
+            *open = true;
+            return Ok(Vec::new());
+        }
+        Op::Commit(None) => {
             *open = false;
             return c.commit().map(done);
+        }
+        Op::Commit(Some(name)) => {
+            *open = false;
+            if let Some(lsn) = c.commit_with_lsn()? {
+                moments.lock().unwrap().insert(name.clone(), lsn);
+            }
+            return Ok(Vec::new());
+        }
+        // A transaction by itself.
+        Op::Truncate(table) => {
+            return c.truncate_table(&format!("test/{table}")).map(done);
         }
         Op::Rollback => {
             *open = false;

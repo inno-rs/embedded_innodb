@@ -403,3 +403,143 @@ fn recovery_undoes_a_large_blob() {
         .then(all_indexes_are_valid())
         .run();
 }
+
+/// Ada's and Mira's accounts, committed at a moment called "yesterday".
+fn yesterday(ana: &Session) -> [Step; 5] {
+    [
+        the_engine_keeps_history(),
+        ana.begins(RepeatableRead),
+        ana.inserts("accounts", (1, "Ada", 100)),
+        ana.inserts("accounts", (2, "Mira", 100)),
+        ana.commits().remembered_as("yesterday"),
+    ]
+}
+
+#[test]
+fn a_report_as_of_yesterday() {
+    let [ana, ben, cem] = sessions(["ana", "ben", "cem"]);
+    let then = [(1, "Ada", 100), (2, "Mira", 100)];
+
+    scenario("a report shows yesterday while others change and delete rows")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .when(ana.updates("accounts", 1, (1, "Zoe", 80)))
+        .when(ben.begins_as_of("yesterday"))
+        .then(ben.sees_all("accounts", then))
+        .when(ana.deletes("accounts", 2))
+        .when(cem.begins(RepeatableRead))
+        .when(cem.inserts("accounts", (3, "Cem", 5)))
+        .then(ben.sees("accounts", 2, (2, "Mira", 100)))
+        .then(ben.sees_nothing("accounts", 3))
+        .then(ben.finds("accounts", "by_owner", "Ada", [(1, "Ada", 100)]))
+        .then(ben.finds("accounts", "by_owner", "Zoe", NO_ROWS))
+        .when(cem.commits())
+        .then(ben.sees_all("accounts", then))
+        .when(ben.commits())
+        .then(ben.sees_all("accounts", [(1, "Zoe", 80), (3, "Cem", 5)]))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+#[test]
+fn trimmed_history_is_refused() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("what was before the trimmed moment can't be read, the rest can")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ana.commits().remembered_as("today"))
+        .when(ana.deletes("accounts", 1))
+        .when(the_engine_trims_history_before("today"))
+        .then(ben.begins_as_of("yesterday").fails_with(MissingHistory))
+        .when(ben.begins_as_of("today"))
+        .then(ben.sees_all("accounts", [(1, "Ada", 80), (2, "Mira", 100)]))
+        .when(ben.commits())
+        .then(the_table("accounts").has([(2, "Mira", 100)]))
+        .run();
+}
+
+#[test]
+fn an_open_report_keeps_its_history() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let then = [(1, "Ada", 100), (2, "Mira", 100)];
+
+    scenario("trimming takes nothing away from a report that has begun")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .given(ben.begins_as_of("yesterday"))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.deletes("accounts", 1))
+        .when(ana.commits().remembered_as("today"))
+        .when(the_engine_trims_history_before("today"))
+        .then(ben.sees_all("accounts", then))
+        .when(ben.commits())
+        .run();
+}
+
+#[test]
+fn a_truncated_table_has_no_past() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let then = [(1, "Ada", 100), (2, "Mira", 100)];
+
+    scenario("a table truncated since then is refused, and not shown empty")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .given(ben.begins_as_of("yesterday"))
+        .then(ben.sees_all("accounts", then))
+        .when(ana.truncates("accounts"))
+        .then(ben.sees_all("accounts", then).fails_with(MissingHistory))
+        .when(ben.commits())
+        .then(ben.sees_all("accounts", NO_ROWS))
+        .run();
+}
+
+#[test]
+fn nobody_changes_the_past() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let then = [(1, "Ada", 100), (2, "Mira", 100)];
+
+    scenario("a transaction in the past can't write, but goes on reading")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .when(ben.begins_as_of("yesterday"))
+        .when(ben.inserts("accounts", (3, "Ben", 7)).fails_with(Readonly))
+        .when(ben.updates("accounts", 1, (1, "Ben", 7)).fails_with(Readonly))
+        .when(ben.deletes("accounts", 2).fails_with(Readonly))
+        .then(ben.sees_all("accounts", then))
+        .when(ben.commits())
+        .then(the_table("accounts").has(then))
+        .run();
+}
+
+#[test]
+fn a_moment_does_not_survive_a_crash() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("after a restart there is no way back to a moment before it")
+        .given(accounts())
+        .given(yesterday(&ana))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .then(ben.begins_as_of("yesterday").fails_with(MissingHistory))
+        .then(the_table("accounts").has([(1, "Ada", 80), (2, "Mira", 100)]))
+        .run();
+}
+
+#[test]
+fn a_truncation_waits_for_an_open_change() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("a table is truncated only when nobody is changing it")
+        .given(accounts().rows([(1, "Ada", 100)]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ben.truncates("accounts").has_to_wait())
+        .when(ana.commits())
+        .then(ben.continues())
+        .then(the_table("accounts").has(NO_ROWS))
+        .run();
+}

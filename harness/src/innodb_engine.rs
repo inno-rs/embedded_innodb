@@ -23,7 +23,7 @@ use tokio::runtime::Runtime;
 use crate::{
     dump::Dump,
     engine::{
-        DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
+        DbErr, Direction, Engine, IndexDef, Key, Lsn, OpResult, Row, ScanSpec,
         SharedEngine, TableSchema, TrxLevel, Value,
     },
 };
@@ -417,6 +417,18 @@ impl SharedEngine for InnodbShared {
         engine.srv().map(|srv| &srv.lock_sys)
     }
 
+    fn keep_history(&self) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        engine
+            .set_history_retention(ib::HistoryRetention::UntilTrimmed)
+            .map_err(code)
+    }
+
+    fn trim_history(&self, lsn: Lsn) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        self.db.rt.block_on(engine.trim_history(lsn)).map(drop).map_err(code)
+    }
+
     fn validate(&self, table: &str) -> Result<(), String> {
         let engine = self.db.engine().map_err(|e| e.name())?;
         self.db.rt.block_on(async {
@@ -549,6 +561,22 @@ impl Engine for InnodbEngine {
         self.db.engine()?;
         let trx = self.trx.take().ok_or(DbErr::Error)?;
         self.db.rt.block_on(trx.rollback()).map_err(code)
+    }
+
+    fn begin_at_lsn(&mut self, lsn: Lsn) -> OpResult<()> {
+        let engine = self.db.engine()?;
+        if self.trx.is_some() {
+            return Err(DbErr::Error);
+        }
+        let trx = self.db.rt.block_on(engine.trx_begin_at_lsn(lsn));
+        self.trx = Some(trx.map_err(code)?);
+        Ok(())
+    }
+
+    fn commit_with_lsn(&mut self) -> OpResult<Option<Lsn>> {
+        self.db.engine()?;
+        let trx = self.trx.take().ok_or(DbErr::Error)?;
+        self.db.rt.block_on(trx.commit_with_lsn()).map_err(code)
     }
 
     fn savepoint(&mut self, name: &[u8]) -> OpResult<()> {

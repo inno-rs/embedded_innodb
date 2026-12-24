@@ -58,6 +58,9 @@ pub use innodb::api::{
 };
 use innodb::lock::lock0lock::LockSys;
 
+/// A position in the redo log, as `innodb::api` counts it.
+pub type Lsn = u64;
+
 /// A column value as the harness sees it. Within one column every non-NULL
 /// value has the same variant, so the derived order (NULL first, then by
 /// value) is InnoDB's order for the value domains the generator uses.
@@ -297,6 +300,18 @@ pub trait Engine {
     /// `ib_trx_rollback`.
     fn rollback(&mut self) -> OpResult<()>;
 
+    /// `ib_trx_begin_at_lsn`: [`Engine::begin`], but the transaction reads
+    /// as of `lsn` and can't write.
+    fn begin_at_lsn(&mut self, _lsn: Lsn) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_trx_commit_with_lsn`: [`Engine::commit`], and the LSN of the
+    /// commit, or `None` if the transaction wrote nothing.
+    fn commit_with_lsn(&mut self) -> OpResult<Option<Lsn>> {
+        Err(DbErr::Unsupported)
+    }
+
     /// `ib_savepoint_take`.
     fn savepoint(&mut self, name: &[u8]) -> OpResult<()>;
 
@@ -407,6 +422,16 @@ pub trait SharedEngine: Sync {
     /// The lock system, if the engine can say who waits for a lock.
     fn lock_sys(&self) -> Option<&LockSys> {
         None
+    }
+
+    /// `ib_history_set_retention(IB_HISTORY_KEEP_ALL)`.
+    fn keep_history(&self) -> OpResult<()> {
+        Err(DbErr::Unsupported)
+    }
+
+    /// `ib_history_trim`.
+    fn trim_history(&self, _lsn: Lsn) -> OpResult<()> {
+        Err(DbErr::Unsupported)
     }
 
     /// Checks the pages of every index of `table`, if the engine can.

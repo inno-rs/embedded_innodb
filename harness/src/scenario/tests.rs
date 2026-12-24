@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    play::{End, panic_text, play},
+    play::{End, Moments, panic_text, play},
     *,
 };
 use crate::{
@@ -44,7 +44,14 @@ fn failure_on(
 ) -> String {
     let mut story = Vec::new();
     let engine = Box::leak(Box::new(engine));
-    let end = play(&scenario.steps, 0, engine, limit, &mut |l| story.push(l));
+    let end = play(
+        &scenario.steps,
+        0,
+        engine,
+        &Moments::default(),
+        limit,
+        &mut |l| story.push(l),
+    );
     assert_eq!(end, End::Failed, "{story:#?}");
     story.split_off(story.len() - 3).join("\n")
 }
@@ -404,4 +411,115 @@ fn a_story_goes_on_after_a_crash() {
            expected (1, \"Ada\", 80)
            found    (1, \"Ada\", 90), (2, \"Mira\", 100)";
     assert_eq!(told, expected);
+}
+
+/// A story with a moment called "yesterday", when Ada had 80, and now 60.
+fn yesterday(title: &str) -> Scenario {
+    let ana = session("ana");
+    scenario(title)
+        .given(accounts())
+        .given(the_engine_keeps_history())
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ana.commits().remembered_as("yesterday"))
+        .when(ana.updates("accounts", 1, (1, "Ada", 60)))
+}
+
+#[test]
+fn a_wrong_past_is_a_failure() {
+    let ben = session("ben");
+    let told = report(
+        yesterday("yesterday is not today")
+            .when(ben.begins_as_of("yesterday"))
+            .then(ben.sees("accounts", 1, (1, "Ada", 60))),
+    );
+    let expected = "\
+yesterday is not today   [innodb, typed keys]
+  given  accounts with 2 rows
+  given  the engine keeps history                 ok
+  when   ana begins (repeatable read)             ok
+  when   ana updates accounts 1                   ok
+  when   ana commits, remembered as yesterday     ok
+  when   ana updates accounts 1                   ok
+  when   ben begins as of yesterday               ok
+  then   ben sees accounts 1                      FAILED
+           expected (1, \"Ada\", 60)
+           found    (1, \"Ada\", 80)
+  not run on the model: it can't read the past";
+    // The format is another one if the environment asks for it.
+    assert_eq!(told.replace("normalized", "typed"), expected);
+}
+
+#[test]
+fn a_moment_that_is_gone_is_a_failure() {
+    let ben = session("ben");
+    let told = report(
+        yesterday("")
+            .when(the_engine_crashes())
+            .when(the_engine_restarts())
+            .when(ben.begins_as_of("yesterday")),
+    );
+    let expected = "  \
+  when   the engine restarts                      ok
+  when   ben begins as of yesterday               FAILED
+           expected ok
+           found    missing history
+  not run on the model: it can't read the past";
+    assert!(told.ends_with(expected), "{told}");
+}
+
+#[test]
+fn a_moment_needs_a_change() {
+    let ana = session("ana");
+    let told = report(
+        scenario("")
+            .given(accounts())
+            .given(the_engine_keeps_history())
+            .when(ana.begins(RepeatableRead))
+            .when(ana.commits().remembered_as("yesterday")),
+    );
+    let expected = "  \
+  when   ana commits, remembered as yesterday     FAILED
+           expected a transaction that changed something
+           found    one that changed nothing, and has no moment
+  not run on the model: it can't read the past";
+    assert!(told.ends_with(expected), "{told}");
+}
+
+#[test]
+fn a_moment_has_one_name_for_one_commit() {
+    let ana = session("ana");
+    let told = report(
+        yesterday("")
+            .when(ana.begins(RepeatableRead))
+            .when(ana.commits().remembered_as("yesterday")),
+    );
+    let expected = "found    an earlier commit is remembered as yesterday
+  not run on the model: it can't read the past";
+    assert!(told.ends_with(expected), "{told}");
+}
+
+#[test]
+fn a_moment_must_be_remembered_first() {
+    let ana = session("ana");
+    let told = failure(
+        scenario("")
+            .given(accounts())
+            .when(ana.begins(RepeatableRead))
+            .when(ana.commits().remembered_as("yesterday")),
+    );
+    let expected = "  \
+  when   ana commits, remembered as yesterday     FAILED
+           expected the_engine_keeps_history() before this step
+           found    an engine that keeps no history";
+    assert_eq!(told, expected);
+    for step in [
+        ana.begins_as_of("yesterday"),
+        the_engine_trims_history_before("yesterday"),
+    ] {
+        let told = failure(scenario("").when(step));
+        let found =
+            "found    no commit was remembered as yesterday before this step";
+        assert!(told.ends_with(found), "{told}");
+    }
 }
