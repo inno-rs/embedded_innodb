@@ -48,3 +48,26 @@ function halveAndWalk(keys, key, low = 0, up = SLOTS - 1) {
   while (pos + 1 < SLOT_POS[up] && compare(pos + 1, null)) pos++;
   return { seen, low, up, pos };
 }
+
+// For the pages about key prefixes: other keys for the 300 rows, encoded as in
+// src/rem/rem0key.rs.
+const bytesOf = s => [...new TextEncoder().encode(s)], four = n => [24, 16, 8, 0].map(s => n >>> s & 255);
+const flipped = n => [128, ...four(n).slice(1)];           // INT UNSIGNED, up to 2 ** 24
+const IDS = ROWS.slice(1, -1).map(r => r.id);
+const CITIES = ["Berlin", "Madrid", "Oslo"], city = id => CITIES[id * 7 % 3];
+const user = id => "user" + String(id).padStart(6, "0");
+// name: the key of a row, and what to call it. All columns are NOT NULL.
+const TYPES_OF_KEY = {
+  "INT": { key: flipped, name: String },
+  "BIGINT": { key: id => [128, 0, 0, 0, ...four(id)], name: String },
+  "text": { key: id => [...bytesOf(user(id)), 0x20, 1], name: user },
+  "city and id": { key: id => [...bytesOf(city(id)), 0x20, 1, ...flipped(id)], name: id => `${city(id)} ${id}`, ids: [...IDS].sort((a, b) => CITIES.indexOf(city(a)) - CITIES.indexOf(city(b)) || a - b) },
+};
+/** Puts the keys of a type on the page, and finds what they all begin with. */
+function pageOf(type) {
+  const { key, name, ids = IDS } = TYPES_OF_KEY[type], keys = [null, ...ids.map(key), null];
+  let shared = 0;
+  while (keys.slice(1, -1).every(k => k[shared] === keys[1][shared])) shared++;
+  return { type, keys, ids, shared, name: pos => pos === 0 ? "infimum" : pos === keys.length - 1 ? "supremum" : name(ids[pos - 1]) };
+}
+const next4 = (key, from) => [0, 1, 2, 3].map(i => key[from + i] ?? 0);

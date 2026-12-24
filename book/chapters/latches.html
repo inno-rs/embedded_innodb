@@ -58,6 +58,8 @@
 <p>For a search, one of the two would be enough. Pins would make the crabbing unnecessary. Or the index latch could go, but then a split would have to find another way to be safe, such as the one from the textbooks.</p>
 <p>As it is, the engine gets the safety of crabbing without its main advantage. A search that waits for a leaf from the disk holds the index latch during that time, and a split has to wait for it.</p>
 
+<p>Work on another way has begun. The next page describes <a href="blink.html">a split that doesn't stop the tree</a>.</p>
+
 <h2>What MySQL did later</h2>
 <p>MySQL 5.7 kept the index latch and gave it a third kind, called <em>SX</em>, for shared and exclusive. Only one thread can hold it SX, but others can hold it shared at the same time.</p>
 <p>A split usually takes the index latch SX, so searches keep going down while a page is being split. Now the index latch no longer keeps the pages above the leaves still, and pins aren't enough. That is why searches in 5.7 latch those pages, and they keep them all until they have their leaf. The splitting thread latches them exclusively, and, apart from the root, lets go of those that turn out not to be needed. That is the idea from the textbooks again.</p>
@@ -70,6 +72,7 @@
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/crabkit.js"></script>
 <script src="js/latches.js"></script>
 <script src="js/shell.js"></script>
 </body>

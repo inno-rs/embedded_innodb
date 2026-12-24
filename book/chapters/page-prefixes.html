@@ -12,7 +12,7 @@
 <main>
 <h1>Key prefixes in the directory</h1>
 <p class="lead">A search in a page jumps from record to record until it has found the right group. This chapter is about a plan to make most of those jumps unnecessary.</p>
-<p><span class="k new">This is only a plan.</span> <strong>Nothing of it is built.</strong> The engine searches a page as <a href="page-layout.html">the last chapter</a> describes. The plan is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and <a href="#gain">the first measurements</a> are there.</p>
+<p><span class="k new">This is only a plan.</span> <strong>The engine has nothing of it.</strong> The engine searches a page as <a href="page-layout.html">the last chapter</a> describes. The plan is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and <a href="#gain">the first measurements</a> are there. Since then the plan has changed in some points. What is being built now is on the next page, <a href="prefix-format.html">The prefix format</a>.</p>
 
 <h2>Every step is a jump</h2>
 <p>The directory has a slot for every four to eight records, and a slot is only a pointer. It says where a record is, but not which key it has. So a search that halves the directory has to follow a pointer in every step, and each one leads somewhere else in the page.</p>

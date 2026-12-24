@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Splits that let others pass | InnoDB, page by page</title>
+<meta name="description" content="In work: how a B-link tree splits and merges pages while searches and other writers keep using it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Splits that let others pass</h1>
+<p class="lead">Today a split shuts everybody else out of the tree. This page is about a tree that stays open while its pages are cut and joined.</p>
+<p><span class="k new">This is in work.</span> <strong>The engine doesn't split pages this way yet.</strong> It does what <a href="latches.html">Latch crabbing</a> describes. The design is written down and has been checked with a model, and the first preparations are in the code. The progress is in <a href="https://github.com/inno-rs/embedded_innodb/issues/308">issue 308</a>.</p>
+
+<h2>Every page knows where it ends</h2>
+<p>Why does a split need the whole tree for itself? Because a search could be on its way to the page that is being cut. It would arrive at the old page, not find its row there, and give a wrong answer. That was the first figure of the last chapter.</p>
+<p>In 1981, Philip Lehman and Bing Yao had a different idea. The search may well arrive at the wrong page, as long as it <em>notices</em>. Two things on each page are enough for that:</p>
+<ul>
+<li>the <strong>high key</strong>, which is the limit of the page. All keys that belong on the page are below it.</li>
+<li>the <strong>link to the right</strong>. InnoDB has always had this one.</li>
+</ul>
+<p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well. The high key is part of <a href="prefix-format.html">the new page format</a>, so only indexes in that format will be split this way.</p>
+
+<h2>A split in two steps</h2>
+<p>The split first cuts the page, and tells the father later. In between, it lets go of everything.</p>
+<figure id="halves"></figure>
+<p>A father can be full too. Then it is cut in the same way, and gets its new pointer in that same step. Its own father hears about it later. If the root is full, its rows first move to a new page below it. The root itself always stays where it is.</p>
+<p>The flag has to survive a second split. Suppose that page 8 is cut again before page 5 knows about page 9. The newest page is then right beside page 8, and page 9 comes after it. So the newest page takes over the flag for page 9, and page 8 gets one for the newest page.</p>
+
+<h3>If the power fails in between</h3>
+<p>Then the second step is missing. After <a href="recovery.html">recovery</a>, the tree gives right answers all the same, only with a detour. The flag is still there, and the next writer that comes across it can do the second step. Everything it needs is on the page. The high key is the key of the missing pointer, and the link says where it should lead.</p>
+<p>It doesn't matter if two threads try this at the same time. Whoever comes second finds no flag any more, and has nothing to do.</p>
+
+<h2>Moving right</h2>
+<p>Here is the search that got lost in the last chapter. This time it looks at the limit.</p>
+<figure id="right"></figure>
+<p>This works because a split only ever moves rows to the right. So a search can arrive too far to the left, but never too far to the right. It checks the limit on every level, and not only in the leaves.</p>
+<p>Most of the time the check costs nothing. If the search has found a row on the page that is larger than its key, the key must be below the limit too.</p>
+<p>Links to the left are a different matter. A split would have to change the one of the right neighbour as well, and until it has, the link is out of date. After some more splits and merges it could even lead to a page that has been freed. So nobody will follow these links any more. A scan that goes backwards looks for each page from the root instead. The engine already does this most of the time.</p>
+
+<h2>Merging from the father down</h2>
+<p>When rows are deleted, pages run empty, and two of them become one. That is harder than a split, because a page disappears. If somebody is on the way to it, a limit and a link don't help. The page may belong to another index by then.</p>
+<p>So there is one rule for everybody:</p>
+<p><strong>Nobody uses a page number without holding the page it was read from.</strong></p>
+<p>That is latch crabbing, taken seriously. A search has done so all along, on the way down and when it moves right. A merge can rely on it. It only has to latch all pages that have the number.</p>
+<figure id="merge"></figure>
+<p>The merge always moves rows to the left, even if the left page is the empty one. The page that stays then begins where it began before, and nothing that leads to it has to be changed.</p>
+<p>There are some cases that this doesn't cover:</p>
+<ul>
+<li><strong>The page is the only child of its father.</strong> Then it has no neighbour with the same father. So the merge begins higher up. It goes up to the first page that has such a neighbour, and joins those two. Now the page below it has a neighbour as well, and so on down to the leaf.</li>
+<li><strong>Two pages above the leaves don't fit on one.</strong> Then one pointer moves from one to the other, and the limit between them moves with it. That is enough for the page below.</li>
+<li><strong>The root has only one child left.</strong> The child's rows move into the root, and the tree is one level lower.</li>
+</ul>
+
+<h2>What becomes of the index latch</h2>
+<p>At first, a split will hold it shared, like a search, and only merges will still need it exclusively. Once merges work as above, neither of them needs it at all. Only somebody who wants the whole tree does, for example to drop the index.</p>
+
+<h2>What it costs</h2>
+<ul>
+<li><strong>A second trip.</strong> A split goes down from the root twice, once for each step.</li>
+<li><strong>Space.</strong> There is a high key on every page. It is about as long as a pointer in the page above.</li>
+<li><strong>Pages stay longer.</strong> A delete only removes its row. The merge comes later, so a scan may meet empty leaves until then.</li>
+<li><strong>A father can still be in the way.</strong> The second step of a split needs it exclusively for a moment, and so does a merge. Whoever wants to pass through it waits.</li>
+</ul>
+<p>How much faster the engine gets hasn't been measured. A single thread won't gain anything, because it never had to wait.</p>
+
+<h2>How sure are we</h2>
+<p>With a design like this, mistakes are easy to make and hard to see. The first proposal had four, and one of them would have lost rows. They were found before any of it was built.</p>
+<p>There is a small model of the tree, and a program that tries every order in which a few threads can take their steps, with a crash at any point. It covers splits, searches, scans in both directions, and merges. For splits on a single level there is also a proof, for any number of pages and threads. It is for an older version of the design, which clears the flag in a step of its own.</p>
+<p>Both say that the design is right, for what they cover. They say nothing about the code that is written from it. The code gets tests of its own.</p>
+
+<p class="more">The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. The whole design is in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/embedded_innodb/tree/main/spec"><code>spec/</code></a>. The figures leave out the root, the index latch, and the pages that are latched to find room in the file. Old indexes and compressed ones have no high keys, so they keep today's split, and so does the tree of the insert buffer.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/crabkit.js"></script>
+<script src="js/blink.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
