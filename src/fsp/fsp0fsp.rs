@@ -2351,6 +2351,18 @@ pub async fn fseg_free_page<IO: FspIo + ?Sized>(
     fseg_free_page_low(io, space, inode, page).await
 }
 
+/// [`fseg_free_page`] for the segment of `inode`, without looking at its
+/// header.
+pub async fn fseg_free_page_of<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    inode: InodeRef,
+    page: PageNo,
+) -> Result<(), DbErr> {
+    fsp_lock_space(io, space).await?;
+    fseg_free_page_low(io, space, inode, page).await
+}
+
 /// `fseg_free_extent`: frees a whole extent of the segment.
 async fn fseg_free_extent<IO: FspIo + ?Sized>(
     io: &mut IO,

@@ -47,7 +47,7 @@ use crate::{
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, InodeRef, fseg_alloc_free_page_of, fseg_create,
-            fseg_free_page, fseg_free_step, fseg_free_step_not_header,
+            fseg_free_page_of, fseg_free_step, fseg_free_step_not_header,
             fseg_n_reserved_pages,
         },
         fsp0types::{Direction, SegHeader},
@@ -613,6 +613,25 @@ pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
     if index.is_ibuf() {
         return btr_page_alloc_for_ibuf(io, index).await.map(Some);
     }
+    let inode = btr_segment_of(io, index, level).await?;
+    let page_no =
+        fseg_alloc_free_page_of(io, index.space, inode, hint, direction)
+            .await?;
+    if page_no == FILL_NULL {
+        return Ok(None);
+    }
+    let page = PageId { space_id: index.space, page_no };
+    io.latch_page(page, PageLatch::X).await?;
+    Ok(Some(page))
+}
+
+/// The segment for the pages on `level`. Only the first search has to read
+/// it from the root: whoever holds other pages must not wait for that.
+async fn btr_segment_of<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+) -> Result<InodeRef, DbErr> {
     let root = index.root_page_id();
     if index.segs.get().is_none() {
         btr_root_block_get(io, index).await?;
@@ -623,16 +642,7 @@ pub async fn btr_page_alloc<IO: BtrIo + ?Sized>(
         let on_root = btr_root_segs(frame(io, root).await?, index);
         assert_eq!(on_root, Some(segs), "index {}: old segments", index.id);
     }
-    let inode = if level == 0 { segs.leaf } else { segs.top };
-    let page_no =
-        fseg_alloc_free_page_of(io, index.space, inode, hint, direction)
-            .await?;
-    if page_no == FILL_NULL {
-        return Ok(None);
-    }
-    let page = PageId { space_id: index.space, page_no };
-    io.latch_page(page, PageLatch::X).await?;
-    Ok(Some(page))
+    Ok(if level == 0 { segs.leaf } else { segs.top })
 }
 
 /// The free list of the insert buffer tree, on its root.
@@ -694,10 +704,15 @@ pub async fn btr_page_free_low<IO: BtrIo + ?Sized>(
     if index.is_ibuf() {
         return btr_page_free_for_ibuf(io, index, page).await;
     }
-    btr_root_block_get(io, index).await?;
-    let seg =
-        if level == 0 { seg_leaf(index.page) } else { seg_top(index.page) };
-    fseg_free_page(io, index.space, seg, page.page_no).await
+    // Whoever uses the page after this finds no rows that are still right.
+    #[cfg(all(test, innodb_shuttle))]
+    if index.has_prefix_pages() {
+        use crate::page::page0types::PageWrite;
+        let zeros = [0; crate::innodb::innodb0types::UNIV_PAGE_SIZE];
+        frame_mut(io, page).await?.write_bytes(0, &zeros);
+    }
+    let inode = btr_segment_of(io, index, level).await?;
+    fseg_free_page_of(io, index.space, inode, page.page_no).await
 }
 
 /// `btr_page_free`.

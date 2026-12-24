@@ -15,22 +15,28 @@ use crate::{
         },
         btr0btr_tests::tests::{
             SPACE, height, leaf_pages, new_prefix_tree, position, scan,
-            tree_delete, tree_insert, tree_update, validate,
+            tree_delete, tree_delete_in_steps, tree_insert, tree_update,
+            validate,
         },
         btr0cur::BtrCur,
         btr0io::{BtrIo, MemBtr, PageLatch},
-        btr0merge::btr_merge_if_useful,
+        btr0merge::{btr_merge_if_useful, btr_merge_in_steps},
         btr0pcur::{BtrPcur, RelPos},
         btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_SEARCH_LEAF},
     },
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::FilePages,
     innodb::innodb0types::PageId,
-    page::{page0cur::page_cur_delete_rec_logged, page0page::page_get_n_recs},
+    page::{
+        page0cur::{PAGE_CUR_LE, page_cur_delete_rec_logged},
+        page0page::{
+            page_get_infimum_rec, page_get_n_recs, page_rec_get_next,
+        },
+    },
     rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
     tests::{
         test0rules::{Plant, plant},
-        test0utils::{block, kv_rec_key},
+        test0utils::{block, kv_rec_key, kv_tuple},
     },
 };
 
@@ -65,12 +71,15 @@ pub(super) fn delete_only(io: &mut MemBtr, index: &IndexDef, key: u32) {
 }
 
 /// Merges the leaf for `key`, which may be empty, if it is worth it.
-fn merge_at(io: &mut MemBtr, index: &IndexDef, key: u32) {
+fn merge_at(io: &mut MemBtr, index: &IndexDef, key: u32, in_steps: bool) {
     let (tuple, rec) = {
         let t = crate::tests::test0utils::kv_tuple(index, key, Some(&[]));
         crate::rem::rem0rec::rec_convert_dtuple_to_owned(index, &t, 0).unwrap()
     };
     let key_ptr = dict_index_build_node_ptr(index, &tuple, rec, 0, 0).unwrap();
+    if in_steps {
+        return block(btr_merge_in_steps(io, index, &key_ptr)).unwrap();
+    }
     let mut cur = BtrCur::for_index(index);
     position(io, index, key, BTR_MODIFY_TREE, &mut cur);
     block(btr_merge_if_useful(io, index, cur.page, &key_ptr)).unwrap();
@@ -156,7 +165,12 @@ fn check(
 }
 
 /// Random inserts, updates and deletes, and leaves that are merged late.
-fn run(seed: u64, long_keys: bool, seen: &mut Seen) -> Result<(), String> {
+fn run(
+    seed: u64,
+    long_keys: bool,
+    in_steps: bool,
+    seen: &mut Seen,
+) -> Result<(), String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let (mut io, index) = new_prefix_tree(long_keys, 4096);
     let io = &mut io;
@@ -183,6 +197,8 @@ fn run(seed: u64, long_keys: bool, seen: &mut Seen) -> Result<(), String> {
             for &k in &keys {
                 if late {
                     delete_only(io, &index, k);
+                } else if in_steps {
+                    assert!(tree_delete_in_steps(io, &index, k));
                 } else {
                     tree_delete(io, &index, k).unwrap();
                 }
@@ -192,7 +208,7 @@ fn run(seed: u64, long_keys: bool, seen: &mut Seen) -> Result<(), String> {
                 check(io, &index, &model, seen, &mut rng)?;
             }
             if rng.random_bool(0.5) {
-                merge_at(io, &index, rng.random_range(0..n_keys));
+                merge_at(io, &index, rng.random_range(0..n_keys), in_steps);
             }
         }
         check(io, &index, &model, seen, &mut rng)?;
@@ -207,7 +223,7 @@ fn run(seed: u64, long_keys: bool, seen: &mut Seen) -> Result<(), String> {
     let mut keys: Vec<u32> = (0..n_keys).collect();
     keys.shuffle(&mut rng);
     for k in keys {
-        merge_at(io, &index, k);
+        merge_at(io, &index, k, in_steps);
     }
     check(io, &index, &model, seen, &mut rng)?;
     seen.emptied_trees += usize::from(height(io, &index) == 1);
@@ -216,11 +232,14 @@ fn run(seed: u64, long_keys: bool, seen: &mut Seen) -> Result<(), String> {
 }
 
 #[rstest]
-fn random_changes_with_late_merges(#[values(false, true)] long_keys: bool) {
+fn random_changes_with_late_merges(
+    #[values(false, true)] long_keys: bool,
+    #[values(false, true)] in_steps: bool,
+) {
     let mut seen = Seen::default();
     let seeds = 2;
     for seed in 0..seeds {
-        run(seed, long_keys, &mut seen)
+        run(seed, long_keys, in_steps, &mut seen)
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
     assert!(seen.empty_leaves > 3, "{seen:?}");
@@ -232,7 +251,7 @@ fn random_changes_with_late_merges(#[values(false, true)] long_keys: bool) {
 fn planted_mistake_is_found() {
     plant(Some(Plant::MergeLeavesHighKey));
     let found =
-        std::panic::catch_unwind(|| run(0, true, &mut Seen::default()));
+        std::panic::catch_unwind(|| run(0, true, false, &mut Seen::default()));
     plant(None);
     assert!(!matches!(found, Ok(Ok(()))));
 }
@@ -240,7 +259,10 @@ fn planted_mistake_is_found() {
 /// A queue: rows go at one place until a tree of three levels is empty. On
 /// the way, no empty leaves are left behind.
 #[rstest]
-fn a_queue_leaves_no_pages_behind(#[values(0, 1, 2)] from: u32) {
+fn a_queue_leaves_no_pages_behind(
+    #[values(0, 1, 2)] from: u32,
+    #[values(false, true)] in_steps: bool,
+) {
     let (mut io, index) = new_prefix_tree(true, 4096);
     let n = 2500u32;
     for k in 0..n {
@@ -253,7 +275,11 @@ fn a_queue_leaves_no_pages_behind(#[values(0, 1, 2)] from: u32) {
         _ => (n / 2..n).chain((0..n / 2).rev()).collect(),
     };
     for (i, k) in keys.into_iter().enumerate() {
-        assert!(tree_delete(&mut io, &index, k).unwrap());
+        assert!(if in_steps {
+            tree_delete_in_steps(&mut io, &index, k)
+        } else {
+            tree_delete(&mut io, &index, k).unwrap()
+        });
         if i % 100 == 0 {
             validate(&mut io, &index);
         }
@@ -323,5 +349,48 @@ fn a_stored_position_sees_moved_rows() {
     }
     let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
     assert_eq!(kv_rec_key(p, &index, pcur.rec()), k);
+    block(io.commit()).unwrap();
+}
+
+/// A stored position isn't used any more when its page was freed.
+#[rstest]
+fn a_stored_position_outlives_its_page(#[values(false, true)] in_steps: bool) {
+    let (mut io, index) = new_prefix_tree(true, 64);
+    let io = &mut io;
+    for k in 0..300 {
+        tree_insert(io, &index, k, val(k, 100).as_deref()).unwrap();
+    }
+    let second = leaf_pages(io, &index)[1];
+    let first_of = |io: &mut MemBtr, page_no| {
+        let p = io.spaces.frame(SPACE, page_no).unwrap();
+        let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        (kv_rec_key(p, &index, rec), page_get_n_recs(p) as u32)
+    };
+    // Few rows stay on the second leaf, and nobody changes it after that but
+    // the merge.
+    let (low, n) = first_of(io, second);
+    for k in low + 5..low + n {
+        delete_only(io, &index, k);
+    }
+    let mut pcur = BtrPcur::new(&index);
+    let row = kv_tuple(&index, low + 2, None);
+    block(pcur.open(io, &index, &row, PAGE_CUR_LE, BTR_SEARCH_LEAF)).unwrap();
+    assert_eq!(pcur.page().page_no, second);
+    block(pcur.store_position(io, &index)).unwrap();
+    block(io.commit()).unwrap();
+    for k in 0..low {
+        if in_steps {
+            assert!(tree_delete_in_steps(io, &index, k));
+        } else {
+            assert!(tree_delete(io, &index, k).unwrap());
+        }
+    }
+    assert!(!leaf_pages(io, &index).contains(&second));
+    assert!(
+        block(pcur.restore_position(io, &index, BTR_SEARCH_LEAF)).unwrap()
+    );
+    assert_ne!(pcur.page().page_no, second);
+    let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
+    assert_eq!(kv_rec_key(p, &index, pcur.rec()), low + 2);
     block(io.commit()).unwrap();
 }

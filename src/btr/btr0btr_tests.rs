@@ -13,6 +13,7 @@ pub(crate) mod tests {
             btr0btr::*,
             btr0cur::*,
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
+            btr0merge::btr_merge_in_steps,
             btr0types::*,
             btr0upd::{Upd, UpdField},
         },
@@ -251,6 +252,31 @@ pub(crate) mod tests {
         ));
         block(io.commit()).unwrap();
         r.map(|_| true)
+    }
+
+    /// [`tree_delete`] for the prefix format, without the exclusive index
+    /// latch. Nobody latches a page but the root without holding the page
+    /// that leads to it.
+    pub(crate) fn tree_delete_in_steps(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+    ) -> bool {
+        let mut cur = BtrCur::for_index(index);
+        io.latched_alone.clear();
+        let found = position(io, index, key, BTR_MODIFY_LEAF, &mut cur);
+        if found {
+            let r = block(btr_cur_delete_on_leaf(io, &mut cur, index, true));
+            assert!(r.unwrap());
+        }
+        block(io.commit()).unwrap();
+        if let Some(key) = cur.merge.take() {
+            block(btr_merge_in_steps(io, index, &key)).unwrap();
+        }
+        let root = index.root_page_id();
+        assert!(io.latched_alone.iter().all(|p| *p == root));
+        assert_eq!(io.index_latch(root), None);
+        found
     }
 
     /// `row_upd_clust_rec`: an optimistic update under `BTR_MODIFY_LEAF`,

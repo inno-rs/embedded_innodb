@@ -12,7 +12,7 @@ mod btr0btr_tests;
 mod btr0btr_zip_tests;
 pub mod btr0cur;
 pub mod btr0io;
-mod btr0merge;
+pub(crate) mod btr0merge;
 #[cfg(test)]
 mod btr0merge_tests;
 pub mod btr0pcur;

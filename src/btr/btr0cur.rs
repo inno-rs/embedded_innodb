@@ -133,6 +133,11 @@ pub struct BtrCur {
     ///
     /// [`btr_blink_finish_all`]: crate::btr::btr0blink::btr_blink_finish_all
     pub split: Option<UnfinishedSplit>,
+    /// The key of a leaf that [`btr_cur_delete_on_leaf`] has left nearly
+    /// empty, for [`btr_merge_in_steps`].
+    ///
+    /// [`btr_merge_in_steps`]: crate::btr::btr0merge::btr_merge_in_steps
+    pub merge: Option<DTuple>,
 }
 
 impl BtrCur {
@@ -152,6 +157,7 @@ impl BtrCur {
             low: None,
             thr_trx_id: None,
             split: None,
+            merge: None,
         }
     }
 
@@ -478,6 +484,16 @@ impl Descent {
             _ => PageLatch::S,
         };
         let taken = io.page_latch(page).is_none();
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            crate::btr::btr0blink_shuttle_tests::SEARCH_RELEASES_FIRST,
+        ) && let Some(f) = self.coupled.take()
+        {
+            io.release_page(f);
+            for _ in 0..20 {
+                crate::ut::ut0sync::yield_now().await;
+            }
+        }
         io.latch_page(page, latch).await?;
         if let Some(f) = self.coupled.take() {
             io.release_page(f);
@@ -639,6 +655,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     cursor.left_page = None;
     cursor.low = None;
     cursor.split = None;
+    cursor.merge = None;
 
     let root = index.root_page_id();
     match latch_mode {
@@ -1556,18 +1573,38 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
     cursor: &mut BtrCur,
     index: &IndexDef,
 ) -> Result<bool, DbErr> {
+    btr_cur_delete_on_leaf(io, cursor, index, false).await
+}
+
+/// [`btr_cur_optimistic_delete`]. With `in_steps`, for pages in the prefix
+/// format, it also removes the record if the page becomes too empty. Then
+/// `cursor.merge` is set, and the caller gives it to [`btr_merge_in_steps`]
+/// after the commit. Only a record with columns that are stored externally
+/// still needs the exclusive index latch.
+///
+/// [`btr_merge_in_steps`]: crate::btr::btr0merge::btr_merge_in_steps
+pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    in_steps: bool,
+) -> Result<bool, DbErr> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
     let (offsets, ok, leaf) = {
         let p = frame(io, cursor.page).await?;
         debug_assert!(page_is_leaf(p));
         let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        let ok = !offsets.any_extern()
-            && btr_cur_can_delete_without_compress(
-                p,
-                offsets.size(),
-                index,
-                cursor.page.page_no,
-            );
+        let small = !btr_cur_can_delete_without_compress(
+            p,
+            offsets.size(),
+            index,
+            cursor.page.page_no,
+        );
+        let ok = !offsets.any_extern() && (in_steps || !small);
+        if ok && small {
+            let key = dict_index_build_node_ptr(index, p, cursor.rec, 0, 0)?;
+            cursor.merge = Some(key);
+        }
         (offsets, ok, page_is_leaf(p))
     };
     if ok {

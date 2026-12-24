@@ -99,7 +99,7 @@ async fn hold_purge(e: &Engine) -> Trx {
 }
 
 /// Waits until purge has left only `n` records.
-async fn purged(e: &Engine, n: usize) {
+pub(super) async fn purged(e: &Engine, n: usize) {
     let srv = e.srv().unwrap();
     srv.wake_purge();
     let id = e.table_get_id("db/t").await.unwrap().0;

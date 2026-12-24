@@ -25,13 +25,15 @@ use crate::{
             btr_page_get_next, btr_page_get_prev, frame,
         },
         btr0cur::{
-            BtrCur, InsertResult, btr_cur_optimistic_delete,
+            BtrCur, InsertResult, btr_cur_delete_on_leaf,
             btr_cur_optimistic_insert, btr_cur_pessimistic_delete,
             btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
         },
         btr0io::{BtrIo, MemBtr, PageLatch},
+        btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0pool_tests::validate,
+        btr0shuttle_tests::RELEASE_FIRST,
         btr0types::*,
     },
     buf::pool::{
@@ -308,15 +310,26 @@ impl Tree {
         page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key
     }
 
-    /// Deletes a row, and merges pages under the exclusive index latch.
-    async fn delete(&self, key: u32) {
+    /// Deletes a row, and merges pages in steps, or a second task does. Or
+    /// it merges them under the exclusive index latch.
+    async fn delete(self: &Arc<Self>, key: u32, helpers: &mut Vec<Helper>) {
         let index = &self.index;
         let mut m = self.io.mtr().await.unwrap();
         let mut cur = BtrCur::for_index(index);
         let found = self.position(&mut m, key, BTR_MODIFY_LEAF, &mut cur);
         assert!(found.await, "{NOT_FOUND}: {key}");
-        let done = btr_cur_optimistic_delete(&mut m, &mut cur, index).await;
+        let how = thread_rng().gen_range(0..5);
+        let done =
+            btr_cur_delete_on_leaf(&mut m, &mut cur, index, how > 0).await;
         m.commit().await.unwrap();
+        if let Some(key) = cur.merge.take() {
+            if how == 1 {
+                let t = self.clone();
+                helpers.push(spawn(async move { t.merge(&key).await }));
+            } else {
+                btr_merge_in_steps(&mut m, index, &key).await.unwrap();
+            }
+        }
         if done.unwrap() {
             return;
         }
@@ -332,6 +345,12 @@ impl Tree {
         .await
         .unwrap();
         m.commit().await.unwrap();
+    }
+
+    /// Merges the leaf for `key`, and pages above it.
+    async fn merge(&self, key: &DTuple) {
+        let mut m = self.io.mtr().await.unwrap();
+        btr_merge_in_steps(&mut m, &self.index, key).await.unwrap();
     }
 
     /// Finishes a split, and those of the pages above that it leads to.
@@ -359,7 +378,7 @@ impl Tree {
             self.search(key).await;
         }
         for key in first..first + 3 {
-            self.delete(key).await;
+            self.delete(key, &mut helpers).await;
         }
         for t in helpers {
             t.await.unwrap();
@@ -521,8 +540,9 @@ impl Tree {
     }
 }
 
-/// Two writers split and merge pages and finish the splits or not, while
-/// others search and scan. At the end, one task finishes the splits that are left.
+/// Two writers split and merge pages, in steps or not, and finish the splits
+/// or not, while others search and scan. At the end, one task finishes the
+/// splits that are left.
 #[test]
 fn searches_and_scans_meet_unfinished_splits() {
     check_n(SCHEDULES, || {
@@ -595,6 +615,13 @@ pub(super) const FLAG_OF_CHILD: &str = "flag_of_child";
 pub(super) const ALLOC_LATCHES_ROOT: &str = "alloc_latches_root";
 /// A merge doesn't take over the flag of the page that goes.
 pub(super) const MERGE_LOSES_FLAG: &str = "merge_loses_flag";
+/// A search lets go of a page before it has latched the next one, below it or
+/// to the right.
+pub(super) const SEARCH_RELEASES_FIRST: &str = "search_releases_first";
+/// A merge in steps latches the page before its father.
+pub(super) const MERGE_LATCHES_FATHER_LAST: &str = "merge_latches_father_last";
+/// A shift doesn't change the key in the father.
+pub(super) const SHIFT_KEEPS_KEY: &str = "shift_keeps_key";
 /// A cursor that turns round goes below the limit of the page without looking
 /// whether rows came to it. Not in the model.
 pub(super) const TURN_SKIPS_ROWS: &str = "turn_skips_rows";
@@ -628,6 +655,26 @@ fn planted_latch_of_the_root_is_found() {
 #[test]
 fn planted_merge_without_the_flag_is_found() {
     finds(MERGE_LOSES_FLAG, WRONG_LEVEL);
+}
+
+#[test]
+fn planted_early_release_by_a_search_is_found() {
+    finds(SEARCH_RELEASES_FIRST, "");
+}
+
+#[test]
+fn planted_early_release_by_a_scan_is_found() {
+    finds(RELEASE_FIRST, "");
+}
+
+#[test]
+fn planted_wrong_order_of_a_merge_is_found() {
+    finds(MERGE_LATCHES_FATHER_LAST, "deadlock");
+}
+
+#[test]
+fn planted_shift_without_the_father_is_found() {
+    finds(SHIFT_KEEPS_KEY, "");
 }
 
 #[test]

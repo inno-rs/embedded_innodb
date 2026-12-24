@@ -24,6 +24,7 @@ use crate::{
         },
         rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
     },
+    srv::PageSplit,
 };
 
 /// An owned copy of a record with its offsets (`rec_copy` plus
@@ -238,6 +239,12 @@ impl RowIndex {
     /// whole column `col_no` (not a prefix), if any.
     pub fn col_pos(&self, col_no: usize) -> Option<usize> {
         self.dict.nth_col_pos(col_no)
+    }
+
+    /// Whether pages are split and merged in steps, without the exclusive
+    /// index latch, if the setting is `split`.
+    pub fn in_steps(&self, split: PageSplit) -> bool {
+        split == PageSplit::New && self.def.has_prefix_pages()
     }
 
     /// The lock system's name of the index.

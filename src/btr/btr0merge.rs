@@ -8,9 +8,17 @@
 //! only. The price is that only neighbours with the same father are merged,
 //! and that a leaf can stay empty for a while.
 //!
-//! The caller holds the index latch exclusively, and has the leaf and both
-//! its neighbours latched (`BTR_MODIFY_TREE`). As a leaf may be empty,
-//! father pages are found with a key of the leaf and not with its records.
+//! There are two ways to get here. [`btr_merge_if_useful`] does everything in
+//! the mini-transaction of its caller, who holds the index latch exclusively,
+//! and has the leaf and both its neighbours latched (`BTR_MODIFY_TREE`).
+//! [`btr_merge_in_steps`] begins with nothing latched and takes the index
+//! latch shared. Each step latches the father, and then up to three of its
+//! children from left to right. So it waits for everybody who has read the
+//! number of a page that it frees: they hold the page they read it from until
+//! they have latched the other one.
+//!
+//! As a leaf may be empty, father pages are found with a key of the leaf and
+//! not with its records.
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -20,6 +28,7 @@ use crate::{
 };
 use crate::{
     btr::{
+        btr0blink::btr_search_father,
         btr0btr::*,
         btr0cur::{BtrCur, btr_cur_search_to_nth_level},
         btr0io::{BtrIo, PageLatch},
@@ -88,6 +97,121 @@ pub(crate) async fn btr_merge_if_useful<IO: BtrIo + ?Sized>(
             search(io, index, level, key).await?.page
         };
     }
+}
+
+/// What [`merge_step`] has done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// A page was merged.
+    Merged,
+    /// A page above got a second child, or the tree is one level lower. The
+    /// page below can be tried again.
+    Changed,
+    /// The page is an only child.
+    OnlyChild,
+    /// The root is on this level or below.
+    IsRoot,
+    Nothing,
+}
+
+/// Merges the leaf for `key` with a neighbour if it has little data, then the
+/// same with the pages above it. This is [`btr_merge_if_useful`] without the
+/// exclusive index latch: each merge, shift or lift is a mini-transaction of
+/// its own. `io` must hold nothing. Others can change the tree in between, so
+/// each step looks at it again, and gives up if there is nothing to do.
+pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: &DTuple,
+) -> Result<(), DbErr> {
+    // The page on `level` is to go. `at` is above it as long as there are
+    // only children.
+    let (mut level, mut at) = (0, 0);
+    // More than a merge on each level needs. If others undo our work again and
+    // again, a later delete will go on.
+    for _ in 0..50 {
+        let step = merge_step(io, index, level, at, key).await;
+        io.commit().await?;
+        let step = match step? {
+            Step::IsRoot => {
+                io.lock_index(index.root_page_id(), false).await?;
+                let lifted = lift(io, index).await;
+                io.commit().await?;
+                if lifted? { Step::Changed } else { Step::Nothing }
+            }
+            step => step,
+        };
+        (level, at) = match step {
+            Step::Merged if at == level => (level + 1, level + 1),
+            Step::Merged | Step::Changed => (level, level),
+            Step::OnlyChild => (level, at + 1),
+            Step::IsRoot | Step::Nothing => return Ok(()),
+        };
+    }
+    Ok(())
+}
+
+/// One step for the page on level `at` that `key` belongs to: merges it with
+/// a neighbour, or, if it is above `level`, shifts a node pointer to it.
+async fn merge_step<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+    at: usize,
+    key: &DTuple,
+) -> Result<Step, DbErr> {
+    let Some(father) = btr_search_father(io, index, at, key).await? else {
+        return Ok(Step::IsRoot);
+    };
+    let id = |page_no| PageId { space_id: index.space, page_no };
+    let (before, page) = {
+        let p = frame(io, father.page).await?;
+        (
+            btr_child_before(p, father.rec, index)?.map(id),
+            id(child_no(p, father.rec, index)?),
+        )
+    };
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(btr0blink_shuttle_tests::MERGE_LATCHES_FATHER_LAST) {
+        io.release_page(father.page);
+        io.latch_page(page, PageLatch::X).await?;
+        for _ in 0..20 {
+            crate::ut::ut0sync::yield_now().await;
+        }
+        io.latch_page(father.page, PageLatch::X).await?;
+    }
+    // From left to right, like everybody else.
+    if let Some(before) = before {
+        io.latch_page(before, PageLatch::X).await?;
+    }
+    io.latch_page(page, PageLatch::X).await?;
+    if at == level
+        && page_get_data_size(frame(io, page).await?)
+            >= BTR_CUR_PAGE_COMPRESS_LIMIT
+    {
+        return Ok(Step::Nothing);
+    }
+    let (only, pairs) = pairs(io, index, &father, page).await?;
+    if only {
+        if father.page.page_no != index.page {
+            return Ok(Step::OnlyChild);
+        }
+        let lifted = lift(io, index).await?;
+        return Ok(if lifted { Step::Changed } else { Step::Nothing });
+    }
+    for &pair in &pairs {
+        if merge(io, index, father.page, pair).await? {
+            return Ok(Step::Merged);
+        }
+    }
+    if at > level {
+        for &pair in &pairs {
+            if shift(io, index, father.page, pair, page).await? {
+                return Ok(Step::Changed);
+            }
+        }
+    }
+    Ok(Step::Nothing)
 }
 
 /// The last record on `level` that isn't above `key`.
@@ -197,11 +321,13 @@ async fn pairs<IO: BtrIo + ?Sized>(
     // of it.
     let left = if has_ptr { before } else { Some(child) };
     if let Some(left) = left.map(id) {
-        // Leaves are latched from left to right, so it must be latched
-        // already. It isn't if there is a page without a node pointer in
-        // between.
+        // Pages are latched from left to right, so it must be latched
+        // already. Only with the exclusive index latch, nobody waits for an
+        // inner page. A left leaf isn't latched if there is a page without a
+        // node pointer in between.
         let leaf = page_is_leaf(frame(io, page).await?);
-        if !leaf {
+        let exclusive = io.index_latch(index.root_page_id()) == Some(true);
+        if !leaf && exclusive {
             io.latch_page(left, PageLatch::X).await?;
         }
         if io.page_latch(left) == Some(PageLatch::X)
@@ -303,11 +429,8 @@ async fn merge<IO: BtrIo + ?Sized>(
     io.modify_clock_inc(left);
     let next = btr_page_get_next(&r);
     btr_page_set_next(&mut frame_mut(io, left).await?, next);
-    if next != FILL_NULL {
-        let next = PageId { space_id: index.space, page_no: next };
-        io.latch_page(next, PageLatch::X).await?;
-        btr_page_set_prev(&mut frame_mut(io, next).await?, left.page_no);
-    }
+    // The link back of the page after that now leads to a page that is free.
+    // In this format, nobody follows it (btr0blink.rs).
     if let Some(rec) = right_ptr {
         delete_rec(io, index, father, rec).await?;
     }
@@ -434,6 +557,10 @@ async fn shift<IO: BtrIo + ?Sized>(
         }
     }
 
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(btr0blink_shuttle_tests::SHIFT_KEEPS_KEY) {
+        return Ok(true);
+    }
     // The pointer to the right page gets its new key.
     delete_rec(io, index, father, right_ptr).await?;
     for reorganized in [false, true] {
@@ -463,6 +590,7 @@ async fn lift<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<bool, DbErr> {
     let root = index.root_page_id();
+    io.latch_page(root, PageLatch::X).await?;
     let child = {
         let p = frame(io, root).await?;
         if page_is_leaf(p) || page_get_n_recs(p) != 1 {
