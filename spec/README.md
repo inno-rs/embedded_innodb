@@ -27,9 +27,9 @@ They are easily confused, so here is which is which.
 ## How to run them
 
 ```sh
-cargo test -p spec                       # small trees and all broken variants, half a minute
+cargo test -p spec                       # small trees and all broken variants, about a minute
 cargo test -p spec -- --nocapture        # the same, and prints the counterexamples
-cargo run --release -p spec              # the larger runs, about four minutes
+cargo run --release -p spec              # the larger runs, about seven minutes
 cargo run --release -p spec -- crash     # only one of them
 cargo test --release -p spec -- --ignored   # merges from all larger trees, seven minutes
 ```
@@ -168,6 +168,37 @@ After a crash, a split stays unfinished until a writer comes by. If none does,
 it stays that way, and that is fine. The property "one writer completes a split"
 says that one is enough.
 
+### Lazy merges
+
+[Merges without the index latch](../docs/design/blink-split.md#merges-without-the-index-latch)
+are a second variant of the model (`Config::lazy_merges`, and `Config::one_finish` for
+splits that are finished in one step). A thread on its way keeps the page it comes from,
+and the state says so. A merge, a shift of node pointers between two inner pages, or a
+lift can happen at any time, but only if nobody holds a page that it changes. The index
+latch doesn't exist here. All properties are the same.
+
+| Run | Threads | Keys | Operations | Crashes | Merges | States | Time |
+|---|---|---|---|---|---|---|---|
+| `lazy` | 2 | 4 | any | 1 | any | 27,707,584 | 84 s |
+| `lazy-three-threads` | 3 | 4 | 4 | 1 | 2 | 5,522,749 | 19 s |
+| `lazy-larger-pages` (three rows) | 2 | 5 | 4 | 1 | any | 7,426,576 | 22 s |
+| `lazy-four-levels` | 2 | 4 | 3 | 1 | 4 | 1,368,312 | 4 s |
+
+They have all kinds of operations and start with trees in which some fathers have only one
+child. `cargo test` has three smaller ones, and one with the new end of a split and merges
+under the index latch. The test that every run comes to an end has two configurations with
+lazy merges.
+
+Another test shows that nothing else is needed for only children. From every tree with
+up to four levels in which no page is too full (2 to 4 keys, 10,256 trees), it merges,
+shifts and lifts until no leaf but the root is empty. That takes at most 13 steps, and all
+invariants hold after each. In 8 cases a full father had to be split for a missing
+pointer and the model had no page left, so the empty leaf stays.
+
+One action is still a whole mini-transaction, also for the three pages of a merge. This
+is right because a merge gets all its latches before it changes anything, and nobody
+sees what is in between. Who waits for whom is in the model of the latches.
+
 ## The broken variants
 
 A model that can't fail shows nothing. Each of these has one mistake, and the
@@ -196,7 +227,23 @@ test wants a counterexample. The same configuration without the mistake passes.
 | Backward scans follow `prev`, set in a step of its own (the first proposal) | Two splits set the link in the wrong order, so it stays too far left. A merge frees the page it leads to, and the scan latches a freed page |
 | The same, but that step also latches the new page | It takes a crash before the link is set, and a second split of the same page. The link then still leads to that page, and nothing says so. A merge frees it |
 
-Without merges, the last two pass. So the idea of `prev` as a hint is right as
+With lazy merges:
+
+| Mistake | What happens |
+|---|---|
+| A search lets go of a page before it latches the child | The node pointers move meanwhile, and the search gets to a page that begins after its key |
+| A search lets go of a page before it latches the one to the right | That page is merged and freed, and the search latches it |
+| A split remembers its page numbers until step 3 | A merge frees one of the pages in between |
+| A merge doesn't wait for those who hold the father | The same as with a search that lets go |
+| A shift doesn't change the key in the father | A search is led to the wrong page |
+| A shift between two pages of an unfinished split | The thread that made the split looks for the old key and finds nothing to do. The flag stays |
+| A forward scan lets go of a leaf before it latches the next | It latches a freed page |
+| A merge loses the flag | As above |
+
+The mistake with the unfinished split was in the first version of the design. The model
+found it.
+
+Without merges, the last two of the first table pass. So the idea of `prev` as a hint is right as
 long as no page is ever freed.
 
 ## The model of the latches
@@ -223,6 +270,11 @@ wait for. Four mistakes lead to a deadlock:
 That the two models fit together is an argument, not something that is checked:
 because a thread never waits for a page while others wait for one it holds, its
 work on a page can be seen as one step.
+
+The lazy merges have a list of operations of their own, without the index latch. There
+is no deadlock either. A merge that latches the leaves first and then the father can wait in
+a circle with a search. A shift isn't in this model. It takes its latches in the same order
+as a merge, on higher levels.
 
 ## The proof
 
@@ -276,5 +328,5 @@ changed or run again with them.
   checked.
 - **Delete marks, versions, BLOBs, compressed pages, rows of different sizes.**
 - **Trees with more than four levels,** more than 6 keys, or more than 3
-  threads. Trees of four levels come up only in one run with two threads, and in the
+  threads. Lazy merges have been checked with at most 5 keys. Trees of four levels come up only in one run with two threads, and in the
   test of merges from every tree.

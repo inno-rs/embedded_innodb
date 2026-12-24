@@ -48,3 +48,16 @@ fn latching_the_left_leaf_last_can_deadlock() {
     let c = check(2, &[Program::MergeLatchesLeftLast, Program::ScanForward]);
     println!("{:?}", c.assert_any_discovery(NO_DEADLOCK).last_state());
 }
+
+#[test]
+fn lazy_merges_have_no_deadlock() {
+    let c = check(3, &Program::LAZY);
+    println!("{} states", c.unique_state_count());
+    c.assert_properties();
+}
+
+#[test]
+fn a_lazy_merge_that_latches_the_father_last_can_deadlock() {
+    let c = check(2, &[Program::LazyMergeFatherLast, Program::LazySearch]);
+    println!("{:?}", c.assert_any_discovery(NO_DEADLOCK).last_state());
+}

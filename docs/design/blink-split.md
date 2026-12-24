@@ -4,6 +4,9 @@ Status: **design, not implemented.** This is step 1 of
 [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
 below is modelled and checked in [`spec/`](../../spec/README.md), which also
 says what has been checked, what has been proven, and what is only argued here.
+[Merges without the index latch](#merges-without-the-index-latch), step 8 of the
+issue, have a section of their own. They change how a split is finished, so **the
+new split should be written that way from the beginning.**
 
 Today a split holds the index latch exclusively, and with it every page on the
 way from the root to the leaf, the leaf, and both of its neighbours. Here a
@@ -220,6 +223,137 @@ where the page begins, and the last page of a level has no flag.
 well. For rows that arrive in falling order, `P` keeps only the new row and `N`
 gets all others. The pages are as full as today, but each split copies a whole
 page.
+
+## Merges without the index latch
+
+Status: **design, not implemented.** This is step 8 of the issue. It is for indexes in
+the new format only. The rules are checked in [`spec/`](../../spec/README.md), where they
+are called *lazy merges*.
+
+So far, the index latch has one task: while a thread knows the number of a page and
+holds no latch on it, the page must not disappear. The idea is to have no such threads.
+
+> **Nobody uses a page number without holding the latch of the page it was read from.**
+
+Then a page can be freed as soon as the last pointer to it is gone, in the same
+mini-transaction. Whoever could have read that pointer still holds the page it was on,
+and the merge waits for that. There are no pages that are marked as deleted, nothing has
+to be freed later, and the pages look the same as before on disk.
+
+### Who keeps which latch
+
+- **Searches** keep a page, shared, until they have latched the child or the page to the
+  right. On the way down, today's engine does that already (`Descent::coupled`).
+- **Forward scans** keep a leaf until they have the next one, as they do today. **Backward
+  scans** search from the root for each page.
+- **Step 1 of a split** latches the page and the new one, as above.
+- **Steps 2 and 3 become one.** See the next section.
+- **A saved position** has a page number without a latch. It is only used if the modify
+  clock is the same, so freeing a page has to increment its clock, as today.
+
+The order of latches is from top to bottom, then from left to right, then the space.
+Nobody goes up while holding a page. The index latch isn't needed by any of them. What
+still needs it exclusively, such as dropping or checking an index, can go on using it, and
+then the others have to take it shared as long as there is such a user.
+
+### A split is finished in one step
+
+In the sequence above, the thread remembers the numbers of `P` and `N` until step 3. A
+merge can free both. It isn't enough to look whether the number still leads to a page:
+it can have been used again, even for a new split at the same key.
+
+So the thread remembers only the level and the key where `N` begins. To finish:
+
+1. Search from the root for the page on the level above that the key belongs to, and
+   latch this father exclusively. If the root is lower than that level, there is
+   nothing to do, because the pages were merged and lifted.
+2. Take the last node pointer below the key, and go down. Go right until a page has a
+   high key that isn't below the key, and latch it exclusively. This is `L`.
+3. If the high key of `L` is the key and `L` has the flag, add the pointer to `L.next` to the
+   father, and clear the flag. Otherwise there is nothing to do. If the father is
+   full, step 1 splits it in the same mini-transaction, and its own split is finished
+   later in the same way. A full root first gets a level more, as above, and the
+   thread begins again.
+
+What the thread finds on `L` is true at this moment, whoever made the split. So it doesn't
+matter how many threads try to finish the same one. This costs a second page latch that
+others can wait for, the father's. In return there is one mini-transaction less, and the
+state in which the pointer is there but the flag isn't cleared doesn't exist any more.
+
+This also works while merges still take the index latch, and the model has a run for it.
+
+### Merging and shifting
+
+There are three operations. Each is a mini-transaction and a correct tree by itself.
+
+**Merge.** Father `F`, `L`, and `M = L.next`, which must have the same father. That is so if the
+high key of `L` isn't that of `F`.
+
+1. Search for `F`, keep each page until the next one is latched, and latch `F` exclusively.
+2. Latch `L` exclusively, then `M`. The page numbers come from `F` and from `L.next`, so
+   nothing can change them meanwhile. Check again that the merge makes sense and fits.
+3. Move the rows of `M` to `L`. `L` takes over the high key, the flag and the `next` of `M`.
+   Remove the pointer to `M` from `F`, if it is there. Move the row locks, and lower the
+   free bits of `L`. If `L` has the flag now, they are 0.
+4. Free `M`.
+
+The merge always goes to the left, also if `L` is the empty one. So nobody needs the page
+before `L`, or the one after `M`, and `L` begins where it began before.
+
+**Shift.** `L` and `M` are inner pages as above, but have no room on one page. Move one or more
+node pointers from one to the other. The key where `M` now begins becomes the high key of
+`L`, and in `F` the pointer to `M` gets this key. `L` must not have the flag: an unfinished
+split is found by the key where `M` begins, so it has to be finished before that changes.
+If `F` has no room for the new key, leave everything as it is.
+
+**Lift.** If the root has only one child and that has no `next`, its content moves into the root.
+Both are latched exclusively.
+
+**Only children need no code of their own.** Take an empty leaf that is the only child of its
+father, and go up to the topmost page that is an only child too, or to the father of
+the leaf if there is none. That page has a neighbour with the same father. Merge the two,
+or, if they don't fit, shift one pointer to it. Now the page below isn't an only child any
+more, and the same is done one level lower, until the leaf can be merged. This replaces the
+[removal of an only child](page-format.md#removing-an-only-child), which has to change up to
+three pages on every level at once. The pages there also need room for longer keys on every
+level. Here only `F` needs it, and only for a shift.
+
+### When to merge
+
+A delete removes its row under the latch of the leaf, also if it is the last row. **So there
+are empty leaves in the tree.** If the leaf is nearly empty, its key goes to a list in
+memory. Purge, or a thread of its own, takes the key from the list and tries to merge. It
+can give up at any time. Things to observe:
+
+- While `F` is latched exclusively, no search gets past it. So read `L` and `M` into the buffer
+  pool before, and give up instead of waiting if one of them is busy.
+- Merge only pages that are empty or together clearly less than full. Otherwise the
+  next insert splits them again.
+- After a merge, look whether `F` should be merged too, and put it on the list.
+- The list is lost in a crash. A scan or a search that meets an empty leaf can put it on
+  the list again.
+
+### What it gives up
+
+- A page is freed later than today, and after a crash possibly much later. Until then,
+  scans read empty leaves.
+- Neighbours with different fathers aren't merged, as with the index latch.
+- A search that waits for a leaf keeps the father's latch. If the father is wanted
+  exclusively at that time, others wait behind it. This is the price for not having any
+  pages that are marked as deleted. It is the same today on the way down.
+- A split that is being finished holds two pages that others can wait for, and not one.
+
+### What else was considered
+
+**Only removing empty pages,** as PostgreSQL does. There, searches let go of a page before they
+latch the next one, so a deleted page has to stay until nobody can be on the way to it.
+That takes a mark on the page, a number that says when it may be used again, somebody who
+frees it later, and a rule for everyone who gets there. PostgreSQL never moves rows to the
+left. Here that costs nothing extra, and `btr_compress` has the code. As a first step, one can
+still merge only if one of the two is empty. The latches and the steps are the same.
+
+**Keeping the index latch shared, and freeing pages under a short exclusive one.** It has the
+same marks on pages, and the exclusive latch still waits for everybody.
 
 ## After a crash
 
