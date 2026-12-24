@@ -33,8 +33,15 @@ proptest = { version = "1.7.0" }
 [target.'cfg(bufpool_loom)'.dependencies]
 loom = { version = "0.7", features = ["futures"] }
 
+# Tests under many random schedules (src/ut/ut0sync.rs). Enabled with
+# RUSTFLAGS="--cfg innodb_shuttle".
+[target.'cfg(innodb_shuttle)'.dependencies]
+shuttle = "0.9"
+shuttle-parking_lot = { version = "0.12", features = ["shuttle"] }
+shuttle-tokio = { version = "1", features = ["shuttle", "sync", "time", "rt"] }
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bufpool_loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bufpool_loom)", "cfg(innodb_shuttle)"] }
 
 [dependencies]
 ctor = { version = "0.4.2" }

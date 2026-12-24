@@ -244,7 +244,7 @@ async fn retention_and_trim_move_the_floor(#[values(true, false)] redo: bool) {
 
     srv.purge.set_history_retention(HistoryRetention::None);
     purge(&srv).await;
-    assert_eq!(history(&srv).1, []);
+    assert!(history(&srv).1.is_empty());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

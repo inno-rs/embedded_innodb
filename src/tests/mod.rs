@@ -16,3 +16,7 @@ pub(crate) mod test0crash;
 /// An I/O backend that counts fsyncs and records open flags.
 #[cfg(test)]
 pub(crate) mod test0fsync;
+
+/// Runs a test under many thread schedules with Shuttle.
+#[cfg(all(test, innodb_shuttle))]
+pub(crate) mod test0shuttle;
