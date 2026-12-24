@@ -74,7 +74,8 @@ the current LSN closely. `Engine::set_history_retention` changes that:
 The retention is a read view as of the oldest LSN to keep, held by `TrxPurge`.
 Purge treats it like any reader. With `LogBytes` it moves forward before a purge
 batch, in steps of `n / 16`. Writers never wait for it. A trim moves it to the
-LSN given. An open transaction holds back both.
+LSN given. An open transaction holds back both. A change of the retention starts
+at the floor again, so it keeps all history that is left.
 
 A normal shutdown lifts the retention first, and purges everything as ever.
 

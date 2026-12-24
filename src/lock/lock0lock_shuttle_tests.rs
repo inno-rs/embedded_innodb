@@ -6,7 +6,7 @@
 //! leaves a transaction suspended for ever, which Shuttle reports as a
 //! deadlock.
 
-use std::{env, process::Command, sync::Mutex as StdMutex};
+use std::sync::Mutex as StdMutex;
 
 use shuttle::{
     future::block_on,
@@ -20,7 +20,7 @@ use shuttle_tokio::{
 use super::*;
 use crate::{
     lock::lock0trx::LockTrx,
-    tests::test0shuttle::{ITERATIONS, REPLAY, check},
+    tests::test0shuttle::{assert_bug_is_found, check},
 };
 
 const TABLE: u64 = 1;
@@ -240,12 +240,8 @@ fn cancellation_meets_grant() {
 // A bug planted on purpose, to show that Shuttle finds such a thing.
 // -------------------------------------------------------------------
 
-const PLANT_BUG: &str = "INNODB_SHUTTLE_PLANT_BUG";
+pub(super) const TWO_STEPS: &str = "time_out_in_two_steps";
 const TIMED_OUT_WITH_LOCK: &str = "the wait timed out, but has the lock";
-
-pub(super) fn bug_is_planted() -> bool {
-    env::var_os(PLANT_BUG).is_some()
-}
 
 /// `Shared::time_out` with a bug: it looks whether the wait is still going
 /// on, releases the mutex, and takes it again to end the wait. The lock may
@@ -262,32 +258,10 @@ pub(super) fn time_out_in_two_steps(
     Err(DbErr::LockWaitTimeout)
 }
 
-/// Runs `timeout_meets_grant` with the planted bug in a process of its own,
-/// and returns what it printed. It has to fail.
-fn run_with_bug(replay: Option<&str>) -> String {
-    let test = concat!(module_path!(), "::timeout_meets_grant");
-    let (_crate, test) = test.split_once("::").unwrap();
-    let mut cmd = Command::new(env::current_exe().unwrap());
-    cmd.args([test, "--exact", "--nocapture"])
-        .env(PLANT_BUG, "1")
-        .env_remove(ITERATIONS);
-    match replay {
-        Some(schedule) => cmd.env(REPLAY, schedule),
-        None => cmd.env_remove(REPLAY),
-    };
-    let out = cmd.output().unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!out.status.success(), "the bug was not found:\n{stderr}");
-    assert!(stderr.contains(TIMED_OUT_WITH_LOCK), "{stderr}");
-    stderr
-}
-
 /// Shuttle finds the planted bug, and the schedule it prints shows the bug
 /// again.
 #[test]
 fn planted_bug_is_found_and_replayed() {
-    let printed = run_with_bug(None);
-    let (_, rest) = printed.split_once("failing schedule:\n\"\n").unwrap();
-    let (schedule, _) = rest.split_once("\n\"\n").unwrap();
-    run_with_bug(Some(schedule));
+    let test = concat!(module_path!(), "::timeout_meets_grant");
+    assert_bug_is_found(test, TWO_STEPS, TIMED_OUT_WITH_LOCK);
 }

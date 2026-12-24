@@ -73,6 +73,8 @@ use std::{
 use fixedbitset::FixedBitSet;
 use tracing::{debug, trace, warn};
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::{DbErr, PageId, TrxId},
     lock::{
@@ -1655,7 +1657,7 @@ impl Shared {
     /// Ends a wait that timed out (`srv_lock_timeout_thread`).
     fn time_out(&self, trx_id: TrxId, seq: u64) -> Result<(), DbErr> {
         #[cfg(all(test, innodb_shuttle))]
-        if shuttle_tests::bug_is_planted() {
+        if bug_is_planted(shuttle_tests::TWO_STEPS) {
             return shuttle_tests::time_out_in_two_steps(self, trx_id, seq);
         }
         let mut st = self.state.lock();

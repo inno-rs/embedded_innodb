@@ -253,6 +253,33 @@ async fn retention_and_trim_move_the_floor(#[values(true, false)] redo: bool) {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A new retention keeps all that is still there, also what the one before
+/// it had given up but an open reader has kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_retention_keeps_what_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), true).await;
+    e.database_create("db").await.unwrap();
+    create_table(&e, "db/t").await;
+    let srv = e.srv().unwrap().clone();
+    srv.purge.set_history_retention(HistoryRetention::LogBytes(0));
+    let reader = begin(&e).await;
+    let hold = hold_purge(&e, &reader).await;
+    for v in 0..3 {
+        set(&e, 1, Some(v)).await;
+    }
+    purge(&srv).await;
+    let before = history(&srv);
+    assert_eq!(before.1.len(), 3);
+
+    srv.purge.set_history_retention(HistoryRetention::UntilTrimmed);
+    drop(hold);
+    reader.commit().await.unwrap();
+    purge(&srv).await;
+    assert_eq!(history(&srv), before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A normal shutdown purges the retained history; the floor of the next
 /// run is not below the end of this one.
 #[rstest]

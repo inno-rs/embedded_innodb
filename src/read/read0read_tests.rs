@@ -1,7 +1,7 @@
 //! Tests of read views and version building.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
     use std::sync::Arc;
@@ -257,15 +257,15 @@ mod tests {
     /// A synthetic clustered index record: key, DB_TRX_ID, DB_ROLL_PTR,
     /// value.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct Row {
-        key: Vec<u8>,
-        trx_id: u64,
-        roll_ptr: u64,
-        val: Vec<u8>,
-        deleted: bool,
+    pub(crate) struct Row {
+        pub(crate) key: Vec<u8>,
+        pub(crate) trx_id: u64,
+        pub(crate) roll_ptr: u64,
+        pub(crate) val: Vec<u8>,
+        pub(crate) deleted: bool,
     }
 
-    struct Rows;
+    pub(crate) struct Rows;
 
     impl VersionBuilder for Rows {
         type Rec = Row;
@@ -302,7 +302,7 @@ mod tests {
         }
     }
 
-    async fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
+    pub(crate) async fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
         let rp = t.report_insert(42, &[UndoField::new(key)]).await.unwrap();
         Row {
             key: key.to_vec(),
@@ -313,7 +313,11 @@ mod tests {
         }
     }
 
-    async fn modify(t: &Trx, r: &Row, new_val: Option<&[u8]>) -> Row {
+    pub(crate) async fn modify(
+        t: &Trx,
+        r: &Row,
+        new_val: Option<&[u8]>,
+    ) -> Row {
         let trx_id = r.trx_id.to_be_bytes()[2..].to_vec();
         let roll = r.roll_ptr.to_be_bytes()[1..].to_vec();
         let rec = ModifyRec {

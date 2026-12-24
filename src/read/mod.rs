@@ -7,5 +7,5 @@
 //!   [`VersionBuilder`](row0vers::VersionBuilder) hook of the row layer.
 
 pub mod read0read;
-mod read0read_tests;
+pub(crate) mod read0read_tests;
 pub mod row0vers;
