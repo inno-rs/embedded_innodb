@@ -1,11 +1,14 @@
 //! The split of `docs/design/blink-split.md` on small trees, and its broken
 //! variants.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use spec::{
     runs,
-    tree::{Config, Op::*, SITUATIONS, State, Tree, property::STEPS},
+    tree::{
+        Config, MAX_KEY, Op::*, SITUATIONS, State, Tree, every_tree,
+        property::STEPS, sound,
+    },
 };
 use stateright::{Checker, HasDiscoveries, Model};
 
@@ -185,38 +188,74 @@ fn every_run_ends_with_all_splits_finished() {
     }
 }
 
-/// A merge of pages with different fathers, which moves the limit of the
-/// father.
-#[test]
-fn merges_across_fathers_come_up() {
+/// Every merge and every removal keeps all invariants, from **every** tree
+/// that has them, and not only from those that the other runs come across.
+fn merges_keep_every_tree_sound(keys: u8, levels: usize) {
     let tree = Tree::new(Config {
+        threads: 1,
+        keys,
+        page_size: MAX_KEY as u32 + 1,
+        op_limit: 0,
         merges: 1,
-        op_limit: 2,
-        keys: 5,
-        start_with: vec![1, 3, 5],
-        ops: vec![Insert, Delete],
+        symmetry: false,
+        make_room: true,
         ..Config::default()
     });
-    let mut seen = HashSet::new();
-    let mut todo = vec![tree.start()];
-    let mut found = false;
-    while let Some(s) = todo.pop() {
-        if !seen.insert(s) {
-            continue;
-        }
+    let mut trees = 0;
+    let mut steps = BTreeMap::new();
+    every_tree(keys, levels, &mut |mut s| {
+        assert!(sound(&tree, &s), "{s:#?}");
+        trees += 1;
+        (s.merges_left, s.ops_left) = (1, 0);
         for a in tree.successors(&s) {
-            let lows = |s: &State| -> Vec<u8> {
-                s.used()
-                    .filter(|(_, p)| p.level == 1)
-                    .map(|(_, p)| p.low)
-                    .collect()
+            assert!(sound(&tree, &a.next), "{s:#?}\n{a:?}\n{:#?}", a.next);
+            // The kind of step, and the number of levels that it changes.
+            let kind = a.what.split([':', ' ']).next().unwrap().to_string();
+            let side = a.what.rsplit(' ').next().unwrap();
+            let side = match kind.as_str() {
+                "removes" => side.to_string(),
+                _ => String::new(),
             };
-            let n = *a.next;
-            found |= a.what.starts_with("merge")
-                && lows(&n).len() == lows(&s).len()
-                && lows(&n) != lows(&s);
-            todo.push(n);
+            let gone = s.used().count() as i32 - a.next.used().count() as i32;
+            *steps.entry((kind, side, gone)).or_insert(0) += 1;
+        }
+    });
+    println!("{levels} levels below the root, {keys} keys: {trees} trees");
+    for ((kind, side, gone), n) in &steps {
+        println!("    {kind} {side}, {gone} pages less: {n}");
+    }
+    // Pages go to both sides together with all numbers of pages above.
+    for side in ["left", "right", "empty"] {
+        for gone in 1..=levels as i32 {
+            // A tree that gets empty loses a page on each level.
+            if side != "empty" || gone == levels as i32 {
+                assert!(steps.contains_key(&(
+                    "removes".into(),
+                    side.into(),
+                    gone
+                )));
+            }
         }
     }
-    assert!(found);
+}
+
+#[test]
+fn merges_keep_small_trees_sound() {
+    merges_keep_every_tree_sound(3, 1);
+    merges_keep_every_tree_sound(3, 2);
+    merges_keep_every_tree_sound(2, 3);
+}
+
+/// `cargo test --release -p spec -- --ignored`
+#[test]
+#[ignore = "takes long without optimisation"]
+fn merges_keep_larger_trees_sound() {
+    merges_keep_every_tree_sound(4, 2);
+    merges_keep_every_tree_sound(3, 3);
+}
+
+#[test]
+#[ignore = "takes minutes, also with optimisation"]
+fn merges_keep_trees_with_five_keys_sound() {
+    merges_keep_every_tree_sound(5, 2);
 }

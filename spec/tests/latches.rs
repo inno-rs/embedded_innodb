@@ -41,3 +41,10 @@ fn scanning_backward_with_two_latches_can_deadlock() {
     let c = check(2, &[Program::ScanBackwardCoupled, Program::ScanForward]);
     println!("{:?}", c.assert_any_discovery(NO_DEADLOCK).last_state());
 }
+
+/// A removal has to find the page left of the leaf before it latches the leaf.
+#[test]
+fn latching_the_left_leaf_last_can_deadlock() {
+    let c = check(2, &[Program::MergeLatchesLeftLast, Program::ScanForward]);
+    println!("{:?}", c.assert_any_discovery(NO_DEADLOCK).last_state());
+}

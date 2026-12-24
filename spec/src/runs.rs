@@ -47,7 +47,23 @@ pub fn small() -> Vec<(&'static str, Config)> {
                 ..d.clone()
             },
         ),
-        ("out of space", Config { op_limit: 5, pages: 5, merges: 1, ..d }),
+        (
+            "out of space",
+            Config { op_limit: 5, pages: 5, merges: 1, ..d.clone() },
+        ),
+        // Three levels, and each father has one child or two.
+        (
+            "only children",
+            Config {
+                op_limit: 3,
+                crashes: 1,
+                merges: UNLIMITED,
+                ops: all,
+                start_with: vec![1, 2, 4],
+                start_tree: vec![vec![0, 2, 3], vec![0, 2]],
+                ..d
+            },
+        ),
     ]
 }
 
@@ -118,6 +134,34 @@ pub fn large() -> Vec<(&'static str, Config)> {
                 ..d.clone()
             },
         ),
+        // Three levels, and four. Each father has one child or two.
+        (
+            "only-children",
+            Config {
+                keys: 5,
+                op_limit: 4,
+                crashes: 1,
+                merges: UNLIMITED,
+                start_with: vec![1, 2, 4],
+                start_tree: vec![vec![0, 2, 3, 5], vec![0, 2, 5]],
+                page_size: 3,
+                ops: all.clone(),
+                ..d.clone()
+            },
+        ),
+        (
+            "four-levels",
+            Config {
+                op_limit: 3,
+                crashes: 1,
+                merges: 3,
+                make_room: true,
+                start_with: vec![1, 2, 4],
+                start_tree: vec![vec![0, 2, 3, 4], vec![0, 2, 3], vec![0, 3]],
+                ops: all,
+                ..d
+            },
+        ),
     ]
 }
 
@@ -132,6 +176,14 @@ pub fn broken() -> Vec<(Broken, &'static str, Config)> {
     };
     let merges = Config { merges: 1, ..d.clone() };
     let writers = Config { ops: vec![Insert, Delete], ..d.clone() };
+    // The first father has one child, and the second one has two.
+    let three_levels = Config {
+        op_limit: 3,
+        start_with: vec![1, 2, 3],
+        start_tree: vec![vec![0, 2, 3], vec![0, 2]],
+        ops: vec![Search, Insert, Delete, ScanForward],
+        ..merges.clone()
+    };
     vec![
         (Broken::ParentBeforeLink, ANSWERS, d.clone()),
         (
@@ -156,7 +208,7 @@ pub fn broken() -> Vec<(Broken, &'static str, Config)> {
             Config { start_with: vec![1, 3], ..writers.clone() },
         ),
         (
-            Broken::MergeIgnoresFlag,
+            Broken::MergeLosesFlag,
             FLAG,
             Config {
                 keys: 6,
@@ -164,7 +216,7 @@ pub fn broken() -> Vec<(Broken, &'static str, Config)> {
                 crashes: 1,
                 merges: 1,
                 op_limit: 3,
-                ..writers
+                ..writers.clone()
             },
         ),
         (
@@ -184,6 +236,45 @@ pub fn broken() -> Vec<(Broken, &'static str, Config)> {
                 ..merges
             },
         ),
+        (Broken::MergeAcrossFathers, STEPS, three_levels.clone()),
+        (
+            Broken::MergeKeepsHighKey,
+            ANSWERS,
+            Config { start_tree: vec![vec![0, 2, 3]], ..three_levels.clone() },
+        ),
+        (
+            Broken::MergeTrustsFather,
+            ANSWERS,
+            Config {
+                start_with: vec![1, 2, 4],
+                start_tree: vec![vec![0, 4]],
+                crashes: 1,
+                ..three_levels.clone()
+            },
+        ),
+        (Broken::RemovalLeavesPointer, STEPS, three_levels.clone()),
+        (Broken::RemovalForgetsNext(0), STEPS, three_levels.clone()),
+        (
+            // Here the second father has one child.
+            Broken::RemovalForgetsNext(1),
+            CHAIN,
+            Config {
+                start_tree: vec![vec![0, 2, 3], vec![0, 3]],
+                ..three_levels.clone()
+            },
+        ),
+        (Broken::RemovalKeepsFirstKey, STEPS, three_levels.clone()),
+        (
+            Broken::RemovalCountsPointers,
+            ANSWERS,
+            Config {
+                start_with: vec![1, 2, 4],
+                start_tree: vec![vec![0, 4], vec![0, 4]],
+                crashes: 1,
+                ..three_levels.clone()
+            },
+        ),
+        (Broken::RemovalPerLevel, STEPS, three_levels),
     ]
 }
 

@@ -66,6 +66,9 @@ pub enum Program {
     /// *Broken:* a scan that is going to change rows, and keeps its page
     /// while it latches the left one.
     ScanBackwardCoupled,
+    /// *Broken:* a merge that looks for the left neighbour when it has
+    /// latched its leaf already.
+    MergeLatchesLeftLast,
 }
 
 impl Program {
@@ -168,7 +171,12 @@ impl Program {
             Program::ScanBackwardCoupled => {
                 &[S(Index), X(B), X(New), U(Index), U(B), U(New)]
             }
-            // It may meet the pages of a split of long ago in between.
+            Program::MergeLatchesLeftLast => {
+                &[X(Index), X(New), X(A), X(B), U(B), U(A), U(New), U(Index)]
+            }
+            // The pages above the leaves can come before or after them, as
+            // nobody holds one of them without the index latch. It may meet
+            // the pages of a split of long ago in between.
             Program::Merge => &[
                 X(Index),
                 X(Root),

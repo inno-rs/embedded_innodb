@@ -165,20 +165,30 @@ before step 2 adds a pointer to it.
 with the page to the right latched. It should keep today's split at first, and
 so should indexes in the old page formats, which have no high key.
 
-**Merges** take the index latch exclusively, so no split is under way. They can
-still meet unfinished splits, left by a crash or because there was no space for
-the father. A merge must finish those on the two pages it works on before it
-does anything else, with steps 2 and 3, for which it can keep all its latches.
-Merges also have to maintain the high keys, in three places:
+**Merges** take the index latch exclusively, so no split is under way. Their rules
+are in [page-format.md](page-format.md#merges), with the
+[removal of an only child](page-format.md#removing-an-only-child) step by step.
+In short:
 
-- The page that stays gets the high key and the flag state of the right one of
-  the two.
-- If the node pointer that is removed was the first of its page, the father now
-  begins at the next pointer. The father's left neighbour gets this as its high
-  key, and so on upwards for as long as the page is the first child.
-  (`btr_cur_pessimistic_delete` changes the pointer above, but there is no high
-  key today.)
-- A page that is lifted into the root has no high key any more.
+- Only neighbours with the same father are merged. The page that stays gets the high
+  key, the flag and the `next` of the right one of the two. A page that is lifted into
+  the root has no high key any more.
+- An empty page that is its father's only child is removed together with all pages
+  above it that are only children too, in one mini-transaction. The neighbours on one
+  side take over the range, on every level.
+- A father never loses its first node pointer, unless it is removed itself. That
+  pointer always has the key where the page begins.
+- Merges can meet unfinished splits, left by a crash or because there was no space for
+  the father. They needn't finish them. The page to the right is always `next`, and
+  never the next pointer in the father, and only node pointers that are there are
+  changed. If the right page has no pointer yet, the merge just undoes the split.
+- A leaf that takes over the flag gets free bits 0.
+
+*Superseded:* the first version of this document let merges join pages with different
+fathers. The father then began at a later key, and the limits of its neighbour and of
+the pages above had to change with it. It also wanted a merge to finish unfinished
+splits on its two pages first. The model was right about both, but the first needs room
+for longer keys on pages that may be full, and the second isn't necessary.
 
 **Row locks.** `lock_update_split_right` only needs `P` and `N`: it moves the
 locks on the supremum of `P` to that of `N`, and lets the supremum of `P`
@@ -203,7 +213,8 @@ with them.
 `prev` is exact. Under the exclusive index latch it should check this instead:
 `next` leads to a page that begins at the high key; all rows are within the
 limits; a page without a pointer has the flag on its left neighbour; and `prev`
-is `FIL_NULL` on the first page only.
+is `FIL_NULL` on the first page only. The first node pointer of each page has the key
+where the page begins, and the last page of a level has no flag.
 
 **Splits to the left** (`Direction::FspDown`) put the new page on the right as
 well. For rows that arrive in falling order, `P` keeps only the new row and `N`
@@ -248,7 +259,10 @@ With these invariants every step can be understood by itself.
 4. **A search is never too far right.** The key is never below the lower limit
    of the page the search is on. This follows from 1 and 3, and it is why links
    to the right are enough.
-5. **If a page has no pointer, the page left of it has the flag.**
+   The first pointer of a page has the key where the page begins, so there is one for
+   every key of the page.
+5. **If a page has no pointer, the page left of it has the flag,** and both have the
+   same father. The last page of a level has no flag.
 6. **A split holds the latch of one page that others can wait for.** All other
    latches are taken in one order: index latch, then pages from top to bottom
    and from left to right, then the space.
