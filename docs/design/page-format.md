@@ -723,12 +723,16 @@ it:
 | `btr0pcur.rs:425`, forward scan | drop the check (done) |
 | `btr0pcur.rs:271,501` | only ask whether it is `FIL_NULL`, which stays right |
 | `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above (done, but for the case above) |
-| `btr0cur.rs:306-331`, `BTR_MODIFY_TREE` latches the left neighbour | find it through the tree: the pointer before in the father, or a search with `PAGE_CUR_L` for the lower limit. The index latch is exclusive, so it can't change |
-| `btr0cur.rs:1810`, `btr_cur_pess_upd_restore_supremum` | the page latched above |
-| `btr0btr.rs:1199,1606,1817,2038`, split, level list, merge, discard | the page latched above |
+| `btr0cur.rs:306-331`, `BTR_MODIFY_TREE` latches the left neighbour | find it through the tree: the child of the pointer before, or the last page below the pointer before in an ancestor. The index latch is exclusive, so it can't change (done) |
+| `btr0cur.rs:1810`, `btr_cur_pess_upd_restore_supremum` | the same way through the tree (done) |
+| `btr0btr.rs:1199,1606,1817,2038`, split, level list, merge, discard | the same way through the tree, `btr_page_before` (done) |
 | `btr0btr.rs:2234,2287`, validation | the page before |
 | `ibuf0ibuf.rs:1002`, volume of buffered entries | stays: that tree keeps today's split |
 | `src/buf/pool/rea.rs`, read-ahead | stays: a wrong hint only costs a read |
+
+The way through the tree needs a node pointer for every page. With the new split, one
+can be missing, and then the page found is further to the left. Step 8 has to go right
+from there until `next` is the page.
 
 As long as today's split is used, `prev` is still exact in the new format too. It
 stops being exact only with step 8, so these changes can be made one at a time.

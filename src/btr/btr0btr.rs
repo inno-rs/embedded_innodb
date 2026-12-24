@@ -431,6 +431,70 @@ pub async fn btr_page_get_father_block<IO: BtrIo + ?Sized>(
     Ok((cursor, offsets))
 }
 
+/// The child of the node pointer before `rec` on the non-leaf page `p`, or
+/// `None` if `rec` is the first one.
+pub(crate) fn btr_child_before(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<Option<PageNo>, DbErr> {
+    let before = page_rec_get_prev(p, rec)?;
+    if page_rec_is_infimum(before) {
+        return Ok(None);
+    }
+    let offsets = rec_get_offsets(p, before, index, usize::MAX)?;
+    btr_node_ptr_get_child_page_no(p, before, &offsets).map(Some)
+}
+
+/// The last page on `level` below the page `page_no`, which is on level
+/// `at`. X-latches the pages above it. The tree must be X-latched.
+pub(crate) async fn btr_last_page_below<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    mut page_no: PageNo,
+    at: usize,
+    level: usize,
+) -> Result<PageId, DbErr> {
+    for at in (level + 1..=at).rev() {
+        let page = PageId { space_id: index.space, page_no };
+        io.latch_page(page, PageLatch::X).await?;
+        let p = frame(io, page).await?;
+        if page_get_level(p) != at {
+            return Err(DbErr::Corruption);
+        }
+        page_no = btr_child_before(p, page_get_supremum_rec(p), index)?
+            .ok_or(DbErr::Corruption)?;
+    }
+    Ok(PageId { space_id: index.space, page_no })
+}
+
+/// The page before `page` on its level, found through the node pointers.
+/// Of the link to it, only `FIL_NULL` is used: a split of the new format
+/// (docs/design/blink-split.md) leaves the link inexact. The tree must be
+/// X-latched, and `page` must have a record and its node pointer.
+pub(crate) async fn btr_page_before<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<Option<PageId>, DbErr> {
+    let p = frame(io, page).await?;
+    if btr_page_get_prev(p) == FILL_NULL {
+        return Ok(None);
+    }
+    let level = page_get_level(p);
+    let (mut below, mut at) = (page, level);
+    loop {
+        let (father, _) = btr_page_get_father_block(io, index, below).await?;
+        let p = frame(io, father.page).await?;
+        if let Some(child) = btr_child_before(p, father.rec, index)? {
+            return btr_last_page_below(io, index, child, at, level)
+                .await
+                .map(Some);
+        }
+        (below, at) = (father.page, at + 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Creating, allocating and freeing.
 
@@ -1214,6 +1278,7 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
     new: PageId,
     direction: Direction,
 ) -> Result<(), DbErr> {
+    let before = btr_page_before(io, index, page).await?;
     let (lower, upper) = if direction == Direction::FspDown {
         // The new page becomes the lower half: point the father's node
         // pointer to it.
@@ -1242,13 +1307,9 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
     btr_insert_on_non_leaf_level(io, index, level + 1, &mut node_ptr_upper)
         .await?;
 
-    let (prev, next) = {
-        let p = frame(io, page).await?;
-        (btr_page_get_prev(p), btr_page_get_next(p))
-    };
+    let next = btr_page_get_next(frame(io, page).await?);
     let space = page.space_id;
-    if prev != FILL_NULL {
-        let pp = PageId { space_id: space, page_no: prev };
+    if let Some(pp) = before {
         io.latch_page(pp, PageLatch::X).await?;
         let mut f = frame_mut(io, pp).await?;
         debug_assert_eq!(btr_page_get_next(f.bytes()), page.page_no);
@@ -1258,11 +1319,10 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
         let np = PageId { space_id: space, page_no: next };
         io.latch_page(np, PageLatch::X).await?;
         let mut f = frame_mut(io, np).await?;
-        debug_assert_eq!(btr_page_get_prev(f.bytes()), page.page_no);
         btr_page_set_prev(&mut f, upper.page_no);
     }
     let mut lp = frame_mut(io, lower).await?;
-    btr_page_set_prev(&mut lp, prev);
+    btr_page_set_prev(&mut lp, before.map_or(FILL_NULL, |p| p.page_no));
     btr_page_set_next(&mut lp, upper.page_no);
     let mut up = frame_mut(io, upper).await?;
     btr_page_set_prev(&mut up, lower.page_no);
@@ -1644,17 +1704,15 @@ pub(crate) async fn debug_zip_validate<IO: BtrIo + ?Sized>(
     }
 }
 
-/// `btr_level_list_remove`: unlinks `page` from its level list.
-pub async fn btr_level_list_remove<IO: BtrIo + ?Sized>(
+/// `btr_level_list_remove`: unlinks `page` from its level list. `before` is
+/// the page before it ([`btr_page_before`]).
+async fn btr_level_list_remove<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
+    before: Option<PageId>,
 ) -> Result<(), DbErr> {
-    let (prev, next) = {
-        let p = frame(io, page).await?;
-        (btr_page_get_prev(p), btr_page_get_next(p))
-    };
-    if prev != FILL_NULL {
-        let pp = PageId { space_id: page.space_id, page_no: prev };
+    let next = btr_page_get_next(frame(io, page).await?);
+    if let Some(pp) = before {
         io.latch_page(pp, PageLatch::X).await?;
         let mut f = frame_mut(io, pp).await?;
         debug_assert_eq!(btr_page_get_next(f.bytes()), page.page_no);
@@ -1664,8 +1722,7 @@ pub async fn btr_level_list_remove<IO: BtrIo + ?Sized>(
         let np = PageId { space_id: page.space_id, page_no: next };
         io.latch_page(np, PageLatch::X).await?;
         let mut f = frame_mut(io, np).await?;
-        debug_assert_eq!(btr_page_get_prev(f.bytes()), page.page_no);
-        btr_page_set_prev(&mut f, prev);
+        btr_page_set_prev(&mut f, before.map_or(FILL_NULL, |p| p.page_no));
     }
     Ok(())
 }
@@ -1856,13 +1913,13 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     let page = cursor.page;
     let space = index.space;
-    let (left_no, right_no, n_recs, data_size, src) = {
+    let before = btr_page_before(io, index, page).await?;
+    let (right_no, n_recs, data_size, src) = {
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
             return Err(DbErr::Corruption);
         }
         (
-            btr_page_get_prev(p),
             btr_page_get_next(p),
             page_get_n_recs(p),
             page_get_data_size(p),
@@ -1871,9 +1928,9 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     };
     let (father_cur, father_offsets) =
         btr_page_get_father_block(io, index, page).await?;
-    let is_left = left_no != FILL_NULL;
-    let merge = if is_left {
-        PageId { space_id: space, page_no: left_no }
+    let is_left = before.is_some();
+    let merge = if let Some(left) = before {
+        left
     } else if right_no != FILL_NULL {
         PageId { space_id: space, page_no: right_no }
     } else {
@@ -1884,10 +1941,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     let zip_size = io.page_zip(merge).await?.1.map_or(0, |z| z.data.len());
     let (fits_reorg, merge_leaf) = {
         let m = frame(io, merge).await?;
-        debug_assert_eq!(
-            if is_left { btr_page_get_next(m) } else { btr_page_get_prev(m) },
-            page.page_no
-        );
+        debug_assert!(!is_left || btr_page_get_next(m) == page.page_no);
         (
             page_get_max_insert_size_after_reorganize(m, n_recs) >= data_size,
             page_is_leaf(m),
@@ -1924,7 +1978,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         };
         let orig_pred = copied.ret;
         lock_move_copied(io, merge, page, &copied, false).await?;
-        btr_level_list_remove(io, page).await?;
+        btr_level_list_remove(io, page, before).await?;
         btr_node_ptr_delete(io, index, page).await?;
         if let Some(sys) = io.lock_sys() {
             let m = frame(io, merge).await?;
@@ -1973,7 +2027,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
         };
         let orig_succ = copied.ret;
         lock_move_copied(io, merge, page, &copied, true).await?;
-        btr_level_list_remove(io, page).await?;
+        btr_level_list_remove(io, page, before).await?;
         // The father's node pointer to the page now points to the merge
         // page; the merge page's own node pointer goes.
         btr_node_ptr_set_child_page_no(
@@ -2081,12 +2135,13 @@ pub async fn btr_discard_page<IO: BtrIo + ?Sized>(
     let page = cursor.page;
     debug_assert_ne!(page.page_no, index.page);
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-    let (left_no, right_no, leaf) = {
+    let before = btr_page_before(io, index, page).await?;
+    let (right_no, leaf) = {
         let p = frame(io, page).await?;
-        (btr_page_get_prev(p), btr_page_get_next(p), page_is_leaf(p))
+        (btr_page_get_next(p), page_is_leaf(p))
     };
-    let merge = if left_no != FILL_NULL {
-        PageId { space_id: page.space_id, page_no: left_no }
+    let merge = if let Some(left) = before {
+        left
     } else if right_no != FILL_NULL {
         PageId { space_id: page.space_id, page_no: right_no }
     } else {
@@ -2098,7 +2153,7 @@ pub async fn btr_discard_page<IO: BtrIo + ?Sized>(
     {
         return Err(DbErr::Corruption);
     }
-    if left_no == FILL_NULL && !leaf {
+    if before.is_none() && !leaf {
         // The right sibling's first node pointer becomes the leftmost of
         // the level.
         frame_mut(io, merge).await?.redo(|m, r| {
@@ -2108,9 +2163,9 @@ pub async fn btr_discard_page<IO: BtrIo + ?Sized>(
         })?;
     }
     btr_node_ptr_delete(io, index, page).await?;
-    btr_level_list_remove(io, page).await?;
+    btr_level_list_remove(io, page, before).await?;
     if let Some(sys) = io.lock_sys() {
-        let heir_heap_no = if left_no != FILL_NULL {
+        let heir_heap_no = if before.is_some() {
             PAGE_HEAP_NO_SUPREMUM
         } else {
             // `lock_get_min_heap_no`.
