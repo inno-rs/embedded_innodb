@@ -565,6 +565,13 @@ fn corrupt<T>(why: &'static str) -> PResult<T> {
     Err(ParseError::Corrupt(why))
 }
 
+/// Not in 1.0.6: one field after the unique ones is the restore field of
+/// a secondary index with normalised keys (a clustered index has at least
+/// two, the system columns).
+pub(crate) fn desc_has_restore(n_uniq: u16, n: u16) -> bool {
+    n_uniq.checked_add(1) == Some(n)
+}
+
 /// ref: mtr/mtr0log.c `mlog_parse_index`.
 fn parse_index(c: &mut Cur<'_>, comp: bool) -> PResult<Option<IndexDesc>> {
     if !comp {
@@ -574,7 +581,7 @@ fn parse_index(c: &mut Cur<'_>, comp: bool) -> PResult<Option<IndexDesc>> {
     let n_uniq = c.u16()?;
     c.need(n as usize * 2)?;
     let fields: Vec<u16> = (0..n).map(|_| c.u16()).collect::<PResult<_>>()?;
-    if n_uniq != n {
+    if n_uniq != n && !desc_has_restore(n_uniq, n) {
         // ut_a(n_uniq + DATA_ROLL_PTR <= n), and the system columns must
         // have the DB_TRX_ID / DB_ROLL_PTR lengths.
         let u = n_uniq as usize;

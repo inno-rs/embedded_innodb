@@ -163,13 +163,7 @@ mod tests {
         for off in owning_page.user_records() {
             let offsets = owning_page.offsets(off);
             assert_eq!(
-                cmp_dtuple_rec(
-                    owning_page.index.cmp,
-                    &smallest,
-                    &owning_page.frame,
-                    off,
-                    &offsets,
-                ),
+                cmp_dtuple_rec(&smallest, &owning_page.frame, off, &offsets,),
                 -1
             );
         }

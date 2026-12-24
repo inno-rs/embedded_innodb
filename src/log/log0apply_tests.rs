@@ -696,6 +696,20 @@ mod tests {
         assert!(mlog_index_desc(&clust(false)).is_none());
     }
 
+    /// The restore field of normalised keys is one field after the unique
+    /// ones; that is not a clustered index.
+    #[test]
+    fn index_description_with_restore_field() {
+        let mut index = sec(true);
+        index.fields.push(FieldDef::encoded(0));
+        index.restore = true;
+        let desc = mlog_index_desc(&index).unwrap();
+        assert_eq!((desc.n_uniq, desc.fields.len()), (2, 3));
+        let dummy = mlog_parse_index(Some(&desc));
+        assert!(!dummy.is_clust() && dummy.restore);
+        assert_eq!(dummy.n_unique_in_tree(), 2);
+    }
+
     // -----------------------------------------------------------------
     // Byte writes and page initializations.
 

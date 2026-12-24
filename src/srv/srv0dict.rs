@@ -141,13 +141,7 @@ pub async fn build_index(
         let n = index.n_unique();
         let cmp = |a: &DTuple, b: &DTuple| {
             (0..n)
-                .map(|i| {
-                    cmp_dfield_dfield(
-                        index.def.cmp,
-                        &a.fields[i],
-                        &b.fields[i],
-                    )
-                })
+                .map(|i| cmp_dfield_dfield(&a.fields[i], &b.fields[i]))
                 .find(|c| *c != 0)
                 .unwrap_or(0)
         };
@@ -155,7 +149,7 @@ pub async fn build_index(
         sorted.sort_by(|a, b| cmp(a, b).cmp(&0));
         let dup = sorted.windows(2).any(|w| {
             cmp(w[0], w[1]) == 0
-                && !w[0].fields[..n].iter().any(|f| f.dfield_is_null())
+                && !(0..n).any(|i| index.is_null(i, &w[0].fields[i]))
         });
         if dup {
             return Err(DbErr::DuplicateKey.into());

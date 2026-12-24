@@ -357,20 +357,14 @@ pub async fn sys_index_scan(
         loop {
             if let Some(rec) = pcur_user_rec(&mut m, &ri, &pcur).await? {
                 let past = if eq {
-                    cmp_dtuple_rec(
-                        ri.def.cmp,
-                        &tuple,
-                        &rec.buf,
-                        rec.origin,
-                        &rec.offsets,
-                    ) < 0
+                    cmp_dtuple_rec(&tuple, &rec.buf, rec.origin, &rec.offsets)
+                        < 0
                 } else {
                     // Past every record that starts with the prefix in
                     // the collation order of the column.
                     let f = first_field(&rec).unwrap_or_default();
                     let f = &f[..f.len().min(bytes.len())];
                     cmp_data_data(
-                        ri.def.cmp,
                         dtype.m_type,
                         dtype.pr_type as u32,
                         Some(bytes),

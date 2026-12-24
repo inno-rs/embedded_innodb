@@ -1,8 +1,8 @@
 # Rust API design and ib_* mapping
 
-> **Status: implemented.** The `innodb::api` module is the Rust form of all
-> 111 `ib_*` functions (its module docs map each one) and runs on the engine:
-> startup and shutdown, transactions, DDL, cursors and rows, status. By
+> **Status: implemented.** The `innodb::api` module is the Rust form of 110
+> of the 111 `ib_*` functions (its module docs map each one) and runs on the
+> engine: startup and shutdown, transactions, DDL, cursors and rows, status. By
 > decision, compressed tables, `exec_sql` and `exec_ddl_sql` return
 > `DB_UNSUPPORTED`, as does `index_create` of a clustered index on an
 > existing table.
@@ -52,7 +52,7 @@
 | Cursor locking | `ib_cursor_lock`, `ib_cursor_set_lock_mode`, `ib_cursor_set_cluster_access`, `ib_cursor_set_simple_select`, `ib_cursor_stmt_begin` | methods on `Cursor` |
 | Tuples | `ib_clust/sec_read/search_tuple_create`, `ib_tuple_*`, `ib_col_*` | `Tuple` with typed `read_u32`/`write_i64`/`set`/`get` |
 | Iteration | `ib_schema_tables_iterate` | iterator over table names |
-| Misc | `ib_strerror`, `ib_status_get_i64`, `ib_logger_set`, `ib_set_client_compare` | `Error: Display`, `engine.status(name)`, logging via `tracing`, custom comparator trait |
+| Misc | `ib_strerror`, `ib_status_get_i64`, `ib_logger_set` | `Error: Display`, `engine.status(name)`, logging via `tracing` |
 
 The exact list — including the SQL-ish `ib_exec_sql`/`ib_exec_ddl_sql` entry
 points and their support status — is in `API.md`.

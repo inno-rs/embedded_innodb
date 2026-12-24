@@ -51,7 +51,10 @@ use crate::{
         },
         row0trx::{RowTrx, lock_status, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
-        row0upd::{Upd, row_upd_changes_ord_field_binary, row_upd_replace},
+        row0upd::{
+            Upd, row_upd_changes_ord_field_binary, row_upd_replace,
+            stored_update,
+        },
         row0vers::pcur_user_rec,
     },
     trx::{
@@ -82,7 +85,7 @@ pub struct UpdNode {
     pub table: Arc<RowTable>,
     /// A delete (delete-mark) instead of an update.
     pub is_delete: bool,
-    /// The new values, with clustered index field positions.
+    /// The new column values, with clustered index field positions.
     pub update: Upd,
     /// `UPD_NODE_NO_ORD_CHANGE`, `UPD_NODE_NO_SIZE_CHANGE`.
     pub cmpl_info: u8,
@@ -240,6 +243,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
     let clust = node.table.clust();
     let def = &clust.def;
     let cmpl = node.cmpl_info as usize;
+    let update = stored_update(clust, &node.update);
     let r = {
         let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
         if node.cmpl_info & UPD_NODE_NO_SIZE_CHANGE != 0 {
@@ -248,7 +252,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
                 BTR_NO_LOCKING_FLAG,
                 &node.pcur.btr_cur,
                 def,
-                &node.update,
+                &update,
                 cmpl,
                 &mut thr,
             )
@@ -260,7 +264,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
                 BTR_NO_LOCKING_FLAG,
                 &mut node.pcur.btr_cur,
                 def,
-                &node.update,
+                &update,
                 cmpl,
                 &mut thr,
             )
@@ -283,7 +287,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
             BTR_NO_LOCKING_FLAG,
             &mut node.pcur.btr_cur,
             def,
-            &node.update,
+            &update,
             cmpl,
             &mut thr,
             &mut big,

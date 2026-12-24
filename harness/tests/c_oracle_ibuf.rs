@@ -24,6 +24,10 @@
 //! Each C session runs in a child process (this binary re-executed with
 //! `IBUF_ORACLE_CHILD` set), because the C engine starts once per process.
 //!
+//! Key format: every one ([`FORMATS`]). The C engine created the indexes,
+//! so they are typed, and must stay so whatever we create new indexes
+//! with. The pages compared are theirs only.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_ibuf
 //! ```
@@ -34,6 +38,7 @@ use std::{
     process::Command,
 };
 
+use harness::formats::{FORMATS, rerun_in};
 use innodb::{
     api::{self as ib, Config},
     ibuf::{Ibuf, ibuf0types::IbufUse},
@@ -282,6 +287,9 @@ fn diff_ranges(a: &[u8], b: &[u8]) -> Vec<std::ops::Range<usize>> {
 
 #[test]
 fn ibuf_merge_matches_c_oracle() {
+    if rerun_in(FORMATS, "ibuf_merge_matches_c_oracle") {
+        return;
+    }
     if let Ok(mode) = std::env::var("IBUF_ORACLE_CHILD") {
         let dir = PathBuf::from(std::env::var("IBUF_ORACLE_DIR").unwrap());
         c_child(&mode, &dir);

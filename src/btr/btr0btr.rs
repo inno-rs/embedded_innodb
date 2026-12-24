@@ -1112,7 +1112,7 @@ fn btr_page_insert_fits(
         ),
         Some(s) => {
             let offsets = rec_get_offsets(p, s, index, usize::MAX)?;
-            if cmp_dtuple_rec(index.cmp, tuple, p, s, &offsets) >= 0 {
+            if cmp_dtuple_rec(tuple, p, s, &offsets) >= 0 {
                 (page_rec_get_next(p, page_get_infimum_rec(p))?, s)
             } else {
                 (s, page_get_supremum_rec(p))
@@ -1330,7 +1330,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         } else if page_get_n_recs(&p) == 1 {
             let first = page_rec_get_next(&p, page_get_infimum_rec(&p))?;
             let offsets = rec_get_offsets(&p, first, index, n_uniq)?;
-            if cmp_dtuple_rec(index.cmp, tuple, &p, first, &offsets) < 0 {
+            if cmp_dtuple_rec(tuple, &p, first, &offsets) < 0 {
                 (Direction::FspUp, page_no + 1, Some(page_get_middle_rec(&p)?))
             } else {
                 (Direction::FspUp, page_no + 1, None)
@@ -1354,8 +1354,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         let mut insert_left = false;
         if let Some(s) = split_rec {
             let offsets = rec_get_offsets(&p, s, index, n_uniq)?;
-            insert_left =
-                cmp_dtuple_rec(index.cmp, tuple, &p, s, &offsets) < 0;
+            insert_left = cmp_dtuple_rec(tuple, &p, s, &offsets) < 0;
             if !insert_left && new_zip && n_iterations > 0 {
                 // A compressed page has been split already: avoid
                 // further splits by inserting the record to an empty
@@ -2367,8 +2366,7 @@ async fn check_father<IO: BtrIo + ?Sized>(
         let tuple =
             dict_index_build_node_ptr(index, p, first, 0, page_get_level(p))
                 .map_err(e)?;
-        if cmp_dtuple_rec(index.cmp, &tuple, &fp, node_cur.rec, &offsets) != 0
-        {
+        if cmp_dtuple_rec(&tuple, &fp, node_cur.rec, &offsets) != 0 {
             return Err(format!(
                 "page {}: node ptrs differ on levels > 0",
                 page.page_no

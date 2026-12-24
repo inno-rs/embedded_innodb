@@ -77,6 +77,7 @@ main li::marker { color: var(--lilac); }
 .k { color: #2a1747; padding: .1em .35em; border-radius: 4px; }
 .k.new { background: var(--yellow); }
 .k.page { background: #e9ddff; }
+.k.shared { background: #cdb7f6; }
 .k.old { background: #b79aef; }
 .k.held { background: #5b2fae; color: #fff; }
 .more { border-top: 1px solid var(--line); margin-top: 64px !important; padding-top: 18px; font-size: .875rem; color: var(--quiet); }
@@ -114,6 +115,42 @@ thead th { border: 0; color: var(--quiet); }
 .track button.past::after { background: var(--yellow); }
 .hint { display: none; font-size: .75rem; text-align: center; color: var(--quiet); margin: 0 0 8px; }
 @media (max-width: 700px) { .hint { display: block; } .case { padding: 9px; margin: 0 -10px; } }
+
+/* The key encoder: a form, and the bytes it gives. */
+.keyform { color-scheme: dark; padding: 16px 16px 4px; font-size: .875rem; line-height: 1.3; color: #a993d1; }
+.keycol { display: grid; grid-template-columns: 268px 1fr 1fr; gap: 14px; padding-bottom: 14px; }
+.keycol.off .keyval { opacity: .3; }
+.keytype, .keyval { display: grid; grid-template-columns: 1fr auto; gap: 6px 8px; align-items: center; align-content: start; }
+.keytype > :first-child, .keyval > :first-child { grid-column: 1 / -1; font-size: .75rem; }
+.keyform label { display: flex; gap: 6px; align-items: center; font-size: .75rem; white-space: nowrap; }
+.keyform input, .keyform select, .keyform button { font: 400 .875rem/1 var(--font); height: 36px; min-width: 0; border: 1px solid #5d3f97; border-radius: 6px; background: #2c1a4d; color: #efe6ff; }
+.keyform input[type=text], .keyform select { width: 100%; padding: 0 10px; }
+.keyform input[type=text] { white-space: pre; }
+.keyform input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--yellow); }
+.keyform button { padding: 0 9px; font-size: .75rem; cursor: pointer; }
+.keyform button[aria-pressed=true] { background: var(--yellow); color: #2a1747; }
+.keyform :disabled { opacity: .4; cursor: default; }
+.keyform [aria-invalid] { border-color: var(--yellow); }
+.keyout { border-top: 1px solid #432a72; padding: 14px 16px 10px; font-size: .75rem; line-height: 1.4; color: #a993d1; }
+.keyout.stale { opacity: .3; }
+.keyline { display: grid; grid-template-columns: 6ch 1fr; gap: 4px 0; margin-bottom: 14px; }
+.keyline > :first-child { padding-top: 7px; }
+.keybytes { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.keybytes span { display: flex; flex-wrap: wrap; gap: 4px; }
+.keysize { grid-column: 2; }
+.keyout i { font-style: normal; color: #2a1747; background: #f6f0ff; border: 1px solid transparent; border-radius: 4px; }
+.keybytes i { font-size: .875rem; padding: 4px 6px; animation: read .3s calc(var(--n, 0) * 60ms) backwards; }
+.keyout i.mark { background: #8f5df0; color: #f6f0ff; }
+.keyout i.end { background: #5b2fae; color: #efe6ff; }
+.keyout i.restore { background: none; color: #cdb7f6; border: 1px dashed #a993d1; animation: none; }
+.keyout i.diff { background: var(--yellow); color: #2a1747; }
+.keyout i.unread { opacity: .45; animation: none; }
+.keylegend { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.keylegend i { width: 16px; height: 16px; }
+.keylegend i:not(:first-child) { margin-left: 10px; }
+@keyframes read { from { transform: translateY(-5px); filter: brightness(1.5); } }
+@media (max-width: 700px) { .keycol { grid-template-columns: 1fr 1fr; } .keytype { grid-column: 1 / -1; } }
+@media (prefers-reduced-motion: reduce) { .keybytes i { animation: none; } }
 
 /* Page foot */
 .turn { display: flex; justify-content: space-between; gap: 24px; margin-top: 56px; font-size: 1.125rem; }

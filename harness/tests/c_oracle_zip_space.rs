@@ -5,6 +5,9 @@
 //! a test binary of its own because the C engine can be started once per
 //! process.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_zip_space
 //! ```
@@ -12,6 +15,7 @@
 
 use std::path::Path;
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 use innodb::{
@@ -251,6 +255,9 @@ fn check_identical(path: &Path, kib: usize) {
 
 #[test]
 fn compressed_tablespaces_match_c() {
+    if rerun_in(&[TYPED], "compressed_tablespaces_match_c") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     innodb_oracle::build_database_files(
         dir.path(),

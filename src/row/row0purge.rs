@@ -216,11 +216,33 @@ impl Node<'_> {
 }
 
 /// `trx_undo_rec_get_partial_row`: the ordering columns of the row
-/// stored in an undo record (other columns are SQL NULL).
-fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> DTuple {
+/// stored in an undo record (other columns are SQL NULL). The columns of
+/// a normalised key come from the row reference, which has all of them.
+fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> Result<DTuple, DbErr> {
     let clust = table.clust();
     let mut row = table.row_template();
+    let restore = undo
+        .ord_fields
+        .iter()
+        .flatten()
+        .find(|(pos, _)| Some(*pos) == clust.restore_pos());
+    let keys = clust.decode_keys(|i| match undo.row_ref.get(i) {
+        Some(f) => f.data,
+        None => restore.and_then(|(_, f)| f.data),
+    })?;
+    for (pos, v) in keys.iter().enumerate() {
+        if let Some(v) = v
+            && clust.prefix_len(pos) == 0
+        {
+            let fld = &mut row.fields[clust.col_no(pos)];
+            fld.data = v.clone();
+            fld.len = v.len();
+        }
+    }
     for (pos, f) in undo.ord_fields.iter().flatten() {
+        if *pos < keys.len() || *pos >= clust.n_fields() {
+            continue;
+        }
         let fld = &mut row.fields[clust.col_no(*pos)];
         match f.data {
             Some(d) => {
@@ -235,7 +257,7 @@ fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> DTuple {
             }
         }
     }
-    row
+    Ok(row)
 }
 
 /// `btr_free_externally_stored_field` for a reference that is in an undo
@@ -360,7 +382,7 @@ impl RowPurger {
         let clust = table.clust();
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
         let upd: Upd = row_upd_from_undo(&table, &undo)?;
-        let row = partial_row(&table, &undo);
+        let row = partial_row(&table, &undo)?;
         let mut node = Node {
             table: &table,
             r: row_ref_from_undo(&table, &undo.row_ref),
@@ -373,9 +395,12 @@ impl RowPurger {
         let io = &mut io;
         if rec_type == TRX_UNDO_DEL_MARK_REC {
             for index in table.secondaries() {
-                let entry = row_build_index_entry(&row, None, index)
-                    .ok_or(DbErr::Corruption)?;
-                node.remove_sec(io, sys, index, &entry).await?;
+                // No entry: the undo record is older than the index and
+                // lacks a column of it, and so the index has no entry
+                // for this version.
+                if let Some(entry) = row_build_index_entry(&row, None, index) {
+                    node.remove_sec(io, sys, index, &entry).await?;
+                }
             }
             node.remove_clust(io).await?;
         } else if updated_extern || rec_type == TRX_UNDO_UPD_EXIST_REC {
@@ -383,9 +408,9 @@ impl RowPurger {
                 for index in table.secondaries() {
                     if row_upd_changes_ord_field_binary(
                         &table, None, index, &upd,
-                    ) {
-                        let entry = row_build_index_entry(&row, None, index)
-                            .ok_or(DbErr::Corruption)?;
+                    ) && let Some(entry) =
+                        row_build_index_entry(&row, None, index)
+                    {
                         node.remove_sec(io, sys, index, &entry).await?;
                     }
                 }

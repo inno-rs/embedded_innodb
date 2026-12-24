@@ -30,7 +30,7 @@ pub(crate) mod tests {
         },
         rem::{
             rem0rec::{rec_get_nth_field, rec_get_offsets},
-            rem0types::IndexDef,
+            rem0types::{DICT_NORMALIZED, IndexDef},
         },
         tests::test0utils::{
             kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
@@ -1304,9 +1304,14 @@ pub(crate) mod tests {
         #[test]
         fn random_inserts_keep_tree_valid(
             comp in any::<bool>(),
+            normalized in any::<bool>(),
             ops in proptest::collection::vec((0u32..100_000, 0usize..400), 1..1500),
         ) {
-            let (mut io, index) = new_tree(comp);
+            let (mut io, mut index) = new_tree(comp);
+            if normalized {
+                // The key of the index is its own normalised form.
+                index.type_ |= DICT_NORMALIZED;
+            }
             let mut model = BTreeMap::new();
             for (k, len) in ops {
                 if model.contains_key(&k) {
@@ -1327,9 +1332,14 @@ pub(crate) mod tests {
         #[test]
         fn random_ops_keep_tree_valid(
             comp in any::<bool>(),
+            normalized in any::<bool>(),
             ops in proptest::collection::vec((0u8..3, 0u32..3000, 0usize..400), 1..2500),
         ) {
-            let (mut io, index) = new_tree(comp);
+            let (mut io, mut index) = new_tree(comp);
+            if normalized {
+                // The key of the index is its own normalised form.
+                index.type_ |= DICT_NORMALIZED;
+            }
             let mut model = BTreeMap::new();
             for (i, (op, k, len)) in ops.into_iter().enumerate() {
                 match (op, model.contains_key(&k)) {

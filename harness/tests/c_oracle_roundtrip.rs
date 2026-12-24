@@ -27,6 +27,11 @@
 //! Every C step runs in a child process (this test binary re-executed),
 //! because the C engine starts once per process.
 //!
+//! Key format: "C first" runs with every one ([`FORMATS`]), as the C
+//! engine creates the indexes, which stay typed. "Ours first" runs with the
+//! typed one ([`TYPED`]) only, because the C engine opens the indexes we
+//! create.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_roundtrip -- --nocapture
 //! ```
@@ -37,6 +42,7 @@ use std::{
     time::Duration,
 };
 
+use harness::formats::{FORMATS, TYPED, rerun_in};
 use innodb::{
     api::{
         ColAttr as RColAttr, ColType as RColType, Config, Cursor as RCursor,
@@ -803,11 +809,8 @@ fn ours_first(root: &Path, imp: PoolImpl, rt: &tokio::runtime::Runtime) {
     );
 }
 
-#[test]
-fn c_and_our_engine_share_files_through_crashes() {
-    if std::env::var_os(ROLE_ENV).is_some() {
-        return;
-    }
+/// Runs `chain` on both buffer pools.
+fn on_both_pools(chain: fn(&Path, PoolImpl, &tokio::runtime::Runtime)) {
     let root = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -815,7 +818,22 @@ fn c_and_our_engine_share_files_through_crashes() {
         .build()
         .unwrap();
     for imp in [PoolImpl::Hash, PoolImpl::VmCache] {
-        c_first(root.path(), imp, &rt);
-        ours_first(root.path(), imp, &rt);
+        chain(root.path(), imp, &rt);
     }
+}
+
+#[test]
+fn c_files_are_shared_through_crashes() {
+    if rerun_in(FORMATS, "c_files_are_shared_through_crashes") {
+        return;
+    }
+    on_both_pools(c_first);
+}
+
+#[test]
+fn our_files_are_shared_through_crashes() {
+    if rerun_in(&[TYPED], "our_files_are_shared_through_crashes") {
+        return;
+    }
+    on_both_pools(ours_first);
 }

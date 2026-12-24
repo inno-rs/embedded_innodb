@@ -15,11 +15,15 @@
 //! `DictDdl::add_foreign_constraints` would write (`SysForeignRow`,
 //! `SysForeignColsRow`) must be the C records byte for byte.
 //!
+//! Key format: typed ([`TYPED`]) only, because records are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_fk
 //! ```
 #![cfg(feature = "c-oracle")]
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::dict::{
     dict0boot::{
         DictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN, SYS_FOREIGN_COLS,
@@ -250,6 +254,9 @@ fn raw_records(
 
 #[test]
 fn foreign_keys_match_c() {
+    if rerun_in(&[TYPED], "foreign_keys_match_c") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (outcomes, contents) =
         build_database_files(dir.path(), "ibdata1:16M:autoextend", scenario);

@@ -35,12 +35,13 @@ the 24 pass.
 
 ## Highlights
 
-- **The full `ib_*` API.** All 111 functions of 1.0.6's `api0api.h`, as an
-  idiomatic async (Tokio) Rust API with RAII handles for transactions, cursors
-  and tuples, and errors that map 1:1 onto `ib_err_t`.
+- **The full `ib_*` API.** 110 of the 111 functions of 1.0.6's `api0api.h`
+  (`ib_set_client_compare` is left out), as an idiomatic async (Tokio) Rust API
+  with RAII handles for transactions, cursors and tuples, and errors that map 1:1 onto `ib_err_t`.
 - **A drop-in C ABI.** A synchronous `extern "C"` layer and a generated
   `innodb.h` (`libinnodb.a` / `libinnodb.so`), so existing C programs compile and
-  link unchanged; it drives the async engine on an internal runtime.
+  link unchanged unless they call `ib_set_client_compare`; it drives the async
+  engine on an internal runtime.
 - **ACID storage, the whole stack.** Clustered and secondary B+trees with
   split/merge and persistent cursors; a buffer pool with LRU, flush list and
   doublewrite; write-ahead logging through mini-transactions with group commit
@@ -232,8 +233,8 @@ The engine is implemented bottom-up and runs end-to-end today. See
 | Transactions, undo, MVCC, purge | `trx`, `read` | Implemented; read views, undo, rollback, savepoints, purge |
 | Locking | `lock` | Implemented; table and record locks, gap and next-key, deadlock detection |
 | Crash recovery and server lifecycle | `log`, `srv` | Implemented; doublewrite restore, redo scan and apply, the 1.0.6 startup order and three shutdown modes, 36 config and 41 status variables |
-| Async Rust API | `api` | Implemented; all 111 `ib_*` functions on the engine (three documented `DB_UNSUPPORTED` cases) |
-| C ABI and header | `capi` | Implemented; all 111 symbols with 1.0.6 names, types and error codes; the 24 reference programs link unchanged and 23 pass |
+| Async Rust API | `api` | Implemented; 110 of the 111 `ib_*` functions on the engine (three documented `DB_UNSUPPORTED` cases) |
+| C ABI and header | `capi` | Implemented; 110 of the 111 symbols with 1.0.6 names, types and error codes; the 24 reference programs link unchanged and 23 pass |
 
 **Out of scope / deferred:** compressed tables (`ROW_FORMAT=COMPRESSED`;
 tables created by the C library are opened and read, but creating them returns
@@ -241,11 +242,13 @@ tables created by the C library are opened and read, but creating them returns
 and the adaptive hash index. `ib_index_create` of a clustered index on an
 existing table also returns `DB_UNSUPPORTED`.
 
-**Not yet guaranteed:** API and on-disk stability (pre-1.0), and full
-cross-engine on-disk round-trips with Embedded InnoDB 1.0.6 — the on-disk format
-mirrors 1.0.6 and is differentially tested against a C oracle, but byte-exact
-compatibility in both directions is still being closed out (see
+**File compatibility with 1.0.6:** files written by Embedded InnoDB 1.0.6 can be
+opened. Indexes created with the default settings hold normalised keys, which
+1.0.6 cannot read. `INNODB_KEY_FORMAT=typed` keeps the old key format for new
+indexes; that format is tested against the original C library (see
 [`docs/compat/ON_DISK.md`](docs/compat/ON_DISK.md)).
+
+**Not yet guaranteed:** API and on-disk stability (pre-1.0).
 
 ## Benchmarking
 
@@ -271,7 +274,7 @@ movement, not headline scores. See
   InnoDB concepts, this crate's architecture, the on-disk format, the API, the
   benchmarking log, and contributor guidelines.
 - **Compatibility specs** in [`docs/compat/`](docs/compat/):
-  - [API.md](docs/compat/API.md): all 111 `ib_*` functions and their Rust status.
+  - [API.md](docs/compat/API.md): the 111 `ib_*` functions and their Rust status.
   - [ON_DISK.md](docs/compat/ON_DISK.md): the byte layouts that must match 1.0.6.
   - [CONFORMANCE.md](docs/compat/CONFORMANCE.md): the reference test programs and how they are run.
   - [ROADMAP.md](docs/compat/ROADMAP.md): the layer plan with definitions of done.
@@ -284,7 +287,8 @@ and passing) is implemented. Work from here focuses on hardening and
 performance; details and definitions of done are in
 [`docs/compat/ROADMAP.md`](docs/compat/ROADMAP.md):
 
-- Close out byte-exact, cross-engine on-disk round-trips with 1.0.6.
+- Close out byte-exact, cross-engine on-disk round-trips with 1.0.6 in the typed
+  key format.
 - Performance: an `io_uring` I/O backend on Linux, and removing the thread that
   the C API starts for every call, which dominates the YCSB results.
 - Make the tests compile in release mode (move debug-only helpers behind a feature).

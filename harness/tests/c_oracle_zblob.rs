@@ -25,6 +25,9 @@
 //!   the page: the back pointer, which is never written to disk, and the
 //!   stream) equal the bytes our pages hold before they are written.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_zblob
 //! ```
@@ -32,6 +35,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 use innodb::{
@@ -516,6 +520,9 @@ fn check_table(
 
 #[test]
 fn zblob_pages_match_c() {
+    if rerun_in(&[TYPED], "zblob_pages_match_c") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     build_database_files(dir.path(), "ibdata1:16M:autoextend", |o| {
         for zip_size in ZIP_SIZES {

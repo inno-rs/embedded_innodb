@@ -1,11 +1,14 @@
 //! Differential tests that need no C library: the model against itself,
 //! against deliberately buggy models (to prove the harness catches
 //! divergence and shrinks it), the ported scenarios, and the comparison
-//! of `innodb::api` with the model.
+//! of `innodb::api` with the model, in every key format ([`FORMATS`]).
 
 use harness::{
-    Bug, DbErr, Engine, InnodbEngine, ModelEngine, opgen, run_case,
-    runner::report, scenarios,
+    Bug, DbErr, Engine, InnodbEngine, ModelEngine,
+    formats::{FORMATS, rerun_in},
+    opgen, run_case,
+    runner::report,
+    scenarios,
 };
 use proptest::{
     prelude::*,
@@ -147,20 +150,26 @@ fn model_unique_secondary_allows_nulls() {
     m.check_invariants().unwrap();
 }
 
-proptest! {
-    #![proptest_config(Config { failure_persistence: None, cases: 64, ..Config::default() })]
-
-    /// Our engine against the model.
-    #[test]
-    fn innodb_vs_model(case in opgen::case(MAX_OPS)) {
-        let (mut a, mut b) = (ModelEngine::new(), InnodbEngine::new());
-        if let Err(d) = run_case(&case, &mut a, &mut b) {
-            return Err(TestCaseError::fail(report(&d)));
-        }
+/// Our engine against the model.
+#[test]
+fn innodb_vs_model() {
+    if rerun_in(FORMATS, "innodb_vs_model") {
+        return;
     }
+    let config =
+        Config { cases: 64, failure_persistence: None, ..Config::default() };
+    let result = TestRunner::new(config).run(&opgen::case(MAX_OPS), |case| {
+        let (mut a, mut b) = (ModelEngine::new(), InnodbEngine::new());
+        run_case(&case, &mut a, &mut b)
+            .map_err(|d| TestCaseError::fail(report(&d)))
+    });
+    result.unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
 fn scenarios_on_innodb() {
+    if rerun_in(FORMATS, "scenarios_on_innodb") {
+        return;
+    }
     scenarios::all(&mut InnodbEngine::new());
 }

@@ -38,11 +38,10 @@ use crate::{
         },
     },
     read::read0read::ReadView,
-    rem::rem0cmp::{
-        cmp_data_data, cmp_dtuple_is_prefix_of_rec, cmp_dtuple_rec,
-    },
+    rem::rem0cmp::cmp_data_data,
     row::{
         row0env::RowEnv,
+        row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_row_ref, row_get_rec_trx_id,
@@ -188,8 +187,9 @@ pub struct Prebuilt {
     pub pcur: BtrPcur,
     /// The cursor on the clustered index (secondary index searches).
     pub clust_pcur: BtrPcur,
-    /// The search key (fields of `index`); empty to start from an end.
-    pub search_tuple: DTuple,
+    /// The column values to search for (fields of `index`); empty to start
+    /// from an end.
+    pub search_tuple: Arc<DTuple>,
     /// `LockMode::None` (consistent read), `S` or `X`.
     pub select_lock_type: LockMode,
     /// The next search starts a statement: assign the read view or lock
@@ -222,7 +222,7 @@ impl Prebuilt {
             index,
             pcur,
             clust_pcur,
-            search_tuple: crate::row::row0types::tuple_of(Vec::new()),
+            search_tuple: crate::row::row0types::tuple_of(Vec::new()).into(),
             select_lock_type: LockMode::None,
             sql_stat_start: true,
             need_to_access_clustered: index == 0,
@@ -300,20 +300,24 @@ fn sec_rec_is_for_clust_rec(
     index: &RowIndex,
     sec: &RecCopy,
     clust: &RecCopy,
-) -> bool {
+) -> Result<bool, DbErr> {
     if clust.is_deleted() {
-        return false;
+        return Ok(false);
     }
+    let sec_values = index.values(sec)?;
+    let clust_values = table.clust().values(clust)?;
     for i in 0..index.dict.n_ordering_defined_by_user() {
         let col_no = index.col_no(i);
-        let Some(pos) = table.clust_pos(col_no) else { return false };
-        let mut c = clust.field(pos);
-        let s = sec.field(i);
+        let Some(pos) = table.clust_pos(col_no) else {
+            return Ok(false);
+        };
+        let col = &table.dict.cols[col_no];
+        let mut c = clust_values.get(pos)?;
+        let s = sec_values.get(i)?;
         let prefix = index.prefix_len(i);
         if prefix > 0
             && let Some(d) = c
         {
-            let col = &table.dict.cols[col_no];
             let len = dtype_get_at_most_n_mbchars(
                 col.prtype,
                 col.mbminlen,
@@ -324,12 +328,16 @@ fn sec_rec_is_for_clust_rec(
             );
             c = Some(&d[..len]);
         }
-        let f = &index.def.fields[i];
-        if cmp_data_data(index.def.cmp, f.mtype, f.prtype, c, s) != 0 {
-            return false;
+        let prtype = if index.def.is_normalized() {
+            normalized_prtype(col.mtype as u16, col.prtype)
+        } else {
+            col.prtype
+        };
+        if cmp_data_data(col.mtype as u16, prtype, c, s) != 0 {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 enum Step {
@@ -424,7 +432,7 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         if (old_vers
             || iso == IsolationLevel::ReadUncommitted
             || sec.is_deleted())
-            && !sec_rec_is_for_clust_rec(&table, index, sec, &c)
+            && !sec_rec_is_for_clust_rec(&table, index, sec, &c)?
         {
             return Ok(None);
         }
@@ -496,10 +504,22 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<Outcome, DbErr> {
+    if pb.resume.is_none()
+        && pb.index_usable
+        && direction != CurOp::MoveTo
+        && direction == pb.row_cache.direction
+        && !pb.row_cache.is_empty()
+    {
+        // The row was fetched with an earlier one.
+        pb.result = -1;
+        pb.new_rec_locks = 0;
+        return Ok(Outcome::Done(Ok(())));
+    }
     let table = pb.table.clone();
     let index = &table.indexes[pb.index];
     let def = &index.def;
-    let cmp = def.cmp;
+    let tuple = pb.search_tuple.clone();
+    let key = SearchKey::new(index, &tuple)?;
     let iso = trx.isolation_level();
     let lock = pb.select_lock_type;
     let mut step = Step::RecLoop;
@@ -534,19 +554,16 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                         return Ok(Outcome::Done(Err(DbErr::Error)));
                     }
                     pb.row_cache.reset();
-                } else if !pb.row_cache.is_empty() {
-                    return Ok(Outcome::Done(Ok(())));
                 } else if pb.row_cache.fetch_in_progress() {
                     // The cache was not full when filled: no more rows.
                     return Ok(Outcome::Done(Err(DbErr::RecordNotFound)));
                 }
                 mode = pb.pcur.search_mode;
             }
-            let tuple = &pb.search_tuple;
             let unique_search = match_mode == MatchMode::Exact
                 && index.is_unique()
                 && tuple.n_fields == index.n_unique()
-                && (index.is_clust() || !tuple_contains_null(tuple));
+                && (index.is_clust() || !tuple_contains_null(&tuple));
             let mut unique_search_from_clust_index = false;
             if direction == CurOp::MoveTo && unique_search && index.is_clust()
             {
@@ -561,14 +578,14 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                         .open_with_no_init(
                             io,
                             def,
-                            tuple,
-                            PAGE_CUR_GE,
+                            key.tuple(),
+                            key.page_cur_mode(PAGE_CUR_GE),
                             BTR_SEARCH_LEAF,
                         )
                         .await?;
                     let rec = pb.pcur.rec();
                     if page_rec_is_user_rec(rec) {
-                        if pb.pcur.up_match() < tuple.n_fields {
+                        if !key.is_match(pb.pcur.up_match()) {
                             return Ok(Outcome::Done(Err(
                                 DbErr::RecordNotFound,
                             )));
@@ -623,13 +640,13 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 if !process {
                     step = Step::NextRec;
                 }
-            } else if pb.search_tuple.n_fields > 0 {
+            } else if tuple.n_fields > 0 {
                 pb.pcur
                     .open_with_no_init(
                         io,
                         def,
-                        &pb.search_tuple,
-                        mode,
+                        key.tuple(),
+                        key.page_cur_mode(mode),
                         BTR_SEARCH_LEAF,
                     )
                     .await?;
@@ -687,7 +704,6 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         }
     };
     let view = trx.read_view();
-    let tuple = pb.search_tuple.clone();
     let mut extra_clust = false;
     let err: Result<(), DbErr> = 'search: loop {
         if let Step::NextRec = step {
@@ -739,17 +755,14 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         let mut r = rec_copy(io, index, page, rec).await?;
         let not_found = match st.match_mode {
             MatchMode::Exact => {
-                let result =
-                    cmp_dtuple_rec(cmp, &tuple, &r.buf, r.origin, &r.offsets);
+                let result = key.cmp_rec(&r);
                 if pb.row_cache.is_empty() {
                     pb.result = result;
                 }
                 result != 0
             }
             MatchMode::ExactPrefix => {
-                let prefix = cmp_dtuple_is_prefix_of_rec(
-                    cmp, &tuple, &r.buf, r.origin, &r.offsets,
-                );
+                let prefix = key.is_prefix_of(&r)?;
                 if !prefix {
                     pb.result = -1;
                 }
@@ -780,9 +793,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 && st.direction == CurOp::MoveTo
                 && tuple.n_fields_cmp == index.n_unique()
                 && {
-                    result = cmp_dtuple_rec(
-                        cmp, &tuple, &r.buf, r.origin, &r.offsets,
-                    );
+                    result = key.cmp_rec(&r);
                     result == 0
                 }
             {
@@ -819,9 +830,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             .0;
             if !view.sec_rec_visible(max_trx_id) {
                 if st.direction == CurOp::MoveTo && pb.row_cache.is_empty() {
-                    pb.result = cmp_dtuple_rec(
-                        cmp, &tuple, &r.buf, r.origin, &r.offsets,
-                    );
+                    pb.result = key.cmp_rec(&r);
                 }
                 requires_clust = true;
             }
@@ -840,8 +849,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 continue;
             } else if st.direction == CurOp::MoveTo && pb.row_cache.is_empty()
             {
-                pb.result =
-                    cmp_dtuple_rec(cmp, &tuple, &r.buf, r.origin, &r.offsets);
+                pb.result = key.cmp_rec(&r);
             }
         }
         let result_rec = if requires_clust
@@ -867,14 +875,12 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             if pb.row_cache.is_empty() {
                 // As in 1.0.6, the search tuple is compared with the
                 // clustered index record.
-                pb.result =
-                    cmp_dtuple_rec(cmp, &tuple, &c.buf, c.origin, &c.offsets);
+                pb.result = key.cmp_clust(table.clust(), &c)?;
             }
             if pb.need_to_access_clustered { c } else { r }
         } else {
             if pb.row_cache.is_empty() {
-                pb.result =
-                    cmp_dtuple_rec(cmp, &tuple, &r.buf, r.origin, &r.offsets);
+                pb.result = key.cmp_rec(&r);
             }
             r
         };

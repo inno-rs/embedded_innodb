@@ -30,10 +30,13 @@ use innodb_oracle::{
     self as ora, IbErr, LockMode, Oracle, SearchMode, TableFormat, Trx,
 };
 
-use crate::engine::{
-    DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
-    SchemaSpec, SharedEngine, SrchMode, TableSchema, TblFmt, TrxLevel, Value,
-    spec_of,
+use crate::{
+    dump::{Dump, index_names},
+    engine::{
+        ColAttr, ColSpec, DbErr, Direction, Engine, IndexDef, Key, OpResult,
+        Row, ScanSpec, SchemaSpec, SharedEngine, SrchMode, TableSchema,
+        TblFmt, TrxLevel, Value, spec_of,
+    },
 };
 
 fn err(e: IbErr) -> DbErr {
@@ -133,6 +136,33 @@ fn get(t: &ora::Tuple<'_>, i: usize, c: &ColumnDef) -> OpResult<Value> {
     Ok(v)
 }
 
+/// The definition of a table as the C dictionary has it.
+fn visited_spec(t: &ora::VisitedTable) -> SchemaSpec {
+    let col = |c: &ora::VisitedCol| {
+        let col_type = ColType::try_from(c.mtype).unwrap();
+        let attr = ColAttr::from_bits(c.attr.0);
+        ColSpec::new(&c.name, col_type, attr, c.len as u32)
+    };
+    let index = |i: &ora::VisitedIndex| IndexDef {
+        name: i.name.clone(),
+        cols: i.cols.iter().map(|(c, p)| (c.clone(), *p as u32)).collect(),
+        clustered: i.clustered,
+        unique: i.unique,
+    };
+    SchemaSpec {
+        name: t.name.clone(),
+        format: TblFmt::try_from(t.format).unwrap(),
+        page_size: t.page_size as u32,
+        cols: t
+            .cols
+            .iter()
+            .map(col)
+            .filter(|c| c.col_type != ColType::Sys)
+            .collect(),
+        indexes: t.indexes.iter().map(index).collect(),
+    }
+}
+
 /// The C engine's database shared by connections: the oracle session and
 /// the schemas of the tables created through any connection. Implements
 /// [`SharedEngine`] (one connection per worker thread); [`COracleEngine`]
@@ -179,6 +209,40 @@ impl COracleShared {
     fn schema(&self, table: &str) -> OpResult<TableSchema> {
         let tables = self.tables.lock().unwrap();
         tables.get(table).cloned().ok_or(DbErr::TableNotFound)
+    }
+
+    /// The contents of the harness database `db`.
+    fn dump(&self, db: &str) -> Dump {
+        let prefix = format!("{}/", self.c_db(db));
+        let schemas = self
+            .ddl(|trx| {
+                let mut names = trx.tables()?;
+                names.retain(|n| n.starts_with(&prefix));
+                names.sort();
+                names.iter().map(|n| trx.table_schema_visit(n)).collect()
+            })
+            .expect("schemas");
+        let schemas: Vec<ora::VisitedTable> = schemas;
+        let mut dump = Dump::default();
+        let trx = self.oracle.begin(ora::TrxLevel::RepeatableRead);
+        for t in &schemas {
+            let mut spec = visited_spec(t);
+            spec.name = t.name.replacen(&prefix, &format!("{db}/"), 1);
+            let schema = spec.build_as(TblFmt::Compact, 0).unwrap();
+            dump.add_schema(&spec);
+            let scan = |index, direction| {
+                let s = ScanSpec { direction, ..ScanSpec::full(index) };
+                read_rows(&trx, &schema, &t.name, &s, &|_| false)
+                    .unwrap_or_else(|e| panic!("{} {s:?}: {e:?}", t.name))
+            };
+            for index in index_names(&spec) {
+                let rows = scan(index, Direction::Forward);
+                let back = scan(index, Direction::Backward);
+                dump.add_rows(&spec.name, index, &rows, back);
+            }
+        }
+        trx.commit().unwrap();
+        dump
     }
 
     /// Runs `f` in a DDL transaction holding the exclusive schema lock;
@@ -246,6 +310,11 @@ impl COracleEngine {
     /// The C engine's data directory (`ibdata1`, `ib_logfile*`).
     pub fn data_dir(&self) -> &std::path::Path {
         self.shared.data_dir()
+    }
+
+    /// The contents of the harness database `db`.
+    pub fn dump(&self, db: &str) -> Dump {
+        self.shared.dump(db)
     }
 }
 

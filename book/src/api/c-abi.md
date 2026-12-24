@@ -1,8 +1,8 @@
 # C ABI
 
-> **Status: implemented.** All 111 `ib_*` functions are exported with their
-> 1.0.6 names, signatures and error codes and run on the engine
-> ([`innodb::api`](overview.md)). The original 1.0.6 test programs compile
+> **Status: implemented.** 110 of the 111 `ib_*` functions (all but
+> `ib_set_client_compare`) are exported with their 1.0.6 names, signatures
+> and error codes and run on the engine ([`innodb::api`](overview.md)). The original 1.0.6 test programs compile
 > and link against our header and library unchanged, and the native
 > conformance runner compares their output with the C library's. By
 > decision, `IB_TBL_COMPRESSED` tables, `ib_exec_sql` and `ib_exec_ddl_sql`
@@ -48,9 +48,8 @@ prints the exact list).
 The Rust API is async; the C API is synchronous. The C layer owns a
 multi-threaded Tokio runtime, created by `ib_init` (or by the first call that
 needs it) and shut down by `ib_shutdown`. Every C call that awaits runs the
-future on the calling thread with `block_on`, so C callbacks (schema visitors,
-the client compare function) run on the thread that made the call. Calling the
-C ABI from inside a Tokio runtime is not supported: the call returns
+future on the calling thread with `block_on`, so C callbacks (schema
+visitors) run on the thread that made the call. Calling the C ABI from inside a Tokio runtime is not supported: the call returns
 `DB_ERROR`.
 
 Process-wide state (the configuration before startup, the started engine,
@@ -145,7 +144,7 @@ a C string the library keeps until the value changes. The one callback
 variable, `pre_rollback_hook`, keeps the C function pointer in the C layer;
 the Rust configuration holds a trampoline that calls it.
 
-## Logging and the client compare function
+## Logging
 
 - `ib_logger_set(log, stream)`: messages of the C layer (panics, an unknown
   startup format) and `tracing` events of the Rust engine are written with
@@ -154,9 +153,11 @@ the Rust configuration holds a trampoline that calls it.
   from the `INNODB_LOG` environment variable (`EnvFilter` syntax, default
   `warn`). The default logger writes to stderr; a NULL logger discards
   messages.
-- `ib_client_compare` is exported as a global variable, as in 1.0.6, and
-  `ib_set_client_compare` sets it. A started engine compares BLOB, DECIMAL and
-  client types through a trampoline that calls the current value.
+
+1.0.6's `ib_set_client_compare`, and the variable `ib_client_compare` it sets,
+are not provided. Character columns with a client type
+(`IB_VARCHAR_ANYCHARSET`, `IB_CHAR_ANYCHARSET`) always compare as plain bytes,
+which is what 1.0.6 does by default.
 
 ## What works today
 
@@ -166,7 +167,7 @@ the Rust configuration holds a trampoline that calls it.
 | Lifecycle | `ib_init`, `ib_shutdown`, `ib_cfg_init`, `ib_cfg_shutdown` | real |
 | | `ib_startup` | real (an unknown format is `DB_UNSUPPORTED` and logged, as in 1.0.6) |
 | Configuration | `ib_cfg_var_get_type`, `ib_cfg_set` (all five types), `ib_cfg_get`, `ib_cfg_get_all` | real |
-| Logging, compare | `ib_logger_set`, `ib_set_client_compare` | real |
+| Logging | `ib_logger_set` | real |
 | Table schemas | `ib_table_schema_create`, `_add_col`, `_add_index`, `_delete` | real (`IB_TBL_COMPRESSED` page sizes and the `file_per_table` / Barracuda requirements are checked as in 1.0.6; `ib_table_create` of a compressed table is still `DB_UNSUPPORTED` until the compressed B-tree lands) |
 | Index schemas | `ib_index_schema_add_col`, `_set_clustered`, `_set_unique`, `_delete` | real |
 | Tuples | `ib_col_*` (5), `ib_tuple_read_*` / `ib_tuple_write_*` (20), `ib_tuple_clear`, `_copy`, `_get_n_cols`, `_get_n_user_cols`, `_delete` | real |
@@ -180,7 +181,7 @@ the Rust configuration holds a trampoline that calls it.
 ## Tests
 
 - `cargo test -p innodb-capi-abi`: Rust tests that call the exported functions
-  as C would, including an address-of check of all 111 entry points, every
+  as C would, including an address-of check of all 110 entry points, every
   configuration type through the variadic `ib_cfg_set`, NULL handling, and the
   panic guard.
 - `cargo test -p innodb-capi-ctest`:

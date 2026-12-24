@@ -3,11 +3,15 @@
 //! record writers byte for byte. Needs `--features c-oracle`; it is a test
 //! binary of its own because the C engine can be started once per process.
 //!
+//! Key format: typed ([`TYPED`]) only, because records are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_undo
 //! ```
 #![cfg(feature = "c-oracle")]
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 
@@ -143,6 +147,9 @@ fn reencode(page: &[u8], pos: UndoRecPos, c_rec: &[u8], r: &UndoRec<'_>) {
 
 #[test]
 fn c_undo_logs_parse_and_reencode() {
+    if rerun_in(&[TYPED], "c_undo_logs_parse_and_reencode") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let table_id = with_database_files(
         dir.path(),

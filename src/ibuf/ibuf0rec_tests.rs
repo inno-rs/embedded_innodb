@@ -15,7 +15,7 @@ use crate::{
             rec_convert_dtuple_to_owned, rec_get_converted_size,
             rec_get_n_fields_old,
         },
-        rem0types::{FieldDef, IndexDef},
+        rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
     },
 };
 
@@ -254,4 +254,45 @@ fn malformed_records_are_corruption() {
     let r = IbufRec::new(&b, rec).unwrap();
     assert!(r.format().is_err());
     assert!(r.build_entry().is_err());
+}
+
+/// An entry with normalised keys and a restore field keeps its types, and
+/// the merge knows that the restore field is not compared.
+#[test]
+fn normalized_entry_round_trip() {
+    for comp in [false, true] {
+        let fields =
+            vec![4, 0, 0].into_iter().map(FieldDef::encoded).collect();
+        let mut index =
+            IndexDef::new(21, 5, 3, comp, DICT_NORMALIZED, 2, fields);
+        index.restore = true;
+        let mut e = DTuple::new(3);
+        for (i, v) in [&[1, 2, 3, 4][..], b"\x01a \x02\x20\x01", b"\x02"]
+            .into_iter()
+            .enumerate()
+        {
+            e.fields[i] = DField {
+                data: v.to_vec(),
+                len: v.len(),
+                ext: false,
+                dtype: index.fields[i].dtype(),
+            };
+        }
+        let (b, rec) = ibuf_rec(&ibuf_entry_build(&index, &e, 5, 7));
+        let (back, dummy) =
+            IbufRec::new(&b, rec).unwrap().build_entry().unwrap();
+        assert_eq!((back.n_fields, back.n_fields_cmp), (3, 2));
+        assert!(dummy.restore);
+        for i in 0..3 {
+            assert_eq!(back.fields[i].data, e.fields[i].data);
+            let (a, b) = (&dummy.fields[i], &index.fields[i]);
+            assert_eq!((a.mtype, a.fixed_len), (b.mtype, b.fixed_len));
+            assert_eq!(a.prtype, b.prtype);
+            assert_eq!(a.is_big(), b.is_big());
+        }
+        assert_eq!(
+            rec_get_converted_size(&index, &e, 0).unwrap(),
+            rec_get_converted_size(&dummy, &back, 0).unwrap()
+        );
+    }
 }

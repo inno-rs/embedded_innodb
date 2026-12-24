@@ -8,10 +8,14 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         btr::btr0btr::btr_create,
         buf::pool::PoolImpl,
-        data::data0types::{DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED},
+        data::data0types::{
+            DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR, DTuple,
+        },
         dict::{
             dict0dict::DictSys,
             dict0mem::{
@@ -28,12 +32,14 @@ mod tests {
         row::{
             row0env::{RowDict, RowEnv},
             row0ins::{InsNode, row_insert_for_client},
+            row0row::row_build_row_ref_from_row,
             row0test::{Env, IndexSpec, SPACE, scan, validate},
             row0types::{
                 RowTable, col_dtype, data_field, null_field, tuple_of,
             },
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::trx0trx::Trx,
     };
 
@@ -51,10 +57,10 @@ mod tests {
     }
 
     impl Fx {
-        async fn new(pool: Option<PoolImpl>) -> Fx {
+        async fn new(pool: Option<PoolImpl>, format: KeyFormat) -> Fx {
             let e = match pool {
-                Some(imp) => Env::new_pool(imp).await,
-                None => Env::new().await,
+                Some(imp) => Env::new_pool(imp, format).await,
+                None => Env::new(format).await,
             };
             let dict = Arc::new(DictSys::new());
             let env =
@@ -73,18 +79,29 @@ mod tests {
         ) -> Arc<RowTable> {
             let mut t =
                 DictTable::new(name, SPACE, cols.len(), DICT_TF_COMPACT);
-            self.next_id += 1;
-            t.id = self.next_id;
             for (c, prtype) in cols {
                 t.add_col(*c, DATA_INT as u32, *prtype as u32, 4);
             }
+            self.create(name, t, indexes).await
+        }
+
+        /// Creates `t`, named `name`, with `indexes`.
+        async fn create(
+            &mut self,
+            name: &str,
+            mut t: DictTable,
+            indexes: &[IndexSpec<'_>],
+        ) -> Arc<RowTable> {
+            self.next_id += 1;
+            t.id = self.next_id;
             let t = self.dict.table_add_to_cache(t).unwrap();
             for (iname, type_, fields) in indexes {
+                let type_ = self.e.index_type(*type_);
                 let mut p = DictIndex::new_proto(
                     name,
                     *iname,
                     SPACE,
-                    *type_,
+                    type_,
                     fields.len(),
                 );
                 for (f, pre) in fields.iter() {
@@ -93,7 +110,7 @@ mod tests {
                 self.next_id += 1;
                 p.id = self.next_id;
                 let mut io = self.e.io.mtr().await.unwrap();
-                let root = btr_create(&mut io, *type_, SPACE, p.id, true)
+                let root = btr_create(&mut io, type_, SPACE, p.id, true)
                     .await
                     .unwrap()
                     .unwrap();
@@ -251,8 +268,12 @@ mod tests {
     /// `p(a NOT NULL, r)` with `PRIMARY(a)`, `kr(r)`; `c(id NOT NULL, pa)`
     /// with `PRIMARY(id)`, `k(pa)` and constraint `db/fk`: `c(pa)`
     /// references `p(a)` with `type_`.
-    async fn parent_child(pool: Option<PoolImpl>, type_: u32) -> Fx {
-        let mut fx = Fx::new(pool).await;
+    async fn parent_child(
+        pool: Option<PoolImpl>,
+        type_: u32,
+        format: KeyFormat,
+    ) -> Fx {
+        let mut fx = Fx::new(pool, format).await;
         fx.table(
             "db/p",
             &[("a", NN), ("r", NULLABLE)],
@@ -282,10 +303,13 @@ mod tests {
 
     /// The scenario of the C cross-check (`harness/tests/c_oracle_fk.rs`)
     /// on one constraint type: inserts and deletes with RESTRICT.
+    #[rstest]
     #[tokio::test]
-    async fn insert_needs_parent_and_restrict_blocks_delete() {
+    async fn insert_needs_parent_and_restrict_blocks_delete(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for pool in [None, Some(PoolImpl::Hash)] {
-            let fx = parent_child(pool, 0).await;
+            let fx = parent_child(pool, 0, format).await;
             let trx = fx.begin().await;
             fx.insert(&trx, "db/c", &[Some(10), Some(1)]).await.unwrap();
             assert_eq!(
@@ -352,9 +376,13 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn no_action_is_restrict() {
-        let fx = parent_child(None, DICT_FOREIGN_ON_DELETE_NO_ACTION).await;
+    async fn no_action_is_restrict(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let fx =
+            parent_child(None, DICT_FOREIGN_ON_DELETE_NO_ACTION, format).await;
         let trx = fx.begin().await;
         fx.insert(&trx, "db/c", &[Some(10), Some(1)]).await.unwrap();
         assert_eq!(
@@ -375,13 +403,17 @@ mod tests {
         trx.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn cascade_and_set_null() {
+    async fn cascade_and_set_null(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         for pool in [None, Some(PoolImpl::VmCache)] {
             let fx = parent_child(
                 pool,
                 DICT_FOREIGN_ON_DELETE_CASCADE
                     | DICT_FOREIGN_ON_UPDATE_CASCADE,
+                format,
             )
             .await;
             let trx = fx.begin().await;
@@ -408,6 +440,7 @@ mod tests {
                 pool,
                 DICT_FOREIGN_ON_DELETE_SET_NULL
                     | DICT_FOREIGN_ON_UPDATE_SET_NULL,
+                format,
             )
             .await;
             let trx = fx.begin().await;
@@ -436,11 +469,112 @@ mod tests {
         }
     }
 
+    /// `p(k VARCHAR NOT NULL PRIMARY KEY)` and `c(id, k VARCHAR)` with a
+    /// key on `(k, id)`: the indexes of a constraint differ in nullability,
+    /// fields and key format.
+    #[rstest]
+    #[tokio::test]
+    async fn referenced_key_in_another_format(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] parent: KeyFormat,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] child: KeyFormat,
+    ) {
+        const VARCHAR: u32 = DATA_VARCHAR as u32;
+        let mut fx = Fx::new(None, parent).await;
+        let mut t = DictTable::new("db/p", SPACE, 1, DICT_TF_COMPACT);
+        t.add_col("k", VARCHAR, DATA_NOT_NULL as u32, 9);
+        let pk = DICT_CLUSTERED | DICT_UNIQUE;
+        let p = fx.create("db/p", t, &[("PRIMARY", pk, &[("k", 0)])]).await;
+        fx.e.key_format = child;
+        let mut t = DictTable::new("db/c", SPACE, 2, DICT_TF_COMPACT);
+        t.add_col("id", DATA_INT as u32, NN as u32, 4);
+        t.add_col("k", VARCHAR, 0, 9);
+        let indexes: [IndexSpec<'_>; 2] =
+            [("PRIMARY", pk, &[("id", 0)]), ("k", 0, &[("k", 0), ("id", 0)])];
+        let c = fx.create("db/c", t, &indexes).await;
+        let type_ =
+            DICT_FOREIGN_ON_DELETE_SET_NULL | DICT_FOREIGN_ON_UPDATE_CASCADE;
+        fx.fk("db/fk", "db/c", &["k"], "db/p", &["k"], type_);
+        let (p, c) = (fx.rt(&p.dict.name.to_string()), fx.rt("db/c"));
+
+        let set =
+            |t: &RowTable, r: &mut DTuple, i: usize, v: Option<&[u8]>| {
+                let ty = col_dtype(&t.dict.cols[i]);
+                r.fields[i] = match v {
+                    Some(v) => data_field(ty, v),
+                    None => null_field(ty),
+                };
+            };
+        let parent_row = |k: &[u8]| {
+            let mut r = p.row_template();
+            set(&p, &mut r, 0, Some(k));
+            r
+        };
+        let trx = fx.begin().await;
+        for k in [&b"a"[..], b"b\0", b"c "] {
+            let mut node = InsNode::new(p.clone());
+            node.row = parent_row(k);
+            row_insert_for_client(&fx.env, &trx, &mut node).await.unwrap();
+        }
+        for (id, k, found) in [
+            (1u32, Some(&b"a  "[..]), true),
+            (2, Some(b"b\0"), true),
+            (3, Some(b"b"), false),
+            (4, Some(b"c"), true),
+            (5, None, true),
+            (6, Some(b""), false),
+        ] {
+            let mut node = InsNode::new(c.clone());
+            node.row = c.row_template();
+            set(&c, &mut node.row, 0, Some(&id.to_be_bytes()));
+            set(&c, &mut node.row, 1, k);
+            let r = row_insert_for_client(&fx.env, &trx, &mut node).await;
+            trx.mark_sql_stat_end();
+            let want =
+                if found { Ok(()) } else { Err(DbErr::NoReferencedRow) };
+            assert_eq!(r, want, "{id}");
+        }
+        let on = async |k: &[u8]| {
+            let mut node = UpdNode::new(p.clone());
+            let mut io = fx.e.io.mtr().await.unwrap();
+            let r = parent_row(k);
+            let key = row_build_row_ref_from_row(&p, &r).unwrap();
+            assert!(node.position_on_ref(&mut io, &key).await.unwrap());
+            node
+        };
+        let mut node = on(b"a").await;
+        node.is_delete = true;
+        row_update_for_client(&fx.env, &trx, &mut node).await.unwrap();
+        for (old, new) in [(&b"b\0"[..], &b"d\0 "[..]), (b"c ", b"c  ")] {
+            let mut node = on(old).await;
+            node.update =
+                row_upd_calc_diff(&p, &parent_row(old), &parent_row(new));
+            row_update_for_client(&fx.env, &trx, &mut node).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+
+        let mut io = fx.e.io.mtr().await.unwrap();
+        validate(&mut io, &c).await;
+        let mut got = Vec::new();
+        for r in scan(&mut io, c.clust()).await {
+            let v = c.clust().values(&r).unwrap();
+            got.push(
+                v.get(c.clust_pos(1).unwrap()).unwrap().map(<[u8]>::to_vec),
+            );
+        }
+        // An update to an equal key is cascaded too.
+        let want = [None, Some(&b"d\0 "[..]), Some(b"c  "), None];
+        assert_eq!(got, want.map(|v| v.map(<[u8]>::to_vec)));
+    }
+
     /// A failed cascade rolls back the whole statement: the parent row and
     /// the children cascaded before the failure are back.
+    #[rstest]
     #[tokio::test]
-    async fn failed_cascade_rolls_back_the_statement() {
-        let mut fx = parent_child(None, DICT_FOREIGN_ON_DELETE_CASCADE).await;
+    async fn failed_cascade_rolls_back_the_statement(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut fx =
+            parent_child(None, DICT_FOREIGN_ON_DELETE_CASCADE, format).await;
         // A grandchild with RESTRICT on c.
         fx.table(
             "db/g",
@@ -471,9 +605,12 @@ mod tests {
 
     /// Cascades go 15 update nodes deep at most
     /// (`row_ins_cascade_n_ancestors(cascade) >= 15`).
+    #[rstest]
     #[tokio::test]
-    async fn cascade_depth_limit() {
-        let mut fx = Fx::new(None).await;
+    async fn cascade_depth_limit(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut fx = Fx::new(None, format).await;
         let n = 17;
         for i in 0..n {
             fx.table(
@@ -521,9 +658,12 @@ mod tests {
 
     /// A self-referencing table: a cascaded delete may cycle through the
     /// table, a cascaded update of it is refused.
+    #[rstest]
     #[tokio::test]
-    async fn self_reference() {
-        let mut fx = Fx::new(None).await;
+    async fn self_reference(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut fx = Fx::new(None, format).await;
         fx.table(
             "db/s",
             &[("id", NN), ("up", NULLABLE)],
@@ -557,9 +697,12 @@ mod tests {
     }
 
     /// A duplicate key in a cascaded update is `DB_FOREIGN_DUPLICATE_KEY`.
+    #[rstest]
     #[tokio::test]
-    async fn foreign_duplicate_key() {
-        let mut fx = parent_child(None, 0).await;
+    async fn foreign_duplicate_key(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut fx = parent_child(None, 0, format).await;
         // u(pu) UNIQUE references p(r) (the non-unique index kr).
         fx.table(
             "db/u",
@@ -600,9 +743,12 @@ mod tests {
     }
 
     /// `trx->check_foreigns == FALSE` skips the checks.
+    #[rstest]
     #[tokio::test]
-    async fn checks_off() {
-        let fx = parent_child(None, 0).await;
+    async fn checks_off(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let fx = parent_child(None, 0, format).await;
         let trx = fx.begin().await;
         trx.set_check_foreigns(false);
         fx.insert(&trx, "db/c", &[Some(10), Some(9)]).await.unwrap();
@@ -614,9 +760,12 @@ mod tests {
 
     /// Without the dictionary, a table with constraints cannot be
     /// modified.
+    #[rstest]
     #[tokio::test]
-    async fn needs_the_dictionary() {
-        let fx = parent_child(None, 0).await;
+    async fn needs_the_dictionary(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let fx = parent_child(None, 0, format).await;
         let mut env = fx.env.clone();
         env.dict = None;
         let t = fx.rt("db/c");
@@ -633,9 +782,12 @@ mod tests {
     /// The check locks the parent record: a child insert waits for the
     /// transaction deleting the parent row, and then fails; a parent
     /// delete waits for the transaction that inserted a child.
+    #[rstest]
     #[tokio::test]
-    async fn checks_lock_the_parent() {
-        let fx = Arc::new(parent_child(Some(PoolImpl::Hash), 0).await);
+    async fn checks_lock_the_parent(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let fx = Arc::new(parent_child(Some(PoolImpl::Hash), 0, format).await);
         let a = fx.begin().await;
         fx.delete(&a, "db/p", 1).await.unwrap();
         let b = fx.begin().await;
@@ -663,9 +815,12 @@ mod tests {
 
     /// The scenario of `harness/tests/c_oracle_fk.rs`, where the 1.0.6 C
     /// library gives exactly these outcomes and contents.
+    #[rstest]
     #[tokio::test]
-    async fn c_oracle_scenario() {
-        let mut fx = Fx::new(Some(PoolImpl::Hash)).await;
+    async fn c_oracle_scenario(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut fx = Fx::new(Some(PoolImpl::Hash), format).await;
         let spec: [IndexSpec<'_>; 2] = [
             ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("k", 0)]),
             ("iv", 0, &[("v", 0)]),

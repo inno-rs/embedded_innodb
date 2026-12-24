@@ -73,8 +73,10 @@ the key prefix (`n_uniq` fields) followed by a 4-byte child page number.
 
 ## Column encoding
 
-- Integers: big-endian; signed integers have the sign bit **flipped**
-  (`x ^ 0x80..`) so that unsigned byte comparison sorts correctly.
+- Integers: big-endian. As in 1.0.6, the top bit of **unsigned** integers is
+  flipped (`x ^ 0x80..`) and signed ones are stored as they are. Compared byte
+  by byte, -1 therefore sorts after 1, and unsigned values from the middle of
+  the range up sort before 0.
 - Floats/doubles: IEEE 754 stored **little-endian** regardless of host — the
   one deliberate exception to the big-endian rule — and compared as numbers.
 - `CHAR`/`VARCHAR`/`BINARY`/`BLOB`: raw bytes; `CHAR` is space-padded in the

@@ -1,9 +1,9 @@
 //! The public Rust API: `innodb::api`.
 //!
-//! An async, idiomatic Rust form of the 111 `ib_*` functions of Embedded
-//! InnoDB 1.0.6 (`include/api0api.h`), with the same semantics: the same
-//! argument validation, error codes ([`DbErr`], exact `ib_err_t` values)
-//! and enum values. Handles become owned types whose `Drop` does what the
+//! An async, idiomatic Rust form of the `ib_*` functions of Embedded
+//! InnoDB 1.0.6 (`include/api0api.h`; 110 of the 111), with the same
+//! semantics: the same argument validation, error codes ([`DbErr`], exact
+//! `ib_err_t` values) and enum values. Handles become owned types whose `Drop` does what the
 //! matching `*_delete` / `*_close` / `ib_trx_release` call does. Methods
 //! that may do I/O are `async` (the engine runs on Tokio); the synchronous
 //! `extern "C"` ABI (crates `innodb-capi` / `innodb-capi-abi` under
@@ -129,7 +129,7 @@
 //! | 103 | `ib_tuple_get_n_user_cols` | [`Tuple::n_user_cols`] | real |
 //! | 104 | `ib_tuple_get_n_cols` | [`Tuple::n_cols`] | real |
 //! | 105 | `ib_tuple_delete` | `Drop for Tuple` | real |
-//! | 106 | `ib_set_client_compare` | [`Engine::set_client_compare`] | real (process-wide, as 1.0.6) |
+//! | 106 | `ib_set_client_compare` | none: client types always compare as plain bytes, the default of 1.0.6 | removed |
 //! | 107 | `ib_logger_set` | none: the Rust API logs through `tracing` (install a `tracing` subscriber to receive the messages); the C ABI bridges a `tracing` subscriber to the C callback | by design |
 //! | 108 | `ib_strerror` | [`strerror`], [`DbErr::message`] | real |
 //! | 109 | `ib_status_get_i64` | [`Engine::status_get_i64`] | real |
@@ -148,12 +148,14 @@ mod api0types;
 
 #[cfg(test)]
 mod api0_tests;
+#[cfg(test)]
+mod api0key_tests;
 
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
 };
 pub use api0cur::{Cursor, MovetoOutcome};
-pub use api0eng::{ClientCompare, Engine, STATUS_VARIABLES, default_compare};
+pub use api0eng::{Engine, STATUS_VARIABLES};
 pub use api0err::{DbErr, Error, Result, strerror, to_ib_err};
 pub use api0sch::{
     ColumnDef, IndexBuilder, IndexColDef, IndexSchema, TableSchema,

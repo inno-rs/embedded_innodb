@@ -356,7 +356,8 @@ pub fn dtuple_convert_big_rec_zip(
     ) {
         let mut longest = 0;
         let mut longest_i = None;
-        for i in index.n_unique_in_tree()..entry.fields.len() {
+        let end = entry.fields.len() - usize::from(index.restore);
+        for i in index.n_unique_in_tree()..end {
             let f = &entry.fields[i];
             let ifield = index.field(i);
             if ifield.fixed_len != 0

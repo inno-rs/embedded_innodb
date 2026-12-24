@@ -28,10 +28,15 @@
 //! `prtype = 1` ("FIXME: Hack for testing"), losing `DATA_NOT_NULL` and
 //! `DATA_BINARY_TYPE`. The dummy index the entry is merged with
 //! ([`ibuf_dummy_index`]) is built from those types, as 1.0.6 does.
+//!
+//! Not in 1.0.6: if the last field of the entry is the restore field of
+//! normalised keys, [`RESTORE_FIELD`] is set in its type info, so that the
+//! merge does not compare it.
 
 use crate::{
     data::data0types::{
-        DATA_BINARY, DATA_BINARY_TYPE, DATA_NOT_NULL, DField, DTuple, DType,
+        DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_NOT_NULL, DField,
+        DTuple, DType,
     },
     dict::dict0mem::dtype_is_string_type,
     ibuf::ibuf0types::{
@@ -55,6 +60,9 @@ use crate::{
 
 // ---------------------------------------------------------------------------
 // Type info.
+
+/// In byte 4 of a type info (the charset-collation there is below 256).
+const RESTORE_FIELD: u8 = 64;
 
 /// `dtype_new_store_for_order_and_null_size`: the 6-byte type info of a
 /// field. `prefix_len` (the fixed length of the index field, or 0)
@@ -90,7 +98,8 @@ pub fn dtype_new_store_for_order_and_null_size(
 /// index does not have, which corrupts the page (the C library fails an
 /// assertion in `btr_page_reorganize`). We keep `DATA_NOT_NULL`. The
 /// records the insert buffer stores are unchanged, and so are merges
-/// into REDUNDANT pages and of nullable columns.
+/// into REDUNDANT pages and of nullable columns. We also keep the type of
+/// a binary BLOB, which normalised keys have; it sorts as with the hack.
 pub fn dtype_new_read_for_order_and_null_size(buf: &[u8]) -> DType {
     let mtype = u16::from(buf[0] & 63);
     let mut prtype = usize::from(buf[1]);
@@ -101,7 +110,8 @@ pub fn dtype_new_read_for_order_and_null_size(buf: &[u8]) -> DType {
         prtype |= DATA_NOT_NULL;
     }
     let len = u16::from_be_bytes([buf[2], buf[3]]);
-    if dtype_is_string_type(u32::from(mtype)) {
+    let binary_blob = usize::from(mtype) == DATA_BLOB && buf[0] & 128 != 0;
+    if dtype_is_string_type(u32::from(mtype)) && !binary_blob {
         // FIXME in 1.0.6: "Hack for testing." (NOT NULL kept, see above.)
         prtype = 1 | (prtype & DATA_NOT_NULL);
     }
@@ -182,6 +192,10 @@ pub fn ibuf_entry_build(
             &ef.dtype,
             usize::from(fixed_len),
         ));
+    }
+    if index.restore {
+        let last = types.len() - DATA_NEW_ORDER_NULL_TYPE_BUF_SIZE;
+        types[last + 4] |= RESTORE_FIELD;
     }
     tuple.fields[3] = binary_field(types);
     tuple
@@ -369,7 +383,14 @@ impl<'a> IbufRec<'a> {
         // ibuf_dummy_index_create: a non-clustered index of the table
         // IBUF_DUMMY in space 0. (The < 4.1.x format adds no columns in
         // 1.0.6; a REDUNDANT page needs none, so the same fields do.)
-        Ok((tuple, IndexDef::new(0, 0, 0, comp, 0, n, fields)))
+        let mut index = IndexDef::new(0, 0, 0, comp, 0, n, fields);
+        index.restore = format != IbufRecFormat::Old
+            && self.field(3).is_some_and(|t| {
+                let last = t.len() - DATA_NEW_ORDER_NULL_TYPE_BUF_SIZE;
+                t[last + 4] & RESTORE_FIELD != 0
+            });
+        tuple.n_fields_cmp = index.n_unique_in_tree();
+        Ok((tuple, index))
     }
 
     /// `ibuf_rec_get_volume`: the space the buffered entry takes as an

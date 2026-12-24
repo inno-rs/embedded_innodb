@@ -7,10 +7,7 @@
 //! *detached* engine (the C ABI before `ib_startup`) has no storage and
 //! returns `DB_UNSUPPORTED` from every call that needs it.
 
-use std::{
-    cmp::Ordering as CmpOrdering,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use parking_lot::Mutex;
 
@@ -19,8 +16,8 @@ use crate::{
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::UNIV_PAGE_SIZE,
     srv::{
-        DataFilePath, FlushMethod, Srv, SrvConfig, SrvShutdown, SrvStartup,
-        srv0dict::SrvDdl,
+        DataFilePath, FlushMethod, KeyFormat, Srv, SrvConfig, SrvShutdown,
+        SrvStartup, srv0dict::SrvDdl,
     },
 };
 
@@ -35,56 +32,6 @@ use super::{
     },
     api0sch::{normalize_table_name, table_name_check, table_schema_check},
 };
-
-/// `ib_client_cmp_t`: comparison hook for BLOB, DECIMAL and client types,
-/// installed with `ib_set_client_compare`. Returns the ordering of `a`
-/// relative to `b`.
-pub type ClientCompare = fn(meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering;
-
-/// `ib_default_compare`: memcmp on the common prefix, then length.
-pub fn default_compare(_meta: &ColMeta, a: &[u8], b: &[u8]) -> CmpOrdering {
-    a.cmp(b)
-}
-
-/// The installed `ib_client_compare` ([`Engine::set_client_compare`]).
-static CLIENT_COMPARE: std::sync::RwLock<ClientCompare> =
-    std::sync::RwLock::new(default_compare);
-
-/// The record layer's client comparison once one is installed: calls
-/// [`CLIENT_COMPARE`] with the column metadata `cmp_whole_field` builds
-/// from the type (the length is not known there and is 0; `prtype` is cut
-/// to 16 bits).
-fn record_client_compare(
-    mtype: u16,
-    prtype: u32,
-    a: &[u8],
-    b: &[u8],
-) -> CmpOrdering {
-    use crate::data::data0types::{
-        DATA_CLIENT_TYPE_MASK, DATA_CUSTOM_TYPE, DATA_NOT_NULL, DATA_UNSIGNED,
-    };
-    let prtype = (prtype & 0xFFFF) as usize;
-    let mut attr = ColAttr::NONE;
-    for (bit, a) in [
-        (DATA_NOT_NULL, ColAttr::NOT_NULL),
-        (DATA_UNSIGNED, ColAttr::UNSIGNED),
-        (DATA_CUSTOM_TYPE, ColAttr::CUSTOM1),
-        (DATA_CUSTOM_TYPE << 1, ColAttr::CUSTOM2),
-        (DATA_CUSTOM_TYPE << 2, ColAttr::CUSTOM3),
-    ] {
-        if prtype & bit != 0 {
-            attr |= a;
-        }
-    }
-    let meta = ColMeta {
-        col_type: ColType::try_from(mtype as u32).unwrap_or(ColType::Blob),
-        attr,
-        type_len: 0,
-        client_type: (prtype & DATA_CLIENT_TYPE_MASK) as u16,
-    };
-    let f = *CLIENT_COMPARE.read().unwrap_or_else(|p| p.into_inner());
-    f(&meta, a, b)
-}
 
 /// The 41 status variables of `ib_status_get_i64`, in 1.0.6 order.
 pub const STATUS_VARIABLES: [&str; 41] = [
@@ -369,7 +316,6 @@ impl TableMeta {
 
 pub(crate) struct EngineInner {
     pub(crate) config: Mutex<Config>,
-    pub(crate) client_compare: Mutex<ClientCompare>,
     /// The started engine; `None` for a detached handle.
     pub(crate) srv: Option<Arc<Srv>>,
 }
@@ -464,6 +410,10 @@ fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             std::env::var("INNODB_REDO_LOG").as_deref(),
             Ok("0") | Ok("off") | Ok("OFF") | Ok("false") | Ok("no")
         ),
+        key_format: match std::env::var("INNODB_KEY_FORMAT").as_deref() {
+            Ok("typed") => KeyFormat::Typed,
+            _ => KeyFormat::Normalized,
+        },
     };
     Ok(SrvStartup {
         cfg,
@@ -511,7 +461,7 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, pool, None).await
+        Self::startup_impl(config, file_format, pool, None, None).await
     }
 
     /// [`Engine::startup`] forcing redo logging off (no-WAL mode),
@@ -521,7 +471,20 @@ impl Engine {
         config: Config,
         file_format: Option<&str>,
     ) -> Result<Engine> {
-        Self::startup_impl(config, file_format, None, Some(false)).await
+        Self::startup_impl(config, file_format, None, Some(false), None).await
+    }
+
+    /// [`Engine::startup_with_pool`] with a given key format for new
+    /// indexes, regardless of `INNODB_KEY_FORMAT`. For tests.
+    #[doc(hidden)]
+    pub async fn startup_with_key_format(
+        config: Config,
+        file_format: Option<&str>,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
+        key_format: KeyFormat,
+    ) -> Result<Engine> {
+        Self::startup_impl(config, file_format, pool, None, Some(key_format))
+            .await
     }
 
     async fn startup_impl(
@@ -529,6 +492,7 @@ impl Engine {
         file_format: Option<&str>,
         pool: Option<crate::buf::pool::api::PoolImpl>,
         redo_log: Option<bool>,
+        key_format: Option<KeyFormat>,
     ) -> Result<Engine> {
         if let Some(f) = file_format
             && file_format_id(f).is_none()
@@ -553,6 +517,9 @@ impl Engine {
         if let Some(r) = redo_log {
             startup.cfg.redo_log = r;
         }
+        if let Some(k) = key_format {
+            startup.cfg.key_format = k;
+        }
         let srv = Srv::startup(startup).await.map_err(|e| {
             Error::with_context(Error::from(e).code(), "ib_startup failed")
         })?;
@@ -560,7 +527,6 @@ impl Engine {
         Ok(Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
-                client_compare: Mutex::new(default_compare),
                 srv: Some(srv),
             }),
         })
@@ -581,7 +547,6 @@ impl Engine {
         Engine {
             inner: Arc::new(EngineInner {
                 config: Mutex::new(config),
-                client_compare: Mutex::new(default_compare),
                 srv: None,
             }),
         }
@@ -877,17 +842,6 @@ impl Engine {
         };
         let srv = self.inner.srv()?;
         Ok(status_value(srv, name))
-    }
-
-    /// `ib_set_client_compare`. As in 1.0.6 the comparison is one
-    /// process-wide function: every engine's comparisons of
-    /// `IB_VARCHAR_ANYCHARSET`, `IB_CHAR_ANYCHARSET` and character BLOB
-    /// columns (`cmp_whole_field`) call the last `f` installed, from the
-    /// next comparison on.
-    pub fn set_client_compare(&self, f: ClientCompare) {
-        *self.inner.client_compare.lock() = f;
-        *CLIENT_COMPARE.write().unwrap_or_else(|p| p.into_inner()) = f;
-        crate::rem::rem0cmp::set_client_cmp(record_client_compare);
     }
 
     /// `ib_exec_sql`: internal InnoDB SQL. Deferred (needs the SQL

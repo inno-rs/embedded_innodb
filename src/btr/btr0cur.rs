@@ -48,7 +48,7 @@ use crate::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
             page_cur_delete_rec_logged, page_cur_move_to_prev,
             page_cur_open_on_rnd_user_rec, page_cur_search,
-            page_cur_search_with_match,
+            page_cur_search_with_key,
         },
         page0page::{
             PAGE_DIR_SLOT_SIZE, page_get_data_size,
@@ -65,6 +65,7 @@ use crate::{
         },
     },
     rem::{
+        rem0cmp::TupleKey,
         rem0rec::{
             REC_N_NEW_EXTRA_BYTES, REC_NODE_PTR_SIZE, RecOffsets,
             btr_rec_set_deleted_flag, rec_get_converted_size,
@@ -510,6 +511,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         _ => return Err(DbErr::Error),
     };
     let mut m = MatchCache::default();
+    let key = TupleKey::new(index, tuple)?;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
     let mut d = Descent::new(latch_mode);
@@ -556,8 +558,14 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             page_mode = mode;
         }
         let p = frame(io, page).await?;
-        let rec =
-            page_cur_search_with_match(p, index, tuple, page_mode, &mut m)?;
+        let rec = page_cur_search_with_key(
+            p,
+            index,
+            tuple,
+            key.as_ref(),
+            page_mode,
+            &mut m,
+        )?;
         cursor.page = page;
         cursor.rec = rec;
         if level == h {

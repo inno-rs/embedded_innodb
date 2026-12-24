@@ -7,6 +7,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         innodb::innodb0types::DbErr,
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
@@ -20,6 +22,7 @@ mod tests {
             row0types::{RowTable, tuple_of},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::trx0trx::Trx,
     };
 
@@ -50,8 +53,8 @@ mod tests {
         r
     }
 
-    async fn setup(n: u32) -> (Env, Arc<RowTable>, RowEnv) {
-        let mut e = Env::new().await;
+    async fn setup(n: u32, format: KeyFormat) -> (Env, Arc<RowTable>, RowEnv) {
+        let mut e = Env::new(format).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let trx =
@@ -80,7 +83,7 @@ mod tests {
         pb: &mut Prebuilt,
         up: bool,
     ) -> Vec<(u32, Vec<u8>)> {
-        pb.search_tuple = tuple_of(Vec::new());
+        pb.search_tuple = tuple_of(Vec::new()).into();
         let (mode, dir) = if up {
             (SrchMode::G, CurOp::Next)
         } else {
@@ -117,9 +120,12 @@ mod tests {
         range.map(|i| (i * 10, format!("k{i:04}").into_bytes())).collect()
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn scans_both_ways() {
-        let (e, t, env) = setup(500).await;
+    async fn scans_both_ways(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env) = setup(500, format).await;
         let trx =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
@@ -136,9 +142,12 @@ mod tests {
         trx.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn exact_and_prefix_matches() {
-        let (e, t, env) = setup(50).await;
+    async fn exact_and_prefix_matches(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env) = setup(50, format).await;
         for lock in [LockMode::None, LockMode::X] {
             let trx =
                 e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
@@ -147,7 +156,8 @@ mod tests {
             // Twice: the second time a consistent read may take the
             // shortcut (the read view exists).
             for _ in 0..2 {
-                pb.search_tuple = key1(&t, 0, Some(&70u32.to_be_bytes()));
+                pb.search_tuple =
+                    key1(&t, 0, Some(&70u32.to_be_bytes())).into();
                 row_search_for_client(
                     &env,
                     &trx,
@@ -161,7 +171,7 @@ mod tests {
                 assert_eq!(row_of(&pb), (70, b"k0007".to_vec()));
                 assert_eq!(pb.result, 0);
             }
-            pb.search_tuple = key1(&t, 0, Some(&75u32.to_be_bytes()));
+            pb.search_tuple = key1(&t, 0, Some(&75u32.to_be_bytes())).into();
             assert_eq!(
                 row_search_for_client(
                     &env,
@@ -203,7 +213,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 1);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 1, Some(b"k0033"));
+            pb.search_tuple = key1(&t, 1, Some(b"k0033")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -222,7 +232,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 2);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 2, Some(b"prefix0010"));
+            pb.search_tuple = key1(&t, 2, Some(b"prefix0010")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -236,7 +246,7 @@ mod tests {
             let mut got = vec![c1_of(&pb)];
             for _ in 0..2 {
                 pb.row_cache.next();
-                pb.search_tuple = tuple_of(Vec::new());
+                pb.search_tuple = tuple_of(Vec::new()).into();
                 row_search_for_client(
                     &env,
                     &trx,
@@ -258,7 +268,7 @@ mod tests {
             let mut pb = Prebuilt::new(t.clone(), 1);
             pb.select_lock_type = lock;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t, 1, Some(b"k002"));
+            pb.search_tuple = key1(&t, 1, Some(b"k002")).into();
             row_search_for_client(
                 &env,
                 &trx,
@@ -270,7 +280,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(c1_of(&pb), 200);
-            pb.search_tuple = key1(&t, 1, Some(b"k009"));
+            pb.search_tuple = key1(&t, 1, Some(b"k009")).into();
             assert_eq!(
                 row_search_for_client(
                     &env,
@@ -287,13 +297,16 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn consistent_read_sees_its_snapshot() {
-        let (e, t, env) = setup(20).await;
+    async fn consistent_read_sees_its_snapshot(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env) = setup(20, format).await;
         let reader =
             e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
-        pb.search_tuple = key1(&t, 0, Some(&10u32.to_be_bytes()));
+        pb.search_tuple = key1(&t, 0, Some(&10u32.to_be_bytes())).into();
         row_search_for_client(
             &env,
             &reader,
@@ -365,14 +378,17 @@ mod tests {
         r2.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn locking_read_blocks_inserts_into_the_range() {
-        let (e, t, env) = setup(10).await;
+    async fn locking_read_blocks_inserts_into_the_range(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env) = setup(10, format).await;
         let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.select_lock_type = LockMode::S;
         // c1 >= 40, next-key locked up to 60.
-        pb.search_tuple = key1(&t, 0, Some(&40u32.to_be_bytes()));
+        pb.search_tuple = key1(&t, 0, Some(&40u32.to_be_bytes())).into();
         row_search_for_client(
             &env,
             &a,
@@ -412,9 +428,12 @@ mod tests {
         b.commit().await.unwrap();
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn locking_read_waits_for_the_writer() {
-        let (e, t, env) = setup(10).await;
+    async fn locking_read_waits_for_the_writer(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let (e, t, env) = setup(10, format).await;
         let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let mut node = UpdNode::new(t.clone());
         {
@@ -441,7 +460,7 @@ mod tests {
             let mut pb = Prebuilt::new(t2.clone(), 1);
             pb.select_lock_type = LockMode::X;
             pb.need_to_access_clustered = true;
-            pb.search_tuple = key1(&t2, 1, Some(b"w"));
+            pb.search_tuple = key1(&t2, 1, Some(b"w")).into();
             let res = row_search_for_client(
                 &env2,
                 &r2,

@@ -11,11 +11,11 @@
 
 use crate::{
     data::data0types::{
-        DATA_BLOB, DATA_CHAR, DATA_CLIENT, DATA_DOUBLE, DATA_FIXBINARY,
-        DATA_FLOAT, DATA_INT, DATA_NOT_NULL, DATA_SYS, DATA_SYS_CHILD, DType,
+        DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT, DATA_DOUBLE,
+        DATA_FIXBINARY, DATA_FLOAT, DATA_INT, DATA_NOT_NULL, DATA_SYS,
+        DATA_SYS_CHILD, DType,
     },
     innodb::innodb0types::{PageId, PageNo, SpaceId},
-    rem::rem0cmp::{ClientCmp, client_cmp},
 };
 
 /// `REC_MAX_N_FIELDS`.
@@ -36,6 +36,9 @@ pub const DICT_UNIQUE: u32 = 2;
 pub const DICT_UNIVERSAL: u32 = 4;
 /// `DICT_IBUF`: the insert buffer tree.
 pub const DICT_IBUF: u32 = 8;
+/// Not in 1.0.6: the key fields hold normalised keys
+/// ([`rem0key`](crate::rem::rem0key)), so `memcmp` orders the records.
+pub const DICT_NORMALIZED: u32 = 16;
 
 /// One field of an index: `dict_field_t` plus the `dict_col_t` it is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +76,22 @@ impl FieldDef {
         };
         f.fixed_len = f.derive_fixed_len(comp);
         f
+    }
+
+    /// A field holding a normalised key of `fixed_len` bytes, or of any
+    /// length if that is 0. Both types compare as plain bytes, without
+    /// padding: `DATA_BINARY` would be padded with spaces, because the
+    /// comparison of records does not see the charset that tells
+    /// otherwise. The type also gives the right length wherever it is
+    /// derived again (insert buffer, record validation): fixed for
+    /// `DATA_INT`, variable and stored in up to 2 bytes for `DATA_BLOB`.
+    pub fn encoded(fixed_len: u16) -> Self {
+        let (mtype, prtype) = if fixed_len > 0 {
+            (DATA_INT, DATA_NOT_NULL)
+        } else {
+            (DATA_BLOB, DATA_NOT_NULL | DATA_BINARY_TYPE)
+        };
+        FieldDef::new(mtype as u16, prtype as u32, fixed_len, true)
     }
 
     /// A field on a column prefix of `prefix_len` bytes.
@@ -186,12 +205,13 @@ pub struct IndexDef {
     pub fields: Vec<FieldDef>,
     /// `index->n_nullable`.
     pub n_nullable: usize,
-    /// `index->cmp_ctx` / `ib_client_compare`: compares client types.
-    pub cmp: ClientCmp,
     /// `dict_table_get_format(index->table) >= DICT_TF_FORMAT_ZIP`
     /// (`ROW_FORMAT=DYNAMIC` or `COMPRESSED`): externally stored columns
     /// keep no local prefix. Otherwise 768 bytes stay in the record.
     pub format_zip: bool,
+    /// The last field is the restore field of normalised keys: it is not
+    /// compared and not in node pointers.
+    pub restore: bool,
 }
 
 impl IndexDef {
@@ -217,8 +237,8 @@ impl IndexDef {
             n_uniq,
             fields,
             n_nullable,
-            cmp: client_cmp,
             format_zip: false,
+            restore: false,
         }
     }
 
@@ -230,6 +250,11 @@ impl IndexDef {
     /// `dict_index_is_unique`.
     pub fn is_unique(&self) -> bool {
         self.type_ & DICT_UNIQUE != 0
+    }
+
+    /// Whether the key fields hold normalised keys ([`DICT_NORMALIZED`]).
+    pub fn is_normalized(&self) -> bool {
+        self.type_ & DICT_NORMALIZED != 0
     }
 
     /// `dict_index_is_ibuf`.
@@ -255,7 +280,11 @@ impl IndexDef {
     /// `dict_index_get_n_unique_in_tree`: the number of fields in a node
     /// pointer before the child page number.
     pub fn n_unique_in_tree(&self) -> usize {
-        if self.is_clust() { self.n_uniq } else { self.fields.len() }
+        if self.is_clust() {
+            self.n_uniq
+        } else {
+            self.fields.len() - usize::from(self.restore)
+        }
     }
 
     /// `dict_index_get_nth_field`.

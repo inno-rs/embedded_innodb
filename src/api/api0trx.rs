@@ -640,7 +640,8 @@ impl Trx {
         let table_id = self.lock_table_ddl(&table, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
-        let proto = index_proto(&table.name.to_string(), schema, false);
+        let name = table.name.to_string();
+        let proto = index_proto(&name, schema, false, srv.cfg.key_format);
         let r = ops.ddl().create_index(&latch, &ops.dtrx, proto).await;
         self.restore_latch(latch);
         let index = r.map_err(ddl_err)?;
@@ -815,16 +816,16 @@ async fn create_table_low(
         .map_err(ddl_err)?;
     srv.refresh_row_table(table.id);
     let name = schema.name();
+    let format = srv.cfg.key_format;
     let clust = match schema.clustered_index() {
-        Some(c) => index_proto(name, c, true),
-        None => gen_clust_proto(name),
+        Some(c) => index_proto(name, c, true, format),
+        None => gen_clust_proto(name, format),
     };
     api.lock_table_wait_low(t, table.id, LockMode::X).await?;
     ddl.create_index(latch, &ops.dtrx, clust).await.map_err(ddl_err)?;
     for s in schema.indexes().iter().filter(|i| !i.is_clustered()) {
-        ddl.create_index(latch, &ops.dtrx, index_proto(name, s, false))
-            .await
-            .map_err(ddl_err)?;
+        let proto = index_proto(name, s, false, format);
+        ddl.create_index(latch, &ops.dtrx, proto).await.map_err(ddl_err)?;
     }
     Ok(table.id)
 }

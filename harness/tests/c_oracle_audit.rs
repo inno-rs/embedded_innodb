@@ -4,6 +4,9 @@
 //! engine, and the results must agree. Where the bug concerned on-disk
 //! state, the other engine also opens the files afterwards.
 //!
+//! Key format: every one ([`FORMATS`]), but the C engine opens our files
+//! only if they are in the typed one ([`TYPED`]).
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_audit
 //! ```
@@ -11,6 +14,7 @@
 
 use std::{fmt::Write as _, ops::ControlFlow, path::Path, process::Command};
 
+use harness::formats::{FORMATS, TYPED, rerun_in};
 use innodb::api::{
     ColAttr as RColAttr, ColType as RColType, Config, DbErr, Engine,
     SchemaVisitor, SchemaVisitorVersion, ShutdownMode, TableSchema as RSchema,
@@ -252,6 +256,9 @@ fn c_idx_case_check(o: &Oracle) -> String {
 /// files our engine leaves.
 #[test]
 fn index_column_names_are_case_sensitive() {
+    if rerun_in(FORMATS, "index_column_names_are_case_sensitive") {
+        return;
+    }
     let cdir = tempfile::tempdir().unwrap();
     let c = run_child("idx_case", cdir.path());
 
@@ -287,10 +294,11 @@ fn index_column_names_are_case_sensitive() {
     assert!(c.contains(&format!("add C3 {}", DbErr::NotFound as i32)));
 
     // The dictionary our engine wrote loads in both engines.
-    let check = run_child("idx_case_check", dir.path());
     let visit = c.lines().skip_while(|l| !l.starts_with("table "));
     let visit: String = visit.map(|l| format!("{l}\n")).collect();
-    assert_eq!(check, visit);
+    if TYPED.is_current() {
+        assert_eq!(run_child("idx_case_check", dir.path()), visit);
+    }
     let again = rt.block_on(async {
         let e = start(dir.path()).await;
         let mut out = String::new();

@@ -13,6 +13,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use rstest::rstest;
+
     use crate::{
         buf::pool::PoolImpl,
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
@@ -28,6 +30,7 @@ mod tests {
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
+        srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -157,9 +160,9 @@ mod tests {
         (rows, sec)
     }
 
-    async fn workload(imp: PoolImpl) {
+    async fn workload(imp: PoolImpl, format: KeyFormat) {
         let verified = redo_verified_pages();
-        let mut e = Env::new_pool(imp).await;
+        let mut e = Env::new_pool(imp, format).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let purge = TrxPurge::new(&e.sys);
@@ -234,19 +237,28 @@ mod tests {
         assert!(fx.log.get_lsn() > 0);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn row_workload_on_the_hash_pool() {
-        workload(PoolImpl::Hash).await;
+    async fn row_workload_on_the_hash_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        workload(PoolImpl::Hash, format).await;
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn row_workload_on_the_vm_pool() {
-        workload(PoolImpl::VmCache).await;
+    async fn row_workload_on_the_vm_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        workload(PoolImpl::VmCache, format).await;
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn row_workload_on_the_array_pool() {
-        workload(PoolImpl::Array).await;
+    async fn row_workload_on_the_array_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        workload(PoolImpl::Array, format).await;
     }
 
     /// The dictionary header (`MLOG_8BYTES` id counters) and index tree
@@ -260,7 +272,7 @@ mod tests {
             },
             row::row0test::SPACE,
         };
-        let e = Env::new_pool(imp).await;
+        let e = Env::new_pool(imp, KeyFormat::Typed).await;
         let hdr = FspDictHeader::new(e.sys.io().clone());
         let before = hdr.read_header().await.unwrap();
         let id = hdr.get_new_id(DictHdrId::Table).await.unwrap();
@@ -363,6 +375,7 @@ mod tests {
         imp: PoolImpl,
         kind: Crash,
         seed: u64,
+        format: KeyFormat,
     ) -> String {
         use crate::{
             log::log0log::Preflush,
@@ -378,7 +391,7 @@ mod tests {
         // mini-transaction, as in 1.0.6: create with a large pool.)
         let mut create = opts.clone();
         create.frames = 512;
-        let mut e = Env::new_pool_with(create).await;
+        let mut e = Env::new_pool_with(create, format).await;
         let t = Arc::new(e.t1(true).await);
         let dir = e.shutdown().await;
         let (e, report, recovered) =
@@ -584,28 +597,37 @@ mod tests {
         )
     }
 
-    async fn crash_matrix(imp: PoolImpl) {
+    async fn crash_matrix(imp: PoolImpl, format: KeyFormat) {
         for kind in [Crash::Lost, Crash::Torn, Crash::Checkpoint] {
             for seed in 1..=6u64 {
-                let line = crash_and_recover(imp, kind, seed).await;
+                let line = crash_and_recover(imp, kind, seed, format).await;
                 println!("{line}");
             }
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn crash_recovery_on_the_hash_pool() {
-        crash_matrix(PoolImpl::Hash).await;
+    async fn crash_recovery_on_the_hash_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        crash_matrix(PoolImpl::Hash, format).await;
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn crash_recovery_on_the_vm_pool() {
-        crash_matrix(PoolImpl::VmCache).await;
+    async fn crash_recovery_on_the_vm_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        crash_matrix(PoolImpl::VmCache, format).await;
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn crash_recovery_on_the_array_pool() {
-        crash_matrix(PoolImpl::Array).await;
+    async fn crash_recovery_on_the_array_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        crash_matrix(PoolImpl::Array, format).await;
     }
 
     // -----------------------------------------------------------------
@@ -634,7 +656,7 @@ mod tests {
         // conflicts with another trx", about 1 run in 16).
         let mut pb = Prebuilt::new(t.clone(), 0);
         pb.select_lock_type = LockMode::X;
-        pb.search_tuple = key1(t, 0, Some(&c1.to_be_bytes()));
+        pb.search_tuple = key1(t, 0, Some(&c1.to_be_bytes())).into();
         let r = row_search_for_client(
             env,
             trx,
@@ -667,7 +689,10 @@ mod tests {
     /// is rolled back) all happen, nothing hangs (every wait is bounded
     /// by `tokio::time::timeout`), and the rows end up with the value of
     /// the last committed update of each, the trees and file spaces valid.
-    async fn concurrent_transactions(imp: PoolImpl) -> String {
+    async fn concurrent_transactions(
+        imp: PoolImpl,
+        format: KeyFormat,
+    ) -> String {
         use std::{
             sync::atomic::{AtomicU64, Ordering},
             time::Duration,
@@ -678,7 +703,7 @@ mod tests {
         const TASKS: u64 = 6;
         const TRXS: u64 = 30;
 
-        let mut e = Env::new_pool(imp).await;
+        let mut e = Env::new_pool(imp, format).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         {
@@ -843,33 +868,42 @@ mod tests {
         )
     }
 
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_transactions_on_the_hash_pool() {
+    async fn concurrent_transactions_on_the_hash_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            concurrent_transactions(PoolImpl::Hash),
+            concurrent_transactions(PoolImpl::Hash, format),
         )
         .await
         .expect("hang");
         println!("{line}");
     }
 
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_transactions_on_the_vm_pool() {
+    async fn concurrent_transactions_on_the_vm_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            concurrent_transactions(PoolImpl::VmCache),
+            concurrent_transactions(PoolImpl::VmCache, format),
         )
         .await
         .expect("hang");
         println!("{line}");
     }
 
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_transactions_on_the_array_pool() {
+    async fn concurrent_transactions_on_the_array_pool(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            concurrent_transactions(PoolImpl::Array),
+            concurrent_transactions(PoolImpl::Array, format),
         )
         .await
         .expect("hang");

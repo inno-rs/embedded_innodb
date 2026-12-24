@@ -4,6 +4,8 @@
 const CHAPTERS = [
   ["page.html", "A page", "16 KiB, and where every byte of it goes"],
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
+  ["latches.html", "Latch crabbing", "Many threads in one tree, and nobody gets lost", "sub"],
+  ["keys.html", "Normalised keys", "Encode a key once, then compare nothing but bytes", "sub"],
   ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
   ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
   ["translation.html", "Finding a page", "From a page number to its frame, and five ways to get there"],

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latch crabbing | InnoDB, page by page</title>
+<meta name="description" content="How many threads climb down the same B+tree at once without losing their way, and what InnoDB does when a page has to split.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Latch crabbing</h1>
+<p class="lead">Many threads climb down the same tree at the same time, and some of them move rows around while others are still looking. This chapter is about how nobody gets lost.</p>
+
+<h2>A latch is not a lock</h2>
+<p>The two words sound alike, and they protect different things.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th></th><th>A latch</th><th>A lock</th></tr>
+<tr><th>Protects</th><td>A page in memory, or the shape of a tree</td><td>A row, a gap or a table</td></tr>
+<tr><th>Belongs to</th><td>A thread, for one small piece of work</td><td>A transaction</td></tr>
+<tr><th>Is held</th><td>For a moment</td><td>Until the transaction ends</td></tr>
+<tr><th>Waiting in a circle</th><td>Must never happen, so everyone takes latches in the same order</td><td>May happen. It is noticed, and one transaction has to go</td></tr>
+</table></div>
+<p>This chapter is about latches. <a href="locks.html">Locks</a> have a chapter of their own. InnoDB doesn't make it easy to tell them apart, because the latch on a whole tree is called the <em>index lock</em> in its source code. It is a latch all the same, and it is called the index latch here.</p>
+<p>A latch comes in two kinds. Any number of threads can hold it <span class="k shared">shared</span>, to read. Only one can hold it <span class="k new">exclusively</span>, to change something, and then nobody else can hold it at all.</p>
+
+<h2>What goes wrong without one</h2>
+<p>A search reads a page number in one page, and then goes to that page. Between the two there is a gap. It is short, but another thread can fit into it.</p>
+<figure id="split"></figure>
+<p>Nothing was damaged here. Every page was correct at every moment. The search put together two pages from different moments, and that gave a wrong answer.</p>
+
+<h2>Hand over hand</h2>
+<p>The cure is never to be between two pages with empty hands. Take hold of the next page first, and let go of the last one after that. It looks a little like the way a crab moves, and the name for it is <strong>latch crabbing</strong>, or latch coupling.</p>
+<figure id="walk"></figure>
+<p>The order matters in two ways. If the search let go of page 5 before it had page 8, we would be back in the first figure.</p>
+<p>And everybody has to move in the same direction. Suppose one thread holds a page and waits for the page above, while another holds the page above and waits for the one below. Neither can go on, and nobody is there to notice. So latches are only taken downwards, and among the leaves this engine takes them from left to right.</p>
+
+<h2>A crowd</h2>
+<p>Holding the root all the way down would be just as safe. To see why it isn't as good, it takes a crowd, and an insert now and then that has to split a page. That one needs pages for itself.</p>
+<p>Start with “keep the root”, wait for a yellow crab, and then try “crabbing”. The number on the right says how many searches were standing still, on average over the last 40 moves.</p>
+<figure id="crowd"></figure>
+<p>First, set the splits to “none”. Now the rule makes no difference, because searches share their latches and never wait for each other. A latch only hurts when somebody wants it exclusively.</p>
+<p>With splits, it matters what a slow search is holding. Some leaves have to be read from the disk first, which takes very long compared to everything else in the picture. If that search still holds the root, the insert waits for the disk too, and everybody else waits behind the insert. A crab only holds the page right above its leaf, so it is only in the way of a few.</p>
+<p>“This engine” behaves much like “keep the root”. The next two sections tell why.</p>
+
+<h2>Those who write</h2>
+<p>An update could latch every page exclusively on its way down, just in case. But it almost never changes anything above the leaf. So it is an optimist first, and only if that fails does it start again as a pessimist. These are the words that InnoDB uses as well.</p>
+<figure id="writer"></figure>
+<p>Starting again costs a second trip and shuts everyone out for a while. That is fine as long as it is rare, and it is rare, because a page has room for many rows and a split leaves room for more.</p>
+<p>The textbooks have another way, and <strong>this engine doesn't use it</strong>. A writer latches pages exclusively on its way down and looks at each one. If the page has room for one more pointer, a split below can't get past it. So the page is <em>safe</em>, and the writer lets go of everything above it. In the crowd, the yellow crab does this when the rule is “crabbing”: it lets go of the root and keeps only the page it is going to change.</p>
+
+<h2>What this engine holds</h2>
+<p>Here is a single search, with everything it holds from the beginning to the end.</p>
+<figure id="held"></figure>
+<p>InnoDB 1.0.6, which this engine is a port of, doesn't crab. Its index latch is enough, because whoever wants to change a page above the leaves needs that latch exclusively. The search only <em>pins</em> those pages, so that they stay in memory.</p>
+<p>This engine has the index latch too. But its buffer pool only gives out a page together with a latch, and there is no way to ask for a pin alone. So it has to latch the pages above, and it crabs so that it doesn't hold them longer than it must.</p>
+<p>For a search, one of the two would be enough. Pins would make the crabbing unnecessary. Or the index latch could go, but then a split would have to find another way to be safe, such as the one from the textbooks.</p>
+<p>As it is, the engine gets the safety of crabbing without its main advantage. A search that waits for a leaf from the disk holds the index latch during that time, and a split has to wait for it.</p>
+
+<h2>What MySQL did later</h2>
+<p>MySQL 5.7 kept the index latch and gave it a third kind, called <em>SX</em>, for shared and exclusive. Only one thread can hold it SX, but others can hold it shared at the same time.</p>
+<p>A split usually takes the index latch SX, so searches keep going down while a page is being split. Now the index latch no longer keeps the pages above the leaves still, and pins aren't enough. That is why searches in 5.7 latch those pages, and they keep them all until they have their leaf. The splitting thread latches them exclusively, and, apart from the root, lets go of those that turn out not to be needed. That is the idea from the textbooks again.</p>
+
+<h2>Where the locks come in</h2>
+<p>Everything so far happened on the way to the leaf. Row locks only come in there, once the row has been found. An ordinary read doesn't take any, because it can use <a href="versions.html">an old version</a> of the row.</p>
+<p>If a row lock isn't free, the thread puts its request in the queue, lets go of its latches, and only then waits. The other transaction could take minutes, and until then a latched page would be closed to everyone, even to the transaction that everyone is waiting for. After the wait, the thread goes back to its place in the tree and looks again, because the page may have changed.</p>
+
+<p class="more">The name <em>latch coupling</em> and the history are in Goetz Graefe's <a href="https://doi.org/10.1145/1806907.1806908">A survey of B-tree locking techniques</a>. Safe pages are described by Bayer and Schkolnick in <a href="https://doi.org/10.1007/BF00263762">Concurrency of operations on B-trees</a>, 1977. For MySQL, see the <a href="https://dev.mysql.com/doc/relnotes/mysql/5.7/en/news-5-7-2.html">notes on 5.7.2</a> and <a href="https://github.com/mysql/mysql-server/blob/5.7/storage/innobase/btr/btr0cur.cc"><code>btr0cur.cc</code></a>. In this engine, the way down is <code>Descent</code> in <code>src/btr/btr0cur.rs</code>, and the wait for a row lock is in <code>src/row/row0sel.rs</code>. The figures leave out scans, and purge, which can also change the shape of a tree.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/latches.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
