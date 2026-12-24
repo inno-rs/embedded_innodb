@@ -72,14 +72,14 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D6 | **A commit notes its pages while a checkpoint reads the oldest LSN** (`mtr0mtr.rs:1137`, `log/log0log.rs:1077`, both under the log mutex). | No group before the checkpoint has a page that is neither written nor in the flush list. | by luck: engine_crash, Sim | Shuttle (P1 and the log mutex) | high |
 | D7 | **Torn home write.** | Restored from the doublewrite area before redo. | covered: `row0pool_tests::crash_matrix` (`Torn`, three pools), `doublewrite_area_and_restore`, Sim | simulated disk | high |
 | D8 | **Torn write of the doublewrite block itself.** | The torn copies are ignored, and the home pages are still whole. | by luck: `crash_after(.., data_only)` can tear it, but nothing counts how often; Sim | Sim+events | high |
-| D9 | **Two copies of a page, one in each block.** The restore takes the first it finds (`dblwr.rs:126`). | The newest whole copy wins, and never replaces a newer home page. | none in the merged tests. Known bug: `bug_old_copy_in_doublewrite_buffer` in Sim | Sim | high |
+| D9 | **Two copies of a page, one in each block.** The restore took the first it found. | The newest whole copy wins, and never replaces a newer home page. | covered since the fix: `doublewrite_restore_from_trx_sys_header`, and Sim | Sim | high |
 | D10 | **Both blocks are busy, and one waiter is cancelled in `select!`** (`dblwr.rs:297`). | The mutex that was granted at that moment is released. | none | Shuttle (P1) | medium |
 | D11 | **Crash between doublewrite fsync, home writes and home fsync.** | Every page is whole after the restore, and the checkpoint isn't newer than any lost page. | by luck: `Crash::Checkpoint`. `CrashIo` treats completed writes as durable, so only Sim checks the fsyncs (`finds_a_missing_fsync_of_the_doublewrite_buffer`) | Sim+events | high |
 | D12 | **fsync fails for one of two batches on the same file** (`Fil::flush`, `fil/fil0fil.rs:803`). The kernel reports a failed write-back once per open file, so the other batch gets "ok". | After a failed fsync no page of that file may be marked clean until it was written again. | none. See **X5** | P4 with the semantics of Linux | high |
 | D13 | **A home write fails with `ENOSPC`.** Files are extended with `set_len` (`fil0fil.rs:1018`), so they are sparse, and a full disk only shows up here, long after the commit. 1.0.6 writes zeros. | The page stays dirty, the checkpoint stands still, and the log isn't overwritten before the space is there again. | none | P4 | high |
 | D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on. Above the log capacity, `close` only prints an error (`log0log.rs:445`). | The log from the checkpoint on is never overwritten; writers wait or fail instead. | none: `log_margins_flush_the_pool_and_recovery_runs_over_it` has only small mtrs, none of which keeps a latch. See **X6** | Sim+events; P4 | high |
 | D15 | **The margin loop with pages that can't be written.** `Preflush::flush_list` always says `true` (`preflush.rs:39`), and `checkpoint_margin` (`log0log.rs:1004`) goes round again. `preflush` (`backend.rs:1135`) sleeps 1 ms per round, so this is slow and not a busy loop. | The loop ends once the page is released; it doesn't wait for a page that its own task holds. | none | Shuttle (P1) or real threads | medium |
-| D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | none in the merged tests. Known bug: `bug_checkpoint_livelock` in Sim | Sim | medium |
+| D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
 | D18 | **An error ends the background log task for good** (`?` in `LogBackgroundTask`, `log0log.rs:1219-1224`). After one failed page write nobody flushes the log each second or makes checkpoints. | A passing error is retried, or the engine says that it is broken. | none | P4 | medium |
 | D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | by luck: `log_margins_flush_...` covers the resident page. Only Sim crashes in recovery | Sim | high |
@@ -167,7 +167,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | J1 | **Two tasks allocate in one space.** Page 0 in X replaces 1.0.6's space latch (`fsp0fsp.rs:1409`). Paths that read the header must take it first. | No page or extent is given twice; `fsp_validate` passes. | by luck: `concurrent_tasks_share_an_index` ends with `fsp_validate` | Shuttle (P2) | high |
 | J2 | **Latch order: page 0 against the insert buffer's mutexes and its root** (`ibuf0ibuf.rs:355`, `:428`; `fsp0fsp.rs:1421`). A segment operation in space 0 frees ibuf pages before it takes page 0, but only if this mtr doesn't have it. | No circle between page 0, `pess_mutex`, `mutex`, root and bitmap. | by luck: `free_list_grows_and_excess_is_freed` is one task | Shuttle (P3) | medium |
 | J3 | **The file grows, and then the crash comes before the header's new size is logged** (`fsp0fsp.rs:1202`, `:1265`). | The size in the header is ≤ the size of the file, and the rest is used later. | by luck: Sim, engine_crash | Sim+events | medium |
-| J4 | **The header's new size survives and the longer file doesn't.** | Recovery makes the file longer, or the growth is durable first. | none in the merged tests. Known bug: `bug_extended_file_without_fsync` in Sim | Sim | high |
+| J4 | **The header's new size survives and the longer file doesn't.** | Recovery makes the file longer, or the growth is durable first. | covered since the fix: `extended_file_is_fsynced`, and Sim | Sim | high |
 | J5 | **`set_len` fails** (`fil0fil.rs:1018`). An error of `file.size()` also leads to `set_len`. | `OutOfFileSpace`, nothing changed, and the file is never made shorter. | none | P4 | medium |
 | J6 | **Reservations of several tasks against the free extents** (`fsp0fsp.rs:2171`, `mtr0mtr.rs:334`). | With r extents reserved no other task takes the last r. | none: `reserve_free_extents_counts_margins` is one task | Shuttle (P2) | medium |
 | J7 | **Crash between the steps that free a segment** (`fseg_free_step`, `fsp0fsp.rs:2394`). | It goes on; `inode not found` is accepted, a page is never freed twice. | by luck: engine_crash, Sim | Sim+events | medium |
@@ -263,7 +263,7 @@ As far as I can tell, 1.0.6 has the same limit. The shutdown merge (K16) has the
 
 **X11. A panic leads to a shutdown that hangs (medium; sure of the code, but it needs a panic).** After a panic in the read hook `in_flight` stays above 0; after one in `flusher_round`, `flusher_busy` stays set.
 
-**Known already, in this area:** `bug_old_copy_in_doublewrite_buffer`, `bug_extended_file_without_fsync` and `bug_checkpoint_livelock` in Sim, and the three bugs of #327, whose fix isn't on main.
+**Known already, in this area:** D9, D16 and J4, which are fixed, and the three bugs of #327, whose fix isn't on main.
 
 ## Later: the B-link split (docs/design/blink-split.md)
 
@@ -301,7 +301,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 11 | 5 | 0 | 16 |
+| covered | 16 | 8 | 0 | 24 |
 | by luck | 32 | 21 | 4 | 57 |
-| none | 35 | 20 | 7 | 62 |
+| none | 30 | 17 | 7 | 54 |
 | Sum | 78 | 46 | 11 | 135 |

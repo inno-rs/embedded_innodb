@@ -1,6 +1,6 @@
 # Scenarios: log, recovery and files
 
-This list comes from reading the code. I ran no test and no build, so nothing in the section "Suspected real bugs" has been reproduced.
+This list comes from reading the code. I ran no test and no build, so nothing in the section "Suspected real bugs" had been reproduced. Bugs that have been fixed since are marked there.
 
 All paths are relative to `src/` unless they start with `harness/`. "Sim" means the simulated machine in `src/tests/test0sim_engine.rs`, which is not merged and was being edited while I read it.
 
@@ -18,10 +18,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 29 | 20 | 2 | 51 |
-| by luck | 20 | 4 | 1 | 25 |
-| known bug | 4 | 1 | 0 | 5 |
-| covered | 11 | 2 | 0 | 13 |
+| none | 27 | 20 | 2 | 49 |
+| by luck | 20 | 5 | 1 | 26 |
+| covered | 17 | 2 | 0 | 19 |
 | Sum | 64 | 27 | 3 | 94 |
 
 ## A. Writing the log and group commit
@@ -61,9 +60,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `torn_log_block_ends_the_log` damages a full block by hand, and `row0pool_tests::crash_matrix` never tears within a sector. Sim should have a switch for 4 KiB sectors.
 
 ### A7. A commit written without an fsync, then an fsync of only the next file
-- Coverage: known bug (`bug_log_file_without_fsync`) | Risk: high | Tool: Sim
-- What meets what: a write with `flush_log_at_trx_commit` 0 or 2, or for the buffer margin, ends in file 0; the next flushing write touches only file 1, and only `touched` files are synced (1161-1172). `flushed_to_disk_lsn` then covers both.
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: a write with `flush_log_at_trx_commit` 0 or 2, or for the buffer margin, ends in file 0; the next flushing write touches only file 1, and only the files of that write were synced. `flushed_to_disk_lsn` then covered both.
 - Rule: `flushed_to_disk_lsn >= x` implies that every byte before `x` is durable in every log file.
+- Now: fixed. `log0log_tests::a_flush_covers_every_file_written_before`, and Sim.
 
 ### A8. A log write or fsync fails
 - Coverage: none | Risk: high | Tool: Sim+err
@@ -88,6 +88,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ### A12. The background log task meets an error
 - Coverage: none | Risk: high | Tool: Sim+err
 - See suspected bug 5. The rule is that after a transient error the log is still flushed about once a second, or the engine reports the failure to its user at once.
+- Now: fixed. In `background_task_syncs_and_checkpoints` the first checkpoints fail.
 
 ### A13. The caller of a commit is dropped during the log write
 - Coverage: none | Risk: medium | Tool: Sim+cancel
@@ -144,9 +145,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `free_check_keeps_the_log_from_overwriting_itself` and `preflush_tests::log_margins_flush_the_pool_and_recovery_runs_over_it` use one task.
 
 ### B7. Tasks wait for a checkpoint that can't progress
-- Coverage: known bug (`bug_checkpoint_livelock`) | Risk: medium | Tool: Sim
+- Coverage: by luck | Risk: medium | Tool: Sim
 - What meets what: several tasks loop in `checkpoint_margin` (1004) while the oldest page is latched by one of them, or by a task that waits for them.
 - Rule: every task leaves `free_check` within a bounded time once the pages can be written.
+- Now: tasks that only waited for each other's checkpoint did so forever. This is fixed (`concurrent_checkpoints` in Sim). No test has the latched page.
 
 ### B8. A nested mini-transaction skips the margin check
 - Coverage: none | Risk: medium | Tool: Sim, small log
@@ -211,9 +213,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `log0recovery_tests::torn_page_is_restored_from_the_doublewrite_buffer`, `crash_matrix` with `Crash::Torn` through the real pool, and Sim's `finds_a_missing_fsync_of_the_doublewrite_buffer`.
 
 ### C9. An old copy of a page is restored
-- Coverage: known bug (`bug_old_copy_in_doublewrite_buffer`) | Risk: high | Tool: Sim
-- What meets what: the two blocks hold copies of the same page from different times; `restore_pages` (dblwr.rs:126) takes the first one and compares no LSN.
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: the two blocks hold copies of the same page from different times; `restore_pages` took the first one and compared no LSN.
 - Rule: the newest intact copy is restored, and never one that is older than the checkpoint.
+- Now: fixed. `preflush_tests::doublewrite_restore_from_trx_sys_header`, and Sim.
 
 ### C10. The doublewrite buffer is turned off and on between starts
 - Coverage: none | Risk: high | Tool: Sim
@@ -247,9 +250,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ## D. Data files
 
 ### D1. The power fails after a file was extended
-- Coverage: known bug (`bug_extended_file_without_fsync`) | Risk: high | Tool: Sim with `Reveal::Sizes`
-- What meets what: `extend_space_to_desired_size` (fil0fil.rs:973) sets the length without an fsync; the redo for the space header is durable.
-- Rule: recovery works when the file is shorter than the header says.
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: `extend_space_to_desired_size` (fil0fil.rs:973) set the length without an fsync; the redo for the space header is durable.
+- Rule: the length is durable before the header is changed.
+- Now: fixed. `fil0fil_tests::extended_file_is_fsynced`, and Sim, which loses every length that was not fsynced.
 
 ### D2. Two tasks extend the same tablespace
 - Coverage: none | Risk: high | Tool: Shuttle
@@ -309,9 +313,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `trailing_incomplete_group_is_discarded` plants one and recovers twice. The group that crosses a file boundary is only hit by luck.
 
 ### E2. Old blocks follow the end of the log
-- Coverage: known bug (`bug_old_log_after_the_end`) | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
 - What meets what: blocks of a previous round, or of a previous recovery's discarded tail, look like a continuation.
 - Rule: recovery stops at the true end.
+- Now: fixed. `log0recovery_tests::log_of_before_the_last_recovery_is_not_read` plants such a block. In Sim it is luck.
 
 ### E3. The power fails again during recovery
 - Coverage: by luck | Risk: high | Tool: Sim+events
@@ -320,8 +325,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: Sim's failures can fall into recovery. No test forces each step. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
 
 ### E4. The process is killed, recovery runs, then the power fails
-- Coverage: none | Risk: high | Tool: Sim+kill
+- Coverage: covered | Risk: high | Tool: Sim
 - See suspected bug 3. The rule is that recovery makes the log it read durable before it writes any page from it.
+- Now: fixed. `log0recovery_tests::the_log_is_durable_after_recovery`, and Sim, where one failure in four is only a kill.
 
 ### E5. The power fails after recovery and before the rollback of open transactions ends
 - Coverage: by luck | Risk: high | Tool: Sim+events
@@ -365,7 +371,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 15. Today's API can't create such a table (api/api0trx.rs:546, 893), so this concerns databases from 1.0.6 and the day when creation is ported.
 
 ### E13. The system tablespace grew and the crash came before the extension was durable
-- Coverage: by luck | Risk: high | Tool: Sim with `Reveal::Sizes`
+- Coverage: by luck | Risk: high | Tool: Sim
 - See suspected bug 16; this is related to D1.
 
 ### E14. A clean shutdown is followed by a start without recovery
@@ -382,8 +388,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the next start creates the database or continues, or it says clearly that the files must be deleted. Today, `ibdata1` without log files is refused as "not shut down cleanly", which is safe but final.
 
 ### F2. The new log files aren't durable
-- Coverage: none | Risk: high | Tool: Sim with `Reveal::Sizes` and `Reveal::Names`
+- Coverage: covered | Risk: high | Tool: none needed
 - See suspected bug 4.
+- Now: fixed. `srv0start_tests::new_log_files_are_fsynced`. Their names are a matter for `directories_without_fsync` in Sim.
 
 ### F3. Some of the log files exist
 - Coverage: covered | Risk: medium | Tool: none needed
@@ -549,16 +556,16 @@ The window is narrow, because a blocking write must stay behind a whole second b
 - *Failed shutdown:* the flush at shutdown fails, `shutdown` notes the error, and it stamps the files with `s.current()` anyway. The next start accepts them.
 - *Switching:* clean shutdown without the log, then start with it. The log goes on at an LSN below that of the pages. After a crash, recovery skips the new records and commits are lost. `srv.md` forbids this switch, but nothing checks it.
 
-**3. Recovery doesn't make the log it used durable (E4).** I'm fairly sure.
+**3. Recovery doesn't make the log it used durable (E4).** Fixed. Once Sim killed the process, two of 3,000 seeds lost data, one of them with `flush_log_at_trx_commit` 1. The rule about pages and their log finds it in 4 of 100 seeds.
 1. The process is killed. The end of the log is in the page cache only, in `ib_logfile1`, for instance with mode 2.
 2. Recovery reads it, applies it, and writes and syncs the data pages. It syncs only `ib_logfile0` (log0recovery.rs:911). `LogState::recovered` says "nothing to fsync for it" (log0log.rs:334).
 3. The power fails before anything syncs `ib_logfile1`. The data pages now contain changes, and undo of open transactions, for which there is no log.
 
 The next flushing log write to the same file closes the window. If the recovered end has already crossed into file 0, that write doesn't come until the log wraps around. 1.0.6 probably has the same hole.
 
-**4. The new log files' length isn't synced (F2).** I'm fairly sure of the code; whether it bites depends on the file system. `srv_open_or_create_log_files` calls `set_len` without an fsync (srv0start.rs:107), and `ib_logfile1` is synced for the first time when the log reaches it. If the power fails before that and the length is lost, the start is refused with "is of different size", although commits were acknowledged. 1.0.6 writes the whole file and flushes it.
+**4. The new log files' length isn't synced (F2).** Fixed. I'm fairly sure of the code; whether it bites depends on the file system. `srv_open_or_create_log_files` calls `set_len` without an fsync (srv0start.rs:107), and `ib_logfile1` is synced for the first time when the log reaches it. If the power fails before that and the length is lost, the start is refused with "is of different size", although commits were acknowledged. 1.0.6 writes the whole file and flushes it.
 
-**5. The background log task ends at the first error (A12).** I'm very sure. Every step in log0log.rs:1219-1223 uses `?`. If one fsync of a data file fails, the task is gone, and the error is reported only at shutdown. With modes 0 and 2, commits are then no longer flushed each second, and there are no periodic checkpoints.
+**5. The background log task ends at the first error (A12).** Fixed. I'm very sure. Every step in log0log.rs:1219-1223 uses `?`. If one fsync of a data file fails, the task is gone, and the error is reported only at shutdown. With modes 0 and 2, commits are then no longer flushed each second, and there are no periodic checkpoints.
 
 **6. An fsync error goes to the wrong caller (A9, C11).** I'm fairly sure; it relies on Linux reporting a write-back error once per open file.
 - *Log:* commit writes to `ib_logfile0`; the checkpointer's fsync of the same handle gets the error, and that one isn't sticky; the log writer's fsync then returns Ok, and the lost commit is acknowledged.
@@ -577,7 +584,7 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **10. A refused start creates a log file (F3).** I'm fairly sure of the code. If `ib_logfile1` is missing, the start creates it (srv0start.rs:101-108) and only then refuses. The next start sees both files and recovers with an empty second file. If the end of the log was in the lost file, commits vanish without an error. I haven't traced what recovery does in every such case.
 
-**11. Known already:** the seven ignored `bug_*` tests in Sim. They're entered above as `known bug`.
+**11. Known already:** the ignored `bug_*` tests in Sim. They're entered above as `known bug`. Six of the seven that this list began with are fixed (A7, B7, C9, D1, E2, I5).
 
 **12. A second or cancelled shutdown reports success (G3).** I'm very sure of the wrong Ok. The flag is set first (srv0engine.rs:1108), so a second caller gets Ok while the first is still flushing, and also after the first was dropped halfway. With the log on, recovery repairs it. Without the log, data is lost.
 

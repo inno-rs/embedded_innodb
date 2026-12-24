@@ -183,7 +183,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-C19 | An undo record needs a new page, and the tablespace is full (`trx_undo_add_page`, 1217). | The statement is rolled back, the row and the undo log are as before, and the transaction can go on. | none for the whole path; the undo tests fill a segment, not a row operation. | Sim with a full disk, or a fixed size for `ibdata1` | high |
 | T-C20 | All 1024 undo slots are in use when another transaction makes its first change. | `TooManyConcurrentTrxs`, nothing is changed, and it works after a commit. | none with rows. `rseg_full_and_out_of_slots` tests the refusal of the undo layer. | ordinary test | medium |
 | T-C21 | 500 or more undo logs are open at a commit of a small update. | The page is free or cached again some time later. [B17] | none | ordinary test, count pages | low |
-| T-C22 | A redo log that is full makes a commit or a rollback wait for a checkpoint, while others hold the segment mutex. | Nothing hangs. | by luck: the simulation found `bug_checkpoint_livelock` that way. | Sim, with a small log | medium |
+| T-C22 | A redo log that is full makes a commit or a rollback wait for a checkpoint, while others hold the segment mutex. | Nothing hangs. | by luck: the simulation found a livelock that way, which is fixed (*log B7*). | Sim, with a small log | medium |
 
 ## 3. Statements, savepoints and partial rollback
 
