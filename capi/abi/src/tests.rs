@@ -792,6 +792,34 @@ fn startup_during_a_startup_is_refused() {
     }
 }
 
+/// `ib_shutdown` while `ib_startup` runs is refused (tables G2). The engine
+/// works afterwards.
+#[test]
+fn shutdown_during_a_startup_is_refused() {
+    static DOWN: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn shut_down() {
+        // SAFETY: no arguments that point to anything.
+        let r = std::thread::spawn(|| unsafe { ib_shutdown(0) });
+        DOWN.store(r.join().unwrap() as usize, Ordering::SeqCst);
+    }
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    let home = format!("{}/", dir.path().display());
+    // SAFETY: valid arguments throughout.
+    unsafe {
+        assert_eq!(ib_shutdown(0), SUCCESS);
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&home);
+        let hook: unsafe extern "C" fn() = shut_down;
+        assert_eq!(cfg_set(c"pre_rollback_hook".as_ptr(), hook), SUCCESS);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(DOWN.load(Ordering::SeqCst), code(DbErr::Error) as usize);
+        assert_eq!(insert_one(1), SUCCESS);
+        assert_eq!(all_rows(), [1]);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// Handles that are used after `ib_shutdown`, and after the next
 /// `ib_startup` (tables G4). They get errors, closing them works, and
 /// nothing of it reaches the files or the new engine.
