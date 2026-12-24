@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The prefix format | InnoDB, page by page</title>
-<meta name="description" content="In work: a page format with four bytes of the key in every slot of the directory, a shared prefix, and the limit of the page.">
+<meta name="description" content="A page format with four bytes of the key in every slot of the directory, a shared prefix, and the limit of the page.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
@@ -14,15 +14,19 @@
 <p class="lead">The last page was a plan. This is what came out of it: a new format for index pages, which keeps a part of each key at hand and knows where the page ends.</p>
 <p><strong>New indexes get this format if you set <code>page_format</code> to <code>prefix</code>.</strong> The default is still the old one. Before you try it on data that you want to keep: after the first such index, older versions of the engine refuse to open the database, even if you drop the index again. Don't try it with Embedded InnoDB 1.0.6: when it refuses, it writes into the log, and rows can be lost. <a href="page-layout.html">The page, byte by byte</a> describes the pages that your data is in otherwise.</p>
 
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("page_format", "prefix")?;</code></pre>
+<p>This has to happen before the engine starts. Afterwards the setting can't be changed.</p>
+
 <h2>What is different from the plan</h2>
 <div class="table"><table style="min-width: 0">
 <tr><th></th><th>The plan</th><th>The format</th></tr>
 <tr><th>The 4 bytes</th><td>In a row of their own</td><td>In the slot, in front of the pointer</td></tr>
-<tr><th>The search</th><td>Counts many slots at once</td><td>Halves the directory, as today</td></tr>
+<tr><th>The search</th><td>Counts many slots at once</td><td>The same, and it halves what is left</td></tr>
 <tr><th>Small pages</th><td>Not decided</td><td>Have the bytes too, but the search doesn't look at them</td></tr>
 <tr><th>The limit of the page</th><td>Not part of it</td><td>Stored on the page, for <a href="blink.html">splits that let others pass</a></td></tr>
 </table></div>
-<p>The row of prefixes was meant for instructions that compare many numbers in one go. The measurements showed that halving is just as good. And a search that halves wants the 4 bytes and sometimes the pointer of the same slot, so they belong together.</p>
+<p>The row of prefixes was meant for instructions that compare many numbers in one go. It turned out that they can pick the 4 bytes out of the slots as well. So the bytes stay with their pointer, and there is only one directory to move when it grows.</p>
 <p>The limit has nothing to do with prefixes. But it changes the page as well, and one new format is better than two.</p>
 
 <h2>All of it is at the end</h2>
@@ -45,11 +49,12 @@
 <p>The high key could have told the shared prefix as well, together with the limit on the other side. But the root has no limits, and rows usually have more in common than the limits around them.</p>
 
 <h2>The search</h2>
-<p>This part comes next. It halves the directory, like today's search. But often the slot itself has the answer, and the search needn't visit the record.</p>
+<p>The search goes along the directory once and counts. How many slots have smaller bytes than the key, and how many have larger ones? The rows of the first are before the key, and those of the others are after it. No record is visited for this. Only the slots with equal bytes are left, and the search halves those as it always did.</p>
 <figure id="halve"></figure>
-<p>How often that happens depends on the keys. Here there are only three cities, so many rows have the same 4 bytes. If the keys were the numbers of the accounts, the slots would decide every step.</p>
-<p>Before all that, the search compares its key with the shared prefix. If they differ, then the key is in front of all rows of the page or behind them, and there is nothing to halve.</p>
-<p>Sometimes a search has less than a whole key. It may look for a city and take any number. Then its 4 bytes aren't complete. The search fills them up twice, once with the smallest byte and once with the largest. Only a slot outside of these two decides. In between, it looks at the record.</p>
+<p>How often that happens depends on the keys. Here there are only three cities, so many rows have the same 4 bytes. If the keys were the numbers of the accounts, the count would leave hardly anything to halve.</p>
+<p>If the processor has AVX2, the search counts eight slots at a time. Otherwise it is a plain loop.</p>
+<p>Before all that, the search compares its key with the shared prefix. If they differ, then the key is in front of all rows of the page or behind them, and there is nothing to count.</p>
+<p>Sometimes a search has less than a whole key. It may look for a city and take any number. Then its 4 bytes aren't complete. The search fills them up twice, once with the smallest byte and once with the largest. Only a slot outside of these two is counted. In between, the search looks at the records.</p>
 <p>On a page with fewer than 8 slots, the search ignores the 4 bytes. It would only take three steps or so anyway, and the measurements showed that looking at the bytes first takes longer there.</p>
 
 <h2>What it costs</h2>
@@ -58,10 +63,10 @@
 <li><strong>Shorter keys.</strong> Every page must have room for a high key. So the longest key and the longest row in a page have to be a little shorter than today. Longer rows put a column on other pages, as very long ones do now.</li>
 <li><strong>No way back.</strong> An older version can't read these pages. The database gets a mark before the first one is made, and an engine that doesn't know the mark refuses to open it.</li>
 </ul>
-<p>Nothing happens to the indexes that exist. The format is chosen when an index is created. Compressed pages, tables of InnoDB 1.0.6 and the tree of the insert buffer keep the directory they have.</p>
+<p>Nothing happens to the indexes that exist. The format is chosen when an index is created. Compressed pages, indexes with the keys of InnoDB 1.0.6 and the tree of the insert buffer keep the directory they have.</p>
 <p>Whether reads get faster with it hasn't been measured in the engine. The estimates are on <a href="page-prefixes.html#gain">the page before</a>. Today's format stays the default until it has been.</p>
 
-<p class="more">The work is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and all decisions with their reasons are in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/page-format.md"><code>docs/design/page-format.md</code></a>. A table of the bytes is in section 4 of <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md"><code>docs/compat/ON_DISK.md</code></a>. In the code, the tail is <code>PageTail</code> in <code>src/page/page0page.rs</code>. The figures use the slots of the real page in <a href="page-layout.html">The page, byte by byte</a>. The figure of the search gives its rows other keys.</p>
+<p class="more">The progress is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and all decisions with their reasons are in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/page-format.md"><code>docs/design/page-format.md</code></a>. A table of the bytes is in section 4 of <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md"><code>docs/compat/ON_DISK.md</code></a>. In the code, the tail is <code>PageTail</code> in <code>src/page/page0page.rs</code>, and the count is <code>search_prefixes</code> in <code>src/page/page0cur.rs</code>. The figures use the slots of the real page in <a href="page-layout.html">The page, byte by byte</a>. The figure of the search gives its rows other keys.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

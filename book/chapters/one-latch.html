@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>One latch at a time | InnoDB, page by page</title>
-<meta name="description" content="In work: why a B-link split needs only one page latch at a time, what replaces the others, and where one isn't enough.">
+<meta name="description" content="Why a B-link split needs only one page latch at a time, what replaces the others, and where one isn't enough.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
 <main>
 <h1>One latch at a time</h1>
 <p class="lead">Today a split latches the whole tree and at least four of its pages. The new one cuts a page while it holds only that page. This page is about how that can be safe.</p>
-<p><span class="k new">This is in work.</span> <strong>The engine still splits pages the old way.</strong> Pages of the new format have their limits, and searches already look at them. The split itself is being written, in <a href="https://github.com/inno-rs/embedded_innodb/issues/308">issue 308</a>. If you haven't read <a href="blink.html">Splits that let others pass</a>, begin there. It is the short version of this page.</p>
+<p><span class="k new">You have to turn this on.</span> The new split is for inserts into indexes in <a href="prefix-format.html">the prefix format</a>, and only with <code>INNODB_PAGE_SPLIT=new</code> in the environment. Otherwise the engine splits pages the old way, and that is what “today” means on this page. If you haven't read <a href="blink.html">Splits that let others pass</a>, begin there. It is the short version of this page, and says more about the settings.</p>
 
 <h2>What all the latches are for</h2>
 <p>A <a href="latches.html">latch</a> keeps others away from a page for a moment. Held <span class="k shared">shared</span>, it lets others read. Held <span class="k new">exclusively</span>, it keeps everybody out. So each latch of today's split should have a reason. Take away the reason, and the latch can go.</p>
@@ -112,7 +112,7 @@
 <li><strong>Between the steps.</strong> This is the state from above, in which every row is found. It can stay like that for years.</li>
 <li><strong>After step two.</strong> The split is finished.</li>
 </ul>
-<p>In the second case, the thread that knew about the key 37 is gone. But the flag is on the page, and so is everything else that is needed. The limit is the key of the missing pointer, and the link is its page number. In the design, any writer that comes across the flag can do step two. It doesn't matter if two of them try. The second one finds no flag any more.</p>
+<p>In the second case, the thread that knew about the key 37 is gone. But the flag is on the page, and so is everything else that is needed. The limit is the key of the missing pointer, and the link is its page number. Any writer could do step two now. The engine leaves it to the next insert that has to go right because of the flag. That insert does its own work first. It doesn't matter if two of them try. The second one finds no flag any more.</p>
 
 <h2>Why nobody waits in a circle</h2>
 <p>Threads that wait for each other in a circle wait forever. With latches, nobody would even notice. Here is how it could happen.</p>
@@ -130,9 +130,10 @@
 <h2>Where one latch isn't enough</h2>
 <h3>On the way down</h3>
 <p>A search holds two pages for a moment, the one it is on and the one it goes to. As long as merges take the index latch exclusively, it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But it can't disappear.</p>
-<p>In a later step of the plan, merges will do without the index latch too. Then a page can disappear at any time, and holding on becomes a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
+<p>Work on merges that do without the index latch has begun. Once they do, a page can disappear at any time, and holding on becomes a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
 
 <h3>Merges</h3>
+<p>This is how a merge without the index latch is designed. It isn't in the engine yet.</p>
 <p>A merge is the reverse of a split, but it isn't as gentle. Say that page 9 goes back into page 8. Its number is written in two places, in the father and in the link of page 8. Both have to go before page 9 may be used for something else, and nobody may be on the way there.</p>
 <p>So the merge latches three pages, from the top: the father, page 8, and page 9. One latch can't be enough here, for two reasons:</p>
 <ul>
@@ -142,10 +143,10 @@
 <p>There is <a href="blink.html#merge">a figure of a merge</a> in the overview.</p>
 
 <h2>What we know, and what we don't</h2>
-<p>The tree is right between the steps, and nobody waits in a circle. A small model of the design has been checked for both, with every order of steps for a few threads and small trees. For splits on one level, and the older version with three steps, there is a proof for any number of threads. The code has tests of its own.</p>
+<p>The tree is right between the steps, and nobody waits in a circle. A small model of the design has been checked for both, with every order of steps for a few threads and small trees. For splits on one level, and the older version with three steps, there is a proof for any number of threads. The code has tests of its own, in which <a href="sim-threads.html">Shuttle</a> chooses the order of the threads.</p>
 <p>How much faster it is, nobody has measured. A split now goes down the tree twice more than a plain insert, and each page has to store its limit. Whether that pays off depends on how often others would have had to wait.</p>
 
-<p class="more">The design is in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/embedded_innodb/tree/main/spec"><code>spec/</code></a>. In the code, the rule for going right is <code>btr_search_goes_right</code> in <code>src/btr/btr0blink.rs</code>. The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. Pages in the figures have room for four rows. Except for the first figure, they leave out the root and the index latch. Leaves of a secondary index have one more thing to do in step one: they tell the insert buffer to keep away until the flag is cleared, because it only looks at the father and never sees the limit. Only indexes in the new page format will be split this way.</p>
+<p class="more">The design is in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/embedded_innodb/tree/main/spec"><code>spec/</code></a>. In the code, step one is <code>btr_blink_split</code>, step two is <code>btr_blink_finish</code>, and the rule for going right is <code>btr_search_goes_right</code>, all in <code>src/btr/btr0blink.rs</code>. The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. Pages in the figures have room for four rows. Except for the first figure, they leave out the root and the index latch. Leaves of a secondary index have one more thing to do in step one: they tell the insert buffer to keep away until the flag is cleared, because it only looks at the father and never sees the limit.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

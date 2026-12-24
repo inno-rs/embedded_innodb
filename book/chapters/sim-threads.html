@@ -45,7 +45,7 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <p>Every test runs with both, 20,000 orders each, or 2,000 if one order takes long.</p>
 
 <h2>What the tests ask</h2>
-<p>Shuttle tests two parts of the engine. The first is the <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
+<p>Shuttle tests three parts of the engine. The first is the <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
 <ul>
 <li>No two transactions have locks that exclude each other.</li>
 <li>In a deadlock, somebody has to give up, but never everybody.</li>
@@ -61,6 +61,13 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>If a reader asks for a moment in the past, it gets the rows of that moment or a clear “that is gone”, never a mixture.</li>
 </ul>
 <p>The transactions and purge are the real ones. Only the table is replaced, by a simple map. These tests found a real bug: when the setting for how much history to keep was changed at a bad moment, history that had been promised could be thrown away.</p>
+<p>The third part is what lies below: the <a href="redo.html">log</a>, the <a href="buffer-pool.html">buffer pool</a> and the <a href="tree.html">trees</a>. The disk is a simple one in memory, which knows what a power cut would leave. In every order, these must hold:</p>
+<ul>
+<li>A commit only returns when its log is safe on the disk, and no page is written before its log.</li>
+<li>A page that had to leave memory comes back with all its changes.</li>
+<li>A scan sees every row once and in order, while others split and merge the pages under it.</li>
+<li>The same is true if splits are only half done, or were left behind. <a href="one-latch.html">One latch at a time</a> explains why that is the hard case.</li>
+</ul>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>

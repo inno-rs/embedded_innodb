@@ -121,32 +121,33 @@ story("limit", {
 // ------------------------------------------------------------- 4. halve
 
 {
-  // The search as designed: halve the slots, and follow a pointer only if the
-  // 4 bytes are equal. Infimum and supremum are never read.
-  const WANT = 137, key = TYPES_OF_KEY["city and id"].key(WANT), name = PLACES.name(PLACES.ids.indexOf(WANT) + 1), want = next4(key, PLACES.shared);
-  const st = [], chars = b => show(b).join("");
-  let low = 0, up = SLOTS - 1, visits = 0, looks = 0;
-  const steps = [{ say: `A search for ${name}, on a page whose keys are a city and a number. The city comes first, and the page has no shared prefix. The directory has 56 slots.`, st: { low, up, visits, looks, mid: null } }];
+  // search_prefixes in src/page/page0cur.rs: count the slots with smaller and
+  // with larger bytes, then halve the rest. Infimum and supremum aren't counted.
+  const WANT = 172, key = TYPES_OF_KEY["city and id"].key(WANT), name = PLACES.name(PLACES.ids.indexOf(WANT) + 1), want = next4(key, PLACES.shared);
+  const chars = b => show(b).join(""), order4 = i => i === 0 ? -1 : i === SLOTS - 1 ? 1 : Math.sign(byteOrder(next4(PLACES.keys[SLOT_POS[i]], PLACES.shared), want));
+  const counted = SLOTS - 2, all = Array.from({ length: counted }, (_, i) => order4(i + 1)), below = all.filter(o => o < 0).length, above = all.filter(o => o > 0).length;
+  let low = below, up = SLOTS - 1 - above, visits = 0;
+  const steps = [
+    { say: `A search for ${name}, on a page whose keys are a city and a number. The city comes first, and the page has no shared prefix. The directory has ${SLOTS} slots.`, st: { low: 0, up: SLOTS - 1, visits, looks: 0, mid: null } },
+    { say: `The search counts. ${below} slots have smaller bytes than ${chars(want)}, and ${above} have larger ones. Their rows are before the key or after it. The first and the last slot have no key, so they aren't counted.`, st: { low, up, looks: counted, count: true } },
+  ];
   while (up - low > 1) {
-    const mid = (low + up) >> 1, pos = SLOT_POS[mid], four = next4(PLACES.keys[pos], PLACES.shared), o = Math.sign(byteOrder(four, want));
-    const order = o || Math.sign(byteOrder(PLACES.keys[pos], key));
-    looks++;
-    if (!o) visits++;
+    const mid = (low + up) >> 1, pos = SLOT_POS[mid], order = Math.sign(byteOrder(PLACES.keys[pos], key));
+    visits++;
     if (order > 0) up = mid; else low = mid;
-    const first = looks === 1, where = order > 0 ? "before it" : "after it";
+    const where = order > 0 ? "before" : "after";
     steps.push({
-      say: o ? `Slot ${mid}, in the middle, has ${chars(four)}. That is ${o < 0 ? "smaller" : "larger"} than ${chars(want)}, so the row must be ${where}.${first ? " The search didn't have to leave the directory." : ""}`
-        : visits === 1 ? `Slot ${mid} has ${chars(four)} as well. Equal bytes don't decide anything. So the search follows the pointer and compares the whole key with ${PLACES.name(pos)}.`
-        : `Slot ${mid} is equal again. Its record is ${PLACES.name(pos)}, so the search goes on ${order > 0 ? "before" : "after"} it.`,
-      st: { low, up, visits, looks, mid, equal: !o },
+      say: visits === 1 ? `The other ${counted - below - above} have ${chars(want)} as well. Equal bytes don't decide anything. So the search takes the slot in the middle, follows the pointer, and compares the whole key with ${PLACES.name(pos)}. It goes on ${where} it.`
+        : `Slot ${mid} is in the middle of the rest. Its record is ${PLACES.name(pos)}, so the search goes on ${where} it.`,
+      st: { low, up, visits, mid },
     });
   }
   let pos = SLOT_POS[low], walk = 0;
   while (pos + 1 < SLOT_POS[up] && (walk++, byteOrder(key, PLACES.keys[pos + 1]) >= 0)) pos++;
-  steps.push({ say: `One group is left. The search walks through it record by record, as it does today, and finds ${name}. The slots decided ${looks - visits} of ${looks} steps by themselves. The better the 4 bytes tell the rows apart, the more they decide.`, st: { mid: null, visits: visits + walk, walk: true } });
+  steps.push({ say: `One group is left. The search walks through it record by record, as it does today, and finds ${name}. The better the 4 bytes tell the rows apart, the fewer slots are left after the count.`, st: { mid: null, visits: visits + walk, walk: true } });
   story("halve", {
-    title: "Halving with 4 bytes at hand",
-    alt: "A search halves the 56 slots. If the four bytes in the middle slot differ from those of the key, they decide. If they are equal, it follows the pointer to the record.",
+    title: "Counting with 4 bytes at hand",
+    alt: "A search counts the slots whose four bytes are smaller or larger than those of the key. Then it halves the slots with equal bytes, and follows their pointers to the records.",
     h: 316, hold: 4200, steps,
     draw(s) {
       const W = 704 / SLOTS, X = i => 14 + i * W, m = s.mid, four = m !== null && next4(PLACES.keys[SLOT_POS[m]], PLACES.shared);
@@ -154,21 +155,22 @@ story("limit", {
       return [
         label("ld", 14, 26, "the 56 slots", { size: 13 }),
         Array.from({ length: SLOTS }, (_, i) => rect("s" + i, X(i) + 1, 38, W - 2, 44, i === m ? C.yellow : i >= s.low && i <= s.up ? C.sheet : C.board, { r: 2 })),
+        s.count && [[below, 1, below + 1, "smaller"], [counted - below - above, below + 1, SLOTS - 1 - above, "equal"], [above, SLOTS - 1 - above, SLOTS - 1, "larger"]].map(([n, a, b, t]) =>
+          text("c" + t, (X(a) + X(b)) / 2, 100, `${n} ${t}`, { size: 14, anchor: "middle", fill: t === "equal" ? C.yellow : C.lilac })),
         label("lw", 14, 128, "looking for", { size: 13 }), text("wn", 14, 156, name, { size: 18 }),
         show(want).map((c, i) => chip("w" + i, 246 + i * 40, 150, c, { w: 36, h: 36, size: 17, fill: C.lilac })),
         label("lb", 230, 122, "first 4 bytes of the key", { size: 13 }),
         m !== null && [
           label("lm", 14, 210, "in the middle", { size: 13 }), text("mn", 14, 238, `slot ${m}`, { size: 18 }),
-          show(four).map((c, i) => chip("m" + i, 246 + i * 40, 232, c, { w: 36, h: 36, size: 17, fill: s.equal ? C.sheet : C.yellow })),
+          show(four).map((c, i) => chip("m" + i, 246 + i * 40, 232, c, { w: 36, h: 36, size: 17, fill: C.sheet })),
           chip("mp", 438, 232, hex2(row.at >> 8) + " " + hex2(row.at & 255), { w: 72, h: 36, size: 15, fill: C.lilac }),
-          s.equal ? [arrow("ma", 476, 232, 540, 232, { stroke: C.yellow, sw: 3 }), chip("mr", 628, 232, PLACES.name(SLOT_POS[m]), { w: 168, h: 36, size: 15, fill: C.yellow, from: { x: 520 } })]
-            : label("mo", 492, 237, "the pointer isn't needed", { size: 13 }),
+          arrow("ma", 476, 232, 540, 232, { stroke: C.yellow, sw: 3 }), chip("mr", 628, 232, PLACES.name(SLOT_POS[m]), { w: 168, h: 36, size: 15, fill: C.yellow, from: { x: 520 } }),
         ],
         s.walk && Array.from({ length: SLOT_POS[s.up] - SLOT_POS[s.low] }, (_, i) => SLOT_POS[s.low] + 1 + i).map((p, i) => {
           const met = p <= pos + 1;
           return chip("g" + p, 60 + i * 88, 232, PLACES.name(p), { w: 82, h: 36, size: 12, fill: p === pos ? C.yellow : met ? C.sheet : C.board, ink: met ? C.ink : C.dim });
         }),
-        text("cl", 14, 300, `slots looked at: ${s.looks}`, { size: 14, fill: C.lilac }), text("cv", 246, 300, `records visited: ${s.visits}`, { size: 14, fill: s.visits ? C.yellow : C.lilac }),
+        text("cl", 14, 300, `slots counted: ${s.looks}`, { size: 14, fill: C.lilac }), text("cv", 246, 300, `records visited: ${s.visits}`, { size: 14, fill: s.visits ? C.yellow : C.lilac }),
       ];
     },
   });
