@@ -905,7 +905,6 @@ mod tests {
                 .find(|s| has(&format!("{:?}", Some(s)))),
             reveal: [
                 Reveal::Names,
-                Reveal::LogTail,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),

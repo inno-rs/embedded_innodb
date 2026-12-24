@@ -16,8 +16,7 @@
 //!
 //! # What differs from the files of `turmoil-fs` 0.1
 //!
-//! * It is kinder than a real disk in the ways of [`Reveal`]. Most of them
-//!   hide a bug of the engine, which would otherwise hide all others.
+//! * It is kinder than a real disk in the way of [`Reveal::Names`].
 //! * The size that a file was given is durable after the next fsync of any
 //!   file, as with the journal of ext4 or XFS.
 //! * An fsync makes everything written to the file durable, also what was
@@ -184,14 +183,6 @@ pub(crate) enum Reveal {
     /// says. Otherwise any fsync will do, as in practice with the journal
     /// of ext4 or XFS. The engine never syncs a directory, as 1.0.6.
     Names,
-    /// After a power failure the log files still have, behind the end of
-    /// the log, what was written there before. Otherwise the disk erases it
-    /// when the log goes on. `scan_log_recs` (log0recovery.rs) can read on
-    /// into such old blocks when the log has grown up to them: like 1.0.6,
-    /// it accepts a checkpoint number lower than the last one. A run with
-    /// an earlier version of this disk lost log that way; no seed is known
-    /// that does now.
-    LogTail,
 }
 
 /// How the disk behaves, and what else is special about a run.
@@ -293,8 +284,6 @@ struct State {
     /// For each name, whether the file it stands for still exists. Shared
     /// with the open handles.
     alive: BTreeMap<PathBuf, Arc<AtomicBool>>,
-    /// Whether the log was not written since the last power failure.
-    old_tail: bool,
     /// Whether the last write to `ibdata1` was to the doublewrite buffer.
     in_dblwr: bool,
     /// For each data file, the pages written since it was last synced.
@@ -359,7 +348,6 @@ impl Disk {
                 sizes: BTreeMap::new(),
                 journal: BTreeMap::new(),
                 alive: BTreeMap::new(),
-                old_tail: false,
                 in_dblwr: false,
                 unsynced_pages: BTreeMap::new(),
                 log: LogProgress::default(),
@@ -409,7 +397,6 @@ impl Disk {
         st.failed = false;
         st.names.clear();
         st.alive.clear();
-        st.old_tail = !self.reveals(Reveal::LogTail);
         st.unsynced_pages.clear();
         st.log.power_off();
         probe!(locked, PowerOff {});
@@ -432,28 +419,6 @@ impl Disk {
             true
         });
         st.sizes = st.journal.clone();
-    }
-
-    /// Erases what follows the log, whose next write is at `offset` of
-    /// `path`.
-    fn erase_old_tail(&self, path: &Path, offset: u64) {
-        // More than one mini-transaction or write has, and less than the
-        // engine keeps free.
-        let mut left = 512 << 10;
-        let mut path = path.to_owned();
-        // The first block can have the end of the log.
-        let mut at = offset + LOG_BLOCK_SIZE as u64;
-        while left > 0 {
-            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-            let len = file.metadata().unwrap().len();
-            let n = left.min(len.saturating_sub(at));
-            file.write_all_at(&vec![0; n as usize], at).unwrap();
-            file.sync_all().unwrap();
-            left -= n;
-            at = LOG_FILE_HDR_SIZE as u64;
-            let other = if name_is(&path, "ib_logfile0") { 1 } else { 0 };
-            path.set_file_name(format!("ib_logfile{other}"));
-        }
     }
 
     /// Commits the changes of names and sizes to the journal.
@@ -759,12 +724,6 @@ impl Handle {
         h.add_bytes(buf);
         self.disk.begin("write", &self.path, h.0).await;
         if self.alive() {
-            if name_is(&self.path, "ib_logfile")
-                && offset >= LOG_FILE_HDR_SIZE as u64
-                && std::mem::take(&mut self.disk.0.st.lock().old_tail)
-            {
-                self.disk.erase_old_tail(&self.path, offset);
-            }
             self.err("write", self.file.write_all_at(buf, offset))?;
             if name_is(&self.path, "ibdata") {
                 let page = offset / UNIV_PAGE_SIZE as u64;

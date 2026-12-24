@@ -231,7 +231,7 @@ pub struct RecvSys {
     /// The log was scanned up to here.
     scanned_lsn: Lsn,
     /// Checkpoint number of the last scanned block.
-    scanned_checkpoint_no: u64,
+    scanned_checkpoint_no: u32,
     /// The log was parsed up to here.
     recovered_lsn: Lsn,
     /// A record could not be parsed: nothing after it is applied.
@@ -343,14 +343,18 @@ impl RecvSys {
                 *contiguous_lsn = scanned_lsn;
             }
             let data_len = log_block_get_data_len(block);
-            let block_cp_no = u64::from(log_block_get_checkpoint_no(block));
+            let block_cp_no = log_block_get_checkpoint_no(block);
             if scanned_lsn + data_len as Lsn > self.scanned_lsn
                 && self.scanned_checkpoint_no > 0
-                && block_cp_no < self.scanned_checkpoint_no
-                && self.scanned_checkpoint_no - block_cp_no > 0x8000_0000
+                && matches!(
+                    self.scanned_checkpoint_no.wrapping_sub(block_cp_no),
+                    1..0x8000_0000
+                )
             {
                 // Garbage from a log buffer flush made before the most
-                // recent database recovery.
+                // recent database recovery: the number never gets lower
+                // in one log, but can wrap around. (1.0.6 ends only if it
+                // is lower by more than 0x80000000.)
                 finished = true;
                 break;
             }
@@ -912,10 +916,10 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
         file0.write_all_at(block.to_vec(), slot as u64).await?;
         file0.fsync().await?;
     }
-    // log_complete_checkpoint advanced the number; the start function
-    // then sets it back to checkpoint_no + 1.
-    state.next_checkpoint_no = cp.no + 1;
-    state.last_checkpoint_lsn = cp.lsn;
+    // The next number is `cp.no + 2`, which no block in the files has:
+    // `scan_log_recs` relies on it. (1.0.6 sets it back to `cp.no + 1`, so
+    // that a new block can look like one of before the recovery.)
+    state.complete_checkpoint();
 
     let start_lsn = if recv.needed_recovery { lsn } else { cp.lsn };
     Ok(Recovery {
