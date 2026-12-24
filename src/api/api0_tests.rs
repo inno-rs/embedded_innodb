@@ -2063,3 +2063,136 @@ async fn queued_drop_spares_a_new_table_of_that_name(
     );
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// Creates the table `name` with the columns `a` (the key) and `b` and
+/// `n` rows (i, i).
+async fn create_ab(e: &Engine, name: &str, n: u32) {
+    e.database_create("db").await.ok();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    {
+        let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in 0..n {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.write_u32(1, i).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+    }
+    trx.commit().await.unwrap();
+}
+
+/// The number of rows of the table `name`.
+async fn rows_of(e: &Engine, name: &str) -> Result<u32> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
+    let mut c = e.open_table(name, Some(&trx)).await?;
+    let mut n = 0;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        n += 1;
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+    drop(c);
+    trx.commit().await?;
+    Ok(n)
+}
+
+/// A crash in a transaction that dropped one table and then created an
+/// index on another: only the first one may be gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_after_drop_and_index_create_keeps_the_other_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    create_ab(&e, "db/b", 20).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/a").await.unwrap();
+    let mut idx = trx.index_schema_create("by_b", "db/b").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    trx.index_create(&idx).await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    assert_eq!(rows_of(&e, "db/b").await.unwrap(), 20);
+    assert_eq!(
+        rows_of(&e, "db/a").await.unwrap_err().code(),
+        DbErr::TableNotFound
+    );
+    create_ab(&e, "db/a", 5).await;
+    assert_eq!(rows_of(&e, "db/a").await.unwrap(), 5);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A crash in a transaction that dropped several tables: each of them is
+/// whole or gone, and its name can be used.
+#[ignore = "known bug, #346: a drop frees trees and files before the commit"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bug_crash_after_dropping_two_tables_finishes_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    create_ab(&e, "db/b", 20).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/a").await.unwrap();
+    trx.table_drop("db/b").await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    for (name, n) in [("db/a", 10), ("db/b", 20)] {
+        match rows_of(&e, name).await {
+            Ok(found) => assert_eq!(found, n, "{name}"),
+            Err(err) => {
+                assert_eq!(err.code(), DbErr::TableNotFound, "{name}");
+                create_ab(&e, name, 5).await;
+            }
+        }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A rollback to a savepoint before a DROP TABLE is refused or brings the
+/// table back; the commit doesn't leave a damaged one.
+#[ignore = "known bug, #346: a drop frees trees and files before the commit"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bug_savepoint_rollback_over_a_drop_leaves_no_damaged_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/a").await.unwrap();
+    let r = trx.savepoint_rollback(Some(b"s")).await;
+    trx.commit().await.unwrap();
+    let whole = |r: Result<u32>| match r {
+        Ok(n) => n == 10,
+        Err(err) => err.code() == DbErr::TableNotFound,
+    };
+    let now = rows_of(&e, "db/a").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    let later = rows_of(&e, "db/a").await;
+    assert!(
+        whole(now.clone()) && whole(later.clone()),
+        "{r:?} {now:?} {later:?}"
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
