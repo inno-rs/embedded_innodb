@@ -31,6 +31,7 @@ mod tests {
             row0test::{Env, key1, t1_row},
             row0types::RowTable,
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+            row0vers::row_vers_impl_x_locked,
         },
         srv::KeyFormat,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
@@ -743,6 +744,32 @@ mod tests {
         e.validate(&t).await;
         let (rows, _) = contents(&e, &t).await;
         assert_eq!(rows, Model::from([(2, v(2))]));
+    }
+
+    /// The search for the implicit lock on a secondary index record leaves
+    /// no page of the clustered index latched, because the caller may wait
+    /// for the tree latch of that index next (#322).
+    #[tokio::test]
+    async fn implicit_lock_check_releases_the_clustered_leaf() {
+        let mut e = Env::new_pool(PoolImpl::Hash, KeyFormat::Typed).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &a, &t, 1, &(c2_of(1, 0), b"v".to_vec())).await;
+        let sec = &t.indexes[1];
+        let rec = e.scan(sec).await.remove(0);
+        let mut io = e.io.mtr().await.unwrap();
+        for holder in [Some(a.id()), None] {
+            let found = row_vers_impl_x_locked(&mut io, &e.sys, &t, sec, &rec)
+                .await
+                .unwrap();
+            assert_eq!(found, holder);
+            assert_eq!(io.page_latch(t.clust().def.root_page_id()), None);
+            if holder.is_some() {
+                a.commit().await.unwrap();
+            }
+        }
+        io.commit().await.unwrap();
     }
 
     /// Transactions of several tasks on a multi-threaded runtime update

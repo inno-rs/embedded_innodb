@@ -96,25 +96,25 @@ impl VersionBuilder for ClustVersions<'_> {
 }
 
 /// `row_get_clust_rec`: the clustered index record of the secondary
-/// index record `rec`, if it exists. The cursor stays latched (in the
-/// current mini-transaction).
+/// index record `rec`, if it exists, and the cursor of the search. It
+/// stays latched in the current mini-transaction, also if nothing is found.
 pub async fn row_get_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     table: &RowTable,
     index: &RowIndex,
     rec: &RecCopy,
     latch_mode: usize,
-) -> Result<Option<(RecCopy, BtrPcur)>, DbErr> {
+) -> Result<(Option<RecCopy>, BtrPcur), DbErr> {
     let clust = table.clust();
     let r = row_build_row_ref(table, index, rec)?;
     let mut pcur = BtrPcur::new(&clust.def);
     if !row_search_index_entry(io, &clust.def, &r, latch_mode, &mut pcur)
         .await?
     {
-        return Ok(None);
+        return Ok((None, pcur));
     }
     let c = pcur_user_rec(io, clust, &pcur).await?.ok_or(DbErr::Corruption)?;
-    Ok(Some((c, pcur)))
+    Ok((Some(c), pcur))
 }
 
 /// `dtuple_set_types_binary`.
@@ -128,6 +128,10 @@ fn set_types_binary(t: &mut DTuple) {
 /// `row_vers_impl_x_locked_off_kernel`: the id of the active transaction
 /// that inserted or modified the secondary index record `rec` (it holds
 /// an implicit X lock on it), if any.
+///
+/// Leaves no page of the clustered index latched (1.0.6 uses a
+/// mini-transaction of its own): the caller may search that index next, and
+/// must not wait for its tree latch with a leaf latched.
 pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
     io: &mut IO,
     sys: &TrxSys,
@@ -135,11 +139,26 @@ pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
     index: &RowIndex,
     rec: &RecCopy,
 ) -> Result<Option<u64>, DbErr> {
-    let Some((clust_rec, _)) =
-        row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF).await?
-    else {
-        return Ok(None);
+    let (clust_rec, mut pcur) =
+        row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF).await?;
+    let holder = match clust_rec {
+        Some(c) => impl_x_locked_by(io, sys, table, index, rec, c).await,
+        None => Ok(None),
     };
+    pcur.release_leaf(io).await?;
+    holder
+}
+
+/// [`row_vers_impl_x_locked`] with the clustered index record, whose leaf
+/// is latched.
+async fn impl_x_locked_by<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    sys: &TrxSys,
+    table: &RowTable,
+    index: &RowIndex,
+    rec: &RecCopy,
+    clust_rec: RecCopy,
+) -> Result<Option<u64>, DbErr> {
     let trx_id = row_get_rec_trx_id(table, &clust_rec)?;
     if !sys.trx_is_active(trx_id) {
         return Ok(None);
