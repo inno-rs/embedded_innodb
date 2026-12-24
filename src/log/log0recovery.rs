@@ -66,6 +66,7 @@ use crate::{
         os0io::{IoBackend, IoFile},
     },
     trx::trx0sys::TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
+    ut::ut0probe::probe,
 };
 
 /// `RECV_PARSING_BUF_SIZE`: size of the parsing buffer.
@@ -879,6 +880,7 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
 
     // ref: recv_synchronize_groups. Read the last, incomplete block.
     let lsn = recv.recovered_lsn;
+    probe!(LogRecovered { checkpoint: cp.lsn, up_to: lsn });
     let block_lsn = lsn - lsn % LOG_BLOCK_SIZE as Lsn;
     let mut last_block = vec![0u8; LOG_BLOCK_SIZE];
     files

@@ -62,11 +62,43 @@ pub(crate) struct LogDurable {
     pub(crate) up_to: Lsn,
 }
 
+/// Recovery has read the log, and is about to apply it.
+#[derive(Debug, Clone)]
+pub(crate) struct LogRecovered {
+    /// Where it began to read.
+    pub(crate) checkpoint: Lsn,
+    /// The end of what it found. The log goes on from here.
+    pub(crate) up_to: Lsn,
+}
+
+/// A mini-transaction has changed a page in the buffer pool. Its log is
+/// `start..end`.
+#[derive(Debug, Clone)]
+pub(crate) struct PageChanged {
+    pub(crate) page: PageId,
+    pub(crate) start: Lsn,
+    pub(crate) end: Lsn,
+}
+
+/// The buffer pool forgets the changes of a page without writing them,
+/// because its tablespace is gone.
+#[derive(Debug, Clone)]
+pub(crate) struct PageDropped {
+    pub(crate) page: PageId,
+}
+
 /// A page was written to its place in its data file, not yet synced.
 #[derive(Debug, Clone)]
 pub(crate) struct PageWritten {
     pub(crate) page: PageId,
     /// The newest change in what was written.
+    pub(crate) lsn: Lsn,
+}
+
+/// A checkpoint is about to be written: if it reaches the disk, recovery
+/// will start at `lsn`.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointStarted {
     pub(crate) lsn: Lsn,
 }
 
@@ -80,10 +112,17 @@ pub(crate) struct CheckpointDone {
 // What the simulated disk reports.
 
 /// A copy of a page, as its header describes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageImage {
     pub(crate) page: PageId,
     pub(crate) lsn: Lsn,
+}
+
+impl Debug for PageImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let PageId { space_id, page_no } = self.page;
+        write!(f, "{space_id}:{page_no} at LSN {}", self.lsn)
+    }
 }
 
 /// A write to a file has begun: from now on some of it may be on the disk.
@@ -100,7 +139,8 @@ pub(crate) struct DiskWrite {
 #[derive(Debug, Clone)]
 pub(crate) struct FileSynced {
     pub(crate) file: PathBuf,
-    /// The pages that this made durable, without the doublewrite buffer.
+    /// The pages that this made durable in their own places, so without
+    /// the copies in the doublewrite buffer.
     pub(crate) pages: Vec<PageImage>,
 }
 
@@ -313,7 +353,13 @@ pub(crate) struct Trace {
 impl std::fmt::Display for Recorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Recorded { life, at, event } = self;
-        write!(f, "  life {life}, {:.3} s: {event:?}", at.as_secs_f64())
+        // A write can have many pages.
+        let mut event = format!("{event:?}");
+        if let Some((end, _)) = event.char_indices().nth(200) {
+            event.truncate(end);
+            event += " ...";
+        }
+        write!(f, "  life {life}, {:.3} s: {event}", at.as_secs_f64())
     }
 }
 
@@ -337,6 +383,11 @@ impl Trace {
         self.places::<E>().iter().map(|&i| self.get(i).unwrap())
     }
 
+    /// All events, each with its place.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &dyn Any)> {
+        self.events.iter().map(|r| &*r.event as &dyn Any).enumerate()
+    }
+
     /// Calls `check` for every `E`, with what happened before it. Panics at
     /// the first that is wrong, with the events that `check` had looked up.
     pub(crate) fn each<E: Event>(
@@ -355,7 +406,7 @@ impl Trace {
     }
 
     /// Panics with `why` and the events at `places`.
-    fn fail(&self, why: &str, places: BTreeSet<usize>) -> ! {
+    pub(crate) fn fail(&self, why: &str, places: BTreeSet<usize>) -> ! {
         let mut text = why.to_owned();
         for i in places {
             text += &format!("\n{}", self.events[i]);

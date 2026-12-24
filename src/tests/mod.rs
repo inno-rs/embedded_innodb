@@ -26,6 +26,10 @@ pub(crate) mod test0fsync;
 #[cfg(test)]
 pub(crate) mod test0event;
 
+/// The rules that the events of a simulation are checked against.
+#[cfg(test)]
+pub(crate) mod test0rules;
+
 /// Runs a test under many thread schedules with Shuttle.
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;

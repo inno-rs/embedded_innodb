@@ -96,6 +96,7 @@ impl FlushList {
             m.set_flag(F_IN_FLUSH_LIST);
             set.insert((start, b));
         }
+        probe!(locked, PageChanged { page: m.page_id().unwrap(), start, end });
     }
 
     /// Up to `n` dirty pages with `oldest_modification < lsn`, oldest
@@ -147,6 +148,7 @@ impl FlushList {
             set.remove(&(m.oldest(), b));
             m.oldest_modification.store(0, Ordering::Release);
             m.clear_flag(F_IN_FLUSH_LIST);
+            probe!(locked, PageDropped { page: m.page_id().unwrap() });
         }
     }
 }

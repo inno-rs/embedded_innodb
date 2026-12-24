@@ -57,7 +57,7 @@ use crate::{
         os0file::{CreateMode, OpenFlags, OsError, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
-    tests::test0event::PageImage,
+    tests::{test0event::PageImage, test0rules::Plant},
     ut::ut0probe::probe,
 };
 
@@ -206,11 +206,15 @@ pub(crate) enum Reveal {
     DictTrx,
 }
 
-/// How the disk behaves.
+/// How the disk behaves, and what else is special about a run.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Options {
     pub(crate) skip: Option<Skip>,
     pub(crate) reveal: Option<Reveal>,
+    /// A bug to switch on in the engine.
+    pub(crate) plant: Option<Plant>,
+    /// Check only the contents of the tables, not the rules.
+    pub(crate) only_contents: bool,
     /// Print every operation.
     pub(crate) trace: bool,
 }
@@ -258,6 +262,12 @@ impl LogProgress {
         self.unsynced.retain(|_, b| !is_it(&b.file));
         let first = self.unsynced.values().next();
         self.synced = first.map_or(self.written, |b| b.synced);
+    }
+
+    /// Only what was synced is sure to be left.
+    fn power_off(&mut self) {
+        self.unsynced.clear();
+        self.written = self.synced;
     }
 }
 
@@ -416,7 +426,7 @@ impl Disk {
         st.alive.clear();
         st.old_tail = !self.reveals(Reveal::LogTail);
         st.unsynced_pages.clear();
-        st.log.unsynced.clear();
+        st.log.power_off();
         probe!(locked, PowerOff {});
         if self.0.opts.trace {
             println!("{} power off, files {hash:016x}", st.steps);
@@ -857,14 +867,17 @@ impl Handle {
             }
         } else {
             pages = pages_in(buf);
-            // The pages of the doublewrite buffer are only copies.
-            let first = offset / UNIV_PAGE_SIZE as u64;
-            let copies =
-                name_is(&self.path, "ibdata") && DBLWR_PAGES.contains(&first);
-            if !copies {
-                let file = self.path.clone();
-                st.unsynced_pages.entry(file).or_default().extend(&pages);
-            }
+            // In `ibdata1` they can also be copies, in the doublewrite
+            // buffer.
+            let first = (offset / UNIV_PAGE_SIZE as u64) as u32;
+            let places = first..first + (buf.len() / UNIV_PAGE_SIZE) as u32;
+            let copies = name_is(&self.path, "ibdata");
+            let at_home = pages.iter().filter(|image| {
+                let PageId { space_id, page_no } = image.page;
+                places.contains(&page_no) && (!copies || space_id == 0)
+            });
+            let file = self.path.clone();
+            st.unsynced_pages.entry(file).or_default().extend(at_home);
         }
         probe!(
             locked,

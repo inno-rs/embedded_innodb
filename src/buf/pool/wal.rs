@@ -19,6 +19,8 @@ use std::{
 
 use super::runtime::BoxFuture;
 use crate::innodb::innodb0types::{DbErr, Lsn};
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 
 /// `LOG_START_LSN` of 1.0.6 (`include/log0log.h`): the first LSN.
 pub const LOG_START_LSN: Lsn = 8192;
@@ -116,10 +118,19 @@ impl fmt::Debug for RedoWal {
 
 impl WalFlush for RedoWal {
     fn flush_up_to(&self, lsn: Lsn) -> BoxFuture<'_, Result<(), DbErr>> {
+        #[cfg(test)]
+        if is_planted(Plant::PageBeforeLog) {
+            return Box::pin(async { Ok(()) });
+        }
         Box::pin(self.0.flush_up_to(lsn))
     }
 
     fn flushed_lsn(&self) -> Lsn {
+        // Or a debug assertion of the flush would find the bug.
+        #[cfg(test)]
+        if is_planted(Plant::PageBeforeLog) {
+            return Lsn::MAX;
+        }
         self.0.flushed_to_disk_lsn()
     }
 }

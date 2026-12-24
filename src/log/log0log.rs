@@ -925,6 +925,7 @@ impl Log {
             else {
                 return Ok(false);
             };
+            probe!(CheckpointStarted { lsn: oldest });
             if let Some(files) = &shared.files {
                 files[0].write_all_at(block.to_vec(), slot as u64).await?;
                 // ref: log_io_complete (checkpoint write).

@@ -48,6 +48,8 @@ use std::{
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::pool::{
         BufferPool, GetMode, LatchMode, PageGuard, PageReadGuard,
@@ -226,6 +228,12 @@ impl LogSink {
         &self,
         flush_log_at_trx_commit: u64,
     ) -> Result<(), DbErr> {
+        #[cfg(test)]
+        if is_planted(Plant::CommitBeforeSync)
+            && let (LogSink::Redo(l), 1) = (self, flush_log_at_trx_commit)
+        {
+            return l.write_to(l.get_lsn(), false).await;
+        }
         match (self, flush_log_at_trx_commit) {
             (LogSink::NoRedo(_), _) | (_, 0) => Ok(()),
             (LogSink::Redo(l), 2) => l.write_to(l.get_lsn(), false).await,

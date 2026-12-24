@@ -27,6 +27,9 @@
 //! * Every index holds the rows of the clustered index, and every tree and
 //!   tablespace is valid.
 //!
+//! After each life of the engine its events are checked too: whether it kept
+//! its rules on the way, see [`super::test0rules`].
+//!
 //! Each run is a process of its own (this binary, executed again), since
 //! Tokio seeds `select!` from a counter of the process. See "Simulated
 //! power failures" in book/reference/contributing/testing.md.
@@ -45,6 +48,7 @@ use tokio::time::Instant;
 
 use super::{
     test0event::Recorder,
+    test0rules,
     test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
 };
 use crate::{
@@ -799,6 +803,7 @@ fn simulate(seed: u64, opts: Options) -> String {
     let disk = Disk::new(seed, Path::new(HOME), opts);
     let events = Recorder::default();
     let _listening = events.listen();
+    test0rules::plant(opts.plant);
     if opts.trace {
         events.print();
     }
@@ -828,6 +833,9 @@ fn simulate(seed: u64, opts: Options) -> String {
         if let Some(now) = live(&disk, &events, work) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
+        }
+        if !opts.only_contents {
+            test0rules::check(&events.trace());
         }
     }
     format!(
@@ -883,8 +891,9 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::test0event::{
-        CheckpointDone, LogDurable, PageWritten, TrxCommitted,
+    use crate::tests::{
+        test0event::{CheckpointDone, LogDurable, PageWritten, TrxCommitted},
+        test0rules::Plant,
     };
 
     /// The seed of a run, for [`child`].
@@ -897,7 +906,8 @@ mod tests {
 
     /// `opts` as the value of `TURMOIL_OPTS`.
     fn opts_to_env(opts: Options) -> String {
-        format!("{:?} {:?}", opts.skip, opts.reveal)
+        let only = if opts.only_contents { "OnlyContents" } else { "" };
+        format!("{:?} {:?} {:?} {only}", opts.skip, opts.reveal, opts.plant)
     }
 
     fn opts_from_env() -> Options {
@@ -917,6 +927,14 @@ mod tests {
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
+            plant: [
+                Plant::PageBeforeLog,
+                Plant::CommitBeforeSync,
+                Plant::CheckpointTooFar,
+            ]
+            .into_iter()
+            .find(|s| has(&format!("{:?}", Some(s)))),
+            only_contents: has("OnlyContents"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
         }
     }
@@ -1039,10 +1057,14 @@ mod tests {
         }
     }
 
-    /// Leaving out an fsync is found: `seed` fails, twice in the same way,
-    /// and only without the fsync.
+    /// Leaving out an fsync is found in the contents of the tables: `seed`
+    /// fails, twice in the same way, and only without the fsync.
     fn finds(skip: Skip, seed: u64) {
-        let opts = Options { skip: Some(skip), ..Options::default() };
+        let opts = Options {
+            skip: Some(skip),
+            only_contents: true,
+            ..Options::default()
+        };
         let out = run(seed, opts).expect_err("not found");
         println!("{skip:?}, seed {seed}: {}", reason(&out));
         assert_eq!(reason(&run(seed, opts).unwrap_err()), reason(&out));
@@ -1062,6 +1084,47 @@ mod tests {
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
         finds(Skip::Doublewrite, 11);
+    }
+
+    /// A rule finds in `seed` what `opts` breaks, and says `why`.
+    fn a_rule_finds(opts: Options, seed: u64, why: &str) {
+        let out = run(seed, opts).expect_err("not found");
+        println!("seed {seed}: {}", reason(&out));
+        assert!(reason(&out).contains(why));
+    }
+
+    #[test]
+    fn a_rule_finds_a_page_written_before_its_log() {
+        let plant = Some(Plant::PageBeforeLog);
+        let why = "but the log is only synced up to";
+        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+    }
+
+    #[test]
+    fn a_rule_finds_a_commit_before_its_fsync() {
+        let plant = Some(Plant::CommitBeforeSync);
+        let why = "has committed at LSN";
+        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+    }
+
+    #[test]
+    fn a_rule_finds_a_checkpoint_past_an_unwritten_change() {
+        let plant = Some(Plant::CheckpointTooFar);
+        let why = "passes a change at LSN";
+        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+    }
+
+    /// If the disk doesn't sync what the engine believes it did, the
+    /// engine's own events look right. Those of the disk don't.
+    #[test]
+    fn a_rule_finds_an_fsync_that_did_nothing() {
+        for (skip, why) in [
+            (Skip::Log, "but the log is only synced up to"),
+            (Skip::Data, "which is not synced"),
+        ] {
+            let skip = Some(skip);
+            a_rule_finds(Options { skip, ..Default::default() }, 1, why);
+        }
     }
 
     /// Inserts row `id` into the first shared table, and commits.
