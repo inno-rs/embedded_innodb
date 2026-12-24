@@ -23,6 +23,9 @@
 //! the oracle library is linked statically into this test binary, so
 //! they are callable.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_zip
 //! ```
@@ -34,6 +37,7 @@ use std::{
     path::Path,
 };
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::{
     data::data0types::{
         DATA_BLOB, DATA_FIXBINARY, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR,
@@ -347,6 +351,9 @@ fn rust_index(clustered: bool) -> IndexDef {
 
 #[test]
 fn page_zip_matches_c_on_c_written_pages() {
+    if rerun_in(&[TYPED], "page_zip_matches_c_on_c_written_pages") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut index_ids = Vec::new();
     let c_pages: Vec<CPage> =

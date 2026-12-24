@@ -356,6 +356,18 @@ oracles*.
 | `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | runs in `oracle.yml` (see below) |
 | `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
 
+**Key formats** (`harness/src/formats.rs`, `harness/src/dump.rs`). An index can
+have typed (1.0.6) or normalised keys, and page layouts may change again.
+Tests that compare pages byte for byte, or in which the C engine opens files
+we wrote, run with typed keys only. Tests of behaviour, and tests in which our
+engine opens files of the C engine, run once per entry of `formats::FORMATS`.
+Databases of different formats are compared by contents: `Dump` lists the
+schema of every table and the entries of every index in order, read forwards
+and backwards through the public API. `logical` compares the formats with each
+other and with themselves after a crash and a restart, `c_oracle` compares ours
+with the C engine after the same operations, and `c_oracle_contents` opens the
+files of the C engine.
+
 **Foreign keys** (`harness/tests/c_oracle_fk.rs`). 1.0.6 embedded creates a
 constraint only by writing `SYS_FOREIGN` / `SYS_FOREIGN_COLS` rows with the
 internal SQL parser (`ib_exec_ddl_sql`). `ib_table_rename` then loads the

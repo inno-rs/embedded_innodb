@@ -17,6 +17,9 @@
 //! After every step the 8 bytes of the tag must be the same. Then the C
 //! engine opens the files this engine wrote.
 //!
+//! Key format: typed ([`TYPED`]) only, because page bytes are compared
+//! and the C engine opens the files we wrote.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_file_format
 //! ```
@@ -24,6 +27,7 @@
 
 use std::{ffi::CStr, path::Path, process::Command};
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::{
     api::{
         CfgValue, Config, Engine, ShutdownMode, TableSchema as RTableSchema,
@@ -167,6 +171,9 @@ async fn r_create_dynamic(e: &Engine, name: &str) {
 
 #[test]
 fn file_format_tag_matches_c() {
+    if rerun_in(&[TYPED], "file_format_tag_matches_c") {
+        return;
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -18,6 +18,9 @@
 //!   points, root raises, merges and the page-full decisions of the
 //!   compressed paths are those of 1.0.6.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages and tree shapes are
+//! compared with the C library's.
+//!
 //! ```sh
 //! git submodule update --init oracle/innodb-c/embedded_innodb
 //! cargo test -p harness --features c-oracle --test btr_oracle_zip
@@ -30,6 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 use innodb::{
@@ -585,6 +589,9 @@ fn load_c_tree(path: &Path, sc: Scenario) -> (MemBtr, IndexDef) {
 
 #[test]
 fn compressed_btr_matches_c_oracle() {
+    if rerun_in(&[TYPED], "compressed_btr_matches_c_oracle") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut db: Option<PathBuf> = None;
     let ours: Vec<(Scenario, MemBtr, IndexDef, usize, usize)> =

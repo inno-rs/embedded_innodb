@@ -35,6 +35,8 @@
 //! here; `src/row/row0pool_tests.rs` covers torn and lost writes with a
 //! crash-simulating I/O backend.
 //!
+//! Key format: every one ([`FORMATS`]).
+//!
 //! ```sh
 //! cargo test -p harness --test engine_crash -- --nocapture
 //! ```
@@ -48,6 +50,11 @@ use std::{
     time::Duration,
 };
 
+use harness::{
+    Dump,
+    dump::assert_same,
+    formats::{FORMATS, rerun_in},
+};
 use innodb::{
     api::{
         CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine, Error,
@@ -951,8 +958,11 @@ fn crash_matrix(imp: PoolImpl) {
             let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
             insert(&e, &trx, T_COMP, id, row).await.unwrap();
             trx.commit().await.unwrap();
+            let before = Dump::of(&e).await;
             e.shutdown(ShutdownMode::Normal).await.unwrap();
             let e = start(&dir, imp).await;
+            let after = Dump::of(&e).await;
+            assert_same(("before", &before), ("after a restart", &after));
             let rows = check_table(&e, T_COMP, true).await.0;
             assert!(
                 rows_match(&rows[rows.len() - 1..], &[(id, row)].into()),
@@ -979,15 +989,24 @@ fn child_entry() {
 
 #[test]
 fn engine_crash_recovery_on_the_hash_pool() {
+    if rerun_in(FORMATS, "engine_crash_recovery_on_the_hash_pool") {
+        return;
+    }
     crash_matrix(PoolImpl::Hash);
 }
 
 #[test]
 fn engine_crash_recovery_on_the_vm_pool() {
+    if rerun_in(FORMATS, "engine_crash_recovery_on_the_vm_pool") {
+        return;
+    }
     crash_matrix(PoolImpl::VmCache);
 }
 
 #[test]
 fn engine_crash_recovery_on_the_array_pool() {
+    if rerun_in(FORMATS, "engine_crash_recovery_on_the_array_pool") {
+        return;
+    }
     crash_matrix(PoolImpl::Array);
 }

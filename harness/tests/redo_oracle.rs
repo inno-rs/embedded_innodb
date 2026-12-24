@@ -5,12 +5,19 @@
 //! parsed mtr groups through the Rust log writer must produce the same
 //! blocks. Needs `--features c-oracle` and the `oracle/` git submodule.
 //!
+//! Key format: typed ([`TYPED`]) only, because log records are compared
+//! byte for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test redo_oracle
 //! ```
 #![cfg(feature = "c-oracle")]
 
-use harness::{COracleEngine, scenarios};
+use harness::{
+    COracleEngine,
+    formats::{TYPED, rerun_in},
+    scenarios,
+};
 
 type Lsn = u64;
 use innodb::{
@@ -57,6 +64,9 @@ fn block_at<'a>(
 
 #[test]
 fn c_redo_log_parses_and_replays_byte_exact() {
+    if rerun_in(&[TYPED], "c_redo_log_parses_and_replays_byte_exact") {
+        return;
+    }
     let mut engine = COracleEngine::new();
     scenarios::all(&mut engine);
     let files = read_logs(engine.data_dir());
