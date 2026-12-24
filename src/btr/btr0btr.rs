@@ -2040,7 +2040,8 @@ async fn heap_nos<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_lift_page_up`: moves the records of `page`, the only page on its
-/// level, to its father, making the tree one level lower.
+/// level, to its father, making the tree one level lower. If the father of a
+/// leaf isn't the root, the father is lifted instead, and the leaf stays.
 async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -2052,9 +2053,14 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
         debug_assert_eq!(btr_page_get_next(p), FILL_NULL);
         (page_get_level(p), p.to_vec(), z.cloned())
     };
+    let father_cur = btr_page_get_father_block(io, index, page).await?.0;
+    if page_level == 0 && father_cur.page.page_no != index.page {
+        // The father is the only page of its level too. The leaf must not
+        // take its place, which belongs to the segment of the upper levels.
+        return Box::pin(btr_lift_page_up(io, index, father_cur.page)).await;
+    }
     // Find all ancestors first: once the father is replaced the tree
     // cannot be searched.
-    let (father_cur, _) = btr_page_get_father_block(io, index, page).await?;
     let father = father_cur.page;
     let mut ancestors = vec![];
     let mut b = father;

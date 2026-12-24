@@ -15,7 +15,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -644,11 +647,12 @@ impl Ibuf {
     /// Starts the background merge of `srv_master_thread`: every second
     /// `ibuf_contract_for_n_pages(TRUE, PCT_IO(5))`, or `PCT_IO(100)` when
     /// the insert buffer is over half its maximum size (1.0.6 does that
-    /// when the server is idle). Stops when the handle is dropped or
+    /// when the server is idle). `io_capacity` can change meanwhile. Stops
+    /// when the handle is dropped or
     /// [stopped](IbufBackground::stop), or when the insert buffer is gone.
     pub fn spawn_background(
         self: &Arc<Self>,
-        io_capacity: usize,
+        io_capacity: Arc<AtomicU64>,
     ) -> IbufBackground {
         let weak = Arc::downgrade(self);
         let stop = Arc::new(tokio::sync::Notify::new());
@@ -665,7 +669,8 @@ impl Ibuf {
                 }
                 let d = ibuf.data();
                 let pct = if d.size > d.max_size / 2 { 100 } else { 5 };
-                let n = pct_io(io_capacity, pct).max(1);
+                let io_capacity = io_capacity.load(Ordering::Relaxed);
+                let n = pct_io(io_capacity as usize, pct).max(1);
                 if let Err(e) = ibuf.contract_for_n_pages(true, n).await {
                     tracing::warn!(
                         ?e,

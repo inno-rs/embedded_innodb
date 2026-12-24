@@ -9,7 +9,7 @@ use crate::{
     innodb::innodb0types::TrxId,
     page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
-    tests::test0event::{DeletedRowRestored, Recorder},
+    tests::test0event::{DeletedRowRestored, Recorder, TrxCommitted},
 };
 
 /// Every row is so wide that a leaf page has only a few.
@@ -349,14 +349,11 @@ async fn a_locked_gap_outlives_a_split_by_the_next_record() {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), &[]).await;
     let trx = begin(&e).await;
-    // All on one page. The new row 100 fits neither with those before it nor
-    // with the one after it.
-    for id in (10..=110).step_by(10) {
-        let len = match id {
-            90 => 8000,
-            110 => 5500,
-            _ => 100,
-        };
+    // All on one page. The new row 100 fits neither with 80 and 90 nor with 90
+    // and 110. No value is so long that it is stored elsewhere.
+    for (id, len) in
+        [(60, 50), (70, 50), (80, 4900), (90, 4900), (100, 50), (110, 4950)]
+    {
         insert_padded(&e, &trx, id, &vec![b'x'; len]).await.unwrap();
     }
     trx.commit().await.unwrap();
@@ -373,7 +370,7 @@ async fn a_locked_gap_outlives_a_split_by_the_next_record() {
     c.read_row(&mut old).await.unwrap();
     let mut new = c.clust_read_tuple_create();
     new.write_u32(0, 100).unwrap();
-    new.col_set_value(1, Some(&[b'y'; 8000])).unwrap();
+    new.col_set_value(1, Some(&[b'y'; 6400])).unwrap();
     c.update_row(&old, &new).await.unwrap();
     drop(c);
     trx.commit().await.unwrap();
@@ -388,6 +385,176 @@ async fn a_locked_gap_outlives_a_split_by_the_next_record() {
     assert!(waits(&e, &other, 1).await);
     reader.commit().await.unwrap();
     other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A locking read through a secondary index locks the entry and the row, at
+/// READ COMMITTED without the gaps between them. Entries of deleted rows stay
+/// locked too, as in 1.0.6.
+#[rstest]
+#[tokio::test]
+async fn a_locking_read_through_a_secondary_index_locks_rows(
+    #[values(true, false)] deleted: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let ddl = begin(&e).await;
+    ddl.schema_lock_exclusive().await.unwrap();
+    let mut by_id = ddl.index_schema_create("by_id", "db/t").await.unwrap();
+    by_id.add_col("id", 0).unwrap();
+    ddl.index_create(&by_id).await.unwrap();
+    ddl.commit().await.unwrap();
+    let old = hold_purge(&e).await;
+    if deleted {
+        delete_20(&e).await;
+    }
+
+    let reader = e.trx_begin(TrxLevel::ReadCommitted).await.unwrap();
+    let table = e.open_table("db/t", Some(&reader)).await.unwrap();
+    let mut c = table.open_index_using_name("by_id").await.unwrap();
+    c.set_cluster_access();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    let mut found = Vec::new();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        assert_eq!(row.col_get_value(1).unwrap(), Some(&pad()[..]));
+        found.push(row.read_u32(0).unwrap().unwrap());
+        r = c.next().await;
+    }
+    drop((c, table));
+    let all: &[u32] = if deleted { &[10, 30] } else { &[10, 20, 30] };
+    assert_eq!(found, all);
+
+    // Nobody needs to wait for a gap.
+    inserts(&e, 15).await.unwrap().unwrap();
+    let mut waiting = Vec::new();
+    for id in [10, 20, 30] {
+        // One finds the entry, the other one the row.
+        for index in ["by_id", "PRIMARY"] {
+            let e2 = e.clone();
+            let task = tokio::spawn(async move {
+                let trx = begin(&e2).await;
+                let table = e2.open_table("db/t", Some(&trx)).await?;
+                let mut c = table.open_index_using_name(index).await?;
+                c.set_lock_mode(LckMode::S).await?;
+                c.set_match_mode(MatchMode::Exact);
+                let mut key = if index == "PRIMARY" {
+                    c.clust_search_tuple_create()
+                } else {
+                    c.sec_search_tuple_create()
+                };
+                key.write_u32(0, id)?;
+                let r = c.moveto(&key, SrchMode::Ge).await.into_result();
+                drop((c, table));
+                trx.commit().await?;
+                r
+            });
+            let waits = waits(&e, &task, waiting.len() + 1).await;
+            // Nothing leads to the row behind the entry of a deleted one.
+            let locked = !deleted || id != 20 || index == "by_id";
+            assert_eq!(waits, locked, "{id} {index}");
+            if waits {
+                waiting.push(task);
+            }
+        }
+    }
+    reader.commit().await.unwrap();
+    for task in waiting {
+        let _ = task.await.unwrap();
+    }
+    old.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `ib_table_lock` announces row locks, so it waits for somebody who has
+/// locked all of the table.
+#[tokio::test]
+async fn an_intention_lock_waits_for_a_table_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let id = e.table_get_id("db/t").await.unwrap();
+    let trx = begin(&e).await;
+    for mode in [LckMode::S, LckMode::X] {
+        assert_eq!(
+            e.table_lock(&trx, id, mode).await.unwrap_err(),
+            DbErr::InvalidInput
+        );
+    }
+    assert_eq!(
+        e.table_lock(&trx, TableId(999), LckMode::Ix).await.unwrap_err(),
+        DbErr::TableNotFound
+    );
+    let owner = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&owner)).await.unwrap();
+    c.lock(LckMode::S).await.unwrap();
+    drop(c);
+    // Readers can share the table, writers can't.
+    e.table_lock(&trx, id, LckMode::Is).await.unwrap();
+    let e2 = e.clone();
+    let other = tokio::spawn(async move {
+        e2.table_lock(&trx, id, LckMode::Ix).await?;
+        trx.commit().await
+    });
+    assert!(waits(&e, &other, 1).await);
+    owner.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A change of `rollback_on_timeout` counts for the next timeout: the whole
+/// transaction is rolled back, or only the statement.
+#[tokio::test]
+async fn rollback_on_timeout_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    let owner = begin(&e).await;
+    let mut c = locking(&e, &owner, LckMode::X).await;
+    find(&mut c, 10).await.unwrap();
+    drop(c);
+    for (id, all) in [(20, true), (30, false), (40, true)] {
+        e.cfg_set("rollback_on_timeout", CfgValue::Bool(all)).unwrap();
+        let trx = begin(&e).await;
+        insert(&e, &trx, id).await.unwrap();
+        assert_eq!(
+            insert(&e, &trx, 10).await.unwrap_err(),
+            DbErr::LockWaitTimeout
+        );
+        let state = if all { TrxState::NotStarted } else { TrxState::Active };
+        assert_eq!(trx.state(), state);
+        trx.commit().await.unwrap();
+    }
+    owner.commit().await.unwrap();
+    assert_eq!(ids(&e).await, [10, 30]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A change of `flush_log_at_trx_commit` counts for the next commit.
+#[tokio::test]
+async fn flush_log_at_trx_commit_can_be_changed() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[]).await;
+    for (id, mode) in [(10, 0), (20, 2), (30, 1)] {
+        let value = CfgValue::Ulong(mode);
+        e.cfg_set("flush_log_at_trx_commit", value).unwrap();
+        let trx = begin(&e).await;
+        let me = trx.itrx().unwrap().id();
+        insert(&e, &trx, id).await.unwrap();
+        let committed = events.pause_at(move |c: &TrxCommitted| c.trx == me);
+        let commit = tokio::spawn(trx.commit());
+        let committed = committed.reached().await;
+        assert_eq!(committed.flush_mode, mode);
+        if mode == 1 {
+            let durable = e.srv().unwrap().log.flushed_to_disk_lsn();
+            assert!(durable >= committed.lsn.unwrap());
+        }
+        drop(committed);
+        commit.await.unwrap().unwrap();
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
