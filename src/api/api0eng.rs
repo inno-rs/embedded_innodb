@@ -31,8 +31,8 @@ use super::{
     TableSchema, TblFmt, Trx, TrxLevel,
     api0cfg::{FILE_FORMATS, file_format_id},
     api0ddl::{
-        Lookup, col_attr, ddl_err, lookup_table, pack_index_id, table_format,
-        with_open_table,
+        Lookup, col_attr, ddl_err, is_hidden, lookup_any_table, lookup_table,
+        pack_index_id, table_format, with_open_table,
     },
     api0sch::{normalize_table_name, table_name_check, table_schema_check},
 };
@@ -836,17 +836,20 @@ impl Engine {
         }
     }
 
-    /// `ib_table_get_id`. `DB_TABLE_NOT_FOUND` if the table is unknown.
+    /// `ib_table_get_id`. `DB_TABLE_NOT_FOUND` if the table is unknown. As
+    /// in 1.0.6, a table is found before the transaction that created it
+    /// commits. Others still can't open it by the id.
     pub async fn table_get_id(&self, name: &str) -> Result<TableId> {
         let srv = self.inner.srv()?;
-        match lookup_table(srv, None, Lookup::Name(name)).await? {
+        match lookup_any_table(srv, None, Lookup::Name(name)).await? {
             Some(t) => Ok(TableId(t.id)),
             None => Err(Error::new(DbErr::TableNotFound)),
         }
     }
 
     /// `ib_index_get_id`: the packed id of `index_name` on `table_name`
-    /// (normalized, see [`normalize_table_name`]).
+    /// (normalized, see [`normalize_table_name`]), committed or not, as
+    /// [`Self::table_get_id`].
     pub async fn index_get_id(
         &self,
         table_name: &str,
@@ -855,7 +858,7 @@ impl Engine {
         let srv = self.inner.srv()?;
         let table_name = normalize_table_name(table_name);
         let Some(t) =
-            lookup_table(srv, None, Lookup::Name(&table_name)).await?
+            lookup_any_table(srv, None, Lookup::Name(&table_name)).await?
         else {
             return Err(Error::new(DbErr::TableNotFound));
         };
@@ -907,7 +910,9 @@ impl Engine {
             let pos = rt
                 .indexes
                 .iter()
-                .position(|i| i.def.id == ix)
+                .position(|i| {
+                    i.def.id == ix && !is_hidden(srv, trx, i.dict.trx_id)
+                })
                 .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
             Cursor::open(self.inner.clone(), trx, rt, pos)
         })

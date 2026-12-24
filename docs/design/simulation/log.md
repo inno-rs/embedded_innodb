@@ -18,9 +18,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 28 | 20 | 2 | 50 |
+| none | 29 | 20 | 2 | 51 |
 | by luck | 21 | 4 | 1 | 26 |
-| known bug | 5 | 1 | 0 | 6 |
+| known bug | 4 | 1 | 0 | 5 |
 | covered | 10 | 2 | 0 | 12 |
 | Sum | 64 | 27 | 3 | 94 |
 
@@ -468,7 +468,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 9.
 
 ### I3. RENAME of a table with its own file is cut short
-- Coverage: known bug (`bug_unfinished_rename_after_recovery`) | Risk: high | Tool: Sim
+- Coverage: none for the file. That the table has its old name is covered by `unfinished_rename_after_recovery` (it was the known bug `bug_unfinished_rename_after_recovery`) | Risk: high | Tool: Sim
 - What meets what: the file is renamed before the commit, and `MLOG_FILE_RENAME` isn't replayed.
 - Rule: name and file agree after recovery.
 - Now: `crash_mid_rename_is_rolled_back` covers only a table in the system tablespace.

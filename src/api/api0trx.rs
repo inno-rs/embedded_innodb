@@ -14,8 +14,9 @@ use super::{
     ColAttr, ColType, DbErr, Error, IndexId, IndexSchema, LckMode, Result,
     SchemaVisitorVersion, TableId, TableSchema, TblFmt, TrxLevel, TrxState,
     api0ddl::{
-        Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, lookup_table,
-        pack_index_id, table_format, table_proto,
+        Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, is_hidden,
+        lookup_any_table, lookup_table, pack_index_id, table_format,
+        table_proto,
     },
     api0eng::EngineInner,
     api0sch::normalize_table_name,
@@ -542,7 +543,10 @@ impl Trx {
         schema: &TableSchema,
     ) -> Result<(TableId, bool)> {
         self.require_exclusive()?;
-        if let Some(t) = self.lookup(schema.name()).await? {
+        // Also a table that another transaction has not committed yet.
+        let key = Lookup::Name(schema.name());
+        let srv = self.engine.srv()?;
+        if let Some(t) = lookup_any_table(srv, Some(self), key).await? {
             return Ok((TableId(t.id), false));
         }
         if schema.columns().is_empty()
@@ -583,9 +587,14 @@ impl Trx {
             self.schema_lock_exclusive().await?;
         }
         let (srv, t) = self.ddl_ctx().await?;
-        let id = self.lookup(old_name).await?.map(|t| t.id);
+        let id = self.lookup(old_name).await?.ok_or(DbErr::TableNotFound)?.id;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
+        // As in `index_create`. 1.0.6 sets no mark, and rolls the rename
+        // back after a crash when it may have loaded the table.
+        if t.lock_inner().dict_operation == TrxDictOp::None {
+            t.set_dict_operation(TrxDictOp::Index, 0);
+        }
         let r = ops
             .ddl()
             .rename_table(
@@ -596,9 +605,7 @@ impl Trx {
             )
             .await;
         self.restore_latch(latch);
-        if let Some(id) = id {
-            srv.refresh_row_table(id);
-        }
+        srv.refresh_row_table(id);
         r.map_err(ddl_err)
     }
 
@@ -609,8 +616,14 @@ impl Trx {
         self.require_exclusive()?;
         let name = &*normalize_table_name(name);
         let (srv, t) = self.ddl_ctx().await?;
-        let table = self.lookup(name).await?;
+        let table =
+            lookup_any_table(&srv, Some(self), Lookup::Name(name)).await?;
         let id = table.as_ref().map(|t| t.id);
+        if let Some(t) = &table
+            && is_hidden(&srv, Some(self), t.shared.ddl_trx())
+        {
+            return Err(Error::new(DbErr::TableNotFound));
+        }
         // Other transactions' undo records and purge skip a dropped
         // table (1.0.6 finds it gone from the cache): stop them reaching
         // it before its tablespace goes.

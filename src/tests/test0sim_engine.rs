@@ -60,7 +60,6 @@ use crate::{
     buf::pool::PoolImpl,
     innodb::innodb0types::Lsn,
     log::log0log::Log,
-    trx::trx0types::TrxDictOp,
 };
 
 /// The seeds of a normal run are 1 to this, or `TURMOIL_SEEDS`.
@@ -584,13 +583,7 @@ async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
 }
 
 /// Creates, fills, indexes, renames and drops tables of its own.
-async fn ddl_task(
-    e: Engine,
-    m: Shared,
-    mut rng: Rng,
-    n_trx: u64,
-    mark_renames: bool,
-) {
+async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
     let mut tables = m.lock().tasks[DDL_TASK].base.clone();
     for _ in 0..n_trx {
         tokio::time::sleep(Duration::from_millis(rng.below(200))).await;
@@ -633,10 +626,6 @@ async fn ddl_task(
             }
             (6, Some(name)) => {
                 trx.schema_lock_exclusive().await.unwrap();
-                if mark_renames {
-                    let t = trx.itrx().unwrap();
-                    t.set_dict_operation(TrxDictOp::Index, 0);
-                }
                 if let Err(x) = trx.table_rename(&name, &new).await {
                     // As with 1.0.6, a rename that the power cut short
                     // leaves the file with the new name.
@@ -727,7 +716,6 @@ impl Setup {
             m.clone(),
             ddl_rng,
             n_trx,
-            !self.disk.reveals(Reveal::DictTrx),
         )));
         let srv = e.srv().unwrap().clone();
         // The bugs behind these two need a long log after the checkpoint.
@@ -923,7 +911,6 @@ mod tests {
                 Reveal::Logs,
                 Reveal::LogTail,
                 Reveal::OldCopies,
-                Reveal::DictTrx,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
@@ -1218,19 +1205,6 @@ mod tests {
         with(Reveal::Sizes, 3);
     }
 
-    /// A `DROP TABLE` that a crash interrupts leaves a table that cannot be
-    /// opened, and recovery finishes the drop. It looks for the table by
-    /// its id, but `load_table_on_id` (dict0load.rs, as 1.0.6) looks only
-    /// at the first entry of that id. After a rename that is the old name,
-    /// marked as deleted until purge removes it. The table stays, and
-    /// opening it always fails with `DB_CORRUPTION`. (The seed is one with
-    /// `LogTail`, which has nothing to do with it.)
-    #[test]
-    #[ignore = "BUG of the engine: a renamed, half dropped table stays"]
-    fn bug_unfinished_drop_after_rename() {
-        with(Reveal::LogTail, 3556);
-    }
-
     /// The pool uses the two blocks of the doublewrite buffer in any order,
     /// so that the first can have an older copy of a page than the second.
     /// `DblwrArea::restore_pages` restores the first copy that it finds. If
@@ -1242,15 +1216,14 @@ mod tests {
         with(Reveal::OldCopies, 232);
     }
 
-    /// `Trx::table_rename` does not mark its transaction as one on the
-    /// dictionary. After a crash it is then rolled back when the tables are
-    /// already loaded: the loaded table keeps the new name, and opening it
-    /// by its right name fails with `DB_DUPLICATE_KEY`. 1.0.6 does not mark
-    /// that transaction either, but loads a table only when it is used.
+    /// A crash after a rename that is not committed. Recovery undoes it
+    /// before the tables are loaded, since the transaction is marked as one
+    /// on the dictionary. Without the mark, the loaded table kept the new
+    /// name, and opening it by its right name failed with
+    /// `DB_DUPLICATE_KEY`.
     #[test]
-    #[ignore = "BUG of the engine: a table keeps a name that was rolled back"]
-    fn bug_unfinished_rename_after_recovery() {
-        with(Reveal::DictTrx, 4114);
+    fn unfinished_rename_after_recovery() {
+        run(4114, Options::default()).unwrap();
     }
 
     /// `Log::checkpoint_at_oldest` tries the lock of the checkpoint, and if

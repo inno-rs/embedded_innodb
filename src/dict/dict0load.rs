@@ -360,8 +360,30 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         Ok(())
     }
 
+    /// Loads the cached tables `ids` again, after their rows in the system
+    /// tables were undone. The new definitions, with their constraints,
+    /// appear all at once. A table without a row, or one that cannot be
+    /// loaded, is no longer cached.
+    pub async fn reload_tables(&self, g: &DictMutexGuard, ids: &[u64]) {
+        let (copy, others) = self.sys.copy_without(ids);
+        let l = DictLoader { sys: &copy, ..*self };
+        for &id in ids {
+            if let Err(e) = l.table_get_on_id(g, id).await {
+                tracing::warn!("cannot load table {id} again: {e:?}");
+            }
+        }
+        // Constraints whose other table is gone stay with these. As in
+        // `load_table`, errors are ignored.
+        for name in others {
+            let _ = l.load_foreigns(g, name.as_bytes(), true).await;
+        }
+        self.sys.publish(copy, ids);
+    }
+
     /// `dict_load_table_on_id`: looks the name up in SYS_TABLES.ID_IND
-    /// and loads the table.
+    /// and loads the table. 1.0.6 looks only at the first entry, and so
+    /// finds no table if that is an old name, which purge has not removed
+    /// yet.
     pub async fn load_table_on_id(
         &self,
         g: &DictMutexGuard,
@@ -373,10 +395,9 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             .reader
             .scan(&sys_tables, id_ind, &SysKey::Eq(id.to_be_bytes().to_vec()))
             .await?;
-        let Some(rec) = recs.first() else { return Ok(None) };
-        if rec.deleted || rec.u64(0)? != id {
+        let Some(rec) = recs.iter().find(|r| !r.deleted) else {
             return Ok(None);
-        }
+        };
         let name = rec.field(1)?.to_vec();
         self.load_table(g, &name).await
     }

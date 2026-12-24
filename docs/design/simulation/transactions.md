@@ -287,7 +287,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-X11 | Purge starts together with the background rollback, and both reach the same rows. | Purge does nothing with what isn't committed. | by luck, in every restart of the simulation. | Sim | high |
 | T-X12 | The crash comes when the insert undo segment is half freed (`trx_undo_seg_free`), or the truncation of an undo log is half done. | Each is one mini-transaction, so all or nothing. | by luck in all crash tests. | Sim | medium |
 | T-X13 | The dictionary transaction is rolled back at the start, and then the crash comes before its table is dropped (`srv0engine.rs:907-940`). | The next start drops it. The undo log that said so is gone by then. | none directed. The simulation can hit it (it cuts the power in recovery), but its model expects "a table that is still there, or not", and tables are checked by name. | Sim: check for orphans | medium |
-| T-X14 | Known from the simulation: a rolled-back `CREATE INDEX` or `RENAME` is still in the loaded table. | The loaded dictionary fits the tables on disk. | known, two ignored `bug_*` tests. | exists | high |
+| T-X14 | Known from the simulation: a rolled-back `CREATE INDEX` or `RENAME` is still in the loaded table. | The loaded dictionary fits the tables on disk. | covered: `crash_undoes_a_ddl_and_rows_of_another_table` and `unfinished_rename_after_recovery`. | exists | high |
 
 ## 8. XA
 

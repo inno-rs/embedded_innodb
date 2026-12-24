@@ -37,6 +37,7 @@ use std::sync::{
 };
 
 use crate::{
+    dict::dict0dict::HeldDictMutex,
     fsp::fsp0io::FspIo,
     innodb::innodb0types::{DbErr, Lsn, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
@@ -93,6 +94,9 @@ pub struct TrxInner {
     pub dict_operation: TrxDictOp,
     /// `table_id` of a `TRX_DICT_OP_TABLE` transaction.
     pub table_id: u64,
+    /// The table definitions that DDL of this transaction changed, oldest
+    /// first.
+    ddl_tables: Vec<DdlTable>,
     /// `support_xa`: reserve the XID space in undo log headers. Off, as in
     /// the 1.0.6 embedded API.
     pub support_xa: bool,
@@ -113,6 +117,17 @@ pub struct TrxInner {
     pub as_of_lsn: Option<Lsn>,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
+}
+
+/// A change of a table definition by a transaction.
+#[derive(Clone, Copy, Debug)]
+struct DdlTable {
+    /// The number of the first undo record of the change.
+    undo_no: UndoNo,
+    /// The table.
+    table_id: u64,
+    /// Whether the change hides the table from other transactions.
+    hidden: bool,
 }
 
 /// The undo logs of a transaction, behind its undo mutex
@@ -152,7 +167,7 @@ pub struct Trx {
     /// (`trx->dict_operation_lock_mode`).
     dict_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
     /// The dictionary latch its owner (the API handle) holds for it.
-    schema_latch: Mutex<std::sync::Weak<()>>,
+    schema_latch: Mutex<std::sync::Weak<HeldDictMutex>>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -313,8 +328,42 @@ impl Trx {
     /// Whether the transaction or its owner holds the dictionary latch, in
     /// either mode.
     pub fn holds_dict_latch(&self) -> bool {
-        self.dict_latch.lock().is_some()
-            || self.schema_latch.lock().strong_count() > 0
+        self.held_dict_latch().is_some()
+    }
+
+    /// The dictionary mutex, if the transaction or its owner holds the X
+    /// latch; `Some(None)` in S mode.
+    pub fn held_dict_latch(&self) -> Option<Arc<HeldDictMutex>> {
+        let held = self.dict_latch.lock().as_ref().map(|l| l.held());
+        held.unwrap_or_else(|| self.schema_latch.lock().clone()).upgrade()
+    }
+
+    /// Notes that the transaction is about to change the definition of
+    /// table `table_id` ([`DictTrx::note_ddl`]).
+    ///
+    /// [`DictTrx::note_ddl`]: crate::dict::dict0crea::DictTrx::note_ddl
+    pub fn note_ddl(&self, table_id: u64, hidden: bool) {
+        let mut i = self.inner.lock();
+        let undo_no = i.undo_no;
+        i.ddl_tables.push(DdlTable { undo_no, table_id, hidden });
+    }
+
+    /// The tables whose definitions a rollback down to `undo_no` changed
+    /// back, and whether an earlier change still hides them.
+    pub fn undone_ddl(&self, undo_no: UndoNo) -> Vec<(u64, bool)> {
+        let i = self.inner.lock();
+        let n = i.ddl_tables.partition_point(|t| t.undo_no < undo_no);
+        let (left, undone) = i.ddl_tables.split_at(n);
+        let mut ids: Vec<u64> = undone.iter().map(|t| t.table_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let hidden = |id| left.iter().any(|t| t.table_id == id && t.hidden);
+        ids.into_iter().map(|id| (id, hidden(id))).collect()
+    }
+
+    /// Forgets the changes that [`Self::undone_ddl`] returned.
+    pub fn forget_undone_ddl(&self, undo_no: UndoNo) {
+        self.inner.lock().ddl_tables.retain(|t| t.undo_no < undo_no);
     }
 
     /// `trx->support_xa`: reserve XID space in the undo log headers so
@@ -664,6 +713,7 @@ impl Trx {
             inner.last_sql_stat_start = TrxSavept::default();
             inner.dict_operation = TrxDictOp::None;
             inner.table_id = 0;
+            inner.ddl_tables.clear();
             sys.state().trx_list.remove(&id);
         }
         // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says

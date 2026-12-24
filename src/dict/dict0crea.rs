@@ -229,6 +229,10 @@ pub trait DictTrx: Send + Sync {
     /// `trx->table_id`: the table dropped if the transaction is rolled
     /// back at recovery.
     fn set_table_id(&self, table_id: u64);
+    /// Notes that the transaction is about to change the definition of
+    /// table `table_id`, which its rollback then loads again. `hidden`: the
+    /// other transactions must not see the table until the commit.
+    fn note_ddl(&self, _table_id: u64, _hidden: bool) {}
     /// `trx->check_foreigns` (true unless FOREIGN_KEY_CHECKS=0).
     fn check_foreigns(&self) -> bool {
         true
@@ -454,6 +458,8 @@ where
         // dict_build_table_def_step
         table.id = self.hdr.get_new_id(DictHdrId::Table).await?;
         trx.set_table_id(table.id);
+        trx.note_ddl(table.id, true);
+        table.shared.set_ddl_trx(trx.id());
         if file_per_table {
             let flags = table.flags & !(!0u32 << DICT_TF_BITS);
             let flags = if flags == DICT_TF_COMPACT { 0 } else { flags };
@@ -529,6 +535,7 @@ where
         index.id = self.hdr.get_new_id(DictHdrId::Index).await?;
         index.space = table.space;
         index.trx_id = trx.id();
+        trx.note_ddl(table.id, false);
         let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
         let si = self.sys_table(SYS_INDEXES)?;
         let row = SysIndexesRow::from_index(table.id, &index);

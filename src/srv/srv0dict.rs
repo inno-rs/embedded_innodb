@@ -18,7 +18,7 @@ use crate::{
         dict0adapt::{DictAdapters, EngineDictTrx},
         dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DictDdl},
-        dict0dict::{DictLatch, DictSys},
+        dict0dict::{DictLatch, DictMutexGuard, DictSys},
         dict0load::{DictLoader, SysKey, SysTableReader},
         dict0mem::{DictTable, FIL_NULL},
         dict0rec::SysIndexesRow,
@@ -53,11 +53,12 @@ pub struct SrvDdl<'a> {
 impl<'a> SrvDdl<'a> {
     /// The operations of `srv` in `trx` (started if it is not).
     pub async fn new(srv: &'a Srv, trx: &Arc<Trx>) -> Result<Self, DbErr> {
-        let dtrx = srv
+        let mut dtrx = srv
             .adapters
             .dict_trx(trx.clone())
             .await
             .map_err(crate::srv::dict_err)?;
+        dtrx.undo_env = srv.row_env();
         Ok(SrvDdl { srv, dtrx })
     }
 
@@ -369,6 +370,16 @@ impl TableLoader for AdapterTableLoader {
             let g = self.sys.mutex_enter().await;
             let l = self.adapters.loader(&self.sys);
             l.table_get(&g, name, false).await.ok().flatten()
+        })
+    }
+
+    fn reload<'a>(
+        &'a self,
+        g: &'a DictMutexGuard,
+        ids: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.adapters.loader(&self.sys).reload_tables(g, ids).await
         })
     }
 }

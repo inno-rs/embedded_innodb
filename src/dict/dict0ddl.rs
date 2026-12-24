@@ -310,6 +310,8 @@ where
             Some(t) if !t.ibd_file_missing => t,
             _ => return Err(DictErr::TableNotFound),
         };
+        trx.note_ddl(table.id, true);
+        table.shared.set_ddl_trx(trx.id());
         if let Err(e) = self.rename_table_rows(g, trx, old, new).await {
             trx.rollback().await?;
             return Err(e);
