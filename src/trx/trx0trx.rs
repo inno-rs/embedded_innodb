@@ -169,7 +169,10 @@ pub struct Trx {
     /// The dictionary latch the transaction holds
     /// (`trx->dict_operation_lock_mode`).
     dict_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
-    /// The dictionary latch its owner (the API handle) holds for it.
+    /// The dictionary latch its owner (the API handle) holds for it. Empty
+    /// while a DDL works with it, or a lock wait has given it back.
+    owner_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
+    /// What tells whether that latch is held, wherever it is.
     schema_latch: Mutex<std::sync::Weak<HeldDictMutex>>,
     /// The operations that their caller has dropped.
     pub(crate) unfinished: Arc<crate::trx::trx0finish::Unfinished>,
@@ -224,6 +227,7 @@ impl Trx {
             undo: AsyncMutex::new(TrxUndoLogs::default()),
             check_foreigns: AtomicBool::new(true),
             dict_latch: Mutex::new(None),
+            owner_latch: Mutex::new(None),
             schema_latch: Mutex::new(std::sync::Weak::new()),
             unfinished: Default::default(),
         }
@@ -322,13 +326,25 @@ impl Trx {
         std::mem::replace(&mut *self.dict_latch.lock(), latch)
     }
 
-    /// Notes that the owner of the transaction holds `latch` for it. It
-    /// counts until the latch is dropped, wherever that happens.
-    pub fn note_schema_latch(
-        &self,
-        latch: &crate::dict::dict0dict::DictLatch,
-    ) {
+    /// Keeps `latch`, which the owner of the transaction holds for it. It
+    /// counts until it is dropped, also after [`Self::take_owner_latch`].
+    pub fn set_owner_latch(&self, latch: crate::dict::dict0dict::DictLatch) {
         *self.schema_latch.lock() = latch.held();
+        *self.owner_latch.lock() = Some(latch);
+    }
+
+    /// Takes out the latch of [`Self::set_owner_latch`]. A lock wait doesn't
+    /// give it back then.
+    pub fn take_owner_latch(
+        &self,
+    ) -> Option<crate::dict::dict0dict::DictLatch> {
+        self.owner_latch.lock().take()
+    }
+
+    /// Whether the latch of [`Self::set_owner_latch`] is there, and is the X
+    /// latch.
+    pub fn owner_latch_mode(&self) -> Option<bool> {
+        self.owner_latch.lock().as_ref().map(|l| l.is_exclusive())
     }
 
     /// Whether the transaction or its owner holds the dictionary latch, in

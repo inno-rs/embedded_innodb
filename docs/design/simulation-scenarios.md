@@ -53,7 +53,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Others can insert at the end of every leaf page that a locking scan has read | transactions B6 | #338 |
 | The rollback of an insert over a deleted row can remove the row of somebody else | transactions B12 | #338 |
 | An undo page is lost at each small commit while 500 undo logs are open | transactions B17 | #338 |
-| A transaction keeps the schema latch while it waits for a row lock | between R6 | #338 |
+| A transaction keeps the schema latch while it waits for a row lock (still open for a DDL) | between R6 | #338 |
 | A foreign key check waits for the schema latch of its own transaction | between R7 | #338 |
 | A scan by a prefix index on an off-page column misses rows | between R9 | #338 |
 | A saved cursor position fits by accident after its page came back in another frame | trees X3 | #338 |
