@@ -17,7 +17,7 @@ mod tests {
             DbErr, IB_FILE_BLOCK_SIZE, PageId, UNIV_PAGE_SIZE,
         },
         os::os0file::{CreateMode, IORequest, OsFile},
-        tests::test0utils::temp_data_home,
+        tests::{test0fsync::FsyncCounter, test0utils::temp_data_home},
     };
 
     /// A `Fil` whose data_home is a per-test temporary directory, which is
@@ -493,6 +493,22 @@ mod tests {
         assert!(fil.extend_space_to_desired_size(0, id, 5).await);
         assert_eq!(fil.space_get_size(id).await, 10);
         assert!(!fil.extend_space_to_desired_size(0, 999, 5).await);
+    }
+
+    /// The new size is durable before anyone sees it: a log record with it
+    /// may be flushed at any time.
+    #[tokio::test]
+    async fn extended_file_is_fsynced() {
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        let id =
+            fil.create_new_single_table_space(20, "ext", 0, 4).await.unwrap();
+        let before = io.data_fsyncs();
+        assert!(fil.extend_space_to_desired_size(0, id, 10).await);
+        assert_eq!(io.data_fsyncs(), before + 1);
+        assert!(fil.extend_space_to_desired_size(0, id, 10).await);
+        assert_eq!(io.data_fsyncs(), before + 1);
     }
 
     #[rstest]

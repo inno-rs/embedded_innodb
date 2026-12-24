@@ -907,7 +907,6 @@ mod tests {
                 .find(|s| has(&format!("{:?}", Some(s)))),
             reveal: [
                 Reveal::Names,
-                Reveal::Sizes,
                 Reveal::LogTail,
                 Reveal::OldCopies,
             ]
@@ -1180,16 +1179,6 @@ mod tests {
         if let Err(out) = run(seed, opts) {
             panic!("{out}");
         }
-    }
-
-    /// `Fil::extend_space_to_desired_size` does not fsync the longer file,
-    /// as 1.0.6 does. A log record can then survive that gives the
-    /// tablespace a size that its file does not have, and recovery does not
-    /// repair it.
-    #[test]
-    #[ignore = "BUG of the engine: the new size of a file is not fsynced"]
-    fn bug_extended_file_without_fsync() {
-        with(Reveal::Sizes, 3);
     }
 
     /// The pool uses the two blocks of the doublewrite buffer in any order,

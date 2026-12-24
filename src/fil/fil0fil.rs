@@ -1013,11 +1013,15 @@ impl Fil {
         // already longer (a new compressed .ibd is created with
         // `size * UNIV_PAGE_SIZE` bytes) is never shortened.
         let want = (node_pages * page_size) as u64;
-        let res = match file.size().await {
-            Ok(have) if have >= want => Ok(()),
-            _ => file.set_len(want).await,
+        // The caller logs the new size: it must be durable before that, or
+        // after a power failure the log has pages that the file has not.
+        let res = async {
+            if !file.size().await.is_ok_and(|have| have >= want) {
+                file.set_len(want).await?;
+            }
+            file.fsync().await
         };
-        if let Err(e) = res {
+        if let Err(e) = res.await {
             error!("extend: {e}");
             return false;
         }

@@ -18,6 +18,8 @@
 //!
 //! * It is kinder than a real disk in the ways of [`Reveal`]. Most of them
 //!   hide a bug of the engine, which would otherwise hide all others.
+//! * The size that a file was given is durable after the next fsync of any
+//!   file, as with the journal of ext4 or XFS.
 //! * An fsync makes everything written to the file durable, also what was
 //!   written after the fsync began.
 //! * A rename is durable at once: `turmoil-fs` loses sight of writes to a
@@ -182,10 +184,6 @@ pub(crate) enum Reveal {
     /// says. Otherwise any fsync will do, as in practice with the journal
     /// of ext4 or XFS. The engine never syncs a directory, as 1.0.6.
     Names,
-    /// The size set with `set_len` is only durable after the next fsync of
-    /// any file, as with the journal of ext4 or XFS. Otherwise it is at
-    /// once.
-    Sizes,
     /// After a power failure the log files still have, behind the end of
     /// the log, what was written there before. Otherwise the disk erases it
     /// when the log goes on. `scan_log_recs` (log0recovery.rs) can read on
@@ -920,9 +918,6 @@ impl Handle {
             self.err("set_len", self.file.set_len(size))?;
             let mut st = self.disk.0.st.lock();
             st.sizes.insert(self.path.clone(), size);
-            if !self.disk.reveals(Reveal::Sizes) {
-                st.journal.insert(self.path.clone(), size);
-            }
         }
         self.disk.end(0).await;
         Ok(())
