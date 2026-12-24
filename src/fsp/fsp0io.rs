@@ -15,10 +15,7 @@ use std::{collections::HashMap, future::Future};
 
 use crate::{
     buf::pool::BufferPool,
-    fil::fil0types::{
-        FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_NEXT, FIL_PAGE_PREV, FIL_PAGE_TYPE,
-        FilPageType,
-    },
+    fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
     fsp::fsp0types::FSP_EXTENT_SIZE,
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
@@ -29,7 +26,10 @@ use crate::{
         },
         mtr0types::MtrLogMode,
     },
-    page::page0zip::PageZipDes,
+    page::{
+        page0types::{PageWrite, Unlogged, set},
+        page0zip::PageZipDes,
+    },
 };
 
 /// Settings for auto-extending the last data file of the system tablespace
@@ -503,11 +503,11 @@ impl FspIo for MemSpaces {
             z.data.fill(0);
             z.reset_log();
         }
-        frame[FIL_PAGE_PREV..FIL_PAGE_PREV + 4].fill(0xff);
-        frame[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].fill(0xff);
-        frame[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
-            .copy_from_slice(&(FilPageType::Allocated as u16).to_be_bytes());
-        frame[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+        let mut f = Unlogged(&mut *frame);
+        set!(f, FilHeader, prev, FILL_NULL);
+        set!(f, FilHeader, next, FILL_NULL);
+        set!(f, FilHeader, page_type, FilPageType::Allocated as u16);
+        set!(f, FilHeader, file_flush_lsn, 0u64);
         // buf_page_create is not logged: the self-check starts from the
         // created frame. A page re-created after changes in the same mtr is
         // exempt (see `Mtr::create`).

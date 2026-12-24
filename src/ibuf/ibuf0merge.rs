@@ -38,7 +38,7 @@ use crate::{
     },
     buf::pool::{PageGuard, PageWriteGuard, ReadHook, runtime::BoxFuture},
     data::data0types::DTuple,
-    fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
+    fil::fil0types::{FilHeader, FilPageType},
     fut::fut0fut::FilePages,
     ibuf::{
         ibuf0bitmap::{
@@ -146,8 +146,7 @@ impl Ibuf {
         let mut corruption = false;
         if let Some(g) = &block {
             let b: &[u8] = g.as_ref();
-            let ty =
-                u16::from_be_bytes([b[FIL_PAGE_TYPE], b[FIL_PAGE_TYPE + 1]]);
+            let ty = FilHeader::of(b).page_type.get();
             if ty != FilPageType::Index as u16 || !page_is_leaf(b) {
                 corruption = true;
                 tracing::error!(
