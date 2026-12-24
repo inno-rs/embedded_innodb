@@ -8,10 +8,10 @@ These layers turn B+tree operations into transactional row operations.
 
 - `trx0trx.rs` — `Trx` with an id, a query-thread state, a wait-lock reference and
   a deadlock mark; used mainly by `lock`.
-- `trx0undo.rs` — `UndoPage` (undo page header accessors, `trx_undo_page_init`,
-  `trx_undo_page_report_insert` for insert undo records) and `TrxUndo`
+- `trx0undo.rs` — `UndoPage` (undo page header accessors) and `TrxUndo`
   (navigating undo records within a page).
-- `trx0rec.rs` — undo record type constants.
+- `trx0rec.rs` — undo records: writing them (`trx_undo_page_report_insert`,
+  `trx_undo_page_report_modify`) and reading them.
 - `trx0sys.rs` — the transaction system tablespace constant.
 
 There is no transaction system header, no rollback segment, no id allocation,

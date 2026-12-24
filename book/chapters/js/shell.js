@@ -90,7 +90,7 @@ const NUMBERS = CHAPTERS.map(([, , , level]) => {
   turn.setAttribute("aria-label", "Chapters");
   if (i > 0) turn.append(el("a", { href: CHAPTERS[i - 1][0], textContent: "<- " + CHAPTERS[i - 1][1], rel: "prev" }));
   turn.append(i + 1 < CHAPTERS.length
-    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], textContent: CHAPTERS[i + 1][1] + " ->", rel: "next" })
+    ? el("a", { className: "next", href: CHAPTERS[i + 1][0], rel: "next" }, CHAPTERS[i + 1][1] + " ", el("span", { textContent: "->" }))
     : el("a", { className: "next", href: "index.html", textContent: "cover ->" }));
   document.querySelector("main").append(turn);
 })();
