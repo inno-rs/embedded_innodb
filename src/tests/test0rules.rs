@@ -13,10 +13,10 @@ use std::{any::Any, cell::Cell, collections::BTreeMap};
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     tests::test0event::{
-        Before, CheckpointStarted, DiskWrite, EngineDied, FileSynced,
-        LogDurable, LogRecovered, LogSynced, OrFail, PageChanged, PageDropped,
-        Trace, TrxCommitted, UndoLogFreed, UndoRecPurged, ViewClosed,
-        ViewOpened,
+        Before, CheckpointStarted, CheckpointSynced, DiskWrite, EngineDied,
+        FileSynced, LogDurable, LogOverwritten, LogRecovered, LogSynced,
+        OrFail, PageChanged, PageDropped, Trace, TrxCommitted, UndoLogFreed,
+        UndoRecPurged, ViewClosed, ViewOpened,
     },
 };
 
@@ -26,6 +26,7 @@ pub(crate) fn check(trace: &Trace) {
     durable_means_synced(trace);
     checkpoints_pass_nothing(trace);
     purge_leaves_what_views_need(trace);
+    needed_log_stays(trace);
 }
 
 /// How much of the log is certainly on the disk.
@@ -143,6 +144,23 @@ fn checkpoints_pass_nothing(trace: &Trace) {
     }
 }
 
+/// The log files are written in a circle. No write replaces log that
+/// recovery would need if the power failed now: that after the last
+/// checkpoint that is durable. A newer one that is only written may be lost.
+fn needed_log_stays(trace: &Trace) {
+    trace.each(|w: &LogOverwritten, before| {
+        let checkpoint = before.last::<CheckpointSynced>();
+        let lsn = checkpoint.map_or(0, |c| c.lsn);
+        (w.up_to <= lsn).or_fail(|| {
+            format!(
+                "log up to LSN {} was overwritten, but recovery would start \
+                 at the checkpoint at LSN {lsn}",
+                w.up_to
+            )
+        })
+    });
+}
+
 /// Purge removes nothing of a transaction whose undo log an open view may
 /// need, and no view is opened that needs what is gone already.
 fn purge_leaves_what_views_need(trace: &Trace) {
@@ -227,6 +245,10 @@ pub enum Plant {
     /// A search that is decided by a prefix doesn't count the shared prefix
     /// of the page as matched.
     SharedPrefixNotMatched,
+    /// Nobody makes room in a full log.
+    NoLogMargin,
+    /// The space before a checkpoint is free as soon as that is written.
+    CheckpointNotSynced,
     /// The undo of an insert removes the row before its index entries. If
     /// it stops in between, the next try doesn't find them.
     RowUndoneFirst,

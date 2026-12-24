@@ -52,7 +52,10 @@ use crate::{
     innodb::innodb0types::{Lsn, PageId, UNIV_PAGE_SIZE},
     log::{
         log0block::{log_block_get_data_len, log_block_get_hdr_no},
-        log0types::{LOG_BLOCK_SIZE, LOG_FILE_HDR_SIZE},
+        log0types::{
+            LOG_BLOCK_SIZE, LOG_CHECKPOINT_1, LOG_CHECKPOINT_2,
+            LOG_CHECKPOINT_LSN, LOG_FILE_HDR_SIZE,
+        },
     },
     mach::mach0data::{mach_read_from_4, mach_read_from_8},
     os::{
@@ -157,6 +160,17 @@ pub(crate) unsafe fn simulated_getrandom(
     len as libc::ssize_t
 }
 
+/// The newest checkpoint in `bytes`, written at `offset` to a log file.
+fn checkpoint_in(offset: u64, bytes: &[u8]) -> Option<Lsn> {
+    let slots = [LOG_CHECKPOINT_1, LOG_CHECKPOINT_2];
+    let lsns = slots.iter().filter_map(|slot| {
+        let at = slot.checked_sub(offset as usize)? + LOG_CHECKPOINT_LSN;
+        let lsn = bytes.get(at..at + 8)?;
+        Some(Lsn::from_be_bytes(lsn.try_into().unwrap()))
+    });
+    lsns.max().filter(|lsn| *lsn > 0)
+}
+
 /// A fast hash to compare runs with.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Hash(pub(crate) u64);
@@ -218,6 +232,9 @@ pub(crate) struct Options {
     pub(crate) at_moment: bool,
     /// Read in old views during the work.
     pub(crate) readers: bool,
+    /// The log has only half the size, the values are larger, and only the
+    /// engine itself asks for checkpoints. So the log is often full.
+    pub(crate) small_log: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// Print every operation.
@@ -237,6 +254,11 @@ struct LogProgress {
     written: Lsn,
     /// All of the log up to here is durable.
     synced: Lsn,
+    /// Which log is at each place of the files: the end of the block.
+    places: BTreeMap<(PathBuf, u64), Lsn>,
+    /// The file with the checkpoints, and the newest one that was written to
+    /// it since its last sync.
+    checkpoint: Option<(PathBuf, Lsn)>,
 }
 
 #[derive(Debug)]
@@ -247,9 +269,17 @@ struct UnsyncedBlock {
 }
 
 impl LogProgress {
-    /// Whole blocks were written to `file`.
-    fn write(&mut self, file: &Path, blocks: &[u8]) {
-        for block in blocks.as_chunks::<LOG_BLOCK_SIZE>().0 {
+    /// Whole blocks were written to `file`. Returns the end of the older
+    /// log that was there.
+    fn write(
+        &mut self,
+        file: &Path,
+        offset: u64,
+        blocks: &[u8],
+    ) -> Option<Lsn> {
+        let mut overwritten = None;
+        let blocks = blocks.as_chunks::<LOG_BLOCK_SIZE>().0;
+        for (i, block) in blocks.iter().enumerate() {
             // Blocks are numbered from 1. (The number starts again after
             // 2^30 blocks, which no test writes.) An engine that has lost
             // its log can write an empty one.
@@ -257,12 +287,30 @@ impl LogProgress {
             let Some(n) = no.checked_sub(1) else { continue };
             let start = n * LOG_BLOCK_SIZE as Lsn;
             let end = start + log_block_get_data_len(block) as Lsn;
+            let place = offset + (i * LOG_BLOCK_SIZE) as u64;
+            let block_end = start + LOG_BLOCK_SIZE as Lsn;
+            let old = self.places.insert((file.to_owned(), place), block_end);
+            overwritten = overwritten.max(old.filter(|old| *old < block_end));
             let synced = self.synced.clamp(start, end);
             self.unsynced
                 .entry(start)
                 .or_insert(UnsyncedBlock { file: file.to_owned(), synced });
             self.written = end;
         }
+        overwritten
+    }
+
+    /// The start of a log file was written, where the checkpoints are.
+    fn write_checkpoint(&mut self, file: &Path, offset: u64, bytes: &[u8]) {
+        if let Some(lsn) = checkpoint_in(offset, bytes) {
+            self.checkpoint = Some((file.to_owned(), lsn));
+        }
+    }
+
+    /// `file` was synced. Returns the checkpoint that is durable now, if it
+    /// is a new one.
+    fn sync_checkpoint(&mut self, file: &Path) -> Option<Lsn> {
+        Some(self.checkpoint.take_if(|(f, _)| f == file)?.1)
     }
 
     /// `file` was synced.
@@ -493,6 +541,14 @@ impl Disk {
             st.names.clear();
             st.unsynced_pages.clear();
             st.log.power_off();
+            // An unsynced checkpoint may have reached the disk or not.
+            if let Some((file, _)) = st.log.checkpoint.take() {
+                let _g = self.0.fs.enter();
+                let bytes = fs::read(file).unwrap_or_default();
+                if let Some(lsn) = checkpoint_in(0, &bytes) {
+                    probe!(locked, CheckpointSynced { lsn });
+                }
+            }
         }
         self.restart(false);
     }
@@ -862,8 +918,10 @@ impl Handle {
         let mut st = self.disk.0.st.lock();
         let mut pages = Vec::new();
         if name_is(&self.path, "ib_logfile") {
-            if offset >= LOG_FILE_HDR_SIZE as u64 {
-                st.log.write(&self.path, buf);
+            if offset < LOG_FILE_HDR_SIZE as u64 {
+                st.log.write_checkpoint(&self.path, offset, buf);
+            } else if let Some(up_to) = st.log.write(&self.path, offset, buf) {
+                probe!(locked, LogOverwritten { up_to });
             }
         } else {
             pages = pages_in(buf);
@@ -895,6 +953,9 @@ impl Handle {
         let pages = st.unsynced_pages.remove(&self.path).unwrap_or_default();
         probe!(locked, FileSynced { file: self.path.clone(), pages });
         if name_is(&self.path, "ib_logfile") {
+            if let Some(lsn) = st.log.sync_checkpoint(&self.path) {
+                probe!(locked, CheckpointSynced { lsn });
+            }
             st.log.sync(&self.path);
             probe!(locked, LogSynced { up_to: st.log.synced });
         }

@@ -56,6 +56,8 @@ use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use tracing::error;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -972,7 +974,10 @@ impl Log {
             if let Some(files) = &shared.files {
                 files[0].write_all_at(block.to_vec(), slot as u64).await?;
                 // ref: log_io_complete (checkpoint write).
-                if shared.flush_method.lock().fsync_checkpoints() {
+                let sync = shared.flush_method.lock().fsync_checkpoints();
+                #[cfg(test)]
+                let sync = sync && !is_planted(Plant::CheckpointNotSynced);
+                if sync {
                     files[0].fsync().await?;
                 }
             }
@@ -1007,6 +1012,10 @@ impl Log {
         &self,
         pool: &P,
     ) -> Result<(), DbErr> {
+        #[cfg(test)]
+        if is_planted(Plant::NoLogMargin) {
+            return Ok(());
+        }
         if self.check_flush_or_checkpoint() {
             self.check_margins(pool).await?;
         }
