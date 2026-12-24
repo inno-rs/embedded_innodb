@@ -751,6 +751,42 @@ fn is_ibd(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "ibd")
 }
 
+/// The power fails when a rename has given the file its new name, but nothing
+/// about it is in the log yet (tables C6). The table is there under the old
+/// name.
+#[test]
+fn a_power_failure_before_a_rename_is_in_the_log() {
+    Machine::run(|m| {
+        let (mut row, mut id) = (0, 0);
+        let file = |e: &Engine, id| {
+            let fil = &e.srv().unwrap().fil;
+            fil.space_get_by_id(id).unwrap().name.clone()
+        };
+        m.live(async |e| {
+            row = one_dirty_page(&e).await;
+            let srv = e.srv().unwrap();
+            let table = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            id = srv.row_table(table).unwrap().dict.space;
+            let flushed = srv.log.subscribe_flushed();
+            let before = *flushed.borrow();
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_rename(SHARED[0].0, "db/renamed").await.unwrap();
+            assert_eq!(*flushed.borrow(), before);
+            assert!(file(&e, id).ends_with("renamed.ibd"));
+            m.disk.cut_power();
+        });
+        m.live(async |e| {
+            assert!(file(&e, id).ends_with("renamed.ibd"));
+            assert!(e.open_table("db/renamed", None).await.is_err());
+            let trx = begin(&e).await;
+            let rows = scan(&e, &trx, SHARED[0].0, None).await;
+            trx.commit().await.unwrap();
+            assert_eq!(rows[&1], row);
+        });
+    });
+}
+
 /// A page write is asked for before a rename, and ends after it, if the
 /// rename doesn't wait. If the rename had synced the file before the write
 /// reached it, nobody would sync it again, and the checkpoint would lose the

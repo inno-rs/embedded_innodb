@@ -546,3 +546,87 @@ async fn a_change_with_a_cursor_from_before_an_index_drop() {
     assert_eq!(rows(&e, "db/t").await.len(), 1500);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A rename to a name whose file is there, but belongs to no table (tables
+/// H23). It fails and leaves both files alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_does_not_overwrite_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let orphan = dir.path().join("db/n.ibd");
+    std::fs::write(&orphan, b"a file of the user").unwrap();
+    let d = ddl(&e).await;
+    let r = d.table_rename("db/t", "db/n").await;
+    d.rollback().await.ok();
+    assert_eq!(std::fs::read(&orphan).unwrap(), b"a file of the user");
+    r.unwrap_err();
+    assert_eq!(rows(&e, "db/t").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start(dir.path()).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The process dies around a rename (tables C6). The start gives the table
+/// back its old name if the rename wasn't committed, although the file has the
+/// new one already. The table can be used.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_around_a_rename(#[values(true, false)] committed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 0).await;
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "db/n").await.unwrap();
+    assert!(dir.path().join("db/n.ibd").exists());
+    d.schema_unlock().await.unwrap();
+    let mut open = None;
+    if committed {
+        d.commit().await.unwrap();
+    } else {
+        // Its commit writes the log, and with it what `d` did.
+        let other = begin(&e).await;
+        insert(&e, &other, "db/u", (1, 1, 0)).await.unwrap();
+        other.commit().await.unwrap();
+        open = Some(d);
+    }
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(open);
+    let (name, gone) =
+        if committed { ("db/n", "db/t") } else { ("db/t", "db/n") };
+    let mut want: Vec<Row> = (0..10).map(|i| (i, i, 0)).collect();
+    // The second start is one after a clean shutdown.
+    for a in [100, 101] {
+        let e = start(dir.path()).await;
+        assert_eq!(rows(&e, name).await, want);
+        let r = e.table_get_id(gone).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        let trx = begin(&e).await;
+        insert(&e, &trx, name, (a, a, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+        want.push((a, a, 0));
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// After a rename that a crash undid, the file still has the new name, and the
+/// table can't be renamed any more (tables C6).
+#[ignore = "known bug, #366: a rename fails after an undone one"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bug_a_rename_after_an_undone_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "db/n").await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(d);
+    let e = start(dir.path()).await;
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "db/n").await.unwrap();
+    d.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/n").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
