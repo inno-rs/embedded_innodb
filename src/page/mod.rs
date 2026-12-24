@@ -3,6 +3,7 @@ mod page0cur_normalized_tests;
 mod page0cur_tests;
 pub mod page0page;
 mod page0page_tests;
+mod page0prefix_tests;
 #[cfg(test)]
 mod page0redo_tests;
 pub mod page0types;

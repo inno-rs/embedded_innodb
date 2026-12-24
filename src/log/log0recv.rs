@@ -36,6 +36,7 @@ use crate::{
         mach_read_from_4,
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType},
+    page::page0page::{PAGE_UNFINISHED, high_key_size_is_possible},
 };
 
 /// `UNIV_SQL_NULL` as stored in redo and undo records.
@@ -137,8 +138,8 @@ pub struct UpdVector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MlogBody {
     /// No body: `MULTI_REC_END`, `DUMMY_RECORD`, `PAGE_CREATE`,
-    /// `COMP_PAGE_CREATE`, `UNDO_ERASE_END`, `UNDO_HDR_DISCARD`,
-    /// `IBUF_BITMAP_INIT`, `INIT_FILE_PAGE`.
+    /// `COMP_PAGE_CREATE`, `PAGE_CREATE_PREFIX`, `UNDO_ERASE_END`,
+    /// `UNDO_HDR_DISCARD`, `IBUF_BITMAP_INIT`, `INIT_FILE_PAGE`.
     Empty,
     /// `MLOG_1BYTE`, `MLOG_2BYTES`, `MLOG_4BYTES`: u16 offset, compressed
     /// value. ref: mtr/mtr0log.c `mlog_write_ulint`, `mlog_parse_nbytes`.
@@ -227,6 +228,10 @@ pub enum MlogBody {
         data: Vec<u8>,
         trailer: Vec<u8>,
     },
+    /// `MLOG_PAGE_SET_HIGH_KEY`, not in 1.0.6: u8 flags, u16 size of the
+    /// record header, u16 length, the header and the key. No bytes if the
+    /// page has no high key.
+    SetHighKey { flags: u8, header: u16, data: Vec<u8> },
 }
 
 /// A redo log record.
@@ -284,6 +289,7 @@ impl MlogRecord {
                 self.ty,
                 MLogPageCreate
                     | MLogCompPageCreate
+                    | MLogPageCreatePrefix
                     | MLogUndoEraseEnd
                     | MLogUndoHdrDiscard
                     | MLogIbufBitmapInit
@@ -452,6 +458,13 @@ impl MlogRecord {
                 assert_eq!(self.ty, MLogZipWriteHeader);
                 out.push(*offset);
                 out.push(data.len() as u8);
+                out.extend_from_slice(data);
+            }
+            MlogBody::SetHighKey { flags, header, data } => {
+                assert_eq!(self.ty, MLogPageSetHighKey);
+                out.push(*flags);
+                push_u16(out, *header);
+                push_u16(out, data.len() as u16);
                 out.extend_from_slice(data);
             }
             MlogBody::ZipPageCompress { prev, next, data, trailer } => {
@@ -753,10 +766,9 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
         MLogPageReorganize | MLogCompPageReorganize => {
             MlogBody::PageReorganize { index: parse_index(c, comp)? }
         }
-        MLogPageCreate | MLogCompPageCreate | MLogUndoEraseEnd
-        | MLogUndoHdrDiscard | MLogIbufBitmapInit | MLogInitFilePage => {
-            MlogBody::Empty
-        }
+        MLogPageCreate | MLogCompPageCreate | MLogPageCreatePrefix
+        | MLogUndoEraseEnd | MLogUndoHdrDiscard | MLogIbufBitmapInit
+        | MLogInitFilePage => MlogBody::Empty,
         MLogUndoInsert => {
             // ref: trx/trx0rec.c `trx_undo_parse_add_undo_rec`.
             let len = c.u16()? as usize;
@@ -839,6 +851,21 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
                 return corrupt("zip header: range");
             }
             MlogBody::ZipWriteHeader { offset, data: c.bytes(len)?.to_vec() }
+        }
+        MLogPageSetHighKey => {
+            let flags = c.u8()?;
+            let header = c.u16()?;
+            let len = c.u16()?.into();
+            if flags & !PAGE_UNFINISHED != 0
+                || !high_key_size_is_possible(len, header.into())
+            {
+                return corrupt("set high key: flags or size");
+            }
+            MlogBody::SetHighKey {
+                flags,
+                header,
+                data: c.bytes(len)?.to_vec(),
+            }
         }
         MLogZipPageCompress => {
             // ref: page/page0zip.c `page_zip_parse_compress`.

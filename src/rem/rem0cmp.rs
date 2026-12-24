@@ -604,7 +604,7 @@ impl TupleKey {
 /// The length of the first `n` fields of a record of a normalised index,
 /// which must be key fields: neither NULL nor stored externally. `None`
 /// if the header is damaged.
-fn rec_key_len(
+pub(crate) fn rec_key_len(
     b: &[u8],
     rec: usize,
     index: &IndexDef,

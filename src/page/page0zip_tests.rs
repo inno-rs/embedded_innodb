@@ -826,7 +826,7 @@ impl ZPage {
         rec_set_n_owned(p, owner, true, n_owned + 1);
         if n_owned == PAGE_DIR_SLOT_MAX_N_OWNED {
             let slot = page_dir_find_owner_slot(p, owner).unwrap();
-            page_dir_split_slot(p, None, slot).unwrap();
+            page_dir_split_slot(p, None, slot, &self.index).unwrap();
         }
         fix_min_rec(p);
         self.sync_header();
