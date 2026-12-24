@@ -61,8 +61,8 @@ use crate::{
         DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
     os::{
-        os0file::{CreateMode, IORequest},
-        os0io::{IoBackend, IoFile, RawBuf, default_backend},
+        os0file::{CreateMode, IORequest, OsErrorKind},
+        os0io::{IoBackend, IoFile, RawBuf, default_backend, find_ibd_files},
     },
     page::page0types::{PageWrite, Unlogged, set},
     srv::srv0srv::Config,
@@ -1087,7 +1087,7 @@ impl Fil {
             Ok(()) => Some(path),
             Err(e) => {
                 // os_file_delete_if_exists
-                if std::fs::metadata(&path).is_err() {
+                if e.kind == OsErrorKind::NotFound {
                     Some(path)
                 } else {
                     error!("cannot delete {path}: {e}");
@@ -1142,12 +1142,12 @@ impl Fil {
                 self.n_open.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        let (from, to) = (old_path.clone(), path.clone());
-        let renamed =
-            tokio::task::spawn_blocking(move || std::fs::rename(from, to))
-                .await;
-        if !matches!(renamed, Ok(Ok(()))) {
-            error!("cannot rename {old_path} to {path}: {renamed:?}");
+        if let Err(e) = self
+            .backend
+            .rename(old_path.clone().into(), path.clone().into())
+            .await
+        {
+            error!("cannot rename {old_path} to {path}: {e}");
             return false;
         }
         // fil_rename_tablespace_in_mem: a new space object under the new
@@ -1255,30 +1255,14 @@ impl Fil {
         } else {
             self.srv_config.data_home.clone()
         };
-        let mut files = Vec::new();
-        if let Ok(dbs) = std::fs::read_dir(&home) {
-            for db in dbs.flatten() {
-                if !db.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let Ok(tables) = std::fs::read_dir(db.path()) else {
-                    continue;
-                };
-                for t in tables.flatten() {
-                    let n = t.file_name();
-                    let n = n.to_string_lossy();
-                    if let Some(table) = n.strip_suffix(".ibd") {
-                        let db = db.file_name();
-                        files
-                            .push(format!("{}/{table}", db.to_string_lossy()));
-                    }
-                }
-            }
-        }
-        files.sort();
+        let files = find_ibd_files(&*self.backend, home.as_ref(), true)
+            .await
+            .unwrap_or_default();
         let mut n = 0;
-        for name in files {
-            let path = self.make_ibd_filename(&name);
+        for file in files {
+            let Ok(name) = file.strip_prefix(&home) else { continue };
+            let name = name.with_extension("");
+            let path = self.make_ibd_filename(&name.to_string_lossy());
             if self.space_get_by_name(&path).is_some() {
                 continue;
             }
@@ -1317,16 +1301,14 @@ impl Fil {
     /// existing one is fine.
     pub async fn mkdir(&self, db: &str) -> bool {
         let path = format!("{}{db}", self.srv_config.data_home);
-        tokio::task::spawn_blocking(move || match std::fs::create_dir(&path) {
+        match self.backend.create_dir(path.clone().into()).await {
             Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(e) if e.kind == OsErrorKind::AlreadyExists => true,
             Err(e) => {
                 error!("cannot create directory {path}: {e}");
                 false
             }
-        })
-        .await
-        .unwrap_or(false)
+        }
     }
 }
 

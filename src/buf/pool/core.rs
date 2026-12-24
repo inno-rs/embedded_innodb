@@ -9,10 +9,15 @@ use std::{
         Arc,
         atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
 };
 
 use tokio::sync::Notify;
+
+#[cfg(not(test))]
+use std::time::Instant;
+// The clock that a simulation can pause (src/tests/test0sim.rs).
+#[cfg(test)]
+use tokio::time::Instant;
 
 use super::{
     api::{LatchMode, PoolTuning},

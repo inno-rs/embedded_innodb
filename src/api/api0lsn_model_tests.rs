@@ -49,6 +49,7 @@ async fn start(
         None,
         Some(redo),
         Some(format),
+        None,
     )
     .await
     .unwrap();

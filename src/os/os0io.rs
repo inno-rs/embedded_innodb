@@ -122,6 +122,77 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
 
     /// Delete `path`.
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()>;
+
+    // The operations on names below have the std file system as their
+    // default; only a backend with files of its own replaces them.
+
+    /// The entries of directory `path`, each with whether it is a
+    /// directory, in no particular order.
+    fn read_dir(
+        &self,
+        path: PathBuf,
+    ) -> IoFuture<'static, Vec<(PathBuf, bool)>> {
+        Box::pin(run_blocking(move || {
+            std::fs::read_dir(&path)
+                .and_then(|dir| {
+                    dir.map(|e| e.map(|e| (e.path(), e.path().is_dir())))
+                        .collect()
+                })
+                .map_err(|e| OsError::new("read_dir", &path, e))
+        }))
+    }
+
+    /// Rename `from` to `to`.
+    fn rename(&self, from: PathBuf, to: PathBuf) -> IoFuture<'static, ()> {
+        Box::pin(run_blocking(move || {
+            std::fs::rename(&from, to)
+                .map_err(|e| OsError::new("rename", &from, e))
+        }))
+    }
+
+    /// Create directory `path`; its parent must exist.
+    fn create_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        Box::pin(run_blocking(move || {
+            std::fs::create_dir(&path)
+                .map_err(|e| OsError::new("create_dir", &path, e))
+        }))
+    }
+
+    /// Remove the empty directory `path`.
+    fn remove_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        Box::pin(run_blocking(move || {
+            std::fs::remove_dir(&path)
+                .map_err(|e| OsError::new("remove_dir", &path, e))
+        }))
+    }
+}
+
+/// The `*.ibd` files one directory below `data_dir`, sorted. With
+/// `skip_unreadable` a directory in it that cannot be read (such as
+/// `lost+found`) is left out, otherwise it is an error.
+pub(crate) async fn find_ibd_files(
+    backend: &dyn IoBackend,
+    data_dir: &Path,
+    skip_unreadable: bool,
+) -> OsResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for (db, is_dir) in backend.read_dir(data_dir.into()).await? {
+        if !is_dir {
+            continue;
+        }
+        let entries = match backend.read_dir(db).await {
+            Err(_) if skip_unreadable => continue,
+            r => r?,
+        };
+        files.extend(
+            entries
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|p| p.extension().is_some_and(|e| e == "ibd")),
+        );
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// A backend that opens every file of `inner` with `flags` added: the log
@@ -170,6 +241,25 @@ impl IoBackend for FlaggedBackend {
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         self.inner.delete(path)
+    }
+
+    fn read_dir(
+        &self,
+        path: PathBuf,
+    ) -> IoFuture<'static, Vec<(PathBuf, bool)>> {
+        self.inner.read_dir(path)
+    }
+
+    fn rename(&self, from: PathBuf, to: PathBuf) -> IoFuture<'static, ()> {
+        self.inner.rename(from, to)
+    }
+
+    fn create_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.inner.create_dir(path)
+    }
+
+    fn remove_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.inner.remove_dir(path)
     }
 }
 

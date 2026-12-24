@@ -22,12 +22,18 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tracing::{error, warn};
+
+#[cfg(not(test))]
+use std::time::Instant;
+// The clock that a simulation can pause (src/tests/test0sim.rs).
+#[cfg(test)]
+use tokio::time::Instant;
 
 use super::{
     api::{
