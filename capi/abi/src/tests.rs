@@ -14,7 +14,7 @@ use std::{
 use innodb::api::{Cursor, DbErr, Engine, TableId};
 use parking_lot::Mutex;
 
-use crate::{misc, state, *};
+use crate::{state, *};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -35,10 +35,10 @@ fn code(e: DbErr) -> ib_err_t {
 }
 
 #[test]
-fn all_111_functions_are_exported() {
+fn all_110_functions_are_exported() {
     // Taking the address of every entry point: this fails to compile if
-    // one is missing. 107 from innodb.h, 4 from api0api.h.
-    let fns: [usize; 111] = [
+    // one is missing. 106 from innodb.h, 4 from api0api.h.
+    let fns: [usize; 110] = [
         ib_api_version as usize,
         ib_init as usize,
         ib_startup as usize,
@@ -144,7 +144,6 @@ fn all_111_functions_are_exported() {
         ib_tuple_get_n_user_cols as usize,
         ib_tuple_get_n_cols as usize,
         ib_tuple_delete as usize,
-        ib_set_client_compare as usize,
         ib_logger_set as usize,
         ib_strerror as usize,
         ib_status_get_i64 as usize,
@@ -154,7 +153,7 @@ fn all_111_functions_are_exported() {
     let mut sorted = fns.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(sorted.len(), 111);
+    assert_eq!(sorted.len(), 110);
 }
 
 #[test]
@@ -395,43 +394,6 @@ fn config_lifecycle() {
 unsafe extern "C" {
     #[link_name = "free"]
     fn libc_free(p: *mut c_void);
-}
-
-unsafe extern "C" fn reverse_compare(
-    _m: *const ib_col_meta_t,
-    p1: *const ib_byte_t,
-    l1: ib_ulint_t,
-    p2: *const ib_byte_t,
-    l2: ib_ulint_t,
-) -> c_int {
-    // SAFETY: valid buffers from the trampoline.
-    let (a, b) = unsafe {
-        (
-            std::slice::from_raw_parts(p1, l1 as usize),
-            std::slice::from_raw_parts(p2, l2 as usize),
-        )
-    };
-    b.cmp(a) as c_int
-}
-
-#[test]
-fn client_compare_hook() {
-    let _g = SERIAL.lock();
-    let meta = innodb::api::ColMeta {
-        col_type: innodb::api::ColType::Blob,
-        attr: innodb::api::ColAttr::NONE,
-        type_len: 0,
-        client_type: 0,
-    };
-    use std::cmp::Ordering::*;
-    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Less);
-    assert_eq!(misc::compare_trampoline(&meta, b"ab", b"a"), Greater);
-    // SAFETY: installing a valid comparison function.
-    unsafe { ib_set_client_compare(Some(reverse_compare)) };
-    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Greater);
-    // SAFETY: restoring the default.
-    unsafe { ib_set_client_compare(None) };
-    assert_eq!(misc::compare_trampoline(&meta, b"a", b"b"), Less);
 }
 
 /// A schema `test/t1 (c1 u32 PK, c2 varchar(10), c3 int8, c4 float)` with

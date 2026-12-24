@@ -11,15 +11,19 @@ use innodb::api::{
 };
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
 };
 
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-use crate::engine::{
-    DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
-    SharedEngine, TableSchema, TrxLevel, Value,
+use crate::{
+    dump::Dump,
+    engine::{
+        DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
+        SharedEngine, TableSchema, TrxLevel, Value,
+    },
 };
 
 fn code(e: ib::Error) -> DbErr {
@@ -135,11 +139,16 @@ async fn seek_pk(
     }
 }
 
-async fn read_rows(
+/// The rows of a scan. Without `clust_access` a secondary index is read
+/// alone: columns it does not have are NULL. An entry that a later
+/// transaction delete-marked cannot be read that way, although its row is
+/// visible (as in 1.0.6): it gives an empty row.
+pub(crate) async fn read_rows(
     engine: &ib::Engine,
     trx: &ib::Trx,
     schema: &TableSchema,
     spec: &ScanSpec,
+    clust_access: bool,
     stop: &dyn Fn(&Row) -> bool,
 ) -> OpResult<Vec<Row>> {
     let cur =
@@ -147,7 +156,9 @@ async fn read_rows(
     let mut c = match &spec.index {
         Some(i) => {
             let mut s = cur.open_index_using_name(i).await.map_err(code)?;
-            s.set_cluster_access();
+            if clust_access {
+                s.set_cluster_access();
+            }
             s
         }
         None => {
@@ -181,17 +192,17 @@ async fn read_rows(
     let mut rows = Vec::new();
     let limit = spec.limit.unwrap_or(usize::MAX);
     while rows.len() < limit {
-        match c.read_row(&mut tpl).await {
-            Ok(()) => {}
+        let row = match c.read_row(&mut tpl).await {
+            Ok(()) => schema
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, col)| get(&tpl, i, col))
+                .collect::<OpResult<Row>>()?,
+            Err(e) if not_found(&e) && !clust_access => Row::new(),
             Err(e) if not_found(&e) => break,
             Err(e) => return Err(e.code()),
-        }
-        let row = schema
-            .columns()
-            .iter()
-            .enumerate()
-            .map(|(i, col)| get(&tpl, i, col))
-            .collect::<OpResult<Row>>()?;
+        };
         if stop(&row) {
             break;
         }
@@ -210,35 +221,47 @@ async fn read_rows(
     Ok(rows)
 }
 
-/// One engine instance in a temporary directory, shared by connections.
+/// One engine instance, shared by connections.
 struct Db {
     rt: Runtime,
     engine: Result<ib::Engine, DbErr>,
     /// The schemas of the tables, by name (`"db/table"`).
     tables: Mutex<HashMap<String, TableSchema>>,
-    _dir: TempDir,
+    /// The files' directory, unless the caller owns it.
+    _dir: Option<TempDir>,
 }
 
 impl Db {
     fn start() -> Db {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::start_in(dir.path());
+        Db { _dir: Some(dir), ..db }
+    }
+
+    /// Starts an engine on the files in `dir`, or on new ones.
+    fn start_in(dir: &Path) -> Db {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let dir = tempfile::tempdir().expect("temp dir");
         let engine = rt.block_on(async {
             let mut cfg = Config::new();
-            let home = format!("{}/", dir.path().display());
+            let home = format!("{}/", dir.display());
             cfg.set_text("data_home_dir", &home).map_err(code)?;
             cfg.set_text("log_group_home_dir", &home).map_err(code)?;
+            // The files of the C oracle, so that we can open them.
+            cfg.set_text("data_file_path", "ibdata1:16M:autoextend")
+                .map_err(code)?;
+            cfg.set_int("log_files_in_group", 2).map_err(code)?;
+            cfg.set_int("log_file_size", 4 << 20).map_err(code)?;
             let e = ib::Engine::startup(cfg, Some("Barracuda"))
                 .await
                 .map_err(code)?;
             e.database_create("test").await.map_err(code)?;
             Ok(e)
         });
-        Db { rt, engine, tables: Mutex::default(), _dir: dir }
+        Db { rt, engine, tables: Mutex::default(), _dir: None }
     }
 
     fn engine(&self) -> OpResult<&ib::Engine> {
@@ -293,6 +316,25 @@ impl InnodbEngine {
     /// is kept and reported by every operation.
     pub fn new() -> InnodbEngine {
         InnodbEngine { db: Arc::new(Db::start()), trx: None }
+    }
+
+    /// Starts an engine on the files in `dir`, or on new ones. It knows
+    /// the tables of an earlier engine only for [`Self::dump`].
+    pub fn open(dir: &Path) -> InnodbEngine {
+        InnodbEngine { db: Arc::new(Db::start_in(dir)), trx: None }
+    }
+
+    /// The contents of the database.
+    pub fn dump(&self) -> Dump {
+        self.db.rt.block_on(Dump::of(self.db.engine().unwrap()))
+    }
+
+    /// Shuts the engine down. An open transaction stays open, so with
+    /// [`ib::ShutdownMode::NoBufpoolFlush`] this is a crash.
+    pub fn shutdown(mut self, mode: ib::ShutdownMode) {
+        std::mem::forget(self.trx.take());
+        let engine = self.db.engine().unwrap().clone();
+        self.db.rt.block_on(engine.shutdown(mode)).unwrap();
     }
 
     /// The startup error, if the engine did not start.
@@ -530,13 +572,25 @@ impl Engine for InnodbEngine {
             direction: Direction::Forward,
             limit: None,
         };
-        self.db.rt.block_on(read_rows(engine, trx, &schema, &spec, &|r| {
-            !matcher.matches(r)
-        }))
+        self.db.rt.block_on(read_rows(
+            engine,
+            trx,
+            &schema,
+            &spec,
+            true,
+            &|r| !matcher.matches(r),
+        ))
     }
 
     fn scan(&mut self, table: &str, spec: &ScanSpec) -> OpResult<Vec<Row>> {
         let (engine, trx, schema) = self.ctx(table)?;
-        self.db.rt.block_on(read_rows(engine, trx, &schema, spec, &|_| false))
+        self.db.rt.block_on(read_rows(
+            engine,
+            trx,
+            &schema,
+            spec,
+            true,
+            &|_| false,
+        ))
     }
 }

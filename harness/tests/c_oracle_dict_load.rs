@@ -6,11 +6,15 @@
 //! (`ib_table_get_id`, `ib_table_schema_visit`, `ib_index_get_id`). The
 //! system table records are also re-encoded and compared byte for byte.
 //!
+//! Key format: typed ([`TYPED`]) only, because records are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_dict_load
 //! ```
 #![cfg(feature = "c-oracle")]
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::dict::{
     dict0boot::{
         DictHdrRoot, DictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN,
@@ -275,6 +279,9 @@ fn check_reencode(
 
 #[test]
 fn loader_matches_c_dictionary() {
+    if rerun_in(&[TYPED], "loader_matches_c_dictionary") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let expected =
         build_database_files(dir.path(), "ibdata1:16M:autoextend", build);

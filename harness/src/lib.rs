@@ -6,8 +6,7 @@
 //!
 //! * [`ModelEngine`] — an in-memory reference model (the oracle that is
 //!   always available);
-//! * [`InnodbEngine`] — this crate's `innodb::api` (currently
-//!   `DB_UNSUPPORTED` everywhere, see its docs);
+//! * [`InnodbEngine`] — this crate's `innodb::api`;
 //! * `COracleEngine` (feature `c-oracle`) — the original Embedded InnoDB
 //!   1.0.6 C library, built from the `oracle/` submodule.
 //!
@@ -19,12 +18,17 @@
 //! using the DDL operations of [`Engine`] and, for the multithreaded
 //! programs, [`SharedEngine`] (one connection per worker thread).
 //!
+//! [`dump`] compares whole databases by contents, whatever their pages look
+//! like, and [`formats`] runs a test once per key or page format.
+//!
 //! See the book chapter "Differential testing" and
 //! `docs/compat/CONFORMANCE.md` for how to run it.
 
 #[cfg(feature = "c-oracle")]
 pub mod c_oracle;
+pub mod dump;
 pub mod engine;
+pub mod formats;
 pub mod innodb_engine;
 pub mod model;
 pub mod opgen;
@@ -33,6 +37,7 @@ pub mod scenarios;
 
 #[cfg(feature = "c-oracle")]
 pub use c_oracle::{COracleEngine, COracleShared};
+pub use dump::Dump;
 pub use engine::{
     ColAttr, ColSpec, ColType, DbErr, Direction, Engine, IndexDef, Key,
     OpResult, Row, ScanSpec, SchemaSpec, SharedEngine, SrchMode, TableSchema,

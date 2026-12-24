@@ -13,6 +13,9 @@
 //! 4. The C engine then starts on the Rust-recovered copy A, which it must
 //!    accept, and its dump of the tables must equal the dump from B.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte and the C engine opens the files we recovered.
+//!
 //! Needs `--features c-oracle` and the `oracle/` git submodule:
 //!
 //! ```sh
@@ -27,6 +30,7 @@ use std::{
     process::Command,
 };
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::log::{
     log0recovery::{
         LogFiles, RecoveryConfig, recv_recovery_from_checkpoint_start,
@@ -311,6 +315,9 @@ async fn rust_recover(
 
 #[test]
 fn c_crash_recovers_to_the_same_pages_in_rust() {
+    if rerun_in(&[TYPED], "c_crash_recovers_to_the_same_pages_in_rust") {
+        return;
+    }
     if std::env::var_os(ROLE_ENV).is_some() {
         return;
     }

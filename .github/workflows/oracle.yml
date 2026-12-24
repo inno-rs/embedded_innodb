@@ -52,6 +52,10 @@ jobs:
       env:
         PROPTEST_CASES: "512"
       run: cargo test -p harness --features c-oracle --test c_oracle
+    # Contents, not bytes (harness::dump): files written by the C library,
+    # read by our engine, which then adds tables in each key format.
+    - name: Contents of C files (Rust vs C oracle)
+      run: cargo test -p harness --features c-oracle --test c_oracle_contents
     # The system tablespace built by the Rust fsp/trx-sys/dict-boot code
     # against an ibdata1 created by the C library, page by page.
     - name: System tablespace (Rust vs C oracle)

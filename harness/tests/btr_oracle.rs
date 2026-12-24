@@ -19,6 +19,9 @@
 //! at process exit, so the C part runs in a child process (this test
 //! binary re-executed with `BTR_ORACLE_CHILD` set).
 //!
+//! Key format: typed ([`TYPED`]) only, because tree shapes and record
+//! contents are compared with the C library's.
+//!
 //! ```sh
 //! git submodule update --init oracle/innodb-c/embedded_innodb
 //! cargo test -p harness --features c-oracle --test btr_oracle
@@ -27,6 +30,7 @@
 
 use std::{path::PathBuf, process::Command};
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 
@@ -525,6 +529,9 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
 
 #[test]
 fn btr_matches_c_oracle() {
+    if rerun_in(&[TYPED], "btr_matches_c_oracle") {
+        return;
+    }
     if std::env::var_os("BTR_ORACLE_CHILD").is_some() {
         c_child();
     }

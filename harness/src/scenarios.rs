@@ -7,8 +7,8 @@
 use innodb::api::{ColAttr, ColType, TblFmt};
 
 use crate::engine::{
-    DbErr, Direction, Engine, Row, ScanSpec, SrchMode, TableSchema, TrxLevel,
-    Value,
+    DbErr, Direction, Engine, IndexDef, Row, ScanSpec, SchemaSpec, SrchMode,
+    TableSchema, TrxLevel, Value,
 };
 
 fn s(v: &str) -> Value {
@@ -281,6 +281,200 @@ pub fn rollback_and_savepoints(e: &mut dyn Engine) {
 
     e.begin(TrxLevel::RepeatableRead).unwrap();
     assert_eq!(scan_all(e, T), vec![row(1, "one")]);
+    e.commit().unwrap();
+}
+
+/// The table formats of [`contents`].
+const FORMATS: [TblFmt; 3] =
+    [TblFmt::Redundant, TblFmt::Compact, TblFmt::Dynamic];
+
+/// Pseudo-random numbers (splitmix64), the same on every engine.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    }
+
+    /// Up to `max` characters that an order can get wrong: two cases, the
+    /// pad character and the bytes around it.
+    fn text(&mut self, max: u64) -> Value {
+        let n = self.below(max + 1);
+        Value::Bytes((0..n).map(|_| b"aAb  \x1f!"[self.pick(7)]).collect())
+    }
+
+    /// `max` bytes, or 1 to `max` unless `fixed`. After the first byte they
+    /// are above the space: see [`varbinary_padding`].
+    fn binary(&mut self, max: u64, fixed: bool) -> Value {
+        let n = if fixed { max } else { 1 + self.below(max) };
+        let first = [0, 1, 32, 127, 255][self.pick(5)];
+        let rest = (1..n).map(|_| [33, 127, 255][self.pick(3)]);
+        Value::Bytes(std::iter::once(first).chain(rest).collect())
+    }
+
+    fn pick(&mut self, n: usize) -> usize {
+        self.below(n as u64) as usize
+    }
+
+    /// A row of a [`contents`] table: one column in eight is NULL.
+    fn row(&mut self, id: u64) -> Row {
+        let f: f64 = [0.0, -0.0, 1.5, -1.5, 1e30, -1e-30][self.pick(6)];
+        let decimal =
+            ["0", "1.5", "1.50", "-1.5", "10.25", "-10.3", "007", " 3.5"];
+        let blob = match self.below(20) {
+            0 => vec![id as u8; 9000 + self.pick(9000)],
+            _ => (0..self.below(40)).map(|_| self.below(3) as u8).collect(),
+        };
+        let mut row = vec![
+            u(id),
+            Value::Int(self.below(7) as i64 - 3),
+            u([0, 1, 5, u64::MAX, 1 << 63][self.pick(5)]),
+            self.text(6),
+            Value::Bytes(format!("{:<10}", self.below(30)).into_bytes()),
+            self.binary(4, true),
+            self.binary(12, false),
+            Value::Bytes(blob),
+            Value::Bytes((f as f32).to_ne_bytes().to_vec()),
+            Value::Bytes(f.to_ne_bytes().to_vec()),
+            s(decimal[self.pick(8)]),
+            self.text(6),
+            Value::Bytes(format!("{:<8}", self.below(30)).into_bytes()),
+        ];
+        for v in &mut row[1..] {
+            if self.below(8) == 0 {
+                *v = Value::Null;
+            }
+        }
+        row
+    }
+}
+
+/// A database to compare with [`crate::Dump`]: tables of every row format
+/// with a column and an index of every type, and a table with a text key,
+/// after inserts, updates, deletes, a rollback and an index on existing
+/// rows. The caller compares; nothing is checked here. The tables are made
+/// in database `db`.
+pub fn contents(e: &mut dyn Engine, db: &str) {
+    use ColType::*;
+    let secondary = |c: &str, prefix| IndexDef {
+        cols: vec![(c.to_owned(), prefix), ("n".to_owned(), 0)],
+        ..IndexDef::secondary(&format!("by_{c}"), &[])
+    };
+    let mut rng = Rng(1);
+    for format in FORMATS {
+        let t = format!("{db}/{format:?}").to_lowercase();
+        let none = ColAttr::NONE;
+        let mut spec = SchemaSpec { format, ..SchemaSpec::new(&t) }
+            .col("id", Int, ColAttr::NOT_NULL | ColAttr::UNSIGNED, 4)
+            .col("n", Int, none, 2)
+            .col("u", Int, ColAttr::UNSIGNED, 8)
+            .col("vc", Varchar, none, 20)
+            .col("ch", Char, none, 10)
+            .col("bi", Binary, none, 4)
+            .col("vb", Varbinary, none, 30)
+            .col("bl", Blob, none, 0)
+            .col("f", Float, none, 4)
+            .col("d", Double, none, 8)
+            .col("de", Decimal, none, 0)
+            .col("va", VarcharAnycharset, none, 12)
+            .col("ca", CharAnycharset, none, 8)
+            .index(IndexDef::primary(&["id"]))
+            .index(IndexDef::secondary("by_n", &["n"]))
+            .index(secondary("u", 0))
+            .index(secondary("vc", 0))
+            .index(secondary("ch", 0))
+            .index(secondary("bi", 0))
+            .index(secondary("vb", 5))
+            .index(secondary("f", 0))
+            .index(secondary("d", 0))
+            .index(secondary("de", 0))
+            .index(secondary("va", 0))
+            .index(secondary("ca", 3));
+        // Our engine cannot delete a DYNAMIC row whose indexed column is
+        // stored off-page: nothing fills `row0trx::ExtPrefixes`.
+        if format != TblFmt::Dynamic {
+            spec = spec.index(secondary("bl", 9));
+        }
+        e.define_table(&spec).expect("create table");
+        const N: u64 = 150;
+        e.begin(TrxLevel::RepeatableRead).unwrap();
+        for i in 0..N {
+            let id = i * 7 % N;
+            e.insert(&t, &rng.row(id)).expect("insert");
+        }
+        e.commit().unwrap();
+        // The second round is rolled back.
+        for round in 0..3 {
+            e.begin(TrxLevel::RepeatableRead).unwrap();
+            for id in (round..N).step_by(5) {
+                match rng.below(3) {
+                    0 => e.delete(&t, &vec![u(id)]),
+                    _ => e.update(&t, &vec![u(id)], &rng.row(id)),
+                }
+                .expect("delete or update");
+            }
+            match round {
+                1 => e.rollback().unwrap(),
+                _ => e.commit().unwrap(),
+            }
+        }
+        e.create_index(&t, &IndexDef::secondary("late", &["ch", "u"]))
+            .expect("create index");
+    }
+
+    let t = &format!("{db}/text_key");
+    let spec = SchemaSpec::new(t)
+        .col("k", Varchar, ColAttr::NOT_NULL, 6)
+        .col("n", Int, ColAttr::NOT_NULL, 4)
+        .col("v", Varbinary, ColAttr::NONE, 30)
+        .index(IndexDef::primary(&["k", "n"]))
+        .index(secondary("v", 0));
+    e.define_table(&spec).expect("create table");
+    e.begin(TrxLevel::RepeatableRead).unwrap();
+    for _ in 0..500 {
+        let row = vec![
+            rng.text(6),
+            Value::Int(rng.below(2) as i64),
+            rng.binary(12, false),
+        ];
+        let key = row[..2].to_vec();
+        match e.insert(t, &row) {
+            Ok(()) => {}
+            // Also for a key that differs in trailing spaces only.
+            Err(DbErr::DuplicateKey) if rng.below(2) == 0 => {
+                e.delete(t, &key).expect("delete")
+            }
+            Err(DbErr::DuplicateKey) => {
+                e.update(t, &key, &row).expect("update")
+            }
+            Err(other) => panic!("insert: {other:?}"),
+        }
+    }
+    e.commit().unwrap();
+}
+
+/// VARBINARY keys in 1.0.6 compare as if padded with spaces: the record
+/// comparison drops the charset, which says that the column is binary. So
+/// `"a\0"` sorts before `"a"`, and `"a"` equals `"a "`. This is about the
+/// typed key format only: a normalised key is not padded.
+pub fn varbinary_padding(e: &mut dyn Engine) {
+    let spec = SchemaSpec::new("test/varbinary")
+        .col("id", ColType::Int, ColAttr::NOT_NULL, 4)
+        .col("v", ColType::Varbinary, ColAttr::NONE, 10)
+        .index(IndexDef::primary(&["id"]))
+        .index(IndexDef::secondary("by_v", &["v"]));
+    e.define_table(&spec).expect("create table");
+    e.begin(TrxLevel::RepeatableRead).unwrap();
+    for (id, v) in ["a!", "a ", "a", "a\0", ""].into_iter().enumerate() {
+        e.insert(&spec.name, &vec![Value::Int(id as i64), s(v)]).unwrap();
+    }
+    let rows = e.scan(&spec.name, &ScanSpec::full(Some("by_v"))).unwrap();
+    let ids: Vec<Value> = rows.into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(ids, [4, 3, 1, 2, 0].map(Value::Int));
     e.commit().unwrap();
 }
 
