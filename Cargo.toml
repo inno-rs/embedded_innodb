@@ -85,6 +85,10 @@ harness = false
 name = "page_search"
 harness = false
 
+[[bench]]
+name = "split_cost"
+harness = false
+
 # The models in spec/ look at millions of states, also in tests.
 [profile.dev.package.spec]
 opt-level = 3
