@@ -445,8 +445,8 @@ pub struct TrxSysState {
     pub latest_rseg: usize,
     /// Number of undo logs in all history lists.
     pub rseg_history_len: u64,
-    /// Open read views, oldest first, with their registration serials
-    /// (`trx_sys->view_list`).
+    /// Open read views in the order they were opened, with their
+    /// registration serials (`trx_sys->view_list`).
     pub view_list:
         Vec<(u64, std::sync::Arc<crate::read::read0read::ReadView>)>,
     /// Serial of the last registered read view.
@@ -769,8 +769,8 @@ impl TrxSys {
     }
 
     /// The part of `trx_purge` that determines `srv_dml_needed_delay`,
-    /// run with the trx system mutex held after the old purge view is
-    /// closed and before the new one is opened. No delay unless
+    /// run with the trx system mutex held when a new purge view is opened.
+    /// No delay unless
     /// `srv_max_purge_lag > 0` and no read view is open (an old consistent
     /// read would keep the purge view from advancing, so delaying DML
     /// would not help); then, with `ratio = rseg_history_len /

@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oldest_copy_for_purge() {
+    async fn purge_view_with_views_in_age_order() {
         let sys = sys().await;
         let a = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let b = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
@@ -167,8 +167,8 @@ mod tests {
         assert_eq!(vb.trx_ids, vec![c.id(), a.id()]);
         let d = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let _vd = d.assign_read_view().unwrap();
-        // The purge view copies the oldest (b's) and adds b itself.
-        let p = sys.read_view_oldest_copy_or_open_new(0);
+        // The purge view sees what the oldest (b's) sees, without b itself.
+        let p = sys.purge_view_open();
         assert_eq!(p.trx_ids, vec![c.id(), b.id(), a.id()]);
         assert_eq!(p.creator_trx_id, 0);
         assert_eq!(p.low_limit_id, vb.low_limit_id);
@@ -180,7 +180,7 @@ mod tests {
             t.commit().await.unwrap();
         }
         // No view open: a fresh one.
-        let p = sys.read_view_oldest_copy_or_open_new(0);
+        let p = sys.purge_view_open();
         assert!(p.trx_ids.is_empty());
         assert_eq!(p.up_limit_id, sys.max_trx_id());
         // A view whose creator is the largest id goes first.
@@ -188,11 +188,42 @@ mod tests {
         let e = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let f = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let _ve = f.assign_read_view().unwrap();
-        let p = sys.read_view_oldest_copy_or_open_new(0);
+        let p = sys.purge_view_open();
         assert_eq!(p.trx_ids, vec![f.id(), e.id()]);
         drop(p);
         e.commit().await.unwrap();
         f.commit().await.unwrap();
+    }
+
+    /// A view that sees less may be opened after one that sees more (a
+    /// read as of a past LSN): purge must respect both.
+    #[tokio::test]
+    async fn purge_view_with_views_out_of_age_order() {
+        let sys = sys().await;
+        let a = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let b = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        // Before b started, with c still to come.
+        let past = view(a.id(), b.id(), &[a.id()], 0);
+        a.commit().await.unwrap();
+        b.commit().await.unwrap();
+        let c = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let _vc = c.assign_read_view().unwrap();
+        sys.state().view_list.push((u64::MAX, Arc::new(past.clone())));
+        let p = sys.purge_view_open();
+        assert!(Arc::ptr_eq(&p, sys.state().purge_view.as_ref().unwrap()));
+        for id in 0..sys.max_trx_id() + 2 {
+            assert_eq!(p.sees_trx_id(id), past.sees_trx_id(id), "{id}");
+        }
+        assert_eq!(p.low_limit_no, past.low_limit_no);
+        // Neither view contains the other.
+        sys.state().view_list.push((
+            u64::MAX - 1,
+            Arc::new(view(1, c.id() + 5, &[b.id(), 1], 0)),
+        ));
+        let p = sys.purge_view_open();
+        assert_eq!(p.trx_ids, vec![a.id(), 1]);
+        assert_eq!((p.up_limit_id, p.low_limit_id), (1, b.id()));
+        c.commit().await.unwrap();
     }
 
     // -------------------------------------------------------------------

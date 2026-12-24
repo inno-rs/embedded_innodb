@@ -116,30 +116,26 @@ impl ReadView {
         v
     }
 
-    /// `read_view_oldest_copy_or_open_new` (used by purge with creator 0):
-    /// a copy of the oldest open view, which also does not see the changes
-    /// of that view's creator; or a new view if none is open.
-    fn oldest_copy_or_open_new(st: &TrxSysState, creator: u64) -> Self {
-        let Some((_, old)) = st.view_list.first() else {
-            return ReadView::open_now(st, creator, ReadViewType::Normal, 0);
-        };
-        let mut ids = old.trx_ids.clone();
-        if old.creator_trx_id != 0 {
-            let pos = ids
-                .iter()
-                .position(|&id| old.creator_trx_id > id)
-                .unwrap_or(ids.len());
-            ids.insert(pos, old.creator_trx_id);
+    /// The view purge uses: it sees a transaction only if every open view
+    /// sees it, and one opened now would. 1.0.6 copies the oldest view
+    /// (`read_view_oldest_copy_or_open_new`), which is the same as long as
+    /// each view sees all that the views opened before it see. The
+    /// creators of the open views are not seen either.
+    fn for_purge(st: &TrxSysState) -> Self {
+        let mut v = ReadView::open_now(st, 0, ReadViewType::Normal, 0);
+        for (_, o) in &st.view_list {
+            v.low_limit_no = v.low_limit_no.min(o.low_limit_no);
+            v.low_limit_id = v.low_limit_id.min(o.low_limit_id);
+            v.trx_ids.extend(&o.trx_ids);
+            if o.creator_trx_id != 0 {
+                v.trx_ids.push(o.creator_trx_id);
+            }
         }
-        ReadView {
-            view_type: ReadViewType::Normal,
-            undo_no: 0,
-            low_limit_no: old.low_limit_no,
-            low_limit_id: old.low_limit_id,
-            up_limit_id: ids.last().copied().unwrap_or(old.up_limit_id),
-            trx_ids: ids,
-            creator_trx_id: creator,
-        }
+        v.trx_ids.retain(|&id| id < v.low_limit_id);
+        v.trx_ids.sort_unstable_by(|a, b| b.cmp(a));
+        v.trx_ids.dedup();
+        v.up_limit_id = v.trx_ids.last().copied().unwrap_or(v.low_limit_id);
+        v
     }
 }
 
@@ -194,8 +190,6 @@ impl TrxSys {
         st.next_view_serial += 1;
         let serial = st.next_view_serial;
         let view = Arc::new(view);
-        // Oldest first: the reference adds new views first and takes the
-        // oldest from the end.
         st.view_list.push((serial, view.clone()));
         ReadViewHandle { sys: self.clone(), serial, view }
     }
@@ -208,15 +202,16 @@ impl TrxSys {
         self.register_view(&mut st, v)
     }
 
-    /// `read_view_oldest_copy_or_open_new`: the view purge uses: it sees
-    /// nothing that the oldest open view does not see.
-    pub fn read_view_oldest_copy_or_open_new(
-        &self,
-        creator: u64,
-    ) -> ReadViewHandle {
+    /// Chooses the view of a purge batch and publishes it as
+    /// `purge_sys->view`, in one critical section: from then on a view may
+    /// only be opened if it sees everything the purge view sees.
+    pub fn purge_view_open(&self) -> Arc<ReadView> {
         let mut st = self.state();
-        let v = ReadView::oldest_copy_or_open_new(&st, creator);
-        self.register_view(&mut st, v)
+        // How much DML must be delayed to reduce the purge lag.
+        self.compute_dml_needed_delay(&st);
+        let v = Arc::new(ReadView::for_purge(&st));
+        st.purge_view = Some(v.clone());
+        v
     }
 
     /// Number of open read views (`UT_LIST_GET_LEN(view_list)`).

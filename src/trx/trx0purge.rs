@@ -4,7 +4,7 @@
 //! Commit puts each update undo log first in its rollback segment's
 //! history list; purge reads the lists from the oldest end, in
 //! transaction number order over all segments, up to the purge view
-//! (a copy of the oldest open read view): the undo records of
+//! (which sees only what every open read view sees): the undo records of
 //! transactions every view sees describe versions nobody can read any
 //! more. The row layer removes delete-marked records and obsolete
 //! secondary index entries ([`RowPurge`]); purge then frees the undo
@@ -27,7 +27,7 @@ use crate::{
         flst_get_prev_addr, flst_truncate_end,
     },
     innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId},
-    read::read0read::{ReadView, ReadViewHandle},
+    read::read0read::ReadView,
     trx::{
         trx0rec::{
             RollPtr, TRX_UNDO_DEL_MARK_REC, TRX_UNDO_UPD_EXIST_REC,
@@ -145,7 +145,7 @@ pub trait RowPurge: Send {
 #[derive(Debug)]
 struct PurgeInner {
     state: PurgeState,
-    view: Option<ReadViewHandle>,
+    view: Arc<ReadView>,
     /// The stop bound of this batch: purge stops when `purge_trx_no`
     /// reaches it and `truncate_history` frees no further. Normally the
     /// purge view's `low_limit_no`; an LSN-keyed trim lowers it.
@@ -211,15 +211,14 @@ impl TrxPurge {
     /// `trx_purge_sys_create`: purge starts with a view that sees nothing
     /// (opened now, before any recovered transaction is rolled back).
     pub fn new(sys: &TrxSys) -> Self {
-        let view = sys.read_view_oldest_copy_or_open_new(0);
-        sys.state().purge_view = Some(view.view().clone());
+        let view = sys.purge_view_open();
         let low_limit_no = view.low_limit_no;
         TrxPurge {
             sys: sys.clone(),
             run_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(PurgeInner {
                 state: PurgeState::Stop,
-                view: Some(view),
+                view,
                 low_limit_no,
                 next_stored: false,
                 rseg_id: 0,
@@ -248,8 +247,8 @@ impl TrxPurge {
     }
 
     /// The current purge view.
-    pub async fn view(&self) -> Option<Arc<ReadView>> {
-        self.inner.lock().await.view.as_ref().map(|v| v.view().clone())
+    pub async fn view(&self) -> Arc<ReadView> {
+        self.inner.lock().await.view.clone()
     }
 
     fn rseg(
@@ -637,8 +636,8 @@ impl TrxPurge {
         Ok(())
     }
 
-    /// `trx_purge`: runs one batch: takes a new purge view (a copy of the
-    /// oldest open read view), then purges the undo records of the
+    /// `trx_purge`: runs one batch: takes a new purge view
+    /// ([`TrxSys::purge_view_open`]), then purges the undo records of the
     /// transactions it sees, up to [`PURGE_BATCH_PAGES`] undo pages, and
     /// truncates the history. Returns the number of undo pages handled.
     pub async fn run_batch<R: RowPurge>(
@@ -648,14 +647,11 @@ impl TrxPurge {
         self.run_batch_to(row, None).await
     }
 
-    /// One purge batch. With `horizon_no` `None` it stops at the oldest
-    /// open read view's `low_limit_no` (ordinary purge); with `Some(h)` it
-    /// stops at `min(oldest.low_limit_no, h)` — the LSN-keyed trim's
-    /// reader-safe cap. The oldest view is recomputed here, after dropping
-    /// the previous purge view, so the cap is always relative to the true
-    /// oldest *client* read view, never a stale purge view. The whole batch
-    /// is serialized by `run_lock` so a trim and the background purge
-    /// interleave only at batch boundaries.
+    /// One purge batch. With `horizon_no` `None` it stops at the purge
+    /// view's `low_limit_no` (ordinary purge); with `Some(h)` it stops at
+    /// `min(view.low_limit_no, h)`, the LSN-keyed trim's reader-safe cap.
+    /// The whole batch is serialized by `run_lock` so a trim and the
+    /// background purge interleave only at batch boundaries.
     async fn run_batch_to<R: RowPurge>(
         &self,
         row: &mut R,
@@ -664,17 +660,8 @@ impl TrxPurge {
         let _run = self.run_lock.lock().await;
         let (old, view) = {
             let mut p = self.inner.lock().await;
-            // Close the old view first so the copy is of a client view.
-            let old_view = p.view.take();
-            drop(old_view);
-            // How much DML must be delayed to reduce the purge lag.
-            self.sys.compute_dml_needed_delay(&self.sys.state());
-            let handle = self.sys.read_view_oldest_copy_or_open_new(0);
-            let v = handle.view().clone();
-            self.sys.state().purge_view = Some(v.clone());
-            p.view = Some(handle);
-            // Reader-safe: never stop above the oldest view; an LSN trim may
-            // lower it further.
+            let v = self.sys.purge_view_open();
+            p.view = v.clone();
             p.low_limit_no = match horizon_no {
                 Some(h) => v.low_limit_no.min(h),
                 None => v.low_limit_no,
