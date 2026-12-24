@@ -41,7 +41,7 @@ use crate::{
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
     page::{
-        page0types::{NoLog, Page, PageRedo, mlog_write_u16, mlog_write_u64},
+        page0types::{NoLog, PageRedo, mlog_write_u16, mlog_write_u64},
         page0zip::{
             PageZipDes, page_zip_compress, page_zip_decompress_low,
             page_zip_dir_delete, page_zip_write_header,
@@ -1961,34 +1961,6 @@ pub fn page_header_print(p: &[u8]) -> String {
         page_is_comp(p),
     );
     s
-}
-
-// ---------------------------------------------------------------------------
-// Compatibility view for code that formats pages through `Page<B>`.
-
-/// A thin wrapper used by the system tablespace bootstrap
-/// (`fsp0sys::index_root_page_init`) to create REDUNDANT index pages.
-pub struct IndexPage<B> {
-    page: Page<B>,
-}
-
-impl<B: AsRef<[u8]>> IndexPage<B> {
-    /// Wraps a page that must already be an index page.
-    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
-        Ok(IndexPage { page: Page::new_checked(buf)? })
-    }
-
-    /// The wrapped page.
-    pub fn page(&self) -> &Page<B> {
-        &self.page
-    }
-}
-
-impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
-    /// The wrapped page, mutably.
-    pub(crate) fn page_mut(&mut self) -> &mut Page<B> {
-        &mut self.page
-    }
 }
 
 /// Copies `src` and returns it; used where 1.0.6 reads one page while
