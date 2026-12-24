@@ -242,8 +242,29 @@ pub enum Broken {
     /// Step 3 clears the flag of the page that was split, and doesn't look
     /// whether it belongs to this split.
     FlagClearedBlindly,
-    /// A merge doesn't finish splits first.
-    MergeIgnoresFlag,
+    /// The page that stays in a merge doesn't take over the flag of the other
+    /// one.
+    MergeLosesFlag,
+    /// A page is merged into its left neighbour although that one has another
+    /// father.
+    MergeAcrossFathers,
+    /// The page that stays in a merge keeps its high key.
+    MergeKeepsHighKey,
+    /// A merge takes the next page from the father, and not from `next`.
+    MergeTrustsFather,
+    /// When a page is removed, its node pointer stays.
+    RemovalLeavesPointer,
+    /// When a page is removed with those above it, `next` isn't changed on
+    /// this level.
+    RemovalForgetsNext(u8),
+    /// When the range of a removed page goes to the right, the first node
+    /// pointers there keep their key.
+    RemovalKeepsFirstKey,
+    /// A page counts as an only child if the father has one node pointer.
+    RemovalCountsPointers,
+    /// Each level of a removal is a mini-transaction of its own, from the
+    /// leaf upwards.
+    RemovalPerLevel,
     /// The insert buffer is used for a page with the flag.
     BufferIgnoresFlag,
     /// A forward scan lets go of a page before it latches the next one.
@@ -283,8 +304,15 @@ pub struct Config {
     pub op_limit: u8,
     pub merges: u8,
     pub crashes: u8,
+    /// Before a merge, a page may be split to make room for a longer key.
+    /// Only step 1 is done.
+    pub make_room: bool,
     /// Rows inserted one after the other before the run starts.
     pub start_with: Vec<u8>,
+    /// If it isn't empty, the run starts with this tree, which has the rows
+    /// of `start_with`: for each level below the root, from the leaves
+    /// upwards, the lower limits of its pages.
+    pub start_tree: Vec<Vec<u8>>,
     pub prev: Prev,
     pub broken: Option<Broken>,
     /// Checks only this property.
@@ -309,7 +337,9 @@ impl Default for Config {
             op_limit: UNLIMITED,
             merges: 0,
             crashes: 0,
+            make_room: false,
             start_with: vec![],
+            start_tree: vec![],
             prev: Prev::Unused,
             broken: None,
             only: None,
@@ -350,6 +380,27 @@ impl Page {
     fn insert(&mut self, key: u8, child: u8) {
         self.keys |= bit(key);
         self.child[key as usize] = child;
+    }
+
+    /// Whether the node pointer at `key` leads to `child`.
+    fn points_to(&self, key: u8, child: u8) -> bool {
+        self.keys & bit(key) != 0 && self.child[key as usize] == child
+    }
+
+    /// The two halves of a split at `first`: what stays on the page `at`, and
+    /// what goes to the new page.
+    fn cut(self, first: u8, at: u8, new: u8) -> (Page, Page) {
+        let (mut left, mut right) = (self, self);
+        left.retain(below(first));
+        left.high = first;
+        left.next = new;
+        left.unfinished = true;
+        // The flag is about the right neighbour, and that is the new page's
+        // now. So `right` keeps it.
+        right.retain(from(first));
+        right.prev = at;
+        right.low = first;
+        (left, right)
     }
 
     /// Keeps only `keep`.
@@ -408,6 +459,15 @@ impl State {
     /// The page whose `next` is `p`.
     pub fn left_of(&self, p: u8) -> Option<u8> {
         self.used().find(|(_, q)| q.next == p).map(|(i, _)| i)
+    }
+
+    /// The page above `p` in whose range `p` lies. The node pointer to `p` is
+    /// there, or is missing there.
+    pub fn father(&self, p: u8) -> Option<u8> {
+        let (level, low) = (self.page(p).level + 1, self.page(p).low);
+        self.used()
+            .find(|(_, q)| q.level == level && q.low <= low && low < q.high)
+            .map(|(f, _)| f)
     }
 
     /// Whether a thread holds the latch of `p` from one step to the next, so
@@ -779,19 +839,8 @@ impl Steps<'_> {
                 continue;
             }
             let mut n = *s;
-            let mut left = whole;
-            left.retain(below(first));
-            left.high = first;
-            left.next = new;
-            left.unfinished = true;
-            let mut right = whole;
-            right.retain(from(first));
-            right.prev = t.at;
-            right.low = first;
-            // The flag is about the right neighbour, and that is the new
-            // page's now.
-            right.unfinished =
-                whole.unfinished && !self.is(Broken::FlagNotInherited);
+            let (left, mut right) = whole.cut(first, t.at, new);
+            right.unfinished &= !self.is(Broken::FlagNotInherited);
             *n.page_mut(t.at) = left;
             *n.page_mut(new) = right;
             n.modified(t.at);
@@ -1095,97 +1144,215 @@ impl Steps<'_> {
     }
 
     /// `btr_compress` under the exclusive index latch, in one step: the page
-    /// `m` goes into its left neighbour `l`. The pages are latched too, so a
-    /// scan that holds one of them is waited for. `into_right`: the other way
-    /// round, which the engine does if there is no left neighbour. The result
-    /// is the same but for the page number.
+    /// `m` right of `l` goes into `l`, if both have the same father.
+    /// `into_right`: the other way round. The result is the same but for the
+    /// page number.
+    ///
+    /// Splits needn't be finished first. If the pointer to `m` is missing,
+    /// there is none to remove, and the merge undoes the split.
     fn merge(&mut self, s: &State, l: u8, into_right: bool) {
-        let (lp, m) = (*s.page(l), s.page(l).next);
-        if m == NIL {
-            return;
-        }
-        let mp = *s.page(m);
-        if !mp.used
-            || lp.len() + mp.len() > self.c.page_size
-            || s.latched(l)
-            || s.latched(m)
-            || (mp.next != NIL && s.latched(mp.next))
-            || (into_right && s.left_of(l).is_some_and(|k| s.latched(k)))
+        let lp = *s.page(l);
+        let Some(f) = s.father(l) else { return };
+        let m = if self.is(Broken::MergeTrustsFather) {
+            // The next node pointer, which may not be that of `next`.
+            let after = s.page(f).keys & from(lp.low + 1);
+            match after {
+                0 => return,
+                k => s.page(f).child[min_key(k) as usize],
+            }
+        } else {
+            lp.next
+        };
+        // The high key of the father is where its last child ends.
+        if m == NIL
+            || (lp.high == s.page(f).high
+                && !self.is(Broken::MergeAcrossFathers))
         {
             return;
         }
-        // An unfinished split is finished first. That isn't an action of its
-        // own: the merging thread takes the same steps as a writer that
-        // takes the split over, and nobody interferes.
-        if (lp.unfinished || mp.unfinished)
-            && !self.is(Broken::MergeIgnoresFlag)
+        let mp = *s.page(m);
+        let left_of_l = s.left_of(l).filter(|_| into_right);
+        if lp.len() + mp.len() > self.c.page_size
+            || [l, m, mp.next].iter().any(|&p| s.latched(p))
+            || left_of_l.is_some_and(|k| s.latched(k))
         {
             return;
         }
         let mut n = *s;
-        let left = n.page_mut(l);
-        left.keys |= mp.keys;
-        for k in 0..=MAX_KEY {
-            if mp.keys & bit(k as u8) != 0 {
-                left.child[k] = mp.child[k];
-            }
+        let mut both = lp;
+        both.keys |= mp.keys;
+        for k in (0..=MAX_KEY).filter(|&k| mp.keys & bit(k as u8) != 0) {
+            both.child[k] = mp.child[k];
         }
-        left.high = mp.high;
-        left.next = mp.next;
+        if !self.is(Broken::MergeKeepsHighKey) {
+            both.high = mp.high;
+        }
+        both.next = mp.next;
+        both.unfinished = mp.unfinished && !self.is(Broken::MergeLosesFlag);
+        let (gone, stays) = if into_right { (l, m) } else { (m, l) };
+        *n.page_mut(gone) = FREE;
+        *n.page_mut(stays) = both;
         if mp.next != NIL {
-            n.page_mut(mp.next).prev = l;
+            n.page_mut(mp.next).prev = stays;
         }
-        // The node pointer to `m` goes. If it was the first one of the
-        // father, the father now begins at the next one, and everything that
-        // mentions the old limit has to change with it: the high key of the
-        // father's left neighbour, and the pointers above.
-        let old = mp.low;
-        let father = s
-            .used()
-            .find(|(_, q)| q.level == mp.level + 1 && q.keys & bit(old) != 0)
-            .map(|(f, _)| f);
-        if let Some(f) = father {
-            let mut fp = *n.page(f);
-            fp.retain(!bit(old));
-            if fp.keys == 0 {
-                return; // The father would go as well. Not modelled.
-            }
-            let first = min_key(fp.keys);
-            let was_first = fp.low == old;
-            *n.page_mut(f) = fp;
-            if was_first {
-                for q in n.pages.iter_mut().filter(|q| q.level > mp.level) {
-                    if q.level > mp.level + 1 && q.keys & bit(old) != 0 {
-                        let c = q.child[old as usize];
-                        q.retain(!bit(old));
-                        q.insert(first, c);
-                    }
-                    if q.low == old {
-                        q.low = first;
-                    }
-                    if q.high == old {
-                        q.high = first;
-                    }
-                }
+        if let Some(k) = left_of_l {
+            n.page_mut(k).next = stays;
+        }
+        // The node pointer to `m` goes, and the one to `l` leads to the page
+        // that stays. Each may be missing.
+        if let Some(g) = s.father(m) {
+            let g = n.page_mut(g);
+            if g.points_to(mp.low, m) {
+                g.retain(!bit(mp.low));
             }
         }
-        *n.page_mut(m) = FREE;
-        if into_right {
-            *n.page_mut(m) = *n.page(l);
-            *n.page_mut(l) = FREE;
-            for q in &mut n.pages {
-                q.child = q.child.map(|c| if c == l { m } else { c });
-                q.next = if q.next == l { m } else { q.next };
-            }
-            if mp.next != NIL {
-                n.page_mut(mp.next).prev = m;
-            }
+        if s.page(f).points_to(lp.low, l) {
+            n.page_mut(f).insert(lp.low, stays);
         }
         n.modified(l);
         n.modified(m);
         n.merges_left -= u8::from(n.merges_left != UNLIMITED);
-        let (from, to) = if into_right { (l, m) } else { (m, l) };
-        self.push(format!("merge: page {from} into page {to}"), n);
+        self.push(format!("merge: page {gone} into page {stays}"), n);
+    }
+
+    /// `btr_discard_page` under the exclusive index latch, in one step: the
+    /// empty leaf `leaf` goes, and with it all pages above it that have no
+    /// other child. Their range goes to the neighbours on the left or on the
+    /// right, on all levels to the same side.
+    fn remove(&mut self, s: &State, leaf: u8, to_left: bool) {
+        let p = *s.page(leaf);
+        if leaf == ROOT || p.level > 0 || p.keys != 0 {
+            return;
+        }
+        // From the leaf upwards, up to the first page that has another child.
+        // The node pointer to that child may be missing, so it is the range
+        // that counts.
+        let mut gone = vec![leaf];
+        let mut top = leaf;
+        let father = loop {
+            let Some(f) = s.father(top) else { return };
+            let (t, q) = (s.page(top), s.page(f));
+            let only_child = if self.is(Broken::RemovalCountsPointers) {
+                q.len() == 1
+            } else {
+                (t.low, t.high) == (q.low, q.high)
+            };
+            if !only_child {
+                break f;
+            }
+            if f == ROOT {
+                return self.remove_all(s, &gone);
+            }
+            gone.push(f);
+            top = f;
+        };
+        let (t, q) = (*s.page(top), *s.page(father));
+        if to_left && t.low == q.low || !to_left && t.high == q.high {
+            return; // No neighbour with the same father on this side.
+        }
+        let mut n = *s;
+        for &g in &gone {
+            let gp = *s.page(g);
+            let left = s.left_of(g);
+            if [Some(g), left, Some(gp.next)]
+                .iter()
+                .flatten()
+                .any(|&p| s.latched(p))
+            {
+                return;
+            }
+            let relink = !self.is(Broken::RemovalForgetsNext(gp.level));
+            *n.page_mut(g) = FREE;
+            if let Some(l) = left {
+                let l = n.page_mut(l);
+                if relink {
+                    l.next = gp.next;
+                }
+                if to_left {
+                    l.high = gp.high;
+                    l.unfinished = gp.unfinished;
+                }
+            }
+            if gp.next != NIL {
+                let r = n.page_mut(gp.next);
+                r.prev = left.unwrap_or(NIL);
+                if !to_left {
+                    // The first node pointer has the key where the page
+                    // begins.
+                    if r.level > 0 && !self.is(Broken::RemovalKeepsFirstKey) {
+                        let child = r.child[r.low as usize];
+                        r.retain(!bit(r.low));
+                        r.insert(p.low, child);
+                    }
+                    r.low = p.low;
+                }
+            }
+            n.modified(g);
+            if self.is(Broken::RemovalPerLevel) && gone.len() > 1 {
+                n.merges_left = 0;
+                let what = format!("removes page {g}, and the rest later");
+                return self.push(what, n);
+            }
+        }
+        let pointers = n.page_mut(father);
+        let has_pointer = q.points_to(t.low, top);
+        // A pointer that is missing needn't be changed.
+        if to_left {
+            if has_pointer && !self.is(Broken::RemovalLeavesPointer) {
+                pointers.retain(!bit(t.low));
+            }
+        } else {
+            if q.points_to(t.high, t.next) {
+                pointers.retain(!bit(t.high));
+            }
+            if has_pointer && !self.is(Broken::RemovalLeavesPointer) {
+                pointers.insert(t.low, t.next);
+            }
+        }
+        n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+        let side = if to_left { "left" } else { "right" };
+        self.push(
+            format!("removes pages {gone:?}, their range goes {side}"),
+            n,
+        );
+    }
+
+    /// `btr_discard_only_page_on_level`: `gone` are all pages below the root,
+    /// which becomes an empty leaf.
+    fn remove_all(&mut self, s: &State, gone: &[u8]) {
+        if gone.iter().any(|&g| s.latched(g)) {
+            return;
+        }
+        let mut n = *s;
+        for &g in gone {
+            *n.page_mut(g) = FREE;
+            n.modified(g);
+        }
+        *n.page_mut(ROOT) = Page { used: true, high: INF, ..FREE };
+        n.modified(ROOT);
+        n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+        self.push(format!("removes pages {gone:?}, the tree is empty"), n);
+    }
+
+    /// Step 1 without a row, under the exclusive index latch: a page has no
+    /// room for the longer key that a removal is going to give it.
+    fn make_room(&mut self, s: &State, p: u8) {
+        let whole = *s.page(p);
+        let Some(&new) = s.free_pages(self.c.pages).first() else { return };
+        if p == ROOT || s.latched(p) {
+            return;
+        }
+        for first in 1..=self.c.keys {
+            if whole.keys & bit(first) == 0 || whole.keys & below(first) == 0 {
+                continue;
+            }
+            let mut n = *s;
+            (*n.page_mut(p), *n.page_mut(new)) = whole.cut(first, p, new);
+            n.modified(p);
+            n.abandoned = true;
+            n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+            self.push(format!("makes room: splits page {p} at {first}"), n);
+        }
     }
 
     /// `btr_lift_page_up`: the only child of the root moves into it.
@@ -1227,6 +1394,128 @@ fn next_split(t: &mut Thread) {
     };
 }
 
+const EMPTY: State = State {
+    pages: [FREE; MAX_PAGES],
+    threads: [IDLE; 3],
+    set: 0,
+    fault: None,
+    ops_left: UNLIMITED,
+    merges_left: 0,
+    crashes_left: 0,
+    abandoned: false,
+};
+
+/// The node pointer to a page, and the flag on the page left of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    There,
+    /// The pointer is there, but the flag isn't cleared yet.
+    ThereWithFlag,
+    Missing,
+}
+
+/// A tree with these pages: for each level below the root, from the leaves
+/// upwards, their lower limits in rising order. Limits of a level are limits
+/// of the level below, too.
+fn build(levels: &[Vec<(u8, Pointer)>], rows: Keys) -> State {
+    let mut s = EMPTY;
+    s.set = rows;
+    let mut page = ROOT;
+    // The pages of the level below: page, limit, and whether to point to it.
+    let mut children: Vec<(u8, u8, Pointer)> = vec![];
+    let root = vec![(0, Pointer::There)];
+    for (level, pages) in levels.iter().chain([&root]).enumerate() {
+        let is_root = level == levels.len();
+        let first = page + 1;
+        let mut here = vec![];
+        for (i, &(low, pointer)) in pages.iter().enumerate() {
+            let at = if is_root { ROOT } else { first + i as u8 };
+            let next = pages.get(i + 1);
+            let mut p = Page {
+                used: true,
+                level: level as u8,
+                high: next.map_or(INF, |n| n.0),
+                next: next.map_or(NIL, |_| at + 1),
+                prev: if i == 0 { NIL } else { at - 1 },
+                unfinished: next.is_some_and(|n| n.1 != Pointer::There),
+                low,
+                ..FREE
+            };
+            let range = below(p.high) & from(low);
+            if level == 0 {
+                p.keys = rows & range;
+            }
+            for &(c, key, pointer) in &children {
+                if range & bit(key) != 0 && pointer != Pointer::Missing {
+                    p.insert(key, c);
+                }
+            }
+            *s.page_mut(at) = p;
+            here.push((at, low, pointer));
+            page = page.max(at);
+        }
+        children = here;
+    }
+    s.abandoned = s.any_unfinished();
+    s
+}
+
+/// All trees with `levels` levels below the root whose pages begin at 0 and at
+/// keys up to `keys`, with all sets of rows, and with all combinations of
+/// missing pointers and flags that the invariants allow. A page may have any
+/// number of rows or pointers.
+pub fn every_tree(keys: u8, levels: usize, f: &mut impl FnMut(State)) {
+    /// What can begin at a key: the pointers to the pages that do, from the
+    /// leaf upwards. The first child of a page has its pointer.
+    fn columns(levels: usize) -> Vec<Vec<Pointer>> {
+        use Pointer::*;
+        let mut all = vec![vec![]];
+        let mut below = vec![vec![]];
+        for _ in 0..levels {
+            let with = |last: &[Pointer]| -> Vec<Vec<Pointer>> {
+                below
+                    .iter()
+                    .flat_map(|b: &Vec<Pointer>| {
+                        last.iter().map(|&l| {
+                            let mut b = b.clone();
+                            b.push(l);
+                            b
+                        })
+                    })
+                    .collect()
+            };
+            all.extend(with(&[There, ThereWithFlag, Missing]));
+            below = with(&[There, ThereWithFlag]);
+        }
+        all
+    }
+    fn next_key(
+        columns: &[Vec<Pointer>],
+        key: u8,
+        keys: u8,
+        tree: &mut Vec<Vec<(u8, Pointer)>>,
+        f: &mut impl FnMut(State),
+    ) {
+        if key > keys {
+            for rows in 0..1 << keys {
+                f(build(tree, rows << 1));
+            }
+            return;
+        }
+        for c in columns {
+            for (level, &p) in c.iter().enumerate() {
+                tree[level].push((key, p));
+            }
+            next_key(columns, key + 1, keys, tree, f);
+            for level in tree.iter_mut().take(c.len()) {
+                level.pop();
+            }
+        }
+    }
+    let mut tree = vec![vec![(0, Pointer::There)]; levels];
+    next_key(&columns(levels), 1, keys, &mut tree, f);
+}
+
 impl Tree {
     pub fn new(config: Config) -> Self {
         assert!(config.threads <= 3 && config.keys as usize <= MAX_KEY);
@@ -1236,18 +1525,18 @@ impl Tree {
 
     /// The state in which a run starts.
     pub fn start(&self) -> State {
-        let mut s = State {
-            pages: [FREE; MAX_PAGES],
-            threads: [IDLE; 3],
-            set: 0,
-            fault: None,
-            ops_left: UNLIMITED,
-            merges_left: 0,
-            crashes_left: 0,
-            abandoned: false,
-        };
+        let mut s = EMPTY;
         s.pages[ROOT as usize] = Page { used: true, high: INF, ..FREE };
-        for &key in &self.config.start_with {
+        let c = &self.config;
+        if !c.start_tree.is_empty() {
+            let levels: Vec<Vec<_>> = c
+                .start_tree
+                .iter()
+                .map(|l| l.iter().map(|&low| (low, Pointer::There)).collect())
+                .collect();
+            s = build(&levels, c.start_with.iter().map(|&k| bit(k)).sum());
+        }
+        for &key in c.start_with.iter().filter(|_| c.start_tree.is_empty()) {
             s.threads[0] =
                 Thread { pc: Pc::Down, op: Op::Insert, key, at: ROOT, ..IDLE };
             s = self.run_alone(s, 0);
@@ -1320,6 +1609,11 @@ impl Tree {
             for (l, _) in s.used() {
                 steps.merge(s, l, false);
                 steps.merge(s, l, true);
+                steps.remove(s, l, true);
+                steps.remove(s, l, false);
+                if c.make_room {
+                    steps.make_room(s, l);
+                }
             }
             steps.lift(s);
         }
@@ -1433,14 +1727,22 @@ fn prev(t: &Tree, s: &State) -> bool {
     })
 }
 
+/// And the last page of a level has no flag, as nothing is right of it.
 fn flag(_: &Tree, s: &State) -> bool {
-    s.used().filter(|&(i, _)| i != ROOT).all(|(i, p)| {
-        s.used().any(|(_, f)| {
-            f.level == p.level + 1
-                && f.keys & bit(p.low) != 0
-                && f.child[p.low as usize] == i
-        }) || s.left_of(i).is_some_and(|l| s.page(l).unfinished)
-    })
+    s.used().all(|(_, p)| p.next != NIL || !p.unfinished)
+        && s.used().filter(|&(i, _)| i != ROOT).all(|(i, p)| {
+            s.used().any(|(_, f)| {
+                f.level == p.level + 1
+                    && f.keys & bit(p.low) != 0
+                    && f.child[p.low as usize] == i
+            }) || s.left_of(i).is_some_and(|l| s.page(l).unfinished)
+        })
+}
+
+/// Whether everything holds that is true of the pages alone.
+pub fn sound(t: &Tree, s: &State) -> bool {
+    s.fault.is_none()
+        && [chain, pointers, prev, flag, taken_over].iter().all(|p| p(t, s))
 }
 
 /// In a state without running threads, one writer that comes across an

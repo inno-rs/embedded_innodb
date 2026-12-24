@@ -31,7 +31,7 @@ end](#what-was-not-checked).
 | How do old versions refuse it? | By that bit, and by a new file format number in the system tablespace |
 | New redo records? | Two: create a page, and set the high key and the flags |
 | Long keys? | A limit of 3,072 bytes for a node pointer. Separators are not cut short yet |
-| Merges? | Only between children of the same father, so the limits of a father stay |
+| Merges? | Only between children of the same father, so a merge doesn't change the limits of the father |
 
 ## The bytes
 
@@ -470,42 +470,157 @@ Whether 8 slots is a good limit couldn't be seen. The code was not kept.
 
 ### Merges
 
-blink-split.md lets a merge move the first pointer out of a father. The father then
-begins at a later key, and its left neighbour has to get a new high key, and so on
-upwards. That new high key can be longer than the old one, on a page that may be full.
-This design avoids it with one rule:
+The first version of blink-split.md let a merge move the first pointer out of a father.
+The father then began at a later key, and its left neighbour had to get a new high key,
+and so on upwards. This design avoids that with one rule:
 
-> As long as a page keeps one of its node pointers, its limits don't change. And its first
-> node pointer always has the key where the page begins (or the min-rec flag, at the left end
-> of a level).
+> **A father never loses its first node pointer, except together with the whole page.** The
+> first node pointer always has the key where the page begins (or the min-rec flag, at the
+> left end of a level). Apart from splits, a page's limits only change when it takes over
+> the range of a neighbour that is removed.
 
-- **`btr_compress`** merges only pages with the same father. The left page takes the
-  high key and the flag of the right one, which counts when it checks whether
-  everything fits. A first child is merged into its right neighbour, and its pointer
-  then leads there. The function does that today, but only at the left end of a level.
-- **An empty page** (`btr_discard_page`) goes in the same way. If it has a left
-  sibling under the same father, that one takes over the high key. If it doesn't fit
-  even after reorganising, the sibling is split first, and the new page has room. The
-  extents for that are reserved already (`btr_cur_pessimistic_delete`, line 1397). If
-  it is the first child, its pointer leads to the right sibling from now on, and
-  nobody gets a new high key.
-- **An only child** isn't merged. If it gets empty, it is removed together with all
-  pages above it that have no other child. The topmost of them has siblings and is
-  treated as above, and on each level below, the page to the left gets the new `next`,
-  and the high key if the range went to the left. If it went to the right, the first
-  pointer of each inner page there gets the lower key. Leaving such pages empty isn't
-  good enough: a queue that deletes its oldest rows would leave two pages for every
-  750 behind, and every search for the first row would read them all.
+These rules are modelled in `spec/`. Five corrections came out of that, which are listed
+[below](#what-was-corrected). A merge holds the index latch exclusively
+and changes everything in one mini-transaction.
+
+**Who is a sibling.** The father of a page is the page above it in whose range it lies,
+whether its node pointer is there or still missing. Siblings are neighbours with the
+same father. This has to be decided by the limits and not by the node pointers:
+
+- The page to the right is `next`. It is a sibling unless the high key of the page is
+  equal to that of the father (or both have none).
+- The page to the left is a sibling unless the page begins where its father begins, which
+  means that its node pointer is the first one of the father. It is found by following
+  `next` from the child of the node pointer before, until a page has `next == page`.
+- A page is an only child if it has a sibling on neither side.
+
+**What happens on a merge.**
+
+- **`btr_compress`** merges only siblings. The page that stays has the rows of both, and
+  the high key, the `UNFINISHED` flag and the `next` of the right one. These count when
+  it checks whether everything fits. The node pointer of the right one is removed. If the
+  right page is the one that stays, the pointer of the left one leads to it, and the page
+  before the two gets it as its `next`. That page exists whenever the pair isn't at the
+  left end of the level. The function merges to the right only at the left end today, so
+  it has no code for this.
+- **An empty page** (`btr_discard_page`) goes in the same way. If it has a left sibling,
+  that one takes over the high key, the flag and `next`, and the pointer of the empty page
+  is removed. If it is a first child, its pointer leads to the right sibling from now on,
+  the pointer of the right sibling is removed, and the page before the empty one, which
+  has another father, gets the right sibling as its `next`.
+- **An only child** isn't merged. If it gets empty, it is removed together with all pages
+  above it that are only children too, as described in the next section. Leaving such pages
+  empty isn't good enough: a queue that deletes its oldest rows would leave two pages for
+  every 750 behind, and every search for the first row would read them all.
 
 `pessimistic_delete_low` then never has to replace a father's pointer in this format,
 because the first pointer of a page is deleted only together with the page.
 
-This differs from the model in `spec/`, which merges pages with different fathers and
-moves the limits, and leaves out fathers that lose their last pointer. The model has
-to be changed and run again before step 8.
-
 The price is that a last child and the first one of the next father aren't merged.
 That is one pair in several hundred.
+
+**Unfinished splits.** A merge can meet pages without a node pointer, on every level, and
+doesn't have to finish their splits first. It always takes the neighbour from `next`, never
+from the father, and it changes only the node pointers that are there:
+
+- If the pointer of the right page is missing, there is none to remove. The merge undoes
+  the split. The flag of the left page was about the page that is gone, so the flag of the
+  right one replaces it.
+- If the pointer of the left page is missing, it stays missing when the right page takes
+  its place. The flag for it is on the page before, where it has been all the time.
+- The next pointer in the father can lead further right than `next`. Whoever merges with
+  that page loses the one in between, with all its rows.
+
+A flag that a leaf takes over also means that its free bits must go to 0, see
+[the insert buffer](#the-insert-buffer).
+
+### Removing an only child
+
+The empty leaf is `C[0]`. Above it are `C[1]` to `C[k-1]`, each with only the one below
+as its child, and `F` is the first page above them that has another child. All pages `C`
+have the same limits, `low` and `high`. That range goes to one side **on all levels**:
+to the left if `C[k-1]` has a left sibling, otherwise to the right. `L[i]` and `R[i]` are
+the pages left and right of `C[i]`. Only `L[k-1]` or `R[k-1]` has the father `F`. The
+others have other fathers, and that is why this isn't a series of merges.
+
+**It is a single mini-transaction.** If the leaf alone goes first, its father still has a
+pointer to a freed page. The model finds a search that latches it. A crash in between
+would leave the tree like that, and no flag says so.
+
+1. Hold the index latch exclusively and no page. A thread that has the leaf latched
+   already must let go of it first, see step 4. Reserve the extents, as today.
+2. **Go down once** from the root with the key of the last row, to the right where the high
+   key says so. Remember on each level the page, its `low`, and whether its node pointer is
+   there. It is there if the last move to the page went down and not to the right. `low` is
+   the key of that pointer, or the high key of the page before. The index latch keeps all
+   of this right until the end.
+3. **Find `F`.** Begin with the leaf. As long as the page has the same `low` and the same
+   high key as the page above, that one goes too. Don't count the node pointers of the page
+   above: if there is one, another child can still be without a pointer. If this arrives at
+   the root, the whole tree is empty. Then free all `C`, make the root an empty leaf
+   without a high key, and stop.
+4. **Find the neighbours and latch the pages.** `L[k-1]` is found from the pointer in `F`
+   with the last key below `low`, or if there is none, by a search for the last page of that
+   level that begins below `low`. `L[i-1]` is found from the last pointer of `L[i]`. In both cases,
+   follow `next` until it leads to the `C` of that level. There is no `L[i]` if `low` is the left end of the
+   level. `R[i]` is `C[i].next`. Latch exclusively `F`, and on each level `L[i]`, `C[i]`,
+   `R[i]`. The order of the levels doesn't matter, because nobody else holds an inner page
+   while the index latch is held exclusively (see `Descent` in `src/btr/btr0cur.rs`). **The leaves must be latched from left to right**, because
+   forward scans hold one leaf and wait for the next. A search for `L[0]` that begins when
+   `C[0]` is latched already can deadlock.
+5. **Check the space** on all pages before the first change. To the left, each `L[i]` needs
+   room for `high`. To the right, each `R[i]` with `i > 0` needs room for `low` in its first
+   node pointer. If a page has no room even after reorganising it, do step 1 of a split on
+   that page, without a row, so that one of the halves has room: the new page if the range
+   goes to the left, the old one if it goes to the right. Then begin again at step 2,
+   because the neighbours are others now. This split can be a mini-transaction of its own
+   or part of the same one. Its steps 2 and 3 come at the end, or from the next writer.
+   Before step 7 of [the steps](#the-steps), searches don't move right yet. Until then it
+   has to be a complete split of today, with the node pointer.
+6. **To the left**, on each level `i` from 0 to `k-1`:
+   - `L[i]` gets the high key, the flag and the `next` of `C[i]`.
+   - If `R[i]` exists, `R[i].prev = L[i]`.
+
+   Then remove the pointer to `C[k-1]` from `F`, if it is there.
+7. **To the right**, on each level `i` from 0 to `k-1`:
+   - If `L[i]` exists, `L[i].next = R[i]`. Its high key and its flag stay.
+   - `R[i].prev = L[i]`, or `FIL_NULL` if there is no `L[i]`.
+   - If `i > 0`, the first node pointer of `R[i]` gets the key `low`, or the min-rec flag if
+     there is no `L[i]`. Its child stays.
+
+   Then remove the pointer to `R[k-1]` from `F`, if it is there. The pointer to `C[k-1]`
+   keeps its key, and the min-rec flag if it has it, and leads to `R[k-1]` from now on.
+8. For the leaf level: move the row locks of `C[0]` to the supremum of `L[0]`, or to the
+   first row of `R[0]`. Lower the free bits of `L[0]` if its high key got longer, and set
+   them to 0 if it now has the flag. Increment the modify clocks.
+9. Free all `C`, end the mini-transaction, and then see if `F` is worth merging.
+
+With `k = 1` this is the removal of an empty page that has a sibling, so one function can
+do both. Steps 1, 2 and 4 are needed for `btr_compress`, too.
+
+If there is no space for a split in step 5, an empty leaf may stay where it is. The model
+allows that everywhere, and the tree still gives right answers. Whether the rest of the
+engine copes with an empty leaf that isn't the root was not checked.
+
+### What was corrected
+
+The first version of this section was right about who merges with whom. It was wrong or
+silent in these places. The first one was noticed while the model was written, and the
+model can't show it, because it has no bytes. For the others, the model has a run that
+fails without the rule, or that passes without the old one:
+
+1. It said that the limits of a page don't change as long as it keeps a node pointer. The
+   pages beside a removed range do change them, on every level. So **the space problem that
+   this design wanted to avoid comes back** when an only child is removed: up to `k` pages
+   need room for a longer key, and not only one sibling. Step 5 is new.
+2. It didn't say that the page before gets a new `next` if a first child is merged to the
+   right or removed. That page has another father. Without it, a forward scan goes on to a
+   freed page.
+3. "No other child" can't be decided by the number of node pointers. After a crash the
+   other child may lack its pointer. Whoever counts pointers loses that child's rows.
+4. It didn't say what a merge does with unfinished splits, and blink-split.md wanted them
+   finished first. That isn't necessary.
+5. It didn't say that a removal has to be one mini-transaction.
 
 ### Optimistic readers
 
@@ -527,6 +642,8 @@ pointer stays right. Splits, merges and reorganising change the modify clock as 
 - A leaf with `UNFINISHED` must have free bits 0, as in blink-split.md, so all
   functions that set them (`src/ibuf/ibuf0bitmap.rs:206-365`) have to look at the
   flag.
+- A leaf that **takes over the flag** in a merge or a removal gets free bits 0 in the
+  same mini-transaction.
 - A page that gets a **longer high key** has less room. Its free bits must go down in
   the same mini-transaction, or before. Today `btr_discard_page` doesn't touch the
   bits of the neighbour, because nothing changes there.
@@ -580,7 +697,7 @@ created in the new format.
 | 2 | **Pass the page** to the functions for slots and free space. No new behaviour | – | The existing tests, and the golden bytes of an empty page | – (nothing new) |
 | 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
 | 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
-| 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits |
+| 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
 | 6 | **The search** with prefixes | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
 | 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag, segment headers in memory | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
 | 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Loom, and a crash after each of the three steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
@@ -640,7 +757,7 @@ public.
   loop can be kept, and the prefixes lie among the pointers.
 - **blink-split.md** calls the high key "the key of the pointer". Here it also has the
   header, so that short search keys can be compared.
-- **blink-split.md** lets merges change the limits of fathers. Here they don't.
+- **blink-split.md** let merges change the limits of fathers, and has been corrected.
 - **#308** speaks of backward scans when it gives up `prev`. The latching for tree
   changes, one lock function, the merges and the validation follow it too.
 - **The file format check** in this engine comes after recovery. The comment there
@@ -650,7 +767,9 @@ public.
 ## What was not checked
 
 - That no program outside this repository reads `PAGE_N_HEAP` or the directory.
-- The removal of an only child was thought through, but not modelled or tried.
+- The removal of an only child is modelled in `spec/`, but not implemented. The model has
+  no bytes, so step 5 of the removal, the check of the space, is an argument. It does have
+  the split without a row that this step makes. Row locks and free bits aren't in it.
 - The search was tried in the benchmark, but nothing else of the format was built: no
   redo, no tree, no merges.
 - The size limits are an argument on paper. Whether a table definition that is valid

@@ -2,8 +2,9 @@
 
 This crate checks the design in
 [`docs/design/blink-split.md`](../docs/design/blink-split.md): splitting a
-B-tree page with one page latch at a time. It has no engine code in it, and the
-engine doesn't depend on it.
+B-tree page with one page latch at a time. It also has the rules for merges in
+[`docs/design/page-format.md`](../docs/design/page-format.md#merges). It has no
+engine code in it, and the engine doesn't depend on it.
 
 | File | What it is |
 |---|---|
@@ -30,9 +31,10 @@ cargo test -p spec                       # small trees and all broken variants, 
 cargo test -p spec -- --nocapture        # the same, and prints the counterexamples
 cargo run --release -p spec              # the larger runs, about four minutes
 cargo run --release -p spec -- crash     # only one of them
+cargo test --release -p spec -- --ignored   # merges from all larger trees, seven minutes
 ```
 
-The larger runs use up to 12 threads. The one with the most states needs 5 GB of
+The larger runs use up to 12 threads. The one with the most states needs 6 GB of
 memory.
 
 Verus isn't part of the Cargo build. It needs its
@@ -58,8 +60,23 @@ thread is at a place where it holds the index latch.
 There are searches, inserts, inserts through the insert buffer, deletes, and
 scans in both directions. A page may be split at any row, not only in the
 middle. A writer that comes across an unfinished split may finish it or leave
-it. A merge and the lifting of a page into the root are one step each. A crash
-makes all threads disappear and leaves the pages as they are.
+it. A crash makes all threads disappear and leaves the pages as they are.
+
+**Merges** are one step each, with the exclusive index latch. They happen or not, in
+any order, whenever the latch is free:
+
+- Two neighbours with the same father become one page. Either of the two page
+  numbers can be the one that stays.
+- An empty leaf is removed, together with all pages above it that have no other
+  child. The range goes to the left or to the right, wherever the topmost of them
+  has a neighbour with the same father. The design prefers the left side. If all
+  pages go, the root becomes an empty leaf.
+- The only child of the root is lifted into it.
+- In some runs, a page is split without a row, by step 1 only. That is how a removal
+  makes room for a longer key.
+
+The pages they meet can lack their node pointers, on every level. Merges don't finish
+these splits.
 
 ### What is checked
 
@@ -67,34 +84,38 @@ makes all threads disappear and leaves the pages as they are.
 |---|---|
 | right answers | The tree is compared with a plain set of keys. Each search, insert and delete is applied to the set in the same step in which it takes effect in the tree, and must have the same result there |
 | right scans | A scan returns every row that was there all the time, in order, and none twice |
-| nothing gets lost | `next` leads through all pages of a level, each begins where the one before ends, every row is on the leaf it belongs to, and the leaves together hold exactly the plain set |
+| nothing gets lost | `next` leads through all pages of a level, each begins where the one before ends, the first node pointer of a page has the key where the page begins, every row is on the leaf it belongs to, and the leaves together hold exactly the plain set |
 | pointers lead to the right page | A node pointer leads to the page of the level below that begins at its key |
 | a search is never too far right | The key is never below the lower limit of the page, and the thread knows that limit |
 | `prev` is never too far right | In the design nobody follows it, so there this only says that the first page of a level has none, and all others have one |
-| a missing pointer has a flag | It is on the page to the left |
+| a missing pointer has a flag | It is on the page to the left. The last page of a level has none |
 | no step meets something unexpected | Nobody latches a freed page, finds the wrong level, or finds another page's pointer in step 2 |
 | without a crash nothing stays unfinished | When all threads are idle, no flag is set, unless there was a crash or no space |
 | one writer completes a split | From every state with idle threads, a single thread that takes over an unfinished split completes it, and the other properties still hold |
 
 ### The runs
 
-All of them passed. Pages hold two rows or pointers, except in `larger-pages`.
+All of them passed. Pages hold two rows or pointers, except in `larger-pages` and
+`only-children`. The times are from a busy machine.
 "Any" means that the number isn't limited: the run ends because there is no new
 state.
 
 | Run | Threads | Keys | Operations | Crashes | Merges | Kinds of operations | States | Time |
 |---|---|---|---|---|---|---|---|---|
-| `splits` | 3 | 4 | any | 0 | 0 | search, insert, delete | 29,382,164 | 28 s |
-| `crash` | 2 | 4 | any | 1 | 0 | search, insert, delete | 4,393,170 | 4 s |
-| `scans` | 2 | 4 | any | 0 | any | all | 4,288,955 | 3 s |
-| `three-writers` | 3 | 5 | 4 | 1 | 0 | insert, delete | 31,038,298 | 31 s |
-| `three-everything` | 3 | 5 | 4 | 1 | 1 | all | 18,208,669 | 19 s |
-| `two-crashes` | 2 | 5 | 6 | 2 | any | all | 54,991,327 | 48 s |
-| `larger-pages` (three rows) | 2 | 6 | 6 | 1 | 1 | all | 45,587,911 | 71 s |
+| `splits` | 3 | 4 | any | 0 | 0 | search, insert, delete | 29,382,164 | 109 s |
+| `crash` | 2 | 4 | any | 1 | 0 | search, insert, delete | 4,393,170 | 6 s |
+| `scans` | 2 | 4 | any | 0 | any | all | 8,266,210 | 8 s |
+| `three-writers` | 3 | 5 | 4 | 1 | 0 | insert, delete | 31,038,298 | 49 s |
+| `three-everything` | 3 | 5 | 4 | 1 | 1 | all | 18,283,589 | 21 s |
+| `two-crashes` | 2 | 5 | 6 | 2 | any | all | 66,931,373 | 58 s |
+| `larger-pages` (three rows) | 2 | 6 | 6 | 1 | 1 | all | 45,587,911 | 37 s |
+| `only-children` (three rows, three levels) | 2 | 5 | 4 | 1 | any | all | 6,106,821 | 5 s |
+| `four-levels` | 2 | 4 | 3 | 1 | 3 | all | 12,126,941 | 10 s |
 
 `splits` and `crash` start with an empty tree, and so does `scans`. The others
-start with a few rows. There are at most 13 pages; if they run out, the split
-stays unfinished. At most one thread scans at a time. States that differ only in
+start with a few rows. The last two start with a tree in which some fathers have only
+one child. Only `four-levels` has splits without a row, and they count as merges.
+There are at most 13 pages; if they run out, the split stays unfinished. At most one thread scans at a time. States that differ only in
 page numbers or in the order of the threads are counted once. A test compares
 this with the full search.
 
@@ -105,8 +126,29 @@ about 1 in 4000.
 One test asks whether the interesting situations come up at all: a tree of three
 levels, a page that is split again before the first pointer is there, pointers
 that are added in the wrong order, two threads that finish the same split,
-unfinished splits on two levels after a crash, and others. Another checks that
-merges of pages with different fathers come up.
+unfinished splits on two levels after a crash, and others.
+
+### Merges from every tree
+
+The runs above only see the trees that a few operations lead to. For merges, a test
+goes further. It makes **every** tree of a given size that has the invariants, with every
+set of rows and with every combination of missing pointers and of flags that aren't
+cleared yet. From each it takes every possible merge, removal, lift and split without
+a row, and checks all invariants of the pages again, also that one writer can complete
+the splits that are left. So any number of merges in a row is right for these sizes, and
+it doesn't matter how the tree came about.
+
+| Levels | Keys | Trees | Merges | Removals | Most pages in one removal | Runs |
+|---|---|---|---|---|---|---|
+| 2 | 3 | 512 | 2,304 | 1,271 | 1 | always |
+| 3 | 3 | 8,000 | 43,200 | 21,701 | 2 | always |
+| 4 | 2 | 1,936 | 7,392 | 4,097 | 3 | always |
+| 3 | 4 | 160,000 | 1,152,000 | 540,101 | 2 | `--ignored` |
+| 4 | 3 | 85,184 | 487,872 | 236,945 | 3 | `--ignored` |
+| 3 | 5 | 3,200,000 | 28,800,000 | 12,924,101 | 2 | `--ignored`, seven minutes |
+
+Here a page may have any number of rows or pointers, and there are no threads. The
+effect of a merge on searches and scans is only checked in the runs above.
 
 ### Is every split finished?
 
@@ -139,7 +181,16 @@ test wants a counterexample. The same configuration without the mistake passes.
 | The index latch is released between the steps | A merge frees the new page between steps 1 and 2. Step 2 then adds a pointer to a freed page |
 | The new page doesn't inherit the flag | Two threads split the same page, one after the other. The flag for the first new page is lost, and after a crash nobody would add its pointer |
 | Step 3 clears the flag on the page that was split, without looking at `next` | The same, from the other side: the first thread clears the flag that the second one has set |
-| A merge ignores the flag | After a crash, a page with the flag is merged into its left neighbour. The flag is gone, and the page to the right has no pointer and nothing that says so |
+| A merge loses the flag | After a crash, a page with the flag is merged into its left neighbour, which doesn't take the flag over. The page to the right has no pointer and nothing that says so |
+| A merge across fathers | The first child of a father goes to its left neighbour, which has another father. The father still begins at the old key but has no pointer there. A search for that key finds none |
+| A merge doesn't take over the high key | A search for a key that moved to the left page goes on to the right from there, and doesn't find the row |
+| A merge takes the neighbour from the father and not from `next` | After a crash, a page without a node pointer lies between the two. It isn't in the chain any more, and its rows are lost |
+| A removal leaves the pointer in the father | A search latches a freed page |
+| A removal doesn't change `next` on the level of the leaves | A forward scan goes on to a freed page |
+| The same on the level above | The chain of that level leads to a freed page |
+| A removal to the right doesn't give the first pointer there the lower key | A search for a key of the removed range finds no pointer |
+| A removal takes "one node pointer" for "only child" | After a crash, the other child has no pointer yet. Its father is removed, and no search finds the rows of that child |
+| A removal is one mini-transaction per level | The leaf is gone, and its father still has a pointer to it. A search latches a freed page |
 | The insert buffer ignores the flag | A row is buffered for the old page although it belongs on the new one. No search finds it |
 | A forward scan lets go of a page before it latches the next | The page it has just read is merged into the next one. The scan reads the same rows again |
 | Backward scans follow `prev`, set in a step of its own (the first proposal) | Two splits set the link in the wrong order, so it stays too far left. A merge frees the page it leads to, and the scan latches a freed page |
@@ -154,7 +205,7 @@ The pages are empty here. Three threads (four in the large run) take and release
 latches in the order in which searches, splits, scans, buffered inserts and
 merges do, in every combination. The latches prefer writers, as the engine's do.
 There is no deadlock, and a split never holds more than one page that others can
-wait for. Three mistakes lead to a deadlock:
+wait for. Four mistakes lead to a deadlock:
 
 - **Allocating the new page reads the segment headers from the root,** as
   `btr_page_alloc` does today. The split holds the leaf and waits for the root.
@@ -165,6 +216,9 @@ wait for. Three mistakes lead to a deadlock:
   second request waits behind the merge, and the merge waits for the first.
 - **A backward scan keeps its page while it latches the one to the left.** It
   waits in a circle with a forward scan.
+- **A merge looks for the left neighbour of a leaf that it has latched already.** It
+  waits in a circle with a forward scan, too. Leaves have to be latched from left to
+  right.
 
 That the two models fit together is an argument, not something that is checked:
 because a thread never waits for a page while others wait for one it holds, its
@@ -198,6 +252,9 @@ rejects the proof. That was tried by hand.
 root; merges; scans; the insert buffer; latches; and that splits are ever
 finished. The proof relies on Verus and its solver Z3.
 
+The new rules for merges don't affect the proof, because it has no merges. It wasn't
+changed or run again with them.
+
 ## What is left out of both
 
 - **Row locks and gap locks.** The design document argues that they fit into
@@ -205,13 +262,19 @@ finished. The proof relies on Verus and its solver Z3.
 - **The contents of a mini-transaction.** It is one step here. That redo makes
   it one is assumed, as is that a crash keeps a prefix of the log. Whether a
   committed row survives isn't modelled.
-- **Merges in detail.** They are one step, and they don't finish splits
-  themselves: they wait until a writer has done it, which is the same thing in a
-  different order. If a father would lose its last pointer, the merge isn't
-  done. The engine discards the father then.
+- **Merges in detail.** They are one step. Their order of latches is only in the
+  model of the latches, and only for one leaf and its neighbours.
+- **Bytes.** A page has room for a number of rows, and keys have no length. So the
+  model doesn't show that the longer keys of a removal fit, or that the check of the
+  space comes before the first change. It only shows that the split that makes room
+  leaves a correct tree.
+- **The min-rec flag, the free bits of the insert buffer,** and the lists of free
+  pages. The model has the key 0 at the left end of a level, and its insert buffer looks
+  at the flag itself.
 - **Search modes.** Keys are whole numbers, so "the last page that begins below
   5" is a search for 4. The rule for equal keys in the design document isn't
   checked.
 - **Delete marks, versions, BLOBs, compressed pages, rows of different sizes.**
-- **Trees with more than three levels,** more than 6 keys, or more than 3
-  threads.
+- **Trees with more than four levels,** more than 6 keys, or more than 3
+  threads. Trees of four levels come up only in one run with two threads, and in the
+  test of merges from every tree.
