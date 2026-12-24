@@ -168,17 +168,15 @@ before step 2 adds a pointer to it.
 with the page to the right latched. It should keep today's split at first, and
 so should indexes in the old page formats, which have no high key.
 
-**Merges** take the index latch exclusively, so no split is under way. Their rules
-are in [page-format.md](page-format.md#merges), with the
-[removal of an only child](page-format.md#removing-an-only-child) step by step.
-In short:
+**Merges** take the index latch exclusively, so no split is under way. The steps
+are those of [merging and shifting](#merging-and-shifting), and the rules behind them are
+in [page-format.md](page-format.md#merges). In short:
 
 - Only neighbours with the same father are merged. The page that stays gets the high
   key, the flag and the `next` of the right one of the two. A page that is lifted into
   the root has no high key any more.
-- An empty page that is its father's only child is removed together with all pages
-  above it that are only children too, in one mini-transaction. The neighbours on one
-  side take over the range, on every level.
+- An empty page is merged like any other. If it is its father's only child, the father gets
+  another one first, see [merging and shifting](#merging-and-shifting).
 - A father never loses its first node pointer, unless it is removed itself. That
   pointer always has the key where the page begins.
 - Merges can meet unfinished splits, left by a crash or because there was no space for

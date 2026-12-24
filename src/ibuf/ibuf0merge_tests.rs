@@ -9,7 +9,7 @@ use proptest::prelude::*;
 
 use crate::{
     btr::{
-        btr0btr::{btr_validate_index, frame},
+        btr0btr::{btr_validate_index, frame, frame_mut},
         btr0pcur::BtrPcur,
         btr0types::*,
     },
@@ -20,14 +20,17 @@ use crate::{
         ibuf0ibuf::mtr_on,
         ibuf0ibuf_tests::{
             SP, bits, check_sizes, cold_db, cold_db_with, ibuf_contents,
-            sec_insert, val,
+            sec_index, sec_insert, val,
         },
-        ibuf0merge::RECOVERY_NO_IBUF_MERGE,
+        ibuf0merge::{RECOVERY_NO_IBUF_MERGE, insert_to_index_page},
         ibuf0types::*,
     },
     innodb::innodb0types::PageId,
     mtr::mtr0env::PoolStack,
-    page::page0page::page_rec_is_user_rec,
+    page::page0page::{
+        page_create_prefix_logged, page_get_n_recs, page_rec_is_user_rec,
+        page_set_index_id_logged, page_set_level_logged,
+    },
     rem::{
         rem0rec::{rec_get_nth_field, rec_get_offsets},
         rem0types::IndexDef,
@@ -230,6 +233,35 @@ async fn reading_a_page_merges_its_entries() {
         ibuf.uninstall();
         fx.shutdown().await;
     }
+}
+
+/// In the prefix format a leaf can be empty when its entries are merged.
+/// They used to be thrown away, as for a page with other fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_leaf_with_prefixes_takes_entries() {
+    let (fx, index) =
+        cold_db_with(PoolImpl::Hash, sec_index(true), 0, 256).await;
+    let page = index.root_page_id();
+    let mut mtr = mtr_on(&fx.stack);
+    crate::fut::fut0fut::FilePages::latch_page(
+        &mut mtr,
+        page,
+        crate::btr::btr0io::PageLatch::X,
+    )
+    .await
+    .unwrap();
+    frame_mut(&mut mtr, page).await.unwrap().redo(|p, r| {
+        page_create_prefix_logged(p, r).unwrap();
+        page_set_level_logged(p, 0, r);
+        page_set_index_id_logged(p, index.id, r);
+    });
+    let v = val(7, 30);
+    let entry = crate::tests::test0utils::kv_tuple(&index, 7, Some(&v));
+    insert_to_index_page(&mut mtr, page, &entry, &index).await.unwrap();
+    assert_eq!(page_get_n_recs(frame(&mut mtr, page).await.unwrap()), 1);
+    mtr.commit().await.unwrap();
+    drop(mtr);
+    fx.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

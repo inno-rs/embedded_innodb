@@ -200,7 +200,7 @@ pub(crate) mod tests {
 
     /// Positions a cursor on `key` with `latch_mode`; returns whether the
     /// key exists.
-    fn position(
+    pub(crate) fn position(
         io: &mut MemBtr,
         index: &IndexDef,
         key: u32,
@@ -340,11 +340,11 @@ pub(crate) mod tests {
         out
     }
 
-    fn height(io: &mut MemBtr, index: &IndexDef) -> usize {
+    pub(crate) fn height(io: &mut MemBtr, index: &IndexDef) -> usize {
         page_get_level(block(io.page(SPACE, index.page)).unwrap()) + 1
     }
 
-    fn leaf_pages(io: &mut MemBtr, index: &IndexDef) -> Vec<u32> {
+    pub(crate) fn leaf_pages(io: &mut MemBtr, index: &IndexDef) -> Vec<u32> {
         let mut cur = BtrCur::for_index(index);
         block(btr_cur_open_at_index_side(
             io,
@@ -1216,7 +1216,7 @@ pub(crate) mod tests {
     /// Merges and discards move record locks to the page that keeps the
     /// records, and leave no locks on freed pages.
     #[rstest]
-    fn merges_keep_record_locks(#[values(false, true)] comp: bool) {
+    fn merges_keep_record_locks(#[values(0, 1, 2)] format: u32) {
         use std::sync::Arc;
 
         use crate::{
@@ -1240,7 +1240,10 @@ pub(crate) mod tests {
                 IsolationLevel::RepeatableRead
             }
         }
-        let (mut io, index) = new_tree(comp);
+        let (mut io, index) = match format {
+            2 => new_prefix_tree(false, 64),
+            _ => new_tree(format == 1),
+        };
         let sys = LockSys::with_lock_wait_timeout(None);
         io.set_lock_sys(Some(sys.clone()));
         let trx: TrxHandle = Arc::new(T(TrxId(5)));
@@ -1528,9 +1531,7 @@ pub(crate) mod tests {
         #[test]
         fn random_ops_keep_tree_valid(
             comp in any::<bool>(),
-            // TODO(high-key-merges): 0..3. Merges don't keep the high keys of
-            // the prefix format yet.
-            format in 0usize..2,
+            format in 0usize..3,
             ops in proptest::collection::vec((0u8..3, 0u32..3000, 0usize..400), 1..2500),
         ) {
             // The key of the index is its own normalised form.

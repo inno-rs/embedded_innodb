@@ -526,7 +526,11 @@ same father. This has to be decided by the limits and not by the node pointers:
   `next` from the child of the node pointer before, until a page has `next == page`.
 - A page is an only child if it has a sibling on neither side.
 
-**What happens on a merge.**
+**What happens on a merge.** *The code does it differently:* `src/btr/btr0merge.rs` follows
+[merging and shifting](blink-split.md#merging-and-shifting), already with the exclusive
+index latch. It always merges to the left, an empty leaf is merged like any other, and an
+only child gets a neighbour first. `btr_compress` and `btr_discard_page` stay as they are, for
+the other formats. The three points below are the older design.
 
 - **`btr_compress`** merges only siblings. The page that stays has the rows of both, and
   the high key, the `UNFINISHED` flag and the `next` of the right one. These count when
@@ -570,7 +574,8 @@ A flag that a leaf takes over also means that its free bits must go to 0, see
 
 *There is a simpler way,* found later: [merging and shifting](blink-split.md#merging-and-shifting)
 in several small steps, which works with and without the exclusive index latch. It needs a
-tree that can have empty leaves. This section is for an implementation that can't.
+tree that can have empty leaves. That is what was built, so nothing in this section is
+needed any more.
 
 The empty leaf is `C[0]`. Above it are `C[1]` to `C[k-1]`, each with only the one below
 as its child, and `F` is the first page above them that has another child. All pages `C`
@@ -635,8 +640,10 @@ With `k = 1` this is the removal of an empty page that has a sibling, so one fun
 do both. Steps 1, 2 and 4 are needed for `btr_compress`, too.
 
 If there is no space for a split in step 5, an empty leaf may stay where it is. The model
-allows that everywhere, and the tree still gives right answers. Whether the rest of the
-engine copes with an empty leaf that isn't the root was not checked.
+allows that everywhere, and the tree still gives right answers. The rest of the engine had
+three places that didn't cope with an empty leaf, and does now: the search for its father,
+a cursor that stores its position there, and the merge from the insert buffer, which threw
+the entries away.
 
 ### What was corrected
 

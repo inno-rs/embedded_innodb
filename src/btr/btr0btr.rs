@@ -67,7 +67,9 @@ use crate::{
     },
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::{
-        page0cur::{PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert},
+        page0cur::{
+            PAGE_CUR_L, PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert,
+        },
         page0page::*,
         page0types::{PageRedo, PageWrite},
         page0zip::{
@@ -417,17 +419,63 @@ pub async fn btr_page_get_father_node_ptr<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_page_get_father_block`: a cursor on the node pointer to `page`.
+/// An empty leaf (there are some in the prefix format) has no record to
+/// search with. Its node pointer is the last one below its high key.
 pub async fn btr_page_get_father_block<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,
 ) -> Result<(BtrCur, RecOffsets), DbErr> {
-    let rec = {
-        let p = frame(io, page).await?;
-        page_rec_get_next(p, page_get_infimum_rec(p))?
-    };
+    let p = frame(io, page).await?;
+    if page_has_prefixes(p) && page_get_n_recs(p) == 0 {
+        return btr_empty_page_get_father(io, index, page).await;
+    }
+    let rec = page_rec_get_next(p, page_get_infimum_rec(p))?;
     let mut cursor = BtrCur::new(page, rec);
     let offsets = btr_page_get_father_node_ptr(io, index, &mut cursor).await?;
+    Ok((cursor, offsets))
+}
+
+/// [`btr_page_get_father_block`] for a page without records.
+async fn btr_empty_page_get_father<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<(BtrCur, RecOffsets), DbErr> {
+    let mut cursor = BtrCur::for_index(index);
+    let p = frame(io, page).await?;
+    let level = page_get_level(p) + 1;
+    if let Some(rec) = page_get_high_key_rec(p) {
+        let tuple = dict_index_build_node_ptr(index, p, rec, 0, level)?;
+        btr_cur_search_to_nth_level(
+            io,
+            index,
+            level,
+            &tuple,
+            PAGE_CUR_L,
+            BTR_CONT_MODIFY_TREE,
+            &mut cursor,
+        )
+        .await?;
+    } else {
+        // The last page of its level is below the last one above it.
+        let root = btr_root_block_get(io, index).await?;
+        let at = page_get_level(frame(io, root).await?);
+        cursor.page =
+            btr_last_page_below(io, index, root.page_no, at, level).await?;
+        io.latch_page(cursor.page, PageLatch::X).await?;
+        let p = frame(io, cursor.page).await?;
+        cursor.rec = page_rec_get_prev(p, page_get_supremum_rec(p))?;
+    }
+    let p = frame(io, cursor.page).await?;
+    if !page_rec_is_user_rec(cursor.rec) {
+        return Err(DbErr::Corruption);
+    }
+    let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
+    if btr_node_ptr_get_child_page_no(p, cursor.rec, &offsets)? != page.page_no
+    {
+        return Err(DbErr::Corruption);
+    }
     Ok((cursor, offsets))
 }
 
@@ -471,7 +519,7 @@ pub(crate) async fn btr_last_page_below<IO: BtrIo + ?Sized>(
 /// The page before `page` on its level, found through the node pointers.
 /// Of the link to it, only `FIL_NULL` is used: a split of the new format
 /// (docs/design/blink-split.md) leaves the link inexact. The tree must be
-/// X-latched, and `page` must have a record and its node pointer.
+/// X-latched, and `page` must have its node pointer.
 pub(crate) async fn btr_page_before<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
