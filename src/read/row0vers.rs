@@ -63,6 +63,9 @@ pub async fn trx_undo_get_undo_rec(
     roll_ptr: u64,
     trx_id: u64,
 ) -> Result<Vec<u8>, DbErr> {
+    // Purge must not go on between the check and the read, or the undo page
+    // could belong to somebody else by then.
+    let _latch = sys.shared.purge_latch.read().await;
     // trx_purge_update_undo_must_exist
     if let Some(pv) = sys.state().purge_view.clone()
         && pv.sees_trx_id(trx_id)

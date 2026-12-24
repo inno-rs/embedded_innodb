@@ -31,7 +31,7 @@ use crate::{
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{RsegHint, TrxRseg, trx_rseg_header_create},
-    ut::ut0sync::{AsyncMutex, Mutex, MutexGuard},
+    ut::ut0sync::{AsyncMutex, AsyncRwLock, Mutex, MutexGuard},
 };
 
 /// The tablespace where the transaction system is stored.
@@ -642,6 +642,10 @@ pub(crate) struct TrxSysShared {
     pub(crate) io: PageEnv,
     /// Serializes the writes of the stored max trx id.
     pub(crate) flush_lock: AsyncMutex<()>,
+    /// `purge_sys->latch`: held in X mode while purge takes a new view, and
+    /// in S mode by a reader that has checked the view, until it has the
+    /// undo record.
+    pub(crate) purge_latch: AsyncRwLock<()>,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
     /// Rollback segments by id (`trx_sys->rseg_array`).
@@ -760,6 +764,7 @@ impl TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
                 flush_lock: AsyncMutex::new(()),
+                purge_latch: AsyncRwLock::new(()),
                 lock_sys,
                 state: Mutex::new(TrxSysState {
                     max_trx_id,
@@ -858,7 +863,8 @@ impl TrxSys {
         let sys = self.clone();
         self.finish(async move {
             let _g = sys.shared.flush_lock.lock().await;
-            let mut m = sys.shared.io.mtr().await?;
+            // A commit calls this with its rollback segment locked.
+            let mut m = sys.shared.io.mtr_nested().await?;
             {
                 let mut h = trx_sys_header(&mut m).await?;
                 if h.trx_id_store() < id {

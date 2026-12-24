@@ -3,7 +3,7 @@
 //! its seed, if the process runs nothing else, has one processor
 //! ([`use_one_processor`]) and takes its random bytes from [`getrandom`].
 
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use parking_lot::Mutex;
 
@@ -59,27 +59,7 @@ impl Machine {
     /// fails, which gives `None`. Then all of it stops where it is, and
     /// [`Machine::power_off`] or [`Machine::kill`] must follow.
     pub fn live<T>(&self, work: impl Future<Output = T>) -> Option<T> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let _files = self.disk.enter();
-        let mut work = Box::pin(work);
-        let result = rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = self.disk.failed() => None,
-                result = &mut work => Some(result),
-                // Everything waits for something that never comes.
-                _ = tokio::time::sleep(Duration::from_secs(3600)) => {
-                    panic!("the engine hangs")
-                }
-            }
-        });
-        // Dropping it would run code that a dead process does not.
-        std::mem::forget((rt, work));
-        result
+        self.disk.live(work).ok()
     }
 
     /// Takes from the disk what was not synced, except for a random part.

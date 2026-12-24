@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 35 | 16 | 0 | 44 | 65 |
-| Transactions | 114 | 52 | 18 | 1 | 43 | 71 |
+| Transactions | 114 | 54 | 17 | 1 | 42 | 71 |
 | Trees | 135 | 48 | 41 | 0 | 46 | 78 |
 | Tables | 141 | 34 | 21 | 1 | 85 | 88 |
-| Between | 17 | 3 | 1 | 3 | 10 | 8 |
-| **Sum** | **502** | **172** | **97** | **5** | **228** | **310** |
+| Between | 17 | 4 | 0 | 3 | 10 | 8 |
+| **Sum** | **502** | **175** | **95** | **5** | **227** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -52,6 +52,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Others can insert into a gap that is locked in S mode, once the next record is removed | transactions B5 | #338 |
 | Others can insert at the end of every leaf page that a locking scan has read | transactions B6 | #338 |
 | The rollback of an insert over a deleted row can remove the row of somebody else | transactions B12 | #338 |
+| A reader without a view can read an undo page that purge has freed | transactions B13 | #338 |
+| With a full log, a commit and a writer wait for each other for ever | between R5 | #338 |
 | An undo page is lost at each small commit while 500 undo logs are open | transactions B17 | #338 |
 | A transaction keeps the schema latch while it waits for a row lock (still open for a DDL) | between R6 | #338 |
 | A foreign key check waits for the schema latch of its own transaction | between R7 | #338 |

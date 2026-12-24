@@ -97,8 +97,9 @@ async fn try_truncate(
     let limit = trx.get_undo_no();
     let rseg_id = trx.lock_inner().rseg_id.ok_or(DbErr::Corruption)?;
     let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();
+    sys.io().free_check().await?;
     let mut rseg = rseg.lock().await;
-    let mut m = sys.io().mtr().await?;
+    let mut m = sys.io().mtr_nested().await?;
     let r = async {
         for undo in [logs.insert_undo.as_mut(), logs.update_undo.as_mut()]
             .into_iter()

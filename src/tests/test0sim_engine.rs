@@ -832,28 +832,12 @@ fn live(
     work: impl Future<Output = ()>,
     kill: bool,
 ) -> Option<Instant> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    let _g = disk.enter();
-    let mut work = Box::pin(work);
-    let failed_at = rt.block_on(async {
-        events.new_life();
-        tokio::select! {
-            biased;
-            _ = disk.failed() => Some(Instant::now()),
-            _ = &mut work => None,
-            // Everything waits for something that never comes.
-            _ = tokio::time::sleep(Duration::from_secs(3600)) => {
-                panic!("the engine hangs")
-            }
-        }
-    });
-    // What was running stops where it is: dropping it would run code that a
-    // machine without power does not.
-    std::mem::forget((rt, work));
+    let failed_at = disk
+        .live(async {
+            events.new_life();
+            work.await
+        })
+        .err();
     events.end_life();
     if kill {
         disk.kill();
