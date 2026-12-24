@@ -469,3 +469,33 @@ cargo test --release               # catch timing-sensitive or slow tests
 # oracle submodule; slow, so the per-program tests are #[ignore]d).
 cargo test -p innodb-capi-ctest --features c-oracle --test original_programs -- --ignored
 ```
+
+## What the tests reach
+
+`.github/coverage.sh` builds the tests of the library, the harness and the C ABI with
+the coverage counters of the compiler, runs all of them, and lists the code that none of
+them reaches. It needs Linux, Python and the LLVM tools of the toolchain, and it leaves
+out the tests that compare with the original C code.
+
+```sh
+rustup component add llvm-tools
+.github/coverage.sh
+```
+
+It takes about 15 minutes on 24 cores. `COVERAGE_JOBS` limits the number of tests that
+run at the same time, `CARGO_BUILD_JOBS` that of the compilers, and `COVERAGE_DIR` names
+another build directory than `target/coverage`.
+
+The script prints a table with the covered lines, regions and functions of each module.
+A region is a piece of code that always runs as a whole, so an unused `return Err(..)`
+or `?` counts, even if its line ran. `report/gaps.txt` in the build directory has the
+table too, and below it the functions that no test calls, the branches that no test
+takes, and the errors that no test passes on. `report/failed.log` has the output of
+failed tests.
+
+Two things to know when reading the lists:
+
+- A process that a test kills leaves no counts, so code that runs only there looks
+  unused. That concerns `harness/tests/engine_crash.rs` above all.
+- A covered line has run, but that doesn't mean that a test would notice a mistake in
+  it. Plant one to find out.

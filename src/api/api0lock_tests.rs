@@ -6,6 +6,8 @@ use tokio::task::JoinHandle;
 
 use super::{api0lsn_tests::config_in, *};
 use crate::{
+    innodb::innodb0types::TrxId,
+    page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
     tests::test0event::{DeletedRowRestored, Recorder},
 };
@@ -15,7 +17,7 @@ fn pad() -> Vec<u8> {
     vec![b'x'; 3000]
 }
 
-/// `CREATE TABLE db/t (id INT UNSIGNED PRIMARY KEY, pad VARBINARY(3000))`
+/// `CREATE TABLE db/t (id INT UNSIGNED PRIMARY KEY, pad VARBINARY(8000))`
 /// with the rows `ids`, in a new database.
 async fn start_with(dir: &std::path::Path, ids: &[u32]) -> Engine {
     let mut c = config_in(dir);
@@ -37,7 +39,7 @@ async fn start_with(dir: &std::path::Path, ids: &[u32]) -> Engine {
 fn schema(name: &str) -> TableSchema {
     let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
     s.add_u32_col("id").unwrap();
-    s.add_col("pad", ColType::Varbinary, ColAttr::NONE, 0, 3000).unwrap();
+    s.add_col("pad", ColType::Varbinary, ColAttr::NONE, 0, 8000).unwrap();
     let mut pk = s.add_index("PRIMARY").unwrap();
     pk.add_col("id", 0).unwrap();
     pk.set_clustered();
@@ -49,11 +51,20 @@ async fn begin(e: &Engine) -> Trx {
 }
 
 async fn insert(e: &Engine, trx: &Trx, id: u32) -> Result<()> {
+    insert_padded(e, trx, id, &pad()).await
+}
+
+async fn insert_padded(
+    e: &Engine,
+    trx: &Trx,
+    id: u32,
+    pad: &[u8],
+) -> Result<()> {
     let mut c = e.open_table("db/t", Some(trx)).await?;
     c.lock(LckMode::Ix).await?;
     let mut t = c.clust_read_tuple_create();
     t.write_u32(0, id)?;
-    t.col_set_value(1, Some(&pad()))?;
+    t.col_set_value(1, Some(pad))?;
     c.insert_row(&t).await
 }
 
@@ -327,6 +338,109 @@ async fn a_locking_scan_leaves_no_hole(
         task.await.unwrap().unwrap();
     }
     assert!(holes.is_empty(), "inserted into {holes:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A row that grows splits its leaf page, and can be the first row of the new
+/// one. Then the end of the old page is in the gap before it, and whoever has
+/// locked the gap must have locked that too.
+#[tokio::test]
+async fn a_locked_gap_outlives_a_split_by_the_next_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[]).await;
+    let trx = begin(&e).await;
+    // All on one page. The new row 100 fits neither with those before it nor
+    // with the one after it.
+    for id in (10..=110).step_by(10) {
+        let len = match id {
+            90 => 8000,
+            110 => 5500,
+            _ => 100,
+        };
+        insert_padded(&e, &trx, id, &vec![b'x'; len]).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    let reader = begin(&e).await;
+    let mut c = locking(&e, &reader, LckMode::S).await;
+    find(&mut c, 95).await.unwrap_err();
+    drop(c);
+
+    let trx = begin(&e).await;
+    let mut c = locking(&e, &trx, LckMode::X).await;
+    find(&mut c, 100).await.unwrap();
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, 100).unwrap();
+    new.col_set_value(1, Some(&[b'y'; 8000])).unwrap();
+    c.update_row(&old, &new).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let me = TrxId(reader.itrx().unwrap().id());
+    let locks = e.srv().unwrap().lock_sys.trx_locks(me);
+    assert!(
+        locks.iter().any(|l| l.heap_nos.contains(&PAGE_HEAP_NO_SUPREMUM)),
+        "the end of the old page isn't locked: {locks:?}"
+    );
+    let other = inserts(&e, 95);
+    assert!(waits(&e, &other, 1).await);
+    reader.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction has locked one row of a table whose rows are deleted already.
+/// Purge then removes them, and with them page after page, until the tree is
+/// one empty page. The lock must go from heir to heir, and at the end nobody
+/// can insert.
+#[rstest]
+#[tokio::test]
+async fn locks_outlive_a_tree_that_becomes_empty(
+    #[values(2, 3, 4, 7)] n: u32,
+    #[values(true, false)] first: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[]).await;
+    let trx = begin(&e).await;
+    for id in 1..=n {
+        insert_padded(&e, &trx, id * 10, &[b'x'; 7900]).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let old = hold_purge(&e).await;
+    let trx = begin(&e).await;
+    let mut c = locking(&e, &trx, LckMode::X).await;
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.delete_row().await.unwrap();
+        r = c.next().await;
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let reader = begin(&e).await;
+    let mut c = locking(&e, &reader, LckMode::S).await;
+    find(&mut c, if first { 10 } else { n * 10 }).await.unwrap_err();
+    drop(c);
+    old.commit().await.unwrap();
+    purged(&e, 0).await;
+
+    let (mut waiting, mut holes) = (Vec::new(), Vec::new());
+    for id in (1..=2 * n + 1).map(|i| i * 5) {
+        let task = inserts(&e, id);
+        if waits(&e, &task, waiting.len() + 1).await {
+            waiting.push(task);
+        } else {
+            holes.push(id);
+        }
+    }
+    reader.commit().await.unwrap();
+    for task in waiting {
+        task.await.unwrap().unwrap();
+    }
+    assert!(holes.is_empty(), "inserted {holes:?}");
+    assert_eq!(ids(&e).await.len(), 2 * n as usize + 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

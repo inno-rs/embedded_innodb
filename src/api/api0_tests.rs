@@ -2075,6 +2075,97 @@ async fn by_b(e: &Engine) -> Vec<u32> {
     found
 }
 
+/// A released savepoint is gone, and the later ones are still there.
+#[tokio::test]
+async fn savepoints_can_be_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    create_by_b(&e).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    for i in 10..13 {
+        trx.savepoint_take(&[b's', i as u8]).await.unwrap();
+        insert_ab(&e, &trx, i, i).await;
+    }
+    trx.savepoint_release(b"s\x0a").await.unwrap();
+    let gone = Err(DbErr::NoSavepoint.into());
+    assert_eq!(trx.savepoint_release(b"s\x0a").await, gone);
+    assert_eq!(trx.savepoint_rollback(Some(b"s\x0a")).await, gone);
+    trx.savepoint_rollback(Some(b"s\x0b")).await.unwrap();
+    // It was after that one.
+    assert_eq!(trx.savepoint_release(b"s\x0c").await, gone);
+    trx.commit().await.unwrap();
+    let found = by_b(&e).await;
+    assert!(found.contains(&10) && !found.contains(&11), "{found:?}");
+    assert!(!found.contains(&12), "{found:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The victim of a deadlock can start again with the same handle, at another
+/// isolation level, and what it did before is undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadlock_victim_starts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    create_by_b(&e).await;
+    let insert = async |trx: &Trx, a: u32| {
+        let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, a).unwrap();
+        row.write_u32(1, a).unwrap();
+        c.insert_row(&row).await
+    };
+    let one = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let two = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    assert_eq!(
+        one.start(TrxLevel::ReadCommitted).await.unwrap_err(),
+        DbErr::Error
+    );
+    insert(&one, 20).await.unwrap();
+    insert(&two, 21).await.unwrap();
+    let (a, b) = tokio::join!(insert(&one, 21), insert(&two, 20));
+    let victim = if a.is_err() { &one } else { &two };
+    assert_eq!(a.and(b).unwrap_err(), DbErr::Deadlock);
+    assert_eq!(victim.state(), TrxState::NotStarted);
+    victim.start(TrxLevel::ReadCommitted).await.unwrap();
+    assert_eq!(victim.state(), TrxState::Active);
+    assert_eq!(victim.level(), TrxLevel::ReadCommitted);
+    insert(victim, 22).await.unwrap();
+    one.commit().await.unwrap();
+    two.commit().await.unwrap();
+    let found = by_b(&e).await;
+    assert!(found.ends_with(&[20, 21, 22]), "{found:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `ib_cursor_truncate` needs the schema latch, and gives the table a new id.
+#[tokio::test]
+async fn a_cursor_truncates_its_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    table_without_index(&e).await;
+    create_by_b(&e).await;
+    let old = e.table_get_id("db/t").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    assert_eq!(c.truncate().await.unwrap_err(), DbErr::SchemaNotLocked);
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::X).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let new = c.truncate().await.unwrap();
+    trx.commit().await.unwrap();
+    assert_ne!(new, old);
+    assert_eq!(e.table_get_id("db/t").await.unwrap(), new);
+    assert!(by_b(&e).await.is_empty());
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    insert_ab(&e, &trx, 1, 5).await;
+    trx.commit().await.unwrap();
+    assert_eq!(by_b(&e).await, [5]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Writes through a cursor that was opened before the index was created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_cursor_maintains_a_new_index() {
