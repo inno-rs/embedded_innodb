@@ -251,6 +251,74 @@ The page header starts at `PAGE_HEADER = 38` (`include/page0page.h:52-100`). Off
 
 Leaf pages hold full records (clustered index) or key plus PK (secondary index).
 
+### The prefix format (not in 1.0.6, in work)
+
+A second format for index pages, designed in [`page-format.md`](../design/page-format.md).
+**Only the engine's own tests can create it so far, and it may still change.** 1.0.6 can't
+read it. The page header, the records and the heap are as above. Only the end of the page
+is different:
+
+| Offset | Size | Content |
+|---|---|---|
+| `16336 - K - 6*(n+1)` | 6 | slot n of the page directory. Slot 0 is infimum |
+| `16336 - K` | K | the high key. `K = 0` if there is none |
+| 16336 | 40 | the tail |
+| 16376 | 8 | FIL trailer, as above |
+
+**The page's own mark**: bit 14 (`0x4000`) of `PAGE_N_HEAP`, always together with bit 15
+(compact). The number of heap records is in the low 14 bits then. An empty page has
+`N_HEAP = 0xC002`.
+
+**Slot** (6 bytes):
+
+| Off | Size | Content |
+|---|---|---|
+| 0 | 4 | the 4 bytes of the record's key that follow the shared prefix. If the key ends sooner, zeros follow. 0 for infimum and supremum |
+| 4 | 2 | the record offset, as in the 2-byte slot |
+
+- The key is the first `n_unique_in_tree` fields of the record, which are stored back to
+  back. The bytes behind it (such as `DB_TRX_ID`) are never used.
+- Which records have a slot, and `n_owned`, are as in the format above.
+
+**Tail** (40 bytes, at 16336):
+
+| Off | Abs | Size | Content |
+|---|---|---|---|
+| 0 | 16336 | 32 | the shared prefix, then zeros |
+| 32 | 16368 | 1 | its length `S`, 0..32 |
+| 33 | 16369 | 1 | flags. Bit 0 is `UNFINISHED`: the right neighbour may lack its node pointer. The others are 0 |
+| 34 | 16370 | 2 | `K`, the length of the high key |
+| 36 | 16372 | 2 | the size of the record header in the high key, so where its key begins. 0 without a high key |
+| 38 | 16374 | 2 | 0 |
+
+- **Shared prefix**: all keys of user records on the page begin with it, those of deleted
+  records in the free list not necessarily. The first record gives its whole key, up to 32
+  bytes. An insert cuts the prefix to what the new key has in common with it, and then the
+  prefixes of all slots change. A delete doesn't change it, so it can be shorter than
+  possible until the page is built anew.
+- **High key**: the node pointer to the right neighbour without its last field, the child
+  page number. So it has the NULL bits and lengths, the 5-byte header of a compact record,
+  and the key. In the header, `n_owned`, the heap number and `next` are 0. It is above all
+  keys of the page and not above any key to the right. The last page of a level has none.
+  It has at most `3072 - 4` bytes.
+
+**The index's mark**: bit 32 (`DICT_PREFIX_PAGES`) of `SYS_INDEXES.TYPE`, only together with
+bit 16 (`DICT_NORMALIZED`), in an uncompressed table in `COMPACT` or `DYNAMIC` format. 1.0.6
+refuses such a table with `DB_UNSUPPORTED`.
+
+**The database's mark**: the file format number in the system tablespace is raised before the
+first index of this kind is created, so 1.0.6 and older versions of this engine refuse to
+start. It is 25 while the format is in work, and will be 2 when it is final.
+
+**Redo records**, in addition to those of [section 6](#6-redo-log):
+
+| Type | Body |
+|---|---|
+| 52, create a page in this format | none, like `MLOG_COMP_PAGE_CREATE` |
+| 53, set the high key and the flags | flags (u8), size of the header (u16), `K` (u16), the `K` bytes of the high key |
+
+All other changes use the records of 1.0.6. Replay computes slots and shared prefix again.
+
 ---
 
 ## 5. Records
@@ -455,7 +523,7 @@ MLOG type values (`include/mtr0mtr.h:61-188`):
 | 50 | ZIP_WRITE_HEADER |
 | 51 | ZIP_PAGE_COMPRESS |
 
-`MLOG_BIGGEST_TYPE = 51`. `MLOG_FILE_FLAG_TEMP = 1`.
+`MLOG_BIGGEST_TYPE = 51`. `MLOG_FILE_FLAG_TEMP = 1`. (This engine also has types 52 and 53, for [the prefix format](#the-prefix-format-not-in-106-in-work).)
 
 Redo is not generated for pages 64..191 of space 0 (the doublewrite area) while it is being created (`include/mtr0log.ic:197-210`).
 
