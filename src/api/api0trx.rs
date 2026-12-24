@@ -550,6 +550,11 @@ impl Trx {
         }
     }
 
+    /// A transaction for [`keep_table_lock`].
+    async fn begin_keeper(&self) -> Result<Trx> {
+        Trx::begin(self.engine.clone(), TrxLevel::ReadCommitted).await
+    }
+
     /// `ddl_truncate_table` of `table` (the transaction holds the X
     /// schema latch): X-locks the table, truncates it and commits; returns
     /// the table's new id.
@@ -560,6 +565,7 @@ impl Trx {
         let (srv, t, _running) = self.ddl_ctx().await?;
         let name = table.name.to_string();
         let table_id = self.lock_table_ddl(table, LockMode::X).await?;
+        let keeper = self.begin_keeper().await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         // Not `table`: during the lock wait it may have been replaced.
         let shared = match srv.dict.table_get_on_id_in_cache(table_id) {
@@ -582,7 +588,7 @@ impl Trx {
             t.set_owner_latch(latch);
             r
         };
-        keep_table_lock(&srv, self.itrx()?, table_id, ddl).await?;
+        keep_table_lock(&srv, self.itrx()?, keeper, table_id, ddl).await?;
         let new = lookup_table(&srv, Some(self), Lookup::Name(&name))
             .await?
             .ok_or(DbErr::TableNotFound)?;
@@ -796,9 +802,12 @@ impl Trx {
             }
             Err(e) => {
                 // row_merge_drop_indexes
+                let keeper = self.begin_keeper().await?;
                 let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-                let _ = drop_index_locked(&srv, &t, latch, table_id, index.id)
-                    .await;
+                let _ = drop_index_locked(
+                    &srv, &t, keeper, latch, table_id, index.id,
+                )
+                .await;
                 return Err(e);
             }
         }
@@ -830,8 +839,9 @@ impl Trx {
         if !found().await? {
             return Err(Error::new(DbErr::TableNotFound));
         }
+        let keeper = self.begin_keeper().await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
-        drop_index_locked(&srv, &t, latch, table_id, id).await
+        drop_index_locked(&srv, &t, keeper, latch, table_id, id).await
     }
 
     /// `ib_table_schema_visit`: needs the exclusive schema latch. A
@@ -983,22 +993,25 @@ impl Drop for OpenHandle {
 
 /// Runs `ddl`, which commits `trx` before it is done, and lets nobody else
 /// change rows of table `table_id` before it has ended: the S or X lock that
-/// `trx` has on the table goes to a transaction of its own. If the caller
-/// drops the future, `ddl` goes on.
+/// `trx` has on the table goes to `keeper`, a transaction of its own. If the
+/// caller drops the future, `ddl` goes on.
+///
+/// The caller begins `keeper` before it takes the schema latch out of `trx`:
+/// that can fail, and `trx` must keep its latch then.
 async fn keep_table_lock<T: Send + 'static>(
     srv: &Arc<Srv>,
     trx: &Arc<ITrx>,
+    keeper: Trx,
     table_id: u64,
     ddl: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    let (srv, t) = (srv.clone(), trx.clone());
+    let to = keeper.itrx()?.clone();
+    let from = TrxId(trx.id());
+    srv.lock_sys.hand_over_table_locks(from, &trx_handle(&to), table_id);
     trx.finish(async move {
-        let keeper = srv.trx_sys.trx_allocate();
-        keeper.start().await?;
-        let to = trx_handle(&keeper);
-        srv.lock_sys.hand_over_table_locks(TrxId(t.id()), &to, table_id);
         let r = ddl.await;
-        keeper.commit().await?;
+        to.commit().await?;
+        drop(keeper);
         Ok(r)
     })
     .await?
@@ -1009,12 +1022,13 @@ async fn keep_table_lock<T: Send + 'static>(
 async fn drop_index_locked(
     srv: &Arc<Srv>,
     trx: &Arc<ITrx>,
+    keeper: Trx,
     latch: DictLatch,
     table_id: u64,
     id: u64,
 ) -> Result<()> {
     let (s, t) = (srv.clone(), trx.clone());
-    keep_table_lock(srv, trx, table_id, async move {
+    keep_table_lock(srv, trx, keeper, table_id, async move {
         let r = match SrvDdl::new(&s, &t).await {
             Ok(ops) => ops
                 .ddl()
