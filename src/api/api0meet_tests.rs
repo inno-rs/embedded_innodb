@@ -472,3 +472,77 @@ async fn a_change_waits_for_the_end_of_a_truncate(
     assert_eq!(rows(&e, "db/t").await, []);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// An index is dropped while a cursor stands on it, and its pages are used
+/// for something else (tables A4). The cursor gets an error.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_on_a_dropped_index(#[values(true, false)] reuse: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 3000).await;
+    let trx = begin(&e).await;
+    let mut c = {
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.open_index_using_name("by_b").await.unwrap()
+    };
+    c.set_cluster_access();
+    c.first().await.unwrap();
+    for _ in 0..200 {
+        c.next().await.unwrap();
+    }
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    d.commit().await.unwrap();
+    if reuse {
+        let other = begin(&e).await;
+        for i in 5000..8000 {
+            insert(&e, &other, "db/t", (i, 1, 40)).await.unwrap();
+        }
+        other.commit().await.unwrap();
+    }
+    let mut t = c.clust_read_tuple_create();
+    let mut n = 200;
+    let end = loop {
+        if let Err(e) = c.next().await {
+            break e.code();
+        }
+        n += 1;
+        match c.read_row(&mut t).await {
+            Ok(()) => assert_eq!(row_of(&t), (n, n, 0)),
+            Err(e) => break e.code(),
+        }
+    };
+    assert_eq!((end, n), (DbErr::TableNotFound, 200));
+    drop(c);
+    trx.commit().await.unwrap();
+    rows(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Changes with a cursor that was opened before one of the indexes was
+/// dropped, whose pages belong to another index now (tables A4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_with_a_cursor_from_before_an_index_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 1000).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    let mut idx = d.index_schema_create("new", "db/t").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    d.index_create(&idx).await.unwrap();
+    d.commit().await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut t = c.clust_read_tuple_create();
+    for i in 2000..2500 {
+        fill(&mut t, (i, i, 0));
+        c.insert_row(&t).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await.len(), 1500);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
