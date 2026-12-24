@@ -1,0 +1,1587 @@
+//! A B-tree whose pages are split with one page latch at a time.
+//!
+//! **One action is one page latch.** A thread latches a page, reads or
+//! changes it, and lets go, all in one step that nobody can look into. That
+//! is sound as long as the thread waits for nothing else in between, which
+//! is what [`crate::latches`] is about. Where a latch is held from one step
+//! to the next, the state says so ([`State::latched`]).
+//!
+//! Keys are small numbers. The page `NIL` (0) stands for "no page".
+
+use std::fmt;
+
+use stateright::{Model, Property};
+
+/// The most pages a state has room for, with the unused page 0.
+pub const MAX_PAGES: usize = 14;
+/// The largest key. Keys start at 1; 0 is "below every key".
+pub const MAX_KEY: usize = 6;
+/// The high key of the last page of a level: above every key.
+pub const INF: u8 = 7;
+/// No page.
+pub const NIL: u8 = 0;
+/// The root keeps its page number.
+pub const ROOT: u8 = 1;
+/// No limit on a counter of [`Config`].
+pub const UNLIMITED: u8 = u8::MAX;
+
+/// A set of keys, one bit for each.
+type Keys = u8;
+
+fn bit(key: u8) -> Keys {
+    1 << key
+}
+
+fn below(key: u8) -> Keys {
+    ((1u16 << key) - 1) as u8
+}
+
+fn from(key: u8) -> Keys {
+    !below(key)
+}
+
+fn min_key(keys: Keys) -> u8 {
+    keys.trailing_zeros() as u8
+}
+
+fn max_key(keys: Keys) -> u8 {
+    7 - keys.leading_zeros() as u8
+}
+
+/// A page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Page {
+    /// Whether the page belongs to the tree.
+    pub used: bool,
+    /// 0 for a leaf.
+    pub level: u8,
+    /// The keys of the rows, or of the node pointers.
+    pub keys: Keys,
+    /// The child of each node pointer; `NIL` on a leaf.
+    pub child: [u8; MAX_KEY + 1],
+    /// The high key: all keys of the page are below it.
+    pub high: u8,
+    /// The right neighbour.
+    pub next: u8,
+    /// `NIL` on the first page of a level. On other pages it leads to the
+    /// left, but **nobody follows it**, see [`Prev`].
+    pub prev: u8,
+    /// The split that made the right neighbour may lack its node pointer.
+    pub unfinished: bool,
+    /// The lower limit of the page. **The engine doesn't store it**, and no
+    /// step looks at it. Only the invariants do.
+    pub low: u8,
+}
+
+const FREE: Page = Page {
+    used: false,
+    level: 0,
+    keys: 0,
+    child: [NIL; MAX_KEY + 1],
+    high: 0,
+    next: NIL,
+    prev: NIL,
+    unfinished: false,
+    low: 0,
+};
+
+/// What a thread was asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Op {
+    /// Looks up a key.
+    Search,
+    /// Inserts a row, and splits the page if it is full.
+    Insert,
+    /// Inserts a row through the insert buffer if possible, that is without
+    /// reading the leaf. Otherwise like `Insert`.
+    BufferedInsert,
+    /// Removes a row (what purge does).
+    Delete,
+    /// Reads all rows from left to right.
+    ScanForward,
+    /// Reads all rows from right to left.
+    ScanBackward,
+}
+
+/// A split that still has to be finished. All of it can be found again by
+/// looking at the page left of the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Split {
+    pub level: u8,
+    /// The first key that belongs to the new page.
+    pub key: u8,
+    /// The page that was split (`P`).
+    pub left: u8,
+    /// The new page (`N`).
+    pub new: u8,
+    /// [`Prev::Hint`] only: the page whose `prev` has to be set (`R`), `NIL`
+    /// if there is none. Who takes over from somebody else has to look at the
+    /// new page first.
+    pub right: Option<u8>,
+}
+
+/// Where a thread is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Pc {
+    Idle,
+    /// Is about to latch the page `at`, on the way to a leaf.
+    Down,
+    /// Step 2: is about to latch `at`, on the way to the father of the new
+    /// page.
+    Post,
+    /// [`Prev::Hint`] only: is about to look which page is right of `at`.
+    FindRight,
+    /// `Prev::Hint` and `Exact` only: is about to set `prev` on the page right
+    /// of `at`.
+    SetPrev,
+    /// Step 3: is about to latch `at`, to clear the flag on the page left of
+    /// the new one.
+    ClearFlag,
+    /// A forward scan that has read `at` and still holds its latch.
+    ScanHolds,
+    /// `ForwardScanLetsGo` only: is about to latch `at` with empty hands.
+    ScanHop,
+    /// `Prev::Hint` and `Exact` only: a backward scan that has read `at` and
+    /// holds nothing.
+    ScanParked,
+    /// The same, about to latch `at`, on the way to the left neighbour of
+    /// `came_from`.
+    ScanWalk {
+        came_from: u8,
+    },
+    /// `ParentBeforeLink` only: is about to link the new page.
+    LinkLate,
+}
+
+/// A thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Thread {
+    pub pc: Pc,
+    pub op: Op,
+    pub key: u8,
+    pub at: u8,
+    /// The lower limit of the page `at`. The thread knows it without a look at
+    /// the page: it is the key of the node pointer, or the high key of the
+    /// page before.
+    pub low: u8,
+    /// The split this thread is finishing.
+    pub split: Option<Split>,
+    /// The split of the father, which step 2 had to make. Its turn comes
+    /// when `split` is finished.
+    pub split_above: Option<Split>,
+    /// Scans: the rows found so far.
+    pub found: Keys,
+    /// Scans: the rows that were in the tree all the time since the start.
+    pub always_there: Keys,
+    /// Scans: everything on this side of the key has been read.
+    pub bound: u8,
+    /// `ScanParked`: the page has changed since (the modify clock).
+    pub stale: bool,
+}
+
+const IDLE: Thread = Thread {
+    pc: Pc::Idle,
+    op: Op::Search,
+    key: 0,
+    at: NIL,
+    low: 0,
+    split: None,
+    split_above: None,
+    found: 0,
+    always_there: 0,
+    bound: 0,
+    stale: false,
+};
+
+/// Something that must not happen, noticed in the middle of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fault {
+    /// An operation's result isn't that of a plain set of keys.
+    WrongAnswer,
+    /// A scan missed a row, or found rows out of order or twice.
+    WrongScan,
+    /// Somebody latched a page that isn't in the tree any more.
+    FreedPage,
+    /// The key's node pointer already leads to another page.
+    PointerClash,
+    /// A step met something it relies on not happening.
+    Unexpected,
+}
+
+/// Everything: the pages, the threads, and the set of keys that the tree is
+/// compared with.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct State {
+    pub pages: [Page; MAX_PAGES],
+    pub threads: [Thread; 3],
+    /// The plain set. An operation is applied to it in the same step in which
+    /// it takes effect in the tree, and its result is compared there.
+    pub set: Keys,
+    pub fault: Option<Fault>,
+    pub ops_left: u8,
+    pub merges_left: u8,
+    pub crashes_left: u8,
+    /// Whether a split was left unfinished: by a crash, or because there was
+    /// no page for the father.
+    pub abandoned: bool,
+}
+
+/// A deliberate mistake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broken {
+    /// The node pointer is added before the new page is linked.
+    ParentBeforeLink,
+    /// Nobody compares the key with the high key.
+    NoHighKeyCheck,
+    /// Merges don't wait for the threads that hold the index latch.
+    MergeWithoutIndexLatch,
+    /// A split lets go of the index latch between its steps.
+    IndexLatchPerStep,
+    /// The new page doesn't take over the flag of the page that is split.
+    FlagNotInherited,
+    /// Step 3 clears the flag of the page that was split, and doesn't look
+    /// whether it belongs to this split.
+    FlagClearedBlindly,
+    /// A merge doesn't finish splits first.
+    MergeIgnoresFlag,
+    /// The insert buffer is used for a page with the flag.
+    BufferIgnoresFlag,
+    /// A forward scan lets go of a page before it latches the next one.
+    ForwardScanLetsGo,
+}
+
+/// How a backward scan gets to the left neighbour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prev {
+    /// The design: it searches for the last page that begins below this one.
+    Unused,
+    /// The first proposal, which is **wrong**: a split sets `right.prev` in a
+    /// step of its own. In between, or if two of these steps overtake each
+    /// other, the link leads too far left, and the scan goes right from there.
+    Hint,
+    /// Also **wrong**: that step latches the new page and the right one
+    /// together, so that no late step can move the link back.
+    Exact,
+}
+
+/// The bounds of a run.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// At most 3.
+    pub threads: usize,
+    /// Keys are 1 to this, at most [`MAX_KEY`].
+    pub keys: u8,
+    /// Rows or node pointers per page.
+    pub page_size: u32,
+    /// Pages of the tablespace, less than [`MAX_PAGES`].
+    pub pages: usize,
+    /// What threads may do.
+    pub ops: Vec<Op>,
+    /// How many threads may scan at the same time.
+    pub scans: usize,
+    /// How many operations are started in total, or [`UNLIMITED`].
+    pub op_limit: u8,
+    pub merges: u8,
+    pub crashes: u8,
+    /// Rows inserted one after the other before the run starts.
+    pub start_with: Vec<u8>,
+    pub prev: Prev,
+    pub broken: Option<Broken>,
+    /// Checks only this property.
+    pub only: Option<&'static str>,
+    /// Instead of the properties, look for the situations of
+    /// [`SITUATIONS`]. A model in which they don't come up shows nothing.
+    pub situations: bool,
+    /// Counts states that differ only in page numbers or in the order of the
+    /// threads once. Off, a counterexample is easier to read.
+    pub symmetry: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            threads: 2,
+            keys: 4,
+            page_size: 2,
+            pages: MAX_PAGES - 1,
+            ops: vec![Op::Search, Op::Insert, Op::Delete],
+            scans: 1,
+            op_limit: UNLIMITED,
+            merges: 0,
+            crashes: 0,
+            start_with: vec![],
+            prev: Prev::Unused,
+            broken: None,
+            only: None,
+            situations: false,
+            symmetry: true,
+        }
+    }
+}
+
+/// A step, with the state it leads to.
+#[derive(Clone, PartialEq)]
+pub struct Action {
+    pub what: String,
+    pub next: Box<State>,
+}
+
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.what)
+    }
+}
+
+impl Page {
+    fn len(&self) -> u32 {
+        self.keys.count_ones()
+    }
+
+    /// The child whose node pointer is the last one at or below `key`.
+    /// And its key.
+    fn child_for(&self, key: u8) -> (u8, u8) {
+        let k = self.keys & below(key + 1);
+        if k == 0 {
+            return (NIL, 0);
+        }
+        (self.child[max_key(k) as usize], max_key(k))
+    }
+
+    fn insert(&mut self, key: u8, child: u8) {
+        self.keys |= bit(key);
+        self.child[key as usize] = child;
+    }
+
+    /// Keeps only `keep`.
+    fn retain(&mut self, keep: Keys) {
+        self.keys &= keep;
+        for k in 0..=MAX_KEY {
+            if self.keys & bit(k as u8) == 0 {
+                self.child[k] = NIL;
+            }
+        }
+    }
+}
+
+/// One line for each page, from the root to the leaves and from left to right,
+/// and one for each thread.
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut pages: Vec<_> = self.used().collect();
+        pages.sort_by_key(|(_, p)| (u8::MAX - p.level, p.low));
+        for (i, p) in pages {
+            write!(f, "  level {} page {i}:", p.level)?;
+            for k in (0..=MAX_KEY as u8).filter(|&k| p.keys & bit(k) != 0) {
+                match p.child[k as usize] {
+                    NIL => write!(f, " {k}")?,
+                    c => write!(f, " {k}->{c}")?,
+                }
+            }
+            write!(f, ", high {}, prev {}, next {}", p.high, p.prev, p.next)?;
+            writeln!(f, "{}", if p.unfinished { ", unfinished" } else { "" })?;
+        }
+        for t in self.threads.iter().filter(|t| t.pc != Pc::Idle) {
+            writeln!(f, "  {t:?}")?;
+        }
+        write!(f, "  fault: {:?}", self.fault)
+    }
+}
+
+impl State {
+    pub fn page(&self, p: u8) -> &Page {
+        &self.pages[p as usize]
+    }
+
+    fn page_mut(&mut self, p: u8) -> &mut Page {
+        &mut self.pages[p as usize]
+    }
+
+    /// The pages of the tree.
+    pub fn used(&self) -> impl Iterator<Item = (u8, &Page)> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.used)
+            .map(|(i, p)| (i as u8, p))
+    }
+
+    /// The page whose `next` is `p`.
+    pub fn left_of(&self, p: u8) -> Option<u8> {
+        self.used().find(|(_, q)| q.next == p).map(|(i, _)| i)
+    }
+
+    /// Whether a thread holds the latch of `p` from one step to the next, so
+    /// that nobody can change the page. Only forward scans do.
+    pub fn latched(&self, p: u8) -> bool {
+        self.threads.iter().any(|t| t.pc == Pc::ScanHolds && t.at == p)
+    }
+
+    pub fn all_idle(&self) -> bool {
+        self.threads.iter().all(|t| t.pc == Pc::Idle)
+    }
+
+    pub fn any_unfinished(&self) -> bool {
+        self.used().any(|(_, p)| p.unfinished)
+    }
+
+    /// The modify clock of `p` changes.
+    fn modified(&mut self, p: u8) {
+        for t in &mut self.threads {
+            if t.pc == Pc::ScanParked && t.at == p {
+                t.stale = true;
+            }
+        }
+    }
+
+    /// Free pages to choose from. They only differ if somebody still knows
+    /// the number of one.
+    fn free_pages(&self, limit: usize) -> Vec<u8> {
+        let mut out = vec![];
+        let mut unknown = None;
+        for p in 1..=limit as u8 {
+            if self.page(p).used {
+                continue;
+            }
+            if self.threads.iter().any(|t| t.knows(p))
+                || self.used().any(|(_, q)| q.child.contains(&p))
+            {
+                out.push(p);
+            } else if unknown.is_none() {
+                unknown = Some(p);
+            }
+        }
+        out.extend(unknown);
+        out
+    }
+
+    /// The same state with other page numbers and the threads in another
+    /// order: the one that stands for all of them.
+    pub fn canonical(&self, threads: usize) -> State {
+        let mut order: Vec<u8> = (1..MAX_PAGES as u8).collect();
+        order.sort_by_key(|&p| {
+            let q = self.page(p);
+            (p != ROOT, !q.used, q.level, q.low, p)
+        });
+        let mut map = [NIL; MAX_PAGES];
+        for (i, &p) in order.iter().enumerate() {
+            map[p as usize] = i as u8 + 1;
+        }
+        let m = |p: u8| map[p as usize];
+        let mut s = *self;
+        for &p in &order {
+            let mut q = *self.page(p);
+            q.next = m(q.next);
+            q.prev = m(q.prev);
+            q.child = q.child.map(m);
+            *s.page_mut(m(p)) = q;
+        }
+        let split = |x: Split| Split {
+            left: m(x.left),
+            new: m(x.new),
+            right: x.right.map(m),
+            ..x
+        };
+        for t in &mut s.threads {
+            t.at = m(t.at);
+            t.split = t.split.map(split);
+            t.split_above = t.split_above.map(split);
+            if let Pc::ScanWalk { came_from } = t.pc {
+                t.pc = Pc::ScanWalk { came_from: m(came_from) };
+            }
+        }
+        s.threads[..threads].sort();
+        s
+    }
+}
+
+impl Thread {
+    /// Whether the thread holds the index latch, shared.
+    pub fn holds_index_latch(&self, broken: Option<Broken>) -> bool {
+        match self.pc {
+            Pc::Idle | Pc::ScanHolds | Pc::ScanHop | Pc::ScanParked => false,
+            Pc::Down | Pc::ScanWalk { .. } => true,
+            // Within step 2 it is held in any case, on the way down.
+            Pc::Post if self.at != ROOT => true,
+            _ => broken != Some(Broken::IndexLatchPerStep),
+        }
+    }
+
+    /// The key that the way down leads to, and the level.
+    pub fn target(&self) -> (u8, u8) {
+        match (self.pc, self.split) {
+            (Pc::Post, Some(x)) => (x.key, x.level + 1),
+            _ => (self.key, 0),
+        }
+    }
+
+    fn knows(&self, p: u8) -> bool {
+        self.at == p
+            || matches!(self.pc, Pc::ScanWalk { came_from } if came_from == p)
+            || [self.split, self.split_above]
+                .iter()
+                .flatten()
+                .any(|x| x.left == p || x.new == p || x.right == Some(p))
+    }
+
+    fn is_writer(&self) -> bool {
+        matches!(self.op, Op::Insert | Op::BufferedInsert | Op::Delete)
+    }
+
+    fn is_scan(&self) -> bool {
+        matches!(self.op, Op::ScanForward | Op::ScanBackward)
+    }
+}
+
+/// The model: a [`Config`] and the initial state made from it.
+pub struct Tree {
+    pub config: Config,
+}
+
+/// Collects the states that one step of a thread can lead to.
+struct Steps<'a> {
+    c: &'a Config,
+    out: Vec<Action>,
+}
+
+impl Steps<'_> {
+    fn is(&self, b: Broken) -> bool {
+        self.c.broken == Some(b)
+    }
+
+    fn push(&mut self, what: String, s: State) {
+        self.out.push(Action { what, next: Box::new(s) });
+    }
+
+    fn fault(&mut self, what: &str, s: &State, i: usize, f: Fault) {
+        let mut n = *s;
+        n.fault = Some(f);
+        self.push(format!("T{i}: {what}: {f:?}"), n);
+    }
+
+    /// Thread `i` latches the next page.
+    fn step(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        if t.pc == Pc::Idle {
+            return;
+        }
+        if t.pc == Pc::ScanParked {
+            return self.scan_backward(s, i);
+        }
+        if !s.page(t.at).used {
+            return self.fault(
+                &format!("latches page {}", t.at),
+                s,
+                i,
+                Fault::FreedPage,
+            );
+        }
+        match t.pc {
+            Pc::Idle | Pc::ScanParked => {}
+            Pc::Down | Pc::Post => self.descend(s, i),
+            Pc::FindRight => self.find_right(s, i),
+            Pc::SetPrev => self.set_prev(s, i),
+            Pc::ClearFlag => self.clear_flag(s, i),
+            Pc::ScanHolds => self.scan_forward(s, i),
+            Pc::ScanHop => {
+                let mut n = *s;
+                self.scan_reads(&mut n, i, t.at, true);
+                self.push(format!("T{i}: scan reads page {}", t.at), n);
+            }
+            Pc::ScanWalk { came_from } => self.scan_walk(s, i, came_from),
+            Pc::LinkLate => self.link_late(s, i),
+        }
+    }
+
+    /// One page of the way down, or to the right.
+    fn descend(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let p = *s.page(t.at);
+        let (key, level) = t.target();
+        let mut n = *s;
+        let name = if t.pc == Pc::Post { "step 2" } else { "search" };
+        let (go, low) = if key >= p.high && !self.is(Broken::NoHighKeyCheck) {
+            // The page was split. The link leads to the rest.
+            (p.next, p.high)
+        } else if p.level > level {
+            p.child_for(key)
+        } else if p.level < level {
+            return self.fault(name, s, i, Fault::Unexpected);
+        } else {
+            return match t.pc {
+                Pc::Post => self.post(s, i),
+                _ => self.leaf(s, i),
+            };
+        };
+        if go == NIL {
+            return self.fault(name, s, i, Fault::Unexpected);
+        }
+        // Instead of buffering a row, the page above the leaf is as far as
+        // this step gets.
+        if t.op == Op::BufferedInsert
+            && t.pc == Pc::Down
+            && p.level == 1
+            && key < p.high
+        {
+            self.buffer(s, i, go);
+        }
+        n.threads[i].at = go;
+        n.threads[i].low = low;
+        self.push(format!("T{i}: {name} for {key}: page {} to {go}", t.at), n);
+        // A writer may take over an unfinished split that it comes across.
+        if t.is_writer()
+            && t.pc == Pc::Down
+            && t.split.is_none()
+            && p.unfinished
+        {
+            n.threads[i].split = Some(take_over(t.at, &p));
+            self.push(
+                format!(
+                    "T{i}: {name} for {key}: page {} to {go}, and will \
+                     finish its split",
+                    t.at
+                ),
+                n,
+            );
+        }
+    }
+
+    /// The insert buffer: the leaf isn't in the buffer pool, and the row is
+    /// buffered for it while its father is latched. The row counts as being
+    /// on the leaf from now on, because whoever reads the leaf merges it
+    /// first.
+    fn buffer(&mut self, s: &State, i: usize, leaf: u8) {
+        let t = s.threads[i];
+        let p = s.page(leaf);
+        if !p.used
+            || s.latched(leaf)
+            || p.len() >= self.c.page_size
+            // The entry has the primary key in it, so it can't be there.
+            || s.set & bit(t.key) != 0
+        {
+            return;
+        }
+        // The free bits of a page with the flag are 0.
+        if p.unfinished && !self.is(Broken::BufferIgnoresFlag) {
+            return;
+        }
+        let mut n = *s;
+        n.set |= bit(t.key);
+        n.page_mut(leaf).insert(t.key, NIL);
+        n.threads[i] = IDLE;
+        self.push(format!("T{i}: buffers row {} for page {leaf}", t.key), n);
+    }
+
+    /// The leaf that the key belongs to.
+    fn leaf(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let p = *s.page(t.at);
+        let mut n = *s;
+        if t.is_scan() {
+            self.scan_reads(&mut n, i, t.at, false);
+            return self.push(format!("T{i}: scan reads page {}", t.at), n);
+        }
+        let there = p.keys & bit(t.key) != 0;
+        // The operation takes effect here, unless the page has to be split.
+        if there != (s.set & bit(t.key) != 0) {
+            n.fault = Some(Fault::WrongAnswer);
+        }
+        let what = match t.op {
+            Op::Search => format!("T{i}: finds {}: {there}", t.key),
+            Op::Delete => {
+                if there && s.latched(t.at) {
+                    return;
+                }
+                n.set &= !bit(t.key);
+                n.page_mut(t.at).retain(!bit(t.key));
+                for u in &mut n.threads {
+                    u.always_there &= !bit(t.key);
+                }
+                format!("T{i}: deletes row {} from page {}", t.key, t.at)
+            }
+            _ if there => format!("T{i}: row {} exists", t.key),
+            _ if s.latched(t.at) => return,
+            _ if p.len() < self.c.page_size => {
+                n.set |= bit(t.key);
+                n.page_mut(t.at).insert(t.key, NIL);
+                format!("T{i}: inserts row {} in page {}", t.key, t.at)
+            }
+            _ if n.fault.is_some() => format!("T{i}: finds a full page"),
+            _ => return self.split_or_raise(s, i, t.key, NIL),
+        };
+        let mut done = n;
+        self.finish_or_idle(&mut n, i);
+        self.push(what.clone(), n);
+        if t.is_writer() && t.split.is_none() && p.unfinished {
+            done.threads[i].split = Some(take_over(t.at, &p));
+            self.finish_or_idle(&mut done, i);
+            self.push(format!("{what}, and will finish its split"), done);
+        }
+    }
+
+    /// The thread's own operation is done. If it took over a split it goes
+    /// on with that.
+    fn finish_or_idle(&self, n: &mut State, i: usize) {
+        let t = &mut n.threads[i];
+        *t = match t.split {
+            Some(x) => finishing(x),
+            None => IDLE,
+        };
+    }
+
+    /// A full page `at`: step 1, or the root gets a level more.
+    fn split_or_raise(&mut self, s: &State, i: usize, key: u8, child: u8) {
+        let t = s.threads[i];
+        let free = s.free_pages(self.c.pages);
+        if free.is_empty() {
+            // No space. A row isn't inserted, and a split stays unfinished.
+            let mut n = *s;
+            n.abandoned |= t.pc == Pc::Post;
+            n.threads[i] = IDLE;
+            return self.push(format!("T{i}: out of space"), n);
+        }
+        for new in free {
+            if t.at == ROOT {
+                self.raise(s, i, new);
+            } else if self.is(Broken::ParentBeforeLink) && t.pc == Pc::Down {
+                self.copy_half(s, i, new);
+            } else {
+                self.split(s, i, key, child, new);
+            }
+        }
+    }
+
+    /// `btr_root_raise_and_insert`: the content of the root moves to a new
+    /// page below it. The thread looks at the root again afterwards.
+    fn raise(&mut self, s: &State, i: usize, new: u8) {
+        let mut n = *s;
+        let root = *s.page(ROOT);
+        *n.page_mut(new) = root;
+        let r = n.page_mut(ROOT);
+        r.level += 1;
+        r.retain(0);
+        r.insert(0, new);
+        n.modified(ROOT);
+        self.push(format!("T{i}: raises the root to page {new}"), n);
+    }
+
+    /// Step 1: `P` and the new page, which nobody knows yet.
+    fn split(&mut self, s: &State, i: usize, key: u8, child: u8, new: u8) {
+        let t = s.threads[i];
+        let mut whole = *s.page(t.at);
+        whole.insert(key, child);
+        // Any key but the first can become the first one of the new page.
+        for first in 1..=self.c.keys {
+            if whole.keys & bit(first) == 0
+                || whole.keys & below(first) == 0
+                || (whole.keys & below(first)).count_ones() > self.c.page_size
+                || (whole.keys & from(first)).count_ones() > self.c.page_size
+            {
+                continue;
+            }
+            let mut n = *s;
+            let mut left = whole;
+            left.retain(below(first));
+            left.high = first;
+            left.next = new;
+            left.unfinished = true;
+            let mut right = whole;
+            right.retain(from(first));
+            right.prev = t.at;
+            right.low = first;
+            // The flag is about the right neighbour, and that is the new
+            // page's now.
+            right.unfinished =
+                whole.unfinished && !self.is(Broken::FlagNotInherited);
+            *n.page_mut(t.at) = left;
+            *n.page_mut(new) = right;
+            n.modified(t.at);
+            let x = Split {
+                level: whole.level,
+                key: first,
+                left: t.at,
+                new,
+                right: Some(whole.next),
+            };
+            if t.pc == Pc::Post {
+                // The pointer to the split below is on its page now.
+                n.threads[i].split_above = Some(x);
+                self.posted(&mut n, i);
+            } else {
+                n.set |= bit(key);
+                n.threads[i] = finishing(x);
+            }
+            self.push(
+                format!(
+                    "T{i}: step 1: splits page {} at {first}, new page {new}",
+                    t.at
+                ),
+                n,
+            );
+        }
+    }
+
+    /// Step 2: `at` is the father of the new page.
+    fn post(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let Some(x) = t.split else { return };
+        let p = s.page(t.at);
+        let mut n = *s;
+        if p.keys & bit(x.key) != 0 {
+            // Somebody else was here before.
+            if p.child[x.key as usize] != x.new {
+                return self.fault("step 2", s, i, Fault::PointerClash);
+            }
+        } else if p.len() < self.c.page_size {
+            n.page_mut(t.at).insert(x.key, x.new);
+        } else {
+            return self.split_or_raise(s, i, x.key, x.new);
+        }
+        self.posted(&mut n, i);
+        self.push(
+            format!(
+                "T{i}: step 2: page {} points to page {} at {}",
+                t.at, x.new, x.key
+            ),
+            n,
+        );
+    }
+
+    /// After step 2.
+    fn posted(&self, n: &mut State, i: usize) {
+        let t = &mut n.threads[i];
+        let Some(x) = t.split else { return };
+        if self.is(Broken::ParentBeforeLink) && x.level == 0 {
+            t.pc = Pc::LinkLate;
+            t.at = x.left;
+        } else {
+            (t.pc, t.at) = match (self.c.prev, x.right) {
+                (Prev::Unused, _) => (Pc::ClearFlag, x.left),
+                (Prev::Hint, None) => (Pc::FindRight, x.new),
+                _ => (Pc::SetPrev, x.new),
+            };
+        }
+    }
+
+    /// `Prev::Hint`: looks which page is right of the new one.
+    fn find_right(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let next = s.page(t.at).next;
+        let mut n = *s;
+        n.threads[i].pc = Pc::SetPrev;
+        if let Some(x) = &mut n.threads[i].split {
+            x.right = Some(next);
+        }
+        self.push(format!("T{i}: sees that page {}.next is {next}", t.at), n);
+    }
+
+    /// `Prev::Hint` and `Exact`: the `prev` link of the page to the right.
+    /// With `Hint`, others may have split the new page meanwhile and set the
+    /// link to a page further right. Then this moves it back to the left.
+    fn set_prev(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let Some(x) = t.split else { return };
+        let right = match (self.c.prev, x.right) {
+            (Prev::Hint, Some(right)) => right,
+            _ => s.page(t.at).next,
+        };
+        let mut n = *s;
+        n.threads[i].pc = Pc::ClearFlag;
+        n.threads[i].at = x.left;
+        if right != NIL {
+            if !s.page(right).used {
+                return self.fault("sets prev", s, i, Fault::FreedPage);
+            }
+            if s.latched(right) {
+                return;
+            }
+            n.page_mut(right).prev = t.at;
+        }
+        self.push(format!("T{i}: sets page {right}.prev = {}", t.at), n);
+    }
+
+    /// Step 3: the flag on the page left of the new one.
+    fn clear_flag(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let Some(x) = t.split else { return };
+        let mut n = *s;
+        let next = s.page(t.at).next;
+        if next == x.new || self.is(Broken::FlagClearedBlindly) {
+            if s.latched(t.at) {
+                return;
+            }
+            n.page_mut(t.at).unfinished = false;
+            next_split(&mut n.threads[i]);
+        } else if next == NIL {
+            return self.fault("step 3", s, i, Fault::Unexpected);
+        } else {
+            n.threads[i].at = next;
+        }
+        self.push(format!("T{i}: step 3: at page {}", t.at), n);
+    }
+
+    /// `ParentBeforeLink`: the upper half is copied to the new page, but the
+    /// old page stays as it is.
+    fn copy_half(&mut self, s: &State, i: usize, new: u8) {
+        let t = s.threads[i];
+        let p = *s.page(t.at);
+        let first = max_key(p.keys);
+        let mut n = *s;
+        let mut right = p;
+        right.retain(from(first));
+        right.prev = t.at;
+        right.low = first;
+        *n.page_mut(new) = right;
+        n.threads[i] = Thread {
+            op: t.op,
+            key: t.key,
+            ..finishing(Split {
+                level: 0,
+                key: first,
+                left: t.at,
+                new,
+                right: Some(p.next),
+            })
+        };
+        self.push(
+            format!("T{i}: copies page {} from {first} to page {new}", t.at),
+            n,
+        );
+    }
+
+    fn link_late(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let Some(x) = t.split else { return };
+        if s.latched(t.at) {
+            return;
+        }
+        let mut n = *s;
+        let p = n.page_mut(t.at);
+        p.retain(below(x.key));
+        p.high = x.key;
+        p.next = x.new;
+        // The insert starts again; the rest of the split doesn't matter here.
+        n.threads[i] =
+            Thread { pc: Pc::Down, op: t.op, key: t.key, at: ROOT, ..IDLE };
+        self.push(format!("T{i}: links page {} to {}", t.at, x.new), n);
+    }
+
+    /// A scan has latched the leaf `p` and reads its rows. `by_link`: it came
+    /// from the neighbour, so every row has to be new.
+    fn scan_reads(&mut self, n: &mut State, i: usize, p: u8, by_link: bool) {
+        let q = *n.page(p);
+        let coupled = !self.is(Broken::ForwardScanLetsGo);
+        let t = &mut n.threads[i];
+        let new = if t.op == Op::ScanForward {
+            from(t.bound)
+        } else {
+            below(t.bound)
+        };
+        if by_link && q.keys & !new != 0 {
+            n.fault = Some(Fault::WrongScan);
+            return;
+        }
+        let rows = q.keys & new;
+        t.found |= rows;
+        if t.op == Op::ScanForward {
+            t.bound = q.high;
+            if q.next == NIL {
+                self.scan_ends(n, i);
+            } else if coupled {
+                t.pc = Pc::ScanHolds;
+                t.at = p;
+            } else {
+                t.pc = Pc::ScanHop;
+                t.at = q.next;
+            }
+        } else if self.c.prev == Prev::Unused {
+            // On to the last page that begins below this one.
+            t.bound = t.low;
+            if t.bound == 0 {
+                self.scan_ends(n, i);
+            } else {
+                *t = Thread {
+                    pc: Pc::Down,
+                    key: t.bound - 1,
+                    at: ROOT,
+                    low: 0,
+                    ..*t
+                };
+            }
+        } else {
+            if rows != 0 {
+                t.bound = min_key(rows);
+            }
+            t.pc = Pc::ScanParked;
+            t.at = p;
+            t.stale = false;
+        }
+    }
+
+    fn scan_ends(&self, n: &mut State, i: usize) {
+        let t = n.threads[i];
+        if t.always_there & !t.found != 0 {
+            n.fault = Some(Fault::WrongScan);
+        }
+        n.threads[i] = IDLE;
+    }
+
+    /// `move_to_next_page`: latches the next page before it lets go of this
+    /// one. Or the scan stores its position, lets go, and searches again
+    /// later.
+    fn scan_forward(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let next = s.page(t.at).next;
+        let mut n = *s;
+        if s.page(next).used {
+            self.scan_reads(&mut n, i, next, true);
+            self.push(format!("T{i}: scan goes right to page {next}"), n);
+        } else {
+            self.fault("scan goes right", s, i, Fault::FreedPage);
+        }
+        let mut n = *s;
+        n.threads[i] =
+            Thread { pc: Pc::Down, key: t.bound, at: ROOT, low: 0, ..t };
+        self.push(format!("T{i}: scan lets go, searches {}", t.bound), n);
+    }
+
+    /// `Prev::Hint` and `Exact`: takes the index latch, so that no page can
+    /// disappear, and latches the page again. If it hasn't changed, its
+    /// `prev` is good to start from. Otherwise the scan searches.
+    fn scan_backward(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let mut n = *s;
+        if t.bound <= 1 {
+            self.scan_ends(&mut n, i);
+            return self.push(format!("T{i}: scan ends"), n);
+        }
+        // The last page with keys below the bound (`PAGE_CUR_L`).
+        n.threads[i] =
+            Thread { pc: Pc::Down, key: t.bound - 1, at: ROOT, low: 0, ..t };
+        n.threads[i].stale = false;
+        self.push(format!("T{i}: scan searches below {}", t.bound), n);
+        if t.stale {
+            return;
+        }
+        if !s.page(t.at).used {
+            return self.fault("scan goes left", s, i, Fault::FreedPage);
+        }
+        let mut n = *s;
+        let prev = s.page(t.at).prev;
+        if prev == NIL {
+            self.scan_ends(&mut n, i);
+            self.push(format!("T{i}: scan ends"), n);
+        } else {
+            n.threads[i].pc = Pc::ScanWalk { came_from: t.at };
+            n.threads[i].at = prev;
+            self.push(format!("T{i}: scan goes left to page {prev}"), n);
+        }
+    }
+
+    /// To the right from the `prev` link, up to the neighbour of the page
+    /// the scan came from.
+    fn scan_walk(&mut self, s: &State, i: usize, came_from: u8) {
+        let t = s.threads[i];
+        let mut n = *s;
+        let next = s.page(t.at).next;
+        if next == came_from {
+            self.scan_reads(&mut n, i, t.at, true);
+            self.push(format!("T{i}: scan reads page {}", t.at), n);
+        } else if next == NIL {
+            self.fault("scan walks right", s, i, Fault::Unexpected);
+        } else {
+            n.threads[i].at = next;
+            self.push(format!("T{i}: scan walks right to {next}"), n);
+        }
+    }
+
+    /// `btr_compress` under the exclusive index latch, in one step: the page
+    /// `m` goes into its left neighbour `l`. The pages are latched too, so a
+    /// scan that holds one of them is waited for. `into_right`: the other way
+    /// round, which the engine does if there is no left neighbour. The result
+    /// is the same but for the page number.
+    fn merge(&mut self, s: &State, l: u8, into_right: bool) {
+        let (lp, m) = (*s.page(l), s.page(l).next);
+        if m == NIL {
+            return;
+        }
+        let mp = *s.page(m);
+        if !mp.used
+            || lp.len() + mp.len() > self.c.page_size
+            || s.latched(l)
+            || s.latched(m)
+            || (mp.next != NIL && s.latched(mp.next))
+            || (into_right && s.left_of(l).is_some_and(|k| s.latched(k)))
+        {
+            return;
+        }
+        // An unfinished split is finished first. That isn't an action of its
+        // own: the merging thread takes the same steps as a writer that
+        // takes the split over, and nobody interferes.
+        if (lp.unfinished || mp.unfinished)
+            && !self.is(Broken::MergeIgnoresFlag)
+        {
+            return;
+        }
+        let mut n = *s;
+        let left = n.page_mut(l);
+        left.keys |= mp.keys;
+        for k in 0..=MAX_KEY {
+            if mp.keys & bit(k as u8) != 0 {
+                left.child[k] = mp.child[k];
+            }
+        }
+        left.high = mp.high;
+        left.next = mp.next;
+        if mp.next != NIL {
+            n.page_mut(mp.next).prev = l;
+        }
+        // The node pointer to `m` goes. If it was the first one of the
+        // father, the father now begins at the next one, and everything that
+        // mentions the old limit has to change with it: the high key of the
+        // father's left neighbour, and the pointers above.
+        let old = mp.low;
+        let father = s
+            .used()
+            .find(|(_, q)| q.level == mp.level + 1 && q.keys & bit(old) != 0)
+            .map(|(f, _)| f);
+        if let Some(f) = father {
+            let mut fp = *n.page(f);
+            fp.retain(!bit(old));
+            if fp.keys == 0 {
+                return; // The father would go as well. Not modelled.
+            }
+            let first = min_key(fp.keys);
+            let was_first = fp.low == old;
+            *n.page_mut(f) = fp;
+            if was_first {
+                for q in n.pages.iter_mut().filter(|q| q.level > mp.level) {
+                    if q.level > mp.level + 1 && q.keys & bit(old) != 0 {
+                        let c = q.child[old as usize];
+                        q.retain(!bit(old));
+                        q.insert(first, c);
+                    }
+                    if q.low == old {
+                        q.low = first;
+                    }
+                    if q.high == old {
+                        q.high = first;
+                    }
+                }
+            }
+        }
+        *n.page_mut(m) = FREE;
+        if into_right {
+            *n.page_mut(m) = *n.page(l);
+            *n.page_mut(l) = FREE;
+            for q in &mut n.pages {
+                q.child = q.child.map(|c| if c == l { m } else { c });
+                q.next = if q.next == l { m } else { q.next };
+            }
+            if mp.next != NIL {
+                n.page_mut(mp.next).prev = m;
+            }
+        }
+        n.modified(l);
+        n.modified(m);
+        n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+        let (from, to) = if into_right { (l, m) } else { (m, l) };
+        self.push(format!("merge: page {from} into page {to}"), n);
+    }
+
+    /// `btr_lift_page_up`: the only child of the root moves into it.
+    fn lift(&mut self, s: &State) {
+        let root = s.page(ROOT);
+        if root.level == 0 || root.len() != 1 || s.latched(ROOT) {
+            return;
+        }
+        let c = root.child[0];
+        let p = *s.page(c);
+        if p.next != NIL || s.latched(c) {
+            return;
+        }
+        let mut n = *s;
+        *n.page_mut(ROOT) = p;
+        *n.page_mut(c) = FREE;
+        n.modified(ROOT);
+        n.modified(c);
+        n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+        self.push(format!("lifts page {c} into the root"), n);
+    }
+}
+
+fn take_over(left: u8, p: &Page) -> Split {
+    Split { level: p.level, key: p.high, left, new: p.next, right: None }
+}
+
+/// A thread that goes on with step 2 of `x`.
+fn finishing(x: Split) -> Thread {
+    // Which writer it is doesn't matter any more.
+    Thread { pc: Pc::Post, op: Op::Insert, at: ROOT, split: Some(x), ..IDLE }
+}
+
+/// `split` is finished; the one above it is next.
+fn next_split(t: &mut Thread) {
+    *t = match t.split_above {
+        Some(x) => finishing(x),
+        None => IDLE,
+    };
+}
+
+impl Tree {
+    pub fn new(config: Config) -> Self {
+        assert!(config.threads <= 3 && config.keys as usize <= MAX_KEY);
+        assert!(config.pages < MAX_PAGES);
+        Tree { config }
+    }
+
+    /// The state in which a run starts.
+    pub fn start(&self) -> State {
+        let mut s = State {
+            pages: [FREE; MAX_PAGES],
+            threads: [IDLE; 3],
+            set: 0,
+            fault: None,
+            ops_left: UNLIMITED,
+            merges_left: 0,
+            crashes_left: 0,
+            abandoned: false,
+        };
+        s.pages[ROOT as usize] = Page { used: true, high: INF, ..FREE };
+        for &key in &self.config.start_with {
+            s.threads[0] =
+                Thread { pc: Pc::Down, op: Op::Insert, key, at: ROOT, ..IDLE };
+            s = self.run_alone(s, 0);
+            assert!(s.fault.is_none() && !s.any_unfinished());
+        }
+        s.ops_left = self.config.op_limit;
+        s.merges_left = self.config.merges;
+        s.crashes_left = self.config.crashes;
+        s
+    }
+
+    /// Lets thread `i` take steps until it is idle, always the last one of
+    /// those it can choose from (it takes over splits it comes across).
+    pub fn run_alone(&self, mut s: State, i: usize) -> State {
+        for _ in 0..200 {
+            if s.threads[i].pc == Pc::Idle || s.fault.is_some() {
+                return s;
+            }
+            let mut steps = Steps { c: &self.config, out: vec![] };
+            steps.step(&s, i);
+            match steps.out.pop() {
+                Some(a) => s = *a.next,
+                None => return s,
+            }
+        }
+        panic!("thread {i} doesn't come to an end: {s:#?}");
+    }
+
+    pub fn successors(&self, s: &State) -> Vec<Action> {
+        let c = &self.config;
+        if s.fault.is_some() {
+            return vec![];
+        }
+        let mut steps = Steps { c, out: vec![] };
+        for i in 0..c.threads {
+            if s.threads[i].pc != Pc::Idle {
+                steps.step(s, i);
+            }
+        }
+        // Idle threads are all the same.
+        let idle = (0..c.threads).find(|&i| s.threads[i].pc == Pc::Idle);
+        if let Some(i) = idle.filter(|_| s.ops_left > 0) {
+            let scans = s.threads.iter().filter(|t| t.is_scan()).count();
+            for &op in &c.ops {
+                let mut t = Thread { pc: Pc::Down, op, at: ROOT, ..IDLE };
+                if t.is_scan() {
+                    if scans >= c.scans {
+                        continue;
+                    }
+                    t.always_there = s.set;
+                    (t.key, t.bound) = match op {
+                        Op::ScanForward => (1, 1),
+                        _ => (c.keys, c.keys + 1),
+                    };
+                }
+                let keys =
+                    if t.is_scan() { t.key..=t.key } else { 1..=c.keys };
+                for key in keys {
+                    let mut n = *s;
+                    n.threads[i] = Thread { key, ..t };
+                    n.ops_left -= u8::from(n.ops_left != UNLIMITED);
+                    steps.push(format!("T{i}: starts {op:?} {key}"), n);
+                }
+            }
+        }
+        // The exclusive index latch waits for everybody who holds it shared.
+        let index_free = c.broken == Some(Broken::MergeWithoutIndexLatch)
+            || !s.threads.iter().any(|t| t.holds_index_latch(c.broken));
+        if s.merges_left > 0 && index_free {
+            for (l, _) in s.used() {
+                steps.merge(s, l, false);
+                steps.merge(s, l, true);
+            }
+            steps.lift(s);
+        }
+        // A crash. Recovery replays whole mini-transactions, in order, so
+        // the pages are as they were after some step, and the threads are
+        // gone. An earlier state than this one is covered by a crash there.
+        if s.crashes_left > 0 && !s.all_idle() {
+            let mut n = *s;
+            n.threads = [IDLE; 3];
+            n.crashes_left -= 1;
+            n.abandoned = true;
+            steps.push("crash".into(), n);
+        }
+        if c.symmetry {
+            for a in &mut steps.out {
+                *a.next = a.next.canonical(c.threads);
+            }
+        }
+        steps.out
+    }
+}
+
+/// The names of the properties, for [`Config::only`] and the tests.
+pub mod property {
+    pub const ANSWERS: &str = "right answers";
+    pub const SCANS: &str = "right scans";
+    pub const STEPS: &str = "no step meets something unexpected";
+    pub const CHAIN: &str = "nothing gets lost";
+    pub const POINTERS: &str = "pointers lead to the right page";
+    pub const SEARCH: &str = "a search is never too far right";
+    pub const PREV: &str = "prev is never too far right";
+    pub const FLAG: &str = "a missing pointer has a flag";
+    pub const FINISHED: &str = "without a crash nothing stays unfinished";
+    pub const TAKEN_OVER: &str = "one writer completes a split";
+}
+use property::*;
+
+/// Following `next` from the first page of a level gives all its pages, and
+/// each begins where the one before ends. So does every row lie on the one
+/// leaf that its key belongs to, and the leaves together hold the set.
+fn chain(_: &Tree, s: &State) -> bool {
+    let mut rows = 0;
+    for level in 0..=s.page(ROOT).level {
+        let on_level = || s.used().filter(|(_, p)| p.level == level);
+        let Some((mut at, _)) = on_level().find(|(_, p)| p.low == 0) else {
+            return false;
+        };
+        let mut n = 1;
+        loop {
+            let p = s.page(at);
+            let range = below(p.high) & from(p.low);
+            if p.low >= p.high || p.keys & !range != 0 {
+                return false;
+            }
+            if level == 0 {
+                rows |= p.keys;
+            } else if p.keys & bit(p.low) == 0 {
+                return false; // The first pointer begins where the page does.
+            }
+            if p.next == NIL {
+                if p.high != INF {
+                    return false;
+                }
+                break;
+            }
+            let q = s.page(p.next);
+            if !q.used || q.level != level || q.low != p.high {
+                return false;
+            }
+            at = p.next;
+            n += 1;
+        }
+        if n != on_level().count() {
+            return false;
+        }
+    }
+    rows == s.set && s.used().all(|(_, p)| p.level <= s.page(ROOT).level)
+}
+
+fn pointers(_: &Tree, s: &State) -> bool {
+    s.used().filter(|(_, p)| p.level > 0).all(|(_, p)| {
+        (0..=MAX_KEY as u8).filter(|&k| p.keys & bit(k) != 0).all(|k| {
+            let c = s.page(p.child[k as usize]);
+            c.used && c.level + 1 == p.level && c.low == k
+        })
+    })
+}
+
+/// Neither has the thread a wrong idea of where the page begins.
+fn search(t: &Tree, s: &State) -> bool {
+    s.threads
+        .iter()
+        .filter(|t| matches!(t.pc, Pc::Down | Pc::Post))
+        .filter(|u| u.holds_index_latch(t.config.broken))
+        .all(|t| {
+            let (key, level) = t.target();
+            let p = s.page(t.at);
+            p.used && p.low <= key && p.low == t.low && p.level >= level
+        })
+}
+
+/// Only the first page of a level has no `prev`. If the links are followed,
+/// they lead to a page further left.
+fn prev(t: &Tree, s: &State) -> bool {
+    s.used().all(|(_, p)| {
+        let q = s.page(p.prev);
+        (p.prev == NIL) == (p.low == 0)
+            && (p.prev == NIL
+                || t.config.prev == Prev::Unused
+                || (q.used && q.level == p.level && q.low < p.low))
+    })
+}
+
+fn flag(_: &Tree, s: &State) -> bool {
+    s.used().filter(|&(i, _)| i != ROOT).all(|(i, p)| {
+        s.used().any(|(_, f)| {
+            f.level == p.level + 1
+                && f.keys & bit(p.low) != 0
+                && f.child[p.low as usize] == i
+        }) || s.left_of(i).is_some_and(|l| s.page(l).unfinished)
+    })
+}
+
+/// In a state without running threads, one writer that comes across an
+/// unfinished split completes it.
+fn taken_over(t: &Tree, s: &State) -> bool {
+    if !s.all_idle() || s.fault.is_some() {
+        return true;
+    }
+    s.used().filter(|(_, p)| p.unfinished).all(|(i, p)| {
+        let mut n = *s;
+        n.abandoned = false;
+        n.threads[0] = finishing(take_over(i, p));
+        let n = t.run_alone(n, 0);
+        n.fault.is_none()
+            && n.all_idle()
+            && n.used().all(|(_, q)| !q.unfinished || q.next != p.next)
+            && s.used().filter(|(_, p)| p.unfinished).count()
+                > n.used().filter(|(_, p)| p.unfinished).count()
+            && chain(t, &n)
+            && pointers(t, &n)
+            && flag(t, &n)
+            || n.abandoned // out of space
+    })
+}
+
+/// Whether the node pointer of `p` is there.
+fn posted(s: &State, p: u8) -> bool {
+    let q = s.page(p);
+    s.used()
+        .any(|(_, f)| f.level == q.level + 1 && f.child[q.low as usize] == p)
+}
+
+type Condition = fn(&Tree, &State) -> bool;
+
+/// Situations that have to come up in a run that is worth something.
+pub const SITUATIONS: [(&str, Condition); 8] = [
+    ("the tree has three levels", |_, s| s.page(ROOT).level == 2),
+    ("a page is split again before the first pointer is there", |_, s| {
+        s.used().any(|(_, p)| {
+            p.next != NIL
+                && !posted(s, p.next)
+                && s.page(p.next).next != NIL
+                && !posted(s, s.page(p.next).next)
+        })
+    }),
+    ("the pointer to the later page is there first", |_, s| {
+        s.used().any(|(_, p)| {
+            p.next != NIL && !posted(s, p.next) && {
+                let n = s.page(p.next);
+                n.next != NIL && posted(s, n.next) && n.unfinished
+            }
+        })
+    }),
+    ("a search is two pages too far left", |_, s| {
+        s.threads.iter().any(|t| {
+            let p = s.page(t.at);
+            t.pc == Pc::Down
+                && p.level == 0
+                && p.next != NIL
+                && s.page(p.next).high <= t.key
+        })
+    }),
+    ("a split looks for the father below the root", |_, s| {
+        s.threads.iter().any(|t| t.pc == Pc::Post && t.at != ROOT)
+    }),
+    ("two threads finish the same split", |_, s| {
+        s.threads.iter().enumerate().any(|(i, t)| {
+            t.split.is_some_and(|x| {
+                s.threads[..i]
+                    .iter()
+                    .any(|u| u.split.is_some_and(|y| y.new == x.new))
+            })
+        })
+    }),
+    ("a crash leaves unfinished splits on two levels", |_, s| {
+        s.all_idle()
+            && s.used().any(|(_, p)| p.unfinished && p.level == 0)
+            && s.used().any(|(_, p)| p.unfinished && p.level > 0)
+    }),
+    ("a backward scan is past a page that was split meanwhile", |_, s| {
+        s.threads.iter().any(|t| {
+            t.op == Op::ScanBackward
+                && t.pc == Pc::Down
+                && s.page(t.at).level == 0
+                && s.page(t.at).high < t.bound
+        })
+    }),
+];
+
+impl Model for Tree {
+    type State = State;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<State> {
+        vec![self.start()]
+    }
+
+    fn actions(&self, s: &State, actions: &mut Vec<Action>) {
+        actions.extend(self.successors(s));
+    }
+
+    fn next_state(&self, _: &State, a: Action) -> Option<State> {
+        Some(*a.next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut all = vec![
+            Property::always(ANSWERS, |_, s: &State| {
+                s.fault != Some(Fault::WrongAnswer)
+            }),
+            Property::always(SCANS, |_, s: &State| {
+                s.fault != Some(Fault::WrongScan)
+            }),
+            Property::always(STEPS, |_, s: &State| {
+                !matches!(
+                    s.fault,
+                    Some(
+                        Fault::FreedPage
+                            | Fault::PointerClash
+                            | Fault::Unexpected
+                    )
+                )
+            }),
+            Property::always(CHAIN, chain),
+            Property::always(POINTERS, pointers),
+            Property::always(SEARCH, search),
+            Property::always(PREV, prev),
+            Property::always(FLAG, flag),
+            Property::always(FINISHED, |_, s: &State| {
+                s.abandoned || !s.all_idle() || !s.any_unfinished()
+            }),
+            Property::always(TAKEN_OVER, taken_over),
+        ];
+        if self.config.situations {
+            return SITUATIONS
+                .map(|(name, c)| Property::sometimes(name, c))
+                .to_vec();
+        }
+        if let Some(only) = self.config.only {
+            all.retain(|p| p.name == only);
+        }
+        all
+    }
+}
