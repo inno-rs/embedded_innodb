@@ -110,3 +110,16 @@ harness = false
 # The models in spec/ look at millions of states, also in tests.
 [profile.dev.package.spec]
 opt-level = 3
+
+# Tests spend much of their time in these. They compile in seconds, and all
+# dependencies together would take minutes.
+[profile.dev.package.libz-sys]
+opt-level = 3
+
+[profile.dev.package.turmoil-fs]
+opt-level = 3
+
+# Backtraces keep their lines. Only a debugger would need more, and the build
+# takes a fifth less time and half the space.
+[profile.test]
+debug = "line-tables-only"

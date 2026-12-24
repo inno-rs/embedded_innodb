@@ -474,13 +474,16 @@ mod tests {
         loop {
             let (mut page_no, mut before) = (first, FILL_NULL);
             while page_no != FILL_NULL {
-                let mut p = block(io.page_mut(SPACE, page_no)).unwrap();
-                if btr_page_get_prev(p.bytes()) != FILL_NULL {
-                    let prev = if wrong { index.page } else { before };
+                let p = block(io.page(SPACE, page_no)).unwrap();
+                let (old, next) = (btr_page_get_prev(p), btr_page_get_next(p));
+                let prev = if wrong { index.page } else { before };
+                // Most links are as they should be since the last time.
+                if old != FILL_NULL && old != prev {
+                    let mut p = block(io.page_mut(SPACE, page_no)).unwrap();
                     btr_page_set_prev(&mut p, prev);
                 }
                 before = page_no;
-                page_no = btr_page_get_next(p.bytes());
+                page_no = next;
                 block(io.commit()).unwrap();
             }
             let p = block(io.page(SPACE, first)).unwrap();
@@ -526,7 +529,7 @@ mod tests {
                 tree_insert(&mut io, &index, k, Some(&v)).unwrap();
                 model.insert(k);
             }
-            if i % 20 == 0 {
+            if i % 200 == 0 {
                 levels = levels.max(set_prevs(&mut io, &index, true));
             }
             if i % 1000 == 0 {

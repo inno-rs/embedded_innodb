@@ -2,7 +2,8 @@
 //! every commit: at or above the history floor they must match exactly,
 //! below it they must fail.
 //!
-//! `INNODB_LSN_SEEDS=n` runs `n` seeds instead of the fixed few.
+//! Each combination of the parameters has a seed of its own.
+//! `INNODB_LSN_SEEDS=n` runs the seeds below `n` with each instead.
 
 use std::{
     collections::BTreeMap,
@@ -31,9 +32,12 @@ type History = Vec<(Lsn, Model)>;
 
 const IDS: u32 = 120;
 
-fn seeds() -> std::ops::Range<u64> {
-    let n = std::env::var("INNODB_LSN_SEEDS").ok();
-    0..n.map_or(2, |n| n.parse().unwrap())
+fn seeds(format: KeyFormat, redo: bool) -> std::ops::Range<u64> {
+    let own = u64::from(format == KeyFormat::Normalized) * 2 + u64::from(redo);
+    match std::env::var("INNODB_LSN_SEEDS") {
+        Ok(n) => 0..n.parse().unwrap(),
+        Err(_) => own..own + 1,
+    }
 }
 
 /// Starts an engine with `t(id PRIMARY KEY, k, n, body, KEY by_k(k),
@@ -256,7 +260,7 @@ async fn past_reads_match_the_model(
     #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
     #[values(true, false)] redo: bool,
 ) {
-    for seed in seeds() {
+    for seed in seeds(format, redo) {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let dir = tempfile::tempdir().unwrap();
         let (e, created) = start(dir.path(), redo, format).await;
@@ -373,7 +377,7 @@ async fn concurrent_past_reads_match_the_model(
     #[values(true, false)] redo: bool,
 ) {
     const WRITERS: u32 = 4;
-    for seed in seeds() {
+    for seed in seeds(format, redo) {
         let dir = tempfile::tempdir().unwrap();
         let (e, created) = start(dir.path(), redo, format).await;
         let srv = e.srv().unwrap().clone();

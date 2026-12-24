@@ -24,7 +24,7 @@ use crate::{
         },
         log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
     },
-    mtr::mtr0types::MlogType,
+    mtr::{mtr0mtr::first_difference, mtr0types::MlogType},
     page::{
         page0cur::{
             PageInsert, page_cur_delete_rec, page_cur_delete_rec_logged,
@@ -109,9 +109,7 @@ fn check_redo(
         recv_apply_log_rec_body_page(&parsed, &mut img, Some(&mut zimg))
             .unwrap_or_else(|e| panic!("{what}: applying {ty:?}: {e}"));
     }
-    if let Some(i) =
-        zimg.data.iter().zip(&*after.1.data).position(|(a, b)| a != b)
-    {
+    if let Some(i) = first_difference(&zimg.data, &after.1.data) {
         panic!("{what}: compressed byte {i} differs from the redo {types:?}");
     }
     assert_eq!(
@@ -119,7 +117,7 @@ fn check_redo(
         (after.1.m_end, after.1.n_blobs, after.1.m_nonempty),
         "{what}: descriptor {types:?}"
     );
-    if let Some(i) = img.iter().zip(after.0).position(|(a, b)| a != b) {
+    if let Some(i) = first_difference(&img, after.0) {
         panic!("{what}: frame byte {i} differs from the redo {types:?}");
     }
 }
@@ -566,14 +564,8 @@ fn check_copied(src: &[u8], dst: &[u8], index: &IndexDef, c: &CopiedRecs) {
 }
 
 /// How a copy ended: 0 skipped, 1 refused, 2 compressed, 3 reorganized.
-fn copy_case(
-    kind: Kind,
-    zip_size: usize,
-    end: bool,
-    dst_keys: &[u32],
-) -> usize {
-    let mut src = ZPage::new(kind, zip_size);
-    src.fill((500..700).map(|k| k * 2));
+fn copy_case(src: &ZPage, end: bool, dst_keys: &[u32]) -> usize {
+    let (kind, zip_size) = (src.kind, src.zip.data.len());
     if src.keys.len() < 2 {
         return 0;
     }
@@ -656,15 +648,17 @@ fn copy_rec_list_end_and_start_with_compression_failures() {
     let mut seen = [0usize; 4];
     for kind in Kind::ALL {
         for zip_size in ZIP_SIZES {
+            let mut src = ZPage::new(kind, zip_size);
+            src.fill((500..700).map(|k| k * 2));
             for end in [true, false] {
                 // page_copy_rec_list_end inserts before the records of
                 // the destination, page_copy_rec_list_start after them.
                 let base = if end { 5000 } else { 1 };
-                seen[copy_case(kind, zip_size, end, &[])] += 1;
+                seen[copy_case(&src, end, &[])] += 1;
                 let few: Vec<u32> = (0..5).map(|k| base + 2 * k).collect();
-                seen[copy_case(kind, zip_size, end, &few)] += 1;
+                seen[copy_case(&src, end, &few)] += 1;
                 let many: Vec<u32> = (0..120).map(|k| base + k).collect();
-                seen[copy_case(kind, zip_size, end, &many)] += 1;
+                seen[copy_case(&src, end, &many)] += 1;
             }
         }
     }

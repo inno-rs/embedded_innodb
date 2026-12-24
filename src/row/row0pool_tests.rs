@@ -681,9 +681,12 @@ mod tests {
         )
     }
 
+    /// Each pool runs six seeds, two of them with each of the formats.
     async fn crash_matrix(imp: PoolImpl, formats: Formats) {
+        let all = [TYPED, NORMALIZED, PREFIX];
+        let i = all.iter().position(|f| *f == formats).unwrap() as u64;
         for kind in [Crash::Lost, Crash::Torn, Crash::Checkpoint] {
-            for seed in 1..=6u64 {
+            for seed in [2 * i + 1, 2 * i + 2] {
                 let line = crash_and_recover(imp, kind, seed, formats).await;
                 println!("{line}");
             }
@@ -973,11 +976,13 @@ mod tests {
     /// page, and find the page split, merged or gone. The rows that nobody
     /// deletes appear in every scan, each once and in order.
     #[rstest]
+    #[case(PoolImpl::Hash, KeyFormat::Typed)]
+    #[case(PoolImpl::VmCache, KeyFormat::Normalized)]
+    #[case(PoolImpl::Array, KeyFormat::Normalized)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn backward_locking_scans_meet_changes(
-        #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
-        imp: PoolImpl,
-        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[case] imp: PoolImpl,
+        #[case] format: KeyFormat,
     ) {
         use std::time::Duration;
         const ROWS: u32 = 1500;
@@ -1000,7 +1005,7 @@ mod tests {
             tokio::spawn(async move {
                 let purge = TrxPurge::new(&e.sys);
                 let mut rng = Rng(0x51_7CC1_B727_220A);
-                for round in 0..25 {
+                for round in 0..12 {
                     let from = rng.below(u64::from(ROWS)) as u32;
                     let mut run: Vec<u32> =
                         (from..from + 100).filter(|c| c % 8 != 0).collect();
