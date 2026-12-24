@@ -347,9 +347,10 @@ mod tests {
                 "{method:?}"
             );
             log.set_flush_method(method);
+            let created = io.log_fsyncs();
             let end = log.append(&group(1, 2, 100)).await.unwrap();
             log.commit_flush_up_to(end).await.unwrap();
-            assert_eq!(io.log_fsyncs(), commit, "{method:?} commit");
+            assert_eq!(io.log_fsyncs() - created, commit, "{method:?} commit");
             assert_eq!(
                 log.flushed_to_disk_lsn() >= end,
                 flushed,
@@ -385,7 +386,8 @@ mod tests {
         let io = FsyncCounter::default();
         let g = geometry((LOG_FILE_HDR_SIZE + 16 * LOG_BLOCK_SIZE) as u64);
         let log = Log::create(&io, dir.path(), g, 16 * 1024).await.unwrap();
-        let fsyncs = |n: u32| io.fsyncs(|f| f == format!("ib_logfile{n}"));
+        // (One fsync of each file was when it was created.)
+        let fsyncs = |n: u32| io.fsyncs(|f| f == format!("ib_logfile{n}")) - 1;
         let in_file_1 = |lsn: Lsn| {
             let offset = LOG_FILE_HDR_SIZE as u64;
             let at = g.calc_lsn_offset(lsn, LOG_START_LSN, offset);

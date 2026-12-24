@@ -730,6 +730,7 @@ impl Log {
             let path = dir.join(format!("ib_logfile{i}"));
             let f = backend.open(path, CreateMode::OsFileCreate).await?;
             f.set_len(geometry.file_size).await?;
+            f.fsync().await?;
             files.push(f);
         }
         Ok(Self::with_files(files, geometry, buf_size))

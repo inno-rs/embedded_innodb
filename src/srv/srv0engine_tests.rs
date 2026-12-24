@@ -94,8 +94,8 @@ mod tests {
     }
 
     /// `flush_method = O_DSYNC`: the log files are opened with `O_SYNC`
-    /// and never fsynced, from creation through commits and checkpoints
-    /// to shutdown; with `fsync` they are.
+    /// and never fsynced after their creation, through commits and
+    /// checkpoints to shutdown; with `fsync` they are.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn o_dsync_never_fsyncs_the_log() {
         use crate::{srv::FlushMethod, tests::test0fsync::FsyncCounter};
@@ -107,6 +107,7 @@ mod tests {
             let srv =
                 Srv::startup_with_backend(s, io.backend()).await.unwrap();
             assert_eq!(srv.log.flush_method(), method);
+            let created = io.log_fsyncs();
             let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
             trx.commit().await.unwrap();
             srv.commit_log_write().await.unwrap();
@@ -114,7 +115,7 @@ mod tests {
             let o_dsync = method == FlushMethod::ODsync;
             assert_eq!(io.flags("ib_logfile0").unwrap().sync, o_dsync);
             assert!(!io.flags("ibdata1").unwrap().nocache);
-            assert_eq!(io.log_fsyncs() == 0, o_dsync, "{method:?}");
+            assert_eq!(io.log_fsyncs() == created, o_dsync, "{method:?}");
             assert!(io.data_fsyncs() > 0);
             drop(srv);
             // The database opens again (recovery reads O_SYNC-written logs).

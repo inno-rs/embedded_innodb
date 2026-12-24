@@ -88,6 +88,20 @@ mod tests {
         assert_eq!(err, DbErr::Error);
     }
 
+    /// The size of every new log file is durable before the log is used. A
+    /// start would refuse the files if one had lost it.
+    #[tokio::test]
+    async fn new_log_files_are_fsynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let io = crate::tests::test0fsync::FsyncCounter::default();
+        srv_start_log(&io, &cfg, true, &store(), (0, 0)).await.unwrap();
+        for i in 0..cfg.n_files {
+            let name = format!("ib_logfile{i}");
+            assert_eq!(io.fsyncs(|f| f == name), 1, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn missing_or_mis_sized_log_files_are_refused() {
         let dir = tempfile::tempdir().unwrap();
