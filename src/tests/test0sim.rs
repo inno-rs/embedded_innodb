@@ -186,9 +186,6 @@ pub(crate) enum Reveal {
     /// any file, as with the journal of ext4 or XFS. Otherwise it is at
     /// once.
     Sizes,
-    /// An fsync of a log file is only for that file. Otherwise it is for
-    /// all log files.
-    Logs,
     /// After a power failure the log files still have, behind the end of
     /// the log, what was written there before. Otherwise the disk erases it
     /// when the log goes on. `scan_log_recs` (log0recovery.rs) can read on
@@ -253,9 +250,9 @@ impl LogProgress {
         }
     }
 
-    /// The files for which `is_it` holds were synced.
-    fn sync(&mut self, is_it: impl Fn(&Path) -> bool) {
-        self.unsynced.retain(|_, b| !is_it(&b.file));
+    /// `file` was synced.
+    fn sync(&mut self, file: &Path) {
+        self.unsynced.retain(|_, b| b.file != file);
         let first = self.unsynced.values().next();
         self.synced = first.map_or(self.written, |b| b.synced);
     }
@@ -626,16 +623,6 @@ impl Disk {
         st.names.retain(|p| parent(p) != dir);
     }
 
-    /// Makes the log files in `dir` durable.
-    fn sync_logs(&self, dir: &Path) {
-        for e in fs::read_dir(dir).unwrap() {
-            let path = e.unwrap().path();
-            if name_is(&path, "ib_logfile") {
-                fs::File::open(path).unwrap().sync_all().unwrap();
-            }
-        }
-    }
-
     /// `path` stands for another file, or none, from now on.
     fn unlink_handles(&self, path: &Path) {
         if let Some(a) = self.0.st.lock().alive.remove(path) {
@@ -891,9 +878,7 @@ impl Handle {
         let pages = st.unsynced_pages.remove(&self.path).unwrap_or_default();
         probe!(locked, FileSynced { file: self.path.clone(), pages });
         if name_is(&self.path, "ib_logfile") {
-            // See `Reveal::Logs`.
-            let all = !self.disk.reveals(Reveal::Logs);
-            st.log.sync(|file| all || file == self.path);
+            st.log.sync(&self.path);
             probe!(locked, LogSynced { up_to: st.log.synced });
         }
     }
@@ -920,9 +905,6 @@ impl Handle {
             return Ok(());
         }
         self.err("fsync", self.file.sync_all())?;
-        if is_log && !self.disk.reveals(Reveal::Logs) {
-            self.disk.sync_logs(parent(&self.path));
-        }
         self.disk.commit_journal();
         self.report_sync();
         Ok(())

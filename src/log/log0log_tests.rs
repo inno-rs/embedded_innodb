@@ -375,4 +375,45 @@ mod tests {
             );
         }
     }
+
+    /// A flush also fsyncs a file that only an earlier write without an
+    /// fsync was to, and a checkpoint's fsync does not count for the log.
+    #[tokio::test]
+    async fn a_flush_covers_every_file_written_before() {
+        use crate::tests::test0fsync::FsyncCounter;
+        let dir = tempfile::tempdir().unwrap();
+        let io = FsyncCounter::default();
+        let g = geometry((LOG_FILE_HDR_SIZE + 16 * LOG_BLOCK_SIZE) as u64);
+        let log = Log::create(&io, dir.path(), g, 16 * 1024).await.unwrap();
+        let fsyncs = |n: u32| io.fsyncs(|f| f == format!("ib_logfile{n}"));
+        let in_file_1 = |lsn: Lsn| {
+            let offset = LOG_FILE_HDR_SIZE as u64;
+            let at = g.calc_lsn_offset(lsn, LOG_START_LSN, offset);
+            g.file_and_offset(at).0 == 1
+        };
+        // File 0 has log that the fsync of a checkpoint does not cover.
+        let mut end = log.append(&group(0, 1, 200)).await.unwrap();
+        log.flush_up_to(end).await.unwrap();
+        end = log.append(&group(0, 1, 200)).await.unwrap();
+        log.write_to(end, false).await.unwrap();
+        log.checkpoint(Some(LOG_START_LSN), true).await.unwrap();
+        assert_eq!((fsyncs(0), fsyncs(1)), (2, 0));
+        log.flush_up_to(end).await.unwrap();
+        assert_eq!((fsyncs(0), fsyncs(1)), (3, 0));
+
+        let mut seed = 1;
+        while !in_file_1(end) {
+            end = log.append(&group(seed, 1, 200)).await.unwrap();
+            log.write_to(end, false).await.unwrap();
+            seed += 1;
+        }
+        let before = (fsyncs(0), fsyncs(1));
+        // Nothing but the last block, in file 1, is left to write.
+        log.flush_up_to(end).await.unwrap();
+        assert_eq!((fsyncs(0), fsyncs(1)), (before.0 + 1, before.1 + 1));
+        // Now only file 1 has something new.
+        end = log.append(&group(seed, 1, 10)).await.unwrap();
+        log.flush_up_to(end).await.unwrap();
+        assert_eq!((fsyncs(0), fsyncs(1)), (before.0 + 1, before.1 + 2));
+    }
 }

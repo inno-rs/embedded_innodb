@@ -648,8 +648,9 @@ struct Shared {
     state: Mutex<LogState>,
     /// Log files, `None` for a detached log.
     files: Option<Vec<Arc<dyn IoFile>>>,
-    /// Serializes file writes (the reference allows one at a time).
-    writer: AsyncMutex<()>,
+    /// Serializes file writes (the reference allows one at a time). For
+    /// each file, whether it was written since its last fsync in a flush.
+    writer: AsyncMutex<Vec<bool>>,
     /// Serializes checkpoint writes.
     checkpointer: AsyncMutex<()>,
     /// Broadcasts `flushed_to_disk_lsn`.
@@ -697,11 +698,12 @@ impl Log {
         files: Option<Vec<Arc<dyn IoFile>>>,
     ) -> Self {
         let (flushed_tx, _) = watch::channel(state.flushed_to_disk_lsn);
+        let unsynced = vec![false; files.as_ref().map_or(0, Vec::len)];
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(state),
                 files,
-                writer: AsyncMutex::new(()),
+                writer: AsyncMutex::new(unsynced),
                 checkpointer: AsyncMutex::new(()),
                 flushed_tx,
                 failed: Mutex::new(false),
@@ -1149,7 +1151,7 @@ impl Shared {
         lsn: Lsn,
         flush: bool,
     ) -> Result<(), DbErr> {
-        let _w = self.writer.lock().await;
+        let mut unsynced = self.writer.lock().await;
         if *self.failed.lock() {
             return Err(DbErr::IoError);
         }
@@ -1162,16 +1164,18 @@ impl Shared {
         };
         let files = self.files.as_ref().expect("log with files");
         let result = async {
-            let mut touched = vec![false; files.len()];
             for op in ops {
-                touched[op.file] = true;
+                unsynced[op.file] = true;
                 files[op.file].write_all_at(op.bytes, op.offset).await?;
             }
             // ref: log_write_up_to: O_DSYNC files need no fsync.
             if flush && self.flush_method.lock().fsync_log_writes() {
-                for (f, t) in files.iter().zip(touched) {
-                    if t {
+                // Also the files of earlier writes that were not flushes:
+                // ref: `fil_flush` of the whole group.
+                for (f, unsynced) in files.iter().zip(unsynced.iter_mut()) {
+                    if *unsynced {
                         f.fsync().await?;
+                        *unsynced = false;
                     }
                 }
             }

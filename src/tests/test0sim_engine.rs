@@ -908,7 +908,6 @@ mod tests {
             reveal: [
                 Reveal::Names,
                 Reveal::Sizes,
-                Reveal::Logs,
                 Reveal::LogTail,
                 Reveal::OldCopies,
             ]
@@ -1181,18 +1180,6 @@ mod tests {
         if let Err(out) = run(seed, opts) {
             panic!("{out}");
         }
-    }
-
-    /// `write_up_to_task` (log0log.rs) fsyncs only the log files that its
-    /// own write was to, not those of earlier writes without an fsync. When
-    /// the log goes on in the next file, the end of the last one may never
-    /// be fsynced. Recovery stops there: all commits after it are lost, and
-    /// data files with later changes are damaged. 1.0.6 fsyncs all files of
-    /// the log (`fil_flush`).
-    #[test]
-    #[ignore = "BUG of the engine: a log file is left without an fsync"]
-    fn bug_log_file_without_fsync() {
-        with(Reveal::Logs, 12);
     }
 
     /// `Fil::extend_space_to_desired_size` does not fsync the longer file,
