@@ -259,8 +259,12 @@ mod tests {
         assert_eq!(pool.log.last_checkpoint_lsn(), oldest);
         // make_checkpoint_at flushes everything first.
         pool.log.make_checkpoint_at(&*pool, None, false).await.unwrap();
-        assert_eq!(pool.log.last_checkpoint_lsn(), pool.log.get_lsn());
+        let newest = pool.log.last_checkpoint_lsn();
+        assert_eq!(newest, pool.log.get_lsn());
         assert!(pool.oldest_modification().is_none());
+        // A checkpoint that waited for a newer one does not go back.
+        assert!(pool.log.checkpoint(Some(oldest), true).await.unwrap());
+        assert_eq!(pool.log.last_checkpoint_lsn(), newest);
     }
 
     /// A clean pool; as soon as it was asked, another thread appends.

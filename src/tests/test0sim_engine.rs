@@ -1188,15 +1188,11 @@ mod tests {
         run(4114, Options::default()).unwrap();
     }
 
-    /// `Log::checkpoint_at_oldest` tries the lock of the checkpoint, and if
-    /// it is taken waits for it, lets go of it and is called again. With
-    /// two tasks waiting, the lock always goes to one of them, so that none
-    /// ever gets it at the first try: all run in circles. (The simulation
-    /// found it in a run with few checkpoints, where the tasks waited in
-    /// `free_check`.)
+    /// Tasks that wait for each other's checkpoint all come to an end. (The
+    /// simulation found that they did not, in a run with few checkpoints,
+    /// where the tasks waited in `free_check`.)
     #[tokio::test]
-    #[ignore = "BUG of the engine: tasks wait forever for a checkpoint"]
-    async fn bug_checkpoint_livelock() {
+    async fn concurrent_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = config(1, "fsync");
         let home = format!("{}/", dir.path().display());

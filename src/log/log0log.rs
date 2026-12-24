@@ -616,6 +616,9 @@ impl LogState {
     /// Start a checkpoint at `oldest_lsn`; `None` if not needed. Returns
     /// the block and the offset in file 0 to write it to.
     ///
+    /// The caller may have waited for a newer checkpoint. The log before
+    /// that one can be overwritten, so this one is never before it.
+    ///
     /// ref: log/log0log.c `log_checkpoint`, `log_group_checkpoint`.
     pub(crate) fn prepare_checkpoint(
         &mut self,
@@ -625,6 +628,7 @@ impl LogState {
         if !write_always && self.last_checkpoint_lsn >= oldest_lsn {
             return None;
         }
+        let oldest_lsn = oldest_lsn.max(self.last_checkpoint_lsn);
         self.next_checkpoint_lsn = oldest_lsn;
         let cp = Checkpoint::new(
             self.next_checkpoint_no,
@@ -927,7 +931,10 @@ impl Log {
             else {
                 return Ok(false);
             };
-            probe!(CheckpointStarted { lsn: oldest });
+            // (It can be newer than `oldest`.)
+            probe!(CheckpointStarted {
+                lsn: shared.state.lock().next_checkpoint_lsn
+            });
             if let Some(files) = &shared.files {
                 files[0].write_all_at(block.to_vec(), slot as u64).await?;
                 // ref: log_io_complete (checkpoint write).
@@ -936,7 +943,9 @@ impl Log {
                 }
             }
             shared.state.lock().complete_checkpoint();
-            probe!(CheckpointDone { lsn: oldest });
+            probe!(CheckpointDone {
+                lsn: shared.state.lock().last_checkpoint_lsn
+            });
             Ok(true)
         })
         .await
@@ -1064,8 +1073,8 @@ impl Log {
 
     /// Write a checkpoint at the buffer pool's oldest modification (or the
     /// current LSN if the pool is clean): the data files are synced and
-    /// the log flushed up to that LSN first. Returns `false` if another
-    /// checkpoint write was running (if `sync`, after it finished).
+    /// the log flushed up to that LSN first. If another checkpoint is
+    /// being written, waits for it if `sync`, and else returns `false`.
     ///
     /// ref: log/log0log.c `log_checkpoint`.
     pub async fn checkpoint_at_oldest<P: Preflush + ?Sized>(
@@ -1088,19 +1097,17 @@ impl Log {
         if !write_always && self.last_checkpoint_lsn() >= oldest {
             return Ok(true);
         }
-        let Ok(guard) = self.shared.checkpointer.try_lock() else {
-            if sync {
-                drop(self.shared.checkpointer.lock().await);
-            }
+        if !sync && self.shared.checkpointer.try_lock().is_err() {
             return Ok(false);
-        };
-        drop(guard);
+        }
+        // 1.0.6 waits and then starts again. That can go on forever if
+        // several tasks wait, because one of them always has the lock.
         self.checkpoint(Some(oldest), write_always).await?;
         Ok(true)
     }
 
     /// Flush the buffer pool up to `lsn` (`None`: everything) and write a
-    /// checkpoint, retrying until both succeed.
+    /// checkpoint.
     ///
     /// ref: log/log0log.c `log_make_checkpoint_at`.
     pub async fn make_checkpoint_at<P: Preflush + ?Sized>(
@@ -1110,7 +1117,7 @@ impl Log {
         write_always: bool,
     ) -> Result<(), DbErr> {
         while !pool.flush_list(lsn.unwrap_or(Lsn::MAX), true).await? {}
-        while !self.checkpoint_at_oldest(pool, true, write_always).await? {}
+        self.checkpoint_at_oldest(pool, true, write_always).await?;
         Ok(())
     }
 
@@ -1125,7 +1132,7 @@ impl Log {
         pool: &P,
     ) -> Result<(), DbErr> {
         self.set_fsp_free_limit(limit_mb);
-        while !self.checkpoint_at_oldest(pool, true, true).await? {}
+        self.checkpoint_at_oldest(pool, true, true).await?;
         Ok(())
     }
 
