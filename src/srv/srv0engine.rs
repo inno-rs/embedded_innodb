@@ -573,13 +573,12 @@ impl Srv {
             let store = if data.create_new_db {
                 FilePageStore::new()
             } else {
-                let names: Vec<String> = data
+                let names: Vec<&str> = cfg
+                    .data_files
                     .files
                     .iter()
-                    .map(|(p, _)| p.display().to_string())
+                    .map(|f| f.name.as_str())
                     .collect();
-                let names: Vec<&str> =
-                    names.iter().map(|s| s.as_str()).collect();
                 FilePageStore::open_dir(&*backend, &data_dir, &names).await?
             };
             let r = srv_start_log_and_recover(

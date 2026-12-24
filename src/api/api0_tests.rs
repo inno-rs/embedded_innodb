@@ -564,6 +564,19 @@ async fn startup_and_shutdown() {
 }
 
 #[tokio::test]
+async fn restart_in_a_relative_directory() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let path = dir.path();
+    let path = path.strip_prefix(&cwd).unwrap_or(path);
+    assert!(path.is_relative());
+    for _ in 0..2 {
+        let e = Engine::startup(config_in(path), None).await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn startup_rejects_unknown_formats() {
     let err =
         Engine::startup(Config::new(), Some("Cheetah")).await.err().unwrap();
