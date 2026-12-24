@@ -18,6 +18,8 @@
 //! using the DDL operations of [`Engine`] and, for the multithreaded
 //! programs, [`SharedEngine`] (one connection per worker thread).
 //!
+//! [`scenario`] is a small language for tests that read like a story.
+//!
 //! [`dump`] compares whole databases by contents, whatever their pages look
 //! like, and [`formats`] runs a test once per key or page format.
 //!
@@ -33,6 +35,7 @@ pub mod innodb_engine;
 pub mod model;
 pub mod opgen;
 pub mod runner;
+pub mod scenario;
 pub mod scenarios;
 
 #[cfg(feature = "c-oracle")]
@@ -44,7 +47,7 @@ pub use engine::{
     TblFmt, TrxLevel, Value,
 };
 pub use innodb_engine::{InnodbEngine, InnodbShared};
-pub use model::{Bug, ModelEngine};
+pub use model::{Bug, ModelEngine, ModelShared};
 pub use runner::{Divergence, run_case};
 
 /// Decides whether a row's index key starts with a search key. Key values

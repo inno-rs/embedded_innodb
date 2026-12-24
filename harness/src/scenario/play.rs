@@ -1,0 +1,525 @@
+//! Plays the steps of a scenario on one engine, in exactly their order.
+//!
+//! Each session is a thread with a connection of its own. The player gives
+//! it one statement at a time and starts the next step only when every
+//! statement has ended.
+
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    time::Duration,
+};
+
+use super::{
+    Step,
+    table::{Table, count, show_row},
+};
+use crate::engine::{
+    DbErr, Engine, Key, OpResult, Row, ScanSpec, SharedEngine, TrxLevel,
+};
+
+/// What a step does.
+#[derive(Clone, Debug)]
+pub(super) enum Action {
+    Create(Table),
+    Statement { session: String, op: Op, expected: Expected },
+    Contents { table: String, rows: Vec<Row> },
+    IndexesValid,
+    MayStayOpen { session: String },
+}
+
+/// A statement of a session.
+#[derive(Clone, Debug)]
+pub(super) enum Op {
+    Begin(TrxLevel),
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    Insert { table: String, row: Row },
+    Update { table: String, key: Key, row: Row },
+    Delete { table: String, key: Key },
+    Get { table: String, index: Option<String>, key: Key },
+    Scan { table: String, index: Option<String> },
+}
+
+/// How a statement must end.
+#[derive(Clone, Debug)]
+pub(super) enum Expected {
+    Done,
+    Rows(Vec<Row>),
+    Error(DbErr),
+}
+
+/// How the story went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    Passed,
+    Failed,
+}
+
+/// Why a step failed, or what the player can't go on from.
+pub(super) struct Failure {
+    pub expected: String,
+    pub found: String,
+}
+
+fn failure(expected: impl Into<String>, found: impl Into<String>) -> Failure {
+    Failure { expected: expected.into(), found: found.into() }
+}
+
+/// How a statement ended: with rows (none for a write), with an error, or
+/// with a panic.
+type Answer = Result<OpResult<Vec<Row>>, String>;
+
+struct Finished {
+    session: String,
+    answer: Answer,
+    /// Whether the session has an open transaction now.
+    open: bool,
+}
+
+struct SessionState {
+    ops: Sender<Op>,
+    running: bool,
+    /// The end of a statement that no step has looked at yet.
+    answer: Option<Answer>,
+    open: bool,
+    may_stay_open: bool,
+}
+
+struct Player<'a> {
+    engine: &'static dyn SharedEngine,
+    /// The tables given so far.
+    tables: HashMap<&'a str, &'a Table>,
+    sessions: BTreeMap<&'a str, SessionState>,
+    events: Receiver<Finished>,
+    /// For the threads of new sessions.
+    sender: Sender<Finished>,
+    limit: Duration,
+}
+
+/// A line of the story: `word`, the step, and its outcome.
+pub(super) fn line(word: &str, text: &str, outcome: &str) -> String {
+    format!("  {word:<6} {text:<40} {outcome}").trim_end().to_owned()
+}
+
+/// The lines below a failed step.
+pub(super) fn explain(f: &Failure) -> [String; 2] {
+    [
+        format!("           expected {}", f.expected),
+        format!("           found    {}", f.found),
+    ]
+}
+
+/// Plays the steps on `engine` and gives the story to `say` line by line.
+///
+/// If no statement ends for `limit`, the scenario fails. It is only there
+/// to notice a hang: the threads of the sessions are then left behind, and
+/// that is why the engine must live for ever.
+pub(super) fn play(
+    steps: &[(&'static str, Step)],
+    engine: &'static dyn SharedEngine,
+    limit: Duration,
+    say: &mut dyn FnMut(String),
+) -> End {
+    let (sender, events) = channel();
+    let mut player = Player {
+        engine,
+        tables: HashMap::new(),
+        sessions: BTreeMap::new(),
+        events,
+        sender,
+        limit,
+    };
+    // Says how a step went, and whether the story goes on.
+    let mut tell =
+        |word: &str, text: &str, result: Result<String, Failure>| match result
+        {
+            Ok(outcome) => {
+                say(line(word, text, &outcome));
+                true
+            }
+            Err(f) => {
+                say(line(word, text, "FAILED"));
+                explain(&f).into_iter().for_each(&mut *say);
+                false
+            }
+        };
+    for (word, step) in steps {
+        if !tell(word, &step.text, player.step(&step.action)) {
+            return End::Failed;
+        }
+    }
+    match player.end() {
+        Ok(()) => End::Passed,
+        Err(f) => {
+            tell("end", "", Err(f));
+            End::Failed
+        }
+    }
+}
+
+impl<'a> Player<'a> {
+    /// Does one step; its outcome in a word or two.
+    fn step(&mut self, action: &'a Action) -> Result<String, Failure> {
+        match action {
+            Action::Create(table) => {
+                self.create(table)
+                    .map_err(|found| failure("a new table", found))?;
+                self.tables.insert(&table.name, table);
+                Ok(String::new())
+            }
+            Action::Statement { session, op, expected } => {
+                self.statement(session, op, expected)
+            }
+            Action::Contents { table, rows } => {
+                let t = self.table(table)?;
+                rows.iter().try_for_each(|r| t.check_row(r)).map_err(wrong)?;
+                let found = self.read(t, None).map_err(|e| {
+                    failure(show_rows(rows, rows).0, error_name(e))
+                })?;
+                compare(rows, &found)
+            }
+            Action::IndexesValid => {
+                for table in self.tables.values() {
+                    self.check_indexes(table)
+                        .map_err(|found| failure("valid indexes", found))?;
+                }
+                Ok("ok".into())
+            }
+            Action::MayStayOpen { session } => {
+                self.session(session).may_stay_open = true;
+                Ok(String::new())
+            }
+        }
+    }
+
+    /// What must be true after the last step.
+    fn end(&mut self) -> Result<(), Failure> {
+        for (name, s) in &self.sessions {
+            if s.open && !s.may_stay_open {
+                return Err(failure(
+                    format!("{name} to commit or roll back"),
+                    "an open transaction",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn table(&self, name: &str) -> Result<&'a Table, Failure> {
+        self.tables.get(name).copied().ok_or_else(|| {
+            wrong(format!("no table {name} was given before this step"))
+        })
+    }
+
+    fn create(&self, table: &Table) -> Result<(), String> {
+        let schema = table.schema()?;
+        table.rows.iter().try_for_each(|r| table.check_row(r))?;
+        let mut c = self.engine.connect();
+        let name = table.full_name();
+        c.create_table(&schema)
+            .and_then(|()| c.begin(TrxLevel::RepeatableRead))
+            .map_err(error_name)?;
+        for row in &table.rows {
+            c.insert(&name, row).map_err(|e| {
+                format!("{} for {}", error_name(e), show_row(row))
+            })?;
+        }
+        c.commit().map_err(error_name)
+    }
+
+    /// The committed rows of a table, in the order of an index.
+    fn read(&self, table: &Table, index: Option<&str>) -> OpResult<Vec<Row>> {
+        let mut c = self.engine.connect();
+        c.begin(TrxLevel::RepeatableRead)?;
+        let rows = c.scan(&table.full_name(), &ScanSpec::full(index))?;
+        c.commit()?;
+        Ok(rows)
+    }
+
+    fn check_indexes(&self, table: &Table) -> Result<(), String> {
+        let sorted = |index| {
+            let mut rows = self.read(table, index).map_err(error_name)?;
+            rows.sort();
+            Ok::<_, String>(rows)
+        };
+        let rows = sorted(None)?;
+        for index in table.index_names() {
+            let entries = sorted(Some(index))?;
+            if entries != rows {
+                let (rows, entries) = show_rows(&rows, &entries);
+                return Err(format!(
+                    "{}.{index} gives {entries}, and the table has {rows}",
+                    table.name
+                ));
+            }
+        }
+        self.engine.validate(&table.full_name())
+    }
+
+    /// The state of a session, whose thread starts when it is first used.
+    fn session(&mut self, name: &'a str) -> &mut SessionState {
+        self.sessions.entry(name).or_insert_with(|| {
+            let (ops, todo) = channel();
+            let (engine, events) = (self.engine, self.sender.clone());
+            let session = name.to_owned();
+            std::thread::Builder::new()
+                .name(session.clone())
+                .spawn(move || run_session(engine, &session, &todo, &events))
+                .expect("a thread for a session");
+            SessionState {
+                ops,
+                running: false,
+                answer: None,
+                open: false,
+                may_stay_open: false,
+            }
+        })
+    }
+
+    fn statement(
+        &mut self,
+        name: &'a str,
+        op: &Op,
+        expected: &Expected,
+    ) -> Result<String, Failure> {
+        self.check_op(op, expected)?;
+        let session = self.session(name);
+        match (op, session.open) {
+            (Op::Begin(_), true) => {
+                return Err(wrong(format!("{name} is in a transaction")));
+            }
+            (
+                Op::Commit
+                | Op::Rollback
+                | Op::Savepoint(_)
+                | Op::RollbackTo(_),
+                false,
+            ) => {
+                return Err(wrong(format!("{name} is in no transaction")));
+            }
+            _ => {}
+        }
+        session.running = true;
+        session.ops.send(op.clone()).expect("the session's thread waits");
+        self.settle(expected)?;
+        let answer = self.session(name).answer.take().expect("it has ended");
+        judge(expected, &answer)
+    }
+
+    /// Checks the statement against the definition of its table.
+    fn check_op(&self, op: &Op, expected: &Expected) -> Result<(), Failure> {
+        let (table, index, key, row) = match op {
+            Op::Insert { table, row } => (table, None, None, Some(row)),
+            Op::Update { table, key, row } => {
+                (table, None, Some(key), Some(row))
+            }
+            Op::Delete { table, key } => (table, None, Some(key), None),
+            Op::Get { table, index, key } => {
+                (table, index.as_deref(), Some(key), None)
+            }
+            Op::Scan { table, index } => (table, index.as_deref(), None, None),
+            _ => return Ok(()),
+        };
+        let table = self.table(table)?;
+        let rows = match expected {
+            Expected::Rows(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        row.into_iter()
+            .chain(rows)
+            .try_for_each(|r| table.check_row(r))
+            .and_then(|()| match (key, index) {
+                (Some(key), _) => table.check_key(index, key),
+                (None, Some(_)) => table.check_key(index, &Key::new()),
+                (None, None) => Ok(()),
+            })
+            .map_err(wrong)
+    }
+
+    /// Waits until every statement has ended.
+    fn settle(&mut self, expected: &Expected) -> Result<(), Failure> {
+        while self.sessions.values().any(|s| s.running) {
+            match self.events.recv_timeout(self.limit) {
+                Ok(done) => {
+                    let s = self
+                        .sessions
+                        .get_mut(done.session.as_str())
+                        .expect("only sessions send");
+                    s.running = false;
+                    s.answer = Some(done.answer);
+                    s.open = done.open;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(failure(
+                        show_expected(expected),
+                        format!("no answer for {:?}: it hangs", self.limit),
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    unreachable!("the player has a sender")
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A step that makes no sense where it is.
+fn wrong(found: impl Into<String>) -> Failure {
+    failure("a step that is possible here", found)
+}
+
+/// Compares the end of a statement with what is expected; the outcome in a
+/// word or two.
+fn judge(expected: &Expected, answer: &Answer) -> Result<String, Failure> {
+    let found = match (expected, answer) {
+        (Expected::Done, Ok(Ok(_))) => return Ok("ok".into()),
+        (Expected::Rows(rows), Ok(Ok(found))) => return compare(rows, found),
+        (Expected::Error(e), Ok(Err(found))) if e == found => {
+            return Ok(error_name(*e));
+        }
+        (_, Ok(Ok(rows))) if rows.is_empty() => "ok".into(),
+        (_, Ok(Ok(rows))) => show_rows(rows, rows).0,
+        (_, Ok(Err(e))) => error_name(*e),
+        (_, Err(panic)) => format!("a panic: {panic}"),
+    };
+    Err(failure(show_expected(expected), found))
+}
+
+fn compare(expected: &[Row], found: &[Row]) -> Result<String, Failure> {
+    if expected == found {
+        return Ok("ok".into());
+    }
+    let (expected, found) = show_rows(expected, found);
+    Err(failure(expected, found))
+}
+
+fn show_expected(expected: &Expected) -> String {
+    match expected {
+        Expected::Done => "ok".into(),
+        Expected::Rows(rows) => show_rows(rows, rows).0,
+        Expected::Error(e) => error_name(*e),
+    }
+}
+
+/// Two lists of rows, for a report. Of long lists it shows only the first
+/// row that is different.
+fn show_rows(a: &[Row], b: &[Row]) -> (String, String) {
+    const MANY: usize = 5;
+    let different = a.iter().zip(b).position(|(a, b)| a != b);
+    let first = different.unwrap_or(a.len().min(b.len()));
+    let show = |rows: &[Row]| {
+        if rows.is_empty() {
+            return "no row".into();
+        }
+        if a.len().max(b.len()) <= MANY {
+            let rows: Vec<String> = rows.iter().map(|r| show_row(r)).collect();
+            return rows.join(", ");
+        }
+        match rows.get(first) {
+            Some(row) => format!(
+                "{}, number {} is {}",
+                count(rows.len()),
+                first + 1,
+                show_row(row)
+            ),
+            None => count(rows.len()),
+        }
+    };
+    (show(a), show(b))
+}
+
+fn error_name(e: DbErr) -> String {
+    match e {
+        DbErr::DuplicateKey => "duplicate key".into(),
+        DbErr::RecordNotFound => "record not found".into(),
+        e => e.name().into(),
+    }
+}
+
+/// The thread of a session.
+fn run_session(
+    engine: &'static dyn SharedEngine,
+    session: &str,
+    ops: &Receiver<Op>,
+    events: &Sender<Finished>,
+) {
+    let mut connection = engine.connect();
+    let mut open = false;
+    for op in ops {
+        let answer = catch_unwind(AssertUnwindSafe(|| {
+            execute(connection.as_mut(), &op, &mut open)
+        }));
+        let answer = answer.map_err(|p| panic_text(p.as_ref()));
+        let session = session.to_owned();
+        if events.send(Finished { session, answer, open }).is_err() {
+            return; // The scenario is over.
+        }
+    }
+}
+
+pub(super) fn panic_text(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("(without a text)")
+        .to_owned()
+}
+
+/// Runs one statement. Outside a transaction it gets one of its own.
+fn execute(
+    c: &mut dyn Engine,
+    op: &Op,
+    open: &mut bool,
+) -> OpResult<Vec<Row>> {
+    let done = |()| Vec::new();
+    match op {
+        Op::Begin(level) => {
+            c.begin(*level)?;
+            *open = true;
+            return Ok(Vec::new());
+        }
+        Op::Commit => {
+            *open = false;
+            return c.commit().map(done);
+        }
+        Op::Rollback => {
+            *open = false;
+            return c.rollback().map(done);
+        }
+        Op::Savepoint(name) => return c.savepoint(name.as_bytes()).map(done),
+        Op::RollbackTo(name) => {
+            return c.rollback_to_savepoint(name.as_bytes()).map(done);
+        }
+        _ => {}
+    }
+    if !*open {
+        c.begin(TrxLevel::RepeatableRead)?;
+    }
+    let name = |table: &String| format!("test/{table}");
+    let result = match op {
+        Op::Insert { table, row } => c.insert(&name(table), row).map(done),
+        Op::Update { table, key, row } => {
+            c.update(&name(table), key, row).map(done)
+        }
+        Op::Delete { table, key } => c.delete(&name(table), key).map(done),
+        Op::Get { table, index, key } => {
+            c.get(&name(table), index.as_deref(), key)
+        }
+        Op::Scan { table, index } => {
+            c.scan(&name(table), &ScanSpec::full(index.as_deref()))
+        }
+        _ => unreachable!("done above"),
+    };
+    if !*open {
+        match result {
+            Ok(_) => c.commit()?,
+            Err(_) => c.rollback()?,
+        }
+    }
+    result
+}

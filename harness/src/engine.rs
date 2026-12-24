@@ -402,6 +402,11 @@ pub trait SharedEngine: Sync {
 
     /// A new connection, used by one thread.
     fn connect(&self) -> Box<dyn Engine + '_>;
+
+    /// Checks the pages of every index of `table`, if the engine can.
+    fn validate(&self, _table: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The [`SchemaSpec`] a built schema came from.

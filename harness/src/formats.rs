@@ -38,16 +38,22 @@ impl Format {
         self.env.iter().all(|(k, v)| std::env::var(k).as_deref() == Ok(v))
     }
 
+    /// The command that runs the test function `test` of this test binary
+    /// with this format.
+    pub fn command(&self, test: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--include-ignored"])
+            .envs(self.env.iter().copied());
+        command
+    }
+
     /// Runs the test function `test` of this test binary in a child
     /// process with this format and the variables `env`. Panics with its
     /// output if it fails.
     pub fn run_test(&self, test: &str, env: &[(&str, &str)]) {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--nocapture", "--include-ignored"])
-            .envs(self.env.iter().copied())
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
+        let out =
+            self.command(test).envs(env.iter().copied()).output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),

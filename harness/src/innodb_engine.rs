@@ -6,8 +6,9 @@
 //! multi-thread Tokio runtime. [`InnodbShared`] gives several connections
 //! (each with its own transaction) to one engine instance.
 
-use innodb::api::{
-    self as ib, ColType, ColumnDef, Config, LckMode, SrchMode as Mode,
+use innodb::{
+    api::{self as ib, ColType, ColumnDef, Config, LckMode, SrchMode as Mode},
+    btr::btr0btr::btr_validate_index,
 };
 use std::{
     collections::HashMap,
@@ -377,6 +378,13 @@ impl InnodbShared {
     pub fn new() -> InnodbShared {
         InnodbShared { db: Arc::new(Db::start()) }
     }
+
+    /// Starts an engine on the files in `dir`, or on new ones.
+    pub fn open(dir: &Path) -> OpResult<InnodbShared> {
+        let db = Db::start_in(dir);
+        db.engine()?;
+        Ok(InnodbShared { db: Arc::new(db) })
+    }
 }
 
 impl Default for InnodbShared {
@@ -392,6 +400,25 @@ impl SharedEngine for InnodbShared {
 
     fn connect(&self) -> Box<dyn Engine + '_> {
         Box::new(InnodbEngine { db: self.db.clone(), trx: None })
+    }
+
+    fn validate(&self, table: &str) -> Result<(), String> {
+        let engine = self.db.engine().map_err(|e| e.name())?;
+        self.db.rt.block_on(async {
+            let srv = engine.srv().expect("a running engine");
+            let id = engine.table_get_id(table).await;
+            let id = id.map_err(|e| format!("{table}: {e}"))?;
+            let row_table = srv.adapters.row_env().table(id.0);
+            let row_table = row_table.ok_or("the table is not loaded")?;
+            for index in &row_table.indexes {
+                let mut io =
+                    srv.io.mtr().await.map_err(|e| format!("{e:?}"))?;
+                btr_validate_index(&mut io, &index.def).await.map_err(
+                    |e| format!("{table}.{}: {e}", index.dict.name),
+                )?;
+            }
+            Ok(())
+        })
     }
 }
 

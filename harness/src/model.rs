@@ -30,8 +30,8 @@
 //!
 //! # Not modelled
 //!
-//! * Concurrency: other connections, MVCC snapshots, locks, lock waits,
-//!   deadlocks, lock wait timeouts.
+//! * Locks, lock waits, deadlocks, lock wait timeouts. [`ModelShared`] adds
+//!   other connections and their read views.
 //! * Collations: strings compare as bytes. InnoDB compares VARCHAR with the
 //!   latin1 collation (case-insensitive, trailing spaces ignored); the
 //!   generator only produces `[a-z0-9]` without spaces, where the two
@@ -50,12 +50,16 @@
 //!   transaction); undo entries of an open transaction for a dropped or
 //!   truncated table are discarded.
 
+mod shared;
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
 
 use innodb::api::ColType;
+
+pub use self::shared::ModelShared;
 
 use crate::engine::{
     DbErr, Direction, Engine, IndexDef, Key, OpResult, Row, ScanSpec,
