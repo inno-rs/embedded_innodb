@@ -68,7 +68,6 @@ pub(crate) fn pid(n: u32) -> PageId {
 pub(crate) struct WriteGate {
     pub(crate) reached: Notify,
     pub(crate) open: Notify,
-    pub(crate) written: Notify,
 }
 
 /// Wraps [`StdIoBackend`]: counts raw reads per (file, offset) and can
@@ -123,9 +122,7 @@ impl IoFile for FaultyFile {
         let write = tokio::spawn(async move {
             gate.reached.notify_one();
             gate.open.notified().await;
-            let r = write.await;
-            gate.written.notify_one();
-            r
+            write.await
         });
         Box::pin(async move { write.await.unwrap() })
     }

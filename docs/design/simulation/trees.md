@@ -66,7 +66,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 |---|---|---|---|---|---|
 | D1 | **A page changes while its copy is written.** `complete` (`pool/flush.rs:118`) compares `newest` with the copied one. | It stays dirty with the old `oldest`; the last version reaches the disk. | by luck: `redirty_during_write_stays_dirty`; its comment says that it can't force the order | Shuttle (P1), or a disk that holds a write (P4) | high |
 | D2 | **Two batches choose the same page.** `BEING_WRITTEN` (`flush.rs:228`). | One write per page at a time; an older image never lands after a newer one. | by luck: the counter tests. They don't cancel | P1; P4 | high |
-| D3 | **A batch is cancelled during a home write, and another batch writes the page again.** User tasks run batches (`make_free`, preflush, `free_check`), and dropping a write detaches it (`os/os0io.rs:178`). | No write that was issued for an older image may land after a newer one was completed; the doublewrite slot stays taken until all home writes have ended. | none: `random_cancellation_leaves_pool_consistent` cancels batches, but never compares the contents. See **X1** | P4 (hold the first write) | high |
+| D3 | **A batch is cancelled during a home write, and another batch writes the page again.** User tasks run batches (`make_free`, preflush, `free_check`), and dropping a write detaches it (`os/os0io.rs:178`). | No write that was issued for an older image may land after a newer one was completed; the doublewrite slot stays taken until all home writes have ended. | covered: `write_of_a_cancelled_flush_ends_late` (doublewrite block and home page) | P4 (hold the first write) | high |
 | D4 | **A write is cancelled between home write and fsync, or its error ends the batch.** `StagedGuard::drop` (`flush.rs:195`). | The pages stay dirty and are written again. | none | P4 | high |
 | D5 | **WAL rule.** A page is copied with LSN n, and its log isn't on disk (`flush.rs:287`). | At each data write, page LSN ≤ flushed LSN. | covered: `flush_list_order_and_wal`, `wal_rule_end_to_end`, a debug assertion in each batch; Sim finds a missing log fsync | simulated disk | high |
 | D6 | **A commit notes its pages while a checkpoint reads the oldest LSN** (`mtr0mtr.rs:1137`, `log/log0log.rs:1077`, both under the log mutex). | No group before the checkpoint has a page that is neither written nor in the flush list. | by luck: engine_crash, Sim | Shuttle (P1 and the log mutex) | high |
@@ -89,8 +89,8 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
-| E1 | **`drop_space` meets a page being written** (`backend.rs:1184`): it sleeps with X held until the flag is gone. | No write to the file after `drop_space` returns. | none: the test has no writer | Shuttle (P1); see also X1 | high |
-| E2 | **The task that drops a space is cancelled in that sleep.** `Place` isn't a guard. | X is released. | none. See X10 | cancellation at each await | medium |
+| E1 | **`drop_space` meets a page being written** (`backend.rs:1184`): it sleeps with X held until the flag is gone. | No write to the file after `drop_space` returns. | covered: `cancelled_drop_space_keeps_no_latch` (it now waits without X) | Shuttle (P1); see also X1 | high |
+| E2 | **The task that drops a space is cancelled in that sleep.** `Place` isn't a guard. | X is released. | covered: `cancelled_drop_space_keeps_no_latch` | cancellation at each await | medium |
 | E3 | **A page is loaded during the drop** by a prefetch, a merge or a late reader. `start_delete` (`fil0fil.rs:383`) forbids reads that start later, not those that run. | After the drop no page of the space is resident; the segments are reused only then. | by luck: `drop_space_discards_pages` tests the read that comes later. The code only warns (`array.rs:404`, `vm.rs:327`) | Shuttle (P1) | high |
 | E4 | **Recycled memory meets a stale user.** Segments of a dropped space go to another one, and a waiter or a late `publish` still has the old word or entry (`array.rs:186`, `vm_space.rs:503`). | A recycled entry is absent; the old user finds that the page isn't his. | none: the reuse tests have no other task | loom or Shuttle (P1) | high |
 | E5 | **Two tasks grow the same space** (`ensure`, `array.rs:155`, `vm_space.rs:425`) while readers look pages up. | A reader sees no segment or a complete one; nothing is allocated twice. | none | loom | medium |
@@ -210,7 +210,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 
 None of these was reproduced. I say for each how sure I am.
 
-**X1. A cancelled flush lets an old image overwrite a newer page (high; sure of the mechanism, rare in time).** The design says that an older image can never overwrite a newer one, because a page with `BEING_WRITTEN` isn't chosen again. Cancelling breaks that.
+**X1. A cancelled flush lets an old image overwrite a newer page (high; sure of the mechanism, rare in time).** The design says that an older image can never overwrite a newer one, because a page with `BEING_WRITTEN` isn't chosen again. Cancelling breaks that. **Fixed** (#353): each batch runs in a task that the pool owns.
 1. Task A needs a frame and writes a batch in its own task (`make_free`, `evict_round`, `write_batch`). The home write of page P is on Tokio's blocking pool.
 2. A is cancelled. `StagedGuard::drop` clears `BEING_WRITTEN` and the doublewrite slot is released, but the write goes on (`os0io.rs:178`: "dropping it detaches the blocking task").
 3. P is changed. Batch B writes the new image, fsyncs it and marks P clean. The checkpoint moves on.
@@ -257,7 +257,7 @@ As far as I can tell, 1.0.6 has the same limit. The shutdown merge (K16) has the
 
 **X9. Reserved extents leak on cancellation (medium; sure).** `release_free_extents` is an ordinary call after the operation, and the count lives in memory until a restart. A few cancelled inserts in a small space with a maximum size lead to `OutOfFileSpace` with space left.
 
-**X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever.
+**X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever. The latch is fixed (#353); the other two remain, and only a table with compressed pages, which the API refuses, loses a block.
 
 **X11. A panic leads to a shutdown that hangs (medium; sure of the code, but it needs a panic).** After a panic in the read hook `in_flight` stays above 0; after one in `flusher_round`, `flusher_busy` stays set.
 

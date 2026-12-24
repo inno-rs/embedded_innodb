@@ -6,12 +6,13 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 use super::conformance::{
-    Env, PoolFactory, SPACE, WriteGate, bump, cfg, counter, get,
+    Env, PoolFactory, SPACE, WriteGate, bump, cfg, counter, get, pid,
 };
 use crate::buf::pool::{
     BufPool, BufPoolConfig, BufferPool, Eviction, HashPool, LatchMode,
     PoolDeps,
 };
+use crate::fil::fil0types::FilHeader;
 
 pub(crate) struct HashFactory;
 
@@ -209,12 +210,14 @@ async fn lru_old_blocks_pct_moves_the_midpoint() {
 }
 
 /// A flush is dropped during its write of page 3, which goes on. The page
-/// is changed and flushed again, and then the old write ends.
-#[ignore = "the write of a cancelled flush overwrites a newer image"]
+/// is changed and flushed again: the second write waits for the first.
+/// Another page is written meanwhile, through the other doublewrite block.
 #[tokio::test]
-async fn bug_write_of_cancelled_flush_ends_late() {
+async fn write_of_a_cancelled_flush_ends_late() {
     let env = Env::new();
-    let p = HashFactory::make(&env, cfg(8), env.deps());
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = HashFactory::make(&env, cfg(8), deps);
     let gate = Arc::new(WriteGate::default());
     bump(&env, &p, 3).await.unwrap();
     *env.io.write_gate.lock() = Some(gate.clone());
@@ -223,23 +226,26 @@ async fn bug_write_of_cancelled_flush_ends_late() {
         _ = p.flush_all() => panic!("the write is held back"),
         _ = gate.reached.notified() => {}
     }
-    bump(&env, &p, 3).await.unwrap();
-    let r = timeout(Duration::from_secs(1), p.flush_all()).await;
-    // A fix may make the second flush wait for the first write.
-    gate.open.notify_one();
-    gate.written.notified().await;
-    if r.is_err() {
-        p.flush_all().await.unwrap();
+    for n in [3, 4] {
+        bump(&env, &p, n).await.unwrap();
     }
-    assert_eq!(p.stats().pages_dirty, 0);
-    // 1: the second change is lost, although the page is clean.
+    let r = timeout(Duration::from_secs(1), p.flush_all()).await;
+    assert!(r.is_err(), "page 3 is still being written");
+    assert_eq!(p.stats().pages_dirty, 1);
+    gate.open.notify_one();
+    p.wait_io_idle().await;
+    // The first write was that to the doublewrite block.
+    let copies = [env.disk_page(0, 64).await, env.disk_page(0, 128).await];
+    let of = |c: &Vec<u8>| FilHeader::of(&c[..]).page_no.get();
+    assert_eq!(copies.each_ref().map(of), [3, 4]);
+    p.flush_all().await.unwrap();
     assert_eq!(counter(&env.disk_page(SPACE, 3).await), 2);
+    p.debug_check_quiescent();
 }
 
 /// `drop_space` is dropped while it waits for a write of page 3.
-#[ignore = "a cancelled drop_space leaves a page X-latched"]
 #[tokio::test]
-async fn bug_cancelled_drop_space_keeps_a_latch() {
+async fn cancelled_drop_space_keeps_no_latch() {
     let env = Env::new();
     let p = Arc::new(HashFactory::make(&env, cfg(8), env.deps()));
     let gate = Arc::new(WriteGate::default());
@@ -250,9 +256,17 @@ async fn bug_cancelled_drop_space_keeps_a_latch() {
     gate.reached.notified().await;
     let drop_space = timeout(Duration::from_millis(50), p.drop_space(SPACE));
     assert!(drop_space.await.is_err(), "it waits for the write");
-    gate.open.notify_one();
-    flush.await.unwrap().unwrap();
     let page = get(&*p, 3, LatchMode::Exclusive);
     let r = timeout(Duration::from_secs(1), page).await;
     assert!(r.is_ok(), "page 3 stays latched");
+    drop(r);
+    let (r, ()) = tokio::join!(p.drop_space(SPACE), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.open.notify_one();
+    });
+    r.unwrap();
+    assert_eq!(counter(&env.disk_page(SPACE, 3).await), 1);
+    assert!(!p.peek(pid(3)));
+    flush.await.unwrap().unwrap();
+    p.debug_check_quiescent();
 }
