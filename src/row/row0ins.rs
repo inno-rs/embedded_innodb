@@ -120,6 +120,9 @@ pub struct InsNode {
     pub index_pos: usize,
     /// The transaction that last set the table IX lock.
     pub trx_id: u64,
+    /// The row id, if the caller has got one. Otherwise it comes from
+    /// [`RowEnv::row_ids`].
+    pub row_id: Option<u64>,
 }
 
 impl InsNode {
@@ -132,6 +135,7 @@ impl InsNode {
             state: InsState::SetIxLock,
             index_pos: 0,
             trx_id: 0,
+            row_id: None,
         }
     }
 }
@@ -535,7 +539,10 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
         row_set_sys_col(&table, &mut node.row, DATA_ROLL_PTR, 0);
         if node.state == InsState::AllocRowId {
             if !table.clust().is_unique() {
-                let id = env.row_ids.next()?;
+                let id = match node.row_id.take() {
+                    Some(id) => id,
+                    None => env.row_ids.next()?,
+                };
                 row_set_sys_col(&table, &mut node.row, DATA_ROW_ID, id);
             }
             node.index_pos = 0;

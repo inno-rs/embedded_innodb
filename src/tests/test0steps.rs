@@ -21,7 +21,10 @@ use std::{
 use tokio::{task::Id, time::timeout};
 
 use crate::{
-    api::{DbErr, Engine, LckMode, ShutdownMode, Trx},
+    api::{
+        ColAttr, ColType, DbErr, Engine, LckMode, ShutdownMode, TableSchema,
+        TblFmt, Trx,
+    },
     btr::{btr0btr::frame, btr0io::PageLatch},
     fil::fil0types::{FilHeader, FilPageType},
     fut::fut0fut::FilePages,
@@ -31,6 +34,7 @@ use crate::{
         ibuf0types::IBUF_BITMAP_FREE,
     },
     innodb::innodb0types::{self, Lsn, PageId},
+    lock::lock0types::LockMode,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
     tests::{
@@ -879,6 +883,52 @@ fn a_slow_write_of_the_transaction_id() {
         m.live(async |e| {
             let next = e.srv().unwrap().trx_sys.max_trx_id();
             assert!(next > last, "{next} is given out after {last}");
+        });
+    });
+}
+
+/// Many inserts into a table without a primary key wait for the table at
+/// once. After a crash, none of their row ids is given out again.
+#[test]
+fn many_inserts_that_need_a_row_id() {
+    const N: u32 = 600;
+    async fn insert(e: Engine, v: u32) {
+        let trx = begin(&e).await;
+        let mut c = e.open_table("t/no_key", Some(&trx)).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, v).unwrap();
+        c.insert_row(&row).await.unwrap();
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    check(|m| {
+        let mut next = 0;
+        m.live(async |e| {
+            e.database_create("t").await.unwrap();
+            let mut s =
+                TableSchema::new("t/no_key", TblFmt::Compact, 0).unwrap();
+            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+            s.add_col("v", ColType::Int, attr, 0, 4).unwrap();
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let table = trx.table_create(&s).await.unwrap();
+            trx.commit().await.unwrap();
+            let owner = begin(&e).await;
+            owner.lock_table_wait(table.0, LockMode::X).await.unwrap();
+            let users: Vec<_> =
+                (0..N).map(|v| tokio::spawn(insert(e.clone(), v))).collect();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            owner.commit().await.unwrap();
+            for user in users {
+                user.await.unwrap();
+            }
+            next = e.srv().unwrap().adapters.row_env().row_ids.peek();
+            m.disk.cut_power();
+            std::future::pending().await
+        });
+        m.live(async |e| {
+            let now = e.srv().unwrap().adapters.row_env().row_ids.peek();
+            assert!(now >= next, "{now} is given out, but {next} was next");
         });
     });
 }
