@@ -14,7 +14,7 @@
 <p class="lead">InnoDB keeps everything in pages of 16 KiB: rows, indexes, old versions of rows, even its own list of tables. It reads and writes a data file one whole page at a time.</p>
 <p>This book follows a small table called accounts, with an id, an owner and a balance. Below is one page of it, seen from above. Press play and it fills up.</p>
 <figure id="anatomy"></figure>
-<p>The drawing isn't to scale. The two headers and the trailer take about 100 bytes together, so more than 99% of the page is left for rows and the directory.</p>
+<p>The drawing isn't to scale. The two headers and the trailer take about 100 bytes together, so more than 99% of the page is left for rows and the directory. <a href="page-layout.html">The page, byte by byte</a> is a map with the real places of everything.</p>
 <p>The log position in the header says how recent the page is, and <a href="recovery.html">recovery</a> uses it to decide what still has to be redone. The checksum catches a page that the disk has damaged.</p>
 
 <h2>Two orders at once</h2>
@@ -22,7 +22,7 @@
 <p>A thread can only be followed one row at a time, and a page can hold hundreds. That is what the directory is for. It divides the thread into groups and points at the last row of each, so a search can halve the page a few times and then walk through one group.</p>
 <figure id="records"></figure>
 <p>Insert the next key a few times and watch the last group. It grows to eight, counting supremum, and a ninth member splits it into four and five. The first group never grows, because it belongs to infimum alone.</p>
-<p>The number on a slot is how many rows its group has. The page keeps that number in the last row of the group, in a field called <code>n_owned</code>. The slot itself is only two bytes: the position of that row.</p>
+<p>The number on a slot is how many rows its group has. The page keeps that number in the last row of the group, in a field called <code>n_owned</code>. The slot itself is only two bytes: the position of that row. There is <a href="page-prefixes.html">a plan</a> to put a few bytes of the key beside it.</p>
 <p>The figure counts comparisons, and with numbers each one is simple. A key can also have several columns of different types. <a href="keys.html">Normalised keys</a> is about that.</p>
 
 <h2>What a row carries</h2>

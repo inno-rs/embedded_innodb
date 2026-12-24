@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key prefixes in the directory | InnoDB, page by page</title>
+<meta name="description" content="A plan, not built yet: four bytes of the key beside each slot of the page directory, so that a search visits fewer records.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Key prefixes in the directory</h1>
+<p class="lead">A search in a page jumps from record to record until it has found the right group. This chapter is about a plan to make most of those jumps unnecessary.</p>
+<p><span class="k new">This is only a plan.</span> <strong>Nothing of it is built.</strong> The engine searches a page as <a href="page-layout.html">the last chapter</a> describes. The plan is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and its first step is to measure whether it is worth the work.</p>
+
+<h2>Every step is a jump</h2>
+<p>The directory has a slot for every four to eight records, and a slot is only a pointer. It says where a record is, but not which key it has. So a search that halves the directory has to follow a pointer in every step, and each one leads somewhere else in the page.</p>
+<p>If that place isn't in the processor's cache, the processor has to wait for it. It can't fetch the next place in the meantime, because the comparison decides which one that is.</p>
+<p>But most of these comparisons don't need the whole key. <a href="keys.html">Normalised keys</a> are compared byte by byte from the front, and often the first few bytes that differ are enough.</p>
+
+<h2>A few bytes of each key</h2>
+<p>So the plan is to keep 4 bytes of the key in the directory, for each slot. A search would look at these first, and go to a record only if they can't decide.</p>
+<figure id="beside"></figure>
+<p>The bytes are called a <strong>prefix</strong>, because they come from the front of the key. But it matters where exactly.</p>
+
+<h2>Keys on one page look alike</h2>
+<p>A page holds a small piece of a large, sorted index. So its keys are neighbours, and neighbours often begin the same way.</p>
+<figure id="starts"></figure>
+<p>What all keys of a page begin with would be chosen when the page is built, split or tidied up. Later a new key may arrive that begins differently. Then the page would pick a shorter shared prefix and write all its 4-byte prefixes again. In the figures it is always as long as it can be.</p>
+
+<h2>Many comparisons at once</h2>
+<p>With the prefixes side by side, a processor can do something it can't do with records that are scattered about. It can compare several of them in one go.</p>
+<p>Normally an instruction works on one pair of numbers. But processors also have wide registers, which hold a whole row of numbers, and instructions that do the same thing to each number in the row. This is called <strong>SIMD</strong>, for <em>single instruction, multiple data</em>. With AVX2, which most of today's PCs and servers have, a row is 32 bytes wide. That is room for eight prefixes.</p>
+<figure id="simd"></figure>
+<p>Looking at all 56 prefixes sounds like more work than halving, which needs about six steps. But halving means deciding each time where to go next. A processor guesses such decisions in advance, and when it guesses wrong, it has to throw work away. Counting has nothing to guess. It does the same thing every time, and the prefixes come from a few neighbouring lines of memory.</p>
+<p>It may not even need special instructions in the code. A plain loop that counts smaller numbers is something compilers know how to turn into SIMD by themselves. So that is what would be tried first.</p>
+
+<h2>When the prefix can't decide</h2>
+<p>Some keys are still the same after 4 bytes. Then the search would fall back on what it does today, but only for the slots with the same prefix.</p>
+<figure id="equal"></figure>
+
+<h2>Try it</h2>
+<p>Choose a type of key and move the slider. Each dot is a row, in its real place among the others on the page. The figure only counts visits to records. It says nothing about time.</p>
+<figure id="try"></figure>
+<p>With INT keys the prefixes work even without the shared part. With BIGINT and text, everything depends on it. And with the city in front, the search saves only a little either way.</p>
+
+<h2>What it would cost</h2>
+<ul>
+<li><strong>Space.</strong> 4 bytes for each slot are half a byte to one byte for each record.</li>
+<li><strong>A new page format.</strong> An index with prefixes would need a flag of its own, so that databases with today's pages can still be opened. Files of InnoDB 1.0.6 and compressed pages would keep the directory they have.</li>
+<li><strong>More work for changes.</strong> Everything that touches the directory would have to keep the prefixes right as well: inserting, deleting, splitting a group, and building a page. After a crash, <a href="recovery.html">recovery</a> must arrive at the same bytes again.</li>
+<li><strong>Special cases.</strong> Infimum and supremum have no key, and neither does the first record of each level above the leaves. A search today also reports how many bytes of the key matched its two neighbours. If the prefixes skip those comparisons, they have to be made at the end. The figures leave that out.</li>
+</ul>
+
+<h2>What we expect</h2>
+<p>There is no measurement of the new search yet. What we have is how long the old one takes, and that sets a limit to what can be gained.</p>
+<ul>
+<li><strong>One search</strong> in a page takes 257 ns with an INT key and 284 ns with three columns. This is from a benchmark in which the page is already in the processor's cache.</li>
+<li><strong>One whole read</strong> takes about 24 µs, in a benchmark called YCSB C with 15 million rows. If a search costs the same there, the three levels of the tree add up to about 0.8 µs. That is only 3 percent of the read.</li>
+</ul>
+<p>So even a search that took no time at all would save no more than 3 percent, if that guess is right. It may be too low. With so many rows, more of the pages are outside the cache, and then each jump costs more than it does in the small benchmark. Nobody has measured this yet, so it comes first.</p>
+<p>Pages with many small records would gain most. Those are the pages above the leaves, and secondary indexes. A leaf with rows of 1 KB has only about 15 records, and there isn't much to halve.</p>
+
+<h2>What isn't known yet</h2>
+<ul>
+<li><strong>Is it worth it?</strong> The plan is to try it in a benchmark first, with pages inside and outside the cache, and to stop there if the gain is small.</li>
+<li><strong>How many slots are left</strong> after the prefixes in real data? The figures here have 300 made-up rows.</li>
+<li><strong>A slot for every record?</strong> Most newer designs do that. The walk through the group would be gone too, but it costs about 5 bytes more for each record, and every insert would have to move part of the directory. This would be measured as well.</li>
+<li><strong>Where exactly</strong> the prefixes and the shared part would lie in the page. That is decided after the measurements.</li>
+</ul>
+
+<p class="more">The plan and its progress are in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>. The figures use the 56 slots and the groups of the page in <a href="page-layout.html">the last chapter</a>. For the other types of key, its 300 rows get other keys. Today's search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>, and the benchmark with the page in the cache is <code>benches/page_search.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/page-bytes.js"></script>
+<script src="js/pagekit.js"></script>
+<script src="js/page-prefixes.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
