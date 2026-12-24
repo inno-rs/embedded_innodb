@@ -67,6 +67,26 @@ jobs:
         CARGO_PROFILE_DEV_OPT_LEVEL: "2"
       run: cargo test --lib buf::pool::loom_tests
 
+  # Runs the lock table under many random schedules with Shuttle
+  # (book/reference/contributing/testing.md). A failure prints the schedule
+  # that replays it.
+  shuttle:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.89.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: shuttle
+    - name: Shuttle tests
+      env:
+        RUSTFLAGS: "--cfg innodb_shuttle"
+      # Only the dependencies are optimized: that makes the tests five times
+      # as fast, while optimizing the engine too takes minutes to compile.
+      run: >-
+        cargo test --config 'profile.dev.package."*".opt-level=2'
+        -p embedded_innodb --lib shuttle_tests
+
   # The C ABI (capi/): Rust tests of the extern "C" functions, the C smoke
   # test, the compile-and-link check of the original 1.0.6 test programs
   # (needs the oracle submodule for their sources), and a C program linked

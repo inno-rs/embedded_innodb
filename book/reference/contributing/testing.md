@@ -80,6 +80,76 @@
 - **Regression tests first.** When fixing a bug, add the failing test in the same
   PR.
 
+## Shuttle tests
+
+[Shuttle](https://github.com/awslabs/shuttle) runs a test many times and decides
+itself, at every lock, atomic and `.await`, which task goes on. It finds races
+that a normal test meets only by luck, and it can repeat the schedule that
+failed. `loom` tries every schedule and is used for the page latch. Shuttle tries
+random ones, so it also works for larger parts, but a test that passes proves
+less. So far it covers the lock table: `src/lock/lock0lock_shuttle_tests.rs`.
+
+**Run.** The tests exist only under a cfg of their own. Normal builds don't use
+or download Shuttle. The separate target directory keeps your normal build, and
+optimizing the dependencies makes the tests about five times as fast.
+
+```sh
+shuttle_test() {
+    RUSTFLAGS="--cfg innodb_shuttle" CARGO_TARGET_DIR=target/shuttle \
+        cargo test --config 'profile.dev.package."*".opt-level=2' \
+        -p embedded_innodb --lib "$@"
+}
+shuttle_test shuttle_tests                              # about 30 seconds
+SHUTTLE_ITERATIONS=1000000 shuttle_test shuttle_tests   # a longer run
+```
+
+`SHUTTLE_ITERATIONS` is the number of schedules for each test and each scheduler.
+Every test runs with two: one picks the next task at random, the other (PCT)
+switches tasks only a few times, which finds other bugs.
+
+**Replay.** A failed test prints `failing schedule:` and a long string. Give it
+back to the same test, and it runs only that schedule:
+
+```sh
+SHUTTLE_REPLAY=9102... shuttle_test deadlocks_and_timeouts -- --nocapture
+```
+
+The string fits only the code that printed it. After a change that adds or
+removes a lock or an `.await`, search for a new one. Keep a bug that was found as
+a small test of its own, not as a string.
+
+**Write.** Wrap the test in `check` from `src/tests/test0shuttle.rs`:
+
+```rust,ignore
+#[test]
+fn my_test() {
+    check(|| {
+        block_on(async {
+            // Start tasks with shuttle_tokio::task::spawn, wait for them, and
+            // assert what must be true in every schedule.
+        })
+    });
+}
+```
+
+- The tested code takes its locks, atomics and timers from `src/ut/ut0sync.rs`,
+  which switches them. Shuttle doesn't see a `std`, `parking_lot` or `tokio` type
+  that is used directly. The test then misses schedules without saying so, or
+  hangs if a task waits on such a type.
+- Create everything inside the closure. A `static` or `thread_local!` keeps its
+  value from one schedule to the next, and then a replay may not fail.
+- Take random numbers from `shuttle::rand`, so that a replay repeats them.
+- There is no clock. A timeout ends when the test calls
+  `shuttle_tokio::time::trigger_timeouts`, usually from a task of its own.
+- Atomics behave as if every access were `SeqCst`. Shuttle doesn't find an
+  `Ordering` that is too weak.
+- A task that waits for ever is reported as a deadlock, so a test without
+  timeouts also checks for lost wakeups.
+
+`planted_bug_is_found_and_replayed` shows that this works. It switches on a bug in
+the timeout of a lock wait, expects `timeout_meets_grant` to fail, and replays the
+schedule that was printed.
+
 ## Useful commands
 
 ```sh

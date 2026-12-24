@@ -66,19 +66,11 @@
 //!   [`LockSys::cancel_wait`], [`LockSys::remove_all_on_table`] for DDL.
 
 use std::{
-    cmp::Ordering as CmpOrdering,
-    collections::HashMap,
-    fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    cmp::Ordering as CmpOrdering, collections::HashMap, fmt, sync::Arc,
     time::Duration,
 };
 
 use fixedbitset::FixedBitSet;
-use parking_lot::Mutex;
-use tokio::{sync::Notify, time::Instant};
 use tracing::{debug, trace, warn};
 
 use crate::{
@@ -92,6 +84,7 @@ use crate::{
         },
     },
     page::page0page::{PAGE_HEAP_NO_INFIMUM, PAGE_HEAP_NO_SUPREMUM},
+    ut::ut0sync::{AtomicU64, Instant, Mutex, Notify, Ordering, timeout_at},
 };
 
 /// `BTR_NO_LOCKING_FLAG`: the caller asks for no locking at all.
@@ -116,9 +109,13 @@ pub const LOCK_WAIT_TIMEOUT_INFINITE_SECS: u64 = 100_000_000;
 
 const NO_TIMEOUT: u64 = u64::MAX;
 
-#[cfg(test)]
+#[cfg(all(test, not(innodb_shuttle)))]
 #[path = "lock0lock_tests.rs"]
 mod tests;
+
+#[cfg(all(test, innodb_shuttle))]
+#[path = "lock0lock_shuttle_tests.rs"]
+mod shuttle_tests;
 
 /// Result of one step of the deadlock search (`lock_deadlock_recursive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1657,6 +1654,10 @@ impl Shared {
 
     /// Ends a wait that timed out (`srv_lock_timeout_thread`).
     fn time_out(&self, trx_id: TrxId, seq: u64) -> Result<(), DbErr> {
+        #[cfg(all(test, innodb_shuttle))]
+        if shuttle_tests::bug_is_planted() {
+            return shuttle_tests::time_out_in_two_steps(self, trx_id, seq);
+        }
         let mut st = self.state.lock();
         let Some(entry) = st.trxs.get_mut(&trx_id) else {
             return Ok(());
@@ -1768,10 +1769,7 @@ impl LockWait {
             match deadline {
                 None => notified.await,
                 Some(deadline) => {
-                    if tokio::time::timeout_at(deadline, notified)
-                        .await
-                        .is_err()
-                    {
+                    if timeout_at(deadline, notified).await.is_err() {
                         self.done = true;
                         return shared.time_out(trx_id, self.seq);
                     }
