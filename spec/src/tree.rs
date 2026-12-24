@@ -104,7 +104,8 @@ pub enum Op {
 }
 
 /// A split that still has to be finished. All of it can be found again by
-/// looking at the page left of the new one.
+/// looking at the page left of the new one. With [`Config::one_finish`], the
+/// thread remembers only the level and the key, and the pages are `NIL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Split {
     pub level: u8,
@@ -164,6 +165,9 @@ pub struct Thread {
     /// the page: it is the key of the node pointer, or the high key of the
     /// page before.
     pub low: u8,
+    /// [`Config::lazy_merges`]: the page that `at` was read from. The thread
+    /// keeps its latch, shared, until it has latched `at`.
+    pub held: u8,
     /// The split this thread is finishing.
     pub split: Option<Split>,
     /// The split of the father, which step 2 had to make. Its turn comes
@@ -185,6 +189,7 @@ const IDLE: Thread = Thread {
     key: 0,
     at: NIL,
     low: 0,
+    held: NIL,
     split: None,
     split_above: None,
     found: 0,
@@ -265,6 +270,23 @@ pub enum Broken {
     /// Each level of a removal is a mini-transaction of its own, from the
     /// leaf upwards.
     RemovalPerLevel,
+    /// With lazy merges, a search lets go of a page before it latches the
+    /// child.
+    LetsGoOfFather,
+    /// With lazy merges, a search lets go of a page before it latches the
+    /// one to the right.
+    LetsGoOfLeftPage,
+    /// With lazy merges, a split is finished in two steps, by the page numbers
+    /// that the thread remembers.
+    SplitRemembersPages,
+    /// A lazy merge doesn't wait for those who hold the father.
+    MergeWithoutFather,
+    /// When children move between two pages, the node pointer of the right
+    /// one keeps its key.
+    ShiftKeepsPointer,
+    /// Children move between two pages although the right one has no node
+    /// pointer yet.
+    ShiftIgnoresFlag,
     /// The insert buffer is used for a page with the flag.
     BufferIgnoresFlag,
     /// A forward scan lets go of a page before it latches the next one.
@@ -304,6 +326,13 @@ pub struct Config {
     pub op_limit: u8,
     pub merges: u8,
     pub crashes: u8,
+    /// Steps 2 and 3 of a split are one: the father and the page with the
+    /// flag are latched together.
+    pub one_finish: bool,
+    /// Merges don't take the index latch. They latch the father and the two
+    /// pages, and everybody keeps a page latched until they have the page it
+    /// leads to.
+    pub lazy_merges: bool,
     /// Before a merge, a page may be split to make room for a longer key.
     /// Only step 1 is done.
     pub make_room: bool,
@@ -337,6 +366,8 @@ impl Default for Config {
             op_limit: UNLIMITED,
             merges: 0,
             crashes: 0,
+            one_finish: false,
+            lazy_merges: false,
             make_room: false,
             start_with: vec![],
             start_tree: vec![],
@@ -471,9 +502,12 @@ impl State {
     }
 
     /// Whether a thread holds the latch of `p` from one step to the next, so
-    /// that nobody can change the page. Only forward scans do.
+    /// that nobody can change the page. Only forward scans do, and with lazy
+    /// merges everybody on the way down or to the right.
     pub fn latched(&self, p: u8) -> bool {
-        self.threads.iter().any(|t| t.pc == Pc::ScanHolds && t.at == p)
+        self.threads.iter().any(|t| {
+            t.pc == Pc::ScanHolds && t.at == p || p != NIL && t.held == p
+        })
     }
 
     pub fn all_idle(&self) -> bool {
@@ -543,6 +577,7 @@ impl State {
         };
         for t in &mut s.threads {
             t.at = m(t.at);
+            t.held = m(t.held);
             t.split = t.split.map(split);
             t.split_above = t.split_above.map(split);
             if let Pc::ScanWalk { came_from } = t.pc {
@@ -608,6 +643,19 @@ impl Steps<'_> {
         self.c.broken == Some(b)
     }
 
+    fn one_finish(&self) -> bool {
+        self.c.one_finish && !self.is(Broken::SplitRemembersPages)
+    }
+
+    /// The thread leaves the page `from` for the page it leads to.
+    fn keeps(&self, from: u8, to_the_right: bool) -> u8 {
+        let lets_go = match to_the_right {
+            true => Broken::LetsGoOfLeftPage,
+            false => Broken::LetsGoOfFather,
+        };
+        if self.c.lazy_merges && !self.is(lets_go) { from } else { NIL }
+    }
+
     fn push(&mut self, what: String, s: State) {
         self.out.push(Action { what, next: Box::new(s) });
     }
@@ -665,6 +713,11 @@ impl Steps<'_> {
         } else if p.level > level {
             p.child_for(key)
         } else if p.level < level {
+            if self.one_finish() && t.at == ROOT {
+                // The two pages were merged, and then lifted into the root.
+                next_split(&mut n.threads[i]);
+                return self.push(format!("T{i}: step 2: no such split"), n);
+            }
             return self.fault(name, s, i, Fault::Unexpected);
         } else {
             return match t.pc {
@@ -686,6 +739,7 @@ impl Steps<'_> {
         }
         n.threads[i].at = go;
         n.threads[i].low = low;
+        n.threads[i].held = self.keeps(t.at, key >= p.high);
         self.push(format!("T{i}: {name} for {key}: page {} to {go}", t.at), n);
         // A writer may take over an unfinished split that it comes across.
         if t.is_writer()
@@ -693,7 +747,7 @@ impl Steps<'_> {
             && t.split.is_none()
             && p.unfinished
         {
-            n.threads[i].split = Some(take_over(t.at, &p));
+            n.threads[i].split = Some(take_over(self.c, t.at, &p));
             self.push(
                 format!(
                     "T{i}: {name} for {key}: page {} to {go}, and will \
@@ -772,7 +826,7 @@ impl Steps<'_> {
         self.finish_or_idle(&mut n, i);
         self.push(what.clone(), n);
         if t.is_writer() && t.split.is_none() && p.unfinished {
-            done.threads[i].split = Some(take_over(t.at, &p));
+            done.threads[i].split = Some(take_over(self.c, t.at, &p));
             self.finish_or_idle(&mut done, i);
             self.push(format!("{what}, and will finish its split"), done);
         }
@@ -844,13 +898,16 @@ impl Steps<'_> {
             *n.page_mut(t.at) = left;
             *n.page_mut(new) = right;
             n.modified(t.at);
-            let x = Split {
-                level: whole.level,
-                key: first,
-                left: t.at,
-                new,
-                right: Some(whole.next),
-            };
+            let x = remember(
+                self.c,
+                Split {
+                    level: whole.level,
+                    key: first,
+                    left: t.at,
+                    new,
+                    right: Some(whole.next),
+                },
+            );
             if t.pc == Pc::Post {
                 // The pointer to the split below is on its page now.
                 n.threads[i].split_above = Some(x);
@@ -869,11 +926,63 @@ impl Steps<'_> {
         }
     }
 
+    /// Steps 2 and 3 in one: `at` is the father of the page that begins at the
+    /// key of the split. With the father latched, the thread goes to the page
+    /// that ends there. What it finds decides what there is to do, whoever
+    /// made that split.
+    fn finish(&mut self, s: &State, i: usize) {
+        let t = s.threads[i];
+        let Some(x) = t.split else { return };
+        if s.latched(t.at) {
+            return;
+        }
+        let p = s.page(t.at);
+        let mut n = *s;
+        // The first child of a page has its pointer.
+        let (mut left, _) = p.child_for(x.key - 1);
+        while left != NIL && s.page(left).used && s.page(left).high < x.key {
+            left = s.page(left).next;
+        }
+        let l = *s.page(left);
+        if left != NIL && !l.used {
+            return self.fault("step 2", s, i, Fault::FreedPage);
+        }
+        if left == NIL || l.high != x.key || !l.unfinished {
+            next_split(&mut n.threads[i]);
+            return self.push(format!("T{i}: step 2: nothing to do"), n);
+        }
+        if s.latched(left) {
+            return;
+        }
+        if p.keys & bit(x.key) != 0 {
+            return self.fault("step 2", s, i, Fault::PointerClash);
+        }
+        if p.len() >= self.c.page_size {
+            return self.split_or_raise(s, i, x.key, l.next);
+        }
+        n.page_mut(t.at).insert(x.key, l.next);
+        self.posted(&mut n, i);
+        self.push(
+            format!(
+                "T{i}: step 2: page {} points to page {} at {}, page {left} \
+                 has no flag",
+                t.at, l.next, x.key
+            ),
+            n,
+        );
+    }
+
     /// Step 2: `at` is the father of the new page.
     fn post(&mut self, s: &State, i: usize) {
+        if self.one_finish() {
+            return self.finish(s, i);
+        }
         let t = s.threads[i];
         let Some(x) = t.split else { return };
         let p = s.page(t.at);
+        if s.latched(t.at) {
+            return;
+        }
         let mut n = *s;
         if p.keys & bit(x.key) != 0 {
             // Somebody else was here before.
@@ -897,8 +1006,16 @@ impl Steps<'_> {
 
     /// After step 2.
     fn posted(&self, n: &mut State, i: usize) {
+        let Some(x) = n.threads[i].split else { return };
+        if self.one_finish() {
+            // The page with the flag is latched, too.
+            for p in &mut n.pages {
+                p.unfinished &= (p.level, p.high) != (x.level, x.key);
+            }
+            return next_split(&mut n.threads[i]);
+        }
         let t = &mut n.threads[i];
-        let Some(x) = t.split else { return };
+        t.held = NIL;
         if self.is(Broken::ParentBeforeLink) && x.level == 0 {
             t.pc = Pc::LinkLate;
             t.at = x.left;
@@ -1020,6 +1137,7 @@ impl Steps<'_> {
         let q = *n.page(p);
         let coupled = !self.is(Broken::ForwardScanLetsGo);
         let t = &mut n.threads[i];
+        t.held = NIL;
         let new = if t.op == Op::ScanForward {
             from(t.bound)
         } else {
@@ -1143,13 +1261,16 @@ impl Steps<'_> {
         }
     }
 
-    /// `btr_compress` under the exclusive index latch, in one step: the page
+    /// `btr_compress`, in one step: the page
     /// `m` right of `l` goes into `l`, if both have the same father.
     /// `into_right`: the other way round. The result is the same but for the
     /// page number.
     ///
     /// Splits needn't be finished first. If the pointer to `m` is missing,
     /// there is none to remove, and the merge undoes the split.
+    ///
+    /// A lazy merge holds the father and the two pages. It latches nothing
+    /// else, so it only merges to the left.
     fn merge(&mut self, s: &State, l: u8, into_right: bool) {
         let lp = *s.page(l);
         let Some(f) = s.father(l) else { return };
@@ -1173,7 +1294,8 @@ impl Steps<'_> {
         let mp = *s.page(m);
         let left_of_l = s.left_of(l).filter(|_| into_right);
         if lp.len() + mp.len() > self.c.page_size
-            || [l, m, mp.next].iter().any(|&p| s.latched(p))
+            || self.busy(s, f, l, m)
+            || !self.c.lazy_merges && s.latched(mp.next)
             || left_of_l.is_some_and(|k| s.latched(k))
         {
             return;
@@ -1193,6 +1315,8 @@ impl Steps<'_> {
         *n.page_mut(gone) = FREE;
         *n.page_mut(stays) = both;
         if mp.next != NIL {
+            // A lazy merge doesn't: nobody reads the number. Here it only
+            // keeps states equal that don't differ otherwise.
             n.page_mut(mp.next).prev = stays;
         }
         if let Some(k) = left_of_l {
@@ -1213,6 +1337,66 @@ impl Steps<'_> {
         n.modified(m);
         n.merges_left -= u8::from(n.merges_left != UNLIMITED);
         self.push(format!("merge: page {gone} into page {stays}"), n);
+    }
+
+    /// Whether somebody holds a page that a merge of `l` and `m` changes.
+    fn busy(&self, s: &State, father: u8, l: u8, m: u8) -> bool {
+        s.latched(l)
+            || s.latched(m)
+            || s.latched(father) && !self.is(Broken::MergeWithoutFather)
+    }
+
+    /// Lazy merges: two inner pages with the same father, `l` and the one
+    /// right of it, have no room on one page. Some children move from one
+    /// to the other, so that `m` begins at another key. This is how an only
+    /// child gets a neighbour with the same father.
+    fn shift(&mut self, s: &State, l: u8) {
+        let lp = *s.page(l);
+        let Some(f) = s.father(l) else { return };
+        let m = lp.next;
+        if lp.level == 0 || m == NIL || lp.high == s.page(f).high {
+            return;
+        }
+        let mp = *s.page(m);
+        // An unfinished split has to be finished first. It is found by the key
+        // where `m` begins, and that changes here.
+        if self.busy(s, f, l, m)
+            || lp.unfinished && !self.is(Broken::ShiftIgnoresFlag)
+        {
+            return;
+        }
+        let mut both = lp;
+        both.keys |= mp.keys;
+        for k in (0..=MAX_KEY).filter(|&k| mp.keys & bit(k as u8) != 0) {
+            both.child[k] = mp.child[k];
+        }
+        for first in 1..=self.c.keys {
+            let (left, right) = (below(first), from(first));
+            if first == mp.low
+                || both.keys & bit(first) == 0
+                || both.keys & left == 0
+                || (both.keys & left).count_ones() > self.c.page_size
+                || (both.keys & right).count_ones() > self.c.page_size
+            {
+                continue;
+            }
+            let mut n = *s;
+            let q = n.page_mut(l);
+            (q.keys, q.child) = (both.keys, both.child);
+            q.retain(left);
+            q.high = first;
+            let q = n.page_mut(m);
+            (q.keys, q.child) = (both.keys, both.child);
+            q.retain(right);
+            q.low = first;
+            let q = n.page_mut(f);
+            if q.points_to(mp.low, m) && !self.is(Broken::ShiftKeepsPointer) {
+                q.retain(!bit(mp.low));
+                q.insert(first, m);
+            }
+            n.merges_left -= u8::from(n.merges_left != UNLIMITED);
+            self.push(format!("shift: page {m} begins at {first}"), n);
+        }
     }
 
     /// `btr_discard_page` under the exclusive index latch, in one step: the
@@ -1376,8 +1560,19 @@ impl Steps<'_> {
     }
 }
 
-fn take_over(left: u8, p: &Page) -> Split {
-    Split { level: p.level, key: p.high, left, new: p.next, right: None }
+fn take_over(c: &Config, left: u8, p: &Page) -> Split {
+    let x =
+        Split { level: p.level, key: p.high, left, new: p.next, right: None };
+    remember(c, x)
+}
+
+/// What a thread remembers of a split.
+fn remember(c: &Config, x: Split) -> Split {
+    if c.one_finish && c.broken != Some(Broken::SplitRemembersPages) {
+        Split { left: NIL, new: NIL, right: None, ..x }
+    } else {
+        x
+    }
 }
 
 /// A thread that goes on with step 2 of `x`.
@@ -1565,6 +1760,14 @@ impl Tree {
         panic!("thread {i} doesn't come to an end: {s:#?}");
     }
 
+    /// Lets thread 0 finish the split whose flag is on the page `left`.
+    pub fn complete(&self, s: &State, left: u8) -> State {
+        let mut n = *s;
+        n.abandoned = false;
+        n.threads[0] = finishing(take_over(&self.config, left, s.page(left)));
+        self.run_alone(n, 0)
+    }
+
     pub fn successors(&self, s: &State) -> Vec<Action> {
         let c = &self.config;
         if s.fault.is_some() {
@@ -1603,9 +1806,16 @@ impl Tree {
             }
         }
         // The exclusive index latch waits for everybody who holds it shared.
+        if s.merges_left > 0 && c.lazy_merges {
+            for (l, _) in s.used() {
+                steps.merge(s, l, false);
+                steps.shift(s, l);
+            }
+            steps.lift(s);
+        }
         let index_free = c.broken == Some(Broken::MergeWithoutIndexLatch)
             || !s.threads.iter().any(|t| t.holds_index_latch(c.broken));
-        if s.merges_left > 0 && index_free {
+        if s.merges_left > 0 && index_free && !c.lazy_merges {
             for (l, _) in s.used() {
                 steps.merge(s, l, false);
                 steps.merge(s, l, true);
@@ -1703,15 +1913,21 @@ fn pointers(_: &Tree, s: &State) -> bool {
 }
 
 /// Neither has the thread a wrong idea of where the page begins.
-fn search(t: &Tree, s: &State) -> bool {
+fn search(tree: &Tree, s: &State) -> bool {
     s.threads
         .iter()
         .filter(|t| matches!(t.pc, Pc::Down | Pc::Post))
-        .filter(|u| u.holds_index_latch(t.config.broken))
+        .filter(|t| t.holds_index_latch(tree.config.broken))
         .all(|t| {
             let (key, level) = t.target();
             let p = s.page(t.at);
-            p.used && p.low <= key && p.low == t.low && p.level >= level
+            // The two pages of a split can be merged and then lifted into the
+            // root before the split is finished.
+            let lifted = tree.config.one_finish && t.at == ROOT;
+            p.used
+                && p.low <= key
+                && p.low == t.low
+                && (p.level >= level || lifted)
         })
 }
 
@@ -1752,10 +1968,7 @@ fn taken_over(t: &Tree, s: &State) -> bool {
         return true;
     }
     s.used().filter(|(_, p)| p.unfinished).all(|(i, p)| {
-        let mut n = *s;
-        n.abandoned = false;
-        n.threads[0] = finishing(take_over(i, p));
-        let n = t.run_alone(n, 0);
+        let n = t.complete(s, i);
         n.fault.is_none()
             && n.all_idle()
             && n.used().all(|(_, q)| !q.unfinished || q.next != p.next)
@@ -1769,7 +1982,7 @@ fn taken_over(t: &Tree, s: &State) -> bool {
 }
 
 /// Whether the node pointer of `p` is there.
-fn posted(s: &State, p: u8) -> bool {
+pub fn posted(s: &State, p: u8) -> bool {
     let q = s.page(p);
     s.used()
         .any(|(_, f)| f.level == q.level + 1 && f.child[q.low as usize] == p)

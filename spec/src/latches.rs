@@ -69,6 +69,17 @@ pub enum Program {
     /// *Broken:* a merge that looks for the left neighbour when it has
     /// latched its leaf already.
     MergeLatchesLeftLast,
+    /// With lazy merges, nobody needs the index latch. A search keeps each
+    /// page until it has the next one.
+    LazySearch,
+    LazySearchMovesRight,
+    /// Step 1, and then steps 2 and 3 in one, with the father and `A`.
+    LazySplit,
+    LazyBufferedInsert,
+    /// `New` into `A`, with the father.
+    LazyMerge,
+    /// *Broken:* a merge that latches the leaves and then the father.
+    LazyMergeFatherLast,
 }
 
 impl Program {
@@ -82,6 +93,17 @@ impl Program {
         Program::ScanForward,
         Program::ScanBackward,
         Program::Merge,
+    ];
+
+    /// The operations with lazy merges. A backward scan is a search for each
+    /// page.
+    pub const LAZY: [Program; 6] = [
+        Program::LazySearch,
+        Program::LazySearchMovesRight,
+        Program::LazySplit,
+        Program::LazyBufferedInsert,
+        Program::LazyMerge,
+        Program::ScanForward,
     ];
 
     pub fn steps(self) -> &'static [Do] {
@@ -170,6 +192,40 @@ impl Program {
             ],
             Program::ScanBackwardCoupled => {
                 &[S(Index), X(B), X(New), U(Index), U(B), U(New)]
+            }
+            Program::LazySearch => &[S(Root), S(A), U(Root), U(A)],
+            Program::LazySearchMovesRight => {
+                &[S(Root), S(A), U(Root), S(New), U(A), U(New)]
+            }
+            Program::LazySplit => &[
+                S(Root),
+                X(A),
+                U(Root),
+                X(Space),
+                X(New),
+                U(Space),
+                U(New),
+                U(A),
+                X(Root),
+                X(A),
+                U(A),
+                U(Root),
+            ],
+            Program::LazyBufferedInsert => {
+                &[S(Root), X(Ibuf), U(Ibuf), U(Root)]
+            }
+            Program::LazyMerge => &[
+                X(Root),
+                X(A),
+                X(New),
+                X(Space),
+                U(Space),
+                U(New),
+                U(A),
+                U(Root),
+            ],
+            Program::LazyMergeFatherLast => {
+                &[X(A), X(New), X(Root), U(Root), U(New), U(A)]
             }
             Program::MergeLatchesLeftLast => {
                 &[X(Index), X(New), X(A), X(B), U(B), U(A), U(New), U(Index)]

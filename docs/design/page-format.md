@@ -565,6 +565,10 @@ A flag that a leaf takes over also means that its free bits must go to 0, see
 
 ### Removing an only child
 
+*There is a simpler way,* found later: [merging and shifting](blink-split.md#merging-and-shifting)
+in several small steps, which works with and without the exclusive index latch. It needs a
+tree that can have empty leaves. This section is for an implementation that can't.
+
 The empty leaf is `C[0]`. Above it are `C[1]` to `C[k-1]`, each with only the one below
 as its child, and `F` is the first page above them that has another child. All pages `C`
 have the same limits, `low` and `high`. That range goes to one side **on all levels**:

@@ -304,3 +304,119 @@ pub fn prev_followed() -> Vec<(&'static str, Config)> {
         ("exact", Config { prev: Prev::Exact, crashes: 1, ..d }),
     ]
 }
+
+/// Merges without the index latch, and splits that are finished in one step:
+/// runs for `cargo test`.
+pub fn lazy_small() -> Vec<(&'static str, Config)> {
+    let d = lazy();
+    vec![
+        (
+            "lazy: any number of operations",
+            Config { keys: 3, op_limit: UNLIMITED, ..d.clone() },
+        ),
+        (
+            "lazy: three levels",
+            Config { op_limit: 3, crashes: 1, ..d.clone() },
+        ),
+        (
+            "lazy: three threads",
+            Config { threads: 3, op_limit: 3, merges: 2, ..d.clone() },
+        ),
+        // The new end of a split, with the merges of the index latch.
+        (
+            "one finish",
+            Config { lazy_merges: false, op_limit: 3, crashes: 1, ..d },
+        ),
+    ]
+}
+
+/// The same for `cargo run --release -p spec`.
+pub fn lazy_large() -> Vec<(&'static str, Config)> {
+    let d = lazy();
+    vec![
+        ("lazy", Config { op_limit: UNLIMITED, crashes: 1, ..d.clone() }),
+        (
+            "lazy-three-threads",
+            Config {
+                threads: 3,
+                op_limit: 4,
+                crashes: 1,
+                merges: 2,
+                ..d.clone()
+            },
+        ),
+        (
+            "lazy-larger-pages",
+            Config {
+                keys: 5,
+                page_size: 3,
+                op_limit: 4,
+                crashes: 1,
+                start_tree: vec![vec![0, 2, 3, 5], vec![0, 2, 5]],
+                ..d.clone()
+            },
+        ),
+        (
+            "lazy-four-levels",
+            Config {
+                crashes: 1,
+                op_limit: 3,
+                merges: 4,
+                start_tree: vec![vec![0, 2, 3, 4], vec![0, 2, 3], vec![0, 3]],
+                ..d
+            },
+        ),
+    ]
+}
+
+/// Three levels, and the first father has one child.
+fn lazy() -> Config {
+    Config {
+        one_finish: true,
+        lazy_merges: true,
+        merges: UNLIMITED,
+        ops: vec![
+            Search,
+            Insert,
+            BufferedInsert,
+            Delete,
+            ScanForward,
+            ScanBackward,
+        ],
+        start_with: vec![1, 2, 3],
+        start_tree: vec![vec![0, 2, 3], vec![0, 2]],
+        ..Config::default()
+    }
+}
+
+/// Mistakes with merges that don't take the index latch.
+pub fn lazy_broken() -> Vec<(Broken, &'static str, Config)> {
+    let d = Config { op_limit: 3, merges: 2, symmetry: false, ..lazy() };
+    let writers = Config { ops: vec![Search, Insert, Delete], ..d.clone() };
+    let any_order = Config {
+        op_limit: UNLIMITED,
+        merges: UNLIMITED,
+        ops: vec![Insert, BufferedInsert, Delete],
+        symmetry: true,
+        ..lazy()
+    };
+    let two_levels = Config {
+        start_with: vec![1, 2, 4],
+        start_tree: vec![vec![0, 4]],
+        ..writers.clone()
+    };
+    vec![
+        (Broken::LetsGoOfFather, STEPS, writers.clone()),
+        (Broken::LetsGoOfLeftPage, STEPS, two_levels.clone()),
+        (Broken::SplitRemembersPages, STEPS, two_levels.clone()),
+        (Broken::MergeWithoutFather, STEPS, writers.clone()),
+        (Broken::ShiftKeepsPointer, STEPS, writers),
+        (Broken::ShiftIgnoresFlag, FINISHED, any_order),
+        (
+            Broken::ForwardScanLetsGo,
+            STEPS,
+            Config { ops: vec![Delete, ScanForward], ..d },
+        ),
+        (Broken::MergeLosesFlag, FLAG, Config { op_limit: 4, ..two_levels }),
+    ]
+}

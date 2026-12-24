@@ -15,7 +15,7 @@ fn main() {
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
     let mut failed = false;
-    for (name, config) in runs::large() {
+    for (name, config) in runs::large().into_iter().chain(runs::lazy_large()) {
         if wanted(name) {
             failed |= !run(name, Tree::new(config), threads);
         }
