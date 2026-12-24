@@ -25,7 +25,7 @@ use crate::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
             btr_node_ptr_delete, btr_node_ptr_get_child_page_no,
-            btr_page_before, btr_page_get_next, btr_page_get_prev,
+            btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
             btr_page_tuple_insert, btr_root_note_segs,
@@ -1873,22 +1873,26 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
 /// the gap locks of the record.
 async fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    index: &IndexDef,
     page: PageId,
     rec: usize,
 ) -> Result<(), DbErr> {
-    let (first, heap_no) = {
+    let (first, prev_no, heap_no) = {
         let p = frame(io, page).await?;
         (
             page_rec_get_next(p, page_get_infimum_rec(p))?,
+            btr_page_get_prev(p),
             page_rec_get_heap_no(p, rec),
         )
     };
     if first != rec {
         return Ok(());
     }
-    let prev =
-        btr_page_before(io, index, page).await?.ok_or(DbErr::Corruption)?;
+    if prev_no == FILL_NULL {
+        return Err(DbErr::Corruption);
+    }
+    // This split has set the link, so it is exact. The split may have
+    // released the index latch, which `btr_page_before` needs.
+    let prev = PageId { space_id: page.space_id, page_no: prev_no };
     debug_assert_eq!(io.page_latch(prev), Some(PageLatch::X));
     if let Some(sys) = io.lock_sys() {
         let (pref, dref) =
@@ -2078,7 +2082,7 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
     lock_restore_from_infimum(io, cursor.page, rec, page).await?;
     if !was_first {
-        btr_cur_pess_upd_restore_supremum(io, index, cursor.page, rec).await?;
+        btr_cur_pess_upd_restore_supremum(io, cursor.page, rec).await?;
     }
     cursor.rec = rec;
     *big_rec = big_rec_vec;
