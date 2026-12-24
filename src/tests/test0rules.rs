@@ -219,6 +219,12 @@ pub enum Plant {
     PrefixBehindKey,
     /// Reorganising a page loses its high key.
     HighKeyLost,
+    /// A search key that ends within a prefix is only filled up with zeros,
+    /// so it is below all records that begin with it.
+    ShortKeyFilledWithZerosOnly,
+    /// A search that is decided by a prefix doesn't count the shared prefix
+    /// of the page as matched.
+    SharedPrefixNotMatched,
 }
 
 thread_local! {

@@ -146,10 +146,8 @@ and not part of the format, so #341 can change it.
 Rejected:
 
 - **An array of its own beside the pointers,** as #304 proposes, for the sake of SIMD.
-  key-prefixes.md found that AVX2 isn't worth its `unsafe`, and that halving is as
-  good as counting. With halving, a step needs the prefix and sometimes the pointer of
-  one slot, so they should lie together. Two arrays also mean that one of them has to
-  move whenever the other one grows.
+  AVX2 can take the prefixes out of the 6-byte slots with a shuffle, so it doesn't need
+  this. Two arrays also mean that one of them has to move whenever the other one grows.
 - **No prefixes on small pages.** The format would change back and forth while a page
   fills, each time with a move of the whole directory and a rule for redo.
 - **Mixed leaves and inner pages.** That is the best estimate, 2.4 instead of 1.2 % of
@@ -440,11 +438,12 @@ Otherwise:
    bytes are where they differ.
 2. Take the 4 bytes of `k` after the shared prefix, twice: `lo` is filled up with
    `00`, and `hi` with `FF`.
-3. Halve the directory as today. For the slot in the middle with prefix `x`:
-   - `x < lo`: the record is below `k`.
-   - `x > hi`: the record is above `k`.
-   - else follow the pointer, and compare the whole key by today's rules.
-4. Walk through the slot that is left, as today.
+3. Count the slots with a prefix `x < lo`, whose records are below `k`, and those with
+   `x > hi`, whose records are above `k`. No pointer is followed for this. The count
+   takes 8 slots at a time with AVX2 if the CPU has it, which is detected at run time.
+   Otherwise it is a plain loop.
+4. Halve the slots that are left as today, following their pointers and comparing the
+   whole key. Then walk through the last slot, as today.
 
 **Why it is right.** Keys are self-delimiting: no whole key is the beginning of
 another one. If `x < lo`, they differ first at a byte where `lo` isn't 0, so it is a
@@ -761,7 +760,7 @@ created in the new format.
 | 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests. Done | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
 | 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
 | 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
-| 6 | **The search** with prefixes | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
+| 6 | **The search** with prefixes. Done | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
 | 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag. The backward scans and the segment headers in memory are done | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
 | 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Loom, and a crash after each of the three steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
 | 9 | **The book and `ON_DISK.md`** | 6, 8 | – | – |
@@ -817,8 +816,8 @@ the `cfg(test)` away from the setting, the bit and the number.
 - **#304** says that zeros at the end of a short key keep the order. They don't for
   search keys, as key-prefixes.md found.
 - **#304 and #308** want the shared prefix from the limits. It comes from the records.
-- **key-prefixes.md** says a plain loop is enough. The search halves, because today's
-  loop can be kept, and the prefixes lie among the pointers.
+- **key-prefixes.md** says that AVX2 isn't worth its `unsafe`. The search has it all the
+  same, with the plain loop for other CPUs. #341 can tell whether it is worth keeping.
 - **blink-split.md** calls the high key "the key of the pointer". Here it also has the
   header, so that short search keys can be compared.
 - **blink-split.md** let merges change the limits of fathers, and has been corrected.

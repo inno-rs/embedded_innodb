@@ -3,7 +3,10 @@
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use proptest::{
+        prelude::*,
+        test_runner::{RngAlgorithm, TestRng, TestRunner},
+    };
 
     use crate::{
         data::data0types::{
@@ -14,8 +17,8 @@ mod tests {
         page::{
             page0cur::*,
             page0page::{
-                PAGE_LEVEL, page_create, page_get_infimum_rec,
-                page_get_user_recs, page_header_set_field, page_validate,
+                HighKey, PAGE_LEVEL, page_get_infimum_rec, page_get_user_recs,
+                page_header_set_field, page_set_high_key, page_validate,
             },
             page0types::NoLog,
             page0zip::{PageZipDes, page_zip_compress, page_zip_decompress},
@@ -32,6 +35,10 @@ mod tests {
                 DICT_CLUSTERED, DICT_NORMALIZED, DICT_UNIQUE, FieldDef,
                 IndexDef,
             },
+        },
+        tests::{
+            test0rules::{Plant, plant},
+            test0utils::Format,
         },
     };
 
@@ -186,9 +193,12 @@ mod tests {
         t
     }
 
-    fn new_page(comp: bool, level: usize) -> Vec<u8> {
-        let mut p = vec![0u8; UNIV_PAGE_SIZE];
-        page_create(&mut p, comp).unwrap();
+    fn format(comp: bool) -> Format {
+        if comp { Format::Compact } else { Format::Redundant }
+    }
+
+    fn new_page(format: Format, level: usize) -> Vec<u8> {
+        let mut p = format.new_page();
         page_header_set_field(&mut p, PAGE_LEVEL, level);
         p
     }
@@ -210,8 +220,9 @@ mod tests {
         index: &IndexDef,
         keys: &[Key],
         per_leaf: usize,
+        format: Format,
     ) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let mut root = new_page(index.comp, 1);
+        let mut root = new_page(format, 1);
         let mut leaves: Vec<Vec<u8>> = Vec::new();
         let mut n = per_leaf;
         for (i, key) in keys.iter().enumerate() {
@@ -224,13 +235,20 @@ mod tests {
             if !append(&mut root, index, &ptr) {
                 break;
             }
-            leaves.push(new_page(index.comp, 0));
+            leaves.push(new_page(format, 0));
             assert!(append(leaves.last_mut().unwrap(), index, &t));
             n = 1;
         }
         for (i, l) in leaves.iter_mut().enumerate() {
             let recs = page_get_user_recs(l).unwrap();
             rec_set_deleted_flag(l, recs[i % recs.len()], index.comp, true);
+        }
+        if format == Format::Prefix {
+            // A high key moves the directory. A search doesn't read it.
+            let key = HighKey { bytes: &[0xEE; 23], header: 6 };
+            for p in leaves.iter_mut().step_by(2).chain([&mut root]) {
+                page_set_high_key(p, Some(key), 0);
+            }
         }
         (root, leaves)
     }
@@ -271,45 +289,75 @@ mod tests {
         }
     }
 
+    /// Whole keys, keys of fewer fields, value prefixes and the minimum
+    /// record, present or not, on node pointer and leaf pages.
+    fn compare_searches(
+        index: &IndexDef,
+        keys: &[Key],
+        per_leaf: usize,
+        picks: &[(prop::sample::Index, usize, usize)],
+        format: Format,
+    ) {
+        // Every third key is not in the tree.
+        let stored: Vec<Key> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 1)
+            .map(|(_, k)| k.clone())
+            .collect();
+        let (root, leaves) = tree(index, &stored, per_leaf, format);
+        for &(ref key, n, cut) in picks {
+            let key = key.get(keys);
+            let mut t = key_tuple(index, key);
+            descend(index, &root, &leaves, &t);
+            t.n_fields_cmp = n.min(key.len());
+            descend(index, &root, &leaves, &t);
+            // Only a prefix of the last compared value.
+            let last = &mut t.fields[n.min(key.len()) - 1];
+            last.len = cut.min(last.len);
+            last.data.truncate(last.len);
+            descend(index, &root, &leaves, &t);
+        }
+        descend(index, &root, &leaves, &node_ptr(index, &keys[0], 0));
+        let mut t = key_tuple(index, &keys[0]);
+        t.n_fields_cmp = 0;
+        descend(index, &root, &leaves, &t);
+    }
+
+    /// Which keys to search for, how many of their fields, and how many
+    /// bytes of the last one.
+    fn picks()
+    -> impl Strategy<Value = Vec<(prop::sample::Index, usize, usize)>> {
+        let pick = (any::<prop::sample::Index>(), 1usize..4, 0usize..12);
+        prop::collection::vec(pick, 1..40)
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(500))]
 
-        /// Whole keys, keys of fewer fields, value prefixes and the
-        /// minimum record, present or not, in both formats, on node
-        /// pointer and leaf pages.
+        /// In all page formats.
         #[test]
         fn finds_what_the_field_by_field_search_finds(
             (index, keys) in index_and_keys(),
             per_leaf in 1usize..80,
-            picks in prop::collection::vec(
-                (any::<prop::sample::Index>(), 1usize..4, 0usize..12),
-                1..40,
-            ),
+            picks in picks(),
         ) {
-            // Every third key is not in the tree.
-            let stored: Vec<Key> = keys
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i % 3 != 1)
-                .map(|(_, k)| k.clone())
-                .collect();
-            let (root, leaves) = tree(&index, &stored, per_leaf);
-            for (key, n, cut) in picks {
-                let key = key.get(&keys);
-                let mut t = key_tuple(&index, key);
-                descend(&index, &root, &leaves, &t);
-                t.n_fields_cmp = n.min(key.len());
-                descend(&index, &root, &leaves, &t);
-                // Only a prefix of the last compared value.
-                let last = &mut t.fields[n.min(key.len()) - 1];
-                last.len = cut.min(last.len);
-                last.data.truncate(last.len);
-                descend(&index, &root, &leaves, &t);
+            compare_searches(
+                &index,
+                &keys,
+                per_leaf,
+                &picks,
+                format(index.comp),
+            );
+            if index.comp {
+                compare_searches(
+                    &index,
+                    &keys,
+                    per_leaf,
+                    &picks,
+                    Format::Prefix,
+                );
             }
-            descend(&index, &root, &leaves, &node_ptr(&index, &keys[0], 0));
-            let mut t = key_tuple(&index, &keys[0]);
-            t.n_fields_cmp = 0;
-            descend(&index, &root, &leaves, &t);
         }
 
         /// Records compare by their key only, and `page_validate`
@@ -318,7 +366,7 @@ mod tests {
         fn records_sort_as_their_keys(
             (index, keys) in index_and_keys(),
         ) {
-            let (root, leaves) = tree(&index, &keys, 40);
+            let (root, leaves) = tree(&index, &keys, 40, format(index.comp));
             page_validate(&leaves[0], &index).unwrap();
             page_validate(&root, &index).unwrap();
             let rec = |i: usize, noise| {
@@ -353,8 +401,12 @@ mod tests {
                 1..20,
             ),
         ) {
-            let (root, leaves) = tree(&index, &keys, 80);
-            for page in [&root, &leaves[0]] {
+            let prefix =
+                if index.comp { Format::Prefix } else { Format::Redundant };
+            let (root, leaves) =
+                tree(&index, &keys, 80, format(index.comp));
+            let (root2, leaves2) = tree(&index, &keys, 80, prefix);
+            for page in [&root, &leaves[0], &root2, &leaves2[0]] {
                 let mut p = page.clone();
                 for &(at, x) in &damage {
                     p[at] = x;
@@ -368,6 +420,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The comparison above finds mistakes in the use of the prefixes.
+    #[test]
+    fn planted_mistakes_are_found() {
+        for bug in
+            [Plant::ShortKeyFilledWithZerosOnly, Plant::SharedPrefixNotMatched]
+        {
+            plant(Some(bug));
+            let config = ProptestConfig {
+                cases: 200,
+                failure_persistence: None,
+                max_shrink_iters: 0,
+                ..ProptestConfig::default()
+            };
+            let mut runner = TestRunner::new_with_rng(
+                config,
+                TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+            );
+            let found = runner.run(
+                &(index_and_keys(), 1usize..80, picks()),
+                |((index, keys), per_leaf, picks)| {
+                    if index.comp {
+                        let format = Format::Prefix;
+                        compare_searches(
+                            &index, &keys, per_leaf, &picks, format,
+                        );
+                    }
+                    Ok(())
+                },
+            );
+            plant(None);
+            assert!(found.is_err(), "{bug:?}");
         }
     }
 
@@ -392,7 +478,7 @@ mod tests {
         let keys: Vec<Key> = (0..100)
             .map(|i| text_key(format!("k{i:03}").as_bytes()))
             .collect();
-        let mut leaf = new_page(true, 0);
+        let mut leaf = new_page(Format::Compact, 0);
         // The code that compresses clustered leaves wants DB_TRX_ID and
         // DB_ROLL_PTR, so this is a secondary index.
         let index = IndexDef::new(
@@ -430,7 +516,7 @@ mod tests {
     fn a_value_prefix_sorts_before_the_values_it_starts() {
         for comp in [false, true] {
             let index = text_index(comp);
-            let mut p = new_page(comp, 0);
+            let mut p = new_page(format(comp), 0);
             for (i, v) in ["aa", "ab", "ab ", "abc", "b"].iter().enumerate() {
                 let key = text_key(v.as_bytes());
                 if i != 2 {
@@ -464,7 +550,7 @@ mod tests {
     fn broken_directory_and_links() {
         for comp in [false, true] {
             let index = text_index(comp);
-            let mut page = new_page(comp, 0);
+            let mut page = new_page(format(comp), 0);
             for i in 0..60 {
                 let key = text_key(format!("k{i:03}").as_bytes());
                 assert!(append(
