@@ -169,6 +169,38 @@ async fn adopt_and_release_s() {
     assert!(all_free(&p, &[5]));
 }
 
+/// The latches taken before the savepoint are kept, also on the modified
+/// pages, and each commit logs only its own changes.
+#[tokio::test]
+async fn commit_to_savepoint_keeps_the_older_latches() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log);
+    let s3 = m.get_s(pid(3)).await.unwrap();
+    let x4 = m.get_x(pid(4)).await.unwrap();
+    let savepoint = m.savepoint();
+    for n in 5..8 {
+        m.page_mut(x4).write_u8(100, n);
+        let x = m.get_x(pid(u32::from(n))).await.unwrap();
+        m.page_mut(x).write_u8(100, n);
+        m.commit_to_savepoint(savepoint).await.unwrap();
+        assert!(all_free(&p, &[u32::from(n)]));
+        for held in [3, 4] {
+            assert!(p.try_get(pid(held), LatchMode::Exclusive).is_none());
+        }
+        assert!(!m.has_modifications());
+    }
+    assert_eq!((m.page_id(s3), m.page_id(x4)), (pid(3), pid(4)));
+    let sizes: Vec<_> = log.groups.lock().iter().map(|g| g.2.len()).collect();
+    assert_eq!(sizes, [sizes[0]; 3]);
+    let end = log.groups.lock()[2].1;
+    assert_eq!(FilHeader::of(m.bytes(x4)).lsn.get(), end);
+    // Nothing changed since: the last commit writes no log.
+    assert_eq!(m.commit().await.unwrap(), None);
+    assert!(all_free(&p, &[3, 4]));
+}
+
 #[tokio::test]
 #[should_panic(expected = "page_mut on an S-latched slot")]
 async fn page_mut_requires_x() {

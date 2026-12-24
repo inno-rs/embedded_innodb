@@ -1074,17 +1074,50 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         self.commit_low(keep).await.map(|(_, g)| g)
     }
 
+    /// `mtr_set_savepoint`: the number of latches in the memo.
+    pub fn savepoint(&self) -> usize {
+        self.memo.len()
+    }
+
+    /// `mtr_commit`, keeping the latches taken before `savepoint` for the
+    /// next mini-transaction. The kept pages are noted as modified like
+    /// the others. This is what 1.0.6 gets from committing a second mtr
+    /// that latched the same blocks recursively. If the commit fails, no
+    /// latch is kept.
+    pub async fn commit_to_savepoint(
+        &mut self,
+        savepoint: usize,
+    ) -> Result<(), DbErr> {
+        self.commit_log().await?;
+        while self.memo.len() > savepoint {
+            drop(self.memo.pop());
+        }
+        for e in &mut self.memo {
+            if let MemoEntry::X { st, .. } = e {
+                *st =
+                    PageState { zip_size: st.zip_size, ..Default::default() };
+            }
+        }
+        Ok(())
+    }
+
     async fn commit_low(
         &mut self,
         keep: Option<usize>,
     ) -> Result<(Option<(Lsn, Lsn)>, Option<PageWriteGuard<'p>>), DbErr> {
-        let modified = self.has_modifications();
-        let logged = self.buf.n_recs > 0;
-        if !modified && !logged {
-            let kept = self.take_kept(keep);
-            self.release_all();
+        let lsns = self.commit_log().await?;
+        let kept = self.take_kept(keep);
+        self.release_all();
+        Ok((lsns, kept))
+    }
+
+    /// The part of `mtr_commit` before the latches are released: writes
+    /// the log and notes the modified pages. Releases all latches if that
+    /// fails.
+    async fn commit_log(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        if !self.has_modifications() && self.buf.n_recs == 0 {
             self.buf = MtrLog::new();
-            return Ok((None, kept));
+            return Ok(None);
         }
         let verifiable = self.buf.verifiable();
         let group = self.buf.take_group();
@@ -1113,8 +1146,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
         });
         let lsns = self.log.append_group(&group, note).await;
-        let lsns = match lsns {
-            Ok(l) => l,
+        match lsns {
+            Ok(l) => Ok(Some(l)),
             Err(e) => {
                 // The log refused the group (it is full or failed): the
                 // frames hold changes no LSN covers. They must not be
@@ -1127,12 +1160,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                     }
                 }
                 self.release_all();
-                return Err(e);
+                Err(e)
             }
-        };
-        let kept = self.take_kept(keep);
-        self.release_all();
-        Ok((Some(lsns), kept))
+        }
     }
 
     fn take_kept(

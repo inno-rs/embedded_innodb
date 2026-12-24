@@ -345,12 +345,7 @@ fn a_large_blob_survives_a_crash() {
         .run();
 }
 
-/// `btr_store_big_rec_extern_fields` writes all pages of a value in one
-/// mini-transaction, whose log must be smaller than half of the log buffer
-/// (384 KiB). 1.0.6 has a mini-transaction for each page, and the C
-/// library stores this value.
 #[test]
-#[ignore = "engine bug: a value over about 190 KB panics, mtr log too big"]
 fn a_blob_can_be_larger_than_the_log_buffer() {
     let ana = session("ana");
     let long = body(500_000, b'a');
@@ -359,5 +354,52 @@ fn a_blob_can_be_larger_than_the_log_buffer() {
         .given(letters())
         .when(ana.inserts("letters", (1, long.clone())))
         .then(the_table("letters").has([(1, long)]))
+        .run();
+}
+
+#[test]
+fn a_large_blob_can_be_rolled_back() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let long = body(500_000, b'a');
+    let other = body(600_000, b'A');
+    let short = body(50, b'a');
+
+    scenario("nobody else sees a large value that is rolled back")
+        .given(letters().rows([(1, short.clone()), (2, long.clone())]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("letters", 1, (1, other.clone())))
+        .when(ana.updates("letters", 2, (2, other.clone())))
+        .when(ana.inserts("letters", (3, other.clone())))
+        .then(ben.sees_all("letters", [(1, short.clone()), (2, long.clone())]))
+        .when(ana.rolls_back())
+        .then(the_table("letters").has([(1, short), (2, long)]))
+        .then(all_indexes_are_valid())
+        // The freed pages can be used again.
+        .when(ana.inserts("letters", (3, other)))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+#[test]
+fn recovery_undoes_a_large_blob() {
+    let ana = session("ana");
+    let long = body(500_000, b'a');
+    let other = body(600_000, b'A');
+    let short = body(50, b'a');
+
+    // Most of the log of the values is written before the crash, because
+    // it is larger than the log buffer.
+    scenario("a crash undoes large values that were not committed")
+        .given(letters().rows([(1, short.clone()), (2, long.clone())]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("letters", 1, (1, other.clone())))
+        .when(ana.updates("letters", 2, (2, other.clone())))
+        .when(ana.inserts("letters", (3, other.clone())))
+        .when(the_engine_crashes())
+        .when(the_engine_restarts())
+        .then(the_table("letters").has([(1, short), (2, long)]))
+        .then(all_indexes_are_valid())
+        .when(ana.inserts("letters", (3, other)))
+        .then(all_indexes_are_valid())
         .run();
 }
