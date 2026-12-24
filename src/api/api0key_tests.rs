@@ -6,7 +6,10 @@
 //! both formats (pages freed twice, updates of indexed BLOBs of DYNAMIC
 //! tables).
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    ops::Bound,
+};
 
 use rand::{Rng, SeedableRng, seq::IndexedRandom};
 use rand_chacha::ChaCha8Rng;
@@ -455,13 +458,14 @@ impl Db {
             }
             let r = c.moveto(&key, s.mode).await;
             let ok = r.status.is_ok();
-            // With the clustered row the result compares the key with that
-            // row's first fields, as in 1.0.6, which may be text with
-            // bytes below 0x20: for a binary key the formats differ.
+            // If the search looks at the clustered row, the result compares
+            // the key with that row's first fields, as in 1.0.6. Those may
+            // be text with bytes below 0x20: for a binary key the formats
+            // differ.
             let binary = t.indexes[s.index].fields.iter().any(|(c, _)| {
                 matches!(t.cols[*c].0, ColType::Binary | ColType::Varbinary)
             });
-            let result = if fetch && binary { 0 } else { r.result };
+            let result = if s.index != 0 && binary { 0 } else { r.result };
             out.push(format!("{} {result}", status(r.status)));
             ok
         };
@@ -709,11 +713,11 @@ async fn binary_keys_are_exact_bytes() {
                     let r = db
                         .insert(&trx, &[Some(k.clone()), Some(v.clone())])
                         .await;
-                    if model.contains_key(&k) {
-                        assert_eq!(r, "DuplicateKey", "{k:?}");
+                    if let Entry::Vacant(e) = model.entry(k) {
+                        assert_eq!(r, "ok", "{:?}", e.key());
+                        e.insert(v);
                     } else {
-                        assert_eq!(r, "ok", "{k:?}");
-                        model.insert(k, v);
+                        assert_eq!(r, "DuplicateKey");
                     }
                 }
                 2 => {
