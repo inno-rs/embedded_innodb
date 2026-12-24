@@ -71,6 +71,20 @@ pub(crate) struct LogRecovered {
     pub(crate) up_to: Lsn,
 }
 
+/// Recovery has replaced a page that was written only in part by its copy
+/// in the doublewrite buffer. This is before [`LogRecovered`].
+#[derive(Debug, Clone)]
+pub(crate) struct TornPageRestored {
+    pub(crate) page: PageId,
+}
+
+/// Recovery has repeated all changes in the log, and the pages are synced.
+/// What open transactions did is still to be undone.
+#[derive(Debug, Clone)]
+pub(crate) struct PagesRecovered {
+    pub(crate) up_to: Lsn,
+}
+
 /// A mini-transaction has changed a page in the buffer pool. Its log is
 /// `start..end`.
 #[derive(Debug, Clone)]
@@ -95,6 +109,14 @@ pub(crate) struct PageWritten {
     pub(crate) lsn: Lsn,
 }
 
+/// A checkpoint was asked for that begins with a flush of the pages. The
+/// engine also makes some without, which begin with [`CheckpointStarted`].
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointRequested {
+    /// Pages with changes before this are written first (all if `None`).
+    pub(crate) flush_to: Option<Lsn>,
+}
+
 /// A checkpoint is about to be written: if it reaches the disk, recovery
 /// will start at `lsn`.
 #[derive(Debug, Clone)]
@@ -106,6 +128,53 @@ pub(crate) struct CheckpointStarted {
 #[derive(Debug, Clone)]
 pub(crate) struct CheckpointDone {
     pub(crate) lsn: Lsn,
+}
+
+/// A rollback has undone a change. It can be the rollback of a statement
+/// only.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangeUndone {
+    pub(crate) trx: u64,
+    /// The changes of a transaction are counted from 0, and undone
+    /// backwards.
+    pub(crate) undo_no: u64,
+    /// Whether recovery found the transaction open.
+    pub(crate) recovered: bool,
+}
+
+/// The engine shuts down.
+#[derive(Debug, Clone)]
+pub(crate) struct ShutdownStarted;
+
+/// A read view was opened. It doesn't see the changes of the transactions
+/// with number `needs_from` and above, and maybe not those of others.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewOpened {
+    pub(crate) view: u64,
+    /// The first transaction (by its number, which it gets at the commit)
+    /// whose undo log the view may need.
+    pub(crate) needs_from: u64,
+}
+
+/// A read view was closed.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewClosed {
+    pub(crate) view: u64,
+}
+
+/// Purge is about to remove the rows, index entries and large values that
+/// an undo record made obsolete.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoRecPurged {
+    /// The number of the transaction that wrote it.
+    pub(crate) trx_no: u64,
+    pub(crate) undo_no: u64,
+}
+
+/// Purge removes the undo log of a transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoLogFreed {
+    pub(crate) trx_no: u64,
 }
 
 // ---------------------------------------------------------------------
@@ -123,6 +192,12 @@ impl Debug for PageImage {
         let PageId { space_id, page_no } = self.page;
         write!(f, "{space_id}:{page_no} at LSN {}", self.lsn)
     }
+}
+
+/// A file was created. It is empty.
+#[derive(Debug, Clone)]
+pub(crate) struct FileCreated {
+    pub(crate) file: PathBuf,
 }
 
 /// A write to a file has begun: from now on some of it may be on the disk.
@@ -228,6 +303,13 @@ impl Recorder {
         st.at = Duration::ZERO;
     }
 
+    /// A life has ended. What was waited for in it no longer stops anything.
+    pub(crate) fn end_life(&self) {
+        let mut st = self.0.lock();
+        st.triggers.clear();
+        st.stops.clear();
+    }
+
     /// Prints every event from now on.
     pub(crate) fn print(&self) {
         self.0.lock().print = true;
@@ -244,7 +326,7 @@ impl Recorder {
     /// waits.
     pub(crate) fn pause_at<E: Event + Clone>(
         &self,
-        is_it: impl Fn(&E) -> bool + Send + 'static,
+        mut is_it: impl FnMut(&E) -> bool + Send + 'static,
     ) -> Pause<E> {
         let (tell, told) = oneshot::channel();
         let mut tell = Some(tell);

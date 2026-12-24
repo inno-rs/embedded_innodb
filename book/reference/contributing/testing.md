@@ -74,7 +74,7 @@ TURMOIL_SEED=17 TURMOIL_TRACE=1 cargo test --lib power_failures  # and its I/O
 ```
 
 A failure prints the seed, the check that failed and the log of the engine. A
-run that has not ended after two minutes counts as failed. The same seed fails
+run that has not ended after five minutes counts as failed. The same seed fails
 in the same way until the engine or the test does its I/O differently. After
 such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
 leave out an fsync on purpose. They search on from their seed if it no longer
@@ -91,10 +91,100 @@ it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
   durable. Recovery finds all of it.
 - A checkpoint passes no change whose page is not synced. This looks at changes since the
   last start, not at those that recovery repeats.
+- Purge removes nothing that an open read view may need, and no view is opened that needs
+  something already gone.
 
-A test can also stop the engine at an event and cut the power there, see
-`a_crash_between_the_log_and_the_answer`. In a release build `probe!` expands to nothing.
+`power_failures_with_old_views` adds two tasks that keep a view open for a while and read
+the tables in it again and again: they must see the same rows each time. It runs a quarter
+of the seeds.
+
+**Did it happen?** A run also counts the rare cases among its events (`CASES` in
+`src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
+recovery, one during a checkpoint, and a read view that is open while purge works.
+`power_failures` adds them up over all seeds and fails if one never came up, as the test
+would then not test what it is for. That takes 40 runs: the normal local run has 40 and CI
+has 300, so both check it. With fewer, the counts are only printed. The same seeds always
+give the same counts, so this can fail only after a change of the engine or the test. Each
+case comes up in about a quarter of the runs or more; if one is suddenly missing in all of
+them, that is hardly bad luck, and the change has made it impossible.
+
+**Crashes at chosen moments.** A random step seldom hits the short moments in which a crash
+is most dangerous, such as the write of a checkpoint. `power_failures_at_moments` waits for
+such a moment and cuts the power right there. The moments are in
+`src/tests/test0moments.rs`; seed `n` uses moment `n % MOMENTS.len()` for all its power
+failures. It runs half of the seeds, and fails if a moment was never reached although at
+least 8 of its seeds ran. CI has that many, a normal local run doesn't.
+
+A test of its own can do the same: `Recorder::pause_at` stops the engine at an event, and
+`Disk::cut_power` ends it there. See `a_crash_between_the_log_and_the_answer`.
+
+In a release build `probe!` expands to nothing.
 `.github/check-release.sh` checks that no name of an event is in the release library.
+
+### How to add an event and a rule
+
+The rule "when a commit returns, its log is synced" is a good example. This is how it was
+made:
+
+1. **Describe the event** in `src/tests/test0event.rs`, above the part about recording. It
+   is a struct with the facts that a check needs, not just a name:
+
+   ```rust
+   /// `Trx::commit` is done: the transaction may tell its client.
+   #[derive(Debug, Clone)]
+   pub(crate) struct TrxCommitted {
+       pub(crate) trx: u64,
+       /// The end of its commit record, if it wrote anything.
+       pub(crate) lsn: Option<Lsn>,
+       /// `flush_log_at_trx_commit`: with 1 the commit must be durable now.
+       pub(crate) flush_mode: u64,
+   }
+   ```
+
+   Look first whether the disk reports it already. What is durable must come from the disk
+   (`LogSynced`, `FileSynced`), because the engine may be wrong about that.
+2. **Report it** in the engine, in one line right after the fact:
+
+   ```rust
+   probe!(TrxCommitted { trx: id, lsn, flush_mode });
+   ```
+
+   A test can stop the engine here, so no lock may be held. Under a lock, write
+   `probe!(locked, TrxCommitted { .. })` and, once it is released, `probe!(stop)`. In a
+   release build neither the line nor its arguments exist.
+3. **Write the rule** in `src/tests/test0rules.rs`, and call it in `check`. `each` goes
+   through all events of one type, and `before` knows what happened earlier:
+
+   ```rust
+   trace.each(|c: &TrxCommitted, before| {
+       let Some(lsn) = c.lsn.filter(|_| c.flush_mode == 1) else {
+           return Ok(());
+       };
+       before
+           .any(|s: &LogSynced| s.up_to >= lsn)
+           .or_fail(|| format!("transaction {} is not durable", c.trx))
+   });
+   ```
+
+   A failure shows the events that the rule has looked up. A rule that must remember
+   something goes through `trace.iter()` instead, see `purge_leaves_what_views_need`. The
+   trace has all lives of the engine; after an `EngineDied` nothing that was only in memory
+   counts any more.
+4. **Plant a bug** that breaks the rule: a variant of `Plant`, asked for in the engine
+   under `#[cfg(test)]`, and listed in `opts_from_env`. Here it is `CommitBeforeSync`. Add a test `a_rule_finds_*` with a
+   seed that finds it. Without this nobody knows whether the rule can fail at all.
+5. **Make sure that it happens.** If the case is rare, count it in `CASES`
+   (`src/tests/test0cases.rs`). If a random power failure hardly hits it, add a `Moment`.
+6. Run `power_failures` with `TURMOIL_SEEDS=300`, and `.github/check-release.sh`, which
+   finds the names of new events and planted bugs by itself. An event must not change what
+   the engine does: the hash that each seed prints stays the same.
+7. Name the test in the [catalogue of
+   scenarios](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md).
+
+If the rule finds a bug of the engine, keep it as an ignored test `bug_*` with its seed
+until it is fixed.
+
+### What the simulation does not cover
 
 The simulation does not cover the thread pool and `io_uring` I/O, several
 threads at once, the vmcache pool, failing reads and writes, or a full disk.

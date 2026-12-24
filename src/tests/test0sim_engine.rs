@@ -6,14 +6,16 @@
 //! checks the contents, and works until the power fails at a random step of
 //! its I/O. That can be in recovery, in the check or in the shutdown too.
 //! Some of the failures are only kills of the process, which lose nothing
-//! but make the next power failure harder to survive. In the last round the
-//! engine finishes its work, shuts down and is checked once more.
+//! but make the next power failure harder to survive. In some runs the power
+//! fails at a chosen moment instead ([`super::test0moments`]). In the last
+//! round the engine finishes its work, shuts down and is checked once more.
 //!
 //! The work: [`DML_TASKS`] tasks run transactions of inserts, updates and
 //! deletes on rows they own in two shared tables, with `BLOB`s of several
 //! pages, a secondary index and rollbacks (some because of deadlocks and
 //! timeouts, since their gaps interleave). A DDL task creates, fills,
-//! indexes, renames and drops tables, and another forces checkpoints.
+//! indexes, renames and drops tables, and another forces checkpoints. In some
+//! runs [`READERS`] more tasks read the shared tables in old views.
 //!
 //! What must hold after a power failure ([`Model::check`]):
 //!
@@ -48,7 +50,9 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::{
+    test0cases,
     test0event::Recorder,
+    test0moments::{self, MOMENTS, Moment},
     test0rules,
     test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
 };
@@ -67,10 +71,16 @@ use crate::{
 const DEFAULT_SEEDS: u64 = 40;
 /// Power failures of a run.
 const ROUNDS: u64 = 6;
+/// With [`Options::at_moment`] the power fails after so many steps if the
+/// moment doesn't come.
+const MOMENT_STEPS: u64 = 2500;
 const HOME: &str = "/data";
+const LOG_FILE_SIZE: u64 = 2 << 20;
 /// The shared tables.
 const SHARED: [(&str, TblFmt); 2] =
     [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
+/// Tasks that read, with [`Options::readers`].
+const READERS: usize = 2;
 /// Task `k` owns the rows whose id is `k` modulo this.
 const DML_TASKS: u32 = 3;
 const DDL_TASK: usize = DML_TASKS as usize;
@@ -155,6 +165,8 @@ struct Model {
     /// When the power failed during the work.
     failed_at: Option<Instant>,
     n_commits: usize,
+    /// How often the power failed at the [`Moment`] of the run.
+    n_moments: usize,
 }
 
 type Shared = Arc<Mutex<Model>>;
@@ -306,7 +318,7 @@ fn config(mode: u64, flush_method: &str) -> Config {
     c.set_text("log_group_home_dir", &home).unwrap();
     c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
     c.set_text("flush_method", flush_method).unwrap();
-    c.set_int("log_file_size", 2 << 20).unwrap();
+    c.set_int("log_file_size", LOG_FILE_SIZE).unwrap();
     c.set_int("buffer_pool_size", 5 << 20).unwrap();
     c.set_int("lock_wait_timeout", 2).unwrap();
     c.set_int("flush_log_at_trx_commit", mode).unwrap();
@@ -603,6 +615,28 @@ async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
     }
 }
 
+/// Reads the shared tables again and again in views that stay open for a
+/// while. A view sees the same rows each time, through every index, whatever
+/// is committed and purged in the meantime.
+async fn reader_task(e: Engine, mut rng: Rng, n_trx: u64) {
+    for _ in 0..n_trx {
+        let trx = begin(&e).await;
+        let mut seen = Vec::new();
+        for (table, _) in SHARED {
+            seen.push(scan(&e, &trx, table, None).await);
+        }
+        for _ in 0..1 + rng.below(3) {
+            tokio::time::sleep(Duration::from_millis(rng.below(1000))).await;
+            for ((table, _), seen) in SHARED.iter().zip(&seen) {
+                let index = [None, Some("by_v")][rng.below(2) as usize];
+                let now = scan(&e, &trx, table, index).await;
+                assert!(now == *seen, "{table} has changed in an old view");
+            }
+        }
+        trx.commit().await.unwrap();
+    }
+}
+
 /// Creates, fills, indexes, renames and drops tables of its own.
 async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
     let mut tables = m.lock().tasks[DDL_TASK].base.clone();
@@ -680,6 +714,9 @@ struct Setup {
     mode: u64,
     flush_method: &'static str,
     disk: Disk,
+    readers: bool,
+    /// Shut down before the work of each round, not only of some.
+    shutdown: bool,
 }
 
 impl Setup {
@@ -723,7 +760,7 @@ impl Setup {
         // At once, while recovered transactions may be rolled back.
         let found = self.read(&e, &m, false).await;
         m.lock().check(found, mode);
-        if last || rng.below(3) == 0 {
+        if last || rng.below(3) == 0 || self.shutdown {
             e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
             e = self.start().await;
             let found = self.read(&e, &m, true).await;
@@ -750,6 +787,13 @@ impl Setup {
             ddl_rng,
             n_trx,
         )));
+        if self.readers {
+            for _ in 0..READERS {
+                let rng = Rng::new(rng.next());
+                let n_trx = if last { 3 } else { u64::MAX };
+                tasks.push(tokio::spawn(reader_task(e.clone(), rng, n_trx)));
+            }
+        }
         let srv = e.srv().unwrap().clone();
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
@@ -810,12 +854,25 @@ fn live(
     // What was running stops where it is: dropping it would run code that a
     // machine without power does not.
     std::mem::forget((rt, work));
+    events.end_life();
     if kill {
         disk.kill();
     } else {
         disk.power_off();
     }
     failed_at
+}
+
+/// Does `work`, but cuts the power when the moment has `come`.
+async fn until(come: impl Future, work: impl Future<Output = ()>, disk: Disk) {
+    tokio::select! {
+        biased;
+        _stopped = come => {
+            disk.cut_power();
+            std::future::pending().await
+        }
+        _ = work => {}
+    }
 }
 
 /// Runs `seed` on this thread, which must be new. Panics if a check fails.
@@ -838,6 +895,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             t.base.insert(name.into(), (false, Rows::new()));
         }
     }
+    let moment = MOMENTS[seed as usize % MOMENTS.len()];
     // The first round creates the database, without a power failure: as with
     // 1.0.6, half a database does not start.
     for round in 0..=ROUNDS + 1 {
@@ -847,14 +905,35 @@ fn simulate(seed: u64, opts: Options) -> String {
         if round > 0 && !last {
             disk.fail_after(1 + rng.below(max));
         }
-        let setup = Setup { mode, flush_method, disk: disk.clone() };
+        let setup = Setup {
+            mode,
+            flush_method,
+            disk: disk.clone(),
+            readers: opts.readers,
+            shutdown: opts.at_moment && moment.is_in_shutdown(),
+        };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
             Box::pin(setup.create_database())
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
-        let kill = round > 0 && !last && rng.below(4) == 0;
+        let work = if opts.at_moment && round > 0 && !last {
+            disk.fail_after(MOMENT_STEPS);
+            let rng = Rng::new(rng.next());
+            let (events, model) = (events.clone(), model.clone());
+            let now =
+                if round % 2 == 1 { moment.prepared_by() } else { moment };
+            let come = async move {
+                let stopped = now.comes(events, rng, LOG_FILE_SIZE).await;
+                model.lock().n_moments += usize::from(now == moment);
+                stopped
+            };
+            Box::pin(until(come, work, disk.clone()))
+        } else {
+            work
+        };
+        let kill = round > 0 && !last && !opts.at_moment && rng.below(4) == 0;
         if let Some(now) = live(&disk, &events, work, kill) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
@@ -863,12 +942,18 @@ fn simulate(seed: u64, opts: Options) -> String {
             test0rules::check(&events.trace());
         }
     }
+    let at_moment = if opts.at_moment {
+        format!("; {} cuts at {moment:?}", model.lock().n_moments)
+    } else {
+        String::new()
+    };
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
-         flush_log_at_trx_commit={mode}, {flush_method}",
+         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}",
         disk.hash(),
         disk.steps(),
-        model.lock().n_commits
+        model.lock().n_commits,
+        test0cases::report(&events.trace())
     )
 }
 
@@ -900,7 +985,13 @@ impl Machine {
 
     fn setup(&self) -> Setup {
         let disk = self.disk.clone();
-        Setup { mode: 1, flush_method: "fsync", disk }
+        Setup {
+            mode: 1,
+            flush_method: "fsync",
+            disk,
+            readers: false,
+            shutdown: false,
+        }
     }
 
     /// Switches the machine on, starts the engine, and does `work` until it
@@ -922,7 +1013,10 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::tests::{
-        test0event::{CheckpointDone, LogDurable, PageWritten, TrxCommitted},
+        test0event::{
+            ChangeUndone, CheckpointDone, LogDurable, PageWritten,
+            TrxCommitted,
+        },
         test0rules::Plant,
     };
 
@@ -937,7 +1031,12 @@ mod tests {
     /// `opts` as the value of `TURMOIL_OPTS`.
     fn opts_to_env(opts: Options) -> String {
         let only = if opts.only_contents { "OnlyContents" } else { "" };
-        format!("{:?} {:?} {:?} {only}", opts.skip, opts.reveal, opts.plant)
+        let readers = if opts.readers { "Readers" } else { "" };
+        let at_moment = if opts.at_moment { "AtMoment" } else { "" };
+        format!(
+            "{:?} {:?} {:?} {only} {readers} {at_moment}",
+            opts.skip, opts.reveal, opts.plant
+        )
     }
 
     fn opts_from_env() -> Options {
@@ -954,10 +1053,14 @@ mod tests {
                 Plant::PageBeforeLog,
                 Plant::CommitBeforeSync,
                 Plant::CheckpointTooFar,
+                Plant::PurgeIgnoresViews,
+                Plant::RecoveryWithoutCopies,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
             only_contents: has("OnlyContents"),
+            readers: has("Readers"),
+            at_moment: has("AtMoment"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
         }
     }
@@ -995,8 +1098,8 @@ mod tests {
         }));
         // Time does not pass in a simulation while a task runs in circles.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(120));
-            println!("\nFAILED no end after 120 s: a busy loop?");
+            std::thread::sleep(Duration::from_secs(300));
+            println!("\nFAILED no end after 300 s: a busy loop?");
             std::process::exit(101);
         });
         let run = std::thread::Builder::new()
@@ -1029,7 +1132,7 @@ mod tests {
     }
 
     /// Runs seeds 1 to `n`, or `TURMOIL_SEED` alone, on several processors.
-    /// Fails if one fails.
+    /// Fails if one fails, or if a rare case came up in none of them.
     fn run_all(n: u64, opts: Options) {
         let seeds = match env("TURMOIL_SEED") {
             Some(s) => s..=s,
@@ -1037,6 +1140,7 @@ mod tests {
         };
         let next = Mutex::new(seeds);
         let failed = Mutex::new(BTreeSet::new());
+        let passed = Mutex::new(Vec::new());
         let n = std::thread::available_parallelism().map_or(2, |n| n.get());
         std::thread::scope(|s| {
             for _ in 0..n.min(8) {
@@ -1044,7 +1148,10 @@ mod tests {
                     loop {
                         let Some(seed) = next.lock().next() else { return };
                         match run(seed, opts) {
-                            Ok(line) => println!("{line}"),
+                            Ok(line) => {
+                                println!("{line}");
+                                passed.lock().push(line);
+                            }
                             Err(out) => {
                                 println!("seed {seed} failed:\n{out}");
                                 failed.lock().insert(seed);
@@ -1059,12 +1166,52 @@ mod tests {
             failed.is_empty(),
             "seeds {failed:?} failed; run one again with TURMOIL_SEED"
         );
+        let passed = passed.into_inner();
+        test0cases::check(&passed);
+        if opts.at_moment {
+            test0moments::check(&passed);
+        }
+    }
+
+    fn n_seeds() -> u64 {
+        env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS)
     }
 
     #[test]
     fn power_failures() {
-        let n = env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS);
-        run_all(n, Options::default());
+        run_all(n_seeds(), Options::default());
+    }
+
+    /// The same with readers whose views are old, while purge removes what
+    /// others have deleted.
+    #[test]
+    fn power_failures_with_old_views() {
+        let opts = Options { readers: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(4), opts);
+    }
+
+    /// The same, but the power fails where it is most dangerous. Each seed
+    /// has one [`Moment`] for all its failures.
+    #[test]
+    fn power_failures_at_moments() {
+        let opts =
+            Options { at_moment: true, readers: true, ..Default::default() };
+        run_all(n_seeds().div_ceil(2), opts);
+    }
+
+    /// Recovery needs the doublewrite buffer for its own writes. If it does
+    /// without, only a power failure in just these writes shows it. (Of 20
+    /// random seeds none does.)
+    #[test]
+    fn a_crash_in_recovery_finds_pages_without_copies() {
+        let plant = Some(Plant::RecoveryWithoutCopies);
+        let opts = Options { plant, at_moment: true, ..Default::default() };
+        // One seed in three of this moment finds it.
+        let first = 93;
+        let moment = MOMENTS[first % MOMENTS.len()];
+        assert_eq!(moment, Moment::RecoveredPages);
+        let seeds = (first as u64..).step_by(MOMENTS.len());
+        a_rule_finds(opts, seeds, "startup: DB_CORRUPTION");
     }
 
     /// The same seed gives the same operations and files; another one does
@@ -1113,32 +1260,47 @@ mod tests {
         finds(Skip::Doublewrite, 9);
     }
 
-    /// A rule finds in `seed` what `opts` breaks, and says `why`.
-    fn a_rule_finds(opts: Options, seed: u64, why: &str) {
-        let out = run(seed, opts).expect_err("not found");
+    /// A rule finds what `opts` breaks, and says `why`, in the first of
+    /// `seeds`. After a change of the I/O order it can be a later one.
+    fn a_rule_finds(
+        opts: Options,
+        seeds: impl Iterator<Item = u64>,
+        why: &str,
+    ) {
+        let (seed, out) = seeds
+            .take(20)
+            .filter_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .find(|(_, out)| reason(out).contains(why))
+            .expect("not found");
         println!("seed {seed}: {}", reason(&out));
-        assert!(reason(&out).contains(why));
     }
 
     #[test]
     fn a_rule_finds_a_page_written_before_its_log() {
         let plant = Some(Plant::PageBeforeLog);
         let why = "but the log is only synced up to";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
     }
 
     #[test]
     fn a_rule_finds_a_commit_before_its_fsync() {
         let plant = Some(Plant::CommitBeforeSync);
         let why = "has committed at LSN";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
     }
 
     #[test]
     fn a_rule_finds_a_checkpoint_past_an_unwritten_change() {
         let plant = Some(Plant::CheckpointTooFar);
         let why = "passes a change at LSN";
-        a_rule_finds(Options { plant, ..Default::default() }, 1, why);
+        a_rule_finds(Options { plant, ..Default::default() }, 1.., why);
+    }
+
+    #[test]
+    fn a_rule_finds_a_purge_that_ignores_views() {
+        let plant = Some(Plant::PurgeIgnoresViews);
+        let opts = Options { plant, readers: true, ..Default::default() };
+        a_rule_finds(opts, 7.., "but an open view needs the undo logs from");
     }
 
     /// If the disk doesn't sync what the engine believes it did, the
@@ -1150,7 +1312,7 @@ mod tests {
             (Skip::Data, "which is not synced"),
         ] {
             let skip = Some(skip);
-            a_rule_finds(Options { skip, ..Default::default() }, 1, why);
+            a_rule_finds(Options { skip, ..Default::default() }, 1.., why);
         }
     }
 
@@ -1212,6 +1374,37 @@ mod tests {
                 assert_eq!(now, done);
             });
             m.live(async |e| assert_eq!(ids(&e).await, [1]));
+        });
+    }
+
+    /// The power fails when recovery has undone half of an open transaction,
+    /// and somebody else has committed in the meantime.
+    #[test]
+    fn a_crash_while_recovery_rolls_back() {
+        Machine::run(|m| {
+            m.live(async |e| {
+                let trx = begin(&e).await;
+                for id in 1..=10 {
+                    let op = Op::Put(SHARED[0].0.into(), id, (1, 0));
+                    dml(&e, &trx, &op, false).await.unwrap();
+                }
+                // Makes the log of the other one durable, too.
+                insert(e.clone(), 100).await;
+                m.disk.cut_power();
+                std::future::pending().await
+            });
+            let half = m.events.pause_at(|c: &ChangeUndone| c.undo_no == 5);
+            m.live(async |e| {
+                let _stopped = half.reached().await;
+                insert(e, 200).await;
+                m.disk.cut_power();
+            });
+            m.live(async |e| {
+                assert_eq!(ids(&e).await, [100, 200]);
+                let srv = e.srv().unwrap();
+                srv.wait_for_recovered_rollback().await.unwrap();
+                assert_eq!(ids(&e).await, [100, 200]);
+            });
         });
     }
 

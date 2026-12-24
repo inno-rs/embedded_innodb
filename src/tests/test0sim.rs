@@ -197,6 +197,11 @@ pub(crate) struct Options {
     pub(crate) reveal: Option<Reveal>,
     /// A bug to switch on in the engine.
     pub(crate) plant: Option<Plant>,
+    /// Fail the power at the moment of this run
+    /// ([`super::test0moments`]), not at a random step.
+    pub(crate) at_moment: bool,
+    /// Read in old views during the work.
+    pub(crate) readers: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// Print every operation.
@@ -314,13 +319,13 @@ impl std::fmt::Debug for Disk {
 }
 
 /// Pages of the two doublewrite blocks of `ibdata1`.
-const DBLWR_PAGES: std::ops::Range<u64> = 64..192;
+pub(crate) const DBLWR_PAGES: std::ops::Range<u64> = 64..192;
 
 fn parent(p: &Path) -> &Path {
     p.parent().expect("absolute path")
 }
 
-fn name_is(p: &Path, start: &str) -> bool {
+pub(crate) fn name_is(p: &Path, start: &str) -> bool {
     p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(start))
 }
 
@@ -577,6 +582,7 @@ impl Disk {
                 self.sync_dir(parent(&path));
             }
             self.0.st.lock().names.insert(path.clone());
+            probe!(locked, FileCreated { file: path.clone() });
         }
         let file =
             o.open(&path).map_err(|e| OsError::new("open", &path, e))?;
@@ -614,6 +620,7 @@ impl IoBackend for Disk {
         Box::pin(async move {
             d.begin("open", &path, mode as u64).await;
             let r = d.open_now(path, mode, flags);
+            probe!(stop);
             d.end(0).await;
             r
         })
@@ -750,10 +757,12 @@ impl Handle {
                 self.disk.0.st.lock().in_dblwr = DBLWR_PAGES.contains(&page);
             }
             self.report_write(buf, offset);
+            probe!(stop);
         }
         self.disk.end(2).await;
         if self.sync {
             self.sync_now()?;
+            probe!(stop);
         }
         Ok(())
     }
@@ -803,7 +812,9 @@ impl Handle {
     async fn fsync(&self) -> OsResult<()> {
         self.disk.begin("fsync", &self.path, 0).await;
         self.disk.end(6).await;
-        self.sync_now()
+        self.sync_now()?;
+        probe!(stop);
+        Ok(())
     }
 
     fn sync_now(&self) -> OsResult<()> {

@@ -1117,6 +1117,7 @@ impl Log {
         lsn: Option<Lsn>,
         write_always: bool,
     ) -> Result<(), DbErr> {
+        probe!(CheckpointRequested { flush_to: lsn });
         while !pool.flush_list(lsn.unwrap_or(Lsn::MAX), true).await? {}
         self.checkpoint_at_oldest(pool, true, write_always).await?;
         Ok(())

@@ -19,8 +19,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 27 | 20 | 2 | 49 |
-| by luck | 20 | 5 | 1 | 26 |
-| covered | 17 | 2 | 0 | 19 |
+| by luck | 14 | 5 | 1 | 20 |
+| covered | 23 | 2 | 0 | 25 |
 | Sum | 64 | 27 | 3 | 94 |
 
 ## A. Writing the log and group commit
@@ -43,10 +43,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: each group is appended exactly once, its note closure runs once and under the log mutex, and no task retries forever.
 
 ### A4. One write covers the end of one log file and the start of the next
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: `group_write_buf` (551) yields operations for two files plus the new file header; the power fails after any subset of them reached the disk.
 - Rule: recovery ends at the first missing block, every commit acknowledged before this write is there, and no commit of this write was acknowledged.
-- Now: `wraps_across_files_and_checkpoints` has no crash. Sim uses two 2 MiB files and can hit it at random.
+- Now: `power_failures_at_moments` cuts the power here (`LogGoesOnInNextFile`), and the model checks the commits. `wraps_across_files_and_checkpoints` has no crash.
 
 ### A5. The log wraps onto file 0 while a checkpoint is written there
 - Coverage: by luck | Risk: high | Tool: Shuttle, then Sim+events
@@ -124,10 +124,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: every page that left the flush list was synced by its own batch. The order in `write_batch` (fsync at flush.rs:339, completion at 345) guarantees it, and a test must fail if the two are swapped.
 
 ### B3. The checkpoint block is torn or lost
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: a write to one of two slots and a power failure before its fsync.
 - Rule: recovery starts from the other slot and finds all log since then.
-- Now: the unit test `max_checkpoint_picks_highest_valid_and_prefers_slot_2_on_tie` in `log0group.rs` damages a slot and gets the other one, without a log or a crash. The crash in `crash_matrix` (`Crash::Checkpoint`) falls on one of the first 12 writes, so it needn't be the slot.
+- Now: `power_failures_at_moments` cuts the power in this write (`CheckpointBlock`), so that it is lost or not. It is never torn: the block is one sector of 512 bytes. For a damaged block there is the unit test `max_checkpoint_picks_highest_valid_and_prefers_slot_2_on_tie` in `log0group.rs`.
 
 ### B4. Old log is overwritten before the new checkpoint is durable
 - Coverage: by luck | Risk: high | Tool: Sim+events
@@ -202,9 +202,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: every batch gets a block, nobody waits forever, and no block has two owners.
 
 ### C7. The power fails while the doublewrite block itself is written
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: the copy is torn, and the home page is intact because its write hasn't begun.
 - Rule: recovery uses the home page and doesn't fail because of the broken copy.
+- Now: `power_failures_at_moments` cuts the power here (`CopiesWritten`).
 
 ### C8. The power fails during the home writes
 - Coverage: covered | Risk: high | Tool: Sim
@@ -285,7 +286,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: by luck | Risk: medium | Tool: Sim+events
 - What meets what: `create_new_single_table_space` (891): created, sized, page 0 written, synced.
 - Rule: after recovery the table is gone or whole, the start doesn't fail because of an empty or half file, and the same name can be used again.
-- Now: Sim does CREATE at random. `crash_mid_create_is_rolled_back` crashes only after the file is complete.
+- Now: `power_failures_at_moments` cuts the power after the creation of the file and after each of its first writes (`NewFile`). The part about the name is not checked: a file that is left over still blocks it. `crash_mid_create_is_rolled_back` crashes only after the file is complete.
 
 ### D8. The file's name isn't durable
 - Coverage: by luck | Risk: high | Tool: Sim with `Reveal::Names`
@@ -319,10 +320,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. `log0recovery_tests::log_of_before_the_last_recovery_is_not_read` plants such a block. In Sim it is luck.
 
 ### E3. The power fails again during recovery
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: `restore_pages`, the apply batches (log/log0recovery.rs:526, 651) and the rewritten checkpoint (909), each interrupted, several times in a row.
 - Rule: any number of interrupted recoveries leads to the same state as a single complete one.
-- Now: Sim's failures can fall into recovery. No test forces each step. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
+- Now: `power_failures_at_moments` interrupts recovery at each of its steps, up to five times in a row: while it restores torn pages (`TornPages`), when it has read the log (`LogRead`), at one of its writes (`RecoveredPages`), and at its end (`PagesRecovered`). The planted bug `RecoveryWithoutCopies` is found this way. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
 
 ### E4. The process is killed, recovery runs, then the power fails
 - Coverage: covered | Risk: high | Tool: Sim
@@ -330,9 +331,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. `log0recovery_tests::the_log_is_durable_after_recovery`, and Sim, where one failure in four is only a kill.
 
 ### E5. The power fails after recovery and before the rollback of open transactions ends
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: the background rollback (srv/srv0engine.rs:966), new user transactions and a second failure.
 - Rule: every transaction that was open is fully rolled back after the next start, and new commits survive.
+- Now: `a_crash_while_recovery_rolls_back`, with a commit beside the rollback, and `power_failures_at_moments` (`RecoveredRollback`) with many transactions, but no new ones beside the rollback.
 
 ### E6. An I/O error during recovery
 - Coverage: none | Risk: high | Tool: Sim+err
@@ -413,9 +415,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ## G. Shutdown
 
 ### G1. The power fails during a clean shutdown
-- Coverage: by luck | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: the last flush, the last checkpoint and the stamping of each data file (srv0engine.rs:1195).
 - Rule: the next start recovers, whichever of the files are stamped.
+- Now: `power_failures_at_moments` cuts the power at one of the last writes (`Shutdown`) and at the stamp (`FilesClosed`). The simulation has only one data file; for several see tables D17.
 
 ### G2. The shutdown gets an I/O error
 - Coverage: none | Risk: high | Tool: Sim+err

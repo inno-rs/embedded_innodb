@@ -71,10 +71,10 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D5 | **WAL rule.** A page is copied with LSN n, and its log isn't on disk (`flush.rs:287`). | At each data write, page LSN ≤ flushed LSN. | covered: `flush_list_order_and_wal`, `wal_rule_end_to_end`, a debug assertion in each batch; Sim finds a missing log fsync | simulated disk | high |
 | D6 | **A commit notes its pages while a checkpoint reads the oldest LSN** (`mtr0mtr.rs:1137`, `log/log0log.rs:1077`, both under the log mutex). | No group before the checkpoint has a page that is neither written nor in the flush list. | by luck: engine_crash, Sim | Shuttle (P1 and the log mutex) | high |
 | D7 | **Torn home write.** | Restored from the doublewrite area before redo. | covered: `row0pool_tests::crash_matrix` (`Torn`, three pools), `doublewrite_area_and_restore`, Sim | simulated disk | high |
-| D8 | **Torn write of the doublewrite block itself.** | The torn copies are ignored, and the home pages are still whole. | by luck: `crash_after(.., data_only)` can tear it, but nothing counts how often; Sim | Sim+events | high |
+| D8 | **Torn write of the doublewrite block itself.** | The torn copies are ignored, and the home pages are still whole. | covered: `power_failures_at_moments` (`CopiesWritten`) | Sim+events | high |
 | D9 | **Two copies of a page, one in each block.** The restore took the first it found. | The newest whole copy wins, and never replaces a newer home page. | covered since the fix: `doublewrite_restore_from_trx_sys_header`, and Sim | Sim | high |
 | D10 | **Both blocks are busy, and one waiter is cancelled in `select!`** (`dblwr.rs:297`). | The mutex that was granted at that moment is released. | none | Shuttle (P1) | medium |
-| D11 | **Crash between doublewrite fsync, home writes and home fsync.** | Every page is whole after the restore, and the checkpoint isn't newer than any lost page. | by luck: `Crash::Checkpoint`. `CrashIo` treats completed writes as durable, so only Sim checks the fsyncs (`finds_a_missing_fsync_of_the_doublewrite_buffer`) | Sim+events | high |
+| D11 | **Crash between doublewrite fsync, home writes and home fsync.** | Every page is whole after the restore, and the checkpoint isn't newer than any lost page. | covered: `power_failures_at_moments` (`CopiesSynced`, `PagesWritten`, `PagesSynced`), and `finds_a_missing_fsync_of_the_doublewrite_buffer` | Sim+events | high |
 | D12 | **fsync fails for one of two batches on the same file** (`Fil::flush`, `fil/fil0fil.rs:803`). The kernel reports a failed write-back once per open file, so the other batch gets "ok". | After a failed fsync no page of that file may be marked clean until it was written again. | none. See **X5** | P4 with the semantics of Linux | high |
 | D13 | **A home write fails with `ENOSPC`.** Files are extended with `set_len` (`fil0fil.rs:1018`), so they are sparse, and a full disk only shows up here, long after the commit. 1.0.6 writes zeros. | The page stays dirty, the checkpoint stands still, and the log isn't overwritten before the space is there again. | none | P4 | high |
 | D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on. Above the log capacity, `close` only prints an error (`log0log.rs:445`). | The log from the checkpoint on is never overwritten; writers wait or fail instead. | none: `log_margins_flush_the_pool_and_recovery_runs_over_it` has only small mtrs, none of which keeps a latch. See **X6** | Sim+events; P4 | high |
@@ -82,7 +82,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
 | D18 | **An error ends the background log task for good** (`?` in `LogBackgroundTask`, `log0log.rs:1219-1224`). After one failed page write nobody flushes the log each second or makes checkpoints. | A passing error is retried, or the engine says that it is broken. | none | P4 | medium |
-| D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | by luck: `log_margins_flush_...` covers the resident page. Only Sim crashes in recovery | Sim | high |
+| D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | covered: `log_margins_flush_...` for the resident page; `power_failures` crashes in recovery, compares the contents afterwards, and fails if no run crashed there | Sim | high |
 | D20 | **The image written is of a page X-latched again right after the copy** (S is dropped before the write). | The staging copy is used, never the frame. | by luck: `redirty_during_write_stays_dirty`; the code never reads the frame after the copy | P1; P4 | medium |
 
 ## E. Dropping spaces, growing them, shutting down
@@ -201,7 +201,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | L1 | **Any kill of the process, three pools.** | Rows as committed; trees and spaces valid. | covered: `engine_crash` | — | high |
-| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). It has no counters that show which of the situations above it reached | Sim+events, and counters | high |
+| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). `power_failures_at_moments` aims at some situations of the parts D and H, but not at those in the trees | Sim+events, and counters | high |
 | L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | covered: `statement_dropped_at_an_io`, `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_a_lock_wait` | **cancellation at the nth poll**, then validate; no new plumbing | high |
 | L4 | **An I/O error at any I/O, once.** | The statement fails or the engine stops; never a damaged tree. | none | **P4: fail the nth I/O**, then validate | high |
 | L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | by luck: crash tests with 32 and 48 frames have one task | real threads | high |
@@ -301,7 +301,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 16 | 8 | 0 | 24 |
-| by luck | 32 | 21 | 4 | 57 |
+| covered | 19 | 8 | 0 | 27 |
+| by luck | 29 | 21 | 4 | 54 |
 | none | 30 | 17 | 7 | 54 |
 | Sum | 78 | 46 | 11 | 135 |
