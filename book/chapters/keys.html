@@ -27,22 +27,23 @@
 <figure id="race"></figure>
 <p>Both ways look at the same records and always give the same answer. Only the work for each record is different. The steps tell how much there is to do, but not how long it takes, because not all of them take the same time.</p>
 <p>The search key has to be encoded too. That happens once, before the search begins.</p>
+<p>The next sections go through the types quickly. Each one also has a page of its own, with more examples, the way back to the value, and an encoder to try: <a href="key-integers.html">integers</a>, <a href="key-floats.html">floats</a>, <a href="key-text.html">text</a>, <a href="key-bytes.html">plain bytes</a>, <a href="key-decimals.html">decimals</a> and <a href="key-null.html">NULL</a>. One more shows how <a href="key-combined.html">several columns</a> become one key.</p>
 
 <h2>Numbers</h2>
 <p>Each type needs its own way to turn a value into bytes that sort. Whole numbers are the easiest. The figure shows the bytes in hexadecimal, two digits for each byte. They run from 00 to FF.</p>
 <figure id="ints"></figure>
 <p>MySQL gives its integers to InnoDB in this form already. So the encoding has nothing to do, and copies the bytes. The same goes for all other values with a fixed length, such as <code>CHAR(4)</code> or the hidden columns of a row.</p>
-<p>Embedded InnoDB 1.0.6 has a surprise here. Its API flips the bit too, but for <code>UNSIGNED</code> columns, which don't need it, and not for signed ones, which do. So in a signed column -1 comes after 1, and in an unsigned one, numbers above about two billion come before 0. This engine does the same, because it has to work with the same files. The new format must not change the order of an index, so it copies those bytes as well.</p>
+<p>Embedded InnoDB 1.0.6 has a surprise here. Its API flips the bit too, but for <code>UNSIGNED</code> columns, which don't need it, and not for signed ones, which do. So in a signed column -1 comes after 1, and in an unsigned one, numbers above about two billion come before 0. This engine does the same, because it has to work with the same files. The new format must not change the order of an index, so it copies those bytes as well. <a href="key-integers.html">Integers</a> has a picture of it.</p>
 <p>Numbers with a fraction take one step more. They are stored as floats, and those have a separate sign.</p>
 <figure id="floats"></figure>
-<p>There is one odd case. A float can be minus zero, which is a different number to the processor but equal to zero in a comparison. Both are encoded as zero. What was lost is noted elsewhere, and we will come to that.</p>
+<p>There is one odd case. A float can be minus zero, which is a different number to the processor but equal to zero in a comparison. Both are encoded as zero. What was lost is noted elsewhere, and we will come to that. <a href="key-floats.html">Floats</a> looks at the bits.</p>
 
 <h2>Several columns</h2>
 <p>A comparison without types also doesn't know where a column ends. For numbers that is no problem, since they always have the same length. For text it is.</p>
 <figure id="glue"></figure>
 <p>An encoding that shows its own end like this is called <em>self-delimiting</em>. No encoded value is the beginning of another one. So if two keys differ, they already differ inside the first column that isn't the same, and what comes later can't have any influence.</p>
-<p>That is what makes the whole idea work. The columns of a key lie next to each other in the record, so they can be compared as one long string. Nobody has to find out where the second column begins.</p>
-<p>The rule with 00 is used for plain bytes, such as a <code>BLOB</code>. A <code>VARCHAR</code> needs another one.</p>
+<p>That is what makes the whole idea work. The columns of a key lie next to each other in the record, so they can be compared as one long string. Nobody has to find out where the second column begins. <a href="key-combined.html">Combined keys</a> has more on this, and on searching with only some of the columns.</p>
+<p>The rule with 00 is used for <a href="key-bytes.html">plain bytes</a>, such as a <code>BLOB</code>. A <code>VARCHAR</code> needs another one.</p>
 
 <h2>Text, and the trouble with spaces</h2>
 <p>In InnoDB, spaces at the end of a <code>VARCHAR</code> don't count. 'Mira' and 'Mira ' are equal. The rule behind this is that the shorter text is filled up with spaces before the two are compared.</p>
@@ -55,13 +56,13 @@
 <tr><td>20 01</td><td>the end of the text</td></tr>
 <tr><td>20 02</td><td>a space, and then something larger than a space</td></tr>
 </table></div>
-<p>There is no fourth case. Spaces with nothing behind them are dropped before the text is encoded.</p>
+<p>There is no fourth case. Spaces with nothing behind them are dropped before the text is encoded. <a href="key-text.html">Text</a> goes through it one space at a time.</p>
 
 <h2>Decimals and NULL</h2>
 <p>A <code>DECIMAL</code> is stored as text here, and is compared by its sign, then its length, then its digits. The encoding puts them in that order.</p>
 <figure id="decimal"></figure>
-<p>Leading zeros and the plus sign don't count, so they are left out as well. A decimal point is treated like a digit. This follows the comparison in InnoDB 1.0.6, which expects that all numbers in a column have the same number of digits after the point.</p>
-<p>The last thing to encode is <code>NULL</code>. It is smaller than every value. If a column may be <code>NULL</code>, each of its values gets one more byte in front: 00 for <code>NULL</code>, and nothing follows it, or 01 and then the value.</p>
+<p>Leading zeros and the plus sign don't count, so they are left out as well. A decimal point is treated like a digit. This follows the comparison in InnoDB 1.0.6, which expects that all numbers in a column have the same number of digits after the point. <a href="key-decimals.html">Decimals</a> shows what happens if they don't.</p>
+<p>The last thing to encode is <a href="key-null.html"><code>NULL</code></a>. It is smaller than every value. If a column may be <code>NULL</code>, each of its values gets one more byte in front: 00 for <code>NULL</code>, and nothing follows it, or 01 and then the value.</p>
 <div class="table"><table style="min-width: 0">
 <tr><th>Owner</th><th>Bytes</th></tr>
 <tr><td>NULL</td><td>00</td></tr>
@@ -69,7 +70,7 @@
 <tr><td>'Ada'</td><td>01 41 64 61 20 01</td></tr>
 </table></div>
 
-<h2>What gets lost</h2>
+<h2 id="lost">What gets lost</h2>
 <p>An index doesn't only sort. Queries read values from it. If 'Mira ' and 'Mira' have the same bytes, the space must be kept somewhere else, or it is gone for good.</p>
 <figure id="restore"></figure>
 <p>Three kinds of columns need this. For text, the restore field holds the number of spaces that were dropped. For floats, it holds a 1 if the zero was a minus zero. For decimals, it holds the characters in front of the first digit that counts. Integers and plain bytes can be read back from the key alone.</p>
@@ -113,6 +114,7 @@
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
 <script src="js/keys.js"></script>
 <script src="js/shell.js"></script>
 </body>

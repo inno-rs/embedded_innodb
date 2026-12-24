@@ -6,6 +6,13 @@ const CHAPTERS = [
   ["tree.html", "The tree", "Pages that point to pages, and what happens when one is full"],
   ["latches.html", "Latch crabbing", "Many threads in one tree, and nobody gets lost", "sub"],
   ["keys.html", "Normalised keys", "Encode a key once, then compare nothing but bytes", "sub"],
+  ["key-integers.html", "Integers", "", "deep"],
+  ["key-floats.html", "Floats", "", "deep"],
+  ["key-text.html", "Text", "", "deep"],
+  ["key-bytes.html", "Bytes", "", "deep"],
+  ["key-decimals.html", "Decimals", "", "deep"],
+  ["key-null.html", "NULL", "", "deep"],
+  ["key-combined.html", "Combined keys", "", "deep"],
   ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
   ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
   ["translation.html", "Finding a page", "From a page number to its frame, and five ways to get there"],
@@ -21,9 +28,14 @@ const CHAPTERS = [
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
 ];
 
-// A page marked "sub" belongs to the chapter before it: 5.1, 5.2...
-let major = 0, minor = 0;
-const NUMBERS = CHAPTERS.map(c => c[3] ? `${major}.${++minor}` : (minor = 0, String(++major)));
+// A page marked "sub" belongs to the chapter before it: 5.1, 5.2... One marked
+// "deep" belongs to the sub before it: 2.2.1, 2.2.2...
+let major = 0, minor = 0, third = 0;
+const NUMBERS = CHAPTERS.map(([, , , level]) => {
+  if (level === "deep") return `${major}.${minor}.${++third}`;
+  third = 0;
+  return level ? `${major}.${++minor}` : (minor = 0, String(++major));
+});
 
 (() => {
   const here = location.pathname.split("/").pop() || "index.html";
@@ -34,9 +46,13 @@ const NUMBERS = CHAPTERS.map(c => c[3] ? `${major}.${++minor}` : (minor = 0, Str
     return e;
   };
   const list = document.querySelector(".chapters");
-  if (list) list.append(...CHAPTERS.map(([href, name, about, sub = ""], n) =>
-    el("li", { className: sub }, el("a", { href }, el("span", { textContent: NUMBERS[n] }),
-      el("b", { textContent: name }), el("span", { textContent: about })))));
+  // On the cover, the third level is one line of links below its page.
+  if (list) CHAPTERS.forEach(([href, name, about, sub = ""], n) => {
+    if (sub !== "deep") return list.append(el("li", { className: sub }, el("a", { href }, el("span", { textContent: NUMBERS[n] }),
+      el("b", { textContent: name }), el("span", { textContent: about }))));
+    if (list.lastChild.className !== sub) list.append(el("li", { className: sub }));
+    list.lastChild.append(el("a", { href, textContent: name }));
+  });
   // The list is always open where there is room for it beside the text.
   const fit = toc => {
     const wide = matchMedia("(min-width: 1080px)");
@@ -49,7 +65,12 @@ const NUMBERS = CHAPTERS.map(c => c[3] ? `${major}.${++minor}` : (minor = 0, Str
   if (own) fit(own);
   if (own || i < 0) return;
 
+  // The third level is listed only near its pages.
+  let up = i;
+  while (CHAPTERS[up][3] === "deep") up--;
+  const near = n => { while (CHAPTERS[n][3] === "deep") n--; return n === up; };
   const items = CHAPTERS.map(([href, name, , sub = ""], n) => {
+    if (sub === "deep" && !near(n)) return "";
     const a = el("a", { href }, el("span", { textContent: NUMBERS[n] }), el("span", { textContent: name }));
     if (n === i) a.setAttribute("aria-current", "page");
     return el("li", { className: sub }, a);

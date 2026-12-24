@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plain bytes as normalised keys | InnoDB, page by page</title>
+<meta name="description" content="How BLOB, VARBINARY and BINARY values are written into an index key, and why every zero in them gets a second byte.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Bytes</h1>
+<p class="lead">A string of plain bytes seems to be a key already. And it would be, if it were the only thing in the key.</p>
+<p>This is about <code>BLOB</code> and <code>VARBINARY</code>, for which every byte counts and nothing has a meaning, not even a space. They may hold a picture, a checksum, or whatever a program likes to put there.</p>
+
+<h2>Where does it end?</h2>
+<p>The bytes are in order as they are. But they can have any length, and in the record the next column follows directly behind them. So the key has to say where they end, in a way that doesn't spoil the order.</p>
+<figure id="ends"></figure>
+<p>So a zero in the value is a kind of question, and the byte behind it is the answer. 00 means that this was the end. 01 means that the value goes on. Because every 00 has its answer, no zero can be mistaken for an end, and no end for a zero.</p>
+
+<h2>There and back</h2>
+<p>Here is one value on its way into the key and out again.</p>
+<figure id="zeros"></figure>
+
+<h2>Every byte counts, now</h2>
+<p>There is one place where the new keys sort differently from the old ones on purpose. The typed keys of InnoDB 1.0.6 treat a <code>VARBINARY</code> like text.</p>
+<figure id="exact"></figure>
+<p>This wasn't planned. InnoDB has a note for each column that says whether it holds text or plain bytes. But when a search is compared with a record, that note is cut off, and everything is taken for text. So in an old index, a unique <code>VARBINARY</code> column can't hold both <code data-key="VARBINARY" data-v="a" data-part="stored"></code> and <code data-key="VARBINARY" data-v="a " data-part="stored"></code>.</p>
+<p>In a checksum, a 20 at the end is no less important than any other byte. So the normalised keys compare all of them. An index with typed keys goes on as before, because its records are already in the old order.</p>
+
+<h2>The three types</h2>
+<ul>
+<li><strong><code>VARBINARY(n)</code></strong> is encoded as shown here.</li>
+<li><strong><code>BLOB</code></strong> is, too. But a <code>BLOB</code> has no limit, and a key has to fit into a page. So a secondary index on one has to say how many bytes it takes from the beginning. They are cut off first and encoded then.</li>
+<li><strong><code>BINARY(n)</code></strong> always has the same length. It needs no end mark, so its bytes are copied as they are, zeros and all, like those of <a href="key-integers.html">an integer</a>. If a program gives fewer bytes, the engine adds zeros. Only a <code>BINARY</code> of more than 768 bytes is encoded like a <code>VARBINARY</code>.</li>
+</ul>
+
+<h2>What it costs</h2>
+<p>There are 2 bytes for the end, and 1 for each zero. How much that is depends on what is in the column.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Value</th><th>Key</th></tr>
+<tr><td data-key="BLOB" data-v="\x9F\x3C\x51\xE7" data-part="stored"></td><td data-key="BLOB" data-v="\x9F\x3C\x51\xE7"></td></tr>
+<tr><td data-key="BLOB" data-v="\0\0\0\x07" data-part="stored"></td><td data-key="BLOB" data-v="\0\0\0\x07"></td></tr>
+<tr><td data-key="BLOB" data-v="\0\0\0\0" data-part="stored"></td><td data-key="BLOB" data-v="\0\0\0\0"></td></tr>
+</table></div>
+<p>A checksum has few zeros, and hardly grows. A number that a program has packed into a <code>VARBINARY</code> itself may have many, and in the worst case the key is twice as long as the value, and 2 bytes more. For values that all have the same length, <code>BINARY(n)</code> is the better choice.</p>
+
+<h2>Try it</h2>
+<p>Write <code>\0</code> for a zero, or <code>\x1F</code> for any other byte.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. The typed comparison is in <code>src/rem/rem0cmp.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-bytes.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

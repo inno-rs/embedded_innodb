@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floats as normalised keys | InnoDB, page by page</title>
+<meta name="description" content="How a float is written into an index key: the parts of a float, why negative numbers need all their bits flipped, and what happens to minus zero.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Floats</h1>
+<p class="lead">A float is made of three parts, and they look complicated. But the people who designed it thought of sorting, so most of the work is already done.</p>
+
+<h2>What is inside</h2>
+<p>A float has 32 bits. It is written a little like 1.5 × 2<sup>3</sup>: a sign, some digits, and an exponent that says where the point belongs. The exponent stands in front of the digits.</p>
+<figure id="bits"></figure>
+<p>For positive numbers, the bits of a float rise with the number, just as those of an integer do. So their plain bytes sort already, once the largest part comes first. The negative ones are the problem.</p>
+
+<h2>Why one bit isn't enough</h2>
+<p>For <a href="key-integers.html">integers</a> it is enough to flip the first bit. An integer of -1 has larger bytes than one of -2, so the negative half is in order by itself, and only has to go to the left.</p>
+<p>A float has no such half. It keeps the sign apart from the size, and -2 has larger bytes than -1. So the simple way fails for negative floats.</p>
+<figure id="order"></figure>
+<p>That gives two rules. If the number is positive, flip the sign. If it is negative, flip everything. Look at the results: the keys of negative numbers begin with 00 to 7F, and the keys of all others with 80 to FF. So a reader can tell from the first byte which rule was used.</p>
+<p>A <code>DOUBLE</code> has 64 bits, with a longer exponent and more digits. The parts are in the same order, so the rules are the same.</p>
+
+<h2>Two zeros</h2>
+<p>Because the sign is a bit of its own, there are two ways to write zero. A program may get -0 when it rounds a very small negative number, for example. In a comparison, both zeros are equal. But they have different bits.</p>
+<figure id="zeros"></figure>
+<p>An index must not change a value, not even in a way that hardly anyone would see. So the sign of the zero goes into the <em>restore field</em>, an extra field at the end of the record that is never compared. <a href="key-combined.html">Combined keys</a> tells more about it.</p>
+
+<h2>At the ends of the line</h2>
+<p>Floats have a value for infinity, and the rules work for it without any extra care. It is larger than every other number, and minus infinity is smaller.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Number</th><th>Key</th></tr>
+<tr><td>minus infinity</td><td data-float="-Infinity"></td></tr>
+<tr><td>-1.5</td><td data-key="FLOAT" data-v="-1.5"></td></tr>
+<tr><td>0</td><td data-key="FLOAT" data-v="0"></td></tr>
+<tr><td>1.5</td><td data-key="FLOAT" data-v="1.5"></td></tr>
+<tr><td>infinity</td><td data-float="Infinity"></td></tr>
+</table></div>
+<p>Then there is NaN, “not a number”, the result of 0 divided by 0. It has no place on the line. If it is compared by type, it is neither smaller nor larger than anything, so the engine takes it for equal to every number, and an index with a NaN in it can't be in order. In a normalised key its bytes give it a fixed place, beyond one of the infinities. That isn't more meaningful, but the index stays in order.</p>
+
+<h2>Reading it back</h2>
+<p>The first byte tells which bits were flipped, so all of them can be flipped back.</p>
+<figure id="back"></figure>
+<p>If the restore field has a 01 for this column, the number was -0, and the sign is set again.</p>
+
+<h2>What it costs</h2>
+<p>The key is as long as the number, 4 bytes for a <code>FLOAT</code> and 8 for a <code>DOUBLE</code>. The restore field has one byte for each float, but a 00 at its end is left out. So on its own, a float costs one more byte only if it is minus zero.</p>
+
+<h2>Try it</h2>
+<p>The restore field is shown with a dashed line. For -0 and 0 it is the only difference.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-floats.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

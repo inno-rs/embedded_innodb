@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integers as normalised keys | InnoDB, page by page</title>
+<meta name="description" content="How whole numbers and other values of a fixed length are written into an index key: the byte order, the sign bit, and a mistake of InnoDB 1.0.6 that has to stay.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Integers</h1>
+<p class="lead">A whole number is the easiest thing to put into a key. It takes two small changes, and then its bytes sort like numbers.</p>
+<p>A <a href="keys.html">normalised key</a> is a string of bytes that is compared from left to right by memcmp. The first byte that differs decides, and what comes after it doesn't matter any more. So everything here is about one question: what has to come first?</p>
+
+<h2>The largest part first</h2>
+<p>An <code>INT</code> has 4 bytes. We write numbers with the most important digit on the left, but most processors keep them the other way round in memory. If those bytes went into the key as they are, the least important one would decide.</p>
+<figure id="ends"></figure>
+<p>Writing the largest part first is called big-endian. InnoDB has always stored its integers like this, in the index and in the rest of the row.</p>
+
+<h2>The first bit</h2>
+<p>That settles the numbers from 0 up. Negative ones are different, because the processor has to note the sign somewhere. It uses the first bit, and 1 stands for negative. For memcmp a 1 in the first bit is large, so it takes the negative numbers for the largest of all.</p>
+<p>The figure has numbers of one byte, so that all of it fits. Each bar is a number, and the bars stand in the order of their bytes.</p>
+<figure id="halves"></figure>
+<p>Only the first bit matters here, so the same is true for numbers of 2, 4 and 8 bytes. Within each half the order was right from the beginning.</p>
+
+<h2>What 1.0.6 does instead</h2>
+<p>Embedded InnoDB 1.0.6 has a mistake in this place. Its API flips the bit for <code>UNSIGNED</code> columns, which don't need it, and doesn't flip it for signed ones, which do. InnoDB inside MySQL isn't affected, because MySQL flips the bit itself, and in the right columns.</p>
+<p>This engine reads and writes the files of 1.0.6, so its API has to do the same. And the encoding of a normalised key doesn't correct it. It copies the 4 bytes that the API gives it. If the two key formats sorted differently, a program would get its rows in another order just because an index was built again.</p>
+<figure id="engine"></figure>
+<p>As long as a column holds no negative numbers and none above about two billion, nobody will notice. And a search always finds what it looks for, because the search key is written in the same way as the records. Only the order is unusual, and with it all searches for a range, such as “everything below 0”.</p>
+
+<h2>Other values of a fixed length</h2>
+<p>For a value with a fixed length the encoding has nothing to do. It copies the bytes. This isn't only true for integers.</p>
+<figure id="char"></figure>
+<ul>
+<li><strong><code>CHAR(n)</code></strong> is always filled up with spaces, as in the figure. That already happens before the row is stored, so nobody can tell later how many spaces the program wrote. That is why nothing has to be remembered about them, in contrast to a <a href="key-text.html"><code>VARCHAR</code></a>.</li>
+<li><strong><code>BINARY(n)</code></strong> is filled up with zeros instead. The rest is the same.</li>
+<li><strong>The hidden row number.</strong> A table without a primary key gets one from InnoDB, with 6 bytes. It is the key of the table's tree, and it is copied too.</li>
+</ul>
+<p>There is one exception. A <code>CHAR</code> or <code>BINARY</code> column of more than 768 bytes is treated like one of varying length, by both key formats.</p>
+
+<h2>Reading it back</h2>
+<p>The key contains the value as it was, so there is nothing to undo. If all columns of a key are like this, the engine reads them right where they are, and doesn't have to build the values first. That pays off, because many primary keys are a single number.</p>
+
+<h2>What it costs</h2>
+<p>Nothing. The key has as many bytes as the value: 1, 2, 4 or 8 for an integer. If the column may be <code>NULL</code>, there is <a href="key-null.html">one more in front</a>.</p>
+
+<h2>Try it</h2>
+<p>Type two numbers and see which byte decides. It is shown in <span class="k new">yellow</span>.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. The bit is flipped in <code>src/api/api0tpl.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-integers.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

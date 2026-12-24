@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Several columns in one normalised key | InnoDB, page by page</title>
+<meta name="description" content="How the encoded columns of an index are put together into one string of bytes, where the lost pieces are kept, and what a search with only a part of the key can find.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Combined keys</h1>
+<p class="lead">Most indexes have more than one column. Each of them is encoded by the rules of its type, and then they are simply written one after another. This page is about why that is allowed.</p>
+
+<h2>From a row to a key</h2>
+<p>Take an index on the owner and the balance of an account. The two are a text and a number, and they have nothing in common. In the key they become one string of bytes.</p>
+<figure id="build"></figure>
+<p>Even an index on a single column has a combined key, because the primary key of the row is always added behind it. The leaf of such an index doesn't hold the row, and <a href="tree.html">the primary key</a> is how the engine finds it. Two accounts may have the same owner and the same balance, and the id keeps their keys apart. A column of the primary key that the index already has isn't added a second time.</p>
+<p>In the table's own tree, the primary key alone is the key.</p>
+
+<h2>Every column marks its own end</h2>
+<p>If columns are written one after another, there is a danger that a byte of one column meets a byte of another.</p>
+<figure id="leak"></figure>
+<p>What helps here is a property that all the encodings share: <strong>no encoded value is the beginning of another one of the same column</strong>. So if two values differ, their bytes differ before either of them is over. The comparison stops there, and what follows can't have any influence. And if they are equal, they have the same length, so the next columns begin at the same place on both sides.</p>
+<p>Each type gets there in its own way:</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Column</th><th>How it shows its end</th></tr>
+<tr><td><a href="key-integers.html">Integers</a>, <code>CHAR(n)</code>, <a href="key-floats.html">floats</a></td><td>All values have the same length</td></tr>
+<tr><td><a href="key-text.html">Text</a></td><td>20 01 at the end, and no real space has 01 behind it</td></tr>
+<tr><td><a href="key-bytes.html">Plain bytes</a></td><td>00 00 at the end, and every other 00 has 01 behind it</td></tr>
+<tr><td><a href="key-decimals.html">Decimals</a></td><td>The number of characters comes before them</td></tr>
+<tr><td><a href="key-null.html">May be NULL</a></td><td>After 00 nothing follows, after 01 a value that shows its own end</td></tr>
+</table></div>
+<p>So the encodings can be mixed as one likes, and the order is always right: first by the first column, then by the second, and so on. The columns of a key also lie next to each other in the record. To compare it with another key, the engine doesn't have to find out where the second one begins.</p>
+
+<h2>One place for what is lost</h2>
+<p>Three types leave something out of the key that a program will want back: text its spaces at the end, floats the sign of a zero, and decimals what stands before the first digit. It can't be written behind each column, because then it would be compared. <a href="keys.html#lost">The overview</a> shows how that goes wrong. So it is all collected in one field behind the key, the restore field.</p>
+<figure id="rest"></figure>
+<p>An index has this field only if one of its key columns is of such a type. An index on numbers alone doesn't have it. And only the leaves have it. The pages above them hold keys that show the way, and nobody reads a value from there.</p>
+<h2>Searching with a part of the key</h2>
+<p>A phone book is sorted by last name and then by first name. It is good for finding a Miller, but useless for finding a Mira. An index with several columns is the same.</p>
+<figure id="search"></figure>
+<p>For the first two searches it makes no difference to the comparison how many columns were given. It compares as many bytes as the search key has, and then stops. Because every column marks its end, an agreement up to there means that all the given columns are equal.</p>
+<p>The search for the beginning of a name is the only one in which the bytes alone aren't enough. They lead to the right place, and from there the engine reads the value back from each record and looks at its first letters.</p>
+
+<h2>What it costs</h2>
+<p>The costs of the columns add up. Here is the key from the first figure in both formats.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Column</th><th>Typed</th><th>Normalised</th></tr>
+<tr><td>owner, 'Mira '</td><td data-key="VARCHAR" data-v="Mira " data-part="stored"></td><td data-key="VARCHAR" data-v="Mira "></td></tr>
+<tr><td>balance, 40</td><td data-key="INT UNSIGNED" data-v="40" data-part="stored"></td><td data-key="INT UNSIGNED" data-v="40"></td></tr>
+<tr><td>id, 7</td><td data-key="INT UNSIGNED" data-v="7" data-part="stored"></td><td data-key="INT UNSIGNED" data-v="7"></td></tr>
+<tr><td>restore field</td><td>none</td><td data-key="VARCHAR" data-v="Mira " data-part="restore"></td></tr>
+</table></div>
+<p>That is 13 bytes against 15. In the <code>COMPACT</code> format the restore field also needs a byte in the header for its length, even if it is empty.</p>
+
+<h2>Try it</h2>
+<p>Put together a key from up to three columns. The bytes after the <span class="k new">yellow</span> pair are pale, because the comparison never gets there.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. Entries are put together in <code>src/row/row0row.rs</code>, and search keys in <code>src/row/row0key.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-combined.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
