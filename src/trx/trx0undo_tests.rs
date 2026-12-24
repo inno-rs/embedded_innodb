@@ -1059,4 +1059,41 @@ mod tests {
         want[132..16376].fill(0xFF);
         assert!(p == want, "erase");
     }
+
+    /// A record that needs more than a page leaves an empty page at the end
+    /// of the log, until the statement is undone. After a crash in between,
+    /// the records before it have to be found (between N10).
+    #[ignore = "known bug, #366: recovery takes such a log for an empty one"]
+    #[tokio::test]
+    async fn an_empty_last_page_is_no_empty_log() {
+        let (mut io, mut rseg) = sys().await;
+        let mut undo = trx_undo_create(
+            &mut io,
+            &mut rseg,
+            TrxUndoType::Insert,
+            5,
+            Xid::NULL,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut no = 0;
+        report_insert(&mut io, &mut rseg, &mut undo, &mut no, 100).await;
+        let r =
+            trx_undo_report(&mut io, &mut rseg, &mut undo, &mut no, |_, _| {
+                Ok(None)
+            })
+            .await;
+        assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
+        let found = trx_undo_mem_create_at_db_start(
+            &mut io,
+            &rseg,
+            undo.id,
+            undo.hdr_page_no,
+        )
+        .await
+        .unwrap();
+        assert!(!found.empty);
+        assert_eq!(found.top_undo_no, 0);
+    }
 }

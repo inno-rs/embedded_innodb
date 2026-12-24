@@ -208,6 +208,13 @@ pub(crate) struct PurgeHasTable {
 #[derive(Debug, Clone)]
 pub(crate) struct DdlCommitted;
 
+/// An insert into a unique secondary index has found no other entry with its
+/// key. Nothing is latched until it searches for its place.
+#[derive(Debug, Clone)]
+pub(crate) struct NoDuplicateFound {
+    pub(crate) trx: u64,
+}
+
 /// A merge has deleted an entry from the insert buffer in a mini-transaction
 /// of its own, after the one that inserted it into its page.
 #[derive(Debug, Clone)]

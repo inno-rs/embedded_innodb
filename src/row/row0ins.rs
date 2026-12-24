@@ -377,6 +377,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         } else {
             io.commit().await?;
             scan_sec_index_for_duplicate(io, rt, index, entry).await?;
+            probe!(NoDuplicateFound { trx: rt.trx_id().0 });
             btr_cur_search_to_nth_level(
                 io,
                 def,

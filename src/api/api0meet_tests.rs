@@ -11,8 +11,11 @@ use crate::{
     btr::btr0btr::btr_validate_index,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
+    row::row0test::scan,
     srv::srv0dict::SrvDdl,
-    tests::test0event::{DdlCommitted, NextIndex, PurgeHasTable, Recorder},
+    tests::test0event::{
+        DdlCommitted, NextIndex, NoDuplicateFound, PurgeHasTable, Recorder,
+    },
 };
 
 /// A row of a table of [`create`].
@@ -706,5 +709,508 @@ async fn a_drop_during_a_cascade() {
     r.expect("hangs").unwrap().unwrap();
     assert_eq!(rows(&e, "db/p").await.len(), 9);
     dropped(&e, "db/c").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn update(
+    e: &Engine,
+    trx: &Trx,
+    name: &str,
+    from: u32,
+    to: (u32, u32),
+) -> Result<()> {
+    update_with(&mut e.open_table(name, Some(trx)).await?, from, to).await
+}
+
+/// A change waits for a lock on the table, and its holder renames
+/// the table (tables A3).
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_waits_for_a_rename(
+    #[values("insert", "update", "delete")] what: &'static str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let d = begin(&e).await;
+    let mut lock = e.open_table("db/t", Some(&d)).await.unwrap();
+    lock.lock(LckMode::X).await.unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = change(&e2, &trx, what).await;
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 1).await);
+    drop(lock);
+    d.schema_lock_exclusive().await.unwrap();
+    d.table_rename("db/t", "db/n").await.unwrap();
+    d.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(rows(&e, "db/n").await, changed(what));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `DROP DATABASE` waits for a handle that is open (tables A25).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_drop_waits_for_a_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    for name in ["db/a", "db/b", "db/c"] {
+        create(&e, name, false, 10).await;
+    }
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/b", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move { e2.database_drop("db").await });
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!task.is_finished());
+    let mut n = 1;
+    while c.next().await.is_ok() {
+        n += 1;
+    }
+    assert_eq!(n, 10);
+    drop(c);
+    trx.commit().await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(20), task).await;
+    r.expect("hangs").unwrap().unwrap();
+    for name in ["db/a", "db/b", "db/c"] {
+        assert!(e.table_get_id(name).await.is_err());
+        create(&e, name, false, 5).await;
+        assert_eq!(rows(&e, name).await.len(), 5);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A drop waits in the queue for an open handle, and its transaction is
+/// rolled back. As in 1.0.6, that doesn't stop it (tables B-4): see "What
+/// happens today" in `docs/design/transactional-ddl.md`. But the table is
+/// whole until then, and is dropped as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_does_not_stop_a_queued_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let c = e.open_table("db/t", None).await.unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.rollback().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 10);
+    drop(c);
+    dropped(&e, "db/t").await;
+    create(&e, "db/t", false, 5).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 5);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The handle of a DDL that has failed, or has committed by itself, goes on
+/// with rows, and the process dies (between N2). Recovery undoes the rows and
+/// drops no table.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_in_the_rows_after_a_ddl(
+    #[values("rename", "drop index")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 10).await;
+    let d = ddl(&e).await;
+    if what == "rename" {
+        d.table_rename("db/t", "db/u").await.unwrap_err();
+    } else {
+        let id = index_id(&e, "db/t", "by_b").await;
+        d.index_drop(id).await.unwrap();
+    }
+    d.schema_unlock().await.unwrap();
+    if d.state() == TrxState::NotStarted {
+        d.start(TrxLevel::RepeatableRead).await.unwrap();
+    }
+    for name in ["db/t", "db/u"] {
+        insert(&e, &d, name, (50, 50, 0)).await.unwrap();
+        delete(&e, &d, name, 5).await.unwrap();
+    }
+    // Its commit writes the log, and with it what `d` did.
+    let other = begin(&e).await;
+    insert(&e, &other, "db/u", (60, 60, 0)).await.unwrap();
+    other.commit().await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(d);
+    let e = start(dir.path()).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 10);
+    assert_eq!(rows(&e, "db/u").await.len(), 11);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The system tablespace, which has a fixed size, is full: no undo page and
+/// no value has room (T-C19, T-S5). The statement is undone, and the
+/// transaction can go on or roll back.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_system_tablespace(#[values(true, false)] commit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_text("data_file_path", "ibdata1:10M").unwrap();
+    let e = Engine::startup(c.clone(), Some("Barracuda")).await.unwrap();
+    create(&e, "db/t", false, 100).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    create(&e, "db/s", false, 2).await;
+    // Large values, then small ones, until nothing fits.
+    let trx = begin(&e).await;
+    let mut kept = vec![(0, 0, 0), (1, 1, 0)];
+    let mut a = 10;
+    for len in [1_000_000, 100_000, 9_000, 4_000] {
+        loop {
+            match insert(&e, &trx, "db/s", (a, a, len)).await {
+                Ok(()) => kept.push((a, a, len)),
+                Err(e) => {
+                    assert_eq!(e.code(), DbErr::OutOfFileSpace);
+                    break;
+                }
+            }
+            a += 1;
+        }
+    }
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/s").await, kept);
+    // Now the undo log of a transaction that changes another tablespace.
+    let trx = begin(&e).await;
+    let mut want: Vec<Row> = (0..100).map(|i| (i, i, 0)).collect();
+    let mut failed = 0;
+    for i in 0..3000 {
+        let a = i % 100;
+        match update(&e, &trx, "db/t", a, (a, i + 1000)).await {
+            Ok(()) => want[a as usize].1 = i + 1000,
+            Err(e) => {
+                assert_eq!(e.code(), DbErr::OutOfFileSpace);
+                failed += 1;
+                if failed == 20 {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(failed, 20);
+    if commit {
+        trx.commit().await.unwrap();
+    } else {
+        trx.rollback().await.unwrap();
+        want = (0..100).map(|i| (i, i, 0)).collect();
+    }
+    assert_eq!(rows(&e, "db/t").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, want);
+    assert_eq!(rows(&e, "db/s").await, kept);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Two inserts have both found no entry with their key in a unique index,
+/// and purge removes the deleted one that carries their locks (T-L8). Only
+/// one of them gets through.
+#[tokio::test]
+async fn two_inserts_of_a_key_that_is_purged() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", true, 3).await;
+    let old = begin(&e).await;
+    e.open_table("db/t", Some(&old)).await.unwrap().first().await.unwrap();
+    let trx = begin(&e).await;
+    update(&e, &trx, "db/t", 1, (1, 50)).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let mut tasks = Vec::new();
+    let mut stopped = Vec::new();
+    for a in [10, 11] {
+        let trx = begin(&e).await;
+        let checked = events.pause_at(|_: &NoDuplicateFound| true);
+        let e2 = e.clone();
+        tasks.push(tokio::spawn(async move {
+            insert(&e2, &trx, "db/t", (a, 1, 0)).await?;
+            trx.commit().await
+        }));
+        stopped.push(checked.reached().await);
+    }
+    assert_ne!(stopped[0].trx, stopped[1].trx);
+    old.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    srv.wake_purge();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let by_b = &srv.row_table(id).unwrap().indexes[1];
+    while scan(&mut srv.io.mtr().await.unwrap(), by_b).await.len() > 3 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(stopped);
+    let mut errors = Vec::new();
+    for task in tasks {
+        errors.extend(task.await.unwrap().err());
+    }
+    assert_eq!(errors, [DbErr::Deadlock]);
+    assert_eq!(rows(&e, "db/t").await.len(), 4);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The undo log record of a change that needs more than a page (between
+/// N10). The statement fails, and the earlier ones can be undone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_record_that_is_too_big(
+    #[values("commit", "rollback", "crash")] end: &str,
+) {
+    const COLS: usize = 18;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.database_create("db").await.unwrap();
+    let d = ddl(&e).await;
+    let mut s = TableSchema::new("db/w", TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    for i in 0..COLS {
+        s.add_blob_col(&format!("v{i}")).unwrap();
+    }
+    s.add_u32_col("n").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    for i in 0..COLS {
+        let mut by_v = s.add_index(&format!("by_v{i}")).unwrap();
+        by_v.add_col(&format!("v{i}"), 767).unwrap();
+    }
+    d.table_create(&s).await.unwrap();
+    d.commit().await.unwrap();
+    let set = |t: &mut Tuple, v: u8, n: u32| {
+        t.write_u32(0, 1).unwrap();
+        for i in 1..=COLS {
+            t.col_set_value(i, Some(&[v; 2000])).unwrap();
+        }
+        t.write_u32(COLS + 1, n).unwrap();
+    };
+    let change = async |trx: &Trx, v: u8, n: u32| {
+        let mut c = e.open_table("db/w", Some(trx)).await?;
+        find(&mut c, 1).await?;
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await?;
+        let mut new = c.clust_read_tuple_create();
+        set(&mut new, v, n);
+        c.update_row(&old, &new).await
+    };
+    let trx = begin(&e).await;
+    {
+        let mut c = e.open_table("db/w", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut t = c.clust_read_tuple_create();
+        set(&mut t, 0, 0);
+        c.insert_row(&t).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let trx = begin(&e).await;
+    // Only the change of an indexed column needs the long record.
+    change(&trx, 0, 1).await.unwrap();
+    let r = change(&trx, 1, 2).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TooBigRecord);
+    if end == "crash" {
+        // Its commits write the log, and with it what `trx` did.
+        create(&e, "db/other", false, 1).await;
+    } else {
+        change(&trx, 0, 3).await.unwrap();
+    }
+    let e = match end {
+        "commit" => {
+            trx.commit().await.unwrap();
+            e
+        }
+        "rollback" => {
+            trx.rollback().await.unwrap();
+            e
+        }
+        _ => {
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            drop(trx);
+            start(dir.path()).await
+        }
+    };
+    let trx = begin(&e).await;
+    {
+        let mut c = e.open_table("db/w", Some(&trx)).await.unwrap();
+        c.first().await.unwrap();
+        let mut t = c.clust_read_tuple_create();
+        c.read_row(&mut t).await.unwrap();
+        for i in 1..=COLS {
+            assert_eq!(t.col_get_value(i).unwrap(), Some(&[0; 2000][..]));
+        }
+        let n = if end == "commit" { 3 } else { 0 };
+        assert_eq!(t.read_u32(COLS + 1).unwrap(), Some(n));
+    }
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A statement that has changed the clustered index times out in the check
+/// of a unique one (T-S8). Only it is undone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timeout_in_the_middle_of_a_statement(
+    #[values("insert", "update", "key")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", true, 10).await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/t", (70, 70, 0)).await.unwrap();
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    e.cfg_set("rollback_on_timeout", CfgValue::Bool(false)).unwrap();
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (20, 20, 9000)).await.unwrap();
+    let r = match what {
+        "insert" => insert(&e, &trx, "db/t", (30, 70, 9000)).await,
+        "update" => update(&e, &trx, "db/t", 20, (20, 70)).await,
+        _ => update(&e, &trx, "db/t", 20, (21, 70)).await,
+    };
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    // The earlier statement is still there, with its lock.
+    let e2 = e.clone();
+    let other = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = insert(&e2, &trx, "db/t", (20, 0, 0)).await;
+        trx.rollback().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &other, 1).await);
+    insert(&e, &trx, "db/t", (30, 30, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(other.await.unwrap().unwrap_err(), DbErr::DuplicateKey);
+    holder.rollback().await.unwrap();
+    let mut want: Vec<Row> = (0..10).map(|i| (i, i, 0)).collect();
+    want.extend([(20, 20, 9000), (30, 30, 0)]);
+    assert_eq!(rows(&e, "db/t").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Purge removes the old entries from an index that was added when they had
+/// a history already (T-P17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_knows_a_new_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 50).await;
+    let old = begin(&e).await;
+    e.open_table("db/t", Some(&old)).await.unwrap().first().await.unwrap();
+    let change = async |by: u32| {
+        let trx = begin(&e).await;
+        for a in 0..40 {
+            update(&e, &trx, "db/t", a, (a, a + by)).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+    };
+    change(1000).await;
+    let d = ddl(&e).await;
+    let mut idx = d.index_schema_create("new", "db/t").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    d.index_create(&idx).await.unwrap();
+    d.commit().await.unwrap();
+    change(2000).await;
+    let trx = begin(&e).await;
+    for a in 0..10 {
+        delete(&e, &trx, "db/t", a).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let table = srv.row_table(id).unwrap();
+    let entries = async || {
+        let mut n = Vec::new();
+        for i in &table.indexes {
+            n.push(scan(&mut srv.io.mtr().await.unwrap(), i).await.len());
+        }
+        n
+    };
+    assert_eq!(table.indexes.len(), 3);
+    assert!(entries().await[2] > 50);
+    old.commit().await.unwrap();
+    srv.wake_purge();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while entries().await != [40; 3] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("purge leaves entries");
+    assert_eq!(rows(&e, "db/t").await.len(), 40);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The key of a row with a large value changes, which passes the value on
+/// to a new record (T-X4, trees I10).
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_moves_to_another_key(
+    #[values("commit", "rollback", "savepoint", "crash")] end: &str,
+    #[values(1, 2, 3)] times: u32,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    create(&e, "db/t", false, 3).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (10, 10, 50_000)).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    // The last time back to the first key.
+    let keys = [10, 11, if times == 2 { 10 } else { 12 }, 10];
+    for i in 0..times as usize {
+        update(&e, &trx, "db/t", keys[i], (keys[i + 1], 10)).await.unwrap();
+    }
+    let mut key = 10;
+    match end {
+        "commit" => {
+            trx.commit().await.unwrap();
+            key = keys[times as usize];
+        }
+        "rollback" => trx.rollback().await.unwrap(),
+        "savepoint" => {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            trx.commit().await.unwrap();
+        }
+        _ => {
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            drop(trx);
+            e = start(dir.path()).await;
+        }
+    }
+    e.srv().unwrap().wake_purge();
+    let check = async |e: &Engine| {
+        let trx = begin(e).await;
+        let mut c = {
+            let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            c.open_index_using_name("by_b").await.unwrap()
+        };
+        c.set_cluster_access();
+        let mut t = c.clust_read_tuple_create();
+        c.last().await.unwrap();
+        c.read_row(&mut t).await.unwrap();
+        assert_eq!(row_of(&t), (key, 10, 50_000));
+        assert!(t.col_get_value(2).unwrap().unwrap().iter().all(|b| *b == 10));
+        drop(c);
+        trx.commit().await.unwrap();
+    };
+    check(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    // Purge is done, and what it has freed is used again.
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (4, 4, 200_000)).await.unwrap();
+    trx.commit().await.unwrap();
+    check(&e).await;
+    let trx = begin(&e).await;
+    delete(&e, &trx, "db/t", key).await.unwrap();
+    trx.commit().await.unwrap();
+    let left = rows(&e, "db/t").await;
+    assert_eq!(left, [(0, 0, 0), (1, 1, 0), (2, 2, 0), (4, 4, 200_000)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
