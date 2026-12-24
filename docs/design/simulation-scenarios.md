@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 95 | 37 | 15 | 0 | 43 | 65 |
 | Transactions | 114 | 61 | 14 | 1 | 38 | 71 |
 | Trees | 136 | 51 | 42 | 2 | 41 | 78 |
-| Tables | 141 | 43 | 19 | 0 | 79 | 88 |
+| Tables | 141 | 44 | 18 | 1 | 78 | 88 |
 | Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **503** | **196** | **90** | **6** | **211** | **310** |
+| **Sum** | **503** | **197** | **89** | **7** | **210** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -72,6 +72,9 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
+| A cursor on a dropped index misses rows without an error | tables B5 | #427 |
+| A rename replaces a file that belongs to no table | tables H23 | #427 |
+| After a rename that a crash undid, the table can't be renamed | tables B10 | #366 |
 | A change that waits behind a TRUNCATE goes on in the old table, and its rollback is lost | tables A16 | #427 |
 
 ## What the missing tests need

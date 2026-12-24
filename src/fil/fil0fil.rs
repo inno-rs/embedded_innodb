@@ -1173,6 +1173,18 @@ impl Fil {
         if self.space_get_by_name(&path).is_some() {
             return false;
         }
+        // A file that belongs to no table, which a rename would replace.
+        match self
+            .backend
+            .open(path.clone().into(), CreateMode::OsFileOpen)
+            .await
+        {
+            Err(e) if e.kind == OsErrorKind::NotFound => {}
+            _ => {
+                error!("cannot rename {old_path}: {path} exists");
+                return false;
+            }
+        }
         // Close the file: some file systems cannot rename an open file.
         {
             let mut nodes = space.nodes();
