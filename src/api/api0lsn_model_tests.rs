@@ -489,7 +489,12 @@ async fn concurrent_past_reads_match_the_model(
             }
         }
         assert!(n_ok > 10, "ok {n_ok} missing {n_missing}");
-        assert!(floor(&srv) > created);
+        // Until here, readers one after the other can have held the floor
+        // back. Without them, purge gets to the last commit, or to a rollback
+        // after it.
+        srv.trim_mvcc_below_lsn(e.current_lsn().unwrap()).await.unwrap();
+        let last = histories.iter().map(|h| h.last().unwrap().0).max();
+        assert!(Some(floor(&srv)) >= last);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
 }
