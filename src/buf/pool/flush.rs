@@ -43,6 +43,7 @@ use crate::{
     fil::{fil0fil::Fil, fil0types::FilHeader},
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    ut::ut0probe::probe,
 };
 
 /// The flush list: dirty pages ordered by `oldest_modification` (D8).
@@ -334,6 +335,7 @@ impl FlushCtx {
                     &staging[i * UNIV_PAGE_SIZE..i * UNIV_PAGE_SIZE + len],
                 )
                 .await?;
+            probe!(PageWritten { page: s.id, lsn: s.newest });
             spaces.insert(s.id.space_id, ());
         }
         for &space in spaces.keys() {

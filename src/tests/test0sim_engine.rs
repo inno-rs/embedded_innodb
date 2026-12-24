@@ -43,7 +43,10 @@ use std::{
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use super::test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread};
+use super::{
+    test0event::Recorder,
+    test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
+};
 use crate::{
     api::{
         CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine, Error,
@@ -754,6 +757,39 @@ impl Setup {
 // ---------------------------------------------------------------------
 // Runs.
 
+/// Lets the machine run `work` until that is done or the power fails, whose
+/// time it returns, and then turns it off.
+fn live(
+    disk: &Disk,
+    events: &Recorder,
+    work: impl Future<Output = ()>,
+) -> Option<Instant> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let _g = disk.enter();
+    let mut work = Box::pin(work);
+    let failed_at = rt.block_on(async {
+        events.new_life();
+        tokio::select! {
+            biased;
+            _ = disk.failed() => Some(Instant::now()),
+            _ = &mut work => None,
+            // Everything waits for something that never comes.
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => {
+                panic!("the engine hangs")
+            }
+        }
+    });
+    // What was running stops where it is: dropping it would run code that a
+    // machine without power does not.
+    std::mem::forget((rt, work));
+    disk.power_off();
+    failed_at
+}
+
 /// Runs `seed` on this thread, which must be new. Panics if a check fails.
 fn simulate(seed: u64, opts: Options) -> String {
     seed_thread(seed);
@@ -761,6 +797,11 @@ fn simulate(seed: u64, opts: Options) -> String {
     let mode = [1, 1, 1, 0, 2][rng.below(5) as usize];
     let flush_method = ["fsync", "fsync", "O_DSYNC"][rng.below(3) as usize];
     let disk = Disk::new(seed, Path::new(HOME), opts);
+    let events = Recorder::default();
+    let _listening = events.listen();
+    if opts.trace {
+        events.print();
+    }
     let model = Shared::default();
     model.lock().tasks.resize_with(DDL_TASK + 1, Task::default);
     for t in &mut model.lock().tasks[..DDL_TASK] {
@@ -777,38 +818,17 @@ fn simulate(seed: u64, opts: Options) -> String {
         if round > 0 && !last {
             disk.fail_after(1 + rng.below(max));
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let _g = disk.enter();
         let setup = Setup { mode, flush_method, disk: disk.clone() };
         let work_rng = Rng::new(rng.next());
-        let mut work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
+        let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
             Box::pin(setup.create_database())
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
-        rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = disk.failed() => {
-                    // (Unless it was in the check after an earlier one.)
-                    let mut m = model.lock();
-                    m.failed_at = m.failed_at.or(Some(Instant::now()));
-                }
-                _ = &mut work => {}
-                // Everything waits for something that never comes.
-                _ = tokio::time::sleep(Duration::from_secs(3600)) => {
-                    panic!("hangs in round {round}")
-                }
-            }
-        });
-        // What was running stops where it is: dropping it would run code
-        // that a machine without power does not.
-        std::mem::forget((rt, work));
-        disk.power_off();
+        if let Some(now) = live(&disk, &events, work) {
+            // (Unless it was in the check after an earlier one.)
+            model.lock().failed_at.get_or_insert(now);
+        }
     }
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
@@ -819,9 +839,53 @@ fn simulate(seed: u64, opts: Options) -> String {
     )
 }
 
+/// A machine for tests that say themselves when the power fails, with a
+/// database that has the shared tables.
+#[derive(Clone)]
+struct Machine {
+    disk: Disk,
+    /// What happened on it so far.
+    events: Recorder,
+}
+
+impl Machine {
+    /// Calls `test` with a new machine, on a thread of its own.
+    fn run(test: impl FnOnce(Machine) + Send) {
+        let test = || {
+            seed_thread(1);
+            let disk = Disk::new(1, Path::new(HOME), Options::default());
+            let m = Machine { disk, events: Recorder::default() };
+            let _listening = m.events.listen();
+            live(&m.disk, &m.events, m.setup().create_database());
+            test(m);
+        };
+        std::thread::scope(|s| {
+            let thread = std::thread::Builder::new().stack_size(64 << 20);
+            thread.spawn_scoped(s, test).unwrap().join().unwrap();
+        });
+    }
+
+    fn setup(&self) -> Setup {
+        let disk = self.disk.clone();
+        Setup { mode: 1, flush_method: "fsync", disk }
+    }
+
+    /// Switches the machine on, starts the engine, and does `work` until it
+    /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
+    /// is not shut down.
+    fn live(&self, work: impl AsyncFnOnce(Engine)) {
+        live(&self.disk, &self.events, async {
+            work(self.setup().start().await).await;
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test0event::{
+        CheckpointDone, LogDurable, PageWritten, TrxCommitted,
+    };
 
     /// The seed of a run, for [`child`].
     const RUN_ENV: &str = "TURMOIL_RUN";
@@ -998,6 +1062,67 @@ mod tests {
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
         finds(Skip::Doublewrite, 11);
+    }
+
+    /// Inserts row `id` into the first shared table, and commits.
+    async fn insert(e: Engine, id: u32) {
+        let trx = begin(&e).await;
+        let op = Op::Put(SHARED[0].0.into(), id, (1, 0));
+        dml(&e, &trx, &op, false).await.unwrap();
+        trx.commit().await.unwrap();
+    }
+
+    /// The ids of the rows in the first shared table.
+    async fn ids(e: &Engine) -> Vec<u32> {
+        let trx = begin(e).await;
+        let rows = scan(e, &trx, SHARED[0].0, None).await;
+        trx.commit().await.unwrap();
+        rows.into_keys().collect()
+    }
+
+    /// The power fails just after the log of a commit is durable, and
+    /// before the commit returns. The row is there: nobody was told, but
+    /// nothing is missing either.
+    #[test]
+    fn a_crash_between_the_log_and_the_answer() {
+        Machine::run(|m| {
+            m.live(async |e| {
+                insert(e.clone(), 1).await;
+                let end = e.current_lsn().unwrap();
+                let durable =
+                    m.events.pause_at(move |d: &LogDurable| d.up_to > end);
+                tokio::spawn(insert(e, 2));
+                let _stopped = durable.reached().await;
+                let trace = m.events.trace();
+                let mut confirmed = trace.all::<TrxCommitted>();
+                assert!(confirmed.all(|c| c.lsn <= Some(end)));
+                m.disk.cut_power();
+            });
+            m.live(async |e| assert_eq!(ids(&e).await, [1, 2]));
+        });
+    }
+
+    /// The power fails when a checkpoint has written its first page. That
+    /// page is not synced yet, and the checkpoint is not in the log.
+    #[test]
+    fn a_crash_in_a_checkpoint() {
+        Machine::run(|m| {
+            m.live(async |e| {
+                insert(e.clone(), 1).await;
+                let done = m.events.trace().all::<CheckpointDone>().count();
+                let written = m.events.pause_at(|_: &PageWritten| true);
+                tokio::spawn(async move {
+                    let srv = e.srv().unwrap().clone();
+                    let pool = &srv.stack.pool;
+                    srv.log.make_checkpoint_at(pool, None, true).await
+                });
+                let _stopped = written.reached().await;
+                m.disk.cut_power();
+                let now = m.events.trace().all::<CheckpointDone>().count();
+                assert_eq!(now, done);
+            });
+            m.live(async |e| assert_eq!(ids(&e).await, [1]));
+        });
     }
 
     /// Runs `seed` with something that other runs are spared.

@@ -1,0 +1,497 @@
+//! Events: what the engine and the simulated disk did, in order, for a test
+//! to check afterwards or to stop at.
+//!
+//! The engine reports with [`probe!`], right after the fact. Each event is
+//! a struct with the facts that a check needs. A test that wants them makes
+//! a [`Recorder`] and listens with it on its thread, and later reads the
+//! [`Trace`]. The recorder belongs to the test, so it outlives an engine
+//! that loses its power. Without a recorder a probe does nothing.
+//!
+//! ```ignore
+//! let events = Recorder::default();
+//! let _listening = events.listen();
+//! // ... run the engine on this thread ...
+//! events.trace().each(|w: &PageWritten, before| {
+//!     before
+//!         .any(|d: &LogDurable| d.up_to >= w.lsn)
+//!         .or_fail(|| format!("{} was written before its log", w.page))
+//! });
+//! ```
+//!
+//! [`Recorder::pause_at`] stops the task that reports a certain event, right
+//! there, until the test lets it go on.
+//!
+//! Recording and stopping work only on the thread that listens. That is all
+//! of the engine in a simulation, and in a `#[tokio::test]` with one thread.
+//!
+//! [`probe!`]: crate::ut::ut0probe::probe
+
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
+    ops::Deref,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use parking_lot::Mutex;
+use tokio::{sync::oneshot, time::Instant};
+
+use crate::innodb::innodb0types::{Lsn, PageId};
+
+// ---------------------------------------------------------------------
+// What the engine reports.
+
+/// `Trx::commit` is done: the transaction may tell its client.
+#[derive(Debug, Clone)]
+pub(crate) struct TrxCommitted {
+    pub(crate) trx: u64,
+    /// The end of its commit record, if it wrote anything.
+    pub(crate) lsn: Option<Lsn>,
+    /// `flush_log_at_trx_commit`: with 1 the commit must be durable now.
+    pub(crate) flush_mode: u64,
+}
+
+/// The log counts as durable up to here. This is the engine's own word;
+/// [`LogSynced`] is the disk's.
+#[derive(Debug, Clone)]
+pub(crate) struct LogDurable {
+    pub(crate) up_to: Lsn,
+}
+
+/// A page was written to its place in its data file, not yet synced.
+#[derive(Debug, Clone)]
+pub(crate) struct PageWritten {
+    pub(crate) page: PageId,
+    /// The newest change in what was written.
+    pub(crate) lsn: Lsn,
+}
+
+/// A checkpoint is on the disk: recovery will start at `lsn`.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointDone {
+    pub(crate) lsn: Lsn,
+}
+
+// ---------------------------------------------------------------------
+// What the simulated disk reports.
+
+/// A copy of a page, as its header describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageImage {
+    pub(crate) page: PageId,
+    pub(crate) lsn: Lsn,
+}
+
+/// A write to a file has begun: from now on some of it may be on the disk.
+#[derive(Debug, Clone)]
+pub(crate) struct DiskWrite {
+    pub(crate) file: PathBuf,
+    pub(crate) offset: u64,
+    pub(crate) len: usize,
+    /// The pages in it, also those written to the doublewrite buffer.
+    pub(crate) pages: Vec<PageImage>,
+}
+
+/// A file was synced.
+#[derive(Debug, Clone)]
+pub(crate) struct FileSynced {
+    pub(crate) file: PathBuf,
+    /// The pages that this made durable, without the doublewrite buffer.
+    pub(crate) pages: Vec<PageImage>,
+}
+
+/// All of the log up to here was synced. Read from the log blocks that the
+/// disk was given.
+#[derive(Debug, Clone)]
+pub(crate) struct LogSynced {
+    pub(crate) up_to: Lsn,
+}
+
+/// The power failed: what was not synced is lost, or left in part.
+#[derive(Debug, Clone)]
+pub(crate) struct PowerOff;
+
+// ---------------------------------------------------------------------
+// Recording.
+
+/// Anything that can be recorded.
+pub(crate) trait Event: Any + Debug + Send + Sync {}
+impl<T: Any + Debug + Send + Sync> Event for T {}
+
+#[derive(Debug, Clone)]
+struct Recorded {
+    /// In which life of the engine, counted from 1.
+    life: u32,
+    /// The simulated time since that began.
+    at: Duration,
+    event: Arc<dyn Event>,
+}
+
+/// Looks at an event. If it is the one that a test waits for, gives it to
+/// the test, and returns what the engine then has to wait for.
+type Trigger =
+    Box<dyn FnMut(&dyn Any) -> Option<oneshot::Receiver<()>> + Send>;
+
+#[derive(Default)]
+struct State {
+    trace: Trace,
+    life: u32,
+    /// When this life began, and the time of the last event since.
+    began: Option<Instant>,
+    at: Duration,
+    triggers: Vec<Trigger>,
+    /// What the running task has to wait for at its next `probe!(stop)`.
+    stops: Vec<oneshot::Receiver<()>>,
+    print: bool,
+}
+
+/// Records the events of the threads that listen. Clones share the record.
+#[derive(Clone, Default)]
+pub(crate) struct Recorder(Arc<Mutex<State>>);
+
+thread_local! {
+    static LISTENING: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+}
+
+/// Ends the recording on this thread when it is dropped.
+#[must_use]
+pub(crate) struct Listening(());
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        LISTENING.take();
+    }
+}
+
+impl Recorder {
+    /// Records what this thread reports from now on.
+    pub(crate) fn listen(&self) -> Listening {
+        let before = LISTENING.replace(Some(self.clone()));
+        assert!(before.is_none(), "this thread has a recorder already");
+        Listening(())
+    }
+
+    /// A new life of the engine begins, with a clock that starts at zero.
+    pub(crate) fn new_life(&self) {
+        let mut st = self.0.lock();
+        st.life += 1;
+        st.began = Some(Instant::now());
+        st.at = Duration::ZERO;
+    }
+
+    /// Prints every event from now on.
+    pub(crate) fn print(&self) {
+        self.0.lock().print = true;
+    }
+
+    /// The events so far.
+    pub(crate) fn trace(&self) -> Trace {
+        self.0.lock().trace.clone()
+    }
+
+    /// Stops the task that reports the next event for which `is_it` holds,
+    /// right after the event. Only that task stops, and only once. It goes
+    /// on when the [`Stopped`] is dropped, or at once if the test no longer
+    /// waits.
+    pub(crate) fn pause_at<E: Event + Clone>(
+        &self,
+        is_it: impl Fn(&E) -> bool + Send + 'static,
+    ) -> Pause<E> {
+        let (tell, told) = oneshot::channel();
+        let mut tell = Some(tell);
+        self.0.lock().triggers.push(Box::new(move |event| {
+            let event = event.downcast_ref::<E>().filter(|e| is_it(e))?;
+            let (go_on, wait) = oneshot::channel();
+            let stopped = Stopped { event: event.clone(), _go_on: go_on };
+            let _ = tell.take()?.send(stopped);
+            Some(wait)
+        }));
+        Pause(told)
+    }
+
+    fn record(&self, event: impl Event) {
+        let mut st = self.0.lock();
+        let st = &mut *st;
+        // Outside of the runtime there is only the real time.
+        if let Some(began) = st.began
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            st.at = Instant::now() - began;
+        }
+        st.triggers.retain_mut(|trigger| match trigger(&event) {
+            Some(wait) => {
+                st.stops.push(wait);
+                false
+            }
+            None => true,
+        });
+        let r = Recorded { life: st.life, at: st.at, event: Arc::new(event) };
+        if st.print {
+            println!("{r}");
+        }
+        st.trace.push(r);
+    }
+}
+
+/// An event that a test waits for.
+pub(crate) struct Pause<E>(oneshot::Receiver<Stopped<E>>);
+
+impl<E> Pause<E> {
+    /// Waits until the engine has stopped there.
+    pub(crate) async fn reached(self) -> Stopped<E> {
+        self.0.await.expect("the recorder is gone")
+    }
+}
+
+/// The event at which a task of the engine is stopped, until this is
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct Stopped<E> {
+    event: E,
+    _go_on: oneshot::Sender<()>,
+}
+
+impl<E> Deref for Stopped<E> {
+    type Target = E;
+
+    fn deref(&self) -> &E {
+        &self.event
+    }
+}
+
+/// Whether this thread has a recorder.
+pub(crate) fn is_recording() -> bool {
+    LISTENING.with_borrow(Option::is_some)
+}
+
+/// For [`probe!`](crate::ut::ut0probe::probe).
+pub(crate) fn record(event: impl Event) {
+    LISTENING.with_borrow(|r| r.as_ref().unwrap().record(event));
+}
+
+/// For [`probe!`](crate::ut::ut0probe::probe). Gives up the thread only if
+/// a test wants the task to stop.
+pub(crate) async fn stop_if_asked() {
+    let stops = LISTENING.with_borrow(|r| {
+        std::mem::take(&mut r.as_ref().unwrap().0.lock().stops)
+    });
+    for wait in stops {
+        // An error: the test has dropped its end.
+        let _ = wait.await;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Checking.
+
+/// What a check says of an event; the error is what is wrong.
+pub(crate) type Verdict = Result<(), String>;
+
+pub(crate) trait OrFail {
+    /// `Ok` if true, else what `why` says.
+    fn or_fail(self, why: impl FnOnce() -> String) -> Verdict;
+}
+
+impl OrFail for bool {
+    fn or_fail(self, why: impl FnOnce() -> String) -> Verdict {
+        if self { Ok(()) } else { Err(why()) }
+    }
+}
+
+/// The events of a run, in order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Trace {
+    events: Vec<Recorded>,
+    /// Where the events of each type are.
+    by_type: BTreeMap<TypeId, Vec<usize>>,
+}
+
+impl std::fmt::Display for Recorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Recorded { life, at, event } = self;
+        write!(f, "  life {life}, {:.3} s: {event:?}", at.as_secs_f64())
+    }
+}
+
+impl Trace {
+    fn push(&mut self, r: Recorded) {
+        let id = (&*r.event as &dyn Any).type_id();
+        self.by_type.entry(id).or_default().push(self.events.len());
+        self.events.push(r);
+    }
+
+    fn get<E: Event>(&self, i: usize) -> Option<&E> {
+        (&*self.events[i].event as &dyn Any).downcast_ref()
+    }
+
+    fn places<E: Event>(&self) -> &[usize] {
+        self.by_type.get(&TypeId::of::<E>()).map_or(&[], |v| v)
+    }
+
+    /// All events of one type.
+    pub(crate) fn all<E: Event>(&self) -> impl Iterator<Item = &E> {
+        self.places::<E>().iter().map(|&i| self.get(i).unwrap())
+    }
+
+    /// Calls `check` for every `E`, with what happened before it. Panics at
+    /// the first that is wrong, with the events that `check` had looked up.
+    pub(crate) fn each<E: Event>(
+        &self,
+        check: impl Fn(&E, &Before<'_>) -> Verdict,
+    ) {
+        for &i in self.places::<E>() {
+            let before =
+                Before { trace: self, end: i, used: RefCell::default() };
+            if let Err(why) = check(self.get(i).unwrap(), &before) {
+                let mut used = before.used.into_inner();
+                used.insert(i);
+                self.fail(&why, used);
+            }
+        }
+    }
+
+    /// Panics with `why` and the events at `places`.
+    fn fail(&self, why: &str, places: BTreeSet<usize>) -> ! {
+        let mut text = why.to_owned();
+        for i in places {
+            text += &format!("\n{}", self.events[i]);
+        }
+        panic!("{text}")
+    }
+}
+
+/// The events before a certain one.
+pub(crate) struct Before<'a> {
+    trace: &'a Trace,
+    end: usize,
+    /// The events that were found, for the report of a failure.
+    used: RefCell<BTreeSet<usize>>,
+}
+
+impl<'a> Before<'a> {
+    /// The last `E` for which `is_it` holds.
+    pub(crate) fn find<E: Event>(
+        &self,
+        is_it: impl Fn(&E) -> bool,
+    ) -> Option<&'a E> {
+        let places = self.trace.places::<E>();
+        let n = places.partition_point(|&i| i < self.end);
+        let i = places[..n]
+            .iter()
+            .rev()
+            .find(|&&i| is_it(self.trace.get(i).unwrap()))?;
+        self.used.borrow_mut().insert(*i);
+        self.trace.get(*i)
+    }
+
+    /// The last `E`.
+    pub(crate) fn last<E: Event>(&self) -> Option<&'a E> {
+        self.find(|_| true)
+    }
+
+    /// Whether there was an `E` for which `is_it` holds.
+    pub(crate) fn any<E: Event>(&self, is_it: impl Fn(&E) -> bool) -> bool {
+        self.find(is_it).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ut::ut0probe::probe;
+
+    async fn work() {
+        for up_to in [10, 20, 30] {
+            let lock = Mutex::new(());
+            {
+                let _g = lock.lock();
+                probe!(locked, LogDurable { up_to });
+            }
+            probe!(stop);
+            probe!(CheckpointDone { lsn: up_to - 5 });
+        }
+    }
+
+    fn checkpoints_follow_the_log(trace: &Trace) {
+        trace.each(|c: &CheckpointDone, before| {
+            before
+                .any(|d: &LogDurable| d.up_to >= c.lsn)
+                .or_fail(|| format!("checkpoint {} is too early", c.lsn))
+        });
+    }
+
+    #[tokio::test]
+    async fn events_are_recorded_in_order() {
+        let events = Recorder::default();
+        {
+            let _listening = events.listen();
+            work().await;
+        }
+        work().await;
+        let trace = events.trace();
+        assert_eq!(trace.events.len(), 6);
+        let lsns: Vec<_> =
+            trace.all().map(|c: &CheckpointDone| c.lsn).collect();
+        assert_eq!(lsns, [5, 15, 25]);
+        checkpoints_follow_the_log(&trace);
+    }
+
+    #[tokio::test]
+    async fn without_a_recorder_nothing_is_evaluated() {
+        fn lsn() -> Lsn {
+            panic!("evaluated")
+        }
+        probe!(CheckpointDone { lsn: lsn() });
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "checkpoint 9 is too early\n  \
+                               life 1, 0.000 s: LogDurable { up_to: 7 }\n  \
+                               life 1, 1.500 s: CheckpointDone { lsn: 9 }")]
+    async fn a_failure_shows_the_events_that_were_looked_up() {
+        let events = Recorder::default();
+        let _listening = events.listen();
+        events.new_life();
+        probe!(LogDurable { up_to: 5 });
+        probe!(LogDurable { up_to: 7 });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        probe!(CheckpointDone { lsn: 9 });
+        events.trace().each(|c: &CheckpointDone, before| {
+            let safe = before.last::<LogDurable>().map_or(0, |d| d.up_to);
+            (safe >= c.lsn)
+                .or_fail(|| format!("checkpoint {} is too early", c.lsn))
+        });
+    }
+
+    #[tokio::test]
+    async fn a_test_stops_the_engine_at_an_event() {
+        let events = Recorder::default();
+        let _listening = events.listen();
+        // Both forms of a probe stop, and two waits for one event both see
+        // it.
+        let locked = events.pause_at(|d: &LogDurable| d.up_to == 20);
+        let same = events.pause_at(|d: &LogDurable| d.up_to > 10);
+        let checkpoint = events.pause_at(|c: &CheckpointDone| c.lsn == 25);
+        let given_up = events.pause_at(|_: &CheckpointDone| true);
+        drop(given_up);
+        let engine = tokio::spawn(work());
+
+        let stopped = (locked.reached().await, same.reached().await);
+        assert_eq!((stopped.0.up_to, stopped.1.up_to), (20, 20));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(events.trace().events.len(), 3);
+        drop(stopped);
+
+        let stopped = checkpoint.reached().await;
+        assert_eq!(events.trace().events.len(), 6);
+        assert!(!engine.is_finished());
+        drop(stopped);
+        engine.await.unwrap();
+    }
+}

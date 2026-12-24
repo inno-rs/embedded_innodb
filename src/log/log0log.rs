@@ -80,6 +80,7 @@ use crate::{
         os0io::{IoBackend, IoFile},
     },
     srv::{srv0conf::FlushMethod, srv0srv::Config},
+    ut::ut0probe::probe,
 };
 
 pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
@@ -596,6 +597,7 @@ impl LogState {
         assert_eq!(self.n_pending_writes, 1);
         if flush {
             self.flushed_to_disk_lsn = self.write_lsn;
+            probe!(locked, LogDurable { up_to: self.write_lsn });
         }
         self.n_pending_writes -= 1;
         self.written_to_all_lsn = self.write_lsn;
@@ -931,6 +933,7 @@ impl Log {
                 }
             }
             shared.state.lock().complete_checkpoint();
+            probe!(CheckpointDone { lsn: oldest });
             Ok(true)
         })
         .await
@@ -1186,6 +1189,7 @@ impl Shared {
             st.flushed_to_disk_lsn
         };
         self.flushed_tx.send_replace(flushed);
+        probe!(stop);
         Ok(())
     }
 }
