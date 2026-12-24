@@ -30,7 +30,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -747,6 +747,8 @@ pub struct TableShared {
     truncate_lsn: AtomicU64,
     /// See [`Self::ddl_trx`].
     ddl_trx: AtomicU64,
+    /// See [`Self::index_dropped`].
+    index_dropped: AtomicBool,
 }
 
 impl TableShared {
@@ -784,6 +786,16 @@ impl TableShared {
 
     pub(crate) fn set_ddl_trx(&self, trx_id: u64) {
         self.ddl_trx.store(trx_id, Ordering::Release);
+    }
+
+    /// Whether an index of the table was dropped, so that a cursor has to
+    /// check that its own is still there.
+    pub(crate) fn index_dropped(&self) -> bool {
+        self.index_dropped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_index_dropped(&self) {
+        self.index_dropped.store(true, Ordering::Release);
     }
 
     /// `n_foreign_key_checks_running`.

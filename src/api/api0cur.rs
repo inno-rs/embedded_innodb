@@ -315,19 +315,22 @@ impl<'t> Cursor<'t> {
         Ok(trx)
     }
 
-    /// Whether a read as of a past LSN was right, called after it: rows it
-    /// saw may have gone in a TRUNCATE since the LSN or the drop of the
-    /// index, which read views know nothing of.
-    fn check_past_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
-        let (Some(lsn), Some(l)) = (trx.as_of_lsn(), &self.live) else {
-            return Ok(());
-        };
+    /// Whether a read was right, called before and after it: the index may
+    /// have been dropped, and its pages belong to another one. For a read as
+    /// of a past LSN, the rows may also have gone in a TRUNCATE since then.
+    /// Read views know nothing of either.
+    fn check_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
+        let Some(l) = &self.live else { return Ok(()) };
         let table = &l.rt.dict;
-        if table.shared.truncate_lsn() > lsn {
-            return Err(Error::with_context(
-                DbErr::MissingHistory,
-                "the table was truncated after the LSN",
-            ));
+        match trx.as_of_lsn() {
+            Some(lsn) if table.shared.truncate_lsn() > lsn => {
+                return Err(Error::with_context(
+                    DbErr::MissingHistory,
+                    "the table was truncated after the LSN",
+                ));
+            }
+            None if !table.shared.index_dropped() => return Ok(()),
+            _ => {}
         }
         let index = l.rt.indexes[self.index].dict.id;
         let now = srv.dict.table_get_on_id_in_cache(table.id);
@@ -589,7 +592,7 @@ impl<'t> Cursor<'t> {
             // not find the row then; a read as of a past LSN has to.
             Some((rec, ix)) if past || !rec.is_deleted() => {
                 let r = read_tuple(&srv, &rt, ix, &rec, row).await;
-                self.check_past_read(&srv, trx)?;
+                self.check_read(&srv, trx)?;
                 r
             }
             _ => Err(Error::new(DbErr::RecordNotFound)),
@@ -606,6 +609,10 @@ impl<'t> Cursor<'t> {
         trx.ready().await?;
         let srv = self.srv()?;
         let index = self.index;
+        if let Err(e) = self.check_read(&srv, trx) {
+            self.clear_prebuilt();
+            return Err(e);
+        }
         let reading = srv.trx_sys.begin_read()?;
         let l = self.live()?;
         let r = row_search_for_client(
@@ -624,7 +631,7 @@ impl<'t> Cursor<'t> {
             index
         };
         let result = l.pb.result;
-        if let Err(e) = self.check_past_read(&srv, trx) {
+        if let Err(e) = self.check_read(&srv, trx) {
             self.clear_prebuilt();
             return Err(e);
         }

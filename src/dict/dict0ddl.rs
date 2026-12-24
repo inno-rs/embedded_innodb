@@ -283,13 +283,14 @@ where
             .into_iter()
             .find(|r| r.u64(1).ok() == Some(index_id))
             .ok_or(DictErr::RecordNotFound)?;
-        // Before the tree goes: a read as of a past LSN checks it.
+        // Before the tree goes: a read checks it.
         self.sys.update_table(table_id, |t| {
             for i in t.indexes.iter_mut().filter(|i| i.id == index_id) {
                 std::sync::Arc::make_mut(i).to_be_dropped = true;
             }
             Ok(())
         })?;
+        table.shared.set_index_dropped();
         self.delete_index_rows(trx, &rec).await?;
         // 1.0.6 leaves this to the caller. But the tree is gone, and a
         // rollback would bring back its row, with which the table can't be
