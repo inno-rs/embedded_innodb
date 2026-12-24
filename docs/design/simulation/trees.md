@@ -193,7 +193,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | K13 | **The insert buffer is full and contracts inside an insert** (`ibuf0ibuf.rs:563`, `:819`). The caller holds its index latch and a non-leaf page while other pages are read and latched in X. | No circle; no page of the same index that waits for the caller. | by luck: `a_full_insert_buffer_is_contracted_by_inserts` has one task. | Shuttle (P3) with a small `max_size` | medium |
 | K14 | **The free list becomes empty during a pessimistic delete** (`btr0btr.rs:497` calls that corruption). `enough_free_for_insert` is an estimate. | It never becomes empty, also with several merges at once. | by luck: `check_sizes` in sequential tests | Shuttle (P3) | medium |
 | K15 | **`IbufData` against the tree after an error or a cancellation.** It changes before the commit (`ibuf0ibuf.rs:393`, `:473`). | The counts are right after each failure. | none | cancellation | low |
-| K16 | **Merges don't check the log margin** (`mtr_on`, `ibuf0ibuf.rs:934`): thousands of merges at shutdown, with only the background task's check once a second. | The checkpoint age stays below the capacity. | none | unit test with a small log; part of X6 | high |
+| K16 | **Merges don't check the log margin** (`mtr_on`): thousands of merges in the background or at shutdown, with only the background task's check once a second. | The checkpoint age stays below the capacity. | covered: `merges_wait_for_room_in_the_log` lets a shutdown merge while a checkpoint takes long. It failed before `contract_for_n_pages` checked the margin. Reads that merge check it before each step of a cursor, and an insert before it starts. See **X6** | Sim+events | high |
 | K17 | **Explicit record locks on a page that isn't in the pool** (`ibuf0ibuf.rs:652`), and a lock is taken right after the look. | A gap lock is never passed by a buffered insert. (To lock a record the page must be in the pool, which `peek` has just denied.) | none | Shuttle (P3) | high |
 
 ## L. The whole engine
@@ -248,9 +248,11 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 3. The process is killed before the next checkpoint. The checkpoint's LSN points into log that was overwritten.
 4. Recovery finds no valid log there: changes are lost or the database doesn't open.
 
-`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `bug_a_large_value_loses_commits_of_others` the power fails while the value is being stored. The next start succeeds, but 100 rows that another transaction committed before are gone. The only sign is the message "the log scan stopped at lsn …, below the checkpoint lsn …". The bug is not fixed (#366). For many merges it is still a suspicion.
+`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `bug_a_large_value_loses_commits_of_others` the power fails while the value is being stored. The next start succeeds, but 100 rows that another transaction committed before are gone. The only sign is the message "the log scan stopped at lsn …, below the checkpoint lsn …". The bug is not fixed (#366).
 
-As far as I can tell, 1.0.6 has the same limit. The shutdown merge (K16) has the weaker form that the background task checks only once a second.
+As far as I can tell, 1.0.6 has the same limit.
+
+Many merges (K16) did the same, and that is **fixed** (#338). The background log task checks the margin only once a second, and the merges did not wait for it. While one checkpoint took long, the merges of a shutdown wrote over needed log in a log of 2 MB. Now `Ibuf::contract_for_n_pages` checks the margin before each batch of up to 8 pages, where it holds no latches. In 1.0.6 the master thread checks once a second, and in its background loop it writes a checkpoint after each `PCT_IO(100)` pages.
 
 **X7. A waiter can wait for the wrong page (medium; not sure that it can close a circle).** `discard` after a failed read or in `drop_space` ignores pins (`hash.rs:232`, `array.rs:385`). The frame can get page Q before the woken waiter for P runs, and the waiter then waits for Q's latch. It notices afterwards. If Q's holder waits for something the waiter holds, both hang. The comment of `lookup_to_wait` forbids exactly this. **Fixed** (#338): a waiter gives up once its page has left the frame (`ParkingLot::latch_page`). `VmPool` had the same problem, because the state word of a page of a dropped tablespace goes to a page of the next one.
 
@@ -307,8 +309,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 34 | 14 | 1 | 49 |
+| covered | 35 | 14 | 1 | 50 |
 | by luck | 20 | 17 | 4 | 41 |
 | known bug | 2 | 0 | 0 | 2 |
-| none | 22 | 15 | 6 | 43 |
+| none | 21 | 15 | 6 | 42 |
 | Sum | 78 | 46 | 11 | 135 |

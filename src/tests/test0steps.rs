@@ -1290,3 +1290,102 @@ fn two_shutdowns_at_once() {
         });
     });
 }
+
+/// The columns of `db/wide`, each with an index.
+const WIDE: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+/// Inserts `n` rows into `db/wide`. Their keys are spread evenly in each
+/// index, but come in another order in each. `odd` tells them from others.
+async fn put_wide(e: &Engine, n: u32, odd: u32) {
+    let trx = begin(e).await;
+    {
+        let mut c = e.open_table("db/wide", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        for i in 0..n {
+            let mut row = c.clust_read_tuple_create();
+            row.write_u32(0, 2 * i + odd).unwrap();
+            for k in 0..WIDE.len() {
+                // (Primes that do not divide `n`.)
+                let nth = i * [7, 11, 13, 17, 19, 23, 29, 31][k] % n;
+                let key = u64::from(nth) * 1_000_000 / u64::from(n);
+                let v = format!("{key:08}{odd}{}", "x".repeat(750));
+                row.col_set_value(k + 1, Some(v.as_bytes())).unwrap();
+            }
+            c.insert_row(&row).await.unwrap();
+        }
+    }
+    trx.commit().await.unwrap();
+}
+
+/// A shutdown merges entries for many pages while a checkpoint takes long.
+/// The merges must wait for the checkpoint once the log is full.
+#[test]
+fn merges_wait_for_room_in_the_log() {
+    let (n_rows, n_more) = (600, 80);
+    Machine::run_with_small_log(|m| {
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let mut s =
+                TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
+            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+            s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+            for name in WIDE {
+                s.add_varchar_col(name, 760).unwrap();
+            }
+            {
+                let mut pk = s.add_index("PRIMARY").unwrap();
+                pk.add_col("id", 0).unwrap();
+                pk.set_clustered();
+            }
+            for name in WIDE {
+                s.add_index(name).unwrap().add_col(name, 0).unwrap();
+            }
+            trx.table_create(&s).await.unwrap();
+            trx.commit().await.unwrap();
+            put_wide(&e, n_rows, 0).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        // The restart has emptied the buffer pool.
+        m.live(async |e| {
+            put_wide(&e, n_more, 1).await;
+            let srv = e.srv().unwrap().clone();
+            let started = m.events.pause_at(|_: &CheckpointStarted| true);
+            let slow = tokio::spawn(checkpoint(e.clone()));
+            let started = started.reached().await;
+            let look = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let age = srv.log.get_lsn() - srv.log.last_checkpoint_lsn();
+                // One batch can go beyond the margin.
+                let max = srv.log.ages().unwrap().max_checkpoint_age;
+                assert!(age < max + 100_000, "{age} of the log is needed");
+                drop(started);
+            });
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+            slow.await.unwrap().unwrap();
+            look.await.unwrap();
+        });
+        test0rules::check(&m.events.trace());
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            let cur = e.open_table("db/wide", Some(&trx)).await.unwrap();
+            for (k, name) in WIDE.iter().enumerate() {
+                let mut c = cur.open_index_using_name(name).await.unwrap();
+                c.set_cluster_access();
+                let mut row = cur.clust_read_tuple_create();
+                let (mut n, mut last) = (0, Vec::new());
+                let mut r = c.first().await;
+                while r.is_ok() {
+                    c.read_row(&mut row).await.unwrap();
+                    let key = row.col_get_value(k + 1).unwrap().unwrap();
+                    assert!(*last <= *key, "{name}: not in key order");
+                    last = key.to_vec();
+                    n += 1;
+                    row.clear();
+                    r = c.next().await;
+                }
+                assert_eq!(n, n_rows + n_more, "{name}");
+            }
+        });
+    });
+}

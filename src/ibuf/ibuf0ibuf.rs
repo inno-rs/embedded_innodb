@@ -68,7 +68,7 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, TrxId},
     mtr::{
         mtr0env::PoolStack,
-        mtr0mtr::{LogSink, Mtr},
+        mtr0mtr::{LogSink, Mtr, MtrLogSink},
     },
     page::{
         page0cur::PAGE_CUR_LE,
@@ -804,13 +804,18 @@ impl Ibuf {
 
     /// `ibuf_contract_for_n_pages`: contracts until at least `n_pages`
     /// pages were read or the insert buffer is empty. Returns the bytes.
+    /// The caller holds no page latches: before each batch this waits for
+    /// room in the log. (1.0.6 only checks once a second and after each
+    /// `PCT_IO(100)` pages, in the master thread.)
     pub async fn contract_for_n_pages(
         &self,
         sync: bool,
         n_pages: usize,
     ) -> Result<usize, DbErr> {
+        let stack = self.stack()?;
         let (mut sum_bytes, mut sum_pages) = (0, 0);
         while sum_pages < n_pages {
+            stack.log.log_free_check(&stack.pool).await?;
             let (b, p) = self.contract_ext(sync).await?;
             if b == 0 {
                 break;
