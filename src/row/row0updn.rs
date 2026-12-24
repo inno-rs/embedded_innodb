@@ -49,7 +49,7 @@ use crate::{
             row_build, row_build_index_entry, row_get_rec_trx_id,
             row_search_index_entry,
         },
-        row0trx::{RowTrx, lock_status, trx_handle},
+        row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{
             Upd, row_upd_changes_ord_field_binary, row_upd_replace,
@@ -206,9 +206,11 @@ pub fn row_upd_changes_some_index_ord_field_binary(
         .any(|uf| table.dict.cols[clust.col_no(uf.field_no)].ord_part)
 }
 
-/// `row_upd_store_row`.
+/// `row_upd_store_row`, and the column prefixes that the undo log record
+/// of the change needs.
 async fn store_row<IO: BtrIo + ?Sized>(
     io: &mut IO,
+    rt: &mut RowTrx<'_>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
     let table = node.table.clone();
@@ -228,6 +230,7 @@ async fn store_row<IO: BtrIo + ?Sized>(
                 .await?;
         node.upd_row = Some(upd_row);
     }
+    rt.ext = ExtPrefixes::of_row(&row, ext.as_ref());
     node.row = Some(row);
     node.ext = ext;
     Ok(())
@@ -383,9 +386,11 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
         row_build_index_entry(upd_row, node.upd_ext.as_ref(), clust)
             .ok_or(DbErr::Corruption)?;
     row_upd_index_entry_sys_field(&mut entry, def, DATA_TRX_ID, trx.id());
+    // The fields were marked as not owned above: the new record owns them,
+    // but they are inherited so that a rollback keeps them. 1.0.6 does this
+    // only if an off-page column is indexed (`node->upd_ext`), and frees
+    // the others twice.
     if node.upd_ext.is_some() {
-        // The fields were marked as not owned above: the new record owns
-        // them, but they are inherited so that a rollback keeps them.
         btr_cur_unmark_dtuple_extern_fields(&mut entry);
         btr_cur_mark_dtuple_inherited_extern(&mut entry, &node.update);
     }
@@ -443,7 +448,7 @@ async fn clust_step<IO: BtrIo + ?Sized>(
     }
     if node.is_delete {
         let r = async {
-            store_row(io, node).await?;
+            store_row(io, rt, node).await?;
             let mut thr: Option<&mut dyn BtrTrx> = Some(&mut *rt);
             btr_cur_del_mark_set_clust_rec(
                 io,
@@ -476,7 +481,7 @@ async fn clust_step<IO: BtrIo + ?Sized>(
     if node.cmpl_info & UPD_NODE_NO_ORD_CHANGE != 0 {
         return clust_rec(io, rt, node).await;
     }
-    if let Err(e) = store_row(io, node).await {
+    if let Err(e) = store_row(io, rt, node).await {
         io.commit().await?;
         return Err(e);
     }

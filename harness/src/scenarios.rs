@@ -368,7 +368,7 @@ pub fn contents(e: &mut dyn Engine, db: &str) {
     for format in FORMATS {
         let t = format!("{db}/{format:?}").to_lowercase();
         let none = ColAttr::NONE;
-        let mut spec = SchemaSpec { format, ..SchemaSpec::new(&t) }
+        let spec = SchemaSpec { format, ..SchemaSpec::new(&t) }
             .col("id", Int, ColAttr::NOT_NULL | ColAttr::UNSIGNED, 4)
             .col("n", Int, none, 2)
             .col("u", Int, ColAttr::UNSIGNED, 8)
@@ -393,12 +393,8 @@ pub fn contents(e: &mut dyn Engine, db: &str) {
             .index(secondary("d", 0))
             .index(secondary("de", 0))
             .index(secondary("va", 0))
-            .index(secondary("ca", 3));
-        // Our engine cannot delete a DYNAMIC row whose indexed column is
-        // stored off-page: nothing fills `row0trx::ExtPrefixes`.
-        if format != TblFmt::Dynamic {
-            spec = spec.index(secondary("bl", 9));
-        }
+            .index(secondary("ca", 3))
+            .index(secondary("bl", 9));
         e.define_table(&spec).expect("create table");
         const N: u64 = 150;
         e.begin(TrxLevel::RepeatableRead).unwrap();

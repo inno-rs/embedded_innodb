@@ -31,8 +31,9 @@ use crate::{
         rem0types::IndexDef,
     },
     row::{
+        row0ext::RowExt,
         row0row::{entry_ref_undo_fields, mach_read_be, undo_field_of},
-        row0types::RowTable,
+        row0types::{RowTable, dfield_bytes},
     },
     trx::{
         trx0rec::{ExtPrefix, ModifyOp, ModifyRec},
@@ -121,6 +122,21 @@ pub fn lock_status(
 #[derive(Default, Debug, Clone)]
 pub struct ExtPrefixes(pub Vec<(Vec<u8>, Vec<u8>)>);
 
+impl ExtPrefixes {
+    /// The prefixes `ext` that `row_build` read for `row`.
+    pub fn of_row(row: &DTuple, ext: Option<&RowExt>) -> Self {
+        let Some(ext) = ext else { return Self::default() };
+        let local = |c: &usize| dfield_bytes(&row.fields[*c]);
+        let cols = ext.cols.iter().zip(&ext.bufs);
+        ExtPrefixes(
+            cols.filter_map(|(c, buf)| {
+                Some((local(c)?.to_vec(), buf.clone()?))
+            })
+            .collect(),
+        )
+    }
+}
+
 impl ExtPrefix for ExtPrefixes {
     fn prefix(&mut self, local: &[u8]) -> Result<Vec<u8>, DbErr> {
         self.0
@@ -144,7 +160,8 @@ pub struct RowTrx<'a> {
     pub table: &'a RowTable,
     /// A lock request that has to wait, set with [`DbErr::LockWait`].
     pub wait: Option<LockWait>,
-    /// Prefixes of externally stored ordering columns for the undo log.
+    /// Prefixes of externally stored ordering columns for the undo log,
+    /// set before the clustered index record is modified.
     pub ext: ExtPrefixes,
 }
 

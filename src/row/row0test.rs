@@ -4,12 +4,18 @@
 //! ([`PoolFixture`]: real files, redo log and `MtrEnv`), and tables with
 //! real index trees.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{
     btr::{
-        btr0btr::{btr_create, btr_create_index, btr_validate_index},
-        btr0io::{BtrIo, MemBtr},
+        btr0blob::{
+            BTR_EXTERN_PAGE_NO, btr_blob_page_get_next,
+            btr_rec_field_ref_offset,
+        },
+        btr0btr::{
+            btr_create, btr_create_index, btr_get_size, btr_validate_index,
+        },
+        btr0io::{BtrIo, MemBtr, PageLatch},
         btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
     },
@@ -21,13 +27,14 @@ use crate::{
     dict::dict0mem::{
         DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictIndex, DictTable,
     },
+    fil::fil0types::FILL_NULL,
     fsp::{
         fsp0fsp::{fsp_header_init, fsp_validate},
         fsp0io::MemSpaces,
         fsp0sys::create_system_tablespace,
     },
     fut::fut0fut::FilePages,
-    innodb::innodb0types::DbErr,
+    innodb::innodb0types::{DbErr, PageId},
     lock::lock0lock::LockSys,
     mtr::mtr0env::PageEnv,
     rem::rem0types::DICT_NORMALIZED,
@@ -257,6 +264,15 @@ impl Env {
 
     /// [`t1`](Self::t1) with the table flags `flags`.
     pub async fn t1_with(&mut self, flags: u32) -> RowTable {
+        self.t1_with_indexes(flags, 3).await
+    }
+
+    /// The first `n_indexes` indexes of [`t1_with`](Self::t1_with).
+    pub async fn t1_with_indexes(
+        &mut self,
+        flags: u32,
+        n_indexes: usize,
+    ) -> RowTable {
         let mut t = DictTable::new("db/t1", SPACE, 3, flags);
         t.id = 21;
         t.add_col(
@@ -267,15 +283,12 @@ impl Env {
         );
         t.add_col("c2", DATA_VARCHAR as u32, 0, 20);
         t.add_col("c3", DATA_BLOB as u32, 0, 0);
-        self.create_table(
-            t,
-            &[
-                ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("c1", 0)]),
-                ("c2", DICT_UNIQUE, &[("c2", 0)]),
-                ("c3", 0, &[("c3", 10)]),
-            ],
-        )
-        .await
+        let indexes: [IndexSpec<'_>; 3] = [
+            ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("c1", 0)]),
+            ("c2", DICT_UNIQUE, &[("c2", 0)]),
+            ("c3", 0, &[("c3", 10)]),
+        ];
+        self.create_table(t, &indexes[..n_indexes]).await
     }
 }
 
@@ -386,4 +399,49 @@ pub async fn validate<IO: BtrIo + ?Sized>(io: &mut IO, t: &RowTable) {
         btr_validate_index(io, &i.def).await.unwrap();
         io.commit().await.unwrap();
     }
+}
+
+/// Checks that the leaf segment of the clustered index of `t` holds its
+/// leaves and the pages of the off-page columns, each once, and nothing
+/// else: no page was leaked or freed twice. Purge must have removed all
+/// delete-marked records.
+pub async fn validate_extern_pages<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    t: &RowTable,
+) {
+    let def = &t.clust().def;
+    let root = def.root_page_id();
+    let zip_size = io.space_zip_size(root.space_id).unwrap();
+    let mut pages = BTreeSet::new();
+    let mut chains = Vec::new();
+    let mut pcur = BtrPcur::new(def);
+    pcur.open_at_index_side(io, true, def, BTR_SEARCH_LEAF).await.unwrap();
+    while pcur.move_to_next(io).await.unwrap() {
+        let r = pcur_user_rec(io, t.clust(), &pcur).await.unwrap();
+        let Some(r) = r else { continue };
+        assert!(!r.is_deleted());
+        pages.insert(pcur.page().page_no);
+        for i in (0..r.n_fields()).filter(|i| r.is_ext(*i)) {
+            let at = btr_rec_field_ref_offset(r.origin, &r.offsets, i);
+            let at = at.unwrap() + BTR_EXTERN_PAGE_NO;
+            let no = r.buf[at..at + 4].try_into().unwrap();
+            chains.push(u32::from_be_bytes(no));
+        }
+    }
+    io.commit().await.unwrap();
+    // The root is in the other segment.
+    pages.remove(&root.page_no);
+    for mut no in chains {
+        while no != FILL_NULL {
+            assert!(pages.insert(no), "page {no} is used twice");
+            let id = PageId { page_no: no, ..root };
+            io.latch_page(id, PageLatch::S).await.unwrap();
+            let p = io.page(id.space_id, no).await.unwrap();
+            no = btr_blob_page_get_next(p, zip_size, id.space_id, no, def)
+                .unwrap();
+            io.commit().await.unwrap();
+        }
+    }
+    let used = btr_get_size(io, def, true).await.unwrap();
+    assert_eq!(used, pages.len(), "pages of the leaf segment");
 }

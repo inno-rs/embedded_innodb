@@ -71,13 +71,14 @@ use crate::{
     },
     row::{
         row0env::{RowDict, RowEnv},
+        row0ext::BtrExtern,
         row0key::SearchKey,
         row0lock::set_rec_lock,
         row0row::{
-            dtype_get_at_most_n_mbchars, row_build_index_entry,
-            row_build_row_ref, row_set_sys_col,
+            dtype_get_at_most_n_mbchars, row_build, row_build_index_entry,
+            row_build_row_ref, row_get_rec_trx_id, row_set_sys_col,
         },
-        row0trx::{RowTrx, lock_status, trx_handle},
+        row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, dfield_bytes, null_field,
         },
@@ -375,9 +376,18 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         && !page_rec_is_infimum(cur.rec);
     let trx_id = rt.trx_id();
     let n_ext = entry.fields.iter().filter(|f| f.ext).count();
-    let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
     if *modify {
         let rec = rec_at(io, index, cur.page, cur.rec).await?;
+        // The undo log record needs the beginnings of indexed columns only
+        // if this transaction deleted the row. The off-page columns of
+        // another one may be gone.
+        if index.is_clust() && row_get_rec_trx_id(rt.table, &rec)? == trx_id.0
+        {
+            let mut x = BtrExtern { io: &mut *io, index: def };
+            let (row, ext) = row_build(rt.table, &rec, Some(&mut x)).await?;
+            rt.ext = ExtPrefixes::of_row(&row, ext.as_ref());
+        }
+        let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
         let (flags, upd) = if index.is_clust() {
             let pos = def
                 .fields
@@ -409,6 +419,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         .await?;
         return Ok(true);
     }
+    let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
     let rec = if mode == BTR_MODIFY_LEAF {
         match btr_cur_optimistic_insert(
             io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
