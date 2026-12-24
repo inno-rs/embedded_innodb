@@ -1433,6 +1433,15 @@ async fn file_format_setting_is_srv_file_format() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Stamps the system tablespace with file format `id`.
+async fn stamp_file_format(srv: &crate::srv::srv0engine::Srv, id: u32) {
+    let mut m = srv.io.mtr().await.unwrap();
+    crate::trx::trx0sys::trx_sys_file_format_max_write(&mut m, id)
+        .await
+        .unwrap();
+    m.commit().await.unwrap();
+}
+
 /// `trx_sys_file_format_max_check`: a system tablespace stamped with a
 /// format newer than Barracuda is refused (`DB_ERROR`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1441,17 +1450,100 @@ async fn newer_file_format_is_refused() {
     let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
         .await
         .unwrap();
-    {
-        let srv = e.srv().unwrap().clone();
-        let mut m = srv.io.mtr().await.unwrap();
-        crate::trx::trx0sys::trx_sys_file_format_max_write(&mut m, 2)
-            .await
-            .unwrap();
-        m.commit().await.unwrap();
-    }
+    stamp_file_format(e.srv().unwrap(), 2).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let r = Engine::startup(config_in(dir.path()), Some("Barracuda")).await;
     assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+}
+
+/// A database in a newer file format is refused before anything in its files
+/// changes, although it has log to recover and a new data file is configured.
+/// The number is on the page, or the page is torn, and the number is in its
+/// copy in the doublewrite buffer or on what is left of it. The copy can also
+/// be an old one without the number.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_file_format_is_refused_before_recovery(
+    #[values("intact", "torn, with a copy", "torn, with an old copy", "torn")]
+    page5: &str,
+) {
+    use crate::buf::buf0checksum::buf_flush_init_for_writing;
+    const PAGE: usize = crate::innodb::innodb0types::UNIV_PAGE_SIZE;
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    stamp_file_format(&srv, 3).await;
+    srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+    let checkpoint = srv.log.get_lsn();
+    create_ab(&e, "db/a", 100).await;
+    assert!(srv.log.get_lsn() > checkpoint);
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+
+    let ibdata = dir.path().join("ibdata1");
+    let mut data = std::fs::read(&ibdata).unwrap();
+    let home = 5 * PAGE..6 * PAGE;
+    match page5 {
+        "torn, with a copy" => {
+            data.copy_within(home.clone(), 64 * PAGE);
+            // The last sector, with the number, is an old one.
+            data[home.end - 16..home.end].fill(0);
+        }
+        "torn, with an old copy" => {
+            let mut copy: [u8; PAGE] = data[home.clone()].try_into().unwrap();
+            copy[PAGE - 16..PAGE - 8].fill(0);
+            buf_flush_init_for_writing(&mut copy, 5000, true);
+            data[64 * PAGE..65 * PAGE].copy_from_slice(&copy);
+            data[home.start + 16..home.start + 24].fill(0);
+        }
+        "torn" => {
+            data[64 * PAGE..192 * PAGE].fill(0);
+            // The first sector is an old one: the LSN.
+            data[home.start + 16..home.start + 24].fill(0);
+        }
+        _ => {}
+    }
+    std::fs::write(&ibdata, data).unwrap();
+
+    let before = files_in(dir.path());
+    assert!(before.len() >= 4);
+    let mut config = config_in(dir.path());
+    let files = "ibdata1:10M;ibdata2:10M:autoextend";
+    config.set_text("data_file_path", files).unwrap();
+    for config in [config_in(dir.path()), config] {
+        let r = Engine::startup(config, None).await;
+        assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+        // (`assert_eq` would print the files.)
+        assert!(files_in(dir.path()) == before, "a file has changed");
+    }
+}
+
+/// The contents of all files in `dir`.
+fn files_in(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_in(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(path).unwrap());
+        }
+    }
+    files
+}
+
+/// A newer number that is only in the log is refused too, after recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_file_format_in_the_log_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    stamp_file_format(e.srv().unwrap(), 3).await;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    for _ in 0..2 {
+        let r = Engine::startup(config_in(dir.path()), None).await;
+        assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
+    }
 }
 
 /// The `ib_cfg` variables that reach the engine: their startup values

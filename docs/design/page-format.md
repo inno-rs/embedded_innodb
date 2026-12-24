@@ -250,16 +250,18 @@ There is one gap, and it can't be closed for versions that exist already:
 
 - **1.0.6 checks the number before recovery** (`srv/srv0start.c:1633`), so it refuses
   in all cases.
-- **This engine checks it after recovery.** `srv_start_log_and_recover` runs at line
-  583, and the check at line 743. After a *crash*, an older build replays records on
-  pages in the new format, stops with a warning at the first record type that it
-  doesn't know, and only then refuses. By then it may have damaged pages. After a
-  clean shutdown there is nothing to replay, and it refuses cleanly.
+- **This engine checked it after recovery**, up to step 1 of [the plan](#the-steps).
+  After a *crash*, such an older build replays records on pages in the new format,
+  stops with a warning at the first record type that it doesn't know, and only then
+  refuses. By then it may have damaged pages. After a clean shutdown there is nothing
+  to replay, and it refuses cleanly.
 
-The check must move to before recovery (step 1 of [the plan](#the-steps)). That
-release should come before the one that can create the format. The manual has to say
-that going back to an older version needs a clean shutdown, and dropping these indexes
-first.
+The check is now before recovery (step 1, done). If the page with the number is torn,
+it also looks at the copy in the doublewrite buffer. A number that is only in the log
+is refused after recovery, which is harmless: because of the checkpoint, there are no
+pages in the new format yet. The release with this check should come before the one
+that can create the format. The manual has to say that going back to an older version
+needs a clean shutdown, and dropping these indexes first.
 
 **Who keeps today's format**
 
@@ -693,7 +695,7 @@ created in the new format.
 
 | | Step | Waits for | Test | A bug to plant |
 |---|---|---|---|---|
-| 1 | **Check the file format before recovery.** | – | Stamp a database with 3, add log records, kill it. The start is refused and no file has changed | Check after recovery, as today |
+| 1 | **Check the file format before recovery.** Done | – | Stamp a database with 3, add log records, kill it. The start is refused and no file has changed | Check after recovery, as today |
 | 2 | **Pass the page** to the functions for slots and free space. No new behaviour | – | The existing tests, and the golden bytes of an empty page | – (nothing new) |
 | 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
 | 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
@@ -760,9 +762,9 @@ public.
 - **blink-split.md** let merges change the limits of fathers, and has been corrected.
 - **#308** speaks of backward scans when it gives up `prev`. The latching for tree
   changes, one lock function, the merges and the validation follow it too.
-- **The file format check** in this engine comes after recovery. The comment there
-  (`src/srv/srv0engine.rs:718`) says that this changes nothing but the time of the
-  write. That is no longer true with this format.
+- **The file format check** in this engine came after recovery. The comment there
+  said that this changes nothing but the time of the write. That is not true with
+  this format, and step 1 has corrected both.
 
 ## What was not checked
 

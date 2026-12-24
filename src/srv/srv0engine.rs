@@ -4,9 +4,10 @@
 //!
 //! Startup follows 1.0.6's order:
 //!
-//! 1. the system tablespace files are opened, or created for a new
-//!    database (`open_or_create_data_files`), and their smallest and
-//!    largest flushed LSN read;
+//! 1. the file format of an existing database is checked, before anything
+//!    is changed in a file; then the system tablespace files are opened, or
+//!    created for a new database (`open_or_create_data_files`), and their
+//!    smallest and largest flushed LSN read;
 //! 2. the log files are opened or created and the log started; for an
 //!    existing database, crash recovery runs (doublewrite restore, log
 //!    scan, apply). This port applies the log to the files before the
@@ -51,10 +52,11 @@ use crate::{
 use tracing::{error, info, warn};
 
 use crate::{
+    buf::buf0checksum::buf_page_is_corrupted,
     buf::pool::{
         BufPool, BufPoolConfig, PoolDeps,
         api::{BufferPool, ShutdownFlush},
-        dblwr::DoubleWrite,
+        dblwr::{DblwrArea, DoubleWrite},
         runtime::TokioRuntime,
         wal::{LsnSource, NoRedo, RedoWal, WalFlush},
     },
@@ -369,6 +371,65 @@ struct DataFiles {
     flushed_lsn: (Lsn, Lsn),
 }
 
+/// The file format id on the trx sys page. An unset tag, or garbage in it,
+/// is `None` (`trx_sys_file_format_max_read`).
+fn file_format_of(trx_sys_page: &[u8]) -> Result<Option<u32>, DbErr> {
+    let id = TrxSysHeader::new_checked(trx_sys_page)?.file_format_id();
+    Ok(id.filter(|&id| id < FILE_FORMAT_NAME_N))
+}
+
+/// Refuses a file format that this version doesn't know.
+fn check_file_format(id: Option<u32>) -> Result<(), DbErr> {
+    if let Some(id) = id
+        && id > DICT_TF_FORMAT_MAX
+    {
+        error!(
+            "the system tablespace is in a file format that this version \
+             doesn't support - {id}"
+        );
+        return Err(DbErr::Error);
+    }
+    Ok(())
+}
+
+/// `trx_sys_file_format_max_check`, before recovery: refuses a database in a
+/// newer file format while its files are untouched. Recovery would replay
+/// log on pages that this version can't read. Only the first data file is
+/// read, which has the trx sys page and the doublewrite buffer.
+///
+/// The number is durable before the first page in the new format exists, so
+/// all later versions of the trx sys page have it, and so has any mix of them,
+/// a torn page. If the page is torn, the copy counts too from which recovery
+/// would restore it. (That can be an old one, without the number, if the
+/// doublewrite buffer was off.)
+///
+/// A number that is only in the log is not found here. There are no pages in
+/// the new format then, and the check after recovery refuses the database.
+async fn check_file_format_before_recovery(
+    backend: &dyn IoBackend,
+    cfg: &SrvConfig,
+) -> Result<(), DbErr> {
+    let path = cfg.data_file(&cfg.data_files.files[0].name);
+    let file = match backend.open(path, CreateMode::OsFileOpen).await {
+        Ok(file) => file,
+        // A new database.
+        Err(e) if e.kind == OsErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let store = FilePageStore::new();
+    store.add_space(0, vec![file]).await?;
+    let page = store.read_page(0, TRX_SYS_PAGE_NO).await?;
+    check_file_format(file_format_of(&page[..])?)?;
+    if buf_page_is_corrupted(&page, cfg.checksums)
+        && let Some(area) = DblwrArea::from_trx_sys_page(&page[..])?
+        && let Some(copy) =
+            area.newest_copy(&store, TRX_SYS_PAGE_NO, cfg.checksums).await?
+    {
+        check_file_format(file_format_of(&copy[..])?)?;
+    }
+    Ok(())
+}
+
 /// `open_or_create_data_files`: opens the system tablespace files, or
 /// creates them for a new database, and reads their flushed LSNs.
 async fn open_or_create_data_files(
@@ -541,6 +602,7 @@ impl Srv {
             );
             return Err(DbErr::Error);
         }
+        check_file_format_before_recovery(&*backend, &cfg).await?;
         // 1. The system tablespace files.
         let data = open_or_create_data_files(&*backend, &cfg).await?;
         // 2. The log, and crash recovery.
@@ -703,10 +765,11 @@ impl Srv {
         ibuf.set_force_recovery(cfg.force_recovery as usize);
         ibuf.install()?;
         // trx_sys_file_format_init, then for an existing database
-        // trx_sys_file_format_max_check(DICT_TF_FORMAT_MAX) (1.0.6 runs it
-        // before redo recovery, which changes nothing here but the time
-        // of the write) and trx_sys_file_format_tag_init. A new database
-        // keeps its tag unset until a table of a newer format is created.
+        // trx_sys_file_format_max_check(DICT_TF_FORMAT_MAX) and
+        // trx_sys_file_format_tag_init. The check before recovery, as in
+        // 1.0.6, is what protects the files. This one is for a number that
+        // was only in the log. A new database keeps its tag unset until a
+        // table of a newer format is created.
         let file_format = cfg.file_format;
         let file_format_max = if data.create_new_db {
             DICT_TF_FORMAT_51
@@ -714,26 +777,20 @@ impl Srv {
             let mut m = io.mtr().await?;
             let on_disk = {
                 let p = m.page(0, TRX_SYS_PAGE_NO).await?;
-                TrxSysHeader::new_checked(p)?.file_format_id()
+                file_format_of(p)?
             };
             // trx_sys_file_format_max_read: an unset (or garbage) tag is
             // reset to the minimum.
             let id = match on_disk {
-                Some(id) if id < FILE_FORMAT_NAME_N => id,
-                _ => {
+                Some(id) => id,
+                None => {
                     trx_sys_file_format_max_write(&mut m, DICT_TF_FORMAT_51)
                         .await?;
                     DICT_TF_FORMAT_51
                 }
             };
             m.commit().await?;
-            if id > DICT_TF_FORMAT_MAX {
-                error!(
-                    "the system tablespace is in a file format that this \
-                     version doesn't support - {id}"
-                );
-                return Err(DbErr::Error);
-            }
+            check_file_format(Some(id))?;
             id.max(DICT_TF_FORMAT_MAX)
         };
 
