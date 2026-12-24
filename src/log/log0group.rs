@@ -11,23 +11,15 @@
 //! `log_group_file_header_flush`; log/log0recv.c
 //! `recv_check_cp_is_consistent`, `recv_find_max_checkpoint`.
 
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
+
 use crate::{
     innodb::innodb0types::Lsn,
     log::log0types::{
-        LOG_BLOCK_SIZE, LOG_CHECKPOINT_1, LOG_CHECKPOINT_2,
-        LOG_CHECKPOINT_ARCHIVED_FILE_NO, LOG_CHECKPOINT_ARCHIVED_LSN,
-        LOG_CHECKPOINT_ARCHIVED_OFFSET, LOG_CHECKPOINT_CHECKSUM_1,
-        LOG_CHECKPOINT_CHECKSUM_2, LOG_CHECKPOINT_FSP_FREE_LIMIT,
-        LOG_CHECKPOINT_FSP_MAGIC_N, LOG_CHECKPOINT_FSP_MAGIC_N_VAL,
-        LOG_CHECKPOINT_GROUP_ARRAY, LOG_CHECKPOINT_LOG_BUF_SIZE,
-        LOG_CHECKPOINT_LSN, LOG_CHECKPOINT_NO, LOG_CHECKPOINT_OFFSET,
-        LOG_FILE_HDR_SIZE, LOG_FILE_NO, LOG_FILE_START_LSN,
-        LOG_FILE_WAS_CREATED_BY_HOT_BACKUP,
-        LOG_FILE_WAS_CREATED_BY_HOT_BACKUP_LEN, LOG_GROUP_ID,
-        LOG_MAX_N_GROUPS,
-    },
-    mach::mach0data::{
-        mach_read_from_4, mach_read_from_8, mach_write_to_4, mach_write_to_8,
+        CheckpointBlock, LOG_BLOCK_SIZE, LOG_CHECKPOINT_1, LOG_CHECKPOINT_2,
+        LOG_CHECKPOINT_CHECKSUM_1, LOG_CHECKPOINT_CHECKSUM_2,
+        LOG_CHECKPOINT_FSP_MAGIC_N_VAL, LOG_CHECKPOINT_LSN, LOG_FILE_HDR_SIZE,
+        LOG_FILE_WAS_CREATED_BY_HOT_BACKUP_LEN, LogFileHeaderBlock,
     },
     ut::ut0rnd::ut_fold_binary,
 };
@@ -126,17 +118,12 @@ pub struct LogFileHeader {
 impl LogFileHeader {
     /// Parse the first [`LOG_BLOCK_SIZE`] bytes of a log file.
     pub fn parse(block: &[u8]) -> Self {
-        let mut created_by = [0u8; LOG_FILE_WAS_CREATED_BY_HOT_BACKUP_LEN];
-        created_by.copy_from_slice(
-            &block[LOG_FILE_WAS_CREATED_BY_HOT_BACKUP
-                ..LOG_FILE_WAS_CREATED_BY_HOT_BACKUP
-                    + LOG_FILE_WAS_CREATED_BY_HOT_BACKUP_LEN],
-        );
+        let h = LogFileHeaderBlock::of(block);
         Self {
-            group_id: mach_read_from_4(&block[LOG_GROUP_ID..]),
-            start_lsn: mach_read_from_8(&block[LOG_FILE_START_LSN..]),
-            file_no: mach_read_from_4(&block[LOG_FILE_NO..]),
-            created_by,
+            group_id: h.group_id.get(),
+            start_lsn: h.start_lsn.get(),
+            file_no: h.file_no.get(),
+            created_by: h.created_by,
         }
     }
 
@@ -152,11 +139,10 @@ impl LogFileHeader {
 ///
 /// ref: log/log0log.c `log_group_file_header_flush`.
 pub fn log_file_header_write(block: &mut [u8], group_id: u32, start_lsn: Lsn) {
-    mach_write_to_4(&mut block[LOG_GROUP_ID..], group_id);
-    mach_write_to_8(&mut block[LOG_FILE_START_LSN..], start_lsn);
-    block[LOG_FILE_WAS_CREATED_BY_HOT_BACKUP
-        ..LOG_FILE_WAS_CREATED_BY_HOT_BACKUP + 4]
-        .copy_from_slice(b"    ");
+    let h = LogFileHeaderBlock::of_mut(block);
+    h.group_id.set(group_id);
+    h.start_lsn.set(start_lsn);
+    h.created_by[..4].copy_from_slice(b"    ");
 }
 
 /// The contents of a checkpoint block.
@@ -188,6 +174,18 @@ pub enum CheckpointError {
     Checksum1,
     /// `LOG_CHECKPOINT_CHECKSUM_2` does not match.
     Checksum2,
+}
+
+/// The value for `LOG_CHECKPOINT_CHECKSUM_1`.
+fn checkpoint_checksum_1(b: &CheckpointBlock) -> u32 {
+    ut_fold_binary(&b.as_bytes()[..LOG_CHECKPOINT_CHECKSUM_1])
+}
+
+/// The value for `LOG_CHECKPOINT_CHECKSUM_2`. It covers the first checksum.
+fn checkpoint_checksum_2(b: &CheckpointBlock) -> u32 {
+    ut_fold_binary(
+        &b.as_bytes()[LOG_CHECKPOINT_LSN..LOG_CHECKPOINT_CHECKSUM_2],
+    )
 }
 
 impl Checkpoint {
@@ -222,77 +220,40 @@ impl Checkpoint {
     ///
     /// ref: log/log0log.c `log_group_checkpoint`.
     pub fn write(&self, block: &mut [u8]) {
-        mach_write_to_8(&mut block[LOG_CHECKPOINT_NO..], self.no);
-        mach_write_to_8(&mut block[LOG_CHECKPOINT_LSN..], self.lsn);
-        mach_write_to_4(&mut block[LOG_CHECKPOINT_OFFSET..], self.offset);
-        mach_write_to_4(
-            &mut block[LOG_CHECKPOINT_LOG_BUF_SIZE..],
-            self.log_buf_size,
-        );
-        mach_write_to_8(
-            &mut block[LOG_CHECKPOINT_ARCHIVED_LSN..],
-            self.archived_lsn,
-        );
-        for i in 0..LOG_MAX_N_GROUPS {
-            let entry = LOG_CHECKPOINT_GROUP_ARRAY + 8 * i;
-            mach_write_to_4(
-                &mut block[entry + LOG_CHECKPOINT_ARCHIVED_FILE_NO..],
-                0,
-            );
-            mach_write_to_4(
-                &mut block[entry + LOG_CHECKPOINT_ARCHIVED_OFFSET..],
-                0,
-            );
-        }
-        let fold = ut_fold_binary(&block[..LOG_CHECKPOINT_CHECKSUM_1]);
-        mach_write_to_4(&mut block[LOG_CHECKPOINT_CHECKSUM_1..], fold);
-        let fold = ut_fold_binary(
-            &block[LOG_CHECKPOINT_LSN..LOG_CHECKPOINT_CHECKSUM_2],
-        );
-        mach_write_to_4(&mut block[LOG_CHECKPOINT_CHECKSUM_2..], fold);
-        mach_write_to_4(
-            &mut block[LOG_CHECKPOINT_FSP_FREE_LIMIT..],
-            self.fsp_free_limit,
-        );
-        mach_write_to_4(
-            &mut block[LOG_CHECKPOINT_FSP_MAGIC_N..],
-            self.fsp_magic_n,
-        );
+        let b = CheckpointBlock::of_mut(block);
+        b.no.set(self.no);
+        b.lsn.set(self.lsn);
+        b.offset.set(self.offset);
+        b.log_buf_size.set(self.log_buf_size);
+        b.archived_lsn.set(self.archived_lsn);
+        b.groups.zero();
+        b.checksum_1.set(checkpoint_checksum_1(b));
+        b.checksum_2.set(checkpoint_checksum_2(b));
+        b.fsp_free_limit.set(self.fsp_free_limit);
+        b.fsp_magic_n.set(self.fsp_magic_n);
     }
 
     /// Parse and validate a checkpoint block.
     ///
     /// ref: log/log0recv.c `recv_check_cp_is_consistent`.
     pub fn parse(block: &[u8]) -> Result<Self, CheckpointError> {
-        if block.len() < LOG_BLOCK_SIZE {
+        let Ok((b, _)) = CheckpointBlock::ref_from_prefix(block) else {
             return Err(CheckpointError::Truncated);
-        }
-        let fold = ut_fold_binary(&block[..LOG_CHECKPOINT_CHECKSUM_1]);
-        if fold != mach_read_from_4(&block[LOG_CHECKPOINT_CHECKSUM_1..]) {
+        };
+        if checkpoint_checksum_1(b) != b.checksum_1.get() {
             return Err(CheckpointError::Checksum1);
         }
-        let fold = ut_fold_binary(
-            &block[LOG_CHECKPOINT_LSN..LOG_CHECKPOINT_CHECKSUM_2],
-        );
-        if fold != mach_read_from_4(&block[LOG_CHECKPOINT_CHECKSUM_2..]) {
+        if checkpoint_checksum_2(b) != b.checksum_2.get() {
             return Err(CheckpointError::Checksum2);
         }
         Ok(Self {
-            no: mach_read_from_8(&block[LOG_CHECKPOINT_NO..]),
-            lsn: mach_read_from_8(&block[LOG_CHECKPOINT_LSN..]),
-            offset: mach_read_from_4(&block[LOG_CHECKPOINT_OFFSET..]),
-            log_buf_size: mach_read_from_4(
-                &block[LOG_CHECKPOINT_LOG_BUF_SIZE..],
-            ),
-            archived_lsn: mach_read_from_8(
-                &block[LOG_CHECKPOINT_ARCHIVED_LSN..],
-            ),
-            fsp_free_limit: mach_read_from_4(
-                &block[LOG_CHECKPOINT_FSP_FREE_LIMIT..],
-            ),
-            fsp_magic_n: mach_read_from_4(
-                &block[LOG_CHECKPOINT_FSP_MAGIC_N..],
-            ),
+            no: b.no.get(),
+            lsn: b.lsn.get(),
+            offset: b.offset.get(),
+            log_buf_size: b.log_buf_size.get(),
+            archived_lsn: b.archived_lsn.get(),
+            fsp_free_limit: b.fsp_free_limit.get(),
+            fsp_magic_n: b.fsp_magic_n.get(),
         })
     }
 
@@ -327,7 +288,9 @@ pub fn recv_find_max_checkpoint(header: &[u8]) -> Option<(Checkpoint, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::log0types::{LOG_CHECKPOINT_SIZE, LOG_START_LSN};
+    use crate::log::log0types::{
+        LOG_CHECKPOINT_FSP_FREE_LIMIT, LOG_CHECKPOINT_SIZE, LOG_START_LSN,
+    };
 
     fn geometry() -> LogGroupGeometry {
         // The oracle's configuration: two 4 MiB files.
@@ -414,6 +377,61 @@ mod tests {
         let mut c = b;
         c[LOG_CHECKPOINT_CHECKSUM_2] ^= 1;
         assert_eq!(Checkpoint::parse(&c), Err(CheckpointError::Checksum2));
+    }
+
+    /// The expected bytes are those the code wrote before the fields were
+    /// accessed through [`LogFileHeaderBlock`]. The other bytes stay.
+    #[test]
+    fn file_header_bytes_are_unchanged() {
+        let mut b = [0xAA; LOG_BLOCK_SIZE];
+        log_file_header_write(&mut b, 0x0102_0304, 0x1122_3344_5566_7788);
+        let mut want = [0xAA; LOG_BLOCK_SIZE];
+        want[..12].copy_from_slice(&[
+            1, 2, 3, 4, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ]);
+        want[16..20].copy_from_slice(b"    ");
+        assert_eq!(b, want);
+        let h = LogFileHeader::parse(&b);
+        assert_eq!((h.group_id, h.file_no), (0x0102_0304, 0xAAAA_AAAA));
+        assert_eq!(h.created_by, want[16..48]);
+    }
+
+    /// The expected bytes are those the code wrote before the fields were
+    /// accessed through [`CheckpointBlock`]. The bytes after them stay.
+    #[test]
+    fn checkpoint_bytes_are_unchanged() {
+        let cp = Checkpoint {
+            no: 0x0102_0304_0506_0708,
+            lsn: 0x1112_1314_1516_1718,
+            offset: 0x2122_2324,
+            log_buf_size: 0x3132_3334,
+            archived_lsn: 0x4142_4344_4546_4748,
+            fsp_free_limit: 0x5152_5354,
+            fsp_magic_n: LOG_CHECKPOINT_FSP_MAGIC_N_VAL,
+        };
+        let mut b = [0xAA; LOG_BLOCK_SIZE];
+        cp.write(&mut b);
+        let mut want = [0xAA; LOG_BLOCK_SIZE];
+        want[..32].copy_from_slice(&[
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // no
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, // lsn
+            0x21, 0x22, 0x23, 0x24, // offset
+            0x31, 0x32, 0x33, 0x34, // log_buf_size
+            0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, // archived
+        ]);
+        want[32..288].fill(0);
+        want[288..304].copy_from_slice(&[
+            0x5B, 0x6F, 0x27, 0x30, // checksum_1
+            0x4F, 0xE9, 0xF8, 0x69, // checksum_2
+            0x51, 0x52, 0x53, 0x54, // fsp_free_limit
+            0x55, 0xE7, 0x71, 0x8B, // fsp_magic_n
+        ]);
+        assert_eq!(b, want);
+        assert_eq!(Checkpoint::parse(&b), Ok(cp));
+        assert_eq!(
+            Checkpoint::parse(&b[..LOG_BLOCK_SIZE - 1]),
+            Err(CheckpointError::Truncated)
+        );
     }
 
     #[test]

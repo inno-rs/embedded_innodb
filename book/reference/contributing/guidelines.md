@@ -80,7 +80,8 @@ set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
   0), `ExtentDescr`, `SegInode` and `SegHeader`. Use them through the views
   `FspHeader`, `Xdes`, `Inode` and `FsegHeader`, which check the length once.
 - Header structs must not derive `IntoBytes`. Without it a mutable view does not
-  compile, so no write can miss its redo record.
+  compile, so no write can miss its redo record. The structs of the log files in
+  `log0types.rs` do derive it: they are not pages, and writing them is not logged.
 - On a page that may be compressed, use the functions that also change the
   compressed copy, such as `btr_page_set_next` or `page_header_set_field_zip`.
 

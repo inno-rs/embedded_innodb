@@ -56,7 +56,7 @@ use crate::{
         log0store::{PageBuf, PageStore, page_buf_zeroed},
         log0types::{
             LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
-            LOG_FILE_HDR_SIZE, LOG_FILE_WAS_CREATED_BY_HOT_BACKUP,
+            LOG_FILE_HDR_SIZE, LogFileHeaderBlock,
         },
     },
     mach::mach0data::mach_get_compressed_size,
@@ -765,12 +765,12 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
     let checkpoint_block = header[field..field + LOG_BLOCK_SIZE].to_vec();
 
     // ref: recv_recover_from_ibbackup.
-    let label = LOG_FILE_WAS_CREATED_BY_HOT_BACKUP;
-    if &header[label..label + 8] == b"ibbackup" {
+    let created_by = &mut LogFileHeaderBlock::of_mut(&mut header).created_by;
+    if created_by.starts_with(b"ibbackup") {
         info!(
             "the log file was created by ibbackup --apply-log; wiping the label"
         );
-        header[label..label + 4].fill(b' ');
+        created_by[..4].fill(b' ');
         file0.write_all_at(header[..LOG_BLOCK_SIZE].to_vec(), 0).await?;
     }
 

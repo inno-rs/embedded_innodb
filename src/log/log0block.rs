@@ -10,13 +10,8 @@
 use crate::{
     innodb::innodb0types::Lsn,
     log::log0types::{
-        LOG_BLOCK_CHECKPOINT_NO, LOG_BLOCK_CHECKSUM,
-        LOG_BLOCK_FIRST_REC_GROUP, LOG_BLOCK_FLUSH_BIT_MASK,
-        LOG_BLOCK_HDR_DATA_LEN, LOG_BLOCK_HDR_NO, LOG_BLOCK_HDR_SIZE,
-        LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
-    },
-    mach::mach0data::{
-        mach_read_from_2, mach_read_from_4, mach_write_to_2, mach_write_to_4,
+        LOG_BLOCK_FLUSH_BIT_MASK, LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE,
+        LOG_BLOCK_TRL_SIZE, LogBlock,
     },
 };
 
@@ -30,60 +25,59 @@ pub const fn log_block_convert_lsn_to_no(lsn: Lsn) -> u32 {
 
 /// Whether the flush bit is set.
 pub fn log_block_get_flush_bit(block: &[u8]) -> bool {
-    mach_read_from_4(&block[LOG_BLOCK_HDR_NO..]) & LOG_BLOCK_FLUSH_BIT_MASK
-        != 0
+    LogBlock::of(block).hdr_no.get() & LOG_BLOCK_FLUSH_BIT_MASK != 0
 }
 
 /// Set or clear the flush bit.
 pub fn log_block_set_flush_bit(block: &mut [u8], val: bool) {
-    let field = mach_read_from_4(&block[LOG_BLOCK_HDR_NO..]);
+    let hdr_no = &mut LogBlock::of_mut(block).hdr_no;
     let field = if val {
-        field | LOG_BLOCK_FLUSH_BIT_MASK
+        hdr_no.get() | LOG_BLOCK_FLUSH_BIT_MASK
     } else {
-        field & !LOG_BLOCK_FLUSH_BIT_MASK
+        hdr_no.get() & !LOG_BLOCK_FLUSH_BIT_MASK
     };
-    mach_write_to_4(&mut block[LOG_BLOCK_HDR_NO..], field);
+    hdr_no.set(field);
 }
 
 /// The block number, without the flush bit.
 pub fn log_block_get_hdr_no(block: &[u8]) -> u32 {
-    !LOG_BLOCK_FLUSH_BIT_MASK & mach_read_from_4(&block[LOG_BLOCK_HDR_NO..])
+    LogBlock::of(block).hdr_no.get() & !LOG_BLOCK_FLUSH_BIT_MASK
 }
 
 /// Set the block number (this clears the flush bit).
 pub fn log_block_set_hdr_no(block: &mut [u8], n: u32) {
     debug_assert!(n > 0 && n < LOG_BLOCK_FLUSH_BIT_MASK);
-    mach_write_to_4(&mut block[LOG_BLOCK_HDR_NO..], n);
+    LogBlock::of_mut(block).hdr_no.set(n);
 }
 
 /// Bytes used in the block, header included (512 when full).
 pub fn log_block_get_data_len(block: &[u8]) -> usize {
-    mach_read_from_2(&block[LOG_BLOCK_HDR_DATA_LEN..]) as usize
+    LogBlock::of(block).data_len.get() as usize
 }
 
 /// Set the data length.
 pub fn log_block_set_data_len(block: &mut [u8], len: usize) {
-    mach_write_to_2(&mut block[LOG_BLOCK_HDR_DATA_LEN..], len as u16);
+    LogBlock::of_mut(block).data_len.set(len as u16);
 }
 
 /// Offset of the first mtr record group starting in this block, or 0.
 pub fn log_block_get_first_rec_group(block: &[u8]) -> usize {
-    mach_read_from_2(&block[LOG_BLOCK_FIRST_REC_GROUP..]) as usize
+    LogBlock::of(block).first_rec_group.get() as usize
 }
 
 /// Set the first record group offset.
 pub fn log_block_set_first_rec_group(block: &mut [u8], offset: usize) {
-    mach_write_to_2(&mut block[LOG_BLOCK_FIRST_REC_GROUP..], offset as u16);
+    LogBlock::of_mut(block).first_rec_group.set(offset as u16);
 }
 
 /// The low 4 bytes of the checkpoint number stored in the header.
 pub fn log_block_get_checkpoint_no(block: &[u8]) -> u32 {
-    mach_read_from_4(&block[LOG_BLOCK_CHECKPOINT_NO..])
+    LogBlock::of(block).checkpoint_no.get()
 }
 
 /// Store the low 4 bytes of `no`.
 pub fn log_block_set_checkpoint_no(block: &mut [u8], no: u64) {
-    mach_write_to_4(&mut block[LOG_BLOCK_CHECKPOINT_NO..], no as u32);
+    LogBlock::of_mut(block).checkpoint_no.set(no as u32);
 }
 
 /// The block checksum: a shift-and-add sum over the first 508 bytes.
@@ -111,15 +105,12 @@ pub fn log_block_calc_checksum(block: &[u8]) -> u32 {
 
 /// The checksum stored in the trailer.
 pub fn log_block_get_checksum(block: &[u8]) -> u32 {
-    mach_read_from_4(&block[LOG_BLOCK_SIZE - LOG_BLOCK_CHECKSUM..])
+    LogBlock::of(block).checksum.get()
 }
 
 /// Store `checksum` in the trailer.
 pub fn log_block_set_checksum(block: &mut [u8], checksum: u32) {
-    mach_write_to_4(
-        &mut block[LOG_BLOCK_SIZE - LOG_BLOCK_CHECKSUM..],
-        checksum,
-    );
+    LogBlock::of_mut(block).checksum.set(checksum);
 }
 
 /// Compute and store the checksum.
@@ -203,5 +194,28 @@ mod tests {
         assert_eq!(log_block_get_checkpoint_no(&blk), 2);
         log_block_set_flush_bit(&mut blk, false);
         assert_eq!(&blk[..4], &[0, 0, 0, 0x11]);
+    }
+
+    /// The expected bytes are those the code wrote before the fields were
+    /// accessed through [`LogBlock`].
+    #[test]
+    fn block_bytes_are_unchanged() {
+        let data: Vec<u8> =
+            (0..LOG_BLOCK_SIZE).map(|i| (i * 7) as u8).collect();
+        // One block with a neighbour on each side.
+        let mut buf = [&data[..], &data, &data].concat();
+        let blk = &mut buf[LOG_BLOCK_SIZE..];
+        log_block_init(blk, 0x12_3456_7890);
+        log_block_set_flush_bit(blk, true);
+        log_block_set_data_len(blk, 0x1F3);
+        log_block_set_first_rec_group(blk, 0x10C);
+        log_block_set_checkpoint_no(blk, 0x5_0102_0304);
+        log_block_store_checksum(blk);
+        let mut want = data.clone();
+        want[..12].copy_from_slice(&[
+            0x89, 0x1A, 0x2B, 0x3D, 0x01, 0xF3, 0x01, 0x0C, 1, 2, 3, 4,
+        ]);
+        want[508..].copy_from_slice(&[0x41, 0x53, 0x2B, 0x1A]);
+        assert_eq!(buf, [&data[..], &want, &data].concat());
     }
 }
