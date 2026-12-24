@@ -44,7 +44,10 @@ use crate::{
         FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_FILE_FLUSH_LSN,
         FIL_PAGE_NEXT, FILL_NULL, FilHeader,
     },
-    fsp::fsp0types::Direction,
+    fsp::{
+        fsp0fsp::fsp_reserve_free_extents,
+        fsp0types::{AllocType, Direction},
+    },
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -423,6 +426,25 @@ pub fn dtuple_convert_back_big_rec(entry: &mut DTuple, vector: BigRec) {
     }
 }
 
+/// Allocates a BLOB page, but keeps the free extents back that rollback and
+/// purge may need. 1.0.6 takes the last free page, and then can't roll back
+/// the insert that failed.
+async fn alloc_blob_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    hint: PageNo,
+) -> Result<PageId, DbErr> {
+    let space = index.space;
+    let (ok, n) =
+        fsp_reserve_free_extents(io, space, 1, AllocType::Normal).await?;
+    if !ok {
+        return Err(DbErr::OutOfFileSpace);
+    }
+    let page = btr_page_alloc(io, index, hint, Direction::FspNoDir, 0).await;
+    io.release_free_extents(space, n);
+    page?.ok_or(DbErr::OutOfFileSpace)
+}
+
 /// `btr_store_big_rec_extern_fields`: writes the fields of `big_rec` to
 /// BLOB pages allocated from the leaf segment and their references into
 /// the record `rec` of `rec_page` (whose extern flags are already set).
@@ -472,12 +494,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             } else {
                 prev_page_no + 1
             };
-            let Some(page) =
-                btr_page_alloc(io, index, hint, Direction::FspNoDir, 0)
-                    .await?
-            else {
-                return Err(DbErr::OutOfFileSpace);
-            };
+            let page = alloc_blob_page(io, index, hint).await?;
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
@@ -560,12 +577,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
             } else {
                 prev_page_no + 1
             };
-            let Some(page) =
-                btr_page_alloc(io, index, hint, Direction::FspNoDir, 0)
-                    .await?
-            else {
-                return Err(DbErr::OutOfFileSpace);
-            };
+            let page = alloc_blob_page(io, index, hint).await?;
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
