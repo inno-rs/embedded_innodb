@@ -197,7 +197,8 @@ impl BtreeOps for BtrBtreeOps {
 pub trait DictTrx: Send + Sync {
     /// `trx->id`.
     fn id(&self) -> u64;
-    /// `trx_set_dict_operation`.
+    /// `trx_set_dict_operation`. Set it together with the table id:
+    /// recovery drops that table.
     fn set_dict_operation(&self, op: TrxDictOp);
     /// `trx->table_id`: the table dropped if the transaction is rolled
     /// back at recovery.
@@ -486,7 +487,9 @@ where
         else {
             return Err(DictErr::TableNotFound);
         };
-        trx.set_table_id(table.id);
+        // 1.0.6 sets `trx->table_id` here, together with the operation
+        // "index". The id alone would redirect the mark of an earlier DROP
+        // TABLE of this transaction, and recovery would drop this table.
         if table.indexes.is_empty() && !index.is_clust() {
             return Err(DictErr::Corruption);
         }

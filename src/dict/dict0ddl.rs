@@ -445,7 +445,6 @@ where
         }
         // Remove all locks except the table-level S and X locks.
         self.fil.remove_all_locks_on_table(table.id, false);
-        trx.set_table_id(table.id);
         let mut recreate_space: SpaceId = 0;
         if table.space != 0 && table.dir_path_of_temp_table.is_none() {
             match self.fil.recreate_tablespace(table.space, &table.name).await
