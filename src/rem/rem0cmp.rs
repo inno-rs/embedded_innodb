@@ -22,13 +22,15 @@ use crate::{
     data::data0types::{
         DATA_BINARY, DATA_BINARY_TYPE, DATA_BLOB, DATA_CHAR, DATA_CLIENT,
         DATA_DECIMAL, DATA_DOUBLE, DATA_FIXBINARY, DATA_FLOAT, DATA_VARCHAR,
-        DATA_VARCLIENT, DTuple,
+        DATA_VARCLIENT, DField, DTuple,
     },
-    innodb::innodb0types::UNIV_SQL_NULL,
+    innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     rem::{
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_get_info_bits,
-            rec_get_nth_field,
+            REC_1BYTE_SQL_NULL_MASK, REC_2BYTE_EXTERN_MASK,
+            REC_2BYTE_SQL_NULL_MASK, REC_INFO_MIN_REC_FLAG,
+            REC_N_NEW_EXTRA_BYTES, REC_N_OLD_EXTRA_BYTES, RecOffsets,
+            rec_get_1byte_offs_flag, rec_get_info_bits, rec_get_nth_field,
         },
         rem0types::IndexDef,
     },
@@ -441,8 +443,8 @@ pub fn cmp_dtuple_is_prefix_of_rec(
 }
 
 /// `cmp_rec_rec_with_match`: compares two records of `index`, only the
-/// common first fields. Returns 1, 0 or -1 as `rec1` is greater, equal or
-/// smaller.
+/// common first fields, and only the key fields of a normalised index.
+/// Returns 1, 0 or -1 as `rec1` is greater, equal or smaller.
 #[allow(clippy::too_many_arguments)]
 pub fn cmp_rec_rec_with_match(
     b1: &[u8],
@@ -456,7 +458,12 @@ pub fn cmp_rec_rec_with_match(
     matched_bytes: &mut usize,
 ) -> i32 {
     let comp = offsets1.comp();
-    let n1 = offsets1.n_fields();
+    let n_key = if index.is_normalized() {
+        index.n_unique_in_tree()
+    } else {
+        usize::MAX
+    };
+    let n1 = offsets1.n_fields().min(n_key);
     let n2 = offsets2.n_fields();
     let mut cur_field = *matched_fields;
     let mut cur_bytes = *matched_bytes;
@@ -545,4 +552,143 @@ pub fn cmp_dfield_dfield(
     let da = if a.dfield_is_null() { None } else { Some(&a.data[..a.len]) };
     let db = if b.dfield_is_null() { None } else { Some(&b.data[..b.len]) };
     cmp_data_data(cmp, a.dtype.m_type, a.dtype.pr_type as u32, da, db)
+}
+
+/// The key bytes of a search tuple of a normalised index: its first
+/// `n_fields_cmp` fields (never more than the key), back to back. Keys of
+/// up to [`TUPLE_KEY_INLINE`] bytes need no allocation.
+pub struct TupleKey {
+    n_fields: usize,
+    len: usize,
+    inline: [u8; TUPLE_KEY_INLINE],
+    /// The key if it is longer than `inline`.
+    heap: Vec<u8>,
+}
+
+/// The longest key a [`TupleKey`] holds without an allocation.
+const TUPLE_KEY_INLINE: usize = 64;
+
+fn field_bytes(f: &DField) -> &[u8] {
+    &f.data[..f.len.min(f.data.len())]
+}
+
+impl TupleKey {
+    /// The key of `tuple`, or `None` if `index` is not normalised.
+    pub fn new(
+        index: &IndexDef,
+        tuple: &DTuple,
+    ) -> Result<Option<Self>, DbErr> {
+        if !index.is_normalized() {
+            return Ok(None);
+        }
+        let n_fields = tuple.n_fields_cmp.min(index.n_unique_in_tree());
+        let fields = tuple.fields.get(..n_fields).ok_or(DbErr::Corruption)?;
+        if fields.iter().any(|f| f.len == UNIV_SQL_NULL) {
+            // NULL has an encoding too: this tuple is not encoded.
+            return Err(DbErr::Corruption);
+        }
+        let len = fields.iter().map(|f| field_bytes(f).len()).sum();
+        let mut key = TupleKey {
+            n_fields,
+            len,
+            inline: [0; TUPLE_KEY_INLINE],
+            heap: Vec::new(),
+        };
+        if len <= TUPLE_KEY_INLINE {
+            let mut at = 0;
+            for f in fields.iter().map(field_bytes) {
+                key.inline[at..at + f.len()].copy_from_slice(f);
+                at += f.len();
+            }
+        } else {
+            key.heap.reserve_exact(len);
+            for f in fields {
+                key.heap.extend_from_slice(field_bytes(f));
+            }
+        }
+        Ok(Some(key))
+    }
+
+    /// The key bytes.
+    pub fn bytes(&self) -> &[u8] {
+        if self.len <= TUPLE_KEY_INLINE {
+            &self.inline[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+
+    /// The matched fields of `tuple`, and the bytes matched in the next
+    /// one, if `len` bytes of the key match. The last field counts as
+    /// matched only if it is `complete`, not just a prefix of a value.
+    pub fn matched_fields(
+        &self,
+        tuple: &DTuple,
+        mut len: usize,
+        complete: bool,
+    ) -> (usize, usize) {
+        for (i, f) in tuple.fields[..self.n_fields].iter().enumerate() {
+            let n = field_bytes(f).len();
+            let prefix = i + 1 == self.n_fields && !complete;
+            if len < n || (len == n && prefix) {
+                return (i, len);
+            }
+            len -= n;
+        }
+        (self.n_fields, 0)
+    }
+
+    /// Whether the key, known to be a prefix of the record's bytes, ends
+    /// where a field of the record ends. If not, the last field of the
+    /// tuple is a prefix of a value and sorts before the record.
+    pub fn is_complete(&self, b: &[u8], rec: usize, index: &IndexDef) -> bool {
+        rec_key_len(b, rec, index, self.n_fields) == Some(self.len)
+    }
+}
+
+/// The length of the first `n` fields of a record of a normalised index,
+/// which must be key fields: neither NULL nor stored externally. `None`
+/// if the header is damaged.
+fn rec_key_len(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n: usize,
+) -> Option<usize> {
+    if n == 0 {
+        return Some(0);
+    }
+    if !index.comp {
+        // The header has the end offset of every field.
+        let ends = rec.checked_sub(REC_N_OLD_EXTRA_BYTES)?;
+        return Some(if rec_get_1byte_offs_flag(b, rec) {
+            let end = *b.get(ends.checked_sub(n)?)?;
+            end as usize & !REC_1BYTE_SQL_NULL_MASK
+        } else {
+            let p = ends.checked_sub(2 * n)?;
+            let end = u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]);
+            end as usize & !(REC_2BYTE_SQL_NULL_MASK | REC_2BYTE_EXTERN_MASK)
+        });
+    }
+    // The lengths go down from the NULL bits.
+    let mut at =
+        rec.checked_sub(REC_N_NEW_EXTRA_BYTES + index.n_nullable.div_ceil(8))?;
+    let mut next = || {
+        at = at.checked_sub(1)?;
+        b.get(at).map(|&x| x as usize)
+    };
+    let mut sum = 0;
+    for f in index.fields.get(..n)? {
+        sum += if f.fixed_len != 0 {
+            f.fixed_len as usize
+        } else {
+            let len = next()?;
+            if f.is_big() && len & 0x80 != 0 {
+                (len & 0x3F) << 8 | next()?
+            } else {
+                len
+            }
+        };
+    }
+    Some(sum)
 }

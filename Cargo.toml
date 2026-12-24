@@ -72,3 +72,7 @@ harness = false
 [[bench]]
 name = "eviction"
 harness = false
+
+[[bench]]
+name = "page_search"
+harness = false
