@@ -1,0 +1,60 @@
+# Scenarios for simulation testing
+
+This is the catalogue of situations in which the engine could go wrong: which operations, threads or failures meet, what must hold, and whether a test covers it today (#338). The scenarios are in five files, one for each part of the engine and one for what falls between them:
+
+- [Log, recovery and files](simulation/log.md)
+- [Transactions, locks, old versions and purge](simulation/transactions.md)
+- [Trees, buffer pool, space and insert buffer](simulation/trees.md)
+- [Tables, startup, shutdown, the API and I/O errors](simulation/tables.md)
+- [Between the parts](simulation/between.md), with a matrix that names the scenarios for every pair of activities
+
+Scenario ids are unique only within a file, so refer to one as `log A7` or `trees G2`. A few situations touch two parts and are in both files.
+
+## Coverage
+
+As of 24 December 2026:
+
+| File | Scenarios | Covered | By luck | Known bug | None | High risk |
+|---|---:|---:|---:|---:|---:|---:|
+| Log | 94 | 11 | 26 | 7 | 50 | 64 |
+| Transactions | 114 | 32 | 24 | 2 | 56 | 71 |
+| Trees | 135 | 16 | 57 | 0 | 62 | 78 |
+| Tables | 140 | 18 | 21 | 0 | 101 | 87 |
+| Between | 17 | 0 | 1 | 0 | 16 | 8 |
+| **Sum** | **500** | **77** | **129** | **9** | **285** | **308** |
+
+- **Covered** means that a test produces the situation on purpose and checks the rule.
+- **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
+- **Known bug** means that an ignored test shows the engine failing.
+
+The lists were made by reading the code. Some "covered" and "by luck" entries refer to the power failure tests of #310. The pure page and record code was only searched for waits, locks and panics, so its behavior on damaged pages is not in the lists.
+
+## Suspected bugs
+
+Each file also lists suspected bugs. **A suspicion is not a bug until a test shows it.** Several lists may name the same one. Confirmed so far (the issue says whether a bug is fixed):
+
+| Bug | Where | Issue |
+|---|---|---|
+| Updates and deletes through a cursor older than an index don't maintain the index | tables B2 | #344 |
+| An insert that waits behind the creation of an index misses the index | tables B3 | #344 |
+| A queued drop deletes a new table of the same name | tables B1 | #344 |
+| A crash after dropping one table and indexing another deletes the second one | between R1 | #346 |
+| A crash after dropping two tables leaves the second one damaged | between R3 | #346 |
+| A savepoint rollback over a drop leaves a damaged table | between R4 | #346 |
+
+## What the missing tests need
+
+Most gaps come from a few missing tools, so these come first:
+
+1. **Cancelled futures.** A wrapper polls an operation `n` times and then drops it, for every `n`. Afterwards the test checks the trees and the rows. It needs no simulator, and it covers statements, commits, rollbacks and DDL. The README promises that dropping an engine future is safe.
+2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
+3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure.
+4. **Events** (#332), to stop or crash at a named step instead of a random one.
+5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer and the latches of the pool have to use the locks from `ut0sync`.
+
+## Rules for a new test
+
+- It produces its scenario on purpose, and checks that the situation really happened.
+- It finds a bug that was planted for it. If that isn't possible, the test says why.
+- It names the scenario's id, and the catalogue names the test.
+- Its hooks don't exist in release builds.
