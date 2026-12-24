@@ -239,6 +239,13 @@ pub enum Plant {
     /// A locking read of a secondary index doesn't see the locks that only
     /// the transaction ids of the rows tell of.
     SecondaryLocksForgotten,
+    /// Purge removes a row by its key, though it was inserted again.
+    PurgeTakesNewRow,
+    /// Purge removes an index entry that a later version of the row has
+    /// again.
+    PurgeForgetsVersions,
+    /// A drop forgets a page whose write still runs.
+    DropDuringWrite,
     /// A shutdown goes on while recovery's rollback still runs.
     RollbackNotAwaited,
     /// A shutdown has to wait until purge has nothing left to do.
