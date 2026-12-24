@@ -22,8 +22,8 @@ use tokio::{task::Id, time::timeout};
 
 use crate::{
     api::{
-        ColAttr, ColType, DbErr, Engine, LckMode, ShutdownMode, TableSchema,
-        TblFmt, Trx,
+        ColAttr, ColType, DbErr, Engine, LckMode, ShutdownMode, SrchMode,
+        TableSchema, TblFmt, Trx,
     },
     btr::{btr0btr::frame, btr0io::PageLatch},
     fil::fil0types::{FilHeader, FilPageType},
@@ -31,23 +31,26 @@ use crate::{
     ibuf::{
         ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free},
         ibuf0ibuf::mtr_on,
-        ibuf0types::IBUF_BITMAP_FREE,
+        ibuf0types::{
+            IBUF_BITMAP_FREE, IBUF_SPACE_ID, IBUF_TREE_ROOT_PAGE_NO,
+        },
     },
     innodb::innodb0types::{self, Lsn, PageId},
     lock::lock0types::LockMode,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
+    srv::srv0engine::SrvShutdown,
     tests::{
         test0event::{
-            ChangeUndone, ChangesCommitted, DiskWrite, FileRenamed,
-            FileSynced, MergedEntryDeleted, PageWritten, Trace, UndoRecPurged,
-            WriteAsked,
+            ChangeUndone, ChangesCommitted, CheckpointStarted, DiskWrite,
+            FileRenamed, FileSynced, LogRecovered, MergedEntryDeleted,
+            PageWritten, Trace, UndoRecPurged, WriteAsked,
         },
         test0rules::{self, Plant},
         test0sim::Files,
         test0sim_engine::{
             Found, Machine, Op, Rows, SHARED, Tables, apply, as_found, begin,
-            difference, dml, read_all, scan,
+            difference, dml, read_all, scan, v_of,
         },
     },
 };
@@ -1145,5 +1148,145 @@ fn bug_a_large_value_loses_commits_of_others() {
                 assert!(why.is_some_and(|w| w.starts_with("startup: ")));
             }
         }
+    });
+}
+
+/// The files after a shutdown that has left [`BUFFERED`] rows in the insert
+/// buffer, and what was committed.
+fn with_buffered_rows() -> (Files, Tables) {
+    let mut now = no_rows();
+    let mut files = None;
+    Machine::run(|m| {
+        // The restart in between has emptied the buffer pool.
+        for ops in [put(1..1500, 1000), put(BUFFERED, 5000)] {
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), now.clone());
+                w.run(&ops, false).await;
+                now = w.now;
+                e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+            });
+        }
+        files = Some(m.disk.files());
+    });
+    (files.unwrap(), now)
+}
+
+const BUFFERED: std::ops::Range<u32> = 2000..2150;
+
+/// The caller of a read drops it while the read waits for the insert buffer,
+/// to merge it into its page. The shutdown waits for the merge before its last
+/// checkpoint, so that the next start has nothing to recover.
+#[test]
+fn a_shutdown_in_a_merge() {
+    let (files, now) = with_buffered_rows();
+    for mode in MODES {
+        Machine::run_on(Some(&files), |m| {
+            let last_change = || {
+                let trace = m.events.trace();
+                let last = trace.all::<ChangesCommitted>();
+                last.filter_map(|c| c.lsns).last().unwrap().1
+            };
+            m.live(async |e| {
+                let trx = begin(&e).await;
+                let srv = e.srv().unwrap().clone();
+                let root = PageId {
+                    space_id: IBUF_SPACE_ID,
+                    page_no: IBUF_TREE_ROOT_PAGE_NO,
+                };
+                let mut io = mtr_on(&srv.stack);
+                io.latch_page(root, PageLatch::X).await.unwrap();
+                let e2 = e.clone();
+                let user = tokio::spawn(async move {
+                    scan(&e2, &trx, SHARED[0].0, Some("by_v")).await;
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                user.abort();
+                let mut end = tokio::spawn(e.shutdown(mode));
+                let early = timeout(Duration::from_secs(60), &mut end).await;
+                assert!(early.is_err(), "{mode:?} doesn't wait");
+                let before = last_change();
+                io.commit().await.unwrap();
+                end.await.unwrap().unwrap();
+                assert!(last_change() > before, "there was no merge");
+                check_quiet(&m).await;
+            });
+            let last = last_change();
+            m.live(async |e| {
+                let trace = m.events.trace();
+                let log = trace.all::<LogRecovered>().last().unwrap();
+                assert_eq!(log.up_to, last, "{mode:?}");
+                if mode != ShutdownMode::NoBufpoolFlush {
+                    assert_eq!(log.checkpoint, last, "{mode:?}");
+                }
+                Work::new(e, now.clone()).check().await;
+            });
+        });
+    }
+}
+
+/// Reads look for rows that are still in the insert buffer. They wait at the
+/// root while the shutdown begins. It must not take the insert buffer away
+/// from them, or they don't find the rows.
+#[test]
+fn a_shutdown_waits_for_running_reads() {
+    let (files, _) = with_buffered_rows();
+    for mode in MODES {
+        Machine::run_on(Some(&files), |m| {
+            m.live(async |e| {
+                let srv = e.srv().unwrap().clone();
+                let id = e.table_get_id(SHARED[0].0).await.unwrap();
+                let table = srv.dict.table_get_on_id_in_cache(id.0).unwrap();
+                let by_v = table.indexes.iter().find(|i| !i.is_clust());
+                let page_no = by_v.unwrap().page;
+                let root = PageId { space_id: table.space, page_no };
+                let mut io = mtr_on(&srv.stack);
+                io.latch_page(root, PageLatch::X).await.unwrap();
+                let read = async |e: Engine, id: u32| {
+                    let trx = begin(&e).await;
+                    let rows = e.open_table(SHARED[0].0, Some(&trx)).await?;
+                    let mut c = rows.open_index_using_name("by_v").await?;
+                    let mut key = c.sec_search_tuple_create();
+                    key.col_set_value(0, Some(&v_of(5000 + u64::from(id))))?;
+                    c.moveto(&key, SrchMode::Ge).await.into_result()
+                };
+                let reads: Vec<_> = BUFFERED
+                    .map(|id| tokio::spawn(read(e.clone(), id)))
+                    .collect();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let end = tokio::spawn(e.shutdown(mode));
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                io.commit().await.unwrap();
+                for (id, read) in BUFFERED.zip(reads) {
+                    let found = read.await.unwrap();
+                    assert!(
+                        matches!(found, Ok(0)),
+                        "{mode:?} {id}: {found:?}"
+                    );
+                }
+                end.await.unwrap().unwrap();
+                check_quiet(&m).await;
+            });
+        });
+    }
+}
+
+/// A second shutdown doesn't return before the first has ended.
+#[test]
+fn two_shutdowns_at_once() {
+    check(|m| {
+        m.live(async |e| {
+            let srv = e.srv().unwrap().clone();
+            let last = m.events.pause_at(|_: &CheckpointStarted| true);
+            let first = tokio::spawn(e.shutdown(ShutdownMode::Normal));
+            let last = last.reached().await;
+            let second = srv.shutdown(SrvShutdown::Normal);
+            tokio::pin!(second);
+            let early = timeout(Duration::from_secs(60), &mut second).await;
+            assert!(early.is_err(), "the second returns early");
+            drop(last);
+            second.await.unwrap();
+            assert!(first.is_finished());
+            first.await.unwrap().unwrap();
+        });
     });
 }

@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 95 | 37 | 15 | 0 | 43 | 65 |
 | Transactions | 114 | 61 | 14 | 1 | 38 | 71 |
 | Trees | 135 | 49 | 41 | 2 | 43 | 78 |
-| Tables | 141 | 41 | 19 | 0 | 81 | 88 |
+| Tables | 141 | 42 | 19 | 0 | 80 | 88 |
 | Between | 17 | 4 | 0 | 3 | 10 | 8 |
-| **Sum** | **502** | **192** | **89** | **6** | **215** | **310** |
+| **Sum** | **502** | **193** | **89** | **6** | **214** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -65,6 +65,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Transaction ids can be given out twice after a crash | transactions B14 | #338 |
 | Row ids can be given out twice after a crash, if many inserts wait at once | transactions T-S17 | #338 |
 | Calls that run when a shutdown begins change pages after its last checkpoint | tables D11, transactions T-C16 | #338 |
+| Reads that run when a shutdown begins miss rows that are in the insert buffer | tables D11 | #338 |
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |

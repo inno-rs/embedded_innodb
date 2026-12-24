@@ -606,6 +606,7 @@ impl<'t> Cursor<'t> {
         trx.ready().await?;
         let srv = self.srv()?;
         let index = self.index;
+        let reading = srv.trx_sys.begin_read()?;
         let l = self.live()?;
         let r = row_search_for_client(
             &srv.row_env(),
@@ -616,6 +617,7 @@ impl<'t> Cursor<'t> {
             dir,
         )
         .await;
+        drop(reading);
         l.cache_ix = if index != 0 && l.pb.need_to_access_clustered {
             0
         } else {
@@ -990,6 +992,7 @@ async fn read_at(
     p: &mut BtrPcur,
 ) -> Result<Option<RecCopy>> {
     let ri = &rt.indexes[ix];
+    let _reading = srv.trx_sys.begin_read()?;
     let mut io = srv.io.mtr().await?;
     let r = async {
         if !p.restore_position(&mut io, &ri.def, BTR_SEARCH_LEAF).await? {
@@ -1017,6 +1020,7 @@ async fn read_tuple(
     let by_col = tuple.kind() == TupleKind::Row;
     let n = rec.n_fields().min(ri.dict.fields.len());
     let values = ri.values(rec)?;
+    let mut reading = None;
     let mut ext_io = None;
     for i in 0..n {
         let dst = if by_col { ri.col_no(i) } else { i };
@@ -1026,6 +1030,7 @@ async fn read_tuple(
         let v = match values.get(i)? {
             Some(d) if rec.is_ext(i) => {
                 if ext_io.is_none() {
+                    reading = Some(srv.trx_sys.begin_read()?);
                     ext_io = Some(srv.io.mtr().await?);
                 }
                 let io = ext_io.as_mut().expect("set");
@@ -1039,6 +1044,7 @@ async fn read_tuple(
     if let Some(mut io) = ext_io {
         io.commit().await?;
     }
+    drop(reading);
     Ok(())
 }
 

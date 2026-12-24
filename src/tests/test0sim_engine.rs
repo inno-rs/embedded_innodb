@@ -329,7 +329,7 @@ fn config(mode: u64, flush_method: &str, log_file_size: u64) -> Config {
 }
 
 /// `v`: a random secondary key and a filler.
-fn v_of(seed: u64) -> Vec<u8> {
+pub(super) fn v_of(seed: u64) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let k = r.below(100_000_000);
     let mut v = format!("{k:08}").into_bytes();

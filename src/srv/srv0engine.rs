@@ -368,6 +368,8 @@ pub struct Srv {
     data_lock: Mutex<Option<Arc<dyn IoFile>>>,
     tasks: Mutex<Option<Tasks>>,
     shut_down: AtomicBool,
+    /// Held by [`Srv::shutdown`].
+    shutting_down: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Srv {
@@ -888,6 +890,7 @@ impl Srv {
             data_lock: Mutex::new(data.lock),
             tasks: Mutex::new(None),
             shut_down: AtomicBool::new(false),
+            shutting_down: tokio::sync::Mutex::new(()),
         });
 
         // The rollback of dictionary transactions and the clean-up after it
@@ -1202,13 +1205,15 @@ impl Srv {
         self.purge.trim_below_lsn(&mut purger, lsn).await
     }
 
-    /// Whether [`Srv::shutdown`] has run.
+    /// Whether [`Srv::shutdown`] has begun.
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::Acquire)
     }
 
     /// `innobase_shutdown` / `logs_empty_and_mark_files_at_shutdown`.
+    /// A second call only waits for the first.
     pub async fn shutdown(&self, mode: SrvShutdown) -> Result<(), DbErr> {
+        let _one = self.shutting_down.lock().await;
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -1274,10 +1279,16 @@ impl Srv {
             }
         }
         self.ibuf.uninstall();
+        // Before the last write of the log: a page read whose caller has
+        // dropped it still merges the insert buffer.
+        let flush = match mode {
+            SrvShutdown::NoBufpoolFlush => ShutdownFlush::NoFlush,
+            _ => ShutdownFlush::Normal,
+        };
+        note(self.stack.pool.shutdown(flush).await);
         match mode {
             SrvShutdown::NoBufpoolFlush => {
                 note(self.log.flush_up_to(self.log.get_lsn()).await);
-                note(self.stack.pool.shutdown(ShutdownFlush::NoFlush).await);
             }
             _ => {
                 note(
@@ -1285,7 +1296,6 @@ impl Srv {
                         .make_checkpoint_at(&self.stack.pool, None, true)
                         .await,
                 );
-                note(self.stack.pool.shutdown(ShutdownFlush::Normal).await);
                 // In no-WAL mode the real log LSN never advanced; the data
                 // files' true flushed LSN is the in-memory LSN counter.
                 let lsn = match &self.lsn_source {

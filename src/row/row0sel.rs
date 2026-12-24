@@ -51,7 +51,7 @@ use crate::{
         row0types::{RecCopy, RowIndex, RowTable},
         row0vers::row_vers_build_for_consistent_read,
     },
-    trx::{trx0trx::Trx, trx0types::TrxState},
+    trx::trx0trx::Trx,
 };
 
 /// `FETCH_CACHE_SIZE`: rows in the row cache.
@@ -983,10 +983,7 @@ pub async fn row_search_for_client(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<(), DbErr> {
-    if trx.state() == TrxState::NotStarted {
-        let _running = env.sys.begin_operation()?;
-        trx.start_if_not_started().await?;
-    }
+    trx.start_if_not_started().await?;
     pb.resume = None;
     let table = pb.table.clone();
     loop {
