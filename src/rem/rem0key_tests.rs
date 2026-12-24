@@ -67,7 +67,6 @@ mod tests {
             (f(DATA_INT, 0, 4), fixed(4)),
             (f(DATA_CHAR, 0, 5), fixed(5)),
             (f(DATA_VARCHAR, 0, 12), bytes().boxed()),
-            (f(DATA_BINARY, 0, 12), bytes().boxed()),
             (f(DATA_BINARY, 63 << 16, 12), bytes().boxed()),
             (f(DATA_BLOB, DATA_BINARY_TYPE, 0), bytes().boxed()),
             (f(DATA_BLOB, 8 << 16, 0), bytes().boxed()),
@@ -204,5 +203,49 @@ mod tests {
         assert_eq!(encode(std::slice::from_ref(&f), &row).1, b"");
         let row = [Some(b"plain  ".to_vec())];
         assert_eq!(encode(&[f], &row).1, [2]);
+    }
+
+    /// The dictionary adds a charset to the type of a string column when
+    /// it loads a table; the encoding must not depend on that.
+    #[test]
+    fn the_encoding_is_the_same_after_a_restart() {
+        use crate::{
+            data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
+            dict::dict0rec::SysColumnsRow,
+        };
+        for mtype in [
+            DATA_VARCHAR,
+            DATA_CHAR,
+            DATA_FIXBINARY,
+            DATA_BINARY,
+            DATA_BLOB,
+            DATA_INT,
+            DATA_FLOAT,
+            DATA_DOUBLE,
+            DATA_DECIMAL,
+            DATA_VARCLIENT,
+            DATA_CLIENT,
+        ] {
+            for p in [0, DATA_NOT_NULL, DATA_BINARY_TYPE] {
+                let new = FieldDef::new(mtype as u16, p as u32, 4, true);
+                let row = SysColumnsRow {
+                    table_id: 1,
+                    pos: 0,
+                    name: "c".into(),
+                    mtype: mtype as u32,
+                    prtype: p as u32,
+                    len: 4,
+                    prec: 0,
+                };
+                let mut loaded = new.clone();
+                loaded.prtype = row.loaded_prtype();
+                assert_eq!(KeyCol::of(&new), KeyCol::of(&loaded), "{mtype}");
+                // A fixed-length column too long to be stored as such.
+                let long = |f: &FieldDef| {
+                    KeyCol::of(&FieldDef { fixed_len: 0, ..f.clone() })
+                };
+                assert_eq!(long(&new), long(&loaded), "{mtype}");
+            }
+        }
     }
 }

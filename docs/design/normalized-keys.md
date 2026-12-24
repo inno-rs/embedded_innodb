@@ -48,3 +48,12 @@ records and the insert buffer. Conversions happen only
   secondary record to clustered reference, foreign key checks.
 
 "Does the key contain NULL" must look at the encoding (`KeyCol::is_null`).
+
+## Differences from the typed order
+
+`VARBINARY` and `BINARY` keys are compared as exact bytes. The typed
+comparison of records pads them with spaces, because it cuts off the charset
+that says not to (1.0.6 does the same), so there `a` equals `a` followed by a
+space. The new format doesn't copy that. A change to `KeyCol` must not depend
+on anything in `prtype` that differs between a new table and the same table
+after a restart (`SysColumnsRow::loaded_prtype`).
