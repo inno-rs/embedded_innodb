@@ -730,6 +730,8 @@ pub struct TableShared {
     stats: Mutex<TableStats>,
     /// See [`Self::truncate_lsn`].
     truncate_lsn: AtomicU64,
+    /// See [`Self::ddl_trx`].
+    ddl_trx: AtomicU64,
 }
 
 impl TableShared {
@@ -757,6 +759,16 @@ impl TableShared {
 
     pub(crate) fn set_truncate_lsn(&self, lsn: u64) {
         self.truncate_lsn.store(lsn, Ordering::Release);
+    }
+
+    /// The last transaction that created or renamed the table, or 0. Until
+    /// it ends, the table is hidden from the others.
+    pub(crate) fn ddl_trx(&self) -> u64 {
+        self.ddl_trx.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_ddl_trx(&self, trx_id: u64) {
+        self.ddl_trx.store(trx_id, Ordering::Release);
     }
 
     /// `n_foreign_key_checks_running`.

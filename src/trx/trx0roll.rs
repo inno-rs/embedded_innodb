@@ -68,6 +68,11 @@ pub trait RowUndo: Send {
         trx: &Trx,
         rec: &UndoRecToApply,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
+
+    /// All records are undone, but the transaction still has its locks.
+    fn finish(&mut self, _trx: &Trx) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// `trx_roll_try_truncate`: frees the undo pages the rollback emptied
@@ -218,6 +223,7 @@ impl Trx {
                 row.undo_modify(self, &rec).await?;
             }
         }
+        row.finish(self).await;
         if savept.is_none() {
             self.commit().await?;
         }

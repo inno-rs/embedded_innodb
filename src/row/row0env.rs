@@ -8,7 +8,10 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use parking_lot::RwLock;
 
 use crate::{
-    dict::{dict0dict::DictSys, dict0mem::DictTable},
+    dict::{
+        dict0dict::{DictMutexGuard, DictSys},
+        dict0mem::DictTable,
+    },
     innodb::innodb0types::DbErr,
     lock::{
         lock0lock::{LockSys, LockWait},
@@ -34,6 +37,14 @@ pub trait TableLoader: Send + Sync {
         &'a self,
         name: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>;
+
+    /// Loads the tables `ids` again, whose definitions a rollback undid
+    /// (`DictLoader::reload_tables`).
+    fn reload<'a>(
+        &'a self,
+        g: &'a DictMutexGuard,
+        ids: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 /// The dictionary as the row layer sees it: the cache (with the foreign
@@ -208,7 +219,7 @@ impl RowEnv {
     /// The [`RowUndo`](crate::trx::trx0roll::RowUndo) of this
     /// environment.
     pub fn undoer(&self) -> RowUndoer {
-        RowUndoer { env: self.clone() }
+        RowUndoer::new(self.clone())
     }
 
     /// The [`RowPurge`](crate::trx::trx0purge::RowPurge) of this

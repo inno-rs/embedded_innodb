@@ -2556,3 +2556,503 @@ async fn rollback_uses_the_dictionary_latch_of_its_transaction(
     assert_eq!(count_rows(&e, None).await, 10);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// An index `by_b` on the column `b` of the table `name`, in `trx`.
+async fn index_by_b(trx: &Trx, name: &str) -> IndexId {
+    let mut idx = trx.index_schema_create("by_b", name).await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    trx.index_create(&idx).await.unwrap()
+}
+
+/// What another transaction gets for the table `name`: the number of rows,
+/// or the error.
+async fn seen(e: &Engine, name: &str) -> std::result::Result<u32, DbErr> {
+    rows_of(e, name).await.map_err(|err| err.code())
+}
+
+/// Whether another transaction finds an index `by_b` on the table `name`.
+async fn has_by_b(e: &Engine, name: &str) -> bool {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let found = {
+        let c = e.open_table(name, Some(&trx)).await.unwrap();
+        match c.open_index_using_name("by_b").await {
+            Ok(_) => true,
+            Err(err) => {
+                assert_eq!(err.code(), DbErr::TableNotFound);
+                false
+            }
+        }
+    };
+    trx.commit().await.unwrap();
+    found
+}
+
+/// Creates the table `name` with the columns `a` (the key) and `b` in
+/// `trx`.
+async fn create_in(trx: &Trx, name: &str) -> TableId {
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap()
+}
+
+/// An engine with the table `db/a`, which has 10 rows. The tables are in
+/// the system tablespace: a rollback leaves the file of a new table, so
+/// that its name can't be used again (#346).
+async fn start_with_a(dir: &std::path::Path) -> Engine {
+    let e = Engine::startup(config_in(dir), None).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    create_ab(&e, "db/a", 10).await;
+    e
+}
+
+/// Ends or undoes `trx` in the way `how`. All that it did is undone.
+async fn undo(trx: Trx, how: &str) {
+    match how {
+        "savepoint" => {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            trx.commit().await.unwrap();
+        }
+        "rollback" => trx.rollback().await.unwrap(),
+        "release" => trx.release().await.unwrap(),
+        _ => {
+            // Rolled back in the background.
+            let t = trx.itrx().unwrap().clone();
+            drop(trx);
+            while t.state() != crate::trx::trx0types::TrxState::NotStarted {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+/// After the rollback of a DDL statement, the table has its old name and
+/// indexes, and the new names are free, before and after a restart. This
+/// is so with and without the dictionary latch.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_of_a_ddl_restores_the_definitions(
+    #[values("create", "rename", "index")] ddl: &str,
+    #[values("savepoint", "rollback", "release", "drop")] how: &str,
+    #[values(true, false)] latched: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    match ddl {
+        "create" => {
+            create_in(&trx, "db/n").await;
+            change_ab(&e, &trx, "db/n", "insert").await;
+        }
+        "rename" => trx.table_rename("db/a", "db/n").await.unwrap(),
+        _ => {
+            index_by_b(&trx, "db/a").await;
+        }
+    }
+    if !latched {
+        trx.schema_unlock().await.unwrap();
+    }
+    no_deadlock(undo(trx, how)).await;
+    assert_eq!(seen(&e, "db/a").await, Ok(10));
+    assert_eq!(seen(&e, "db/n").await, Err(DbErr::TableNotFound));
+    assert!(!has_by_b(&e, "db/a").await);
+
+    // Both names and the name of the index can be used.
+    create_ab(&e, "db/n", 3).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/m").await.unwrap();
+    index_by_b(&trx, "db/m").await;
+    trx.commit().await.unwrap();
+    create_ab(&e, "db/a", 5).await;
+    let check = async |e: &Engine| {
+        for (name, n) in [("db/a", 5), ("db/m", 10), ("db/n", 3)] {
+            assert_eq!(seen(e, name).await, Ok(n), "{name}");
+        }
+        assert!(has_by_b(e, "db/m").await);
+    };
+    check(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = restart(dir.path()).await;
+    check(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Rows that a transaction changed before and after a DDL statement on the
+/// same table are undone. When the rollback reaches the rows from before,
+/// the index has no tree any more.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_undoes_the_rows_around_a_ddl(
+    #[values("rename", "index", "rename index")] ddl: &str,
+    #[values("insert", "update", "delete")] change: &str,
+    #[values("savepoint", "rollback", "failed rename")] how: &str,
+    #[values(true, false)] latched: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    create_ab(&e, "db/b", 1).await;
+    let before = all_ab(&e, "db/a").await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    change_ab(&e, &trx, "db/a", change).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut name = "db/a";
+    if ddl.contains("rename") {
+        trx.table_rename("db/a", "db/n").await.unwrap();
+        name = "db/n";
+    }
+    if ddl.contains("index") {
+        index_by_b(&trx, name).await;
+    }
+    let other = if change == "insert" { "update" } else { "insert" };
+    change_ab(&e, &trx, name, other).await;
+    if how == "failed rename" {
+        // It rolls back the whole transaction.
+        let r = no_deadlock(trx.table_rename(name, "db/b")).await;
+        r.unwrap_err();
+        trx.rollback().await.unwrap();
+    } else {
+        if !latched {
+            trx.schema_unlock().await.unwrap();
+        }
+        no_deadlock(undo(trx, how)).await;
+    }
+    assert_eq!(all_ab(&e, "db/a").await, before);
+    assert!(!has_by_b(&e, "db/a").await);
+    // The new index has what the table has.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    index_by_b(&trx, "db/a").await;
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    {
+        let c = e.open_table("db/a", Some(&trx)).await.unwrap();
+        let mut c = c.open_index_using_name("by_b").await.unwrap();
+        let mut n = 0;
+        let mut r = c.first().await;
+        while r.is_ok() {
+            n += 1;
+            r = c.next().await;
+        }
+        assert_eq!(n, before.len());
+    }
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = restart(dir.path()).await;
+    assert_eq!(all_ab(&e, "db/a").await, before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Other transactions don't see what a transaction creates or renames
+/// before it commits, by name or by id. It sees it itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uncommitted_definitions_are_hidden_from_others() {
+    let not_found = Err(DbErr::TableNotFound);
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    create_ab(&e, "db/b", 20).await;
+    let id_a = e.table_get_id("db/a").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let other = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let by_id = async |id| {
+        let r = e.open_table_using_id(id, Some(&other)).await;
+        r.map(|_| ()).map_err(|err| err.code())
+    };
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let id_n = create_in(&trx, "db/n").await;
+    trx.table_rename("db/a", "db/r").await.unwrap();
+    let index = index_by_b(&trx, "db/b").await;
+    trx.schema_unlock().await.unwrap();
+
+    for name in ["db/n", "db/a", "db/r"] {
+        assert_eq!(seen(&e, name).await, not_found, "{name}");
+        // Nor without a transaction.
+        let r = e.open_table(name, None).await.map(|_| ());
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound, "{name}");
+    }
+    assert_eq!(by_id(id_n).await, Err(DbErr::TableNotFound));
+    assert_eq!(by_id(id_a).await, Err(DbErr::TableNotFound));
+    // Others can't drop or rename them, and the names are taken.
+    let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    ddl.schema_lock_exclusive().await.unwrap();
+    no_deadlock(async {
+        for name in ["db/n", "db/r"] {
+            let r = ddl.table_drop(name).await;
+            assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+            let r = ddl.table_rename(name, "db/x").await;
+            assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+            let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+            s.add_u32_col("a").unwrap();
+            let r = ddl.table_create(&s).await;
+            assert_eq!(r.unwrap_err().code(), DbErr::TableIsBeingUsed);
+        }
+    })
+    .await;
+    ddl.rollback().await.unwrap();
+    // The table can be read, but not with the new index.
+    assert_eq!(seen(&e, "db/b").await, Ok(20));
+    assert!(!has_by_b(&e, "db/b").await);
+    let r = e.open_index_using_id(index, Some(&other)).await;
+    assert_eq!(r.err().map(|err| err.code()), Some(DbErr::TableNotFound));
+    {
+        e.open_table("db/n", Some(&trx)).await.unwrap();
+        e.open_table("db/r", Some(&trx)).await.unwrap();
+        e.open_index_using_id(index, Some(&trx)).await.unwrap();
+        let c = e.open_table("db/b", Some(&trx)).await.unwrap();
+        c.open_index_using_name("by_b").await.unwrap();
+    }
+
+    // Undone, but the transaction goes on.
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    assert_eq!(seen(&e, "db/a").await, Ok(10));
+    assert_eq!(by_id(id_a).await, Ok(()));
+    for name in ["db/n", "db/r"] {
+        assert_eq!(seen(&e, name).await, not_found, "{name}");
+    }
+
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/r").await.unwrap();
+    trx.savepoint_take(b"t").await.unwrap();
+    index_by_b(&trx, "db/r").await;
+    trx.savepoint_rollback(Some(b"t")).await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    // The rename is still not committed.
+    assert_eq!(seen(&e, "db/r").await, not_found);
+    trx.commit().await.unwrap();
+    assert_eq!(seen(&e, "db/r").await, Ok(10));
+    assert_eq!(by_id(id_a).await, Ok(()));
+    other.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The tables get their names back, also when another table of the same
+/// transaction has the name now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_of_swapped_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    create_ab(&e, "db/b", 20).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/t").await.unwrap();
+    trx.table_rename("db/b", "db/a").await.unwrap();
+    trx.table_rename("db/t", "db/b").await.unwrap();
+    trx.rollback().await.unwrap();
+    assert_eq!(seen(&e, "db/a").await, Ok(10));
+    assert_eq!(seen(&e, "db/b").await, Ok(20));
+    assert_eq!(seen(&e, "db/t").await, Err(DbErr::TableNotFound));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A definition that is loaded again keeps what only the memory has: the
+/// number of open cursors and the transactions that created the indexes.
+/// The table is found by its id, although an old name of it, which purge
+/// has not removed yet, comes first there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloaded_definition_keeps_its_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    // Its read view is from before the rename and the index, and purge
+    // waits for it.
+    let old = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    e.open_table("db/a", Some(&old)).await.unwrap().first().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/b").await.unwrap();
+    index_by_b(&trx, "db/b").await;
+    trx.commit().await.unwrap();
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let cursor = e.open_table("db/b", Some(&trx)).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/b", "db/c").await.unwrap();
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    assert_eq!(seen(&e, "db/c").await, Err(DbErr::TableNotFound));
+    {
+        let c = e.open_table("db/b", Some(&old)).await.unwrap();
+        let mut c = c.open_index_using_name("by_b").await.unwrap();
+        let r = c.first().await;
+        assert_eq!(r.unwrap_err().code(), DbErr::MissingHistory);
+    }
+    // The cursor is counted: the table is dropped once it is closed.
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/b").await.unwrap();
+    let srv = e.srv().unwrap();
+    assert_eq!(srv.dict.background_drop_list().len(), 1);
+    drop(cursor);
+    trx.commit().await.unwrap();
+    old.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A foreign key is checked as before after a rename of one of its tables,
+/// or a new index on it, is rolled back.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_of_a_ddl_keeps_the_foreign_keys(
+    #[values("db/a", "db/c")] table: &str,
+    #[values("rename", "index")] ddl: &str,
+) {
+    use crate::{dict::dict0crea::ForeignKeySpec, srv::srv0dict::SrvDdl};
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    create_ab(&e, "db/c", 0).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut idx = trx.index_schema_create("fk", "db/c").await.unwrap();
+    idx.add_col("b", 0).unwrap();
+    trx.index_create(&idx).await.unwrap();
+    {
+        // db/c.b references db/a.a.
+        let srv = e.srv().unwrap().clone();
+        let ops = SrvDdl::new(&srv, trx.itrx().unwrap()).await.unwrap();
+        let latch = trx.take_latch().unwrap();
+        let spec = ForeignKeySpec::new(&["b"], "a", &["a"]);
+        ops.ddl()
+            .add_foreign_constraints(&latch, &ops.dtrx, b"db/c", &[spec])
+            .await
+            .unwrap();
+        trx.restore_latch(latch);
+    }
+    trx.commit().await.unwrap();
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    match ddl {
+        "rename" => trx.table_rename(table, "db/n").await.unwrap(),
+        _ => {
+            index_by_b(&trx, table).await;
+        }
+    }
+    trx.rollback().await.unwrap();
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    {
+        let mut c = e.open_table("db/c", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, 1).unwrap();
+        row.write_u32(1, 50).unwrap();
+        let r = c.insert_row(&row).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+        row.clear();
+        row.write_u32(0, 1).unwrap();
+        row.write_u32(1, 0).unwrap();
+        c.insert_row(&row).await.unwrap();
+        // The first row of db/a is referenced now.
+        let mut c = e.open_table("db/a", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        c.first().await.unwrap();
+        let r = c.delete_row().await;
+        assert_eq!(r.unwrap_err().code(), DbErr::RowIsReferenced);
+    }
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Rows that another transaction commits through a cursor from before a
+/// rename are there under the old name, once the rename is rolled back or a
+/// crash undoes it (between N6).
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_others_survive_the_end_of_a_rename(
+    #[values(true, false)] crash: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with_a(dir.path()).await;
+    let other = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/a", Some(&other)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/n").await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, 100).unwrap();
+    row.write_u32(1, 100).unwrap();
+    c.insert_row(&row).await.unwrap();
+    drop(c);
+    other.commit().await.unwrap();
+    if crash {
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        drop(trx);
+        e = restart(dir.path()).await;
+    } else {
+        trx.rollback().await.unwrap();
+    }
+    assert_eq!(seen(&e, "db/a").await, Ok(11));
+    assert_eq!(seen(&e, "db/n").await, Err(DbErr::TableNotFound));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Recovery finishes the drop of a table that was renamed before. It looks
+/// for the table by its id, and purge has not removed the entry of the old
+/// name yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_during_the_drop_of_a_renamed_table_finishes_the_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    // Purge waits for its read view.
+    let old = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    e.open_table("db/a", Some(&old)).await.unwrap().first().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/b").await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/b").await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop((trx, old));
+
+    let e = restart(dir.path()).await;
+    for name in ["db/a", "db/b"] {
+        assert_eq!(seen(&e, name).await, Err(DbErr::TableNotFound));
+        create_ab(&e, name, 5).await;
+        assert_eq!(seen(&e, name).await, Ok(5));
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The ids of a new table and a new index are found before the commit, as in
+/// 1.0.6, but only the transaction that created them can open them by the
+/// ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ids_are_found_before_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let other = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let new_table = create_in(&trx, "db/n").await;
+    let new_index = index_by_b(&trx, "db/a").await;
+    trx.schema_unlock().await.unwrap();
+
+    let table = e.table_get_id("db/n").await.unwrap();
+    let index = e.index_get_id("db/a", "by_b").await.unwrap();
+    assert_eq!((table, index), (new_table, new_index));
+    e.open_table_using_id(table, Some(&trx)).await.unwrap();
+    e.open_index_using_id(index, Some(&trx)).await.unwrap();
+    let r = e.open_table_using_id(table, Some(&other)).await.map(|_| ());
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    let r = e.open_index_using_id(index, Some(&other)).await.map(|_| ());
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+
+    trx.commit().await.unwrap();
+    e.open_table_using_id(table, Some(&other)).await.unwrap();
+    e.open_index_using_id(index, Some(&other)).await.unwrap();
+    other.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

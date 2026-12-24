@@ -30,6 +30,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
     SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
+    api0ddl::is_hidden,
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -253,7 +254,10 @@ impl<'t> Cursor<'t> {
         let index = rt
             .indexes
             .iter()
-            .position(|i| i.dict.name == name)
+            .position(|i| {
+                i.dict.name == name
+                    && !is_hidden(&srv, self.trx, i.dict.trx_id)
+            })
             .ok_or_else(not_found)?;
         Cursor::open(self.engine.clone(), self.trx, rt, index)
     }

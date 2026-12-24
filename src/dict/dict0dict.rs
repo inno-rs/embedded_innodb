@@ -36,7 +36,7 @@ pub const DICT_IBFK: &[u8] = b"_ibfk_";
 
 /// The cache proper. Protected by `DictSys::cache`, a short-held mutex
 /// that is never held across an `.await`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DictCache {
     /// `table_id_hash`: the tables by id.
     tables: HashMap<u64, Arc<DictTable>>,
@@ -82,14 +82,18 @@ pub struct DictMutexGuard {
     _guard: OwnedMutexGuard<()>,
 }
 
+/// What the rollback of a transaction needs of the dictionary latch that
+/// is held for it: the dictionary mutex, which is part of the X latch.
+pub type HeldDictMutex = Option<DictMutexGuard>;
+
 /// The dictionary latch a transaction holds
 /// (`trx->dict_operation_lock_mode`).
 pub enum DictLatch {
     /// `RW_S_LATCH`: `dict_freeze_data_dictionary`.
-    Shared(OwnedRwLockReadGuard<()>, Arc<()>),
+    Shared(OwnedRwLockReadGuard<()>, Arc<HeldDictMutex>),
     /// `RW_X_LATCH`: `dict_lock_data_dictionary` (the operation latch in X
     /// mode and the dictionary mutex).
-    Exclusive(OwnedRwLockWriteGuard<()>, DictMutexGuard, Arc<()>),
+    Exclusive(OwnedRwLockWriteGuard<()>, Arc<HeldDictMutex>),
 }
 
 impl DictLatch {
@@ -101,16 +105,17 @@ impl DictLatch {
     /// The dictionary mutex guard of the X latch.
     pub fn mutex_guard(&self) -> Option<&DictMutexGuard> {
         match self {
-            DictLatch::Exclusive(_, m, _) => Some(m),
-            DictLatch::Shared(..) => None,
+            DictLatch::Exclusive(_, m) | DictLatch::Shared(_, m) => {
+                (**m).as_ref()
+            }
         }
     }
 
     /// A reference that lives as long as the latch is held.
-    pub fn held(&self) -> Weak<()> {
+    pub fn held(&self) -> Weak<HeldDictMutex> {
         match self {
-            DictLatch::Exclusive(_, _, t) | DictLatch::Shared(_, t) => {
-                Arc::downgrade(t)
+            DictLatch::Exclusive(_, m) | DictLatch::Shared(_, m) => {
+                Arc::downgrade(m)
             }
         }
     }
@@ -148,13 +153,13 @@ impl DictSys {
     pub async fn lock_data_dictionary(&self) -> DictLatch {
         let x = self.operation_lock.clone().write_owned().await;
         let m = self.mutex_enter().await;
-        DictLatch::Exclusive(x, m, Arc::new(()))
+        DictLatch::Exclusive(x, Arc::new(Some(m)))
     }
 
     /// `dict_freeze_data_dictionary`: S-latches the operation latch.
     pub async fn freeze_data_dictionary(&self) -> DictLatch {
         let s = self.operation_lock.clone().read_owned().await;
-        DictLatch::Shared(s, Arc::new(()))
+        DictLatch::Shared(s, Arc::new(None))
     }
 
     /// Whether anyone holds the operation latch, in either mode.
@@ -582,6 +587,59 @@ impl DictSys {
         c.names.remove(&t.name);
         c.lru.retain(|&id| id != table_id);
         Ok(t)
+    }
+
+    /// A copy of the cache without the tables `ids` and their constraints,
+    /// to load them again, and the names of the other tables of these
+    /// constraints. The copy has latches of its own.
+    pub(crate) fn copy_without(
+        &self,
+        ids: &[u64],
+    ) -> (DictSys, Vec<DictName>) {
+        let mut c = self.cache().clone();
+        let mut others = Vec::new();
+        for id in ids {
+            let Some(t) = c.tables.get(id).cloned() else { continue };
+            for f in t.foreign_list.iter().chain(&t.referenced_list) {
+                if let Some(f) = c.foreigns.get(f) {
+                    others.push(f.foreign_table_name.clone());
+                    others.push(f.referenced_table_name.clone());
+                }
+                Self::foreign_remove_locked(&mut c, f);
+            }
+            c.tables.remove(id);
+            c.names.remove(&t.name);
+            c.lru.retain(|i| i != id);
+        }
+        others.sort();
+        others.dedup();
+        others.retain(|n| c.names.contains_key(n));
+        let copy = DictSys::new();
+        *copy.cache() = c;
+        (copy, others)
+    }
+
+    /// Replaces the cache by `copy`, made by [`Self::copy_without`], in
+    /// which the tables `ids` were loaded again. They keep what is not in
+    /// the system tables: the object shared by all versions of a table,
+    /// which counts the open handles, and the creators of the indexes. The
+    /// caller has held the dictionary mutex since the copy was made.
+    pub(crate) fn publish(&self, copy: DictSys, ids: &[u64]) {
+        let mut new =
+            copy.cache.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut c = self.cache();
+        for id in ids {
+            let Some(old) = c.tables.get(id) else { continue };
+            let Some(t) = new.tables.get_mut(id) else { continue };
+            let t = Arc::make_mut(t);
+            t.shared = old.shared.clone();
+            for i in &mut t.indexes {
+                if let Some(old) = old.index_on_id(i.id) {
+                    Arc::make_mut(i).trx_id = old.trx_id;
+                }
+            }
+        }
+        *c = new;
     }
 
     /// `dict_foreign_remove_from_cache` with the cache locked.

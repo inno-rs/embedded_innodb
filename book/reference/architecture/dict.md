@@ -32,7 +32,17 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     in X / S mode). Purge and rollback hold it in S mode for each undo
     record, so that DDL can't free a tree they work in. 1.0.6 takes X for a
     rollback. If the transaction holds the latch itself, its rollback uses
-    that one.
+    that one. The undo of rows of the system tables needs the X mode.
+
+  A transaction remembers the tables that its DDL changes. When a rollback has
+  undone the rows of such a change in the system tables, `reload_tables`
+  (`dict0load.rs`) loads the tables again into a copy of the cache, which then
+  replaces the cache. That happens before the next row of a user table is
+  undone and before the locks are released. Until the transaction ends, other
+  transactions can't open a table that it created or renamed, or an index that
+  it created (`DB_TABLE_NOT_FOUND`), but `ib_table_get_id` and
+  `ib_index_get_id` find the ids. In 1.0.6 others can open them, and a rollback
+  leaves the cache as it is.
 
   Adding a duplicate table fails with `DB_DUPLICATE_KEY` and leaves the cached
   table untouched.
@@ -93,9 +103,9 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   Every operation runs in the caller's transaction and needs the X latch
   (otherwise `DB_SCHEMA_NOT_LOCKED`). As in 1.0.6, freeing a tree is not
   undoable: rolling back a DROP restores rows whose `PAGE_NO` is `FIL_NULL`.
-  Rolling back a CREATE frees the new trees (`row0uins`), and
-  `cleanup_after_rollback` then removes the table from the cache, as recovery
-  does for a `TRX_DICT_OP_TABLE` transaction.
+  Rolling back a CREATE frees the new trees (`row0uins`). After the rollback of
+  a `TRX_DICT_OP_TABLE` transaction, recovery drops what is left of the table
+  (`cleanup_after_rollback`).
 
   The DDL code reaches the rest of the engine through these traits, which the
   integration step implements:

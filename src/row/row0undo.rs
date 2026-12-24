@@ -20,7 +20,7 @@ use crate::{
         },
     },
     data::data0types::DTuple,
-    dict::dict0dict::DictLatch,
+    dict::dict0dict::{DictLatch, DictSys},
     innodb::innodb0types::DbErr,
     row::{
         row0env::RowEnv,
@@ -55,6 +55,10 @@ use crate::{
 pub struct RowUndoer {
     /// The environment.
     pub env: RowEnv,
+    /// The X latch of the dictionary, from the undo of a row of a system
+    /// table until the definitions are loaded again: a purge in between
+    /// would use the freed tree of an index.
+    latch: Option<DictLatch>,
 }
 
 /// `trx_undo_rec_get_row_ref`: the clustered index reference stored in
@@ -460,6 +464,64 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
 }
 
 impl RowUndoer {
+    /// An undoer in `env`.
+    pub fn new(env: RowEnv) -> Self {
+        RowUndoer { env, latch: None }
+    }
+
+    /// Prepares the undo of `rec`: the definition of a user table is the one
+    /// that the record was written with, once the DDL after it is undone.
+    async fn prepare(&mut self, trx: &Trx, rec: &UndoRecToApply) {
+        let Some(d) = &self.env.dict else { return };
+        if !DictSys::is_boot_table_id(rec.pars.table_id) {
+            self.reload_tables(trx, rec.pars.undo_no).await;
+        } else if self.latch.is_none() && !trx.holds_dict_latch() {
+            self.latch = Some(d.sys.lock_data_dictionary().await);
+        }
+    }
+
+    /// Loads the tables again whose definitions the rollback of `trx` down
+    /// to `undo_no` changed back.
+    async fn reload_tables(&mut self, trx: &Trx, undo_no: u64) {
+        let mut latch = self.latch.take();
+        let Some(d) = &self.env.dict else { return };
+        let undone = trx.undone_ddl(undo_no);
+        if undone.is_empty() {
+            return;
+        }
+        let held = trx.held_dict_latch();
+        if latch.is_none() && held.is_none() {
+            latch = Some(d.sys.lock_data_dictionary().await);
+        }
+        let x = latch.as_ref().and_then(DictLatch::mutex_guard);
+        let own;
+        let g = match x.or(held.as_deref().and_then(Option::as_ref)) {
+            Some(g) => g,
+            None => {
+                own = d.sys.mutex_enter().await;
+                &own
+            }
+        };
+        let ids: Vec<u64> = undone.iter().map(|(id, _)| *id).collect();
+        if let Some(l) = &d.loader {
+            l.reload(g, &ids).await;
+        }
+        for (id, hidden) in undone {
+            match d.sys.table_get_on_id_in_cache(id) {
+                Some(t) => {
+                    if !hidden {
+                        t.shared.set_ddl_trx(0);
+                    }
+                    self.env.row_table(&t);
+                }
+                None => {
+                    self.env.tables.write().remove(&id);
+                }
+            }
+        }
+        trx.forget_undone_ddl(undo_no);
+    }
+
     /// The table of an undo record of `trx`, and the dictionary latch for
     /// the undo of the record: in S mode, unless the transaction holds the
     /// latch already. DROP TABLE and the other DDL hold it in X mode, so
@@ -477,7 +539,7 @@ impl RowUndoer {
         let Some(d) = &self.env.dict else {
             return self.env.table(id).map(|t| (t, None));
         };
-        let latch = if trx.holds_dict_latch() {
+        let latch = if self.latch.is_some() || trx.holds_dict_latch() {
             None
         } else {
             Some(d.sys.freeze_data_dictionary().await)
@@ -688,6 +750,7 @@ impl RowUndo for RowUndoer {
         trx: &Trx,
         rec: &UndoRecToApply,
     ) -> Result<(), DbErr> {
+        self.prepare(trx, rec).await;
         self.undo_insert_rec(trx, rec).await
     }
 
@@ -696,6 +759,11 @@ impl RowUndo for RowUndoer {
         trx: &Trx,
         rec: &UndoRecToApply,
     ) -> Result<(), DbErr> {
+        self.prepare(trx, rec).await;
         self.undo_modify_rec(trx, rec).await
+    }
+
+    async fn finish(&mut self, trx: &Trx) {
+        self.reload_tables(trx, trx.get_undo_no()).await;
     }
 }

@@ -100,6 +100,10 @@ may be.
 - Configuration calls made before `ib_init` or after `ib_shutdown` return
   `DB_ERROR` (1.0.6 crashes). `ib_shutdown` without a started engine returns
   `DB_SUCCESS`, as in 1.0.6.
+- Unlike in 1.0.6, a table that isn't committed yet can only be opened with the
+  transaction that created or renamed it. A program that creates a table and
+  opens it before the commit must pass its transaction to
+  `ib_cursor_open_table`: with NULL it gets `DB_TABLE_NOT_FOUND`.
 
 ## Before `ib_startup`
 

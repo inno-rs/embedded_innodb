@@ -34,12 +34,31 @@ pub(crate) enum Lookup<'a> {
     Id(u64),
 }
 
+/// Whether `ddl_trx`, the transaction that created or renamed a table or
+/// created an index, is another one than `trx` and has not committed yet.
+/// Nobody else finds the table or the index then.
+pub(crate) fn is_hidden(srv: &Srv, trx: Option<&Trx>, ddl_trx: u64) -> bool {
+    let own = trx.and_then(|t| t.trx.as_ref()).map(|t| t.id());
+    ddl_trx != 0 && own != Some(ddl_trx) && srv.trx_sys.trx_is_active(ddl_trx)
+}
+
+/// [`lookup_any_table`], but a table that another transaction created or
+/// renamed is not found before the commit.
+pub(crate) async fn lookup_table(
+    srv: &Srv,
+    trx: Option<&Trx>,
+    key: Lookup<'_>,
+) -> Result<Option<Arc<DictTable>>> {
+    let t = lookup_any_table(srv, trx, key).await?;
+    Ok(t.filter(|t| !is_hidden(srv, trx, t.shared.ddl_trx())))
+}
+
 /// `ib_lookup_table_by_name` / `ib_open_table_by_id`: the table from the
 /// cache or loaded from the system tables. The dictionary mutex is the
 /// one of `trx`'s X latch when it holds it (1.0.6 then calls the lookup
 /// without entering the mutex), otherwise it is entered here. A table
 /// whose `.ibd` file is missing is reported as not found.
-pub(crate) async fn lookup_table(
+pub(crate) async fn lookup_any_table(
     srv: &Srv,
     trx: Option<&Trx>,
     key: Lookup<'_>,
@@ -100,7 +119,9 @@ pub(crate) async fn with_open_table<T>(
             if t.ibd_file_missing {
                 warn!("The .ibd file for table {} is missing.", t.name);
             }
-            !t.ibd_file_missing && !t.indexes.is_empty()
+            !t.ibd_file_missing
+                && !t.indexes.is_empty()
+                && !is_hidden(srv, trx, t.shared.ddl_trx())
         })
         .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
     open(srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?)

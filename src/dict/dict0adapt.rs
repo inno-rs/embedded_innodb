@@ -644,6 +644,10 @@ pub struct EngineDictTrx<'a> {
     handle: u64,
     /// `trx->check_foreigns`.
     pub check_foreigns: bool,
+    /// Undoes the rows in [`DictTrx::rollback`]. With a dictionary, it also
+    /// brings the dictionary cache back. The dictionary latch must then be
+    /// noted in the transaction ([`Trx::note_schema_latch`]).
+    pub undo_env: RowEnv,
 }
 
 impl EngineDictTrx<'_> {
@@ -683,6 +687,10 @@ impl DictTrx for EngineDictTrx<'_> {
         self.trx.set_dict_operation(op, table_id);
     }
 
+    fn note_ddl(&self, table_id: u64, hidden: bool) {
+        self.trx.note_ddl(table_id, hidden);
+    }
+
     fn check_foreigns(&self) -> bool {
         self.check_foreigns
     }
@@ -696,7 +704,7 @@ impl DictTrx for EngineDictTrx<'_> {
     /// the row layer (which frees the trees of rolled-back SYS_INDEXES
     /// inserts).
     async fn rollback(&self) -> DictResult<()> {
-        let mut undo = self.ad.row.undoer();
+        let mut undo = self.undo_env.undoer();
         self.trx.general_rollback(None, &mut undo).await.map_err(row_err)
     }
 }
@@ -710,7 +718,13 @@ impl DictAdapters {
         trx.start_if_not_started().await.map_err(row_err)?;
         let handle = trx.id();
         self.trxs.lock().insert(handle, trx.clone());
-        Ok(EngineDictTrx { ad: self, trx, handle, check_foreigns: true })
+        Ok(EngineDictTrx {
+            ad: self,
+            trx,
+            handle,
+            check_foreigns: true,
+            undo_env: self.row.clone(),
+        })
     }
 
     /// A new transaction of the engine as a [`DictTrx`].
