@@ -3,7 +3,9 @@
 use rstest::rstest;
 
 use super::*;
-use crate::innodb::innodb0types::Lsn;
+use crate::{
+    innodb::innodb0types::Lsn, srv::Srv, trx::trx0purge::HistoryRetention,
+};
 
 async fn start(dir: &std::path::Path, redo: bool) -> Engine {
     let mut c = Config::new();
@@ -165,5 +167,110 @@ async fn concurrent_commits_are_logged_in_lsn_order(
     assert!(nos.is_sorted());
     drop(hold);
     reader.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Runs purge until it has nothing to do.
+async fn purge(srv: &Srv) {
+    let mut row = srv.row_env().purger();
+    srv.purge.run_until_idle(&mut row).await.unwrap();
+}
+
+/// The history floor and the commit LSNs in the commit log.
+fn history(srv: &Srv) -> (Lsn, Vec<Lsn>) {
+    let st = srv.trx_sys.state();
+    (st.history_floor, st.commit_log.iter().map(|c| c.lsn).collect())
+}
+
+/// Purge moves the history floor: to the last commit without retention,
+/// not at all until a trim, or keeping some bytes of log.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_and_trim_move_the_floor(#[values(true, false)] redo: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), redo).await;
+    e.database_create("db").await.unwrap();
+    create_table(&e, "db/t").await;
+    let srv = e.srv().unwrap().clone();
+
+    let lsn = set(&e, 1, Some(0)).await;
+    purge(&srv).await;
+    assert_eq!(history(&srv), (lsn, vec![]));
+
+    srv.purge.set_history_retention(HistoryRetention::UntilTrimmed);
+    let mut lsns = Vec::new();
+    for v in 1..=10 {
+        lsns.push(set(&e, 1, Some(v)).await);
+    }
+    purge(&srv).await;
+    assert_eq!(history(&srv), (lsn, lsns.clone()));
+    assert!(srv.trx_sys.history_len() >= 10);
+
+    // To the third commit, by its LSN and by one just before the fourth.
+    for to in [lsns[2], lsns[3] - 1] {
+        srv.trim_mvcc_below_lsn(to).await.unwrap();
+        assert_eq!(history(&srv), (lsns[2], lsns[3..].to_vec()));
+        assert_eq!(srv.trx_sys.history_len(), 7);
+    }
+    // Backwards: nothing.
+    srv.trim_mvcc_below_lsn(lsns[0]).await.unwrap();
+    assert_eq!(history(&srv).0, lsns[2]);
+
+    // An open reader holds back the trim, which goes on once it is gone.
+    let reader = begin(&e).await;
+    let hold = hold_purge(&e, &reader).await;
+    let last = set(&e, 1, Some(11)).await;
+    srv.trim_mvcc_below_lsn(Lsn::MAX).await.unwrap();
+    assert_eq!(history(&srv), (lsns[9], vec![last]));
+    drop(hold);
+    reader.commit().await.unwrap();
+    purge(&srv).await;
+    assert_eq!(history(&srv), (last, vec![]));
+    // A trim to the end does not switch the retention off.
+    let next = set(&e, 1, Some(12)).await;
+    purge(&srv).await;
+    assert_eq!(history(&srv), (last, vec![next]));
+
+    let keep = 10_000;
+    srv.purge.set_history_retention(HistoryRetention::LogBytes(keep));
+    for v in 0..200 {
+        set(&e, 1, Some(v)).await;
+        purge(&srv).await;
+        let kept = e.current_lsn().unwrap() - history(&srv).0;
+        // One commit is less than 1000 bytes of log.
+        assert!(kept <= keep + keep / 16 + 1000, "{kept}");
+        assert!(v < 100 || kept >= keep, "{kept}");
+    }
+
+    srv.purge.set_history_retention(HistoryRetention::None);
+    purge(&srv).await;
+    assert_eq!(history(&srv).1, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A normal shutdown purges the retained history; the floor of the next
+/// run is not below the end of this one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_lifts_the_retention(#[values(true, false)] redo: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), redo).await;
+    e.database_create("db").await.unwrap();
+    create_table(&e, "db/t").await;
+    let srv = e.srv().unwrap().clone();
+    srv.purge.set_history_retention(HistoryRetention::UntilTrimmed);
+    set(&e, 1, Some(0)).await;
+    let mut last = 0;
+    for v in 1..=10 {
+        last = set(&e, 1, Some(v)).await;
+    }
+    purge(&srv).await;
+    assert!(history(&srv).0 < last);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(history(&srv), (last, vec![]));
+    drop(srv);
+
+    let e = start(dir.path(), redo).await;
+    assert!(history(e.srv().unwrap()).0 >= last);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

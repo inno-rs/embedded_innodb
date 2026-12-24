@@ -92,7 +92,7 @@ use crate::{
         srv0start::{SrvLogConfig, srv_start_log_and_recover},
     },
     trx::{
-        trx0purge::{PurgeTask, TrxPurge},
+        trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
         trx0sys::{TrxSys, TrxSysHeader, trx_sys_file_format_max_write},
         trx0trx::Trx,
         trx0types::{TrxDictOp, TrxState},
@@ -1082,10 +1082,10 @@ impl Srv {
         self.stack.log.current_lsn()
     }
 
-    /// Reader-safe LSN-keyed MVCC trim: reclaims old row versions and undo
-    /// of transactions committed at or before `lsn`, bounded by the oldest
-    /// open read view so no active consistent read is disturbed. The
-    /// background purge keeps running. Returns the undo pages reclaimed.
+    /// Trims history up to `lsn` ([`TrxPurge::trim_below_lsn`]): reclaims
+    /// old row versions and undo that only reads as of an earlier LSN
+    /// need, but nothing an open read view needs. The background purge
+    /// keeps running. Returns the undo pages reclaimed.
     pub async fn trim_mvcc_below_lsn(&self, lsn: Lsn) -> Result<u64, DbErr> {
         let mut purger = self.row.purger();
         self.purge.trim_below_lsn(&mut purger, lsn).await
@@ -1125,6 +1125,9 @@ impl Srv {
             }
             if let Some(h) = t.rollback.take() {
                 note(h.await.unwrap_or(Err(DbErr::Error)));
+            }
+            if mode == SrvShutdown::Normal {
+                self.purge.set_history_retention(HistoryRetention::None);
             }
             if let Some(p) = t.purge.take() {
                 note(p.shutdown().await);

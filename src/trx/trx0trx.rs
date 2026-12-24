@@ -321,7 +321,11 @@ impl Trx {
             inner.state = TrxState::Active;
             st.trx_list.insert(
                 id,
-                TrxListEntry { no: u64::MAX, state: TrxState::Active },
+                TrxListEntry {
+                    no: u64::MAX,
+                    state: TrxState::Active,
+                    commit_lsn: None,
+                },
             );
             (id, flush)
         };
@@ -893,7 +897,10 @@ pub(crate) async fn trx_lists_init_at_db_start(
     let mut st = sys.state();
     for t in &trxs {
         let i = t.inner.lock();
-        st.trx_list.insert(t.id(), TrxListEntry { no: i.no, state: i.state });
+        st.trx_list.insert(
+            t.id(),
+            TrxListEntry { no: i.no, state: i.state, commit_lsn: None },
+        );
     }
     trxs.sort_by_key(|t| std::cmp::Reverse(t.id()));
     trxs

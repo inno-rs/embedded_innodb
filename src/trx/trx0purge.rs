@@ -27,7 +27,7 @@ use crate::{
         flst_get_prev_addr, flst_truncate_end,
     },
     innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId},
-    read::read0read::ReadView,
+    read::read0read::{ReadView, ReadViewHandle},
     trx::{
         trx0rec::{
             RollPtr, TRX_UNDO_DEL_MARK_REC, TRX_UNDO_UPD_EXIST_REC,
@@ -146,10 +146,6 @@ pub trait RowPurge: Send {
 struct PurgeInner {
     state: PurgeState,
     view: Arc<ReadView>,
-    /// The stop bound of this batch: purge stops when `purge_trx_no`
-    /// reaches it and `truncate_history` frees no further. Normally the
-    /// purge view's `low_limit_no`; an LSN-keyed trim lowers it.
-    low_limit_no: u64,
     /// `next_stored`: the following fields point to the next record to
     /// purge.
     next_stored: bool,
@@ -182,6 +178,27 @@ pub struct TrxPurge {
     /// ([`TrxPurge::trim_below_lsn`]) cannot corrupt the batch state of the
     /// background purge; they interleave only at batch boundaries.
     run_lock: Arc<Mutex<()>>,
+    retention: Arc<parking_lot::Mutex<Retention>>,
+}
+
+/// How much history purge keeps for reads as of a past LSN.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryRetention {
+    /// None beyond what open read views need.
+    #[default]
+    None,
+    /// The history of at least the last so many bytes of log.
+    LogBytes(u64),
+    /// All of it, until it is trimmed ([`TrxPurge::trim_below_lsn`]).
+    UntilTrimmed,
+}
+
+/// The retention, and what enforces it: a read view as of the oldest LSN
+/// to keep, which purge respects like that of a client.
+#[derive(Debug, Default)]
+struct Retention {
+    policy: HistoryRetention,
+    held: Option<(Lsn, ReadViewHandle)>,
 }
 
 impl std::fmt::Debug for TrxPurge {
@@ -212,14 +229,13 @@ impl TrxPurge {
     /// (opened now, before any recovered transaction is rolled back).
     pub fn new(sys: &TrxSys) -> Self {
         let view = sys.purge_view_open();
-        let low_limit_no = view.low_limit_no;
         TrxPurge {
             sys: sys.clone(),
             run_lock: Arc::new(Mutex::new(())),
+            retention: Arc::default(),
             inner: Arc::new(Mutex::new(PurgeInner {
                 state: PurgeState::Stop,
                 view,
-                low_limit_no,
                 next_stored: false,
                 rseg_id: 0,
                 hdr_page_no: FILL_NULL,
@@ -439,7 +455,7 @@ impl TrxPurge {
                 return Ok(Fetched::Stop);
             }
         }
-        let low_limit_no = p.low_limit_no;
+        let low_limit_no = p.view.low_limit_no;
         if p.n_pages_handled >= p.handle_limit
             || p.purge_trx_no >= low_limit_no
         {
@@ -490,7 +506,7 @@ impl TrxPurge {
             limit_trx_no = p.purge_trx_no;
             limit_undo_no = p.purge_undo_no;
         }
-        let low_limit_no = p.low_limit_no;
+        let low_limit_no = p.view.low_limit_no;
         if limit_trx_no >= low_limit_no {
             limit_trx_no = low_limit_no;
             limit_undo_no = 0;
@@ -511,8 +527,6 @@ impl TrxPurge {
             self.sub_history_len(removed)?;
             r?;
         }
-        // Drop commit log entries for the history freed up to limit_trx_no.
-        self.sys.prune_commit_log(limit_trx_no);
         Ok(())
     }
 
@@ -644,28 +658,14 @@ impl TrxPurge {
         &self,
         row: &mut R,
     ) -> Result<u64, DbErr> {
-        self.run_batch_to(row, None).await
-    }
-
-    /// One purge batch. With `horizon_no` `None` it stops at the purge
-    /// view's `low_limit_no` (ordinary purge); with `Some(h)` it stops at
-    /// `min(view.low_limit_no, h)`, the LSN-keyed trim's reader-safe cap.
-    /// The whole batch is serialized by `run_lock` so a trim and the
-    /// background purge interleave only at batch boundaries.
-    async fn run_batch_to<R: RowPurge>(
-        &self,
-        row: &mut R,
-        horizon_no: Option<u64>,
-    ) -> Result<u64, DbErr> {
+        // A trim and the background purge interleave only at batch
+        // boundaries.
         let _run = self.run_lock.lock().await;
+        self.advance_retention();
         let (old, view) = {
             let mut p = self.inner.lock().await;
             let v = self.sys.purge_view_open();
             p.view = v.clone();
-            p.low_limit_no = match horizon_no {
-                Some(h) => v.low_limit_no.min(h),
-                None => v.low_limit_no,
-            };
             p.state = PurgeState::On;
             p.handle_limit = p.n_pages_handled + PURGE_BATCH_PAGES;
             (p.n_pages_handled, v)
@@ -688,22 +688,58 @@ impl TrxPurge {
         Ok(self.inner.lock().await.n_pages_handled - old)
     }
 
-    /// Reader-safe LSN-keyed MVCC trim: reclaims the undo logs and
-    /// delete-marked records of read-write transactions that committed at
-    /// or before `lsn`, but never past the oldest open read view, so no
-    /// active consistent read is disturbed. Returns the undo pages
-    /// reclaimed. The ordinary (background) purge keeps running alongside.
+    /// How much history purge keeps for reads as of a past LSN. It never
+    /// goes below the history floor: what is purged stays purged.
+    pub fn set_history_retention(&self, policy: HistoryRetention) {
+        let mut r = self.retention.lock();
+        r.policy = policy;
+        if policy == HistoryRetention::None {
+            r.held = None;
+        } else if r.held.is_none() {
+            r.held = Some(self.sys.history_hold(0));
+        }
+    }
+
+    /// With [`HistoryRetention::LogBytes`], lets go of the history that is
+    /// too old. This happens in steps of 1/16 of the limit, because opening
+    /// a view as of an LSN reads the whole commit log.
+    fn advance_retention(&self) {
+        let mut r = self.retention.lock();
+        if let HistoryRetention::LogBytes(n) = r.policy
+            && let Some((held, _)) = r.held
+            && let Some(now) = self.sys.current_lsn()
+            && now.saturating_sub(n) > held + n / 16
+        {
+            r.held = Some(self.sys.history_hold(now - n));
+        }
+    }
+
+    /// Trims history up to `lsn`: reclaims the undo logs and delete-marked
+    /// records that only reads as of an earlier LSN need, whatever the
+    /// retention, but nothing an open read view needs. Returns the undo
+    /// pages handled. The background purge keeps running alongside.
     pub async fn trim_below_lsn<R: RowPurge>(
         &self,
         row: &mut R,
         lsn: Lsn,
     ) -> Result<u64, DbErr> {
-        let Some(horizon_no) = self.sys.commit_no_for_lsn(lsn) else {
-            return Ok(0);
+        let lsn = lsn.min(self.sys.current_lsn().unwrap_or(lsn));
+        let _hold = {
+            let mut r = self.retention.lock();
+            match &mut r.held {
+                Some(held) => {
+                    if lsn > held.0 {
+                        *held = self.sys.history_hold(lsn);
+                    }
+                    None
+                }
+                // Without retention purge would go on to newer history.
+                None => Some(self.sys.history_hold(lsn)),
+            }
         };
         let mut total = 0;
         loop {
-            let n = self.run_batch_to(row, Some(horizon_no)).await?;
+            let n = self.run_batch(row).await?;
             total += n;
             if n == 0 {
                 break;

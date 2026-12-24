@@ -7,10 +7,13 @@
 
 use std::sync::Arc;
 
-use crate::trx::{
-    trx0sys::{TrxSys, TrxSysState},
-    trx0trx::Trx,
-    trx0types::{TrxState, UndoNo},
+use crate::{
+    innodb::innodb0types::Lsn,
+    trx::{
+        trx0sys::{TrxSys, TrxSysState},
+        trx0trx::Trx,
+        trx0types::{TrxState, UndoNo},
+    },
 };
 
 /// `VIEW_NORMAL` / `VIEW_HIGH_GRANULARITY`.
@@ -116,6 +119,55 @@ impl ReadView {
         v
     }
 
+    /// The view as of `lsn`: it sees the transactions with a commit LSN at
+    /// or below it. `lsn` must not be below the history floor. A commit
+    /// that is not in the commit log yet counts as active.
+    fn as_of(st: &TrxSysState, lsn: Lsn) -> Self {
+        let n = st.commit_log.partition_point(|e| e.lsn <= lsn);
+        // Ids from here on are of transactions that committed later or
+        // never, or that wrote nothing.
+        let low_limit_id = st
+            .commit_log
+            .range(..n)
+            .map(|e| e.trx_id)
+            .fold(st.history_floor_id, u64::max)
+            + 1;
+        let later = st.commit_log.range(n..).map(|e| (e.trx_id, e.trx_no));
+        let active = st.trx_list.iter().filter(|(_, e)| {
+            matches!(e.state, TrxState::Active | TrxState::Prepared)
+                && e.commit_lsn.is_none_or(|c| c > lsn)
+        });
+        let mut low_limit_no = st.max_trx_id;
+        let mut trx_ids = Vec::new();
+        for (id, no) in later.chain(active.map(|(&id, e)| (id, e.no))) {
+            low_limit_no = low_limit_no.min(no);
+            if id < low_limit_id {
+                trx_ids.push(id);
+            }
+        }
+        ReadView {
+            view_type: ReadViewType::Normal,
+            undo_no: 0,
+            low_limit_no,
+            low_limit_id,
+            up_limit_id: 0,
+            trx_ids,
+            creator_trx_id: 0,
+        }
+        .normalize()
+    }
+
+    /// Puts collected `trx_ids` in order, without duplicates and without
+    /// the ids `low_limit_id` excludes, and sets `up_limit_id`.
+    fn normalize(mut self) -> Self {
+        self.trx_ids.retain(|&id| id < self.low_limit_id);
+        self.trx_ids.sort_unstable_by(|a, b| b.cmp(a));
+        self.trx_ids.dedup();
+        self.up_limit_id =
+            self.trx_ids.last().copied().unwrap_or(self.low_limit_id);
+        self
+    }
+
     /// The view purge uses: it sees a transaction only if every open view
     /// sees it, and one opened now would. 1.0.6 copies the oldest view
     /// (`read_view_oldest_copy_or_open_new`), which is the same as long as
@@ -131,11 +183,7 @@ impl ReadView {
                 v.trx_ids.push(o.creator_trx_id);
             }
         }
-        v.trx_ids.retain(|&id| id < v.low_limit_id);
-        v.trx_ids.sort_unstable_by(|a, b| b.cmp(a));
-        v.trx_ids.dedup();
-        v.up_limit_id = v.trx_ids.last().copied().unwrap_or(v.low_limit_id);
-        v
+        v.normalize()
     }
 }
 
@@ -203,15 +251,29 @@ impl TrxSys {
     }
 
     /// Chooses the view of a purge batch and publishes it as
-    /// `purge_sys->view`, in one critical section: from then on a view may
-    /// only be opened if it sees everything the purge view sees.
+    /// `purge_sys->view`, in one critical section with moving the history
+    /// floor: from then on a view may only be opened if it sees everything
+    /// the purge view sees.
     pub fn purge_view_open(&self) -> Arc<ReadView> {
         let mut st = self.state();
         // How much DML must be delayed to reduce the purge lag.
         self.compute_dml_needed_delay(&st);
         let v = Arc::new(ReadView::for_purge(&st));
-        st.purge_view = Some(v.clone());
+        // What committed since the same view was opened is not seen.
+        if st.purge_view.as_ref() != Some(&v) {
+            st.advance_history_floor(&v);
+            st.purge_view = Some(v.clone());
+        }
         v
+    }
+
+    /// Opens a view as of `lsn`, or as of the history floor if that is
+    /// higher, to keep purge from going past it. Returns its LSN too.
+    pub(crate) fn history_hold(&self, lsn: Lsn) -> (Lsn, ReadViewHandle) {
+        let mut st = self.state();
+        let lsn = lsn.max(st.history_floor);
+        let v = ReadView::as_of(&st, lsn);
+        (lsn, self.register_view(&mut st, v))
     }
 
     /// Number of open read views (`UT_LIST_GET_LEN(view_list)`).

@@ -428,6 +428,9 @@ pub struct TrxListEntry {
     pub no: u64,
     /// `trx->conc_state`.
     pub state: crate::trx::trx0types::TrxState,
+    /// The commit LSN, from when the commit is logged; `state` changes a
+    /// little later.
+    pub commit_lsn: Option<Lsn>,
 }
 
 /// The fields of `trx_sys_t` protected by the trx system mutex (the
@@ -454,10 +457,17 @@ pub struct TrxSysState {
     /// The purge view (`purge_sys->view`), once purge has run: undo
     /// records of transactions it sees may have been purged.
     pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
-    /// The commit log: the transactions that wrote something, by commit
-    /// LSN. In-memory only (no on-disk format change); pruned as purge
-    /// frees history ([`TrxSys::prune_commit_log`]).
+    /// The commit log: the transactions that wrote something and
+    /// committed after `history_floor`, by commit LSN. In-memory only (no
+    /// on-disk format change).
     pub commit_log: std::collections::VecDeque<CommitEntry>,
+    /// The oldest LSN at which the database can still be read: the highest
+    /// commit LSN of a transaction the purge view sees, or the LSN of the
+    /// startup.
+    pub history_floor: Lsn,
+    /// The highest id of a transaction committed at or below
+    /// `history_floor`.
+    pub history_floor_id: u64,
 }
 
 /// A committed transaction in the commit log.
@@ -519,6 +529,24 @@ impl TrxSysState {
     pub(crate) fn log_commit(&mut self, entry: CommitEntry) {
         let i = self.commit_log.partition_point(|e| e.lsn < entry.lsn);
         self.commit_log.insert(i, entry);
+        if let Some(e) = self.trx_list.get_mut(&entry.trx_id) {
+            e.commit_lsn = Some(entry.lsn);
+        }
+    }
+
+    /// Moves the history floor up to the last commit `purge_view` sees,
+    /// and drops the commit log up to there.
+    pub(crate) fn advance_history_floor(
+        &mut self,
+        purge_view: &crate::read::read0read::ReadView,
+    ) {
+        let log = &mut self.commit_log;
+        let seen = |e: &CommitEntry| purge_view.sees_trx_id(e.trx_id);
+        let Some(last) = log.iter().rposition(seen) else { return };
+        self.history_floor = self.history_floor.max(log[last].lsn);
+        for e in log.drain(..=last) {
+            self.history_floor_id = self.history_floor_id.max(e.trx_id);
+        }
     }
 }
 
@@ -566,6 +594,7 @@ impl TrxSys {
         }
         let margin = TRX_SYS_TRX_ID_WRITE_MARGIN;
         let max_trx_id = stored.div_ceil(margin) * margin + 2 * margin;
+        let history_floor = io.current_lsn().unwrap_or(0);
         let sys = TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
@@ -574,6 +603,8 @@ impl TrxSys {
                 state: parking_lot::Mutex::new(TrxSysState {
                     max_trx_id,
                     rseg_history_len: history_len,
+                    history_floor,
+                    history_floor_id: max_trx_id - 1,
                     ..TrxSysState::default()
                 }),
                 rsegs,
@@ -634,33 +665,6 @@ impl TrxSys {
     /// LSN at or below it. `None` for in-memory pages, which have no log.
     pub fn current_lsn(&self) -> Option<Lsn> {
         self.shared.io.current_lsn()
-    }
-
-    /// The largest transaction number whose commit LSN is `<= lsn` (the
-    /// horizon up to which history committed at or before `lsn` lies), or
-    /// `None` if nothing committed at or before `lsn` is still tracked.
-    pub fn commit_no_for_lsn(&self, lsn: Lsn) -> Option<u64> {
-        let st = self.state();
-        let n = st.commit_log.partition_point(|e| e.lsn <= lsn);
-        st.commit_log
-            .range(..n)
-            .rev()
-            .find(|e| e.trx_no != u64::MAX)
-            .map(|e| e.trx_no)
-    }
-
-    /// Drops the oldest commit log entries, up to the last transaction
-    /// whose history has been freed (number `< below_trx_no`).
-    pub fn prune_commit_log(&self, below_trx_no: u64) {
-        let log = &mut self.state().commit_log;
-        let n = log
-            .iter()
-            .take_while(|e| e.trx_no < below_trx_no || e.trx_no == u64::MAX)
-            .enumerate()
-            .filter(|(_, e)| e.trx_no != u64::MAX)
-            .last()
-            .map_or(0, |(i, _)| i + 1);
-        log.drain(..n);
     }
 
     /// `trx_sys_get_new_trx_id`: assigns a transaction id. Every
