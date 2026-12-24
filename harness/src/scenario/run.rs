@@ -18,11 +18,11 @@ use std::{
 
 use super::{
     Scenario,
-    play::{End, Failure, explain, line, play},
+    play::{Action, End, Expected, Failure, explain, line, play},
 };
 use crate::{
     InnodbShared, ModelShared,
-    engine::SharedEngine,
+    engine::{DbErr, SharedEngine},
     formats::{FORMATS, Format, TYPED},
 };
 
@@ -75,8 +75,29 @@ impl On {
 }
 
 impl Scenario {
+    /// Why the scenario can't run on an engine.
+    fn cannot_run(&self, on: On) -> Option<&'static str> {
+        let waits = self.steps.iter().any(|(_, step)| match &step.action {
+            Action::Statement { expected, waits, .. } => {
+                *waits
+                    || matches!(
+                        expected,
+                        Expected::Error(
+                            DbErr::Deadlock | DbErr::LockWaitTimeout
+                        )
+                    )
+            }
+            _ => false,
+        });
+        match on {
+            On::Model if waits => Some("it has no locks to wait for"),
+            On::CLibrary if waits => Some("it does not tell who waits"),
+            _ => None,
+        }
+    }
+
     /// Runs the scenario on every engine, and panics with the story if it
-    /// fails on one of them. Prints where it ran.
+    /// fails on one of them. Prints where it ran, and where it can't.
     ///
     /// It must be called on the thread of a `#[test]` function.
     #[track_caller]
@@ -94,7 +115,14 @@ impl Scenario {
             "a scenario must run on the thread of its #[test] function",
         );
         println!("{}", self.title);
+        let mut skipped = String::new();
         for on in On::all() {
+            if let Some(why) = self.cannot_run(on) {
+                let line = format!("  not run on the {}: {why}", on.name());
+                println!("{line}");
+                skipped += &format!("\n{line}");
+                continue;
+            }
             let mut story = Vec::new();
             let end = match on {
                 On::Model => {
@@ -108,7 +136,7 @@ impl Scenario {
             };
             if end == End::Failed {
                 panic!(
-                    "{}   [{}]\n{}",
+                    "{}   [{}]\n{}{skipped}",
                     self.title,
                     on.name(),
                     story.join("\n")
@@ -215,7 +243,7 @@ fn read_story(
             }
             Err(RecvTimeoutError::Timeout) => format!("no line for {limit:?}"),
             Err(RecvTimeoutError::Disconnected) => {
-                "the end of its process (see its output)".into()
+                "the end of its process, which may say more on stderr".into()
             }
         };
         story.push(line("then", "the engine goes on", "FAILED"));

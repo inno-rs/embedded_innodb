@@ -25,8 +25,8 @@ fn accounts() -> Table {
         .rows([(1, "Ada", 100), (2, "Mira", 100)])
 }
 
-/// The report of a scenario, which must fail.
-#[track_caller]
+/// The report of a scenario, which must fail. A test can only have one,
+/// because the child process looks for it.
 fn report(scenario: Scenario) -> String {
     let result = catch_unwind(AssertUnwindSafe(|| scenario.run()));
     panic_text(result.expect_err("it must fail").as_ref())
@@ -247,14 +247,123 @@ fn a_hang_and_a_panic_are_failures() {
     };
     let expected = "  \
   when   ana updates accounts 1                   FAILED
+           expected an end or a wait for a lock
+           found    neither for 100ms: ana hangs";
+    assert_eq!(on(false, Duration::from_millis(100)), expected);
+    let expected = "  \
+  when   ana updates accounts 1                   FAILED
            expected ok
-           found    ";
-    assert_eq!(
-        on(false, Duration::from_millis(100)),
-        format!("{expected}no answer for 100ms: it hangs")
+           found    a panic: page 7 is on fire";
+    assert_eq!(on(true, LONG), expected);
+}
+
+/// A story in which ben waits for ana.
+fn ben_waits(title: &str) -> Scenario {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    scenario(title)
+        .given(accounts())
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ben.deletes("accounts", 1).has_to_wait())
+}
+
+/// The report of a scenario in which somebody waits, from the step that
+/// failed.
+fn failure_of_wait(scenario: Scenario) -> String {
+    let told = report(scenario);
+    let end = "\n  not run on the model: it has no locks to wait for";
+    let lines: Vec<&str> = told.strip_suffix(end).unwrap().lines().collect();
+    let failed = lines.iter().position(|l| l.ends_with("FAILED"));
+    lines[failed.unwrap()..].join("\n")
+}
+
+#[test]
+fn a_wait_that_goes_on_too_long_is_a_failure() {
+    let ben = session("ben");
+    let told = report(ben_waits("too early").then(ben.continues()));
+    let expected = "\
+too early   [innodb, typed keys]
+  given  accounts with 2 rows
+  when   ana begins (repeatable read)             ok
+  when   ana updates accounts 1                   ok
+  when   ben deletes accounts 1                   waits
+  then   ben continues                            FAILED
+           expected ok
+           found    ben still waits for a lock
+  not run on the model: it has no locks to wait for";
+    // The format is another one if the environment asks for it.
+    assert_eq!(told.replace("normalized", "typed"), expected);
+}
+
+#[test]
+fn whoever_waits_can_do_nothing_else() {
+    let told = failure_of_wait(
+        ben_waits("").then(session("ben").sees_nothing("accounts", 1)),
     );
-    assert_eq!(
-        on(true, LONG),
-        format!("{expected}a panic: page 7 is on fire")
+    let expected = "  \
+  then   ben sees accounts 1                      FAILED
+           expected a step that is possible here
+           found    ben still waits for a lock";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn nobody_waits_at_the_end() {
+    let told =
+        failure_of_wait(ben_waits("").then(session("ana").may_stay_open()));
+    let expected = "  \
+  end                                             FAILED
+           expected nobody to wait, or ben.may_stay_open()
+           found    ben still waits for a lock";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn the_end_of_a_wait_must_be_told_at_once() {
+    let told = failure_of_wait(
+        ben_waits("")
+            .when(session("ana").commits())
+            .then(the_table("accounts").has(NO_ROWS)),
     );
+    let expected = "  \
+  then   the table accounts has the rows          FAILED
+           expected a step that says how ben's wait ended
+           found    this step, and ben no longer waits";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn the_end_of_a_wait_must_be_told_before_the_end() {
+    let told = failure_of_wait(ben_waits("").when(session("ana").commits()));
+    let expected = "  \
+  end                                             FAILED
+           expected a step that says how ben's wait ended
+           found    the end, and ben no longer waits";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn a_wait_must_be_expected() {
+    let told = failure_of_wait(
+        ben_waits("").when(session("cem").deletes("accounts", 1)),
+    );
+    let expected = "  \
+  when   cem deletes accounts 1                   FAILED
+           expected ok
+           found    a wait for a lock";
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn an_expected_wait_must_come() {
+    let told = failure_of_wait(
+        scenario("")
+            .given(accounts())
+            .when(session("ana").deletes("accounts", 1).has_to_wait()),
+    );
+    let expected = "  \
+  when   ana deletes accounts 1                   FAILED
+           expected a wait for a lock
+           found    ok";
+    assert_eq!(told, expected);
 }

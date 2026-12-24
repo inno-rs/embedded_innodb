@@ -44,12 +44,14 @@ pub use self::{
     table::{NO_ROWS, NULL, Table, Type, Values, table},
 };
 use self::{
-    play::{Action, Expected, Op},
+    play::{Action, Expected, Op, error_name},
     table::{count, show_key, show_row},
 };
 pub use crate::{
     engine::{
-        DbErr::{self, DuplicateKey, RecordNotFound},
+        DbErr::{
+            self, Deadlock, DuplicateKey, LockWaitTimeout, RecordNotFound,
+        },
         TrxLevel::{
             self, ReadCommitted, ReadUncommitted, RepeatableRead, Serializable,
         },
@@ -79,6 +81,18 @@ impl Step {
             panic!("only a statement can fail, not \"{}\"", self.text);
         };
         *expected = Expected::Error(error);
+        self
+    }
+
+    /// The statement must wait for a lock, and still wait when the next
+    /// step starts. A later step says how the wait ends:
+    /// [`Session::continues`] or [`Session::fails_with`].
+    #[track_caller]
+    pub fn has_to_wait(mut self) -> Step {
+        let Action::Statement { waits, .. } = &mut self.action else {
+            panic!("only a statement can wait, not \"{}\"", self.text);
+        };
+        *waits = true;
         self
     }
 }
@@ -154,7 +168,8 @@ impl Scenario {
 /// Somebody with a connection of their own, on a thread of its own.
 ///
 /// A statement outside a transaction is a transaction by itself, with
-/// REPEATABLE READ.
+/// REPEATABLE READ. A deadlock and a lock wait timeout roll the whole
+/// transaction back, and it is over.
 #[derive(Clone, Debug)]
 pub struct Session {
     name: String,
@@ -174,7 +189,10 @@ impl Session {
     fn does(&self, what: String, op: Op, expected: Expected) -> Step {
         let session = self.name.clone();
         let text = format!("{session} {what}");
-        Step::new(text, Action::Statement { session, op, expected })
+        Step::new(
+            text,
+            Action::Statement { session, op, expected, waits: false },
+        )
     }
 
     /// Begins a transaction.
@@ -298,8 +316,23 @@ impl Session {
         self.scans(table, Some(index.into()), rows)
     }
 
-    /// The session may still have an open transaction at the end of the
-    /// scenario, which is an error otherwise.
+    /// The statement that had to wait has gone on and ended as expected.
+    /// This must be said as soon as it is true.
+    pub fn continues(&self) -> Step {
+        let session = self.name.clone();
+        let text = format!("{session} continues");
+        Step::new(text, Action::WaitEnds { session, error: None })
+    }
+
+    /// The statement that had to wait has failed with `error`.
+    pub fn fails_with(&self, error: DbErr) -> Step {
+        let session = self.name.clone();
+        let text = format!("{session} fails with {}", error_name(error));
+        Step::new(text, Action::WaitEnds { session, error: Some(error) })
+    }
+
+    /// The session may still wait or have an open transaction at the end
+    /// of the scenario, which is an error otherwise.
     pub fn may_stay_open(&self) -> Step {
         let session = self.name.clone();
         Step::new(

@@ -56,6 +56,7 @@ use std::fmt;
 pub use innodb::api::{
     ColAttr, ColType, DbErr, SrchMode, TableSchema, TblFmt, TrxLevel,
 };
+use innodb::lock::lock0lock::LockSys;
 
 /// A column value as the harness sees it. Within one column every non-NULL
 /// value has the same variant, so the derived order (NULL first, then by
@@ -402,6 +403,11 @@ pub trait SharedEngine: Sync {
 
     /// A new connection, used by one thread.
     fn connect(&self) -> Box<dyn Engine + '_>;
+
+    /// The lock system, if the engine can say who waits for a lock.
+    fn lock_sys(&self) -> Option<&LockSys> {
+        None
+    }
 
     /// Checks the pages of every index of `table`, if the engine can.
     fn validate(&self, _table: &str) -> Result<(), String> {

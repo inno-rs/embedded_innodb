@@ -9,6 +9,7 @@
 use innodb::{
     api::{self as ib, ColType, ColumnDef, Config, LckMode, SrchMode as Mode},
     btr::btr0btr::btr_validate_index,
+    lock::lock0lock::LockSys,
 };
 use std::{
     collections::HashMap,
@@ -400,6 +401,11 @@ impl SharedEngine for InnodbShared {
 
     fn connect(&self) -> Box<dyn Engine + '_> {
         Box::new(InnodbEngine { db: self.db.clone(), trx: None })
+    }
+
+    fn lock_sys(&self) -> Option<&LockSys> {
+        let engine = self.db.engine().ok()?;
+        engine.srv().map(|srv| &srv.lock_sys)
     }
 
     fn validate(&self, table: &str) -> Result<(), String> {

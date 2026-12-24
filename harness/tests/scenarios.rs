@@ -147,3 +147,106 @@ fn a_secondary_index_follows_a_changed_key() {
         .then(all_indexes_are_valid())
         .run();
 }
+
+#[test]
+fn a_second_update_waits_for_the_first() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("two updates of one row are made one after the other")
+        .given(accounts().rows([(1, "Ada", 100)]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ben.begins(RepeatableRead))
+        .when(ben.updates("accounts", 1, (1, "Ada", 70)).has_to_wait())
+        .then(ana.sees("accounts", 1, (1, "Ada", 80)))
+        .when(ana.commits())
+        .then(ben.continues())
+        .then(ben.sees("accounts", 1, (1, "Ada", 70)))
+        .then(ana.sees("accounts", 1, (1, "Ada", 80)))
+        .when(ben.commits())
+        .then(the_table("accounts").has([(1, "Ada", 70)]))
+        .run();
+}
+
+#[test]
+fn an_update_that_waited_works_on_the_newest_row() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("an update does not bring back a row that was deleted meanwhile")
+        .given(accounts().rows([(1, "Ada", 100), (2, "Mira", 100)]))
+        .given(ben.begins(RepeatableRead))
+        .then(ben.sees("accounts", 1, (1, "Ada", 100)))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.deletes("accounts", 1))
+        .when(ben.updates("accounts", 1, (1, "Ada", 80)).has_to_wait())
+        .when(ana.commits())
+        .then(ben.fails_with(RecordNotFound))
+        .when(ben.commits())
+        .then(the_table("accounts").has([(2, "Mira", 100)]))
+        .then(all_indexes_are_valid())
+        .run();
+}
+
+#[test]
+fn a_gap_lock_blocks_an_insert() {
+    let [ana, ben, cem] = sessions(["ana", "ben", "cem"]);
+
+    scenario("nobody inserts where somebody looked for a row to delete")
+        .given(accounts().rows([(10, "Ada", 100), (20, "Mira", 100)]))
+        .when(ana.begins(RepeatableRead))
+        // There is no 15, so this locks the gap between 10 and 20.
+        .when(ana.deletes("accounts", 15).fails_with(RecordNotFound))
+        .when(ben.inserts("accounts", (12, "Ben", 1)).has_to_wait())
+        .when(cem.inserts("accounts", (25, "Cem", 1)))
+        .when(ana.commits())
+        .then(ben.continues())
+        .then(the_table("accounts").has([
+            (10, "Ada", 100),
+            (12, "Ben", 1),
+            (20, "Mira", 100),
+            (25, "Cem", 1),
+        ]))
+        .run();
+}
+
+/// The scenario of `conformance/ib_deadlock.rs`.
+#[test]
+fn a_deadlock_rolls_one_transaction_back() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+    let numbers = |name| {
+        table(name).column("c1", Int).column("c2", Int).primary_key(["c1"])
+    };
+
+    scenario("of two transactions that lock each other out, one has to go")
+        .given(numbers("t1"))
+        .given(numbers("t2"))
+        .when([ana.begins(RepeatableRead), ben.begins(RepeatableRead)])
+        .when(ana.inserts("t1", (1, 100)))
+        .when(ben.inserts("t2", (1, 200)))
+        .when(ana.inserts("t2", (1, 100)).has_to_wait())
+        .when(ben.inserts("t1", (1, 200)).fails_with(Deadlock))
+        .then(ana.continues())
+        .when(ana.commits())
+        .then(the_table("t1").has([(1, 100)]))
+        .then(the_table("t2").has([(1, 100)]))
+        .run();
+}
+
+#[test]
+fn a_lock_wait_timeout_rolls_the_transaction_back() {
+    let [ana, ben] = sessions(["ana", "ben"]);
+
+    scenario("whoever waits too long loses the whole transaction")
+        .given(accounts().rows([(1, "Ada", 100), (2, "Mira", 100)]))
+        .when(ana.begins(RepeatableRead))
+        .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+        .when(ben.begins(RepeatableRead))
+        .when(ben.updates("accounts", 2, (2, "Mira", 70)))
+        .when(
+            ben.updates("accounts", 1, (1, "Ada", 70))
+                .fails_with(LockWaitTimeout),
+        )
+        .when(ana.commits())
+        .then(the_table("accounts").has([(1, "Ada", 80), (2, "Mira", 100)]))
+        .run();
+}

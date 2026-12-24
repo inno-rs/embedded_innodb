@@ -2,7 +2,11 @@
 //!
 //! Each session is a thread with a connection of its own. The player gives
 //! it one statement at a time and starts the next step only when every
-//! statement has ended.
+//! statement has ended or is known to wait for a lock.
+//!
+//! Who waits is asked from the lock system and never guessed from the time:
+//! nothing can happen any more when as many transactions are suspended in
+//! a lock wait as there are statements that have not ended.
 
 use std::{
     any::Any,
@@ -24,10 +28,26 @@ use crate::engine::{
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Create(Table),
-    Statement { session: String, op: Op, expected: Expected },
-    Contents { table: String, rows: Vec<Row> },
+    Statement {
+        session: String,
+        op: Op,
+        expected: Expected,
+        waits: bool,
+    },
+    /// A statement that had to wait has ended: as it says itself, or with
+    /// an error.
+    WaitEnds {
+        session: String,
+        error: Option<DbErr>,
+    },
+    Contents {
+        table: String,
+        rows: Vec<Row>,
+    },
     IndexesValid,
-    MayStayOpen { session: String },
+    MayStayOpen {
+        session: String,
+    },
 }
 
 /// A statement of a session.
@@ -74,16 +94,24 @@ fn failure(expected: impl Into<String>, found: impl Into<String>) -> Failure {
 /// with a panic.
 type Answer = Result<OpResult<Vec<Row>>, String>;
 
-struct Finished {
-    session: String,
-    answer: Answer,
-    /// Whether the session has an open transaction now.
-    open: bool,
+enum Event {
+    Finished {
+        session: String,
+        answer: Answer,
+        /// Whether the session has an open transaction now.
+        open: bool,
+    },
+    /// Some transaction is suspended in a lock wait.
+    Suspended,
 }
 
-struct SessionState {
+struct SessionState<'a> {
     ops: Sender<Op>,
+    /// It has a statement that has not ended.
     running: bool,
+    /// How the statement that had to wait must end, until a step says that
+    /// it has.
+    waits_for: Option<&'a Expected>,
     /// The end of a statement that no step has looked at yet.
     answer: Option<Answer>,
     open: bool,
@@ -94,10 +122,10 @@ struct Player<'a> {
     engine: &'static dyn SharedEngine,
     /// The tables given so far.
     tables: HashMap<&'a str, &'a Table>,
-    sessions: BTreeMap<&'a str, SessionState>,
-    events: Receiver<Finished>,
+    sessions: BTreeMap<&'a str, SessionState<'a>>,
+    events: Receiver<Event>,
     /// For the threads of new sessions.
-    sender: Sender<Finished>,
+    sender: Sender<Event>,
     limit: Duration,
 }
 
@@ -116,8 +144,8 @@ pub(super) fn explain(f: &Failure) -> [String; 2] {
 
 /// Plays the steps on `engine` and gives the story to `say` line by line.
 ///
-/// If no statement ends for `limit`, the scenario fails. It is only there
-/// to notice a hang: the threads of the sessions are then left behind, and
+/// If nothing happens for `limit`, the scenario fails. It is only there to
+/// notice a hang: the threads of the sessions are then left behind, and
 /// that is why the engine must live for ever.
 pub(super) fn play(
     steps: &[(&'static str, Step)],
@@ -126,6 +154,13 @@ pub(super) fn play(
     say: &mut dyn FnMut(String),
 ) -> End {
     let (sender, events) = channel();
+    if let Some(locks) = engine.lock_sys() {
+        let sender = sender.clone();
+        locks.on_suspend(move || {
+            // Fails when the scenario is over.
+            let _ = sender.send(Event::Suspended);
+        });
+    }
     let mut player = Player {
         engine,
         tables: HashMap::new(),
@@ -134,6 +169,8 @@ pub(super) fn play(
         sender,
         limit,
     };
+    // A wait ends when the story says so.
+    player.set_lock_wait_timeout(false);
     // Says how a step went, and whether the story goes on.
     let mut tell =
         |word: &str, text: &str, result: Result<String, Failure>| match result
@@ -165,6 +202,9 @@ pub(super) fn play(
 impl<'a> Player<'a> {
     /// Does one step; its outcome in a word or two.
     fn step(&mut self, action: &'a Action) -> Result<String, Failure> {
+        if !matches!(action, Action::WaitEnds { .. }) {
+            self.nobody_went_on("this step")?;
+        }
         match action {
             Action::Create(table) => {
                 self.create(table)
@@ -172,8 +212,11 @@ impl<'a> Player<'a> {
                 self.tables.insert(&table.name, table);
                 Ok(String::new())
             }
-            Action::Statement { session, op, expected } => {
-                self.statement(session, op, expected)
+            Action::Statement { session, op, expected, waits } => {
+                self.statement(session, op, expected, *waits)
+            }
+            Action::WaitEnds { session, error } => {
+                self.wait_ends(session, *error)
             }
             Action::Contents { table, rows } => {
                 let t = self.table(table)?;
@@ -199,11 +242,31 @@ impl<'a> Player<'a> {
 
     /// What must be true after the last step.
     fn end(&mut self) -> Result<(), Failure> {
+        self.nobody_went_on("the end")?;
         for (name, s) in &self.sessions {
+            if s.running && !s.may_stay_open {
+                return Err(failure(
+                    format!("nobody to wait, or {name}.may_stay_open()"),
+                    format!("{name} still waits for a lock"),
+                ));
+            }
             if s.open && !s.may_stay_open {
                 return Err(failure(
                     format!("{name} to commit or roll back"),
                     "an open transaction",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every wait that has ended must be told before something else.
+    fn nobody_went_on(&self, instead: &str) -> Result<(), Failure> {
+        for (name, s) in &self.sessions {
+            if s.waits_for.is_some() && !s.running {
+                return Err(failure(
+                    format!("a step that says how {name}'s wait ended"),
+                    format!("{instead}, and {name} no longer waits"),
                 ));
             }
         }
@@ -262,7 +325,7 @@ impl<'a> Player<'a> {
     }
 
     /// The state of a session, whose thread starts when it is first used.
-    fn session(&mut self, name: &'a str) -> &mut SessionState {
+    fn session(&mut self, name: &'a str) -> &mut SessionState<'a> {
         self.sessions.entry(name).or_insert_with(|| {
             let (ops, todo) = channel();
             let (engine, events) = (self.engine, self.sender.clone());
@@ -274,6 +337,7 @@ impl<'a> Player<'a> {
             SessionState {
                 ops,
                 running: false,
+                waits_for: None,
                 answer: None,
                 open: false,
                 may_stay_open: false,
@@ -285,10 +349,14 @@ impl<'a> Player<'a> {
         &mut self,
         name: &'a str,
         op: &Op,
-        expected: &Expected,
+        expected: &'a Expected,
+        waits: bool,
     ) -> Result<String, Failure> {
         self.check_op(op, expected)?;
         let session = self.session(name);
+        if session.running {
+            return Err(wrong(format!("{name} still waits for a lock")));
+        }
         match (op, session.open) {
             (Op::Begin(_), true) => {
                 return Err(wrong(format!("{name} is in a transaction")));
@@ -304,10 +372,47 @@ impl<'a> Player<'a> {
             }
             _ => {}
         }
+        let times_out = !waits
+            && matches!(expected, Expected::Error(DbErr::LockWaitTimeout));
+        // Before the statement starts, because a wait reads it once.
+        self.set_lock_wait_timeout(times_out);
+        let session = self.session(name);
         session.running = true;
         session.ops.send(op.clone()).expect("the session's thread waits");
-        self.settle(expected)?;
-        let answer = self.session(name).answer.take().expect("it has ended");
+        self.settle(times_out.then_some(name))?;
+        self.set_lock_wait_timeout(false);
+
+        let session = self.session(name);
+        match (session.answer.take(), waits) {
+            (Some(answer), false) => judge(expected, &answer),
+            (None, true) => {
+                session.waits_for = Some(expected);
+                Ok("waits".into())
+            }
+            (Some(answer), true) => Err(failure(WAIT, show_answer(&answer))),
+            (None, false) => Err(failure(show_expected(expected), WAIT)),
+        }
+    }
+
+    /// The statement of `name` that had to wait must have ended.
+    fn wait_ends(
+        &mut self,
+        name: &'a str,
+        error: Option<DbErr>,
+    ) -> Result<String, Failure> {
+        let session = self.session(name);
+        let Some(expected) = session.waits_for else {
+            return Err(wrong(format!("{name} did not have to wait")));
+        };
+        let error = error.map(Expected::Error);
+        let expected = error.as_ref().unwrap_or(expected);
+        let Some(answer) = session.answer.take() else {
+            return Err(failure(
+                show_expected(expected),
+                format!("{name} still waits for a lock"),
+            ));
+        };
+        session.waits_for = None;
         judge(expected, &answer)
     }
 
@@ -341,23 +446,49 @@ impl<'a> Player<'a> {
             .map_err(wrong)
     }
 
-    /// Waits until every statement has ended.
-    fn settle(&mut self, expected: &Expected) -> Result<(), Failure> {
-        while self.sessions.values().any(|s| s.running) {
+    /// Lock waits that start from now on end at once, or never.
+    fn set_lock_wait_timeout(&self, at_once: bool) {
+        if let Some(locks) = self.engine.lock_sys() {
+            let timeout = at_once.then_some(Duration::from_millis(1));
+            locks.set_lock_wait_timeout(timeout);
+        }
+    }
+
+    /// Waits until nothing can happen any more: every statement has ended
+    /// or waits for a lock. The one of `must_end` has to end.
+    fn settle(&mut self, must_end: Option<&str>) -> Result<(), Failure> {
+        let locks = self.engine.lock_sys();
+        loop {
+            let running: Vec<&str> = self
+                .sessions
+                .iter()
+                .filter_map(|(name, s)| s.running.then_some(*name))
+                .collect();
+            let all_wait =
+                locks.is_some_and(|l| l.n_suspended() == running.len());
+            let goes_on = must_end.is_some_and(|n| running.contains(&n));
+            if running.is_empty() || all_wait && !goes_on {
+                break;
+            }
             match self.events.recv_timeout(self.limit) {
-                Ok(done) => {
+                Ok(Event::Suspended) => {}
+                Ok(Event::Finished { session, answer, open }) => {
                     let s = self
                         .sessions
-                        .get_mut(done.session.as_str())
+                        .get_mut(session.as_str())
                         .expect("only sessions send");
                     s.running = false;
-                    s.answer = Some(done.answer);
-                    s.open = done.open;
+                    s.answer = Some(answer);
+                    s.open = open;
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(failure(
-                        show_expected(expected),
-                        format!("no answer for {:?}: it hangs", self.limit),
+                        "an end or a wait for a lock",
+                        format!(
+                            "neither for {:?}: {} hangs",
+                            self.limit,
+                            running.join(" or ")
+                        ),
                     ));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -369,6 +500,8 @@ impl<'a> Player<'a> {
     }
 }
 
+const WAIT: &str = "a wait for a lock";
+
 /// A step that makes no sense where it is.
 fn wrong(found: impl Into<String>) -> Failure {
     failure("a step that is possible here", found)
@@ -377,18 +510,23 @@ fn wrong(found: impl Into<String>) -> Failure {
 /// Compares the end of a statement with what is expected; the outcome in a
 /// word or two.
 fn judge(expected: &Expected, answer: &Answer) -> Result<String, Failure> {
-    let found = match (expected, answer) {
-        (Expected::Done, Ok(Ok(_))) => return Ok("ok".into()),
-        (Expected::Rows(rows), Ok(Ok(found))) => return compare(rows, found),
+    match (expected, answer) {
+        (Expected::Done, Ok(Ok(_))) => Ok("ok".into()),
+        (Expected::Rows(rows), Ok(Ok(found))) => compare(rows, found),
         (Expected::Error(e), Ok(Err(found))) if e == found => {
-            return Ok(error_name(*e));
+            Ok(error_name(*e))
         }
-        (_, Ok(Ok(rows))) if rows.is_empty() => "ok".into(),
-        (_, Ok(Ok(rows))) => show_rows(rows, rows).0,
-        (_, Ok(Err(e))) => error_name(*e),
-        (_, Err(panic)) => format!("a panic: {panic}"),
-    };
-    Err(failure(show_expected(expected), found))
+        _ => Err(failure(show_expected(expected), show_answer(answer))),
+    }
+}
+
+fn show_answer(answer: &Answer) -> String {
+    match answer {
+        Ok(Ok(rows)) if rows.is_empty() => "ok".into(),
+        Ok(Ok(rows)) => show_rows(rows, rows).0,
+        Ok(Err(e)) => error_name(*e),
+        Err(panic) => format!("a panic: {panic}"),
+    }
 }
 
 fn compare(expected: &[Row], found: &[Row]) -> Result<String, Failure> {
@@ -434,8 +572,11 @@ fn show_rows(a: &[Row], b: &[Row]) -> (String, String) {
     (show(a), show(b))
 }
 
-fn error_name(e: DbErr) -> String {
+pub(super) fn error_name(e: DbErr) -> String {
     match e {
+        DbErr::Deadlock => "deadlock".into(),
+        DbErr::LockWait => WAIT.into(),
+        DbErr::LockWaitTimeout => "lock wait timeout".into(),
         DbErr::DuplicateKey => "duplicate key".into(),
         DbErr::RecordNotFound => "record not found".into(),
         e => e.name().into(),
@@ -447,7 +588,7 @@ fn run_session(
     engine: &'static dyn SharedEngine,
     session: &str,
     ops: &Receiver<Op>,
-    events: &Sender<Finished>,
+    events: &Sender<Event>,
 ) {
     let mut connection = engine.connect();
     let mut open = false;
@@ -457,7 +598,7 @@ fn run_session(
         }));
         let answer = answer.map_err(|p| panic_text(p.as_ref()));
         let session = session.to_owned();
-        if events.send(Finished { session, answer, open }).is_err() {
+        if events.send(Event::Finished { session, answer, open }).is_err() {
             return; // The scenario is over.
         }
     }
@@ -520,6 +661,10 @@ fn execute(
             Ok(_) => c.commit()?,
             Err(_) => c.rollback()?,
         }
+    } else if let Err(DbErr::Deadlock | DbErr::LockWaitTimeout) = result {
+        // The engine has rolled the transaction back; this ends it.
+        c.rollback()?;
+        *open = false;
     }
     result
 }
