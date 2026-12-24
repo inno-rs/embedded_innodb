@@ -249,6 +249,20 @@ which sometimes reads the newest row, reads uncommitted rows or forgets an updat
 the checker must notice each. `harness/src/isolation/tests.rs` has a small history for
 each anomaly.
 
+## The scenario catalogue
+
+[`docs/design/simulation-scenarios.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md)
+lists the situations in which operations, threads and failures can meet, the rule
+that must hold in each, and whether a test covers it. A change to locking, logging,
+flushing, recovery, purge, page changes or DDL also updates the catalogue:
+
+- Add a scenario for every new situation, for example a new wait, a new write or a
+  new step between two mini-transactions.
+- When a test covers a scenario, name the test there and change its coverage. It
+  counts as covered only if the test makes the situation happen on purpose and would
+  notice a mistake.
+- Remove a scenario only if it can't happen any more.
+
 ## Useful commands
 
 ```sh

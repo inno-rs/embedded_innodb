@@ -1,0 +1,599 @@
+# Scenarios: log, recovery and files
+
+This list comes from reading the code. I ran no test and no build, so nothing in the section "Suspected real bugs" has been reproduced.
+
+All paths are relative to `src/` unless they start with `harness/`. "Sim" means the simulated machine in `src/tests/test0sim_engine.rs`, which is not merged and was being edited while I read it.
+
+**Coverage.** `covered` means that a test forces the situation and checks the rule. `by luck` means that a test can run into it but doesn't steer towards it. Random power failures in Sim count as `by luck`. `known bug` means that Sim has an ignored `bug_*` test which produces it.
+
+**Tools.** The plumbing that each tool lacks is described once, here:
+
+- **Sim+err** is the simulated disk with I/O errors, failing fsyncs and a full disk. A failing fsync must behave as on Linux: the error is reported once per open file, and the dirty data counts as clean afterwards.
+- **Sim+kill** is the simulated disk with a process kill that keeps unsynced writes, optionally followed by a power failure.
+- **Sim+cancel** is the simulated disk with dropped futures, where a blocking write that has started still finishes later.
+- **Sim+events** is the simulated disk with the events of #332, to crash or pause at a named step.
+- **Shuttle** needs `log/log0log.rs` (state mutex, `writer`, `checkpointer`, `failed`), `buf/pool/flush.rs` (`FlushList.set`), `buf/pool/dblwr.rs` (`locks`) and `fil/fil0fil.rs` (`std::sync::Mutex`) switched to `ut0sync`. Today only `lock/lock0lock.rs` uses it. It also needs an `IoBackend` that doesn't use `spawn_blocking`.
+
+## Totals
+
+| Coverage | High | Medium | Low | Sum |
+|---|---|---|---|---|
+| none | 28 | 20 | 2 | 50 |
+| by luck | 21 | 4 | 1 | 26 |
+| known bug | 6 | 1 | 0 | 7 |
+| covered | 9 | 2 | 0 | 11 |
+| Sum | 64 | 27 | 3 | 94 |
+
+## A. Writing the log and group commit
+
+### A1. A commit queues behind a running log write
+- Coverage: by luck | Risk: high | Tool: Shuttle
+- What meets what: task 1 is in `write_up_to_task` (log/log0log.rs:1143) and holds `writer`. Tasks 2 and 3 have appended later groups and wait for the same mutex.
+- Rule: `commit_flush_up_to(lsn)` returns Ok only when an fsync that began after the write of `lsn` has finished. Task 3 does no second write if task 2's write covered it.
+- Now: `log0log_tests::group_commit` runs 64 tasks on 4 threads without steering them. It also compares with the log's own counter, not with what the disk has synced.
+
+### A2. An append during a running write, then the buffer moves down
+- Coverage: by luck | Risk: high | Tool: Shuttle, or loom on `LogState` alone
+- What meets what: `prepare_write` (504) has copied the area to write; another task appends into the same last block; `complete_write` (595) moves the tail to the start of the buffer.
+- Rule: the bytes scanned from the files equal the appended groups, in LSN order, for every interleaving.
+- Now: `group_commit` could reach it, but its 64 KiB buffer is never half full with those groups, so the move probably never happens there. `full_buffer_is_written_out` moves the buffer with a single task.
+
+### A3. Several tasks append while the buffer is full
+- Coverage: none | Risk: medium | Tool: Shuttle
+- What meets what: several tasks in `append_with` (845) get `BufferFull`, await `write_to`, and retry. Meanwhile others fill the buffer again.
+- Rule: each group is appended exactly once, its note closure runs once and under the log mutex, and no task retries forever.
+
+### A4. One write covers the end of one log file and the start of the next
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: `group_write_buf` (551) yields operations for two files plus the new file header; the power fails after any subset of them reached the disk.
+- Rule: recovery ends at the first missing block, every commit acknowledged before this write is there, and no commit of this write was acknowledged.
+- Now: `wraps_across_files_and_checkpoints` has no crash. Sim uses two 2 MiB files and can hit it at random.
+
+### A5. The log wraps onto file 0 while a checkpoint is written there
+- Coverage: by luck | Risk: high | Tool: Shuttle, then Sim+events
+- What meets what: the log writer writes header and blocks to `files[0]` under `writer`; the checkpointer writes a slot of the same file under `checkpointer` (911). The two mutexes don't exclude each other.
+- Rule: both writes survive, and neither fsync is taken as covering the other's write unless it began later.
+
+### A6. The last, partly filled block is rewritten and the rewrite is torn or lost
+- Coverage: by luck | Risk: high | Tool: Sim
+- What meets what: commit 1 is durable in block B; commit 2 rewrites B with more data; the power fails during that write.
+- Rule: commit 1 survives. This assumes that a 512-byte sector is written atomically. That holds for real disks, but not with 4 KiB physical sectors that do read-modify-write.
+- Now: `torn_log_block_ends_the_log` damages a full block by hand, and `row0pool_tests::crash_matrix` never tears within a sector. Sim should have a switch for 4 KiB sectors.
+
+### A7. A commit written without an fsync, then an fsync of only the next file
+- Coverage: known bug (`bug_log_file_without_fsync`) | Risk: high | Tool: Sim
+- What meets what: a write with `flush_log_at_trx_commit` 0 or 2, or for the buffer margin, ends in file 0; the next flushing write touches only file 1, and only `touched` files are synced (1161-1172). `flushed_to_disk_lsn` then covers both.
+- Rule: `flushed_to_disk_lsn >= x` implies that every byte before `x` is durable in every log file.
+
+### A8. A log write or fsync fails
+- Coverage: none | Risk: high | Tool: Sim+err
+- What meets what: the disk is full or reports an error in `write_up_to_task`; others wait on `writer`; `failed` is set (1180).
+- Rule: no waiting or later commit gets Ok, nobody hangs, and after a restart the database holds exactly the acknowledged commits, plus possibly unacknowledged ones. A full disk is realistic here, because the log files are sparse (srv/srv0start.rs:107).
+
+### A9. The checkpointer's fsync takes the error that belongs to the log writer
+- Coverage: none | Risk: high | Tool: Sim+err
+- See suspected bug 6. The rule is that a commit is acknowledged only if no fsync error was reported for its file since its write, no matter who received the error.
+
+### A10. Modes 0 and 2: what a crash may take away
+- Coverage: by luck | Risk: medium | Tool: Sim+events
+- What meets what: commits in mode 0 or 2, the background task (1203), and a kill or power failure.
+- Rule: the lost commits are the last ones in LSN order, never one in the middle. In mode 2 a process kill loses nothing. The loss covers about a second.
+- Now: `harness/tests/engine_durability.rs` covers the process kill for one transaction in each mode. The "last ones in order" part and the one-second bound under a power failure are checked by nobody except Sim at random.
+
+### A11. The mode is changed while commits run
+- Coverage: none | Risk: medium | Tool: Shuttle or Sim
+- What meets what: `ib_cfg_set("flush_log_at_trx_commit")` between a commit's append and its `commit_log_write` (trx/trx0trx.rs:648).
+- Rule: a commit that begins after the change to 1 is durable when it returns, including all earlier log that it depends on. This meets A7.
+
+### A12. The background log task meets an error
+- Coverage: none | Risk: high | Tool: Sim+err
+- See suspected bug 5. The rule is that after a transient error the log is still flushed about once a second, or the engine reports the failure to its user at once.
+
+### A13. The caller of a commit is dropped during the log write
+- Coverage: none | Risk: medium | Tool: Sim+cancel
+- What meets what: the write runs in its own task (`write_to`, 890), so it finishes; the transaction has already released its locks.
+- Rule: the log stays usable, the next commit works, and the dropped commit is either there or not as a whole.
+
+### A14. The runtime ends during a log write
+- Coverage: none | Risk: medium | Tool: Sim+kill
+- What meets what: the spawned write task is dropped between two writes or before the fsync, and the process continues with another runtime.
+- Rule: no commit was acknowledged for it, the files recover, and dropping the engine doesn't hang.
+
+### A15. The commit returns an I/O error although the transaction is visible
+- Coverage: none | Risk: medium | Tool: Sim+err
+- What meets what: `Trx::commit` releases locks and leaves the active list before it writes the log (trx/trx0trx.rs:609-649). Others may read the rows and commit on top of them.
+- Rule: whoever depends on the failed commit can't get Ok either. The sticky `failed` flag should guarantee this, and that is what the test should check.
+
+### A16. A mini-transaction larger than half the log buffer
+- Coverage: none | Risk: medium | Tool: real threads (an ordinary test)
+- What meets what: `assert!(data.len() < self.buf_size / 2, "mtr log too big")` (log0log.rs:356) panics under the log mutex while the pages are latched.
+- Rule: with the smallest `log_buffer_size` that the configuration accepts, no operation reaches the assert. Creating the doublewrite buffer and dropping large segments are the largest candidates.
+
+## B. Checkpoints and free space in the log
+
+### B1. A group is appended while the checkpoint LSN is chosen
+- Coverage: covered | Risk: high | Tool: Shuttle as a second check
+- What meets what: `checkpoint_at_oldest` (1065) reads the oldest modification while an mtr appends and notes its pages.
+- Rule: the checkpoint is never later than the oldest change that isn't on disk.
+- Now: `log0margin_tests::checkpoint_does_not_pass_a_concurrent_append` appends from another thread exactly between the two reads.
+
+### B2. Pages finish between the sync of the data files and the choice of the LSN
+- Coverage: by luck | Risk: high | Tool: Shuttle with a fake disk
+- What meets what: `sync_data_files` ends; a batch then writes, syncs and completes its pages; only afterwards does the checkpoint read `oldest`.
+- Rule: every page that left the flush list was synced by its own batch. The order in `write_batch` (fsync at flush.rs:339, completion at 345) guarantees it, and a test must fail if the two are swapped.
+
+### B3. The checkpoint block is torn or lost
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: a write to one of two slots and a power failure before its fsync.
+- Rule: recovery starts from the other slot and finds all log since then.
+- Now: the unit test `max_checkpoint_picks_highest_valid_and_prefers_slot_2_on_tie` in `log0group.rs` damages a slot and gets the other one, without a log or a crash. The crash in `crash_matrix` (`Crash::Checkpoint`) falls on one of the first 12 writes, so it needn't be the slot.
+
+### B4. Old log is overwritten before the new checkpoint is durable
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: `complete_checkpoint` (639) frees log space for appenders after the fsync of slot N.
+- Rule: at no moment does the only durable checkpoint point into overwritten log. `nosync` gives this up by design.
+
+### B5. Writing the checkpoint fails and is retried
+- Coverage: none | Risk: high | Tool: Sim+err
+- What meets what: the write or fsync fails at 927-930. The error isn't sticky, the number isn't raised, and the retry uses the same slot.
+- Rule: the other slot stays intact and valid until the retry is durable. Because of A9, an Ok from the second fsync proves nothing.
+
+### B6. More tasks than the margin allows for
+- Coverage: none | Risk: high | Tool: Sim or real threads, with a small log
+- See suspected bug 13. The rule is that the LSN never passes the last durable checkpoint plus the log capacity.
+- Now: `free_check_keeps_the_log_from_overwriting_itself` and `preflush_tests::log_margins_flush_the_pool_and_recovery_runs_over_it` use one task.
+
+### B7. Tasks wait for a checkpoint that can't progress
+- Coverage: known bug (`bug_checkpoint_livelock`) | Risk: medium | Tool: Sim
+- What meets what: several tasks loop in `checkpoint_margin` (1004) while the oldest page is latched by one of them, or by a task that waits for them.
+- Rule: every task leaves `free_check` within a bounded time once the pages can be written.
+
+### B8. A nested mini-transaction skips the margin check
+- Coverage: none | Risk: medium | Tool: Sim, small log
+- What meets what: `PageEnv::mtr_nested` (mtr/mtr0env.rs:124) doesn't call `free_check`; a long operation holds an outer mtr and runs many nested ones.
+- Rule: the same as for B6, for the largest possible number of nested mtrs within one outer one.
+
+### B9. Two checkpoints with `write_always` at the same time
+- Coverage: none | Risk: low | Tool: Shuttle
+- What meets what: `checkpoint(oldest, true)` queues on `checkpointer` with an LSN chosen before. An older one can be written after a newer one.
+- Rule: the last checkpoint LSN never goes down. In production `write_always` is used only at creation and shutdown, so this is a guard for later callers.
+
+### B10. A forced checkpoint during DML, DDL and a crash
+- Coverage: by luck | Risk: high | Tool: Sim
+- What meets what: `make_checkpoint_at` (1100) against running mtrs, and a power failure in it.
+- Rule: every acknowledged commit survives.
+- Now: Sim, `harness/tests/engine_crash.rs` (process kill) and `crash_matrix` (one task) each do this at random moments.
+
+## C. Page flushing and the doublewrite buffer
+
+### C1. A page is written before its log
+- Coverage: covered | Risk: high | Tool: none needed
+- What meets what: `write_batch` (buf/pool/flush.rs:207) and unflushed log.
+- Rule: a page with LSN `x` reaches the disk only when the log up to `x` is durable.
+- Now: `mtr0mtr_tests::wal_rule_end_to_end` uses the real log, and Sim's `finds_a_missing_fsync_of_the_log` shows that the rule is checked under power failures.
+
+### C2. A page is changed again while its copy is being written
+- Coverage: by luck | Risk: high | Tool: Shuttle with a fake disk, or Sim+events
+- What meets what: the flusher has released S and is writing; a writer gets X and raises `newest`; `complete` (118) compares.
+- Rule: the page stays dirty with its old `oldest_modification`, and the new change reaches the disk later.
+- Now: the comment in `conformance::redirty_during_write_stays_dirty` says itself that it can only race.
+
+### C3. Two batches want the same page
+- Coverage: by luck | Risk: high | Tool: Shuttle
+- What meets what: `flush_list_up_to` from a user task and `evict_round` (buf/pool/backend.rs:990) from another. `F_BEING_WRITTEN` decides (flush.rs:228).
+- Rule: at most one write of a page is under way at any time.
+
+### C4. A flush is cancelled while its page write runs
+- Coverage: by luck | Risk: high | Tool: Sim+cancel
+- See suspected bug 1. The rule is the same as for C3, and it includes writes whose caller is gone.
+- Now: `conformance::random_cancellation_leaves_pool_consistent` cancels flushes at random, but it never compares the byte that it changes. A lost update would pass that test.
+
+### C5. The doublewrite block is reused while home writes still run
+- Coverage: none | Risk: high | Tool: Sim+cancel, Sim+err
+- What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
+- Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
+
+### C6. Both doublewrite blocks are busy
+- Coverage: none | Risk: medium | Tool: Shuttle
+- What meets what: three or more batches in `write_block` (buf/pool/dblwr.rs:283); the third waits in `select!` on both locks; one holder fails or is dropped.
+- Rule: every batch gets a block, nobody waits forever, and no block has two owners.
+
+### C7. The power fails while the doublewrite block itself is written
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: the copy is torn, and the home page is intact because its write hasn't begun.
+- Rule: recovery uses the home page and doesn't fail because of the broken copy.
+
+### C8. The power fails during the home writes
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: a torn home page and an intact copy.
+- Rule: recovery restores every torn page.
+- Now: `log0recovery_tests::torn_page_is_restored_from_the_doublewrite_buffer`, `crash_matrix` with `Crash::Torn` through the real pool, and Sim's `finds_a_missing_fsync_of_the_doublewrite_buffer`.
+
+### C9. An old copy of a page is restored
+- Coverage: known bug (`bug_old_copy_in_doublewrite_buffer`) | Risk: high | Tool: Sim
+- What meets what: the two blocks hold copies of the same page from different times; `restore_pages` (dblwr.rs:126) takes the first one and compares no LSN.
+- Rule: the newest intact copy is restored, and never one that is older than the checkpoint.
+
+### C10. The doublewrite buffer is turned off and on between starts
+- Coverage: none | Risk: high | Tool: Sim
+- See suspected bug 14.
+
+### C11. An fsync of a data file fails while two batches use the file
+- Coverage: none | Risk: high | Tool: Sim+err
+- See suspected bug 6. The rule is that pages become clean only if every fsync since their write succeeded.
+
+### C12. The disk is full when a page is written home
+- Coverage: none | Risk: medium | Tool: Sim+err
+- What meets what: an extended file is sparse (fil/fil0fil.rs:1018), so a page write can fail long after the extension succeeded. The page stays dirty and the checkpoint can't advance.
+- Rule: no data is lost, operations fail with an error instead of hanging, reads still work, and the engine recovers without a restart once there is space.
+
+### C13. A flush error hits a user who has nothing to do with it
+- Coverage: none | Risk: medium | Tool: Sim+err
+- What meets what: `free_check` and eviction run the flush in the caller's task, so an error in table A's file fails an operation on table B.
+- Rule: the operation on B fails cleanly, with its mini-transaction not started, and B isn't damaged.
+
+### C14. Eviction finds only dirty, latched or busy pages
+- Coverage: by luck | Risk: medium | Tool: Shuttle
+- What meets what: `make_free` (backend.rs:704), a full pool and slow writes.
+- Rule: a frame is freed, or the caller gets an error after `alloc_wait`.
+- Now: `exhaustion_times_out_then_recovers` latches all pages and covers that part. Slow and failing writes aren't covered.
+
+### C15. A tablespace is dropped while a batch writes its pages
+- Coverage: none | Risk: high | Tool: Shuttle or Sim+events
+- What meets what: `drop_space` (backend.rs:1184) waits for `F_BEING_WRITTEN` and then discards the page; the batch still has to sync the file that is about to be deleted.
+- Rule: the batch completes its pages of other tables, no error reaches other users, and no write goes to a new file under the old path. After a cancelled flush (C4) the flag no longer shows the running write.
+
+## D. Data files
+
+### D1. The power fails after a file was extended
+- Coverage: known bug (`bug_extended_file_without_fsync`) | Risk: high | Tool: Sim with `Reveal::Sizes`
+- What meets what: `extend_space_to_desired_size` (fil0fil.rs:973) sets the length without an fsync; the redo for the space header is durable.
+- Rule: recovery works when the file is shorter than the header says.
+
+### D2. Two tasks extend the same tablespace
+- Coverage: none | Risk: high | Tool: Shuttle
+- What meets what: the size is read, then `set_len(want)` runs without a lock. The comment at 1000 states the assumption that the X latch on the space header serializes the callers.
+- Rule: the file never gets shorter and no page is given out twice. The test should also cover a cancelled extension, whose `set_len` can still run after the latch was released.
+
+### D3. The extension fails because the disk is full
+- Coverage: none | Risk: medium | Tool: Sim+err
+- What meets what: `set_len` fails in the middle of an mtr that has already changed pages.
+- Rule: the user gets an out-of-space error, the statement is rolled back, and the space header agrees with the file.
+
+### D4. The open-file limit closes a file that others use
+- Coverage: covered | Risk: high | Tool: Shuttle as a second check
+- What meets what: `try_to_close_file_in_lru` (491) and running I/O or unsynced writes.
+- Rule: a file with running I/O or unsynced writes isn't closed.
+- Now: `fil0fil_tests::a_file_with_io_in_flight_is_not_closed` holds the handle and checks both. The concurrent version isn't steered.
+
+### D5. Two tasks open the same file at once
+- Coverage: by luck | Risk: low | Tool: Shuttle
+- What meets what: `node_file` (423) opens without the lock and checks again afterwards.
+- Rule: both use one handle and `n_open` counts it once.
+
+### D6. Many tasks need files beyond the limit
+- Coverage: none | Risk: medium | Tool: Shuttle or real threads
+- What meets what: `prepare_for_open` (532) sleeps and syncs all tablespaces while pages are latched. An fsync error there is only logged (557-561), so a later caller doesn't learn of it.
+- Rule: no hang, and an fsync error isn't lost.
+
+### D7. A power failure during the creation of an `.ibd` file
+- Coverage: by luck | Risk: medium | Tool: Sim+events
+- What meets what: `create_new_single_table_space` (891): created, sized, page 0 written, synced.
+- Rule: after recovery the table is gone or whole, the start doesn't fail because of an empty or half file, and the same name can be used again.
+- Now: Sim does CREATE at random. `crash_mid_create_is_rolled_back` crashes only after the file is complete.
+
+### D8. The file's name isn't durable
+- Coverage: by luck | Risk: high | Tool: Sim with `Reveal::Names`
+- What meets what: create, rename, unlink or mkdir, without an fsync of the directory anywhere, and a power failure.
+- Rule: a table with acknowledged rows has its file under the right name.
+- Now: Sim has the ignored test `directories_without_fsync`. Common Linux file systems keep the name of a newly created file that was synced, so on those the practical risk is mostly with rename.
+
+### D9. An error or a cancellation during the creation of a file
+- Coverage: none | Risk: medium | Tool: Sim+err, Sim+cancel
+- What meets what: the error path at 933 deletes the file. A dropped future deletes nothing and leaves the file behind.
+- Rule: the next CREATE TABLE with the same name works.
+
+### D10. A read or prefetch of a tablespace that is being deleted
+- Coverage: covered | Risk: medium | Tool: Shuttle as a second check
+- What meets what: `start_delete` (383) and `read_raw` (707).
+- Rule: no page of the dropped space enters the pool.
+- Now: `conformance::drop_space_discards_pages` checks the read after `start_delete`. A read that passed the check just before isn't covered.
+
+## E. Recovery
+
+### E1. A mini-transaction is incomplete at the end of the log
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: the power fails between two blocks or files of one group.
+- Rule: nothing of the group is applied, and the log goes on where the last complete group ends.
+- Now: `trailing_incomplete_group_is_discarded` plants one and recovers twice. The group that crosses a file boundary is only hit by luck.
+
+### E2. Old blocks follow the end of the log
+- Coverage: known bug (`bug_old_log_after_the_end`) | Risk: high | Tool: Sim
+- What meets what: blocks of a previous round, or of a previous recovery's discarded tail, look like a continuation.
+- Rule: recovery stops at the true end.
+
+### E3. The power fails again during recovery
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: `restore_pages`, the apply batches (log/log0recovery.rs:526, 651) and the rewritten checkpoint (909), each interrupted, several times in a row.
+- Rule: any number of interrupted recoveries leads to the same state as a single complete one.
+- Now: Sim's failures can fall into recovery. No test forces each step. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
+
+### E4. The process is killed, recovery runs, then the power fails
+- Coverage: none | Risk: high | Tool: Sim+kill
+- See suspected bug 3. The rule is that recovery makes the log it read durable before it writes any page from it.
+
+### E5. The power fails after recovery and before the rollback of open transactions ends
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: the background rollback (srv/srv0engine.rs:966), new user transactions and a second failure.
+- Rule: every transaction that was open is fully rolled back after the next start, and new commits survive.
+
+### E6. An I/O error during recovery
+- Coverage: none | Risk: high | Tool: Sim+err
+- What meets what: a read or write fails, or the disk is full, in any step of `recv_recovery_from_checkpoint_start` (752) or `finish`.
+- Rule: the start fails with an error and changes nothing that prevents a later start from succeeding.
+
+### E7. The start is cancelled during recovery
+- Coverage: none | Risk: high | Tool: Sim+cancel
+- What meets what: the future of `Srv::startup` is dropped by a timeout, and the application starts the engine again while the last blocking write is still running.
+- Rule: the second start isn't disturbed by the first one's write.
+
+### E8. A corrupt record in the middle of the log
+- Coverage: none | Risk: high | Tool: an ordinary test that plants the record
+- What meets what: `report_corrupt_log` (400) only warns; `finish` returns Ok and the engine goes on writing at that point.
+- Rule: this has to be decided: refuse to start, or say clearly that commits are missing. 1.0.6 also goes on, but it asks the user to check the tables.
+
+### E9. A table's file is missing or unreadable at one start only
+- Coverage: by luck | Risk: high | Tool: Sim+err
+- What meets what: `add_to_hash_table` (419) drops records of unknown spaces; a new checkpoint follows; the file is back at the next start.
+- Rule: such a table is refused instead of being opened without its changes.
+- Now: `records_for_missing_spaces_are_skipped` checks the skipping, but not the file's return.
+
+### E10. Recovery with little memory applies in batches while it scans
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: the hash is full (812) and pages are written before the scan has reached the end of the log.
+- Rule: the result is the same as with one batch.
+- Now: `apply_batches_when_the_hash_is_full`. A power failure between two batches is part of E3 and E4.
+
+### E11. A group larger than the parsing buffer
+- Coverage: none | Risk: medium | Tool: an ordinary test
+- What meets what: an mtr of nearly half of a large `log_buffer_size` and the fixed 2 MiB parsing buffer (280-307).
+- Rule: whatever the engine can write, it can recover.
+
+### E12. A crash with a compressed table
+- Coverage: none | Risk: high | Tool: Sim+kill, on a database from 1.0.6
+- See suspected bug 15. Today's API can't create such a table (api/api0trx.rs:546, 893), so this concerns databases from 1.0.6 and the day when creation is ported.
+
+### E13. The system tablespace grew and the crash came before the extension was durable
+- Coverage: by luck | Risk: high | Tool: Sim with `Reveal::Sizes`
+- See suspected bug 16; this is related to D1.
+
+### E14. A clean shutdown is followed by a start without recovery
+- Coverage: covered | Risk: high | Tool: none needed
+- What meets what: the checkpoint LSN and the LSN stamped into the data files.
+- Rule: equal LSNs mean no recovery, and unequal ones mean recovery.
+- Now: `clean_shutdown_needs_no_recovery` checks both.
+
+## F. Creating the database and the log files
+
+### F1. The power fails while the database is created
+- Coverage: none | Risk: medium | Tool: Sim+events
+- What meets what: `open_or_create_data_files` (srv/srv0engine.rs:373), then the log files, then the system pages, then the first checkpoint.
+- Rule: the next start creates the database or continues, or it says clearly that the files must be deleted. Today, `ibdata1` without log files is refused as "not shut down cleanly", which is safe but final.
+
+### F2. The new log files aren't durable
+- Coverage: none | Risk: high | Tool: Sim with `Reveal::Sizes` and `Reveal::Names`
+- See suspected bug 4.
+
+### F3. Some of the log files exist
+- Coverage: covered | Risk: medium | Tool: none needed
+- What meets what: a crash between the creation of file 0 and file 1.
+- Rule: the start is refused and nothing is overwritten.
+- Now: `srv0start_tests::missing_or_mis_sized_log_files_are_refused`. The check runs after the missing file was already created (srv0start.rs:101-131), so the refused start leaves a new, empty log file behind and the next start sees a full set of files. A test should start twice.
+
+### F4. The power fails while log files are recreated
+- Coverage: none | Risk: high | Tool: Sim+events
+- What meets what: `Log::reset_logs` (log0log.rs:746) writes two checkpoints with new numbers; either of them can be missing afterwards.
+- Rule: the next start uses the new checkpoint or is refused.
+- Now: `recreated_log_files_start_at_the_flushed_lsn` has no crash.
+
+### F5. The power fails while a data file is added to the system tablespace
+- Coverage: none | Risk: medium | Tool: Sim+events
+- What meets what: the new file exists with flushed LSN 0, while the space header doesn't know it yet.
+- Rule: the next start works, and the file is part of the space exactly once.
+- Now: `mis_sized_data_file_is_refused` adds a file without a crash.
+
+## G. Shutdown
+
+### G1. The power fails during a clean shutdown
+- Coverage: by luck | Risk: high | Tool: Sim+events
+- What meets what: the last flush, the last checkpoint and the stamping of each data file (srv0engine.rs:1195).
+- Rule: the next start recovers, whichever of the files are stamped.
+
+### G2. The shutdown gets an I/O error
+- Coverage: none | Risk: high | Tool: Sim+err
+- What meets what: `shutdown` (1107) notes errors and continues. With the log on, the stamp uses the last real checkpoint, so recovery should still work. Without the log, see suspected bug 2.
+- Rule: files are stamped as clean only if everything before succeeded.
+
+### G3. Two shutdowns, or a cancelled one
+- Coverage: none | Risk: medium | Tool: Sim+cancel, or real threads
+- See suspected bug 12.
+
+### G4. Shutdown while transactions, DDL or background drops run
+- Coverage: none | Risk: high | Tool: Sim
+- What meets what: user tasks that still append and dirty pages after the last checkpoint has begun.
+- Rule: the files are stamped clean only when nothing can change any more, or the next start recovers.
+
+### G5. Shutdown without a flush, then a crash or a normal start
+- Coverage: by luck | Risk: high | Tool: Sim
+- What meets what: `NoBufpoolFlush` flushes the log only.
+- Rule: the next start recovers everything.
+- Now: `srv0engine_tests::crash_shutdown_recovers` does it with no user data and no power failure.
+
+## H. The mode without a log
+
+### H1. A crash after an earlier clean shutdown
+- Coverage: none | Risk: high | Tool: Sim+kill, or a child process that is killed
+- See suspected bug 2.
+
+### H2. The coordinated shutdown is interrupted
+- Coverage: none | Risk: high | Tool: Sim+events
+- What meets what: the power fails while the last pages are flushed or the stamp is written.
+- Rule: the next start refuses the database or finds it complete.
+
+### H3. The mode changes between two starts
+- Coverage: none | Risk: high | Tool: an ordinary test
+- See suspected bug 2.
+
+### H4. A clean shutdown and a restart
+- Coverage: covered | Risk: high | Tool: none needed
+- What meets what: `LsnSource` and the pages' LSNs across a restart.
+- Rule: every commit is there and LSNs never go back.
+- Now: `api0_tests::data_survives_restart_with_redo_log_off`, for one table with 4000 rows.
+
+### H5. The log is reset over old checkpoints and the power fails
+- Coverage: none | Risk: high | Tool: Sim+events
+- What meets what: `reset_logs` restarts the checkpoint numbers at 0, while the slots still hold higher numbers from an earlier run with the log on.
+- Rule: a later start with the log on doesn't pick the older checkpoint. This needs H3 as well.
+
+## I. DDL and files
+
+### I1. DROP TABLE is cut short before or after the file is deleted
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: `delete_space` (dict/dict0adapt.rs:261) runs before the transaction commits.
+- Rule: recovery finishes the drop; there is never a table without its file.
+- Now: `dict0adapt_tests::crash_after_drop_deleted_the_file`. The moment between `drop_space`, which discards dirty pages, and the unlink isn't forced.
+
+### I2. TRUNCATE is cut short
+- Coverage: none | Risk: high | Tool: Sim+events
+- See suspected bug 9.
+
+### I3. RENAME of a table with its own file is cut short
+- Coverage: known bug (`bug_unfinished_rename_after_recovery`) | Risk: high | Tool: Sim
+- What meets what: the file is renamed before the commit, and `MLOG_FILE_RENAME` isn't replayed.
+- Rule: name and file agree after recovery.
+- Now: `crash_mid_rename_is_rolled_back` covers only a table in the system tablespace.
+
+### I4. RENAME while a batch writes the table's pages
+- Coverage: none | Risk: high | Tool: Shuttle, or Sim+events
+- See suspected bug 8.
+
+### I5. An unfinished CREATE INDEX after recovery
+- Coverage: known bug (`bug_unfinished_index_after_recovery`) | Risk: high | Tool: Sim
+- What meets what: a crash before the DDL transaction commits.
+- Rule: the index isn't used and its pages are free.
+
+### I6. Deleting the file fails
+- Coverage: none | Risk: medium | Tool: Sim+err
+- What meets what: `delete_tablespace` (fil0fil.rs:1070) has removed the space from memory when the unlink fails; the caller sees only `false`.
+- Rule: the table is dropped and the leftover file doesn't block the name or the next start, or the drop fails and the table still works.
+
+### I7. DROP or TRUNCATE is cancelled after `start_delete`
+- Coverage: none | Risk: medium | Tool: Sim+cancel
+- What meets what: the flag "is being deleted" stays set when the future is dropped, and part of the dirty pages is discarded.
+- Rule: the operation is finished in the background or undone. A table that can't be read any more isn't acceptable.
+
+### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
+- Coverage: none | Risk: high | Tool: Sim+events
+- What meets what: `drop_space` empties the flush list; the background checkpoint moves on; the power fails before the unlink. The file still exists with old pages, and the log that would repair them is behind the checkpoint.
+- Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
+
+### I9. A background drop, DROP DATABASE and a crash
+- Coverage: none | Risk: medium | Tool: Sim
+- What meets what: `drop_tables_in_background` (dict/dict0ddl.rs:639) keeps its list in memory only.
+- Rule: after a crash the table is either still there as a whole or gone with its file.
+
+### I10. The transaction of a finished file operation fails to commit
+- Coverage: none | Risk: high | Tool: Sim+err
+- What meets what: the file is deleted, renamed or recreated, and then the commit or a later step gets an I/O error (dict0ddl.rs:515-523).
+- Rule: the dictionary in memory, the dictionary on disk and the files agree.
+
+## J. Mini-transactions, errors and cancellation
+
+### J1. The log refuses a finished mini-transaction
+- Coverage: none | Risk: high | Tool: Sim+err
+- See suspected bug 7. The rule is that changes without log never reach the disk.
+
+### J2. An operation is dropped in the middle of a mini-transaction
+- Coverage: by luck | Risk: high | Tool: Sim+cancel, in a release build
+- What meets what: `Drop for Mtr` (mtr/mtr0mtr.rs:1190) with modified pages, at an await for another page or for log space.
+- Rule: either this can't happen, because operations run in a task of their own, or the pages are restored.
+- Now: `cancelled_mtr_releases_everything` cancels an mtr that has changed nothing, and `dropping_modified_mtr_is_a_debug_error` only shows the assertion.
+
+### J3. `nosync`, `littlesync` and `O_DSYNC`
+- Coverage: by luck | Risk: medium | Tool: Sim
+- What meets what: each value skips certain fsyncs.
+- Rule: with `O_DSYNC` and `littlesync` no commit is lost. With `nosync`, commits may be lost, but after a process kill nothing is.
+- Now: `flush_method_controls_log_fsyncs` counts fsyncs for all methods. Sim uses only `fsync` and `O_DSYNC`.
+
+### J4. `O_DIRECT` and a file system that refuses it
+- Coverage: none | Risk: low | Tool: real threads
+- What meets what: the data files are opened uncached, and buffers or lengths may not be aligned.
+- Rule: the engine works or falls back, and it still syncs metadata after an extension.
+- Now: `o_direct_opens_data_files_uncached` checks only the flag.
+
+# Suspected real bugs
+
+They are ordered by how much I think they matter. "Sure" refers to the code path. How often it would happen is stated separately.
+
+**1. A cancelled flush can bring back an old page (C4, C5).** I'm fairly sure.
+1. A user's operation flushes pages in `free_check` or in eviction, in its own task. Page P is copied at version 1 and its home write goes to the blocking pool.
+2. The application drops the operation, for example with `tokio::time::timeout`. `StagedGuard::drop` (flush.rs:195) clears `F_BEING_WRITTEN` and the doublewrite block is released, but `run_blocking` (os/os0io.rs:179) lets the write continue.
+3. Another task changes P to version 2. A second batch writes and syncs it and marks it clean.
+4. The first write now runs and puts version 1 over it. If P is evicted and read again, the change is gone, even without a crash. After a checkpoint, recovery can't repair it.
+
+The window is narrow, because a blocking write must stay behind a whole second batch. A second form is likelier: the doublewrite block is reused while the old home write still runs, and a power failure then tears P with no copy left.
+
+**2. The mode without a log accepts damaged databases (H1, H3, G2).** I'm very sure of the code. There are three forms:
+- *Crash:* start, clean shutdown, start again, work, kill the process. Page 0 still has the LSN stamped by the clean shutdown, and nothing marks the database as in use. The next start sees `min == max >= 1000` (srv0start.rs:206-219) and opens a mix of old and new pages without a word. The error message there shows that this was meant to be refused.
+- *Failed shutdown:* the flush at shutdown fails, `shutdown` notes the error, and it stamps the files with `s.current()` anyway. The next start accepts them.
+- *Switching:* clean shutdown without the log, then start with it. The log goes on at an LSN below that of the pages. After a crash, recovery skips the new records and commits are lost. `srv.md` forbids this switch, but nothing checks it.
+
+**3. Recovery doesn't make the log it used durable (E4).** I'm fairly sure.
+1. The process is killed. The end of the log is in the page cache only, in `ib_logfile1`, for instance with mode 2.
+2. Recovery reads it, applies it, and writes and syncs the data pages. It syncs only `ib_logfile0` (log0recovery.rs:911). `LogState::recovered` says "nothing to fsync for it" (log0log.rs:334).
+3. The power fails before anything syncs `ib_logfile1`. The data pages now contain changes, and undo of open transactions, for which there is no log.
+
+The next flushing log write to the same file closes the window. If the recovered end has already crossed into file 0, that write doesn't come until the log wraps around. 1.0.6 probably has the same hole.
+
+**4. The new log files' length isn't synced (F2).** I'm fairly sure of the code; whether it bites depends on the file system. `srv_open_or_create_log_files` calls `set_len` without an fsync (srv0start.rs:107), and `ib_logfile1` is synced for the first time when the log reaches it. If the power fails before that and the length is lost, the start is refused with "is of different size", although commits were acknowledged. 1.0.6 writes the whole file and flushes it.
+
+**5. The background log task ends at the first error (A12).** I'm very sure. Every step in log0log.rs:1219-1223 uses `?`. If one fsync of a data file fails, the task is gone, and the error is reported only at shutdown. With modes 0 and 2, commits are then no longer flushed each second, and there are no periodic checkpoints.
+
+**6. An fsync error goes to the wrong caller (A9, C11).** I'm fairly sure; it relies on Linux reporting a write-back error once per open file.
+- *Log:* commit writes to `ib_logfile0`; the checkpointer's fsync of the same handle gets the error, and that one isn't sticky; the log writer's fsync then returns Ok, and the lost commit is acknowledged.
+- *Data:* batches A and B have written to one file; A's fsync gets the error; B's succeeds and marks B's pages clean, though they may be lost. The next checkpoint passes them.
+
+**7. Changes without log can reach the disk (J1, J2).** I'm fairly sure. When the append fails, `commit_log` (mtr0mtr.rs:1151-1164) releases pages that still hold the changes; the comment there says "They must not be flushed". If such a page was already dirty with an older LSN that is flushed, `write_to` returns Ok before it looks at `failed` (log0log.rs:891), and the page is written. After a restart half a mini-transaction is on disk. The same happens in a release build when an operation is dropped after its mtr changed a page.
+
+**8. RENAME against page flushing (I4).** I'm moderately sure; I didn't find anything that stops the flusher, but I didn't read every caller.
+1. `rename_tablespace` flushes the space. A batch then writes a page to it.
+2. Rename takes the handle out of the node (fil0fil.rs:1141). The batch calls `Fil::flush`, which skips nodes without a handle (815-817) and returns Ok, so the page becomes clean without an fsync.
+3. The checkpoint's sync skips the node for the same reason until someone opens the file again. A power failure after that checkpoint loses the page.
+
+In another order, the batch finds the old space object without nodes, fails with "outside the tablespace bounds", and that error can end the background task (bug 5).
+
+**9. A crash during TRUNCATE (I2, I8).** I'm fairly sure; 1.0.6 probably behaves the same way. `truncate_table` deletes the old file and creates a new one before the commit (dict0ddl.rs:451), and it sets the table id but doesn't mark a dictionary operation (448). After a crash the rollback leaves `SYS_TABLES` pointing at the deleted space. The table can't be opened, and the new file stays and blocks the name.
+
+**10. A refused start creates a log file (F3).** I'm fairly sure of the code. If `ib_logfile1` is missing, the start creates it (srv0start.rs:101-108) and only then refuses. The next start sees both files and recovers with an empty second file. If the end of the log was in the lost file, commits vanish without an error. I haven't traced what recovery does in every such case.
+
+**11. Known already:** the seven ignored `bug_*` tests in Sim. They're entered above as `known bug`.
+
+**12. A second or cancelled shutdown reports success (G3).** I'm very sure of the wrong Ok. The flag is set first (srv0engine.rs:1108), so a second caller gets Ok while the first is still flushing, and also after the first was dropped halfway. With the log on, recovery repairs it. Without the log, data is lost.
+
+**13. The log margin allows for about ten tasks (B6).** I'm moderately sure; 1.0.6 has the same constant. `log_calc_max_ages` (log0log.rs:127) reserves space for 10 threads. Each task passes `free_check` and then appends, so many more tasks with a small log can overwrite log that the checkpoint still needs. Only an error line is written. A crash at that moment can't be recovered.
+
+**14. The doublewrite buffer turned off (C10).** I'm moderately sure; 1.0.6 has it too. Run with it, then without it, and a power failure tears a page. `restore_pages` finds an intact copy from the earlier run and restores it, although it's older than the checkpoint. The page is silently out of date instead of being reported as corrupt.
+
+**15. Recovery of a compressed table (E12).** I'm very sure of the code, but it can't be reached with tables created here, because creating them returns `DB_UNSUPPORTED`. Startup uses `FilePageStore`, whose `zip_size` is the default 0 (log0store.rs:56) and which looks for page N at N * 16 KiB. For a database from 1.0.6 with a compressed table and unapplied log, recovery reads the wrong place and fails with corruption, or it writes a 16 KiB page over its neighbours.
+
+**16. The size of the system tablespace is read before recovery (E13).** I'm not very sure. `open_or_create_data_files` reads the size (srv0engine.rs:420-449), and recovery can then make the file longer. The engine registers the old, rounded size, so valid pages may be "outside the tablespace bounds".
+
+# What I didn't look at
+
+**Not opened:** `mtr/mtr0types.rs`, `fil/fil0types.rs`, `buf/buf0zip.rs`, `buf/buf0checksum.rs`, and in `buf/pool` the files `core.rs`, `word.rs`, `park.rs`, `guard.rs`, `array.rs`, `hash.rs`, `lru.rs`, `rea.rs`, `buddy.rs` and `vm*.rs`. The latches and the page table of the pool are therefore not in this list. I also didn't compare with the C source of 1.0.6; where I say that it "probably" does the same, that is from the comments and from memory.
+
+**Read only in part:** `mtr/mtr0mtr.rs`, `buf/pool/backend.rs`, `log/log0apply.rs`, `log/log0block.rs`, `log/log0types.rs`, `dict/dict0adapt.rs`, `dict/dict0ddl.rs`, `dict/dict0crea.rs`, `srv/srv0conf.rs`, `srv/srv0dict.rs`, `trx/trx0trx.rs`, `trx/trx0sys.rs`, `fsp/fsp0io.rs`, `api/api0eng.rs`, `api/api0trx.rs`, `book/reference/architecture/srv.md` and `mtr-log.md`.
+
+**Tests:** I read the bodies of the tests named as evidence. I read `harness/tests/engine_crash.rs`, `engine_durability.rs`, `src/tests/test0crash.rs`, `test0fsync.rs`, `buf/pool/tests/conformance.rs`, `fil0fil_tests.rs`, `api0_tests.rs`, `buf/pool/tests/preflush_tests.rs`, `harness/tests/engine_open_files.rs` and `recovery_oracle.rs` in part. I didn't open `harness/tests/redo_oracle.rs`, and for the remaining tests I know only the names, so a scenario marked `none` could be touched by one of them.
+
+**Subjects left out:** the insert buffer, purge and undo across a crash, XA prepare across a crash, the C ABI, and behaviour on macOS and Windows.
