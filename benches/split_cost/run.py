@@ -6,9 +6,9 @@
 
 Builds benches/split_cost.rs twice: with the engine as it is, and with
 counters.patch applied to a copy of the working tree. The results are kept in
-target/split-cost/results.txt. Data and log go to a new directory in /dev/shm,
-which is deleted at the end; that needs about 15 GB of memory, buffer pool
-included. It waits while other programs keep the machine busy.
+target/split-cost/results.txt. Data and log go to a new directory in /dev/shm
+(or --data), which is deleted at the end; that needs about 15 GB of memory,
+buffer pool included. It waits while other programs keep the machine busy.
 """
 
 import argparse
@@ -295,6 +295,7 @@ def tables():
 
 
 def main():
+    global OUT, RESULTS
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--tables", action="store_true",
                    help="only print the tables of the last run")
@@ -306,16 +307,21 @@ def main():
     p.add_argument("--calm", type=float, default=22, help="start a run when "
                    "other programs use fewer CPUs than this, and repeat it "
                    "if they used 1.5 times as many meanwhile")
+    p.add_argument("--data", default="/dev/shm",
+                   help="directory for data and log")
+    p.add_argument("--out", type=Path, default=OUT, help="directory for the "
+                   "results; the programs are built there and beside it")
     p.add_argument("--cpus", default="0-31", help="CPUs to run on (one "
                    "hardware thread of each core)")
     a = p.parse_args()
+    OUT, RESULTS = a.out, a.out / "results.txt"
     if not a.tables:
         OUT.mkdir(parents=True, exist_ok=True)
-        exes = {"plain": build(ROOT, ROOT / "target"),
+        exes = {"plain": build(ROOT, OUT.parent),
                 "counters": build_with_counters()}
         a.start = time.time()
         with tempfile.TemporaryDirectory(prefix="split-cost-",
-                                         dir="/dev/shm") as tmp:
+                                         dir=a.data) as tmp:
             measure(a, exes, Path(tmp))
     tables()
 

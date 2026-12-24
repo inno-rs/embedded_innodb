@@ -57,6 +57,8 @@ completion against the engine.
 |---|---|---|
 | `--records N` | 100000 | Rows loaded (`recordcount`). |
 | `--ops N` | 100000 | Operations in the run phase (`operationcount`). |
+| `--seconds S` | — | Run for this time instead of a number of operations. |
+| `--warmup S` | 0 | With `--seconds`: run this long first, without counting. |
 | `--threads T` | 4 | Worker threads. |
 | `--workload a..f` | a | Operation mix: A 50/50 r/u, B 95/5 r/u, C 100 r, D 95/5 r/insert, E 95/5 scan/insert, F 50/50 read / read-modify-write. |
 | `--distribution` | zipfian | `uniform` or `zipfian` (theta 0.99). |
@@ -85,6 +87,9 @@ WL_FLUSH_LOG_AT_COMMIT=0 WL_BUFFER_POOL_MB=1024 \
 # fast correctness check at reduced population
 TPCC_LOAD_SCALE=0.02 ./target/debug/tpcc --warehouses 1 --threads 4 --duration 8
 ```
+
+`tpcc [load|run] [flags]` does both if neither is given. `run` needs the
+files, the warehouses and the scale of a `load`, and the same `WL_DATA_DIR`.
 
 | Flag / env | Default | Meaning |
 |---|---|---|
