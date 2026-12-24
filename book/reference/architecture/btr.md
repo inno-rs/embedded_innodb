@@ -95,7 +95,9 @@ then searches again. Unlike 1.0.6, it searches for the last key below the lower
 limit of its page, which is the key of the node pointer that the last search
 followed, so it doesn't need the link to the previous page. If the limit isn't
 known, for example because the cursor came to the page from the left, it
-restores the position with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` as 1.0.6 does.
+restores the position with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` as 1.0.6 does. On
+pages in the prefix format it searches for the limit instead, because there the
+link may be wrong.
 
 `src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
 index records that would take more than half a page: `dtuple_convert_big_rec`
