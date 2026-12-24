@@ -130,6 +130,22 @@ pub(crate) struct CheckpointDone {
     pub(crate) lsn: Lsn,
 }
 
+/// A rollback has undone a change. It can be the rollback of a statement
+/// only.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangeUndone {
+    pub(crate) trx: u64,
+    /// The changes of a transaction are counted from 0, and undone
+    /// backwards.
+    pub(crate) undo_no: u64,
+    /// Whether recovery found the transaction open.
+    pub(crate) recovered: bool,
+}
+
+/// The engine shuts down.
+#[derive(Debug, Clone)]
+pub(crate) struct ShutdownStarted;
+
 /// A read view was opened. It doesn't see the changes of the transactions
 /// with number `needs_from` and above, and maybe not those of others.
 #[derive(Debug, Clone)]
@@ -176,6 +192,12 @@ impl Debug for PageImage {
         let PageId { space_id, page_no } = self.page;
         write!(f, "{space_id}:{page_no} at LSN {}", self.lsn)
     }
+}
+
+/// A file was created. It is empty.
+#[derive(Debug, Clone)]
+pub(crate) struct FileCreated {
+    pub(crate) file: PathBuf,
 }
 
 /// A write to a file has begun: from now on some of it may be on the disk.
@@ -281,6 +303,13 @@ impl Recorder {
         st.at = Duration::ZERO;
     }
 
+    /// A life has ended. What was waited for in it no longer stops anything.
+    pub(crate) fn end_life(&self) {
+        let mut st = self.0.lock();
+        st.triggers.clear();
+        st.stops.clear();
+    }
+
     /// Prints every event from now on.
     pub(crate) fn print(&self) {
         self.0.lock().print = true;
@@ -297,7 +326,7 @@ impl Recorder {
     /// waits.
     pub(crate) fn pause_at<E: Event + Clone>(
         &self,
-        is_it: impl Fn(&E) -> bool + Send + 'static,
+        mut is_it: impl FnMut(&E) -> bool + Send + 'static,
     ) -> Pause<E> {
         let (tell, told) = oneshot::channel();
         let mut tell = Some(tell);

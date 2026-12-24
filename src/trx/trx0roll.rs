@@ -30,6 +30,7 @@ use crate::{
             trx_undo_truncate_end,
         },
     },
+    ut::ut0probe::probe,
 };
 
 /// `TRX_ROLL_TRUNC_THRESHOLD`: truncate the undo logs after this many
@@ -272,6 +273,11 @@ impl Trx {
             } else {
                 row.undo_modify(self, &rec).await?;
             }
+            probe!(ChangeUndone {
+                trx: self.id(),
+                undo_no: rec.pars.undo_no,
+                recovered: self.lock_inner().is_recovered,
+            });
             self.roll_pop_rec(&rec).await?;
         }
         Ok(())

@@ -90,6 +90,7 @@ tokio::spawn(insert(e, 2));
 let _stopped = durable.reached().await;
 disk.cut_power();</code></pre>
 <p>After the restart, row 2 is there. A random cut has to be lucky to hit this moment. This test hits it every time.</p>
+<p>There is a whole list of such moments: a checkpoint is just being written, recovery is half done, a purge has removed some rows but not all. For each of them, some of the runs wait until it comes, and cut the power right there, again and again.</p>
 <p>None of this is in a release build. There, <code>probe!</code> stands for nothing at all: no call, no question whether anyone is listening, and not even the facts are gathered. A check looks into the finished library for the names of the events, and fails if it finds one.</p>
 
 <h2>Did it happen at all?</h2>

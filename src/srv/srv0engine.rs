@@ -40,6 +40,7 @@ use parking_lot::Mutex;
 use crate::dict::dict0mem::{DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX};
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
 use crate::srv::srv0dict::{RecoveryUndoer, SrvDdl};
+use crate::ut::ut0probe::probe;
 
 /// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
 /// ("Antelope" to "Zebra"); a tag beyond is garbage.
@@ -1102,6 +1103,7 @@ impl Srv {
         if self.verbose() {
             info!("starting shutdown");
         }
+        probe!(ShutdownStarted {});
         self.trx_sys.wait_unfinished().await;
         let tasks = self.tasks.lock().take();
         let mut first_err = Ok(());

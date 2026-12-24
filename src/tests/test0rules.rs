@@ -204,6 +204,9 @@ pub(crate) enum Plant {
     CheckpointTooFar,
     /// Purge removes all that a view opened now would not need.
     PurgeIgnoresViews,
+    /// Recovery writes the repaired pages without copies in the doublewrite
+    /// buffer.
+    RecoveryWithoutCopies,
 }
 
 thread_local! {

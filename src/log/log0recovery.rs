@@ -30,6 +30,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use tracing::{error, info, warn};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::pool::dblwr::{DblwrArea, trx_sys_doublewrite_init_or_restore_pages},
     buf::{
@@ -662,6 +664,8 @@ async fn write_batch<S: PageStore>(
     if n == 0 {
         return Ok(0);
     }
+    #[cfg(test)]
+    let dblwr = dblwr.filter(|_| !is_planted(Plant::RecoveryWithoutCopies));
     if let Some(d) = dblwr {
         let pages: Vec<_> =
             batch.iter().map(|(s, p, b)| (*s, *p, &**b)).collect();

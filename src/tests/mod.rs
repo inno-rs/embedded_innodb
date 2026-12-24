@@ -34,6 +34,10 @@ pub(crate) mod test0rules;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test0cases;
 
+/// Moments at which the power of a simulation fails.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test0moments;
+
 /// Runs a test under many thread schedules with Shuttle.
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;

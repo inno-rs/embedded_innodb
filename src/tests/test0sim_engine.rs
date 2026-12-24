@@ -6,8 +6,9 @@
 //! checks the contents, and works until the power fails at a random step of
 //! its I/O. That can be in recovery, in the check or in the shutdown too.
 //! Some of the failures are only kills of the process, which lose nothing
-//! but make the next power failure harder to survive. In the last round the
-//! engine finishes its work, shuts down and is checked once more.
+//! but make the next power failure harder to survive. In some runs the power
+//! fails at a chosen moment instead ([`super::test0moments`]). In the last
+//! round the engine finishes its work, shuts down and is checked once more.
 //!
 //! The work: [`DML_TASKS`] tasks run transactions of inserts, updates and
 //! deletes on rows they own in two shared tables, with `BLOB`s of several
@@ -51,6 +52,7 @@ use tokio::time::Instant;
 use super::{
     test0cases,
     test0event::Recorder,
+    test0moments::{self, MOMENTS, Moment},
     test0rules,
     test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
 };
@@ -69,7 +71,11 @@ use crate::{
 const DEFAULT_SEEDS: u64 = 40;
 /// Power failures of a run.
 const ROUNDS: u64 = 6;
+/// With [`Options::at_moment`] the power fails after so many steps if the
+/// moment doesn't come.
+const MOMENT_STEPS: u64 = 2500;
 const HOME: &str = "/data";
+const LOG_FILE_SIZE: u64 = 2 << 20;
 /// The shared tables.
 const SHARED: [(&str, TblFmt); 2] =
     [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
@@ -159,6 +165,8 @@ struct Model {
     /// When the power failed during the work.
     failed_at: Option<Instant>,
     n_commits: usize,
+    /// How often the power failed at the [`Moment`] of the run.
+    n_moments: usize,
 }
 
 type Shared = Arc<Mutex<Model>>;
@@ -310,7 +318,7 @@ fn config(mode: u64, flush_method: &str) -> Config {
     c.set_text("log_group_home_dir", &home).unwrap();
     c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
     c.set_text("flush_method", flush_method).unwrap();
-    c.set_int("log_file_size", 2 << 20).unwrap();
+    c.set_int("log_file_size", LOG_FILE_SIZE).unwrap();
     c.set_int("buffer_pool_size", 5 << 20).unwrap();
     c.set_int("lock_wait_timeout", 2).unwrap();
     c.set_int("flush_log_at_trx_commit", mode).unwrap();
@@ -707,6 +715,8 @@ struct Setup {
     flush_method: &'static str,
     disk: Disk,
     readers: bool,
+    /// Shut down before the work of each round, not only of some.
+    shutdown: bool,
 }
 
 impl Setup {
@@ -750,7 +760,7 @@ impl Setup {
         // At once, while recovered transactions may be rolled back.
         let found = self.read(&e, &m, false).await;
         m.lock().check(found, mode);
-        if last || rng.below(3) == 0 {
+        if last || rng.below(3) == 0 || self.shutdown {
             e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
             e = self.start().await;
             let found = self.read(&e, &m, true).await;
@@ -844,12 +854,25 @@ fn live(
     // What was running stops where it is: dropping it would run code that a
     // machine without power does not.
     std::mem::forget((rt, work));
+    events.end_life();
     if kill {
         disk.kill();
     } else {
         disk.power_off();
     }
     failed_at
+}
+
+/// Does `work`, but cuts the power when the moment has `come`.
+async fn until(come: impl Future, work: impl Future<Output = ()>, disk: Disk) {
+    tokio::select! {
+        biased;
+        _stopped = come => {
+            disk.cut_power();
+            std::future::pending().await
+        }
+        _ = work => {}
+    }
 }
 
 /// Runs `seed` on this thread, which must be new. Panics if a check fails.
@@ -872,6 +895,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             t.base.insert(name.into(), (false, Rows::new()));
         }
     }
+    let moment = MOMENTS[seed as usize % MOMENTS.len()];
     // The first round creates the database, without a power failure: as with
     // 1.0.6, half a database does not start.
     for round in 0..=ROUNDS + 1 {
@@ -886,6 +910,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             flush_method,
             disk: disk.clone(),
             readers: opts.readers,
+            shutdown: opts.at_moment && moment.is_in_shutdown(),
         };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
@@ -893,7 +918,22 @@ fn simulate(seed: u64, opts: Options) -> String {
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
-        let kill = round > 0 && !last && rng.below(4) == 0;
+        let work = if opts.at_moment && round > 0 && !last {
+            disk.fail_after(MOMENT_STEPS);
+            let rng = Rng::new(rng.next());
+            let (events, model) = (events.clone(), model.clone());
+            let now =
+                if round % 2 == 1 { moment.prepared_by() } else { moment };
+            let come = async move {
+                let stopped = now.comes(events, rng, LOG_FILE_SIZE).await;
+                model.lock().n_moments += usize::from(now == moment);
+                stopped
+            };
+            Box::pin(until(come, work, disk.clone()))
+        } else {
+            work
+        };
+        let kill = round > 0 && !last && !opts.at_moment && rng.below(4) == 0;
         if let Some(now) = live(&disk, &events, work, kill) {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
@@ -902,9 +942,14 @@ fn simulate(seed: u64, opts: Options) -> String {
             test0rules::check(&events.trace());
         }
     }
+    let at_moment = if opts.at_moment {
+        format!("; {} cuts at {moment:?}", model.lock().n_moments)
+    } else {
+        String::new()
+    };
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
-         flush_log_at_trx_commit={mode}, {flush_method}; {}",
+         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}",
         disk.hash(),
         disk.steps(),
         model.lock().n_commits,
@@ -940,7 +985,13 @@ impl Machine {
 
     fn setup(&self) -> Setup {
         let disk = self.disk.clone();
-        Setup { mode: 1, flush_method: "fsync", disk, readers: false }
+        Setup {
+            mode: 1,
+            flush_method: "fsync",
+            disk,
+            readers: false,
+            shutdown: false,
+        }
     }
 
     /// Switches the machine on, starts the engine, and does `work` until it
@@ -962,7 +1013,10 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::tests::{
-        test0event::{CheckpointDone, LogDurable, PageWritten, TrxCommitted},
+        test0event::{
+            ChangeUndone, CheckpointDone, LogDurable, PageWritten,
+            TrxCommitted,
+        },
         test0rules::Plant,
     };
 
@@ -978,8 +1032,9 @@ mod tests {
     fn opts_to_env(opts: Options) -> String {
         let only = if opts.only_contents { "OnlyContents" } else { "" };
         let readers = if opts.readers { "Readers" } else { "" };
+        let at_moment = if opts.at_moment { "AtMoment" } else { "" };
         format!(
-            "{:?} {:?} {:?} {only} {readers}",
+            "{:?} {:?} {:?} {only} {readers} {at_moment}",
             opts.skip, opts.reveal, opts.plant
         )
     }
@@ -999,11 +1054,13 @@ mod tests {
                 Plant::CommitBeforeSync,
                 Plant::CheckpointTooFar,
                 Plant::PurgeIgnoresViews,
+                Plant::RecoveryWithoutCopies,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
             only_contents: has("OnlyContents"),
             readers: has("Readers"),
+            at_moment: has("AtMoment"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
         }
     }
@@ -1041,8 +1098,8 @@ mod tests {
         }));
         // Time does not pass in a simulation while a task runs in circles.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(120));
-            println!("\nFAILED no end after 120 s: a busy loop?");
+            std::thread::sleep(Duration::from_secs(300));
+            println!("\nFAILED no end after 300 s: a busy loop?");
             std::process::exit(101);
         });
         let run = std::thread::Builder::new()
@@ -1109,7 +1166,11 @@ mod tests {
             failed.is_empty(),
             "seeds {failed:?} failed; run one again with TURMOIL_SEED"
         );
-        test0cases::check(&passed.into_inner());
+        let passed = passed.into_inner();
+        test0cases::check(&passed);
+        if opts.at_moment {
+            test0moments::check(&passed);
+        }
     }
 
     fn n_seeds() -> u64 {
@@ -1127,6 +1188,30 @@ mod tests {
     fn power_failures_with_old_views() {
         let opts = Options { readers: true, ..Options::default() };
         run_all(n_seeds().div_ceil(4), opts);
+    }
+
+    /// The same, but the power fails where it is most dangerous. Each seed
+    /// has one [`Moment`] for all its failures.
+    #[test]
+    fn power_failures_at_moments() {
+        let opts =
+            Options { at_moment: true, readers: true, ..Default::default() };
+        run_all(n_seeds().div_ceil(2), opts);
+    }
+
+    /// Recovery needs the doublewrite buffer for its own writes. If it does
+    /// without, only a power failure in just these writes shows it. (Of 20
+    /// random seeds none does.)
+    #[test]
+    fn a_crash_in_recovery_finds_pages_without_copies() {
+        let plant = Some(Plant::RecoveryWithoutCopies);
+        let opts = Options { plant, at_moment: true, ..Default::default() };
+        // One seed in three of this moment finds it.
+        let first = 93;
+        let moment = MOMENTS[first % MOMENTS.len()];
+        assert_eq!(moment, Moment::RecoveredPages);
+        let seeds = (first as u64..).step_by(MOMENTS.len());
+        a_rule_finds(opts, seeds, "startup: DB_CORRUPTION");
     }
 
     /// The same seed gives the same operations and files; another one does
@@ -1289,6 +1374,37 @@ mod tests {
                 assert_eq!(now, done);
             });
             m.live(async |e| assert_eq!(ids(&e).await, [1]));
+        });
+    }
+
+    /// The power fails when recovery has undone half of an open transaction,
+    /// and somebody else has committed in the meantime.
+    #[test]
+    fn a_crash_while_recovery_rolls_back() {
+        Machine::run(|m| {
+            m.live(async |e| {
+                let trx = begin(&e).await;
+                for id in 1..=10 {
+                    let op = Op::Put(SHARED[0].0.into(), id, (1, 0));
+                    dml(&e, &trx, &op, false).await.unwrap();
+                }
+                // Makes the log of the other one durable, too.
+                insert(e.clone(), 100).await;
+                m.disk.cut_power();
+                std::future::pending().await
+            });
+            let half = m.events.pause_at(|c: &ChangeUndone| c.undo_no == 5);
+            m.live(async |e| {
+                let _stopped = half.reached().await;
+                insert(e, 200).await;
+                m.disk.cut_power();
+            });
+            m.live(async |e| {
+                assert_eq!(ids(&e).await, [100, 200]);
+                let srv = e.srv().unwrap();
+                srv.wait_for_recovered_rollback().await.unwrap();
+                assert_eq!(ids(&e).await, [100, 200]);
+            });
         });
     }
 

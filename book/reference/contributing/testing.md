@@ -74,7 +74,7 @@ TURMOIL_SEED=17 TURMOIL_TRACE=1 cargo test --lib power_failures  # and its I/O
 ```
 
 A failure prints the seed, the check that failed and the log of the engine. A
-run that has not ended after two minutes counts as failed. The same seed fails
+run that has not ended after five minutes counts as failed. The same seed fails
 in the same way until the engine or the test does its I/O differently. After
 such a change, search for a new seed with `TURMOIL_SEEDS`. The `finds_*` tests
 leave out an fsync on purpose. They search on from their seed if it no longer
@@ -100,16 +100,25 @@ of the seeds.
 
 **Did it happen?** A run also counts the rare cases among its events (`CASES` in
 `src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
-recovery, one during a checkpoint, and a read view that is open while purge works. `power_failures` adds them up over all seeds and
-fails if one never came up, as the test would then not test what it is for. That takes 40
-runs: the normal local run has 40 and CI has 300, so both check it. With fewer, the counts
-are only printed. The same seeds always give the same counts, so this can fail only after
-a change of the engine or the test. Each case comes up in more than a third of the runs;
-if one is suddenly missing in all of them, that is hardly bad luck, and the change has made
-it impossible.
+recovery, one during a checkpoint, and a read view that is open while purge works.
+`power_failures` adds them up over all seeds and fails if one never came up, as the test
+would then not test what it is for. That takes 40 runs: the normal local run has 40 and CI
+has 300, so both check it. With fewer, the counts are only printed. The same seeds always
+give the same counts, so this can fail only after a change of the engine or the test. Each
+case comes up in about a quarter of the runs or more; if one is suddenly missing in all of
+them, that is hardly bad luck, and the change has made it impossible.
 
-A test can also stop the engine at an event and cut the power there, see
-`a_crash_between_the_log_and_the_answer`. In a release build `probe!` expands to nothing.
+**Crashes at chosen moments.** A random step seldom hits the short moments in which a crash
+is most dangerous, such as the write of a checkpoint. `power_failures_at_moments` waits for
+such a moment and cuts the power right there. The moments are in
+`src/tests/test0moments.rs`; seed `n` uses moment `n % MOMENTS.len()` for all its power
+failures. It runs half of the seeds, and fails if a moment was never reached although at
+least 8 of its seeds ran. CI has that many, a normal local run doesn't.
+
+A test of its own can do the same: `Recorder::pause_at` stops the engine at an event, and
+`Disk::cut_power` ends it there. See `a_crash_between_the_log_and_the_answer`.
+
+In a release build `probe!` expands to nothing.
 `.github/check-release.sh` checks that no name of an event is in the release library.
 
 The simulation does not cover the thread pool and `io_uring` I/O, several

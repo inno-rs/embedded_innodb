@@ -528,6 +528,7 @@ impl TrxPurge {
             // take it only after the page source is released.
             self.sub_history_len(removed)?;
             r?;
+            probe!(stop);
         }
         Ok(())
     }
