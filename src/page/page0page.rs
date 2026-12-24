@@ -26,7 +26,15 @@
 //! (`MLOG_REC_INSERT`, `MLOG_LIST_*_DELETE`, `MLOG_PAGE_REORGANIZE`, ...)
 //! and redo apply replays the same functions.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    mem::{offset_of, size_of},
+};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U64},
+};
 
 use crate::{
     data::data0types::{
@@ -35,8 +43,9 @@ use crate::{
     },
     fil::fil0types::{
         FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
-        FilPageType,
+        FilHeader, FilPageType,
     },
+    fsp::fsp0types::SegHeader,
     innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
@@ -102,6 +111,93 @@ pub const PAGE_BTR_IBUF_FREE_LIST_NODE: usize = PAGE_BTR_SEG_LEAF;
 pub const PAGE_BTR_SEG_TOP: usize = 36 + FSEG_HEADER_SIZE;
 /// `PAGE_DATA`: start of the record heap.
 pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_HEADER_SIZE;
+
+/// The index page header (`PAGE_HEADER` to `PAGE_DATA`). [`IndexPage`]
+/// has it at its place in the page.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct PageHeader {
+    /// `PAGE_N_DIR_SLOTS`: number of directory slots.
+    pub n_dir_slots: U16,
+    /// `PAGE_HEAP_TOP`: offset of the first byte past the record heap.
+    pub heap_top: U16,
+    /// `PAGE_N_HEAP`: records in the heap; bit 15 = COMPACT format. See
+    /// [`page_dir_get_n_heap`] and [`page_is_comp`].
+    pub n_heap: U16,
+    /// `PAGE_FREE`: head of the free record list.
+    pub free: U16,
+    /// `PAGE_GARBAGE`: bytes in deleted records.
+    pub garbage: U16,
+    /// `PAGE_LAST_INSERT`: the last inserted record, or 0.
+    pub last_insert: U16,
+    /// `PAGE_DIRECTION`: the direction of the last inserts.
+    pub direction: U16,
+    /// `PAGE_N_DIRECTION`: consecutive inserts in that direction.
+    pub n_direction: U16,
+    /// `PAGE_N_RECS`: user records on the page.
+    pub n_recs: U16,
+    /// `PAGE_MAX_TRX_ID`: highest id of a trx that may have modified a
+    /// record (secondary index leaves only).
+    pub max_trx_id: U64,
+    /// `PAGE_LEVEL`: 0 for leaves.
+    pub level: U16,
+    /// `PAGE_INDEX_ID`.
+    pub index_id: U64,
+    /// `PAGE_BTR_SEG_LEAF`: the leaf segment header (root only). The
+    /// insert buffer tree has the list addresses `PAGE_BTR_IBUF_FREE_LIST`
+    /// and `PAGE_BTR_IBUF_FREE_LIST_NODE` here; use the offset for those.
+    pub seg_leaf: SegHeader,
+    /// `PAGE_BTR_SEG_TOP`: the non-leaf segment header (root only).
+    pub seg_top: SegHeader,
+}
+
+/// The headers of an index page, from the start of the page to
+/// `PAGE_DATA`.
+///
+/// Read it with [`IndexPage::of`], write its fields with
+/// [`set!`](crate::page::page0types::set). Like [`FilHeader`], neither
+/// struct may derive `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct IndexPage {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// The index page header.
+    pub page: PageHeader,
+}
+
+const _: () = {
+    assert!(offset_of!(PageHeader, n_dir_slots) == PAGE_N_DIR_SLOTS);
+    assert!(offset_of!(PageHeader, heap_top) == PAGE_HEAP_TOP);
+    assert!(offset_of!(PageHeader, n_heap) == PAGE_N_HEAP);
+    assert!(offset_of!(PageHeader, free) == PAGE_FREE);
+    assert!(offset_of!(PageHeader, garbage) == PAGE_GARBAGE);
+    assert!(offset_of!(PageHeader, last_insert) == PAGE_LAST_INSERT);
+    assert!(offset_of!(PageHeader, direction) == PAGE_DIRECTION);
+    assert!(offset_of!(PageHeader, n_direction) == PAGE_N_DIRECTION);
+    assert!(offset_of!(PageHeader, n_recs) == PAGE_N_RECS);
+    assert!(offset_of!(PageHeader, max_trx_id) == PAGE_MAX_TRX_ID);
+    assert!(offset_of!(PageHeader, level) == PAGE_LEVEL);
+    assert!(offset_of!(PageHeader, index_id) == PAGE_INDEX_ID);
+    assert!(offset_of!(PageHeader, seg_leaf) == PAGE_BTR_SEG_LEAF);
+    assert!(offset_of!(PageHeader, seg_top) == PAGE_BTR_SEG_TOP);
+    assert!(size_of::<PageHeader>() == PAGE_DATA - PAGE_HEADER);
+    assert!(offset_of!(IndexPage, fil) == 0);
+    assert!(offset_of!(IndexPage, page) == PAGE_HEADER);
+    assert!(size_of::<IndexPage>() == PAGE_DATA);
+};
+
+impl IndexPage {
+    /// The headers of `page`, a slice that starts at a page. Panics if it
+    /// is shorter than the headers (a programming error).
+    #[inline]
+    pub fn of(page: &[u8]) -> &Self {
+        match Self::ref_from_prefix(page) {
+            Ok((h, _)) => h,
+            Err(_) => panic!("{} bytes are no index page", page.len()),
+        }
+    }
+}
 
 /// `PAGE_OLD_INFIMUM`.
 pub const PAGE_OLD_INFIMUM: usize = PAGE_DATA + 1 + REC_N_OLD_EXTRA_BYTES;

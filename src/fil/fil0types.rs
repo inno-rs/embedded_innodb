@@ -1,4 +1,12 @@
-use std::ops::Range;
+use std::{
+    mem::{offset_of, size_of},
+    ops::Range,
+};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U32, U64},
+};
 
 use crate::innodb::innodb0types::UNIV_PAGE_SIZE;
 
@@ -64,6 +72,60 @@ pub const FIL_PAGE_END_LSN_CHKSUM_RANGE: Range<usize> =
     UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_CHKSUM..UNIV_PAGE_SIZE;
 pub const FIL_PAGE_SPACE_OR_CHKSUM_RANGE: Range<usize> =
     FIL_PAGE_SPACE_OR_CHKSUM..FIL_PAGE_SPACE_OR_CHKSUM + 4;
+
+/// The FIL header, the first 38 bytes of every page (`fil0fil.h`).
+///
+/// Read it with [`FilHeader::of`], write its fields with
+/// [`set!`](crate::page::page0types::set). It must not derive `IntoBytes`:
+/// then a mutable view does not compile, and no write can miss its redo
+/// record.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct FilHeader {
+    /// `FIL_PAGE_SPACE_OR_CHKSUM`: the checksum. (Before InnoDB 4.0.14
+    /// the space id.)
+    pub checksum: U32,
+    /// `FIL_PAGE_OFFSET`: the page number.
+    pub page_no: U32,
+    /// `FIL_PAGE_PREV`.
+    pub prev: U32,
+    /// `FIL_PAGE_NEXT`.
+    pub next: U32,
+    /// `FIL_PAGE_LSN`: the LSN of the newest modification.
+    pub lsn: U64,
+    /// `FIL_PAGE_TYPE`: see [`FilPageType`].
+    pub page_type: U16,
+    /// `FIL_PAGE_FILE_FLUSH_LSN`: only on the first page of a system
+    /// tablespace file. Compressed BLOB pages have a space id and a page
+    /// number here; use the offset for those.
+    pub file_flush_lsn: U64,
+    /// `FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`: the space id.
+    pub space_id: U32,
+}
+
+const _: () = {
+    assert!(offset_of!(FilHeader, checksum) == FIL_PAGE_SPACE_OR_CHKSUM);
+    assert!(offset_of!(FilHeader, page_no) == FIL_PAGE_OFFSET);
+    assert!(offset_of!(FilHeader, prev) == FIL_PAGE_PREV);
+    assert!(offset_of!(FilHeader, next) == FIL_PAGE_NEXT);
+    assert!(offset_of!(FilHeader, lsn) == FIL_PAGE_LSN);
+    assert!(offset_of!(FilHeader, page_type) == FIL_PAGE_TYPE);
+    assert!(offset_of!(FilHeader, file_flush_lsn) == FIL_PAGE_FILE_FLUSH_LSN);
+    assert!(offset_of!(FilHeader, space_id) == FIL_PAGE_SPACE_ID);
+    assert!(size_of::<FilHeader>() == FIL_PAGE_DATA);
+};
+
+impl FilHeader {
+    /// The header of `page`, a slice that starts at a page. Panics if it is
+    /// shorter than the header (a programming error).
+    #[inline]
+    pub fn of(page: &[u8]) -> &Self {
+        match Self::ref_from_prefix(page) {
+            Ok((h, _)) => h,
+            Err(_) => panic!("{} bytes are no page", page.len()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilType {
