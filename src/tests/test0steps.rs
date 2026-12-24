@@ -1,0 +1,577 @@
+//! The engine is stopped, or dies, at a step that the test names, with
+//! [`Machine`] and the events of [`super::test0event`].
+//!
+//! [`crash_after_each_step`] lets it die between any two mini-transactions
+//! of some work. The other tests stop one task at a certain event, let
+//! others do what meets it there, and look at the result.
+
+use std::{
+    collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use tokio::time::timeout;
+
+use crate::{
+    api::{DbErr, Engine, LckMode, ShutdownMode, Trx},
+    btr::{btr0btr::frame, btr0io::PageLatch},
+    fil::fil0types::{FilHeader, FilPageType},
+    fut::fut0fut::FilePages,
+    ibuf::{
+        ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free},
+        ibuf0ibuf::mtr_on,
+        ibuf0types::IBUF_BITMAP_FREE,
+    },
+    innodb::innodb0types::{Lsn, PageId},
+    page::page0page::{page_get_index_id, page_is_leaf},
+    row::row0test::keys,
+    tests::{
+        test0event::{
+            ChangeUndone, ChangesCommitted, MergedEntryDeleted, PageWritten,
+            Trace, UndoRecPurged,
+        },
+        test0rules::{self, Plant},
+        test0sim::Files,
+        test0sim_engine::{
+            Found, Machine, Op, Rows, SHARED, Tables, apply, as_found, begin,
+            difference, dml, read_all, scan,
+        },
+    },
+};
+
+/// Work on the shared tables by one task, and what was committed.
+struct Work {
+    e: Engine,
+    now: Tables,
+    /// The tables after each commit, by its LSN.
+    commits: Vec<(Lsn, Tables)>,
+    /// Whether it may die now.
+    dying: Arc<AtomicBool>,
+}
+
+impl Work {
+    fn new(e: Engine, now: Tables) -> Work {
+        let lsn = e.current_lsn().unwrap();
+        let commits = vec![(lsn, now.clone())];
+        Work { e, now, commits, dying: Default::default() }
+    }
+
+    /// From here on, or until here, the engine dies.
+    fn die(&self, on: bool) {
+        self.dying.store(on, Ordering::Relaxed);
+    }
+}
+
+fn no_rows() -> Tables {
+    SHARED.iter().map(|(t, _)| (t.to_string(), (false, Rows::new()))).collect()
+}
+
+/// Does `work` once, after `prepare` and a restart. After every `stride`-th
+/// of its mini-transactions (while [`Work::die`] is on) the log so far is made durable, and another
+/// machine starts with the files of that moment: as if the engine had died
+/// there. It must have what was committed, and valid trees and spaces.
+///
+/// `Err` says what was wrong first. With `bug` the work has that bug.
+fn crash_after_each_step(
+    stride: usize,
+    bug: Option<Plant>,
+    prepare: impl AsyncFnOnce(&mut Work) + Send,
+    work: impl AsyncFnOnce(&mut Work) + Send,
+) -> Result<Trace, String> {
+    let n_workers = 4;
+    let (send, receive) = mpsc::sync_channel::<(Lsn, Files)>(1);
+    let receive = Mutex::new(receive);
+    let found = Mutex::new(BTreeMap::new());
+    let mut commits = Vec::new();
+    let mut trace = Trace::default();
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                loop {
+                    let next = receive.lock().unwrap().recv();
+                    let Ok((lsn, files)) = next else { break };
+                    let mut now = Err("no end".to_owned());
+                    let run = AssertUnwindSafe(|| {
+                        Machine::run_on(Some(&files), |m| {
+                            m.live(async |e| now = recovered(e).await);
+                        });
+                    });
+                    if let Err(e) = catch_unwind(run) {
+                        now = Err(match e.downcast::<String>() {
+                            Ok(text) => *text,
+                            Err(_) => "a check failed".into(),
+                        });
+                    }
+                    found.lock().unwrap().insert(lsn, now);
+                }
+            });
+        }
+        let commits = &mut commits;
+        let trace = &mut trace;
+        Machine::run(move |m| {
+            let mut now = no_rows();
+            m.live(async |e| {
+                let mut w = Work::new(e, now.clone());
+                prepare(&mut w).await;
+                now = w.now;
+                w.e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            test0rules::plant(bug);
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), now);
+                let events = m.events.clone();
+                let dying = w.dying.clone();
+                let start = e.current_lsn().unwrap();
+                let next = move |last: Lsn| {
+                    let mut left = stride;
+                    let dying = dying.clone();
+                    events.pause_at(move |c: &ChangesCommitted| {
+                        let new = c.lsns.is_some_and(|(_, end)| end > last);
+                        if new && dying.load(Ordering::Relaxed) {
+                            left -= 1;
+                        }
+                        left == 0
+                    })
+                };
+                let log = e.srv().unwrap().log.clone();
+                let mut pause = next(start);
+                let disk = m.disk.clone();
+                let steps = async move {
+                    loop {
+                        let stopped = pause.reached().await;
+                        log.flush_up_to(stopped.lsns.unwrap().1)
+                            .await
+                            .unwrap();
+                        let lsn = log.flushed_to_disk_lsn();
+                        send.send((lsn, disk.files())).unwrap();
+                        pause = next(lsn);
+                        drop(stopped);
+                    }
+                };
+                tokio::select! {
+                    _ = work(&mut w) => {}
+                    () = steps => {}
+                }
+                *commits = w.commits;
+            });
+            *trace = m.events.trace();
+        });
+    });
+    let found = found.into_inner().unwrap();
+    assert!(bug.is_some() || found.len() > 20);
+    for (lsn, found) in found {
+        let (_, tables) = commits.iter().rfind(|(c, _)| *c <= lsn).unwrap();
+        let want = as_found(tables);
+        let r = match found {
+            Ok(found) if found == want => continue,
+            Ok(found) => difference(&want, &found),
+            Err(why) => why,
+        };
+        return Err(format!("after a crash at LSN {lsn}: {r}"));
+    }
+    Ok(trace)
+}
+
+/// What the engine has after recovery, all rollbacks and a purge, or what is
+/// wrong with it.
+async fn recovered(e: Engine) -> Result<Found, String> {
+    let srv = e.srv().unwrap();
+    srv.wait_for_recovered_rollback().await.unwrap();
+    let mut purger = srv.adapters.row_env().purger();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    check_free_bits(&e).await?;
+    let found = read_all(&e, true, &Default::default()).await;
+    // A read skips an entry without a row, so count them.
+    for (table, _) in SHARED {
+        let id = e.table_get_id(table).await.unwrap();
+        let t = srv.adapters.row_env().table(id.0).unwrap();
+        for index in &t.indexes {
+            let mut io = srv.io.mtr().await.unwrap();
+            let n = keys(&mut io, index).await.len();
+            let rows = found[table].1.len();
+            if n != rows {
+                let name = &index.dict.name;
+                return Err(format!(
+                    "{table}.{name} has {n} entries for {rows} rows"
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The bitmap of the insert buffer promises no more space than the leaves
+/// of the secondary indexes have.
+async fn check_free_bits(e: &Engine) -> Result<(), String> {
+    let srv = e.srv().unwrap();
+    let mut m = mtr_on(&srv.stack);
+    let fil = &srv.stack.env.fil;
+    for (table, _) in SHARED {
+        let id = e.table_get_id(table).await.unwrap();
+        let table = srv.dict.table_get_on_id_in_cache(id.0).unwrap();
+        let space_id = table.space;
+        for page_no in 0..fil.space_get_size(space_id).await as u32 {
+            let page = PageId { space_id, page_no };
+            m.latch_page(page, PageLatch::S).await.unwrap();
+            let p = frame(&mut m, page).await.unwrap();
+            let index = page_get_index_id(p);
+            let is_secondary =
+                table.indexes.iter().any(|i| !i.is_clust() && i.id == index);
+            if FilHeader::of(p).page_type.get() != FilPageType::Index as u16
+                || !page_is_leaf(p)
+                || !is_secondary
+            {
+                m.commit().await.unwrap();
+                continue;
+            }
+            let free = ibuf_index_page_calc_free(p);
+            m.commit().await.unwrap();
+            let bits = ibuf_bitmap_get_bits(&mut m, page, IBUF_BITMAP_FREE);
+            let bits = bits.await.unwrap().unwrap();
+            m.commit().await.unwrap();
+            if bits > free {
+                return Err(format!(
+                    "{page} has free space {free}, but its bits say {bits}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rows `ids` with these seeds, in one of the shared tables.
+fn put(ids: impl Iterator<Item = u32>, seed: u64) -> Vec<Op> {
+    let table = SHARED[0].0;
+    ids.map(|id| Op::Put(table.into(), id, (seed + u64::from(id), 0)))
+        .collect()
+}
+
+impl Work {
+    async fn change(&self, trx: &Trx, ops: &[Op], exist: bool) {
+        for op in ops {
+            dml(&self.e, trx, op, exist).await.unwrap();
+        }
+    }
+
+    /// Commits `trx`, which has done `ops`.
+    async fn commit(&mut self, trx: Trx, ops: &[Op]) {
+        for op in ops {
+            apply(&mut self.now, op);
+        }
+        let lsn = trx.commit_with_lsn().await.unwrap().unwrap();
+        self.commits.push((lsn, self.now.clone()));
+    }
+}
+
+/// The rollback to a savepoint frees undo pages on its way, and a rollback
+/// removes the entries of a row from one index after the other. A crash in
+/// between leaves the rest to recovery, which must do it once.
+#[test]
+fn a_crash_in_a_rollback() {
+    let run = |stride, bug| {
+        let prepare = async |w: &mut Work| {
+            let trx = begin(&w.e).await;
+            let ops = put(1..70, 1000);
+            w.change(&trx, &ops, false).await;
+            w.commit(trx, &ops).await;
+        };
+        crash_after_each_step(stride, bug, prepare, async |w| {
+            let trx = begin(&w.e).await;
+            let kept = put(1..10, 2000);
+            w.change(&trx, &kept, true).await;
+            trx.savepoint_take(b"s").await.unwrap();
+            w.change(&trx, &put(100..120, 3000), false).await;
+            w.change(&trx, &put(1..70, 3000), true).await;
+            w.die(true);
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            w.die(false);
+            w.commit(trx, &kept).await;
+        })
+    };
+    run(9, None).unwrap();
+    let why = run(11, Some(Plant::RowUndoneFirst)).err().unwrap();
+    assert!(why.contains("by_v"), "{why}");
+}
+
+/// Splits and merges change the bitmap of the insert buffer in
+/// mini-transactions of their own, before their own is done, and they make
+/// the file longer. Purge frees the undo log of the inserts page by page.
+#[test]
+fn a_crash_in_a_split_or_a_merge() {
+    let run = |stride, bug| {
+        crash_after_each_step(
+            stride,
+            bug,
+            async |_| {},
+            async |w| {
+                w.die(true);
+                let trx = begin(&w.e).await;
+                let ops = put(1..150, 1000);
+                w.change(&trx, &ops, false).await;
+                w.commit(trx, &ops).await;
+                let trx = begin(&w.e).await;
+                let table = SHARED[0].0;
+                let ops: Vec<_> =
+                    (10..150).map(|id| Op::Del(table.into(), id)).collect();
+                w.change(&trx, &ops, true).await;
+                w.commit(trx, &ops).await;
+                let srv = w.e.srv().unwrap();
+                let mut purger = srv.adapters.row_env().purger();
+                srv.purge.run_until_idle(&mut purger).await.unwrap();
+            },
+        )
+    };
+    run(41, None).unwrap();
+    let why = run(101, Some(Plant::FreeBitsNotLowered)).err().unwrap();
+    assert!(why.contains("but its bits say"), "{why}");
+}
+
+/// The insert buffer takes an entry in one mini-transaction, after another
+/// has set the bit of the page. The merge moves the entries, and sometimes
+/// deletes them after the mini-transaction that has inserted them.
+#[test]
+fn a_crash_in_the_insert_buffer() {
+    let run = |stride, bug| {
+        let prepare = async |w: &mut Work| {
+            let trx = begin(&w.e).await;
+            let ops = put(1..1500, 1000);
+            w.change(&trx, &ops, false).await;
+            w.commit(trx, &ops).await;
+        };
+        // The restart after this has emptied the buffer pool.
+        crash_after_each_step(stride, bug, prepare, async |w| {
+            let trx = begin(&w.e).await;
+            let ops = put(2000..2150, 5000);
+            w.change(&trx, &ops[..145], false).await;
+            w.die(bug.is_none());
+            w.change(&trx, &ops[145..], false).await;
+            w.commit(trx, &ops).await;
+            let ibuf = &w.e.srv().unwrap().ibuf;
+
+            assert!(ibuf.data().n_inserts > 100);
+            // Reads the pages, which merges.
+            w.die(true);
+            let trx = begin(&w.e).await;
+            scan(&w.e, &trx, SHARED[0].0, Some("by_v")).await;
+            trx.commit().await.unwrap();
+            assert!(ibuf.data().n_merged_recs > 100);
+        })
+    };
+    let trace = run(1, None).unwrap();
+    assert!(trace.all::<MergedEntryDeleted>().next().is_some());
+    let why = run(2, Some(Plant::MergeMarkedFirst)).err().unwrap();
+    assert!(why.contains("by_v"), "{why}");
+}
+
+/// Runs `test` on a new machine.
+fn check(test: fn(Machine)) {
+    Machine::run(test);
+}
+
+/// `test` fails if the engine has `bug`, and says `why`.
+fn finds(bug: Plant, why: &str, test: fn(Machine)) {
+    let run = || {
+        Machine::run(|m| {
+            test0rules::plant(Some(bug));
+            test(m);
+        });
+    };
+    let Err(e) = catch_unwind(run) else { panic!("{bug:?} is not found") };
+    let text = match e.downcast::<String>() {
+        Ok(text) => *text,
+        Err(e) => (*e.downcast::<&str>().unwrap()).to_owned(),
+    };
+    assert!(text.contains(why), "{text}");
+}
+
+impl Work {
+    /// Does `ops` in a transaction, and commits.
+    async fn run(&mut self, ops: &[Op], exist: bool) {
+        let trx = begin(&self.e).await;
+        self.change(&trx, ops, exist).await;
+        self.commit(trx, ops).await;
+    }
+
+    /// The tables have what was committed, once all rollbacks are done and
+    /// purge has nothing left to do.
+    async fn check(&self) {
+        let found = recovered(self.e.clone()).await.unwrap();
+        let want = as_found(&self.now);
+        assert!(found == want, "{}", difference(&want, &found));
+    }
+}
+
+fn del(ids: impl Iterator<Item = u32>) -> Vec<Op> {
+    ids.map(|id| Op::Del(SHARED[0].0.into(), id)).collect()
+}
+
+/// Commits rows, and dies with a transaction open that has changed some of
+/// them. Purge has not seen the deletes yet. Returns what was committed.
+fn die_with_an_open_transaction(m: &Machine) -> Tables {
+    let mut committed = no_rows();
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&put(1..21, 1000), false).await;
+        let old = begin(&e).await;
+        scan(&e, &old, SHARED[0].0, None).await;
+        w.run(&del(7..9), true).await;
+        let open = begin(&e).await;
+        w.change(&open, &put(2..6, 3000), true).await;
+        w.change(&open, &del(6..7), true).await;
+        w.change(&open, &put(7..8, 3000), false).await;
+        w.change(&open, &put(30..34, 3000), false).await;
+        // Makes the log of the open one durable, too.
+        w.run(&put(100..101, 1000), false).await;
+        committed = w.now;
+        m.disk.cut_power();
+        std::future::pending().await
+    });
+    committed
+}
+
+/// Recovery's rollback stops after its first change. Meanwhile others read,
+/// want its rows, and purge.
+fn a_slow_rollback_after_recovery(m: Machine) {
+    let now = die_with_an_open_transaction(&m);
+    let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
+    m.live(async |e| {
+        let stopped = first.reached().await;
+        let mut w = Work::new(e.clone(), now);
+        let table = SHARED[0].0;
+        let want = as_found(&w.now)[table].1.clone();
+        // A new view, and the past up to the crash.
+        let floor = *e.readable_lsns().unwrap().start();
+        let past = e.trx_begin_at_lsn(floor).await.unwrap();
+        for trx in [begin(&e).await, past] {
+            for index in [None, Some("by_v")] {
+                assert!(scan(&e, &trx, table, index).await == want);
+            }
+            trx.commit().await.unwrap();
+        }
+        // Its locks hold.
+        for (op, exists) in [
+            (put(2..3, 5000), true),
+            (del(6..7), true),
+            (put(7..8, 5000), false),
+            (put(30..31, 5000), false),
+        ] {
+            let trx = begin(&e).await;
+            let err = dml(&e, &trx, &op[0], exists).await.unwrap_err();
+            assert_eq!(err.code(), DbErr::LockWaitTimeout, "{op:?}");
+            trx.rollback().await.unwrap();
+        }
+        // Also those that only a secondary index knows of.
+        let trx = begin(&e).await;
+        let rows = e.open_table(table, Some(&trx)).await.unwrap();
+        let mut c = rows.open_index_using_name("by_v").await.unwrap();
+        c.set_lock_mode(LckMode::S).await.unwrap();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            r = c.next().await;
+        }
+        let err = r.unwrap_err().code();
+        assert_eq!(err, DbErr::LockWaitTimeout, "a scan of by_v");
+        drop((c, rows));
+        trx.rollback().await.unwrap();
+        // Purge reaches the rows that it has changed.
+        let srv = e.srv().unwrap();
+        let mut purger = srv.adapters.row_env().purger();
+        srv.purge.run_until_idle(&mut purger).await.unwrap();
+        drop(stopped);
+        w.check().await;
+        w.run(&put(2..7, 5000), true).await;
+        w.run(&put(30..34, 5000), false).await;
+        w.check().await;
+    });
+}
+
+#[test]
+fn others_meet_the_rollback_after_recovery() {
+    check(a_slow_rollback_after_recovery);
+    let bug = Plant::SecondaryLocksForgotten;
+    finds(bug, "a scan of by_v", a_slow_rollback_after_recovery);
+}
+
+/// After a shutdown nothing changes any more.
+async fn check_quiet(m: &Machine) {
+    let n_changes = || {
+        let trace = m.events.trace();
+        let committed = trace.all::<ChangesCommitted>();
+        let n = committed.filter(|c| c.lsns.is_some()).count();
+        n + trace.all::<PageWritten>().count()
+    };
+    let before = n_changes();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(n_changes(), before, "changes after the shutdown");
+}
+
+const MODES: [ShutdownMode; 3] = [
+    ShutdownMode::Normal,
+    ShutdownMode::NoIbufmergePurge,
+    ShutdownMode::NoBufpoolFlush,
+];
+
+/// The shutdown comes while recovery's rollback is slow. It waits.
+fn a_shutdown_in_the_rollback(m: Machine) {
+    for mode in MODES {
+        let m = m.new_disk();
+        let now = die_with_an_open_transaction(&m);
+        let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
+        m.live(async |e| {
+            let stopped = first.reached().await;
+            let mut end = tokio::spawn(e.shutdown(mode));
+            let early = timeout(Duration::from_secs(60), &mut end).await;
+            assert!(early.is_err(), "{mode:?} doesn't wait for the rollback");
+            drop(stopped);
+            end.await.unwrap().unwrap();
+            check_quiet(&m).await;
+        });
+        m.live(async |e| Work::new(e, now).check().await);
+    }
+}
+
+#[test]
+fn a_shutdown_waits_for_the_rollback_after_recovery() {
+    check(a_shutdown_in_the_rollback);
+    let bug = Plant::RollbackNotAwaited;
+    finds(bug, "doesn't wait for the rollback", a_shutdown_in_the_rollback);
+}
+
+/// The shutdown comes in the first of several batches of purge.
+fn a_shutdown_in_a_purge(m: Machine) {
+    const N: u32 = 100;
+    let mut now = no_rows();
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&put(1..N + 1, 1000), false).await;
+        let view = begin(&e).await;
+        scan(&e, &view, SHARED[0].0, None).await;
+        for id in 1..=N {
+            w.run(&del(id..id + 1), true).await;
+        }
+        view.commit().await.unwrap();
+        let first = m.events.pause_at(|_: &UndoRecPurged| true);
+        let stopped = first.reached().await;
+        let end = tokio::spawn(e.shutdown(ShutdownMode::NoIbufmergePurge));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(stopped);
+        end.await.unwrap().unwrap();
+        let n = m.events.trace().all::<UndoRecPurged>().count();
+        assert!(n < N as usize / 2, "purge doesn't stop: {n} records");
+        check_quiet(&m).await;
+        now = w.now;
+    });
+    m.live(async |e| Work::new(e, now).check().await);
+}
+
+#[test]
+fn a_shutdown_stops_purge_after_a_batch() {
+    check(a_shutdown_in_a_purge);
+    finds(Plant::PurgeNotStopped, "purge doesn't stop", a_shutdown_in_a_purge);
+}

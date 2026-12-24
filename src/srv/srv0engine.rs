@@ -45,6 +45,8 @@ use crate::dict::dict0mem::{
 };
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
 use crate::srv::srv0dict::{RecoveryUndoer, SrvDdl};
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::ut::ut0probe::probe;
 
 /// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
@@ -1236,6 +1238,8 @@ impl Srv {
             if !self.dict.background_drop_list().is_empty() {
                 note(self.drop_tables_in_background().await.map(|_| ()));
             }
+            #[cfg(test)]
+            t.rollback.take_if(|_| is_planted(Plant::RollbackNotAwaited));
             if let Some(h) = t.rollback.take() {
                 note(h.await.unwrap_or(Err(DbErr::Error)));
             }

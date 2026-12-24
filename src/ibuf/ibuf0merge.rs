@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -67,6 +69,7 @@ use crate::{
         rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
         rem0types::IndexDef,
     },
+    ut::ut0probe::probe,
 };
 
 /// `IB_RECOVERY_NO_IBUF_MERGE`: from this `force_recovery` on, nothing
@@ -157,6 +160,13 @@ impl Ibuf {
                      leaf; discarding them (run CHECK TABLE)"
                 );
             }
+        }
+        #[cfg(test)]
+        if update_bitmap && is_planted(Plant::MergeMarkedFirst) {
+            let mut mtr = mtr_on(stack);
+            let bit = IBUF_BITMAP_BUFFERED;
+            ibuf_bitmap_set_bits(&mut mtr, page, bit, 0).await?;
+            mtr.commit().await?;
         }
         let mut n_inserts = 0u64;
         let mut volume = 0usize;
@@ -310,6 +320,7 @@ impl Ibuf {
         }
         .await;
         mtr.commit().await?;
+        probe!(MergedEntryDeleted {});
         pcur.close();
         r
     }

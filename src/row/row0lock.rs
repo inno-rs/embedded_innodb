@@ -4,6 +4,8 @@
 //! `lock_clust_rec_read_check_and_lock` and
 //! `lock_sec_rec_read_check_and_lock`.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{btr0btr::page_ref, btr0io::BtrIo},
     innodb::innodb0types::{DbErr, PageId},
@@ -50,6 +52,10 @@ pub async fn set_rec_lock<IO: BtrIo + ?Sized>(
         } else {
             None
         };
+        #[cfg(test)]
+        let holder_id = holder_id.filter(|_| {
+            index.is_clust() || !is_planted(Plant::SecondaryLocksForgotten)
+        });
         holder = holder_id.and_then(|id| impl_lock_holder(rt.sys, rt.trx, id));
     }
     let me = trx_handle(rt.trx);

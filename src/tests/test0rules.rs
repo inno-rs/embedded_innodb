@@ -225,6 +225,22 @@ pub enum Plant {
     /// A search that is decided by a prefix doesn't count the shared prefix
     /// of the page as matched.
     SharedPrefixNotMatched,
+    /// The undo of an insert removes the row before its index entries. If
+    /// it stops in between, the next try doesn't find them.
+    RowUndoneFirst,
+    /// The bitmap of the insert buffer promises space that an insert has
+    /// used.
+    FreeBitsNotLowered,
+    /// The bitmap says that nothing is buffered for a page before that is
+    /// merged into it.
+    MergeMarkedFirst,
+    /// A locking read of a secondary index doesn't see the locks that only
+    /// the transaction ids of the rows tell of.
+    SecondaryLocksForgotten,
+    /// A shutdown goes on while recovery's rollback still runs.
+    RollbackNotAwaited,
+    /// A shutdown has to wait until purge has nothing left to do.
+    PurgeNotStopped,
 }
 
 thread_local! {

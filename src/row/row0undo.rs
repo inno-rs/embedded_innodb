@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -596,6 +598,12 @@ impl RowUndoer {
         let Some(mut found) = found else {
             return Ok(());
         };
+        #[cfg(test)]
+        if is_planted(Plant::RowUndoneFirst) {
+            let rb = RbCtx::Normal;
+            let pcur = &mut found.pcur;
+            remove_clust(io, &table, pcur, rb, trx.id()).await?;
+        }
         for index in table.secondaries() {
             // No entry: the clustered record lacks a BLOB. Either the
             // insert was interrupted, and its secondary entries were never
