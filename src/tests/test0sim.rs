@@ -192,9 +192,6 @@ pub(crate) enum Reveal {
     /// an earlier version of this disk lost log that way; no seed is known
     /// that does now.
     LogTail,
-    /// After a power failure the doublewrite buffer can have an old and a
-    /// new copy of a page. Otherwise the disk erases the old one.
-    OldCopies,
 }
 
 /// How the disk behaves, and what else is special about a run.
@@ -405,9 +402,6 @@ impl Disk {
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
         self.replay_journal();
-        if !self.reveals(Reveal::OldCopies) {
-            self.erase_old_copies();
-        }
         let hash = self.hash_files();
         let mut st = self.0.st.lock();
         st.hash.add(hash);
@@ -438,60 +432,6 @@ impl Disk {
             true
         });
         st.sizes = st.journal.clone();
-    }
-
-    /// Erases each copy of a page in the doublewrite buffer that has a
-    /// newer one there: makes it an unused page of the buffer.
-    fn erase_old_copies(&self) {
-        let _g = self.0.fs.enter();
-        let mut files = Vec::new();
-        self.walk(|path, _| {
-            if name_is(path, "ibdata") {
-                files.push(path.to_owned());
-            }
-        });
-        for path in files {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let mut newest = BTreeMap::new();
-            for n in DBLWR_PAGES {
-                let mut page = vec![0; UNIV_PAGE_SIZE];
-                let at = n * UNIV_PAGE_SIZE as u64;
-                if file.read_exact_at(&mut page, at).is_err() {
-                    return;
-                }
-                let lsn = mach_read_from_8(&page[FIL_PAGE_LSN..]);
-                // A torn copy does not count.
-                let end = UNIV_PAGE_SIZE - 4;
-                if lsn as u32 != mach_read_from_4(&page[end..]) {
-                    continue;
-                }
-                let id = (
-                    mach_read_from_4(&page[FIL_PAGE_SPACE_ID..]),
-                    mach_read_from_4(&page[FIL_PAGE_OFFSET..]),
-                );
-                let Some((old_lsn, old)) = newest.insert(id, (lsn, n)) else {
-                    continue;
-                };
-                let old = if old_lsn > lsn {
-                    newest.insert(id, (old_lsn, old));
-                    n
-                } else {
-                    old
-                };
-                let at = old * UNIV_PAGE_SIZE as u64;
-                let unused = |field: usize, x: u32| {
-                    file.write_all_at(&x.to_be_bytes(), at + field as u64)
-                        .unwrap();
-                };
-                unused(FIL_PAGE_SPACE_ID, 0);
-                unused(FIL_PAGE_OFFSET, old as u32);
-            }
-            file.sync_all().unwrap();
-        }
     }
 
     /// Erases what follows the log, whose next write is at `offset` of

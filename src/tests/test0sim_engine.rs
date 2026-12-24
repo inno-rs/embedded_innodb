@@ -718,10 +718,8 @@ impl Setup {
             n_trx,
         )));
         let srv = e.srv().unwrap().clone();
-        // The bugs behind these two need a long log after the checkpoint.
-        let rare = self.disk.reveals(Reveal::LogTail)
-            || self.disk.reveals(Reveal::OldCopies);
-        let max_ms = if rare { 2000 } else { 500 };
+        // Some bugs need a long log after the checkpoint.
+        let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
         let checkpoints = tokio::spawn(async move {
             loop {
                 let ms = 100 + rng.below(max_ms);
@@ -908,7 +906,6 @@ mod tests {
             reveal: [
                 Reveal::Names,
                 Reveal::LogTail,
-                Reveal::OldCopies,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
@@ -1179,17 +1176,6 @@ mod tests {
         if let Err(out) = run(seed, opts) {
             panic!("{out}");
         }
-    }
-
-    /// The pool uses the two blocks of the doublewrite buffer in any order,
-    /// so that the first can have an older copy of a page than the second.
-    /// `DblwrArea::restore_pages` restores the first copy that it finds. If
-    /// that is older than the checkpoint, changes are missing. In 1.0.6
-    /// the newest batch always comes first.
-    #[test]
-    #[ignore = "BUG of the engine: an old copy of a torn page is restored"]
-    fn bug_old_copy_in_doublewrite_buffer() {
-        with(Reveal::OldCopies, 232);
     }
 
     /// A crash after a rename that is not committed. Recovery undoes it

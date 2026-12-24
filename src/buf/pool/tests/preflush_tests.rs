@@ -196,6 +196,25 @@ async fn doublewrite_restore_from_trx_sys_header() {
         .unwrap();
     assert_eq!(got, Some(area));
     assert_eq!(env.disk_page(SPACE, 7).await, good.to_vec());
+
+    // The area has several copies of the page, in any order: the newest
+    // intact one is restored.
+    let copy = |lsn: u64| {
+        let mut p = initial_page(7);
+        p[300] = lsn as u8;
+        buf_flush_init_for_writing(&mut p, lsn, true);
+        p
+    };
+    let mut torn_copy = copy(9000);
+    torn_copy[8192..].copy_from_slice(&torn[8192..]);
+    for (i, p) in [(3, copy(6001)), (70, copy(6003)), (90, copy(6002))] {
+        fs.write_page(0, area.page_no(i), &p).await.unwrap();
+    }
+    fs.write_page(0, area.page_no(100), &torn_copy).await.unwrap();
+    env.put_disk_page(7, &torn[..]).await;
+    assert_eq!(area.restore_pages(&fs, true, false, true).await.unwrap(), 1);
+    assert!(env.disk_page(SPACE, 7).await == copy(6003).to_vec());
+
     // The pool's handle restores through the same code: nothing left.
     let d = crate::buf::pool::DoubleWrite::from_area(area);
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
