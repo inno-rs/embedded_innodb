@@ -4,15 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Splits that let others pass | InnoDB, page by page</title>
-<meta name="description" content="In work: how a B-link tree splits and merges pages while searches and other writers keep using it.">
+<meta name="description" content="How a B-link tree splits and merges pages while searches and other writers keep using it.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
 <div class="layout">
 <main>
 <h1>Splits that let others pass</h1>
-<p class="lead">Today a split shuts everybody else out of the tree. This page is about a tree that stays open while its pages are cut and joined.</p>
-<p><span class="k new">This is in work.</span> <strong>The engine doesn't split pages this way yet.</strong> It does what <a href="latches.html">Latch crabbing</a> describes. The design is written down and has been checked with a model, and the first preparations are in the code. The progress is in <a href="https://github.com/inno-rs/embedded_innodb/issues/308">issue 308</a>.</p>
+<p class="lead">Usually a split shuts everybody else out of the tree. This page is about a tree that stays open while its pages are cut and joined.</p>
+<p><span class="k new">You have to turn this on.</span> <strong>By default, the engine still splits pages as <a href="latches.html">Latch crabbing</a> describes.</strong> The new split needs an index in <a href="prefix-format.html">the prefix format</a>, so <code>page_format</code> has to be <code>prefix</code> when the index is created. And it needs a variable in the environment when the engine starts:</p>
+<pre><code class="language-sh">INNODB_PAGE_SPLIT=new ./your-program</code></pre>
+<p>Then inserts split pages in the new way. Merges don't stay out of the way yet. They still shut everybody else out, and so do updates that make a row too long for its page. The progress is in <a href="https://github.com/inno-rs/embedded_innodb/issues/308">issue 308</a>.</p>
 
 <h2>Every page knows where it ends</h2>
 <p>Why does a split need the whole tree for itself? Because a search could be on its way to the page that is being cut. It would arrive at the old page, not find its row there, and give a wrong answer. That was the first figure of the last chapter.</p>
@@ -21,10 +23,10 @@
 <li>the <strong>high key</strong>, which is the limit of the page. All keys that belong on the page are below it.</li>
 <li>the <strong>link to the right</strong>. InnoDB has always had this one.</li>
 </ul>
-<p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well. The high key is part of <a href="prefix-format.html">the new page format</a>, so only indexes in that format will be split this way.</p>
+<p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well. The high key is part of <a href="prefix-format.html">the new page format</a>, so only indexes in that format are split this way.</p>
 
 <h2>A split in two steps</h2>
-<p>The split first cuts the page, and tells the father later. In between, it lets go of everything.</p>
+<p>The split first cuts the page, and tells the father later. In between, it holds no page at all.</p>
 <figure id="halves"></figure>
 <p>A father can be full too. Then it is cut in the same way, and gets its new pointer in that same step. Its own father hears about it later. If the root is full, its rows first move to a new page below it. The root itself always stays where it is.</p>
 <p>The flag has to survive a second split. Suppose that page 8 is cut again before page 5 knows about page 9. The newest page is then right beside page 8, and page 9 comes after it. So the newest page takes over the flag for page 9, and page 8 gets one for the newest page.</p>
@@ -32,17 +34,19 @@
 <p>Why are so few latches enough, when today's split needs so many? The next page takes that question apart: <a href="one-latch.html">One latch at a time</a>.</p>
 
 <h3>If the power fails in between</h3>
-<p>Then the second step is missing. After <a href="recovery.html">recovery</a>, the tree gives right answers all the same, only with a detour. The flag is still there, and the next writer that comes across it can do the second step. Everything it needs is on the page. The high key is the key of the missing pointer, and the link says where it should lead.</p>
-<p>It doesn't matter if two threads try this at the same time. Whoever comes second finds no flag any more, and has nothing to do.</p>
+<p>Then the second step is missing. After <a href="recovery.html">recovery</a>, the tree gives right answers all the same, only with a detour. The flag is still there, and the next insert that has to go right because of it does the second step, after its own work. Everything it needs is on the page. The high key is the key of the missing pointer, and the link says where it should lead.</p>
+<p>It doesn't matter if two threads try this at the same time. Whoever comes second finds no flag any more, and has nothing to do. If no such insert ever comes, the flag stays. Then a few searches take one step more.</p>
+<p>The same happens if the disk is full and the father can't be split. The row is in the tree, and a later insert tries the second step again.</p>
 
 <h2>Moving right</h2>
 <p>Here is the search that got lost in the last chapter. This time it looks at the limit.</p>
 <figure id="right"></figure>
 <p>This works because a split only ever moves rows to the right. So a search can arrive too far to the left, but never too far to the right. It checks the limit on every level, and not only in the leaves.</p>
 <p>Most of the time the check costs nothing. If the search has found a row on the page that is larger than its key, the key must be below the limit too.</p>
-<p>Links to the left are a different matter. A split would have to change the one of the right neighbour as well, and until it has, the link is out of date. After some more splits and merges it could even lead to a page that has been freed. So nobody will follow these links any more. A scan that goes backwards looks for each page from the root instead. The engine already does this most of the time.</p>
+<p>Links to the left are a different matter. A split would have to change the one of the right neighbour as well, and until it has, the link is out of date. After some more splits and merges it could even lead to a page that has been freed. So in the prefix format nobody follows these links any more. A scan that goes backwards looks for each page from the root instead.</p>
 
 <h2>Merging from the father down</h2>
+<p><span class="k new">This part is still in work.</span> In the prefix format, the engine already moves rows and pointers as described here. But it holds the index latch exclusively while it does so. The aim is a merge that does without it.</p>
 <p>When rows are deleted, pages run empty, and two of them become one. That is harder than a split, because a page disappears. If somebody is on the way to it, a limit and a link don't help. The page may belong to another index by then.</p>
 <p>So there is one rule for everybody:</p>
 <p><strong>Nobody uses a page number without holding the page it was read from.</strong></p>
@@ -57,13 +61,13 @@
 </ul>
 
 <h2>What becomes of the index latch</h2>
-<p>At first, a split will hold it shared, like a search, and only merges will still need it exclusively. Once merges work as above, neither of them needs it at all. Only somebody who wants the whole tree does, for example to drop the index.</p>
+<p>The new split holds it shared, like a search, until both steps are done. Merges still need it exclusively, and so does everybody else who may change more than one page of the tree in the old way. Once merges work as above, neither they nor the new split need it at all. Only somebody who wants the whole tree does, for example to drop the index.</p>
 
 <h2>What it costs</h2>
 <ul>
 <li><strong>A second trip.</strong> A split goes down from the root twice, once for each step.</li>
 <li><strong>Space.</strong> There is a high key on every page. It is about as long as a pointer in the page above.</li>
-<li><strong>Pages stay longer.</strong> A delete only removes its row. The merge comes later, so a scan may meet empty leaves until then.</li>
+<li><strong>Pages stay longer.</strong> Only pages with the same father are merged, so a leaf can stay empty for a while, and scans pass through it.</li>
 <li><strong>A father can still be in the way.</strong> The second step of a split needs it exclusively for a moment, and so does a merge. Whoever wants to pass through it waits.</li>
 </ul>
 <p>How much faster the engine gets hasn't been measured. A single thread won't gain anything, because it never had to wait.</p>
@@ -71,9 +75,9 @@
 <h2>How sure are we</h2>
 <p>With a design like this, mistakes are easy to make and hard to see. The first proposal had four, and one of them would have lost rows. They were found before any of it was built.</p>
 <p>There is a small model of the tree, and a program that tries every order in which a few threads can take their steps, with a crash at any point. It covers splits, searches, scans in both directions, and merges. For splits on a single level there is also a proof, for any number of pages and threads. It is for an older version of the design, which clears the flag in a step of its own.</p>
-<p>Both say that the design is right, for what they cover. They say nothing about the code that is written from it. The code gets tests of its own.</p>
+<p>Both say that the design is right, for what they cover. They say nothing about the code that was written from it. So the code has tests of its own. In one of them, inserts, deletes, searches and scans run on a small tree, and splits are finished at once, by two threads, or not at all. <a href="sim-threads.html">Shuttle</a> chooses who runs next, in many thousands of different orders. The merges in this test still hold the index latch.</p>
 
-<p class="more">The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. The whole design is in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/embedded_innodb/tree/main/spec"><code>spec/</code></a>. The figures leave out the root, the index latch, and the pages that are latched to find room in the file. Old indexes and compressed ones have no high keys, so they keep today's split, and so does the tree of the insert buffer.</p>
+<p class="more">The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. The whole design is in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/embedded_innodb/tree/main/spec"><code>spec/</code></a>. The figures leave out the root, the index latch, and the pages that are latched to find room in the file. Old indexes and compressed ones have no high keys, so they keep the old split, and so does the tree of the insert buffer.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

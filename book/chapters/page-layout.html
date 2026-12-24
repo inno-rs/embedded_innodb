@@ -37,7 +37,7 @@
 <figure id="search"></figure>
 <p>Reading a few bytes from memory isn't slow in itself. But a processor can calculate a hundred times or more while it waits for one piece of main memory. It keeps pieces it used lately in a small, fast cache, and it fetches the next ones early if it can guess them. Here it can't guess. Where a step leads is only known when the comparison before it is finished.</p>
 <p>In a page that has been used just now, all of this is in the cache, and a search is quick. In a large table most pages aren't. Then the squares have to come from main memory, one after another.</p>
-<p>So it would help if the first steps could stay in one place. The next page describes <a href="page-prefixes.html">a plan for that</a>. The one after it has <a href="prefix-format.html">the format that is being built</a>.</p>
+<p>So it would help if the first steps could stay in one place. The next page describes <a href="page-prefixes.html">a plan for that</a>. The one after it has <a href="prefix-format.html">the format that came out of it</a>.</p>
 
 <p class="more">The offsets are the constants in <code>src/fil/fil0types.rs</code>, <code>src/page/page0page.rs</code> and <code>src/rem/rem0rec.rs</code>, and the search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>. The figures compare the same records as the engine does on this page, for each of its 300 keys. The third record is from the index on owner, in the same file. The figures show the compact format. The reference also describes the older one, and has tables of everything: <a href="on-disk/index-page.html">index page layout</a>, <a href="on-disk/fil-page.html">file header and trailer</a>, and <a href="on-disk/records.html">record format</a>.</p>
 </main>

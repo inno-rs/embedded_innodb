@@ -44,11 +44,22 @@
 </tbody></table></div>
 <p>The last row has no seed, and we keep it anyway. It is slower to teach us something, but it runs on the real thing, and so it can find what the simulations leave out.</p>
 
+<h2>What is still missing</h2>
+<p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. On 24 December 2026 it had 503 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
+<div class="table"><table style="min-width: 0">
+<tbody>
+<tr><th>Covered by a test</th><td>195</td></tr>
+<tr><th>May happen in a test, by luck</th><td>90</td></tr>
+<tr><th>Shows a bug that we know</th><td>6</td></tr>
+<tr><th>Not tested</th><td>212</td></tr>
+</tbody></table></div>
+<p>Another tool looks from the other side. It runs all tests and lists the code that none of them reaches, down to single branches and errors. That finds what the list forgot. But code that has run isn't code that has been checked, so this can only show gaps.</p>
+
 <h2>What it can't tell you</h2>
 <p>A simulation is only as cruel as we made it. If real disks have a bad habit that ours doesn't, no seed will ever show it. And many random runs without a failure are not a proof. They say that a bug, if there is one, needs a rarer order than the ones we tried.</p>
 <p>That is a weaker promise than a proof, and a much stronger one than “it worked on my machine”. The next two pages show how it is done, first for <a href="sim-threads.html">threads</a> and then for <a href="sim-power.html">the disk</a>.</p>
 
-<p class="more">To run these tests, see <a href="contributing/testing.html">Testing</a> in the reference.</p>
+<p class="more">To run these tests, see <a href="contributing/testing.html">Testing</a> in the reference. Some slow tests do less in a normal run, and <a href="contributing/testing.html#slow-tests-in-full"><code>INNODB_FULL_TESTS=1</code></a> makes them do everything. The reference also describes <a href="contributing/testing.html#what-the-tests-reach">the search for code that no test reaches</a>. The list of situations is <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md"><code>docs/design/simulation-scenarios.md</code></a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

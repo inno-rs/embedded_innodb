@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Key prefixes in the directory | InnoDB, page by page</title>
-<meta name="description" content="A plan, not built yet: four bytes of the key beside each slot of the page directory, so that a search visits fewer records.">
+<meta name="description" content="The plan for a new page format: four bytes of the key beside each slot of the page directory, so that a search visits fewer records.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
 <main>
 <h1>Key prefixes in the directory</h1>
 <p class="lead">A search in a page jumps from record to record until it has found the right group. This chapter is about a plan to make most of those jumps unnecessary.</p>
-<p><span class="k new">This is only a plan.</span> <strong>The engine has nothing of it.</strong> The engine searches a page as <a href="page-layout.html">the last chapter</a> describes. The plan is in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>, and <a href="#gain">the first measurements</a> are there. Since then the plan has changed in some points. What is being built now is on the next page, <a href="prefix-format.html">The prefix format</a>.</p>
+<p><span class="k new">This is the plan as it was at first.</span> <strong>It was built in a slightly different form,</strong> which is on the next page, <a href="prefix-format.html">The prefix format</a>. You have to turn that on. Otherwise the engine searches a page as <a href="page-layout.html">the last chapter</a> describes. The idea and <a href="#gain">the first measurements</a> are the same for both.</p>
 
 <h2>Every step is a jump</h2>
 <p>The directory has a slot for every four to eight records, and a slot is only a pointer. It says where a record is, but not which key it has. So a search that halves the directory has to follow a pointer in every step, and each one leads somewhere else in the page.</p>
@@ -62,14 +62,14 @@
 <tr><th>Saved with a prefix for every slot</th><td>about 1 percent of the read</td></tr>
 <tr><th>Saved with a prefix for every record</th><td>about 1.6 percent of the read</td></tr>
 </tbody></table></div>
-<p>The savings are estimates, because the engine doesn't have the prefixes yet. The search itself does get faster, mostly by 15 to 35 percent on pages with 150 records or more. But it is a small part of a read, and a leaf with rows of 1 KB has only about 15 records. There, looking at the prefixes of the slots takes longer than it saves.</p>
+<p>The savings are estimates, because the engine didn't have the prefixes at that time. The search itself does get faster, mostly by 15 to 35 percent on pages with 150 records or more. But it is a small part of a read, and a leaf with rows of 1 KB has only about 15 records. There, looking at the prefixes of the slots takes longer than it saves.</p>
 <p>Two guesses were settled as well. The shared part is needed: without it, the prefixes do next to nothing for most kinds of keys. And special instructions are not: when the page isn't in the processor's cache, a plain loop is just as fast.</p>
 
-<h2>What isn't known yet</h2>
+<h2>What wasn't known yet</h2>
 <ul>
-<li><strong>Small rows and secondary indexes.</strong> Their pages have hundreds of records, so there the prefixes should save more. How much of a whole read that is gets measured next.</li>
+<li><strong>Small rows and secondary indexes.</strong> Their pages have hundreds of records, so there the prefixes should save more. How much of a whole read that is hasn't been measured yet.</li>
 <li><strong>What it costs to write.</strong> An entry for every record saves the walk through the group too. But then every insert has to move part of the directory, and the pages above the leaves hold about a quarter fewer records.</li>
-<li><strong>Where exactly</strong> the prefixes and the shared part would lie in the page. That is decided after the measurements.</li>
+<li><strong>Where exactly</strong> the prefixes and the shared part would lie in the page. The next page has the answer.</li>
 </ul>
 
 <p class="more">The plan and its progress are in <a href="https://github.com/inno-rs/embedded_innodb/issues/304">issue 304</a>. The figures use the 56 slots and the groups of the page in <a href="page-layout.html">the last chapter</a>. For the other types of key, its 300 rows get other keys. Today's search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>, and the benchmark of the prefixes is <code>benches/key_prefix_search.rs</code>. All numbers are in <code>docs/design/key-prefixes.md</code>.</p>

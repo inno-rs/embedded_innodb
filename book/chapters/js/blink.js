@@ -1,4 +1,4 @@
-// Chapter 2.1.1: the B-link split and merges without the index latch, a design
+// Chapter 2.1.1: the B-link split and merges without the index latch
 // (docs/design/blink-split.md).
 "use strict";
 
