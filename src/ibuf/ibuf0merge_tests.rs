@@ -23,7 +23,9 @@ use crate::{
     buf::pool::PoolImpl,
     ibuf::{
         Ibuf,
-        ibuf0bitmap::ibuf_index_page_calc_free,
+        ibuf0bitmap::{
+            ibuf_index_page_calc_free, ibuf_index_page_calc_free_from_bits,
+        },
         ibuf0ibuf::mtr_on,
         ibuf0ibuf_tests::{
             SP, bits, check_sizes, cold_db, cold_db_with, ibuf_contents,
@@ -35,12 +37,13 @@ use crate::{
     innodb::innodb0types::PageId,
     mtr::mtr0env::PoolStack,
     page::page0page::{
-        page_create_prefix_logged, page_get_n_recs, page_rec_is_user_rec,
-        page_set_index_id_logged, page_set_level_logged,
+        page_create_prefix_logged, page_get_max_insert_size_after_reorganize,
+        page_get_n_recs, page_rec_is_user_rec, page_set_index_id_logged,
+        page_set_level_logged,
     },
     rem::{
         rem0rec::{rec_get_nth_field, rec_get_offsets},
-        rem0types::IndexDef,
+        rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
     },
     tests::test0pool::{PoolFixture, PoolOpts},
 };
@@ -269,6 +272,61 @@ async fn an_empty_leaf_with_prefixes_takes_entries() {
     mtr.commit().await.unwrap();
     drop(mtr);
     fx.shutdown().await;
+}
+
+/// Many short entries for a leaf that has just the room its bits promise:
+/// all of them fit when they are merged. An entry needs up to 1.5 bytes of
+/// the directory in the prefix format, instead of 0.5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_entries_fit_where_the_bits_promise_room() {
+    for type_ in [0, DICT_PREFIX_PAGES | DICT_NORMALIZED] {
+        let n = 300;
+        let index = IndexDef { type_, ..sec_index(true) };
+        let (fx, index) = cold_db_with(PoolImpl::Hash, index, n, 256).await;
+        let leaf = *scan(&fx.stack, &index).await.1.last().unwrap();
+        let mut inserts = vec![];
+        loop {
+            let mut mtr = mtr_on(&fx.stack);
+            crate::fut::fut0fut::FilePages::latch_page(
+                &mut mtr,
+                leaf,
+                crate::btr::btr0io::PageLatch::S,
+            )
+            .await
+            .unwrap();
+            let p = frame(&mut mtr, leaf).await.unwrap();
+            let room = page_get_max_insert_size_after_reorganize(p, 1);
+            mtr.commit().await.unwrap();
+            let more =
+                room.checked_sub(ibuf_index_page_calc_free_from_bits(3));
+            let more = more.expect("the leaf is too full");
+            if more < 25 {
+                break;
+            }
+            let (k, len) =
+                (2 * n + inserts.len() as u32, (more - 20).min(200));
+            assert!(!sec_insert(&fx.stack, &index, k, len, false).await);
+            inserts.push((k, len));
+        }
+        let (dir, spaces, _) = fx.shutdown().await;
+        let opts = PoolOpts::new(PoolImpl::Hash, 256);
+        let (fx, _) = PoolFixture::open(dir, &spaces, &opts).await.unwrap();
+        let ibuf = started(&fx).await;
+        assert_eq!(bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await, 3);
+        // The first one that isn't buffered reads the leaf.
+        for k in 3 * n.. {
+            inserts.push((k, 0));
+            if !sec_insert(&fx.stack, &index, k, 0, true).await {
+                break;
+            }
+        }
+        assert!(ibuf.data().n_inserts > 100, "{:?}", ibuf.data());
+        let (rows, leaves) = scan(&fx.stack, &index).await;
+        assert_same(&sorted(&rows), &expected(n, &inserts));
+        check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+        ibuf.uninstall();
+        fx.shutdown().await;
+    }
 }
 
 /// An insert buffer that is far beyond its maximum size takes nothing more,

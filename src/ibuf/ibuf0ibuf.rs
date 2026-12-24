@@ -73,7 +73,8 @@ use crate::{
     page::{
         page0cur::PAGE_CUR_LE,
         page0page::{
-            PAGE_DIR_SLOT_SIZE, PAGE_HEADER, page_dir_calc_reserved_space_low,
+            PAGE_DIR_PREFIX_SLOT_SIZE, PAGE_HEADER,
+            page_dir_calc_reserved_space_low,
             page_get_free_space_of_empty_low, page_get_level, page_get_n_recs,
             page_get_supremum_rec, page_rec_get_next, page_rec_get_prev,
             page_rec_is_infimum, page_rec_is_supremum,
@@ -663,7 +664,10 @@ impl Ibuf {
             // compressed page the units are zip_size / 32 bytes.
             if buffered
                 + entry_size
-                + page_dir_calc_reserved_space_low(PAGE_DIR_SLOT_SIZE, 1)
+                + page_dir_calc_reserved_space_low(
+                    PAGE_DIR_PREFIX_SLOT_SIZE,
+                    1,
+                )
                 > ibuf_index_page_calc_free_from_bits_low(
                     self.space_zip_size(page.space_id),
                     bits,

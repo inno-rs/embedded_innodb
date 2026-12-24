@@ -163,8 +163,8 @@ fn entry_build_compact_golden() {
         rec_get_converted_size(&index, &e, 0).unwrap(),
         rec_get_converted_size(&dummy, &back, 0).unwrap()
     );
-    // + page_dir_calc_reserved_space(1) = 1.
-    assert_eq!(r.volume().unwrap(), 11);
+    // + 2 directory bytes, as in the prefix format.
+    assert_eq!(r.volume().unwrap(), 12);
 }
 
 #[test]
@@ -184,17 +184,17 @@ fn entry_build_redundant_golden() {
     let (back, dummy) = r.build_entry().unwrap();
     assert!(!dummy.comp);
     assert_eq!(back.fields[1].data, b"abc");
-    // data 7 + 6 header bytes + 2 offsets + 1 directory byte.
-    assert_eq!(r.volume().unwrap(), 7 + 8 + 1);
+    // data 7 + 6 header bytes + 2 offsets + 2 directory bytes.
+    assert_eq!(r.volume().unwrap(), 7 + 8 + 2);
     assert_eq!(
         r.volume().unwrap(),
-        rec_get_converted_size(&index, &e, 0).unwrap() + 1
+        rec_get_converted_size(&index, &e, 0).unwrap() + 2
     );
     // A NULL VARCHAR takes no bytes in a REDUNDANT record either.
     let e = entry(&index, 9, None);
     let (b, rec) = ibuf_rec(&ibuf_entry_build(&index, &e, 1, 1));
     let r = IbufRec::new(&b, rec).unwrap();
-    assert_eq!(r.volume().unwrap(), 4 + 8 + 1);
+    assert_eq!(r.volume().unwrap(), 4 + 8 + 2);
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn old_format_record_is_parsed() {
     assert_eq!(e.fields[0].dtype.pr_type, DATA_BINARY_TYPE);
     assert_eq!(e.fields[1].data, b"xy");
     assert!(!dummy.comp);
-    assert_eq!(r.volume().unwrap(), 6 + 8 + 1);
+    assert_eq!(r.volume().unwrap(), 6 + 8 + 2);
 }
 
 #[test]
