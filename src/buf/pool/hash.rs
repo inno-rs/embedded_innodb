@@ -37,8 +37,8 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::RwLock;
-
+#[cfg(all(test, innodb_shuttle))]
+use super::shuttle_tests;
 use super::{
     api::{BufPoolConfig, LatchMode},
     backend::{Fix, Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
@@ -49,7 +49,12 @@ use super::{
     sync::{CachePadded, LockLevel, OrderToken},
     word::{LockState, TryLock},
 };
-use crate::innodb::innodb0types::{DbErr, PageId};
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
+use crate::{
+    innodb::innodb0types::{DbErr, PageId},
+    ut::ut0sync::RwLock,
+};
 
 type Shard = CachePadded<RwLock<HashMap<PageId, DescId>>>;
 
@@ -120,8 +125,16 @@ impl<E: Evictor> HashBackend<E> {
         if core.word(b).try_lock_x() != TryLock::Acquired {
             return false;
         }
+        let clean = m.oldest() == 0;
+        #[cfg(all(test, innodb_shuttle))]
+        let clean = if bug_is_planted(shuttle_tests::EVICT_DIRTY) {
+            self.base.flush.list.discard(core, b);
+            true
+        } else {
+            clean
+        };
         let evicted = m.page_id().is_some()
-            && m.oldest() == 0
+            && clean
             && !m.has_flag(F_BEING_WRITTEN | F_READ_IN)
             && self.remove_if(b, || m.fix.load(Ordering::Acquire) == 0);
         if !evicted {

@@ -1,15 +1,18 @@
-use std::{env, process::Command};
+use std::{env, fs, io::Write, path::Path, process::Command, sync::OnceLock};
 
 use shuttle::{
     Config, Runner,
     scheduler::{PctScheduler, RandomScheduler, ReplayScheduler},
 };
+use tempfile::NamedTempFile;
 
 /// The environment variable with the number of schedules per scheduler.
 pub(crate) const ITERATIONS: &str = "SHUTTLE_ITERATIONS";
 const DEFAULT_ITERATIONS: usize = 20_000;
 
-/// The environment variable with a schedule that a failed test printed.
+/// The environment variable with a schedule that a failed test printed, or
+/// with the name of a file that contains it: Linux refuses variables of more
+/// than 128 KiB.
 pub(crate) const REPLAY: &str = "SHUTTLE_REPLAY";
 
 /// How many preemptions PCT places in one schedule.
@@ -23,12 +26,16 @@ pub(crate) fn check(test: fn()) {
 
 /// [`check`] with another default for the number of schedules, for tests
 /// that are slower.
-pub(crate) fn check_n(default_iterations: usize, test: fn()) {
+pub(crate) fn check_n(
+    default_iterations: usize,
+    test: impl Fn() + Copy + Send + Sync + 'static,
+) {
     let mut config = Config::new();
     // The warning that atomics are always sequentially consistent.
     config.silence_warnings = true;
 
-    if let Ok(schedule) = env::var(REPLAY) {
+    if let Ok(replay) = env::var(REPLAY) {
+        let schedule = fs::read_to_string(&replay).unwrap_or(replay);
         let scheduler = ReplayScheduler::new_from_encoded(schedule.trim());
         Runner::new(scheduler, config).run(test);
         return;
@@ -36,8 +43,13 @@ pub(crate) fn check_n(default_iterations: usize, test: fn()) {
     let n = env::var(ITERATIONS).map_or(default_iterations, |n| {
         n.parse().expect("SHUTTLE_ITERATIONS is a number")
     });
-    Runner::new(RandomScheduler::new(n), config.clone()).run(test);
-    Runner::new(PctScheduler::new(PCT_DEPTH, n), config).run(test);
+    // A planted bug ends the test, so a longer search costs nothing.
+    let rounds = if env::var_os(PLANT_BUG).is_some() { 5 } else { 1 };
+    for _ in 0..rounds {
+        Runner::new(RandomScheduler::new(n), config.clone()).run(test);
+        let pct = PctScheduler::new(PCT_DEPTH, n);
+        Runner::new(pct, config.clone()).run(test);
+    }
 }
 
 /// The environment variable with the name of the bug to switch on.
@@ -45,7 +57,8 @@ const PLANT_BUG: &str = "INNODB_SHUTTLE_PLANT_BUG";
 
 /// Whether this process is to run with the planted bug `bug`.
 pub(crate) fn bug_is_planted(bug: &str) -> bool {
-    env::var(PLANT_BUG).is_ok_and(|b| b == bug)
+    static PLANTED: OnceLock<Option<String>> = OnceLock::new();
+    PLANTED.get_or_init(|| env::var(PLANT_BUG).ok()).as_deref() == Some(bug)
 }
 
 /// Checks that Shuttle finds the planted bug `bug`, and that the schedule
@@ -55,7 +68,9 @@ pub(crate) fn assert_bug_is_found(test: &str, bug: &str, message: &str) {
     let printed = run_with_bug(test, bug, message, None);
     let (_, rest) = printed.split_once("failing schedule:\n\"\n").unwrap();
     let (schedule, _) = rest.split_once("\n\"\n").unwrap();
-    run_with_bug(test, bug, message, Some(schedule));
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(schedule.as_bytes()).unwrap();
+    run_with_bug(test, bug, message, Some(file.path()));
 }
 
 /// Runs `test` with the planted bug in a process of its own, and returns
@@ -64,7 +79,7 @@ fn run_with_bug(
     test: &str,
     bug: &str,
     message: &str,
-    replay: Option<&str>,
+    replay: Option<&Path>,
 ) -> String {
     let (_crate, test) = test.split_once("::").unwrap();
     let mut cmd = Command::new(env::current_exe().unwrap());

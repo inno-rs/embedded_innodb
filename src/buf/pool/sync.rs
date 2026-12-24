@@ -6,27 +6,31 @@
 //! `RUSTFLAGS="--cfg bufpool_loom"` swaps in `loom`'s model-checked
 //! versions so `loom_tests` can explore every interleaving (design 6.3).
 //! The cfg is deliberately not `loom`: Tokio reacts to `cfg(loom)` itself.
+//! Without it the types come from `ut::ut0sync`, which can switch them to
+//! Shuttle's.
 //!
 //! It also holds [`CachePadded`] and the debug lock-order checker for the
 //! pool-structure locks L2..L5 (design 4.3).
 
+#[cfg(not(bufpool_loom))]
+use crate::ut::ut0sync;
+#[cfg(not(bufpool_loom))]
+pub(crate) use crate::ut::ut0sync::{AtomicU64, Ordering};
 #[cfg(bufpool_loom)]
 pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(bufpool_loom))]
-pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A mutex with an infallible `lock()` (no poisoning).
 #[cfg(not(bufpool_loom))]
 #[derive(Debug, Default)]
-pub(crate) struct Mutex<T>(parking_lot::Mutex<T>);
+pub(crate) struct Mutex<T>(ut0sync::Mutex<T>);
 
 #[cfg(not(bufpool_loom))]
 impl<T> Mutex<T> {
     pub(crate) fn new(v: T) -> Self {
-        Self(parking_lot::Mutex::new(v))
+        Self(ut0sync::Mutex::new(v))
     }
 
-    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
+    pub(crate) fn lock(&self) -> ut0sync::MutexGuard<'_, T> {
         self.0.lock()
     }
 }
@@ -85,6 +89,9 @@ mod order {
     use std::cell::Cell;
 
     use super::LockLevel;
+    // Shuttle runs all tasks on one thread, each with values of its own.
+    #[cfg(innodb_shuttle)]
+    use shuttle::thread_local;
 
     thread_local! {
         static HELD: Cell<u8> = const { Cell::new(0) };

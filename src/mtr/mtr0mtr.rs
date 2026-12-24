@@ -46,8 +46,6 @@ use std::{
     },
 };
 
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
-
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
@@ -74,6 +72,7 @@ use crate::{
         page0types::{Page, PageRedo, PageWrite},
         page0zip::PageZipDes,
     },
+    ut::ut0sync::{AsyncRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard},
 };
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -276,11 +275,11 @@ impl MtrLogSink for LogSink {
 /// `rw_lock_t`.
 #[derive(Default)]
 pub struct IndexLatches {
-    map: parking_lot::Mutex<HashMap<PageId, Arc<RwLock<()>>>>,
+    map: parking_lot::Mutex<HashMap<PageId, Arc<AsyncRwLock<()>>>>,
 }
 
 impl IndexLatches {
-    fn latch(&self, root: PageId) -> Arc<RwLock<()>> {
+    fn latch(&self, root: PageId) -> Arc<AsyncRwLock<()>> {
         self.map.lock().entry(root).or_default().clone()
     }
 

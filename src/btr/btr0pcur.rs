@@ -7,6 +7,8 @@
 //! page without a search if the page has not changed since (the frame and
 //! the modify clock are the same), otherwise by searching the tree.
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::{btr::btr0shuttle_tests, tests::test0shuttle::bug_is_planted};
 use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
@@ -421,6 +423,11 @@ impl BtrPcur {
             return Err(DbErr::Corruption);
         }
         let next = PageId { space_id: page.space_id, page_no: next_no };
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(btr0shuttle_tests::RELEASE_FIRST) {
+            io.release_page(page);
+            crate::ut::ut0sync::yield_now().await;
+        }
         io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
         let inf = page_get_infimum_rec(frame(io, next).await?);
         io.release_page(page);
@@ -467,7 +474,11 @@ impl BtrPcur {
         let prev_no = btr_page_get_prev(frame(io, page).await?);
         if prev_no != FILL_NULL {
             let left = self.btr_cur.left_page.ok_or(DbErr::Corruption)?;
-            if self.is_before_first_on_page() {
+            let at_left_end = self.is_before_first_on_page();
+            #[cfg(all(test, innodb_shuttle))]
+            let at_left_end =
+                at_left_end || bug_is_planted(btr0shuttle_tests::SKIP_ROWS);
+            if at_left_end {
                 io.release_page(page);
                 let sup = page_get_supremum_rec(frame(io, left).await?);
                 self.btr_cur.low = None;

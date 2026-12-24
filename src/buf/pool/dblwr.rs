@@ -24,9 +24,10 @@
 
 use std::cmp::Reverse;
 
-use tokio::sync::{Mutex, MutexGuard};
 use tracing::{error, info};
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::{
         buf0checksum::buf_page_is_corrupted,
@@ -41,7 +42,12 @@ use crate::{
         TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO, TRX_SYS_SPACE,
         TrxSysHeader,
     },
-    ut::ut0probe::probe,
+    ut::{
+        ut0probe::probe,
+        ut0sync::{
+            AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, select,
+        },
+    },
 };
 
 /// Pages per block (`TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`).
@@ -337,7 +343,15 @@ impl DoubleWrite {
                 Err(_) => {
                     // Both blocks busy: queue on either, whichever frees
                     // first.
-                    tokio::select! {
+                    #[cfg(all(test, innodb_shuttle))]
+                    if bug_is_planted(super::shuttle_tests::ONE_BLOCK) {
+                        let g = self.locks[0].lock().await;
+                        return Ok(DblwrSlot {
+                            _g: g,
+                            first_page: self.area.block1,
+                        });
+                    }
+                    select! {
                         g = self.locks[0].lock() => (g, 0),
                         g = self.locks[1].lock() => (g, 1),
                     }

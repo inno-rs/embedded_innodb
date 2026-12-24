@@ -28,11 +28,15 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use super::shuttle_tests;
 use super::{
     meta::FrameMeta,
     sync::{AtomicU64, CachePadded, LockLevel, Mutex, OrderToken, Ordering},
     word::{L_EVICTED, PageWord, TryLock, WordState},
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{buf::pool::api::LatchMode, innodb::innodb0types::PageId};
 
 /// A waiter entry.
@@ -54,6 +58,14 @@ impl Bucket {
     fn has_key(&self, key: usize) -> (bool, bool) {
         let mut any = false;
         let mut x = false;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::WRONG_PAGE) {
+            let first = self.waiters.first();
+            return (
+                first.is_some_and(|w| w.key == key),
+                first.is_some_and(|w| w.key == key && w.x),
+            );
+        }
         for w in self.waiters.iter().filter(|w| w.key == key) {
             any = true;
             x |= w.x;
@@ -167,6 +179,10 @@ impl ParkingLot {
     /// Called after an eviction whose previous word had `W`: wake every
     /// waiter (they will all observe `EVICTED`).
     pub fn unpark_all(&self, word: &PageWord) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::SILENT_EVICTION) {
+            return;
+        }
         self.wake(word, true);
     }
 
@@ -362,7 +378,11 @@ impl Drop for LatchFuture<'_> {
                 let w = b.waiters.remove(i);
                 // A notified entry passes its notification on; removing an
                 // X entry may unblock S waiters held back only by XW.
-                if w.notified || w.x {
+                let hand_over = w.notified || w.x;
+                #[cfg(all(test, innodb_shuttle))]
+                let hand_over =
+                    hand_over && !bug_is_planted(shuttle_tests::NO_HAND_OVER);
+                if hand_over {
                     b.notify(key, false, &mut wakers);
                 }
             }

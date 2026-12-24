@@ -54,10 +54,10 @@
 
 use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
-use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::error;
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     fil::fil0fil::Fil,
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
@@ -80,10 +80,17 @@ use crate::{
         os0io::{IoBackend, IoFile},
     },
     srv::{srv0conf::FlushMethod, srv0srv::Config},
-    ut::ut0probe::probe,
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AsyncMutex, JoinHandle, Mutex, select, spawn, watch},
+    },
 };
 
 pub use crate::log::log0types::LOG_SPACE_FIRST_ID;
+
+#[cfg(all(test, innodb_shuttle))]
+#[path = "log0log_shuttle_tests.rs"]
+mod shuttle_tests;
 
 /// LSN range of an appended mtr record group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,6 +605,10 @@ impl LogState {
         assert_eq!(self.n_pending_writes, 1);
         if flush {
             self.flushed_to_disk_lsn = self.write_lsn;
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LATE_LSN) {
+                self.flushed_to_disk_lsn = self.lsn;
+            }
             probe!(locked, LogDurable { up_to: self.write_lsn });
         }
         self.n_pending_writes -= 1;
@@ -608,6 +619,12 @@ impl LogState {
             let move_start =
                 self.write_end_offset - self.write_end_offset % LOG_BLOCK_SIZE;
             let move_end = self.buf_free.next_multiple_of(LOG_BLOCK_SIZE);
+            #[cfg(all(test, innodb_shuttle))]
+            let move_end = if bug_is_planted(shuttle_tests::TAIL_LOST) {
+                self.write_end_offset.next_multiple_of(LOG_BLOCK_SIZE)
+            } else {
+                move_end
+            };
             self.buf.copy_within(move_start..move_end, 0);
             self.buf_free -= move_start;
             self.buf_next_to_write -= move_start;
@@ -628,6 +645,10 @@ impl LogState {
     ) -> Option<(usize, [u8; LOG_BLOCK_SIZE])> {
         if !write_always && self.last_checkpoint_lsn >= oldest_lsn {
             return None;
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::OLD_CHECKPOINT) {
+            self.last_checkpoint_lsn = 0;
         }
         let oldest_lsn = oldest_lsn.max(self.last_checkpoint_lsn);
         self.next_checkpoint_lsn = oldest_lsn;
@@ -868,6 +889,11 @@ impl Log {
             let lsn = self.get_lsn();
             // ref: log_buffer_flush_to_disk.
             self.write_to(lsn, true).await?;
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::NO_RETRY) {
+                let r = LogWriteResult { start_lsn: lsn, end_lsn: lsn };
+                return Ok((f.take().expect("called once"))(r));
+            }
         }
     }
 
@@ -901,12 +927,18 @@ impl Log {
         if self.shared.state.lock().is_written(lsn, flush) {
             return Ok(());
         }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::NO_WAIT)
+            && self.shared.state.lock().current_flush_lsn >= lsn
+        {
+            return Ok(());
+        }
         if self.shared.files.is_none() {
             self.shared.write_detached(lsn, flush);
             return Ok(());
         }
         let shared = self.shared.clone();
-        tokio::spawn(async move { shared.write_up_to_task(lsn, flush).await })
+        spawn(async move { shared.write_up_to_task(lsn, flush).await })
             .await
             .map_err(|_| DbErr::Panic)?
     }
@@ -926,7 +958,7 @@ impl Log {
         let oldest = oldest_modification.unwrap_or_else(|| self.get_lsn());
         self.flush_up_to(oldest).await?;
         let shared = self.shared.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             let _g = shared.checkpointer.lock().await;
             let Some((slot, block)) =
                 shared.state.lock().prepare_checkpoint(oldest, write_always)
@@ -1012,7 +1044,7 @@ impl Log {
         }
         let shared = self.shared.clone();
         // LOG_NO_WAIT: a failed write is recorded in `failed`.
-        tokio::spawn(async move { shared.write_up_to_task(lsn, false).await });
+        spawn(async move { shared.write_up_to_task(lsn, false).await });
     }
 
     /// Flush pages and checkpoint as the ages demand.
@@ -1203,6 +1235,11 @@ impl Shared {
             st.complete_write(flush);
             st.flushed_to_disk_lsn
         };
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::LOST_WAKE_UP) {
+            let _ = self.flushed_tx.send(flushed);
+            return Ok(());
+        }
         self.flushed_tx.send_replace(flushed);
         probe!(stop);
         Ok(())
@@ -1216,7 +1253,7 @@ impl Shared {
 /// (`log_free_check`) in between. It tries again after an error.
 pub struct LogBackgroundTask {
     stop: watch::Sender<bool>,
-    handle: tokio::task::JoinHandle<Result<(), DbErr>>,
+    handle: JoinHandle<Result<(), DbErr>>,
 }
 
 impl LogBackgroundTask {
@@ -1228,12 +1265,12 @@ impl LogBackgroundTask {
         checkpoint_period: Duration,
     ) -> Self {
         let (stop, mut stopped) = watch::channel(false);
-        let handle = tokio::spawn(async move {
+        let handle = spawn(async move {
             let mut sync = tokio::time::interval(sync_period);
             let mut checkpoint = tokio::time::interval(checkpoint_period);
             let mut last = Ok(());
             loop {
-                let result = tokio::select! {
+                let result = select! {
                     _ = stopped.changed() => return last,
                     _ = sync.tick() => async {
                         log.flush_up_to(log.get_lsn()).await?;

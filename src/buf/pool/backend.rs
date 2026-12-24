@@ -20,13 +20,11 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use parking_lot::Mutex;
-use tokio::sync::{Notify, oneshot};
 use tracing::{error, warn};
 
 #[cfg(not(test))]
@@ -35,6 +33,8 @@ use std::time::Instant;
 #[cfg(test)]
 use tokio::time::Instant;
 
+#[cfg(all(test, innodb_shuttle))]
+use super::shuttle_tests;
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
@@ -55,12 +55,18 @@ use super::{
     wal::{LsnSource, NoRedo, WalFlush},
     word::{PageWord, TryLock},
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::buf0checksum::buf_page_check,
     fil::{fil0fil::Fil, fil0types::FilHeader},
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     os::os0io::RawBuf,
     page::page0types::{PageWrite, Unlogged, set},
+    ut::ut0sync::{
+        AtomicBool, AtomicUsize, Mutex, MutexGuard, Notify, oneshot, select,
+        yield_now,
+    },
 };
 
 /// External dependencies of a pool.
@@ -208,7 +214,7 @@ impl PoolBase {
         }
     }
 
-    fn free(&self) -> (OrderToken, parking_lot::MutexGuard<'_, Vec<DescId>>) {
+    fn free(&self) -> (OrderToken, MutexGuard<'_, Vec<DescId>>) {
         let t = OrderToken::new(LockLevel::Lists);
         (t, self.free.lock())
     }
@@ -570,7 +576,7 @@ impl<B: PoolBackend> Pool<B> {
             }
             // The page came into the pool while we looked it up.
             core.release_word(page.word, latch);
-            tokio::task::yield_now().await;
+            yield_now().await;
         }
     }
 
@@ -697,7 +703,7 @@ impl<B: PoolBackend> Pool<B> {
             notified.as_mut().enable();
             if !self.inner.has_victim() && self.base().free_len() < n {
                 let wait = (deadline - now).min(B::FREE_WAIT);
-                tokio::select! {
+                select! {
                     _ = notified => {}
                     _ = rt.sleep(wait) => {}
                 }
@@ -713,6 +719,8 @@ impl<B: PoolBackend> Pool<B> {
         loop {
             self.inner.prepare(id)?;
             let resident = self.latch_resident(id, LatchMode::Exclusive).await;
+            #[cfg(all(test, innodb_shuttle))]
+            let was_there = resident.is_some();
             let page = match resident {
                 Some(page) => {
                     // SAFETY: U3: X held on the page.
@@ -731,6 +739,10 @@ impl<B: PoolBackend> Pool<B> {
                     new.page
                 }
             };
+            #[cfg(all(test, innodb_shuttle))]
+            if was_there && bug_is_planted(shuttle_tests::KEEP_OLD) {
+                return Ok(page);
+            }
             // SAFETY: U3: X is held on the page and no guard exists yet.
             super::init_created_frame(unsafe { core.frame_mut(page.b) });
             return Ok(page);
@@ -1005,7 +1017,7 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
             if base.shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            tokio::select! {
+            select! {
                 _ = base.flusher_wake.notified() => {}
                 _ = base.rt.sleep(base.cfg.flush_interval) => {}
             }
@@ -1232,7 +1244,11 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                     // A write copied before our X may still be in flight.
                     // Wait for it without the latch, which would stay if
                     // this future were dropped.
-                    if base.core.meta(b).has_flag(F_BEING_WRITTEN) {
+                    let written = base.core.meta(b).has_flag(F_BEING_WRITTEN);
+                    #[cfg(all(test, innodb_shuttle))]
+                    let written = written
+                        && !bug_is_planted(shuttle_tests::DROP_WRITTEN);
+                    if written {
                         base.core.release(b, LatchMode::Exclusive);
                         base.rt.sleep(Duration::from_millis(1)).await;
                         continue;

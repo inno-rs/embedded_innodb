@@ -1,0 +1,717 @@
+//! Shuttle tests of the buffer pool: page latches, the flush list, the
+//! doublewrite buffer, eviction and dropped tablespaces, together with the
+//! real log. How to run them and replay a failure:
+//! book/reference/contributing/testing.md.
+//!
+//! The disk is in memory and knows what is durable. It checks the order of
+//! the writes itself (`tests::test0shuttle_disk`), and the rules of
+//! `tests::test0rules` are checked in what the pool, the log and the disk
+//! reported. No timer ends a wait, so a lost wake-up is a deadlock.
+
+use std::{
+    collections::BTreeMap,
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    task::Poll,
+};
+
+use shuttle::{
+    future::block_on,
+    rand::{Rng, thread_rng},
+};
+use shuttle_tokio::task::{JoinHandle, spawn, yield_now};
+
+use super::{
+    dblwr::{DblwrArea, DoubleWrite},
+    park::ParkingLot,
+    wal::RedoWal,
+    word::{LockState, PageWord, TryLock},
+    *,
+};
+use crate::{
+    buf::buf0checksum::buf_flush_init_for_writing,
+    fil::{
+        fil0fil::Fil,
+        fil0types::{FilHeader, FilType},
+    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    log::{log0group::LogGroupGeometry, log0log::Log},
+    mtr::mtr0mtr::{Mtr, set_redo_verify},
+    page::page0types::{PageWrite, Unlogged, set},
+    tests::{
+        test0event::Recorder,
+        test0rules::{self, Plant, plant},
+        test0shuttle::{assert_bug_is_found, bug_is_planted, check_n},
+        test0shuttle_disk::{
+            COPY_REPLACED, ShuttleDisk, ShuttleRuntime, TWO_WRITES, data_file,
+            pause,
+        },
+    },
+};
+
+/// A schedule with a pool takes a few milliseconds.
+const SCHEDULES: usize = 1_000;
+
+const AREA: DblwrArea = DblwrArea { block1: 64, block2: 128 };
+/// The first page the tests use, after the doublewrite buffer.
+const FIRST: u32 = 200;
+/// The pages in the file of a tablespace.
+const FILE_PAGES: u32 = 210;
+
+/// Every change writes the same new value to both places of a page.
+const VALUES: [usize; 2] = [100, 16_000];
+
+const TORN: &str = "half of a change";
+const LOST: &str = "a change is lost";
+const LEFT_OVER: &str = "a page of the dropped tablespace is in the pool";
+
+fn pid(no: u32) -> PageId {
+    PageId { space_id: 0, page_no: FIRST + no }
+}
+
+fn value(page: &[u8]) -> u32 {
+    let [a, b] = VALUES
+        .map(|at| u32::from_be_bytes(page[at..at + 4].try_into().unwrap()));
+    assert_eq!(a, b, "{TORN}");
+    a
+}
+
+type Pages = StdMutex<BTreeMap<(u32, u32), Arc<[u8]>>>;
+
+/// A page with value 0. The images never change, so all schedules can use
+/// the same.
+fn new_page(id: PageId) -> Arc<[u8]> {
+    static PAGES: OnceLock<Pages> = OnceLock::new();
+    let mut pages = PAGES.get_or_init(Default::default).lock().unwrap();
+    let page = pages
+        .entry((id.space_id, id.page_no))
+        .or_insert_with(|| image(id, 1, 0).into());
+    page.clone()
+}
+
+/// The image of a page with value `v`, as it is written.
+fn image(id: PageId, lsn: Lsn, v: u32) -> Vec<u8> {
+    let mut page = vec![0; UNIV_PAGE_SIZE];
+    let mut w = Unlogged(&mut page);
+    set!(w, FilHeader, space_id, id.space_id);
+    set!(w, FilHeader, page_no, id.page_no);
+    for at in VALUES {
+        w.write_u32(at, v);
+    }
+    let bytes = (&mut page[..]).try_into().unwrap();
+    buf_flush_init_for_writing(bytes, lsn, false);
+    page
+}
+
+/// A disk with `n_pages` pages in each of the tablespaces `spaces`, and
+/// the files on it.
+fn new_disk(
+    geometry: LogGroupGeometry,
+    n_pages: u32,
+    spaces: std::ops::Range<SpaceId>,
+) -> (ShuttleDisk, Arc<Fil>) {
+    let disk = ShuttleDisk::new(geometry, Some(AREA), |page| {
+        value(page);
+    });
+    let fil = Fil::with_backend(10, Default::default(), disk.backend());
+    for space_id in spaces {
+        let pages = (FIRST..FIRST + n_pages)
+            .map(|page_no| (page_no, new_page(PageId { space_id, page_no })));
+        disk.format(space_id, FILE_PAGES, pages);
+        let file = data_file(space_id);
+        assert!(fil.space_create(&file, space_id, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&file, FILE_PAGES as usize, space_id, false));
+    }
+    (disk, Arc::new(fil))
+}
+
+struct Db {
+    disk: ShuttleDisk,
+    fil: Arc<Fil>,
+    log: Arc<Log>,
+    pool: HashPool,
+    /// How often each page was changed.
+    changes: StdMutex<BTreeMap<u32, u32>>,
+}
+
+impl Db {
+    async fn new(
+        n_frames: usize,
+        n_pages: u32,
+        spaces: std::ops::Range<SpaceId>,
+    ) -> Arc<Self> {
+        set_redo_verify(false);
+        // Too small for the margins of the log, which have tests of their
+        // own.
+        let geometry = LogGroupGeometry::new(2, 1 << 17);
+        let (disk, fil) = new_disk(geometry, n_pages, spaces);
+        let backend = disk.backend();
+        let log = Log::create(&*backend, "".as_ref(), geometry, 8192);
+        let log = Arc::new(log.await.unwrap());
+        let mut config = BufPoolConfig::with_frames(n_frames);
+        config.use_checksums = false;
+        // The place in the hash table of the latches depends on an address,
+        // which a replay doesn't repeat.
+        config.lot_buckets = 1;
+        config.hash_shards = 1;
+        let deps = PoolDeps {
+            fil: fil.clone(),
+            wal: Arc::new(RedoWal(log.clone())),
+            doublewrite: Some([AREA.block1, AREA.block2]),
+            runtime: Arc::new(ShuttleRuntime),
+            background_flusher: false,
+        };
+        let pool = HashPool::new(config, deps).unwrap();
+        Arc::new(Db { disk, fil, log, pool, changes: StdMutex::default() })
+    }
+
+    /// Adds one to the value of a page, in a mini-transaction.
+    async fn change(&self, no: u32) {
+        let mut m = Mtr::start(&self.pool, &*self.log).await.unwrap();
+        let s = m.get_x(pid(no)).await.unwrap();
+        let v = value(m.bytes(s)) + 1;
+        m.page_mut(s).write_u32(VALUES[0], v);
+        yield_now().await;
+        m.page_mut(s).write_u32(VALUES[1], v);
+        {
+            let mut changes = self.changes.lock().unwrap();
+            let n = changes.entry(no).or_default();
+            *n += 1;
+            assert_eq!(v, *n, "{LOST}");
+        }
+        m.commit().await.unwrap();
+    }
+
+    /// Reads a page. It has all changes that were committed before.
+    async fn read(&self, no: u32) {
+        let id = pid(no);
+        let page = self.pool.get(id, LatchMode::Shared, GetMode::Always);
+        let page = page.await.unwrap().unwrap();
+        let v = value(page.as_ref());
+        let changes = self.changes.lock().unwrap();
+        assert_eq!(v, changes.get(&no).copied().unwrap_or(0), "{LOST}");
+    }
+
+    /// Writes pages, with or without a checkpoint.
+    async fn flush(&self) {
+        let (log, pool) = (&self.log, &self.pool);
+        match thread_rng().gen_range(0..3) {
+            0 => drop(pool.flush_list_up_to(Lsn::MAX, 2).await.unwrap()),
+            1 => log.make_checkpoint_at(pool, None, false).await.unwrap(),
+            _ => {
+                log.checkpoint_at_oldest(pool, true, false).await.unwrap();
+            }
+        }
+    }
+
+    /// Writes all that is left. Then every change must be on the disk.
+    async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
+        for t in tasks {
+            t.await.unwrap();
+        }
+        self.pool.shutdown(ShutdownFlush::Normal).await.unwrap();
+        self.pool.debug_check_quiescent();
+        for (&no, &n) in self.changes.lock().unwrap().iter() {
+            assert_eq!(value(&self.disk.durable_page(pid(no))), n, "{LOST}");
+        }
+    }
+}
+
+/// Runs `test` in many schedules and checks the rules of the log, the pages
+/// and the checkpoints.
+fn check_db<F: Future<Output = ()> + 'static>(test: fn() -> F) {
+    check_n(SCHEDULES, move || {
+        let bugs = [
+            (PAGE_BEFORE_LOG, Plant::PageBeforeLog),
+            (CHECKPOINT_TOO_FAR, Plant::CheckpointTooFar),
+        ];
+        plant(bugs.into_iter().find(|b| bug_is_planted(b.0)).map(|b| b.1));
+        let events = Recorder::default();
+        {
+            let _listening = events.listen();
+            block_on(test());
+        }
+        test0rules::check(&events.trace());
+    });
+}
+
+// -------------------------------------------------------------------
+// The flush list and the doublewrite buffer.
+// -------------------------------------------------------------------
+
+/// Two tasks change the same pages, while two others flush them and write
+/// checkpoints.
+async fn changes_meet_flushes() {
+    let db = Db::new(8, 2, 0..1).await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..3 {
+                db.change(thread_rng().gen_range(0..2)).await;
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..2 {
+                pause(20).await;
+                db.flush().await;
+            }
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn pages_are_written_in_order() {
+    check_db(changes_meet_flushes);
+}
+
+/// The pool has room for three of five pages, so the tasks evict each
+/// other's pages and read them again.
+async fn changes_meet_evictions() {
+    let db = Db::new(3, 5, 0..1).await;
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..4 {
+                let no = thread_rng().gen_range(0..5);
+                match thread_rng().gen_range(0..5) {
+                    0 | 1 => db.read(no).await,
+                    2 | 3 => db.change(no).await,
+                    _ => db.flush().await,
+                }
+            }
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn evicted_pages_come_back() {
+    check_db(changes_meet_evictions);
+}
+
+/// Four batches want one of the two blocks of the doublewrite buffer. Every
+/// one gets a block, and keeps it for itself until its page is durable.
+#[test]
+fn batches_share_two_blocks() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let geometry = LogGroupGeometry::new(2, 1 << 17);
+            let (disk, fil) = new_disk(geometry, 4, 0..1);
+            let dblwr = Arc::new(DoubleWrite::from_area(AREA));
+            let mut tasks = Vec::new();
+            for no in 0..4 {
+                let (dblwr, fil) = (dblwr.clone(), fil.clone());
+                tasks.push(spawn(async move {
+                    for n in 1..=2 {
+                        let page = image(pid(no), 10 + Lsn::from(n), n);
+                        let slot =
+                            dblwr.write_block(&fil, &page).await.unwrap();
+                        let page_no = pid(no).page_no;
+                        fil.write(0, page_no, 0, &page).await.unwrap();
+                        fil.flush(0).await.unwrap();
+                        drop(slot);
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            for no in 0..4 {
+                assert_eq!(value(&disk.durable_page(pid(no))), 2);
+            }
+        })
+    });
+}
+
+/// Both blocks are busy, and of two batches that wait for them one is
+/// cancelled, maybe when it has just got a block. The other one still gets
+/// the first block that is free.
+#[test]
+fn a_cancelled_batch_leaves_no_block_locked() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let geometry = LogGroupGeometry::new(2, 1 << 17);
+            let (_, fil) = new_disk(geometry, 4, 0..1);
+            let dblwr = Arc::new(DoubleWrite::from_area(AREA));
+            // Empty batches, so that the blocks can be used again at once.
+            let one = dblwr.write_block(&fil, &[]).await.unwrap();
+            let two = dblwr.write_block(&fil, &[]).await.unwrap();
+            assert_ne!(one.first_page, two.first_page);
+            let [cancelled, waiting] = [(); 2].map(|()| {
+                let (dblwr, fil) = (dblwr.clone(), fil.clone());
+                spawn(async move {
+                    drop(dblwr.write_block(&fil, &[]).await.unwrap());
+                })
+            });
+            pause(3).await;
+            cancelled.abort();
+            // One of the blocks stays busy.
+            let _busy = if thread_rng().r#gen() {
+                drop(one);
+                two
+            } else {
+                drop(two);
+                one
+            };
+            waiting.await.unwrap();
+        })
+    });
+}
+
+// -------------------------------------------------------------------
+// Pages that come and go.
+// -------------------------------------------------------------------
+
+/// A page is created while others read the old one from the disk. After
+/// `create` has returned, nobody sees what was on the disk.
+async fn create_meets_reads() {
+    let db = Db::new(3, 3, 0..1).await;
+    let mut tasks = Vec::new();
+    // The old page has value 0, the new one 7.
+    let created = Arc::new(StdMutex::new(false));
+    for _ in 0..2 {
+        let (db, created) = (db.clone(), created.clone());
+        tasks.push(spawn(async move {
+            for _ in 0..2 {
+                let is_new = *created.lock().unwrap();
+                let id = pid(0);
+                let page = db.pool.get(id, LatchMode::Shared, GetMode::Always);
+                let page = page.await.unwrap().unwrap();
+                let v = value(page.as_ref());
+                assert!(v == 7 || v == 0 && !is_new, "{LOST}");
+            }
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        pause(10).await;
+        let mut m = Mtr::start(&db2.pool, &*db2.log).await.unwrap();
+        let s = m.create(pid(0)).await.unwrap();
+        *created.lock().unwrap() = true;
+        yield_now().await;
+        let old = FilHeader::of(m.bytes(s)).page_no.get();
+        assert_eq!((value(m.bytes(s)), old), (0, 0));
+        let mut page = m.page_mut(s);
+        set!(page, FilHeader, page_no, pid(0).page_no);
+        for at in VALUES {
+            page.write_u32(at, 7);
+        }
+        db2.changes.lock().unwrap().insert(0, 7);
+        m.commit().await.unwrap();
+    }));
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        for no in [1, 2] {
+            db2.change(no).await;
+        }
+    }));
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_created_page_is_not_read() {
+    check_db(create_meets_reads);
+}
+
+/// A tablespace is dropped, as `DROP TABLE` does it, while its pages are
+/// flushed together with those of another one, and while a late reader comes.
+/// The other tablespace isn't disturbed, and nothing is left of the dropped
+/// one.
+async fn drop_meets_flushes() {
+    const DROPPED: SpaceId = 1;
+    let id = |no| PageId { space_id: DROPPED, ..pid(no) };
+    let db = Db::new(6, 2, 0..2).await;
+    for no in 0..2 {
+        let mut m = Mtr::start(&db.pool, &*db.log).await.unwrap();
+        let s = m.get_x(id(no)).await.unwrap();
+        for at in VALUES {
+            m.page_mut(s).write_u32(at, 1);
+        }
+        m.commit().await.unwrap();
+    }
+    let mut tasks = Vec::new();
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        for no in 0..2 {
+            db2.change(no).await;
+        }
+    }));
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            pause(10).await;
+            let r = db.pool.flush_list_up_to(Lsn::MAX, usize::MAX).await;
+            r.unwrap();
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        pause(30).await;
+        db2.pool.prefetch(&[id(0), id(1)]);
+        let r = db2.pool.get(id(0), LatchMode::Shared, GetMode::Always).await;
+        assert!(matches!(r, Ok(Some(_)) | Err(DbErr::TablespaceDeleted)));
+    }));
+    pause(30).await;
+    if !bug_is_planted(READ_DROPPED) {
+        db.fil.start_delete(DROPPED);
+    }
+    db.pool.drop_space(DROPPED).await.unwrap();
+    // The disk refuses writes to a file that is gone.
+    db.fil.delete_tablespace(DROPPED).await.unwrap();
+    db.pool.wait_io_idle().await;
+    for no in 0..2 {
+        let left = db.pool.try_get(id(no), LatchMode::Shared).is_some();
+        assert!(!left, "{LEFT_OVER}");
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_tablespace_is_dropped_during_flushes() {
+    check_db(drop_meets_flushes);
+}
+
+// -------------------------------------------------------------------
+// The page latch.
+// -------------------------------------------------------------------
+
+struct Latches {
+    /// With one bucket, so all waiters are in one queue.
+    lot: ParkingLot,
+    words: [PageWord; 2],
+    /// For each word the number of readers, or -1 for a writer.
+    holders: StdMutex<[i32; 2]>,
+}
+
+impl Latches {
+    fn enter(&self, w: usize, mode: LatchMode) {
+        let n = &mut self.holders.lock().unwrap()[w];
+        assert!(*n == 0 || *n > 0 && !mode.is_x(), "{mode:?} beside {n}");
+        *n += if mode.is_x() { -1 } else { 1 };
+    }
+
+    /// As `PoolCore::release_word`.
+    fn leave(&self, w: usize, mode: LatchMode) {
+        let word = &self.words[w];
+        self.holders.lock().unwrap()[w] -= if mode.is_x() { -1 } else { 1 };
+        let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
+        let last = mode.is_x() || old.state() == LockState::Shared(1);
+        if old.waiters() && last {
+            self.lot.unpark(word);
+        }
+    }
+
+    /// Waits for a latch, and gives up after `polls` attempts.
+    async fn latch(&self, w: usize, mode: LatchMode, mut polls: u32) {
+        let mut latch = pin!(self.lot.latch(&self.words[w], mode));
+        let got = poll_fn(|cx| {
+            if polls == 0 {
+                return Poll::Ready(None);
+            }
+            polls -= 1;
+            let r = latch.as_mut().poll(cx).map(Some);
+            if r.is_pending() && polls == 0 {
+                // The task is there again to give up.
+                cx.waker().wake_by_ref();
+            }
+            r
+        });
+        if let Some(Ok(())) = got.await {
+            self.enter(w, mode);
+            yield_now().await;
+            self.leave(w, mode);
+        }
+    }
+
+    /// Evicts the page of `w` if nobody holds it. If there is none, reads
+    /// one in.
+    async fn evict_or_read(&self, w: usize) {
+        let word = &self.words[w];
+        match word.try_lock_x() {
+            TryLock::Acquired => {
+                self.enter(w, LatchMode::Exclusive);
+                yield_now().await;
+                self.holders.lock().unwrap()[w] = 0;
+                if word.evict().waiters() {
+                    self.lot.unpark_all(word);
+                }
+            }
+            TryLock::Evicted if word.claim() => {
+                self.enter(w, LatchMode::Exclusive);
+                yield_now().await;
+                self.leave(w, LatchMode::Exclusive);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Readers and writers of two pages wait in one queue. Some give up, and
+/// pages are evicted under them. Nobody waits for ever, and no latch is held
+/// by a writer and somebody else.
+#[test]
+fn latches() {
+    check_n(10 * SCHEDULES, || {
+        block_on(async {
+            let l = Arc::new(Latches {
+                lot: ParkingLot::new(1),
+                words: Default::default(),
+                holders: StdMutex::default(),
+            });
+            for word in &l.words {
+                assert!(word.claim());
+                word.unlock_x();
+            }
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let l = l.clone();
+                    spawn(async move {
+                        for _ in 0..2 {
+                            // Mostly the first one.
+                            let w = thread_rng().gen_range(0..4) / 3;
+                            let mode = if thread_rng().r#gen() {
+                                LatchMode::Shared
+                            } else {
+                                LatchMode::Exclusive
+                            };
+                            match thread_rng().gen_range(0..8) {
+                                0 | 1 => l.evict_or_read(w).await,
+                                2 | 3 => l.latch(w, mode, 1).await,
+                                _ => l.latch(w, mode, u32::MAX).await,
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            for word in &l.words {
+                let w = word.load();
+                assert!(w.is_evicted() || w.state() == LockState::Unlocked);
+                assert!(!w.waiters() && !w.x_waiting(), "{w:?}");
+            }
+            assert_eq!(l.lot.waiter_count(), 0);
+        })
+    });
+}
+
+// -------------------------------------------------------------------
+// Bugs planted on purpose, to show that Shuttle finds such things.
+// -------------------------------------------------------------------
+
+/// [`Plant::PageBeforeLog`].
+const PAGE_BEFORE_LOG: &str = "page_before_log";
+/// [`Plant::CheckpointTooFar`].
+const CHECKPOINT_TOO_FAR: &str = "checkpoint_too_far";
+/// A page leaves the flush list before the data file is synced.
+pub(super) const CLEAN_EARLY: &str = "clean_early";
+/// A page leaves the flush list although it was changed again.
+pub(super) const CLEAN_CHANGED: &str = "clean_changed";
+/// Two batches write the same page at once.
+pub(super) const WRITTEN_TWICE: &str = "written_twice";
+/// A batch gives back its doublewrite block before the pages are home.
+pub(super) const SLOT_EARLY: &str = "slot_early";
+/// A batch waits for the first doublewrite block only.
+pub(super) const ONE_BLOCK: &str = "one_block";
+/// A page is evicted without another look whether it is still clean.
+pub(super) const EVICT_DIRTY: &str = "evict_dirty";
+/// A page that is created is not cleared if it was in the pool.
+pub(super) const KEEP_OLD: &str = "keep_old";
+/// A tablespace is dropped although its pages are being written.
+pub(super) const DROP_WRITTEN: &str = "drop_written";
+/// Pages of a tablespace can be read while it is dropped.
+const READ_DROPPED: &str = "read_dropped";
+/// A writer that gives up doesn't wake the readers behind it.
+pub(super) const NO_HAND_OVER: &str = "no_hand_over";
+/// An eviction doesn't wake the waiters.
+pub(super) const SILENT_EVICTION: &str = "silent_eviction";
+/// The waiter bits are cleared for another page in the same bucket.
+pub(super) const WRONG_PAGE: &str = "wrong_page";
+
+fn finds(test: &str, bug: &str, message: &str) {
+    assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
+}
+
+#[test]
+fn planted_page_before_log_is_found() {
+    let message = "but the log is only synced up to";
+    finds("pages_are_written_in_order", PAGE_BEFORE_LOG, message);
+}
+
+#[test]
+fn planted_checkpoint_too_far_is_found() {
+    let message = "which is not synced";
+    finds("pages_are_written_in_order", CHECKPOINT_TOO_FAR, message);
+}
+
+#[test]
+fn planted_clean_before_sync_is_found() {
+    let message = "which is not synced";
+    finds("pages_are_written_in_order", CLEAN_EARLY, message);
+}
+
+#[test]
+fn planted_clean_although_changed_is_found() {
+    finds("pages_are_written_in_order", CLEAN_CHANGED, LOST);
+}
+
+#[test]
+fn planted_page_written_twice_is_found() {
+    finds("pages_are_written_in_order", WRITTEN_TWICE, TWO_WRITES);
+}
+
+#[test]
+fn planted_early_slot_is_found() {
+    finds("pages_are_written_in_order", SLOT_EARLY, COPY_REPLACED);
+}
+
+#[test]
+fn planted_wait_for_one_block_is_found() {
+    let test = "a_cancelled_batch_leaves_no_block_locked";
+    finds(test, ONE_BLOCK, "deadlock");
+}
+
+#[test]
+fn planted_eviction_of_a_dirty_page_is_found() {
+    finds("evicted_pages_come_back", EVICT_DIRTY, LOST);
+}
+
+#[test]
+fn planted_old_page_is_found() {
+    finds("a_created_page_is_not_read", KEEP_OLD, "panicked at");
+}
+
+#[test]
+fn planted_drop_during_a_write_is_found() {
+    let test = "a_tablespace_is_dropped_during_flushes";
+    finds(test, DROP_WRITTEN, "panicked at");
+}
+
+#[test]
+fn planted_read_during_a_drop_is_found() {
+    let test = "a_tablespace_is_dropped_during_flushes";
+    finds(test, READ_DROPPED, LEFT_OVER);
+}
+
+#[test]
+fn planted_missing_hand_over_is_found() {
+    finds("latches", NO_HAND_OVER, "deadlock");
+}
+
+#[test]
+fn planted_silent_eviction_is_found() {
+    finds("latches", SILENT_EVICTION, "deadlock");
+}
+
+#[test]
+fn planted_bits_of_another_page_are_found() {
+    finds("latches", WRONG_PAGE, "deadlock");
+}

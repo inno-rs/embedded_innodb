@@ -50,6 +50,8 @@ pub mod word;
 
 #[cfg(all(test, bufpool_loom))]
 mod loom_tests;
+#[cfg(all(test, innodb_shuttle))]
+mod shuttle_tests;
 #[cfg(all(test, not(bufpool_loom)))]
 pub(crate) mod tests;
 

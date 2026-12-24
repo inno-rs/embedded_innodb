@@ -18,8 +18,6 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
-
 use super::{
     backend::PoolBase,
     core::Counters,
@@ -28,6 +26,7 @@ use super::{
     sync::{LockLevel, OrderToken},
     word::LockState,
 };
+use crate::ut::ut0sync::{Mutex, MutexGuard};
 
 /// A page replacement policy.
 ///
@@ -142,7 +141,7 @@ pub struct MidpointLru {
 }
 
 impl MidpointLru {
-    fn list(&self) -> (OrderToken, parking_lot::MutexGuard<'_, Lru>) {
+    fn list(&self) -> (OrderToken, MutexGuard<'_, Lru>) {
         let t = OrderToken::new(LockLevel::Lists);
         (t, self.list.lock())
     }
