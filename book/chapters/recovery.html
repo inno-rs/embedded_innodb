@@ -33,7 +33,7 @@
 
 <h2>How we know it works</h2>
 <p>The project's crash tests start the engine in a process of its own, run inserts, updates, deletes and table changes at the same time, and kill the process at a random moment. Then they restart it and compare every row and every index with what had been reported as committed. Those tests found real mistakes, including a checkpoint that could move past a commit in progress.</p>
-<p>A killed process doesn't tear pages, so torn and lost writes are tested separately, with simulated storage that loses them on purpose.</p>
+<p>A killed process doesn't tear pages, so torn and lost writes are tested separately, with simulated storage that loses them on purpose. <a href="simulation.html">Testing by simulation</a> tells more about that.</p>
 <p>And that is the whole engine: pages in a tree, changes made in memory, a log written first, and old versions kept for as long as someone needs them. Go back to <a href="index.html">the cover</a> and cut the power at the worst moment you can find. You now know what each step of the restart is for.</p>
 
 <p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference.</p>

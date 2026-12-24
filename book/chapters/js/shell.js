@@ -32,6 +32,9 @@ const CHAPTERS = [
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
+  ["simulation.html", "Testing by simulation", "Bad luck on purpose, and the same bad luck again"],
+  ["sim-threads.html", "Every order of threads", "Shuttle decides who runs next", "sub"],
+  ["sim-power.html", "When the power fails", "A disk that forgets what wasn't synced", "sub"],
 ];
 
 // A page marked "sub" belongs to the chapter before it: 5.1, 5.2... One marked
@@ -86,6 +89,9 @@ const NUMBERS = CHAPTERS.map(([, , , level]) => {
       el("ol", {}, ...items), el("a", { className: "home", href: "reference.html", textContent: "Reference" })));
   fit(toc);
   document.querySelector(".layout").prepend(toc);
+  // The list may be longer than the window: show where we are in it.
+  const current = toc.querySelector("[aria-current]");
+  toc.scrollTop = current.offsetTop - toc.offsetTop - toc.clientHeight / 2;
 
   const turn = el("nav", { className: "turn" });
   turn.setAttribute("aria-label", "Chapters");

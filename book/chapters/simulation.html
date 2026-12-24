@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing by simulation | InnoDB, page by page</title>
+<meta name="description" content="Why luck is a bad tester, and how InnoDB's threads, clock and disk can be put under the control of one number.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Testing by simulation</h1>
+<p class="lead">The worst bugs in a database need bad luck: two threads that meet at the wrong moment, or a power cut between two writes. So we don't wait for bad luck. We make it, and we make it repeatable.</p>
+
+<p>An ordinary test says: do this, and expect that. It works well as long as the same input always leads to the same result. But an engine has other inputs that no test mentions. The operating system decides which thread runs next. The disk decides which write arrives first. The clock decides whether a wait ends in time.</p>
+<p>A test that ignores them still depends on them. It passes a thousand times, fails once at night, and passes again when you come to look. Nothing was fixed. You only lost the one run that knew something.</p>
+
+<h2>One number decides</h2>
+<p>The idea of simulation is to take these decisions away from the machine. Every choice that is usually left to chance is made by the test, with random numbers that all come from one first number, the <em>seed</em>. The same seed makes the same choices, so it gives the same run, down to the last step.</p>
+
+<figure id="seed"></figure>
+
+<p>Each row is one run of three threads, and the blocks show who ran when. A bug hides in one particular order. Wait until a seed finds it, then run that seed again. After that, let the machine decide instead, and try to get a failure back.</p>
+<p>This changes what a failure is worth. It is no longer a story about something that happened once. It is a number that you can send to somebody else, and it fails for them too. You can add a line of output and run it again, or fix the bug and see that the same run now passes.</p>
+
+<h2>What we believe in</h2>
+<p><b>Run the real code.</b> We don't test a model of the engine, but the engine itself. Only the ground below it is replaced: its locks, its clock, or its disk. A bug that we find there is a bug that users can have.</p>
+<p><b>Make rare things common.</b> A server may lose power once in ten years. In a simulation it can lose power several times in every run, also during the restart from the last time. For the same reason the tests use few rows. With only four of them, everybody is in everybody's way.</p>
+<p><b>Say what must always be true.</b> If the order is random, a test can't know the result beforehand. It can know the rules, though. Two transactions never hold locks that exclude each other. A commit that was confirmed is never lost. Every wait ends. Rules like these hold for every seed, so one test covers all of them.</p>
+<p><b>Don't trust a test that has never failed.</b> A test can pass because the engine is right, or because the test looks the wrong way. To know which, we break the engine on purpose. We leave out one step, and the test has to notice. If it doesn't, the test is what needs fixing.</p>
+<p><b>Time costs nothing.</b> Nobody has to sit through a simulated wait. When everyone is asleep, the clock jumps to the moment when the next one wakes up. A lock that times out after 50 seconds does so at once.</p>
+<p><b>Leave no trace in the product.</b> The simulation is for tests. A release build uses the ordinary locks and files, and has neither the libraries nor any extra step for them.</p>
+
+<h2>Each tool has its place</h2>
+<p>No single tool does all this. The more of the engine you run, the fewer of its possible runs you can see.</p>
+<div class="table"><table>
+<thead><tr><th>Tool</th><th>Controls</th><th>Runs</th><th>Tries</th></tr></thead>
+<tbody>
+<tr><th>loom</th><td>Threads, and how weakly memory may behave</td><td>The latch of a page</td><td>Every order</td></tr>
+<tr><th><a href="sim-threads.html">Shuttle</a></th><td>Threads and timeouts</td><td>One part, such as the lock table</td><td>Many random orders</td></tr>
+<tr><th><a href="sim-power.html">Simulated disk</a></th><td>Files, time and power</td><td>The whole engine</td><td>Many random lives</td></tr>
+<tr><th>Killed processes</th><td>Only the moment of the crash</td><td>The whole engine on real threads and files</td><td>What happens to happen</td></tr>
+</tbody></table></div>
+<p>The last row has no seed, and we keep it anyway. It is slower to teach us something, but it runs on the real thing, and so it can find what the simulations leave out.</p>
+
+<h2>What it can't tell you</h2>
+<p>A simulation is only as cruel as we made it. If real disks have a bad habit that ours doesn't, no seed will ever show it. And many random runs without a failure are not a proof. They say that a bug, if there is one, needs a rarer order than the ones we tried.</p>
+<p>That is a weaker promise than a proof, and a much stronger one than “it worked on my machine”. The next two pages show how it is done, first for <a href="sim-threads.html">threads</a> and then for <a href="sim-power.html">the disk</a>.</p>
+
+<p class="more">To run these tests, see <a href="contributing/testing.html">Testing</a> in the reference.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/simulation.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
