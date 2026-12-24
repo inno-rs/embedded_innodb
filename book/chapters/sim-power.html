@@ -35,7 +35,7 @@
 
 <h2>What a test looks like</h2>
 <p>There is no list of steps to write down, because the seed makes them up. The test has a worker and a check, and between the two a <em>model</em>: a plain list in memory of what the engine was asked to do and what it answered. This is the heart of the worker, a little shortened:</p>
-<pre><code>async fn commit(e: &amp;Engine, model: &amp;Shared, k: usize, trx: Trx, ops: Vec&lt;Op&gt;) {
+<pre><code class="language-rust">async fn commit(e: &amp;Engine, model: &amp;Shared, k: usize, trx: Trx, ops: Vec&lt;Op&gt;) {
     // Before the commit: this may survive.
     model.lock().tasks[k].commits.push(Commit { ops, done: None });
 
@@ -45,7 +45,7 @@
     model.lock().tasks[k].commits.last_mut().unwrap().done = Some(lsn);
 }</code></pre>
 <p>The power can fail at any point in there. If it does so before the last line, the test accepts both outcomes, because the client had no answer yet. After the restart, everything is read back and compared with the list:</p>
-<pre><code>// Which commits explain what is in the tables? They have to be the
+<pre><code class="language-rust">// Which commits explain what is in the tables? They have to be the
 // first n, for some n. If no n fits, a transaction is there by half.
 let Some(n) = commits_that_explain(&amp;found, &amp;task.commits) else {
     panic!("no prefix of its commits explains the contents");
@@ -56,17 +56,17 @@ for commit in &amp;task.commits[n..] {
     assert!(commit.done.is_none(), "it is lost, but it had returned");
 }</code></pre>
 <p>The test itself just runs this for many seeds. When we leave out the sync of the log, the first seed notices:</p>
-<pre><code>seed 1: FAILED
+<pre><code class="language-text">seed 1: FAILED
 task 0: commit 0 of 19 at LSN 54983 is lost, but it had returned</code></pre>
 <p>Run seed 1 again, and it is the same commit at the same LSN. Put the sync back, and seed 1 passes.</p>
 
 <h2>Planned: the engine tells what it did</h2>
 <p>Looking at the rows afterwards leaves two questions open. Did the engine follow its rules on the way, or did it get away with breaking them? And did the interesting case come up at all? A test of torn pages in which no page was ever torn proves nothing.</p>
 <p>So the engine will report events, right where things happen, each with the facts that a check needs:</p>
-<pre><code>shared.state.lock().complete_checkpoint();
+<pre><code class="language-rust">shared.state.lock().complete_checkpoint();
 probe!(CheckpointDone { lsn: oldest }).await;</code></pre>
 <p>The test writes them all down. The list belongs to the test and not to the engine, so it survives the power cut. Afterwards the test reads it and checks the rules:</p>
-<pre><code>// No page may reach the disk before its log.
+<pre><code class="language-rust">// No page may reach the disk before its log.
 trace.each(|PageWritten { page, lsn }, before| {
     before.any(|LogDurable { up_to }| up_to &gt;= lsn)
         .or_fail(format!("{page} was written before its log"))

@@ -20,7 +20,7 @@ Two end-to-end workload drivers exercise the engine through the C ABI
 
 Build and run them with:
 
-```bash
+```sh
 cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 ./target/debug/ycsb both --records 100000 --ops 100000 --threads 8 --workload a
 ./target/debug/tpcc --warehouses 1 --threads 4 --duration 30
@@ -38,7 +38,7 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 - **Runs side by side, each on its own cores.** Pin with `taskset` inside a
   cgroup that limits the memory, and give each run whole L3 groups:
 
-  ```bash
+  ```sh
   systemd-run --user --scope -p MemoryMax=4G taskset -c 8-15,40-47 ./target/release/ycsb ...
   ```
 

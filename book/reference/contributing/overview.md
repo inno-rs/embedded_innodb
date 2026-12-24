@@ -43,5 +43,8 @@ cargo run -p book        # if you touched book/
   C function it corresponds to.
 - When you change a layer's design or finish a "target design" item, update the
   corresponding page under [Architecture](../architecture/overview.md) in the same PR.
+- Code blocks in the book name their language (`rust`, `sh`, or `text` for plain
+  output) and are shown in the Atom One Dark theme. For another language, add its
+  rules to `book/chapters/js/shell.js`.
 - On-disk format facts belong in `docs/compat/ON_DISK.md`; the book links to it
   rather than duplicating tables.
