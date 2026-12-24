@@ -24,7 +24,7 @@
 <h2>Who runs next?</h2>
 <p><a href="https://github.com/awslabs/shuttle">Shuttle</a> is a library that takes this decision over. It runs only one thread at a time. Each time that thread takes a lock, touches a shared number or waits for something, Shuttle stops it and chooses who goes on. Between those points a thread can't affect the others, so nothing is missed by not stopping there.</p>
 <p>That works because the tested code gets its locks from one place in the engine. A test build puts Shuttle's locks there, and every other build has the ordinary ones:</p>
-<pre><code>#[cfg(not(innodb_shuttle))]
+<pre><code class="language-rust">#[cfg(not(innodb_shuttle))]
 pub(crate) use parking_lot::Mutex;
 #[cfg(innodb_shuttle)]
 pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
@@ -57,7 +57,7 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>
-<pre><code>#[test]
+<pre><code class="language-rust">#[test]
 fn timeout_meets_grant() {
     check(|| {
         block_on(async {
@@ -88,13 +88,13 @@ fn timeout_meets_grant() {
 
 <h2>When it fails</h2>
 <p>To see a failure, we break the engine on purpose. When a wait runs out, the engine has to check and give up in one go, without letting go of its own lock. The broken version lets go for a moment in between, and the row can be granted right there. After 500 orders, in a tenth of a second, Shuttle has found it:</p>
-<pre><code>failing schedule:
+<pre><code class="language-text">failing schedule:
 "
 9102219de9dcc7fea8cd86d001000000922449a0246040120000
 "
 the wait timed out, but has the lock</code></pre>
 <p>The string is the order that Shuttle had chosen. Hand it back, and the test takes exactly the same turns, once, and fails in the same way:</p>
-<pre><code>SHUTTLE_REPLAY=9102219de9dcc7fea8cd86d001000000922449a0246040120000 \
+<pre><code class="language-sh">SHUTTLE_REPLAY=9102219de9dcc7fea8cd86d001000000922449a0246040120000 \
     shuttle_test timeout_meets_grant</code></pre>
 <p>The string fits only the code that it came from, since one more lock moves every turn after it. So we don't keep the strings. A bug that was found gets a small test of its own, and that stays.</p>
 <p>The broken version stays too, but only in test builds. A test demands that Shuttle finds it, and that the printed string shows it a second time. If that ever stops working, we'll know that the other tests have gone blind too.</p>

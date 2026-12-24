@@ -433,6 +433,31 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
     }
 
+    /// Code is highlighted (js/shell.js) if its block names a language that
+    /// the script knows.
+    #[test]
+    fn code_blocks_name_their_language() {
+        let out = std::env::temp_dir()
+            .join(format!("innodb-book-code-{}", std::process::id()));
+        let book = Path::new(env!("CARGO_MANIFEST_DIR"));
+        build(book, &out).unwrap();
+        let mut plain = Vec::new();
+        for page in files(&out, "html").unwrap() {
+            let text = fs::read_to_string(out.join(&page)).unwrap();
+            for block in text.split("<pre").skip(1) {
+                let known = ["rust", "sh", "text"].iter().any(|l| {
+                    block.starts_with(&format!("><code class=\"language-{l}"))
+                });
+                if !known {
+                    let start: String = block.chars().take(60).collect();
+                    plain.push(format!("{}: {start}", page.display()));
+                }
+            }
+        }
+        fs::remove_dir_all(&out).unwrap();
+        assert_eq!(plain, Vec::<String>::new());
+    }
+
     #[test]
     fn the_example_is_the_one_that_is_compiled() {
         let book = Path::new(env!("CARGO_MANIFEST_DIR"));

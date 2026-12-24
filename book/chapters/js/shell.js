@@ -1,4 +1,4 @@
-// The contents list and the links between chapters.
+// The contents list, the links between chapters, and the colours of code.
 "use strict";
 
 const CHAPTERS = [
@@ -101,3 +101,47 @@ const NUMBERS = CHAPTERS.map(([, , , level]) => {
     : el("a", { className: "next", href: "index.html", textContent: "cover ->" }));
   document.querySelector("main").append(turn);
 })();
+
+// Code in the colours of Atom One Dark (css/book.css). A block names its
+// language in its class; "text" stays plain. Each rule is a class and what it
+// matches; the first one that fits at a place wins.
+const LANGUAGES = {
+  text: [],
+  rust: [
+    ["comment", /\/\/.*|\/\*[^]*?\*\//],
+    ["string", /b?r?"(?:\\[^]|[^"\\])*"|b?'(?:\\.[^']*|[^'\\])'/],
+    ["escape", /'[a-z_]\w*/],                                  // a lifetime
+    ["name", /#!?\[[^\]]*\]/],
+    ["number", /\b\d[\w.]*\b/],
+    ["keyword", /\b(?:as|async|await|break|const|continue|crate|dyn|else|enum|extern|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|static|struct|super|trait|type|unsafe|use|where|while)\b/],
+    ["number", /\b(?:true|false|[A-Z][A-Z\d_]+)\b/],
+    ["name", /\bself\b/],
+    ["escape", /\b[a-z_]\w*!(?!=)/],                           // a macro
+    ["type", /\b(?:[A-Z]\w*|[iuf](?:8|16|32|64|128|size)|bool|char|str)\b/],
+    ["call", /\b[a-z_]\w*(?=\(|::<)/],
+    ["", /\w+/],
+  ],
+  sh: [
+    ["comment", /(?<![^\s])#.*/],
+    ["string", /"(?:\\[^]|[^"\\])*"|'[^']*'/],
+    ["name", /\$\w+|\$\{[^}]*\}|\$@|\b[A-Z_]+(?==)/],
+    ["number", /(?<=\s)--?[\w-]+/],                            // an option
+    ["keyword", /\b(?:if|then|else|fi|for|in|do|done|while|export)\b/],
+    ["call", /(?<=^\s*|[|;&]\s*|^\s*(?:[A-Z_]+=\S+\s+)+)[a-z][\w.\/-]*/],
+    ["", /[\w.\/-]+/],
+  ],
+};
+for (const code of document.querySelectorAll("pre code")) {
+  const rules = LANGUAGES[/language-(\w+)/.exec(code.className)?.[1]];
+  if (!rules?.length) continue;
+  const any = new RegExp(rules.map(([, r]) => `(${r.source})`).join("|"), "gm");
+  const parts = [], src = code.textContent;
+  let at = 0;
+  for (const m of src.matchAll(any)) {
+    const [name] = rules[m.slice(1).findIndex(g => g !== undefined)];
+    if (!name) continue;
+    parts.push(src.slice(at, m.index), Object.assign(document.createElement("span"), { className: "c-" + name, textContent: m[0] }));
+    at = m.index + m[0].length;
+  }
+  code.replaceChildren(...parts, src.slice(at));
+}
