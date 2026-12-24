@@ -646,6 +646,9 @@ pub(crate) struct TrxSysShared {
     /// in S mode by a reader that has checked the view, until it has the
     /// undo record.
     pub(crate) purge_latch: AsyncRwLock<()>,
+    /// The next start gives out ids from here on, by what is stored in
+    /// `TRX_SYS_TRX_ID_STORE`.
+    reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
     /// Rollback segments by id (`trx_sys->rseg_array`).
@@ -714,6 +717,12 @@ impl TrxSysState {
     }
 }
 
+/// The first id after a start, by what is in `TRX_SYS_TRX_ID_STORE`.
+fn first_trx_id(stored: u64) -> u64 {
+    let margin = TRX_SYS_TRX_ID_WRITE_MARGIN;
+    stored.next_multiple_of(margin) + 2 * margin
+}
+
 impl TrxSys {
     /// `trx_sys_init_at_db_start`: builds the transaction system from the
     /// trx sys header and the rollback segments of an existing (or newly
@@ -757,14 +766,14 @@ impl TrxSys {
         if rseg_list.is_empty() {
             return Err(DbErr::Corruption);
         }
-        let margin = TRX_SYS_TRX_ID_WRITE_MARGIN;
-        let max_trx_id = stored.div_ceil(margin) * margin + 2 * margin;
+        let max_trx_id = first_trx_id(stored);
         let history_floor = io.current_lsn().unwrap_or(0);
         let sys = TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
                 flush_lock: AsyncMutex::new(()),
                 purge_latch: AsyncRwLock::new(()),
+                reserved_trx_ids: max_trx_id.into(),
                 lock_sys,
                 state: Mutex::new(TrxSysState {
                     max_trx_id,
@@ -851,15 +860,24 @@ impl TrxSys {
     /// trx system mutex. Transaction numbers come from the same counter
     /// (`trx_sys_get_new_trx_no`).
     pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> (u64, bool) {
-        let flush = st.max_trx_id.is_multiple_of(TRX_SYS_TRX_ID_WRITE_MARGIN);
         let id = st.max_trx_id;
+        // The second case: the write for an earlier id isn't done yet, or
+        // has failed. 1.0.6 has the mutex during the write.
+        let flush = id.is_multiple_of(TRX_SYS_TRX_ID_WRITE_MARGIN)
+            || id
+                >= self
+                    .shared
+                    .reserved_trx_ids
+                    .load(std::sync::atomic::Ordering::Acquire);
         st.max_trx_id += 1;
         (id, flush)
     }
 
-    /// `trx_sys_flush_max_trx_id`: writes `id` to `TRX_SYS_TRX_ID_STORE`
-    /// (`MLOG_8BYTES`) unless a larger value was written already.
+    /// `trx_sys_flush_max_trx_id`: writes `id`, rounded down to the margin,
+    /// to `TRX_SYS_TRX_ID_STORE` (`MLOG_8BYTES`) unless a larger value was
+    /// written already.
     pub async fn flush_max_trx_id(&self, id: u64) -> Result<(), DbErr> {
+        let id = id - id % TRX_SYS_TRX_ID_WRITE_MARGIN;
         let sys = self.clone();
         self.finish(async move {
             let _g = sys.shared.flush_lock.lock().await;
@@ -871,7 +889,12 @@ impl TrxSys {
                     h.set_trx_id_store(id);
                 }
             }
-            m.commit().await
+            m.commit().await?;
+            sys.shared.reserved_trx_ids.fetch_max(
+                first_trx_id(id),
+                std::sync::atomic::Ordering::AcqRel,
+            );
+            Ok(())
         })
         .await
     }

@@ -841,3 +841,44 @@ fn a_drop_during_a_page_write() {
     check(a_drop_meets_a_write);
     finds(Plant::DropDuringWrite, "TablespaceDeleted", a_drop_meets_a_write);
 }
+
+/// The write of a transaction id to the header hangs while others go on.
+/// After a crash, none of their ids is given out again.
+#[test]
+fn a_slow_write_of_the_transaction_id() {
+    check(|m| {
+        let mut last = 0;
+        m.live(async |e| {
+            let trx_sys = e.srv().unwrap().trx_sys.clone();
+            let first = trx_sys.max_trx_id();
+            let _slow = trx_sys.shared.flush_lock.lock().await;
+            let mut n_blocked = 0;
+            for id in 1..1000 {
+                let e = e.clone();
+                let one = async {
+                    let trx = begin(&e).await;
+                    let trx_id = trx.itrx().unwrap().id();
+                    dml(&e, &trx, &put(id..id + 1, 0)[0], false)
+                        .await
+                        .unwrap();
+                    trx.commit().await.unwrap();
+                    trx_id
+                };
+                match timeout(Duration::from_secs(1), one).await {
+                    Ok(trx_id) => last = trx_id,
+                    Err(_) => n_blocked += 1,
+                }
+                if n_blocked == 10 {
+                    break;
+                }
+            }
+            assert!(n_blocked > 0 && last > first + 256);
+            m.disk.cut_power();
+            std::future::pending().await
+        });
+        m.live(async |e| {
+            let next = e.srv().unwrap().trx_sys.max_trx_id();
+            assert!(next > last, "{next} is given out after {last}");
+        });
+    });
+}
