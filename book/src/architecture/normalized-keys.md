@@ -95,14 +95,23 @@ the way down, and nobody reads column values from them.
   1. Longer keys mean fewer records in a page.
 - Values have to be decoded when they are read from the index.
 - Text is ordered by its bytes. A collation would need a sort key in place of the
-  text, and the text beside it. A client compare function (`set_client_cmp`) can't be
-  used with `memcmp` either.
+  text, and the text beside it. `memcmp` can't call a program's own compare function
+  either, so `ib_set_client_compare` of 1.0.6 is gone.
+
+- `BINARY` and `VARBINARY` keys are compared by their exact bytes. With typed keys the
+  shorter value is filled up with spaces, so `'a'` and `'a '` are equal there and
+  different here.
+
+The search in a page takes about a third of the time with an `INT` key. Whole reads
+of a 17 GB table are 4 to 7 % faster, updates about the same, and scans level or
+slightly slower. See the [results log](../performance/log.md).
 
 ## Two formats side by side
 
 `DICT_NORMALIZED` in the type of an index says which format it has. An index keeps its
-format until it is built again. The setting `key_format` is meant to choose the format
-of new indexes.
+format until it is built again. The setting `key_format` (environment:
+`INNODB_KEY_FORMAT`) chooses the format of new indexes, `normalized` by default or
+`typed`.
 
 | Keeps typed keys | Because |
 |---|---|

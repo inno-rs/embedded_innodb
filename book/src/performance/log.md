@@ -5,6 +5,51 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-23 — Normalised keys against typed keys
+
+**What changed:** new indexes store
+[normalised keys](../architecture/normalized-keys.md), which are compared with
+one `memcmp`.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux.
+**Build:** `--release` with `lto = "fat"` and `codegen-units = 1`, for all three
+versions. The thread that the C API starts for every call is switched off,
+because it would take most of the time of a read.
+**Method:** YCSB with 15 million rows of 1 KB (17 GB of files on `tmpfs`), an
+`INT` key, a 22 GiB buffer pool that was filled by a full scan first, and
+`WL_FLUSH_LOG_AT_COMMIT=0`. One client thread. The three versions run at the
+same time, each with all its threads on one core, in a group of cores with an L3
+cache of its own. They change places every round.
+
+Operations per second, median of 9 rounds of about 4 s. The differences are
+medians of the differences within a round:
+
+| Workload | Before | New code, typed keys | New code, normalised keys | Normalised to before | Range |
+|---|---:|---:|---:|---:|---:|
+| C (reads), Zipfian | 38 613 | 38 186 | 40 854 | **+6.0 %** | +4.1 to +10.6 % |
+| C (reads), uniform | 35 354 | 35 190 | 37 722 | **+7.2 %** | +4.9 to +16.7 % |
+| B (95 % reads) | 33 065 | 33 019 | 34 495 | **+4.3 %** | +3.0 to +8.2 % |
+| D (reads of new rows) | 35 103 | 36 570 | 38 801 | **+5.9 %** | +2.6 to +11.2 % |
+| A (reads, updates) | 15 096 | 14 922 | 15 187 | +0.7 % | −0.5 to +1.7 % |
+| F (read, then update) | 15 461 | 15 168 | 15 315 | +0.3 % | −1.2 to +5.9 % |
+| E (scans) | 4 029 | 3 943 | 3 956 | −1.2 % | −5.5 to +0.9 % |
+
+Observations:
+
+- **Reads gain 4 to 7 %.** Only the search in a page gets faster. In a benchmark
+  of its own, a search takes about a third of the time it took (257 ns against
+  704 for an `INT` key). With 20 000 rows, a read takes 9.6 % fewer instructions.
+- **Updates gain next to nothing**, as most of their work is elsewhere.
+- **Scans may lose a little.** They search once and then read about 50 rows, and
+  getting a value out of a row takes slightly more work than before: 2.5 % more
+  instructions per scan. With 200 000 rows, scans were 2 % slower.
+- **Small tables gain less.** With 200 000 rows, reads were about 2 % faster. The
+  tree is lower, so there is less to search.
+- An `INT` key is the simplest case. Keys of text or of several columns are not
+  in YCSB. In the benchmark of the search alone, a key of three columns went from
+  942 to 284 ns.
+
+---
+
 ## 2026-12-23 — Array translation against the hash table and vmcache
 
 **What changed:** a third pool,

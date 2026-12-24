@@ -63,5 +63,7 @@ In memory, rows are handled as **tuples** (`dtuple_t` in C, `DTuple` here): an
 array of typed fields with a type descriptor (main type, precise type, length,
 flags) per field. Converting between a tuple and a physical record, and comparing
 a tuple against a record, is the job of the record layer (`rem`). Comparison is
-type-aware: integers are stored big-endian with the sign bit flipped so that a
-byte-wise comparison gives the right order.
+type-aware: integers are stored big-endian and compared byte by byte, text is
+padded with spaces, floats compare as numbers. (Keys in the newer format are
+encoded so that none of this is needed, see
+[Normalised keys](../architecture/normalized-keys.md).)
