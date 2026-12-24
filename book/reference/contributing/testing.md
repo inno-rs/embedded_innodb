@@ -45,6 +45,8 @@
    `innodb::api`, an in-memory reference model and the original C library,
    with every result compared. See
    [Differential testing and oracles](differential.md).
+6. **Scenario tests** — end-to-end tests with several sessions, lock waits and
+   crashes that read like a story. See [Scenario tests](scenarios.md).
 
 ## Rules
 
