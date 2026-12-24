@@ -1,0 +1,662 @@
+# One page format for key prefixes and the B-link split
+
+Status: **design, not implemented.** This is step 3 of
+[#304](https://github.com/inno-rs/embedded_innodb/issues/304) and step 5 of
+[#308](https://github.com/inno-rs/embedded_innodb/issues/308). It builds on
+[key-prefixes.md](key-prefixes.md), which has the measurements, and on
+[blink-split.md](blink-split.md), which has the new split.
+
+Both features need new bytes in an index page, so they share one new format, called
+the **prefix format** here. Its pages have a *shared prefix*, 4 bytes of the key in
+each slot of the directory, a *high key* and an `UNFINISHED` flag. An index gets it
+only if it is asked for when the index is created. Today's format stays the default
+until the benchmarks of [#341](https://github.com/inno-rs/embedded_innodb/issues/341)
+are done, and stays readable after that.
+
+Line numbers are those of commit `3ac3184`. What was not checked is listed [at the
+end](#what-was-not-checked).
+
+## The decisions
+
+| Question | Decision |
+|---|---|
+| Where do the prefixes go? | In the directory. A slot has 6 bytes: 4 of the key, then the pointer |
+| Per slot or per record? | Per slot, on all pages. The search ignores them on pages with few slots |
+| What does a page share? | The longest common prefix of its records, up to 32 bytes. It isn't derived from the limits |
+| High key? | Yes, stored like a node pointer without its child page number, behind the directory |
+| Lower limit? | No |
+| `UNFINISHED`? | One bit in a fixed area of 40 bytes at the end of the page |
+| How does a page say that it has the format? | Bit 14 of `PAGE_N_HEAP`, next to the bit for `COMPACT` |
+| How does an index say it? | A new bit, 32, in `SYS_INDEXES.TYPE` |
+| How do old versions refuse it? | By that bit, and by a new file format number in the system tablespace |
+| New redo records? | Two: create a page, and set the high key and the flags |
+| Long keys? | A limit of 3,072 bytes for a node pointer. Separators are not cut short yet |
+| Merges? | Only between children of the same father, so the limits of a father stay |
+
+## The bytes
+
+The header, the records and the heap don't change. Everything new is at the end of the
+page, where the directory grows down from:
+
+```
+ 16384  end of the page
+ 16376  FIL trailer (8 bytes, as today)
+ 16336  the tail (40 bytes, fixed)
+ 16336 - K        the high key (K bytes, K = 0 if there is none)
+ 16336 - K - 6    slot 0 (infimum)
+ 16336 - K - 12   slot 1
+ ...              slot n is at 16336 - K - 6 (n + 1)
+        free space
+        the heap, growing up
+```
+
+**The tail**
+
+| Offset | Bytes | Content |
+|---:|---:|---|
+| 16336 | 32 | the shared prefix, followed by zeros |
+| 16368 | 1 | its length `S`, 0 to 32 |
+| 16369 | 1 | flags: bit 0 is `UNFINISHED`, the others are 0 |
+| 16370 | 2 | `K`, the length of the high key, or 0 |
+| 16372 | 2 | where the key begins in the high key (the size of the record header) |
+| 16374 | 2 | 0, reserved |
+
+Numbers are big-endian, as everywhere in the page. The tail and the trailer fill 48 of
+the last 64 bytes of the page. So a search finds everything that isn't a slot in one
+cache line, if `K` is short. The directory isn't aligned, because `K` varies. A slot
+can lie across two cache lines, which `u32::from_be_bytes` doesn't mind.
+
+**A slot** has the 4 bytes of the key that follow the shared prefix, big-endian, and
+then the 2-byte pointer. If the key ends sooner, zeros follow. The key is the first
+`n_unique_in_tree` fields of the record. What comes after it must not be used, because
+`DB_TRX_ID` is next in a clustered index and changes in place. The prefixes of the
+infimum and the supremum slot are 0 and are never read.
+
+**The high key** has the bytes that the node pointer to the right neighbour has,
+without its last field, the child page number. That is the NULL bits and the lengths,
+the 5-byte header, and the key. In the header, `n_owned`, the heap number and `next`
+are 0. The page number is left out because it is the page's `next`: two copies could
+differ, and today's split to the left and the merges change `next` without changing
+the limit. To finish a split, a writer appends `next` and has the node pointer.
+
+The header is worth its 5 bytes. With it, the high key can be compared by the code
+that compares records, and `rec_key_len` (`src/rem/rem0cmp.rs:607`) finds where its
+fields end. A search key with few fields needs that.
+
+The high key isn't a record. It has no heap number, and neither the record list nor
+the directory nor the free list leads to it. So locks, purge and scans can't meet it.
+
+### The shared prefix
+
+`S` is the length of the longest common prefix of all user records, at most 32:
+
+- An insert into an empty page takes the whole key, up to 32 bytes.
+- An insert of a key that doesn't begin with the shared prefix cuts it to what is
+  common, and computes all slots again. That needs no space, and it can happen at most
+  32 times before the page is rebuilt.
+- A delete changes nothing. So the prefix can be shorter than it could be.
+- Building a page anew (create and copy, reorganise) finds the longest one again.
+
+The result doesn't depend on the order of the inserts. This matters for redo, see
+[below](#redo).
+
+The leftmost node pointer of a level (`REC_INFO_MIN_REC_FLAG`) counts as well, with
+the key that is stored in it, although a search ignores that key. This costs nothing
+and saves a special case. No slot ever points to that record: the slots between the
+first and the last own at least 4 records and point to the last of them, and the last
+slot points to the supremum.
+
+**Why not derive it from the limits?** Both issues suggest it: all keys between the
+lower limit and the high key share what those two share, and it would never change
+between a split and a merge. But the root and the pages at both ends of a level have
+no limits, or only one. The root would have no prefix at all, and for a `BIGINT` key
+its slots would be useless, as the first 4 bytes are equal. Limits also share less
+than the records do. And a page would have to store the lower one.
+
+### Is the lower limit stored?
+
+No. This answers question 1 of blink-split.md.
+
+- The split doesn't need it, and neither does the prefix.
+- A backward scan needs the lower limit of the page it is on. The search that led it
+  there has just seen it: it is the key of the last node pointer it followed, or the
+  high key of the last page it left to the right.
+- `btr_validate_index` goes through a level from left to right, so it knows the limit
+  from the page before.
+
+It would cost as much as the high key, on every page.
+
+### Prefixes per slot, on all pages
+
+The measurements in key-prefixes.md don't give one winner:
+
+| Layout | Small leaves | Large pages | Costs |
+|---|---|---|---|
+| Per slot, always used | up to 34 % slower | 15 to 35 % faster | 4 bytes per slot |
+| Per record | 30 to 40 % faster | about the same | a quarter fewer records in inner pages; every insert moves half of the array |
+| Per record on leaves, per slot above | best estimate for a read | | two directory layouts in one format |
+
+Per slot is chosen because it is the only one that keeps the directory as it is: the
+same slots, the same `n_owned`, and the same moments at which they split and merge.
+Only the size of a slot changes. The loss on small leaves comes from *using* the
+prefixes, not from having them. So **a search uses them only if the page has at least
+8 slots**, and otherwise does what it does today. The number is a constant in the code
+and not part of the format, so #341 can change it.
+
+Rejected:
+
+- **An array of its own beside the pointers,** as #304 proposes, for the sake of SIMD.
+  key-prefixes.md found that AVX2 isn't worth its `unsafe`, and that halving is as
+  good as counting. With halving, a step needs the prefix and sometimes the pointer of
+  one slot, so they should lie together. Two arrays also mean that one of them has to
+  move whenever the other one grows.
+- **No prefixes on small pages.** The format would change back and forth while a page
+  fills, each time with a move of the whole directory and a rule for redo.
+- **Mixed leaves and inner pages.** That is the best estimate, 2.4 instead of 1.2 % of
+  a read, and twice the code. If #341 shows that small leaves matter, it can be a
+  second format with another bit.
+
+### Rejected places for the high key
+
+- **As the first record of the heap,** as PostgreSQL does. It would get a heap number
+  and could be locked. `page_copy_rec_list_end` also recognises a new page by its two
+  heap records.
+- **Between the header and the heap.** The heap would have to move when the length
+  changes.
+- **A fixed area.** Keys have no fixed length.
+
+At the end of the page, a change of `K` moves the directory, which has 24 bytes on a
+leaf of YCSB and about 1.1 KB on a full inner page. This happens once or twice in a
+split or a merge, which copy much more.
+
+### What it costs
+
+`C` is the room for records in an empty page: 16,204 bytes instead of 16,252. The high
+key goes off that. The directory reserves `6 n / 4` instead of `2 n / 4` bytes for `n`
+records.
+
+| Page | Tail | Prefixes | High key | Together |
+|---|---:|---:|---:|---:|
+| Leaf, 15 records, `BIGINT` | 40 | 16 | 13 | 69 bytes, 0.4 % |
+| Inner page, 755 records in 189 slots, `BIGINT` | 40 | 756 | 13 | 809 bytes, 4.9 % |
+| Leaf, 150 records, text key of 16 bytes | 40 | about 110 | 24 | about 174 bytes, 1.1 % |
+
+A full inner page with a `BIGINT` key has room for 875 records instead of 928, 6 %
+fewer. The high key gets one more byte for every 8 columns that can be NULL, as node
+pointers do today.
+
+### Long keys
+
+Every page must be able to take the high key that a split or a merge gives it. Let `h`
+be the longest high key and `m` the longest record. A page that has overflowed can
+always be split if
+
+```
+2 m + h <= C
+```
+
+To see it, let the left page take as many records as fit beside a new high key: more
+than `C - h - r` bytes, where `r` is the first one that doesn't fit. The page had at
+most `C - k` bytes of records before the new one came, where `k` is its old high key,
+and the new one has at most `m`. The right page inherits `k`, so its records fit if
+the left page took at least `m`. With `r <= m` this follows from the line above.
+
+So the format has two limits:
+
+- **A node pointer has at most 3,072 bytes**, including its header. A longer key gives
+  `DB_TOO_BIG_RECORD`, where today the limit is half a page. Inner pages then always
+  have room for 4 records and the high key.
+- **A leaf record has at most 6,500 bytes.** Longer ones store columns externally,
+  which happens above about 8,100 bytes today. `2 * 6500 + 3072 = 16,072` leaves 132
+  bytes for slots and rounding.
+
+**Separators aren't cut short yet.** A split could store the shortest key that is
+above the left page and not above the right one. In a `COMPACT` record, a field of
+fixed length can't be cut, the redo record describes the index and not the single
+record, and `TupleKey::is_complete` relies on whole fields. It can come later without
+a new format, if two rules hold from the beginning: nothing may assume that the high
+key is equal to the first key on the right, only that it is above all keys on the left
+and not above any on the right. And nobody may read column values from it.
+
+## The format flags
+
+**On the page,** bit 14 (`0x4000`) of `PAGE_N_HEAP` is set. Bit 15 marks `COMPACT`
+already, and a page has room for only about 2,000 records, so the bit is free. Most
+page functions have only the page. Redo has only the page and the description of a
+record, and a merge from the insert buffer has a made-up index
+(`IbufRec::build_entry`, `src/ibuf/ibuf0rec.rs:364`), which doesn't even know that its
+keys are normalised. **So page functions always take the format from the page.** The
+index says only what `page_create` should make.
+
+A new `FIL_PAGE_TYPE` was the alternative. But `INDEX` is compared in many places, and
+the merge from the insert buffer *throws away* the entries for a page that isn't an
+`INDEX` leaf (`src/ibuf/ibuf0merge.rs:150`).
+
+**On the index,** bit 32 of `SYS_INDEXES.TYPE`, `DICT_PREFIX_PAGES`. It is valid only
+together with `DICT_NORMALIZED`, in a `COMPACT` or `DYNAMIC` table.
+`src/dict/dict0load.rs:296` refuses unknown bits with `Unsupported`, and 1.0.6 does so
+with `DB_UNSUPPORTED`. So neither can open the table.
+
+**On the database.** The refusal of the table isn't enough. Merges from the insert
+buffer and redo work on pages without asking the dictionary. An old engine would read
+`PAGE_N_HEAP` as 16,384 more records and 2-byte slots, and write into the page. There
+is a mechanism for this: the system tablespace has a file format number, and both
+engines refuse to start if it is above 1 (`src/srv/srv0engine.rs:719-751`, and the
+test `newer_file_format_is_refused`). Creating the first index in the new format sets
+it to 2, and makes a checkpoint **before** the first page is created, so that the
+number is in the file and not only in the log.
+
+There is one gap, and it can't be closed for versions that exist already:
+
+- **1.0.6 checks the number before recovery** (`srv/srv0start.c:1633`), so it refuses
+  in all cases.
+- **This engine checks it after recovery.** `srv_start_log_and_recover` runs at line
+  583, and the check at line 743. After a *crash*, an older build replays records on
+  pages in the new format, stops with a warning at the first record type that it
+  doesn't know, and only then refuses. By then it may have damaged pages. After a
+  clean shutdown there is nothing to replay, and it refuses cleanly.
+
+The check must move to before recovery (step 1 of [the plan](#the-steps)). That
+release should come before the one that can create the format. The manual has to say
+that going back to an older version needs a clean shutdown, and dropping these indexes
+first.
+
+**Who keeps today's format**
+
+| | Why nothing happens to it |
+|---|---|
+| Typed indexes, those of 1.0.6 included | don't have the bit, as it needs `DICT_NORMALIZED` |
+| `REDUNDANT` tables | the same. Redo has no description of their fields, so it couldn't find the end of the key |
+| Compressed pages | the setting is ignored for these tables. The compressed page has a directory of its own |
+| The insert buffer tree, and the dictionary's tables | are created without the setting |
+| Normalised indexes that exist already | the format is fixed when an index is created |
+
+The setting is `page_format` in `SrvConfig`, `plain` or `prefix`, from
+`INNODB_PAGE_FORMAT`. It works like `key_format` (`src/srv/srv0conf.rs:257`,
+`src/api/api0eng.rs:416`, `key_format_type` in `src/api/api0ddl.rs:268`).
+
+## What changes in the code
+
+The slot size, and with it the start of the directory, now depends on the page.
+`page_dir_get_nth_slot(n)` becomes `page_dir_get_nth_slot(p, n)`, and
+`page_dir_calc_reserved_space` and `page_get_free_space_of_empty` take the page as
+well. A function that writes a pointer into a slot of a new page also writes the
+prefix, so it needs the index for the length of the key.
+
+**`src/page/page0page.rs`**
+
+| Line | Function | Change |
+|---:|---|---|
+| 315-339 | `page_is_comp`, `page_dir_get_n_heap`, `page_dir_set_n_heap(_zip)` | mask `0x3FFF`, keep both bits. Nobody else reads the raw field |
+| 622-635 | `page_dir_get_nth_slot`, `..._slot_get_rec`, `..._slot_set_rec` | by the format of the page; `set_rec` writes the prefix |
+| 593 | `check_rec` | the upper limit may stay |
+| 664 | `page_dir_calc_reserved_space` | 6 bytes per slot |
+| 722 | `page_dir_delete_slot` | move whole slots; clear 6 bytes |
+| 748 | `page_dir_add_slot` | the same move, with the size of the slot |
+| 766, 792 | `page_dir_split_slot`, `page_dir_balance_slot` | nothing but the index argument |
+| 833-869 | the functions for free space | the tail and `K` count as used |
+| 874 | `page_rec_needs_ext` | the limit of 6,500 bytes |
+| 957, 977 | `page_create_logged`, `page_create` | the format; clear the tail; redo type 52 |
+| 1339, 1400 | copying the end or the start of a list | nothing: inserts, or the function for new pages |
+| 1511 | `page_delete_rec_list_end` | the pointer to the supremum moves down with prefix 0 |
+| 1654 | `page_delete_rec_list_start` | nothing: single deletes |
+| 1795, 1902 | `page_simple_validate`, `page_validate` | see below |
+| new | `page_set_high_key` | writes high key and flags, and moves the directory |
+
+**`src/page/page0cur.rs`**
+
+| Line | Function | Change |
+|---:|---|---|
+| 159 | `search_typed` | reads pointers by the page's format, no more. Merges from the insert buffer come here |
+| 224 | `search_normalized` | [the new search](#searching). The limit for `n_slots` at 263 |
+| 405 | `page_cur_insert_rec_low` | before it links the record: cut the shared prefix if necessary |
+| 607 | `page_cur_insert_rec_zip` | nothing, compressed only |
+| 859 | `page_copy_rec_list_end_to_created_page_logged` | find `S` first, then write the slots |
+| 981 | `page_cur_delete_rec` | if the slot pointed to the record, it gets the prefix of the one before |
+
+Delete marks, updates in place, purge's reads and `btr_set_min_rec_mark` don't change
+a key, a slot or the tail. Purge deletes with `page_cur_delete_rec`.
+
+**`src/btr/btr0btr.rs`**
+
+| Line | Function | Change |
+|---:|---|---|
+| 429, 774 | `btr_page_create_low`, `btr_page_empty` | create in the format of the index |
+| 713 | `btr_page_reorganize_low` | in `log0apply.rs:458`: keep the format, the high key and the flags |
+| 871 | `btr_root_raise_and_insert` | the new page has no high key, nor has the root |
+| 1015, 1081 | `btr_page_get_sure_split_rec`, `btr_page_insert_fits` | the new high key of the left page counts, and the old one on the right |
+| 1275 | `btr_page_split_and_insert` | sets both high keys. In a split to the left, the *new* page gets the new one, and the old page keeps its own |
+| 1725 | `btr_lift_page_up` | the page that takes the records has no high key |
+| 1803, 2028 | `btr_compress`, `btr_discard_page` | [the rules for merges](#merges) |
+| 2187, 2328 | `btr_validate_level`, `check_father` | see below |
+
+**Elsewhere**
+
+| Place | Change |
+|---|---|
+| `src/btr/btr0cur.rs:1009` | an insert can use `PAGE_DIR_SLOT_SIZE` bytes for a slot: 6 |
+| `src/btr/btr0cur.rs:1746` | half of an empty page becomes the new limit |
+| `src/btr/btr0cur.rs:1418` | `pessimistic_delete_low` replaces a father's pointer; see [merges](#merges) |
+| `src/row/row0ins.rs:441` | `check_key_size`: 3,072 bytes |
+| `src/dict/dict0mem.rs:1152` | `index_too_big_for_tree`: the same two limits |
+| `src/ibuf/ibuf0rec.rs:404`, `ibuf0ibuf.rs:519,658`, `ibuf0merge.rs:208` | see [the insert buffer](#the-insert-buffer) |
+| `src/page/page0zip*.rs` | nothing. Its uses of the directory are for pages without the bit |
+| Checksums and the doublewrite buffer | nothing. They treat a page as bytes |
+
+**Validation.** `page_validate` checks in addition that every key begins with the
+shared prefix; that every slot has the right prefix; that `S`, `K` and the header size
+are possible, and unused bytes are 0; that the heap ends below the directory; and that
+all keys are below the high key. The prefix doesn't have to be the longest possible.
+`btr_validate_level` checks that only the last page of a level has no high key, that
+the keys on the next page aren't below it, and that the node pointer to the next page
+has the same key.
+
+## Redo
+
+| Change | Record | Enough? |
+|---|---|---|
+| Insert | `MLOG_COMP_REC_INSERT` | yes |
+| Delete, delete a list | `MLOG_COMP_REC_DELETE`, `MLOG_COMP_LIST_*_DELETE` | yes |
+| Copy to a new page | `MLOG_COMP_LIST_END_COPY_CREATED` | yes |
+| Reorganise | `MLOG_COMP_PAGE_REORGANIZE` | yes. Tail and high key come from the page itself |
+| Delete mark, update in place, min-rec flag | as today | yes. They don't touch the new bytes |
+| Create a page | **new: `MLOG_PAGE_CREATE_PREFIX`, 52** | has no body, like `MLOG_COMP_PAGE_CREATE` |
+| High key and flags | **new: `MLOG_PAGE_SET_HIGH_KEY`, 53** | flags (1 byte), header size (2), length (2), the bytes |
+| Clear `UNFINISHED` | `MLOG_1BYTE` | yes |
+| `next`, `prev`, level, index id | as today | yes |
+
+**Why the bytes are the same.** Replay calls the same functions on the same page. What
+they need is on the page or in the record: the format is a bit of the page, and the
+end of the key follows from the index description, which has the length of every field
+and the number of key fields. `mlog_parse_index` (`src/log/log0apply.rs:140`) also
+recognises the restore field, so `n_unique_in_tree` is right there. It doesn't know
+that the keys are normalised. So nothing that writes a page may ask for that.
+
+One case doesn't run the same function: a copy to a new page writes its slots at the
+end, and replay makes single inserts. The pointers are equal today, because the
+function imitates the inserts. The prefixes are equal because `S` doesn't depend on
+the order, and each slot follows from `S` and its record.
+
+Debug builds already prove this for every mini-transaction. They replay its records on
+the old page and compare **all** bytes (`src/mtr/mtr0mtr.rs:560-640`). For free space
+this means that whoever shortens the high key or removes a slot must leave the same
+bytes behind in both cases. Using one function for both does that.
+
+**A crash between two mini-transactions** replays whole ones only. Then the page has
+either all of a change or none of it, so prefixes, slots and records always belong
+together. What can be missing is a node pointer, and `UNFINISHED` says so, as in
+blink-split.md. With today's split nothing can be missing, because it is one
+mini-transaction.
+
+The records stay inside this engine: `MLOG_BIGGEST_TYPE` (`src/mtr/mtr0types.rs:76`)
+goes from 51 to 53, and `log0recv.rs` needs to write and parse them.
+
+## Searching
+
+`k` is the search key, as in `TupleKey`. It may have fewer fields than the records,
+and its last field may be cut off.
+
+**In a page** with fewer than 8 slots, for a search key with the min-rec flag, or if
+`k` is shorter than the shared prefix but equal as far as it goes: today's search.
+
+Otherwise:
+
+1. Compare `k` with the shared prefix. If they differ, all records are on one side. If
+   `k` is smaller, go on in the first slot with records, else in the last. The matched
+   bytes are where they differ.
+2. Take the 4 bytes of `k` after the shared prefix, twice: `lo` is filled up with
+   `00`, and `hi` with `FF`.
+3. Halve the directory as today. For the slot in the middle with prefix `x`:
+   - `x < lo`: the record is below `k`.
+   - `x > hi`: the record is above `k`.
+   - else follow the pointer, and compare the whole key by today's rules.
+4. Walk through the slot that is left, as today.
+
+**Why it is right.** Keys are self-delimiting: no whole key is the beginning of
+another one. If `x < lo`, they differ first at a byte where `lo` isn't 0, so it is a
+real byte of `k`. And the record hasn't ended there, or its whole key would be the
+beginning of `k`. For `x > hi` it is the same with `FF`. So the order is that of the
+first different byte, for all four modes. Everything else is compared in full. In
+particular an **equal prefix never decides anything**.
+
+**Short search keys** stand for all records that begin with them, and the mode says on
+which side those are. #304 fills them up with zeros only, which puts `k` below them in
+every mode. With both bounds they lie between `lo` and `hi`, and are compared.
+
+**`MatchCache`.** A slot that is decided by its prefix has matched `S` bytes and those
+before the first difference in `x ^ lo` or `x ^ hi`. That is exact, so the result is
+the same as today's, and the duplicate checks and foreign keys
+(`src/row/row0ins.rs:181,354,1303`) and the merge from the insert buffer
+(`src/ibuf/ibuf0merge.rs:485`), which rely on it, don't notice. If one of the limits
+is the infimum or the supremum, the caller's value stays, as today.
+
+**The min-rec flag.** That record is only met while walking, where today's rule holds.
+Step 1 may start in the first slot because of a key that is ignored there; the walk
+begins at the infimum, so it still finds the record.
+
+**Infimum and supremum** are only ends of the loop. Their prefixes are never read.
+
+**Moving right.** After the search in a page, on every level:
+
+- If the upper limit isn't the supremum, the key is below a record of this page, so it
+  is below the high key. **Nothing has to be compared.** This is nearly always the
+  case.
+- Otherwise, and if there is a high key, compare `k` with it by the same rules as with
+  a record. If the high key counts as *below* `k` in this mode, latch `next` and
+  search there.
+
+These are the rules of blink-split.md: `LE` and `G` go right on an equal key, and `L`
+and `GE` don't. Using the same comparison also covers short keys, and a search key
+with the min-rec flag never goes right. After a move, the lower match is that with the
+high key, which is what the missing node pointer would have given. The upper one still
+comes from the level above.
+
+The high key is on the page, so it is read from a cache line that the search has open
+anyway if it is short.
+
+### A small experiment
+
+key-prefixes.md measured other layouts, so the search above was added to a copy of
+that benchmark. The test there found the same record and the same matched fields and
+bytes as the engine's search in all modes, with short keys and with cut-off ones.
+
+The times are too noisy to decide anything: other programs used the machine, and there
+were only 3 rounds. For `BIGINT` keys and three columns outside the cache, leaves of
+150 and 400 records were 13 to 24 % faster than today (medians), in the range of the
+separate arrays. Inner pages with three columns were 15 % slower, also as before.
+Whether 8 slots is a good limit couldn't be seen. The code was not kept.
+
+## Effects on the rest
+
+### Merges
+
+blink-split.md lets a merge move the first pointer out of a father. The father then
+begins at a later key, and its left neighbour has to get a new high key, and so on
+upwards. That new high key can be longer than the old one, on a page that may be full.
+This design avoids it with one rule:
+
+> As long as a page keeps one of its node pointers, its limits don't change. And its first
+> node pointer always has the key where the page begins (or the min-rec flag, at the left end
+> of a level).
+
+- **`btr_compress`** merges only pages with the same father. The left page takes the
+  high key and the flag of the right one, which counts when it checks whether
+  everything fits. A first child is merged into its right neighbour, and its pointer
+  then leads there. The function does that today, but only at the left end of a level.
+- **An empty page** (`btr_discard_page`) goes in the same way. If it has a left
+  sibling under the same father, that one takes over the high key. If it doesn't fit
+  even after reorganising, the sibling is split first, and the new page has room. The
+  extents for that are reserved already (`btr_cur_pessimistic_delete`, line 1397). If
+  it is the first child, its pointer leads to the right sibling from now on, and
+  nobody gets a new high key.
+- **An only child** isn't merged. If it gets empty, it is removed together with all
+  pages above it that have no other child. The topmost of them has siblings and is
+  treated as above, and on each level below, the page to the left gets the new `next`,
+  and the high key if the range went to the left. If it went to the right, the first
+  pointer of each inner page there gets the lower key. Leaving such pages empty isn't
+  good enough: a queue that deletes its oldest rows would leave two pages for every
+  750 behind, and every search for the first row would read them all.
+
+`pessimistic_delete_low` then never has to replace a father's pointer in this format,
+because the first pointer of a page is deleted only together with the page.
+
+This differs from the model in `spec/`, which merges pages with different fathers and
+moves the limits, and leaves out fathers that lose their last pointer. The model has
+to be changed and run again before step 8.
+
+The price is that a last child and the first one of the next father aren't merged.
+That is one pair in several hundred.
+
+### Optimistic readers
+
+There are none in the tree today. `supports_optimistic_reads` is used only in the
+virtual memory pool (`src/buf/pool/vm_ops.rs`), and buffer-pool.md leaves them for
+later. The format suits them: a search reads the tail, slots and records, and writes
+nothing. They would read pages in the middle of a change, so `S`, `K`, `n_slots` and
+every pointer have to be checked against the page before they are used. Today's search
+does this for the pointers, and the new one must for the rest: a damaged page gives
+`DB_CORRUPTION` and not a panic.
+
+### Saved positions
+
+Nothing changes. Cutting the prefix and setting a high key move no record, so a saved
+pointer stays right. Splits, merges and reorganising change the modify clock as today.
+
+### The insert buffer
+
+- A leaf with `UNFINISHED` must have free bits 0, as in blink-split.md, so all
+  functions that set them (`src/ibuf/ibuf0bitmap.rs:206-365`) have to look at the
+  flag.
+- A page that gets a **longer high key** has less room. Its free bits must go down in
+  the same mini-transaction, or before. Today `btr_discard_page` doesn't touch the
+  bits of the neighbour, because nothing changes there.
+- An entry needs up to 6 bytes for a slot instead of 2. The volume of a buffered entry
+  is computed without the page, so it must always count 6. The page then has a little
+  less in it than it could.
+- The merge searches with a made-up index, so it uses `search_typed`. That works, as
+  long as the page functions take the format from the page.
+
+### Backward scans, and who follows `prev`
+
+**Confirmed:** a backward scan already goes back to the root for every page.
+`move_backward_from_page` (`src/btr/btr0pcur.rs:440`) stores its position, commits,
+and searches again. So giving up `prev` costs it no new descent, if the scan keeps the
+lower limit that the descent has seen, and then searches for the last key below it
+with `PAGE_CUR_L`. Without that limit, it would need two descents if the first rows of
+a page are gone.
+
+But scans aren't the only ones, as the issue suggests. These follow `prev` or check
+it:
+
+| Place | Instead |
+|---|---|
+| `btr0pcur.rs:425`, forward scan | drop the check |
+| `btr0pcur.rs:271,501` | only ask whether it is `FIL_NULL`, which stays right |
+| `btr0pcur.rs:459`, `btr0cur.rs:333-349`, backward scan | the limit, as above |
+| `btr0cur.rs:306-331`, `BTR_MODIFY_TREE` latches the left neighbour | find it through the tree: the pointer before in the father, or a search with `PAGE_CUR_L` for the lower limit. The index latch is exclusive, so it can't change |
+| `btr0cur.rs:1810`, `btr_cur_pess_upd_restore_supremum` | the page latched above |
+| `btr0btr.rs:1199,1606,1817,2038`, split, level list, merge, discard | the page latched above |
+| `btr0btr.rs:2234,2287`, validation | the page before |
+| `ibuf0ibuf.rs:1002`, volume of buffered entries | stays: that tree keeps today's split |
+| `src/buf/pool/rea.rs`, read-ahead | stays: a wrong hint only costs a read |
+
+As long as today's split is used, `prev` is still exact in the new format too. It
+stops being exact only with step 8, so these changes can be made one at a time.
+
+### Allocating a page
+
+`btr_page_alloc` (`src/btr/btr0btr.rs:452`) latches the root for the segment headers.
+The format leaves those where they are. The new split must read them from memory, see
+blink-split.md.
+
+## The steps
+
+Each step can be merged alone and leaves main working. Until step 4, no index can be
+created in the new format.
+
+| | Step | Waits for | Test | A bug to plant |
+|---|---|---|---|---|
+| 1 | **Check the file format before recovery.** | – | Stamp a database with 3, add log records, kill it. The start is refused and no file has changed | Check after recovery, as today |
+| 2 | **Pass the page** to the functions for slots and free space. No new behaviour | – | The existing tests, and the golden bytes of an empty page | – (nothing new) |
+| 3 | **The page code:** the bit, the tail, slots of 6 bytes, the shared prefix, `page_set_high_key`, both redo records, `page_validate`. Used only by tests | 2 | Random inserts, deletes, copies and reorganising; after each one `page_validate`, and replay gives the same bytes. The tests in `page0redo_tests.rs` run with the third format | Don't compute the slots again after cutting the prefix. Take bytes behind the key. Lose the high key when reorganising |
+| 4 | **The flag:** `DICT_PREFIX_PAGES`, the setting, the file format number, the size limits, page creation in the tree. Today's split, no high keys written yet | 1, 3 | The tree tests and the crash matrix with both formats. A build of main refuses the files. Keys and rows just below and above the limits | Create the number after the first page. Keep the old limit for keys |
+| 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits |
+| 6 | **The search** with prefixes | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
+| 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag, segment headers in memory | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
+| 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Loom, and a crash after each of the three steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
+| 9 | **The book and `ON_DISK.md`** | 6, 8 | – | – |
+
+Pages that were made in step 4 have no high keys, and step 5 would find them wrong. So
+**step 4 must not be released without step 5.** Until then the setting exists only in
+test builds. The same goes for the file format: it is final when the setting becomes
+public.
+
+**What can be done at the same time**
+
+- 1 and 2 at once: one is in `srv` and `log`, the other in `page`, `btr` and `ibuf`.
+- While 3 is under way, the part of 4 in `dict`, `api` and `srv`, up to the point
+  where a page is created. And the change to the model for step 8, in `spec/`.
+- After 3, 6 (only `page0cur.rs`) beside 4 and 5 (`btr`, `dict`, `api`).
+- Within 7, the segment headers (`btr_page_alloc`), backward scans (`btr0pcur.rs`),
+  and the free bits (`ibuf`) are three separate pieces.
+- 5, the rest of 7, and 8 change the same functions in `btr0btr.rs` and `btr0cur.rs`,
+  so they go one after the other.
+
+## Risks
+
+- **Removing an only child** is the hardest new code, and rare. Random tests won't hit
+  it by themselves, so it needs the tests of step 5 that aim at it, with small pages
+  or long keys for three levels.
+- **Prefixes that are wrong but look plausible** make a search miss rows without any
+  error. `page_validate` finds them, and debug builds should call it after every
+  change in tests.
+- **A cut prefix never grows back by itself.** One outlier leaves the page without a
+  useful prefix until it is split or reorganised. If this happens often, a delete of
+  the outlier or a page that is read much could trigger a rebuild.
+- **Ascending inserts** fill the left page of a split completely, and now it also
+  needs room for a high key. Clustered leaves keep 1 KB free (`BTR_SPACE_RESERVE`). In
+  other indexes one more record may have to move, and the page may have to be
+  reorganised to close the gap.
+- **Keys with few different values in front** get no faster and maybe slower: three
+  columns on inner pages were about 10 % slower with slots.
+
+**Only #341 can tell**
+
+- whether whole reads get faster, with small rows and through secondary indexes,
+- whether 8 slots is the right limit,
+- what an insert costs with 6-byte slots, and how often prefixes are cut in real
+  loads,
+- whether 6 % fewer records in inner pages cost a level or cache misses that matter,
+- whether the new split is faster, and if the format should be the default.
+
+## What contradicts the issues and the older documents
+
+- **#304** wants the prefixes in an array of their own, for SIMD. They are in the
+  slots.
+- **#304** says that zeros at the end of a short key keep the order. They don't for
+  search keys, as key-prefixes.md found.
+- **#304 and #308** want the shared prefix from the limits. It comes from the records.
+- **key-prefixes.md** says a plain loop is enough. The search halves, because today's
+  loop can be kept, and the prefixes lie among the pointers.
+- **blink-split.md** calls the high key "the key of the pointer". Here it also has the
+  header, so that short search keys can be compared.
+- **blink-split.md** lets merges change the limits of fathers. Here they don't.
+- **#308** speaks of backward scans when it gives up `prev`. The latching for tree
+  changes, one lock function, the merges and the validation follow it too.
+- **The file format check** in this engine comes after recovery. The comment there
+  (`src/srv/srv0engine.rs:718`) says that this changes nothing but the time of the
+  write. That is no longer true with this format.
+
+## What was not checked
+
+- That no program outside this repository reads `PAGE_N_HEAP` or the directory.
+- The removal of an only child was thought through, but not modelled or tried.
+- The search was tried in the benchmark, but nothing else of the format was built: no
+  redo, no tree, no merges.
+- The size limits are an argument on paper. Whether a table definition that is valid
+  today can exceed 3,072 bytes in practice wasn't tested.
+- That older builds behave after a crash as described was read from the code and not
+  run.
+- Row locks with a high key: the argument in blink-split.md was read again, not
+  tested.
+- The changes for loom in step 8 weren't looked at.
