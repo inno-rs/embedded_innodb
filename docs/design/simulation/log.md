@@ -4,7 +4,7 @@ This list comes from reading the code. I ran no test and no build, so nothing in
 
 All paths are relative to `src/` unless they start with `harness/`. "Sim" means the simulated machine in `src/tests/test0sim_engine.rs`, which is not merged and was being edited while I read it.
 
-**Coverage.** `covered` means that a test forces the situation and checks the rule. `by luck` means that a test can run into it but doesn't steer towards it. Random power failures in Sim count as `by luck`. `known bug` means that Sim has an ignored `bug_*` test which produces it.
+**Coverage.** `covered` means that a test forces the situation and checks the rule. `by luck` means that a test can run into it but doesn't steer towards it. Random power failures in Sim count as `by luck`. `known bug` means that an ignored test produces it.
 
 **Tools.** The plumbing that each tool lacks is described once, here:
 
@@ -18,9 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 25 | 17 | 1 | 43 |
+| none | 22 | 17 | 1 | 40 |
 | by luck | 8 | 6 | 1 | 15 |
-| covered | 32 | 4 | 1 | 37 |
+| known bug | 1 | 0 | 0 | 1 |
+| covered | 34 | 4 | 1 | 39 |
 | Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
@@ -69,11 +70,13 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### A8. A log write or fsync fails
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - What meets what: the disk is full or reports an error in `write_up_to_task`; others wait on `writer`; `failed` is set (1180).
 - Rule: no waiting or later commit gets Ok, nobody hangs, and after a restart the database holds exactly the acknowledged commits, plus possibly unacknowledged ones. A full disk is realistic here, because the log files are sparse (srv/srv0start.rs:107).
 
 ### A9. The checkpointer's fsync takes the error that belongs to the log writer
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - See suspected bug 6. The rule is that a commit is acknowledged only if no fsync error was reported for its file since its write, no matter who received the error.
 
 ### A10. Modes 0 and 2: what a crash may take away
@@ -89,9 +92,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `log0log::shuttle_tests::commits_are_durable` mixes commits with and without an fsync. It doesn't change the option of a running engine.
 
 ### A12. The background log task meets an error
-- Coverage: none | Risk: high | Tool: Sim+err
+- Coverage: covered | Risk: high | Tool: Sim+err
 - See suspected bug 5. The rule is that after a transient error the log is still flushed about once a second, or the engine reports the failure to its user at once.
-- Now: fixed. In `background_task_syncs_and_checkpoints` the first checkpoints fail.
+- Now: fixed. In `background_task_syncs_and_checkpoints` the first checkpoints fail, and the task goes on.
 
 ### A13. The caller of a commit is dropped during the log write
 - Coverage: none | Risk: medium | Tool: Sim+cancel
@@ -141,6 +144,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### B5. Writing the checkpoint fails and is retried
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - What meets what: the write or fsync fails at 927-930. The error isn't sticky, the number isn't raised, and the retry uses the same slot.
 - Rule: the other slot stays intact and valid until the retry is durable. Because of A9, an Ok from the second fsync proves nothing.
 
@@ -199,6 +203,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### C5. The doublewrite block is reused while home writes still run
 - Coverage: none | Risk: high | Tool: Sim+cancel, Sim+err
+- Stays in #366 (dropped calls and failing disks).
 - What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
 - Now: a cancelled caller no longer releases the slot (the test of C4). A failed home write still does.
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
@@ -229,10 +234,12 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### C10. The doublewrite buffer is turned off and on between starts
 - Coverage: none | Risk: high | Tool: Sim
+- Stays in #366 (recovery).
 - See suspected bug 14.
 
 ### C11. An fsync of a data file fails while two batches use the file
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - See suspected bug 6. The rule is that pages become clean only if every fsync since their write succeeded.
 
 ### C12. The disk is full when a page is written home
@@ -347,16 +354,19 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### E6. An I/O error during recovery
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (recovery and failing disks).
 - What meets what: a read or write fails, or the disk is full, in any step of `recv_recovery_from_checkpoint_start` (752) or `finish`.
 - Rule: the start fails with an error and changes nothing that prevents a later start from succeeding.
 
 ### E7. The start is cancelled during recovery
 - Coverage: none | Risk: high | Tool: Sim+cancel
+- Stays in #366 (dropped calls and recovery).
 - What meets what: the future of `Srv::startup` is dropped by a timeout, and the application starts the engine again while the last blocking write is still running.
 - Rule: the second start isn't disturbed by the first one's write.
 
 ### E8. A corrupt record in the middle of the log
 - Coverage: none | Risk: high | Tool: an ordinary test that plants the record
+- Stays in #366 (recovery).
 - What meets what: `report_corrupt_log` (400) only warns; `finish` returns Ok and the engine goes on writing at that point.
 - Rule: this has to be decided: refuse to start, or say clearly that commits are missing. 1.0.6 also goes on, but it asks the user to check the tables.
 
@@ -379,6 +389,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### E12. A crash with a compressed table
 - Coverage: none | Risk: high | Tool: Sim+kill, on a database from 1.0.6
+- Stays in #366 (recovery).
 - See suspected bug 15. Today's API can't create such a table (api/api0trx.rs:546, 893), so this concerns databases from 1.0.6 and the day when creation is ported.
 
 ### E13. The system tablespace grew and the crash came before the extension was durable
@@ -417,6 +428,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### F4. The power fails while log files are recreated
 - Coverage: none | Risk: high | Tool: Sim+events
+- Stays in #366 (recovery).
 - What meets what: `Log::reset_logs` (log0log.rs:746) writes two checkpoints with new numbers; either of them can be missing afterwards.
 - Rule: the next start uses the new checkpoint or is refused.
 - Now: `recreated_log_files_start_at_the_flushed_lsn` has no crash.
@@ -437,6 +449,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### G2. The shutdown gets an I/O error
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - What meets what: `shutdown` (1107) notes errors and continues. With the log on, the stamp uses the last real checkpoint, so recovery should still work. Without the log, see suspected bug 2.
 - Rule: files are stamped as clean only if everything before succeeded.
 
@@ -445,7 +458,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 12.
 
 ### G4. Shutdown while transactions, DDL or background drops run
-- Coverage: none | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
+- Now: `a_shutdown_waits_for_running_calls`, `a_shutdown_ends_lock_waits`, `a_shutdown_waits_for_the_rollback_of_a_dropped_handle` and `a_shutdown_waits_for_running_reads`.
 - What meets what: user tasks that still append and dirty pages after the last checkpoint has begun.
 - Rule: the files are stamped clean only when nothing can change any more, or the next start recovers.
 
@@ -459,15 +473,18 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### H1. A crash after an earlier clean shutdown
 - Coverage: none | Risk: high | Tool: Sim+kill, or a child process that is killed
+- Stays in #366 (recovery).
 - See suspected bug 2.
 
 ### H2. The coordinated shutdown is interrupted
 - Coverage: none | Risk: high | Tool: Sim+events
+- Stays in #366 (recovery).
 - What meets what: the power fails while the last pages are flushed or the stamp is written.
 - Rule: the next start refuses the database or finds it complete.
 
 ### H3. The mode changes between two starts
 - Coverage: none | Risk: high | Tool: an ordinary test
+- Stays in #366 (recovery).
 - See suspected bug 2.
 
 ### H4. A clean shutdown and a restart
@@ -478,6 +495,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### H5. The log is reset over old checkpoints and the power fails
 - Coverage: none | Risk: high | Tool: Sim+events
+- Stays in #366 (recovery).
 - What meets what: `reset_logs` restarts the checkpoint numbers at 0, while the slots still hold higher numbers from an earlier run with the log on.
 - Rule: a later start with the log on doesn't pick the older checkpoint. This needs H3 as well.
 
@@ -491,13 +509,14 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I2. TRUNCATE is cut short
 - Coverage: none | Risk: high | Tool: Sim+events
+- Stays in #366 (recovery).
 - See suspected bug 9.
 
 ### I3. RENAME of a table with its own file is cut short
-- Coverage: none for the file. That the table has its old name is covered by `unfinished_rename_after_recovery` (it was the known bug `bug_unfinished_rename_after_recovery`) | Risk: high | Tool: Sim
+- Coverage: known bug | Risk: high | Tool: Sim
 - What meets what: the file is renamed before the commit, and `MLOG_FILE_RENAME` isn't replayed.
 - Rule: name and file agree after recovery.
-- Now: `crash_mid_rename_is_rolled_back` covers only a table in the system tablespace.
+- Now: `bug_a_rename_after_an_undone_one` (#366). The table has its old name, the file keeps the new one. The start itself is right: `a_crash_around_a_rename`, `a_power_failure_before_a_rename_is_in_the_log`.
 
 ### I4. RENAME while a batch writes the table's pages
 - Coverage: covered by `a_rename_during_a_page_write` and `a_page_write_during_a_rename` | Risk: high | Tool: Shuttle, or Sim+events
@@ -520,6 +539,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
 - Coverage: none | Risk: high | Tool: Sim+events
+- Stays in #366 (recovery).
 - What meets what: `drop_space` empties the flush list; the background checkpoint moves on; the power fails before the unlink. The file still exists with old pages, and the log that would repair them is behind the checkpoint.
 - Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
 
@@ -530,6 +550,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I10. The transaction of a finished file operation fails to commit
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - What meets what: the file is deleted, renamed or recreated, and then the commit or a later step gets an I/O error (dict0ddl.rs:515-523).
 - Rule: the dictionary in memory, the dictionary on disk and the files agree.
 
@@ -537,6 +558,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### J1. The log refuses a finished mini-transaction
 - Coverage: none | Risk: high | Tool: Sim+err
+- Stays in #366 (failing disks).
 - See suspected bug 7. The rule is that changes without log never reach the disk.
 
 ### J2. An operation is dropped in the middle of a mini-transaction
