@@ -2,9 +2,8 @@
 //! with normalised keys: every status, search result and row must be the
 //! same.
 //!
-//! No column is stored off-page: with long BLOBs, random operations fail in
-//! both formats (pages freed twice, updates of indexed BLOBs of DYNAMIC
-//! tables).
+//! Some BLOBs are long and stored off-page: after every round, each page of
+//! them must belong to exactly one row.
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -15,7 +14,10 @@ use rand::{Rng, SeedableRng, seq::IndexedRandom};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
-use crate::{btr::btr0btr::btr_validate_index, srv::KeyFormat};
+use crate::{
+    btr::btr0btr::btr_validate_index, row::row0test::validate_extern_pages,
+    srv::KeyFormat,
+};
 
 type Value = Option<Vec<u8>>;
 
@@ -191,6 +193,13 @@ impl Gen {
             _ => {
                 let max = if len == 0 { 12 } else { len as usize };
                 let mut v = self.bytes(max);
+                if t == ColType::Blob && self.rng.random_bool(0.3) {
+                    // Short ones go off-page if there are several.
+                    let max =
+                        *[1_000, 5_000, 40_000].choose(&mut self.rng).unwrap();
+                    let n = self.rng.random_range(100..max);
+                    v.resize(n, *b"a \xff".choose(&mut self.rng).unwrap());
+                }
                 // Normalised keys compare binary strings as exact bytes,
                 // typed ones as if padded with spaces (see
                 // `binary_keys_are_exact_bytes`): no difference without
@@ -581,10 +590,14 @@ impl Db {
     async fn validate(&self) {
         let srv = self.engine.srv().unwrap();
         let id = self.engine.table_get_id("db/t").await.unwrap();
-        let rt = srv.adapters.row_env().table(id.0).unwrap();
+        let env = srv.adapters.row_env();
+        let rt = env.table(id.0).unwrap();
+        srv.purge.run_until_idle(&mut env.purger()).await.unwrap();
+        let mut io = srv.io.mtr().await.unwrap();
+        validate_extern_pages(&mut io, &rt).await;
         for index in &rt.indexes {
-            let mut io = srv.io.mtr().await.unwrap();
             btr_validate_index(&mut io, &index.def).await.unwrap();
+            io.commit().await.unwrap();
         }
     }
 }

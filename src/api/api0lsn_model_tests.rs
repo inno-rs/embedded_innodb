@@ -132,9 +132,7 @@ async fn change(
     }
     let mut row = random_row(rng);
     let new_id = if m.contains_key(&other) { id } else { other };
-    // Not a key change that keeps an off-page column: rolling that back
-    // frees the pages of the column twice (a bug without past reads too).
-    if rng.random_bool(0.5) && (new_id == id || old_row.2.len() < 100) {
+    if rng.random_bool(0.5) {
         row.2 = old_row.2.clone();
     }
     let mut old = c.clust_read_tuple_create();
