@@ -18,6 +18,8 @@
 //! using the DDL operations of [`Engine`] and, for the multithreaded
 //! programs, [`SharedEngine`] (one connection per worker thread).
 //!
+//! [`isolation`] checks what concurrent transactions read.
+//!
 //! [`scenario`] is a small language for tests that read like a story.
 //!
 //! [`dump`] compares whole databases by contents, whatever their pages look
@@ -32,6 +34,7 @@ pub mod dump;
 pub mod engine;
 pub mod formats;
 pub mod innodb_engine;
+pub mod isolation;
 pub mod model;
 pub mod opgen;
 pub mod runner;

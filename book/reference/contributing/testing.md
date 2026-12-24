@@ -45,6 +45,8 @@
    `innodb::api`, an in-memory reference model and the original C library,
    with every result compared. See
    [Differential testing and oracles](differential.md).
+   `harness/tests/isolation.rs` checks what concurrent transactions read, see
+   [Isolation checks](#isolation-checks).
 6. **Scenario tests** — end-to-end tests with several sessions, lock waits and
    crashes that read like a story. See [Scenario tests](scenarios.md).
 
@@ -149,6 +151,72 @@ fn my_test() {
 `planted_bug_is_found_and_replayed` shows that this works. It switches on a bug in
 the timeout of a lock wait, expects `timeout_meets_grant` to fail, and replays the
 schedule that was printed.
+
+## Isolation checks
+
+`harness/tests/isolation.rs` runs random transactions of all four isolation levels in
+several threads on eight rows. Every statement is recorded with its result and the time
+before and after it. A checker (`harness/src/isolation`) then decides from this record
+alone whether the engine kept its promises. Every written value is unique, so a read
+says which write it saw.
+
+```sh
+cargo test -p harness --test isolation                  # under a minute
+INNODB_ISOLATION_SECONDS=300 cargo test --release -p harness --test isolation \
+    concurrent -- --nocapture                           # 300 seconds per key format
+INNODB_TEST_SEED=7 cargo test -p harness --test isolation
+```
+
+With the feature `c-oracle` the C library is judged as well.
+
+A failure prints what is wrong, the statements of the transactions involved, and the seed
+of the round. The seed repeats what each thread does, but not the timing, so a rare
+failure may need many runs. The printed statements are the better start for a small test.
+
+**How it decides.**
+
+- *Order of writes.* A written row stays locked until its transaction ends. So of two
+  transactions that wrote a row, one must have ended before the other wrote, and the
+  clock shows which. If it doesn't, that is a dirty write.
+- *Snapshots.* Each commit and each snapshot happened at one moment during its
+  statement. A read of a version puts the snapshot after the commit of that version and
+  before the commit of the next one. The checker looks for moments that fit all of this.
+  If there are none, it prints a shortest chain of facts that contradict each other. This
+  finds every read that no snapshot explains, whatever the anomaly is called.
+- *Time.* Statements that overlap in time prove nothing about their order. The checker
+  doubts the engine only if no possible order explains the record.
+
+**What is checked.** The levels are not those of the textbook. RU, RC, RR and S are READ
+UNCOMMITTED, READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
+
+| Check | RU | RC | RR | S | Why |
+|---|---|---|---|---|---|
+| No dirty write (G0) | yes | yes | yes | yes | Writes lock the row until the end: `lock_release_off_kernel` is only called by the commit or rollback (`trx0trx.c`) |
+| A write works on the newest row, and fails only if that is missing or there | yes | yes | yes | yes | The harness looks for the row with an X lock, and only reads without a lock use the snapshot (`row_search_for_client`) |
+| A failed insert locks the row that was there | yes | yes | yes | yes | `row_ins_duplicate_error_in_clust` takes an S lock |
+| A failed update or delete locks the gap | yes | no | yes | yes | Next-key locks, but not with RC (`row0sel.c`, and `lock_rec_inherit_to_gap` in `lock0lock.c`) |
+| No value that nobody wrote, no mix of two rows | yes | yes | yes | yes | A record is read under the latch of its page. With RU a long value can be cut, see below |
+| Reads see the newest state, committed or not | yes | – | – | – | `row_search_for_client` skips the snapshot with RU |
+| No read of rolled back (G1a) or intermediate (G1b) values, no circular reads (G1c) | no | yes | yes | yes | The snapshot has only what was committed (`read_view_open_now`) |
+| Own changes are seen, also after a rollback to a savepoint | yes | yes | yes | yes | `read_view_open_now` does not count its creator as an open transaction |
+| One snapshot for all reads: no non-repeatable read, phantom or read skew | no | yes | yes | yes | The first statement of any kind opens the view (`ib_create_cursor`), and `trx_assign_read_view` keeps it until the end, also with RC |
+| Lost update and write skew between a plain read and a later write | allowed | allowed | allowed | allowed | Plain reads take no locks, not even with S (`ib_create_cursor` sets `LOCK_NONE`), and nothing compares the snapshot with the row that is written. They are only counted |
+
+A plain scan of a secondary index with RU can miss a row that moves, or see it twice, so
+there only the rows it returns are checked. With RU a read can also get only the first 768
+bytes of a long value whose insert is not finished. 1.0.6 does the same, and the ignored
+test `a_dirty_read_gets_whole_values` shows it.
+
+**What it can't see.** Locking reads, unique secondary keys, tables with other keys, and
+crashes are not part of the test. If a row was missing, the read doesn't say which of
+several deletes it saw. The checker then uses only what is true for all that are possible
+(`open` in the output). And it judges only what happened in a run: a race that needs rare
+timing can be missed.
+
+`mistakes_are_found` shows that it works. It puts a careless engine in front of ours,
+which sometimes reads the newest row, reads uncommitted rows or forgets an update, and
+the checker must notice each. `harness/src/isolation/tests.rs` has a small history for
+each anomaly.
 
 ## Useful commands
 
