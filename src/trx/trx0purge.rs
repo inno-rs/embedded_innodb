@@ -689,15 +689,13 @@ impl TrxPurge {
     }
 
     /// How much history purge keeps for reads as of a past LSN. It never
-    /// goes below the history floor: what is purged stays purged.
+    /// goes below the history floor: what is purged stays purged. What is
+    /// left is kept, also if the policy before had given it up.
     pub fn set_history_retention(&self, policy: HistoryRetention) {
         let mut r = self.retention.lock();
         r.policy = policy;
-        if policy == HistoryRetention::None {
-            r.held = None;
-        } else if r.held.is_none() {
-            r.held = Some(self.sys.history_hold(0));
-        }
+        r.held = (policy != HistoryRetention::None)
+            .then(|| self.sys.history_hold(0));
     }
 
     /// With [`HistoryRetention::LogBytes`], lets go of the history that is
