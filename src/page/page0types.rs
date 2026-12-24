@@ -145,8 +145,8 @@ pub trait PageWrite: AsRef<[u8]> {
     }
 }
 
-/// The integer types of header struct fields, each with the [`PageWrite`]
-/// call that stores it.
+/// The types of header struct fields that [`set!`] can write: the integers,
+/// each with the [`PageWrite`] call that stores it, and file addresses.
 pub trait HeaderField {
     /// Writes the value at `off`.
     fn write_to<W: PageWrite>(self, w: &mut W, off: usize);
