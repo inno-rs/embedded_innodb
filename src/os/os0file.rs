@@ -347,6 +347,12 @@ impl OsFile {
             .map_err(|e| OsError::new("lock", &self.path, e.into()))
     }
 
+    /// Gives the lock back. Closing the file isn't always enough: a child
+    /// process has a copy of the descriptor until it calls `exec`.
+    pub fn unlock(&self) -> OsResult<()> {
+        self.file.unlock().map_err(|e| OsError::new("unlock", &self.path, e))
+    }
+
     /// Flush file data (not necessarily metadata) to stable storage
     /// (`fdatasync`).
     pub fn sync_data(&self) -> OsResult<()> {

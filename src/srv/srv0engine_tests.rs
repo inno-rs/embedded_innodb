@@ -1,6 +1,8 @@
 //! Tests of engine startup and shutdown.
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::BorrowedFd;
     use std::path::Path;
 
     use rstest::rstest;
@@ -52,6 +54,31 @@ mod tests {
         }
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
         n
+    }
+
+    /// A child process that is being started has copies of all descriptors
+    /// for a moment. They don't keep the database locked after a shutdown.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shutdown_unlocks_the_data_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = Srv::startup(startup(dir.path())).await.unwrap();
+        let data = dir.path().canonicalize().unwrap().join("ibdata1");
+        let mut copies = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let entry = entry.unwrap();
+            if std::fs::read_link(entry.path()).is_ok_and(|f| f == data) {
+                let name = entry.file_name().into_string().unwrap();
+                // SAFETY: the engine that has opened it is still running.
+                let fd =
+                    unsafe { BorrowedFd::borrow_raw(name.parse().unwrap()) };
+                copies.push(fd.try_clone_to_owned().unwrap());
+            }
+        }
+        assert!(!copies.is_empty());
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        drop(srv);
+        count_rsegs(startup(dir.path())).await;
     }
 
     fn flushed_lsn(dir: &Path) -> u64 {
