@@ -1004,7 +1004,12 @@ pub async fn row_search_for_client(
                 return r;
             }
             Outcome::Error(DbErr::LockWait) => {
-                if let Err(e) = RowEnv::wait_lock(wait).await {
+                // If the caller drops the search, a task takes the
+                // dictionary latch again.
+                let (env2, trx2) = (env.clone(), trx.clone());
+                let wait =
+                    trx.finish(async move { env2.suspend(&trx2, wait).await });
+                if let Err(e) = wait.await {
                     pb.resume = None;
                     return Err(env.handle_error(trx, e, None).await);
                 }

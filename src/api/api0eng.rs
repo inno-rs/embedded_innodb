@@ -749,11 +749,7 @@ impl Engine {
             ));
         }
         let trx = srv.trx_sys.trx_begin_at_lsn(lsn).await?;
-        Ok(Trx {
-            engine: self.inner.clone(),
-            trx: Some(trx),
-            latch: Mutex::new(None),
-        })
+        Ok(Trx { engine: self.inner.clone(), trx: Some(trx) })
     }
 
     /// Sets how much history purge keeps for [`Self::trx_begin_at_lsn`];

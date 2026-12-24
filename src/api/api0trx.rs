@@ -8,8 +8,6 @@
 
 use std::{ops::ControlFlow, sync::Arc};
 
-use parking_lot::Mutex;
-
 use super::{
     ColAttr, ColType, DbErr, Error, IndexId, IndexSchema, LckMode, Result,
     SchemaVisitorVersion, TableId, TableSchema, TblFmt, TrxLevel, TrxState,
@@ -75,8 +73,6 @@ pub struct Trx {
     pub(crate) engine: Arc<EngineInner>,
     /// The transaction (`None` only for a detached test handle).
     pub(crate) trx: Option<Arc<ITrx>>,
-    /// The dictionary latch held (`trx->dict_operation_lock_mode`).
-    pub(crate) latch: Mutex<Option<DictLatch>>,
 }
 
 /// Callbacks of `ib_table_schema_visit` (`ib_schema_visitor_t`). Return
@@ -141,7 +137,7 @@ impl Trx {
         let trx = srv.trx_sys.trx_allocate();
         trx.set_isolation_level(isolation(level));
         // First the handle, which ends the transaction if this is dropped.
-        let trx = Trx { engine, trx: Some(trx), latch: Mutex::new(None) };
+        let trx = Trx { engine, trx: Some(trx) };
         trx.itrx()?.start().await?;
         Ok(trx)
     }
@@ -150,7 +146,7 @@ impl Trx {
     /// need no storage).
     #[cfg(test)]
     pub(crate) fn detached(engine: Arc<EngineInner>) -> Trx {
-        Trx { engine, trx: None, latch: Mutex::new(None) }
+        Trx { engine, trx: None }
     }
 
     /// The transaction, or `DB_UNSUPPORTED` for a detached handle.
@@ -179,10 +175,10 @@ impl Trx {
 
     /// The latch held, as an enum.
     pub(crate) fn schema_latch(&self) -> SchemaLatch {
-        match &*self.latch.lock() {
+        match self.trx.as_ref().and_then(|t| t.owner_latch_mode()) {
             None => SchemaLatch::None,
-            Some(l) if l.is_exclusive() => SchemaLatch::Exclusive,
-            Some(_) => SchemaLatch::Shared,
+            Some(true) => SchemaLatch::Exclusive,
+            Some(false) => SchemaLatch::Shared,
         }
     }
 
@@ -239,7 +235,7 @@ impl Trx {
 
     /// Releases the schema latch, if any (the end of a transaction).
     fn unlatch(&self) {
-        self.latch.lock().take();
+        self.take_latch();
     }
 
     /// `ib_trx_release`: frees a handle, typically one already rolled back
@@ -272,7 +268,7 @@ impl Trx {
         }
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
-        let latch = self.latch.lock().take();
+        let latch = t.take_owner_latch();
         t.clone()
             .finish(async move {
                 let wrote = t.state() != ITrxState::NotStarted;
@@ -475,7 +471,7 @@ impl Trx {
     /// `ib_schema_unlock`. `DB_SCHEMA_NOT_LOCKED` if no latch is held.
     pub async fn schema_unlock(&self) -> Result<()> {
         self.wait_unfinished().await;
-        match self.latch.lock().take() {
+        match self.take_latch() {
             Some(_) => Ok(()),
             None => Err(Error::new(DbErr::SchemaNotLocked)),
         }
@@ -489,19 +485,19 @@ impl Trx {
         Ok(())
     }
 
-    /// Takes the schema latch out of the handle, to pass it to the
-    /// dictionary; [`Self::restore_latch`] puts it back.
+    /// Takes the schema latch out of the transaction, to pass it to the
+    /// dictionary; [`Self::restore_latch`] puts it back. Meanwhile a wait
+    /// for a row lock doesn't give it back.
     pub(crate) fn take_latch(&self) -> Option<DictLatch> {
-        self.latch.lock().take()
+        self.trx.as_ref()?.take_owner_latch()
     }
 
-    /// Puts back a latch taken with [`Self::take_latch`], or a new one, and
-    /// tells the transaction, whose rollback must not take it again.
+    /// Puts back a latch taken with [`Self::take_latch`], or a new one. The
+    /// rollback of the transaction must not take it again.
     pub(crate) fn restore_latch(&self, latch: DictLatch) {
         if let Some(t) = &self.trx {
-            t.note_schema_latch(&latch);
+            t.set_owner_latch(latch);
         }
-        *self.latch.lock() = Some(latch);
     }
 
     /// The engine and the transaction, started, for a DDL operation.

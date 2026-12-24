@@ -394,35 +394,60 @@ async fn delete_20(e: &Engine) {
     trx.commit().await.unwrap();
 }
 
+/// What a transaction does that waits for a row lock.
+#[derive(Clone, Copy, Debug)]
+enum Waits {
+    Insert,
+    Update,
+    Read,
+}
+
 /// While a transaction with the schema latch waits for a row lock, the owner
-/// of the lock can get the latch (R6, N8).
+/// of the lock can get the latch, and afterwards the transaction has it again
+/// (R6, N8).
 #[rstest]
 #[tokio::test]
-#[ignore = "the schema latch is held during the wait, see between R6"]
 async fn the_schema_latch_is_free_during_a_lock_wait(
-    #[values(true, false)] ddl: bool,
+    #[values(Waits::Insert, Waits::Update, Waits::Read)] waiter: Waits,
+    #[values(true, false)] exclusive: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), &[10, 30]).await;
     let owner = begin(&e).await;
-    if ddl {
-        // It has deleted the row with the old name.
-        owner.table_rename("db/t", "db/n").await.unwrap();
-        owner.schema_unlock().await.unwrap();
-    } else {
-        insert(&e, &owner, 20).await.unwrap();
-    }
+    insert(&e, &owner, 20).await.unwrap();
+    let mut c = locking(&e, &owner, LckMode::X).await;
+    find(&mut c, 10).await.unwrap();
+    drop(c);
     let other = tokio::spawn({
         let e = e.clone();
         async move {
             let trx = begin(&e).await;
-            trx.schema_lock_exclusive().await.unwrap();
-            let r = if ddl {
-                trx.table_create(&schema("db/t")).await.map(|_| ())
+            if exclusive {
+                trx.schema_lock_exclusive().await.unwrap();
             } else {
-                insert(&e, &trx, 20).await
+                trx.schema_lock_shared().await.unwrap();
+            }
+            let r = match waiter {
+                Waits::Insert => insert(&e, &trx, 20).await,
+                Waits::Update => {
+                    // It changes the key of row 30 to 20.
+                    let mut c = locking(&e, &trx, LckMode::X).await;
+                    find(&mut c, 30).await?;
+                    let mut old = c.clust_read_tuple_create();
+                    c.read_row(&mut old).await?;
+                    let mut new = c.clust_read_tuple_create();
+                    new.write_u32(0, 20)?;
+                    new.col_set_value(1, Some(&pad()))?;
+                    c.update_row(&old, &new).await
+                }
+                Waits::Read => {
+                    let mut c = locking(&e, &trx, LckMode::X).await;
+                    find(&mut c, 10).await.map(|_| ())
+                }
             };
-            trx.rollback().await.unwrap();
+            assert_eq!(trx.schema_lock_is_exclusive(), exclusive);
+            assert_eq!(trx.schema_lock_is_shared(), !exclusive);
+            trx.commit().await.unwrap();
             r
         }
     });
@@ -432,7 +457,62 @@ async fn the_schema_latch_is_free_during_a_lock_wait(
     let latch = tokio::time::timeout(limit, owner.schema_lock_exclusive());
     latch.await.expect("the other one keeps the latch").unwrap();
     owner.commit().await.unwrap();
-    let _ = other.await.unwrap();
+    let r = other.await.unwrap().map_err(|e| e.code());
+    let end = match waiter {
+        Waits::Insert | Waits::Update => Err(DbErr::DuplicateKey),
+        Waits::Read => Ok(()),
+    };
+    assert_eq!(r, end);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The caller drops a read that waits for a row lock. The transaction still
+/// has the schema latch.
+#[tokio::test]
+async fn a_dropped_lock_wait_keeps_the_schema_latch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let owner = begin(&e).await;
+    let mut c = locking(&e, &owner, LckMode::X).await;
+    find(&mut c, 10).await.unwrap();
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut c2 = locking(&e, &trx, LckMode::X).await;
+    let limit = std::time::Duration::from_millis(100);
+    tokio::time::timeout(limit, find(&mut c2, 10)).await.unwrap_err();
+    drop((c, c2));
+    trx.schema_unlock().await.unwrap();
+    trx.rollback().await.unwrap();
+    owner.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The same for a DDL that waits for a row of the system tables. It keeps the
+/// latch, because it relies on the dictionary staying as it is.
+#[tokio::test]
+#[ignore = "a DDL keeps the schema latch while it waits, see between R6"]
+async fn the_schema_latch_is_free_while_a_ddl_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[]).await;
+    let owner = begin(&e).await;
+    // It has deleted the row with the old name.
+    owner.table_rename("db/t", "db/n").await.unwrap();
+    owner.schema_unlock().await.unwrap();
+    let other = tokio::spawn({
+        let e = e.clone();
+        async move {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let _ = trx.table_create(&schema("db/t")).await;
+            trx.rollback().await.unwrap();
+        }
+    });
+    assert!(waits(&e, &other, 1).await);
+    let limit = std::time::Duration::from_secs(5);
+    let latch = tokio::time::timeout(limit, owner.schema_lock_exclusive());
+    latch.await.expect("the other one keeps the latch").unwrap();
+    owner.commit().await.unwrap();
+    other.await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

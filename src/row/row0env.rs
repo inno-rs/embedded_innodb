@@ -158,27 +158,37 @@ impl RowEnv {
     }
 
     /// `srv_suspend_user_thread`: waits for the lock request `wait`
-    /// (`Ok`: retry), releasing the dictionary latch `trx` holds for the
-    /// duration of the wait and taking it again afterwards. If the caller
-    /// has dropped the statement, it doesn't wait (`Interrupted`).
+    /// (`Ok`: retry), releasing the dictionary latch that `trx` or its owner
+    /// holds for the duration of the wait and taking it again afterwards. If
+    /// the caller has dropped the statement, it doesn't wait
+    /// (`Interrupted`).
+    ///
+    /// A DDL keeps the latch, unlike in 1.0.6: it has taken it out of the
+    /// transaction, and relies on the dictionary staying as it is.
     pub async fn suspend(
         &self,
         trx: &Trx,
         wait: Option<LockWait>,
     ) -> Result<(), DbErr> {
         let had = trx.set_dict_latch(None).map(|l| l.is_exclusive());
+        let owner_had = trx.take_owner_latch().map(|l| l.is_exclusive());
         let r = tokio::select! {
             biased;
             r = Self::wait_lock(wait) => r,
             () = trx.abandoned() => Err(DbErr::Interrupted),
         };
-        if let (Some(x), Some(d)) = (had, &self.dict) {
+        // Never both: a transaction whose owner has the latch takes none.
+        if let (Some(x), Some(d)) = (had.or(owner_had), &self.dict) {
             let l = if x {
                 d.sys.lock_data_dictionary().await
             } else {
                 d.sys.freeze_data_dictionary().await
             };
-            trx.set_dict_latch(Some(l));
+            if had.is_some() {
+                trx.set_dict_latch(Some(l));
+            } else {
+                trx.set_owner_latch(l);
+            }
         }
         r
     }
