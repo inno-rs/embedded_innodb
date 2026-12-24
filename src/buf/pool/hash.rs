@@ -250,11 +250,6 @@ impl<E: Evictor> PoolBackend for HashBackend<E> {
         victims.filter(|&b| self.try_evict(b)).count()
     }
 
-    fn has_victim(&self) -> bool {
-        let v = self.evictor.victims(&self.base, 1);
-        !v.clean.is_empty() || !v.dirty.is_empty()
-    }
-
     fn check_quiescent(&self) {
         let core = &self.base.core;
         for b in 0..core.len() as DescId {

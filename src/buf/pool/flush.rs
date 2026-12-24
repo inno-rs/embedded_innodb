@@ -199,7 +199,8 @@ struct Staged {
 }
 
 /// Clears `BEING_WRITTEN` of every staged page not completed, so a failed
-/// batch leaves its pages dirty and selectable again.
+/// batch leaves its pages dirty and selectable again. Then wakes the tasks
+/// that wait for a free frame: no page of the batch was evictable until now.
 struct StagedGuard<'a> {
     core: &'a PoolCore,
     pages: Vec<Staged>,
@@ -210,6 +211,7 @@ impl Drop for StagedGuard<'_> {
         for s in &self.pages {
             self.core.meta(s.b).clear_flag(F_BEING_WRITTEN);
         }
+        self.core.notify_free_waiters();
     }
 }
 

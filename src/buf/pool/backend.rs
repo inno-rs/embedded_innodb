@@ -142,6 +142,8 @@ impl<'a> Fix<'a> {
 impl Drop for Fix<'_> {
     fn drop(&mut self) {
         self.core.meta(self.b).fix.fetch_sub(1, Ordering::AcqRel);
+        // The latch can be free already, if the wait for it was cancelled.
+        self.core.notify_free_waiters();
     }
 }
 
@@ -390,7 +392,8 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
 
     /// Whether another eviction round looks worthwhile right now.
     fn has_victim(&self) -> bool {
-        false
+        let v = self.evictor().victims(self.base(), 1);
+        !v.clean.is_empty() || !v.dirty.is_empty()
     }
 
     // ---- tablespaces ----

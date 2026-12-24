@@ -392,11 +392,6 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
         victims.filter(|&b| self.try_evict(b)).count()
     }
 
-    fn has_victim(&self) -> bool {
-        let v = self.evictor.victims(&self.base, 1);
-        !v.clean.is_empty() || !v.dirty.is_empty()
-    }
-
     fn space_sized(&self, space: SpaceId, pages: u32) -> Result<(), DbErr> {
         self.entries.ensure(space, u64::from(pages))
     }

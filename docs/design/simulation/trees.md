@@ -52,7 +52,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | C5 | **A victim is used between choice and eviction** (`evict_round`, `backend.rs:990`). Clean victims are looked at again (`still_victim`), dirty ones are not. | It may be evicted, but never while latched, pinned or changed again. | by luck: `stress_counters_survive_eviction` checks the contents | Shuttle (P1) | high |
 | C6 | **A dirty victim is written, and changed again before `evict`** (`backend.rs:1003`). | `oldest != 0` keeps it. | covered: `pool::shuttle_tests::evicted_pages_come_back` (three frames, five pages). The planted mistake evicts without looking again | Shuttle (P1) | high |
 | C7 | **Policy lists against removal.** `accessed` (make young) after the latch, `remove` of the same frame, `insert` of the next page (`evict.rs:167-198`, `:265-298`); clock: count of old pages; `read_ahead` mark after the latch is gone (`backend.rs:949`). | Each resident page is on the list once; `n_old` is the number of flags. | by luck: `debug_check_quiescent` after the stress tests | Shuttle (P1) | low |
-| C8 | **A missed free notification.** Between `has_victim` and the wait (`backend.rs:729-739`) a latch is released. | Somebody wakes up; the poll every 20 or 50 ms hides a miss. | none: a miss would only be slow | Shuttle without the timer (P1) | low |
+| C8 | **A missed free notification.** Between `has_victim` and the wait (`backend.rs:729-739`) a latch is released. | Somebody wakes up; the poll every 20 or 50 ms hides a miss. | covered since the fix, in all pools without a timer: `end_of_a_flush_wakes_a_waiter`, `cancelled_latch_wait_wakes_a_waiter`, `release_meets_a_new_waiter` (`VmPool` missed the release). A task slept up to 50 ms too long | exists | low |
 | C9 | **Every frame is latched.** | `OutOfMemory` after `alloc_wait`; afterwards the pool works. | covered: `exhaustion_times_out_then_recovers` | real threads | medium |
 | C10 | **Every frame is latched by tasks that each need one more** (`make_free`, `backend.rs:704`, inside a tree operation). After 10 s one gets `OutOfMemory` in the middle of its mtr. | No change is left half-done. | none. See X2 | real threads with a small pool, or P1 with a tiny `alloc_wait` | high |
 | C11 | **The write of a victim fails and an uninvolved reader gets the error** (`evict_round(..)?`, `backend.rs:713`). | A read of a good page doesn't fail because another page can't be written; or at least the error says so. | none | P4 | medium |
@@ -305,7 +305,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 34 | 14 | 0 | 48 |
+| covered | 34 | 14 | 1 | 49 |
 | by luck | 20 | 17 | 4 | 41 |
-| none | 24 | 15 | 7 | 46 |
+| none | 24 | 15 | 6 | 45 |
 | Sum | 78 | 46 | 11 | 135 |
