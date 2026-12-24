@@ -9,7 +9,7 @@ names=$(
     sed '/^\/\/ Recording/,$d' src/tests/test0event.rs |
         sed -n 's/^pub(crate) struct \([A-Za-z]*\).*/\1/p'
     # The planted bugs.
-    sed -n '/^pub(crate) enum Plant/,/^}/s/^    \([A-Z][A-Za-z]*\),$/\1/p' \
+    sed -n '/^pub enum Plant/,/^}/s/^    \([A-Z][A-Za-z]*\),$/\1/p' \
         src/tests/test0rules.rs
     # (The names of the test modules themselves are there: the compiler notes
     # which modules it has left out.)

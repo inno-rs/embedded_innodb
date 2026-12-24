@@ -523,3 +523,138 @@ fn a_moment_must_be_remembered_first() {
         assert!(told.ends_with(found), "{told}");
     }
 }
+
+#[test]
+fn only_statements_that_do_not_wait_happen_at_the_same_time() {
+    let ana = session("ana");
+    let found = |step: Step| {
+        let steps = at_the_same_time(ana.deletes("accounts", 2)).and(step);
+        let told = failure(scenario("").given(accounts()).when(steps));
+        told.split_once("found    ").unwrap().1.to_owned()
+    };
+    let expected = "one that is no statement, or that has_to_wait()";
+    assert_eq!(found(the_table("accounts").has(NO_ROWS)), expected);
+    let waits = session("ben").deletes("accounts", 1).has_to_wait();
+    assert_eq!(found(waits), expected);
+}
+
+#[test]
+fn an_error_that_may_come_is_not_every_error() {
+    let ana = session("ana");
+    let twice = || ana.inserts("accounts", (1, "Cem", 5));
+    scenario("a row that may be there")
+        .given(accounts())
+        .when(twice().may_fail_with(DuplicateKey))
+        .when(ana.deletes("accounts", 1).may_fail_with(RecordNotFound))
+        .run();
+    let told = failure(
+        scenario("").given(accounts()).when(twice().may_fail_with(Deadlock)),
+    );
+    let expected = "  \
+  when   ana inserts into accounts (1, \"Cem\", 5)  FAILED
+           expected ok or deadlock
+           found    duplicate key";
+    assert_eq!(told, expected);
+}
+
+#[cfg(target_os = "linux")]
+mod simulation {
+    use std::{collections::BTreeSet, panic::Location};
+
+    use super::*;
+    use crate::formats::TYPED;
+
+    /// Ana changes one row while Ben changes the other.
+    fn both_at_once() -> Together {
+        let [ana, ben] = sessions(["ana", "ben"]);
+        at_the_same_time([
+            ana.updates("accounts", 1, (1, "Ada", 1)),
+            ana.updates("accounts", 1, (1, "Ada", 2)),
+        ])
+        .and(ben.updates("accounts", 2, (2, "Mira", 1)))
+        .and(ben.updates("accounts", 2, (2, "Mira", 2)))
+    }
+
+    /// The last line has a hash of all that the disk did.
+    #[test]
+    fn a_seed_always_tells_the_same_story() {
+        let story =
+            scenario("a schedule").given(accounts()).when(both_at_once());
+        let place = Location::caller();
+        let (id, test) = story.begin(place).expect("this is the only one");
+        let tell = |seed| {
+            let (end, told) =
+                story.simulate_seed(&TYPED, seed, None, &test, &id);
+            assert_eq!(end, End::Passed, "{told:#?}");
+            told
+        };
+        let mut orders = BTreeSet::new();
+        for seed in 1..=5 {
+            let told = tell(seed);
+            assert_eq!(told, tell(seed));
+            assert!(told.last().unwrap().contains("hash"), "{told:#?}");
+            orders.insert(told[..told.len() - 1].to_vec());
+        }
+        assert!(orders.len() > 1, "{orders:#?}");
+    }
+
+    #[test]
+    fn a_failure_tells_the_seed_and_when_the_power_failed() {
+        let ana = session("ana");
+        let told = report(
+            scenario("a wrong hope")
+                .given(accounts())
+                .when(the_power_fails_during(ana.deletes("accounts", 1)))
+                .when(the_engine_restarts())
+                .then(the_table("accounts").has(NO_ROWS)),
+        );
+        let lines: Vec<&str> = told.lines().collect();
+        assert!(
+            lines[0].starts_with("a wrong hope   [simulation, "),
+            "{told}"
+        );
+        assert!(lines[0].contains(" keys, TURMOIL_SEED="), "{told}");
+        let during = "  when   the power fails at some moment of";
+        assert_eq!(lines[2], during, "{told}");
+        let fails = |l: &&str| l.starts_with("         the power fails  ");
+        assert!(lines.iter().any(fails), "{told}");
+        assert!(told.contains("           expected no row\n"), "{told}");
+    }
+
+    #[test]
+    fn a_list_that_is_never_right_is_a_failure() {
+        let told = report(
+            scenario("a list too many")
+                .given(accounts())
+                .when(the_power_fails())
+                .when(the_engine_restarts())
+                .then(the_table("accounts").has_one_of([
+                    vec![(1, "Ada", 100), (2, "Mira", 100)],
+                    vec![(1, "Ada", 100)],
+                ])),
+        );
+        assert!(told.contains("no seed has led to this"), "{told}");
+        assert!(told.ends_with("ok, as in list 2"), "{told}");
+    }
+
+    /// What a killed process left without a sync is still not durable. The
+    /// restart must take care of that, before it confirms anything.
+    #[test]
+    fn the_power_can_fail_after_a_kill() {
+        let [ana, ben] = sessions(["ana", "ben"]);
+        scenario("a commit survives a kill, and then a power failure")
+            .given(accounts())
+            .when(ana.updates("accounts", 1, (1, "Ada", 80)))
+            .when(ben.begins(RepeatableRead))
+            .when(ben.deletes("accounts", 2))
+            .when(the_engine_crashes())
+            .when(the_engine_restarts())
+            .when(the_power_fails())
+            .when(the_engine_restarts())
+            .then(
+                the_table("accounts").has([(1, "Ada", 80), (2, "Mira", 100)]),
+            )
+            .then(all_indexes_are_valid())
+            .run();
+    }
+}

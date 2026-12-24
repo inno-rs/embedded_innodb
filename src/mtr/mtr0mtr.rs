@@ -48,7 +48,7 @@ use std::{
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::pool::{
@@ -229,7 +229,7 @@ impl LogSink {
         &self,
         flush_log_at_trx_commit: u64,
     ) -> Result<(), DbErr> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if is_planted(Plant::CommitBeforeSync)
             && let (LogSink::Redo(l), 1) = (self, flush_log_at_trx_commit)
         {

@@ -788,6 +788,7 @@ version = "0.1.0"
 dependencies = [
  "embedded_innodb",
  "innodb-oracle",
+ "libc",
  "proptest",
  "rand 0.9.5",
  "rand_chacha 0.9.0",

@@ -171,7 +171,8 @@ made:
    trace has all lives of the engine; after an `EngineDied` nothing that was only in memory
    counts any more.
 4. **Plant a bug** that breaks the rule: a variant of `Plant`, asked for in the engine
-   under `#[cfg(test)]`, and listed in `opts_from_env`. Here it is `CommitBeforeSync`. Add a test `a_rule_finds_*` with a
+   under `#[cfg(test)]`, and listed in `opts_from_env` (one for a
+   [scenario](scenarios.md#power-failures-and-schedules) needs another cfg). Here it is `CommitBeforeSync`. Add a test `a_rule_finds_*` with a
    seed that finds it. Without this nobody knows whether the rule can fail at all.
 5. **Make sure that it happens.** If the case is rare, count it in `CASES`
    (`src/tests/test0cases.rs`). If a random power failure hardly hits it, add a `Moment`.
@@ -185,6 +186,9 @@ If the rule finds a bug of the engine, keep it as an ignored test `bug_*` with i
 until it is fixed.
 
 ### What the simulation does not cover
+
+Scenarios can use the same machine, see [Power failures and
+schedules](scenarios.md#power-failures-and-schedules).
 
 The simulation does not cover the thread pool and `io_uring` I/O, several
 threads at once, the vmcache pool, failing reads and writes, or a full disk.

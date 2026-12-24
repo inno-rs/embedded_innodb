@@ -73,6 +73,8 @@ use std::{
 use fixedbitset::FixedBitSet;
 use tracing::{debug, trace, warn};
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -1291,6 +1293,10 @@ impl LockState {
     /// graph closes a cycle (or the search is too deep) and `trx_id` is
     /// the victim. Other victims are rolled off the graph on the way.
     fn deadlock_occurs(&mut self, lock: LockId, trx_id: TrxId) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if is_planted(Plant::NoDeadlockCheck) {
+            return false;
+        }
         let mut cost = 0usize;
         loop {
             for entry in self.trxs.values_mut() {

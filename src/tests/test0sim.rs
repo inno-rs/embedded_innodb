@@ -119,9 +119,25 @@ pub(crate) fn lcg_step(step: fn(u64) -> u64) -> Option<u64> {
 /// # Safety
 ///
 /// As `getrandom(2)`: `buf` must be valid for writes of `len` bytes.
-#[cfg(not(miri))]
+#[cfg(all(test, not(miri)))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn getrandom(
+    buf: *mut libc::c_void,
+    len: libc::size_t,
+    flags: libc::c_uint,
+) -> libc::ssize_t {
+    // SAFETY: the caller's contract is the same.
+    unsafe { simulated_getrandom(buf, len, flags) }
+}
+
+/// The body of `getrandom`. (`harness` has a `getrandom` of its own that
+/// calls it, because one in this library would also get into programs that
+/// are built together with `harness`.)
+///
+/// # Safety
+///
+/// As `getrandom(2)`: `buf` must be valid for writes of `len` bytes.
+pub(crate) unsafe fn simulated_getrandom(
     buf: *mut libc::c_void,
     len: libc::size_t,
     flags: libc::c_uint,
