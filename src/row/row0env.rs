@@ -32,9 +32,11 @@ use crate::{
 /// constraint by name). INTEGRATION(dict): the engine implements it with
 /// `DictLoader::load_table` under the dictionary mutex.
 pub trait TableLoader: Send + Sync {
-    /// The table called `name`, loaded into the cache, or `None`.
+    /// The table called `name`, loaded into the cache, or `None`. `held`
+    /// is the dictionary mutex, if the caller has it.
     fn load<'a>(
         &'a self,
+        held: Option<&'a DictMutexGuard>,
         name: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>;
 
@@ -64,14 +66,21 @@ impl RowDict {
         RowDict { sys, loader: None }
     }
 
-    /// `dict_table_get(name, FALSE)`: the cached table, else the loaded
-    /// one.
-    pub async fn table_get(&self, name: &[u8]) -> Option<Arc<DictTable>> {
+    /// `dict_table_get(name, FALSE)` for `trx`, which may hold the
+    /// dictionary latch: the cached table, else the loaded one.
+    pub async fn table_get(
+        &self,
+        trx: &Trx,
+        name: &[u8],
+    ) -> Option<Arc<DictTable>> {
         if let Some(t) = self.sys.table_check_if_in_cache(name) {
             return Some(t);
         }
         match &self.loader {
-            Some(l) => l.load(name).await,
+            Some(l) => {
+                let held = trx.held_dict_latch();
+                l.load(held.as_deref().and_then(Option::as_ref), name).await
+            }
             None => None,
         }
     }

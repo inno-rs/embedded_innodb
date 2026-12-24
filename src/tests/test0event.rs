@@ -177,6 +177,13 @@ pub(crate) struct UndoLogFreed {
     pub(crate) trx_no: u64,
 }
 
+/// A rollback has turned a row back into the deleted one that it was
+/// inserted over, and is about to remove that one.
+#[derive(Debug, Clone)]
+pub(crate) struct DeletedRowRestored {
+    pub(crate) trx: u64,
+}
+
 // ---------------------------------------------------------------------
 // What the simulated disk reports.
 

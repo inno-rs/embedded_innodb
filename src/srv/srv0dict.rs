@@ -363,13 +363,21 @@ pub struct AdapterTableLoader {
 impl TableLoader for AdapterTableLoader {
     fn load<'a>(
         &'a self,
+        held: Option<&'a DictMutexGuard>,
         name: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>
     {
         Box::pin(async move {
-            let g = self.sys.mutex_enter().await;
+            let own;
+            let g = match held {
+                Some(g) => g,
+                None => {
+                    own = self.sys.mutex_enter().await;
+                    &own
+                }
+            };
             let l = self.adapters.loader(&self.sys);
-            l.table_get(&g, name, false).await.ok().flatten()
+            l.table_get(g, name, false).await.ok().flatten()
         })
     }
 

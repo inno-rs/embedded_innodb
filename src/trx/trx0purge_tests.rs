@@ -340,6 +340,32 @@ mod tests {
         check_space(&sys).await;
     }
 
+    /// With 500 undo logs in use, the log of a small transaction isn't kept
+    /// for the next one, and purge frees its page (B17, T-C21).
+    #[tokio::test]
+    async fn a_small_log_that_is_not_cached_is_freed() {
+        let sys = sys().await;
+        let purge = TrxPurge::new(&sys);
+        let mut open = Vec::new();
+        for i in 0..500u32 {
+            let t =
+                sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+            modify(&t, &i.to_be_bytes(), Kind::Del, 4).await;
+            open.push(t);
+        }
+        let before = sys.rseg(0).unwrap().lock().await.curr_size;
+        commit_mods(&sys, &[(b"x", Kind::Del)]).await;
+        let mut row = FakePurge::default();
+        purge.run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), vec![b"x".to_vec()]);
+        assert_eq!(sys.history_len(), 0);
+        assert_eq!(sys.rseg(0).unwrap().lock().await.curr_size, before);
+        for t in open {
+            t.commit().await.unwrap();
+        }
+        check_space(&sys).await;
+    }
+
     #[tokio::test]
     async fn cached_segment_logs_are_purged_one_by_one() {
         let sys = sys().await;

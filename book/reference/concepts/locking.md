@@ -39,7 +39,9 @@ Record lock flavours, ORed into the lock mode:
   intentions, so concurrent inserts into the same gap at different positions do
   not block each other.
 
-Locking the supremum record locks the gap at the end of a page.
+Locking the supremum record locks the gap at the end of a page. A locking scan locks it
+on every page that it reads, and so also the gap after the last row of the table. (1.0.6
+leaves these gaps open under repeatable read.)
 
 Gap locks never conflict with each other: two transactions can hold `S`-gap and
 `X`-gap on the same gap; their purpose is only to stop inserts.
@@ -49,7 +51,8 @@ Gap locks never conflict with each other: two transactions can hold `S`-gap and
 Because locks are addressed by heap number, any operation that moves records —
 page splits, merges, reorganisation, deleting a record whose gap is locked —
 must move or inherit the lock bitmaps to the new positions. For example, when a
-record is purged, its gap locks are inherited by the next record.
+record is purged, its gap locks are inherited by the next record. (1.0.6 passes only
+exclusive locks on, and loses the shared ones.)
 
 ## Implicit locks
 

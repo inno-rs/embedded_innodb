@@ -1163,15 +1163,39 @@ fn update_delete_inherits_x_locks_as_gap_and_releases_waiters() {
 }
 
 #[test]
-fn update_delete_does_not_inherit_s_or_read_committed() {
-    // 1.0.6 inherits only X locks of non-READ COMMITTED transactions.
+fn update_delete_inherits_s_locks_on_the_gap() {
     let sys = sys();
-    let a = trx(1);
-    let rc = trx_with(2, 0, IsolationLevel::ReadCommitted);
+    let (a, not_gap) = (trx(1), trx(2));
+    let rc = trx_with(3, 0, IsolationLevel::ReadCommitted);
+    let rc_x = trx_with(4, 0, IsolationLevel::ReadCommitted);
     granted(rec(&sys, &a, S, 4));
-    granted(rec(&sys, &rc, X | LOCK_GAP, 4));
+    granted(rec(&sys, &not_gap, S | LOCK_REC_NOT_GAP, 4));
+    granted(rec(&sys, &rc, S, 4));
+    granted(rec(&sys, &rc_x, X | LOCK_GAP, 4));
     sys.update_delete(p(), 4, 5);
-    assert!(sys.rec_locks_on(p().page_id, 5).is_empty());
+    let on5 = sys.rec_locks_on(p().page_id, 5);
+    assert!(on5.iter().all(|l| l.is_gap() && l.mode() == LockMode::S));
+    let who: Vec<_> = on5.iter().map(|l| l.trx_id).collect();
+    assert_eq!(who, [a.id(), rc.id()]);
+    valid(&sys);
+}
+
+/// What waits for an S lock on the record alone gets no lock on the gap,
+/// but what waits for one with the gap does, as with X locks.
+#[test]
+fn update_delete_inherits_a_waiting_s_lock_only_with_its_gap() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let wb = waiting(rec(&sys, &b, S | LOCK_REC_NOT_GAP, 4));
+    let wc = waiting(rec(&sys, &c, S, 4));
+    sys.update_delete(p(), 4, 5);
+    assert!(!sys.is_waiting(b.id()) && !sys.is_waiting(c.id()));
+    let on5 = sys.rec_locks_on(p().page_id, 5);
+    let who: Vec<_> = on5.iter().map(|l| l.trx_id).collect();
+    assert_eq!(who, [a.id(), c.id()]);
+    valid(&sys);
+    drop((wb, wc));
 }
 
 #[test]
