@@ -151,8 +151,11 @@ impl Db {
 
     async fn on_copy(files: &Path, frames: u64) -> Db {
         let dir = tempfile::tempdir().unwrap();
+        // Only the `cp` of Linux can keep the holes of the files.
+        let sparse = cfg!(target_os = "linux").then_some("--sparse=always");
         let r = std::process::Command::new("cp")
-            .args(["-r", "--sparse=always"])
+            .arg("-R")
+            .args(sparse)
             .arg(files.join("."))
             .arg(dir.path())
             .status();

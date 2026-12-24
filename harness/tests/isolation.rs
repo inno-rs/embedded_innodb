@@ -366,7 +366,8 @@ fn mistakes_are_found() {
     }
     use Anomaly::*;
     let wrong_snapshot = [NonRepeatableRead, Phantom, NoSnapshot];
-    let dirty = [AbortedRead, IntermediateRead];
+    // A long column that is only half written looks like an invented one.
+    let dirty = [AbortedRead, IntermediateRead, InventedRead];
     let forgotten =
         [StaleWrite, StaleRead, OwnWriteMissed, DirtyWrite, LockIgnored];
     for (mistake, expected) in [

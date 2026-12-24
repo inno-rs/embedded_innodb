@@ -2441,18 +2441,19 @@ async fn drop_waits_for_the_undo_of_a_record() {
     create_filled_table(&e, 10).await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     change_ab(&e, &trx, "db/t", "insert").await;
-    let itrx = trx.itrx().unwrap().clone();
     let srv = e.srv().unwrap().clone();
     let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
     // The undo removes the entry of by_b, then the row.
     let page = PageId { space_id: t.space, page_no: t.indexes[1].page };
     let mut m = srv.io.mtr().await.unwrap();
     m.latch_page(page, PageLatch::X).await.unwrap();
-    let undo_no = itrx.get_undo_no();
     let rollback = tokio::spawn(trx.rollback());
-    while itrx.get_undo_no() == undo_no {
-        tokio::task::yield_now().await;
-    }
+    no_deadlock(async {
+        while !srv.dict.is_operation_latched() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let got_latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (got, e2) = (got_latch.clone(), e.clone());
     let dropped = tokio::spawn(async move {
