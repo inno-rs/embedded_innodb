@@ -365,6 +365,17 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::index_latch(m, root))
     }
 
+    fn savepoint(&self) -> usize {
+        each_ref!(self, m => BtrIo::savepoint(m))
+    }
+
+    async fn commit_to_savepoint(
+        &mut self,
+        savepoint: usize,
+    ) -> Result<(), DbErr> {
+        each!(self, m => BtrIo::commit_to_savepoint(m, savepoint).await)
+    }
+
     fn modify_clock(&self, page: PageId) -> u64 {
         each_ref!(self, m => BtrIo::modify_clock(m, page))
     }

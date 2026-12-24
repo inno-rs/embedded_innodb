@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::{
     btr::{
-        btr0btr::{btr_create, btr_validate_index},
+        btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0io::{BtrIo, MemBtr},
         btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
@@ -40,7 +40,7 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     srv::KeyFormat,
-    tests::test0pool::{PoolFixture, PoolOpts},
+    tests::test0pool::{PoolFixture, PoolOpts, zip_space_flags},
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
 
@@ -114,9 +114,9 @@ impl Env {
     ) -> Self {
         let lock_sys = LockSys::new();
         opts.lock_sys = Some(lock_sys.clone());
-        let fx = PoolFixture::create(
+        let fx = PoolFixture::create_zip(
             &opts,
-            &[(0, SYS_PAGES), (SPACE, SPACE_PAGES)],
+            &[(0, SYS_PAGES, 0), (SPACE, SPACE_PAGES, opts.zip_size)],
         )
         .await;
         let io = fx.env();
@@ -124,7 +124,8 @@ impl Env {
             let mut m = io.mtr().await.unwrap();
             create_system_tablespace(&mut m, SYS_PAGES).await.unwrap();
             m.commit().await.unwrap();
-            fsp_header_init(&mut m, SPACE, SPACE_PAGES, 0).await.unwrap();
+            let flags = zip_space_flags(opts.zip_size) as u32;
+            fsp_header_init(&mut m, SPACE, SPACE_PAGES, flags).await.unwrap();
             m.commit().await.unwrap();
         }
         let (sys, _) =
@@ -175,7 +176,12 @@ impl Env {
     > {
         let lock_sys = LockSys::new();
         opts.lock_sys = Some(lock_sys.clone());
-        let (fx, report) = PoolFixture::open(dir, &[0, SPACE], &opts).await?;
+        let (fx, report) = PoolFixture::open_zip(
+            dir,
+            &[(0, 0), (SPACE, opts.zip_size)],
+            &opts,
+        )
+        .await?;
         let io = fx.env();
         let (sys, recovered) =
             TrxSys::open(io.clone(), lock_sys.clone()).await?;
@@ -225,11 +231,18 @@ impl Env {
             self.next_index_id += 1;
             p.id = self.next_index_id;
             let mut io = self.io.mtr().await.unwrap();
-            let root =
-                btr_create(&mut io, type_, SPACE, p.id, table.is_comp())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let root = if table.zip_size() == 0 {
+                btr_create(&mut io, type_, SPACE, p.id, table.is_comp()).await
+            } else {
+                // The root page of a compressed tree depends on the fields.
+                let mut t = table.clone();
+                t.add_index(p.clone(), 0, false).unwrap();
+                let t = RowTable::new(Arc::new(t));
+                let def = &t.indexes.last().unwrap().def;
+                btr_create_index(&mut io, type_, SPACE, def).await
+            }
+            .unwrap()
+            .unwrap();
             io.commit().await.unwrap();
             table.add_index(p, root, false).unwrap();
         }
@@ -239,12 +252,12 @@ impl Env {
     /// `t(c1 INT UNSIGNED NOT NULL PRIMARY KEY, c2 VARCHAR(20),
     /// c3 BLOB)` with `UNIQUE (c2)` and `INDEX (c3(10))`.
     pub async fn t1(&mut self, comp: bool) -> RowTable {
-        let mut t = DictTable::new(
-            "db/t1",
-            SPACE,
-            3,
-            if comp { DICT_TF_COMPACT } else { 0 },
-        );
+        self.t1_with(if comp { DICT_TF_COMPACT } else { 0 }).await
+    }
+
+    /// [`t1`](Self::t1) with the table flags `flags`.
+    pub async fn t1_with(&mut self, flags: u32) -> RowTable {
+        let mut t = DictTable::new("db/t1", SPACE, 3, flags);
         t.id = 21;
         t.add_col(
             "c1",

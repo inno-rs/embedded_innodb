@@ -418,6 +418,13 @@ pub fn dtuple_convert_back_big_rec(entry: &mut DTuple, vector: BigRec) {
 /// The tree and `rec_page` must be X-latched. In a compressed tablespace
 /// the fields go to compressed BLOB pages (module docs) and `rec_page`
 /// must be a compressed index page (its image is updated too).
+///
+/// Each page is written, linked and counted in the reference in a
+/// mini-transaction of its own, because the log of one must fit in half
+/// of the log buffer. The latches the caller holds are kept, so nobody
+/// sees the pages in between, but the caller's changes are committed with
+/// the first page. After a crash, the reference leads to every page that
+/// was allocated, and rollback frees them.
 pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -439,6 +446,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
         .await;
     }
     let space_id = rec_page.space_id;
+    let savepoint = io.savepoint();
     for field in &big_rec.fields {
         let field_ref =
             btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
@@ -501,6 +509,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
                 );
             }
             prev_page_no = page.page_no;
+            io.commit_to_savepoint(savepoint).await?;
         }
     }
     Ok(())
@@ -522,6 +531,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
     if frame_mut(io, rec_page).await?.zip().is_none() {
         return Err(DbErr::Corruption);
     }
+    let savepoint = io.savepoint();
     for field in &big_rec.fields {
         let field_ref =
             btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
@@ -613,6 +623,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
                 )?;
             }
             prev_page_no = page.page_no;
+            io.commit_to_savepoint(savepoint).await?;
             if status == Z_STREAM_END {
                 break;
             }
@@ -778,6 +789,10 @@ pub struct ExternRec<'a> {
 /// name the record (the reference is also updated in the compressed
 /// image); the BLOB pages of a compressed tablespace are compressed BLOB
 /// pages.
+///
+/// Each page is freed in a mini-transaction of its own, which also moves
+/// the reference to the next page, as
+/// [`btr_store_big_rec_extern_fields`] writes them.
 pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -810,6 +825,7 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
         debug_assert!(false, "a reference on a compressed page without rec");
         return Err(DbErr::Error);
     }
+    let savepoint = io.savepoint();
     loop {
         let (page_no, flags) = {
             let p = frame(io, rec_page).await?;
@@ -857,7 +873,7 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
                 rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
             }
         }
-        io.release_page(ext);
+        io.commit_to_savepoint(savepoint).await?;
     }
 }
 

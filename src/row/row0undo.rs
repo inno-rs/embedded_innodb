@@ -553,16 +553,26 @@ impl RowUndoer {
                     {
                         continue;
                     }
-                    let entry = row_build_index_entry(
+                    // No entry: the BLOB of the new version is
+                    // incomplete, because the server crashed while it
+                    // was written (the new entry was not inserted yet) or
+                    // while a rollback freed it (the entry was removed
+                    // before). 1.0.6 fails `ut_a(entry)`, later versions
+                    // skip it as here.
+                    match row_build_index_entry(
                         &found.row,
                         found.ext.as_ref(),
                         index,
-                    )
-                    .ok_or(DbErr::Corruption)?;
-                    del_mark_or_remove_sec(
-                        io, sys, &table, &found.rec, index, &entry,
-                    )
-                    .await?;
+                    ) {
+                        Some(entry) => {
+                            del_mark_or_remove_sec(
+                                io, sys, &table, &found.rec, index, &entry,
+                            )
+                            .await?
+                        }
+                        None if trx.lock_inner().is_recovered => {}
+                        None => return Err(DbErr::Corruption),
+                    }
                     let entry = row_build_index_entry(
                         &undo_row,
                         undo_ext.as_ref(),

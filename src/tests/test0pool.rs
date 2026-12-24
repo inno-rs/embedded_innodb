@@ -63,6 +63,9 @@ pub struct PoolOpts {
     pub lock_sys: Option<LockSys>,
     /// The I/O backend of the data and log files (default: std).
     pub backend: Option<Arc<dyn IoBackend>>,
+    /// The page size of the test tables' tablespace
+    /// (`row0test::SPACE`), 0 if it is not compressed.
+    pub zip_size: usize,
 }
 
 impl PoolOpts {
@@ -74,6 +77,7 @@ impl PoolOpts {
             log_file_size: 4 << 20,
             lock_sys: None,
             backend: None,
+            zip_size: 0,
         }
     }
 

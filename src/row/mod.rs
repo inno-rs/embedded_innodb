@@ -10,6 +10,7 @@
 //! * [`row0upd`]: update vectors.
 //! * [`row0trx`]: the transaction side of B-tree modifications (record
 //!   locks and undo logging).
+mod row0blob_tests;
 pub mod row0env;
 pub mod row0ext;
 mod row0fk_tests;

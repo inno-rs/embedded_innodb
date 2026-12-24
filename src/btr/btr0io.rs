@@ -61,6 +61,18 @@ pub trait BtrIo: FspIo {
     /// for X, `Some(false)` for S.
     fn index_latch(&self, root: PageId) -> Option<bool>;
 
+    /// `mtr_set_savepoint`: marks the latches this mini-transaction holds
+    /// now. None of them may be released before
+    /// [`commit_to_savepoint`](Self::commit_to_savepoint).
+    fn savepoint(&self) -> usize;
+
+    /// `mtr_commit` + `mtr_start`, keeping the latches held at `savepoint`
+    /// (`Mtr::commit_to_savepoint`).
+    fn commit_to_savepoint(
+        &mut self,
+        savepoint: usize,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send;
+
     /// `buf_block_get_modify_clock` of a page this mini-transaction
     /// holds.
     fn modify_clock(&self, page: PageId) -> u64;
@@ -324,6 +336,19 @@ impl BtrIo for MemBtr {
         out
     }
 
+    fn savepoint(&self) -> usize {
+        self.memo.len()
+    }
+
+    async fn commit_to_savepoint(
+        &mut self,
+        savepoint: usize,
+    ) -> Result<(), DbErr> {
+        self.memo.truncate(savepoint);
+        self.spaces.commit_sync();
+        Ok(())
+    }
+
     fn modify_clock(&self, page: PageId) -> u64 {
         self.clocks.get(&page).copied().unwrap_or(0)
     }
@@ -362,6 +387,17 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn index_latch(&self, root: PageId) -> Option<bool> {
         Mtr::index_latch(self, root)
+    }
+
+    fn savepoint(&self) -> usize {
+        Mtr::savepoint(self)
+    }
+
+    async fn commit_to_savepoint(
+        &mut self,
+        savepoint: usize,
+    ) -> Result<(), DbErr> {
+        Mtr::commit_to_savepoint(self, savepoint).await
     }
 
     fn modify_clock(&self, page: PageId) -> u64 {

@@ -1,0 +1,472 @@
+//! Values much larger than the log buffer, which are written and freed in
+//! many mini-transactions: a crash between two of them, a rollback, and
+//! the size of the log of freeing one.
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use crate::{
+        btr::{
+            btr0blob::{
+                BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_rec_field_ref_offset,
+            },
+            btr0btr::btr_get_size,
+        },
+        buf::pool::PoolImpl,
+        data::data0types::{
+            DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
+        },
+        dict::dict0mem::{
+            DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
+            DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_SHIFT, DICT_UNIQUE, DictTable,
+        },
+        fil::fil0types::FILL_NULL,
+        lock::lock0trx::IsolationLevel,
+        row::{
+            row0env::RowEnv,
+            row0ext::{BtrExtern, ExternRead},
+            row0ins::{InsNode, row_insert_for_client},
+            row0sel::{
+                CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
+            },
+            row0test::{Env, SPACE, key1, t1_row},
+            row0types::RowTable,
+            row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+        },
+        srv::KeyFormat,
+        tests::{test0crash::CrashIo, test0pool::PoolOpts},
+        trx::{trx0purge::TrxPurge, trx0trx::Trx},
+    };
+
+    /// The row format of the table: its page size, and whether a record
+    /// holds no prefix of an off-page column.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Format {
+        Compact,
+        Dynamic,
+        Compressed(usize),
+    }
+
+    impl Format {
+        fn zip_size(self) -> usize {
+            if let Format::Compressed(n) = self { n } else { 0 }
+        }
+
+        fn flags(self) -> u32 {
+            let zip =
+                DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
+            match self {
+                Format::Compact => DICT_TF_COMPACT,
+                Format::Dynamic => zip,
+                Format::Compressed(n) => {
+                    zip | ((n / 512).trailing_zeros() << DICT_TF_ZSSIZE_SHIFT)
+                }
+            }
+        }
+    }
+
+    /// Where the crash happens.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Crash {
+        /// While a new row's value is written.
+        Insert,
+        /// While the new value of a row with a short one is written.
+        Update,
+        /// While the rollback of an insert frees the value.
+        UndoInsert,
+        /// While the rollback of an update frees the new value.
+        UndoUpdate,
+    }
+
+    /// `len` bytes that zlib can't compress.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect()
+    }
+
+    fn c2(c1: u32) -> Vec<u8> {
+        format!("k{c1}").into_bytes()
+    }
+
+    async fn insert(
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+        c1: u32,
+        c3: &[u8],
+    ) {
+        let mut node = InsNode::new(t.clone());
+        node.row = t1_row(t, c1, Some(&c2(c1)), Some(c3));
+        row_insert_for_client(env, trx, &mut node).await.unwrap();
+        trx.mark_sql_stat_end();
+    }
+
+    async fn update(
+        e: &Env,
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        t: &Arc<RowTable>,
+        c1: u32,
+        old: &[u8],
+        new: &[u8],
+    ) {
+        let mut node = UpdNode::new(t.clone());
+        let mut io = e.io.mtr().await.unwrap();
+        let key = key1(t, 0, Some(&c1.to_be_bytes()));
+        assert!(node.position_on_ref(&mut io, &key).await.unwrap());
+        io.commit().await.unwrap();
+        node.update = row_upd_calc_diff(
+            t,
+            &t1_row(t, c1, Some(&c2(c1)), Some(old)),
+            &t1_row(t, c1, Some(&c2(c1)), Some(new)),
+        );
+        row_update_for_client(env, trx, &mut node).await.unwrap();
+        trx.mark_sql_stat_end();
+    }
+
+    /// `(c1, c3)` of the rows, and that `c3` has an index entry for each.
+    async fn rows(e: &Env, t: &RowTable) -> Vec<(u32, Vec<u8>)> {
+        let recs = e.scan(t.clust()).await;
+        let mut io = e.io.mtr().await.unwrap();
+        let mut out = vec![];
+        let mut prefixes = vec![];
+        for r in &recs {
+            assert!(!r.is_deleted());
+            let c1 =
+                u32::from_be_bytes(r.field(0).unwrap().try_into().unwrap());
+            let d = r.field(4).unwrap();
+            let c3 = if r.is_ext(4) {
+                BtrExtern { io: &mut io, index: &t.clust().def }
+                    .ext_full(d)
+                    .await
+                    .unwrap()
+            } else {
+                d.to_vec()
+            };
+            prefixes.push((Some(c3[..c3.len().min(10)].to_vec()), false));
+            out.push((c1, c3));
+        }
+        io.commit().await.unwrap();
+        drop(io);
+        prefixes.sort();
+        assert_eq!(e.keys(&t.indexes[2]).await, prefixes);
+        out
+    }
+
+    /// The first page and the length in the reference of row `c1`, if the
+    /// row exists and its value is off-page.
+    async fn reference(
+        e: &Env,
+        t: &RowTable,
+        c1: u32,
+    ) -> Option<(u32, usize)> {
+        let recs = e.scan(t.clust()).await;
+        let r = recs.iter().find(|r| {
+            r.field(0).unwrap() == c1.to_be_bytes() && r.is_ext(4)
+        })?;
+        let at = btr_rec_field_ref_offset(r.origin, &r.offsets, 4).unwrap();
+        let be32 =
+            |o: usize| u32::from_be_bytes(r.buf[o..o + 4].try_into().unwrap());
+        Some((
+            be32(at + BTR_EXTERN_PAGE_NO),
+            be32(at + BTR_EXTERN_LEN + 4) as usize,
+        ))
+    }
+
+    /// Pages the trees of `t` use.
+    async fn pages(e: &Env, t: &RowTable) -> Vec<usize> {
+        let mut io = e.io.mtr().await.unwrap();
+        let mut n = vec![];
+        for i in &t.indexes {
+            n.push(btr_get_size(&mut io, &i.def, true).await.unwrap());
+        }
+        n
+    }
+
+    /// Crashes at a random place of the log of `crash`, recovers and
+    /// checks that the rows and the used pages are what they were before.
+    /// Returns whether the value was incomplete after the redo.
+    async fn crash_and_recover(
+        format: Format,
+        crash: Crash,
+        seed: u64,
+    ) -> bool {
+        let io = CrashIo::new();
+        // With the small pool, pages of the value are written to the
+        // file, too, before it is complete.
+        let small = seed.is_multiple_of(3);
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        opts.zip_size = format.zip_size();
+        let mut e =
+            Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        let before = vec![(1, b"short 1".to_vec()), (2, noise(2, 60_000))];
+        {
+            let env = e.row_env(&[&t]);
+            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
+            let trx = trx.unwrap();
+            for (c1, c3) in &before {
+                insert(&env, &trx, &t, *c1, c3).await;
+            }
+            trx.commit().await.unwrap();
+        }
+        let n_pages = pages(&e, &t).await;
+        // Reopened, the engine writes through the doublewrite buffer.
+        let dir = e.shutdown().await;
+        opts.frames = if small { 48 } else { 1024 };
+        opts.backend = Some(io.backend());
+        let (e, ..) = Env::open(dir, opts.clone()).await.unwrap();
+        let env = e.row_env(&[&t]);
+        let log = &e.pool.as_ref().unwrap().log;
+
+        let big = noise(seed, 600_000);
+        let undo = matches!(crash, Crash::UndoInsert | Crash::UndoUpdate);
+        let n_writes = if small && !undo { 60 } else { 3 };
+        let crash_at = || {
+            io.crash_after(1 + seed * 7 % n_writes, seed, false);
+        };
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        if !undo {
+            crash_at();
+        }
+        let c1 = match crash {
+            Crash::Insert | Crash::UndoInsert => {
+                insert(&env, &trx, &t, 3, &big).await;
+                3
+            }
+            Crash::Update | Crash::UndoUpdate => {
+                update(&e, &env, &trx, &t, 1, &before[0].1, &big).await;
+                1
+            }
+        };
+        if undo {
+            log.flush_up_to(log.get_lsn()).await.unwrap();
+            io.crash_after(1, seed, false);
+            trx.rollback(&mut env.undoer()).await.unwrap();
+        } else {
+            std::mem::forget(trx);
+        }
+        log.flush_up_to(log.get_lsn()).await.unwrap();
+        io.crash_now();
+        drop(env);
+        let dir = e.crash();
+
+        opts.backend = None;
+        opts.frames = 1024;
+        let (e, report, recovered) =
+            Env::open(dir, opts.clone()).await.unwrap();
+        assert!(!report.found_corrupt_log);
+        let incomplete = match reference(&e, &t, c1).await {
+            // Not started, or the last page was freed.
+            None | Some((0 | FILL_NULL, _)) => false,
+            Some((_, len)) => len < 500_000,
+        };
+        let env = e.row_env(&[&t]);
+        e.sys
+            .rollback_or_clean_recovered(&recovered, &mut env.undoer())
+            .await
+            .unwrap();
+        let purge = TrxPurge::new(&e.sys);
+        purge.run_until_idle(&mut env.purger()).await.unwrap();
+        let what = format!("{format:?} {crash:?} {seed}");
+        e.validate(&t).await;
+        assert!(rows(&e, &t).await == before, "{what}: rows");
+        assert_eq!(pages(&e, &t).await, n_pages, "{what}: pages");
+
+        // The pages of the value can be used again.
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &trx, &t, 3, &big).await;
+        trx.commit().await.unwrap();
+        e.validate(&t).await;
+        let mut after = before;
+        after.push((3, big));
+        assert!(rows(&e, &t).await == after, "{what}: rows after an insert");
+        incomplete
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_crash_in_a_large_value_is_undone(
+        #[values(
+            Format::Compact,
+            Format::Dynamic,
+            Format::Compressed(8192),
+            Format::Compressed(1024)
+        )]
+        format: Format,
+        #[values(
+            Crash::Insert,
+            Crash::Update,
+            Crash::UndoInsert,
+            Crash::UndoUpdate
+        )]
+        crash: Crash,
+    ) {
+        let mut incomplete = 0;
+        for seed in 1..=5 {
+            incomplete +=
+                usize::from(crash_and_recover(format, crash, seed).await);
+        }
+        println!("{format:?} {crash:?}: {incomplete} of 5 incomplete");
+        assert!(incomplete >= 2, "only {incomplete} crashes hit the value");
+    }
+
+    /// Freeing a value logs little for each page, but a value of enough
+    /// pages would not fit in one mini-transaction either.
+    #[tokio::test]
+    async fn freeing_a_value_of_many_pages() {
+        let format = Format::Compressed(1024);
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        opts.zip_size = format.zip_size();
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        let env = e.row_env(&[&t]);
+        let n_pages = pages(&e, &t).await;
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &trx, &t, 1, &noise(1, 4_000_000)).await;
+        let log = &e.pool.as_ref().unwrap().log;
+        let start = log.get_lsn();
+        trx.rollback(&mut env.undoer()).await.unwrap();
+        let logged = log.get_lsn() - start;
+        println!("freeing 4 MB on pages of 1 KiB: {logged} bytes of log");
+        // Half of the log buffer of the test pool.
+        assert!(logged > 128 * 1024);
+        assert_eq!(rows(&e, &t).await, vec![]);
+        assert_eq!(pages(&e, &t).await, n_pages);
+        e.validate(&t).await;
+    }
+
+    /// The table `t1` without the index on `c3`: a DYNAMIC or COMPRESSED
+    /// table can't delete or change an off-page value that has one yet.
+    async fn table_without_blob_index(e: &mut Env, flags: u32) -> RowTable {
+        let mut t = DictTable::new("db/t1", SPACE, 3, flags);
+        t.id = 21;
+        let not_null = (DATA_NOT_NULL | DATA_UNSIGNED) as u32;
+        t.add_col("c1", DATA_INT as u32, not_null, 4);
+        t.add_col("c2", DATA_VARCHAR as u32, 0, 20);
+        t.add_col("c3", DATA_BLOB as u32, 0, 0);
+        let primary = DICT_CLUSTERED | DICT_UNIQUE;
+        e.create_table(t, &[("PRIMARY", primary, &[("c1", 0)])]).await
+    }
+
+    /// The value of a version: the version, then noise that depends on it.
+    fn value(version: u32) -> Vec<u8> {
+        let mut v = version.to_be_bytes().to_vec();
+        v.extend(noise(version.into(), 400_000 + 10_000 * version as usize));
+        v
+    }
+
+    /// While one task writes, commits, rolls back and purges values larger
+    /// than the log buffer, readers always see a whole committed value:
+    /// not one that is still being written, and not the pages of one that
+    /// is being freed.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn readers_see_only_whole_values(
+        #[values(
+            Format::Compact,
+            Format::Dynamic,
+            Format::Compressed(8192),
+            Format::Compressed(1024)
+        )]
+        format: Format,
+    ) {
+        // Too few frames for a value on pages of 1 KiB.
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        opts.zip_size = format.zip_size();
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = table_without_blob_index(&mut e, format.flags()).await;
+        let t = Arc::new(t);
+        let env = e.row_env(&[&t]);
+        let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
+        let trx = trx.unwrap();
+        insert(&env, &trx, &t, 1, &value(0)).await;
+        trx.commit().await.unwrap();
+        let e = Arc::new(e);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicU32::new(0));
+        let mut readers = vec![];
+        for level in
+            [IsolationLevel::RepeatableRead, IsolationLevel::ReadCommitted]
+        {
+            let (e, env, t) = (e.clone(), env.clone(), t.clone());
+            let (done, committed) = (done.clone(), committed.clone());
+            readers.push(tokio::spawn(async move {
+                let mut n = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let oldest = committed.load(Ordering::SeqCst);
+                    let trx = e.sys.trx_begin(level).await.unwrap();
+                    let mut pb = Prebuilt::new(t.clone(), 0);
+                    pb.search_tuple =
+                        key1(&t, 0, Some(&1u32.to_be_bytes())).into();
+                    row_search_for_client(
+                        &env,
+                        &trx,
+                        &mut pb,
+                        SrchMode::Ge,
+                        MatchMode::Exact,
+                        CurOp::MoveTo,
+                    )
+                    .await
+                    .unwrap();
+                    let rec = pb.current().unwrap().clone();
+                    let mut io = e.io.mtr().await.unwrap();
+                    let v = BtrExtern { io: &mut io, index: &t.clust().def }
+                        .ext_full(rec.field(4).unwrap())
+                        .await
+                        .unwrap();
+                    io.commit().await.unwrap();
+                    trx.commit().await.unwrap();
+                    let version =
+                        u32::from_be_bytes(v[..4].try_into().unwrap());
+                    assert!(version.is_multiple_of(2) && version >= oldest);
+                    assert!(v == value(version), "a part of {version}");
+                    n += 1;
+                }
+                n
+            }));
+        }
+        // Even versions are committed, odd ones are rolled back.
+        let mut current = value(0);
+        for version in 1..=8 {
+            let new = value(version);
+            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
+            let trx = trx.unwrap();
+            update(&e, &env, &trx, &t, 1, &current, &new).await;
+            if version % 2 == 0 {
+                trx.commit().await.unwrap();
+                committed.store(version, Ordering::SeqCst);
+                current = new;
+                TrxPurge::new(&e.sys)
+                    .run_until_idle(&mut env.purger())
+                    .await
+                    .unwrap();
+            } else {
+                trx.rollback(&mut env.undoer()).await.unwrap();
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        for r in readers {
+            assert!(r.await.unwrap() > 0);
+        }
+        e.validate(&t).await;
+    }
+}
