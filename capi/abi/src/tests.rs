@@ -465,6 +465,8 @@ unsafe fn fixture() -> (ib_tbl_sch_t, ib_crsr_t) {
 
 #[test]
 fn schema_errors() {
+    // Compressed tables depend on the configuration.
+    let _g = SERIAL.lock();
     // SAFETY: valid or deliberately NULL arguments.
     unsafe {
         let mut sch: ib_tbl_sch_t = null_mut();
