@@ -455,6 +455,25 @@ flushing, recovery, purge, page changes or DDL also updates the catalogue:
   notice a mistake.
 - Remove a scenario only if it can't happen any more.
 
+## Slow tests in full
+
+Some slow library tests do less in a normal run, so that it stays short. With
+`INNODB_FULL_TESTS=1` they do everything:
+
+| Test | Normal run | Full run |
+|---|---|---|
+| Crash tests of the pools (`crash_recovery_on_the_*_pool`) | two seeds for each format | six seeds for each format |
+| Models of past reads (`api0lsn_model_tests`) | one seed for each combination | two seeds for each combination |
+| `backward_locking_scans_meet_changes` | one key format for each pool, 12 rounds | both key formats, 25 rounds |
+| `ibuf_survives_restart` | one key format for each pool | both key formats |
+| `typed_and_normalized_databases_agree` | 16 seeds | 32 seeds |
+| Tests of dropped calls (`api0cancel_tests`) | search a part of the rows of a large table | search all rows |
+| `changes_do_not_follow_prev` | sets the wrong links every 200 changes | every 20 changes |
+
+CI runs them in full on `main`, in the job `power-failures`. Do the same before you
+merge a change to what they test. A new test that is too slow for the normal run asks
+`full_tests()` in `src/tests/test0utils.rs`.
+
 ## Useful commands
 
 ```sh
@@ -463,6 +482,7 @@ cargo test -- --nocapture          # show output
 RUST_LOG=debug cargo test fsp::    # tracing output (tracing-subscriber, env-filter)
 cargo test --lib crash_recovery -- --nocapture   # crash tests, with their summaries
 cargo test --lib concurrent_transactions -- --nocapture
+INNODB_FULL_TESTS=1 cargo test --lib            # the slow tests in full
 cargo test --release               # catch timing-sensitive or slow tests
 
 # The original 1.0.6 programs on the C library and on ours (needs the

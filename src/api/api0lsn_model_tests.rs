@@ -2,7 +2,8 @@
 //! every commit: at or above the history floor they must match exactly,
 //! below it they must fail.
 //!
-//! Each combination of the parameters has a seed of its own.
+//! Each combination of the parameters has a seed of its own, or the same two
+//! in a full run (`INNODB_FULL_TESTS`).
 //! `INNODB_LSN_SEEDS=n` runs the seeds below `n` with each instead.
 
 use std::{
@@ -21,6 +22,7 @@ use super::{api0lsn_tests::config_in, *};
 use crate::{
     innodb::innodb0types::Lsn,
     srv::{KeyFormat, Srv},
+    tests::test0utils::full_tests,
     trx::trx0purge::HistoryRetention,
 };
 
@@ -36,6 +38,7 @@ fn seeds(format: KeyFormat, redo: bool) -> std::ops::Range<u64> {
     let own = u64::from(format == KeyFormat::Normalized) * 2 + u64::from(redo);
     match std::env::var("INNODB_LSN_SEEDS") {
         Ok(n) => 0..n.parse().unwrap(),
+        Err(_) if full_tests() => 0..2,
         Err(_) => own..own + 1,
     }
 }
