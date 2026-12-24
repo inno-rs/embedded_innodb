@@ -413,7 +413,7 @@ impl<'t> Cursor<'t> {
         t.clone()
             .finish(async move {
                 if !rt.clust().is_unique() {
-                    s.reserve_row_id().await?;
+                    node.row_id = Some(s.new_row_id().await?);
                 }
                 row_insert_for_client(&s.row_env(), &t, &mut node).await
             })

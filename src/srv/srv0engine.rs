@@ -359,7 +359,7 @@ pub struct Srv {
     /// stamped in the system tablespace when it grows.
     file_format_max: tokio::sync::Mutex<u32>,
     /// The headroom kept for the row id counter (see
-    /// [`Srv::reserve_row_id`]).
+    /// [`Srv::new_row_id`]).
     row_id_flushed: tokio::sync::Mutex<u64>,
     /// No-WAL mode's LSN source (`None` when redo logging is on); used at
     /// shutdown to stamp the data files' flushed LSN.
@@ -1144,13 +1144,11 @@ impl Srv {
         self.row.table(id)
     }
 
-    /// Keeps the row id counter on disk ahead of the ids handed out: called
-    /// before an insert into a table with a generated clustered index.
-    /// After a crash, `dict_boot` starts from the stored value rounded up
-    /// plus `DICT_HDR_ROW_ID_WRITE_MARGIN`; the stored value is refreshed
-    /// whenever fewer than half a margin of ids are left, in a
-    /// mini-transaction logged before the insert's.
-    pub async fn reserve_row_id(&self) -> Result<(), DbErr> {
+    /// `dict_sys_get_new_row_id`: a row id for a table without a unique
+    /// clustered index. The dictionary header is written first if the next
+    /// start could give out the same id. This is one step, because any number
+    /// of inserts can be between here and the use of their ids.
+    pub async fn new_row_id(&self) -> Result<u64, DbErr> {
         use crate::dict::dict0boot::DICT_HDR_ROW_ID_WRITE_MARGIN as M;
         let mut stored = self.row_id_flushed.lock().await;
         let next = self.row.row_ids.peek();
@@ -1158,7 +1156,7 @@ impl Srv {
             self.dict_hdr.flush_row_id(next).await.map_err(dict_err)?;
             *stored = next;
         }
-        Ok(())
+        self.row.row_ids.next()
     }
 
     /// Counts a transaction commit that wrote the log, for the status
