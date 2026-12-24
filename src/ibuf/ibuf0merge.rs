@@ -61,9 +61,8 @@ use crate::{
             MatchCache, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search_with_match,
         },
         page0page::{
-            PAGE_DIR_SLOT_SIZE, page_dir_calc_reserved_space_low,
-            page_get_infimum_rec, page_get_max_insert_size,
-            page_get_max_trx_id, page_has_prefixes,
+            page_dir_calc_reserved_space, page_get_infimum_rec,
+            page_get_max_insert_size, page_get_max_trx_id, page_has_prefixes,
             page_header_reset_last_insert_logged, page_is_comp, page_is_leaf,
             page_rec_get_next, page_rec_is_supremum,
             page_update_max_trx_id_zip,
@@ -219,8 +218,8 @@ impl Ibuf {
                     });
                     let (entry, dummy) = rec.build_entry()?;
                     volume += rec_get_converted_size(&dummy, &entry, 0)?
-                        + page_dir_calc_reserved_space_low(
-                            PAGE_DIR_SLOT_SIZE,
+                        + page_dir_calc_reserved_space(
+                            frame(&mut mtr, page).await?,
                             1,
                         );
                     if volume

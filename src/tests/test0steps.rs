@@ -350,17 +350,17 @@ fn a_crash_in_the_insert_buffer() {
     let run = |stride, bug| {
         let prepare = async |w: &mut Work| {
             let trx = begin(&w.e).await;
-            let ops = put(1..1500, 1000);
+            let ops = put(1..2000, 1000);
             w.change(&trx, &ops, false).await;
             w.commit(trx, &ops).await;
         };
         // The restart after this has emptied the buffer pool.
         crash_after_each_step(stride, bug, prepare, async |w| {
             let trx = begin(&w.e).await;
-            let ops = put(2000..2150, 5000);
-            w.change(&trx, &ops[..145], false).await;
+            let ops = put(2000..2200, 5000);
+            w.change(&trx, &ops[..195], false).await;
             w.die(bug.is_none());
-            w.change(&trx, &ops[145..], false).await;
+            w.change(&trx, &ops[195..], false).await;
             w.commit(trx, &ops).await;
             let ibuf = &w.e.srv().unwrap().ibuf;
 
