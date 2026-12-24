@@ -264,7 +264,6 @@ scenarios!(
     idx_control,
     idx_after_open,
     idx_upper_only,
-    client_cmp,
     idx_upper_after,
     idx_upper,
     idx_prefix,

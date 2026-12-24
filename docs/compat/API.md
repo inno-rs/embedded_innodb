@@ -9,7 +9,7 @@ The files used are `include/api0api.h` (2280 lines), `include/db0err.h`, `api/ap
 
 **Rust tree surveyed:** `src/` of this worktree (about 38.8k lines). Modules: `api/api0kv.rs`, `srv/srv0srv.rs`, `innodb/innodb0types.rs`, `trx/*`, `dict/*`, `row/row0ins.rs`, `btr/*`, `lock/*`, `que/*`, `data/*`, and the others.
 
-**Rust API:** the public module `innodb::api` (`src/api/`) now declares a Rust counterpart for each of the 111 functions; its module documentation maps every function to its Rust item and says whether it is implemented or still returns `DB_UNSUPPORTED`. The status columns below describe the engine as surveyed for this inventory and are not updated per call.
+**Rust API:** the public module `innodb::api` (`src/api/`) now declares a Rust counterpart for 110 of the 111 functions (all but `ib_set_client_compare`); its module documentation maps every function to its Rust item and says whether it is implemented or still returns `DB_UNSUPPORTED`. The status columns below describe the engine as surveyed for this inventory and are not updated per call.
 
 ## How to read the tables
 
@@ -17,7 +17,7 @@ The files used are `include/api0api.h` (2280 lines), `include/db0err.h`, `api/ap
   * `exists`: an equivalent Rust function with comparable semantics is implemented (no `todo!` or `unimplemented!`).
   * `partial`: a Rust function plays the role of this API call, but it is incomplete, a stub (for example it returns `Ok` and does nothing), or its semantics differ materially.
   * `missing`: nothing in Rust plays this role. Internal layers it would need may exist.
-* **C ABI**: all 111 functions are exported by the `innodb-capi` crate (`capi/`, header `capi/include/innodb.h`) with the 1.0.6 names, signatures and error codes, delegating to `innodb::api`; each behaves as its Rust API counterpart does today. See the book chapter "C ABI". This is not repeated per row.
+* **C ABI**: 110 of the 111 functions are exported (all but `ib_set_client_compare`) by the `innodb-capi` crate (`capi/`, header `capi/include/innodb.h`) with the 1.0.6 names, signatures and error codes, delegating to `innodb::api`; each behaves as its Rust API counterpart does today. See the book chapter "C ABI". This is not repeated per row.
 * **Layers** are the internal subsystems the C implementation drives. `os`, `fil`, `buf`, `mtr/log`, `fsp`, `btr/pcur`, `page/rem`, `dict`, `row`, `trx`, `undo`, `mvcc` (read view), `lock`, `recv` (recovery), `srv`, and `pars/que` (SQL graph) are used as defined in the task. `row` includes `row0merge`/`ddl0ddl` for DDL. `data` covers dtuple/dfield.
 * Errors: an "asserts" note means the C code uses `ut_a()` (process abort) rather than returning an error. A compatible port must decide whether to reproduce that.
 
@@ -195,14 +195,14 @@ A tuple is `{type: TPL_ROW|TPL_KEY, index, dtuple, heap}`. Integers are stored b
 
 | # | C signature | Semantics | Layers | Rust |
 |---|---|---|---|---|
-| 106 | `void ib_set_client_compare(ib_client_cmp_t client_cmp_func)` | Sets the global `ib_client_compare`, which is used by `rem0cmp` for DATA_BLOB, DATA_CLIENT, DATA_VARCLIENT and DATA_DECIMAL, and for custom types. The default is `ib_default_compare` (memcmp, then length). | page/rem | missing (`rem::rem0cmp` has no client hook) |
+| 106 | `void ib_set_client_compare(ib_client_cmp_t client_cmp_func)` | Sets the global `ib_client_compare`, which is used by `rem0cmp` for DATA_BLOB, DATA_CLIENT, DATA_VARCLIENT and DATA_DECIMAL, and for custom types. The default is `ib_default_compare` (memcmp, then length). | page/rem | removed on purpose: normalised keys fix the order of an index when it is written, so these types always compare as plain bytes, the 1.0.6 default |
 | 107 | `void ib_logger_set(ib_msg_log_t ib_msg_log, ib_msg_stream_t ib_msg_stream)` | Replaces the global logger function and its stream (`fprintf`-compatible). | srv/ut | missing (Rust uses `tracing`) |
 | 108 | `const char* ib_strerror(ib_err_t db_errno)` | Static message for each code (see §7). Unknown codes give `"Unknown error"`. | — | missing |
 | 109 | `ib_err_t ib_status_get_i64(const char* name, ib_i64_t* dst)` | Case-insensitive (`ib_utf8_strcasecmp`) lookup among the 41 names in §9. Refreshes `export_vars` (`srv_export_innodb_status`) and widens ulint/ibool to i64. Returns `DB_NOT_FOUND`, or `DB_DATA_MISMATCH` for a non-int type (none exist in 1.0.6). | srv, buf, log, lock, row | missing |
 | 110 | `ib_err_t ib_exec_sql(const char* sql, ib_ulint_t n_args, ...)` | Runs InnoDB internal SQL (`que_eval_sql`) in a new client trx under the dict mutex. Commits, or rolls back on error. Args are typed varargs triplets: `IB_CHAR/IB_VARCHAR, name, value` (a `$` prefix means an identifier, `:` a literal); `IB_INT, len, signed, name, value`; `IB_SYS, name, func, arg` (a user function). **Asserts that the SQL succeeded.** | pars/que, row, dict, trx, lock | missing |
 | 111 | `ib_err_t ib_exec_ddl_sql(const char* sql, ib_ulint_t n_args, ...)` | Same, but in a background trx holding the X dictionary latch for the whole query. | pars/que, dict, trx | missing |
 
-**Exported data symbol:** `extern ib_client_cmp_t ib_client_compare;`. Rust: missing.
+**Exported data symbol:** `extern ib_client_cmp_t ib_client_compare;`. Rust: removed together with `ib_set_client_compare`.
 
 **Header macros** are not functions; they expand to `ib_table_schema_add_col` / `ib_cfg_set`. All are missing in Rust.
 
@@ -248,7 +248,7 @@ All of these are missing in Rust.
 | `ib_msg_stream_t` | `FILE*` | | missing |
 | `ib_cb_t` | `void (*)(void)` | generic callback (`pre_rollback_hook`) | missing |
 | `ib_msg_log_t` | `int (*)(ib_msg_stream_t, const char*, ...)` | fprintf-like | missing |
-| `ib_client_cmp_t` | `int (*)(const ib_col_meta_t*, const ib_byte_t*, ib_ulint_t, const ib_byte_t*, ib_ulint_t)` | returns 1/0/-1 | missing |
+| `ib_client_cmp_t` | `int (*)(const ib_col_meta_t*, const ib_byte_t*, ib_ulint_t, const ib_byte_t*, ib_ulint_t)` | returns 1/0/-1 | removed with `ib_set_client_compare` |
 | `ib_schema_visitor_table_all_t` | `int (*)(void* arg, const char* name, int name_len)` | | missing |
 | `ib_schema_visitor_table_t` | `int (*)(void*, const char* name, ib_tbl_fmt_t, ib_ulint_t page_size, int n_cols, int n_indexes)` | | missing |
 | `ib_schema_visitor_table_col_t` | `int (*)(void*, const char* name, ib_col_type_t, ib_ulint_t len, ib_col_attr_t)` | | missing |
@@ -454,4 +454,4 @@ HailDB 2.3.2 reports API version **6.0.0**; 1.0.6 reports 3.0.0.
   * `ib_col_type_t`, `ib_tbl_fmt_t`, `ib_col_attr_t`, `ib_lck_mode_t`, `ib_srch_mode_t`, `ib_match_mode_t`, `ib_trx_state_t`, `ib_trx_level_t`, `ib_shutdown_t`, `ib_cfg_type_t` and `ib_schema_visitor_version_t` are unchanged.
   * `IB_SQL_NULL`, `IB_N_SYS_COLS`, `MAX_TEXT_LEN` and the `IB_MAX_*` constants are unchanged.
 * **Config and status names:** the same 36 config names and 41 status names. Defaults and flags were not compared.
-* **Implication:** a 1.0.6-compatible library should export exactly the 111 symbols listed in §1–§6, plus `ib_client_compare`. Adding the HailDB extras is optional and ABI-additive. Code built against HailDB can only link if the 4 symbols it removed stay exported, which 1.0.6 requires anyway.
+* **Implication:** a 1.0.6-compatible library should export exactly the 111 symbols listed in §1–§6, plus `ib_client_compare`. Ours exports 110: it leaves out `ib_set_client_compare` and that variable, so a program that uses them does not link. Adding the HailDB extras is optional and ABI-additive. Code built against HailDB can only link if the 4 symbols it removed stay exported, which 1.0.6 requires anyway.

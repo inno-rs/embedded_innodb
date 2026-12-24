@@ -1,9 +1,15 @@
 # Embedded InnoDB 1.0.6 on-disk format reference
 
-Target: byte compatibility with Embedded InnoDB 1.0.6 (1.0.6.6750).
+Target: byte compatibility with Embedded InnoDB 1.0.6 (1.0.6.6750) for indexes with typed keys.
 Reference source: `nextgres/oss-embedded-innodb` @ `20f627d05773b6fdc7eb25059882e10e96dc6525` (GPLv2).
 All citations are `path:line` relative to the reference root. Offsets are decimal unless prefixed `0x`.
 Values marked *(derived)* are computed from the cited constants. They are not literal in the source.
+
+**Which files this covers.** Files written by 1.0.6 can be opened, and their
+indexes stay in the format described here. Indexes created with the default
+settings hold normalised keys instead
+([`normalized-keys.md`](../design/normalized-keys.md)), and 1.0.6 cannot read
+them. `INNODB_KEY_FORMAT=typed` creates new indexes in the format described here.
 
 ---
 

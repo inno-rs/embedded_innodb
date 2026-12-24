@@ -137,7 +137,7 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 | Test | LOC | What | In 1.0.6 API? |
 |---|---|---|---|
 | `bug579934_open_index_by_name_segv` | 238 | `ib_cursor_open_index_using_name(crsr,"foobar")` → `DB_TABLE_NOT_FOUND`, no segfault | **Yes**: port as a regression in Phase 1 |
-| `ib_client_compare` | 542 | `ib_set_client_compare` custom collation + `ib_cursor_prev` + full CRUD | **Yes** (both exist in 1.0.6): Phase 1 |
+| `ib_client_compare` | 542 | `ib_set_client_compare` custom collation + `ib_cursor_prev` + full CRUD | No longer: both exist in 1.0.6, but our library does not provide `ib_set_client_compare` |
 | `ib_duplicate_key_name` | 300 | `ib_get_duplicate_key` reports offending index | No (HailDB-only) |
 | `ib_panic` | 77 | `ib_set_panic_handler`, `ib_error_inject` | No |
 | `ib_table_statistics` | 363 | `ib_get_table_statistics`, `ib_update_table_statistics`, `ib_get_index_stat_n_diff_key_vals` | No |
@@ -156,7 +156,7 @@ HailDB has the same 1.0.6 programs with small edits (e.g. `ib_ddl` 63 changed li
 | Files on disk | `srv0srv::Config::default()` uses `data_home="/tmp/"`, `log_dir="/tmp/"`. Fil tests create `/tmp/test_<uuid>.ibd`, but several reuse fixed `space_id` 20/0. `tempfile` is a normal dependency (should be a dev-dependency) and is **not used** by tests. Leftover files are not removed. |
 | Global state | `ut0ut::GLOBAL_RUNTIME` (`Lazy<tokio Runtime>`), `#[ctor]` tracing init in `ut0dbg`. No engine singleton yet. |
 | Parallel safety | **Not assumed**: CI (`.github/workflows/rust.yml`) runs `cargo test -- --test-threads=1` on toolchain 1.88, while `rust-toolchain.toml` pins 1.89.0. Shared `/tmp` names and fixed space ids make parallel runs fragile. |
-| API layer | `innodb::api` (`src/api/api0*.rs`) declares the Rust form of all 111 `ib_*` functions; pure calls work, storage-backed calls return `DB_UNSUPPORTED` (see API.md). |
+| API layer | `innodb::api` (`src/api/api0*.rs`) declares the Rust form of 110 of the 111 `ib_*` functions; pure calls work, storage-backed calls return `DB_UNSUPPORTED` (see API.md). |
 | Differential harness | Workspace crate `harness/` (not published): `Engine` trait, `ModelEngine` reference model, `InnodbEngine` (over `innodb::api`), `COracleEngine` (feature `c-oracle`, over `oracle/innodb-oracle`), proptest generators, lock-step runner, ported scenarios. See §6. |
 
 ---
@@ -221,7 +221,7 @@ Every on-disk structure has at least one byte-exact golden test against the 1.0.
 | 2 | `ib_shutdown` (repeat init/shutdown; vars reset to defaults) | L11 lifecycle |
 | 3 | `ib_logger`, `ib_status` | Boot |
 | 4 | `ib_tablename` | Boot + SCH validation |
-| 5 | `ib_cursor`, `ib_search`, HailDB `ib_client_compare` | L5 pcur + match modes |
+| 5 | `ib_cursor`, `ib_search` | L5 pcur + match modes |
 | 6 | `ib_test1`, `ib_types`, `ib_test3` | L7 + L8 commit |
 | 7 | `ib_update`, `ib_index`, HailDB `bug579934` | L7 PK update, prefix uniqueness, L9 X-lock stub OK |
 | 8 | `ib_test2`, `ib_test5` (scaled) | BLOB extern, sec-index cluster access, table drop |

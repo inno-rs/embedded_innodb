@@ -5,7 +5,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use super::{
-    api0eng::{EngineInner, TableMeta, default_compare},
+    api0eng::{EngineInner, TableMeta},
     *,
 };
 
@@ -440,11 +440,7 @@ fn tuple_strings_floats_and_copy() {
 }
 
 fn test_engine() -> Arc<EngineInner> {
-    Arc::new(EngineInner {
-        config: Mutex::new(Config::new()),
-        client_compare: Mutex::new(default_compare),
-        srv: None,
-    })
+    Arc::new(EngineInner { config: Mutex::new(Config::new()), srv: None })
 }
 
 fn test_table() -> Arc<TableMeta> {
@@ -1315,99 +1311,6 @@ async fn newer_file_format_is_refused() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let r = Engine::startup(config_in(dir.path()), Some("Barracuda")).await;
     assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Error));
-}
-
-/// The comparison of [`client_compare_orders_indexes`]: reverses the order
-/// of `IB_COL_CUSTOM1` columns only, so that installing it (process-wide,
-/// as `ib_set_client_compare`) does not disturb other tests.
-fn reverse_client_type(
-    meta: &ColMeta,
-    a: &[u8],
-    b: &[u8],
-) -> std::cmp::Ordering {
-    if meta.attr.contains(ColAttr::CUSTOM1) { b.cmp(a) } else { a.cmp(b) }
-}
-
-/// `ib_set_client_compare`: B-tree order and searches on
-/// `IB_VARCHAR_ANYCHARSET` / `IB_CHAR_ANYCHARSET` columns follow the
-/// installed comparison (`cmp_whole_field`), which gets the column's
-/// type and attributes (not its client type, which 1.0.6 does not keep in
-/// the dictionary). 1.0.6 orders keys inserted as b, a, c as
-/// c, b, a with a reversing comparison.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_compare_orders_indexes() {
-    let dir = tempfile::tempdir().unwrap();
-    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
-        .await
-        .unwrap();
-    e.set_client_compare(reverse_client_type);
-    e.database_create("db").await.unwrap();
-    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-    trx.schema_lock_exclusive().await.unwrap();
-    let mut s = TableSchema::new("db/cc", TblFmt::Compact, 0).unwrap();
-    let rev = ColAttr::CUSTOM1;
-    s.add_col("k", ColType::VarcharAnycharset, ColAttr::NOT_NULL | rev, 0, 10)
-        .unwrap();
-    s.add_col("v", ColType::CharAnycharset, rev, 0, 4).unwrap();
-    {
-        let mut pk = s.add_index("PRIMARY").unwrap();
-        pk.add_col("k", 0).unwrap();
-        pk.set_clustered();
-    }
-    s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
-    trx.table_create(&s).await.unwrap();
-    trx.commit().await.unwrap();
-
-    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-    let mut c = e.open_table("db/cc", Some(&trx)).await.unwrap();
-    c.lock(LckMode::Ix).await.unwrap();
-    let mut row = c.clust_read_tuple_create();
-    for (k, v) in [("b", "y"), ("a", "z"), ("c", "x")] {
-        row.clear();
-        row.col_set_value(0, Some(k.as_bytes())).unwrap();
-        row.col_set_value(1, Some(v.as_bytes())).unwrap();
-        c.insert_row(&row).await.unwrap();
-    }
-    let mut keys = Vec::new();
-    let mut r = c.first().await;
-    while r.is_ok() {
-        row.clear();
-        c.read_row(&mut row).await.unwrap();
-        keys.push(
-            String::from_utf8(row.col_get_value(0).unwrap().unwrap().to_vec())
-                .unwrap(),
-        );
-        r = c.next().await;
-    }
-    assert_eq!(keys, ["c", "b", "a"]);
-    // A search lands where the comparison says.
-    let mut key = c.clust_search_tuple_create();
-    key.col_set_value(0, Some(b"b")).unwrap();
-    assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result().unwrap(), 0);
-    key.clear();
-    key.col_set_value(0, Some(b"bb")).unwrap();
-    // "bb" sorts before "b" in reverse: the first row >= "bb" is "b".
-    assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result().unwrap(), -1);
-    row.clear();
-    c.read_row(&mut row).await.unwrap();
-    assert_eq!(row.col_get_value(0).unwrap().unwrap(), b"b");
-    // The secondary index is in reverse order too. Its read tuple is
-    // filled by column number, as 1.0.6: `v` is column 1.
-    let mut ic = c.open_index_using_name("by_v").await.unwrap();
-    let mut sec = ic.sec_read_tuple_create();
-    let mut vals = Vec::new();
-    let mut r = ic.first().await;
-    while r.is_ok() {
-        sec.clear();
-        ic.read_row(&mut sec).await.unwrap();
-        vals.push(sec.col_get_value(1).unwrap().unwrap()[0]);
-        r = ic.next().await;
-    }
-    assert_eq!(vals, b"zyx");
-    drop(ic);
-    drop(c);
-    trx.commit().await.unwrap();
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// The `ib_cfg` variables that reach the engine: their startup values

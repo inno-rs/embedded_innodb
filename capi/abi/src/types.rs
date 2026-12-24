@@ -54,16 +54,6 @@ pub type ib_msg_stream_t = *mut c_void;
 /// `ib_msg_log_t`: a logger with `fprintf` semantics.
 pub type ib_msg_log_t =
     Option<unsafe extern "C" fn(ib_msg_stream_t, *const c_char, ...) -> c_int>;
-/// `ib_client_cmp_t`.
-pub type ib_client_cmp_t = Option<
-    unsafe extern "C" fn(
-        col_meta: *const ib_col_meta_t,
-        p1: *const ib_byte_t,
-        p1_len: ib_ulint_t,
-        p2: *const ib_byte_t,
-        p2_len: ib_ulint_t,
-    ) -> c_int,
->;
 
 /// `ib_col_meta_t`.
 #[repr(C)]
