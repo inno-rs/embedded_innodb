@@ -744,6 +744,7 @@ impl Recovery {
             n_pages_applied: self.recv_sys.n_pages_applied,
             n_batches: self.recv_sys.n_batches,
         };
+        probe!(PagesRecovered { up_to: report.recovered_lsn });
         Ok((self.log, report))
     }
 }

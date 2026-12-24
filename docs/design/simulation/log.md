@@ -322,7 +322,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: by luck | Risk: high | Tool: Sim+events
 - What meets what: `restore_pages`, the apply batches (log/log0recovery.rs:526, 651) and the rewritten checkpoint (909), each interrupted, several times in a row.
 - Rule: any number of interrupted recoveries leads to the same state as a single complete one.
-- Now: Sim's failures can fall into recovery. No test forces each step. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
+- Now: Sim's failures fall into recovery in 2 of 5 runs, and `power_failures` fails if none does. No test forces each step. This includes the case where recovery's own doublewrite batch overwrites the only good copy of a page.
 
 ### E4. The process is killed, recovery runs, then the power fails
 - Coverage: covered | Risk: high | Tool: Sim

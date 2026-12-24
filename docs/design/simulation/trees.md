@@ -82,7 +82,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
 | D18 | **An error ends the background log task for good** (`?` in `LogBackgroundTask`, `log0log.rs:1219-1224`). After one failed page write nobody flushes the log each second or makes checkpoints. | A passing error is retried, or the engine says that it is broken. | none | P4 | medium |
-| D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | by luck: `log_margins_flush_...` covers the resident page. Only Sim crashes in recovery | Sim | high |
+| D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | covered: `log_margins_flush_...` for the resident page; `power_failures` crashes in recovery, compares the contents afterwards, and fails if no run crashed there | Sim | high |
 | D20 | **The image written is of a page X-latched again right after the copy** (S is dropped before the write). | The staging copy is used, never the frame. | by luck: `redirty_during_write_stays_dirty`; the code never reads the frame after the copy | P1; P4 | medium |
 
 ## E. Dropping spaces, growing them, shutting down
@@ -201,7 +201,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | L1 | **Any kill of the process, three pools.** | Rows as committed; trees and spaces valid. | covered: `engine_crash` | — | high |
-| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). It has no counters that show which of the situations above it reached | Sim+events, and counters | high |
+| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). It counts only torn pages and crashes in recovery and in checkpoints, not the situations above | Sim+events, and counters | high |
 | L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | covered: `statement_dropped_at_an_io`, `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_a_lock_wait` | **cancellation at the nth poll**, then validate; no new plumbing | high |
 | L4 | **An I/O error at any I/O, once.** | The statement fails or the engine stops; never a damaged tree. | none | **P4: fail the nth I/O**, then validate | high |
 | L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | by luck: crash tests with 32 and 48 frames have one task | real threads | high |
@@ -301,7 +301,7 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 16 | 8 | 0 | 24 |
-| by luck | 32 | 21 | 4 | 57 |
+| covered | 17 | 8 | 0 | 25 |
+| by luck | 31 | 21 | 4 | 56 |
 | none | 30 | 17 | 7 | 54 |
 | Sum | 78 | 46 | 11 | 135 |

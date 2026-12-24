@@ -92,6 +92,16 @@ it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
 - A checkpoint passes no change whose page is not synced. This looks at changes since the
   last start, not at those that recovery repeats.
 
+**Did it happen?** A run also counts the rare cases among its events (`CASES` in
+`src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
+recovery, and one during a checkpoint. `power_failures` adds them up over all seeds and
+fails if one never came up, as the test would then not test what it is for. That takes 40
+runs: the normal local run has 40 and CI has 300, so both check it. With fewer, the counts
+are only printed. The same seeds always give the same counts, so this can fail only after
+a change of the engine or the test. Each case comes up in more than a third of the runs;
+if one is suddenly missing in all of them, that is hardly bad luck, and the change has made
+it impossible.
+
 A test can also stop the engine at an event and cut the power there, see
 `a_crash_between_the_log_and_the_answer`. In a release build `probe!` expands to nothing.
 `.github/check-release.sh` checks that no name of an event is in the release library.

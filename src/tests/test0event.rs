@@ -71,6 +71,20 @@ pub(crate) struct LogRecovered {
     pub(crate) up_to: Lsn,
 }
 
+/// Recovery has replaced a page that was written only in part by its copy
+/// in the doublewrite buffer. This is before [`LogRecovered`].
+#[derive(Debug, Clone)]
+pub(crate) struct TornPageRestored {
+    pub(crate) page: PageId,
+}
+
+/// Recovery has repeated all changes in the log, and the pages are synced.
+/// What open transactions did is still to be undone.
+#[derive(Debug, Clone)]
+pub(crate) struct PagesRecovered {
+    pub(crate) up_to: Lsn,
+}
+
 /// A mini-transaction has changed a page in the buffer pool. Its log is
 /// `start..end`.
 #[derive(Debug, Clone)]
@@ -93,6 +107,14 @@ pub(crate) struct PageWritten {
     pub(crate) page: PageId,
     /// The newest change in what was written.
     pub(crate) lsn: Lsn,
+}
+
+/// A checkpoint was asked for that begins with a flush of the pages. The
+/// engine also makes some without, which begin with [`CheckpointStarted`].
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointRequested {
+    /// Pages with changes before this are written first (all if `None`).
+    pub(crate) flush_to: Option<Lsn>,
 }
 
 /// A checkpoint is about to be written: if it reaches the disk, recovery

@@ -41,6 +41,7 @@ use crate::{
         TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO, TRX_SYS_SPACE,
         TrxSysHeader,
     },
+    ut::ut0probe::probe,
 };
 
 /// Pages per block (`TRX_SYS_DOUBLEWRITE_BLOCK_SIZE`).
@@ -199,6 +200,9 @@ impl DblwrArea {
                     return Err(DbErr::Corruption);
                 }
                 store.write_page(space_id, page_no, &page).await?;
+                probe!(TornPageRestored {
+                    page: PageId { space_id, page_no }
+                });
                 restored += 1;
             }
         }

@@ -48,6 +48,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::{
+    test0cases,
     test0event::Recorder,
     test0rules,
     test0sim::{Disk, Hash, Options, Reveal, Rng, Skip, seed_thread},
@@ -865,10 +866,11 @@ fn simulate(seed: u64, opts: Options) -> String {
     }
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
-         flush_log_at_trx_commit={mode}, {flush_method}",
+         flush_log_at_trx_commit={mode}, {flush_method}; {}",
         disk.hash(),
         disk.steps(),
-        model.lock().n_commits
+        model.lock().n_commits,
+        test0cases::report(&events.trace())
     )
 }
 
@@ -1029,7 +1031,7 @@ mod tests {
     }
 
     /// Runs seeds 1 to `n`, or `TURMOIL_SEED` alone, on several processors.
-    /// Fails if one fails.
+    /// Fails if one fails, or if a rare case came up in none of them.
     fn run_all(n: u64, opts: Options) {
         let seeds = match env("TURMOIL_SEED") {
             Some(s) => s..=s,
@@ -1037,6 +1039,7 @@ mod tests {
         };
         let next = Mutex::new(seeds);
         let failed = Mutex::new(BTreeSet::new());
+        let passed = Mutex::new(Vec::new());
         let n = std::thread::available_parallelism().map_or(2, |n| n.get());
         std::thread::scope(|s| {
             for _ in 0..n.min(8) {
@@ -1044,7 +1047,10 @@ mod tests {
                     loop {
                         let Some(seed) = next.lock().next() else { return };
                         match run(seed, opts) {
-                            Ok(line) => println!("{line}"),
+                            Ok(line) => {
+                                println!("{line}");
+                                passed.lock().push(line);
+                            }
                             Err(out) => {
                                 println!("seed {seed} failed:\n{out}");
                                 failed.lock().insert(seed);
@@ -1059,6 +1065,7 @@ mod tests {
             failed.is_empty(),
             "seeds {failed:?} failed; run one again with TURMOIL_SEED"
         );
+        test0cases::check(&passed.into_inner());
     }
 
     #[test]
