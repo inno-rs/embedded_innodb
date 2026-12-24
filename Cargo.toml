@@ -107,11 +107,6 @@ harness = false
 name = "key_prefix_search"
 harness = false
 
-# Tests compute a lot, and run about six times as fast with this. Debug
-# assertions and overflow checks stay on.
-[profile.test]
-opt-level = 1
-
 # The models in spec/ look at millions of states, also in tests.
 [profile.dev.package.spec]
 opt-level = 3
