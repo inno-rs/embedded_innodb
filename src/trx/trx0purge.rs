@@ -512,8 +512,8 @@ impl TrxPurge {
             self.sub_history_len(removed)?;
             r?;
         }
-        // Drop commit-LSN entries for the history freed up to limit_trx_no.
-        self.sys.prune_commit_lsn(limit_trx_no);
+        // Drop commit log entries for the history freed up to limit_trx_no.
+        self.sys.prune_commit_log(limit_trx_no);
         Ok(())
     }
 

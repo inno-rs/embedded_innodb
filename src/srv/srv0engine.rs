@@ -1076,6 +1076,12 @@ impl Srv {
         self.vars.print_verbose_log.load(Ordering::Relaxed)
     }
 
+    /// The LSN of the last change made. Unlike `log.get_lsn()` it also
+    /// advances in no-WAL mode.
+    pub fn current_lsn(&self) -> Lsn {
+        self.stack.log.current_lsn()
+    }
+
     /// Reader-safe LSN-keyed MVCC trim: reclaims old row versions and undo
     /// of transactions committed at or before `lsn`, bounded by the oldest
     /// open read view so no active consistent read is disturbed. The

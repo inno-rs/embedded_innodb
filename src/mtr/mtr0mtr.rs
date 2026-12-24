@@ -194,6 +194,16 @@ pub enum LogSink {
 }
 
 impl LogSink {
+    /// The end LSN of the last mini-transaction that logged something.
+    /// Without redo it comes from the in-memory counter; the redo log's
+    /// own LSN stands still then.
+    pub fn current_lsn(&self) -> Lsn {
+        match self {
+            LogSink::Redo(l) => l.get_lsn(),
+            LogSink::NoRedo(l) => l.current(),
+        }
+    }
+
     /// Write and flush the log up to its current end (`log_write_up_to`
     /// with flush; a transaction commit with
     /// `innodb_flush_log_at_trx_commit = 1`; with `flush_method = nosync`

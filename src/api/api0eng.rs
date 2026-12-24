@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use crate::{
     buf::pool::{Eviction, PoolImpl, api::BufferPool},
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
-    innodb::innodb0types::UNIV_PAGE_SIZE,
+    innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, Srv, SrvConfig, SrvShutdown,
         SrvStartup, srv0dict::SrvDdl,
@@ -659,6 +659,13 @@ impl Engine {
     /// `ib_trx_begin`: starts a transaction at the given isolation level.
     pub async fn trx_begin(&self, level: TrxLevel) -> Result<Trx> {
         Trx::begin(self.inner.clone(), level).await
+    }
+
+    /// The LSN of the last change made: the commits that have returned by
+    /// now have commit LSNs ([`Trx::commit_with_lsn`]) at or below it. An
+    /// extension, not in 1.0.6.
+    pub fn current_lsn(&self) -> Result<Lsn> {
+        Ok(self.inner.srv()?.current_lsn())
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name

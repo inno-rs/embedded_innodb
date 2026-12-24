@@ -156,6 +156,15 @@ impl PageEnv {
         }
     }
 
+    /// The end LSN of the last mini-transaction (see
+    /// [`LogSink::current_lsn`]); `None` for in-memory pages.
+    pub fn current_lsn(&self) -> Option<Lsn> {
+        match self {
+            PageEnv::Mem(_) => None,
+            PageEnv::Pool(s) => Some(s.log.current_lsn()),
+        }
+    }
+
     /// Whether `other` is the same page environment (the same pool, or
     /// the same in-memory pages).
     pub fn same_as(&self, other: &PageEnv) -> bool {

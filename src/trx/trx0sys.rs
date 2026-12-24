@@ -454,12 +454,21 @@ pub struct TrxSysState {
     /// The purge view (`purge_sys->view`), once purge has run: undo
     /// records of transactions it sees may have been purged.
     pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
-    /// Commit LSN -> transaction number for each read-write transaction
-    /// still in the history list. Lets an LSN-keyed MVCC trim translate an
-    /// LSN into a trx-number horizon ([`TrxSys::commit_no_for_lsn`]).
-    /// In-memory only (no on-disk format change); pruned as purge frees
-    /// history ([`TrxSys::prune_commit_lsn`]).
-    pub commit_lsn: std::collections::BTreeMap<Lsn, u64>,
+    /// The commit log: the transactions that wrote something, by commit
+    /// LSN. In-memory only (no on-disk format change); pruned as purge
+    /// frees history ([`TrxSys::prune_commit_log`]).
+    pub commit_log: std::collections::VecDeque<CommitEntry>,
+}
+
+/// A committed transaction in the commit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitEntry {
+    /// The end LSN of the mini-transaction that finished its undo logs.
+    pub lsn: Lsn,
+    /// `trx->id`.
+    pub trx_id: u64,
+    /// `trx->no`: `u64::MAX` for a transaction without update undo.
+    pub trx_no: u64,
 }
 
 /// The shared part of the transaction system.
@@ -501,6 +510,15 @@ impl std::fmt::Debug for TrxSys {
             .field("trx_list", &st.trx_list.len())
             .field("rseg_history_len", &st.rseg_history_len)
             .finish()
+    }
+}
+
+impl TrxSysState {
+    /// Puts a commit into the commit log. Commits come in LSN order from
+    /// one rollback segment, whose mutex the caller holds.
+    pub(crate) fn log_commit(&mut self, entry: CommitEntry) {
+        let i = self.commit_log.partition_point(|e| e.lsn < entry.lsn);
+        self.commit_log.insert(i, entry);
     }
 }
 
@@ -612,24 +630,37 @@ impl TrxSys {
         &self.shared.rseg_list
     }
 
-    /// Records the commit LSN of a read-write transaction whose update undo
-    /// was added to history under transaction number `trx_no`, so an
-    /// LSN-keyed trim can map an LSN to a trx-number horizon.
-    pub fn record_commit_lsn(&self, trx_no: u64, commit_lsn: Lsn) {
-        self.state().commit_lsn.insert(commit_lsn, trx_no);
+    /// The LSN of the last change made: every commit so far has a commit
+    /// LSN at or below it. `None` for in-memory pages, which have no log.
+    pub fn current_lsn(&self) -> Option<Lsn> {
+        self.shared.io.current_lsn()
     }
 
     /// The largest transaction number whose commit LSN is `<= lsn` (the
     /// horizon up to which history committed at or before `lsn` lies), or
     /// `None` if nothing committed at or before `lsn` is still tracked.
     pub fn commit_no_for_lsn(&self, lsn: Lsn) -> Option<u64> {
-        self.state().commit_lsn.range(..=lsn).next_back().map(|(_, &no)| no)
+        let st = self.state();
+        let n = st.commit_log.partition_point(|e| e.lsn <= lsn);
+        st.commit_log
+            .range(..n)
+            .rev()
+            .find(|e| e.trx_no != u64::MAX)
+            .map(|e| e.trx_no)
     }
 
-    /// Drops commit-LSN entries of transactions whose history has been
-    /// freed (number `< below_trx_no`), bounding the map.
-    pub fn prune_commit_lsn(&self, below_trx_no: u64) {
-        self.state().commit_lsn.retain(|_, &mut no| no >= below_trx_no);
+    /// Drops the oldest commit log entries, up to the last transaction
+    /// whose history has been freed (number `< below_trx_no`).
+    pub fn prune_commit_log(&self, below_trx_no: u64) {
+        let log = &mut self.state().commit_log;
+        let n = log
+            .iter()
+            .take_while(|e| e.trx_no < below_trx_no || e.trx_no == u64::MAX)
+            .enumerate()
+            .filter(|(_, e)| e.trx_no != u64::MAX)
+            .last()
+            .map_or(0, |(i, _)| i + 1);
+        log.drain(..n);
     }
 
     /// `trx_sys_get_new_trx_id`: assigns a transaction id. Every
