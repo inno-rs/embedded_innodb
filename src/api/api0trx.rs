@@ -15,8 +15,8 @@ use super::{
     SchemaVisitorVersion, TableId, TableSchema, TblFmt, TrxLevel, TrxState,
     api0ddl::{
         Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, is_hidden,
-        lookup_any_table, lookup_table, pack_index_id, table_format,
-        table_proto,
+        lookup_any_table, lookup_table, new_index_format, pack_index_id,
+        table_format, table_proto,
     },
     api0eng::EngineInner,
     api0sch::normalize_table_name,
@@ -749,6 +749,7 @@ impl Trx {
         }
         // ib_create_secondary_index: S lock on the table, then the index.
         let table_id = self.lock_table_ddl(&table, LockMode::S).await?;
+        let format = new_index_format(&srv, &table).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
         // The mark of an earlier CREATE or DROP TABLE stays.
@@ -756,7 +757,7 @@ impl Trx {
             t.set_dict_operation(TrxDictOp::Index, 0);
         }
         let name = table.name.to_string();
-        let proto = index_proto(&name, schema, false, srv.cfg.key_format);
+        let proto = index_proto(&name, schema, false, format);
         let r = ops.ddl().create_index(&latch, &ops.dtrx, proto).await;
         self.restore_latch(latch);
         let index = r.map_err(ddl_err)?;
@@ -931,7 +932,7 @@ async fn create_table_low(
         .map_err(ddl_err)?;
     srv.refresh_row_table(table.id);
     let name = schema.name();
-    let format = srv.cfg.key_format;
+    let format = new_index_format(srv, &table).await?;
     let clust = match schema.clustered_index() {
         Some(c) => index_proto(name, c, true, format),
         None => gen_clust_proto(name, format),

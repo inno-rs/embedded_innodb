@@ -205,10 +205,15 @@ So the format has two limits:
 
 - **A node pointer has at most 3,072 bytes**, including its header. A longer key gives
   `DB_TOO_BIG_RECORD`, where today the limit is half a page. Inner pages then always
-  have room for 4 records and the high key.
+  have room for 4 records and the high key. The definition of a secondary index is
+  checked when the index is created, by the longest values that its columns allow. The
+  encoding can make a value longer, and the columns of a clustered index aren't checked
+  at all, as in 1.0.6. So every key is also checked when it is inserted.
 - **A leaf record has at most 6,500 bytes.** Longer ones store columns externally,
   which happens above about 8,100 bytes today. `2 * 6500 + 3072 = 16,072` leaves 132
-  bytes for slots and rounding.
+  bytes for slots and rounding. Columns of fixed length can't be stored externally. A
+  table whose rows are longer than 6,500 bytes because of them is refused with
+  `DB_TOO_BIG_RECORD`, also if today's format takes it.
 
 **Separators aren't cut short yet.** A split could store the shortest key that is
 above the left page and not above the right one. In a `COMPACT` record, a field of
@@ -244,7 +249,21 @@ is a mechanism for this: the system tablespace has a file format number, and bot
 engines refuse to start if it is above 1 (`src/srv/srv0engine.rs:719-751`, and the
 test `newer_file_format_is_refused`). Creating the first index in the new format sets
 it to 2, and makes a checkpoint **before** the first page is created, so that the
-number is in the file and not only in the log.
+number is in the file and not only in the log. Without a redo log
+(`INNODB_REDO_LOG=0`) there is no checkpoint, and the pages are only flushed and
+synced. The number stays if the creation fails later or the index is dropped. The
+number of a table's format, in its flags, stays 0 or 1.
+
+**Until step 5 is merged, the number is 25 and not 2.** Before that, the pages of an
+index with the bit are unfinished: first they have today's format, and then no high
+keys. The finished engine would accept a 2 and take them for its own. It doesn't know
+25, and neither do 1.0.6 and all versions before, so all of them refuse such a
+database. (25 is "Zebra", the last name in 1.0.6. Greater numbers count as garbage and
+are overwritten.) Step 5 changes the constant `FILE_FORMAT_PREFIX_PAGES` to 2.
+
+The dictionary checks both ways: an index with the bit can't be created or loaded as
+long as the number is lower. That would be `DB_CORRUPTION`, because older versions
+wouldn't refuse the database.
 
 There is one gap, and it can't be closed for versions that exist already:
 
@@ -270,12 +289,19 @@ needs a clean shutdown, and dropping these indexes first.
 | Typed indexes, those of 1.0.6 included | don't have the bit, as it needs `DICT_NORMALIZED` |
 | `REDUNDANT` tables | the same. Redo has no description of their fields, so it couldn't find the end of the key |
 | Compressed pages | the setting is ignored for these tables. The compressed page has a directory of its own |
-| The insert buffer tree, and the dictionary's tables | are created without the setting |
+| The insert buffer tree, and the dictionary's tables | are created without the setting. The dictionary's tables are `REDUNDANT`, too |
 | Normalised indexes that exist already | the format is fixed when an index is created |
 
 The setting is `page_format` in `SrvConfig`, `plain` or `prefix`, from
 `INNODB_PAGE_FORMAT`. It works like `key_format` (`src/srv/srv0conf.rs:257`,
-`src/api/api0eng.rs:416`, `key_format_type` in `src/api/api0ddl.rs:268`).
+`src/api/api0eng.rs:416`, `new_index_format` in `src/api/api0ddl.rs`). An index whose
+type has the bit where the table above doesn't allow it is refused with `Unsupported`,
+when it is created and when it is loaded.
+
+Until step 5, only the unit tests of the engine (`cfg(test)`) know the setting, the bit
+and the number. A cargo feature isn't enough, because cargo joins the features of all
+packages that it builds together. `harness` turns on `test-hooks`, so a plain
+`cargo build --release` in the root would have it in the C library, too.
 
 ## What changes in the code
 
@@ -297,7 +323,7 @@ prefix, so it needs the index for the length of the key.
 | 748 | `page_dir_add_slot` | the same move, with the size of the slot |
 | 766, 792 | `page_dir_split_slot`, `page_dir_balance_slot` | nothing but the index argument |
 | 833-869 | the functions for free space | the tail and `K` count as used |
-| 874 | `page_rec_needs_ext` | the limit of 6,500 bytes |
+| 874 | `page_rec_needs_ext` | nothing, it isn't called. The limit of 6,500 bytes is in `rec_needs_ext` (`src/btr/btr0blob.rs`) |
 | 957, 977 | `page_create_logged`, `page_create` | the format; clear the tail; redo type 52 |
 | 1339, 1400 | copying the end or the start of a list | nothing: inserts, or the function for new pages |
 | 1511 | `page_delete_rec_list_end` | the pointer to the supremum moves down with prefix 0 |
@@ -337,6 +363,7 @@ a key, a slot or the tail. Purge deletes with `page_cur_delete_rec`.
 | Place | Change |
 |---|---|
 | `src/btr/btr0cur.rs:1009` | an insert can use `PAGE_DIR_SLOT_SIZE` bytes for a slot: 6 |
+| `src/btr/btr0blob.rs:350`, `src/btr/btr0cur.rs:916,1065,1958` | which records store columns externally: `rec_needs_ext` with the limit of 6,500 bytes |
 | `src/btr/btr0cur.rs:1746` | half of an empty page becomes the new limit |
 | `src/btr/btr0cur.rs:1418` | `pessimistic_delete_low` replaces a father's pointer; see [merges](#merges) |
 | `src/row/row0ins.rs:441` | `check_key_size`: 3,072 bytes |
@@ -729,7 +756,8 @@ created in the new format.
 Pages that were made in step 4 have no high keys, and step 5 would find them wrong. So
 **step 4 must not be released without step 5.** Until then the setting exists only in
 test builds. The same goes for the file format: it is final when the setting becomes
-public.
+public. Step 5 therefore ends with changing the number from 25 to 2, and with taking
+the `cfg(test)` away from the setting, the bit and the number.
 
 **What can be done at the same time**
 
@@ -795,8 +823,9 @@ public.
   the split without a row that this step makes. Row locks and free bits aren't in it.
 - The search was tried in the benchmark, but nothing else of the format was built: no
   redo, no tree, no merges.
-- The size limits are an argument on paper. Whether a table definition that is valid
-  today can exceed 3,072 bytes in practice wasn't tested.
+- The size limits are an argument on paper. Definitions that are valid today can exceed
+  them, for example a secondary index on one column of 4,000 bytes. How common that is
+  isn't known.
 - That older builds behave after a crash as described was read from the code and not
   run.
 - Row locks with a high key: the argument in blink-split.md was read again, not

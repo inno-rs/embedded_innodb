@@ -62,7 +62,7 @@ use crate::{
         rem0rec::{
             BTR_EXTERN_FIELD_REF_SIZE, RecOffsets, rec_get_converted_size,
         },
-        rem0types::{IndexDef, REC_MAX_INDEX_COL_LEN},
+        rem0types::{IndexDef, PREFIX_MAX_REC_SIZE, REC_MAX_INDEX_COL_LEN},
     },
 };
 
@@ -326,10 +326,22 @@ pub fn dtuple_convert_big_rec(
     dtuple_convert_big_rec_zip(index, entry, n_ext, 0)
 }
 
+/// `page_rec_needs_ext` for a leaf record of `index` with `rec_size` bytes on
+/// a page of `zip_size` (0: uncompressed): whether it must store some fields
+/// externally.
+pub(crate) fn rec_needs_ext(
+    index: &IndexDef,
+    rec_size: usize,
+    zip_size: usize,
+) -> bool {
+    page_zip_rec_needs_ext(rec_size, index.comp, index.n_fields(), zip_size)
+        || index.has_prefix_pages() && rec_size > PREFIX_MAX_REC_SIZE
+}
+
 /// `dtuple_convert_big_rec` for a table whose compressed page size is
 /// `zip_size` (`dict_table_zip_size`; 0 if not compressed): on compressed
 /// pages a record must also fit on an empty compressed leaf page
-/// (`page_zip_rec_needs_ext`).
+/// ([`rec_needs_ext`]).
 pub fn dtuple_convert_big_rec_zip(
     index: &IndexDef,
     entry: &mut DTuple,
@@ -347,10 +359,9 @@ pub fn dtuple_convert_big_rec_zip(
     let saved = entry.clone();
     let saved_n_ext = *n_ext;
     let mut fields = vec![];
-    while page_zip_rec_needs_ext(
+    while rec_needs_ext(
+        index,
         rec_get_converted_size(index, entry, *n_ext)?,
-        index.comp,
-        index.fields.len(),
         zip_size,
     ) {
         let mut longest = 0;

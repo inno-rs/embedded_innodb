@@ -16,7 +16,7 @@ use crate::{
         dict0mem::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
-            DICT_UNIQUE, DictIndex, DictTable,
+            DICT_UNIQUE, DictIndex, DictTable, FILE_FORMAT_PREFIX_PAGES,
         },
     },
     rem::rem0types::DICT_NORMALIZED,
@@ -251,15 +251,16 @@ pub(crate) fn table_proto(schema: &TableSchema) -> DictTable {
     t
 }
 
-/// `ib_copy_index_definition` + `dict_mem_index_create`.
+/// `ib_copy_index_definition` + `dict_mem_index_create`. `format` has the
+/// type bits of [`new_index_format`].
 pub(crate) fn index_proto(
     table_name: &str,
     s: &IndexSchema,
     clustered: bool,
-    format: KeyFormat,
+    format: u32,
 ) -> DictIndex {
     let mut type_ = if s.is_unique() { DICT_UNIQUE } else { 0 };
-    type_ |= key_format_type(format);
+    type_ |= format;
     if clustered {
         type_ |= DICT_CLUSTERED;
     }
@@ -277,20 +278,29 @@ pub(crate) fn index_proto(
 }
 
 /// The `GEN_CLUST_INDEX` prototype (`ib_create_default_cluster_index`).
-pub(crate) fn gen_clust_proto(
-    table_name: &str,
-    format: KeyFormat,
-) -> DictIndex {
-    let type_ = DICT_CLUSTERED | key_format_type(format);
+pub(crate) fn gen_clust_proto(table_name: &str, format: u32) -> DictIndex {
+    let type_ = DICT_CLUSTERED | format;
     DictIndex::new_proto(table_name, GEN_CLUST, 0, type_, 0)
 }
 
-/// The index type bit of a key format.
-fn key_format_type(format: KeyFormat) -> u32 {
-    match format {
+/// The index type bits of the key format and the page format that a new index
+/// of `table` gets by the settings. For the prefix page format, the file
+/// format number is raised first, so that it is durable before the index has
+/// a page.
+pub(crate) async fn new_index_format(
+    srv: &Srv,
+    table: &DictTable,
+) -> Result<u32> {
+    let type_ = match srv.cfg.key_format {
         KeyFormat::Normalized => DICT_NORMALIZED,
         KeyFormat::Typed => 0,
+    };
+    let page_format = srv.cfg.page_format.index_type();
+    if page_format == 0 || !table.can_have_prefix_pages(type_) {
+        return Ok(type_);
     }
+    srv.file_format_max_upgrade(FILE_FORMAT_PREFIX_PAGES).await?;
+    Ok(type_ | page_format)
 }
 
 /// The packed id of an index (table id in the high 32 bits).

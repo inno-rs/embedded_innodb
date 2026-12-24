@@ -164,6 +164,8 @@ mod api0lock_tests;
 mod api0lsn_model_tests;
 #[cfg(test)]
 mod api0lsn_tests;
+#[cfg(test)]
+mod api0prefix_tests;
 
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,

@@ -260,6 +260,9 @@ pub struct SrvConfig {
     /// the files are as those of 1.0.6. Set by `INNODB_ROLLBACK_SEGMENTS` in
     /// the C/Rust API path.
     pub rollback_segments: usize,
+    /// Extension (not in 1.0.6): the page format of new indexes of user
+    /// tables.
+    pub page_format: PageFormat,
 }
 
 /// The default of [`SrvConfig::rollback_segments`].
@@ -273,6 +276,29 @@ pub enum KeyFormat {
     Normalized,
     /// The column values, as in 1.0.6.
     Typed,
+}
+
+/// The format of the pages of an index (docs/design/page-format.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageFormat {
+    /// As in 1.0.6.
+    #[default]
+    Plain,
+    /// With key prefixes and a high key. Only in test builds until step 5 of
+    /// the design is done, because the format isn't final before.
+    #[cfg(test)]
+    Prefix,
+}
+
+impl PageFormat {
+    /// The bit of `SYS_INDEXES.TYPE` for this format.
+    pub fn index_type(self) -> u32 {
+        match self {
+            PageFormat::Plain => 0,
+            #[cfg(test)]
+            PageFormat::Prefix => crate::rem::rem0types::DICT_PREFIX_PAGES,
+        }
+    }
 }
 
 impl SrvConfig {
@@ -314,6 +340,7 @@ impl SrvConfig {
             redo_log: true,
             key_format: KeyFormat::default(),
             rollback_segments: DEFAULT_ROLLBACK_SEGMENTS,
+            page_format: PageFormat::default(),
         }
     }
 

@@ -26,8 +26,8 @@ use crate::{
         dict0dict::{DictMutexGuard, DictSys},
         dict0err::{DictErr, DictResult},
         dict0mem::{
-            DICT_CLUSTERED, DICT_TF2_SHIFT, DICT_TF2_TEMPORARY, DICT_UNIQUE,
-            DictForeign, DictIndex, DictName, DictTable, FIL_NULL,
+            DICT_CLUSTERED, DICT_TF2_SHIFT, DICT_TF2_TEMPORARY, DictForeign,
+            DictIndex, DictName, DictTable, FIL_NULL,
         },
         dict0rec::{
             SysColumnsRow, SysFieldsRow, SysForeignColsRow, SysForeignRow,
@@ -35,7 +35,6 @@ use crate::{
         },
     },
     innodb::innodb0types::SpaceId,
-    rem::rem0types::DICT_NORMALIZED,
 };
 
 /// Which records of an index a [`SysTableReader`] scan returns.
@@ -293,10 +292,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             }
             let row = SysIndexesRow::from_rec(rec)?;
             let is_clust = row.type_ & DICT_CLUSTERED != 0;
-            let known = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
-            if row.type_ & !known != 0 {
-                return Err(DictErr::Unsupported);
-            } else if row.page_no == FIL_NULL {
+            self.sys.check_index_type(row.type_)?;
+            if row.page_no == FIL_NULL {
                 // The index tree has been freed.
                 return Err(DictErr::Corruption);
             } else if !is_clust

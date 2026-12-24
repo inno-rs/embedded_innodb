@@ -46,6 +46,10 @@ use crate::{
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::page0zip::page_zip_empty_size,
+    rem::rem0types::{
+        DICT_NORMALIZED, DICT_PREFIX_PAGES, PREFIX_MAX_NODE_PTR_SIZE,
+        PREFIX_MAX_REC_SIZE,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -85,6 +89,20 @@ pub const DICT_TF_FORMAT_51: u32 = 0;
 pub const DICT_TF_FORMAT_ZIP: u32 = 1;
 /// `DICT_TF_FORMAT_MAX`.
 pub const DICT_TF_FORMAT_MAX: u32 = DICT_TF_FORMAT_ZIP;
+/// Not in 1.0.6: the file format number of a database that has or had an
+/// index with [`DICT_PREFIX_PAGES`]. No table has it in its flags.
+///
+/// This is "Zebra", the last number that 1.0.6 has a name for, and marks a
+/// database of an unfinished build. When the format is final (step 5 of
+/// docs/design/page-format.md), the number becomes 2. The finished engine
+/// then refuses the databases made before.
+pub const FILE_FORMAT_PREFIX_PAGES: u32 = 25;
+
+/// Whether this build can open a database with file format number `id`.
+/// Only test builds know [`FILE_FORMAT_PREFIX_PAGES`] so far.
+pub fn file_format_is_known(id: u32) -> bool {
+    id <= DICT_TF_FORMAT_MAX || cfg!(test) && id == FILE_FORMAT_PREFIX_PAGES
+}
 /// `DICT_TF2_SHIFT`: shift of the additional flags in `table->flags`.
 pub const DICT_TF2_SHIFT: u32 = DICT_TF_BITS;
 /// `DICT_TF2_TEMPORARY`: table from `CREATE TEMPORARY TABLE`.
@@ -1160,7 +1178,8 @@ impl DictTable {
     /// `dict_index_too_big_for_tree`: whether a record of `new_index`
     /// might not fit in half a page (on a compressed page smaller than
     /// `UNIV_PAGE_SIZE`: two records in the modification log of an empty
-    /// page), or a node pointer record in a non-leaf page.
+    /// page), or a node pointer record in a non-leaf page. An index with
+    /// [`DICT_PREFIX_PAGES`] has lower limits.
     pub fn index_too_big_for_tree(&self, new_index: &DictIndex) -> bool {
         let comp = self.is_comp();
         let zip_size = self.zip_size();
@@ -1182,7 +1201,12 @@ impl DictTable {
             } else {
                 REC_N_OLD_EXTRA_BYTES
             };
-            (rec_max, rec_max, header)
+            if new_index.type_ & DICT_PREFIX_PAGES != 0 {
+                // These sizes themselves are allowed.
+                (PREFIX_MAX_REC_SIZE + 1, PREFIX_MAX_NODE_PTR_SIZE + 1, header)
+            } else {
+                (rec_max, rec_max, header)
+            }
         };
         let mut rec_max_size = if comp {
             header + new_index.n_nullable.div_ceil(8)
@@ -1224,6 +1248,16 @@ impl DictTable {
         false
     }
 
+    /// Whether an index of this table with the type bits `type_` can have
+    /// pages in the prefix format ([`DICT_PREFIX_PAGES`]). The tables of the
+    /// dictionary can't, because they are REDUNDANT.
+    pub fn can_have_prefix_pages(&self, type_: u32) -> bool {
+        type_ & DICT_NORMALIZED != 0
+            && type_ & (DICT_UNIVERSAL | DICT_IBUF) == 0
+            && self.is_comp()
+            && self.zip_size() == 0
+    }
+
     /// `dict_index_add_to_cache` on this table value: resolves the columns
     /// of the prototype `index`, builds the internal representation,
     /// checks the record size if `strict`, flags the ordering columns and
@@ -1231,7 +1265,8 @@ impl DictTable {
     ///
     /// Errors: `Corruption` (unknown column, or a clustered index when the
     /// table already has indexes), `TooBigRecord`, `Unsupported` (an
-    /// undo-size check for compressed tables, not supported).
+    /// undo-size check for compressed tables, not supported; or
+    /// [`DICT_PREFIX_PAGES`] where it isn't allowed).
     pub fn add_index(
         &mut self,
         mut index: DictIndex,
@@ -1239,6 +1274,11 @@ impl DictTable {
         strict: bool,
     ) -> DictResult<Arc<DictIndex>> {
         debug_assert_eq!(index.n_def, index.n_fields);
+        if index.type_ & DICT_PREFIX_PAGES != 0
+            && !self.can_have_prefix_pages(index.type_)
+        {
+            return Err(DictErr::Unsupported);
+        }
         if index.is_clust() && !self.indexes.is_empty() {
             return Err(DictErr::Corruption);
         }

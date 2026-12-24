@@ -42,6 +42,17 @@ pub const DICT_IBUF: u32 = 8;
 /// Not in 1.0.6: the key fields hold normalised keys
 /// ([`rem0key`](crate::rem::rem0key)), so `memcmp` orders the records.
 pub const DICT_NORMALIZED: u32 = 16;
+/// Not in 1.0.6: the pages have the prefix format
+/// (docs/design/page-format.md). Only together with [`DICT_NORMALIZED`], in
+/// a COMPACT or DYNAMIC table.
+pub const DICT_PREFIX_PAGES: u32 = 32;
+
+/// With [`DICT_PREFIX_PAGES`]: the longest node pointer, header and child
+/// page number included.
+pub const PREFIX_MAX_NODE_PTR_SIZE: usize = 3072;
+/// With [`DICT_PREFIX_PAGES`]: the longest leaf record, header included. Two
+/// of them and the longest high key fit on a page.
+pub const PREFIX_MAX_REC_SIZE: usize = 6500;
 
 /// One field of an index: `dict_field_t` plus the `dict_col_t` it is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +308,11 @@ impl IndexDef {
     /// Whether the key fields hold normalised keys ([`DICT_NORMALIZED`]).
     pub fn is_normalized(&self) -> bool {
         self.type_ & DICT_NORMALIZED != 0
+    }
+
+    /// Whether the pages have the prefix format ([`DICT_PREFIX_PAGES`]).
+    pub fn has_prefix_pages(&self) -> bool {
+        self.type_ & DICT_PREFIX_PAGES != 0
     }
 
     /// `dict_index_is_ibuf`.

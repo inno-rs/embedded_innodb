@@ -447,6 +447,21 @@ pub async fn btr_page_create<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
+/// Makes `p` an empty page in the page format of `index`. Only this function
+/// chooses the format of a new page.
+///
+/// TODO(#304, step 4 of docs/design/page-format.md): an index with
+/// `DICT_PREFIX_PAGES` still gets pages in the old format. Create them in the
+/// prefix format here (`index.has_prefix_pages()`). Databases made until then
+/// have the provisional number `FILE_FORMAT_PREFIX_PAGES`.
+fn btr_page_create_in_format(
+    p: &mut [u8],
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    page_create_logged(p, index.comp, r)
+}
+
 /// The page part of `btr_page_create` (and of `btr_create`): an empty
 /// index page at `level` with the index id of `index`, created with
 /// `page_create_zip` on a compressed page.
@@ -462,7 +477,7 @@ fn btr_page_create_low(
             Ok::<_, DbErr>(())
         }
         None => {
-            page_create_logged(p, index.comp, r)?;
+            btr_page_create_in_format(p, index, r)?;
             page_set_level_logged(p, level, r);
             page_set_index_id_logged(p, index.id, r);
             Ok(())
@@ -605,6 +620,7 @@ pub async fn btr_create<IO: BtrIo + ?Sized>(
     }
     let mut index = IndexDef::dummy(comp);
     index.id = index_id;
+    index.type_ = type_;
     btr_create_index(io, type_, space, &index).await
 }
 
@@ -810,7 +826,7 @@ pub async fn btr_page_empty<IO: BtrIo + ?Sized>(
     frame_mut(io, page).await?.redo_zip(|p, z, r| match z {
         Some(z) => page_create_zip(p, z, index, level, r),
         None => {
-            page_create_logged(p, index.comp, r)?;
+            btr_page_create_in_format(p, index, r)?;
             page_set_level_logged(p, level, r);
             Ok(())
         }

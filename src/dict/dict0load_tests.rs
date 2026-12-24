@@ -379,6 +379,36 @@ mod tests {
             DictErr::Unsupported
         );
 
+        // DICT_PREFIX_PAGES without normalised keys, and in tables that are
+        // REDUNDANT or compressed.
+        use crate::rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES};
+        sys.set_file_format(FILE_FORMAT_PREFIX_PAGES);
+        let prefix = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+        let dynamic =
+            DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
+        for (flags, bits, ok) in [
+            (DICT_TF_COMPACT, prefix, true),
+            (dynamic, prefix, true),
+            (DICT_TF_COMPACT, DICT_PREFIX_PAGES, false),
+            (0, prefix, false),
+            (dynamic | (1 << DICT_TF_ZSSIZE_SHIFT), prefix, false),
+        ] {
+            let mem = MemSysTables::new();
+            let (mut t, mut idx) = t1();
+            t.flags = flags;
+            t.space = 5;
+            idx[1].0.type_ |= bits;
+            store_table(&sys, &mem, &t, &idx);
+            let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
+            let r = l.load_table(&g, b"db/t1").await;
+            if ok {
+                r.unwrap().unwrap();
+                sys.table_remove_from_cache(13).unwrap();
+            } else {
+                assert_eq!(r.unwrap_err(), DictErr::Unsupported);
+            }
+        }
+
         // The first index is not clustered.
         let mem = MemSysTables::new();
         let (t, mut idx) = t1();
