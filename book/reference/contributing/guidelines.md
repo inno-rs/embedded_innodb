@@ -76,6 +76,9 @@ set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
 - The base and the nodes of a file list are `ListBase` and `ListNode`. Give an
   address field a `FilAddr`, as in `set!(node, ListNode, next, addr)`. It is
   written as two records, the page number and the offset.
+- In `src/fsp` the structs are `SpaceHeader` (`SpacePage` from the start of page
+  0), `ExtentDescr`, `SegInode` and `SegHeader`. Use them through the views
+  `FspHeader`, `Xdes`, `Inode` and `FsegHeader`, which check the length once.
 - Header structs must not derive `IntoBytes`. Without it a mutable view does not
   compile, so no write can miss its redo record.
 - On a page that may be compressed, use the functions that also change the

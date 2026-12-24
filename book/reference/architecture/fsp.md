@@ -7,7 +7,8 @@ bytes.
 ## Layout of the module
 
 - `fsp0fsp.rs`: typed views over page bytes (`FspHeader`, `Xdes`, `Inode`,
-  `InodePage`, `FsegHeader`; reads are `pub`, raw setters `pub(crate)`) and the
+  `InodePage`, `FsegHeader`; reads are `pub`, raw setters `pub(crate)`) with the
+  structs that give the offsets (`SpaceHeader`, `ExtentDescr`, `SegInode`), and the
   1.0.6 algorithms, one Rust function per C function of the same name:
   `fsp_header_init`, `fsp_fill_free_list`, `fsp_try_extend_data_file`,
   `fsp_alloc_free_extent`, `fsp_alloc_free_page`, `fsp_free_page`,
