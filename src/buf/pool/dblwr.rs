@@ -34,7 +34,7 @@ use crate::{
     },
     fil::{fil0fil::Fil, fil0types::FilHeader},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    log::log0store::PageStore,
+    log::log0store::{PageBuf, PageStore},
     page::page0types::{PageWrite, Unlogged, set},
     trx::trx0sys::{
         DoublewriteHeader, TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
@@ -114,6 +114,29 @@ impl DblwrArea {
             store.write_page(*space, *page_no, page).await?;
         }
         store.flush().await
+    }
+
+    /// The newest intact copy of page `page_no` of the system tablespace in
+    /// the area. Changes nothing.
+    pub async fn newest_copy<S: PageStore>(
+        &self,
+        store: &S,
+        page_no: PageNo,
+        use_checksums: bool,
+    ) -> Result<Option<PageBuf>, DbErr> {
+        let mut newest: Option<(u64, PageBuf)> = None;
+        for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
+            let page = store.read_page_raw(SYS_SPACE, self.page_no(i)).await?;
+            let h = FilHeader::of(&page[..]);
+            let (id, lsn) = ((h.space_id.get(), h.page_no.get()), h.lsn.get());
+            if id == (SYS_SPACE, page_no)
+                && newest.as_ref().is_none_or(|n| lsn > n.0)
+                && !buf_page_is_corrupted(&page, use_checksums)
+            {
+                newest = Some((lsn, page));
+            }
+        }
+        Ok(newest.map(|n| n.1))
     }
 
     /// Restore every page whose home copy is corrupt (a write torn by a
