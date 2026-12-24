@@ -23,12 +23,13 @@ use crate::{
         btr0cur::{
             BtrCur, InsertResult, UpdateResult,
             btr_cur_del_mark_set_clust_rec, btr_cur_del_mark_set_sec_rec,
-            btr_cur_optimistic_delete, btr_cur_optimistic_insert,
-            btr_cur_optimistic_update, btr_cur_pessimistic_delete,
-            btr_cur_pessimistic_insert, btr_cur_pessimistic_update,
-            btr_cur_search_to_nth_level,
+            btr_cur_delete_on_leaf, btr_cur_optimistic_delete,
+            btr_cur_optimistic_insert, btr_cur_optimistic_update,
+            btr_cur_pessimistic_delete, btr_cur_pessimistic_insert,
+            btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
         },
         btr0io::BtrIo,
+        btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0types::*,
         btr0upd::{Upd, UpdField},
@@ -651,14 +652,7 @@ async fn tasks_split_pages_side_by_side() {
         let mut index = kv_index_prefix(true);
         {
             let mut m = f.mtr();
-            fsp_header_init(&mut m, SP, 256, 0).await.unwrap();
-            m.commit().await.unwrap();
-            index.space = SP;
-            index.page = btr_create_index(&mut m, index.type_, SP, &index)
-                .await
-                .unwrap()
-                .unwrap();
-            m.commit().await.unwrap();
+            create_prefix_tree(&mut m, &mut index).await;
         }
         let index = Arc::new(index);
         let done: Arc<Vec<AtomicBool>> = Arc::new(
@@ -702,6 +696,34 @@ async fn tasks_split_pages_side_by_side() {
             assert_eq!(get(&mut m, &index, k).await, Some(v), "{k}");
         }
     }
+}
+
+/// An empty tree of [`kv_index_prefix`] in a new tablespace.
+async fn create_prefix_tree<IO: BtrIo>(io: &mut IO, index: &mut IndexDef) {
+    fsp_header_init(io, SP, 256, 0).await.unwrap();
+    io.commit().await.unwrap();
+    index.space = SP;
+    index.page =
+        btr_create_index(io, index.type_, SP, index).await.unwrap().unwrap();
+    io.commit().await.unwrap();
+}
+
+/// The delete of `row_purge_remove_clust_if_poss` in the prefix format.
+async fn delete_in_steps<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+) -> Result<bool, DbErr> {
+    let mut cur = BtrCur::for_index(index);
+    let found = position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await;
+    if found {
+        assert!(btr_cur_delete_on_leaf(io, &mut cur, index, true).await?);
+    }
+    io.commit().await?;
+    if let Some(key) = cur.merge.take() {
+        btr_merge_in_steps(io, index, &key).await?;
+    }
+    Ok(found)
 }
 
 /// The insert of `row_ins_index_entry` in the prefix format.
@@ -763,15 +785,38 @@ async fn scans_meet_splits_and_merges(
     imp: PoolImpl,
     #[values(false, true)] comp: bool,
 ) {
+    changes_side_by_side(imp, kv_index_sys(comp), false).await;
+}
+
+/// The same with splits and merges in steps. With long keys, the tree has
+/// three levels.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn scans_meet_changes_in_steps(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+    #[values(false, true)] long_keys: bool,
+) {
+    changes_side_by_side(imp, kv_index_prefix(long_keys), true).await;
+}
+
+async fn changes_side_by_side(
+    imp: PoolImpl,
+    mut index: IndexDef,
+    in_steps: bool,
+) {
     const STABLE: u32 = 3000;
     const KEYS: u32 = 5000;
     const WRITERS: u32 = 3;
     let fx = PoolFixture::new(imp, &[(SP, 256)], 512, None).await;
     let env = fx.env();
-    let mut index = kv_index_sys(comp);
     {
         let mut m = env.mtr().await.unwrap();
-        create_tree(&mut m, &mut index, true).await;
+        if in_steps {
+            create_prefix_tree(&mut m, &mut index).await;
+        } else {
+            create_tree(&mut m, &mut index, true).await;
+        }
         for k in (0..STABLE).step_by(8) {
             insert(&mut m, &index, k, &val(k, 150)).await.unwrap();
         }
@@ -800,10 +845,18 @@ async fn scans_meet_splits_and_merges(
                 }
                 for &k in &run {
                     let v = val(k, 100 + next(300) as usize);
-                    insert(&mut m, &index, k, &v).await.unwrap();
+                    if in_steps {
+                        insert_in_steps(&mut m, &index, k, &v).await.unwrap();
+                    } else {
+                        insert(&mut m, &index, k, &v).await.unwrap();
+                    }
                 }
                 for &k in &run {
-                    assert!(delete(&mut m, &index, k).await.unwrap());
+                    assert!(if in_steps {
+                        delete_in_steps(&mut m, &index, k).await.unwrap()
+                    } else {
+                        delete(&mut m, &index, k).await.unwrap()
+                    });
                 }
             }
         }));
@@ -855,7 +908,7 @@ async fn scans_meet_splits_and_merges(
     for s in scans {
         n.push(tokio::time::timeout(limit, s).await.expect("hung").unwrap());
     }
-    eprintln!("{imp:?} comp={comp}: {n:?} scans");
+    eprintln!("{imp:?} in_steps={in_steps}: {n:?} scans");
     let mut m = env.mtr().await.unwrap();
     validate(&mut m, &index).await;
     fsp_validate(&mut m, SP).await.unwrap();

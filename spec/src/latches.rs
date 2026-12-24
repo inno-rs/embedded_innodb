@@ -76,7 +76,7 @@ pub enum Program {
     /// Step 1, and then steps 2 and 3 in one, with the father and `A`.
     LazySplit,
     LazyBufferedInsert,
-    /// `New` into `A`, with the father.
+    /// `New` with one of its neighbours. It latches the father and all three.
     LazyMerge,
     /// *Broken:* a merge that latches the leaves and then the father.
     LazyMergeFatherLast,
@@ -218,8 +218,10 @@ impl Program {
                 X(Root),
                 X(A),
                 X(New),
+                X(B),
                 X(Space),
                 U(Space),
+                U(B),
                 U(New),
                 U(A),
                 U(Root),

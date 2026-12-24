@@ -11,11 +11,15 @@
 //! All this happens under the shared index latch, so splits, searches and
 //! scans run side by side. The latches on pages are taken from top to bottom
 //! and from left to right, and those of the tablespace after them. Nobody
-//! goes up while holding a page. The index latch is kept until the split is
-//! finished. So whoever has it exclusively, as merges do, only meets splits
-//! that were left behind by a crash or for want of space. An insert that has
-//! to go right because of such a split finishes it. It can't tell it from a
-//! split under way, but then it only does the work of the other thread.
+//! goes up while holding a page. A merge can come between the two steps of a
+//! split ([`btr_merge_in_steps`]), so the second one looks for the pages
+//! again. The index latch is kept until the split is finished. So whoever has
+//! it exclusively only meets splits that were left behind by a crash or for
+//! want of space. An insert that has to go right because of such a split
+//! finishes it. It can't tell it from a split under way, but then it only
+//! does the work of the other thread.
+//!
+//! [`btr_merge_in_steps`]: super::btr0merge::btr_merge_in_steps
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -277,6 +281,40 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     Ok((rec, UnfinishedSplit { level, key }))
 }
 
+/// The father of the page on `level` that `key` belongs to: a cursor on the
+/// last node pointer that isn't above the key. The father is latched
+/// exclusively, and no other page is. `None` if the root is on `level` or
+/// below. Then some page may be latched shared, and there is nothing to do but
+/// to commit.
+pub(crate) async fn btr_search_father<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+    key: &DTuple,
+) -> Result<Option<BtrCur>, DbErr> {
+    let mut father = BtrCur::for_index(index);
+    let r = btr_cur_search_to_nth_level(
+        io,
+        index,
+        level + 1,
+        key,
+        PAGE_CUR_LE,
+        BTR_MODIFY_SPLIT,
+        &mut father,
+    )
+    .await;
+    // The search sets the height when it is on the root. The tree can become
+    // lower at any time before that.
+    if (1..=level + 1).contains(&father.tree_height) {
+        return Ok(None);
+    }
+    r?;
+    if !page_rec_is_user_rec(father.rec) {
+        return Err(DbErr::Corruption);
+    }
+    Ok(Some(father))
+}
+
 /// Adds the missing node pointer of `split` and clears the flag, both in
 /// this mini-transaction, which must hold no page yet. There is nothing to
 /// do if somebody else has done it. If the father is full, it is split in the
@@ -287,32 +325,12 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     split: &UnfinishedSplit,
 ) -> Result<Option<UnfinishedSplit>, DbErr> {
     let UnfinishedSplit { level, key } = split;
-    let root = index.root_page_id();
-    io.lock_index(root, false).await?;
-    io.latch_page(root, PageLatch::S).await?;
-    let root_level = page_get_level(frame(io, root).await?);
-    io.release_page(root);
-    if root_level <= *level {
+    let Some(mut father) = btr_search_father(io, index, *level, key).await?
+    else {
         // The two pages were merged, and the tree became lower.
         return Ok(None);
-    }
-
-    // The father for the key, and in it the last node pointer up to there.
-    let mut father = BtrCur::for_index(index);
-    btr_cur_search_to_nth_level(
-        io,
-        index,
-        level + 1,
-        key,
-        PAGE_CUR_LE,
-        BTR_MODIFY_SPLIT,
-        &mut father,
-    )
-    .await?;
+    };
     let p = frame(io, father.page).await?;
-    if !page_rec_is_user_rec(father.rec) {
-        return Err(DbErr::Corruption);
-    }
     let offsets = rec_get_offsets(p, father.rec, index, usize::MAX)?;
     let mut page_no = btr_node_ptr_get_child_page_no(p, father.rec, &offsets)?;
     #[cfg(all(test, innodb_shuttle))]

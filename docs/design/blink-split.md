@@ -1,14 +1,15 @@
 # Splitting a page under the shared index latch
 
-Status: **inserts can split this way in the prefix format**
+Status: **inserts can split this way in the prefix format, and purge and rollback merge
+pages without the exclusive index latch**
 ([page-format.md](page-format.md)) with `INNODB_PAGE_SPLIT=new`. The default is still
 `old`. The code is in [`btr0blink.rs`](../../src/btr/btr0blink.rs), and
-[what is implemented](#what-is-implemented) says what is still missing. This is steps 1
-and 6 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
+[what is implemented](#what-is-implemented) says what is still missing. This is steps 1,
+6 and 8 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
 below is modelled and checked in [`spec/`](../../spec/README.md), which also
 says what has been checked, what has been proven, and what is only argued here.
-[Merges without the index latch](#merges-without-the-index-latch), step 8 of the
-issue, have a section of their own.
+[Merges without the index latch](#merges-without-the-index-latch) have a section of
+their own.
 
 Today a split holds the index latch exclusively, and with it every page on the
 way from the root to the leaf, the leaf, and both of its neighbours. Here a
@@ -64,8 +65,11 @@ there are only two pages.
   `INNODB_PAGE_SPLIT`. Updates, deletes and searches don't.
 - A search that latches a leaf again in a stronger mode has to look at the level again if
   the leaf is the root. Under the shared index latch, somebody can have raised it.
-- Updates, merges and the insert buffer's own tree still take the index latch
-  exclusively. So do inserts that turn out to be updates of a deleted row, and all splits
+- With the same setting, purge and rollback delete a row under the latch of its leaf, and
+  then merge pages in steps, see [when to merge](#when-to-merge).
+- Updates that don't fit on their page, the insert buffer's own tree, and deletes of rows
+  with externally stored columns still take the index latch exclusively, and merge pages
+  under it. So do inserts that turn out to be updates of a deleted row, and all splits
   with `INNODB_PAGE_SPLIT=old`. When they have the latch, no split is under way, but they
   can meet one that was left behind. Such a split in one mini-transaction puts the new page
   on the right too, because the page may lack the node pointer that leads to its left
@@ -254,8 +258,8 @@ page.
 
 ## Merges without the index latch
 
-Status: **design, not implemented.** This is step 8 of the issue. It is for indexes in
-the new format only. The rules are checked in [`spec/`](../../spec/README.md), where they
+Status: **implemented** with `INNODB_PAGE_SPLIT=new` (`btr_merge_in_steps` in
+[`btr0merge.rs`](../../src/btr/btr0merge.rs)). It is for indexes in the prefix format only. The rules are checked in [`spec/`](../../spec/README.md), where they
 are called *lazy merges*.
 
 So far, the index latch has one task: while a thread knows the number of a page and
@@ -283,7 +287,8 @@ to be freed later, and the pages look the same as before on disk.
 The order of latches is from top to bottom, then from left to right, then the space.
 Nobody goes up while holding a page. The index latch isn't needed by any of them. What
 still needs it exclusively, such as dropping or checking an index, can go on using it, and
-then the others have to take it shared as long as there is such a user.
+then the others have to take it shared as long as there is such a user. Today there are
+still several, so the steps of a merge take it shared.
 
 ### A split is finished in one step
 
@@ -319,7 +324,9 @@ There are three operations. Each is a mini-transaction and a correct tree by its
 high key of `L` isn't that of `F`.
 
 1. Search for `F`, keep each page until the next one is latched, and latch `F` exclusively.
-2. Latch `L` exclusively, then `M`. The page numbers come from `F` and from `L.next`, so
+2. Latch `L` exclusively, then `M`. The code doesn't know yet whether the small page will
+   be `L` or `M`, so it latches the page before it, the page itself and the next one, as far
+   as they have the same father. The page numbers come from `F` and from `L.next`, so
    nothing can change them meanwhile. Check again that the merge makes sense and fits.
 3. Move the rows of `M` to `L`. `L` takes over the high key, the flag and the `next` of `M`.
    Remove the pointer to `M` from `F`, if it is there. Move the row locks, and lower the
@@ -350,27 +357,33 @@ level. Here only `F` needs it, and only for a shift.
 ### When to merge
 
 A delete removes its row under the latch of the leaf, also if it is the last row. **So there
-are empty leaves in the tree.** If the leaf is nearly empty, its key goes to a list in
-memory. Purge, or a thread of its own, takes the key from the list and tries to merge. It
-can give up at any time. Things to observe:
+are empty leaves in the tree.** If the leaf is nearly empty, the thread that has deleted the
+row commits and then tries to merge, with the key of the leaf. Each merge, shift or lift
+is a mini-transaction of its own, and looks at the pages again.
 
-- While `F` is latched exclusively, no search gets past it. So read `L` and `M` into the buffer
-  pool before, and give up instead of waiting if one of them is busy.
-- Merge only pages that are empty or together clearly less than full. Otherwise the
-  next insert splits them again.
-- After a merge, look whether `F` should be merged too, and put it on the list.
-- The list is lost in a crash. A scan or a search that meets an empty leaf can put it on
-  the list again.
+- Only pages that are empty or together at most three quarters full are merged. Otherwise
+  the next insert splits them again.
+- After a merge, the same is done for `F`.
+- If a crash comes between the delete and the merge, the leaf stays small or empty until
+  the next delete on it, or until a neighbour is merged with it.
+
+Two ideas aren't implemented, because only benchmarks can tell whether they are worth it:
+
+- A list in memory of the leaves to merge, for a thread of its own. Purge is
+  already a thread of its own.
+- While `F` is latched exclusively, no search gets past it. The merge could read `L` and `M`
+  into the buffer pool before, and give up instead of waiting if one of them is busy.
 
 ### What it gives up
 
-- A page is freed later than today, and after a crash possibly much later. Until then,
-  scans read empty leaves.
+- A page is freed a little later than under the index latch, and after a crash possibly much
+  later. Until then, scans read empty leaves.
 - Neighbours with different fathers aren't merged, as with the index latch.
 - A search that waits for a leaf keeps the father's latch. If the father is wanted
   exclusively at that time, others wait behind it. This is the price for not having any
   pages that are marked as deleted. It is the same today on the way down.
-- A split that is being finished holds two pages that others can wait for, and not one.
+- A split that is being finished holds two pages that others can wait for, and not one. A
+  merge holds up to four, but for that nobody waits for the whole index.
 
 ### What else was considered
 
@@ -430,11 +443,12 @@ With these invariants every step can be understood by itself.
    same father. The last page of a level has no flag.
 6. **All latches are taken in one order:** index latch, then pages from top to bottom
    and from left to right, then the space. Step 1 holds one page that others can wait for.
-   Step 2 holds the father and one page below it, or two for a moment. When the root is
+   Step 2 holds the father and one page below it, or two for a moment. A merge holds the
+   father and up to three pages below it. When the root is
    raised, it stays latched, and nobody can wait for the pages below it.
 
 Steps that free pages are the only ones that break 3 and 4 for a thread between
-two pages. That is what the index latch is for.
+two pages. That is why nobody is ever between two pages without a latch.
 
 ## What it costs
 

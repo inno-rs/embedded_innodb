@@ -264,7 +264,7 @@ pub struct SrvConfig {
     /// tables. The variable `page_format` in the C/Rust API path. Ignored
     /// for typed keys, and for REDUNDANT and compressed tables.
     pub page_format: PageFormat,
-    /// Extension (not in 1.0.6): how inserts split pages in the prefix
+    /// Extension (not in 1.0.6): how pages are split and merged in the prefix
     /// format. Set by `INNODB_PAGE_SPLIT` in the C/Rust API path.
     pub page_split: PageSplit,
 }
@@ -282,8 +282,8 @@ pub enum KeyFormat {
     Typed,
 }
 
-/// How an insert splits a page in the prefix format. Both ways can be used on
-/// the same tree.
+/// How an insert splits a page in the prefix format, and how purge and
+/// rollback merge pages. Both ways can be used on the same tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PageSplit {
     /// In one mini-transaction with the exclusive index latch, as in 1.0.6.

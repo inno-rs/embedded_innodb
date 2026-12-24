@@ -2,15 +2,20 @@
 //! keeps it, the file format number, and the limits for keys and rows
 //! (docs/design/page-format.md).
 
-use std::{path::Path, sync::atomic::Ordering::Relaxed};
+use std::{path::Path, sync::atomic::Ordering::Relaxed, time::Duration};
 
 use rstest::rstest;
 
-use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
+use super::{
+    api0eng::srv_startup, api0lock_tests::purged, api0lsn_tests::config_in, *,
+};
 use crate::{
-    btr::btr0btr::{
-        btr_node_ptr_get_child_page_no, btr_page_get_next, btr_page_get_prev,
-        btr_validate_index,
+    btr::{
+        btr0btr::{
+            btr_get_size, btr_node_ptr_get_child_page_no, btr_page_get_next,
+            btr_page_get_prev, btr_validate_index,
+        },
+        btr0io::BtrIo,
     },
     dict::dict0mem::FILE_FORMAT_PREFIX_PAGES,
     fil::fil0types::FILL_NULL,
@@ -524,7 +529,7 @@ async fn check_ids(
         r = c.next().await;
     }
     assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
-    assert!(ids.into_iter().eq(found));
+    assert_eq!(found, ids.into_iter().collect::<Vec<_>>());
     drop(c);
     trx.commit().await.unwrap();
 }
@@ -602,6 +607,154 @@ async fn inserts_split_side_by_side(
     assert_eq!(leaves(&e, "db/t").await, (inexact, 0));
     check_ids(&e, "db/t", 0..ROWS).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Tasks that insert and delete rows side by side, and roll back every fourth
+/// transaction, while purge removes the deleted rows. The tree grows, and at
+/// the end only a few rows are left. All is right, also after a crash, and
+/// the empty pages are gone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rows_come_and_go_side_by_side(
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+) {
+    const TASKS: u32 = 8;
+    const ROWS: u32 = 1600;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), split).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    let ids = move |t: u32| (t..ROWS).step_by(TASKS as usize);
+    let stays = |id: &u32| id.is_multiple_of(200);
+    let mut most_leaves = 0;
+    for round in 0..2 {
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|t| {
+                let e = e.clone();
+                tokio::spawn(async move {
+                    for i in ids(t) {
+                        let id = i * 677 % ROWS;
+                        let (k, b) = split_row(id);
+                        if round == 0 || !stays(&id) {
+                            if i / TASKS % 4 == 0 {
+                                insert_and_roll_back(&e, id, &k, b).await;
+                            }
+                            insert(&e, "db/t", id, &k, b).await.unwrap();
+                        }
+                        // Some rows go again while others still come.
+                        let old =
+                            (i.max(80 * TASKS) - 80 * TASKS) * 677 % ROWS;
+                        if i >= 80 * TASKS && !stays(&old) {
+                            delete(&e, old).await;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        most_leaves = most_leaves.max(n_leaves(&e, "db/t").await);
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|t| {
+                let e = e.clone();
+                tokio::spawn(async move {
+                    for i in ids(t).filter(|i| *i >= ROWS - 80 * TASKS) {
+                        let id = i * 677 % ROWS;
+                        if !stays(&id) {
+                            delete(&e, id).await;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        check_ids(&e, "db/t", (0..ROWS).filter(stays)).await;
+    }
+    // The check of the trees must not run side by side with purge.
+    purged(&e, 8).await;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let e = start_with(dir.path(), split).await;
+    types(&e, "db/t").await;
+    check_ids(&e, "db/t", (0..ROWS).filter(stays)).await;
+    let left = n_leaves(&e, "db/t").await;
+    assert!(most_leaves > 50 && left < 10, "{most_leaves} {left}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// With the new setting, purge merges pages while somebody else holds the
+/// index latch shared. With the old one, it would wait for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_merges_under_the_shared_index_latch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), PageSplit::New).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    for id in 0..300 {
+        let (k, b) = split_row(id);
+        insert(&e, "db/t", id, &k, b).await.unwrap();
+    }
+    let before = n_leaves(&e, "db/t").await;
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id("db/t").await.unwrap();
+    let root = srv.row_table(id.0).unwrap().clust().def.root_page_id();
+    let mut io = srv.io.mtr().await.unwrap();
+    io.lock_index(root, false).await.unwrap();
+    let merged = tokio::time::timeout(Duration::from_secs(60), async {
+        for id in 0..300 {
+            delete(&e, id).await;
+        }
+        while n_leaves(&e, "db/t").await > 1 {
+            srv.wake_purge();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(merged.await.is_ok() && before > 10, "{before}");
+    io.commit().await.unwrap();
+    drop(io);
+    types(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn insert_and_roll_back(e: &Engine, id: u32, k: &[u8], b: usize) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, id).unwrap();
+    row.col_set_value(1, Some(k)).unwrap();
+    row.col_set_value(2, Some(&vec![b'r'; b])).unwrap();
+    c.insert_row(&row).await.unwrap();
+    drop(c);
+    trx.rollback().await.unwrap();
+}
+
+/// Deletes row `id` of `db/t`.
+async fn delete(e: &Engine, id: u32) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, id).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    c.delete_row().await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// The number of leaves of all indexes of `table`.
+async fn n_leaves(e: &Engine, table: &str) -> usize {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap();
+    let rt = srv.adapters.row_env().table(id.0).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut n = 0;
+    for index in &rt.indexes {
+        n += btr_get_size(&mut io, &index.def, true).await.unwrap();
+    }
+    n
 }
 
 /// Splits that a crash has left behind are finished by later inserts, also if

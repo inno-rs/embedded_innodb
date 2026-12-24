@@ -17,8 +17,9 @@ use crate::{
             BTR_EXTERN_SPACE_ID, RbCtx, btr_blob_page_get_next,
         },
         btr0btr::btr_page_free_low,
-        btr0cur::{btr_cur_optimistic_delete, btr_cur_pessimistic_delete},
+        btr0cur::{btr_cur_delete_on_leaf, btr_cur_pessimistic_delete},
         btr0io::{BtrIo, PageLatch},
+        btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_SEARCH_LEAF},
     },
@@ -38,6 +39,7 @@ use crate::{
         row0upd::{Upd, row_upd_changes_ord_field_binary, row_upd_from_undo},
         row0vers::{pcur_user_rec, row_vers_old_has_index_entry},
     },
+    srv::PageSplit,
     trx::{
         trx0purge::{PurgeRec, RowPurge},
         trx0rec::{
@@ -63,6 +65,7 @@ struct Node<'a> {
     roll_ptr: u64,
     pcur: BtrPcur,
     found_clust: bool,
+    page_split: PageSplit,
 }
 
 impl Node<'_> {
@@ -109,10 +112,11 @@ impl Node<'_> {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(
+                btr_cur_delete_on_leaf(
                     io,
                     &mut self.pcur.btr_cur,
                     &clust.def,
+                    clust.in_steps(self.page_split),
                 )
                 .await
             } else {
@@ -129,6 +133,9 @@ impl Node<'_> {
         }
         .await;
         self.pcur.commit_specify_mtr(io).await?;
+        if let Some(key) = self.pcur.btr_cur.merge.take() {
+            btr_merge_in_steps(io, &clust.def, &key).await?;
+        }
         r
     }
 
@@ -185,8 +192,13 @@ impl Node<'_> {
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
-                    .await
+                btr_cur_delete_on_leaf(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    index.in_steps(self.page_split),
+                )
+                .await
             } else {
                 btr_cur_pessimistic_delete(
                     io,
@@ -201,6 +213,9 @@ impl Node<'_> {
         }
         .await;
         io.commit().await?;
+        if let Some(key) = pcur.btr_cur.merge.take() {
+            btr_merge_in_steps(io, &index.def, &key).await?;
+        }
         r
     }
 
@@ -400,6 +415,7 @@ impl RowPurger {
             roll_ptr: rec.roll_ptr.to_u64(),
             pcur: BtrPcur::new(&clust.def),
             found_clust: false,
+            page_split: self.env.page_split,
         };
         let sys = &self.env.sys;
         let mut io = self.env.io.mtr().await?;

@@ -6,6 +6,7 @@
 mod tests {
     use std::{collections::BTreeSet, sync::Arc};
 
+    use proptest::prelude::*;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use rstest::rstest;
@@ -24,7 +25,7 @@ mod tests {
             },
             btr0btr_tests::tests::{
                 height, leaf_pages, new_prefix_tree, new_tree, tree_delete,
-                tree_insert, validate,
+                tree_delete_in_steps, tree_insert, validate,
             },
             btr0cur::{
                 BtrCur, btr_cur_open_at_index_side,
@@ -37,7 +38,7 @@ mod tests {
         buf::buf0zip::fil_page_get_type,
         data::data0types::DTuple,
         fil::fil0types::{FILL_NULL, FilPageType},
-        fsp::fsp0types::Direction,
+        fsp::{fsp0fsp::fsp_validate, fsp0types::Direction},
         fut::fut0fut::FilePages,
         ibuf::{
             ibuf0bitmap::{
@@ -645,26 +646,30 @@ mod tests {
         assert!(height == 3 || !(long_keys && clustered));
     }
 
-    /// Splits and merges with the exclusive index latch meet splits that were
-    /// left unfinished, on all levels.
-    #[rstest]
-    fn exclusive_changes_meet_unfinished_splits(
-        #[values(false, true)] clustered: bool,
-        #[values(0, 1, 2)] seed: u64,
-    ) {
+    /// Splits in steps that are finished late, and merges in steps, mixed with
+    /// splits and merges that have the exclusive index latch. `n_ops` is the
+    /// number of inserts and deletes while the tree grows or shrinks. Returns
+    /// how many node pointers were missing in all checks, how many leaves were
+    /// merged in either way, and how high the tree was.
+    fn mixed_ops(
+        seed: u64,
+        clustered: bool,
+        n_ops: usize,
+    ) -> (usize, [usize; 2], usize) {
         let n = 1500;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let (mut io, index) = new_split_tree(true, clustered, 8192);
         let mut rows = BTreeSet::new();
         let mut unfinished: Vec<UnfinishedSplit> = vec![];
-        let (mut n_missing, mut n_merges) = (0, 0);
-        for i in 0..5000 {
+        let (mut n_missing, mut n_merges, mut max_height) = (0, [0; 2], 0);
+        for i in 0..5 * n_ops {
             let key = rng.random_range(0..n);
             // The tree grows, then it shrinks, and so on.
             let grow =
-                rng.random_bool(if i / 1000 % 2 == 0 { 0.8 } else { 0.2 });
+                rng.random_bool(if i / n_ops % 2 == 0 { 0.8 } else { 0.2 });
+            let in_steps = rng.random_bool(0.5);
             if grow && rows.insert(key) {
-                if rng.random_bool(0.5) {
+                if in_steps {
                     let split = insert(&mut io, &index, key).unwrap();
                     unfinished.extend(split);
                 } else {
@@ -672,9 +677,14 @@ mod tests {
                     tree_insert(&mut io, &index, key, Some(&v)).unwrap();
                 }
             } else if !grow && rows.remove(&key) {
-                let before = n_leaves(&mut io, &index);
-                tree_delete(&mut io, &index, key).unwrap();
-                n_merges += usize::from(n_leaves(&mut io, &index) < before);
+                let before = leaf_pages(&mut io, &index).len();
+                assert!(if in_steps {
+                    tree_delete_in_steps(&mut io, &index, key)
+                } else {
+                    tree_delete(&mut io, &index, key).unwrap()
+                });
+                n_merges[usize::from(in_steps)] +=
+                    before - leaf_pages(&mut io, &index).len();
             }
             if unfinished.len() > 20 {
                 let at = rng.random_range(..unfinished.len());
@@ -686,20 +696,44 @@ mod tests {
                 assert!(found.iter().eq(&rows));
                 block(btr_validate_index(&mut io, &index)).unwrap();
                 n_missing += missing;
+                max_height = max_height.max(height(&mut io, &index));
             }
         }
         while let Some(split) = unfinished.pop() {
             unfinished.extend(finish(&mut io, &index, &split).unwrap());
         }
+        for key in rows {
+            assert!(tree_delete_in_steps(&mut io, &index, key));
+        }
         let (found, missing) = check_tree(&mut io, &index);
-        assert!(found.iter().eq(&rows));
-        assert_eq!(missing, 0);
-        validate(&mut io, &index);
-        assert!(n_missing > 100 && n_merges > 5, "{n_missing} {n_merges}");
+        assert_eq!((found.len(), missing), (0, 0));
+        assert_eq!(height(&mut io, &index), 1);
+        block(fsp_validate(&mut io, index.space)).unwrap();
+        (n_missing, n_merges, max_height)
     }
 
-    fn n_leaves(io: &mut MemBtr, index: &IndexDef) -> usize {
-        leaf_pages(io, index).len()
+    #[rstest]
+    fn exclusive_changes_meet_changes_in_steps(
+        #[values(false, true)] clustered: bool,
+        #[values(0, 1, 2)] seed: u64,
+    ) {
+        let (n_missing, n_merges, height) = mixed_ops(seed, clustered, 1000);
+        assert!(n_missing > 100, "{n_missing}");
+        assert!(n_merges.iter().all(|n| *n > 3), "{n_merges:?}");
+        assert!(!clustered || height == 3);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn random_ops_in_steps(
+            seed in any::<u64>(),
+            clustered in any::<bool>(),
+            n_ops in 1usize..250,
+        ) {
+            mixed_ops(seed, clustered, n_ops);
+        }
     }
 
     /// The new page and the one that is split, and nothing else of the tree,
@@ -739,9 +773,9 @@ mod tests {
             assert!(finish(&mut io, &index, &split).unwrap().is_none());
             let mut finished: Vec<PageId> = io.latched.clone();
             finished.retain(|p| is_index(&mut io, p));
-            // The level of the root is read first. Then it is the father.
+            // The search looks at the root first. Then it is the father.
             let root = index.root_page_id();
-            assert_eq!(finished, [root, root, root, tree[1]]);
+            assert_eq!(finished, [root, root, tree[1]]);
         }
         assert!(n_splits > 30);
         validate(&mut io, &index);

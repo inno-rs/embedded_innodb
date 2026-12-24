@@ -21,10 +21,11 @@ use crate::{
         btr0blob::RbCtx,
         btr0cur::{
             UpdateResult, btr_cur_del_mark_set_sec_rec,
-            btr_cur_optimistic_delete, btr_cur_optimistic_update,
+            btr_cur_delete_on_leaf, btr_cur_optimistic_update,
             btr_cur_pessimistic_delete, btr_cur_pessimistic_update,
         },
         btr0io::BtrIo,
+        btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0types::{
             BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_TREE,
@@ -51,6 +52,7 @@ use crate::{
         },
         row0vers::{pcur_user_rec, row_vers_old_has_index_entry},
     },
+    srv::PageSplit,
     trx::{
         trx0rec::{
             TRX_UNDO_DEL_MARK_REC, TRX_UNDO_UPD_DEL_REC,
@@ -153,6 +155,7 @@ async fn remove_sec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     entry: &DTuple,
+    split: PageSplit,
 ) -> Result<(), DbErr> {
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let mut pcur = BtrPcur::new(&index.def);
@@ -163,8 +166,13 @@ async fn remove_sec<IO: BtrIo + ?Sized>(
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
-                    .await
+                btr_cur_delete_on_leaf(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    index.in_steps(split),
+                )
+                .await
             } else {
                 btr_cur_pessimistic_delete(
                     io,
@@ -179,6 +187,9 @@ async fn remove_sec<IO: BtrIo + ?Sized>(
         }
         .await;
         io.commit().await?;
+        if let Some(key) = pcur.btr_cur.merge.take() {
+            btr_merge_in_steps(io, &index.def, &key).await?;
+        }
         if r? {
             return Ok(());
         }
@@ -195,6 +206,7 @@ async fn remove_clust<IO: BtrIo + ?Sized>(
     pcur: &mut BtrPcur,
     rb_ctx: RbCtx,
     trx_id: u64,
+    split: PageSplit,
 ) -> Result<(), DbErr> {
     let clust = table.clust();
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
@@ -209,8 +221,13 @@ async fn remove_clust<IO: BtrIo + ?Sized>(
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &clust.def)
-                    .await
+                btr_cur_delete_on_leaf(
+                    io,
+                    &mut pcur.btr_cur,
+                    &clust.def,
+                    clust.in_steps(split),
+                )
+                .await
             } else {
                 btr_cur_pessimistic_delete(
                     io,
@@ -225,6 +242,9 @@ async fn remove_clust<IO: BtrIo + ?Sized>(
         }
         .await;
         pcur.commit_specify_mtr(io).await?;
+        if let Some(key) = pcur.btr_cur.merge.take() {
+            btr_merge_in_steps(io, &clust.def, &key).await?;
+        }
         if r? {
             return Ok(());
         }
@@ -242,6 +262,7 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
     clust_rec: &RecCopy,
     index: &RowIndex,
     entry: &DTuple,
+    split: PageSplit,
 ) -> Result<(), DbErr> {
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let mut pcur = BtrPcur::new(&index.def);
@@ -268,8 +289,13 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(io, &mut pcur.btr_cur, &index.def)
-                    .await
+                btr_cur_delete_on_leaf(
+                    io,
+                    &mut pcur.btr_cur,
+                    &index.def,
+                    index.in_steps(split),
+                )
+                .await
             } else {
                 btr_cur_pessimistic_delete(
                     io,
@@ -284,6 +310,9 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
         }
         .await;
         io.commit().await?;
+        if let Some(key) = pcur.btr_cur.merge.take() {
+            btr_merge_in_steps(io, &index.def, &key).await?;
+        }
         if r? {
             return Ok(());
         }
@@ -602,6 +631,7 @@ impl RowUndoer {
             return Ok(());
         };
         let clust = table.clust();
+        let split = self.env.page_split;
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
         let r = row_ref_from_undo(&table, &undo.row_ref);
         let mut io = self.env.io.mtr().await?;
@@ -621,7 +651,7 @@ impl RowUndoer {
         if is_planted(Plant::RowUndoneFirst) {
             let rb = RbCtx::Normal;
             let pcur = &mut found.pcur;
-            remove_clust(io, &table, pcur, rb, trx.id()).await?;
+            remove_clust(io, &table, pcur, rb, trx.id(), split).await?;
         }
         for index in table.secondaries() {
             // No entry: the clustered record lacks a BLOB. Either the
@@ -631,7 +661,7 @@ impl RowUndoer {
             if let Some(entry) =
                 row_build_index_entry(&found.row, found.ext.as_ref(), index)
             {
-                remove_sec(io, index, &entry).await?;
+                remove_sec(io, index, &entry, split).await?;
             }
         }
         if table.id() == crate::dict::dict0boot::DICT_INDEXES_ID {
@@ -645,7 +675,7 @@ impl RowUndoer {
         } else {
             RbCtx::Normal
         };
-        remove_clust(io, &table, &mut found.pcur, rb, trx.id()).await
+        remove_clust(io, &table, &mut found.pcur, rb, trx.id(), split).await
     }
 
     /// `row_undo_mod`.
@@ -661,6 +691,7 @@ impl RowUndoer {
         };
         let clust = table.clust();
         let sys = &self.env.sys;
+        let split = self.env.page_split;
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;
         let upd = row_upd_from_undo(&table, &undo)?;
         let r = row_ref_from_undo(&table, &undo.row_ref);
@@ -709,7 +740,7 @@ impl RowUndoer {
                         index,
                     ) {
                         del_mark_or_remove_sec(
-                            io, sys, &table, &found.rec, index, &entry,
+                            io, sys, &table, &found.rec, index, &entry, split,
                         )
                         .await?;
                     }
@@ -737,7 +768,7 @@ impl RowUndoer {
                         index,
                     ) {
                         del_mark_or_remove_sec(
-                            io, sys, &table, &found.rec, index, &entry,
+                            io, sys, &table, &found.rec, index, &entry, split,
                         )
                         .await?;
                     }
@@ -777,8 +808,15 @@ impl RowUndoer {
                 } else {
                     RbCtx::None
                 };
-                remove_clust(io, &table, &mut found.pcur, rb, undo.trx_id)
-                    .await?;
+                remove_clust(
+                    io,
+                    &table,
+                    &mut found.pcur,
+                    rb,
+                    undo.trx_id,
+                    split,
+                )
+                .await?;
             }
         }
         Ok(())

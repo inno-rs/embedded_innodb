@@ -94,7 +94,6 @@ use crate::{
         },
         row0updn::UpdNode,
     },
-    srv::PageSplit,
     trx::trx0trx::Trx,
     ut::ut0probe::probe,
 };
@@ -504,7 +503,7 @@ fn check_key_size(index: &RowIndex, entry: &DTuple) -> Result<(), DbErr> {
 
 /// `row_ins_index_entry`: the foreign key constraints of the index (with
 /// `fk`), then an optimistic and a pessimistic insert. In the prefix format,
-/// a full page is split without the exclusive index latch ([`PageSplit`]).
+/// a full page is split without the exclusive index latch ([`RowIndex::in_steps`]).
 pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
@@ -520,8 +519,7 @@ pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF).await? {
         return Ok(());
     }
-    if index.def.has_prefix_pages()
-        && rt.page_split == PageSplit::New
+    if index.in_steps(rt.page_split)
         && index_entry_low(io, rt, index, entry, BTR_MODIFY_SPLIT).await?
     {
         return Ok(());

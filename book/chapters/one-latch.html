@@ -44,7 +44,7 @@
 <p>Page 9 doesn't count, because nothing leads there yet. Nobody can wait for a page that nobody has heard of.</p>
 <p>The pages for free space are shared with other splits, so somebody may wait for them. But everybody takes them last. Whoever has them wants no other page of the tree, and will soon be done.</p>
 <p>So the first step, in which the rows move, holds one page of the tree that matters. The second step holds two, and now and then a third for a moment. An older version of the design had three steps, and really held one page in each. It added the pointer first, and cleared the flag later. The two are done together now, because then nobody ever has to deal with a pointer that is there and a flag that says it may not be.</p>
-<p>And there is still the index latch. A split holds it shared, from the beginning to the end of step two. That doesn't stop any search or any other split. It only stops those who still take that latch exclusively. Above all these are merges, which free pages. More about them at the end.</p>
+<p>And there is still the index latch. A split holds it shared, from the beginning to the end of step two. That doesn't stop any search or any other split. It only stops those who still take that latch exclusively, such as updates that make a row too long for its page. Merges, which free pages, are a case of their own. More about them at the end.</p>
 
 <h2>The split, byte by byte</h2>
 <p>The keys are numbers, as in <a href="prefix-format.html">The prefix format</a>. There, 37 is <code>80 00 00 25</code> and 50 is <code>80 00 00 32</code>. Page 11 is <code>00 00 00 0B</code>.</p>
@@ -129,13 +129,13 @@
 
 <h2>Where one latch isn't enough</h2>
 <h3>On the way down</h3>
-<p>A search holds two pages for a moment, the one it is on and the one it goes to. As long as merges take the index latch exclusively, it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But it can't disappear.</p>
-<p>Work on merges that do without the index latch has begun. Once they do, a page can disappear at any time, and holding on becomes a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
+<p>A search holds two pages for a moment, the one it is on and the one it goes to. If merges always took the index latch exclusively, it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But it can't disappear.</p>
+<p>But with the new setting, merges don't. So a page can disappear at any time, and holding on is a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
 
 <h3>Merges</h3>
-<p>This is how a merge without the index latch is designed. It isn't in the engine yet.</p>
+<p>This is how a merge works that leaves the tree open for others. It comes with the same setting as the new split.</p>
 <p>A merge is the reverse of a split, but it isn't as gentle. Say that page 9 goes back into page 8. Its number is written in two places, in the father and in the link of page 8. Both have to go before page 9 may be used for something else, and nobody may be on the way there.</p>
-<p>So the merge latches three pages, from the top: the father, page 8, and page 9. One latch can't be enough here, for two reasons:</p>
+<p>So the merge latches three pages, from the top: the father, page 8, and page 9. (The engine also latches the page on the other side, as it could be the better partner.) One latch can't be enough here, for two reasons:</p>
 <ul>
 <li><strong>Rows move to the left.</strong> A search that stands on page 9 at that moment would be too far right, and nothing leads back. In a split, nobody could be on page 9. In a merge, somebody can. So the merge needs both leaves at once, and has to wait until everyone has left page 9.</li>
 <li><strong>A page is given back.</strong> A split that has only been half done leaves a detour. A pointer to a page that has been given back leads into another tree. While the merge holds the father and page 8, nobody can read the number of page 9.</li>

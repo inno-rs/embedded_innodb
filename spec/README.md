@@ -272,7 +272,8 @@ because a thread never waits for a page while others wait for one it holds, its
 work on a page can be seen as one step.
 
 The lazy merges have a list of operations of their own, without the index latch. There
-is no deadlock either. A merge that latches the leaves first and then the father can wait in
+is no deadlock either. A merge latches the father, and then a page and both its neighbours
+from left to right. A merge that latches the leaves first and then the father can wait in
 a circle with a search. A shift isn't in this model. It takes its latches in the same order
 as a merge, on higher levels.
 
