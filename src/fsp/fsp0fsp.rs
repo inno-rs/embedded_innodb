@@ -60,10 +60,9 @@ use crate::{
     fsp::{
         fsp0io::FspIo,
         fsp0types::{
-            AllocType, Direction, FSEG_HDR_OFFSET, FSEG_HDR_PAGE_NO,
-            FSEG_HDR_SPACE, FSEG_HEADER_SIZE, FSP_EXTENT_SIZE,
-            FSP_IBUF_BITMAP_OFFSET, fsp_flags_get_zip_size, fsp_page_size,
-            fsp_zip_size_is_valid,
+            AllocType, Direction, FSEG_HEADER_SIZE, FSP_EXTENT_SIZE,
+            FSP_IBUF_BITMAP_OFFSET, SegHeader, fsp_flags_get_zip_size,
+            fsp_page_size, fsp_zip_size_is_valid,
         },
     },
     fut::{
@@ -844,19 +843,23 @@ impl<B: AsRef<[u8]>> FsegHeader<B> {
         Ok(FsegHeader { buf })
     }
 
+    fn seg(&self) -> &SegHeader {
+        SegHeader::ref_from_prefix(self.buf.as_ref()).expect("sized").0
+    }
+
     /// `FSEG_HDR_SPACE`.
     pub fn space(&self) -> SpaceId {
-        be::u32_at(self.buf.as_ref(), FSEG_HDR_SPACE).expect("sized")
+        self.seg().space.get()
     }
 
     /// `FSEG_HDR_PAGE_NO`: page of the inode.
     pub fn page_no(&self) -> PageNo {
-        be::u32_at(self.buf.as_ref(), FSEG_HDR_PAGE_NO).expect("sized")
+        self.seg().page_no.get()
     }
 
     /// `FSEG_HDR_OFFSET`: byte offset of the inode.
     pub fn offset(&self) -> u16 {
-        be::u16_at(self.buf.as_ref(), FSEG_HDR_OFFSET).expect("sized")
+        self.seg().offset.get()
     }
 
     /// The inode's address.
@@ -869,9 +872,9 @@ impl<B: PageWrite> FsegHeader<B> {
     /// Points the header at `inode` (`MLOG_2BYTES` offset, `MLOG_4BYTES`
     /// page and space, in the order of `fseg_create_general`).
     pub fn set(&mut self, space: SpaceId, inode: InodeRef) {
-        self.buf.write_u16(FSEG_HDR_OFFSET, inode.off as u16);
-        self.buf.write_u32(FSEG_HDR_PAGE_NO, inode.page_no);
-        self.buf.write_u32(FSEG_HDR_SPACE, space);
+        set!(self.buf, SegHeader, offset, inode.off as u16);
+        set!(self.buf, SegHeader, page_no, inode.page_no);
+        set!(self.buf, SegHeader, space, space);
     }
 }
 
