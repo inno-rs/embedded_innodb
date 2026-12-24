@@ -191,8 +191,8 @@ pub(crate) enum Reveal {
     /// After a power failure the doublewrite buffer can have an old and a
     /// new copy of a page. Otherwise the disk erases the old one.
     OldCopies,
-    /// The engine does not mark the transactions that create an index or
-    /// rename a table as ones on the dictionary (not a matter of the disk).
+    /// The engine does not mark the transactions that rename a table as ones
+    /// on the dictionary (not a matter of the disk).
     /// Otherwise the test does.
     DictTrx,
 }

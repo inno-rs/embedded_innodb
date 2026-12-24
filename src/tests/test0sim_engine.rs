@@ -582,7 +582,7 @@ async fn ddl_task(
     m: Shared,
     mut rng: Rng,
     n_trx: u64,
-    mark_dict_trx: bool,
+    mark_renames: bool,
 ) {
     let mut tables = m.lock().tasks[DDL_TASK].base.clone();
     for _ in 0..n_trx {
@@ -599,9 +599,6 @@ async fn ddl_task(
         let trx = begin(&e).await;
         let mut ops = Vec::new();
         let kind = rng.below(8);
-        if mark_dict_trx && matches!(kind, 5 | 6) {
-            trx.itrx().unwrap().set_dict_operation(TrxDictOp::Index, 0);
-        }
         match (kind, pick) {
             (0..=2, _) | (_, None) => {
                 let per_table = CfgValue::Bool(rng.below(3) > 0);
@@ -629,6 +626,10 @@ async fn ddl_task(
             }
             (6, Some(name)) => {
                 trx.schema_lock_exclusive().await.unwrap();
+                if mark_renames {
+                    let t = trx.itrx().unwrap();
+                    t.set_dict_operation(TrxDictOp::Index, 0);
+                }
                 if let Err(x) = trx.table_rename(&name, &new).await {
                     // As with 1.0.6, a rename that the power cut short
                     // leaves the file with the new name.
@@ -996,7 +997,7 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
-        finds(Skip::Doublewrite, 14);
+        finds(Skip::Doublewrite, 11);
     }
 
     /// Runs `seed` with something that other runs are spared.
@@ -1053,21 +1054,11 @@ mod tests {
         with(Reveal::OldCopies, 232);
     }
 
-    /// `Trx::index_create` does not mark its transaction as one on the
-    /// dictionary, as 1.0.6 does (`TRX_DICT_OP_INDEX`). After a crash it is
-    /// then rolled back when the tables are already loaded. The index is
-    /// deleted, but the loaded table still has it, with a tree whose pages
-    /// are free: reads find nothing in it.
-    #[test]
-    #[ignore = "BUG of the engine: an index that was rolled back is used"]
-    fn bug_unfinished_index_after_recovery() {
-        with(Reveal::DictTrx, 1634);
-    }
-
-    /// The same with `Trx::table_rename`: the loaded table keeps the new
-    /// name, and opening it by its right name fails with
-    /// `DB_DUPLICATE_KEY`. 1.0.6 does not mark that transaction either, but
-    /// loads a table only when it is used.
+    /// `Trx::table_rename` does not mark its transaction as one on the
+    /// dictionary. After a crash it is then rolled back when the tables are
+    /// already loaded: the loaded table keeps the new name, and opening it
+    /// by its right name fails with `DB_DUPLICATE_KEY`. 1.0.6 does not mark
+    /// that transaction either, but loads a table only when it is used.
     #[test]
     #[ignore = "BUG of the engine: a table keeps a name that was rolled back"]
     fn bug_unfinished_rename_after_recovery() {

@@ -31,7 +31,10 @@ use crate::{
         Srv,
         srv0dict::{SrvDdl, build_index},
     },
-    trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
+    trx::{
+        trx0trx::Trx as ITrx,
+        trx0types::{TrxDictOp, TrxState as ITrxState},
+    },
 };
 
 /// Dictionary latch held by a transaction (`trx->dict_operation_lock_mode`).
@@ -221,13 +224,14 @@ impl Trx {
     /// `ib_trx_release`: frees a handle, typically one already rolled back
     /// by deadlock or timeout. An active transaction is rolled back first.
     pub async fn release(mut self) -> Result<()> {
-        self.unlatch();
         let Some(t) = self.trx.take() else { return Ok(()) };
         if t.state() != ITrxState::NotStarted {
             let srv = self.engine.srv()?;
             let mut undo = srv.row_env().undoer();
             t.rollback(&mut undo).await?;
         }
+        // Not before the rollback: others would see half of an undone DDL.
+        self.unlatch();
         Ok(())
     }
 
@@ -385,7 +389,7 @@ impl Trx {
         }
         let srv = self.engine.srv()?;
         let l = srv.dict.freeze_data_dictionary().await;
-        *self.latch.lock() = Some(l);
+        self.restore_latch(l);
         Ok(())
     }
 
@@ -399,7 +403,7 @@ impl Trx {
             SchemaLatch::None => {
                 let srv = self.engine.srv()?;
                 let l = srv.dict.lock_data_dictionary().await;
-                *self.latch.lock() = Some(l);
+                self.restore_latch(l);
                 Ok(())
             }
         }
@@ -437,8 +441,12 @@ impl Trx {
         self.latch.lock().take()
     }
 
-    /// Puts back a latch taken with [`Self::take_latch`].
+    /// Puts back a latch taken with [`Self::take_latch`], or a new one, and
+    /// tells the transaction, whose rollback must not take it again.
     pub(crate) fn restore_latch(&self, latch: DictLatch) {
+        if let Some(t) = &self.trx {
+            t.note_schema_latch(&latch);
+        }
         *self.latch.lock() = Some(latch);
     }
 
@@ -676,6 +684,10 @@ impl Trx {
         let table_id = self.lock_table_ddl(&table, LockMode::S).await?;
         let latch = self.take_latch().ok_or(DbErr::SchemaNotLocked)?;
         let ops = SrvDdl::new(&srv, &t).await?;
+        // The mark of an earlier CREATE or DROP TABLE stays.
+        if t.lock_inner().dict_operation == TrxDictOp::None {
+            t.set_dict_operation(TrxDictOp::Index, 0);
+        }
         let name = table.name.to_string();
         let proto = index_proto(&name, schema, false, srv.cfg.key_format);
         let r = ops.ddl().create_index(&latch, &ops.dtrx, proto).await;
@@ -868,7 +880,8 @@ async fn create_table_low(
 
 impl Drop for Trx {
     fn drop(&mut self) {
-        self.unlatch();
+        // Kept until the rollback is done, as in `release`.
+        let latch = self.take_latch();
         let Some(t) = self.trx.take() else { return };
         if t.state() == ITrxState::NotStarted {
             return;
@@ -881,6 +894,7 @@ impl Drop for Trx {
                 if let Err(e) = t.rollback(&mut undo).await {
                     tracing::error!("rollback of a dropped trx: {e:?}");
                 }
+                drop(latch);
             });
         }
     }

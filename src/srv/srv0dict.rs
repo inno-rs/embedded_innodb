@@ -9,18 +9,19 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     btr::{btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     data::data0types::DTuple,
     dict::{
         dict0adapt::{DictAdapters, EngineDictTrx},
-        dict0boot::FspDictHeader,
+        dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DictDdl},
-        dict0dict::DictSys,
-        dict0load::DictLoader,
-        dict0mem::DictTable,
+        dict0dict::{DictLatch, DictSys},
+        dict0load::{DictLoader, SysKey, SysTableReader},
+        dict0mem::{DictTable, FIL_NULL},
+        dict0rec::SysIndexesRow,
     },
     innodb::innodb0types::DbErr,
     rem::rem0cmp::cmp_dfield_dfield,
@@ -31,10 +32,14 @@ use crate::{
         row0row::{row_build, row_build_index_entry},
         row0trx::RowTrx,
         row0types::RowTable,
+        row0undo::RowUndoer,
         row0vers::pcur_user_rec,
     },
     srv::srv0engine::Srv,
-    trx::trx0trx::Trx,
+    trx::{
+        trx0roll::{RowUndo, UndoRecToApply},
+        trx0trx::Trx,
+    },
 };
 
 /// The dictionary operations of the engine in one transaction: a
@@ -221,6 +226,127 @@ impl Srv {
             self.refresh_row_table(t.id);
         }
         Ok(())
+    }
+}
+
+/// The rollback of a dictionary transaction at the start, before the
+/// dictionary is loaded: loads the table of an undo record by its id
+/// (`dict_table_get_on_id` in `row_undo_ins_parse_undo_rec`).
+///
+/// When a record is reached, the DDL statements after it are undone and
+/// those before it are not, so the system tables have the definition the
+/// record was written with.
+pub struct RecoveryUndoer<'a> {
+    srv: &'a Srv,
+    latch: &'a DictLatch,
+    undo: RowUndoer,
+}
+
+impl<'a> RecoveryUndoer<'a> {
+    /// For `srv`, whose exclusive dictionary latch is `latch`.
+    pub fn new(srv: &'a Srv, latch: &'a DictLatch) -> Self {
+        // Without the dictionary: `latch` covers the whole rollback.
+        let undo = srv.adapters.row_env().undoer();
+        RecoveryUndoer { srv, latch, undo }
+    }
+
+    /// Registers table `id` with the row layer. Without a row in
+    /// SYS_TABLES there is nothing to undo; any other error ends the
+    /// start, because the rows would become permanent (unless
+    /// `force_recovery` is set).
+    async fn load(&self, id: u64) -> Result<(), DbErr> {
+        if self.srv.row_table(id).is_some() {
+            return Ok(());
+        }
+        let g = self.latch.mutex_guard().ok_or(DbErr::Error)?;
+        let l = self.srv.adapters.loader(&self.srv.dict);
+        match l.table_get_on_id(g, id).await {
+            Ok(_) => {
+                self.srv.refresh_row_table(id);
+                Ok(())
+            }
+            Err(e) if self.tree_is_freed(id).await? => {
+                // DROP frees the trees before the commit (#346).
+                warn!("table {id} has a freed tree, not undone: {e:?}");
+                Ok(())
+            }
+            Err(e) if self.srv.cfg.force_recovery > 0 => {
+                warn!("cannot load table {id}, its rows stay: {e:?}");
+                Ok(())
+            }
+            Err(e) => {
+                error!("cannot load table {id} to undo its rows: {e:?}");
+                Err(crate::srv::dict_err(e))
+            }
+        }
+    }
+
+    /// Whether an index of table `id` has no tree any more
+    /// (`PAGE_NO = FIL_NULL`).
+    async fn tree_is_freed(&self, id: u64) -> Result<bool, DbErr> {
+        let si = self.srv.dict.table_check_if_in_cache(SYS_INDEXES.as_bytes());
+        let si = si.ok_or(DbErr::Corruption)?;
+        let clust = si.first_index().ok_or(DbErr::Corruption)?;
+        let key = SysKey::Eq(id.to_be_bytes().to_vec());
+        let rows = self
+            .srv
+            .adapters
+            .scan(&si, clust, &key)
+            .await
+            .map_err(crate::srv::dict_err)?;
+        for r in rows.iter().filter(|r| !r.deleted) {
+            let row =
+                SysIndexesRow::from_rec(r).map_err(crate::srv::dict_err)?;
+            if row.page_no == FIL_NULL {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// After the undo of a record of table `id`: a change of the system
+    /// tables makes the loaded definitions stale.
+    fn undone(&self, id: u64) {
+        if DictSys::is_boot_table_id(id) {
+            self.srv.forget_user_tables();
+        }
+    }
+}
+
+impl RowUndo for RecoveryUndoer<'_> {
+    async fn undo_insert(
+        &mut self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.load(rec.pars.table_id).await?;
+        self.undo.undo_insert(trx, rec).await?;
+        self.undone(rec.pars.table_id);
+        Ok(())
+    }
+
+    async fn undo_modify(
+        &mut self,
+        trx: &Trx,
+        rec: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.load(rec.pars.table_id).await?;
+        self.undo.undo_modify(trx, rec).await?;
+        self.undone(rec.pars.table_id);
+        Ok(())
+    }
+}
+
+impl Srv {
+    /// Takes every table but the ones of `dict_boot` out of the dictionary
+    /// cache and the row layer. Only for the start, while no table is open.
+    pub(crate) fn forget_user_tables(&self) {
+        for t in self.dict.tables_lru() {
+            if !DictSys::is_boot_table_id(t.id) {
+                self.dict.table_remove_from_cache(t.id).ok();
+                self.unregister_table(t.id);
+            }
+        }
     }
 }
 

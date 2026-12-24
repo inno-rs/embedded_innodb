@@ -29,7 +29,10 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   - `mutex_enter` (`dict_sys->mutex`), an async mutex that serializes loading
     and DDL;
   - `lock_data_dictionary` / `freeze_data_dictionary` (`dict_operation_lock`
-    in X / S mode).
+    in X / S mode). Purge and rollback hold it in S mode for each undo
+    record, so that DDL can't free a tree they work in. 1.0.6 takes X for a
+    rollback. If the transaction holds the latch itself, its rollback uses
+    that one.
 
   Adding a duplicate table fails with `DB_DUPLICATE_KEY` and leaves the cached
   table untouched.
@@ -123,10 +126,15 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     row layer rolls back the insert of a SYS_INDEXES row, it calls
     `dict_drop_index_tree`, as `row_undo_ins_remove_clust_rec` does. This
     frees the tree and writes `PAGE_NO = FIL_NULL`, the root free and the
-    write in one mini-transaction.
+    write in one mini-transaction. `create_index_tree` likewise creates
+    the tree and writes its `PAGE_NO` in one, as `dict_create_index_tree_step`
+    does.
   - `DictTrx`: `EngineDictTrx` (`ad.dict_trx(trx)` / `ad.new_dict_trx()`)
     wraps a real `Trx`. It sets `trx->dict_operation` / `table_id`, which go
-    into the undo log header. Commit is `trx_commit`; rollback is
+    into the undo log headers, also of a log that is older than the DDL.
+    Recovery rolls marked transactions back before it loads the dictionary,
+    and loads the table of each undo record by its id (`RecoveryUndoer`); if
+    that fails, the start fails. Commit is `trx_commit`; rollback is
     `trx_general_rollback` with `RowEnv::undoer`. The writer finds the
     transaction by the id it had when the wrapper was made. After a commit
     inside a DDL operation, the row layer restarts it at the next row

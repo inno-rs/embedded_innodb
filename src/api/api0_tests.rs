@@ -2196,3 +2196,362 @@ async fn bug_savepoint_rollback_over_a_drop_leaves_no_damaged_table() {
     );
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// Starts the engine again after a crash and waits until all recovered
+/// transactions are rolled back.
+async fn restart(dir: &std::path::Path) -> Engine {
+    let e = Engine::startup(config_in(dir), None).await.unwrap();
+    let srv = e.srv().unwrap();
+    srv.wait_for_recovered_rollback().await.unwrap();
+    e
+}
+
+/// The rows of a table of [`create_ab`].
+async fn all_ab(e: &Engine, name: &str) -> Vec<(u32, u32)> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut rows = Vec::new();
+    {
+        let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            c.read_row(&mut row).await.unwrap();
+            let col = |i| row.read_u32(i).unwrap().unwrap();
+            rows.push((col(0), col(1)));
+            r = c.next().await;
+        }
+    }
+    trx.commit().await.unwrap();
+    rows
+}
+
+/// Inserts the row (100, 100) into the table `name`, or changes or deletes
+/// its first row.
+async fn change_ab(e: &Engine, trx: &Trx, name: &str, change: &str) {
+    let mut c = e.open_table(name, Some(trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    if change == "insert" {
+        row.write_u32(0, 100).unwrap();
+        row.write_u32(1, 100).unwrap();
+        return c.insert_row(&row).await.unwrap();
+    }
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    if change == "delete" {
+        return c.delete_row().await.unwrap();
+    }
+    c.read_row(&mut row).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, row.read_u32(0).unwrap().unwrap()).unwrap();
+    new.write_u32(1, 100).unwrap();
+    c.update_row(&row, &new).await.unwrap();
+}
+
+/// A crash in a transaction with a DDL statement and a change of a row in
+/// another table, in either order: both are undone (between N3). The rows
+/// survived a DDL before them, because the rollback at the start found no
+/// table for them. A DDL after them wasn't recognized as one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_undoes_a_ddl_and_rows_of_another_table(
+    #[values("create", "drop", "index")] ddl: &str,
+    #[values("insert", "update", "delete")] change: &str,
+    #[values(true, false)] ddl_first: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    create_ab(&e, "db/b", 20).await;
+    let before = all_ab(&e, "db/a").await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    if !ddl_first {
+        change_ab(&e, &trx, "db/a", change).await;
+    }
+    trx.schema_lock_exclusive().await.unwrap();
+    match ddl {
+        "create" => {
+            let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+            s.add_u32_col("a").unwrap();
+            trx.table_create(&s).await.unwrap();
+        }
+        "drop" => trx.table_drop("db/b").await.unwrap(),
+        _ => {
+            let mut i = trx.index_schema_create("by_b", "db/a").await.unwrap();
+            i.add_col("b", 0).unwrap();
+            trx.index_create(&i).await.unwrap();
+        }
+    }
+    if ddl_first {
+        change_ab(&e, &trx, "db/a", change).await;
+    }
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    // The second start finds nothing left to do.
+    for _ in 0..2 {
+        let e = restart(dir.path()).await;
+        assert_eq!(all_ab(&e, "db/a").await, before);
+        let srv = e.srv().unwrap().clone();
+        let a = srv.dict.table_check_if_in_cache(b"db/a").unwrap();
+        assert_eq!(a.indexes.len(), 1);
+        for (name, there) in [("db/n", false), ("db/b", ddl != "drop")] {
+            let id = e.table_get_id(name).await;
+            assert_eq!(id.is_ok(), there, "{name}: {id:?}");
+            assert!(there || id == Err(DbErr::TableNotFound.into()));
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    // The name of the dropped table is free. That of the created one isn't
+    // yet: its file is still there (#346).
+    if ddl == "drop" {
+        let e = restart(dir.path()).await;
+        create_ab(&e, "db/b", 5).await;
+        assert_eq!(rows_of(&e, "db/b").await.unwrap(), 5);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// A DDL that commits its transaction ends the DDL before it: a crash later
+/// in the same handle must not drop the table that was created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_after_a_commit_inside_a_ddl_keeps_the_created_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_filled_table(&e, 10).await;
+    let by_b = e.index_get_id("db/t", "by_b").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    trx.table_create(&s).await.unwrap();
+    // It commits, and goes on in a second transaction.
+    trx.index_drop(by_b).await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    let e = restart(dir.path()).await;
+    e.table_get_id("db/n").await.unwrap();
+    assert_eq!(count_rows(&e, None).await, 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The rollback of a DDL transaction at the start reads pages of user
+/// tables: entries that wait for them in the insert buffer are merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_with_ddl_and_buffered_inserts_keeps_the_index_whole() {
+    let insert = async |e: &Engine, trx: &Trx, a: u32| {
+        let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, a).unwrap();
+        row.write_u32(1, 6).unwrap();
+        c.insert_row(&row).await.unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_filled_table(&e, 5000).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    // No page of the index is in the pool.
+    let e = restart(dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    insert(&e, &trx, 10_000).await;
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    trx.table_create(&s).await.unwrap();
+    insert(&e, &trx, 10_001).await;
+    let srv = e.srv().unwrap().clone();
+    assert!(!srv.ibuf.data().empty, "nothing was buffered");
+    drop(srv);
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    let e = restart(dir.path()).await;
+    assert_eq!(count_rows(&e, None).await, 5001);
+    assert_eq!(count_rows(&e, Some("by_b")).await, 5001);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table that can't be loaded while a DDL transaction is rolled back at
+/// the start: the start fails, instead of keeping the rows that the
+/// transaction changed (tables D5). `force_recovery` starts all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_fails_if_the_undo_cannot_load_a_table() {
+    use crate::dict::{dict0boot::SYS_COLUMNS, dict0crea::SysTableWriter};
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    // Damage the definition of db/a: its column b has no row.
+    let srv = e.srv().unwrap().clone();
+    let id = srv.dict.table_check_if_in_cache(b"db/a").unwrap().id;
+    let cols =
+        srv.dict.table_check_if_in_cache(SYS_COLUMNS.as_bytes()).unwrap();
+    let t = srv.trx_sys.trx_allocate();
+    let ops = crate::srv::srv0dict::SrvDdl::new(&srv, &t).await.unwrap();
+    let key =
+        [Some(id.to_be_bytes().to_vec()), Some(1u32.to_be_bytes().to_vec())];
+    srv.adapters.delete_mark(t.id(), &cols, &key).await.unwrap();
+    drop(ops);
+    t.commit().await.unwrap();
+    drop(srv);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    trx.table_create(&s).await.unwrap();
+    change_ab(&e, &trx, "db/a", "insert").await;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+
+    for _ in 0..2 {
+        let r = Engine::startup(config_in(dir.path()), None).await;
+        assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Corruption));
+    }
+    let mut c = config_in(dir.path());
+    c.set("force_recovery", CfgValue::Ulint(1)).unwrap();
+    let e = Engine::startup(c, None).await.unwrap();
+    assert_eq!(
+        e.table_get_id("db/n").await.unwrap_err().code(),
+        DbErr::TableNotFound
+    );
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Runs `f`, which must not wait for a dictionary latch forever.
+async fn no_deadlock<T>(f: impl Future<Output = T>) -> T {
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, f).await.expect("a deadlock")
+}
+
+/// A drop waits until the undo of a record is done, so it can't free the
+/// tree in the middle of it (tables A5): the undo waits for a page of the
+/// table here, and the drop doesn't get the dictionary latch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_waits_for_the_undo_of_a_record() {
+    use crate::{
+        fut::fut0fut::{FilePages, PageLatch},
+        innodb::innodb0types::PageId,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_filled_table(&e, 10).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    change_ab(&e, &trx, "db/t", "insert").await;
+    let itrx = trx.itrx().unwrap().clone();
+    let srv = e.srv().unwrap().clone();
+    let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+    // The undo removes the entry of by_b, then the row.
+    let page = PageId { space_id: t.space, page_no: t.indexes[1].page };
+    let mut m = srv.io.mtr().await.unwrap();
+    m.latch_page(page, PageLatch::X).await.unwrap();
+    let undo_no = itrx.get_undo_no();
+    let rollback = tokio::spawn(trx.rollback());
+    while itrx.get_undo_no() == undo_no {
+        tokio::task::yield_now().await;
+    }
+    let got_latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (got, e2) = (got_latch.clone(), e.clone());
+    let dropped = tokio::spawn(async move {
+        let trx = e2.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        got.store(true, std::sync::atomic::Ordering::SeqCst);
+        trx.table_drop("db/t").await.unwrap();
+        trx.commit().await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !got_latch.load(std::sync::atomic::Ordering::SeqCst),
+        "the drop runs in the middle of the undo of a record"
+    );
+    m.commit().await.unwrap();
+    no_deadlock(rollback).await.unwrap().unwrap();
+    no_deadlock(dropped).await.unwrap();
+    drop(m);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction that holds the dictionary latch rolls back rows without
+/// taking it once more: that waits for itself with the exclusive latch,
+/// and with the shared one when another transaction waits for the
+/// exclusive one in between.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_uses_the_dictionary_latch_of_its_transaction(
+    #[values(true, false)] exclusive: bool,
+    #[values("statement", "savepoint", "rollback", "release", "drop")]
+    how: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_filled_table(&e, 10).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/u", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+        let mut b = s.add_index("by_b").unwrap();
+        b.add_col("b", 0).unwrap();
+        b.set_unique();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    change_ab(&e, &trx, "db/t", "insert").await;
+    if exclusive {
+        trx.schema_lock_exclusive().await.unwrap();
+    } else {
+        trx.schema_lock_shared().await.unwrap();
+    }
+    let itrx = trx.itrx().unwrap().clone();
+    let e2 = e.clone();
+    let waiter = tokio::spawn(async move {
+        let trx = e2.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        // The other one gave the latch up after its rollback.
+        let undo_no = itrx.get_undo_no();
+        trx.commit().await.unwrap();
+        undo_no
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    no_deadlock(async {
+        match how {
+            "statement" => {
+                // The second row is in the table when the duplicate is
+                // found in by_b.
+                let mut c = e.open_table("db/u", Some(&trx)).await.unwrap();
+                c.lock(LckMode::Ix).await.unwrap();
+                let mut row = c.clust_read_tuple_create();
+                row.write_u32(0, 1).unwrap();
+                row.write_u32(1, 7).unwrap();
+                c.insert_row(&row).await.unwrap();
+                row.clear();
+                row.write_u32(0, 2).unwrap();
+                row.write_u32(1, 7).unwrap();
+                let r = c.insert_row(&row).await;
+                assert_eq!(r.unwrap_err().code(), DbErr::DuplicateKey);
+                drop(c);
+                trx.rollback().await.unwrap();
+            }
+            "savepoint" => {
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+                trx.commit().await.unwrap();
+            }
+            "rollback" => trx.rollback().await.unwrap(),
+            "release" => trx.release().await.unwrap(),
+            _ => drop(trx),
+        }
+        assert_eq!(waiter.await.unwrap(), 0);
+    })
+    .await;
+    assert_eq!(count_rows(&e, None).await, 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

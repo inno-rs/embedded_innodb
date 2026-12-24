@@ -39,7 +39,7 @@ use parking_lot::Mutex;
 
 use crate::dict::dict0mem::{DICT_TF_FORMAT_51, DICT_TF_FORMAT_MAX};
 use crate::ibuf::{Ibuf, ibuf0merge::IbufBackground, ibuf0types::IbufUse};
-use crate::srv::srv0dict::SrvDdl;
+use crate::srv::srv0dict::{RecoveryUndoer, SrvDdl};
 
 /// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
 /// ("Antelope" to "Zebra"); a tag beyond is garbage.
@@ -792,6 +792,14 @@ impl Srv {
             shut_down: AtomicBool::new(false),
         });
 
+        // The rollback of dictionary transactions and the clean-up after it
+        // read pages of user tables, whose buffered entries must be merged
+        // (1.0.6 clears recv_no_ibuf_operations once the log is applied).
+        // Every tablespace found is registered (a missing one is treated
+        // as dropped).
+        srv.ibuf.update_max_tablespace_id().await?;
+        srv.ibuf.set_merge_enabled(true);
+        srv.adapters.set_ibuf(&srv.ibuf);
         // recv_recovery_from_checkpoint_finish:
         // trx_rollback_or_clean_recovered(FALSE), the dictionary
         // transactions first, synchronously.
@@ -808,11 +816,6 @@ impl Srv {
             }
             srv.drop_all_temp_indexes_and_tables().await?;
         }
-        // Every tablespace is registered: the insert buffer may merge
-        // (it treats a missing space as dropped).
-        srv.ibuf.update_max_tablespace_id().await?;
-        srv.ibuf.set_merge_enabled(true);
-        srv.adapters.set_ibuf(&srv.ibuf);
 
         // 6. Background work.
         let rollback = if recovered.is_empty() {
@@ -884,7 +887,8 @@ impl Srv {
 
     /// `trx_rollback_or_clean_recovered(FALSE)`: rolls back the active
     /// recovered transactions that were dictionary operations, under the
-    /// dictionary latch, before the dictionary is loaded. As
+    /// dictionary latch, before the dictionary is loaded
+    /// ([`RecoveryUndoer`] loads the tables it needs). As
     /// `trx_rollback_active`, the table of a rolled-back
     /// `TRX_DICT_OP_TABLE` transaction is then dropped if it is still
     /// there (a CREATE TABLE that did not finish; or a DROP TABLE that
@@ -909,7 +913,7 @@ impl Srv {
                 trx.id()
             );
             let latch = self.dict.lock_data_dictionary().await;
-            let mut undo = self.row.undoer();
+            let mut undo = RecoveryUndoer::new(self, &latch);
             trx.rollback(&mut undo).await?;
             if table_id != 0 {
                 let t = self.trx_sys.trx_allocate();
@@ -922,6 +926,7 @@ impl Srv {
                 t.commit().await?;
                 self.refresh_row_table(table_id);
             }
+            self.forget_user_tables();
             drop(latch);
         }
         Ok(rest)

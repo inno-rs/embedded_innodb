@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use tokio::sync::{
@@ -86,10 +86,10 @@ pub struct DictMutexGuard {
 /// (`trx->dict_operation_lock_mode`).
 pub enum DictLatch {
     /// `RW_S_LATCH`: `dict_freeze_data_dictionary`.
-    Shared(OwnedRwLockReadGuard<()>),
+    Shared(OwnedRwLockReadGuard<()>, Arc<()>),
     /// `RW_X_LATCH`: `dict_lock_data_dictionary` (the operation latch in X
     /// mode and the dictionary mutex).
-    Exclusive(OwnedRwLockWriteGuard<()>, DictMutexGuard),
+    Exclusive(OwnedRwLockWriteGuard<()>, DictMutexGuard, Arc<()>),
 }
 
 impl DictLatch {
@@ -101,8 +101,17 @@ impl DictLatch {
     /// The dictionary mutex guard of the X latch.
     pub fn mutex_guard(&self) -> Option<&DictMutexGuard> {
         match self {
-            DictLatch::Exclusive(_, m) => Some(m),
-            DictLatch::Shared(_) => None,
+            DictLatch::Exclusive(_, m, _) => Some(m),
+            DictLatch::Shared(..) => None,
+        }
+    }
+
+    /// A reference that lives as long as the latch is held.
+    pub fn held(&self) -> Weak<()> {
+        match self {
+            DictLatch::Exclusive(_, _, t) | DictLatch::Shared(_, t) => {
+                Arc::downgrade(t)
+            }
         }
     }
 }
@@ -139,12 +148,13 @@ impl DictSys {
     pub async fn lock_data_dictionary(&self) -> DictLatch {
         let x = self.operation_lock.clone().write_owned().await;
         let m = self.mutex_enter().await;
-        DictLatch::Exclusive(x, m)
+        DictLatch::Exclusive(x, m, Arc::new(()))
     }
 
     /// `dict_freeze_data_dictionary`: S-latches the operation latch.
     pub async fn freeze_data_dictionary(&self) -> DictLatch {
-        DictLatch::Shared(self.operation_lock.clone().read_owned().await)
+        let s = self.operation_lock.clone().read_owned().await;
+        DictLatch::Shared(s, Arc::new(()))
     }
 
     /// Sets the row id counter (`dict_boot`).

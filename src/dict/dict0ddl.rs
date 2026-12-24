@@ -473,7 +473,7 @@ where
         let si = self.sys_table(SYS_INDEXES)?;
         let key = SysKey::Eq(table.id.to_be_bytes().to_vec());
         for rec in self.rows(&si, key.clone()).await? {
-            let row = SysIndexesRow::from_rec(&rec)?;
+            let mut row = SysIndexesRow::from_rec(&rec)?;
             let drop = recreate_space == 0 && row.page_no != FIL_NULL;
             let space = if drop { row.space } else { recreate_space };
             if space != 0
@@ -494,17 +494,12 @@ where
             if table.index_on_id(row.id).is_none() {
                 continue;
             }
+            row.space = space;
             let root = self
-                .btr
-                .create_tree(row.type_, space, row.id, table.is_comp())
-                .await?
-                .unwrap_or(FIL_NULL);
+                .store
+                .create_index_tree(self.btr, &si, &row, table.is_comp())
+                .await?;
             self.sys.index_set_page(table.id, row.id, root)?;
-            if root != FIL_NULL {
-                self.store
-                    .write_index_page_no(&si, table.id, row.id, root)
-                    .await?;
-            }
         }
         let new_id = self.hdr.get_new_id(DictHdrId::Table).await?;
         let space = self
