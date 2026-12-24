@@ -30,13 +30,10 @@ use crate::{
         buf0checksum::buf_page_is_corrupted,
         buf0zip::buf_page_is_corrupted_zip, pool::store::FilStore,
     },
-    fil::{
-        fil0fil::Fil,
-        fil0types::{FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_OFFSET},
-    },
+    fil::{fil0fil::Fil, fil0types::FilHeader},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     log::log0store::PageStore,
-    mach::mach0data::{mach_read_from_4, mach_write_to_4},
+    page::page0types::{PageWrite, Unlogged, set},
     trx::trx0sys::{
         DoublewriteHeader, TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
         TRX_SYS_DOUBLEWRITE_SPACE_ID_STORED_N, TRX_SYS_PAGE_NO, TRX_SYS_SPACE,
@@ -140,16 +137,13 @@ impl DblwrArea {
             // the file, not through a page cache.
             let mut page =
                 store.read_page_raw(SYS_SPACE, source_page_no).await?;
-            let page_no = mach_read_from_4(&page[FIL_PAGE_OFFSET..]);
+            let page_no = FilHeader::of(&page[..]).page_no.get();
             let space_id = if reset_space_ids {
-                mach_write_to_4(
-                    &mut page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..],
-                    0,
-                );
+                set!(Unlogged(&mut page[..]), FilHeader, space_id, 0u32);
                 store.write_page(SYS_SPACE, source_page_no, &page).await?;
                 0
             } else {
-                mach_read_from_4(&page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..])
+                FilHeader::of(&page[..]).space_id.get()
             };
 
             if !restore_corrupt_pages || !store.space_exists(space_id) {

@@ -51,15 +51,10 @@ use super::{
 };
 use crate::{
     buf::buf0checksum::buf_page_check,
-    fil::{
-        fil0fil::Fil,
-        fil0types::{
-            FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_LSN, FIL_PAGE_OFFSET,
-        },
-    },
+    fil::{fil0fil::Fil, fil0types::FilHeader},
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
-    mach::mach0data::mach_read_from_4,
     os::os0io::RawBuf,
+    page::page0types::{PageWrite, Unlogged, set},
 };
 
 /// External dependencies of a pool.
@@ -859,8 +854,8 @@ fn check_read(base: &PoolBase, b: DescId, id: PageId) -> Result<(), DbErr> {
         error!(%id, "page failed the checksum check on read: {c}");
         return Err(DbErr::Corruption);
     }
-    let space = mach_read_from_4(&frame[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
-    let page_no = mach_read_from_4(&frame[FIL_PAGE_OFFSET..]);
+    let h = FilHeader::of(frame);
+    let (space, page_no) = (h.space_id.get(), h.page_no.get());
     if (space, page_no) != (id.space_id, id.page_no)
         && frame.iter().any(|&x| x != 0)
     {
@@ -1116,7 +1111,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         );
         debug_assert!(start <= end);
         let f = g.bytes_mut_internal();
-        f[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].copy_from_slice(&end.to_be_bytes());
+        set!(Unlogged(f), FilHeader, lsn, end);
         flush.list.note(core, g.desc(), start, end);
         g.clear_dirty();
     }
