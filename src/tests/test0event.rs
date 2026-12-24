@@ -191,6 +191,23 @@ pub(crate) struct DeletedRowRestored {
     pub(crate) trx: u64,
 }
 
+/// An insert turns to the next index of its table, or an update or delete to
+/// the next secondary one. It has no latch.
+#[derive(Debug, Clone)]
+pub(crate) struct NextIndex {
+    pub(crate) pos: usize,
+}
+
+/// Purge has found the table of an undo log record.
+#[derive(Debug, Clone)]
+pub(crate) struct PurgeHasTable {
+    pub(crate) table: u64,
+}
+
+/// A DROP INDEX has committed its transaction, but isn't done.
+#[derive(Debug, Clone)]
+pub(crate) struct DdlCommitted;
+
 /// A merge has deleted an entry from the insert buffer in a mini-transaction
 /// of its own, after the one that inserted it into its page.
 #[derive(Debug, Clone)]

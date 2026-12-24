@@ -311,6 +311,11 @@ is created and left empty.
 | 3. Commit. | After, with a pending row. |
 | 4. When no handle is open: free the tree and delete the pending row. | After. |
 
+The first half of this is done (#427): DROP INDEX locks the table in X mode, and
+gives the schema latch back while it waits. It still commits the transaction, so
+another small transaction holds the lock until the tree is freed. Whether the
+commit may go away is still open (question 3).
+
 The lock is new. It keeps others from writing rows without the index, which a
 rollback would bring back incomplete. It also makes sure that nobody else has
 locks on the pages of the index. The commit in the middle of the statement goes
@@ -387,7 +392,7 @@ run them for this design.
 | DROP TABLE with an open cursor | The table can be found until the cursor is closed. A second drop returns `DB_TABLESPACE_DELETED`, or `DB_SUCCESS` once the cursor is closed. | The table is gone at the commit. A second drop returns `DB_TABLE_NOT_FOUND`. |
 | Such a drop, then a crash or a rollback | The table is still there after a crash. A rollback doesn't stop the drop. | It stays dropped after the commit, and comes back with a rollback. |
 | Rollback of DDL | Leaves damaged tables | Restores everything |
-| DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock |
+| DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock (the lock is done) |
 | `ib_schema_unlock` after DDL | Lets other DDL start | Other DDL waits until the transaction ends |
 
 Effects on the tests:
@@ -501,7 +506,9 @@ Steps 2, 3, 4 and 5 don't depend on each other.
    with two of them in one thread gets `DB_LOCK_WAIT_TIMEOUT`, where 1.0.6 went on.
    *Recommendation: yes.*
 3. **May DROP INDEX wait for a table lock, and no longer commit the transaction?**
-   *Recommendation: yes.* Both are needed for a rollback.
+   *Recommendation: yes.* Both are needed for a rollback. The lock is decided and
+   done, because without it a running change could write into the freed tree. The
+   commit is still open.
 4. **Should TRUNCATE still commit its transaction?** With this design it could be
    rolled back like the others. *Recommendation: keep the commit for now.* The
    comparison with the C library checks it, and it can change later without a new

@@ -33,6 +33,7 @@ use crate::{
     },
     innodb::innodb0types::SpaceId,
     trx::trx0types::TrxDictOp,
+    ut::ut0probe::probe,
 };
 
 /// The new id of constraint `id` when its table `old` is renamed `new`,
@@ -275,6 +276,7 @@ where
             .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
             .await?;
         trx.commit().await?;
+        probe!(DdlCommitted {});
         let rec = self
             .rows(&si, key)
             .await?
