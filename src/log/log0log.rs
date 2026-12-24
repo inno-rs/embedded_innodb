@@ -270,7 +270,8 @@ impl LogState {
     /// ref: log/log0log.c `innobase_log_init` + `log_group_init`.
     pub(crate) fn new(buf_size: usize, geometry: LogGroupGeometry) -> Self {
         assert!(
-            buf_size >= 4 * LOG_BLOCK_SIZE && buf_size % LOG_BLOCK_SIZE == 0
+            buf_size >= 4 * LOG_BLOCK_SIZE
+                && buf_size.is_multiple_of(LOG_BLOCK_SIZE)
         );
         let mut st = Self {
             buf: vec![0; buf_size + 2 * LOG_BLOCK_SIZE],

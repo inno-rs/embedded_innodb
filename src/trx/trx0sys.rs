@@ -846,7 +846,7 @@ impl TrxSys {
     /// trx system mutex. Transaction numbers come from the same counter
     /// (`trx_sys_get_new_trx_no`).
     pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> (u64, bool) {
-        let flush = st.max_trx_id % TRX_SYS_TRX_ID_WRITE_MARGIN == 0;
+        let flush = st.max_trx_id.is_multiple_of(TRX_SYS_TRX_ID_WRITE_MARGIN);
         let id = st.max_trx_id;
         st.max_trx_id += 1;
         (id, flush)

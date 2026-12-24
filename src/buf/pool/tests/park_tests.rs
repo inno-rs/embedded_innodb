@@ -114,7 +114,7 @@ fn cancel_parked_waiter_clears_bits() {
     let mut s = pin!(core.latch(0, S));
     assert!(poll_once(s.as_mut()).is_ready());
     {
-        let mut x = Box::pin(core.latch(0, X));
+        let mut x = pin!(core.latch(0, X));
         assert!(poll_once(x.as_mut()).is_pending());
         assert!(core.word(0).load().x_waiting());
     } // dropped while parked

@@ -55,16 +55,12 @@ pub fn row_build_index_entry(
         let mut len = f.len;
         if f.len == UNIV_SQL_NULL {
         } else if let Some(e) = ext.and_then(|e| e.lookup(col_no)) {
-            match e {
-                None => return None,
-                Some(buf) => {
-                    // dfield_set_data clears the external flag.
-                    f.data = buf.to_vec();
-                    f.len = buf.len();
-                    f.ext = false;
-                    len = f.len;
-                }
-            }
+            let buf = e?;
+            // dfield_set_data clears the external flag.
+            f.data = buf.to_vec();
+            f.len = buf.len();
+            f.ext = false;
+            len = f.len;
         } else if f.ext {
             assert!(len >= BTR_EXTERN_FIELD_REF_SIZE);
             len -= BTR_EXTERN_FIELD_REF_SIZE;
@@ -394,7 +390,7 @@ impl RowIdAlloc {
     pub fn next(&self) -> Result<u64, DbErr> {
         let mut g = self.next.lock();
         let id = *g;
-        if id % DICT_HDR_ROW_ID_WRITE_MARGIN == 0
+        if id.is_multiple_of(DICT_HDR_ROW_ID_WRITE_MARGIN)
             && let Some(f) = &self.flush
         {
             f(id)?;

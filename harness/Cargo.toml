@@ -2,7 +2,7 @@
 name = "harness"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "Differential testing harness: runs the same operation sequences against innodb::api, an in-memory reference model and (optionally) the original C library"
 publish = false
 

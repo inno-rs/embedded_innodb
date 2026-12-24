@@ -246,7 +246,7 @@ struct UnsyncedBlock {
 impl LogProgress {
     /// Whole blocks were written to `file`.
     fn write(&mut self, file: &Path, blocks: &[u8]) {
-        for block in blocks.chunks_exact(LOG_BLOCK_SIZE) {
+        for block in blocks.as_chunks::<LOG_BLOCK_SIZE>().0 {
             // Blocks are numbered from 1. (The number starts again after
             // 2^30 blocks, which no test writes.) An engine that has lost
             // its log can write an empty one.
@@ -279,7 +279,9 @@ impl LogProgress {
 /// The pages in a write to a data file. Empty ones don't count.
 fn pages_in(buf: &[u8]) -> Vec<PageImage> {
     let field = |page: &[u8], at| mach_read_from_4(&page[at..]);
-    buf.chunks_exact(UNIV_PAGE_SIZE)
+    buf.as_chunks::<UNIV_PAGE_SIZE>()
+        .0
+        .iter()
         .map(|page| PageImage {
             page: PageId {
                 space_id: field(page, FIL_PAGE_SPACE_ID),

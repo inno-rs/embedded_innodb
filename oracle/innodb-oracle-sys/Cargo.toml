@@ -2,7 +2,7 @@
 name = "innodb-oracle-sys"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "Raw FFI bindings to the original Embedded InnoDB 1.0.6 C library (test oracle only)"
 # The C library is GPLv2; this crate only builds it from a git submodule and is
 # never published.

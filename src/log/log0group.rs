@@ -45,7 +45,7 @@ impl LogGroupGeometry {
         assert!(n_files >= 1, "a log group needs at least one file");
         assert!(
             file_size > LOG_FILE_HDR_SIZE as u64
-                && file_size % LOG_BLOCK_SIZE as u64 == 0,
+                && file_size.is_multiple_of(LOG_BLOCK_SIZE as u64),
             "log file size must be a multiple of 512 above the header"
         );
         Self { n_files, file_size }

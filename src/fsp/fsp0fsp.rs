@@ -900,7 +900,7 @@ impl XdesRef {
             node.off().checked_sub(XDES_FLST_NODE).ok_or(DbErr::Corruption)?;
         if node.is_null()
             || off < XDES_ARR_OFFSET
-            || (off - XDES_ARR_OFFSET) % XDES_SIZE != 0
+            || !(off - XDES_ARR_OFFSET).is_multiple_of(XDES_SIZE)
             || (off - XDES_ARR_OFFSET) / XDES_SIZE >= XDES_PER_PAGE
         {
             return Err(DbErr::Corruption);

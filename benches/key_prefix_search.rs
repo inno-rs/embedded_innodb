@@ -68,7 +68,10 @@ impl Frames {
         let all = unsafe {
             std::slice::from_raw_parts_mut(self.ptr, self.n * PAGE_SIZE)
         };
-        all.chunks_exact_mut(PAGE_SIZE).for_each(|f| f.copy_from_slice(page));
+        all.as_chunks_mut::<PAGE_SIZE>()
+            .0
+            .iter_mut()
+            .for_each(|f| f.copy_from_slice(page));
     }
 
     fn get(&self, i: usize) -> &[u8] {

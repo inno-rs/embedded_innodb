@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml"><img src="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml/badge.svg" alt="Rust"></a>
   <a href="https://codecov.io/gh/inno-rs/embedded_innodb"><img src="https://codecov.io/gh/inno-rs/embedded_innodb/branch/main/graph/badge.svg" alt="codecov"></a>
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.89.0-orange.svg" alt="Rust 1.89.0"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101.0-orange.svg" alt="Rust 1.101.0"></a>
   <a href="https://inno-rs.github.io/embedded_innodb/"><img src="https://img.shields.io/badge/docs-the%20book-blue.svg" alt="Docs"></a>
 </p>
 
@@ -60,7 +60,7 @@ the 24 pass.
 
 ## Quick start
 
-Prerequisites: [rustup](https://rustup.rs). The toolchain (Rust 1.89.0, edition
+Prerequisites: [rustup](https://rustup.rs). The toolchain (Rust 1.101.0, edition
 2024, with clippy and rustfmt) is pinned in
 [`rust-toolchain.toml`](rust-toolchain.toml) and installed automatically.
 

@@ -2,6 +2,8 @@
 #![allow(unused_variables)]
 #![deny(warnings)]
 #![deny(clippy::await_holding_lock, clippy::await_holding_refcell_ref)]
+// Loops over fields index several arrays with one number, as in C.
+#![allow(clippy::needless_range_loop)]
 
 pub mod api;
 pub mod btr;

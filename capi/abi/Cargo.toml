@@ -2,7 +2,7 @@
 name = "innodb-capi-abi"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "Implementation of the synchronous ib_* C ABI over innodb::api (Embedded InnoDB 1.0.6 names, types and error codes)"
 publish = false
 build = "build.rs"

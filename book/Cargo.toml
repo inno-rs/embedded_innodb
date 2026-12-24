@@ -2,7 +2,7 @@
 name = "book"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "Builds the book: the animated chapters, and the reference pages from Markdown"
 publish = false
 

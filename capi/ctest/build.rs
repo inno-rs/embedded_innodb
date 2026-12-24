@@ -261,6 +261,7 @@ fn main() {
     writeln!(
         code,
         "/// The `main` of a program that compiled, by name.\n\
+         #[allow(clippy::match_single_binding)] // without the submodule\n\
          pub fn main_of(name: &str) -> Option<RefMain> {{ match name {{"
     )
     .unwrap();

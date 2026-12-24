@@ -328,7 +328,7 @@ impl DoubleWrite {
         fil: &Fil,
         pages: &[u8],
     ) -> Result<DblwrSlot<'a>, DbErr> {
-        assert!(pages.len() % UNIV_PAGE_SIZE == 0);
+        assert!(pages.len().is_multiple_of(UNIV_PAGE_SIZE));
         assert!(pages.len() / UNIV_PAGE_SIZE <= DBLWR_BLOCK_SIZE);
         let (g, i) = match self.locks[0].try_lock() {
             Ok(g) => (g, 0),

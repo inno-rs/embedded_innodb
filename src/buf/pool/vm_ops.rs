@@ -115,7 +115,7 @@ pub fn check_page_size(ops: &dyn VmOps) -> Result<(), VmError> {
     let vm_page = ops.vm_page_size();
     if vm_page == 0
         || vm_page > UNIV_PAGE_SIZE
-        || UNIV_PAGE_SIZE % vm_page != 0
+        || !UNIV_PAGE_SIZE.is_multiple_of(vm_page)
     {
         return Err(VmError::PageSize { vm_page });
     }
