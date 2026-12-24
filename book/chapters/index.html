@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InnoDB, page by page</title>
+<meta name="description" content="An animated book about how the InnoDB storage engine works, checked against its Rust port.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body class="cover">
+<div class="layout">
+<main>
+<h1>InnoDB, page by page</h1>
+<p class="lead">A database keeps its promises even when the power fails halfway through a write. This book takes one storage engine apart, and every part in it runs.</p>
+<p>Here is the whole engine, moving money between five accounts. Wait until a transfer is half done, and cut the power.</p>
+<figure id="machine"></figure>
+<p>Look at the two sums. After a power cut the data file is often wrong. After the restart it never is, and by the last chapter you will know why.</p>
+<p>The machine follows the engine's own rules, with one shortcut: it keeps the old values it needs for undo next to the log. The real engine keeps them in pages of their own.</p>
+<h2>Chapters</h2>
+<ol class="chapters"></ol>
+<h2>Reference</h2>
+<p>The chapters explain the ideas. The <a href="reference.html">reference</a> has the rest: the <a href="on-disk/overview.html">layout of the files</a> byte by byte, the <a href="api/overview.html">API</a>, the <a href="architecture/overview.html">architecture</a> of the Rust port, <a href="performance/log.html">benchmark results</a>, and how to <a href="contributing/overview.html">contribute</a>. To build and run the engine, see <a href="getting-started.html">Getting started</a>.</p>
+<h2>How to read it</h2>
+<p>The same parts come back in every chapter. A sheet of paper is a page. The purple board is memory, the glowing ribbon is the log, and the lit shelf is the data file. A point of light goes wherever the engine is reading or writing.</p>
+<p><span class="k new">Yellow</span> always means that something has just changed and isn't safe yet, or is the thing to look at. Everything else is a shade of purple: <span class="k page">light</span> for current pages, <span class="k old">darker</span> for old versions.</p>
+<p>The machines run by themselves. You can slow them down, stop them, or give them work with the buttons above them.</p>
+<p>The book describes Embedded InnoDB 1.0.6 and <a href="https://github.com/inno-rs/embedded_innodb">its port to Rust</a>, and its rules were checked against the port's source code. <a href="translation.html">Finding a page</a> also describes designs that the port doesn't have. Those pages say so.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/machine.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

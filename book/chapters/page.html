@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A page | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB arranges the 16 KiB of an index page, and how it finds a row in one.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>A page</h1>
+<p class="lead">InnoDB keeps everything in pages of 16 KiB: rows, indexes, old versions of rows, even its own list of tables. It reads and writes a data file one whole page at a time.</p>
+<p>This book follows a small table called accounts, with an id, an owner and a balance. Below is one page of it, seen from above. Press play and it fills up.</p>
+<figure id="anatomy"></figure>
+<p>The drawing isn't to scale. The two headers and the trailer take about 100 bytes together, so more than 99% of the page is left for rows and the directory.</p>
+<p>The log position in the header says how recent the page is, and <a href="recovery.html">recovery</a> uses it to decide what still has to be redone. The checksum catches a page that the disk has damaged.</p>
+
+<h2>Two orders at once</h2>
+<p>An index has to give its rows back in key order, but keeping them sorted on the page would mean moving thousands of bytes for each new row. So a new row goes into the next free place, and each row stores the position of the one that follows it in key order. In the machine below, those links are the thread.</p>
+<p>A thread can only be followed one row at a time, and a page can hold hundreds. That is what the directory is for. It divides the thread into groups and points at the last row of each, so a search can halve the page a few times and then walk through one group.</p>
+<figure id="records"></figure>
+<p>Insert the next key a few times and watch the last group. It grows to eight, counting supremum, and a ninth member splits it into four and five. The first group never grows, because it belongs to infimum alone.</p>
+<p>The number on a slot is how many rows its group has. The page keeps that number in the last row of the group, in a field called <code>n_owned</code>. The slot itself is only two bytes: the position of that row.</p>
+<p>The figure counts comparisons, and with numbers each one is simple. A key can also have several columns of different types. <a href="keys.html">Normalised keys</a> is about that.</p>
+
+<h2>What a row carries</h2>
+<p>In the compact format, each row has five bytes in front of it. They hold the link to the next row, the row's arrival number, the group count and a few flags. One flag marks the row as deleted. A deleted row stays where it is until <a href="purge.html">purge</a> takes it out, and then a new row can use its space.</p>
+<p>The arrival number doesn't change while the row stays on the page, whatever happens around it. That is why the <a href="locks.html">lock system</a> uses it to say which row is locked.</p>
+<p>Sooner or later a row arrives that doesn't fit. One page becomes two, and something has to remember which keys are where. That is the job of <a href="tree.html">the tree</a>.</p>
+<p class="more">The reference has the exact byte offsets: <a href="on-disk/index-page.html">index page layout</a>, <a href="on-disk/fil-page.html">file header and trailer</a>, and <a href="on-disk/records.html">record format</a>. For the ideas behind the formats, read <a href="concepts/records.html">Records: redundant and compact</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/page.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

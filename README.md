@@ -269,10 +269,10 @@ movement, not headline scores. See
 
 ## Documentation
 
-- **The book**: [Embedded InnoDB in Rust](https://inno-rs.github.io/embedded_innodb/)
-  (source in [`book/`](book/); build locally with `mdbook serve book`). Covers
-  InnoDB concepts, this crate's architecture, the on-disk format, the API, the
-  benchmarking log, and contributor guidelines.
+- **The book**: [InnoDB, page by page](https://inno-rs.github.io/embedded_innodb/)
+  (source in [`book/`](book/); build it with `cargo run -p book`). Animated chapters
+  show how InnoDB works. A reference covers this crate's architecture, the
+  on-disk format, the API, the benchmarking log, and contributor guidelines.
 - **Compatibility specs** in [`docs/compat/`](docs/compat/):
   - [API.md](docs/compat/API.md): the 111 `ib_*` functions and their Rust status.
   - [ON_DISK.md](docs/compat/ON_DISK.md): the byte layouts that must match 1.0.6.
@@ -299,7 +299,7 @@ index remain deferred.
 ## Contributing
 
 Contributions are welcome. The
-[contributing chapter of the book](book/src/contributing/overview.md) has the
+[contributing chapter of the book](book/reference/contributing/overview.md) has the
 full workflow; in short:
 
 - Keep PRs small and focused on one layer or one fix.
@@ -315,7 +315,7 @@ full workflow; in short:
   relies on.
 - When porting a function, cite the reference C function it implements.
 
-See the [coding guidelines](book/src/contributing/guidelines.md) for the
+See the [coding guidelines](book/reference/contributing/guidelines.md) for the
 reasoning behind each rule.
 
 ## Acknowledgements
