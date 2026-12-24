@@ -589,6 +589,10 @@ pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
 pub(super) fn purge_view_open_in_two_steps(sys: &TrxSys) -> Arc<ReadView> {
     let v = Arc::new(ReadView::for_purge(&sys.state()));
     sys.state().purge_view = Some(v.clone());
+    // Enough time for a reader to come in between.
+    for _ in 0..20 {
+        shuttle::thread::yield_now();
+    }
     sys.state().advance_history_floor(&v);
     v
 }
