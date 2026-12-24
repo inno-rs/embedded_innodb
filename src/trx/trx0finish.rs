@@ -18,7 +18,8 @@
 //!
 //! A shutdown waits for all operations, dropped or not
 //! ([`TrxSys::close`]), or they would change pages after it. It ends their
-//! lock waits like those of a dropped one.
+//! lock waits like those of a dropped one. It also waits for reads
+//! ([`TrxSys::begin_read`]), which need the insert buffer.
 
 use std::{
     future::Future,
@@ -35,7 +36,11 @@ use tokio::sync::Notify;
 use crate::{
     buf::pool::runtime::BoxFuture,
     innodb::innodb0types::DbErr,
-    trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxState},
+    trx::{
+        trx0sys::{TrxSys, TrxSysShared},
+        trx0trx::Trx,
+        trx0types::TrxState,
+    },
 };
 
 /// Counts operations, or the tasks that finish them.
@@ -75,6 +80,20 @@ impl Drop for Entered {
     fn drop(&mut self) {
         if self.0.n.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.done.notify_waiters();
+        }
+    }
+}
+
+/// A read that a shutdown waits for, until it is dropped. There can be
+/// millions in a second, so it only counts, and wakes nobody before a
+/// shutdown has begun.
+pub(crate) struct Reading<'a>(&'a TrxSysShared);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let left = self.0.unfinished.n.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0 && self.0.closing.begun.load(Ordering::SeqCst) {
+            self.0.unfinished.done.notify_waiters();
         }
     }
 }
@@ -174,6 +193,14 @@ impl TrxSys {
         let running = self.enter();
         self.check_open()?;
         Ok(running)
+    }
+
+    /// The same for a read of the index pages.
+    pub(crate) fn begin_read(&self) -> Result<Reading<'_>, DbErr> {
+        self.shared.unfinished.n.fetch_add(1, Ordering::SeqCst);
+        let reading = Reading(&self.shared);
+        self.check_open()?;
+        Ok(reading)
     }
 
     /// `DB_ERROR` once a shutdown has begun.

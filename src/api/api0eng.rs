@@ -607,7 +607,7 @@ impl Engine {
     /// `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` only writes the log (the next startup
     /// runs crash recovery).
     ///
-    /// Waits for the calls that are still changing data. A future of such a
+    /// Waits for the calls that still read or change data. A future of such a
     /// call must be polled to its end or dropped meanwhile. A task that has
     /// polled it once, keeps it, and awaits the shutdown waits for ever.
     pub async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
