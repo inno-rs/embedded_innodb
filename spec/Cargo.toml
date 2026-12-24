@@ -1,0 +1,10 @@
+[package]
+name = "spec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Checked models of the engine's concurrent designs (docs/design)"
+publish = false
+
+[dependencies]
+stateright = "0.31.0"

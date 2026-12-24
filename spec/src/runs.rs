@@ -1,0 +1,215 @@
+//! The configurations that are checked.
+
+use crate::tree::{Broken, Config, Op::*, Prev, UNLIMITED, property::*};
+
+/// Runs of a second or so, for `cargo test`.
+pub fn small() -> Vec<(&'static str, Config)> {
+    let d = Config::default();
+    let all = vec![
+        Search,
+        Insert,
+        BufferedInsert,
+        Delete,
+        ScanForward,
+        ScanBackward,
+    ];
+    vec![
+        ("no limit on operations", Config { keys: 3, ..d.clone() }),
+        ("merges", Config { keys: 4, merges: UNLIMITED, ..d.clone() }),
+        (
+            "crashes",
+            Config {
+                op_limit: 4,
+                crashes: 2,
+                start_with: vec![1, 2, 4],
+                ..d.clone()
+            },
+        ),
+        (
+            "everything",
+            Config {
+                op_limit: 4,
+                crashes: 1,
+                merges: 1,
+                ops: all.clone(),
+                start_with: vec![1, 2, 4],
+                ..d.clone()
+            },
+        ),
+        (
+            "three threads",
+            Config {
+                threads: 3,
+                keys: 5,
+                op_limit: 3,
+                ops: vec![Insert, Delete, ScanBackward],
+                start_with: vec![1, 3, 5],
+                ..d.clone()
+            },
+        ),
+        ("out of space", Config { op_limit: 5, pages: 5, merges: 1, ..d }),
+    ]
+}
+
+/// The runs of `cargo run --release -p spec`.
+pub fn large() -> Vec<(&'static str, Config)> {
+    let d = Config::default();
+    let all = vec![
+        Search,
+        Insert,
+        BufferedInsert,
+        Delete,
+        ScanForward,
+        ScanBackward,
+    ];
+    vec![
+        // Any number of operations.
+        ("splits", Config { threads: 3, ..d.clone() }),
+        ("crash", Config { crashes: 1, ..d.clone() }),
+        ("scans", Config { ops: all.clone(), merges: UNLIMITED, ..d.clone() }),
+        // A limited number of operations, on a tree with some rows.
+        (
+            "three-writers",
+            Config {
+                threads: 3,
+                keys: 5,
+                op_limit: 4,
+                crashes: 1,
+                start_with: vec![1, 3, 5],
+                ops: vec![Insert, Delete],
+                ..d.clone()
+            },
+        ),
+        (
+            "three-everything",
+            Config {
+                threads: 3,
+                keys: 5,
+                op_limit: 4,
+                crashes: 1,
+                merges: 1,
+                start_with: vec![1, 2, 4],
+                ops: all.clone(),
+                ..d.clone()
+            },
+        ),
+        (
+            "two-crashes",
+            Config {
+                keys: 5,
+                op_limit: 6,
+                crashes: 2,
+                merges: UNLIMITED,
+                start_with: vec![1, 2, 3, 5],
+                ops: all.clone(),
+                ..d.clone()
+            },
+        ),
+        (
+            "larger-pages",
+            Config {
+                keys: 6,
+                page_size: 3,
+                op_limit: 6,
+                crashes: 1,
+                merges: 1,
+                start_with: vec![1, 2, 3, 4],
+                ops: all.clone(),
+                ..d.clone()
+            },
+        ),
+    ]
+}
+
+/// The deliberate mistakes, each with the property that it breaks. Without
+/// the mistake the same configuration has to be fine.
+pub fn broken() -> Vec<(Broken, &'static str, Config)> {
+    let d = Config {
+        op_limit: 4,
+        start_with: vec![1, 2, 4],
+        symmetry: false,
+        ..Config::default()
+    };
+    let merges = Config { merges: 1, ..d.clone() };
+    let writers = Config { ops: vec![Insert, Delete], ..d.clone() };
+    vec![
+        (Broken::ParentBeforeLink, ANSWERS, d.clone()),
+        (
+            Broken::NoHighKeyCheck,
+            ANSWERS,
+            Config { ops: vec![Search, Insert], ..d.clone() },
+        ),
+        (
+            Broken::MergeWithoutIndexLatch,
+            ANSWERS,
+            Config { start_with: vec![1, 2, 3, 4], ..merges.clone() },
+        ),
+        (Broken::IndexLatchPerStep, STEPS, merges.clone()),
+        (
+            Broken::FlagNotInherited,
+            FLAG,
+            Config { start_with: vec![1, 3], ..writers.clone() },
+        ),
+        (
+            Broken::FlagClearedBlindly,
+            FLAG,
+            Config { start_with: vec![1, 3], ..writers.clone() },
+        ),
+        (
+            Broken::MergeIgnoresFlag,
+            FLAG,
+            Config {
+                keys: 6,
+                start_with: vec![1, 2, 4, 5],
+                crashes: 1,
+                merges: 1,
+                op_limit: 3,
+                ..writers
+            },
+        ),
+        (
+            Broken::BufferIgnoresFlag,
+            ANSWERS,
+            Config {
+                ops: vec![Search, Insert, BufferedInsert, Delete],
+                ..d.clone()
+            },
+        ),
+        (
+            Broken::ForwardScanLetsGo,
+            SCANS,
+            Config {
+                ops: vec![Insert, Delete, ScanForward],
+                start_with: vec![1, 2, 3, 4],
+                ..merges
+            },
+        ),
+    ]
+}
+
+/// Backward scans that follow `prev`, which merges make impossible: they free
+/// a page that a link further right still leads to. If the links are as exact
+/// as two latches at a time can make them, it also takes a crash.
+pub fn prev_followed() -> Vec<(&'static str, Config)> {
+    let d = Config {
+        op_limit: 4,
+        merges: 1,
+        keys: 6,
+        start_with: vec![1, 2, 6],
+        ops: vec![Insert, ScanBackward],
+        only: Some(STEPS),
+        ..Config::default()
+    };
+    vec![
+        (
+            "hint",
+            Config {
+                prev: Prev::Hint,
+                op_limit: 3,
+                symmetry: false,
+                ..d.clone()
+            },
+        ),
+        ("exact", Config { prev: Prev::Exact, crashes: 1, ..d }),
+    ]
+}
