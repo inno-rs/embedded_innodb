@@ -39,6 +39,9 @@ tablespace before the start. The file format allows 256 and the engine already
 uses all it finds, but only ever creates one. This shows what comes after the first
 bottleneck, without changing the engine.
 
+(Since then the engine creates 64 itself, see #339. The benchmark now sets the number with
+`INNODB_ROLLBACK_SEGMENTS`, and 64 includes the system one, which is not used.)
+
 Repeat it with `python3 benches/split_cost/run.py`. It prints more than is shown
 here.
 

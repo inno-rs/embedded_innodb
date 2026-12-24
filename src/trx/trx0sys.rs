@@ -8,6 +8,7 @@
 
 use std::mem::{offset_of, size_of};
 
+use tracing::warn;
 use zerocopy::{
     FromBytes, Immutable, KnownLayout, Unaligned,
     big_endian::{U32, U64},
@@ -29,7 +30,7 @@ use crate::{
     mtr::mtr0env::PageEnv,
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, set},
-    trx::trx0rseg::{TrxRseg, trx_rseg_header_create},
+    trx::trx0rseg::{RsegHint, TrxRseg, trx_rseg_header_create},
     ut::ut0sync::{AsyncMutex, Mutex, MutexGuard},
 };
 
@@ -49,6 +50,9 @@ pub const TRX_SYS_FSEG_HEADER: usize = 8;
 pub const TRX_SYS_RSEGS: usize = 8 + FSEG_HEADER_SIZE;
 /// `TRX_SYS_N_RSEGS`.
 pub const TRX_SYS_N_RSEGS: usize = 256;
+/// The most rollback segments that can be used: a roll pointer has 7 bits
+/// for the id.
+pub const TRX_SYS_MAX_RSEGS: usize = 128;
 /// `TRX_SYS_RSEG_SPACE`: offset of the space id in a slot.
 pub const TRX_SYS_RSEG_SPACE: usize = 0;
 /// `TRX_SYS_RSEG_PAGE_NO`: offset of the page number in a slot.
@@ -465,6 +469,36 @@ pub async fn trx_sysf_rseg_find_free<IO: FspIo + ?Sized>(
     Ok(trx_sys_header_ro(io).await?.rseg_find_free())
 }
 
+/// Creates rollback segments until the database has `n` (1.0.6 never creates
+/// a second one). Each is a mini-transaction of its own, so after a crash the
+/// next start goes on with the missing ones. It stops without an error if the
+/// tablespace is full.
+pub async fn trx_sys_create_rsegs(
+    io: &PageEnv,
+    n: usize,
+) -> Result<(), DbErr> {
+    let n = n.min(TRX_SYS_MAX_RSEGS);
+    loop {
+        let mut m = io.mtr().await?;
+        let have = {
+            let h = trx_sys_header_ro(&mut m).await?;
+            (0..TRX_SYS_N_RSEGS)
+                .filter(|&i| h.rseg(i).page_no != FILL_NULL)
+                .count()
+        };
+        if have >= n {
+            return Ok(());
+        }
+        let space = TRX_SYS_SPACE as SpaceId;
+        let r = trx_rseg_header_create(&mut m, space, 0xFFFF_FFFE).await;
+        m.commit().await?;
+        if r?.is_none() {
+            warn!("no space for more than {have} of {n} rollback segments");
+            return Ok(());
+        }
+    }
+}
+
 /// `trx_sys_create_doublewrite_buf` for a new database: a segment whose
 /// header is on the trx sys page, 32 fragment pages and two 64-page
 /// blocks at pages 64..=127 and 128..=191, then the magic numbers. Does
@@ -614,6 +648,8 @@ pub(crate) struct TrxSysShared {
     pub(crate) rsegs: Vec<Option<RsegMutex>>,
     /// Ids of the rollback segments in creation order (`rseg_list`).
     pub(crate) rseg_list: Vec<usize>,
+    /// Their hints for purge, in the same order.
+    pub(crate) rseg_hints: Vec<std::sync::Arc<RsegHint>>,
     /// `srv_max_purge_lag` (`ib_cfg` `max_purge_lag`): history list
     /// length beyond which DML is delayed; 0 means no limit.
     pub(crate) max_purge_lag: std::sync::atomic::AtomicU64,
@@ -688,30 +724,32 @@ impl TrxSys {
         let mut rsegs: Vec<Option<_>> =
             (0..TRX_SYS_N_RSEGS).map(|_| None).collect();
         let mut rseg_list = Vec::new();
+        let mut rseg_hints = Vec::new();
         let mut recovered_undo = Vec::new();
         let mut history_len = 0u64;
-        let stored = {
+        let (slots, stored) = {
             let mut m = io.mtr().await?;
-            let (slots, stored) = {
-                let h = trx_sys_header_ro(&mut m).await?;
-                let slots: Vec<RsegSlot> =
-                    (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect();
-                (slots, h.trx_id_store())
-            };
-            for (i, s) in slots.iter().enumerate() {
-                if s.page_no == FILL_NULL {
-                    continue;
-                }
-                let (rseg, rec, hist) =
-                    trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?;
-                history_len += hist as u64;
-                rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
-                rseg_list.push(i);
-                recovered_undo.push((i, rec));
-            }
-            m.commit().await?;
-            stored
+            let h = trx_sys_header_ro(&mut m).await?;
+            let slots: Vec<RsegSlot> =
+                (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect();
+            (slots, h.trx_id_store())
         };
+        for (i, s) in slots.iter().enumerate() {
+            if s.page_no == FILL_NULL {
+                continue;
+            }
+            // One mini-transaction for each (1.0.6 has one for all): the
+            // pages of all segments may not fit into the buffer pool.
+            let mut m = io.mtr().await?;
+            let (rseg, rec, hist) =
+                trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?;
+            m.commit().await?;
+            history_len += hist as u64;
+            rseg_hints.push(rseg.hint.clone());
+            rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
+            rseg_list.push(i);
+            recovered_undo.push((i, rec));
+        }
         if rseg_list.is_empty() {
             return Err(DbErr::Corruption);
         }
@@ -732,6 +770,7 @@ impl TrxSys {
                 }),
                 rsegs,
                 rseg_list,
+                rseg_hints,
                 max_purge_lag: std::sync::atomic::AtomicU64::new(0),
                 dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
                 flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
@@ -784,6 +823,14 @@ impl TrxSys {
     /// The ids of the rollback segments.
     pub fn rseg_ids(&self) -> &[usize] {
         &self.shared.rseg_list
+    }
+
+    /// The ids of the rollback segments and their hints for purge.
+    pub(crate) fn rseg_hints(
+        &self,
+    ) -> impl Iterator<Item = (usize, &RsegHint)> {
+        let hints = self.shared.rseg_hints.iter().map(|h| &**h);
+        self.rseg_ids().iter().copied().zip(hints)
     }
 
     /// The LSN of the last change made: every commit so far has a commit

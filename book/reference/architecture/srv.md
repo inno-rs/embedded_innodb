@@ -54,3 +54,25 @@ complete database. The mode must not be switched on and off across restarts
 of the same database. It is an internal `SrvConfig` flag, not an `ib_cfg`
 variable, so the C ABI still exposes exactly the 36 configuration variables
 of 1.0.6.
+
+## Rollback segments
+
+`INNODB_ROLLBACK_SEGMENTS`, read by `ib_startup`, is the number of
+[rollback segments](../concepts/undo-mvcc.md#rollback-segments), 1 to 128 (a roll
+pointer has 7 bits for the segment). The default is 64. Another value fails with
+`DB_INVALID_INPUT`. Like the redo log switch above it is an extension, so it is a
+`SrvConfig` field (`rollback_segments`) and not an `ib_cfg` variable.
+
+- **Startup creates the missing segments** after recovery, in an old database too. Each
+  is a mini-transaction of its own. After a crash in between, the next start creates
+  the rest.
+- **None is ever removed.** A lower number changes nothing in a database that has more.
+- **None is created** with `force_recovery`, or when the system tablespace is full. The
+  engine then starts with those it has.
+- **2 is no faster than 1**, because the first segment is not used once there are others.
+- **Without the redo log** they are created too. As every other write in that mode, they
+  need a coordinated shutdown.
+- **Files:** 1.0.6 uses all segments it finds, so it can open the database. The files are
+  only the same byte for byte as those of 1.0.6 with the value 1.
+- **Space:** each segment takes a page of the system tablespace, and keeps the undo pages
+  that it reuses.

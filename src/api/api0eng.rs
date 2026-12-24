@@ -21,8 +21,9 @@ use crate::{
     os::os0io::{IoBackend, default_backend},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, Srv, SrvConfig, SrvShutdown,
-        SrvStartup, srv0dict::SrvDdl,
+        SrvStartup, srv0conf::DEFAULT_ROLLBACK_SEGMENTS, srv0dict::SrvDdl,
     },
+    trx::trx0sys::TRX_SYS_MAX_RSEGS,
 };
 
 use super::{
@@ -417,6 +418,14 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         key_format: match std::env::var("INNODB_KEY_FORMAT").as_deref() {
             Ok("typed") => KeyFormat::Typed,
             _ => KeyFormat::Normalized,
+        },
+        rollback_segments: match std::env::var("INNODB_ROLLBACK_SEGMENTS") {
+            Ok(n) => n
+                .parse()
+                .ok()
+                .filter(|n| (1..=TRX_SYS_MAX_RSEGS).contains(n))
+                .ok_or_else(|| bad("INNODB_ROLLBACK_SEGMENTS"))?,
+            Err(_) => DEFAULT_ROLLBACK_SEGMENTS,
         },
     };
     Ok(SrvStartup {

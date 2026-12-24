@@ -20,6 +20,12 @@ results are reported).
 | `COracleEngine` | The original Embedded InnoDB 1.0.6 C library (`oracle/`), called through the `innodb-oracle` wrapper with the same `ib_*` sequences a C client uses. | feature `c-oracle` (needs the git submodule and a C compiler) |
 | `InnodbEngine` | This crate's public API, `innodb::api`, on a real engine in a temporary directory (`InnodbShared` for the concurrent ports). | always |
 
+Our engine runs with its 64 [rollback segments](../architecture/srv.md#rollback-segments),
+and the C library opens such files (`c_oracle_roundtrip`). No comparison needs
+`INNODB_ROLLBACK_SEGMENTS=1` so far: the pages of a new system tablespace are compared
+before the engine adds segments (`c_oracle_system_space`). A test that compares the
+system tablespace of a running engine would need it.
+
 The two oracles check each other: **model vs C** validates the model against
 the real library, and **model vs `innodb::api`** then checks our engine without
 needing the C build. Running model vs C already pinned down three 1.0.6

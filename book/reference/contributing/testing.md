@@ -319,6 +319,7 @@ one row each and commit at the same time, in two rollback segments.
 | `views_meet_commits` | A view as of `L` sees the commits up to `L`, also those still in progress | No wait for the rollback segments |
 | `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
 | `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
+| `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none | Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
 | `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
 
 Not covered:

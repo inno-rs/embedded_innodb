@@ -8,6 +8,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::RangeInclusive,
     sync::{Mutex as StdMutex, OnceLock},
     time::Duration,
 };
@@ -27,7 +28,10 @@ use crate::{
         BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
         runtime::{BoxFuture, Sleeper, Spawner},
     },
-    fil::{fil0fil::Fil, fil0types::FilType},
+    fil::{
+        fil0fil::Fil,
+        fil0types::{FILL_NULL, FilType},
+    },
     fsp::{
         fsp0fsp::fsp_header_init,
         fsp0io::{FspIo, MemSpaces},
@@ -67,6 +71,8 @@ const DELETED: usize = 3;
 const LOST: &str = "the history of an open view was purged";
 const BROKEN_PROMISE: &str = "history was purged that the retention keeps";
 const WRONG_VERSION: &str = "the view sees the wrong version";
+const WRONG_ORDER: &str = "purge went back to an older log";
+const OVERLOOKED: &str = "purge has overlooked a log";
 
 /// Runs the background work of the pool, which only reads pages, at once.
 #[derive(Debug)]
@@ -223,10 +229,10 @@ impl Db {
         self.sys.current_lsn().unwrap()
     }
 
-    /// Writes the versions of row `row` up to `last`.
-    async fn write(&self, row: usize, last: usize) {
+    /// Writes the given versions of row `row`.
+    async fn write(&self, row: usize, versions: RangeInclusive<usize>) {
         let key = row as u8;
-        for v in 1..=last {
+        for v in versions {
             let level = IsolationLevel::RepeatableRead;
             let trx = self.sys.trx_begin(level).await.unwrap();
             {
@@ -357,7 +363,7 @@ fn spawn_writers(db: &Arc<Db>, last: usize) -> Vec<JoinHandle<()>> {
     (0..ROWS)
         .map(|row| {
             let db = db.clone();
-            spawn(async move { db.write(row, last).await })
+            spawn(async move { db.write(row, 1..=last).await })
         })
         .collect()
 }
@@ -506,6 +512,53 @@ fn views_meet_retention_and_trim() {
     });
 }
 
+/// Checks that purge reads the logs by transaction number.
+struct PurgeInOrder(PurgeRows, u64);
+
+impl RowPurge for PurgeInOrder {
+    async fn purge(
+        &mut self,
+        rec: &PurgeRec,
+        view: &ReadView,
+    ) -> Result<(), DbErr> {
+        assert!(self.1 < rec.trx_no, "{WRONG_ORDER}");
+        self.1 = rec.trx_no;
+        self.0.purge(rec, view).await
+    }
+}
+
+/// Purge takes the logs of all rollback segments in the order of their
+/// numbers, and overlooks none that comes while it is looking.
+#[test]
+fn purge_meets_commits() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let mut writers = Vec::new();
+            for row in 0..ROWS {
+                db.write(row, 1..=DELETED - 1).await;
+                let db = db.clone();
+                writers.push(spawn(async move {
+                    db.write(row, DELETED..=DELETED).await;
+                    // The row comes back and is deleted once more.
+                    db.write(row, DELETED - 1..=DELETED).await;
+                }));
+            }
+            let mut rows = PurgeInOrder(PurgeRows(db.clone()), 0);
+            while writers.iter().any(|w| !w.is_finished()) {
+                db.purge.run_batch(&mut rows).await.unwrap();
+                yield_now().await;
+            }
+            db.purge.run_until_idle(&mut rows).await.unwrap();
+            for &id in db.sys.rseg_ids() {
+                let rseg = db.sys.rseg(id).unwrap().lock().await;
+                assert_eq!(rseg.last_page_no, FILL_NULL, "{OVERLOOKED}");
+            }
+            assert!(db.rows.lock().await.is_empty(), "{OVERLOOKED}");
+        })
+    });
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -516,6 +569,10 @@ pub(super) const NO_WAIT: &str = "no_wait";
 pub(super) const OLDEST_VIEW: &str = "oldest_view";
 /// The history floor is moved after the purge view was published.
 pub(super) const LATE_FLOOR: &str = "late_floor";
+/// Purge changes the hint after it has released the rollback segment.
+pub(crate) const LATE_HINT: &str = "late_hint";
+/// Purge chooses the next log without a look at its view, as 1.0.6 does.
+pub(crate) const NO_LIMIT: &str = "no_limit";
 
 /// `read_view_oldest_copy_or_open_new`.
 pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
@@ -552,4 +609,16 @@ fn planted_oldest_view_is_found() {
 fn planted_late_floor_is_found() {
     let test = concat!(module_path!(), "::views_meet_purge");
     assert_bug_is_found(test, LATE_FLOOR, LOST);
+}
+
+#[test]
+fn planted_late_hint_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_commits");
+    assert_bug_is_found(test, LATE_HINT, OVERLOOKED);
+}
+
+#[test]
+fn planted_no_limit_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_commits");
+    assert_bug_is_found(test, NO_LIMIT, WRONG_ORDER);
 }

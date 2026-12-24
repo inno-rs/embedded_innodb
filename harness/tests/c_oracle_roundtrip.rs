@@ -27,6 +27,9 @@
 //! Every C step runs in a child process (this test binary re-executed),
 //! because the C engine starts once per process.
 //!
+//! Our engine creates 64 rollback segments, so C works on files with undo logs
+//! in several of them.
+//!
 //! Key format: "C first" runs with every one ([`FORMATS`]), as the C
 //! engine creates the indexes, which stay typed. "Ours first" runs with the
 //! typed one ([`TYPED`]) only, because the C engine opens the indexes we
@@ -697,6 +700,16 @@ async fn r_step(
             open.push(trx);
         }
     }
+    // C has to find undo logs in several rollback segments.
+    let sys = &e.srv().unwrap().trx_sys;
+    let mut with_undo = 0;
+    for &id in sys.rseg_ids() {
+        let rseg = sys.rseg(id).unwrap().lock().await;
+        // It has more than its header page.
+        with_undo += usize::from(rseg.curr_size > 1);
+    }
+    assert_eq!(sys.rseg_ids().len(), 64, "{ctx}");
+    assert!(with_undo >= 2 || step.commit.is_none(), "{ctx}: {with_undo}");
     if step.clean {
         for trx in open {
             trx.rollback().await.unwrap();

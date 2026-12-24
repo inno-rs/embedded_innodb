@@ -5,15 +5,15 @@
 //! A build with `RUSTFLAGS="--cfg innodb_shuttle"` takes Shuttle's versions
 //! instead, which only work inside a Shuttle test (`tests::test0shuttle`).
 //! So far the lock table (`lock::lock0lock`) and the transaction system
-//! (`trx::{trx0sys, trx0trx, trx0purge}`) use this module.
+//! (`trx::{trx0sys, trx0rseg, trx0trx, trx0purge}`) use this module.
 
 #[cfg(not(innodb_shuttle))]
-pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(not(innodb_shuttle))]
 pub(crate) use parking_lot::{Mutex, MutexGuard};
 #[cfg(innodb_shuttle)]
-pub(crate) use shuttle::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use shuttle::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(innodb_shuttle)]
 pub(crate) use shuttle_parking_lot::{Mutex, MutexGuard};
 #[cfg(innodb_shuttle)]

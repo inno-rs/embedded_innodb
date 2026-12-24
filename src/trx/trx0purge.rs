@@ -24,7 +24,7 @@ use crate::{
         FilAddr, flst_add_first, flst_cut_end, flst_get_last, flst_get_len,
         flst_get_prev_addr, flst_truncate_end,
     },
-    innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId},
+    innodb::innodb0types::{DbErr, Lsn, PageNo},
     read::read0read::{ReadView, ReadViewHandle},
     trx::{
         trx0rec::{
@@ -43,8 +43,12 @@ use crate::{
     },
     ut::{
         ut0probe::probe,
-        ut0sync::{AsyncMutex, Mutex},
+        ut0sync::{AsyncMutex, Mutex, Ordering},
     },
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    read::read0read::shuttle_tests, tests::test0shuttle::bug_is_planted,
 };
 
 /// `trx_purge_add_update_undo_to_history`: puts the update undo log of a
@@ -90,6 +94,7 @@ pub async fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
         rseg.last_offset = undo.hdr_offset;
         rseg.last_trx_no = trx_no;
         rseg.last_del_marks = undo.del_marks;
+        rseg.update_hint();
     }
     Ok(())
 }
@@ -303,6 +308,14 @@ impl TrxPurge {
         .await?;
         if prev.page_no == FILL_NULL {
             rseg.last_page_no = FILL_NULL;
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LATE_HINT) {
+                let hint = rseg.hint.clone();
+                drop((io, rseg));
+                hint.oldest.store(u64::MAX, Ordering::Release);
+                return Ok(());
+            }
+            rseg.update_hint();
             return Ok(());
         }
         let off = usize::from(prev.byte_off)
@@ -315,31 +328,34 @@ impl TrxPurge {
         rseg.last_offset = off;
         rseg.last_trx_no = trx_no;
         rseg.last_del_marks = del_marks;
+        rseg.update_hint();
         Ok(())
     }
 
     /// `trx_purge_choose_next_log`: the oldest unpurged log over all
-    /// rollback segments.
+    /// rollback segments, if the purge view allows to purge it. 1.0.6
+    /// chooses it in any case. But from `low_limit_no` on, a log with a lower
+    /// number may still come into another segment. Purge would then go back
+    /// to it, after the truncation had cut it off as purged.
     async fn choose_next_log(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
-        let mut min: Option<(u64, usize, SpaceId, PageNo, usize, bool)> = None;
-        for &id in self.sys.rseg_ids() {
+        let oldest = self
+            .sys
+            .rseg_hints()
+            .map(|(id, hint)| (hint.oldest.load(Ordering::Acquire), id))
+            .min();
+        let limit = p.view.low_limit_no;
+        #[cfg(all(test, innodb_shuttle))]
+        let limit = match bug_is_planted(shuttle_tests::NO_LIMIT) {
+            true => u64::MAX,
+            false => limit,
+        };
+        let Some((trx_no, id)) = oldest.filter(|o| o.0 < limit) else {
+            return Ok(());
+        };
+        let (space, page_no, offset, del_marks) = {
             let r = self.rseg(id)?;
             let r = r.lock().await;
-            if r.last_page_no != FILL_NULL
-                && min.is_none_or(|m| m.0 > r.last_trx_no)
-            {
-                min = Some((
-                    r.last_trx_no,
-                    id,
-                    r.space,
-                    r.last_page_no,
-                    r.last_offset,
-                    r.last_del_marks,
-                ));
-            }
-        }
-        let Some((trx_no, id, space, page_no, offset, del_marks)) = min else {
-            return Ok(());
+            (r.space, r.last_page_no, r.last_offset, r.last_del_marks)
         };
         let first = if del_marks {
             trx_undo_get_first_rec(
@@ -513,17 +529,27 @@ impl TrxPurge {
             limit_trx_no = low_limit_no;
             limit_undo_no = 0;
         }
-        for &id in self.sys.rseg_ids() {
+        for (id, hint) in self.sys.rseg_hints() {
+            // The log being read may have records to cut off.
+            let reading = p.next_stored && p.rseg_id == id;
+            if !reading && !hint.truncate.load(Ordering::Acquire) {
+                continue;
+            }
             let rseg = self.rseg(id)?;
+            let mut rseg = rseg.lock().await;
             let mut removed = 0;
             let r = self
                 .truncate_rseg_history(
-                    &mut *rseg.lock().await,
+                    &mut rseg,
                     limit_trx_no,
                     limit_undo_no,
                     &mut removed,
                 )
                 .await;
+            if r.is_ok() {
+                hint.truncate.store(false, Ordering::Release);
+            }
+            drop(rseg);
             // The trx system mutex is ordered before the page source:
             // take it only after the page source is released.
             self.sub_history_len(removed)?;
@@ -537,6 +563,11 @@ impl TrxPurge {
     /// the history list the logs with a trx number `< limit_trx_no`, and
     /// the records with undo number `< limit_undo_no` of the log numbered
     /// `limit_trx_no`.
+    ///
+    /// If all logs are below the limit, 1.0.6 only frees whole undo segments
+    /// and leaves the logs after them until a newer one comes. With several
+    /// rollback segments they would add up, and count as purge lag, so then
+    /// the list is emptied.
     async fn truncate_rseg_history(
         &self,
         rseg: &mut TrxRseg,
@@ -550,6 +581,7 @@ impl TrxPurge {
             rseg,
             limit_trx_no,
             limit_undo_no,
+            self.sys.rseg_ids().len() > 1,
             removed,
         )
         .await;
@@ -562,16 +594,23 @@ impl TrxPurge {
         rseg: &mut TrxRseg,
         limit_trx_no: u64,
         limit_undo_no: u64,
+        empty: bool,
         removed: &mut u32,
     ) -> Result<(), DbErr> {
         let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
         let space = rseg.space;
         let mut node = flst_get_last(io, space, base).await?;
+        let mut newest = node;
         let mut n_removed = 0u32;
         loop {
             if node.page_no == FILL_NULL {
+                if empty && n_removed > 0 {
+                    flst_cut_end(io, space, base, newest, n_removed).await?;
+                    *removed += n_removed;
+                }
                 return Ok(());
             }
+            newest = node;
             let off = usize::from(node.byte_off)
                 .checked_sub(TRX_UNDO_HISTORY_NODE)
                 .ok_or(DbErr::Corruption)?;

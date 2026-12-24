@@ -23,7 +23,7 @@ use crate::{
 
 #[cfg(all(test, innodb_shuttle))]
 #[path = "read0read_shuttle_tests.rs"]
-mod shuttle_tests;
+pub(crate) mod shuttle_tests;
 
 /// `VIEW_NORMAL` / `VIEW_HIGH_GRANULARITY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

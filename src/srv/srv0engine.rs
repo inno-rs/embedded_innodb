@@ -17,7 +17,9 @@
 //!    its WAL hook and doublewrite, and the mini-transaction environment;
 //! 4. a new database: the system tablespace (`fsp_header_init`, insert
 //!    buffer, trx sys, dictionary header, doublewrite) and a checkpoint;
-//! 5. the transaction system from the rollback segments
+//! 5. the missing rollback segments
+//!    ([`rollback_segments`](SrvConfig::rollback_segments)), the
+//!    transaction system from the rollback segments
 //!    (`trx_sys_init_at_db_start`), the dictionary cache (`dict_boot`),
 //!    the row layer;
 //! 6. background work: the rollback of recovered transactions, purge and
@@ -100,7 +102,10 @@ use crate::{
     },
     trx::{
         trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
-        trx0sys::{TrxSys, TrxSysHeader, trx_sys_file_format_max_write},
+        trx0sys::{
+            TrxSys, TrxSysHeader, trx_sys_create_rsegs,
+            trx_sys_file_format_max_write,
+        },
         trx0trx::Trx,
         trx0types::{TrxDictOp, TrxState},
     },
@@ -795,6 +800,9 @@ impl Srv {
         };
 
         // 5. Transactions, dictionary, rows.
+        if cfg.force_recovery == 0 {
+            trx_sys_create_rsegs(&io, cfg.rollback_segments).await?;
+        }
         let (trx_sys, recovered) =
             TrxSys::open(io.clone(), lock_sys.clone()).await?;
         trx_sys.set_max_purge_lag(s.max_purge_lag);

@@ -1,5 +1,7 @@
 //! Commit LSNs and reads as of an LSN.
 
+use std::collections::BTreeSet;
+
 use rstest::rstest;
 
 use super::*;
@@ -136,8 +138,8 @@ async fn writing_commits_are_logged(#[values(true, false)] redo: bool) {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Transactions that commit at the same time are logged in LSN order,
-/// which is also the order of their transaction numbers.
+/// Transactions that commit at the same time are logged in LSN order. That
+/// is the order of their numbers only within a rollback segment.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_commits_are_logged_in_lsn_order(
@@ -166,10 +168,9 @@ async fn concurrent_commits_are_logged_in_lsn_order(
     let log = sys.state().commit_log.clone();
     let log: Vec<_> = log.iter().filter(|c| c.lsn > created).collect();
     assert_eq!(log.iter().map(|c| c.lsn).collect::<Vec<_>>(), lsns);
-    let nos: Vec<_> =
+    let nos: BTreeSet<_> =
         log.iter().map(|c| c.trx_no).filter(|&n| n != u64::MAX).collect();
     assert_eq!(nos.len(), 8 * 24);
-    assert!(nos.is_sorted());
     drop(hold);
     reader.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -300,6 +301,8 @@ async fn shutdown_lifts_the_retention(#[values(true, false)] redo: bool) {
     assert!(history(&srv).0 < last);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     assert_eq!(history(&srv), (last, vec![]));
+    // In no rollback segment.
+    assert_eq!(srv.trx_sys.history_len(), 0);
     drop(srv);
 
     let e = start(dir.path(), redo).await;

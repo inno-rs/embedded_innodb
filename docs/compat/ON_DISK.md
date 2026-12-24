@@ -10,6 +10,7 @@ indexes stay in the format described here. Indexes created with the default
 settings hold normalised keys instead
 ([`normalized-keys.md`](../design/normalized-keys.md)), and 1.0.6 cannot read
 them. `INNODB_KEY_FORMAT=typed` creates new indexes in the format described here.
+With `INNODB_ROLLBACK_SEGMENTS=1` as well, a new database has the same pages as one of 1.0.6.
 
 ---
 
@@ -468,7 +469,7 @@ Redo is not generated for pages 64..191 of space 0 (the doublewrite area) while 
 |---|---|---|
 | 0 | 8 | `TRX_SYS_TRX_ID_STORE`: initialized to 1. Rewritten every `TRX_SYS_TRX_ID_WRITE_MARGIN = 256` ids; on startup the counter is set to align_up(stored, 256) + 512 (`trx/trx0sys.c:807-818`). |
 | 8 | 10 | `TRX_SYS_FSEG_HEADER` |
-| 18 | 256×8 | `TRX_SYS_RSEGS`: {space u32, page u32}. Unused slots are {`0xFFFFFFFF`, `FIL_NULL`}. Slot 0 = {0, 6}. |
+| 18 | 256×8 | `TRX_SYS_RSEGS`: {space u32, page u32}. Unused slots are {`0xFFFFFFFF`, `FIL_NULL`}. Slot 0 = {0, 6}. 1.0.6 never creates another one, but uses all it finds. This engine creates 64 unless `INNODB_ROLLBACK_SEGMENTS=1`. |
 
 **Doublewrite header** at `TRX_SYS_DOUBLEWRITE = 16384-200 = 16184` (absolute):
 
@@ -633,7 +634,8 @@ Afterwards, `PAGE_FREE` is set to the end of the record.
 end of the history only when it meets a log whose trx number is at or past its limit, or
 when it frees a segment (`TO_PURGE` and the last log of its segment). Purged logs on
 cached segments therefore stay in the list (and `rseg_history_len`) until a newer log
-blocks purge, and a restart purges them again. The Rust purge keeps this behavior.
+blocks purge, and a restart purges them again. The Rust purge keeps this behavior with one
+rollback segment. With several it cuts them off, or they would add up.
 
 Record types (`include/trx0rec.h:313-330`): `INSERT_REC=11`, `UPD_EXIST_REC=12`, `UPD_DEL_REC=13`, `DEL_MARK_REC=14`, `CMPL_INFO_MULT=16`, `UPD_EXTERN=128`.
 

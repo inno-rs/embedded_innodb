@@ -31,6 +31,18 @@ For each such undo record, purge:
 Physical removal goes through the normal B+tree delete paths, which may merge
 pages and must inherit gap locks to the next record.
 
+### Several rollback segments
+
+There is a history list in each [rollback segment](undo-mvcc.md#rollback-segments).
+Purge always takes the log with the lowest transaction number of all lists. It only
+looks for it below the view's `low_limit_no`: those logs are all in their lists, while
+a higher number may be in one list before a lower one is in another. (1.0.6 has no such
+limit. With several segments it can cut off a log that it has not purged.)
+
+Each segment has a hint with the number of its oldest log that purge has not read. It
+only changes under the segment's mutex, and purge reads it without the mutex. So purge
+locks the segments that have something to do, not all of them after each commit.
+
 ## Why it matters for compatibility
 
 Purge does not change the on-disk *format*, but it changes on-disk *contents*.

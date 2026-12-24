@@ -26,7 +26,9 @@ mod tests {
                 TRX_UNDO_UPD_EXIST_REC, UPD_NODE_NO_ORD_CHANGE, UndoField,
                 trx_undo_rec_parse,
             },
-            trx0rseg::{RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY},
+            trx0rseg::{
+                RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, trx_rseg_header_create,
+            },
             trx0sys::TrxSys,
             trx0trx::Trx,
         },
@@ -45,6 +47,18 @@ mod tests {
         let mut io = MemSpaces::new();
         io.create_space(0, 1280);
         create_system_tablespace(&mut io, 1280).await.unwrap();
+        sys_from(io).await
+    }
+
+    /// With three rollback segments. Transactions take turns with two of
+    /// them, not the system one.
+    async fn sys_with_rsegs() -> TrxSys {
+        let mut io = MemSpaces::new();
+        io.create_space(0, 1280);
+        create_system_tablespace(&mut io, 1280).await.unwrap();
+        for _ in 0..2 {
+            trx_rseg_header_create(&mut io, 0, u32::MAX - 1).await.unwrap();
+        }
         sys_from(io).await
     }
 
@@ -355,6 +369,82 @@ mod tests {
         assert_eq!(sys.history_len(), 6);
         assert_eq!(history_on_disk(&sys).await, (6, 0));
         check_space(&sys).await;
+    }
+
+    /// While purge looks for the next log, one with a lower number may come
+    /// into the history of a rollback segment it has looked at already. Purge
+    /// must not go past that one: it would free the log without having read
+    /// it.
+    #[tokio::test]
+    async fn purge_misses_no_lower_number_in_another_rseg() {
+        let sys = sys_with_rsegs().await;
+        let purge = TrxPurge::new(&sys);
+        let level = IsolationLevel::RepeatableRead;
+        let first = sys.trx_begin(level).await.unwrap();
+        let second = sys.trx_begin(level).await.unwrap();
+        for i in 0..50u8 {
+            modify(&first, &[i], Kind::Del, 1500).await;
+        }
+        // More pages than one batch reads.
+        for i in 0..250u8 {
+            modify(&second, &[i], Kind::Del, 1500).await;
+        }
+        assert_eq!(first.lock_inner().rseg_id, Some(1));
+        assert_eq!(second.lock_inner().rseg_id, Some(2));
+
+        // The second commit, and then purge, wait for the last segment.
+        let rseg = sys.rseg(2).unwrap().lock().await;
+        let t = second.clone();
+        let commit = tokio::spawn(async move { t.commit().await });
+        tokio::task::yield_now().await;
+        let mut row = FakePurge::default();
+        let (purge2, mut row2) = (purge.clone(), row.clone());
+        let batch =
+            tokio::spawn(async move { purge2.run_batch(&mut row2).await });
+        tokio::task::yield_now().await;
+        first.commit().await.unwrap();
+        drop(rseg);
+        commit.await.unwrap().unwrap();
+        batch.await.unwrap().unwrap();
+        assert!(first.no() < second.no());
+
+        purge.run_batch(&mut row).await.unwrap();
+        let page_no = sys.rseg(1).unwrap().lock().await.page_no;
+        let history = FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+        let len = {
+            let mut m = sys.io().mtr().await.unwrap();
+            flst_get_len(&mut m, 0, history).await.unwrap()
+        };
+        let read = row.seen.lock().iter().any(|s| s.0 == first.no());
+        assert!(read || len == 1, "the log was freed before it was read");
+
+        purge.run_until_idle(&mut row).await.unwrap();
+        let seen = row.seen.lock().clone();
+        assert_eq!(seen.len(), 300);
+        assert!(seen.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+        check_space(&sys).await;
+    }
+
+    /// Purge locks no rollback segment in which it has nothing to do, and
+    /// leaves nothing in the history of the others.
+    #[tokio::test]
+    async fn purge_locks_only_rsegs_with_history() {
+        let sys = sys_with_rsegs().await;
+        let purge = TrxPurge::new(&sys);
+        let trx = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        modify(&trx, b"a", Kind::Del, 1).await;
+        assert_eq!(trx.lock_inner().rseg_id, Some(1));
+        trx.commit().await.unwrap();
+
+        let _busy = sys.rseg(2).unwrap().lock().await;
+        let mut row = FakePurge::default();
+        let time = std::time::Duration::from_secs(10);
+        tokio::time::timeout(time, purge.run_until_idle(&mut row))
+            .await
+            .expect("purge waits for a segment without history")
+            .unwrap();
+        assert_eq!(row.seen.lock().len(), 1);
+        assert_eq!(sys.history_len(), 0);
     }
 
     #[tokio::test]

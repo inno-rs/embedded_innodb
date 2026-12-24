@@ -32,7 +32,7 @@ mod tests {
             trx0rseg::{RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY},
             trx0sys::{
                 TRX_SYS_PAGE_NO, TRX_SYS_TRX_ID_WRITE_MARGIN, TrxSys,
-                TrxSysHeader,
+                TrxSysHeader, trx_sys_create_rsegs,
             },
             trx0trx::Trx,
             trx0types::{TrxDictOp, TrxState},
@@ -661,6 +661,79 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(sys.assign_rseg(&mut st), 0);
         }
+    }
+
+    /// With three rollback segments, the system one included.
+    async fn open_with_rsegs() -> TrxSys {
+        let io = crate::mtr::mtr0env::PageEnv::from(fresh_io().await);
+        trx_sys_create_rsegs(&io, 3).await.unwrap();
+        open(io).await.0
+    }
+
+    /// Transactions take turns with the rollback segments. Each segment
+    /// keeps and reuses undo pages of its own.
+    #[tokio::test]
+    async fn each_rseg_reuses_its_undo_pages() {
+        let sys = open_with_rsegs().await;
+        let level = IsolationLevel::RepeatableRead;
+        for i in 0..20 {
+            let t = sys.trx_begin(level).await.unwrap();
+            insert(&t, b"k").await;
+            update(&t, b"k", b"o", true).await;
+            assert_eq!(t.lock_inner().rseg_id, Some(1 + i % 2));
+            t.commit().await.unwrap();
+        }
+        for id in 1..=2 {
+            let rseg = sys.rseg(id).unwrap().lock().await;
+            assert_eq!(rseg.insert_undo_cached.len(), 1);
+            assert_eq!(rseg.update_undo_cached.len(), 1);
+            // The header page and the two undo pages.
+            assert_eq!(rseg.curr_size, 3);
+        }
+        check_space(&sys).await;
+    }
+
+    /// Recovery finds the transactions of all rollback segments. Those that
+    /// are prepared stay, and the others are rolled back, newest first.
+    #[tokio::test]
+    async fn crash_recovery_with_several_rsegs() {
+        let sys = open_with_rsegs().await;
+        let mut trxs = Vec::new();
+        for i in 0..6u8 {
+            let t = sys.trx_allocate();
+            t.set_support_xa(true);
+            t.start().await.unwrap();
+            update(&t, &[i], b"o", true).await;
+            assert_eq!(t.lock_inner().rseg_id, Some(1 + usize::from(i) % 2));
+            trxs.push(t);
+        }
+        let mut xid = Xid::NULL;
+        xid.format_id = 1;
+        xid.gtrid_length = 1;
+        // One in each rollback segment.
+        for i in [2, 3] {
+            xid.data[0] = i;
+            trxs[usize::from(i)].prepare(xid).await.unwrap();
+        }
+
+        let (sys, rec) = reopen(&sys).await;
+        assert_eq!(rec.len(), 6);
+        let mut row = FakeRow::default();
+        sys.rollback_or_clean_recovered(&rec, &mut row).await.unwrap();
+        let undone: Vec<_> = row.undone.iter().map(|u| u.2[0]).collect();
+        assert_eq!(undone, [5, 4, 1, 0]);
+
+        // A commit in one segment doesn't touch the other.
+        let find = |i: usize| rec.iter().find(|t| t.id() == trxs[i].id());
+        find(3).unwrap().commit().await.unwrap();
+        let prepared = find(2).unwrap();
+        assert_eq!(prepared.state(), TrxState::Prepared);
+        // The logs of the rolled back ones are in the history as well.
+        assert_eq!(sys.history_len(), 4 + 1);
+        prepared.rollback(&mut row).await.unwrap();
+        assert_eq!(row.undone.last().unwrap().2, [2]);
+        assert!(sys.trx_list().is_empty());
+        check_space(&sys).await;
     }
 
     #[tokio::test]
