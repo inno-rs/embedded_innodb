@@ -263,6 +263,9 @@ pub struct SrvConfig {
     /// Extension (not in 1.0.6): the page format of new indexes of user
     /// tables.
     pub page_format: PageFormat,
+    /// Extension (not in 1.0.6): how inserts split pages in the prefix
+    /// format. Set by `INNODB_PAGE_SPLIT` in the C/Rust API path.
+    pub page_split: PageSplit,
 }
 
 /// The default of [`SrvConfig::rollback_segments`].
@@ -276,6 +279,28 @@ pub enum KeyFormat {
     Normalized,
     /// The column values, as in 1.0.6.
     Typed,
+}
+
+/// How an insert splits a page in the prefix format. Both ways can be used on
+/// the same tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageSplit {
+    /// In one mini-transaction with the exclusive index latch, as in 1.0.6.
+    #[default]
+    Old,
+    /// In steps, with the shared index latch (docs/design/blink-split.md).
+    New,
+}
+
+impl PageSplit {
+    /// The setting `INNODB_PAGE_SPLIT`: `old` or `new`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "old" => Some(PageSplit::Old),
+            "new" => Some(PageSplit::New),
+            _ => None,
+        }
+    }
 }
 
 /// The format of the pages of an index (docs/design/page-format.md).
@@ -350,6 +375,7 @@ impl SrvConfig {
             key_format: KeyFormat::default(),
             rollback_segments: DEFAULT_ROLLBACK_SEGMENTS,
             page_format: PageFormat::default(),
+            page_split: PageSplit::default(),
         }
     }
 

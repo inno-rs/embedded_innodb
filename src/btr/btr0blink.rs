@@ -1,30 +1,83 @@
 //! The B-link tree (docs/design/blink-split.md), for pages in the prefix
 //! format.
 //!
-//! A split links the new page first and adds its node pointer later. Until
-//! then, the page to the left leads to it: its high key says which keys
-//! belong further right. So a search compares its key with the high key and
-//! goes right if it has to. Pages in the older formats have no high key, and
-//! a search never goes right from them.
+//! A split links the new page first and adds its node pointer in a
+//! mini-transaction of its own ([`btr_blink_split`], [`btr_blink_finish`]).
+//! Until then, the page to the left leads to it: its high key says which
+//! keys belong further right. So a search compares its key with the high key
+//! and goes right if it has to. Pages in the older formats have no high key,
+//! and a search never goes right from them.
+//!
+//! All this happens under the shared index latch, so splits, searches and
+//! scans run side by side. The latches on pages are taken from top to bottom
+//! and from left to right, and those of the tablespace after them. Nobody
+//! goes up while holding a page. The index latch is kept until the split is
+//! finished. So whoever has it exclusively, as merges do, only meets splits
+//! that were left behind by a crash or for want of space. An insert that has
+//! to go right because of such a split finishes it. It can't tell it from a
+//! split under way, but then it only does the work of the other thread.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
-    btr::btr0btr::btr_page_get_next,
+    btr::{
+        btr0btr::{
+            btr_build_high_key, btr_node_ptr_get_child_page_no,
+            btr_page_alloc, btr_page_create, btr_page_fit_split_rec,
+            btr_page_get_next, btr_page_get_split_rec, btr_page_reorganize,
+            btr_page_set_next, btr_page_set_prev, btr_page_tuple_insert,
+            btr_root_raise, btr_set_high_key, debug_split_validate,
+            dict_index_build_node_ptr, first_user_heap_no, frame, frame_mut,
+            lock_move_copied, page_ref, split_update_free_bits,
+        },
+        btr0cur::{
+            BtrCur, InsertResult, btr_cur_optimistic_insert,
+            btr_cur_search_to_nth_level,
+        },
+        btr0io::{BtrIo, PageLatch},
+        btr0types::{
+            BTR_KEEP_SYS_FLAG, BTR_MODIFY_SPLIT, BTR_NO_LOCKING_FLAG,
+            BTR_NO_UNDO_LOG_FLAG,
+        },
+    },
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
-    innodb::innodb0types::{DbErr, PageNo},
+    fsp::fsp0types::Direction,
+    ibuf::ibuf0bitmap::{
+        ibuf_index_page_calc_free_page, ibuf_set_free_bits_low,
+    },
+    innodb::innodb0types::{DbErr, PageId, PageNo},
     page::{
-        page0cur::{MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_LE},
+        page0cur::{
+            MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
+        },
         page0page::{
-            page_get_high_key_rec, page_has_prefixes, page_rec_get_next,
-            page_rec_is_supremum,
+            HighKey, PAGE_UNFINISHED, page_copy_rec_list_end,
+            page_delete_rec_list_end_logged, page_get_data_size,
+            page_get_high_key, page_get_high_key_rec, page_get_level,
+            page_get_n_recs, page_has_prefixes, page_is_unfinished,
+            page_rec_get_next, page_rec_is_supremum, page_rec_is_user_rec,
         },
     },
     rem::{
-        rem0cmp::cmp_dtuple_rec_with_match,
-        rem0rec::{rec_copy_prefix_to_dtuple, rec_get_offsets},
+        rem0cmp::{cmp_dtuple_rec, cmp_dtuple_rec_with_match},
+        rem0rec::{
+            rec_convert_dtuple_to_owned, rec_copy_prefix_to_dtuple,
+            rec_get_offsets,
+        },
         rem0types::IndexDef,
     },
 };
+
+/// A split whose node pointer may be missing. It has no page numbers: both
+/// pages may be split again before it is finished.
+#[derive(Clone, Debug)]
+pub struct UnfinishedSplit {
+    /// The level of the page that was split.
+    pub level: usize,
+    /// Where the new page begins.
+    pub key: DTuple,
+}
 
 /// The page to the right of `p` if a search for `tuple` has to go on there.
 /// `rec` is where the search on `p` has ended, in the same `mode`. Then `m`
@@ -83,4 +136,247 @@ pub(crate) fn btr_page_high_key(
 ) -> Result<DTuple, DbErr> {
     let high = page_get_high_key_rec(p).ok_or(DbErr::Corruption)?;
     rec_copy_prefix_to_dtuple(p, high, index, index.n_unique_in_tree())
+}
+
+/// Splits the page of `cursor`, which is X-latched, and inserts `tuple`
+/// after the cursor. A full root is raised first. The upper part goes to a
+/// new page on the right, which only the page itself leads to until
+/// [`btr_blink_finish`]. The page after that is not touched, so its link
+/// back becomes inexact. Returns the inserted record; the cursor ends on the
+/// one before it.
+pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+) -> Result<(usize, UnfinishedSplit), DbErr> {
+    if cursor.page.page_no == index.page {
+        btr_root_raise(io, cursor, index, tuple).await?;
+    }
+    let page = cursor.page;
+    debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
+    let p = frame(io, page).await?.to_vec();
+    if !page_has_prefixes(&p) || page_get_n_recs(&p) == 0 {
+        return Err(DbErr::Corruption);
+    }
+    let level = page_get_level(&p);
+    let (_, wanted) = btr_page_get_split_rec(&p, cursor.rec, index, tuple)?;
+    let split_rec =
+        btr_page_fit_split_rec(&p, cursor.rec, wanted, index, tuple, n_ext)?;
+    let new =
+        btr_page_alloc(io, index, page.page_no + 1, Direction::FspUp, level)
+            .await?
+            .ok_or(DbErr::OutOfFileSpace)?;
+    btr_page_create(io, new, index, level).await?;
+
+    // The first record of the upper part, and the first one that moves.
+    let (insert_left, high_key, first_moved) = match split_rec {
+        Some(rec) => {
+            let offsets =
+                rec_get_offsets(&p, rec, index, index.n_unique_in_tree())?;
+            (
+                cmp_dtuple_rec(tuple, &p, rec, &offsets) < 0,
+                btr_build_high_key(index, &p, rec, level)?,
+                rec,
+            )
+        }
+        None => {
+            let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
+            (
+                false,
+                btr_build_high_key(index, &buf, rec, level)?,
+                page_rec_get_next(&p, cursor.rec)?,
+            )
+        }
+    };
+    let copied = frame_mut(io, new)
+        .await?
+        .redo_zip(|np, z, r| {
+            page_copy_rec_list_end(np, z, &p, first_moved, index, r)
+        })?
+        .ok_or(DbErr::Corruption)?;
+    let moved = {
+        let np = frame(io, new).await?;
+        (page_get_n_recs(np), page_get_data_size(np))
+    };
+    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+        page_delete_rec_list_end_logged(
+            p,
+            z,
+            first_moved,
+            index,
+            Some(moved),
+            r,
+        )
+    })?;
+    lock_move_copied(io, new, page, &copied, true).await?;
+    io.modify_clock_inc(page);
+    if let Some(sys) = io.lock_sys() {
+        let first = first_user_heap_no(io, new).await?;
+        sys.update_split_right(
+            page_ref(io, new).await?,
+            page_ref(io, page).await?,
+            first,
+        );
+    }
+
+    // The new page takes over what the page knew about the next one.
+    let mut np = frame_mut(io, new).await?;
+    btr_page_set_prev(&mut np, page.page_no);
+    btr_page_set_next(&mut np, btr_page_get_next(&p));
+    btr_page_set_next(&mut frame_mut(io, page).await?, new.page_no);
+    let flags = if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
+    let key = HighKey { bytes: &high_key.0, header: high_key.1 };
+    if !btr_set_high_key(io, index, new, page_get_high_key(&p), flags).await?
+        || !btr_set_high_key(io, index, page, Some(key), PAGE_UNFINISHED)
+            .await?
+    {
+        return Err(DbErr::Corruption);
+    }
+
+    cursor.page = if insert_left { page } else { new };
+    let mut inserted = None;
+    for reorganized in [false, true] {
+        if reorganized {
+            btr_page_reorganize(io, cursor.page, index).await?;
+        }
+        cursor.rec = page_cur_search(
+            frame(io, cursor.page).await?,
+            index,
+            tuple,
+            PAGE_CUR_LE,
+        )?;
+        inserted =
+            btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await?;
+        if inserted.is_some() {
+            break;
+        }
+    }
+    let rec = inserted.ok_or(DbErr::Corruption)?;
+    split_update_free_bits(io, index, level, page, new).await?;
+    debug_split_validate(io, page, new, index).await;
+    let key = btr_page_high_key(frame(io, page).await?, index)?;
+    Ok((rec, UnfinishedSplit { level, key }))
+}
+
+/// Adds the missing node pointer of `split` and clears the flag, both in
+/// this mini-transaction, which must hold no page yet. There is nothing to
+/// do if somebody else has done it. If the father is full, it is split in the
+/// same way, and that split is returned, to be finished next.
+pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    split: &UnfinishedSplit,
+) -> Result<Option<UnfinishedSplit>, DbErr> {
+    let UnfinishedSplit { level, key } = split;
+    let root = index.root_page_id();
+    io.lock_index(root, false).await?;
+    io.latch_page(root, PageLatch::S).await?;
+    let root_level = page_get_level(frame(io, root).await?);
+    io.release_page(root);
+    if root_level <= *level {
+        // The two pages were merged, and the tree became lower.
+        return Ok(None);
+    }
+
+    // The father for the key, and in it the last node pointer up to there.
+    let mut father = BtrCur::for_index(index);
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        level + 1,
+        key,
+        PAGE_CUR_LE,
+        BTR_MODIFY_SPLIT,
+        &mut father,
+    )
+    .await?;
+    let p = frame(io, father.page).await?;
+    if !page_rec_is_user_rec(father.rec) {
+        return Err(DbErr::Corruption);
+    }
+    let offsets = rec_get_offsets(p, father.rec, index, usize::MAX)?;
+    let mut page_no = btr_node_ptr_get_child_page_no(p, father.rec, &offsets)?;
+
+    // From there to the page that ends at the key.
+    let mut before = None;
+    let left = loop {
+        let page = PageId { space_id: index.space, page_no };
+        io.latch_page(page, PageLatch::X).await?;
+        if let Some(before) = before.replace(page) {
+            io.release_page(before);
+        }
+        let p = frame(io, page).await?;
+        if !page_has_prefixes(p) || page_get_level(p) != *level {
+            return Err(DbErr::Corruption);
+        }
+        let Some(high) = page_get_high_key_rec(p) else { return Ok(None) };
+        let offsets =
+            rec_get_offsets(p, high, index, index.n_unique_in_tree())?;
+        match cmp_dtuple_rec(key, p, high, &offsets) {
+            0 if page_is_unfinished(p) => break page,
+            1.. => page_no = btr_page_get_next(p),
+            // The page goes on behind the key if the node pointer is there.
+            _ => return Ok(None),
+        }
+    };
+
+    let p = frame(io, left).await?.to_vec();
+    let high = page_get_high_key_rec(&p).ok_or(DbErr::Corruption)?;
+    let next = btr_page_get_next(&p);
+    let mut node_ptr = dict_index_build_node_ptr(index, &p, high, next, 0)?;
+    let inserted = btr_cur_optimistic_insert(
+        io,
+        BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG | BTR_NO_UNDO_LOG_FLAG,
+        &mut father,
+        index,
+        &mut node_ptr,
+        0,
+        &mut None,
+        &mut None,
+    )
+    .await?;
+    let father_split = match inserted {
+        InsertResult::Inserted(_) => None,
+        InsertResult::Fail => {
+            let (_, split) =
+                btr_blink_split(io, &mut father, index, &node_ptr, 0).await?;
+            Some(split)
+        }
+    };
+    if !btr_set_high_key(io, index, left, page_get_high_key(&p), 0).await? {
+        return Err(DbErr::Corruption);
+    }
+    if !index.is_clust() && *level == 0 {
+        let free = ibuf_index_page_calc_free_page(io, left).await?;
+        ibuf_set_free_bits_low(io, left, free).await?;
+    }
+    Ok(father_split)
+}
+
+/// Finishes `split`, and those of the pages above that it leads to. Before
+/// each step it commits, but keeps the latches held at `savepoint`: that of
+/// the index, and none on a page. The caller commits the last step. Without
+/// space for a new father, the split stays unfinished, and the tree is right
+/// all the same.
+pub(crate) async fn btr_blink_finish_all<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    savepoint: usize,
+    split: UnfinishedSplit,
+) -> Result<(), DbErr> {
+    #[cfg(test)]
+    if is_planted(Plant::SplitsLeftBehind) {
+        return Ok(());
+    }
+    let mut unfinished = Some(split);
+    while let Some(split) = unfinished {
+        io.commit_to_savepoint(savepoint).await?;
+        unfinished = match btr_blink_finish(io, index, &split).await {
+            Err(DbErr::OutOfFileSpace) => None,
+            r => r?,
+        };
+    }
+    Ok(())
 }

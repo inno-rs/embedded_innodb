@@ -615,7 +615,7 @@ would leave the tree like that, and no flag says so.
    that page, without a row, so that one of the halves has room: the new page if the range
    goes to the left, the old one if it goes to the right. Then begin again at step 2,
    because the neighbours are others now. This split can be a mini-transaction of its own
-   or part of the same one. Its steps 2 and 3 come at the end, or from the next writer.
+   or part of the same one. Its step 2 comes at the end, or from the next writer.
    Before step 7 of [the steps](#the-steps), searches don't move right yet. Until then it
    has to be a complete split of today, with the node pointer.
 6. **To the left**, on each level `i` from 0 to `k-1`:
@@ -769,7 +769,7 @@ created in the new format.
 | 5 | **High keys** with today's split, raise and lift, and the new rules for merges. The validator checks them | 4 | `random_ops_keep_tree_valid` with the new format and long keys; a queue that empties a tree of three levels from the left, the right and the middle | In a split to the left, give the new high key to the wrong page. Don't take over the high key in a merge. Don't lower the free bits. The mistakes with merges and removals in `spec/README.md` |
 | 6 | **The search** with prefixes. Done | 3 | The result of today's search on random pages: all modes, key types, short and cut-off keys, min-rec flag, `MatchCache` | Fill up `hi` with zeros. Forget the `S` bytes in the match |
 | 7 | **Do without `prev`, and move right.** The table above, high keys in the descent, the free bits look at the flag. The backward scans and the segment headers in memory are done | 5 | Trees made by hand with missing node pointers and wrong `prev`: all searches and scans give the right rows | `GE` goes right on an equal key. Follow `prev` in one place |
-| 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Loom, and a crash after each of the three steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
+| 8 | **The new split** (step 6 of #308) for this format | 7, and the model with the new merge rules | Shuttle, and a crash between the two steps | Set the pointer before the link. Don't pass on `UNFINISHED` |
 | 9 | **The book and `ON_DISK.md`** | 6, 8 | – | – |
 
 Pages that were made in step 4 have no high keys, and step 5 would find them wrong. So

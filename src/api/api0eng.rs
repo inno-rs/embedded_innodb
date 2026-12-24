@@ -20,9 +20,9 @@ use crate::{
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, default_backend},
     srv::{
-        DataFilePath, FlushMethod, KeyFormat, PageFormat, Srv, SrvConfig,
-        SrvShutdown, SrvStartup, srv0conf::DEFAULT_ROLLBACK_SEGMENTS,
-        srv0dict::SrvDdl,
+        DataFilePath, FlushMethod, KeyFormat, PageFormat, PageSplit, Srv,
+        SrvConfig, SrvShutdown, SrvStartup,
+        srv0conf::DEFAULT_ROLLBACK_SEGMENTS, srv0dict::SrvDdl,
     },
     trx::trx0sys::TRX_SYS_MAX_RSEGS,
 };
@@ -427,6 +427,12 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
                 .filter(|n| (1..=TRX_SYS_MAX_RSEGS).contains(n))
                 .ok_or_else(|| bad("INNODB_ROLLBACK_SEGMENTS"))?,
             Err(_) => DEFAULT_ROLLBACK_SEGMENTS,
+        },
+        page_split: match std::env::var("INNODB_PAGE_SPLIT") {
+            Ok(s) => {
+                PageSplit::parse(&s).ok_or_else(|| bad("INNODB_PAGE_SPLIT"))?
+            }
+            Err(_) => PageSplit::default(),
         },
         // Users can't choose it before the format is final.
         #[cfg(not(test))]

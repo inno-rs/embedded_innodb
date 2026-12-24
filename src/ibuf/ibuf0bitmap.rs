@@ -40,7 +40,10 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
     page::{
-        page0page::{page_get_max_insert_size_after_reorganize, page_is_leaf},
+        page0page::{
+            page_get_max_insert_size_after_reorganize, page_has_prefixes,
+            page_is_leaf, page_is_unfinished,
+        },
         page0types::PageWrite,
         page0zip::{PageZipDes, page_zip_max_ins_size},
     },
@@ -198,11 +201,16 @@ pub fn ibuf_index_page_calc_free_zip(p: &[u8], page_zip: &PageZipDes) -> u8 {
 }
 
 /// `ibuf_index_page_calc_free`: the free bits of the index page `p` (with
-/// its compressed image, for a page of a compressed space).
+/// its compressed image, for a page of a compressed space). They are 0 if the
+/// next page has no node pointer yet: a row that belongs there would be
+/// buffered for this page, and no search would find it.
 pub fn ibuf_index_page_calc_free_low(
     p: &[u8],
     page_zip: Option<&PageZipDes>,
 ) -> u8 {
+    if page_has_prefixes(p) && page_is_unfinished(p) {
+        return 0;
+    }
     match page_zip {
         Some(z) => ibuf_index_page_calc_free_zip(p, z),
         None => ibuf_index_page_calc_free_bits(
@@ -306,6 +314,11 @@ pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
         }
         _ => ibuf_index_page_calc_free(frame(io, page).await?),
     };
+    let p = frame(io, page).await?;
+    if page_has_prefixes(p) && page_is_unfinished(p) {
+        // The bits are 0 already.
+        return Ok(());
+    }
     // after == 0: 1.0.6 makes the page young in the LRU list
     // (buf_page_make_young); the pools have no such operation.
     if before > after {

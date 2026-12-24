@@ -1,16 +1,18 @@
-# Splitting a page with one page latch at a time
+# Splitting a page under the shared index latch
 
-Status: **design, not implemented.** This is step 1 of
-[#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
+Status: **inserts can split this way in the prefix format**
+([page-format.md](page-format.md)) with `INNODB_PAGE_SPLIT=new`. The default is still
+`old`. The code is in [`btr0blink.rs`](../../src/btr/btr0blink.rs), and
+[what is implemented](#what-is-implemented) says what is still missing. This is steps 1
+and 6 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
 below is modelled and checked in [`spec/`](../../spec/README.md), which also
 says what has been checked, what has been proven, and what is only argued here.
 [Merges without the index latch](#merges-without-the-index-latch), step 8 of the
-issue, have a section of their own. They change how a split is finished, so **the
-new split should be written that way from the beginning.**
+issue, have a section of their own.
 
 Today a split holds the index latch exclusively, and with it every page on the
 way from the root to the leaf, the leaf, and both of its neighbours. Here a
-split holds the index latch shared and changes one page of the tree at a time,
+split holds the index latch shared and latches only the pages that it changes,
 so searches and other writers go on. The idea is from Lehman and Yao: a page
 stores its **high key**, the upper limit of the keys that belong on it. A search
 that finds its key at or above the high key knows that the page was split, and
@@ -27,21 +29,47 @@ pointer to `N` may be missing.
 | Step | Latched exclusively | Change |
 |---|---|---|
 | 1 | `P` | Fill `N` with the upper part of `P`, its high key, its `next` and its `UNFINISHED` flag. Then give `P` its new high key, set `P.next = N`, set the flag on `P`, and insert the row on the side where it belongs. |
-| 2 | the father | Add the node pointer to `N`, unless it is there already. If the father is full, split it by step 1, which adds the pointer in the same step. |
-| 3 | the page left of `N` | Clear the flag. Start at `P`, and follow `next` until a page has `next == N`. |
+| 2 | the father, then the page left of `N` | Add the node pointer to `N`, and clear the flag. If the father is full, split it by step 1, which adds the pointer in the same step. |
 
-Every step is a mini-transaction of its own. The index latch is held shared from
-the search that finds `P` until step 3 has ended. `N` and the pages that manage
+Each step is a mini-transaction of its own. The index latch is held shared from
+the search that finds `P` until step 2 has ended. `N` and the pages that manage
 the space are latched during step 1 as well. Nobody can wait for `N`, because
 nothing leads to it yet.
 
-If the father was split in step 2, that split has a step 2 and a step 3 of its
-own. They come after step 3 of the lower one.
+Step 2 remembers no page numbers, only the level and the key where `N` begins.
+[A split is finished in one step](#a-split-is-finished-in-one-step) says how it finds the
+two pages and why. If the father was split, that split has a step 2 of its own, which
+comes next.
 
 A full root is not split. Its content moves to a new page below it, and the root
-keeps one pointer to that page. This is one mini-transaction that latches the
-root. The thread then looks for its page again from the root, and splits it like
-any other.
+keeps one pointer to that page. This page is then split in the same mini-transaction.
+The root stays latched exclusively until the end, and it is the only way to the two new
+pages. So for everybody else, nothing happens between the raise and the split.
+
+**The order of latches** is the index latch, then pages from top to bottom and from left
+to right, then the space. Step 2 goes from the father to the child that the node pointer
+leads to, and from there to the right until it is on the page left of `N`. On the way it
+latches the next page before it lets go of the last one. So for a moment it holds the
+father and two pages of the level below. Usually the first child is the right one, and
+there are only two pages.
+
+## What is implemented
+
+- An insert that finds its leaf full searches again with the latch mode
+  `BTR_MODIFY_SPLIT`: the leaf exclusively, and the index latch shared until the split is
+  finished (`Mtr::commit_to_savepoint` hands it on). `btr_blink_split` is step 1, and
+  `btr_blink_finish` is step 2.
+- An insert whose search has to go right from a page with the flag finishes that split
+  after its own work, see [after a crash](#after-a-crash). It does so with both values of
+  `INNODB_PAGE_SPLIT`. Updates, deletes and searches don't.
+- A search that latches a leaf again in a stronger mode has to look at the level again if
+  the leaf is the root. Under the shared index latch, somebody can have raised it.
+- Updates, merges and the insert buffer's own tree still take the index latch
+  exclusively. So do inserts that turn out to be updates of a deleted row, and all splits
+  with `INNODB_PAGE_SPLIT=old`. When they have the latch, no split is under way, but they
+  can meet one that was left behind. Such a split in one mini-transaction puts the new page
+  on the right too, because the page may lack the node pointer that leads to its left
+  neighbour.
 
 ## What is different from the proposal in the issue
 
@@ -98,15 +126,17 @@ through a detour, and a merge that relies on the pointer would find another
 page's.
 
 So the flag means "**my right neighbour** may lack its node pointer". From this
-follow two rules that the proposal doesn't have:
+follow two rules that the proposal doesn't have (it had a third step, which cleared
+the flag):
 
 - In step 1, `N` takes over the flag that `P` had, because `P`'s former right
   neighbour is now `N`'s.
-- Step 3 clears the flag on the page whose `next` is `N`. That need not be `P`
+- The flag is cleared on the page whose `next` is `N`. That need not be `P`
   by then.
 
-The flag also can't be cleared in step 2. It is on another page than the
-pointer, so that would take a second latch.
+The flag is on another page than the pointer. Clearing it together with adding the
+pointer takes a second latch, but then there is no state in which the pointer is there
+and the flag too.
 
 ### 3. The insert buffer never sees the high key
 
@@ -137,7 +167,8 @@ The segment headers don't change after the index is created. **So they are read
 once, by the first search, and kept with the index** (`IndexDef::segs`). A split
 has no need for the root. The latches of the space (`fsp` header, segment inodes) are
 still taken in step 1. They come after all pages of a tree in the latch order,
-and nobody waits for a tree page while holding them.
+and nobody waits for a tree page while holding them. (Step 2 allocates a page for a
+full father while it holds the father and the child. That is the same order.)
 
 ## Rules for everybody else
 
@@ -206,14 +237,13 @@ which step 1 increments for `P` and the raise for the root. Otherwise it
 searches for its key. That is still right.
 
 **Rows that don't fit after an update** (`btr_cur_pessimistic_update`), and
-rollback, split pages while they hold the index latch exclusively. They can use
-the same steps in a single mini-transaction, because nobody can wait in a circle
-with them.
+rollback, still split pages while they hold the index latch exclusively. They do
+it in a single mini-transaction, because nobody can wait in a circle with them.
 
 **`btr_validate_index`** checks today that every page has its pointer and that
 `prev` is exact. Under the exclusive index latch it should check this instead:
 `next` leads to a page that begins at the high key; all rows are within the
-limits; a page without a pointer has the flag on its left neighbour; and `prev`
+limits; exactly the pages without a pointer have the flag on their left neighbour; and `prev`
 is `FIL_NULL` on the first page only. The first node pointer of each page has the key
 where the page begins, and the last page of a level has no flag.
 
@@ -245,7 +275,8 @@ to be freed later, and the pages look the same as before on disk.
 - **Forward scans** keep a leaf until they have the next one, as they do today. **Backward
   scans** search from the root for each page.
 - **Step 1 of a split** latches the page and the new one, as above.
-- **Steps 2 and 3 become one.** See the next section.
+- **Step 2 of a split** latches the father and a child, as above, and knows no page
+  numbers. See the next section.
 - **A saved position** has a page number without a latch. It is only used if the modify
   clock is the same, so freeing a page has to increment its clock, as today.
 
@@ -256,8 +287,9 @@ then the others have to take it shared as long as there is such a user.
 
 ### A split is finished in one step
 
-In the sequence above, the thread remembers the numbers of `P` and `N` until step 3. A
-merge can free both. It isn't enough to look whether the number still leads to a page:
+The first version of the sequence had three steps: add the pointer, then clear the flag in a
+mini-transaction of its own. The thread had to remember the numbers of `P` and `N` until the
+end. A merge without the index latch could free both. It isn't enough to look whether the number still leads to a page:
 it can have been used again, even for a new split at the same key.
 
 So the thread remembers only the level and the key where `N` begins. To finish:
@@ -270,8 +302,7 @@ So the thread remembers only the level and the key where `N` begins. To finish:
 3. If the high key of `L` is the key and `L` has the flag, add the pointer to `L.next` to the
    father, and clear the flag. Otherwise there is nothing to do. If the father is
    full, step 1 splits it in the same mini-transaction, and its own split is finished
-   later in the same way. A full root first gets a level more, as above, and the
-   thread begins again.
+   later in the same way. A full root first gets a level more, as above.
 
 What the thread finds on `L` is true at this moment, whoever made the split. So it doesn't
 matter how many threads try to finish the same one. This costs a second page latch that
@@ -361,19 +392,21 @@ answers, and the flag marks every page whose right neighbour may lack a pointer.
 
 Any writer that comes across a flag can finish the split. All it needs is on the
 page: the high key is the key of the pointer, and `next` is the page. It does
-its own work first, and then steps 2 and 3. Steps 2 and 3 may be done twice, by
-different threads at the same time, and in any order with those of other splits.
-Step 2 finds the pointer already there. Step 3 clears a flag that is already
-clear.
+its own work first, and then step 2. Step 2 may be done twice, by different threads at
+the same time, and in any order with those of other splits. Whoever comes second finds
+the flag cleared, or the page gone, and does nothing.
 
 The flag doesn't tell whether the thread that made the split is still at work,
-and usually it is. If every writer helped, they would all queue for the father.
-An in-memory list of the splits under way, per index, tells them apart: a split
-that has the flag but isn't on the list has been left behind. This is only about
-speed. The model lets every writer help or not.
+and usually it is. If every writer helped that sees a flag, they would all queue for the
+father. **So only an insert helps that has to go right** because the pointer is missing.
+While the split is under way, that is rare, because it needs a search between
+the two steps for a key on the new page. For a split that was left behind it is the next
+insert that belongs on the new page. If there is none, nobody needs the pointer much:
+searches take one step more, and the insert buffer isn't used for the page to the left.
+An insert finishes one split, the one lowest in the tree that it met.
 
 If there is no space for the father in step 2, the split stays unfinished, and
-the insert has succeeded all the same. Reserving extents in advance
+the insert has succeeded all the same. A later insert tries again. Reserving extents in advance
 (`fsp_reserve_free_extents`) makes that rare.
 
 ## What is always true
@@ -395,9 +428,10 @@ With these invariants every step can be understood by itself.
    every key of the page.
 5. **If a page has no pointer, the page left of it has the flag,** and both have the
    same father. The last page of a level has no flag.
-6. **A split holds the latch of one page that others can wait for.** All other
-   latches are taken in one order: index latch, then pages from top to bottom
-   and from left to right, then the space.
+6. **All latches are taken in one order:** index latch, then pages from top to bottom
+   and from left to right, then the space. Step 1 holds one page that others can wait for.
+   Step 2 holds the father and one page below it, or two for a moment. When the root is
+   raised, it stays latched, and nobody can wait for the pages below it.
 
 Steps that free pages are the only ones that break 3 and 4 for a thread between
 two pages. That is what the index latch is for.
@@ -405,9 +439,11 @@ two pages. That is what the index latch is for.
 ## What it costs
 
 - A high key on every page, about the size of a node pointer key.
-- Three mini-transactions for a split instead of one, and a second way down for
+- Two mini-transactions for a split instead of one, and a second way down for
   step 2. The way down could begin at the father the search came through,
   because pages don't disappear.
+- An insert that meets a split under way may wait for the father, only to find that the
+  work is done.
 - With endless splits, a search could in theory move right forever. Every step
   to the right needs another split, so this doesn't happen in practice.
 
@@ -420,6 +456,6 @@ two pages. That is what the index latch is for.
 2. **Where does the high key go?** It must not look like a row to the lock
    system, the page directory or purge. This belongs to step 5 of the issue,
    together with #304.
-3. **How do writers tell a split under way from one left behind?** The list
-   above is the simplest answer. The alternative is that only writers who have
-   to move right help.
+3. **Is it enough that inserts that go right finish old splits?** A list of the splits
+   under way in memory, per index, would tell them from those left behind. Then every
+   writer could help that sees a flag.

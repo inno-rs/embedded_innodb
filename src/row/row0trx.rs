@@ -35,6 +35,7 @@ use crate::{
         row0row::{entry_ref_undo_fields, mach_read_be, undo_field_of},
         row0types::{RowTable, dfield_bytes},
     },
+    srv::PageSplit,
     trx::{
         trx0rec::{ExtPrefix, ModifyOp, ModifyRec},
         trx0sys::TrxSys,
@@ -163,6 +164,8 @@ pub struct RowTrx<'a> {
     /// Prefixes of externally stored ordering columns for the undo log,
     /// set before the clustered index record is modified.
     pub ext: ExtPrefixes,
+    /// How inserts split pages in the prefix format.
+    pub page_split: PageSplit,
 }
 
 impl<'a> RowTrx<'a> {
@@ -180,6 +183,7 @@ impl<'a> RowTrx<'a> {
             table,
             wait: None,
             ext: ExtPrefixes::default(),
+            page_split: PageSplit::default(),
         }
     }
 

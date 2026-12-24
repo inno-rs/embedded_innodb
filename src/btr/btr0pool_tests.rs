@@ -17,8 +17,9 @@ use rstest::rstest;
 
 use crate::{
     btr::{
+        btr0blink::btr_blink_finish_all,
         btr0blob::{RbCtx, btr_store_big_rec_extern_fields},
-        btr0btr::{btr_create, btr_validate_index},
+        btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0cur::{
             BtrCur, InsertResult, UpdateResult,
             btr_cur_del_mark_set_clust_rec, btr_cur_del_mark_set_sec_rec,
@@ -55,8 +56,8 @@ use crate::{
     tests::{
         test0pool::PoolFixture,
         test0utils::{
-            format_bits, kv_index_sys, kv_key, kv_rec_key, kv_tuple,
-            kv_val_field,
+            format_bits, kv_index_prefix, kv_index_sys, kv_key, kv_rec_key,
+            kv_tuple, kv_val_field,
         },
     },
 };
@@ -524,8 +525,11 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
             "RecClustDeleteMark",
             "RecUpdateInPlace",
         ] {
-            if t == "RecMinMark" && index.has_prefix_pages() {
-                // Merges never delete the first node pointer of a page.
+            if matches!(t, "RecMinMark" | "ListStartDelete")
+                && index.has_prefix_pages()
+            {
+                // Merges never delete the first node pointer of a page, and
+                // splits always move the upper half.
                 continue;
             }
             want.push(match t {
@@ -634,6 +638,118 @@ async fn concurrent_tasks_share_an_index() {
     for (k, v) in &model {
         assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
     }
+}
+
+/// Tasks that split pages in steps, all with the shared index latch, from an
+/// empty tree on. Another task's row is found at any time after its insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn tasks_split_pages_side_by_side() {
+    const TASKS: u32 = 8;
+    const PER_TASK: u32 = 250;
+    for round in 0..4 {
+        let f = Arc::new(Fixture::new(1024));
+        let mut index = kv_index_prefix(true);
+        {
+            let mut m = f.mtr();
+            fsp_header_init(&mut m, SP, 256, 0).await.unwrap();
+            m.commit().await.unwrap();
+            index.space = SP;
+            index.page = btr_create_index(&mut m, index.type_, SP, &index)
+                .await
+                .unwrap()
+                .unwrap();
+            m.commit().await.unwrap();
+        }
+        let index = Arc::new(index);
+        let done: Arc<Vec<AtomicBool>> = Arc::new(
+            (0..TASKS * PER_TASK).map(|_| AtomicBool::new(false)).collect(),
+        );
+        let mut tasks = Vec::new();
+        for t in 0..TASKS {
+            let (f, index, done) = (f.clone(), index.clone(), done.clone());
+            tasks.push(tokio::spawn(async move {
+                let mut m = f.mtr();
+                for i in 0..PER_TASK {
+                    // Neighbours at the same time, in rising, falling or
+                    // mixed order.
+                    let k = i * TASKS + t;
+                    let k = match round {
+                        0 => k,
+                        1 => TASKS * PER_TASK - 1 - k,
+                        _ => k * 677 % (TASKS * PER_TASK),
+                    };
+                    let v = val(k, (k % 700) as usize);
+                    insert_in_steps(&mut m, &index, k, &v).await.unwrap();
+                    done[k as usize].store(true, Ordering::Release);
+                    let other = (k * 31 + i) % (TASKS * PER_TASK);
+                    let is_there =
+                        done[other as usize].load(Ordering::Acquire);
+                    let found = get(&mut m, &index, other).await;
+                    assert!(found.is_some() || !is_there, "{other}");
+                }
+            }));
+        }
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(120), t)
+                .await
+                .expect("a task hung")
+                .unwrap();
+        }
+        let mut m = f.mtr();
+        validate(&mut m, &index).await;
+        for k in 0..TASKS * PER_TASK {
+            let v = val(k, (k % 700) as usize);
+            assert_eq!(get(&mut m, &index, k).await, Some(v), "{k}");
+        }
+    }
+}
+
+/// The insert of `row_ins_index_entry` in the prefix format.
+async fn insert_in_steps<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    v: &[u8],
+) -> Result<(), DbErr> {
+    let mut entry = kv_tuple(index, key, Some(v));
+    let mut cur = BtrCur::for_index(index);
+    for latch_mode in [BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT] {
+        io.lock_index(index.root_page_id(), false).await?;
+        let savepoint = io.savepoint();
+        btr_cur_search_to_nth_level(
+            io,
+            index,
+            0,
+            &entry,
+            PAGE_CUR_LE,
+            latch_mode,
+            &mut cur,
+        )
+        .await?;
+        let done = if latch_mode == BTR_MODIFY_LEAF {
+            let r = btr_cur_optimistic_insert(
+                io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+                &mut None,
+            )
+            .await?;
+            matches!(r, InsertResult::Inserted(_))
+        } else {
+            btr_cur_pessimistic_insert(
+                io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+                &mut None,
+            )
+            .await?;
+            if let Some(split) = cur.split.take() {
+                btr_blink_finish_all(io, index, savepoint, split).await?;
+            }
+            true
+        };
+        io.commit().await?;
+        if done {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Scans in both directions, while other tasks insert and delete runs of

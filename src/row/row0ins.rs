@@ -26,6 +26,7 @@ use std::{future::Future, sync::Arc};
 
 use crate::{
     btr::{
+        btr0blink::btr_blink_finish_all,
         btr0blob::{
             btr_store_big_rec_extern_fields, dtuple_convert_back_big_rec,
         },
@@ -39,8 +40,8 @@ use crate::{
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
         btr0types::{
-            BTR_INSERT, BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_TREE,
-            BTR_SEARCH_LEAF,
+            BTR_INSERT, BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT,
+            BTR_MODIFY_TREE, BTR_SEARCH_LEAF,
         },
     },
     data::data0types::{
@@ -93,6 +94,7 @@ use crate::{
         },
         row0updn::UpdNode,
     },
+    srv::PageSplit,
     trx::trx0trx::Trx,
 };
 
@@ -283,7 +285,7 @@ async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
 }
 
 /// `row_ins_index_entry_low` under `mode`. `Ok(false)` is `DB_FAIL`:
-/// retry with `BTR_MODIFY_TREE`.
+/// retry with the next mode.
 async fn index_entry_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
@@ -344,6 +346,13 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
     cur.thr_trx_id = Some(rt.trx_id());
+    // A split in steps keeps the index latch until it is finished. The
+    // latch is the first one of the mini-transaction.
+    let in_steps = mode == BTR_MODIFY_SPLIT;
+    if in_steps {
+        io.lock_index(def.root_page_id(), false).await?;
+    }
+    let savepoint = io.savepoint();
     btr_cur_search_to_nth_level(
         io,
         def,
@@ -384,6 +393,10 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         && !page_rec_is_infimum(cur.rec);
     let trx_id = rt.trx_id();
     let n_ext = entry.fields.iter().filter(|f| f.ext).count();
+    if *modify && in_steps {
+        // An update can also merge pages.
+        return Ok(false);
+    }
     if *modify {
         let rec = rec_at(io, index, cur.page, cur.rec).await?;
         // The undo log record needs the beginnings of indexed columns only
@@ -451,6 +464,12 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             crate::page::page0page::page_update_max_trx_id_zip(p, z, trx_id, r)
         });
     }
+    // In both modes: the search may have met a split that was left behind.
+    // With `BTR_MODIFY_LEAF` this mini-transaction has no latch at the
+    // savepoint, and each step takes the index latch again.
+    if let Some(split) = cur.split.take() {
+        btr_blink_finish_all(io, def, savepoint, split).await?;
+    }
     Ok(true)
 }
 
@@ -482,7 +501,8 @@ fn check_key_size(index: &RowIndex, entry: &DTuple) -> Result<(), DbErr> {
 }
 
 /// `row_ins_index_entry`: the foreign key constraints of the index (with
-/// `fk`), then an optimistic and a pessimistic insert.
+/// `fk`), then an optimistic and a pessimistic insert. In the prefix format,
+/// a full page is split without the exclusive index latch ([`PageSplit`]).
 pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
@@ -496,6 +516,12 @@ pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
             .await?;
     }
     if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF).await? {
+        return Ok(());
+    }
+    if index.def.has_prefix_pages()
+        && rt.page_split == PageSplit::New
+        && index_entry_low(io, rt, index, entry, BTR_MODIFY_SPLIT).await?
+    {
         return Ok(());
     }
     if index_entry_low(io, rt, index, entry, BTR_MODIFY_TREE).await? {
@@ -531,6 +557,7 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     }
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    rt.page_split = env.page_split;
     let r = async {
         row_set_sys_col(&table, &mut node.row, DATA_TRX_ID, trx.id());
         // row_ins_alloc_sys_fields: DB_ROLL_PTR has its 7 bytes from the

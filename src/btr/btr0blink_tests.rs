@@ -4,29 +4,53 @@
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeSet, sync::Arc};
+
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use rstest::rstest;
 
     use crate::{
         btr::{
-            btr0btr::{
-                btr_page_alloc, btr_page_set_next, btr_page_set_prev,
-                btr_set_min_rec_mark, dict_index_build_node_ptr,
+            btr0blink::{
+                UnfinishedSplit, btr_blink_finish, btr_blink_finish_all,
+                btr_page_high_key,
             },
-            btr0btr_tests::tests::new_tree,
+            btr0btr::{
+                btr_node_ptr_get_child_page_no, btr_page_alloc,
+                btr_page_get_next, btr_page_get_prev, btr_page_set_next,
+                btr_page_set_prev, btr_set_min_rec_mark, btr_validate_index,
+                dict_index_build_node_ptr,
+            },
+            btr0btr_tests::tests::{
+                height, leaf_pages, new_prefix_tree, new_tree, tree_delete,
+                tree_insert, validate,
+            },
             btr0cur::{
                 BtrCur, btr_cur_open_at_index_side,
-                btr_cur_search_to_nth_level,
+                btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
             },
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
             btr0pcur::BtrPcur,
             btr0types::*,
         },
+        buf::buf0zip::fil_page_get_type,
         data::data0types::DTuple,
-        fil::fil0types::FILL_NULL,
+        fil::fil0types::{FILL_NULL, FilPageType},
         fsp::fsp0types::Direction,
         fut::fut0fut::FilePages,
-        innodb::innodb0types::PageId,
+        ibuf::{
+            ibuf0bitmap::{
+                ibuf_bitmap_get_bits, ibuf_index_page_calc_free_bits,
+            },
+            ibuf0types::IBUF_BITMAP_FREE,
+        },
+        innodb::innodb0types::{DbErr, PageId, TrxId},
+        lock::{
+            lock0lock::LockSys,
+            lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+            lock0types::{LOCK_REC_NOT_GAP, LockIndex, LockMode, PageRef},
+        },
         page::{
             page0cur::{
                 PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
@@ -34,16 +58,20 @@ mod tests {
             },
             page0page::{
                 HighKey, PAGE_UNFINISHED, page_build_high_key,
-                page_create_prefix_logged, page_get_infimum_rec,
-                page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
+                page_create_prefix_logged, page_dir_get_n_heap,
+                page_get_infimum_rec, page_get_level,
+                page_get_max_insert_size_after_reorganize, page_get_user_recs,
+                page_is_unfinished, page_rec_get_heap_no, page_rec_get_next,
+                page_rec_is_infimum, page_rec_is_supremum,
                 page_rec_is_user_rec, page_set_high_key_logged,
                 page_set_index_id_logged, page_set_level_logged,
                 page_validate,
             },
         },
         rem::{
-            rem0rec::rec_convert_dtuple_to_owned,
-            rem0types::{DICT_NORMALIZED, IndexDef},
+            rem0cmp::cmp_dtuple_rec,
+            rem0rec::{rec_convert_dtuple_to_owned, rec_get_offsets},
+            rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, IndexDef},
         },
         tests::test0utils::{block, kv_key, kv_rec_key, kv_tuple},
     };
@@ -388,6 +416,465 @@ mod tests {
                 }
                 assert_eq!(found, t.rows);
             }
+        }
+    }
+
+    /// The insert of a row under the shared index latch, with a split in
+    /// steps if the leaf is full. The split isn't finished.
+    fn insert(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        key: u32,
+    ) -> Result<Option<UnfinishedSplit>, DbErr> {
+        let root = index.root_page_id();
+        let mut entry = kv_tuple(index, key, Some(&value(index, key)));
+        let mut cur = BtrCur::for_index(index);
+        let r = block(async {
+            btr_cur_search_to_nth_level(
+                io,
+                index,
+                0,
+                &entry,
+                PAGE_CUR_LE,
+                BTR_MODIFY_SPLIT,
+                &mut cur,
+            )
+            .await?;
+            assert_eq!(io.index_latch(root), Some(false));
+            btr_cur_pessimistic_insert(
+                io,
+                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
+                &mut cur,
+                index,
+                &mut entry,
+                0,
+                &mut None,
+                &mut None,
+            )
+            .await
+        });
+        if let Ok(rec) = r {
+            let page = cur.page;
+            let p = io.spaces.frame(page.space_id, page.page_no).unwrap();
+            assert_eq!(kv_rec_key(p, index, rec), key);
+            assert_eq!(page_rec_get_next(p, cur.rec).unwrap(), rec);
+        }
+        assert_eq!(io.index_latch(root), Some(false));
+        block(io.commit()).unwrap();
+        r.map(|_| cur.split.take())
+    }
+
+    fn finish(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        split: &UnfinishedSplit,
+    ) -> Result<Option<UnfinishedSplit>, DbErr> {
+        let r = block(btr_blink_finish(io, index, split));
+        block(io.commit()).unwrap();
+        r
+    }
+
+    /// In a secondary index, the value is part of the key.
+    fn value(index: &IndexDef, key: u32) -> Vec<u8> {
+        let max = if index.is_clust() { 1500 } else { 300 };
+        vec![key as u8; (key.wrapping_mul(2_654_435_761) % max) as usize]
+    }
+
+    /// Whether each level is one chain whose pages end where the next ones
+    /// begin, whether exactly the pages without a node pointer have the flag
+    /// before them, and whether the free bits promise nothing on a page with
+    /// the flag, nor more than there is on others. Returns the rows and the
+    /// number of missing node pointers.
+    fn check_tree(io: &mut MemBtr, index: &IndexDef) -> (Vec<u32>, usize) {
+        let space = index.space;
+        let mut missing = 0;
+        let mut first = index.page;
+        let mut pointers: Option<Vec<u32>> = None;
+        loop {
+            let (mut children, mut rows) = (vec![], vec![]);
+            let (mut page_no, mut low, mut unfinished) = (first, None, false);
+            let mut left = 0;
+            let mut above = pointers.take().map(|p| p.into_iter().peekable());
+            let level = page_get_level(io.spaces.frame(space, first).unwrap());
+            while page_no != FILL_NULL {
+                let p = io.spaces.frame(space, page_no).unwrap().to_vec();
+                page_validate(&p, index).unwrap();
+                assert_eq!(page_get_level(&p), level);
+                if let Some(above) = &mut above {
+                    let pointer = above.next_if_eq(&page_no).is_some();
+                    assert_eq!(pointer, !unfinished, "page {page_no}");
+                    missing += usize::from(!pointer);
+                }
+                assert_eq!(btr_page_get_prev(&p) == FILL_NULL, left == 0);
+                for r in page_get_user_recs(&p).unwrap() {
+                    let offsets =
+                        rec_get_offsets(&p, r, index, usize::MAX).unwrap();
+                    if let Some(low) = &low {
+                        assert!(cmp_dtuple_rec(low, &p, r, &offsets) <= 0);
+                    }
+                    if level == 0 {
+                        rows.push(kv_rec_key(&p, index, r));
+                    } else {
+                        children.push(
+                            btr_node_ptr_get_child_page_no(&p, r, &offsets)
+                                .unwrap(),
+                        );
+                    }
+                }
+                unfinished = page_is_unfinished(&p);
+                if level == 0 && !index.is_clust() {
+                    let page = PageId { space_id: space, page_no };
+                    let bits = block(ibuf_bitmap_get_bits(
+                        io,
+                        page,
+                        IBUF_BITMAP_FREE,
+                    ))
+                    .unwrap()
+                    .unwrap();
+                    block(io.commit()).unwrap();
+                    let room =
+                        page_get_max_insert_size_after_reorganize(&p, 1);
+                    assert!(bits <= ibuf_index_page_calc_free_bits(room));
+                    assert!(!unfinished || bits == 0, "page {page_no}");
+                }
+                left = page_no;
+                page_no = btr_page_get_next(&p);
+                low = (page_no != FILL_NULL)
+                    .then(|| btr_page_high_key(&p, index).unwrap());
+            }
+            assert!(!unfinished);
+            assert!(above.is_none_or(|mut a| a.next().is_none()));
+            if level == 0 {
+                return (rows, missing);
+            }
+            first = children[0];
+            pointers = Some(children);
+        }
+    }
+
+    /// An empty tree with `kv_index_prefix`, as a clustered or a secondary
+    /// index.
+    fn new_split_tree(
+        long_keys: bool,
+        clustered: bool,
+        n_pages: u32,
+    ) -> (MemBtr, IndexDef) {
+        let (io, mut index) = new_prefix_tree(long_keys, n_pages);
+        if !clustered {
+            index.type_ &= !DICT_CLUSTERED;
+        }
+        (io, index)
+    }
+
+    fn search(io: &mut MemBtr, index: &IndexDef, key: u32) -> bool {
+        let mut cur = BtrCur::for_index(index);
+        let tuple = kv_key(index, key);
+        block(btr_cur_search_to_nth_level(
+            io,
+            index,
+            0,
+            &tuple,
+            PAGE_CUR_LE,
+            BTR_SEARCH_LEAF,
+            &mut cur,
+        ))
+        .unwrap();
+        let p = io.spaces.frame(cur.page.space_id, cur.page.page_no).unwrap();
+        let found = page_rec_is_user_rec(cur.rec)
+            && kv_rec_key(p, index, cur.rec) == key;
+        block(io.commit()).unwrap();
+        found
+    }
+
+    /// Splits are finished late, in any order, twice, and by the key alone.
+    /// In between the tree is right, and at the end it is complete.
+    #[rstest]
+    fn splits_are_finished_in_any_order(
+        #[values(false, true)] long_keys: bool,
+        #[values(false, true)] clustered: bool,
+        #[values(0, 1, 2)] order: u32,
+    ) {
+        let n = 1500;
+        let mut rng = ChaCha8Rng::seed_from_u64(u64::from(order));
+        let (mut io, index) = new_split_tree(long_keys, clustered, 8192);
+        let mut unfinished: Vec<UnfinishedSplit> = vec![];
+        let (mut n_missing, mut n_above) = (0, 0);
+        for i in 0..n {
+            let key_of = |i: u32| match order {
+                0 => i,
+                1 => n - 1 - i,
+                _ => i * 677 % n,
+            };
+            let before = unfinished.len();
+            unfinished.extend(insert(&mut io, &index, key_of(i)).unwrap());
+            if unfinished.len() > before && rng.random_bool(0.1) {
+                // Two threads will finish it.
+                unfinished.extend_from_within(before..);
+            }
+            while unfinished.len() > 12 || rng.random_bool(0.05) {
+                if unfinished.is_empty() {
+                    break;
+                }
+                let at = rng.random_range(..unfinished.len());
+                let split = unfinished.swap_remove(at);
+                let above = finish(&mut io, &index, &split).unwrap();
+                n_above += usize::from(above.is_some());
+                unfinished.extend(above);
+            }
+            assert!(search(&mut io, &index, key_of(rng.random_range(..=i))));
+            if i % 50 == 0 {
+                let (rows, missing) = check_tree(&mut io, &index);
+                let mut want: Vec<u32> = (0..=i).map(key_of).collect();
+                want.sort();
+                assert_eq!(rows, want);
+                assert!(missing <= unfinished.len());
+                n_missing += missing;
+            }
+        }
+        while let Some(split) = unfinished.pop() {
+            unfinished.extend(finish(&mut io, &index, &split).unwrap());
+        }
+        let (rows, missing) = check_tree(&mut io, &index);
+        assert!(rows.into_iter().eq(0..n));
+        assert_eq!(missing, 0);
+        validate(&mut io, &index);
+        // The test has seen what it is about.
+        assert!(n_missing > 0);
+        let height = height(&mut io, &index);
+        assert_eq!(n_above > 0, height == 3, "{n_above}");
+        assert!(height == 3 || !(long_keys && clustered));
+    }
+
+    /// Splits and merges with the exclusive index latch meet splits that were
+    /// left unfinished, on all levels.
+    #[rstest]
+    fn exclusive_changes_meet_unfinished_splits(
+        #[values(false, true)] clustered: bool,
+        #[values(0, 1, 2)] seed: u64,
+    ) {
+        let n = 1500;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (mut io, index) = new_split_tree(true, clustered, 8192);
+        let mut rows = BTreeSet::new();
+        let mut unfinished: Vec<UnfinishedSplit> = vec![];
+        let (mut n_missing, mut n_merges) = (0, 0);
+        for i in 0..5000 {
+            let key = rng.random_range(0..n);
+            // The tree grows, then it shrinks, and so on.
+            let grow =
+                rng.random_bool(if i / 1000 % 2 == 0 { 0.8 } else { 0.2 });
+            if grow && rows.insert(key) {
+                if rng.random_bool(0.5) {
+                    let split = insert(&mut io, &index, key).unwrap();
+                    unfinished.extend(split);
+                } else {
+                    let v = value(&index, key);
+                    tree_insert(&mut io, &index, key, Some(&v)).unwrap();
+                }
+            } else if !grow && rows.remove(&key) {
+                let before = n_leaves(&mut io, &index);
+                tree_delete(&mut io, &index, key).unwrap();
+                n_merges += usize::from(n_leaves(&mut io, &index) < before);
+            }
+            if unfinished.len() > 20 {
+                let at = rng.random_range(..unfinished.len());
+                let split = unfinished.swap_remove(at);
+                unfinished.extend(finish(&mut io, &index, &split).unwrap());
+            }
+            if i % 50 == 0 {
+                let (found, missing) = check_tree(&mut io, &index);
+                assert!(found.iter().eq(&rows));
+                block(btr_validate_index(&mut io, &index)).unwrap();
+                n_missing += missing;
+            }
+        }
+        while let Some(split) = unfinished.pop() {
+            unfinished.extend(finish(&mut io, &index, &split).unwrap());
+        }
+        let (found, missing) = check_tree(&mut io, &index);
+        assert!(found.iter().eq(&rows));
+        assert_eq!(missing, 0);
+        validate(&mut io, &index);
+        assert!(n_missing > 100 && n_merges > 5, "{n_missing} {n_merges}");
+    }
+
+    fn n_leaves(io: &mut MemBtr, index: &IndexDef) -> usize {
+        leaf_pages(io, index).len()
+    }
+
+    /// The new page and the one that is split, and nothing else of the tree,
+    /// not even the page to the right. To finish, the father is latched
+    /// before the child.
+    #[test]
+    fn a_split_latches_two_pages() {
+        let (mut io, index) = new_split_tree(false, true, 512);
+        let mut n_splits = 0;
+        for i in 0..600 {
+            let key = i * 677 % 600;
+            let next_page = |io: &mut MemBtr, page: PageId| {
+                btr_page_get_next(
+                    io.spaces.frame(page.space_id, page.page_no).unwrap(),
+                )
+            };
+            io.latched.clear();
+            let Some(split) = insert(&mut io, &index, key).unwrap() else {
+                continue;
+            };
+            n_splits += 1;
+            let is_index = |io: &mut MemBtr, page: &PageId| {
+                let p = io.spaces.frame(page.space_id, page.page_no).unwrap();
+                fil_page_get_type(p) == FilPageType::Index as u16
+            };
+            let mut tree: Vec<PageId> = io.latched.clone();
+            tree.retain(|p| is_index(&mut io, p));
+            // A root that is the leaf is latched again, exclusively.
+            tree.dedup();
+            // The root, the page (unless it is the root) and the new one.
+            // When the root is raised, both others are new.
+            assert_eq!(tree.len(), 3, "{tree:?}");
+            assert_eq!(tree[0], index.root_page_id());
+            assert_eq!(next_page(&mut io, tree[1]), tree[2].page_no);
+
+            io.latched.clear();
+            assert!(finish(&mut io, &index, &split).unwrap().is_none());
+            let mut finished: Vec<PageId> = io.latched.clone();
+            finished.retain(|p| is_index(&mut io, p));
+            // The level of the root is read first. Then it is the father.
+            let root = index.root_page_id();
+            assert_eq!(finished, [root, root, root, tree[1]]);
+        }
+        assert!(n_splits > 30);
+        validate(&mut io, &index);
+    }
+
+    /// Without space for the new page nothing changes, and without space for
+    /// a father the split stays unfinished. Every row that was inserted is
+    /// found.
+    #[test]
+    fn without_space_the_tree_stays_right() {
+        // Takes `n` pages for `level`, or as many as there are.
+        let take = |io: &mut MemBtr, index: &IndexDef, level, n| {
+            let mut n_taken = 0;
+            while n_taken < n {
+                let dir = Direction::FspNoDir;
+                let page = btr_page_alloc(io, index, 0, dir, level);
+                if block(page).unwrap().is_none() {
+                    break;
+                }
+                n_taken += 1;
+            }
+            block(io.commit()).unwrap();
+            n_taken
+        };
+        let full_tree = |n_leaves| {
+            let (mut io, index) = new_split_tree(true, true, 64);
+            io.spaces.set_max_size(index.space, Some(0));
+            let n_taken = take(&mut io, &index, 0, n_leaves);
+            (io, index, n_taken)
+        };
+        let n_all = full_tree(u32::MAX).2;
+        let mut n_unfinished = 0;
+        for n_left in [20, 60, 100] {
+            let (mut io, index, _) = full_tree(n_all - n_left);
+            // Each level has its own extents: some are left for leaves.
+            take(&mut io, &index, 1, u32::MAX);
+            let mut rows = vec![];
+            let mut n_failed = 0;
+            for i in 0..2000 {
+                if n_failed == 20 {
+                    break;
+                }
+                let key = i * 677 % 2000;
+                match insert(&mut io, &index, key) {
+                    Ok(split) => {
+                        rows.push(key);
+                        if let Some(split) = split {
+                            block(btr_blink_finish_all(
+                                &mut io, &index, 0, split,
+                            ))
+                            .unwrap();
+                            block(io.commit()).unwrap();
+                        }
+                    }
+                    Err(DbErr::OutOfFileSpace) => n_failed += 1,
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            assert_eq!(n_failed, 20);
+            rows.sort();
+            let (found, missing) = check_tree(&mut io, &index);
+            assert_eq!(found, rows);
+            n_unfinished += missing;
+        }
+        assert!(n_unfinished > 0);
+    }
+
+    /// The record locks go with the rows to the new page.
+    #[test]
+    fn locks_follow_the_rows() {
+        let (mut io, index) = new_split_tree(true, true, 2048);
+        let sys = LockSys::with_lock_wait_timeout(None);
+        io.set_lock_sys(Some(sys.clone()));
+        let trx: TrxHandle = Arc::new(Locker);
+        let lidx = LockIndex { table_id: index.table_id, index_id: index.id };
+        // Where the row is, as (page, heap number).
+        let place = |io: &mut MemBtr, key| {
+            let mut cur = BtrCur::for_index(&index);
+            block(btr_cur_search_to_nth_level(
+                io,
+                &index,
+                0,
+                &kv_key(&index, key),
+                PAGE_CUR_LE,
+                BTR_SEARCH_LEAF,
+                &mut cur,
+            ))
+            .unwrap();
+            block(io.commit()).unwrap();
+            let p = io.spaces.frame(cur.page.space_id, cur.page.page_no);
+            let p = p.unwrap();
+            assert_eq!(kv_rec_key(p, &index, cur.rec), key);
+            let page = PageRef::new(cur.page, page_dir_get_n_heap(p));
+            (page, page_rec_get_heap_no(p, cur.rec))
+        };
+        for i in 0..800 {
+            let key = i * 677 % 800;
+            if let Some(split) = insert(&mut io, &index, key).unwrap()
+                && i % 3 > 0
+            {
+                block(btr_blink_finish_all(&mut io, &index, 0, split))
+                    .unwrap();
+                block(io.commit()).unwrap();
+            }
+            if key % 7 == 0 {
+                let (page, heap_no) = place(&mut io, key);
+                let mode = LockMode::X.bits() | LOCK_REC_NOT_GAP;
+                let r = sys.rec_lock(false, mode, page, heap_no, lidx, &trx);
+                assert!(r.unwrap().is_granted());
+            }
+        }
+        sys.validate().unwrap();
+        for key in 0..800 {
+            let (page, heap_no) = place(&mut io, key);
+            let locked = sys
+                .rec_locks(page.page_id)
+                .iter()
+                .any(|l| l.heap_nos.contains(&heap_no));
+            assert!(locked || key % 7 != 0, "key {key} lost its lock");
+        }
+    }
+
+    struct Locker;
+
+    impl LockTrx for Locker {
+        fn id(&self) -> TrxId {
+            TrxId(9)
+        }
+        fn undo_no(&self) -> u64 {
+            0
+        }
+        fn isolation_level(&self) -> IsolationLevel {
+            IsolationLevel::RepeatableRead
         }
     }
 }

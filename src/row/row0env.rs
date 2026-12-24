@@ -24,6 +24,7 @@ use crate::{
         row0types::RowTable,
         row0undo::RowUndoer,
     },
+    srv::PageSplit,
     trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxSavept},
 };
 
@@ -102,6 +103,8 @@ pub struct RowEnv {
     /// `ses_rollback_on_timeout`: a lock wait timeout rolls back the
     /// whole transaction instead of the statement.
     pub rollback_on_timeout: bool,
+    /// How inserts split pages in the prefix format.
+    pub page_split: PageSplit,
     /// The dictionary, for foreign key constraints. Without it, a table
     /// with constraints cannot be modified (`DB_ERROR`).
     pub dict: Option<RowDict>,
@@ -115,6 +118,7 @@ impl Clone for RowEnv {
             row_ids: self.row_ids.clone(),
             tables: self.tables.clone(),
             rollback_on_timeout: self.rollback_on_timeout,
+            page_split: self.page_split,
             dict: self.dict.clone(),
         }
     }
@@ -133,6 +137,7 @@ impl RowEnv {
             row_ids,
             tables: Arc::new(RwLock::new(HashMap::new())),
             rollback_on_timeout: false,
+            page_split: PageSplit::default(),
             dict: None,
         }
     }

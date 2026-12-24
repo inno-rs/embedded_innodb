@@ -21,7 +21,10 @@ use crate::{
         upd_sys_vals_dummy,
     },
     btr::{
-        btr0blink::{btr_page_high_key, btr_search_goes_right},
+        btr0blink::{
+            UnfinishedSplit, btr_blink_split, btr_page_high_key,
+            btr_search_goes_right,
+        },
         btr0btr::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
@@ -60,8 +63,8 @@ use crate::{
             page_get_level, page_get_max_insert_size,
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_get_supremum_rec, page_has_prefixes, page_is_comp,
-            page_is_leaf, page_rec_get_heap_no, page_rec_get_next,
-            page_rec_get_prev, page_rec_is_infimum,
+            page_is_leaf, page_is_unfinished, page_rec_get_heap_no,
+            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
             page_update_max_trx_id_zip,
         },
         page0zip::{
@@ -123,6 +126,13 @@ pub struct BtrCur {
     /// the entry in the insert buffer (stamped with this id) only when it
     /// is set.
     pub thr_trx_id: Option<TrxId>,
+    /// A split to be finished by [`btr_blink_finish_all`]: the one that an
+    /// insert has made after a `BTR_MODIFY_SPLIT` search, or else the last
+    /// one that a writer's search has met. That one may have been left behind
+    /// by a crash or for want of space.
+    ///
+    /// [`btr_blink_finish_all`]: crate::btr::btr0blink::btr_blink_finish_all
+    pub split: Option<UnfinishedSplit>,
 }
 
 impl BtrCur {
@@ -141,6 +151,7 @@ impl BtrCur {
             keep_low: false,
             low: None,
             thr_trx_id: None,
+            split: None,
         }
     }
 
@@ -327,6 +338,7 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
         BTR_SEARCH_LEAF | BTR_MODIFY_LEAF => {
             io.latch_page(page, PageLatch::from_rw(latch_mode)).await?;
         }
+        BTR_MODIFY_SPLIT => io.latch_page(page, PageLatch::X).await?,
         BTR_MODIFY_TREE => {
             let mut left = before;
             while let Some(lp) = left {
@@ -420,6 +432,8 @@ async fn left_sibling<IO: BtrIo + ?Sized>(
 struct Descent {
     modify_tree: bool,
     latch_mode: usize,
+    /// The level the descent ends on.
+    level: usize,
     /// The father, S-latched by this descent, to release once the child
     /// is latched.
     coupled: Option<PageId>,
@@ -430,13 +444,14 @@ struct Descent {
 }
 
 impl Descent {
-    fn new(latch_mode: usize) -> Self {
+    fn new(latch_mode: usize, level: usize) -> Self {
         Descent {
             modify_tree: matches!(
                 latch_mode,
                 BTR_MODIFY_TREE | BTR_CONT_MODIFY_TREE
             ),
             latch_mode,
+            level,
             coupled: None,
             before: None,
         }
@@ -451,6 +466,7 @@ impl Descent {
         height: Option<usize>,
     ) -> Result<bool, DbErr> {
         let latch = match (height, self.latch_mode) {
+            (Some(h), BTR_MODIFY_SPLIT) if h == self.level => PageLatch::X,
             (Some(0), BTR_SEARCH_LEAF) | (Some(0), BTR_NO_LATCHES) => {
                 PageLatch::S
             }
@@ -545,7 +561,10 @@ impl Descent {
         Ok((next, taken))
     }
 
-    /// `page` is the leaf: latch it (and its siblings) for the mode.
+    /// `page` is on the last level: latch it (and its siblings) for the mode.
+    /// If it is the root, another thread can raise it before it is latched
+    /// again, because the index latch is only shared. Then the page is
+    /// released, the result is `false`, and the descent begins again.
     async fn leaf<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -553,9 +572,10 @@ impl Descent {
         page: PageId,
         taken: bool,
         cursor: &mut BtrCur,
-    ) -> Result<(), DbErr> {
+    ) -> Result<bool, DbErr> {
+        let level = page_get_level(frame(io, page).await?);
         let need = match self.latch_mode {
-            BTR_NO_LATCHES => return Ok(()),
+            BTR_NO_LATCHES => return Ok(true),
             BTR_SEARCH_LEAF | BTR_SEARCH_PREV => PageLatch::S,
             _ => PageLatch::X,
         };
@@ -577,7 +597,13 @@ impl Descent {
             }
             None => None,
         };
-        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor).await
+        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor)
+            .await?;
+        if page_get_level(frame(io, page).await?) != level {
+            io.release_page(page);
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -603,12 +629,16 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
     // `PAGE_CUR_L` finds the father of an empty leaf by its high key.
     debug_assert!(level == 0 || matches!(mode, PAGE_CUR_L | PAGE_CUR_LE));
-    debug_assert!(level == 0 || latch_mode == BTR_CONT_MODIFY_TREE);
+    debug_assert!(
+        level == 0
+            || matches!(latch_mode, BTR_CONT_MODIFY_TREE | BTR_MODIFY_SPLIT)
+    );
     cursor.up_match = MATCH_UNDEFINED;
     cursor.low_match = MATCH_UNDEFINED;
     cursor.flag = BtrCurFlag::Binary;
     cursor.left_page = None;
     cursor.low = None;
+    cursor.split = None;
 
     let root = index.root_page_id();
     match latch_mode {
@@ -629,7 +659,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     let key = TupleKey::new(index, tuple)?;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
-    let mut d = Descent::new(latch_mode);
+    let mut d = Descent::new(latch_mode, level);
     loop {
         let page = PageId { space_id: index.space, page_no };
         if height == Some(0)
@@ -667,9 +697,14 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         if page_get_level(p) != h {
             return Err(DbErr::Corruption);
         }
+        if (h == 0 || h == level && latch_mode == BTR_MODIFY_SPLIT)
+            && !d.leaf(io, index, page, taken, cursor).await?
+        {
+            (page_no, height) = (index.page, None);
+            continue;
+        }
         if h == 0 {
-            d.leaf(io, index, page, taken, cursor).await?;
-            if !d.modify_tree {
+            if !d.modify_tree && latch_mode != BTR_MODIFY_SPLIT {
                 io.release_index(root);
             }
             page_mode = mode;
@@ -693,6 +728,12 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             if h == 0 && cursor.keep_low {
                 cursor.low = Some(btr_page_high_key(p, index)?);
             }
+            if matches!(latch_mode, BTR_MODIFY_LEAF | BTR_MODIFY_SPLIT)
+                && page_is_unfinished(p)
+            {
+                let key = btr_page_high_key(p, index)?;
+                cursor.split = Some(UnfinishedSplit { level: h, key });
+            }
             (page, taken) = d.right(io, page, taken, next, h, cursor).await?;
         };
         let p = frame(io, page).await?;
@@ -700,7 +741,6 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         cursor.rec = rec;
         if level == h {
             if level > 0 {
-                // X under the index X latch already (Descent).
                 debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
             }
             break;
@@ -791,7 +831,7 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     cursor.low = None;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
-    let mut d = Descent::new(latch_mode);
+    let mut d = Descent::new(latch_mode, 0);
     loop {
         let page = PageId { space_id: index.space, page_no };
         let mut page = page;
@@ -805,7 +845,10 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
             }
         };
         if h == 0 {
-            d.leaf(io, index, page, taken, cursor).await?;
+            if !d.leaf(io, index, page, taken, cursor).await? {
+                (page_no, height) = (index.page, None);
+                continue;
+            }
             if !d.modify_tree {
                 io.release_index(root);
             }
@@ -868,7 +911,7 @@ pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
     cursor.low = None;
     let mut page_no = index.page;
     let mut height: Option<usize> = None;
-    let mut d = Descent::new(latch_mode);
+    let mut d = Descent::new(latch_mode, 0);
     loop {
         let page = PageId { space_id: index.space, page_no };
         let taken = d.enter(io, page, height).await?;
@@ -880,8 +923,9 @@ pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
                 h
             }
         };
-        if h == 0 {
-            d.leaf(io, index, page, taken, cursor).await?;
+        if h == 0 && !d.leaf(io, index, page, taken, cursor).await? {
+            (page_no, height) = (index.page, None);
+            continue;
         }
         let p = frame(io, page).await?;
         cursor.page = page;
@@ -1176,7 +1220,9 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
 /// `btr_cur_pessimistic_insert`: inserts `entry` after the cursor,
 /// splitting the page (or raising the root) if needed. The tree and the
 /// cursor page (with its siblings on the leaf level) must be X-latched,
-/// as after a `BTR_MODIFY_TREE` search. Returns the inserted record,
+/// as after a `BTR_MODIFY_TREE` search. After a `BTR_MODIFY_SPLIT` search
+/// the page is split in steps, and `cursor.split` says how to go on; the
+/// page must have the prefix format. Returns the inserted record,
 /// which may be on another page than the cursor's: the cursor is left
 /// on the predecessor of the record.
 #[allow(clippy::too_many_arguments)]
@@ -1192,7 +1238,7 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
     big_rec: &'a mut Option<BigRec>,
 ) -> crate::buf::pool::runtime::BoxFuture<'a, Result<usize, DbErr>> {
     Box::pin(async move {
-        debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+        let in_steps = io.index_latch(index.root_page_id()) != Some(true);
         cursor.flag = BtrCurFlag::Binary;
         if let InsertResult::Inserted(rec) = btr_cur_optimistic_insert(
             io, flags, cursor, index, entry, n_ext, thr, big_rec,
@@ -1239,7 +1285,14 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
                 }
             }
         }
-        let result = if cursor.page.page_no == index.page {
+        let result = if in_steps {
+            btr_blink_split(io, cursor, index, entry, n_ext).await.map(
+                |(rec, split)| {
+                    cursor.split = Some(split);
+                    rec
+                },
+            )
+        } else if cursor.page.page_no == index.page {
             btr_root_raise_and_insert(io, cursor, index, entry, n_ext).await
         } else {
             btr_page_split_and_insert(io, cursor, index, entry, n_ext).await
