@@ -698,9 +698,19 @@ mod tests {
                 let on_row = pcur.is_on_user_rec();
                 let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
                 turned[usize::from(page_get_n_recs(p) == 0)] += 1;
-                for want in keys[..=i].iter().rev().take(3) {
+                if !on_row {
+                    // One step back from an infimum leaves the page.
+                    let page = pcur.page();
+                    block(pcur.move_to_prev(&mut io, &index)).unwrap();
+                    assert_ne!(pcur.page(), page);
+                }
+                for (j, want) in keys[..=i].iter().rev().take(3).enumerate() {
+                    // The step may have ended on the first of the rows.
                     assert!(
-                        block(pcur.move_to_prev_user_rec(&mut io, &index))
+                        j == 0 && pcur.is_on_user_rec() && !on_row
+                            || block(
+                                pcur.move_to_prev_user_rec(&mut io, &index)
+                            )
                             .unwrap()
                     );
                     assert_eq!(key_at(&mut io, &index, &pcur), *want);
