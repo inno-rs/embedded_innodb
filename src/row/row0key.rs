@@ -7,7 +7,8 @@
 //! For a typed index a stored field is the column value.
 
 use crate::{
-    data::data0types::{DField, DTuple, DType},
+    data::data0types::{DATA_BINARY, DATA_FIXBINARY, DField, DTuple, DType},
+    dict::dict0rec::DATA_CLIENT_BINARY_CHARSET_COLL,
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     page::page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
     rem::{
@@ -168,7 +169,8 @@ impl<'a> SearchKey<'a> {
                         break;
                     }
                     (Some(d), KeyKind::Raw(n)) if d.len() != n as usize => {
-                        let (m, p) = cmp_type(f);
+                        let m = f.dtype.m_type;
+                        let p = normalized_prtype(m, f.dtype.pr_type as u32);
                         (fitted, side) =
                             fit(d, n as usize, key_pad_char(m, p));
                         v = Some(&fitted);
@@ -182,6 +184,17 @@ impl<'a> SearchKey<'a> {
             }
         }
         Ok(SearchKey { index, values, key: Some(tuple_of(fields)), side })
+    }
+
+    /// The type to compare the value `f` with: in a typed index that of
+    /// `cmp_dtuple_rec_with_match`, which cuts the charset off.
+    fn cmp_type(&self, f: &DField) -> (u16, u32) {
+        let (mtype, prtype) = (f.dtype.m_type, f.dtype.pr_type as u32);
+        if self.key.is_some() {
+            (mtype, normalized_prtype(mtype, prtype))
+        } else {
+            (mtype, prtype & 0xFFFF)
+        }
     }
 
     /// The tuple to position a cursor with, in the mode
@@ -254,7 +267,7 @@ impl<'a> SearchKey<'a> {
             )?,
             None => rec.field(last).map(<[u8]>::to_vec),
         };
-        let (mtype, prtype) = cmp_type(f);
+        let (mtype, prtype) = self.cmp_type(f);
         Ok(match r {
             Some(r) if !is_whole_field(mtype, prtype) => {
                 let pad = key_pad_char(mtype, prtype);
@@ -283,7 +296,7 @@ impl<'a> SearchKey<'a> {
             if rec.is_ext(i) {
                 break;
             }
-            let (mtype, prtype) = cmp_type(f);
+            let (mtype, prtype) = self.cmp_type(f);
             let r = cmp_data_data(
                 self.index.def.cmp,
                 mtype,
@@ -299,10 +312,13 @@ impl<'a> SearchKey<'a> {
     }
 }
 
-/// The type `f` is compared with in `cmp_dtuple_rec_with_match`, which
-/// narrows `prtype` to 16 bits.
-fn cmp_type(f: &DField) -> (u16, u32) {
-    (f.dtype.m_type, f.dtype.pr_type as u32 & 0xFFFF)
+/// The `prtype` that compares values of a column as the normalised keys do:
+/// without the charset (a new table does not have it yet, as in `KeyCol`),
+/// but with the one that makes binary strings compare as exact bytes.
+pub fn normalized_prtype(mtype: u16, prtype: u32) -> u32 {
+    let binary = matches!(mtype as usize, DATA_BINARY | DATA_FIXBINARY);
+    let charset = if binary { DATA_CLIENT_BINARY_CHARSET_COLL } else { 0 };
+    prtype & 0xFFFF | charset << 16
 }
 
 /// Makes `v` a value of `n` bytes, by padding or cutting it. Also returns

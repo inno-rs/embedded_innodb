@@ -14,7 +14,6 @@ use innodb::api::{
 };
 
 use crate::{
-    misc::compare_trampoline,
     state::{
         GLOBAL, LOGGER, Logger, block_on, c_enum, cstr, err_guard,
         install_tracing_bridge, invalid, log, out, runtime, shutdown_runtime,
@@ -109,7 +108,6 @@ pub unsafe extern "C" fn ib_startup(format: *const c_char) -> ib_err_t {
             log(&format!("InnoDB: format '{f}' unknown."));
         }
         let engine = started?;
-        engine.set_client_compare(compare_trampoline);
         GLOBAL.lock().engine = Some(engine);
         Ok(())
     })

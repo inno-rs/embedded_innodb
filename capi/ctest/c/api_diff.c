@@ -1740,38 +1740,6 @@ static void t_idx_upper_after(void)
 	stop();
 }
 
-static int rev_cmp(const ib_col_meta_t* m, const ib_byte_t* p1, ib_ulint_t l1, const ib_byte_t* p2, ib_ulint_t l2)
-{
-	ib_ulint_t n = l1 < l2 ? l1 : l2; int r = memcmp(p1, p2, n);
-	if (r == 0) r = (l1 > l2) - (l1 < l2);
-	return -r;
-}
-static void t_client_cmp(void)
-{
-	ib_tbl_sch_t s; ib_idx_sch_t i; ib_trx_t t; ib_crsr_t c; ib_tpl_t r; ib_id_t id;
-	const char* v[] = { "b", "a", "c" }; int k;
-	start();
-	ib_set_client_compare(rev_cmp);
-	ib_table_schema_create("test/cc", &s, IB_TBL_COMPACT, 0);
-	ib_table_schema_add_col(s, "k", IB_VARCHAR_ANYCHARSET, IB_COL_NOT_NULL, 0, 10);
-	ib_table_schema_add_index(s, "PRIMARY", &i);
-	ib_index_schema_add_col(i, "k", 0);
-	ib_index_schema_set_clustered(i);
-	t = xtrx(); E("create", ib_table_create(t, s, &id)); ib_trx_commit(t);
-	ib_table_schema_delete(s);
-	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
-	ib_cursor_open_table("test/cc", t, &c);
-	r = ib_clust_read_tuple_create(c);
-	for (k = 0; k < 3; k++) { r = ib_tuple_clear(r); ib_col_set_value(r, 0, v[k], 1); E("ins", ib_cursor_insert_row(c, r)); }
-	P("order: ");
-	if (ib_cursor_first(c) == DB_SUCCESS) do {
-		r = ib_tuple_clear(r); ib_cursor_read_row(c, r); P("%.*s ", (int) ib_col_get_len(r, 0), (const char*) ib_col_get_value(r, 0));
-	} while (ib_cursor_next(c) == DB_SUCCESS);
-	P("\n");
-	ib_tuple_delete(r); ib_cursor_close(c); ib_trx_commit(t);
-	stop();
-}
-
 static void restart_check(void)
 {
 	ib_trx_t t; ib_schema_visitor_t v;
@@ -1836,7 +1804,6 @@ static void t_misc(void)
 struct { const char* n; void (*f)(void); } tests[] = {
 	{"misc", t_misc},
 	{"idx_control", t_idx_control}, {"idx_after_open", t_idx_after_open}, {"idx_upper_only", t_idx_upper_only},
-	{"client_cmp", t_client_cmp},
 	{"idx_upper_after", t_idx_upper_after},
 	{"idx_upper", t_idx_upper}, {"idx_prefix", t_idx_prefix}, {"idx_prefix_small", t_idx_prefix_small},
 	{"sec_update_locked", t_sec_update_locked}, {"schema_lock2", t_schema_lock2}, {"moveto2", t_moveto2},

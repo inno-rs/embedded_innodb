@@ -37,9 +37,9 @@ An index keeps its fields and their positions. For a normalised index:
   pointers. `DictIndex::fields` does not list it; `IndexDef::fields` does
   (`IndexDef::restore`).
 
-The encoding of a column must not change while an index exists. So a `KeyCol`
-does not see the charset in `prtype`: it is 0 in a new table, but the
-dictionary fills it in when it loads the table again.
+The encoding of a column must not change while an index exists. So `RowIndex`
+cuts the charset off `prtype` before it derives a `KeyCol`, and nothing else in
+a `RowIndex` that the format depends on looks at it.
 
 The encodings are self-delimiting and the fields are contiguous, so the key
 fields of a record compare as one byte string, starting at the record origin,
@@ -99,3 +99,12 @@ A redo index description with one field after the unique ones is that of a
 secondary index with a restore field (a clustered index has at least two, the
 system columns). An insert buffer record marks the restore field with a bit in
 its type info. Neither can be read by 1.0.6, which refuses the index anyway.
+
+## Differences from the typed order
+
+`VARBINARY` and `BINARY` keys are compared as exact bytes. The typed
+comparison of records pads them with spaces, because it cuts off the charset
+that says not to (1.0.6 does the same), so there `a` equals `a` followed by a
+space. The new format doesn't copy that. A change to `KeyCol` must not depend
+on anything in `prtype` that differs between a new table and the same table
+after a restart (`SysColumnsRow::loaded_prtype`).

@@ -25,7 +25,9 @@
 use std::cmp::Ordering;
 
 use crate::{
-    data::data0types::{DATA_DECIMAL, DATA_DOUBLE, DATA_FLOAT},
+    data::data0types::{
+        DATA_BINARY, DATA_DECIMAL, DATA_DOUBLE, DATA_FIXBINARY, DATA_FLOAT,
+    },
     innodb::innodb0types::DbErr,
     rem::{rem0cmp::key_pad_char, rem0types::FieldDef},
 };
@@ -71,6 +73,9 @@ impl KeyCol {
             DATA_DOUBLE => KeyKind::Double,
             DATA_DECIMAL => KeyKind::Decimal,
             _ if f.fixed_len > 0 => KeyKind::Raw(f.fixed_len),
+            // Exact bytes. Typed comparisons pad these with spaces or not,
+            // depending on a charset that `prtype` only has after a restart.
+            DATA_BINARY | DATA_FIXBINARY => KeyKind::Binary,
             _ if key_pad_char(f.mtype, f.prtype).is_some() => KeyKind::PadText,
             _ => KeyKind::Binary,
         };

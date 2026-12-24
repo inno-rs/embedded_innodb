@@ -1,9 +1,7 @@
-//! Version, error strings, logging, the client compare hook, status
-//! variables, database and table calls that take no transaction, and the
-//! internal-SQL stubs.
+//! Version, error strings, logging, status variables, database and
+//! table calls that take no transaction, and the internal-SQL stubs.
 
 use std::{
-    cmp::Ordering,
     ffi::{CString, c_char, c_int},
     sync::OnceLock,
 };
@@ -45,54 +43,6 @@ pub unsafe extern "C" fn ib_logger_set(
     guard("ib_logger_set", (), || set_logger(ib_msg_log, ib_msg_stream));
 }
 
-/// `ib_default_compare` of 1.0.6: `memcmp` on the common prefix, then
-/// the shorter value sorts first.
-unsafe extern "C" fn default_compare_c(
-    _col_meta: *const ib_col_meta_t,
-    p1: *const ib_byte_t,
-    p1_len: ib_ulint_t,
-    p2: *const ib_byte_t,
-    p2_len: ib_ulint_t,
-) -> c_int {
-    // SAFETY: the caller passes valid buffers of the given lengths.
-    let (a, b) = unsafe { (bytes(p1, p1_len), bytes(p2, p2_len)) };
-    match a.cmp(b) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-
-/// # Safety
-///
-/// `p` is valid for `len` bytes, or `len` is 0.
-unsafe fn bytes<'a>(p: *const u8, len: ib_ulint_t) -> &'a [u8] {
-    if len == 0 || p.is_null() {
-        &[]
-    } else {
-        // SAFETY: as documented.
-        unsafe { std::slice::from_raw_parts(p, len as usize) }
-    }
-}
-
-/// `ib_client_compare`: the current client comparison function (a global
-/// variable in 1.0.6 too). Set it with `ib_set_client_compare`.
-#[unsafe(no_mangle)]
-pub static mut ib_client_compare: ib_client_cmp_t = Some(default_compare_c);
-
-/// `ib_set_client_compare`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ib_set_client_compare(
-    client_cmp_func: ib_client_cmp_t,
-) {
-    guard("ib_set_client_compare", (), || {
-        // SAFETY: a plain store; C programs may write the variable too.
-        unsafe {
-            (&raw mut ib_client_compare).write_volatile(client_cmp_func)
-        };
-    });
-}
-
 /// Converts column metadata to the C struct.
 pub(crate) fn col_meta_c(m: &ColMeta) -> ib_col_meta_t {
     ib_col_meta_t {
@@ -102,26 +52,6 @@ pub(crate) fn col_meta_c(m: &ColMeta) -> ib_col_meta_t {
         client_type: m.client_type,
         charset: std::ptr::null_mut(),
     }
-}
-
-/// The comparison installed in a started engine: calls the current
-/// `ib_client_compare`.
-pub(crate) fn compare_trampoline(m: &ColMeta, a: &[u8], b: &[u8]) -> Ordering {
-    // SAFETY: a plain load of the global.
-    let f = unsafe { (&raw const ib_client_compare).read_volatile() };
-    let Some(f) = f else { return a.cmp(b) };
-    let meta = col_meta_c(m);
-    // SAFETY: calling the user's comparison with valid buffers.
-    let r = unsafe {
-        f(
-            &meta,
-            a.as_ptr(),
-            a.len() as ib_ulint_t,
-            b.as_ptr(),
-            b.len() as ib_ulint_t,
-        )
-    };
-    r.cmp(&0)
 }
 
 /// `ib_status_get_i64`. `DB_NOT_FOUND` for an unknown name.

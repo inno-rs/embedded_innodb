@@ -18,6 +18,9 @@
 //! A second test crashes this engine in the middle of CREATE TABLE. The C
 //! engine recovers the files and rolls the DDL back.
 //!
+//! Key format: typed ([`TYPED`]) only, because the C engine opens the
+//! tables we create.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_dict_ddl
 //! ```
@@ -25,6 +28,7 @@
 
 use std::{collections::BTreeSet, path::Path, process::Command, sync::Arc};
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::{
     api::{Config, Engine, ShutdownMode},
     dict::{
@@ -443,6 +447,9 @@ fn fmt_rows(table: &str, rows: &[Row]) -> BTreeSet<String> {
 /// on our tables loads back.
 #[test]
 fn ddl_round_trip_with_c_engine() {
+    if rerun_in(&[TYPED], "ddl_round_trip_with_c_engine") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     run_child("build", dir.path(), "BUILT");
 
@@ -606,6 +613,9 @@ fn ddl_round_trip_with_c_engine() {
 /// recovers the database and rolls the DDL back, as it would its own.
 #[test]
 fn c_engine_rolls_back_our_crashed_ddl() {
+    if rerun_in(&[TYPED], "c_engine_rolls_back_our_crashed_ddl") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     run_child("build", dir.path(), "BUILT");
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -41,7 +41,7 @@ use crate::{
     rem::rem0cmp::cmp_data_data,
     row::{
         row0env::RowEnv,
-        row0key::SearchKey,
+        row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_row_ref, row_get_rec_trx_id,
@@ -328,9 +328,8 @@ fn sec_rec_is_for_clust_rec(
             );
             c = Some(&d[..len]);
         }
-        // Normalised keys are equal regardless of the charset.
         let prtype = if index.def.is_normalized() {
-            col.prtype & 0xFFFF
+            normalized_prtype(col.mtype as u16, col.prtype)
         } else {
             col.prtype
         };

@@ -1,9 +1,9 @@
 //! The synchronous C ABI of Embedded InnoDB 1.0.6 over [`innodb::api`].
 //!
-//! Every `ib_*` function of 1.0.6 (the 107 of `innodb.h` plus
-//! `ib_cfg_init`, `ib_cfg_shutdown`, `ib_exec_sql` and `ib_exec_ddl_sql`
-//! from `api0api.h`: 111 in all) is exported with its original name,
-//! argument types and `ib_err_t` values. The header is
+//! Every `ib_*` function of 1.0.6 but `ib_set_client_compare` (106 of
+//! `innodb.h` plus `ib_cfg_init`, `ib_cfg_shutdown`, `ib_exec_sql` and
+//! `ib_exec_ddl_sql` from `api0api.h`: 110 in all) is exported with
+//! its original name, argument types and `ib_err_t` values. The header is
 //! `capi/include/innodb.h`; the C library (`libinnodb.a`,
 //! `libinnodb.so`/`.dylib`) is built by the `innodb-capi` crate, which
 //! re-exports this one. This crate is the implementation and is what Rust
@@ -21,11 +21,11 @@
 //! The Rust API is async. The C layer owns a multi-threaded Tokio runtime,
 //! created by `ib_init` (or on the first call that needs it) and shut down
 //! by `ib_shutdown`; every C call that awaits runs on the calling thread
-//! with `block_on`. C callbacks (visitors, the logger, the client compare
-//! function) are therefore called on the thread that made the C call,
-//! except for log messages emitted by background tasks. Calling the C ABI
-//! from inside a Tokio runtime is not supported (`block_on` would panic;
-//! the call returns `DB_ERROR`).
+//! with `block_on`. C callbacks (visitors, the logger) are therefore
+//! called on the thread that made the C call, except for log messages
+//! emitted by background tasks. Calling the C ABI from inside a Tokio
+//! runtime is not supported (`block_on` would panic; the call returns
+//! `DB_ERROR`).
 //!
 //! # Ownership of handles
 //!

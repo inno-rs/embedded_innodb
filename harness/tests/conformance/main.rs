@@ -4,7 +4,7 @@
 //! and on `innodb::api`. Re-implemented from docs/compat/CONFORMANCE.md;
 //! no C is copied. The unchanged C programs themselves are run and
 //! compared by `capi/ctest/tests/original_programs.rs` (the native
-//! runner).
+//! runner). `innodb::api` runs with every key format ([`FORMATS`]).
 //!
 //! ```sh
 //! cargo test -p harness --test conformance                       # model
@@ -45,7 +45,11 @@ mod ib_zip;
 
 #[cfg(feature = "c-oracle")]
 use harness::{COracleEngine, COracleShared};
-use harness::{Engine, InnodbEngine, ModelEngine, scenarios};
+use harness::{
+    Engine, InnodbEngine, ModelEngine,
+    formats::{FORMATS, rerun_in},
+    scenarios,
+};
 
 fn ib_test1(e: &mut dyn Engine) {
     scenarios::ib_test1(e);
@@ -73,7 +77,9 @@ macro_rules! single {
         }
         #[test]
         fn $ours() {
-            $run(&mut InnodbEngine::new());
+            if !rerun_in(FORMATS, stringify!($ours)) {
+                $run(&mut InnodbEngine::new());
+            }
         }
     };
 }
@@ -88,7 +94,9 @@ macro_rules! shared {
         }
         #[test]
         fn $ours() {
-            $run(&harness::InnodbShared::new());
+            if !rerun_in(FORMATS, stringify!($ours)) {
+                $run(&harness::InnodbShared::new());
+            }
         }
     };
 }

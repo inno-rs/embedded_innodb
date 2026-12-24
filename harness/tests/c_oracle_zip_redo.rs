@@ -24,6 +24,9 @@
 //! library's normal operation leaves alone on compressed pages: those 8
 //! bytes (and the checksum covering them) are not compared.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_zip_redo
 //! ```
@@ -31,6 +34,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
+use harness::formats::{TYPED, rerun_in};
 use innodb::{
     buf::buf0zip::buf_page_is_corrupted_zip,
     log::{
@@ -170,6 +174,9 @@ fn read_log(dir: &Path) -> Vec<Vec<u8>> {
 
 #[test]
 fn rust_redo_reproduces_c_compressed_pages() {
+    if rerun_in(&[TYPED], "rust_redo_reproduces_c_compressed_pages") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let snap = tempfile::tempdir().unwrap();
     let start_lsn =

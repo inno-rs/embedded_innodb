@@ -294,15 +294,6 @@ typedef struct {
 	ib_schema_visitor_index_col_t	index_col;
 } ib_schema_visitor_t;
 
-/* Comparison of BLOB, DECIMAL and client-typed columns: returns < 0, 0 or
-> 0 as p1 sorts before, equal to or after p2. */
-typedef int (*ib_client_cmp_t)(
-	const ib_col_meta_t*	col_meta,
-	const ib_byte_t*	p1,
-	ib_ulint_t		p1_len,
-	const ib_byte_t*	p2,
-	ib_ulint_t		p2_len);
-
 /* ---------------------------------------------------------------------
  * Constants and convenience macros.
  * ------------------------------------------------------------------- */
@@ -338,10 +329,6 @@ typedef int (*ib_client_cmp_t)(
 #define ib_cfg_set_bool_on(name)	ib_cfg_set(name, IB_TRUE)
 #define ib_cfg_set_bool_off(name)	ib_cfg_set(name, IB_FALSE)
 #define ib_cfg_set_callback(name, value) ib_cfg_set(name, value)
-
-/* Current client comparison function; set it with
-ib_set_client_compare(). */
-extern ib_client_cmp_t ib_client_compare;
 
 /* ---------------------------------------------------------------------
  * Startup, shutdown and configuration.
@@ -504,8 +491,6 @@ ib_err_t ib_cursor_moveto(
 void ib_cursor_attach_trx(
 	ib_crsr_t	ib_crsr,
 	ib_trx_t	ib_trx);
-
-void ib_set_client_compare(ib_client_cmp_t client_cmp_func);
 
 void ib_cursor_set_match_mode(
 	ib_crsr_t	ib_crsr,
@@ -753,7 +738,7 @@ ib_err_t ib_status_get_i64(
 
 /* ---------------------------------------------------------------------
  * Declared in 1.0.6's internal api0api.h rather than innodb.h; exported
- * by this library too so that all 111 ib_* symbols exist.
+ * by this library too so that all 110 ib_* symbols exist.
  * ------------------------------------------------------------------- */
 
 /* Internal SQL; not ported, always DB_UNSUPPORTED. */

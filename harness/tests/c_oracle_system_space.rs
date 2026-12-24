@@ -3,11 +3,15 @@
 //! creates. Needs `--features c-oracle`; it is a test binary of its own
 //! because the C engine can be started once per process.
 //!
+//! Key format: typed ([`TYPED`]) only, because pages are compared byte
+//! for byte.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_system_space
 //! ```
 #![cfg(feature = "c-oracle")]
 
+use harness::formats::{TYPED, rerun_in};
 #[allow(unused_imports)]
 use innodb::fut::fut0fut::FilePages;
 
@@ -88,6 +92,9 @@ fn mask(page: &[u8]) -> Vec<u8> {
 
 #[test]
 fn system_tablespace_matches_c() {
+    if rerun_in(&[TYPED], "system_tablespace_matches_c") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     innodb_oracle::create_database_files(dir.path(), "ibdata1:16M:autoextend");
     let c = std::fs::read(dir.path().join("ibdata1")).unwrap();

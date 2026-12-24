@@ -10,6 +10,9 @@
 //! - checks `ib_table_schema_create` against the C library for every
 //!   compressed page size (valid: 0, 1, 2, 4, 8, 16).
 //!
+//! Key format: every one ([`FORMATS`]). Our engine opens files of the C
+//! engine, whose indexes are typed.
+//!
 //! Needs `--features c-oracle`; a test binary of its own because the C
 //! engine can be started once per process.
 //!
@@ -20,6 +23,7 @@
 
 use std::{ops::ControlFlow, path::Path};
 
+use harness::formats::{FORMATS, rerun_in};
 use innodb::api::{
     ColAttr as RColAttr, ColType as RColType, Config, DbErr, Engine,
     SchemaVisitor, SchemaVisitorVersion, ShutdownMode, TableSchema, TblFmt,
@@ -268,6 +272,9 @@ async fn r_scan(
 
 #[test]
 fn c_compressed_tables_load_and_read() {
+    if rerun_in(FORMATS, "c_compressed_tables_load_and_read") {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let (visits, (c_schema, c_antelope)) =

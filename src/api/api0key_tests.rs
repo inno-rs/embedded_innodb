@@ -6,6 +6,8 @@
 //! both formats (pages freed twice, updates of indexed BLOBs of DYNAMIC
 //! tables).
 
+use std::{collections::BTreeMap, ops::Bound};
+
 use rand::{Rng, SeedableRng, seq::IndexedRandom};
 use rand_chacha::ChaCha8Rng;
 
@@ -79,6 +81,7 @@ impl Gen {
             (ColType::Varchar, 12),
             (ColType::Varchar, 400),
             (ColType::Char, 5),
+            (ColType::Char, 300),
             (ColType::Binary, 4),
             (ColType::Varbinary, 12),
             (ColType::Blob, 0),
@@ -185,12 +188,15 @@ impl Gen {
             _ => {
                 let max = if len == 0 { 12 } else { len as usize };
                 let mut v = self.bytes(max);
-                // After a restart 1.0.6 no longer ignores the trailing
-                // spaces of a VARBINARY in purge (the dictionary then has
-                // its charset), but still does in the B-tree, and purges
-                // entries it needs. So there are none here.
-                if t == ColType::Varbinary {
-                    v.retain(|&b| b != b' ');
+                // Normalised keys compare binary strings as exact bytes,
+                // typed ones as if padded with spaces (see
+                // `binary_keys_are_exact_bytes`): no difference without
+                // bytes up to 0x20.
+                if matches!(t, ColType::Binary | ColType::Varbinary) {
+                    v.retain(|&b| b > b' ');
+                }
+                if t == ColType::Binary {
+                    v.resize(max, b'b');
                 }
                 v
             }
@@ -222,8 +228,13 @@ impl Gen {
             if let Some(v) = &mut v
                 && !fixed
             {
+                let binary = matches!(
+                    t.cols[*c].0,
+                    ColType::Binary | ColType::Varbinary
+                );
                 match self.rng.random_range(0..6) {
                     0 => v.truncate(self.rng.random_range(0..=v.len())),
+                    _ if binary => {}
                     1 => v.push(b' '),
                     2 => v.push(0),
                     _ => {}
@@ -444,7 +455,14 @@ impl Db {
             }
             let r = c.moveto(&key, s.mode).await;
             let ok = r.status.is_ok();
-            out.push(format!("{} {}", status(r.status), r.result));
+            // With the clustered row the result compares the key with that
+            // row's first fields, as in 1.0.6, which may be text with
+            // bytes below 0x20: for a binary key the formats differ.
+            let binary = t.indexes[s.index].fields.iter().any(|(c, _)| {
+                matches!(t.cols[*c].0, ColType::Binary | ColType::Varbinary)
+            });
+            let result = if fetch && binary { 0 } else { r.result };
+            out.push(format!("{} {result}", status(r.status)));
             ok
         };
         let mut row = if s.index == 0 || fetch {
@@ -643,4 +661,103 @@ async fn typed_and_normalized_databases_agree() {
     while let Some(r) = set.join_next().await {
         r.unwrap();
     }
+}
+
+/// Normalised `VARBINARY` keys, unlike typed ones, differ if they differ in
+/// any byte, trailing spaces and bytes below 0x20 included, and sort as
+/// byte strings; before and after restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_keys_are_exact_bytes() {
+    let mut g = Gen { rng: ChaCha8Rng::seed_from_u64(1) };
+    let col = (ColType::Varbinary, ColAttr::NOT_NULL, 12);
+    let t = Table {
+        format: TblFmt::Compact,
+        cols: vec![col, col],
+        indexes: vec![
+            Index {
+                name: "PRIMARY".into(),
+                unique: true,
+                fields: vec![(0, 0)],
+            },
+            Index { name: "v".into(), unique: false, fields: vec![(1, 0)] },
+        ],
+    };
+    let mut db = Db::new(KeyFormat::Normalized).await;
+    assert_eq!(db.create(&t).await, "ok");
+    let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let exact = |index, k: &[u8], mode, match_mode| Search {
+        index,
+        key: vec![Some(k.to_vec())],
+        mode,
+        match_mode,
+        clust: true,
+        locking: false,
+        forward: true,
+        steps: 0,
+    };
+    let row = |k: &[u8], v: &[u8]| {
+        format!("ok {:?}", [Some(k.to_vec()), Some(v.to_vec())])
+    };
+    for round in 0..6 {
+        let trx = db.engine.trx_begin(TrxLevel::RepeatableRead).await;
+        let trx = trx.unwrap();
+        for _ in 0..150 {
+            let (k, v) = (g.bytes(4), g.bytes(4));
+            let s = exact(0, &k, SrchMode::Ge, MatchMode::Exact);
+            match g.rng.random_range(0..4) {
+                0 | 1 => {
+                    let r = db
+                        .insert(&trx, &[Some(k.clone()), Some(v.clone())])
+                        .await;
+                    if model.contains_key(&k) {
+                        assert_eq!(r, "DuplicateKey", "{k:?}");
+                    } else {
+                        assert_eq!(r, "ok", "{k:?}");
+                        model.insert(k, v);
+                    }
+                }
+                2 => {
+                    // Also a key that only differs in trailing spaces.
+                    let new = [&k[..], b" "].concat();
+                    let set = [(0, Some(new.clone())), (1, Some(v.clone()))];
+                    let r = db.search(&trx, &t, &s, Some(&set)).await;
+                    if !model.contains_key(&k) {
+                        assert_eq!(r, ["RecordNotFound -1"], "{k:?}");
+                    } else if model.contains_key(&new) {
+                        assert_eq!(r[2], "DuplicateKey", "{k:?}");
+                    } else {
+                        assert_eq!(r[2], "ok", "{k:?}");
+                        model.remove(&k);
+                        model.insert(new, v);
+                    }
+                }
+                _ => {
+                    let r = db.search(&trx, &t, &s, Some(&[])).await;
+                    let found = model.remove(&k).is_some();
+                    assert_eq!(r[0] == "ok 0", found, "{k:?}");
+                }
+            }
+            // The next key, and the first entry for a secondary value.
+            let k = g.bytes(4);
+            let s = exact(0, &k, SrchMode::G, MatchMode::Closest);
+            let r = db.search(&trx, &t, &s, None).await;
+            let next = model
+                .range((Bound::Excluded(k.clone()), Bound::Unbounded))
+                .next();
+            assert_eq!(r.get(1), next.map(|(k, v)| row(k, v)).as_ref());
+            let s = exact(1, &k, SrchMode::Ge, MatchMode::Exact);
+            let r = db.search(&trx, &t, &s, None).await;
+            let first = model.iter().find(|(_, v)| **v == k);
+            assert_eq!(r.get(1), first.map(|(k, v)| row(k, v)).as_ref());
+        }
+        trx.commit().await.unwrap();
+        db.validate().await;
+        let mode = *[ShutdownMode::Normal, ShutdownMode::NoBufpoolFlush]
+            .choose(&mut g.rng)
+            .unwrap();
+        if round % 2 == 1 {
+            db = db.restart(mode, KeyFormat::Normalized).await;
+        }
+    }
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
 }

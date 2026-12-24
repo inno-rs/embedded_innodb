@@ -25,6 +25,10 @@
 //! Each C session runs in a child process (this binary re-executed with
 //! `IBUF_ORACLE_CHILD` set), because the C engine starts once per process.
 //!
+//! Key format: every one ([`FORMATS`]). The C engine created the indexes,
+//! so they are typed, and must stay so whatever we create new indexes
+//! with. The pages compared are theirs only.
+//!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_ibuf_zip
 //! ```
@@ -35,6 +39,7 @@ use std::{
     process::Command,
 };
 
+use harness::formats::{FORMATS, rerun_in};
 use innodb::{
     api::{self as ib, Config},
     ibuf::{Ibuf, ibuf0types::IbufUse},
@@ -387,6 +392,9 @@ fn tmp_dir(tmp: tempfile::TempDir) -> (Option<tempfile::TempDir>, PathBuf) {
 
 #[test]
 fn ibuf_zip_merge_matches_c_oracle() {
+    if rerun_in(FORMATS, "ibuf_zip_merge_matches_c_oracle") {
+        return;
+    }
     if let Ok(mode) = std::env::var("IBUF_ORACLE_CHILD") {
         let dir = PathBuf::from(std::env::var("IBUF_ORACLE_DIR").unwrap());
         c_child(&mode, &dir);
@@ -429,6 +437,9 @@ fn ibuf_zip_merge_matches_c_oracle() {
 /// those entries; the pages must again be byte-identical.
 #[test]
 fn ibuf_zip_rust_buffers_c_merges() {
+    if rerun_in(FORMATS, "ibuf_zip_rust_buffers_c_merges") {
+        return;
+    }
     if let Ok(mode) = std::env::var("IBUF_ORACLE_CHILD") {
         let dir = PathBuf::from(std::env::var("IBUF_ORACLE_DIR").unwrap());
         c_child(&mode, &dir);

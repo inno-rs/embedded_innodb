@@ -171,9 +171,8 @@ impl RowIndex {
         let mut restore = false;
         if index.type_ & DICT_NORMALIZED != 0 {
             for f in &mut fields[..index.n_unique_in_tree()] {
-                // Without the charset, which the comparison of typed
-                // records does not see either: it is not set yet in a new
-                // table, only when the dictionary loads the table again.
+                // Without the charset: it is not set yet in a new table,
+                // only when the dictionary loads the table again.
                 f.prtype &= 0xFFFF;
                 let k = KeyCol::of(f);
                 *f = FieldDef::encoded(k.fixed_len());

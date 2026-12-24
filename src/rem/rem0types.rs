@@ -16,7 +16,7 @@ use crate::{
         DATA_SYS_CHILD, DType,
     },
     innodb::innodb0types::{PageId, PageNo, SpaceId},
-    rem::rem0cmp::{ClientCmp, client_cmp},
+    rem::rem0cmp::{ClientCmp, default_client_cmp},
 };
 
 /// `REC_MAX_N_FIELDS`.
@@ -206,7 +206,7 @@ pub struct IndexDef {
     pub fields: Vec<FieldDef>,
     /// `index->n_nullable`.
     pub n_nullable: usize,
-    /// `index->cmp_ctx` / `ib_client_compare`: compares client types.
+    /// Compares client types.
     pub cmp: ClientCmp,
     /// `dict_table_get_format(index->table) >= DICT_TF_FORMAT_ZIP`
     /// (`ROW_FORMAT=DYNAMIC` or `COMPRESSED`): externally stored columns
@@ -240,7 +240,7 @@ impl IndexDef {
             n_uniq,
             fields,
             n_nullable,
-            cmp: client_cmp,
+            cmp: default_client_cmp,
             format_zip: false,
             restore: false,
         }
