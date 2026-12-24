@@ -45,11 +45,12 @@
 //! log free-limit checkpoint (`log_fsp_current_free_limit_set_and_checkpoint`).
 
 use tracing::error;
+use zerocopy::FromBytes;
 
 use crate::{
     fil::fil0types::{
-        FIL_PAGE_DATA, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID, FIL_PAGE_TYPE,
-        FILL_NULL, FilPageType,
+        FIL_PAGE_DATA, FIL_PAGE_OFFSET, FIL_PAGE_SPACE_ID, FILL_NULL,
+        FilHeader, FilPageType,
     },
     fsp::{
         fsp0io::FspIo,
@@ -73,7 +74,7 @@ use crate::{
         log0recv::{MlogBody, MlogRecord},
     },
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
-    page::page0types::{PageWrite, Sub, be, checked_range},
+    page::page0types::{PageWrite, Sub, be, checked_range, set},
 };
 
 pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
@@ -892,7 +893,8 @@ async fn set_page_type<IO: FilePages + ?Sized>(
     page_no: PageNo,
     ty: FilPageType,
 ) -> Result<(), DbErr> {
-    io.page_mut(space, page_no).await?.write_u16(FIL_PAGE_TYPE, ty as u16);
+    let mut p = io.page_mut(space, page_no).await?;
+    set!(p, FilHeader, page_type, ty as u16);
     Ok(())
 }
 
@@ -975,7 +977,7 @@ pub fn fsp_header_init_fields(page: &mut [u8], space: SpaceId, flags: u32) {
 /// `None` if the header and FIL copies disagree.
 pub fn fsp_header_get_space_id(page: &[u8]) -> Option<SpaceId> {
     let fsp_id = be::u32_at(page, FSP_HEADER_OFFSET + FSP_SPACE_ID).ok()?;
-    let id = be::u32_at(page, FIL_PAGE_SPACE_ID).ok()?;
+    let id = FilHeader::ref_from_prefix(page).ok()?.0.space_id.get();
     (id == fsp_id).then_some(id)
 }
 
@@ -1010,7 +1012,7 @@ pub async fn fsp_header_init<IO: FspIo + ?Sized>(
     create_and_init_page(io, space, 0).await?;
     {
         let mut p = io.page_mut(space, 0).await?;
-        p.write_u16(FIL_PAGE_TYPE, FilPageType::FspHdr as u16);
+        set!(p, FilHeader, page_type, FilPageType::FspHdr as u16);
         let mut h = FspHeader::new_checked(p)?;
         h.set_space_id(space);
         h.set_not_used(0);
@@ -1495,7 +1497,7 @@ async fn fsp_alloc_seg_inode_page<IO: FspIo + ?Sized>(
     {
         let zip_size = zip_size_of(io, space)?;
         let mut p = io.page_mut(space, page_no).await?;
-        p.write_u16(FIL_PAGE_TYPE, FilPageType::Inode as u16);
+        set!(p, FilHeader, page_type, FilPageType::Inode as u16);
         let mut ip = InodePage::new_checked_zip(p, zip_size)?;
         for i in 0..ip.n_inodes() {
             ip.inode_mut(i)?.set_id(0);

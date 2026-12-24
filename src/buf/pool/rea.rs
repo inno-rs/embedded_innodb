@@ -11,7 +11,7 @@
 //! background, entering the LRU list at the midpoint.
 
 use crate::{
-    fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_PREV},
+    fil::fil0types::FilHeader,
     fsp::fsp0types::FSP_IBUF_BITMAP_OFFSET,
     innodb::innodb0types::{PageId, PageNo, UNIV_PAGE_SIZE},
 };
@@ -105,9 +105,8 @@ pub(crate) fn linear_read_ahead_pages(
     }
     // The natural predecessor and successor of the page (B-tree leaf
     // neighbours); nonsense values only make the read useless.
-    let be =
-        |o: usize| u32::from_be_bytes(frame[o..o + 4].try_into().unwrap());
-    let (prev, next) = (be(FIL_PAGE_PREV), be(FIL_PAGE_NEXT));
+    let h = FilHeader::of(frame);
+    let (prev, next) = (h.prev.get(), h.next.get());
     let new_offset = if offset == low && next == offset + 1 {
         prev
     } else if offset == high - 1 && prev == offset.wrapping_sub(1) {
@@ -135,6 +134,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_PREV};
 
     struct Fake {
         frames: usize,

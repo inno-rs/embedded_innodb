@@ -19,7 +19,7 @@ use crate::{
         dict0mem::{DictIndex, DictName, DictTable, FIL_NULL},
         dict0rec::{SysIndexesRow, SysRec, rec_decode_redundant, sys_indexes},
     },
-    fil::fil0types::{FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_NEXT},
+    fil::fil0types::{FIL_IBD_FILE_INITIAL_SIZE, FilHeader},
     fsp::fsp0fsp::fsp_header_init,
     innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::page0page::{
@@ -645,9 +645,7 @@ impl PageSysTableReader {
             / UNIV_PAGE_SIZE;
         let mut out = vec![page_no];
         loop {
-            let next = u32::from_be_bytes(
-                p[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4].try_into().expect("4"),
-            );
+            let next = FilHeader::of(p).next.get();
             if next == FIL_NULL {
                 return Ok(out);
             }

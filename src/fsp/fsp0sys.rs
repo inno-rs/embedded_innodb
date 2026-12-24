@@ -8,7 +8,7 @@
 //! B-tree layer (L5) creates its trees on segments itself.
 
 use crate::{
-    fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_PREV, FILL_NULL},
+    fil::fil0types::{FILL_NULL, FilHeader},
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page, fseg_create, fseg_free,
@@ -27,7 +27,7 @@ use crate::{
             PAGE_BTR_SEG_LEAF, PAGE_DATA, PAGE_HEADER, page_create_logged,
             page_set_index_id_logged, page_set_level_logged,
         },
-        page0types::{PageWrite, be},
+        page0types::{PageWrite, be, set},
     },
 };
 
@@ -81,8 +81,8 @@ async fn index_root_page_init<IO: FspIo + ?Sized>(
         page_set_index_id_logged(f, index_id, r);
         Ok::<_, DbErr>(())
     })?;
-    p.write_u32(FIL_PAGE_NEXT, FILL_NULL);
-    p.write_u32(FIL_PAGE_PREV, FILL_NULL);
+    set!(p, FilHeader, next, FILL_NULL);
+    set!(p, FilHeader, prev, FILL_NULL);
     Ok(())
 }
 

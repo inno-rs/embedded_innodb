@@ -20,10 +20,10 @@ use parking_lot::Mutex;
 use tracing::warn;
 
 use crate::{
-    fil::fil0types::FIL_PAGE_FILE_FLUSH_LSN,
+    fil::fil0types::FilHeader,
     fsp::fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_ID},
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
-    mach::mach0data::{mach_read_from_4, mach_read_from_8},
+    mach::mach0data::mach_read_from_4,
     os::{
         os0file::CreateMode,
         os0io::{IoBackend, IoFile},
@@ -407,7 +407,7 @@ impl FilePageStore {
         for f in files {
             let page =
                 f.file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await?;
-            let lsn = mach_read_from_8(&page[FIL_PAGE_FILE_FLUSH_LSN..]);
+            let lsn = FilHeader::of(&page).file_flush_lsn.get();
             min = min.min(lsn);
             max = max.max(lsn);
         }

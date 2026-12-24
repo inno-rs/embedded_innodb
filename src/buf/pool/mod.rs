@@ -72,17 +72,14 @@ pub use wal::{LsnSource, NoRedo, WalFlush};
 /// PREV/NEXT = FIL_NULL, type ALLOCATED, FLUSH_LSN 0 (ON_DISK.md section
 /// 2).
 pub fn init_created_frame(f: &mut [u8]) {
-    use crate::fil::fil0types::{
-        FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_NEXT, FIL_PAGE_PREV, FIL_PAGE_TYPE,
-        FILL_NULL as FIL_NULL, FilPageType,
+    use crate::{
+        fil::fil0types::{FILL_NULL as FIL_NULL, FilHeader, FilPageType},
+        page::page0types::{PageWrite, Unlogged, set},
     };
-    const FIL_PAGE_TYPE_ALLOCATED: u16 = FilPageType::Allocated as u16;
     f.fill(0);
-    f[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
-        .copy_from_slice(&FIL_NULL.to_be_bytes());
-    f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
-        .copy_from_slice(&FIL_NULL.to_be_bytes());
-    f[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
-        .copy_from_slice(&FIL_PAGE_TYPE_ALLOCATED.to_be_bytes());
-    f[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+    let mut f = Unlogged(f);
+    set!(f, FilHeader, prev, FIL_NULL);
+    set!(f, FilHeader, next, FIL_NULL);
+    set!(f, FilHeader, page_type, FilPageType::Allocated as u16);
+    set!(f, FilHeader, file_flush_lsn, 0u64);
 }

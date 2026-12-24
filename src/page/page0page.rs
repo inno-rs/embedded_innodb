@@ -26,7 +26,15 @@
 //! (`MLOG_REC_INSERT`, `MLOG_LIST_*_DELETE`, `MLOG_PAGE_REORGANIZE`, ...)
 //! and redo apply replays the same functions.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    mem::{offset_of, size_of},
+};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U64},
+};
 
 use crate::{
     data::data0types::{
@@ -34,14 +42,18 @@ use crate::{
         DType,
     },
     fil::fil0types::{
-        FIL_PAGE_DATA_END, FIL_PAGE_TYPE, FSEG_HEADER_SIZE, FSEG_PAGE_DATA,
+        FIL_PAGE_DATA_END, FSEG_HEADER_SIZE, FSEG_PAGE_DATA, FilHeader,
         FilPageType,
     },
+    fsp::fsp0types::SegHeader,
     innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
     page::{
-        page0types::{NoLog, Page, PageRedo, mlog_write_u16, mlog_write_u64},
+        page0types::{
+            NoLog, PageRedo, PageWrite, Unlogged, mlog_write_u16,
+            mlog_write_u64, set,
+        },
         page0zip::{
             PageZipDes, page_zip_compress, page_zip_decompress_low,
             page_zip_dir_delete, page_zip_write_header,
@@ -102,6 +114,93 @@ pub const PAGE_BTR_IBUF_FREE_LIST_NODE: usize = PAGE_BTR_SEG_LEAF;
 pub const PAGE_BTR_SEG_TOP: usize = 36 + FSEG_HEADER_SIZE;
 /// `PAGE_DATA`: start of the record heap.
 pub const PAGE_DATA: usize = PAGE_HEADER + 36 + 2 * FSEG_HEADER_SIZE;
+
+/// The index page header (`PAGE_HEADER` to `PAGE_DATA`). [`IndexPage`]
+/// has it at its place in the page.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct PageHeader {
+    /// `PAGE_N_DIR_SLOTS`: number of directory slots.
+    pub n_dir_slots: U16,
+    /// `PAGE_HEAP_TOP`: offset of the first byte past the record heap.
+    pub heap_top: U16,
+    /// `PAGE_N_HEAP`: records in the heap; bit 15 = COMPACT format. See
+    /// [`page_dir_get_n_heap`] and [`page_is_comp`].
+    pub n_heap: U16,
+    /// `PAGE_FREE`: head of the free record list.
+    pub free: U16,
+    /// `PAGE_GARBAGE`: bytes in deleted records.
+    pub garbage: U16,
+    /// `PAGE_LAST_INSERT`: the last inserted record, or 0.
+    pub last_insert: U16,
+    /// `PAGE_DIRECTION`: the direction of the last inserts.
+    pub direction: U16,
+    /// `PAGE_N_DIRECTION`: consecutive inserts in that direction.
+    pub n_direction: U16,
+    /// `PAGE_N_RECS`: user records on the page.
+    pub n_recs: U16,
+    /// `PAGE_MAX_TRX_ID`: highest id of a trx that may have modified a
+    /// record (secondary index leaves only).
+    pub max_trx_id: U64,
+    /// `PAGE_LEVEL`: 0 for leaves.
+    pub level: U16,
+    /// `PAGE_INDEX_ID`.
+    pub index_id: U64,
+    /// `PAGE_BTR_SEG_LEAF`: the leaf segment header (root only). The
+    /// insert buffer tree has the list addresses `PAGE_BTR_IBUF_FREE_LIST`
+    /// and `PAGE_BTR_IBUF_FREE_LIST_NODE` here; use the offset for those.
+    pub seg_leaf: SegHeader,
+    /// `PAGE_BTR_SEG_TOP`: the non-leaf segment header (root only).
+    pub seg_top: SegHeader,
+}
+
+/// The headers of an index page, from the start of the page to
+/// `PAGE_DATA`.
+///
+/// Read it with [`IndexPage::of`], write its fields with
+/// [`set!`](crate::page::page0types::set). Like [`FilHeader`], neither
+/// struct may derive `IntoBytes`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct IndexPage {
+    /// The FIL header.
+    pub fil: FilHeader,
+    /// The index page header.
+    pub page: PageHeader,
+}
+
+const _: () = {
+    assert!(offset_of!(PageHeader, n_dir_slots) == PAGE_N_DIR_SLOTS);
+    assert!(offset_of!(PageHeader, heap_top) == PAGE_HEAP_TOP);
+    assert!(offset_of!(PageHeader, n_heap) == PAGE_N_HEAP);
+    assert!(offset_of!(PageHeader, free) == PAGE_FREE);
+    assert!(offset_of!(PageHeader, garbage) == PAGE_GARBAGE);
+    assert!(offset_of!(PageHeader, last_insert) == PAGE_LAST_INSERT);
+    assert!(offset_of!(PageHeader, direction) == PAGE_DIRECTION);
+    assert!(offset_of!(PageHeader, n_direction) == PAGE_N_DIRECTION);
+    assert!(offset_of!(PageHeader, n_recs) == PAGE_N_RECS);
+    assert!(offset_of!(PageHeader, max_trx_id) == PAGE_MAX_TRX_ID);
+    assert!(offset_of!(PageHeader, level) == PAGE_LEVEL);
+    assert!(offset_of!(PageHeader, index_id) == PAGE_INDEX_ID);
+    assert!(offset_of!(PageHeader, seg_leaf) == PAGE_BTR_SEG_LEAF);
+    assert!(offset_of!(PageHeader, seg_top) == PAGE_BTR_SEG_TOP);
+    assert!(size_of::<PageHeader>() == PAGE_DATA - PAGE_HEADER);
+    assert!(offset_of!(IndexPage, fil) == 0);
+    assert!(offset_of!(IndexPage, page) == PAGE_HEADER);
+    assert!(size_of::<IndexPage>() == PAGE_DATA);
+};
+
+impl IndexPage {
+    /// The headers of `page`, a slice that starts at a page. Panics if it
+    /// is shorter than the headers (a programming error).
+    #[inline]
+    pub fn of(page: &[u8]) -> &Self {
+        match Self::ref_from_prefix(page) {
+            Ok((h, _)) => h,
+            Err(_) => panic!("{} bytes are no index page", page.len()),
+        }
+    }
+}
 
 /// `PAGE_OLD_INFIMUM`.
 pub const PAGE_OLD_INFIMUM: usize = PAGE_DATA + 1 + REC_N_OLD_EXTRA_BYTES;
@@ -213,20 +312,20 @@ pub fn page_header_set_field_zip(
 /// `page_is_comp`.
 #[inline]
 pub fn page_is_comp(p: &[u8]) -> bool {
-    page_header_get_field(p, PAGE_N_HEAP) & 0x8000 != 0
+    IndexPage::of(p).page.n_heap.get() & 0x8000 != 0
 }
 
 /// `page_dir_get_n_heap`.
 #[inline]
 pub fn page_dir_get_n_heap(p: &[u8]) -> usize {
-    page_header_get_field(p, PAGE_N_HEAP) & 0x7FFF
+    usize::from(IndexPage::of(p).page.n_heap.get()) & 0x7FFF
 }
 
 /// `page_dir_set_n_heap`: keeps the format flag.
 #[inline]
 pub fn page_dir_set_n_heap(p: &mut [u8], n: usize) {
-    let flag = page_header_get_field(p, PAGE_N_HEAP) & 0x8000;
-    page_header_set_field(p, PAGE_N_HEAP, flag | n);
+    let flag = usize::from(IndexPage::of(p).page.n_heap.get()) & 0x8000;
+    set!(Unlogged(p), IndexPage, page.n_heap, (flag | n) as u16);
 }
 
 /// `page_dir_set_n_heap` with a compressed page.
@@ -236,26 +335,26 @@ pub fn page_dir_set_n_heap_zip(
     page_zip: Option<&mut PageZipDes>,
     n: usize,
 ) {
-    let flag = page_header_get_field(p, PAGE_N_HEAP) & 0x8000;
+    let flag = usize::from(IndexPage::of(p).page.n_heap.get()) & 0x8000;
     page_header_set_field_zip(p, page_zip, PAGE_N_HEAP, flag | n);
 }
 
 /// `page_get_n_recs`.
 #[inline]
 pub fn page_get_n_recs(p: &[u8]) -> usize {
-    page_header_get_field(p, PAGE_N_RECS)
+    usize::from(IndexPage::of(p).page.n_recs.get())
 }
 
 /// `page_dir_get_n_slots`.
 #[inline]
 pub fn page_dir_get_n_slots(p: &[u8]) -> usize {
-    page_header_get_field(p, PAGE_N_DIR_SLOTS)
+    usize::from(IndexPage::of(p).page.n_dir_slots.get())
 }
 
 /// `page_dir_set_n_slots`.
 #[inline]
 pub fn page_dir_set_n_slots(p: &mut [u8], n: usize) {
-    page_header_set_field(p, PAGE_N_DIR_SLOTS, n)
+    set!(Unlogged(p), IndexPage, page.n_dir_slots, n as u16)
 }
 
 /// `page_dir_set_n_slots` with a compressed page.
@@ -271,13 +370,13 @@ pub fn page_dir_set_n_slots_zip(
 /// `btr_page_get_level_low`.
 #[inline]
 pub fn page_get_level(p: &[u8]) -> usize {
-    page_header_get_field(p, PAGE_LEVEL)
+    usize::from(IndexPage::of(p).page.level.get())
 }
 
 /// `btr_page_set_level` (unlogged).
 #[inline]
 pub fn page_set_level(p: &mut [u8], level: usize) {
-    page_header_set_field(p, PAGE_LEVEL, level)
+    set!(Unlogged(p), IndexPage, page.level, level as u16)
 }
 
 /// `page_is_leaf`.
@@ -289,35 +388,25 @@ pub fn page_is_leaf(p: &[u8]) -> bool {
 /// `btr_page_get_index_id`.
 #[inline]
 pub fn page_get_index_id(p: &[u8]) -> u64 {
-    u64::from_be_bytes(
-        p[PAGE_HEADER + PAGE_INDEX_ID..PAGE_HEADER + PAGE_INDEX_ID + 8]
-            .try_into()
-            .expect("8 bytes"),
-    )
+    IndexPage::of(p).page.index_id.get()
 }
 
 /// `btr_page_set_index_id` (unlogged).
 #[inline]
 pub fn page_set_index_id(p: &mut [u8], id: u64) {
-    p[PAGE_HEADER + PAGE_INDEX_ID..PAGE_HEADER + PAGE_INDEX_ID + 8]
-        .copy_from_slice(&id.to_be_bytes());
+    set!(Unlogged(p), IndexPage, page.index_id, id);
 }
 
 /// `page_get_max_trx_id`.
 #[inline]
 pub fn page_get_max_trx_id(p: &[u8]) -> TrxId {
-    TrxId(u64::from_be_bytes(
-        p[PAGE_HEADER + PAGE_MAX_TRX_ID..PAGE_HEADER + PAGE_MAX_TRX_ID + 8]
-            .try_into()
-            .expect("8 bytes"),
-    ))
+    TrxId(IndexPage::of(p).page.max_trx_id.get())
 }
 
 /// `page_set_max_trx_id`.
 #[inline]
 pub fn page_set_max_trx_id(p: &mut [u8], id: TrxId) {
-    p[PAGE_HEADER + PAGE_MAX_TRX_ID..PAGE_HEADER + PAGE_MAX_TRX_ID + 8]
-        .copy_from_slice(&id.0.to_be_bytes());
+    set!(Unlogged(p), IndexPage, page.max_trx_id, id.0);
 }
 
 /// `page_update_max_trx_id`: raises `PAGE_MAX_TRX_ID` to `id`.
@@ -450,9 +539,10 @@ pub fn page_header_reset_last_insert_logged(
 
 /// `page_header_reset_last_insert`.
 pub fn page_header_reset_last_insert(p: &mut [u8]) {
-    page_header_set_field(p, PAGE_LAST_INSERT, 0);
-    page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-    page_header_set_field(p, PAGE_N_DIRECTION, 0);
+    let mut w = Unlogged(p);
+    set!(w, IndexPage, page.last_insert, 0u16);
+    set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
+    set!(w, IndexPage, page.n_direction, 0u16);
 }
 
 /// `page_get_infimum_offset`.
@@ -753,8 +843,9 @@ pub fn page_get_data_size(p: &[u8]) -> usize {
     } else {
         PAGE_OLD_SUPREMUM_END
     };
-    (page_header_get_field(p, PAGE_HEAP_TOP) - end)
-        .wrapping_sub(page_header_get_field(p, PAGE_GARBAGE))
+    let h = &IndexPage::of(p).page;
+    (usize::from(h.heap_top.get()) - end)
+        .wrapping_sub(usize::from(h.garbage.get()))
 }
 
 /// `page_get_max_insert_size`: the space for `n_recs` new records on top
@@ -762,7 +853,7 @@ pub fn page_get_data_size(p: &[u8]) -> usize {
 pub fn page_get_max_insert_size(p: &[u8], n_recs: usize) -> usize {
     let comp = page_is_comp(p);
     let end = if comp { PAGE_NEW_SUPREMUM_END } else { PAGE_OLD_SUPREMUM_END };
-    let occupied = page_header_get_field(p, PAGE_HEAP_TOP) - end
+    let occupied = usize::from(IndexPage::of(p).page.heap_top.get()) - end
         + page_dir_calc_reserved_space(n_recs + page_dir_get_n_heap(p) - 2);
     page_get_free_space_of_empty(comp).saturating_sub(occupied)
 }
@@ -797,7 +888,7 @@ pub fn page_mem_alloc_heap(
     if page_get_max_insert_size(p, 1) < need {
         return None;
     }
-    let block = page_header_get_field(p, PAGE_HEAP_TOP);
+    let block = usize::from(IndexPage::of(p).page.heap_top.get());
     page_header_set_field_zip(
         p,
         page_zip.as_deref_mut(),
@@ -818,7 +909,7 @@ pub fn page_mem_alloc_free(
     need: usize,
 ) {
     page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_FREE, next_rec);
-    let garbage = page_header_get_field(p, PAGE_GARBAGE);
+    let garbage = usize::from(IndexPage::of(p).page.garbage.get());
     page_header_set_field_zip(p, page_zip, PAGE_GARBAGE, garbage - need);
 }
 
@@ -832,10 +923,10 @@ pub fn page_mem_free(
     index: &IndexDef,
     offsets: &RecOffsets,
 ) {
-    let free = page_header_get_field(p, PAGE_FREE);
+    let free = usize::from(IndexPage::of(p).page.free.get());
     page_rec_set_next(p, rec, free);
     page_header_set_field_zip(p, page_zip.as_deref_mut(), PAGE_FREE, rec);
-    let garbage = page_header_get_field(p, PAGE_GARBAGE);
+    let garbage = usize::from(IndexPage::of(p).page.garbage.get());
     page_header_set_field_zip(
         p,
         page_zip.as_deref_mut(),
@@ -853,7 +944,7 @@ pub fn page_mem_free(
         ),
         None => {
             let n = page_get_n_recs(p);
-            page_header_set_field(p, PAGE_N_RECS, n - 1);
+            set!(Unlogged(p), IndexPage, page.n_recs, (n - 1) as u16);
         }
     }
 }
@@ -888,8 +979,7 @@ pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
         return Err(DbErr::Corruption);
     }
     let index = IndexDef::dummy(comp);
-    p[FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
-        .copy_from_slice(&(FilPageType::Index as u16).to_be_bytes());
+    set!(Unlogged(p), IndexPage, fil.page_type, FilPageType::Index as u16);
 
     let typ = DType {
         m_type: DATA_VARCHAR as u16,
@@ -928,23 +1018,21 @@ pub fn page_create(p: &mut [u8], comp: bool) -> Result<(), DbErr> {
     rec_set_heap_no(p, supremum, comp, PAGE_HEAP_NO_SUPREMUM);
     let heap_top = supremum + sup_len;
 
-    page_header_set_field(p, PAGE_N_DIR_SLOTS, 2);
-    page_header_set_field(p, PAGE_HEAP_TOP, heap_top);
-    page_header_set_field(
-        p,
-        PAGE_N_HEAP,
-        if comp {
-            0x8000 | PAGE_HEAP_NO_USER_LOW
-        } else {
-            PAGE_HEAP_NO_USER_LOW
-        },
-    );
-    page_header_set_field(p, PAGE_FREE, 0);
-    page_header_set_field(p, PAGE_GARBAGE, 0);
-    page_header_set_field(p, PAGE_LAST_INSERT, 0);
-    page_header_set_field(p, PAGE_DIRECTION, PAGE_NO_DIRECTION);
-    page_header_set_field(p, PAGE_N_DIRECTION, 0);
-    page_header_set_field(p, PAGE_N_RECS, 0);
+    let mut w = Unlogged(&mut *p);
+    set!(w, IndexPage, page.n_dir_slots, 2u16);
+    set!(w, IndexPage, page.heap_top, heap_top as u16);
+    let n_heap = if comp {
+        0x8000 | PAGE_HEAP_NO_USER_LOW
+    } else {
+        PAGE_HEAP_NO_USER_LOW
+    };
+    set!(w, IndexPage, page.n_heap, n_heap as u16);
+    set!(w, IndexPage, page.free, 0u16);
+    set!(w, IndexPage, page.garbage, 0u16);
+    set!(w, IndexPage, page.last_insert, 0u16);
+    set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
+    set!(w, IndexPage, page.n_direction, 0u16);
+    set!(w, IndexPage, page.n_recs, 0u16);
     page_set_max_trx_id(p, TrxId(0));
     p[heap_top..UNIV_PAGE_SIZE - PAGE_EMPTY_DIR_START].fill(0);
 
@@ -973,7 +1061,7 @@ pub fn page_create_zip(
         return corrupt("page_create_zip: not a compact index");
     }
     page_create(p, true)?;
-    wr2(p, PAGE_HEADER + PAGE_LEVEL, level);
+    page_set_level(p, level);
     if !page_zip_compress(page_zip, p, index, Some(r)) {
         return corrupt("page_create_zip: an empty page does not compress");
     }
@@ -1492,13 +1580,13 @@ pub fn page_delete_rec_list_end(
     page_dir_set_n_slots(p, slot_index + 1);
 
     page_rec_set_next(p, prev_rec, sup);
-    let free = page_header_get_field(p, PAGE_FREE);
+    let free = usize::from(IndexPage::of(p).page.free.get());
     page_rec_set_next(p, last_rec, free);
-    page_header_set_field(p, PAGE_FREE, rec);
-    let garbage = page_header_get_field(p, PAGE_GARBAGE);
-    page_header_set_field(p, PAGE_GARBAGE, size + garbage);
+    set!(Unlogged(p), IndexPage, page.free, rec as u16);
+    let garbage = usize::from(IndexPage::of(p).page.garbage.get());
+    set!(Unlogged(p), IndexPage, page.garbage, (size + garbage) as u16);
     let n = page_get_n_recs(p);
-    page_header_set_field(p, PAGE_N_RECS, n - n_recs);
+    set!(Unlogged(p), IndexPage, page.n_recs, (n - n_recs) as u16);
     Ok(())
 }
 
@@ -1713,7 +1801,7 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
     if !(2..=UNIV_PAGE_SIZE / 4).contains(&n_slots) {
         return Err(format!("nonsensical number {n_slots} of page dir slots"));
     }
-    let heap_top = page_header_get_field(p, PAGE_HEAP_TOP);
+    let heap_top = usize::from(IndexPage::of(p).page.heap_top.get());
     if heap_top > page_dir_get_nth_slot(n_slots - 1) {
         return Err(format!(
             "record heap and dir overlap on a page, heap top {heap_top}, dir {}",
@@ -1783,7 +1871,7 @@ pub fn page_simple_validate(p: &[u8]) -> Result<(), String> {
             count + 1
         ));
     }
-    let mut rec = page_header_get_field(p, PAGE_FREE);
+    let mut rec = usize::from(IndexPage::of(p).page.free.get());
     while rec != 0 {
         if rec < page_infimum_for(comp) || rec >= heap_top {
             return Err(format!(
@@ -1907,7 +1995,7 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
             page_get_data_size(p)
         ));
     }
-    let mut rec = page_header_get_field(p, PAGE_FREE);
+    let mut rec = usize::from(IndexPage::of(p).page.free.get());
     while rec != 0 {
         let offsets = rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
         page_rec_validate(p, rec, &offsets)?;
@@ -1943,52 +2031,25 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
 
 /// `page_header_print`.
 pub fn page_header_print(p: &[u8]) -> String {
+    let h = &IndexPage::of(p).page;
     let mut s = String::new();
     let _ = write!(
         s,
         "n_dir_slots {}, heap_top {}, n_heap {}, free {}, garbage {}, last_insert {}, \
          direction {}, n_direction {}, n_recs {}, level {}, comp {}",
         page_dir_get_n_slots(p),
-        page_header_get_field(p, PAGE_HEAP_TOP),
+        h.heap_top.get(),
         page_dir_get_n_heap(p),
-        page_header_get_field(p, PAGE_FREE),
-        page_header_get_field(p, PAGE_GARBAGE),
-        page_header_get_field(p, PAGE_LAST_INSERT),
-        page_header_get_field(p, PAGE_DIRECTION),
-        page_header_get_field(p, PAGE_N_DIRECTION),
+        h.free.get(),
+        h.garbage.get(),
+        h.last_insert.get(),
+        h.direction.get(),
+        h.n_direction.get(),
         page_get_n_recs(p),
         page_get_level(p),
         page_is_comp(p),
     );
     s
-}
-
-// ---------------------------------------------------------------------------
-// Compatibility view for code that formats pages through `Page<B>`.
-
-/// A thin wrapper used by the system tablespace bootstrap
-/// (`fsp0sys::index_root_page_init`) to create REDUNDANT index pages.
-pub struct IndexPage<B> {
-    page: Page<B>,
-}
-
-impl<B: AsRef<[u8]>> IndexPage<B> {
-    /// Wraps a page that must already be an index page.
-    pub fn new_checked(buf: B) -> Result<Self, DbErr> {
-        Ok(IndexPage { page: Page::new_checked(buf)? })
-    }
-
-    /// The wrapped page.
-    pub fn page(&self) -> &Page<B> {
-        &self.page
-    }
-}
-
-impl<B: AsRef<[u8]> + AsMut<[u8]>> IndexPage<B> {
-    /// The wrapped page, mutably.
-    pub(crate) fn page_mut(&mut self) -> &mut Page<B> {
-        &mut self.page
-    }
 }
 
 /// Copies `src` and returns it; used where 1.0.6 reads one page while

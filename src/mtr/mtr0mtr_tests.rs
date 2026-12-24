@@ -16,6 +16,8 @@ use crate::{
         tests::conformance::{Env, SPACE, initial_page, pid},
         wal::{LsnSource, RedoWal},
     },
+    fil::fil0types::{FIL_PAGE_NEXT, FilHeader},
+    fsp::fsp0types::FSEG_HDR_PAGE_NO,
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
         log0apply::{RecvRecord, recv_recover_page},
@@ -29,10 +31,16 @@ use crate::{
     },
     mach::mach0data::mach_get_compressed_size,
     mtr::{
-        mtr0mtr::{Mtr, MtrLogSink, NoteFn},
+        mtr0mtr::{Mtr, MtrLogSink, MtrPage, NoteFn},
         mtr0types::{MlogType, MtrLogMode},
     },
-    page::page0types::PageWrite,
+    page::{
+        page0page::{
+            IndexPage, PAGE_BTR_SEG_TOP, PAGE_HEADER, PAGE_INDEX_ID,
+            PAGE_LEVEL, PAGE_N_RECS,
+        },
+        page0types::{PageWrite, Unlogged, set},
+    },
 };
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
@@ -252,6 +260,46 @@ async fn multi_record_group_is_byte_exact() {
         MlogRecord::new(MlogType::MLog4Bytes, SPACE, 200, n(38, 5)),
     ];
     assert_eq!(encode_mtr_group(&recs), golden);
+}
+
+/// The page and the record group after `f` wrote to page 3.
+async fn written(f: impl FnOnce(&mut MtrPage<'_>)) -> (Vec<u8>, Vec<u8>) {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log);
+    let s = m.get_x(pid(3)).await.unwrap();
+    f(&mut m.page_mut(s));
+    let page = m.page(s).as_bytes().to_vec();
+    m.commit().await.unwrap().unwrap();
+    (page, log.last())
+}
+
+/// `set!` on an `MtrPage` gives the page and the redo record of the
+/// `write_*` call for the width of the field; on an `Unlogged` the page.
+#[tokio::test]
+async fn set_is_the_write_call_of_the_field_width() {
+    macro_rules! check {
+        ($header:ty, $($field:ident).+, $v:expr, $write:ident, $off:expr) => {
+            let by_set = written(|p| set!(p, $header, $($field).+, $v)).await;
+            let by_call = written(|p| p.$write($off, $v)).await;
+            assert_eq!(by_set, by_call);
+            assert_ne!(by_set.0[..], initial_page(3)[..]);
+            let mut page = initial_page(3).to_vec();
+            set!(Unlogged(&mut page), $header, $($field).+, $v);
+            assert_eq!(page, by_call.0);
+        };
+    }
+    check!(FilHeader, next, 0xDEAD_BEEFu32, write_u32, FIL_PAGE_NEXT);
+    check!(IndexPage, fil.next, 0xDEAD_BEEFu32, write_u32, FIL_PAGE_NEXT);
+    let n_recs = PAGE_HEADER + PAGE_N_RECS;
+    check!(IndexPage, page.n_recs, 0x1234u16, write_u16, n_recs);
+    let level = PAGE_HEADER + PAGE_LEVEL;
+    check!(IndexPage, page.level, 0x1234u16, write_u16, level);
+    let id = PAGE_HEADER + PAGE_INDEX_ID;
+    check!(IndexPage, page.index_id, 0x0102_0304_0506_0708u64, write_u64, id);
+    let seg = PAGE_HEADER + PAGE_BTR_SEG_TOP + FSEG_HDR_PAGE_NO;
+    check!(IndexPage, page.seg_top.page_no, 77u32, write_u32, seg);
 }
 
 /// Higher-level records go through `logged` / `log_record` unchanged and

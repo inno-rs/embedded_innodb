@@ -51,8 +51,7 @@ use tracing::{error, warn};
 use crate::{
     buf::buf0checksum::buf_flush_init_for_writing,
     fil::fil0types::{
-        FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
-        FIL_SPACE_MAGIC_N, FilType,
+        FIL_IBD_FILE_INITIAL_SIZE, FIL_SPACE_MAGIC_N, FilHeader, FilType,
     },
     fsp::{
         fsp0fsp::fsp_header_init_fields,
@@ -61,11 +60,11 @@ use crate::{
     innodb::innodb0types::{
         DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
-    mach::mach0data::mach_write_to_4,
     os::{
         os0file::{CreateMode, IORequest},
         os0io::{IoBackend, IoFile, RawBuf, default_backend},
     },
+    page::page0types::{PageWrite, Unlogged, set},
     srv::srv0srv::Config,
     ut::ut0dbg::ut_a,
 };
@@ -1303,13 +1302,11 @@ impl Fil {
             return Err(DbErr::TablespaceDeleted);
         };
         let n = space.nodes().nodes.len();
-        let off = crate::fil::fil0types::FIL_PAGE_FILE_FLUSH_LSN as u64;
         for idx in 0..n {
             let file = self.node_file(&space, idx).await?;
             let mut page =
                 file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await?;
-            page[off as usize..off as usize + 8]
-                .copy_from_slice(&lsn.to_be_bytes());
+            set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
             file.write_all_at(page, 0).await?;
             file.fsync().await?;
         }
@@ -1346,7 +1343,7 @@ pub fn fil_initial_page0(
 ) -> Vec<u8> {
     let mut page = vec![0u8; UNIV_PAGE_SIZE];
     fsp_header_init_fields(&mut page, space_id, flags);
-    mach_write_to_4(&mut page[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..], space_id);
+    set!(Unlogged(&mut page), FilHeader, space_id, space_id);
     if zip_size == 0 {
         let frame: &mut [u8; UNIV_PAGE_SIZE] =
             page.as_mut_slice().try_into().expect("page sized");

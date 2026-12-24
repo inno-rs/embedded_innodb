@@ -54,6 +54,30 @@ At the time of writing, little-endian encoding is still used for on-disk fields 
 headers). These are compatibility bugs to fix during the respective rewrites;
 `grep -rn "_le_bytes" src/` is a quick audit.
 
+## Header fields
+
+The FIL header and the index page header are structs: `FilHeader`, and
+`IndexPage`, which has the fields of both. Read a field in place, and write it with
+`set!`, which takes the offset and the width from the field:
+
+```rust
+let next = FilHeader::of(page).next.get();
+let n = IndexPage::of(page).page.n_recs.get();
+
+set!(page, IndexPage, fil.next, 5u32);    // MLOG_4BYTES
+set!(page, IndexPage, page.n_recs, 7u16); // MLOG_2BYTES
+```
+
+- `set!` makes the `PageWrite` call for that width. An `MtrPage` logs it. Wrap a
+  slice in `Unlogged` only if the change is logged in another way, for example by
+  the record of a whole insert.
+- The slice must start where the struct does. `of` panics if it is too short; use
+  `ref_from_prefix` where that has to be an error.
+- Header structs must not derive `IntoBytes`. Without it a mutable view does not
+  compile, so no write can miss its redo record.
+- On a page that may be compressed, use the functions that also change the
+  compressed copy, such as `btr_page_set_next` or `page_header_set_field_zip`.
+
 ## Latch order
 
 Acquire latches in InnoDB's order: dictionary latch → index tree latch → B+tree

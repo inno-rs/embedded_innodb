@@ -1,5 +1,12 @@
 //! File-space management types and constants (`include/fsp0types.h`).
 
+use std::mem::{offset_of, size_of};
+
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U32},
+};
+
 use crate::innodb::innodb0types::{DbErr, PageNo, UNIV_PAGE_SIZE};
 
 /// The ID of the system tablespace.
@@ -57,6 +64,25 @@ pub const FSEG_HDR_PAGE_NO: usize = 4;
 pub const FSEG_HDR_OFFSET: usize = 8;
 /// `FSEG_HEADER_SIZE`.
 pub const FSEG_HEADER_SIZE: usize = 10;
+
+/// A file segment header (`fseg_header_t`): where the segment's inode is.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SegHeader {
+    /// `FSEG_HDR_SPACE`.
+    pub space: U32,
+    /// `FSEG_HDR_PAGE_NO`.
+    pub page_no: U32,
+    /// `FSEG_HDR_OFFSET`.
+    pub offset: U16,
+}
+
+const _: () = {
+    assert!(offset_of!(SegHeader, space) == FSEG_HDR_SPACE);
+    assert!(offset_of!(SegHeader, page_no) == FSEG_HDR_PAGE_NO);
+    assert!(offset_of!(SegHeader, offset) == FSEG_HDR_OFFSET);
+    assert!(size_of::<SegHeader>() == FSEG_HEADER_SIZE);
+};
 
 // Fixed pages of every tablespace.
 

@@ -42,7 +42,7 @@ use crate::{
         BufPool, BufferPool, GetMode, LatchMode, PageGuard, runtime::BoxFuture,
     },
     data::data0types::DTuple,
-    fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilPageType},
+    fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page, fseg_free_page,
@@ -79,7 +79,7 @@ use crate::{
             page_rec_is_infimum, page_rec_is_supremum,
             page_update_max_trx_id_logged,
         },
-        page0types::PageWrite,
+        page0types::{PageWrite, set},
     },
     rem::{rem0rec::rec_get_converted_size, rem0types::IndexDef},
 };
@@ -385,9 +385,9 @@ impl Ibuf {
                 free_list_node(page_no),
             )
             .await?;
-            FilePages::page_mut(&mut mtr, IBUF_SPACE_ID, page_no)
-                .await?
-                .write_u16(FIL_PAGE_TYPE, FilPageType::IbufFreeList as u16);
+            let mut p =
+                FilePages::page_mut(&mut mtr, IBUF_SPACE_ID, page_no).await?;
+            set!(p, FilHeader, page_type, FilPageType::IbufFreeList as u16);
             {
                 let mut d = self.data.lock();
                 d.seg_size += 1;

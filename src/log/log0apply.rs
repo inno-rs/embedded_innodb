@@ -47,7 +47,7 @@ use crate::{
     fil::fil0types::{
         FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_DATA_END,
         FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_LSN, FIL_PAGE_OFFSET,
-        FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilPageType,
+        FIL_PAGE_TYPE, FSEG_PAGE_DATA, FilHeader, FilPageType,
     },
     innodb::innodb0types::{DbErr, Lsn, TrxId, UNIV_PAGE_SIZE},
     log::log0recv::{
@@ -71,7 +71,7 @@ use crate::{
             page_rec_get_prev, page_rec_is_user_rec, page_reorg_map,
             page_set_max_trx_id,
         },
-        page0types::NoLog,
+        page0types::{NoLog, PageWrite, Unlogged, set},
         page0zip::{
             PageZipDes, page_zip_apply_log_rec_body, page_zip_compress,
             page_zip_write_rec, page_zip_write_trx_id_and_roll_ptr,
@@ -671,7 +671,7 @@ pub const IBUF_BITS_PER_PAGE: usize = 4;
 
 /// ref: ibuf/ibuf0ibuf.c `ibuf_bitmap_page_init` (uncompressed pages).
 pub fn ibuf_bitmap_page_init(p: &mut [u8]) {
-    wr2(p, FIL_PAGE_TYPE, FilPageType::IbufBitmap as usize);
+    set!(Unlogged(p), FilHeader, page_type, FilPageType::IbufBitmap as u16);
     let n = (UNIV_PAGE_SIZE * IBUF_BITS_PER_PAGE).div_ceil(8);
     p[IBUF_BITMAP..IBUF_BITMAP + n].fill(0);
 }
@@ -681,9 +681,9 @@ pub fn ibuf_bitmap_page_init(p: &mut [u8]) {
 ///
 /// ref: fsp/fsp0fsp.c `fsp_init_file_page_low` (uncompressed pages).
 pub fn fsp_init_file_page_low(p: &mut [u8], space: u32, page_no: u32) {
-    mach_write_to_4(&mut p[FIL_PAGE_OFFSET..], page_no);
-    p[FIL_PAGE_LSN..FIL_PAGE_LSN + 8].fill(0);
-    mach_write_to_4(&mut p[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..], space);
+    set!(Unlogged(p), FilHeader, page_no, page_no);
+    set!(Unlogged(p), FilHeader, lsn, 0u64);
+    set!(Unlogged(p), FilHeader, space_id, space);
     p[UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM..].fill(0);
 }
 
@@ -695,7 +695,7 @@ pub fn ibuf_bitmap_page_init_zip(p: &mut [u8], zip_size: usize) {
     if zip_size == 0 {
         return ibuf_bitmap_page_init(p);
     }
-    wr2(p, FIL_PAGE_TYPE, FilPageType::IbufBitmap as usize);
+    set!(Unlogged(p), FilHeader, page_type, FilPageType::IbufBitmap as u16);
     let n = (zip_size * IBUF_BITS_PER_PAGE).div_ceil(8);
     p[IBUF_BITMAP..IBUF_BITMAP + n].fill(0);
 }
@@ -709,8 +709,8 @@ pub fn ibuf_bitmap_page_init_zip(p: &mut [u8], zip_size: usize) {
 /// ref: fsp/fsp0fsp.c `fsp_init_file_page_low` (`page_zip` branch).
 pub fn fsp_init_file_page_low_zip(p: &mut [u8], space: u32, page_no: u32) {
     p.fill(0);
-    mach_write_to_4(&mut p[FIL_PAGE_OFFSET..], page_no);
-    mach_write_to_4(&mut p[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..], space);
+    set!(Unlogged(p), FilHeader, page_no, page_no);
+    set!(Unlogged(p), FilHeader, space_id, space);
 }
 
 /// [`recv_apply_log_rec_body`] for a page of a space whose compressed
@@ -784,7 +784,7 @@ pub fn recv_apply_log_rec_body_page(
         return corrupt("page frame has the wrong size");
     }
     let is_index =
-        || mach_read_from_2(&p[FIL_PAGE_TYPE..]) == FilPageType::Index as u16;
+        || FilHeader::of(p).page_type.get() == FilPageType::Index as u16;
     match (&rec.body, rec.ty) {
         (MlogBody::NBytes { offset, value }, ty) => {
             let o = *offset as usize;

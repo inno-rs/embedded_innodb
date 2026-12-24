@@ -40,7 +40,7 @@ use crate::{
         },
         pool::api::FlushReport,
     },
-    fil::{fil0fil::Fil, fil0types::FIL_PAGE_LSN},
+    fil::{fil0fil::Fil, fil0types::FilHeader},
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
@@ -305,11 +305,7 @@ impl FlushCtx {
                 [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE])
                 .try_into()
                 .expect("page sized");
-            debug_assert!(
-                crate::mach::mach0data::mach_read_from_8(
-                    &page[FIL_PAGE_LSN..]
-                ) <= s.newest
-            );
+            debug_assert!(FilHeader::of(page).lsn.get() <= s.newest);
             buf_flush_init_for_writing(page, s.newest, self.use_checksums);
         }
 

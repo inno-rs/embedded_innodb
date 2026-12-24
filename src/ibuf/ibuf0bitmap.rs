@@ -27,9 +27,11 @@
 //! `FIL_PAGE_IBUF_BITMAP`; in a tablespace 1.0.6 created that is always
 //! the case, but the synthetic spaces of some tests have no bitmap pages.
 
+use zerocopy::FromBytes;
+
 use crate::{
     btr::{btr0btr::frame, btr0io::BtrIo},
-    fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
+    fil::fil0types::{FilHeader, FilPageType},
     fsp::fsp0types::{FSP_IBUF_BITMAP_OFFSET, fsp_page_size},
     fut::fut0fut::FilePages,
     ibuf::ibuf0types::{
@@ -74,9 +76,9 @@ pub fn ibuf_bitmap_bit_pos(
 
 /// Whether `b` is an ibuf bitmap page.
 pub fn is_bitmap_page(b: &[u8]) -> bool {
-    b.len() > FIL_PAGE_TYPE + 1
-        && u16::from_be_bytes([b[FIL_PAGE_TYPE], b[FIL_PAGE_TYPE + 1]])
-            == FilPageType::IbufBitmap as u16
+    FilHeader::ref_from_prefix(b).is_ok_and(|(h, _)| {
+        h.page_type.get() == FilPageType::IbufBitmap as u16
+    })
 }
 
 /// `ibuf_bitmap_page_get_bits`: the bits `bit` of `page_no` on the

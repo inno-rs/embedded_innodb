@@ -22,19 +22,14 @@
 
 use std::ops::Range;
 
+use zerocopy::big_endian::{U16, U32, U64};
+
 use crate::{
-    fil::fil0types::{
-        FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_LSN,
-        FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV, FIL_PAGE_SPACE_ID,
-        FIL_PAGE_SPACE_OR_CHKSUM, FIL_PAGE_TYPE,
-    },
+    fil::fil0types::{FIL_PAGE_END_LSN_OLD_CHKSUM, FilHeader},
     innodb::innodb0types::{
         DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
-    mach::mach0data::{
-        mach_read_from_1, mach_read_from_2, mach_read_from_4,
-        mach_read_from_8, mach_write_to_1,
-    },
+    mach::mach0data::{mach_read_from_1, mach_read_from_4, mach_write_to_1},
 };
 
 /// Returns `off..off + len` if it lies inside a buffer of `buf_len` bytes,
@@ -135,7 +130,60 @@ pub trait PageWrite: AsRef<[u8]> {
     {
         Sub::new(self, off, len)
     }
+
+    /// Writes `v` to a header field at `off`; use [`set!`], which takes the
+    /// offset and the type from the field.
+    fn write_field<S, T: HeaderField>(
+        &mut self,
+        off: usize,
+        _field: fn(&S) -> &T,
+        v: T,
+    ) where
+        Self: Sized,
+    {
+        v.write_to(self, off)
+    }
 }
+
+/// The integer types of header struct fields, each with the [`PageWrite`]
+/// call that stores it.
+pub trait HeaderField {
+    /// Writes the value at `off`.
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize);
+}
+
+impl HeaderField for U16 {
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
+        w.write_u16(off, self.get())
+    }
+}
+
+impl HeaderField for U32 {
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
+        w.write_u32(off, self.get())
+    }
+}
+
+impl HeaderField for U64 {
+    fn write_to<W: PageWrite>(self, w: &mut W, off: usize) {
+        w.write_u64(off, self.get())
+    }
+}
+
+/// Writes one field of a header struct through a [`PageWrite`]:
+/// `set!(page, IndexPage, page.n_recs, 7u16)`. The offset and the width
+/// come from the field, so a value that is too wide does not compile. The
+/// view must start where the struct does.
+macro_rules! set {
+    ($page:expr, $header:ty, $($field:ident).+, $v:expr) => {
+        $page.write_field(
+            ::std::mem::offset_of!($header, $($field).+),
+            |h: &$header| &h.$($field).+,
+            $v.into(),
+        )
+    };
+}
+pub(crate) use set;
 
 impl<W: PageWrite + ?Sized> PageWrite for &mut W {
     fn write_u8(&mut self, off: usize, v: u8) {
@@ -497,53 +545,49 @@ impl<B: AsRef<[u8]>> Page<B> {
         Ok(&self.as_bytes()[r])
     }
 
-    // ---- FIL header (ON_DISK.md section 2); offsets are constants, so
-    // these cannot fail once the length was checked.
-
+    /// The FIL header (ON_DISK.md section 2).
     #[inline]
-    fn fixed_u16(&self, off: usize) -> u16 {
-        mach_read_from_2(&self.as_bytes()[off..off + 2])
+    fn fil(&self) -> &FilHeader {
+        FilHeader::of(self.as_bytes())
     }
+
+    /// A trailer field; the length was checked.
     #[inline]
     fn fixed_u32(&self, off: usize) -> u32 {
         mach_read_from_4(&self.as_bytes()[off..off + 4])
     }
-    #[inline]
-    fn fixed_u64(&self, off: usize) -> u64 {
-        mach_read_from_8(&self.as_bytes()[off..off + 8])
-    }
 
     /// `FIL_PAGE_SPACE_OR_CHKSUM`: the new-formula checksum (bytes 0..4).
     pub fn checksum(&self) -> u32 {
-        self.fixed_u32(FIL_PAGE_SPACE_OR_CHKSUM)
+        self.fil().checksum.get()
     }
     /// `FIL_PAGE_OFFSET`: the page number.
     pub fn page_no(&self) -> PageNo {
-        self.fixed_u32(FIL_PAGE_OFFSET)
+        self.fil().page_no.get()
     }
     /// `FIL_PAGE_PREV`.
     pub fn prev(&self) -> PageNo {
-        self.fixed_u32(FIL_PAGE_PREV)
+        self.fil().prev.get()
     }
     /// `FIL_PAGE_NEXT`.
     pub fn next(&self) -> PageNo {
-        self.fixed_u32(FIL_PAGE_NEXT)
+        self.fil().next.get()
     }
     /// `FIL_PAGE_LSN`: the 8-byte LSN of the newest modification.
     pub fn lsn(&self) -> Lsn {
-        self.fixed_u64(FIL_PAGE_LSN)
+        self.fil().lsn.get()
     }
     /// `FIL_PAGE_TYPE`.
     pub fn page_type(&self) -> u16 {
-        self.fixed_u16(FIL_PAGE_TYPE)
+        self.fil().page_type.get()
     }
     /// `FIL_PAGE_FILE_FLUSH_LSN` (only meaningful on page 0 of space 0).
     pub fn flush_lsn(&self) -> Lsn {
-        self.fixed_u64(FIL_PAGE_FILE_FLUSH_LSN)
+        self.fil().file_flush_lsn.get()
     }
     /// `FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`: the space id.
     pub fn space_id(&self) -> SpaceId {
-        self.fixed_u32(FIL_PAGE_SPACE_ID)
+        self.fil().space_id.get()
     }
     /// The page id stored in the FIL header.
     pub fn page_id(&self) -> PageId {

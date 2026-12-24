@@ -64,7 +64,10 @@ use crate::{
         dict0dict::DictSys,
         dict0err::DictErr,
     },
-    fil::{fil0fil::Fil, fil0types::FilType},
+    fil::{
+        fil0fil::Fil,
+        fil0types::{FilHeader, FilType},
+    },
     fsp::{
         fsp0io::SysAutoExtend,
         fsp0sys::create_system_tablespace,
@@ -86,6 +89,7 @@ use crate::{
         os0file::{CreateMode, OsErrorKind},
         os0io::{FlaggedBackend, IoBackend, default_backend},
     },
+    page::page0types::{PageWrite, Unlogged, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
     srv::{
         srv0conf::{PAGES_PER_MB, SrvConfig},
@@ -99,8 +103,6 @@ use crate::{
     },
 };
 
-/// `FIL_PAGE_FILE_FLUSH_LSN`.
-const FIL_PAGE_FILE_FLUSH_LSN: usize = 26;
 /// `FSP_HEADER_OFFSET + FSP_SPACE_ID`.
 const FSP_SPACE_ID_OFFSET: usize = 38;
 /// `PAGE_ZIP_MIN_SIZE`: the smallest page of a tablespace.
@@ -447,12 +449,7 @@ async fn open_or_create_data_files(
                 };
                 let page0 =
                     file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await?;
-                let lsn = u64::from_be_bytes(
-                    page0
-                        [FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
-                        .try_into()
-                        .expect("8 bytes"),
-                );
+                let lsn = FilHeader::of(&page0).file_flush_lsn.get();
                 min_lsn = min_lsn.min(lsn);
                 max_lsn = max_lsn.max(lsn);
                 one_opened = true;
@@ -1207,8 +1204,7 @@ impl Srv {
         for size in sizes {
             let mut page =
                 self.fil.read(0, first_page, 0, UNIV_PAGE_SIZE).await?;
-            page[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8]
-                .copy_from_slice(&lsn.to_be_bytes());
+            set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
             self.fil.write(0, first_page, 0, &page).await?;
             first_page += size as u32;
         }

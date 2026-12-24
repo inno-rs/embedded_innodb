@@ -19,15 +19,12 @@
 
 use crate::{
     buf::buf0checksum::BUF_NO_CHECKSUM_MAGIC,
-    fil::fil0types::{
-        FIL_PAGE_FILE_FLUSH_LSN, FIL_PAGE_LSN, FIL_PAGE_SPACE_OR_CHKSUM,
-        FIL_PAGE_TYPE, FilPageType,
-    },
+    fil::fil0types::{FilHeader, FilPageType},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
-    mach::mach0data::{
-        mach_read_from_2, mach_read_from_4, mach_write_to_4, mach_write_to_8,
+    page::{
+        page0types::{PageWrite, Unlogged, set},
+        page0zip::{PageZipDes, page_zip_calc_checksum},
     },
-    page::page0zip::{PageZipDes, page_zip_calc_checksum},
 };
 
 /// Which image of a compressed-space page holds its contents (module
@@ -64,7 +61,7 @@ pub fn zip_page_kind(page_type: u16) -> ZipPageKind {
 
 /// `fil_page_get_type` of a page image or frame.
 pub fn fil_page_get_type(page: &[u8]) -> u16 {
-    mach_read_from_2(&page[FIL_PAGE_TYPE..])
+    FilHeader::of(page).page_type.get()
 }
 
 /// The compressed-page branch of `buf_flush_init_for_writing`, on an image
@@ -79,14 +76,14 @@ pub fn buf_flush_init_for_writing_zip(
     newest_lsn: Lsn,
     use_checksums: bool,
 ) {
-    mach_write_to_8(&mut image[FIL_PAGE_LSN..], newest_lsn);
-    image[FIL_PAGE_FILE_FLUSH_LSN..FIL_PAGE_FILE_FLUSH_LSN + 8].fill(0);
+    set!(Unlogged(image), FilHeader, lsn, newest_lsn);
+    set!(Unlogged(image), FilHeader, file_flush_lsn, 0u64);
     let c = if use_checksums {
         page_zip_calc_checksum(image)
     } else {
         BUF_NO_CHECKSUM_MAGIC
     };
-    mach_write_to_4(&mut image[FIL_PAGE_SPACE_OR_CHKSUM..], c);
+    set!(Unlogged(image), FilHeader, checksum, c);
 }
 
 /// The image to write for a compressed-space page, built into `out`
@@ -122,7 +119,7 @@ pub fn buf_page_is_corrupted_zip(image: &[u8], use_checksums: bool) -> bool {
     if !use_checksums {
         return false;
     }
-    let stored = mach_read_from_4(&image[FIL_PAGE_SPACE_OR_CHKSUM..]);
+    let stored = FilHeader::of(image).checksum.get();
     stored != BUF_NO_CHECKSUM_MAGIC && stored != page_zip_calc_checksum(image)
 }
 
@@ -150,7 +147,7 @@ pub fn buf_zip_decompress(
 ) -> bool {
     debug_assert_eq!(frame.len(), UNIV_PAGE_SIZE);
     if check {
-        let stored = mach_read_from_4(&zip.data[FIL_PAGE_SPACE_OR_CHKSUM..]);
+        let stored = FilHeader::of(&zip.data).checksum.get();
         let calc = page_zip_calc_checksum(&zip.data);
         if stored != calc {
             tracing::error!(
@@ -195,17 +192,13 @@ pub fn buf_zip_read_complete(
     frame: &mut [u8],
     use_checksums: bool,
 ) -> Result<(), crate::innodb::innodb0types::DbErr> {
-    use crate::{
-        fil::fil0types::{FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_OFFSET},
-        innodb::innodb0types::DbErr,
-    };
+    use crate::innodb::innodb0types::DbErr;
     if buf_page_is_corrupted_zip(&zip.data, use_checksums) {
         tracing::error!(%id, "compressed page failed the checksum check on read");
         return Err(DbErr::Corruption);
     }
-    let space =
-        mach_read_from_4(&zip.data[FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID..]);
-    let page_no = mach_read_from_4(&zip.data[FIL_PAGE_OFFSET..]);
+    let h = FilHeader::of(&zip.data);
+    let (space, page_no) = (h.space_id.get(), h.page_no.get());
     if (space, page_no) != (id.space_id, id.page_no)
         && (space, page_no) != (0, 0)
     {
