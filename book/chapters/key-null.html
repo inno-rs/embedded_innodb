@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NULL in a normalised key | InnoDB, page by page</title>
+<meta name="description" content="How a normalised key says that a value is missing, why one byte in front of every other value is needed for that, and how NULL differs from an empty text.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>NULL</h1>
+<p class="lead"><code>NULL</code> says that there is no value. In an index it still needs a place, and InnoDB puts it before everything else.</p>
+
+<h2>Writing down nothing</h2>
+<p>The key of <code>NULL</code> has to be smaller than the key of any value. It also has to be different from all of them, and that is the difficult part, because a number can use every byte there is.</p>
+<figure id="mark"></figure>
+<p>It is the same trick for all types. Behind the 01 comes the value, encoded as its type wants it. Behind the 00 comes nothing, because there is nothing to say.</p>
+<p>A column that is declared <code>NOT NULL</code> doesn't need any of this, and its keys don't have the extra byte.</p>
+
+<h2>Nothing and empty</h2>
+<p><code>NULL</code> isn't the same as an empty text. An empty text is a value that happens to have no letters.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Owner</th><th>May be NULL</th><th>NOT NULL</th></tr>
+<tr><td>NULL</td><td data-key="VARCHAR" data-nullable></td><td>not allowed</td></tr>
+<tr><td>'' (empty)</td><td data-key="VARCHAR" data-nullable data-v=""></td><td data-key="VARCHAR" data-v=""></td></tr>
+<tr><td>'Ada'</td><td data-key="VARCHAR" data-nullable data-v="Ada"></td><td data-key="VARCHAR" data-v="Ada"></td></tr>
+</table></div>
+<p>The empty text has only the end mark, 20 01, which <a href="key-text.html">the page on text</a> explains. With the 01 in front it comes after <code>NULL</code>, as it should.</p>
+
+<h2>Why not in the header?</h2>
+<p>InnoDB already has a place for this. Each record begins with a header, and one bit there is enough to say that a field is <code>NULL</code>. For a comparison that is the wrong place.</p>
+<figure id="where"></figure>
+<p>In the leaves of a table's own tree, the columns that aren't part of the key still use the header. Nobody compares them, so the old way is fine and saves room.</p>
+
+<h2>Unique, but not for NULL</h2>
+<p>Two rows with <code>NULL</code> have the same byte, so for memcmp they are equal. But in SQL a missing value isn't equal to another missing value, and a unique index may hold as many of them as it likes.</p>
+<p>So before the engine looks for a duplicate, it checks whether a column of the new key is <code>NULL</code>. If so, there can't be a duplicate, and it doesn't look. For a normalised key this means looking at the first byte of the field instead of the header.</p>
+
+<h2>What it costs</h2>
+<p>There is 1 byte for every row, <code>NULL</code> or not. In the usual <code>COMPACT</code> format, a number or a float costs one more. Its field no longer always has the same length, so the header of the record has to note how long it is. For text and bytes it does that anyway.</p>
+<p>That is little, but every row pays it. It is one more reason to declare a column <code>NOT NULL</code> if it always has a value.</p>
+
+<h2>Try it</h2>
+<p>With “may be NULL” each key gets its extra byte. The buttons beside the values switch them to <code>NULL</code>.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. The check for duplicates is in <code>src/row/row0ins.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-null.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -55,6 +55,7 @@ code { font: inherit; background: var(--wash); padding: .1em .3em; border-radius
 .toc ol { list-style: none; margin: 0; padding: 0; }
 .toc li a { display: grid; grid-template-columns: 2ch 1fr; column-gap: 1ch; padding: 4px 0; color: var(--quiet); text-decoration: none; line-height: 1.4; }
 .toc .sub a { grid-template-columns: 3ch 1fr; padding-left: 3ch; font-size: .8125rem; }
+.toc .deep a { grid-template-columns: 5ch 1fr; padding-left: 4ch; font-size: .75rem; }
 .toc li a:hover { color: var(--violet); }
 .toc li a[aria-current] { color: var(--violet); }
 @media (min-width: 1080px) {
@@ -192,6 +193,9 @@ main hr { border: 0; border-top: 1px solid var(--line); margin: 48px 0; }
 .chapters a > :first-child, .chapters a > :last-child { color: var(--quiet); font-size: .875rem; line-height: 1.7; }
 .chapters .sub { border: 0; }
 .chapters .sub a { grid-template-columns: 3ch minmax(14ch, 26ch) minmax(0, 1fr); padding: 0 0 11px 3.5ch; font-size: .9375rem; }
+.chapters .deep { border: 0; display: flex; flex-wrap: wrap; gap: 2px 2.5ch; padding: 0 0 13px 9.1ch; margin-top: -5px; font-size: .8125rem; }
+.chapters .deep a { display: inline; padding: 0; color: var(--violet); font-size: inherit; line-height: 1.7; }
+.chapters .deep a:hover { text-decoration: underline; text-decoration-color: var(--lilac); }
 .chapters a:hover b { text-decoration: underline; text-decoration-color: var(--lilac); }
 @media (max-width: 640px) {
   .chapters a { grid-template-columns: 2ch minmax(0, 1fr); }

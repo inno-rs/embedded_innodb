@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decimals as normalised keys | InnoDB, page by page</title>
+<meta name="description" content="How a DECIMAL, which is stored as text here, is written into an index key: its sign, the number of its characters, and then the characters.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Decimals</h1>
+<p class="lead">A <code>DECIMAL</code> is for amounts of money, where 0.10 has to be exactly 0.10. This engine stores it as text, digit by digit, and text doesn't sort like numbers.</p>
+
+<h2>Longer is larger</h2>
+<p>When we compare 1250 and 375, we don't begin with the digits. We see that one number is longer, and that settles it. Only when both have the same length do we look at the digits, from the left. The key does it in the same order: first the sign, then the length, then the digits.</p>
+<figure id="order"></figure>
+<p>The length works in front here, and for <a href="key-bytes.html">plain bytes</a> it didn't. There a short value could still be the larger one. With numbers a longer one is always larger, so the length may decide first. It also tells where the number ends, so no end mark is needed.</p>
+<p>And it is fine that a negative number is flipped completely. It has its sign in front, and it is only ever compared byte by byte with others that are flipped as well.</p>
+
+<h2>More than one way to write it</h2>
+<p>Longer is larger only if there are no useless zeros in front. '007' has three characters, and is less than '12'. So everything that doesn't count is taken away first: spaces and the minus sign, and then all plus signs and zeros before the first real digit.</p>
+<figure id="front"></figure>
+<p>The field that holds them is called the restore field. It is at the end of the record and is never compared. Every negative number needs it, because its minus sign has to be kept too.</p>
+<p>Near zero, this rule has a few results worth seeing.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Number</th><th>Characters that count</th><th>Key</th><th>Restore field</th></tr>
+<tr><td>'-0'</td><td>none</td><td data-key="DECIMAL" data-v="-0"></td><td data-key="DECIMAL" data-v="-0" data-part="restore"></td></tr>
+<tr><td>'0'</td><td>none</td><td data-key="DECIMAL" data-v="0"></td><td data-key="DECIMAL" data-v="0" data-part="restore"></td></tr>
+<tr><td>'0.50'</td><td>'.50'</td><td data-key="DECIMAL" data-v="0.50"></td><td data-key="DECIMAL" data-v="0.50" data-part="restore"></td></tr>
+<tr><td>'1.25'</td><td>'1.25'</td><td data-key="DECIMAL" data-v="1.25"></td><td data-key="DECIMAL" data-v="1.25" data-part="restore"></td></tr>
+</table></div>
+<p>A zero has no characters left at all, and is the smallest of those that aren't negative. '-0' is negative by its sign, so it comes right before '0' and isn't equal to it. For <a href="key-floats.html">floats</a> the two zeros are equal. The typed comparison of 1.0.6 makes the same difference, and the key follows it.</p>
+
+<h2>Mind the point</h2>
+<p>For the encoding, the decimal point is a character like the others. It has no idea what it means.</p>
+<figure id="scale"></figure>
+<p>Most databases fix this in the type. A column is a <code>DECIMAL(10,2)</code>, and every number in it is written with two digits behind the point. InnoDB 1.0.6 relies on that as well. This engine keeps the same rule, so that both key formats give the same order.</p>
+
+<h2>What it costs</h2>
+<p>There are 3 bytes in front, one for the sign and two for the length. The minus sign and the leading characters go to the restore field, together with 1 byte for their number. So '12.50' has a key of 8 bytes, and '-12.50' has 8 bytes too, with 2 more in the restore field.</p>
+
+<h2>Try it</h2>
+<p>The two ways to write -7.50 have the same key. The last two examples show the surprises from this page.</p>
+<figure id="encoder"></figure>
+
+<p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. The typed comparison is <code>cmp_decimal</code> in <code>src/rem/rem0cmp.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/keykit.js"></script>
+<script src="js/key-decimals.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
