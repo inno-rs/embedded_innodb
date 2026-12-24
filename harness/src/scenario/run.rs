@@ -122,6 +122,7 @@ impl Scenario {
             On::Model if waits => Some("it has no locks to wait for"),
             On::CLibrary if waits => Some("it does not tell who waits"),
             On::CLibrary if crashes => Some("only our engine is killed"),
+            On::CLibrary => self.c_library_bug,
             _ => None,
         }
     }

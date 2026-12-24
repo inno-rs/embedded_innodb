@@ -53,6 +53,7 @@ pub use crate::{
             self, Deadlock, DuplicateKey, LockWaitTimeout, MissingHistory,
             Readonly, RecordNotFound,
         },
+        TblFmt::{self, Compact, Dynamic, Redundant},
         TrxLevel::{
             self, ReadCommitted, ReadUncommitted, RepeatableRead, Serializable,
         },
@@ -151,11 +152,17 @@ pub struct Scenario {
     title: String,
     /// Each step with "given", "when" or "then".
     steps: Vec<(&'static str, Step)>,
+    /// The bug of the C library that makes it fail.
+    c_library_bug: Option<&'static str>,
 }
 
 /// Starts a scenario. The title says what is true if it passes.
 pub fn scenario(title: &str) -> Scenario {
-    Scenario { title: title.to_owned(), steps: Vec::new() }
+    Scenario {
+        title: title.to_owned(),
+        steps: Vec::new(),
+        c_library_bug: None,
+    }
 }
 
 impl Scenario {
@@ -172,6 +179,12 @@ impl Scenario {
     /// Something that must be true now.
     pub fn then(self, steps: impl Into<Steps>) -> Scenario {
         self.add("then", steps.into())
+    }
+
+    /// Skips the C library, which has the bug `why`.
+    pub fn fails_on_the_c_library(mut self, why: &'static str) -> Scenario {
+        self.c_library_bug = Some(why);
+        self
     }
 
     fn add(mut self, word: &'static str, steps: Steps) -> Scenario {
