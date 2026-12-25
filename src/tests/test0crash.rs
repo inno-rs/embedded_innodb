@@ -61,6 +61,8 @@ struct State {
     suspends: AtomicBool,
     /// The number of the read that fails, counted down; 0: none.
     fail_read: AtomicU64,
+    /// Writes to the log fail.
+    fail_log: AtomicBool,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
     /// Per file: sector -> contents, and the volatile length.
     overlay: parking_lot::Mutex<HashMap<PathBuf, Overlay>>,
@@ -135,6 +137,11 @@ impl CrashIo {
     /// Whether the read of [`CrashIo::fail_read`] has failed.
     pub fn read_failed(&self) -> bool {
         self.0.fail_read.load(Ordering::SeqCst) == 0
+    }
+
+    /// Whether writes to the log fail from now on.
+    pub fn fail_log(&self, on: bool) {
+        self.0.fail_log.store(on, Ordering::SeqCst);
     }
 
     /// Crash now: every later write is lost (nothing is torn).
@@ -279,6 +286,10 @@ impl CrashFile {
     }
 
     fn write(&self, buf: &[u8], offset: u64) -> OsResult<()> {
+        if self.is_log() && self.st.fail_log.load(Ordering::SeqCst) {
+            let e = std::io::Error::from_raw_os_error(5);
+            return Err(err("write", &self.path, e));
+        }
         let mut n = self.st.writes.fetch_add(1, Ordering::SeqCst) + 1;
         let page = !self.is_log()
             && buf.len() >= crate::innodb::innodb0types::UNIV_PAGE_SIZE;
