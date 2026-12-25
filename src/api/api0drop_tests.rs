@@ -1513,3 +1513,69 @@ async fn an_old_cursor_on_an_index_newer_than_the_view(
     p.read_row(&mut t).await.unwrap();
     assert_eq!(t.read_u32(1).unwrap(), Some(1));
 }
+
+/// An index is created with a schema from before a TRUNCATE by the same
+/// transaction, which still has its schema latch.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_schema_of_before_a_truncate(
+    #[values(true, false)] own: bool,
+    #[values(true, false)] undone: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    let d = ddl(&e).await;
+    let mut s = d.index_schema_create("new", "db/t").await.unwrap();
+    s.add_col("b", 0).unwrap();
+    let c = e.open_table("db/t", Some(&d)).await.unwrap();
+    c.truncate().await.unwrap();
+    d.index_create(&s).await.unwrap();
+    if undone {
+        d.rollback().await.unwrap();
+    } else {
+        d.commit().await.unwrap();
+    }
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (1, 7, 0)).await.unwrap();
+    insert(&e, &trx, "db/t", (2, 3, 0)).await.unwrap();
+    if undone {
+        let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(t.open_index_using_name("new").await.is_err());
+    } else {
+        let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut i = t.open_index_using_name("new").await.unwrap();
+        i.set_cluster_access();
+        i.first().await.unwrap();
+        let mut r = i.clust_read_tuple_create();
+        i.read_row(&mut r).await.unwrap();
+        assert_eq!(r.read_u32(0).unwrap(), Some(2));
+    }
+    trx.commit().await.unwrap();
+    all_freed(&e).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 2);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Tuples of before two TRUNCATEs, of which the second is undone, still belong
+/// to their index.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuples_after_an_undone_truncate(#[values(true, false)] own: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    let table = e.open_table("db/t", None).await.unwrap();
+    let c = table.open_index_using_name("by_b").await.unwrap();
+    let mut old = c.sec_search_tuple_create();
+    old.write_u32(0, 70).unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let d = ddl(&e).await;
+    truncate_low(&e, &d, "db/t").await;
+    d.rollback().await.unwrap();
+    let table = e.open_table("db/t", None).await.unwrap();
+    let c = table.open_index_using_name("by_b").await.unwrap();
+    let mut new = c.sec_search_tuple_create();
+    new.copy_from(&old).unwrap();
+    c.tuple_get_cluster_key(&old).unwrap();
+}
