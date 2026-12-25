@@ -70,13 +70,7 @@
 <p>The log files are meant to be the exception, because they have their full length from the start. But many file systems only take the space when something is written there for the first time. If the log finds no space then, this counts as a failed write of the log, and you have to start the engine again.</p>
 
 <h2>What becomes of a dropped call</h2>
-<p>In Rust, you can stop waiting for a call at any time by dropping its future. That happens more often than you may think, for example in every timeout. No change may stay half done then, and nobody is there to ask. So for each kind of call there is a rule:</p>
-<div class="table"><table style="min-width: 0">
-<thead><tr><th>Undone, or finished if it was nearly done</th><th>Finished in the background</th></tr></thead>
-<tbody>
-<tr><td>Inserts, updates and deletes; creating and renaming tables; creating and dropping indexes</td><td>Commit and rollback; dropping and truncating tables; dropping a database; trimming the history; the shutdown</td></tr>
-</tbody></table></div>
-<p>While a drop or a truncation still waits for a lock, or for somebody to close the table, it hasn't begun. If you drop the call then, it gives up. A start that is dropped is finished, and then the engine is shut down again. <a href="cancelled.html">A call that is given up</a> has the details, and shows how to write a timeout.</p>
+<p>In Rust, you can stop waiting for a call at any time by dropping its future, for example in every timeout. That is no failure of the engine, but no change may stay half done then either. An insert, update or delete is finished in the background, unless it fails or would have to wait for a lock. Then it is undone. Creating or renaming a table and changing its indexes is always undone, even if it was nearly done. A commit and a rollback are always finished. The page about <a href="cancelled.html">calls that are given up</a> shows how that works.</p>
 
 <h2>Opening what is left</h2>
 <p>If the engine refuses to start, the best answer is a backup. If there is none, <code>force_recovery</code> lets you open the database without the step that fails. There are six levels, and each one leaves out more than the one before:</p>
