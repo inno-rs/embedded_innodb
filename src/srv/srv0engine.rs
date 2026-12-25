@@ -1366,6 +1366,7 @@ impl Srv {
             adapters,
             ibuf,
             created: false,
+            open_dict_trx: AtomicBool::new(false),
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
             lsn_source: None,
             data_lock: Mutex::new(None),
