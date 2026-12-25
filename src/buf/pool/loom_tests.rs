@@ -3,15 +3,18 @@
 //! Run with:
 //! `RUSTFLAGS="--cfg bufpool_loom" cargo test --release --lib buf::pool::loom_tests`
 //!
-//! Properties: no lost wakeup (loom reports a deadlock if a parked task is
+//! Properties of the latches: no lost wakeup (loom reports a deadlock if a parked task is
 //! never woken), no double X, waiter bits clear once the queue is empty,
-//! and cancellation handoff.
+//! and cancellation handoff. Of the entries of `ArrayPool`: a page isn't
+//! evicted while somebody has it pinned.
 
 use loom::{future::block_on, sync::Arc, thread};
 
 use super::{
     api::LatchMode::{self, Exclusive as X, Shared as S},
+    array::{leave, try_pin},
     park::ParkingLot,
+    sync::{AtomicU32, Ordering},
     word::{LockState, PageWord},
 };
 
@@ -129,5 +132,44 @@ fn cancelled_waiter_hands_over() {
         tc.join().unwrap();
         tw.join().unwrap();
         check_quiescent(&l);
+    });
+}
+
+/// One task pins a frame through its entry, while another evicts the page
+/// in it, writes to the frame and lets go of it. Only the two fences decide
+/// who of them has it, and loom reports it if both use it.
+#[test]
+fn a_page_is_pinned_or_evicted() {
+    struct Pool {
+        entry: AtomicU32,
+        fix: AtomicU32,
+        frame: loom::cell::UnsafeCell<u32>,
+    }
+    const FRAME: u32 = 3;
+    model(|| {
+        let p = Arc::new(Pool {
+            entry: AtomicU32::new(FRAME + 1),
+            fix: AtomicU32::new(0),
+            frame: loom::cell::UnsafeCell::new(7),
+        });
+        let p2 = p.clone();
+        let reader = thread::spawn(move || {
+            let pin = |b| {
+                assert_eq!(b, FRAME);
+                p2.fix.fetch_add(1, Ordering::AcqRel);
+            };
+            if let Some(Some(_)) = try_pin(&p2.entry, pin) {
+                // SAFETY: loom checks that nobody writes to it.
+                p2.frame.with(|f| assert_eq!(unsafe { *f }, 7));
+                p2.fix.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+        let is_pinned = || p.fix.load(Ordering::Acquire) != 0;
+        if leave(&p.entry, FRAME, is_pinned) {
+            // SAFETY: loom checks that nobody reads it.
+            p.frame.with_mut(|f| unsafe { *f = 0 });
+            p.entry.store(0, Ordering::Release);
+        }
+        reader.join().unwrap();
     });
 }

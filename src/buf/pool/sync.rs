@@ -1,7 +1,7 @@
 //! Synchronization primitives used by the latch core, with a `loom` switch.
 //!
-//! The state word ([`super::word`]) and the parking lot ([`super::park`])
-//! use the atomics and the mutex re-exported here. A normal build uses
+//! The state word ([`super::word`]), the parking lot ([`super::park`]) and
+//! the entries of `ArrayPool` ([`super::array`]) use the atomics and the mutex re-exported here. A normal build uses
 //! `std` atomics and `parking_lot::Mutex`; a build with
 //! `RUSTFLAGS="--cfg bufpool_loom"` swaps in `loom`'s model-checked
 //! versions so `loom_tests` can explore every interleaving (design 6.3).
@@ -17,7 +17,10 @@ use crate::ut::ut0sync;
 #[cfg(not(bufpool_loom))]
 pub(crate) use crate::ut::ut0sync::{AtomicU64, Ordering};
 #[cfg(bufpool_loom)]
-pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+// `ArrayPool` maps zeroed memory as such, so they are never Shuttle's.
+#[cfg(not(bufpool_loom))]
+pub(crate) use std::sync::atomic::{AtomicU32, fence};
 
 /// A mutex with an infallible `lock()` (no poisoning).
 #[cfg(not(bufpool_loom))]

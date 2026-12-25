@@ -42,7 +42,7 @@ use std::{
     ptr::NonNull,
     sync::{
         OnceLock,
-        atomic::{AtomicPtr, AtomicU32, Ordering, fence},
+        atomic::{AtomicPtr, Ordering},
     },
     time::Duration,
 };
@@ -57,6 +57,7 @@ use super::{
     core::{Counters, PoolCore},
     evict::{Clock, Evictor, MidpointLru},
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
+    sync::{AtomicU32, fence},
     vm_space::{MAX_SEGS, seg_of, seg_pages, segs_for},
     word::{LockState, TryLock},
 };
@@ -70,6 +71,38 @@ const LEAVING: u32 = 1 << 31;
 /// The descriptor in an entry.
 fn desc_of(entry: u32) -> Option<DescId> {
     (entry & !LEAVING).checked_sub(1)
+}
+
+/// Marks the page in frame `b` as leaving in its entry, unless `is_pinned`
+/// says that a task has pinned the frame (see the module docs).
+pub(super) fn leave(
+    entry: &AtomicU32,
+    b: DescId,
+    is_pinned: impl FnOnce() -> bool,
+) -> bool {
+    entry.store((b + 1) | LEAVING, Ordering::Relaxed);
+    fence(Ordering::SeqCst);
+    if !is_pinned() {
+        return true;
+    }
+    entry.store(b + 1, Ordering::Release);
+    false
+}
+
+/// Pins the frame in `entry` with `pin`. `Some(None)`: there is none.
+/// `None`: try again, the page is leaving or has left.
+pub(super) fn try_pin<P>(
+    entry: &AtomicU32,
+    pin: impl FnOnce(DescId) -> P,
+) -> Option<Option<(DescId, P)>> {
+    let e = entry.load(Ordering::Acquire);
+    let Some(b) = desc_of(e) else { return Some(None) };
+    if e & LEAVING != 0 {
+        return None;
+    }
+    let pin = pin(b);
+    fence(Ordering::SeqCst);
+    (entry.load(Ordering::Acquire) == e).then_some(Some((b, pin)))
 }
 
 /// The memory of a segment: zeroed `AtomicU32`s.
@@ -258,27 +291,16 @@ impl<E: Evictor> ArrayBackend<E> {
         let evictable = m.page_id().is_some()
             && m.oldest() == 0
             && !m.has_flag(F_BEING_WRITTEN | F_READ_IN)
-            && self.leave(b);
+            // Acquire: what a task did before it let go of its pin is done.
+            && leave(self.entry_of(b), b, || {
+                m.fix.load(Ordering::Acquire) != 0
+            });
         if evictable {
             self.discard(b);
         } else {
             core.release(b, LatchMode::Exclusive);
         }
         evictable
-    }
-
-    /// Marks the page in `b` (X held) as leaving, unless a task has pinned
-    /// it (see the module docs).
-    fn leave(&self, b: DescId) -> bool {
-        let entry = self.entry_of(b);
-        entry.store((b + 1) | LEAVING, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
-        // Acquire: what a task did before it let go of its pin is done.
-        if self.base.core.meta(b).fix.load(Ordering::Acquire) == 0 {
-            return true;
-        }
-        entry.store(b + 1, Ordering::Release);
-        false
     }
 
     /// Frees `b` (X held), whose page no entry leads to.
@@ -320,17 +342,10 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
     fn lookup_to_wait(&self, id: PageId) -> Option<Found<'_>> {
         let entry = self.entries.get(id)?;
         loop {
-            let e = entry.load(Ordering::Acquire);
-            let b = desc_of(e)?;
-            if e & LEAVING == 0 {
-                let pin = Fix::new(&self.base.core, b);
-                fence(Ordering::SeqCst);
-                if entry.load(Ordering::Acquire) == e {
-                    return Some(Found {
-                        page: self.place(b),
-                        pin: Some(pin),
-                    });
-                }
+            let pin = |b| Fix::new(&self.base.core, b);
+            if let Some(found) = try_pin(entry, pin) {
+                let (b, pin) = found?;
+                return Some(Found { page: self.place(b), pin: Some(pin) });
             }
             // The evictor is a few instructions away from its decision.
             std::hint::spin_loop();
