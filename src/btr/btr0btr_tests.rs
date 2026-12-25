@@ -19,7 +19,7 @@ pub(crate) mod tests {
         },
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{
-            FsegHeaderRef, InodeRef, fseg_create, fseg_inode_get,
+            FsegHeaderRef, FspHeader, InodeRef, fseg_create, fseg_inode_get,
             fseg_n_reserved_pages_low, fsp_header_init, fsp_validate,
         },
         fsp::fsp0types::Direction,
@@ -1498,6 +1498,37 @@ pub(crate) mod tests {
             assert_eq!(order, want_order);
             assert_eq!(used(&mut io), want);
         }
+    }
+
+    /// The used pages in the extents that the segments share.
+    fn frag_n_used(io: &mut MemBtr) -> u32 {
+        let page = block(io.page(SPACE, 0)).unwrap();
+        FspHeader::new_checked(page).unwrap().frag_n_used()
+    }
+
+    /// The tablespace has room for the first segment of a tree, but not for
+    /// the second. Then nothing stays (trees H9).
+    #[test]
+    fn a_tree_gets_only_one_segment() {
+        let mut n_created = [0; 2];
+        for max in 4..16 {
+            let mut io = MemBtr::new();
+            io.spaces.create_space(SPACE, 4);
+            io.spaces.set_max_size(SPACE, Some(max));
+            block(fsp_header_init(&mut io, SPACE, 4, 0)).unwrap();
+            block(io.commit()).unwrap();
+            let before = frag_n_used(&mut io);
+            let root =
+                block(btr_create(&mut io, DICT_CLUSTERED, SPACE, 7, true));
+            let created = root.unwrap().is_some();
+            block(io.commit()).unwrap();
+            block(fsp_validate(&mut io, SPACE)).unwrap();
+            n_created[usize::from(created)] += 1;
+            if !created {
+                assert_eq!(frag_n_used(&mut io), before, "{max} pages");
+            }
+        }
+        assert!(n_created.iter().all(|&n| n > 0), "{n_created:?}");
     }
 
     /// A tree is freed, and a new one gets the same root page and index id,
