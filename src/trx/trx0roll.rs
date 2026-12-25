@@ -390,7 +390,11 @@ impl Trx {
             if pause == FIRST_PAUSE {
                 warn!("the rollback of transaction {id} has failed: {e}");
             }
-            if let Err(e) = sys.before_next_try(e, &mut pause).await {
+            let again = match sys.may_pass(&e) {
+                true => sys.wait_for_next_try(&mut pause).await,
+                false => Err(e),
+            };
+            if let Err(e) = again {
                 error!(
                     "transaction {id} stays open until the next start: {e}"
                 );
@@ -479,24 +483,26 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(60);
 
 impl TrxSys {
-    /// Waits for `pause`, which grows, after a rollback that nobody else
-    /// would repeat has failed with `e`. An error if there is no use in it:
-    /// `e` won't pass, or a shutdown has begun (`Interrupted`).
-    async fn before_next_try(
-        &self,
-        e: DbErr,
-        pause: &mut Duration,
-    ) -> Result<(), DbErr> {
+    /// Whether a rollback that has failed with `e` may succeed later.
+    fn may_pass(&self, e: &DbErr) -> bool {
         let env = self.io().pool_stack().map(|s| &s.env);
-        let may_pass = match e {
+        if env.is_some_and(|v| v.has_stopped()) {
+            return false;
+        }
+        match e {
             DbErr::IoError | DbErr::OutOfMemory => true,
             // Or no file can grow before the next start.
             DbErr::OutOfFileSpace => env.is_none_or(|v| !v.fil.has_failed()),
             _ => false,
-        };
-        if !may_pass || env.is_some_and(|v| v.has_stopped()) {
-            return Err(e);
         }
+    }
+
+    /// Waits for `pause` before the next try, and makes it longer.
+    /// `Interrupted` if a shutdown begins.
+    async fn wait_for_next_try(
+        &self,
+        pause: &mut Duration,
+    ) -> Result<(), DbErr> {
         tokio::select! {
             () = tokio::time::sleep(*pause) => {}
             () = self.closing() => return Err(DbErr::Interrupted),
@@ -510,40 +516,54 @@ impl TrxSys {
     /// committed ones; prepared transactions are left for the client.
     /// Dropping the table of an interrupted `TRX_DICT_OP_TABLE`
     /// transaction is left to the caller (the dictionary layer).
-    /// A transaction that fails stays open, and the others go on. The first
-    /// error is returned.
+    /// A transaction that fails stays open, and the others go on. After an
+    /// error that may pass, its rollback is tried again when they are done,
+    /// because nobody else would do it. The first other error is returned.
     pub async fn rollback_or_clean_recovered<R: RowUndo>(
         &self,
         recovered: &[Arc<Trx>],
         row: &mut R,
     ) -> Result<(), DbErr> {
         let mut result = Ok(());
-        for trx in recovered {
-            let r = loop {
-                let r = self.end_recovered(trx, row).await;
-                if r != Err(DbErr::OutOfMemory) {
-                    break r;
+        let mut open: Vec<_> = recovered.iter().collect();
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let mut again = Vec::new();
+            for trx in open {
+                let id = trx.id();
+                match self.end_recovered(trx, row).await {
+                    Ok(()) if pause == FIRST_PAUSE => {}
+                    Ok(()) => info!("recovered transaction {id} is ended now"),
+                    // A shutdown came.
+                    Err(DbErr::Interrupted) => {
+                        return Err(DbErr::Interrupted);
+                    }
+                    // One that is committed has no locks, and the next start
+                    // frees its undo logs.
+                    Err(e)
+                        if trx.state() == TrxState::Active
+                            && self.may_pass(&e) =>
+                    {
+                        if pause == FIRST_PAUSE {
+                            warn!("can't end recovered transaction {id}: {e}");
+                        }
+                        again.push(trx);
+                    }
+                    Err(e) => {
+                        error!(
+                            "recovered transaction {id} can't be ended, and \
+                             keeps its locks until the next start: {e}"
+                        );
+                        result = result.and(Err(e));
+                    }
                 }
-                // Nobody else ends it, and there will be free frames again.
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    () = self.closing() => break Err(DbErr::Interrupted),
-                }
-            };
-            if let Err(e) = r {
-                // A shutdown came.
-                if e == DbErr::Interrupted {
-                    return Err(e);
-                }
-                tracing::error!(
-                    "recovered transaction {} can't be ended, and keeps its \
-                     locks until the next start: {e}",
-                    trx.id()
-                );
-                result = result.and(Err(e));
             }
+            if again.is_empty() {
+                return result;
+            }
+            self.wait_for_next_try(&mut pause).await?;
+            open = again;
         }
-        result
     }
 
     async fn end_recovered<R: RowUndo>(
