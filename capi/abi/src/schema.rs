@@ -245,7 +245,7 @@ pub unsafe extern "C" fn ib_index_schema_create(
         let schema = block_on(trx.index_schema_create(name, table_name))??;
         *out = Box::into_raw(Box::new(ib_idx_sch_struct::Standalone {
             schema,
-            trx: trx.clone(),
+            trx,
         }));
         Ok(())
     })

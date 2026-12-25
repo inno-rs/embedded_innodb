@@ -463,6 +463,14 @@ impl LockState {
         id
     }
 
+    /// [`Self::ensure_trx`] for a request of `trx`. An error if it has ended.
+    fn admit(&mut self, trx: &TrxHandle) -> Result<TrxId, DbErr> {
+        if trx.has_ended() {
+            return Err(DbErr::Error);
+        }
+        Ok(self.ensure_trx(trx))
+    }
+
     fn page_locks(&self, page_id: PageId) -> &[LockId] {
         self.rec_hash.get(&page_id).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -2022,7 +2030,7 @@ impl LockSys {
             return Ok(LockStatus::Granted);
         }
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         let req = st.lock_table(trx_id, table_id, mode)?;
         drop(st);
         Ok(self.status(trx_id, req))
@@ -2146,7 +2154,7 @@ impl LockSys {
         trx: &TrxHandle,
     ) -> Result<LockStatus, DbErr> {
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         let req = st.rec_lock(impl_, mode, page, heap_no, index, trx_id)?;
         drop(st);
         Ok(self.status(trx_id, req))
@@ -2242,7 +2250,7 @@ impl LockSys {
             });
         }
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         debug_assert!(
             st.table_has(trx_id, index.table_id, LockMode::IX)
                 || st.table_has(trx_id, index.table_id, LockMode::S)
@@ -2290,7 +2298,7 @@ impl LockSys {
             return Ok(LockStatus::Granted);
         }
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         debug_assert!(st.table_has(trx_id, index.table_id, LockMode::IX));
         if let Some(impl_trx) = impl_trx {
             Self::convert_impl_to_expl(
@@ -2324,7 +2332,7 @@ impl LockSys {
             return Ok(LockStatus::Granted);
         }
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         debug_assert!(st.table_has(trx_id, index.table_id, LockMode::IX));
         let req = st.rec_lock(
             true,
@@ -2401,7 +2409,7 @@ impl LockSys {
         // any other mode.
         debug_assert!(matches!(gap_mode, 0 | LOCK_GAP | LOCK_REC_NOT_GAP));
         let mut st = self.shared.state.lock();
-        let trx_id = st.ensure_trx(trx);
+        let trx_id = st.admit(trx)?;
         debug_assert!(
             mode != LockMode::X
                 || st.table_has(trx_id, index.table_id, LockMode::IX)

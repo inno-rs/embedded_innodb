@@ -1644,10 +1644,7 @@ fn a_transaction_ends_before_its_cursors() {
             );
             assert_eq!(end(trx), SUCCESS);
             let mut id = 0;
-            assert_eq!(
-                ib_index_create(idx, &mut id),
-                code(DbErr::SchemaNotLocked)
-            );
+            assert_eq!(ib_index_create(idx, &mut id), error);
             ib_index_schema_delete(idx);
         }
         assert_eq!(ib_shutdown(0), SUCCESS);
@@ -1938,4 +1935,170 @@ fn a_shutdown_ends_a_callback_that_waits_for_itself() {
         assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
         assert_eq!(visit.join().unwrap(), [code(DbErr::Interrupted)]);
     }
+}
+
+/// Another thread ends a transaction while a call with its handle waits for a
+/// table lock or for the schema latch, and one more call waits for that one
+/// (tables G12). The end waits for both, or they use freed memory, and what
+/// they get is never given back.
+#[test]
+fn a_transaction_ends_during_a_call_with_its_handle() {
+    let ms = std::time::Duration::from_millis;
+    let _serial = SERIAL.lock();
+    let ends: [End; 3] = [ib_trx_commit, ib_trx_rollback, ib_trx_release];
+    for (end, latch) in ends.into_iter().flat_map(|e| [(e, false), (e, true)])
+    {
+        let _dir = start_with_table();
+        // SAFETY: valid arguments and live handles. One thread ends the
+        // transaction after the calls of the others have begun.
+        unsafe {
+            let mut id: ib_id_t = 0;
+            let name = c"test/t".as_ptr();
+            assert_eq!(ib_table_get_id(name, &mut id), SUCCESS);
+            let lock_all = |trx| {
+                let mut c: ib_crsr_t = null_mut();
+                assert_eq!(ib_cursor_open_table(name, trx, &mut c), SUCCESS);
+                let r = ib_cursor_lock(c, 3); // IB_LOCK_X
+                assert_eq!(ib_cursor_close(c), SUCCESS);
+                r
+            };
+            let holder = ib_trx_begin(2);
+            assert_eq!(
+                match latch {
+                    true => ib_schema_lock_exclusive(holder),
+                    false => lock_all(holder),
+                },
+                SUCCESS
+            );
+            let trx = ib_trx_begin(2);
+            let shared = std::sync::Arc::downgrade(&(*trx).trx);
+            let trx = Moved(trx);
+            let wait = std::thread::spawn(move || match latch {
+                true => ib_schema_lock_exclusive(trx.get()),
+                false => ib_table_lock(trx.get(), id, 1), // IB_LOCK_IX
+            });
+            std::thread::sleep(ms(200));
+            let next = std::thread::spawn(move || {
+                ib_savepoint_release(trx.get(), c"s".as_ptr().cast(), 1)
+            });
+            std::thread::sleep(ms(200));
+            let ended = std::thread::spawn(move || end(trx.get()));
+            std::thread::sleep(ms(200));
+            assert!(!wait.is_finished() && !next.is_finished());
+            assert!(!ended.is_finished(), "it ends under a call");
+            assert!(shared.strong_count() > 0);
+
+            assert_eq!(ib_trx_commit(holder), SUCCESS);
+            assert_eq!(wait.join().unwrap(), SUCCESS);
+            assert_eq!(next.join().unwrap(), code(DbErr::NoSavepoint));
+            assert_eq!(ended.join().unwrap(), SUCCESS);
+            assert_eq!(shared.strong_count(), 0);
+            // Nobody has a lock or the latch any more.
+            let v = 1 as c_ulong;
+            assert_eq!(cfg_set(c"lock_wait_timeout".as_ptr(), v), SUCCESS);
+            let other = ib_trx_begin(2);
+            assert_eq!(lock_all(other), SUCCESS);
+            assert_eq!(ib_schema_lock_exclusive(other), SUCCESS);
+            assert_eq!(ib_trx_commit(other), SUCCESS);
+            assert_eq!(ib_shutdown(0), SUCCESS);
+        }
+    }
+}
+
+/// A schema visitor ends the transaction of its visit (tables G12). This
+/// doesn't wait for the visit, which goes on without the transaction.
+#[test]
+fn a_visitor_ends_the_transaction_of_its_visit() {
+    struct Visit {
+        trx: ib_trx_t,
+        end: End,
+        ended: Vec<ib_err_t>,
+        seen: usize,
+    }
+    impl Visit {
+        /// # Safety
+        ///
+        /// The transaction is live before the first call.
+        unsafe fn step(&mut self) -> c_int {
+            self.seen += 1;
+            if !self.trx.is_null() {
+                let trx = std::mem::replace(&mut self.trx, null_mut());
+                // SAFETY: as documented; this is its last use.
+                self.ended.push(unsafe { (self.end)(trx) });
+            }
+            0
+        }
+    }
+    unsafe extern "C" fn name(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _len: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Visit`.
+        unsafe { (*arg.cast::<Visit>()).step() }
+    }
+    unsafe extern "C" fn table(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _format: ib_tbl_fmt_t,
+        _page_size: ib_ulint_t,
+        _n_cols: c_int,
+        _n_indexes: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Visit`.
+        unsafe { (*arg.cast::<Visit>()).step() }
+    }
+    unsafe extern "C" fn column(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _type: ib_col_type_t,
+        _len: ib_ulint_t,
+        _attr: ib_col_attr_t,
+    ) -> c_int {
+        // SAFETY: the test passes a `Visit`.
+        unsafe { (*arg.cast::<Visit>()).step() }
+    }
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let ends: [End; 3] = [ib_trx_commit, ib_trx_rollback, ib_trx_release];
+    for (end, all) in ends.into_iter().flat_map(|e| [(e, false), (e, true)]) {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: valid arguments and live handles throughout.
+            unsafe {
+                let trx = ib_trx_begin(2);
+                assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+                let mut v = Visit { trx, end, ended: vec![], seen: 0 };
+                let arg = (&raw mut v).cast();
+                let visitor = ib_schema_visitor_t {
+                    version: 2, // IB_SCHEMA_VISITOR_TABLE_COL
+                    table: Some(table),
+                    table_col: Some(column),
+                    index: None,
+                    index_col: None,
+                };
+                let r = match all {
+                    true => ib_schema_tables_iterate(trx, Some(name), arg),
+                    false => ib_table_schema_visit(
+                        trx,
+                        c"test/t".as_ptr(),
+                        &visitor,
+                        arg,
+                    ),
+                };
+                assert_eq!(v.ended, [SUCCESS]);
+                assert!(v.seen > 1, "the visit has ended");
+                assert_eq!(r, SUCCESS);
+                // The latch is free.
+                let trx = ib_trx_begin(2);
+                assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+                assert_eq!(ib_trx_commit(trx), SUCCESS);
+            }
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("it hangs or has failed");
+    }
+    // SAFETY: a valid flag.
+    assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
 }

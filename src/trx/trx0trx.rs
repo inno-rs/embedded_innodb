@@ -133,6 +133,9 @@ pub struct TrxInner {
     /// See [`Trx::failure`]; and the undo number down to which a rollback has
     /// to go to repair it.
     pub failure: Option<(DbErr, UndoNo)>,
+    /// Its owner ends it, and it can't start again. A read without locks may
+    /// still run in another thread.
+    pub ending: bool,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -191,6 +194,9 @@ pub struct Trx {
     sys: Option<TrxSys>,
     /// `trx->id`, readable without the mutex (for the lock system).
     id: AtomicU64,
+    /// It has committed or rolled back, and has not started again: it gets no
+    /// locks. Set before its locks are released.
+    has_ended: AtomicBool,
     /// Mirror of `undo_no` for [`LockTrx::undo_no`].
     undo_no: AtomicU64,
     /// [`IsolationLevel`] as a `u8`.
@@ -258,6 +264,7 @@ impl Trx {
         Trx {
             sys,
             id: AtomicU64::new(0),
+            has_ended: AtomicBool::new(false),
             undo_no: AtomicU64::new(0),
             isolation: AtomicU8::new(iso_to_u8(
                 IsolationLevel::RepeatableRead,
@@ -319,6 +326,11 @@ impl Trx {
     /// `trx->conc_state`.
     pub fn state(&self) -> TrxState {
         self.inner.lock().state
+    }
+
+    /// See [`LockTrx::has_ended`](crate::lock::lock0trx::LockTrx::has_ended).
+    pub(crate) fn has_ended(&self) -> bool {
+        self.has_ended.load(Ordering::Acquire)
     }
 
     /// From now on the consistent reads see the database as of `lsn`, with
@@ -555,7 +567,9 @@ impl Trx {
         let sys = self.sys()?;
         let (id, flush) = {
             let mut inner = self.inner.lock();
-            if inner.state != TrxState::NotStarted || inner.as_of_lsn.is_some()
+            if inner.state != TrxState::NotStarted
+                || inner.as_of_lsn.is_some()
+                || inner.ending
             {
                 return Err(DbErr::Error);
             }
@@ -563,6 +577,7 @@ impl Trx {
             let rseg_id = sys.assign_rseg(&mut st);
             let (id, flush) = sys.new_trx_id_low(&mut st);
             self.id.store(id, Ordering::Release);
+            self.has_ended.store(false, Ordering::Release);
             inner.no = u64::MAX;
             inner.rseg_id = Some(rseg_id);
             inner.state = TrxState::Active;
@@ -881,6 +896,7 @@ impl Trx {
                 e.no = no;
             }
         }
+        self.has_ended.store(true, Ordering::Release);
         // lock_release_off_kernel; no trx latch is held.
         sys.lock_sys().release(TrxId(id));
         self.close_read_view();

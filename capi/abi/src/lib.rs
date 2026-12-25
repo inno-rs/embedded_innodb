@@ -47,13 +47,17 @@
 //! Its calls are errors then, until the cursor is reset. In 1.0.6 they use
 //! freed memory. The handle of the transaction itself is freed, as in 1.0.6.
 //!
-//! Several threads can use one transaction at the same time. Every other
-//! handle must not be used by two threads at once; distinct handles may.
+//! Several threads can use one transaction at the same time. The call that ends
+//! it waits for a statement that runs in another thread. No call with the
+//! `ib_trx_t` may begin once the ending call has begun: it would use freed
+//! memory, and the library can't notice that. Every other handle must not be
+//! used by two threads at once; distinct handles may.
 //!
 //! # Callbacks
 //!
 //! A schema visitor can call the library with the transaction of the visit,
-//! which has the exclusive schema latch. A call with another transaction, or
+//! which has the exclusive schema latch. It can also end the transaction, and
+//! must not use the handle afterwards. A call with another transaction, or
 //! with none, that opens a table or needs the latch waits for the visit, and so
 //! for itself. The logger must not call the library: a message can come while
 //! the engine holds locks. Both hang in 1.0.6, too.

@@ -54,31 +54,40 @@ pub unsafe extern "C" fn ib_trx_start(
 pub unsafe extern "C" fn ib_trx_state(ib_trx: ib_trx_t) -> ib_trx_state_t {
     guard("ib_trx_state", TrxState::NotStarted.as_u32(), || {
         // SAFETY: NULL or a live handle.
-        unsafe { ib_trx.as_ref() }
-            .map_or(TrxState::NotStarted, |t| t.trx.state())
+        unsafe { trx_of(ib_trx) }
+            .map_or(TrxState::NotStarted, |t| t.state())
             .as_u32()
     })
 }
 
-/// The transaction of a handle. NULL is `DB_INVALID_INPUT`. Unlike other
-/// handles, this one may be used by several threads, and by a callback inside
-/// of a call that uses it.
+/// The transaction of a handle, or `None` for NULL. Unlike other handles, this
+/// one may be used by several threads, and by a callback inside of a call that
+/// uses it. Every call has the transaction itself until it returns, so that
+/// [`take`] in another thread neither frees it nor ends it under the call.
 ///
 /// # Safety
 ///
-/// `p` is NULL or a handle that is live during `'a`.
-pub(crate) unsafe fn trx_handle<'a>(
+/// `p` is NULL or a live handle. No other thread has begun to free it.
+pub(crate) unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<Trx>> {
+    // SAFETY: as documented.
+    unsafe { p.as_ref() }.map(|t| t.trx.clone())
+}
+
+/// [`trx_of`]. NULL is `DB_INVALID_INPUT`.
+///
+/// # Safety
+///
+/// As for [`trx_of`].
+pub(crate) unsafe fn trx_handle(
     p: ib_trx_t,
     what: &str,
-) -> Result<&'a Arc<Trx>, Error> {
+) -> Result<Arc<Trx>, Error> {
     // SAFETY: as documented.
-    unsafe { p.as_ref() }
-        .map(|t| &t.trx)
-        .ok_or_else(|| invalid(&format!("{what} is NULL")))
+    unsafe { trx_of(p) }.ok_or_else(|| invalid(&format!("{what} is NULL")))
 }
 
 /// Frees a transaction handle, and returns the transaction for its last call.
-/// Cursors and index schemas that still have it get errors from now on.
+/// This waits for a statement that runs in another thread. Cursors and index schemas that still have it get errors from now on.
 ///
 /// # Safety
 ///
@@ -243,8 +252,8 @@ pub unsafe extern "C" fn ib_schema_lock_is_exclusive(
 ) -> ib_bool_t {
     guard("ib_schema_lock_is_exclusive", IB_FALSE, || {
         // SAFETY: NULL or a live handle.
-        match unsafe { ib_trx.as_ref() } {
-            Some(t) if t.trx.schema_lock_is_exclusive() => IB_TRUE,
+        match unsafe { trx_of(ib_trx) } {
+            Some(t) if t.schema_lock_is_exclusive() => IB_TRUE,
             _ => IB_FALSE,
         }
     })
@@ -257,8 +266,8 @@ pub unsafe extern "C" fn ib_schema_lock_is_shared(
 ) -> ib_bool_t {
     guard("ib_schema_lock_is_shared", IB_FALSE, || {
         // SAFETY: NULL or a live handle.
-        match unsafe { ib_trx.as_ref() } {
-            Some(t) if t.trx.schema_lock_is_shared() => IB_TRUE,
+        match unsafe { trx_of(ib_trx) } {
+            Some(t) if t.schema_lock_is_shared() => IB_TRUE,
             _ => IB_FALSE,
         }
     })
