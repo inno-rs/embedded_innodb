@@ -1706,6 +1706,18 @@ fn n_runtime_threads() -> usize {
     0
 }
 
+/// Waits until the runtime of the library has ended. The system can still list
+/// a thread for a moment after it was joined.
+fn runtime_ends() {
+    for _ in 0..1000 {
+        if n_runtime_threads() == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the runtime still runs");
+}
+
 /// `ib_shutdown` while other threads insert rows, and one waits for a row lock
 /// (tables G3). Their calls end with errors, what was committed is there after
 /// the next start, and the threads of the runtime end.
@@ -1779,7 +1791,7 @@ fn a_shutdown_meets_calls_of_other_threads() {
         }
         // Calls after the shutdown can have made another one.
         assert_eq!(ib_shutdown(0), SUCCESS);
-        assert_eq!(n_runtime_threads(), 0);
+        runtime_ends();
 
         assert_eq!(ib_init(), SUCCESS);
         set_dir(&home);
@@ -1808,19 +1820,10 @@ fn the_last_call_ends_the_runtime() {
     let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
     // SAFETY: a valid flag.
     let shut_down = || unsafe { ib_shutdown(0) };
-    let ended = || {
-        for _ in 0..1000 {
-            if n_runtime_threads() == 0 {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("the runtime still runs");
-    };
 
     let _dir = start_with_table();
     other.block_on(async { assert_eq!(shut_down(), SUCCESS) });
-    ended();
+    runtime_ends();
 
     for in_other in [false, true] {
         let _dir = start_with_table();
@@ -1834,7 +1837,7 @@ fn the_last_call_ends_the_runtime() {
         } else {
             drop(call);
         }
-        ended();
+        runtime_ends();
     }
 }
 
