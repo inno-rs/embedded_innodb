@@ -773,7 +773,8 @@ pub async fn btr_create_index<IO: BtrIo + ?Sized>(
         .await?
         .is_none()
     {
-        // 1.0.6 returns FIL_NULL here and leaves the top segment.
+        // Nobody could free the first segment later.
+        while !fseg_free_step(io, space, seg_top(page_no)).await? {}
         return Ok(None);
     }
     let page = PageId { space_id: space, page_no };
