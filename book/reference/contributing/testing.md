@@ -419,6 +419,7 @@ the drop of queued tables themselves.
 | Test | Checks | Planted bugs |
 |---|---|---|
 | `purge_meets_ddl` | Purge removes the old versions of a table that is dropped, truncated or renamed, or gets or loses an index. It changes no page of another table | Purge doesn't hold the dictionary latch. It uses the table that it found before it waited for the latch |
+| `purge_meets_a_load` | Purge removes the old versions of a table that isn't in the cache and that somebody else is loading | Purge finds the table before its indexes are loaded |
 | `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or it stays until it is closed | A handle is counted after the dictionary mutex is released |
 | `opens_meet_the_drop_of_a_queued_table` | The same for a table that waits for its drop in the background | The same |
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows or gives an error | The cursor doesn't look whether the table was truncated |
