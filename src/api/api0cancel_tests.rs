@@ -14,15 +14,23 @@ use super::{
 };
 use crate::{
     btr::{
-        btr0btr::btr_validate_index, btr0pcur::BtrPcur,
-        btr0types::BTR_SEARCH_LEAF,
+        btr0btr::{btr_page_get_next, btr_validate_index},
+        btr0pcur::BtrPcur,
+        btr0types::{BTR_CUR_PAGE_COMPRESS_LIMIT, BTR_SEARCH_LEAF},
     },
-    buf::pool::{GetMode, LatchMode, api::BufferPool},
+    buf::pool::{GetMode, LatchMode, PageGuard, api::BufferPool},
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
-    page::page0types::{PageWrite, set},
+    mach::mach0data::mach_read_from_4,
+    page::{
+        page0page::{
+            page_get_data_size, page_get_infimum_rec, page_get_n_recs,
+            page_rec_get_next,
+        },
+        page0types::{PageWrite, set},
+    },
     row::row0test::scan,
     srv::Srv,
     tests::{
@@ -3099,5 +3107,117 @@ async fn prepare_with_a_failed_read(#[values(true, false)] inserts: bool) {
     drop(itrx);
     trx.commit().await.unwrap();
     let bad = db.check("db/t", &[Some(new)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Where a record of the clustered index has its id, after a byte that says
+/// that it isn't NULL, and with the highest bit set.
+fn id_at(rec: usize) -> std::ops::Range<usize> {
+    rec + 1..rec + 5
+}
+
+const ID_BIT: u32 = 1 << 31;
+
+/// The third leaf of the clustered index of `db/t`: its number, the ids on it
+/// and the bytes of its records.
+async fn third_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
+    let srv = db.engine.srv().unwrap();
+    let id = db.engine.table_get_id("db/t").await.unwrap();
+    let table = srv.row_table(id.0).unwrap();
+    let def = &table.clust().def;
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut first = BtrPcur::new(def);
+    let r = first.open_at_index_side(&mut io, true, def, BTR_SEARCH_LEAF);
+    r.await.unwrap();
+    let mut page = first.page();
+    for _ in 0..2 {
+        let p = io.page(page.space_id, page.page_no).await.unwrap();
+        page.page_no = btr_page_get_next(p);
+        assert_ne!(page.page_no, FILL_NULL);
+    }
+    let p = io.page(page.space_id, page.page_no).await.unwrap();
+    let mut ids = Vec::new();
+    let mut rec = page_get_infimum_rec(p);
+    for _ in 0..page_get_n_recs(p) {
+        rec = page_rec_get_next(p, rec).unwrap();
+        ids.push(mach_read_from_4(&p[id_at(rec)]) ^ ID_BIT);
+    }
+    let size = page_get_data_size(p);
+    io.commit().await.unwrap();
+    (page, ids, size)
+}
+
+/// A split, or a merge by the purge, meets a damaged page after its first
+/// change: the first key of a leaf is wrong in memory, so its father seems to
+/// lead to another page. The engine stops, and nothing of the half change gets
+/// to the disk. After a restart, the tree is whole and has the committed rows.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
+    let setup = Setup::new(&deep(), false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let mut want = deep();
+    let (mut leaf, mut ids, mut size) = third_leaf(&db).await;
+    let mut view = None;
+    while merge && view.is_none() {
+        // The last row that can go without a merge keeps the purge waiting.
+        let last = size - size / ids.len() < BTR_CUR_PAGE_COMPRESS_LIMIT;
+        if last {
+            let trx = db.begin().await;
+            let mut c =
+                db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+            c.first().await.unwrap();
+            drop(c);
+            view = Some(trx);
+        }
+        let trx = db.begin().await;
+        let s = [Stmt::Delete(ids.pop().unwrap())];
+        want = run_all(&db, &trx, &s, &want).await;
+        trx.commit().await.unwrap();
+        tokio::time::sleep(LIMIT).await;
+        let now = third_leaf(&db).await;
+        assert_eq!(now.1.len(), ids.len() + usize::from(last));
+        (leaf, size) = (now.0, now.2);
+    }
+
+    let srv = db.engine.srv().unwrap().clone();
+    let pool = &srv.stack.pool;
+    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+    let on_disk = |dir: &Path| std::fs::read(dir.join("db/t.ibd")).unwrap();
+    let before = on_disk(db.dir.path());
+    let get = pool.get(leaf, LatchMode::Exclusive, GetMode::Always);
+    let Some(PageGuard::Write(mut g)) = get.await.unwrap() else { panic!() };
+    let p = g.page_and_zip_internal().0;
+    let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+    assert_eq!(mach_read_from_4(&p[id_at(rec)]), ids[0] | ID_BIT);
+    p[id_at(rec)].copy_from_slice(&(1 | ID_BIT).to_be_bytes());
+    drop(g);
+
+    // One transaction is committed only in the log, and one is open.
+    let trx = db.begin().await;
+    want = run_all(&db, &trx, &[Stmt::Update(1000, row(1000))], &want).await;
+    trx.commit().await.unwrap();
+    let open = db.begin().await;
+    run_all(&db, &open, &[Stmt::Update(1100, row(1100))], &want).await;
+    if let Some(view) = view {
+        view.commit().await.unwrap();
+        tokio::time::sleep(LIMIT).await;
+    } else {
+        let id = ids[ids.len() / 2] + 1;
+        let r = insert(&db.engine, &open, id, (id, id, 7000, 1)).await;
+        // The rollback of the statement meets the stopped engine.
+        assert_eq!(r.unwrap_err().code(), DbErr::Error);
+    }
+    open.commit().await.unwrap_err();
+    drop(srv);
+    let r = db.engine.shutdown(ShutdownMode::Normal).await;
+    r.unwrap_err();
+    // The file may have grown before the change.
+    let after = on_disk(db.dir.path());
+    let (old, added) = after.split_at(before.len());
+    assert!(old == before && added.iter().all(|&b| b == 0));
+
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(want)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }
