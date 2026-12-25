@@ -542,3 +542,76 @@ async fn a_dropped_commit_that_panics_is_rolled_back() {
     assert_eq!(rows(&e, "db/t").await, first_rows());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A rollback panics after one of its changes. Nobody else can end the
+/// transaction, so it is tried again, and no change and no lock is left.
+#[rstest]
+#[tokio::test]
+async fn a_rollback_that_panics_is_tried_again(
+    #[values("rollback", "release", "savepoint", "dropped call")] how: &str,
+    #[values(1, 3)] at: usize,
+    #[values(false, true)] ddl: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    holder.rollback().await.unwrap();
+    let trx = begin(&e).await;
+    if ddl {
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_rename("db/v", "db/w").await.unwrap();
+    }
+    trx.savepoint_take(b"s").await.unwrap();
+    for id in 80..83 {
+        insert(&e, &trx, "db/t", (id, id, 0)).await.unwrap();
+    }
+    update(&e, &trx, "db/t", 3, (90, 90)).await.unwrap();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = seen.clone();
+    let _pause = events.pause_at(move |_: &ChangeUndone| {
+        assert!(n.fetch_add(1, SeqCst) != at, "on purpose");
+        false
+    });
+    match how {
+        "dropped call" => {
+            // The background finishes it, and panics there.
+            let first = events.pause_at(|_: &ChangeUndone| true);
+            let mut call = Box::pin(trx.rollback());
+            let stopped = tokio::select! {
+                r = &mut call => panic!("it doesn't stop: {r:?}"),
+                s = first.reached() => s,
+            };
+            drop(call);
+            drop(stopped);
+        }
+        _ => {
+            let how = how.to_owned();
+            let call = tokio::spawn(async move {
+                match how.as_str() {
+                    "rollback" => trx.rollback().await.unwrap(),
+                    "release" => trx.release().await.unwrap(),
+                    _ => trx.savepoint_rollback(Some(b"s")).await.unwrap(),
+                }
+            });
+            assert!(call.await.unwrap_err().is_panic());
+        }
+    }
+    let end = async {
+        while !e.srv().unwrap().trx_sys.trx_list().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ended = timeout(LIMIT / 2, end).await;
+    assert!(seen.load(SeqCst) > at);
+    assert!(ended.is_ok(), "the transaction stays open");
+    let other = begin(&e).await;
+    other.schema_lock_exclusive().await.unwrap();
+    let mut c = e.open_table("db/t", Some(&other)).await.unwrap();
+    timeout(LIMIT, c.lock(LckMode::X)).await.expect("a lock is left").unwrap();
+    drop(c);
+    other.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, first_rows());
+    assert_eq!(rows(&e, "db/v").await, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

@@ -818,3 +818,161 @@ async fn an_end_after_a_database_drop(
     assert!(!dir.path().join("db").exists());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A drop is committed, and its work is left to do. Starts with
+/// `force_recovery` leave it alone, and a new table can have the name.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_recovery_with_a_drop_that_is_left(
+    #[values(1, 2, 3, 4, 5, 6)] level: u64,
+    #[values(true, false)] own: bool,
+    #[values(true, false)] crash: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+    create(&e, "db/a", false, 5).await;
+    create(&e, "db/t", false, 10).await;
+    let c = e.open_table("db/t", None).await.unwrap();
+    // A transaction is still open when the engine ends.
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/a", (40, 40, 0)).await.unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    let mode = match crash {
+        true => ShutdownMode::NoBufpoolFlush,
+        false => ShutdownMode::Normal,
+    };
+    if !crash {
+        trx.rollback().await.unwrap();
+    }
+    e.shutdown(mode).await.unwrap();
+    drop(c);
+
+    let mut cfg = super::api0lsn_tests::config_in(dir.path());
+    cfg.set_int("force_recovery", level).unwrap();
+    let e = Engine::startup(cfg, Some("Barracuda")).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+    let gone = level < 6 || !crash;
+    if gone {
+        let r = e.table_get_id("db/t").await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        // Without the undo logs, nobody knows that the change is open.
+        let n = 5 + (crash && level == 5) as usize;
+        assert_eq!(rows(&e, "db/a").await.len(), n);
+    }
+    let new = level < 4;
+    if new {
+        create(&e, "db/t", false, 7).await;
+        assert_eq!(rows(&e, "db/t").await.len(), 7);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    for _ in 0..2 {
+        let e = start(dir.path()).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let srv = e.srv().unwrap();
+        assert!(!srv.dict.has_dropped_indexes());
+        assert_eq!(rows(&e, "db/a").await.len(), 5);
+        let n =
+            std::fs::read_dir(dir.path().join("db")).map_or(0, |d| d.count());
+        assert_eq!(n, if own { 1 + new as usize } else { 0 });
+        if new {
+            assert_eq!(rows(&e, "db/t").await.len(), 7);
+            assert_eq!(dir.path().join("db/t.ibd").exists(), own);
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// Cursors from before two TRUNCATEs lock the table and read with locks.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locks_after_two_truncates(
+    #[values(true, false)] own: bool,
+    #[values("lock", "read", "insert")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let old = e.table_get_id("db/t").await.unwrap();
+    for _ in 0..2 {
+        e.table_truncate("db/t").await.unwrap();
+        let o = begin(&e).await;
+        insert(&e, &o, "db/t", (1, 1, 0)).await.unwrap();
+        o.commit().await.unwrap();
+    }
+    match what {
+        "lock" => c.lock(LckMode::X).await.unwrap(),
+        "read" => {
+            c.set_lock_mode(LckMode::X).await.unwrap();
+            c.first().await.unwrap();
+            let mut t = c.clust_read_tuple_create();
+            c.read_row(&mut t).await.unwrap();
+            assert_eq!(t.read_u32(0).unwrap(), Some(1));
+        }
+        _ => insert_with(&mut c, (2, 2, 0)).await.unwrap(),
+    }
+    let r = trx.table_lock(old, LckMode::Ix).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    drop(c);
+    trx.commit().await.unwrap();
+    let n = if what == "insert" { 2 } else { 1 };
+    assert_eq!(rows(&e, "db/t").await.len(), n);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction drops a table that its own cursor has open, and undoes that
+/// with a savepoint. The cursor is refused in between and works again after.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_own_cursor_after_an_undone_drop(
+    #[values("commit", "rollback", "crash")] end: &str,
+    #[values(true, false)] database: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    insert_with(&mut c, (100, 100, 0)).await.unwrap();
+    for i in 0..3 {
+        trx.savepoint_take(b"s").await.unwrap();
+        match database {
+            true => trx.drop_tables_of("db/".into()).await.unwrap(),
+            false => trx.table_drop("db/t").await.unwrap(),
+        }
+        let r = insert_with(&mut c, (200, 200, 0)).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        c.lock(LckMode::X).await.unwrap_err();
+        trx.savepoint_rollback(Some(b"s")).await.unwrap();
+        insert_with(&mut c, (101 + i, 101, 0)).await.unwrap();
+        c.lock(LckMode::X).await.unwrap();
+    }
+    drop(c);
+    match end {
+        "commit" => trx.commit().await.unwrap(),
+        "rollback" => trx.rollback().await.unwrap(),
+        _ => std::mem::forget(trx),
+    }
+    let mode = match end {
+        "crash" => ShutdownMode::NoBufpoolFlush,
+        _ => ShutdownMode::Normal,
+    };
+    for mode in [mode, ShutdownMode::Normal] {
+        if end != "crash" {
+            let n = if end == "commit" { 14 } else { 10 };
+            assert_eq!(rows(&e, "db/t").await.len(), n);
+        }
+        let _ = e.shutdown(mode).await;
+        e = start(dir.path()).await;
+    }
+    let n = if end == "commit" { 14 } else { 10 };
+    assert_eq!(rows(&e, "db/t").await.len(), n);
+    assert!(!e.srv().unwrap().dict.has_dropped_indexes());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
