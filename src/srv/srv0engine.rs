@@ -1515,6 +1515,7 @@ impl Srv {
             info!("starting shutdown");
         }
         probe!(ShutdownStarted {});
+        self.stack.env.shutdown_has_begun();
         #[cfg(test)]
         let wait = !is_planted(Plant::StatementsNotAwaited);
         #[cfg(not(test))]

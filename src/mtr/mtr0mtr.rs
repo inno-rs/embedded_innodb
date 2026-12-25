@@ -367,6 +367,8 @@ pub struct MtrEnv {
     ibuf: parking_lot::RwLock<Option<Arc<dyn crate::ibuf::IbufHooks>>>,
     /// See [`MtrEnv::stop`].
     stopped: AtomicBool,
+    /// See [`MtrEnv::shutdown_has_begun`].
+    closing: AtomicBool,
 }
 
 impl MtrEnv {
@@ -384,6 +386,7 @@ impl MtrEnv {
             lock_sys,
             ibuf: parking_lot::RwLock::new(None),
             stopped: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -404,6 +407,12 @@ impl MtrEnv {
                  is started again"
             );
         }
+    }
+
+    /// From now on, half a change waits for a frame only as long as others, so
+    /// that the shutdown ends.
+    pub(crate) fn shutdown_has_begun(&self) {
+        self.closing.store(true, Ordering::Release);
     }
 
     /// An error after [`MtrEnv::stop`].
@@ -948,6 +957,20 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         })
     }
 
+    /// Whether to go on waiting for a frame after the time limit of the pool.
+    /// In the middle of a change, an error would stop the engine, so this
+    /// waits as long as it takes, as 1.0.6 always does, but not in a shutdown.
+    /// The pool writes a warning each time. Those who have changed nothing give
+    /// up, and leave their frames to the others.
+    fn waits_on<T>(&self, r: &Result<T, DbErr>) -> bool {
+        matches!(r, Err(DbErr::OutOfMemory))
+            && self.has_modifications()
+            && self.env.is_none_or(|env| {
+                env.check_not_stopped().is_ok()
+                    && !env.closing.load(Ordering::Acquire)
+            })
+    }
+
     /// S-latch `id` (`buf_page_get(.., RW_S_LATCH, ..)`). If this mtr
     /// already holds the page (S or X), returns that slot.
     pub async fn get_s(&mut self, id: PageId) -> Result<Slot, DbErr> {
@@ -955,7 +978,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         self.reserve_room().await?;
-        let g = self.pool.get(id, LatchMode::Shared, GetMode::Always).await;
+        let g = loop {
+            let g = self.pool.get(id, LatchMode::Shared, GetMode::Always);
+            let g = g.await;
+            if !self.waits_on(&g) {
+                break g;
+            }
+        };
         let g = self.accessed(g)?.ok_or(DbErr::Error)?;
         Ok(self.push(g))
     }
@@ -973,7 +1002,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             };
         }
         self.reserve_room().await?;
-        let g = self.pool.get(id, LatchMode::Exclusive, GetMode::Always).await;
+        let g = loop {
+            let g = self.pool.get(id, LatchMode::Exclusive, GetMode::Always);
+            let g = g.await;
+            if !self.waits_on(&g) {
+                break g;
+            }
+        };
         let g = self.accessed(g)?.ok_or(DbErr::Error)?;
         Ok(self.push(g))
     }
@@ -1045,7 +1080,12 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         self.reserve_room().await?;
-        let g = self.pool.create(id).await;
+        let g = loop {
+            let g = self.pool.create(id).await;
+            if !self.waits_on(&g) {
+                break g;
+            }
+        };
         let mut g = self.accessed(g)?;
         let mut st =
             PageState { zip_size: g.zip_size(), ..Default::default() };
