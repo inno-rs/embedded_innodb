@@ -35,7 +35,7 @@
 <p>The note is part of the transaction. A rollback moves the row back, and the index is whole. A commit makes the note permanent, and then the tree can go, as soon as two conditions are met:</p>
 <ul>
 <li>The commit is safely in the log, whatever <code>flush_log_at_trx_commit</code> says. Otherwise a power failure could undo the drop after the tree is gone.</li>
-<li>No cursor is open on the table, and no foreign key check is using it. One of them may be standing in the middle of the tree.</li>
+<li>No cursor is open on the table, and no <a href="foreign-keys.html">foreign key check</a> is using it. One of them may be standing in the middle of the tree.</li>
 </ul>
 <p>If a cursor is still open, a background task looks again every second. In the figure, somebody has one open when you commit, so the tree stays until you close it. The cursor itself can't read the index any more. It gets <code>DB_TABLE_NOT_FOUND</code>.</p>
 <p>The tree is freed and the note deleted in a small transaction of its own. If the process dies before that, the next start finds the note and leaves it to the same task.</p>
