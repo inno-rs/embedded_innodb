@@ -51,6 +51,9 @@ use innodb_oracle::{
 const PAGE: usize = 16384;
 const DATA_FILE_PATH: &str = "ibdata1:32M:autoextend";
 const ROWS: u32 = 100_000;
+/// How often the files are built. On a busy machine, the C library sometimes
+/// merges nearly everything while it still inserts rows.
+const BUILDS: usize = 5;
 const TABLES: [(&str, TableFormat); 2] =
     [("t_comp", TableFormat::Compact), ("t_red", TableFormat::Redundant)];
 
@@ -191,6 +194,32 @@ fn ibuf_root(dir: &Path) -> (u16, u16) {
     (u16_at(root, 38 + 26), u16_at(root, 38 + 16))
 }
 
+/// `base`, built by the C library, and `c`, a copy with everything merged by
+/// it. Returns how many pages that merge has changed.
+fn build_and_merge(base: &Path, c: &Path) -> usize {
+    for dir in [base, c] {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    std::fs::create_dir_all(base).unwrap();
+    run_child("build", base);
+    if ibuf_root(base) == (0, 0) {
+        return 0;
+    }
+    copy_dir(base, c);
+    run_child("merge", c);
+    let mut changed = 0;
+    for (t, _) in TABLES {
+        let file = format!("oracle/{t}.ibd");
+        let before = std::fs::read(base.join(&file)).unwrap();
+        let after = std::fs::read(c.join(&file)).unwrap();
+        let pages = after.chunks(PAGE).zip(before.chunks(PAGE));
+        changed += pages.filter(|(a, b)| masked(a) != masked(b)).count();
+    }
+    changed
+}
+
 /// Our engine on `dir`: the insert buffer merges everything.
 fn rust_merge(dir: &Path) -> (u64, u64) {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -303,26 +332,26 @@ fn ibuf_merge_matches_c_oracle() {
         tmp.path().to_owned()
     };
     let base = tmp_path.join("base");
-    std::fs::create_dir_all(&base).unwrap();
-    run_child("build", &base);
-    let (level, n_recs) = ibuf_root(&base);
-    assert!(level > 0 || n_recs > 0, "C left no ibuf records");
-
     let c_dir = tmp_path.join("c");
     let r_dir = tmp_path.join("rust");
-    copy_dir(&base, &c_dir);
+    let mut changed = 0;
+    for build in 1..=BUILDS {
+        changed = build_and_merge(&base, &c_dir);
+        if changed > 10 {
+            break;
+        }
+        println!("build {build}: {changed} pages changed by C's merge");
+    }
+    assert!(changed > 10, "{changed} pages changed in the last build");
     copy_dir(&base, &r_dir);
-    run_child("merge", &c_dir);
     let (n_merges, n_recs_merged) = rust_merge(&r_dir);
     assert!(n_recs_merged > 0);
     assert_eq!(ibuf_root(&c_dir), (0, 0), "C's insert buffer is not empty");
     assert_eq!(ibuf_root(&r_dir), (0, 0), "our insert buffer is not empty");
 
     let mut failures = vec![];
-    let mut changed = 0;
     for (t, _) in TABLES {
         let file = format!("oracle/{t}.ibd");
-        let base_f = std::fs::read(base.join(&file)).unwrap();
         let c = std::fs::read(c_dir.join(&file)).unwrap();
         let r = std::fs::read(r_dir.join(&file)).unwrap();
         if c.len() != r.len() {
@@ -330,9 +359,6 @@ fn ibuf_merge_matches_c_oracle() {
             continue;
         }
         for (no, (cp, rp)) in c.chunks(PAGE).zip(r.chunks(PAGE)).enumerate() {
-            if masked(cp) != masked(&base_f[no * PAGE..(no + 1) * PAGE]) {
-                changed += 1;
-            }
             let (cm, rm) = (masked(cp), masked(rp));
             if cm != rm || !order_fields_agree(cp, rp) {
                 failures.push(format!(
@@ -347,7 +373,6 @@ fn ibuf_merge_matches_c_oracle() {
         "ibuf oracle: {n_recs_merged} records merged in {n_merges} merges; \
          {changed} pages changed by C's merge"
     );
-    assert!(changed > 10, "{changed} pages changed");
     assert!(
         failures.is_empty(),
         "{} pages differ:\n{}",
