@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use rstest::rstest;
 use tokio::{task::Id, time::timeout};
 
 use crate::{
@@ -2763,6 +2764,82 @@ fn a_rollback_without_a_free_frame() {
         });
     }
     assert!(n_refused > 0);
+}
+
+/// The pool has no free frame for a minute, and a transaction has to be rolled
+/// back by the user, or after a recovery, when nobody else can end it (tables
+/// H29). It doesn't stay open: once there are frames, its changes and its locks
+/// are gone.
+#[rstest]
+fn a_whole_rollback_without_a_free_frame(
+    #[values(false, true)] recovery: bool,
+) {
+    Machine::run(|m| {
+        let mut now = no_rows();
+        let ops = put(100..120, 5000);
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(0..120, 1000), false).await;
+            now = w.now.clone();
+            let trx = begin(&e).await;
+            w.change(&trx, &ops, true).await;
+            let srv = e.srv().unwrap();
+            if recovery {
+                srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
+                m.disk.cut_power();
+                std::future::pending().await
+            }
+            let held = occupy(srv, 1).await;
+            let r = trx.rollback().await;
+            assert_eq!(r.unwrap_err().code(), DbErr::OutOfMemory);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(held);
+            w.run(&ops, true).await;
+            w.check().await;
+        });
+        if !recovery {
+            return;
+        }
+        let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
+        m.live(async |e| {
+            let first = first.reached().await;
+            let held = occupy(e.srv().unwrap(), 4).await;
+            drop(first);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!e.srv().unwrap().trx_sys.state().trx_list.is_empty());
+            drop(held);
+            let mut w = Work::new(e.clone(), now);
+            w.run(&ops, true).await;
+            w.check().await;
+        });
+    });
+}
+
+/// The same for purge. It tries again until it works.
+fn a_purge_without_a_frame(m: Machine) {
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&put(0..120, 1000), false).await;
+        let view = begin(&e).await;
+        scan(&e, &view, SHARED[0].0, None).await;
+        w.run(&del(0..60), true).await;
+        let held = occupy(e.srv().unwrap(), 1).await;
+        let before = purged(&m).len();
+        view.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(held);
+        assert_eq!(purged(&m).len(), before);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(purged(&m).len() > before, "purge has ended");
+        w.check().await;
+    });
+}
+
+#[test]
+fn a_purge_without_a_free_frame() {
+    check(a_purge_without_a_frame);
+    // Its task ends at the first error.
+    finds(Plant::PurgeNotStopped, "purge has ended", a_purge_without_a_frame);
 }
 
 /// The pages of large values in the first shared table, also those that are

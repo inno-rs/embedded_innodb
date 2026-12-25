@@ -33,7 +33,7 @@
 
 <h2>Opening before undo is finished</h2>
 <p>Undoing a large transaction can take a long time, and nobody has to wait for it. Unfinished <a href="ddl.html">changes to tables</a> are rolled back first. Then the database opens, and the rest is rolled back in the background. Readers aren't confused by this, because the unfinished transactions are still listed as active, and a read view looks past their changes to the <span class="k old">old versions</span>, as it would on any other day.</p>
-<p>Until a transaction is rolled back, it keeps its <a href="locks.html">locks</a>. Nobody else can change its rows, build or drop an index on its tables, or empty them. If one transaction can't be rolled back, for example because a page can't be read, the others still are. That one keeps its locks until the next start tries again.</p>
+<p>Until a transaction is rolled back, it keeps its <a href="locks.html">locks</a>. Nobody else can change its rows, build or drop an index on its tables, or empty them. If one transaction can't be rolled back, for example because a page can't be read, the others still are. That one keeps its locks until the next start tries again. If it only finds no free frame in the buffer pool, it is tried again every second.</p>
 <p>One kind of transaction is left alone. A <em>prepared</em> transaction has promised an outside coordinator that it can still commit, so only the coordinator may decide what happens to it.</p>
 
 <h2>How we know it works</h2>

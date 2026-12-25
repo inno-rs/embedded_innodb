@@ -12,7 +12,7 @@
 //! ends with a commit (`trx_finish_rollback_off_kernel`), which releases
 //! the locks; a partial one keeps them.
 
-use std::{collections::BTreeSet, future::Future, sync::Arc};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use tracing::warn;
 
@@ -459,18 +459,16 @@ impl TrxSys {
     ) -> Result<(), DbErr> {
         let mut result = Ok(());
         for trx in recovered {
-            let r = match trx.state() {
-                TrxState::CommittedInMemory => {
-                    trx.cleanup_at_db_startup().await
+            let r = loop {
+                let r = self.end_recovered(trx, row).await;
+                if r != Err(DbErr::OutOfMemory) {
+                    break r;
                 }
-                #[cfg(any(test, feature = "test-hooks"))]
-                TrxState::Active
-                    if is_planted(Plant::RecoveryCommitsOpenTrx) =>
-                {
-                    trx.commit().await
+                // Nobody else ends it, and there will be free frames again.
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    () = self.closing() => break Err(DbErr::Interrupted),
                 }
-                TrxState::Active => trx.rollback(row).await,
-                TrxState::Prepared | TrxState::NotStarted => Ok(()),
             };
             if let Err(e) = r {
                 // A shutdown came.
@@ -486,5 +484,21 @@ impl TrxSys {
             }
         }
         result
+    }
+
+    async fn end_recovered<R: RowUndo>(
+        &self,
+        trx: &Arc<Trx>,
+        row: &mut R,
+    ) -> Result<(), DbErr> {
+        match trx.state() {
+            TrxState::CommittedInMemory => trx.cleanup_at_db_startup().await,
+            #[cfg(any(test, feature = "test-hooks"))]
+            TrxState::Active if is_planted(Plant::RecoveryCommitsOpenTrx) => {
+                trx.commit().await
+            }
+            TrxState::Active => trx.rollback(row).await,
+            TrxState::Prepared | TrxState::NotStarted => Ok(()),
+        }
     }
 }
