@@ -14,6 +14,7 @@ use crate::{
         btr0types::*,
     },
     buf::pool::PoolImpl,
+    data::data0types::DTuple,
     fsp::{fsp0fsp::fsp_header_init, fsp0sys::create_system_tablespace},
     fut::fut0fut::FilePages,
     ibuf::{
@@ -58,8 +59,17 @@ pub(crate) async fn sec_insert(
     len: usize,
     ibuf: bool,
 ) -> bool {
-    let v = val(k, len);
-    let mut entry = kv_tuple(index, k, Some(&v));
+    let entry = kv_tuple(index, k, Some(&val(k, len)));
+    insert_entry(stack, index, entry, ibuf).await
+}
+
+/// [`sec_insert`] of `entry`.
+pub(crate) async fn insert_entry(
+    stack: &PoolStack,
+    index: &IndexDef,
+    mut entry: DTuple,
+    ibuf: bool,
+) -> bool {
     let mut mtr = stack.mtr().await.unwrap();
     let mut cur = BtrCur::for_index(index);
     if ibuf {

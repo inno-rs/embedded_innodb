@@ -241,13 +241,15 @@ normal run then covers it.
 [Shuttle](https://github.com/awslabs/shuttle) runs a test many times and decides
 itself, at every lock, atomic and `.await`, which task goes on. It finds races
 that a normal test meets only by luck, and it can repeat the schedule that
-failed. `loom` tries every schedule and is used for the page latch. Shuttle tries
-random ones, so it also works for larger parts, but a test that passes proves
-less. So far it covers:
+failed. `loom` tries every schedule and is used for the page latch and for the
+eviction of `ArrayPool`. Shuttle tries random ones, so it also works for larger
+parts, but a test that passes proves less. So far it covers:
 
 - the lock table: `src/lock/lock0lock_shuttle_tests.rs`;
 - read views, reads as of an LSN and purge:
   `src/read/read0read_shuttle_tests.rs`, see [below](#transactions-and-purge);
+- the insert buffer: `src/ibuf/ibuf0shuttle_tests.rs`, see
+  [below](#insert-buffer);
 - the log: `src/log/log0log_shuttle_tests.rs`;
 - the page latches, the flush list, the doublewrite buffer, eviction and dropped
   tablespaces: `src/buf/pool/shuttle_tests.rs`;
@@ -342,6 +344,7 @@ one row each and commit at the same time, in two rollback segments.
 | `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
 | `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
 | `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none | Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
+| `purge_gets_each_record_once` | Purge gets every record of the undo logs once, while new logs are written behind the one it reads | Purge takes the end of the page for the end of the log |
 | `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
 
 Not covered:
@@ -369,7 +372,26 @@ pages all the time. All transactions work on a few rows next to each other.
 Not covered:
 
 - isolation levels other than REPEATABLE READ;
-- the insert buffer, and pages that leave the pool.
+- pages that leave the pool, except in the tests of the insert buffer below.
+
+### Insert buffer
+
+Inserts into a secondary index are buffered for leaves that are not in the pool. In
+these tests the pool is too small for all pages, the insert buffer is the real one, and
+the disk is the one of the next section. In the end, the index is compared with the rows
+that were inserted, because a lost entry shows nowhere else.
+
+| Test | Checks | Planted bugs |
+|---|---|---|
+| `inserts_meet_reads_of_their_leaves`, `…_of_prefix_leaves` | Whoever reads a leaf finds the rows that were buffered for it | An insert doesn't look again whether the page has come. It marks the page while it has no latch in the insert buffer. The page can be used before its entries are merged |
+| `merges_meet_reads`, `…_of_prefix_leaves` | The background merge and the reads of the same pages apply every entry once | The background merge deletes the entries of a page that is being merged |
+| `pages_are_used_again_during_merges`, `prefix_pages_…` | An index that gets the pages of a dropped one doesn't get its entries | The old entries stay |
+| `gaps_stay_locked_without_their_page`, `…_prefix_page` | An insert into a locked gap waits, also when the page isn't in the pool. A locking read finds only committed rows | The insert doesn't look at the locks. A merge doesn't raise the highest transaction id of the page |
+
+Not covered:
+
+- a tablespace that is dropped meanwhile, and an insert buffer that is full;
+- compressed pages, and I/O errors.
 
 ### Log, buffer pool and B-tree
 
@@ -387,6 +409,7 @@ simulated power failures are checked here too.
 | `log_wraps_during_checkpoints` | The log goes round during checkpoints, and the checkpoint never goes back | A checkpoint that waited writes its old LSN |
 | `pages_are_written_in_order` | The log is written before the page, a checkpoint passes no dirty page, a page is written once at a time, and no change is lost | The page is written before its log. The checkpoint goes too far. A page counts as clean before the fsync, or although it was changed again. Two batches write one page. The doublewrite block is given back too early |
 | `evicted_pages_come_back` | A page that was evicted has all its changes when it is read again | A page is evicted although it is dirty |
+| `a_pinned_page_stays` | A page that somebody has pinned stays in its frame | A page is evicted without a look at the pin |
 | `batches_share_two_blocks`, `a_cancelled_batch_leaves_no_block_locked` | Every batch gets a doublewrite block, and has it for itself | A batch waits for one block only |
 | `a_created_page_is_not_read` | After a page is created, nobody sees the old one | The old bytes stay |
 | `a_tablespace_is_dropped_during_flushes` | Nothing of a dropped tablespace is written or stays in the pool | The drop doesn't wait for a write. Pages can still be read |
@@ -400,7 +423,7 @@ simulated power failures are checked here too.
 Not covered:
 
 - `ArrayPool` and `VmPool`, which can't run under Shuttle;
-- the insert buffer, compressed pages, read-ahead by itself and the background flusher;
+- compressed pages, read-ahead by itself and the background flusher;
 - I/O errors, and most cancelled calls.
 
 ## Isolation checks

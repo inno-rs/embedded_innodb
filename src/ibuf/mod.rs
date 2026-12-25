@@ -47,6 +47,8 @@ mod ibuf0ibuf_tests;
 mod ibuf0merge_tests;
 #[cfg(test)]
 mod ibuf0rec_tests;
+#[cfg(all(test, innodb_shuttle))]
+pub(crate) mod ibuf0shuttle_tests;
 #[cfg(test)]
 mod ibuf0zip_tests;
 

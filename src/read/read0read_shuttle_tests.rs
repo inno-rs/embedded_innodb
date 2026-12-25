@@ -51,7 +51,7 @@ use crate::{
             row_vers_build_for_consistent_read, trx_undo_prev_version_build,
         },
     },
-    tests::test0shuttle::{assert_bug_is_found, check_n},
+    tests::test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
     trx::{
         trx0purge::{HistoryRetention, PurgeRec, RowPurge, TrxPurge},
         trx0rec::{TRX_UNDO_DEL_MARK_REC, trx_undo_rec_parse},
@@ -75,6 +75,7 @@ const BROKEN_PROMISE: &str = "history was purged that the retention keeps";
 const WRONG_VERSION: &str = "the view sees the wrong version";
 const WRONG_ORDER: &str = "purge went back to an older log";
 const REUSED: &str = "the undo page belongs to somebody else";
+const WRONG_RECORDS: &str = "purge got the wrong records";
 const OVERLOOKED: &str = "purge has overlooked a log";
 
 /// Runs the background work of the pool, which only reads pages, at once.
@@ -588,6 +589,65 @@ fn purge_meets_commits() {
     });
 }
 
+/// Remembers the keys of the records that purge got, with the numbers of the
+/// transactions.
+#[derive(Default)]
+struct Got(Vec<(u64, u8)>);
+
+impl RowPurge for Got {
+    async fn purge(
+        &mut self,
+        rec: &PurgeRec,
+        _: &ReadView,
+    ) -> Result<(), DbErr> {
+        let undo = trx_undo_rec_parse(&rec.rec, 1)?;
+        self.0.push((rec.trx_no, undo.row_ref[0].data.unwrap()[0]));
+        Ok(())
+    }
+}
+
+/// Transactions write their undo logs one after the other into the same
+/// cached segments, while purge stands on the last record of the log before.
+/// It gets every record once, with the right number.
+#[test]
+fn purge_gets_each_record_once() {
+    check_n(SCHEDULES / 5, || {
+        block_on(async {
+            let db = Db::new().await;
+            let deleted = Arc::new(StdMutex::new(Vec::new()));
+            let mut writers = Vec::new();
+            for id in 0..2 {
+                let (db, deleted) = (db.clone(), deleted.clone());
+                writers.push(spawn(async move {
+                    for i in 0..4 {
+                        let level = IsolationLevel::RepeatableRead;
+                        let trx = db.sys.trx_begin(level).await.unwrap();
+                        let key = 40 * id + 10 * i;
+                        let keys = key..=key + thread_rng().gen_range(0..2);
+                        for key in keys.clone() {
+                            let row = insert(&trx, &[key], &[0]).await;
+                            modify(&trx, &row, None).await;
+                        }
+                        trx.commit().await.unwrap();
+                        let no = trx.no();
+                        let recs = keys.map(|key| (no, key));
+                        deleted.lock().unwrap().extend(recs);
+                    }
+                }));
+            }
+            let mut got = Got::default();
+            while writers.iter().any(|w| !w.is_finished()) {
+                db.purge.run_batch(&mut got).await.unwrap();
+                yield_now().await;
+            }
+            db.purge.run_until_idle(&mut got).await.unwrap();
+            let mut deleted = deleted.lock().unwrap().clone();
+            deleted.sort_unstable();
+            assert_eq!(got.0, deleted, "{WRONG_RECORDS}");
+        })
+    });
+}
+
 /// Reads an older version without a view of its own, as the search for an
 /// implicit lock does, while the writer commits, purge frees the undo log and
 /// another transaction uses its page.
@@ -656,6 +716,8 @@ pub(super) const LATE_FLOOR: &str = "late_floor";
 pub(crate) const LATE_HINT: &str = "late_hint";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
 pub(crate) const NO_LIMIT: &str = "no_limit";
+/// The end of a log is that of the page, although another log follows there.
+pub(crate) const END_OF_PAGE: &str = "end_of_page";
 
 /// `read_view_oldest_copy_or_open_new`.
 pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
@@ -708,4 +770,11 @@ fn planted_late_hint_is_found() {
 fn planted_no_limit_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
     assert_bug_is_found(test, NO_LIMIT, WRONG_ORDER);
+}
+
+#[test]
+fn planted_end_of_page_is_found() {
+    let test = concat!(module_path!(), "::purge_gets_each_record_once");
+    let shows = [WRONG_RECORDS, "Corruption"];
+    assert_bug_shows(test, END_OF_PAGE, &shows);
 }

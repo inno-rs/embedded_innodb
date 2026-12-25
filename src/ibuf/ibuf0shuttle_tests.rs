@@ -1,0 +1,902 @@
+//! Shuttle tests of the insert buffer: inserts are buffered for leaves that
+//! are not in the pool, while others read, evict, merge and free the same
+//! pages. How to run them and replay a failure:
+//! book/reference/contributing/testing.md.
+//!
+//! The trees and the insert buffer are on a real buffer pool, which is too
+//! small for them, and on the disk in memory of `tests::test0shuttle_disk`.
+//! The pool only counts LSNs. In the end the index has to have exactly the
+//! rows that were inserted: a lost entry shows nowhere else.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex as StdMutex},
+};
+
+use shuttle::{
+    Config, Runner,
+    future::block_on,
+    rand::{Rng, thread_rng},
+    scheduler::RandomScheduler,
+};
+use shuttle_tokio::task::{JoinHandle, spawn};
+
+use crate::{
+    btr::{
+        btr0blob::RbCtx,
+        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root, frame},
+        btr0cur::{
+            BtrCur, btr_cur_optimistic_delete, btr_cur_pessimistic_delete,
+            btr_cur_search_to_nth_level,
+        },
+        btr0pcur::BtrPcur,
+        btr0types::*,
+    },
+    buf::pool::BufferPool,
+    data::data0types::{
+        DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
+        DTuple,
+    },
+    dict::dict0mem::{
+        DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictTable,
+    },
+    fsp::{
+        fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp0sys::ibuf_tree_create,
+    },
+    ibuf::{
+        Ibuf,
+        ibuf0ibuf_tests::{SP, ibuf_contents, insert_entry, sec_index},
+        ibuf0merge_tests::{check_merged, scan},
+        ibuf0types::*,
+    },
+    innodb::innodb0types::{DbErr, PageId},
+    lock::{
+        lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
+    },
+    log::log0group::LogGroupGeometry,
+    mtr::{
+        mtr0env::{PageEnv, PoolStack},
+        mtr0mtr::set_redo_verify,
+    },
+    page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_user_rec},
+    rem::{
+        rem0rec::{rec_get_nth_field, rec_get_offsets},
+        rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
+    },
+    row::{
+        row0env::RowEnv,
+        row0ins::{InsNode, row_insert_for_client},
+        row0sel::{
+            CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
+        },
+        row0test::{
+            Env, Formats, IndexSpec, PREFIX, SPACE, TYPED, key1, t1_row,
+        },
+        row0trx::trx_handle,
+        row0types::RowTable,
+    },
+    srv::PageSplit,
+    tests::{
+        test0shuttle::{assert_bug_shows, check_n},
+        test0shuttle_disk::{ShuttleDisk, disk_env, pause},
+        test0utils::kv_tuple,
+    },
+    trx::{trx0sys::trx_sysf_create, trx0trx::Trx},
+};
+
+/// A schedule takes some ten milliseconds.
+const SCHEDULES: usize = 75;
+
+/// Pages of each of the two tablespaces.
+const PAGES: u32 = 640;
+/// Enough for all pages that the tasks latch at the same time: a split and
+/// the merges have about eight each. Without [`Db::evict`], few pages would
+/// leave the pool.
+const FRAMES: usize = 32;
+/// Transactions need more pages.
+const LOCK_FRAMES: usize = 48;
+
+/// Row `i` has the key `i * STEP`. Others are inserted in between.
+const STEP: u32 = 100;
+/// The length of these rows: six to ten of them are on a leaf.
+const ROW_LEN: usize = 1_500;
+
+const NOT_THERE: &str = "a row is not in its leaf";
+const WRONG_ROWS: &str = "the index has the wrong rows";
+const NOT_REPEATED: &str = "locked rows have changed";
+const UNCOMMITTED: &str = "a locked row isn't committed";
+/// How a lost entry shows.
+const LOST: [&str; 3] = [NOT_THERE, WRONG_ROWS, "is lost: no room"];
+
+/// An insert buffers its entry although the page has come into the pool since
+/// it looked.
+pub(crate) const ONE_LOOK: &str = "one_look";
+/// An insert buffers its entry for a page with record locks.
+pub(crate) const LOCKS_IGNORED: &str = "locks_ignored";
+/// A merge doesn't raise the largest transaction id of the page.
+pub(crate) const TRX_ID_LOST: &str = "trx_id_lost";
+/// An insert sets the bit of the page while it has no latch in the insert
+/// buffer.
+pub(crate) const BITMAP_FIRST: &str = "bitmap_first";
+/// Others can use a page before its entries are merged.
+pub(crate) const MERGED_TOO_LATE: &str = "merged_too_late";
+/// The background merge deletes the entries of a page that is in the pool, as
+/// if whoever has read it had merged them all.
+pub(crate) const IN_POOL_IS_MERGED: &str = "in_pool_is_merged";
+/// A page is used again with the entries of the dropped index.
+pub(crate) const OLD_ENTRIES_KEPT: &str = "old_entries_kept";
+
+type Rows = BTreeMap<u32, usize>;
+
+/// What a database is like in the beginning.
+#[derive(Clone, Copy, PartialEq)]
+struct Kind {
+    prefix_pages: bool,
+    rows: u32,
+    /// So many rows are then inserted into each of the two indexes. Most are
+    /// buffered, on several pages.
+    buffered: u32,
+}
+
+/// The files of a new database.
+struct NewDb {
+    files: [Vec<(u32, Arc<[u8]>)>; 2],
+    indexes: [IndexDef; 2],
+    rows: [Rows; 2],
+}
+
+struct Db {
+    stack: Arc<PoolStack>,
+    ibuf: Arc<Ibuf>,
+    index: IndexDef,
+    /// To be dropped.
+    other: IndexDef,
+    /// The key and the length of each row whose insert has ended. A `std`
+    /// mutex: this is not part of what is tested, and needs no schedules of
+    /// its own.
+    rows: StdMutex<Rows>,
+}
+
+fn value(k: u32, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (k as usize + i) as u8).collect()
+}
+
+fn entry(index: &IndexDef, k: u32, len: usize) -> DTuple {
+    kv_tuple(index, k, Some(&value(k, len)))
+}
+
+fn new_disk() -> ShuttleDisk {
+    // There is no log on it.
+    ShuttleDisk::new(LogGroupGeometry::new(2, 1 << 17), None, |_| ())
+}
+
+fn new_stack(disk: &ShuttleDisk, frames: usize) -> Arc<PoolStack> {
+    let env = disk_env(disk, &[(0, PAGES), (SP, PAGES)], frames, None);
+    env.pool_stack().unwrap().clone()
+}
+
+/// Creates a database in a Shuttle run of its own. In the first schedule of
+/// a test, it would take part in the schedule, which a replay couldn't repeat.
+fn in_a_run_of_its_own<T: Send + 'static, F: Future<Output = T> + 'static>(
+    create: impl Fn() -> F + Send + Sync + 'static,
+) -> &'static T {
+    let created = Arc::new(StdMutex::new(None));
+    let created2 = created.clone();
+    let mut config = Config::new();
+    config.silence_warnings = true;
+    let scheduler = RandomScheduler::new_from_seed(0, 1);
+    Runner::new(scheduler, config).run(move || {
+        *created2.lock().unwrap() = Some(block_on(create()));
+    });
+    let db = created.lock().unwrap().take().unwrap();
+    Box::leak(Box::new(db))
+}
+
+fn new_db(kind: Kind) -> &'static NewDb {
+    // Tests that run at the same time may want the same database.
+    static DBS: StdMutex<Vec<(Kind, &NewDb)>> = StdMutex::new(Vec::new());
+    let mut dbs = DBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, db)) = dbs.iter().find(|(k, _)| *k == kind) {
+        return db;
+    }
+    let db = in_a_run_of_its_own(move || create_db(kind));
+    dbs.push((kind, db));
+    db
+}
+
+async fn create_db(kind: Kind) -> NewDb {
+    set_redo_verify(false);
+    let disk = new_disk();
+    for space in [0, SP] {
+        disk.format(space, PAGES, std::iter::empty());
+    }
+    let stack = new_stack(&disk, 256);
+    for space in [0, SP] {
+        let mut m = stack.mtr().await.unwrap();
+        fsp_header_init(&mut m, space, PAGES, 0).await.unwrap();
+        m.commit().await.unwrap();
+    }
+    let mut m = stack.mtr().await.unwrap();
+    ibuf_tree_create(&mut m).await.unwrap();
+    m.commit().await.unwrap();
+    let mut index = sec_index(true);
+    index.fields[1] = FieldDef::new(DATA_VARCHAR as u16, 0, 4_000, true);
+    if kind.prefix_pages {
+        index.type_ |= DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    }
+    let mut indexes = [index.clone(), IndexDef { id: 32, ..index }];
+    let mut rows = [Rows::new(), Rows::new()];
+    for (index, rows) in indexes.iter_mut().zip(&mut rows) {
+        let mut m = stack.mtr().await.unwrap();
+        let root = btr_create(&mut m, index.type_, SP, index.id, true).await;
+        index.page = root.unwrap().unwrap();
+        m.commit().await.unwrap();
+        for i in 0..kind.rows {
+            let k = i * 7 % kind.rows * STEP;
+            let entry = entry(index, k, ROW_LEN);
+            insert_entry(&stack, index, entry, false).await;
+            rows.insert(k, ROW_LEN);
+        }
+    }
+    evict(&stack, 256).await;
+    let ibuf = start(&stack).await;
+    for (index, rows) in indexes.iter().zip(&mut rows) {
+        for i in 0..kind.buffered {
+            // One or two on each leaf, so that it doesn't get too full.
+            let k = i * kind.rows / kind.buffered * STEP + 90;
+            let entry = entry(index, k, 900);
+            insert_entry(&stack, index, entry, true).await;
+            rows.insert(k, 900);
+        }
+    }
+    let height = ibuf.data().height;
+    assert!(kind.buffered == 0 || height > 1, "too little is buffered");
+    ibuf.uninstall();
+    stack.pool.flush_all().await.unwrap();
+    stack.pool.wait_io_idle().await;
+    let files = [disk.new_image(0), disk.new_image(SP)];
+    NewDb { files, indexes, rows }
+}
+
+async fn start(stack: &Arc<PoolStack>) -> Arc<Ibuf> {
+    let ibuf = Ibuf::init_at_db_start(stack, IbufUse::Insert).await.unwrap();
+    ibuf.install().unwrap();
+    ibuf.set_merge_enabled(true);
+    ibuf
+}
+
+/// Throws pages out of the pool until `n` frames are free.
+async fn evict(stack: &PoolStack, n: usize) {
+    stack.pool.wait_io_idle().await;
+    stack.pool.ensure_free(n).await.unwrap();
+}
+
+impl Db {
+    async fn new(new: &NewDb) -> Arc<Self> {
+        set_redo_verify(false);
+        let disk = new_disk();
+        for (space, pages) in [0, SP].into_iter().zip(&new.files) {
+            disk.format(space, PAGES, pages.iter().cloned());
+        }
+        let stack = new_stack(&disk, FRAMES);
+        let ibuf = start(&stack).await;
+        let [index, other] = new.indexes.clone();
+        let rows = StdMutex::new(new.rows[0].clone());
+        Arc::new(Db { stack, ibuf, index, other, rows })
+    }
+
+    async fn insert(&self, k: u32, len: usize) {
+        let entry = entry(&self.index, k, len);
+        insert_entry(&self.stack, &self.index, entry, true).await;
+        self.rows.lock().unwrap().insert(k, len);
+    }
+
+    /// Deletes a row that nobody else uses.
+    async fn delete(&self, k: u32) {
+        let len = self.rows.lock().unwrap().remove(&k).unwrap();
+        let entry = entry(&self.index, k, len);
+        for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+            let mut m = self.stack.mtr().await.unwrap();
+            let mut cur = BtrCur::for_index(&self.index);
+            btr_cur_search_to_nth_level(
+                &mut m,
+                &self.index,
+                0,
+                &entry,
+                PAGE_CUR_LE,
+                mode,
+                &mut cur,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cur.low_match, 2, "{NOT_THERE}: {k}");
+            let index = &self.index;
+            let done = if mode == BTR_MODIFY_LEAF {
+                btr_cur_optimistic_delete(&mut m, &mut cur, index).await
+            } else {
+                let rb = RbCtx::None;
+                btr_cur_pessimistic_delete(&mut m, false, &mut cur, index, rb)
+                    .await
+                    .map(|_| true)
+            };
+            m.commit().await.unwrap();
+            if done.unwrap() {
+                return;
+            }
+        }
+    }
+
+    /// Reads one of the rows from `near` on whose insert has ended.
+    async fn read(&self, near: u32) {
+        let row = {
+            let rows = self.rows.lock().unwrap();
+            let rows: Vec<_> = rows.range(near..near + 5 * STEP).collect();
+            let row = rows[thread_rng().gen_range(0..rows.len())];
+            (*row.0, *row.1)
+        };
+        let entry = entry(&self.index, row.0, row.1);
+        let mut m = self.stack.mtr().await.unwrap();
+        let mut pcur = BtrPcur::new(&self.index);
+        pcur.open(&mut m, &self.index, &entry, PAGE_CUR_LE, BTR_SEARCH_LEAF)
+            .await
+            .unwrap();
+        let mut found = None;
+        if page_rec_is_user_rec(pcur.rec()) {
+            let p = frame(&mut m, pcur.page()).await.unwrap();
+            let rec = pcur.rec();
+            let offsets =
+                rec_get_offsets(p, rec, &self.index, usize::MAX).unwrap();
+            let key = rec_get_nth_field(p, rec, &offsets, 0).unwrap();
+            found = Some(u32::from_be_bytes(key.try_into().unwrap()));
+        }
+        m.commit().await.unwrap();
+        // It may have been deleted meanwhile.
+        if self.rows.lock().unwrap().contains_key(&row.0) {
+            assert_eq!(found, Some(row.0), "{NOT_THERE}");
+        }
+    }
+
+    /// The rows of the index, and its leaves.
+    async fn check_rows(&self) -> Vec<PageId> {
+        let (rows, leaves) = scan(&self.stack, &self.index).await;
+        let want = self.rows.lock().unwrap().clone();
+        let found: Vec<_> = rows.iter().map(|r| (r.0, r.1.len())).collect();
+        assert!(
+            want.into_iter().eq(found.iter().copied()),
+            "{WRONG_ROWS}: {found:?}"
+        );
+        for (k, v) in rows {
+            assert_eq!(v, value(k, v.len()), "{WRONG_ROWS}");
+        }
+        leaves
+    }
+
+    /// Waits for `tasks`. Then all rows are in the index, those that are
+    /// still buffered, too, and nothing is left over.
+    async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
+        for t in tasks {
+            t.await.unwrap();
+        }
+        self.stack.pool.wait_io_idle().await;
+        // The pages as they are in the pool, or as they are read.
+        if thread_rng().gen_bool(0.5) {
+            evict(&self.stack, FRAMES).await;
+        }
+        self.check_rows().await;
+        while self.ibuf.contract(true).await.unwrap() > 0 {}
+        self.stack.pool.wait_io_idle().await;
+        let left = ibuf_contents(&self.stack, &self.ibuf).await.0;
+        assert_eq!(left, [], "entries are left in the insert buffer");
+        let leaves = self.check_rows().await;
+        check_merged(&self.stack, &self.ibuf, &self.index, &leaves).await;
+        for space in [0, SP] {
+            let mut m = self.stack.mtr().await.unwrap();
+            fsp_validate(&mut m, space).await.unwrap();
+            m.commit().await.unwrap();
+        }
+        self.stack.pool.wait_io_idle().await;
+        self.stack.pool.debug_check_quiescent();
+    }
+
+    /// Throws a part of the pages out of the pool, now and then.
+    async fn evict(self: Arc<Self>) {
+        for _ in 0..6 {
+            pause(50).await;
+            let n = thread_rng().gen_range(FRAMES / 2..FRAMES - 8);
+            self.stack.pool.ensure_free(n).await.unwrap();
+        }
+    }
+
+    /// Reads pages that have entries, as the background merge does.
+    async fn contract(self: Arc<Self>) {
+        for _ in 0..3 {
+            pause(100).await;
+            self.ibuf.contract(true).await.unwrap();
+        }
+    }
+
+    /// Reads some rows from `near` on.
+    async fn reads(self: Arc<Self>, near: u32) {
+        for _ in 0..4 {
+            pause(50).await;
+            self.read(near).await;
+        }
+    }
+
+    /// Inserts rows that only task `id` inserts.
+    async fn inserts(self: Arc<Self>, near: u32, id: u32) {
+        for i in 0..5 {
+            let k = near + thread_rng().gen_range(0..5) * STEP;
+            let len = [30, 300, 700][thread_rng().gen_range(0..3)];
+            self.insert(k + 1 + 10 * id + i, len).await;
+        }
+    }
+
+    /// Deletes rows from `near` on, so that leaves become empty and are freed.
+    async fn deletes(self: Arc<Self>, near: u32) {
+        let keys: Vec<_> = {
+            let rows = self.rows.lock().unwrap();
+            // Not those that are being inserted.
+            let old =
+                rows.range(near..).filter(|r| matches!(r.0 % STEP, 0 | 90..));
+            old.map(|r| *r.0).take(8).collect()
+        };
+        for k in keys {
+            self.delete(k).await;
+            pause(10).await;
+        }
+    }
+
+    /// Drops the other index, and inserts rows into this one until it needs
+    /// more pages.
+    async fn drop_other_and_split(self: Arc<Self>) {
+        pause(100).await;
+        for but_not_root in [true, false] {
+            let mut m = self.stack.mtr().await.unwrap();
+            let free = if but_not_root {
+                btr_free_but_not_root(&mut m, SP, self.other.page).await
+            } else {
+                btr_free_root(&mut m, SP, self.other.page).await
+            };
+            free.unwrap();
+            m.commit().await.unwrap();
+        }
+        let near = thread_rng().gen_range(0..18) * STEP;
+        for i in 0..10 {
+            self.insert(near + 1 + i, ROW_LEN).await;
+        }
+    }
+}
+
+// -------------------------------------------------------------------
+// Inserts meet reads of the same pages.
+// -------------------------------------------------------------------
+
+fn inserts_meet_reads(prefix_pages: bool) {
+    let new = new_db(Kind { prefix_pages, rows: 24, buffered: 0 });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let near = thread_rng().gen_range(0..18) * STEP;
+            let mut tasks = Vec::new();
+            for id in 0..2 {
+                tasks.push(spawn(db.clone().inserts(near, id)));
+            }
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().reads(near)));
+            }
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// Rows are inserted into leaves that others are reading into the pool or
+/// throwing out of it. Whoever reads a leaf finds the rows that were buffered
+/// for it.
+#[test]
+fn inserts_meet_reads_of_their_leaves() {
+    inserts_meet_reads(false);
+}
+
+#[test]
+fn inserts_meet_reads_of_prefix_leaves() {
+    inserts_meet_reads(true);
+}
+
+#[test]
+fn a_second_look_is_missing() {
+    let test = concat!(module_path!(), "::inserts_meet_reads_of_their_leaves");
+    assert_bug_shows(test, ONE_LOOK, &LOST);
+}
+
+#[test]
+fn the_bitmap_is_changed_without_latches() {
+    let test = concat!(module_path!(), "::inserts_meet_reads_of_their_leaves");
+    assert_bug_shows(test, BITMAP_FIRST, &LOST);
+}
+
+#[test]
+fn a_page_is_visible_before_the_merge() {
+    let test = concat!(module_path!(), "::inserts_meet_reads_of_their_leaves");
+    assert_bug_shows(test, MERGED_TOO_LATE, &LOST);
+}
+
+// -------------------------------------------------------------------
+// Several merges of the same pages.
+// -------------------------------------------------------------------
+
+fn merges_meet(prefix_pages: bool) {
+    let new = new_db(Kind { prefix_pages, rows: 60, buffered: 12 });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let near = thread_rng().gen_range(0..18) * STEP;
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().contract()));
+            }
+            tasks.push(spawn(db.clone().inserts(near, 0)));
+            tasks.push(spawn(db.clone().deletes(near)));
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// The background merge meets pages that are read or thrown out at the same
+/// time. The insert buffer has several pages, so it becomes smaller meanwhile.
+#[test]
+fn merges_meet_reads() {
+    merges_meet(false);
+}
+
+#[test]
+fn merges_meet_reads_of_prefix_leaves() {
+    merges_meet(true);
+}
+
+#[test]
+fn entries_are_deleted_during_a_merge() {
+    let test = concat!(module_path!(), "::merges_meet_reads");
+    // A merge can't find the entry again that it wants to delete.
+    let shows = [NOT_THERE, WRONG_ROWS, "Corruption"];
+    assert_bug_shows(test, IN_POOL_IS_MERGED, &shows);
+}
+
+// -------------------------------------------------------------------
+// Pages are freed and used again.
+// -------------------------------------------------------------------
+
+fn an_index_is_dropped(prefix_pages: bool) {
+    let new = new_db(Kind { prefix_pages, rows: 60, buffered: 12 });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().contract()));
+            }
+            tasks.push(spawn(db.clone().drop_other_and_split()));
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// An index is dropped while merges have entries for its pages, and another
+/// index gets these pages.
+#[test]
+fn pages_are_used_again_during_merges() {
+    an_index_is_dropped(false);
+}
+
+#[test]
+fn prefix_pages_are_used_again_during_merges() {
+    an_index_is_dropped(true);
+}
+
+#[test]
+fn entries_of_a_dropped_index_are_left() {
+    let test = concat!(module_path!(), "::pages_are_used_again_during_merges");
+    assert_bug_shows(test, OLD_ENTRIES_KEPT, &LOST);
+}
+
+// -------------------------------------------------------------------
+// Record locks on pages that are not in the pool.
+// -------------------------------------------------------------------
+
+/// A table with a secondary index on its second column, whose pages leave the
+/// pool.
+struct Locks {
+    e: Env,
+    env: RowEnv,
+    table: Arc<RowTable>,
+    ibuf: Arc<Ibuf>,
+    /// The rows of which transactions with the lock on them say that they are
+    /// committed, by the number in the second column, with the key.
+    committed: StdMutex<BTreeMap<u32, u32>>,
+}
+
+/// The files of a new database with the table.
+struct NewLocks {
+    files: [Vec<(u32, Arc<[u8]>)>; 2],
+    table: Arc<RowTable>,
+}
+
+/// The number of rows in the beginning. Eight entries of [`ROW_LEN`] are on a
+/// leaf of the secondary index.
+const LOCK_ROWS: u32 = 24;
+
+fn lock_stack(disk: &ShuttleDisk, frames: usize) -> (PageEnv, LockSys) {
+    let lock_sys = LockSys::with_lock_wait_timeout(None);
+    let spaces = [(0, PAGES), (SPACE, PAGES)];
+    (disk_env(disk, &spaces, frames, Some(lock_sys.clone())), lock_sys)
+}
+
+/// As [`new_db`].
+fn new_locks(formats: Formats) -> &'static NewLocks {
+    static DBS: StdMutex<Vec<(Formats, &NewLocks)>> =
+        StdMutex::new(Vec::new());
+    let mut dbs = DBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, db)) = dbs.iter().find(|(f, _)| *f == formats) {
+        return db;
+    }
+    let db = in_a_run_of_its_own(move || create_locks(formats));
+    dbs.push((formats, db));
+    db
+}
+
+async fn create_locks(formats: Formats) -> NewLocks {
+    set_redo_verify(false);
+    let disk = new_disk();
+    for space in [0, SPACE] {
+        disk.format(space, PAGES, std::iter::empty());
+    }
+    let (io, lock_sys) = lock_stack(&disk, 256);
+    for space in [0, SPACE] {
+        let mut m = io.mtr().await.unwrap();
+        fsp_header_init(&mut m, space, PAGES, 0).await.unwrap();
+        m.commit().await.unwrap();
+    }
+    let mut m = io.mtr().await.unwrap();
+    ibuf_tree_create(&mut m).await.unwrap();
+    m.commit().await.unwrap();
+    trx_sysf_create(&mut m).await.unwrap();
+    m.commit().await.unwrap();
+    drop(m);
+    let mut e = Env::over(io.clone(), io.clone(), lock_sys).await;
+    (e.key_format, e.page_format) = formats;
+    let mut t = DictTable::new("db/t1", SPACE, 3, DICT_TF_COMPACT);
+    t.id = 21;
+    let not_null = (DATA_NOT_NULL | DATA_UNSIGNED) as u32;
+    t.add_col("c1", DATA_INT as u32, not_null, 4);
+    t.add_col("c2", DATA_VARCHAR as u32, 0, 4_000);
+    t.add_col("c3", DATA_BLOB as u32, 0, 0);
+    let indexes: [IndexSpec<'_>; 2] = [
+        ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("c1", 0)]),
+        ("c2", 0, &[("c2", 0)]),
+    ];
+    let table = Arc::new(e.create_table(t, &indexes).await);
+    let env = e.row_env(&[&table]);
+    let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+    for i in 0..LOCK_ROWS {
+        let i = i * 7 % LOCK_ROWS;
+        insert_row(&env, &trx, &table, i, i * STEP, ROW_LEN).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let pool = &io.pool_stack().unwrap().pool;
+    pool.flush_all().await.unwrap();
+    pool.wait_io_idle().await;
+    let files = [disk.new_image(0), disk.new_image(SPACE)];
+    NewLocks { files, table }
+}
+
+async fn insert_row(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    table: &Arc<RowTable>,
+    key: u32,
+    c2: u32,
+    len: usize,
+) -> Result<(), DbErr> {
+    let mut c2 = c2.to_be_bytes().to_vec();
+    // Above the spaces that a shorter key is compared with.
+    c2.resize(len, b'a');
+    let mut node = InsNode::new(table.clone());
+    node.row = t1_row(table, key, Some(&c2), None);
+    let r = row_insert_for_client(env, trx, &mut node).await;
+    trx.mark_sql_stat_end();
+    r
+}
+
+impl Locks {
+    async fn new(new: &NewLocks) -> Arc<Self> {
+        set_redo_verify(false);
+        let disk = new_disk();
+        for (space, pages) in [0, SPACE].into_iter().zip(&new.files) {
+            disk.format(space, PAGES, pages.iter().cloned());
+        }
+        let (io, lock_sys) = lock_stack(&disk, LOCK_FRAMES);
+        let ibuf = start(io.pool_stack().unwrap()).await;
+        let e = Env::over(io.clone(), io, lock_sys).await;
+        let mut env = e.row_env(&[&new.table]);
+        // Only pages in the prefix format can be split in steps.
+        if thread_rng().gen_bool(0.5) {
+            env.page_split = PageSplit::New;
+        }
+        let table = new.table.clone();
+        let committed = (0..LOCK_ROWS).map(|i| (i * STEP, i)).collect();
+        let committed = StdMutex::new(committed);
+        Arc::new(Locks { e, env, table, ibuf, committed })
+    }
+
+    fn stack(&self) -> &Arc<PoolStack> {
+        self.e.io.pool_stack().unwrap()
+    }
+
+    /// Up to `n` rows from `c2` on, read through the secondary index and
+    /// locked with the gaps before them.
+    async fn read(
+        &self,
+        trx: &Arc<Trx>,
+        c2: u32,
+        n: usize,
+        mode: LockMode,
+    ) -> Result<Vec<u32>, DbErr> {
+        if mode != LockMode::None {
+            let (trx, table) = (trx_handle(trx), self.table.id());
+            self.e.lock_sys.lock_table_wait(&trx, table, LockMode::IX).await?;
+        }
+        let mut pb = Prebuilt::new(self.table.clone(), 1);
+        pb.select_lock_type = mode;
+        let key = key1(&self.table, 1, Some(&c2.to_be_bytes()));
+        pb.search_tuple = key.into();
+        let (mut rows, mut op) = (Vec::new(), CurOp::MoveTo);
+        while rows.len() < n {
+            let (search, exact) = (SrchMode::Ge, MatchMode::Default);
+            let r = row_search_for_client(
+                &self.env, trx, &mut pb, search, exact, op,
+            );
+            match r.await {
+                Ok(()) => {}
+                Err(DbErr::EndOfIndex | DbErr::RecordNotFound) => break,
+                Err(e) => return Err(e),
+            }
+            let v = self.table.indexes[1].values(pb.current().unwrap());
+            let v = v.unwrap();
+            let c2 = v.get(0).unwrap().unwrap().first_chunk().unwrap();
+            rows.push(u32::from_be_bytes(*c2));
+            pb.row_cache.next();
+            op = CurOp::Next;
+        }
+        trx.mark_sql_stat_end();
+        Ok(rows)
+    }
+
+    /// Locks a range, and reads it again after its pages may have left the
+    /// pool.
+    async fn lock_twice(self: Arc<Self>, near: u32) {
+        for _ in 0..2 {
+            pause(100).await;
+            let rr = IsolationLevel::RepeatableRead;
+            let trx = self.e.sys.trx_begin(rr).await.unwrap();
+            let c2 = near + thread_rng().gen_range(0..3) * STEP + 50;
+            let n = thread_rng().gen_range(1..4);
+            let r = async {
+                let first = self.read(&trx, c2, n, LockMode::X).await?;
+                for row in &first {
+                    let committed = self.committed.lock().unwrap();
+                    assert!(committed.contains_key(row), "{UNCOMMITTED}");
+                }
+                evict(self.stack(), LOCK_FRAMES - 8).await;
+                pause(500).await;
+                let again = self.read(&trx, c2, n, LockMode::X).await?;
+                assert_eq!(first, again, "{NOT_REPEATED}");
+                Ok(())
+            };
+            match r.await {
+                // After a deadlock the rollback has been done.
+                Ok(()) | Err(DbErr::Deadlock) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+            trx.commit().await.unwrap();
+        }
+    }
+
+    /// Inserts rows near `near`, and commits or rolls back.
+    async fn inserts(self: Arc<Self>, near: u32, id: u32) {
+        for round in 0..2 {
+            pause(200).await;
+            let rr = IsolationLevel::RepeatableRead;
+            let trx = self.e.sys.trx_begin(rr).await.unwrap();
+            let mut rows = Vec::new();
+            for i in 0..2 {
+                let no = 1 + 4 * id + 2 * round + i;
+                let gap = thread_rng().gen_range(0..5) * STEP;
+                let (key, c2) = (100 + no, near + gap + no * 10);
+                let len = [30, 700][thread_rng().gen_range(0..2)];
+                let (env, table) = (&self.env, &self.table);
+                match insert_row(env, &trx, table, key, c2, len).await {
+                    Ok(()) => rows.push((c2, key)),
+                    Err(DbErr::Deadlock) => break,
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            if rows.len() == 2 && thread_rng().gen_bool(0.3) {
+                pause(30).await;
+                trx.rollback(&mut self.env.undoer()).await.unwrap();
+                continue;
+            }
+            if rows.len() == 2 {
+                self.committed.lock().unwrap().extend(rows);
+            }
+            trx.commit().await.unwrap();
+        }
+    }
+
+    /// As [`Db::finish`].
+    async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
+        for t in tasks {
+            t.await.unwrap();
+        }
+        while self.ibuf.contract(true).await.unwrap() > 0 {}
+        let pool = &self.stack().pool;
+        pool.wait_io_idle().await;
+        let rr = IsolationLevel::RepeatableRead;
+        let trx = self.e.sys.trx_begin(rr).await.unwrap();
+        let rows = self.read(&trx, 0, 1_000, LockMode::None).await.unwrap();
+        trx.commit().await.unwrap();
+        let committed = self.committed.lock().unwrap().clone();
+        assert!(committed.keys().eq(&rows), "{WRONG_ROWS}: {rows:?}");
+        self.e.validate(&self.table).await;
+        let locks = &self.e.lock_sys;
+        assert_eq!((locks.n_locks(), locks.n_trxs()), (0, 0));
+        pool.wait_io_idle().await;
+        pool.debug_check_quiescent();
+    }
+}
+
+fn locks_meet_buffered_inserts(formats: Formats) {
+    let new = new_locks(formats);
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Locks::new(new).await;
+            let near = thread_rng().gen_range(0..LOCK_ROWS - 6) * STEP;
+            let mut tasks = Vec::new();
+            for id in 0..2 {
+                tasks.push(spawn(db.clone().lock_twice(near)));
+                tasks.push(spawn(db.clone().inserts(near, id)));
+            }
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// A transaction has locked a gap, and its page has left the pool. An insert
+/// into the gap has to wait, so it can't be buffered.
+#[test]
+fn gaps_stay_locked_without_their_page() {
+    locks_meet_buffered_inserts(TYPED);
+}
+
+#[test]
+fn gaps_stay_locked_without_their_prefix_page() {
+    locks_meet_buffered_inserts(PREFIX);
+}
+
+#[test]
+fn an_insert_overlooks_locks() {
+    let test =
+        concat!(module_path!(), "::gaps_stay_locked_without_their_page");
+    assert_bug_shows(test, LOCKS_IGNORED, &[NOT_REPEATED]);
+}
+
+/// The merge doesn't tell the page which transactions may have changed it.
+#[test]
+fn a_merge_hides_the_transaction() {
+    let test =
+        concat!(module_path!(), "::gaps_stay_locked_without_their_page");
+    assert_bug_shows(test, TRX_ID_LOST, &[UNCOMMITTED]);
+}

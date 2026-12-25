@@ -575,7 +575,13 @@ pub fn page_cur_open_on_rnd_user_rec(p: &[u8]) -> Result<usize, DbErr> {
         // 1.0.6 returns before drawing a number.
         return Ok(page_get_infimum_rec(p));
     }
-    page_cur_open_on_nth_rnd_user_rec(p, page_cur_lcg_prng())
+    // A replay has to draw the same number.
+    #[cfg(innodb_shuttle)]
+    let rnd =
+        shuttle::rand::RngCore::next_u64(&mut shuttle::rand::thread_rng());
+    #[cfg(not(innodb_shuttle))]
+    let rnd = page_cur_lcg_prng();
+    page_cur_open_on_nth_rnd_user_rec(p, rnd)
 }
 
 /// `page_cur_insert_rec_low`: inserts a copy of the record `rec` of `src`

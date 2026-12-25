@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 42 | 13 | 2 | 38 | 65 |
-| Transactions | 114 | 76 | 5 | 1 | 32 | 71 |
-| Trees | 136 | 65 | 33 | 2 | 36 | 78 |
+| Transactions | 114 | 77 | 4 | 1 | 32 | 71 |
+| Trees | 136 | 73 | 27 | 2 | 34 | 78 |
 | Tables | 141 | 64 | 8 | 2 | 67 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **253** | **59** | **11** | **180** | **310** |
+| **Sum** | **503** | **262** | **52** | **11** | **178** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -100,7 +100,7 @@ Most gaps come from a few missing tools, so these come first:
 2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
 3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure. (Done: log E4 and E15.)
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
-5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches and the space management run under Shuttle now. The insert buffer has no such test yet.
+5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches, the space management and the insert buffer run under Shuttle now.
 
 ### Left out of the tests that stop at a step
 

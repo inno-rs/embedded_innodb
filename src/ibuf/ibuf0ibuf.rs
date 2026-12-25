@@ -16,10 +16,7 @@
 //! The mutexes are Tokio mutexes held across page latches, taken in this
 //! order only.
 
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Weak};
 
 use crate::{
     btr::{
@@ -83,6 +80,17 @@ use crate::{
         page0types::{PageWrite, set},
     },
     rem::{rem0rec::rec_get_converted_size, rem0types::IndexDef},
+    ut::ut0sync::{
+        AsyncMutex, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering,
+    },
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    ibuf::ibuf0shuttle_tests::{
+        BITMAP_FIRST, IN_POOL_IS_MERGED, LOCKS_IGNORED, OLD_ENTRIES_KEPT,
+        ONE_LOOK,
+    },
+    tests::test0shuttle::bug_is_planted,
 };
 
 /// The pool mini-transaction the insert buffer works in.
@@ -143,13 +151,12 @@ pub struct Ibuf {
     pub(crate) index: IndexDef,
     use_: IbufUse,
     /// `ibuf_mutex`.
-    pub(crate) mutex: tokio::sync::Mutex<()>,
+    pub(crate) mutex: AsyncMutex<()>,
     /// `ibuf_pessimistic_insert_mutex`.
-    pess_mutex: tokio::sync::Mutex<()>,
-    pub(crate) data: parking_lot::Mutex<IbufData>,
+    pess_mutex: AsyncMutex<()>,
+    pub(crate) data: Mutex<IbufData>,
     /// `fil_space_t::n_pending_ibuf_merges`, and the spaces being dropped.
-    pub(crate) pending:
-        parking_lot::Mutex<crate::ibuf::ibuf0merge::PendingMerges>,
+    pub(crate) pending: Mutex<crate::ibuf::ibuf0merge::PendingMerges>,
     /// `srv_force_recovery`.
     force_recovery: AtomicUsize,
     /// Tests: merges held back.
@@ -181,9 +188,9 @@ impl Ibuf {
             stack: Arc::downgrade(stack),
             index: ibuf_index(),
             use_,
-            mutex: tokio::sync::Mutex::new(()),
-            pess_mutex: tokio::sync::Mutex::new(()),
-            data: parking_lot::Mutex::new(IbufData {
+            mutex: AsyncMutex::new(()),
+            pess_mutex: AsyncMutex::new(()),
+            data: Mutex::new(IbufData {
                 max_size: pool_pages / IBUF_POOL_SIZE_PER_MAX_SIZE,
                 ..IbufData::default()
             }),
@@ -624,10 +631,10 @@ impl Ibuf {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_low_mtr(
+    async fn insert_low_mtr<'s>(
         &self,
-        mtr: &mut IbufMtr<'_>,
-        stack: &PoolStack,
+        mtr: &mut IbufMtr<'s>,
+        stack: &'s PoolStack,
         mode: usize,
         ibuf_entry: &mut DTuple,
         entry_size: usize,
@@ -651,13 +658,15 @@ impl Ibuf {
             // The page was read in meanwhile, or explicit record locks
             // wait for it: inserting now could mean a lock wait that
             // never ends, or a merge that misses the entry.
-            if stack.pool.peek(page)
-                || stack
-                    .env
-                    .lock_sys
-                    .as_ref()
-                    .is_some_and(|s| !s.rec_locks(page).is_empty())
-            {
+            let is_read = stack.pool.peek(page);
+            #[cfg(all(test, innodb_shuttle))]
+            let is_read = is_read && !bug_is_planted(ONE_LOOK);
+            let locks = stack.env.lock_sys.as_ref();
+            let is_locked =
+                locks.is_some_and(|s| !s.rec_locks(page).is_empty());
+            #[cfg(all(test, innodb_shuttle))]
+            let is_locked = is_locked && !bug_is_planted(LOCKS_IGNORED);
+            if is_read || is_locked {
                 return Ok(Some(false));
             }
             // ibuf_index_page_calc_free_from_bits(zip_size, bits): on a
@@ -702,6 +711,13 @@ impl Ibuf {
                 .0;
                 return Ok(InsertLow::StrongFail);
             }
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(BITMAP_FIRST) && mode == BTR_MODIFY_PREV {
+            mtr.commit().await?;
+            *mtr = mtr_on(stack);
+            crate::tests::test0shuttle_disk::pause(100).await;
+            pcur.open(mtr, &self.index, ibuf_entry, PAGE_CUR_LE, mode).await?;
         }
         let cursor = &mut pcur.btr_cur;
         if mode == BTR_MODIFY_PREV {
@@ -874,6 +890,11 @@ impl Ibuf {
                 // Resident already (1.0.6 skips it; the entries would
                 // wait for its next read): merge now. Only without
                 // latches, which the synchronous contraction holds.
+                #[cfg(all(test, innodb_shuttle))]
+                if bug_is_planted(IN_POOL_IS_MERGED) {
+                    self.merge_or_delete_for_page(&mut None, p, true).await?;
+                    continue;
+                }
                 if let Some(PageGuard::Write(g)) = stack
                     .pool
                     .get_owned(p, LatchMode::Exclusive, GetMode::IfInPool)
@@ -931,6 +952,10 @@ impl IbufHooks for Ibuf {
         page: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
         Box::pin(async move {
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(OLD_ENTRIES_KEPT) {
+                return Ok(());
+            }
             if self.force_recovery()
                 >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
                 || trx_sys_hdr_page(page.space_id, page.page_no)

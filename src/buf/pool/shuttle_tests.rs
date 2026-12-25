@@ -64,6 +64,7 @@ const VALUES: [usize; 2] = [100, 16_000];
 
 const TORN: &str = "half of a change";
 const LOST: &str = "a change is lost";
+const PIN_IGNORED: &str = "a pinned page was evicted";
 const LEFT_OVER: &str = "a page of the dropped tablespace is in the pool";
 
 fn pid(no: u32) -> PageId {
@@ -340,6 +341,39 @@ async fn changes_meet_evictions() {
 #[test]
 fn evicted_pages_come_back() {
     check_db(changes_meet_evictions);
+}
+
+/// Whoever wants to wait for the latch of a page pins it first. It stays in
+/// its frame then, while others need room for their pages.
+async fn pins_meet_evictions() {
+    let db = Db::new(4, 5, 0..1).await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (db, db2) = (db.clone(), db.clone());
+        tasks.push(spawn(async move {
+            for _ in 0..3 {
+                let no = thread_rng().gen_range(0..5);
+                db.read(no).await;
+                let pool = &db.pool.inner;
+                if let Some(found) = pool.lookup_to_wait(pid(no)) {
+                    pause(10).await;
+                    let frame = pool.find(pid(no));
+                    assert_eq!(frame, Some(found.page.b), "{PIN_IGNORED}");
+                }
+            }
+        }));
+        tasks.push(spawn(async move {
+            for _ in 0..3 {
+                db2.read(thread_rng().gen_range(0..5)).await;
+            }
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_pinned_page_stays() {
+    check_db(pins_meet_evictions);
 }
 
 /// Four batches want one of the two blocks of the doublewrite buffer. Every
@@ -669,6 +703,8 @@ pub(super) const SLOT_EARLY: &str = "slot_early";
 pub(super) const ONE_BLOCK: &str = "one_block";
 /// A page is evicted without another look whether it is still clean.
 pub(super) const EVICT_DIRTY: &str = "evict_dirty";
+/// A page is evicted without another look whether it is pinned.
+pub(super) const EVICT_PINNED: &str = "evict_pinned";
 /// A page that is created is not cleared if it was in the pool.
 pub(super) const KEEP_OLD: &str = "keep_old";
 /// A tablespace is dropped although its pages are being written.
@@ -728,6 +764,11 @@ fn planted_wait_for_one_block_is_found() {
 #[test]
 fn planted_eviction_of_a_dirty_page_is_found() {
     finds("evicted_pages_come_back", EVICT_DIRTY, LOST);
+}
+
+#[test]
+fn planted_eviction_of_a_pinned_page_is_found() {
+    finds("a_pinned_page_stays", EVICT_PINNED, PIN_IGNORED);
 }
 
 #[test]

@@ -29,6 +29,7 @@ use shuttle::rand::{Rng, thread_rng};
 use shuttle_tokio::task::{spawn, yield_now};
 
 use crate::{
+    buf::buf0checksum::buf_flush_init_for_writing,
     buf::pool::{
         BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
         dblwr::DblwrArea,
@@ -103,9 +104,30 @@ pub(crate) fn memory_env(
     autoextend: Option<SysAutoExtend>,
     lock_sys: Option<LockSys>,
 ) -> PageEnv {
-    let fil = Arc::new(Fil::new(10));
+    env_on(Fil::new(10), spaces, frames, autoextend, lock_sys)
+}
+
+/// The same on the files of `disk`, so that pages can leave the pool.
+pub(crate) fn disk_env(
+    disk: &ShuttleDisk,
+    spaces: &[(SpaceId, u32)],
+    frames: usize,
+    lock_sys: Option<LockSys>,
+) -> PageEnv {
+    let fil = Fil::with_backend(10, Default::default(), disk.backend());
+    env_on(fil, spaces, frames, None, lock_sys)
+}
+
+fn env_on(
+    fil: Fil,
+    spaces: &[(SpaceId, u32)],
+    frames: usize,
+    autoextend: Option<SysAutoExtend>,
+    lock_sys: Option<LockSys>,
+) -> PageEnv {
+    let fil = Arc::new(fil);
     for &(space, pages) in spaces {
-        let name = format!("space {space}");
+        let name = data_file(space);
         assert!(fil.space_create(&name, space, 0, FilType::FilTablespace));
         assert!(fil.node_create(&name, pages as usize, space, false));
     }
@@ -114,6 +136,7 @@ pub(crate) fn memory_env(
     // The same places in every process, for a replay.
     config.lot_buckets = 1;
     config.hash_shards = 1;
+    config.use_checksums = false;
     let lsn = Arc::new(LsnSource::default());
     let deps = PoolDeps {
         fil: fil.clone(),
@@ -233,6 +256,20 @@ impl ShuttleDisk {
         self.0.st.lock().unwrap().files.insert(data_file(space).into(), file);
     }
 
+    /// The pages that were ever written to the file of `space`, ready to be put
+    /// into a disk on which nothing has an LSN yet.
+    pub(crate) fn new_image(&self, space: SpaceId) -> Vec<(u32, Arc<[u8]>)> {
+        let st = self.0.st.lock().unwrap();
+        let file = &st.files[Path::new(&data_file(space))];
+        let page = |(&no, unit): (&u64, &Unit)| {
+            let mut page = unit.bytes.to_vec();
+            let bytes = (&mut page[..]).try_into().unwrap();
+            buf_flush_init_for_writing(bytes, 1, false);
+            (no as u32, page.into())
+        };
+        file.written.iter().map(page).collect()
+    }
+
     /// The page as it is after a power failure.
     pub(crate) fn durable_page(&self, id: PageId) -> Arc<[u8]> {
         let st = self.0.st.lock().unwrap();
@@ -288,7 +325,7 @@ impl ShuttleDisk {
 impl State {
     /// The tablespace whose file is `path`.
     fn space_of(&self, path: &Path) -> Option<SpaceId> {
-        (0..4).find(|&space| Path::new(&data_file(space)) == path)
+        (0..8).find(|&space| Path::new(&data_file(space)) == path)
     }
 
     /// The durable log block that starts at `lsn`.
