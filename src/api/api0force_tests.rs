@@ -1309,3 +1309,36 @@ async fn a_freed_index_and_one_failed_read() {
         }
     }
 }
+
+/// The creation of a table is undone, and one read fails while its file is
+/// deleted. The file goes a bit later.
+#[tokio::test]
+async fn an_undone_table_and_one_failed_read() {
+    let files = files_and_big().await;
+    let mut later = 0;
+    for n in 0.. {
+        let dir = copy(files.path());
+        let db = start_with(dir.path(), 0, SMALL_POOL, true).await.unwrap();
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        create_table(&trx, "db/n").await;
+        evict(&db, &trx).await;
+        db.io.fail_read(n);
+        let r = trx.rollback().await;
+        let failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        let left = || {
+            let mut names = std::fs::read_dir(dir.path().join("db")).unwrap();
+            names.any(|f| {
+                let name = f.unwrap().file_name();
+                name.to_str().unwrap().starts_with("#ddl")
+            })
+        };
+        later += u32::from(r.is_ok() && left());
+        assert!(soon(|| !left()).await, "read {n}: {r:?}");
+        db.shutdown().await.unwrap();
+        if !failed {
+            break;
+        }
+    }
+    assert!(later > 0);
+}

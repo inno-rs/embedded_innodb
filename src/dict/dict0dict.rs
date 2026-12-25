@@ -127,10 +127,12 @@ impl Drop for Loading<'_> {
     }
 }
 
-/// A dropped index whose drop is committed, but whose tree is still there.
+/// A dropped index whose drop is committed, but whose tree is still there, or
+/// the file of a table whose creation was undone.
 #[derive(Clone, Debug)]
 pub struct DroppedIndex {
-    /// The index id: that of its row under table id 0 in SYS_INDEXES.
+    /// The index id: that of its row under table id 0 in SYS_INDEXES. 0 for
+    /// only a file.
     pub id: u64,
     /// Its table, whose open cursors may still use the tree. `None` for a
     /// drop before the start of the engine.
@@ -456,7 +458,7 @@ impl DictSys {
     /// Queues a dropped index, unless it is there already.
     pub fn add_dropped_index(&self, index: DroppedIndex) {
         let mut l = self.dropped_indexes.lock();
-        if l.iter().all(|i| i.id != index.id) {
+        if l.iter().all(|i| (i.id, i.space) != (index.id, index.space)) {
             l.push(index);
         }
     }

@@ -319,7 +319,10 @@ impl DictAdapters {
 
     /// `fil_delete_tablespace`: discards the pages of `space` from the
     /// buffer pool, deletes the file and logs `MLOG_FILE_DELETE`.
-    async fn delete_space(&self, space: SpaceId) -> DictResult<bool> {
+    pub(crate) async fn delete_space(
+        &self,
+        space: SpaceId,
+    ) -> DictResult<bool> {
         match self.fil.acquire(space).await {
             Ok(_) => {}
             Err(DbErr::TablespaceDeleted) => return Ok(false),
