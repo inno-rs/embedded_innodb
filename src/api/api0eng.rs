@@ -904,8 +904,10 @@ impl Engine {
                 "the LSN is still to come",
             ));
         }
-        let trx = srv.trx_sys.trx_begin_at_lsn(lsn).await?;
-        Ok(Trx { engine: self.inner.clone(), trx: Some(trx) })
+        let view = srv.trx_sys.read_view_open_at_lsn(lsn).await?;
+        let trx = self.trx_begin(TrxLevel::RepeatableRead).await?;
+        trx.itrx()?.read_as_of(lsn, view);
+        Ok(trx)
     }
 
     /// Sets how much history purge keeps for [`Self::trx_begin_at_lsn`];
