@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When the disk says no | InnoDB, page by page</title>
+<meta name="description" content="Tests in which every read, write and fsync of the engine fails once, each in its turn.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>When the disk says no</h1>
+<p class="lead">Every program has code for the case that a write fails. Hardly anybody has ever seen it run. In these tests it runs all the time, because each operation fails once, one after the other.</p>
+
+<p>A power cut is honest. It stops everything at once, and the engine starts again with a clear head. An error is harder. One write out of a thousand didn't work, the program is still running, and it has to decide what to do now. If it decides wrongly, nothing happens at first. The data is only missing later.</p>
+<p>Here a row is committed, and then a checkpoint writes its page. That takes eight operations. Watch what happens if the first of them fails, then the second, and so on. At the end, the power fails as well. Then switch to an engine that simply tries again.</p>
+
+<figure id="fail"></figure>
+
+<p>The engine that tries again does well with writes. With a sync, it loses the row twice, and both times it had said “ok”. The second try did nothing. Linux reports a failed sync only once. After that it takes the data in its memory for clean, although it isn't on the disk. So the next sync has nothing to do, and succeeds.</p>
+<p>The row in the middle of the figure is what makes this bug so hard to find. Reading the file gives you the new data, from memory. Every check says that all is well, until the power goes.</p>
+
+<h2>Everything fails once</h2>
+<p>The disk is the simulated one from <a href="sim-power.html">When the power fails</a>. It can also be told to report an error: “let the next 17 writes to the log pass, and then one fail”. A failed sync does what Linux does. It throws dice for what was written before, and most of it never arrives.</p>
+<p>With that, the test is a loop. Nobody has to think of the dangerous places. It lets the first operation fail, then the second, and goes on until a run gets through without an error. This is its heart, a little shortened:</p>
+<pre><code class="language-rust">for skip in 0.. {
+    m.live(async |e| {
+        m.disk.fail(op, file, skip, 1);
+        for _ in 0..3 {
+            id += 1;
+            rows.insert(&amp;e, id).await.ok(); // notes what was confirmed
+            let r = checkpoint(&amp;e).await;
+            if m.disk.n_errors() &gt; 0 {
+                r.unwrap_err(); // it may not say that all is well
+            }
+        }
+        n_errors = m.disk.n_errors();
+    });
+    check_after(&amp;m, &amp;mut rows, id + 1);
+    if n_errors == 0 {
+        break; // all of them have failed once
+    }
+}</code></pre>
+<p>The same loop runs for writes and for syncs, and for the log, the system tablespace and the file of a table. Then it runs again with a disk that never recovers, so that all operations fail from that one on.</p>
+
+<h2>First the process, then the power</h2>
+<p>The check at the end has two parts, and the order matters:</p>
+<ol>
+<li>Only the process ends. The engine starts again, and reads what the system has in its memory, also what never reached the disk. It inserts another row and writes a checkpoint.</li>
+<li>Then the power fails. Now only what is really on the disk is left.</li>
+</ol>
+<p>Without the first part, one mistake would stay hidden. Recovery could find a page that looks up to date, leave it alone, and move the checkpoint past it. That is why recovery writes every page again that has changes in the log, even if the page looks right.</p>
+
+<h2>What must hold</h2>
+<ul>
+<li>What was confirmed is there. All of it, after every failure.</li>
+<li>What wasn't confirmed is there as a whole, or not at all. After an error from a commit both are allowed.</li>
+<li>Nothing hangs. Each operation ends, with a result or with an error.</li>
+<li>After a failed sync or write of a data file, nothing more is written to any data file until the next start. The test counts the writes. Only a full disk is different, because there can be space again.</li>
+<li>After a failed write or sync of the log, every later commit gets an error, too.</li>
+<li>A shutdown that couldn't write everything says so.</li>
+</ul>
+<p>What this looks like from the outside, and what your program should do then, is in <a href="failures.html">When something fails</a>.</p>
+
+<h2>All the ways to fail</h2>
+<div class="table"><table>
+<thead><tr><th>What fails</th><th>Which ones</th><th>What the test wants to see</th></tr></thead>
+<tbody>
+<tr><th>Write or sync, of the log or of the data files</th><td>Each one in its turn, once and for good</td><td>The rules above</td></tr>
+<tr><th>Sync of a directory</th><td>Each one, while tables are created, renamed and dropped, and at a start</td><td>The statement fails and is undone, except for a DROP, whose file is already gone. After a power cut exactly the confirmed tables are there.</td></tr>
+<tr><th>No space for pages</th><td>Room for 0 more blocks, for 3, for 6, until everything fits</td><td>The engine goes on. When there is space again, it writes the pages, without a restart.</td></tr>
+<tr><th>No space for a rollback</th><td>No file can grow</td><td>The transaction stays open with its locks, and nobody sees its rows. The next start undoes the rest.</td></tr>
+<tr><th>Opening, reading, writing or syncing at a start</th><td>Each open and each sync, every seventh read and every third write</td><td>The start fails, or does without. The next one finds everything.</td></tr>
+<tr><th>Reading a page in a statement or a commit</th><td>Each read of a statement, two of a commit</td><td>The statement is undone as a whole.</td></tr>
+<tr><th>Anything</th><td>A few operations at random, from a seed</td><td>The same model as after a power cut</td></tr>
+</tbody></table></div>
+<p>A full disk brings torn pages of its own. A page has four blocks of 4 KB, and there may be room for only two of them. This happens to new pages, because a page that is already in the file has its space. So there is no older version to go back to, and the <a href="recovery.html">doublewrite area</a> may have given the place of its copy to others. But the log describes a new page from its first byte on, and recovery makes it from there.</p>
+
+<h2>Two at the same time</h2>
+<p>The most dangerous error is the one that somebody else gets. A file has only one state, and the system reports a failed sync only once, to whoever asks first. Suppose a checkpoint has written a page, and before it can sync, another task syncs the same file and gets the error. The checkpoint's own sync succeeds, and the page is lost.</p>
+<p>Luck would hardly ever hit this moment. So the test stops the checkpoint right after the write, with an <a href="sim-power.html">event</a>, and lets the other sync fail:</p>
+<pre><code class="language-rust">let written = events.pause_at(move |w: &amp;PageWritten| w.page.space_id == space);
+let c = tokio::spawn(async move { checkpoint(&amp;e).await });
+
+let stopped = written.reached().await; // the page is written, not synced
+m.disk.fail("fsync", "t_comp", 0, 1);
+srv.fil.flush(space).await.unwrap_err(); // somebody else gets the error
+drop(stopped); // the checkpoint goes on
+
+let _ = c.await.unwrap();
+// Then restart, checkpoint and power cut, as above.</code></pre>
+<p>In this engine only one sync of a data file runs at a time, and all of them look at the same note: “a sync has failed”. The log has the same problem, because the checkpoint is written into the first of its files. So a checkpoint is never written at the same time as the log.</p>
+
+<h2>What they have found</h2>
+<p>These bugs were in the engine when we began to let its disk fail:</p>
+<ul>
+<li><b>The second sync.</b> The engine did what the figure shows. A later batch or a checkpoint could take lost pages for safe, and a commit could be confirmed although its log was lost. Recovery made the same mistake with pages from the cache.</li>
+<li><b>The copy that was given away.</b> After a failed write of a page, its place in the doublewrite area was free again at once. The next batch could write over the only good copy.</li>
+<li><b>Half of a new page.</b> If the disk was full and only a part of a new page was written, every later start failed with <code>DB_CORRUPTION</code>. Now recovery makes such a page from the log alone.</li>
+<li><b>Half of a statement.</b> After a failed read, a statement wasn't undone. If you committed all the same, a row could be missing in some of its indexes.</li>
+<li><b>Rows that didn't show.</b> When index entries were being merged into a page and that failed, the page was written so that it could be merged again later. If this write failed too, the half merged page stayed in memory, and readers missed rows. Now they get an error until the page has been read again.</li>
+<li><b>Files without a name.</b> A sync of a file says nothing about its name. The engine never synced a directory, and neither does 1.0.6. So a new table could be gone after a power cut, on a file system that is strict about it.</li>
+</ul>
+<p>None of them shows up as long as the disk works and the power stays on.</p>
+
+<h2>What it doesn't see</h2>
+<p>The disk fails as we have told it to. A real one has other ideas. It may say “ok” and mean it, and give you other bytes a year later. Then the checksum of the page finds it, and only a backup helps. The faster ways to do I/O, such as io_uring, have code of their own for errors, and it doesn't run here.</p>
+
+<p class="more">The tests are in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/src/tests/test0errors.rs"><code>src/tests/test0errors.rs</code></a>, and <a href="contributing/testing.html">Testing</a> in the reference says how to run them. The figure shows one row and eight operations. The real tests have a few more of each, and the lost data is a matter of dice there, not a certainty.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/sim-errors.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
