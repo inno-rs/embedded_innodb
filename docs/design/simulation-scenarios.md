@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 71 | 6 | 0 | 0 | 19 | 66 |
 | Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
-| Trees | 141 | 110 | 14 | 0 | 2 | 15 | 81 |
+| Trees | 141 | 125 | 0 | 0 | 16 | 0 | 81 |
 | Tables | 145 | 109 | 4 | 0 | 0 | 32 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **398** | **24** | **3** | **2** | **85** | **315** |
+| **Sum** | **512** | **413** | **10** | **3** | **16** | **70** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -131,6 +131,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A data file that is added to the system tablespace is never used | log F5, tables D4 | #483 |
 | After a failed read, a cached undo segment is lost until the next start | transactions T-C18 | #483 |
 | A dropped `trx_begin_at_lsn` can leave a transaction that nobody ends | transactions T-R15 | #483 |
+| A tablespace that the vm pool has no address space for grows at the second attempt | trees E6 | #483 |
+| A tree that gets only its first segment leaves two pages behind | trees H9 | #483 |
 | A read that meets the drop of its tablespace panics, and its frame stays latched | tables A10 | #483 |
 
 ## What the missing tests need
@@ -149,13 +151,15 @@ Most gaps come from a few missing tools, so these come first:
 
 `src/tests/test0steps.rs` has the tests that stop the engine, or let it die, at a named step. These scenarios have events as their tool, but no such test:
 
-- **A crash during DDL, a start, or the creation of files** (tables C3, C8 to C10, C14; trees H8; between N3; log D7, F1, F4, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
+- **A crash during DDL, a start, or the creation of files** (tables C3, C8 to C10, C14; between N3; log D7, F1, F4, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
 - **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, A26, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
 - **A shutdown while calls run, and a second start** (transactions T-C16; tables B9, D11, D12, D20, G4). They are a task of their own.
 - **A full log** (trees D14, log B4) has a rule in `src/tests/test0rules.rs` instead, which checks every run of the simulation. Pages that stay dirty because of I/O errors (trees D14) belong to #366.
 - **Large values** (trees I4). They belong to the tests of large values.
 - **Not worth a test of their own:**
   - trees J3 and J7: `a_crash_in_a_split_or_a_merge` lets a file grow and frees pages, but no test says that a crash hit exactly these steps. A mistake there loses pages and no rows.
+  - trees J3: `a_crash_in_a_split_or_a_merge` lets a file grow, but no test says that a crash hit exactly this step. A mistake there loses pages and no rows.
+  - trees L2 is the sum of F6, K3, K6 and K11, which have tests.
   - log A10: the power failure tests check in all modes that only the newest commits of a task are lost. They do not check that the loss covers about a second.
   - between N13: the risk is low, because at worst a deleted row stays in the file, where nobody sees it.
 

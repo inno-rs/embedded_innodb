@@ -19,7 +19,8 @@ pub(crate) mod tests {
         },
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{
-            FsegHeaderRef, FspHeader, InodeRef, fseg_create, fseg_inode_get,
+            FsegHeaderRef, FspHeader, InodeRef, fseg_create, fseg_free_step,
+            fseg_free_step_not_header, fseg_inode_get,
             fseg_n_reserved_pages_low, fsp_header_init, fsp_validate,
         },
         fsp::fsp0types::Direction,
@@ -1504,6 +1505,45 @@ pub(crate) mod tests {
     fn frag_n_used(io: &mut MemBtr) -> u32 {
         let page = block(io.page(SPACE, 0)).unwrap();
         FspHeader::new_checked(page).unwrap().frag_n_used()
+    }
+
+    /// The process dies after each step of `btr_free_but_not_root`, and the
+    /// tree is freed again from the start (trees H8, J7).
+    #[test]
+    fn a_tree_is_freed_in_two_attempts() {
+        let mut done = 0;
+        for n_steps in 0.. {
+            let (mut io, index) = new_tree_sized(true, 256);
+            for k in 0..450 {
+                tree_insert(&mut io, &index, k, Some(&val(k, 1500))).unwrap();
+            }
+            let root = index.page;
+            let [leaf, top] =
+                [PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP].map(|off| {
+                    FsegHeaderRef { page_no: root, off: PAGE_HEADER + off }
+                });
+            done = 0;
+            for _ in 0..n_steps {
+                let r = match done {
+                    0 => block(fseg_free_step(&mut io, SPACE, leaf)),
+                    1 => block(fseg_free_step_not_header(&mut io, SPACE, top)),
+                    _ => break,
+                };
+                done += usize::from(r.unwrap());
+                block(io.commit()).unwrap();
+            }
+            block(btr_free_but_not_root(&mut io, SPACE, root)).unwrap();
+            block(btr_free_root(&mut io, SPACE, root)).unwrap();
+            block(io.commit()).unwrap();
+            block(fsp_validate(&mut io, SPACE)).unwrap();
+            // Page 0 and the bitmap page.
+            assert_eq!(frag_n_used(&mut io), 2, "after {n_steps} steps");
+            block(io.commit()).unwrap();
+            if done == 2 {
+                break;
+            }
+        }
+        assert_eq!(done, 2);
     }
 
     /// The tablespace has room for the first segment of a tree, but not for
