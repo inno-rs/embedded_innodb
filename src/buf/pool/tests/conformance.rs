@@ -81,6 +81,8 @@ pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
+    /// So many of the next raw reads fail.
+    pub(crate) fail_reads: AtomicUsize,
     /// For the next write.
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
     /// Every write fails: the disk is full.
@@ -152,9 +154,19 @@ impl IoFile for FaultyFile {
             .or_default() += 1;
         let delay = self.backend.read_delay_us.load(Ordering::SeqCst);
         let inner = self.inner.clone();
+        let fails = &self.backend.fail_reads;
+        let fails = fails
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_sub(1)
+            })
+            .is_ok();
         RawIoFuture::from_polled(Box::pin(async move {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_micros(delay)).await;
+            }
+            if fails {
+                let e = std::io::Error::other("a bad sector");
+                return Err(OsError::new("read", inner.path(), e));
             }
             let v = inner.read_exact_at(vec![0u8; buf.len()], offset).await?;
             // SAFETY: the raw-read contract: `buf` is valid for writes and
@@ -624,6 +636,73 @@ pub(crate) async fn concurrent_waiters_on_failed_read<F: PoolFactory>() {
     }
     assert!(!p.peek(pid(30)));
     F::quiescent(&p).await;
+}
+
+/// The first read of a page fails, and the next one doesn't. Only the task
+/// that began the first one gets the error. One of the others reads the page
+/// again, except those that only want it from the pool (trees B3, B9).
+pub(crate) async fn a_failed_read_is_repeated<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    env.io.fail_reads.store(1, Ordering::SeqCst);
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let read = |mode| {
+        let p = p.clone();
+        tokio::spawn(async move {
+            let g = p.get(pid(30), LatchMode::Shared, mode).await?;
+            Ok::<_, DbErr>(g.map(|g| payload(g.as_ref())))
+        })
+    };
+    let first = read(GetMode::Always);
+    while !p.peek(pid(30)) {
+        tokio::task::yield_now().await;
+    }
+    // Nobody reads it again.
+    let only_from_the_pool = read(GetMode::IfInPool);
+    assert_eq!(first.await.unwrap(), Err(DbErr::IoError));
+    assert_eq!(only_from_the_pool.await.unwrap(), Ok(None));
+    assert_eq!(env.io.reads_of(&env.data_path(), 30), 1);
+
+    env.io.fail_reads.store(1, Ordering::SeqCst);
+    let tasks: Vec<_> = (0..8).map(|_| read(GetMode::Always)).collect();
+    let mut n_errors = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(v) => assert_eq!(v, Some(30 ^ 0xA5A5_0000)),
+            Err(e) => {
+                assert_eq!(e, DbErr::IoError);
+                n_errors += 1;
+            }
+        }
+    }
+    assert_eq!(n_errors, 1);
+    assert_eq!(env.io.reads_of(&env.data_path(), 30), 3);
+    F::quiescent(&p).await;
+}
+
+/// The runtime of the task that reads a page is shut down (trees B5).
+pub(crate) async fn the_runtime_of_a_read_ends<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(30_000_000, Ordering::SeqCst);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut deps = env.deps();
+    deps.runtime = TokioRuntime::new(rt.handle().clone());
+    let p = F::make(&env, cfg(16), deps);
+    let (r, ()) = tokio::join!(get(&p, 30, LatchMode::Shared), async {
+        while env.io.raw_reads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        rt.shutdown_background();
+    });
+    assert_eq!(r.err(), Some(DbErr::IoError));
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, F::quiescent(&p)).await.unwrap();
+    assert!(!p.peek(pid(30)));
+    assert_eq!(p.stats().pages_free, 16);
 }
 
 /// A read hook that fails twice. The second time it has changed the page.
@@ -1169,6 +1248,121 @@ pub(crate) async fn redirty_during_write_stays_dirty<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The oldest changed pages stay latched, more than a batch has. A flush of
+/// all pages then ends with an error. If they are released one after the
+/// other, it ends without one (trees D17, E10).
+pub(crate) async fn a_flush_meets_latched_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let c = BufPoolConfig {
+        alloc_wait: Duration::from_millis(200),
+        flush_batch: 2,
+        ..cfg(16)
+    };
+    let p = F::make(&env, c, env.deps());
+    for n in 0..5 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let mut held = Vec::new();
+    for n in 0..3 {
+        held.push(get(&p, n, LatchMode::Exclusive).await.unwrap());
+    }
+    assert_eq!(p.flush_all().await, Err(DbErr::Error));
+    assert!(p.stats().pages_dirty >= 3);
+    let end = p.shutdown(ShutdownFlush::Normal);
+    let (r, ()) = tokio::join!(end, async {
+        for g in held {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(g);
+        }
+    });
+    r.unwrap();
+    for n in 0..5 {
+        assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
+    }
+    F::quiescent(&p).await;
+}
+
+/// A shutdown meets a read, a write of the flusher and a guard that outlives
+/// it, and another one a page that is being changed (trees E8).
+pub(crate) async fn a_shutdown_waits_for_everybody<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.background_flusher = true;
+    let c = BufPoolConfig {
+        flush_interval: Duration::from_millis(1),
+        max_dirty_pct: 0,
+        ..cfg(16)
+    };
+    let p = F::make(&env, c, deps);
+    let owned = p.get_owned(pid(1), LatchMode::Shared, GetMode::Always);
+    let owned = owned.await.unwrap().unwrap();
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    bump(&env, &p, 3).await.unwrap();
+    gate.reached.notified().await;
+    env.io.read_delay_us.store(50_000, Ordering::SeqCst);
+    p.prefetch(&[pid(30)]);
+    let ended = AtomicBool::new(false);
+    let end = async {
+        p.shutdown(ShutdownFlush::Normal).await.unwrap();
+        ended.store(true, Ordering::SeqCst);
+    };
+    tokio::join!(end, async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ended.load(Ordering::SeqCst), "the flusher still writes");
+        gate.open.notify_one();
+    });
+    assert_eq!(p.stats().reads, 3, "a read has not ended");
+    assert_eq!(counter(&env.disk_page(SPACE, 3).await), 1);
+
+    let mut g = get(&p, 2, LatchMode::Exclusive).await.unwrap().into_write();
+    ended.store(false, Ordering::SeqCst);
+    let end = async {
+        p.shutdown(ShutdownFlush::Normal).await.unwrap();
+        ended.store(true, Ordering::SeqCst);
+    };
+    g.as_mut()[COUNTER + 7] = 1;
+    let (s, e) = env.lsn();
+    p.note_modification(&mut g, s, e);
+    tokio::join!(end, async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ended.load(Ordering::SeqCst), "a page is not written");
+        drop(g);
+    });
+    assert_eq!(counter(&env.disk_page(SPACE, 2).await), 1);
+    assert_eq!(payload(owned.as_ref()), 1 ^ 0xA5A5_0000);
+    drop(owned);
+    F::quiescent(&p).await;
+}
+
+/// All pages have changes and can't be written, so there is no room for
+/// another one. Its reader gets an error, and no change is lost (trees C11).
+pub(crate) async fn a_victim_cannot_be_written<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(4), env.deps());
+    for n in 0..4 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    env.io.fail_writes.store(true, Ordering::SeqCst);
+    let r = get(&p, 50, LatchMode::Shared).await.map(drop);
+    let e = r.unwrap_err();
+    assert!(matches!(e, DbErr::IoError | DbErr::OutOfFileSpace), "{e:?}");
+    // Those in the pool can still be used.
+    for n in 0..4 {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(counter(g.as_ref()), 1);
+    }
+    assert_eq!(p.stats().pages_dirty, 4);
+    F::quiescent(&p).await;
+    env.io.fail_writes.store(false, Ordering::SeqCst);
+    drop(get(&p, 50, LatchMode::Shared).await.unwrap());
+    p.flush_all().await.unwrap();
+    for n in 0..4 {
+        assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
+    }
+    F::quiescent(&p).await;
+}
+
 pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
@@ -1469,6 +1663,29 @@ pub(crate) async fn prefetch_reads_in_background<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Pages are read ahead while a task reads one of them, and then without a
+/// free frame (trees B8).
+pub(crate) async fn prefetch_meets_a_miss<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(10_000, Ordering::SeqCst);
+    let p = F::make(&env, cfg(4), env.deps());
+    let ids = [pid(40), pid(41)];
+    let (g, ()) = tokio::join!(get(&p, 40, LatchMode::Shared), async {
+        assert!(p.peek(pid(40)));
+        p.prefetch(&ids);
+    });
+    let g41 = get(&p, 41, LatchMode::Shared).await.unwrap();
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 2);
+    let g42 = get(&p, 42, LatchMode::Shared).await.unwrap();
+    // There is one frame left.
+    p.prefetch(&[pid(43), pid(44), pid(45)]);
+    p.wait_io_idle().await;
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 4);
+    assert!(p.peek(pid(43)) && !p.peek(pid(44)) && !p.peek(pid(45)));
+    drop((g, g41, g42));
+    F::quiescent(&p).await;
+}
+
 pub(crate) async fn background_flusher_keeps_free_frames<F: PoolFactory>() {
     let env = Env::new();
     let mut deps = env.deps();
@@ -1706,6 +1923,12 @@ macro_rules! conformance_suite {
             a_shutdown_ends_after_a_panic_in_the_flusher,
             a_read_fails_without_its_runtime,
             concurrent_waiters_on_failed_read,
+            a_failed_read_is_repeated,
+            the_runtime_of_a_read_ends,
+            prefetch_meets_a_miss,
+            a_flush_meets_latched_pages,
+            a_shutdown_waits_for_everybody,
+            a_victim_cannot_be_written,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
             exhaustion_times_out_then_recovers,

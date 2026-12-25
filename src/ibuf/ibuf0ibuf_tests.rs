@@ -13,7 +13,7 @@ use crate::{
         btr0pcur::BtrPcur,
         btr0types::*,
     },
-    buf::pool::PoolImpl,
+    buf::pool::{BufferPool, PoolImpl},
     data::data0types::DTuple,
     fsp::{fsp0fsp::fsp_header_init, fsp0sys::create_system_tablespace},
     fut::fut0fut::FilePages,
@@ -34,6 +34,7 @@ use crate::{
     },
     rem::rem0types::IndexDef,
     tests::{
+        test0cancel::{Cut, drop_at},
         test0pool::{PoolFixture, PoolOpts},
         test0utils::{format_bits, kv_index, kv_tuple},
     },
@@ -385,6 +386,100 @@ async fn free_list_grows_and_excess_is_freed() {
     ibuf.uninstall();
     let _ = index;
     fx.shutdown().await;
+}
+
+/// A call that changes the size of the insert buffer.
+#[derive(Debug, Clone, Copy)]
+enum Resizes {
+    Add,
+    Remove,
+    Insert,
+}
+
+/// A call is dropped at every point where it waits. Then the counts are those
+/// of the tree, or the engine has stopped (trees K15).
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_call_leaves_the_right_counts(
+    #[values(Resizes::Add, Resizes::Remove, Resizes::Insert)] call: Resizes,
+) {
+    let (mut n_right, mut n_stopped) = (0, 0);
+    let mut at = 1;
+    'databases: loop {
+        let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 128).await;
+        let stack = fx.stack.clone();
+        let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert);
+        let ibuf = ibuf.await.unwrap();
+        ibuf.install().unwrap();
+        ibuf.set_merge_enabled(true);
+        ibuf.set_hold_merges(true);
+        let free = if matches!(call, Resizes::Insert) { 0 } else { 10 };
+        for _ in 0..free {
+            assert!(ibuf.add_free_page().await.unwrap());
+        }
+        let mut keys = (0..90u32).map(|i| (i * 7919 % 1500) * 4 + 1);
+        if matches!(call, Resizes::Insert) {
+            // The first page of the tree is nearly full then.
+            for k in keys.by_ref().take(60) {
+                assert!(sec_insert(&stack, &index, k, 200, true).await);
+            }
+        }
+        let mut dropped = false;
+        loop {
+            // The call has to read its pages.
+            stack.pool.ensure_free(128).await.unwrap();
+            let cut = match call {
+                Resizes::Add => {
+                    drop_at(async { ibuf.add_free_page().await.map(drop) }, at)
+                        .await
+                }
+                Resizes::Remove => drop_at(ibuf.remove_free_page(), at).await,
+                Resizes::Insert => {
+                    // Each insert is another one, and all are dropped at the
+                    // same point.
+                    let Some(k) = keys.next() else {
+                        if !dropped {
+                            assert!(ibuf.data().size > 1, "too few entries");
+                            break 'databases;
+                        }
+                        at += 1;
+                        ibuf.uninstall();
+                        continue 'databases;
+                    };
+                    let insert = async {
+                        sec_insert(&stack, &index, k, 200, true).await;
+                        Ok(())
+                    };
+                    drop_at(insert, at).await
+                }
+            };
+            dropped |= matches!(cut, Cut::Dropped);
+            stack.pool.wait_io_idle().await;
+            let mut m = stack.mtr().await.unwrap();
+            let root = ibuf_root_page_id();
+            let stopped = m.get_s(root).await.map(drop).is_err();
+            m.commit().await.unwrap();
+            if stopped {
+                n_stopped += 1;
+                at += 1;
+                ibuf.uninstall();
+                continue 'databases;
+            }
+            assert!(!matches!(cut, Cut::Panicked(_)), "{cut:?}");
+            check_sizes(&stack, &ibuf).await;
+            n_right += 1;
+            match (cut, call) {
+                (_, Resizes::Insert) => {}
+                (Cut::Done(r), _) => {
+                    r.unwrap();
+                    break 'databases;
+                }
+                _ => at += 1,
+            }
+        }
+    }
+    println!("{call:?}: {n_right} right, {n_stopped} stopped");
+    assert!(n_right > 2 && n_stopped > 0, "{n_right}, {n_stopped}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
