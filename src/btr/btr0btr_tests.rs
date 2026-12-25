@@ -20,7 +20,7 @@ pub(crate) mod tests {
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{
             FsegHeaderRef, FspHeader, InodeRef, fseg_create, fseg_free_step,
-            fseg_free_step_not_header, fseg_inode_get,
+            fseg_free_step_not_header, fseg_id, fseg_inode_get,
             fseg_n_reserved_pages_low, fsp_header_init, fsp_validate,
         },
         fsp::fsp0types::Direction,
@@ -1544,6 +1544,48 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(done, 2);
+    }
+
+    /// The first try to free a tree ends before it frees the root. Meanwhile
+    /// others make segments. The second try leaves those alone, also if the
+    /// first one was that of an older version, which has freed the inode of the
+    /// leaf segment (trees H8).
+    #[rstest]
+    fn a_tree_freed_again_spares_new_segments(
+        #[values(0, 450)] n_rows: u32,
+        #[values(false, true)] older: bool,
+    ) {
+        let (mut io, index) = new_tree_sized(true, 256);
+        for k in 0..n_rows {
+            tree_insert(&mut io, &index, k, Some(&val(k, 1500))).unwrap();
+        }
+        block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
+        let off = PAGE_HEADER + PAGE_BTR_SEG_LEAF;
+        let leaf = FsegHeaderRef { page_no: index.page, off };
+        assert!(block(fseg_id(&mut io, SPACE, leaf)).unwrap().is_some());
+        if older {
+            assert!(block(fseg_free_step(&mut io, SPACE, leaf)).unwrap());
+        }
+        block(io.commit()).unwrap();
+        let mut new = Vec::new();
+        for _ in 0..3 {
+            let page = block(fseg_create(&mut io, SPACE, 0, PAGE_DATA));
+            new.push(page.unwrap().unwrap());
+            block(io.commit()).unwrap();
+        }
+        block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
+        block(btr_free_root(&mut io, SPACE, index.page)).unwrap();
+        block(io.commit()).unwrap();
+        block(fsp_validate(&mut io, SPACE)).unwrap();
+        for page_no in new {
+            let hdr = FsegHeaderRef { page_no, off: PAGE_DATA };
+            let inode = block(fseg_inode_get(&mut io, SPACE, hdr)).unwrap();
+            let n = block(fseg_n_reserved_pages_low(&mut io, SPACE, inode));
+            assert_eq!(n.unwrap(), (1, 1), "the segment of page {page_no}");
+        }
+        // Page 0, the bitmap page, the inodes and the new segments.
+        assert_eq!(frag_n_used(&mut io), 6);
+        block(io.commit()).unwrap();
     }
 
     /// The tablespace has room for the first segment of a tree, but not for

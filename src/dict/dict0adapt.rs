@@ -58,7 +58,7 @@ use std::{
     sync::Arc,
 };
 
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     btr::{
@@ -678,9 +678,9 @@ fn sys_indexes_key(table: &RowTable, table_id: u64, index_id: u64) -> DTuple {
 /// `dict_drop_index_tree` for the SYS_INDEXES record with clustered key
 /// `r` (of `sys_indexes`): frees every page of the tree its `PAGE_NO`
 /// names and writes `PAGE_NO = FIL_NULL`, the root free and the write in
-/// one mini-transaction. Nothing if the tree is already freed or its
-/// tablespace is missing. `io` holds no latches on entry; every
-/// mini-transaction is committed.
+/// one mini-transaction. Nothing if the tree is already freed, its
+/// tablespace is missing, or the root is that of another index. `io` holds no
+/// latches on entry; every mini-transaction is committed.
 ///
 /// The row layer calls this when it rolls back the insert of a
 /// SYS_INDEXES record (`row_undo_ins_remove_clust_rec`).
@@ -721,6 +721,18 @@ pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
     };
     io.commit().await?;
     if !exists {
+        return Ok(());
+    }
+    let index_id = crate::row::row0row::mach_read_be(&r.fields[1].data);
+    let found = io.page(space, root).await.map(page_get_index_id);
+    io.commit().await?;
+    let found = found?;
+    if found != index_id {
+        // Can't happen without damage. The page belongs to somebody else.
+        error!(
+            "page {root} of space {space} is not the root of index \
+             {index_id}, but of {found}; it is not freed"
+        );
         return Ok(());
     }
     let r1 = btr_free_but_not_root(io, space, root).await;
