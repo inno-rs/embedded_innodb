@@ -32,7 +32,7 @@ use crate::{
         test0rules::{Plant, finds, plant},
         test0utils::full_tests,
     },
-    trx::trx0undo::undo_page,
+    trx::{trx0sys::TrxSysState, trx0undo::undo_page},
 };
 
 /// `k`, `v`, and the length and the bytes of `b`.
@@ -823,6 +823,54 @@ async fn shutdown_after_a_dropped_statement() {
             return;
         }
     }
+}
+
+/// Purge is so late that a statement has to wait for ten hours
+/// (transactions T-P18). It can be given up, and then it has done nothing. A
+/// shutdown doesn't wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_statement_that_waits_for_purge() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let delay = || {
+        srv.trx_sys.set_max_purge_lag(1);
+        srv.trx_sys.compute_dml_needed_delay(&TrxSysState {
+            rseg_history_len: 3_600_000,
+            ..Default::default()
+        });
+        let d = Duration::from_micros(srv.trx_sys.dml_needed_delay());
+        assert_eq!(d.as_secs() / 3600, 9);
+    };
+    let s = Stmt::Insert(61, (7000, 5, 900, 1));
+    let hour = Duration::from_secs(3600);
+
+    let trx = db.begin().await;
+    delay();
+    let mut knife = Knife { n: usize::MAX, completed: false, panic: None };
+    let r = tokio::time::timeout(hour, s.run(&db, &trx, &mut knife)).await;
+    assert!(r.is_err(), "no delay");
+    // Purge has caught up, and says so once a second.
+    let now = run_all(&db, &trx, &[s], &old).await;
+    trx.commit().await.unwrap();
+    assert_eq!(db.table("db/t").await, Some(now.clone()));
+
+    let trx = db.begin().await;
+    delay();
+    let start = tokio::time::Instant::now();
+    let late = Stmt::Delete(61);
+    let (r, ()) = tokio::join!(late.run(&db, &trx, &mut knife), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        db.engine.clone().shutdown(ShutdownMode::Normal).await.unwrap();
+        assert!(start.elapsed() < hour, "the shutdown waits");
+    });
+    assert!(start.elapsed() > 9 * hour, "no delay");
+    r.unwrap().unwrap_err();
+    drop(trx);
+    let db = Db::open(db.dir, 512).await;
+    assert_eq!(db.table("db/t").await, Some(now));
+    db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
 }
 
 /// The savepoint rollback runs to its end, whether the transaction is
