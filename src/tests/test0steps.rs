@@ -2803,7 +2803,7 @@ fn a_whole_rollback_without_a_free_frame(
         let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
         m.live(async |e| {
             let first = first.reached().await;
-            let held = occupy(e.srv().unwrap(), 4).await;
+            let held = occupy(e.srv().unwrap(), 1).await;
             drop(first);
             tokio::time::sleep(Duration::from_secs(60)).await;
             assert!(!e.srv().unwrap().trx_sys.state().trx_list.is_empty());
