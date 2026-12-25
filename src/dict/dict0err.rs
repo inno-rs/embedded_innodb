@@ -12,15 +12,20 @@
 use std::fmt;
 
 use crate::innodb::innodb0types::DbErr;
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 
 /// A dictionary error: a non-success `db_err` code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DictErr {
     /// `DB_ERROR`
     Error,
-    /// `DB_ERROR`: a page couldn't be read, which may pass. 1.0.6 ends the
-    /// process then.
+    /// `DB_ERROR`: a page couldn't be read, or something else went wrong
+    /// below the dictionary that says nothing about a definition. It may
+    /// pass. 1.0.6 ends the process after a failed read.
     IoError,
+    /// `DB_OUT_OF_MEMORY`: the buffer pool has no free frame.
+    OutOfMemory,
     /// `DB_OUT_OF_FILE_SPACE`
     OutOfFileSpace,
     /// `DB_DUPLICATE_KEY`
@@ -37,6 +42,10 @@ pub enum DictErr {
     CannotAddConstraint,
     /// `DB_CORRUPTION`
     Corruption,
+    /// `DB_CORRUPTION`: a whole page of SYS_FOREIGN or SYS_FOREIGN_COLS is
+    /// damaged, so nobody knows which constraints there are. 1.0.6 ends the
+    /// process then, unless `force_recovery` is set.
+    DamagedPage,
     /// `DB_COL_APPEARS_TWICE_IN_INDEX`
     ColAppearsTwiceInIndex,
     /// `DB_CANNOT_DROP_CONSTRAINT`
@@ -60,6 +69,7 @@ impl DictErr {
     pub const fn ib_err_code(self) -> i32 {
         match self {
             DictErr::Error | DictErr::IoError => 11,
+            DictErr::OutOfMemory => 13,
             DictErr::OutOfFileSpace => 14,
             DictErr::DuplicateKey => 18,
             DictErr::TableNotFound => 31,
@@ -67,7 +77,7 @@ impl DictErr {
             DictErr::TableIsBeingUsed => 33,
             DictErr::TooBigRecord => 34,
             DictErr::CannotAddConstraint => 38,
-            DictErr::Corruption => 39,
+            DictErr::Corruption | DictErr::DamagedPage => 39,
             DictErr::ColAppearsTwiceInIndex => 40,
             DictErr::CannotDropConstraint => 41,
             DictErr::TablespaceDeleted => 44,
@@ -77,6 +87,28 @@ impl DictErr {
             DictErr::SchemaNotLocked => 2002,
             DictErr::InvalidInput => 2005,
         }
+    }
+
+    /// Whether the error of a load says that a definition is damaged, or that
+    /// something it needs isn't there. Only then may the loader go on without
+    /// it. After any other error it may still exist, and nobody may take a
+    /// table for dropped, or for one without constraints.
+    pub(crate) fn is_damage(self) -> bool {
+        #[cfg(test)]
+        if is_planted(Plant::EveryErrorIsDamage) {
+            return true;
+        }
+        matches!(
+            self,
+            DictErr::Error
+                | DictErr::Corruption
+                | DictErr::TableNotFound
+                | DictErr::TablespaceDeleted
+                | DictErr::DuplicateKey
+                | DictErr::CannotAddConstraint
+                | DictErr::TooBigRecord
+                | DictErr::Unsupported
+        )
     }
 }
 
@@ -96,8 +128,8 @@ impl From<DbErr> for DictErr {
             DbErr::Corruption => DictErr::Corruption,
             DbErr::TooBigRecord => DictErr::TooBigRecord,
             DbErr::TablespaceDeleted => DictErr::TablespaceDeleted,
-            DbErr::IoError => DictErr::IoError,
-            _ => DictErr::Error,
+            DbErr::OutOfMemory => DictErr::OutOfMemory,
+            _ => DictErr::IoError,
         }
     }
 }
@@ -115,5 +147,7 @@ mod tests {
         assert_eq!(DictErr::SchemaNotLocked.ib_err_code(), 2002);
         assert_eq!(DictErr::from(DbErr::Corruption), DictErr::Corruption);
         assert_eq!(DictErr::from(DbErr::IoError).ib_err_code(), 11);
+        assert_eq!(DictErr::from(DbErr::OutOfMemory).ib_err_code(), 13);
+        assert!(!DictErr::from(DbErr::Interrupted).is_damage());
     }
 }

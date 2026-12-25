@@ -31,7 +31,7 @@ mod tests {
             dict0sysmem::MemSysTables,
         },
         fsp::{fsp0io::MemSpaces, fsp0sys::create_system_tablespace},
-        innodb::innodb0types::SpaceId,
+        innodb::innodb0types::{DbErr, SpaceId},
         tests::test0rules::{Plant, plant},
     };
 
@@ -607,6 +607,12 @@ mod tests {
         )
         .unwrap();
 
+        // A damaged constraint before it, without a row in SYS_FOREIGN_COLS,
+        // doesn't hide it.
+        let mut damaged = SysForeignRow::from_foreign(&fk);
+        damaged.id = "db/a".into();
+        mem.insert(&sf, damaged.to_rec(SYS)).unwrap();
+
         // Loading the parent loads the child (through REF_IND) and links
         // the constraint to both tables.
         let p = l.load_table(&g, b"db/t1").await.unwrap().unwrap();
@@ -625,7 +631,7 @@ mod tests {
     }
 
     /// Can't read SYS_FOREIGN.
-    struct NoForeign(MemSysTables);
+    struct NoForeign(MemSysTables, DbErr);
 
     impl SysTableReader for NoForeign {
         async fn scan(
@@ -635,7 +641,7 @@ mod tests {
             key: &SysKey,
         ) -> DictResult<Vec<SysRec>> {
             if table.name == SYS_FOREIGN {
-                return Err(DictErr::IoError);
+                return Err(self.1.clone().into());
             }
             self.0.scan(table, index, key).await
         }
@@ -655,21 +661,30 @@ mod tests {
         assert!(l.load_table(&g, SYS_FOREIGN.as_bytes()).await.is_ok());
         l.load_table(&g, b"db/t1").await.unwrap().unwrap();
         sys.table_remove_from_cache(13).unwrap();
-        let reader = NoForeign(mem);
-        let l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
-        let r = l.load_table(&g, b"db/t1").await;
-        assert_eq!(r.unwrap_err(), DictErr::IoError);
-        assert!(sys.table_check_if_in_cache(b"db/t1").is_none());
-        plant(Some(Plant::ConstraintsNotRead));
-        let r = l.load_table(&g, b"db/t1").await;
-        plant(None);
-        assert!(r.is_ok());
-        // With `force_recovery` it is still better than no table.
-        sys.table_remove_from_cache(13).unwrap();
-        let mut l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
-        l.force_recovery = true;
-        let t = l.load_table(&g, b"db/t1").await.unwrap().unwrap();
-        assert_eq!(t.indexes.len(), 3);
+        let mut reader = NoForeign(mem, DbErr::IoError);
+        // The second one: the pool has no free frame.
+        for (e, code) in [
+            (DbErr::IoError, 11),
+            (DbErr::OutOfMemory, 13),
+            (DbErr::Interrupted, 11),
+            (DbErr::Corruption, 39),
+        ] {
+            reader.1 = e;
+            let mut l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
+            let r = l.load_table(&g, b"db/t1").await;
+            assert_eq!(r.unwrap_err().ib_err_code(), code);
+            assert!(sys.table_check_if_in_cache(b"db/t1").is_none());
+            plant(Some(Plant::EveryErrorIsDamage));
+            let r = l.load_table(&g, b"db/t1").await;
+            plant(None);
+            assert!(r.is_ok());
+            // With `force_recovery` it is still better than no table.
+            sys.table_remove_from_cache(13).unwrap();
+            l.force_recovery = true;
+            let t = l.load_table(&g, b"db/t1").await.unwrap().unwrap();
+            assert_eq!(t.indexes.len(), 3);
+            sys.table_remove_from_cache(13).unwrap();
+        }
     }
 
     /// Suspends once in each scan.

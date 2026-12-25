@@ -38,11 +38,13 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   undone the rows of such a change in the system tables, `reload_tables`
   (`dict0load.rs`) loads the tables again into a copy of the cache, which then
   replaces the cache. That happens before the next row of a user table is
-  undone and before the locks are released. Until the transaction ends, other
-  transactions can't open a table that it created or renamed, or an index that
-  it created (`DB_TABLE_NOT_FOUND`), but `ib_table_get_id` and
-  `ib_index_get_id` find the ids. In 1.0.6 others can open them, and a rollback
-  leaves the cache as it is.
+  undone and before the locks are released. If a page can't be read then, the
+  cache stays as it is and the rollback fails, as if it couldn't read an undo
+  page. Otherwise a parent table would lose its constraint in the cache. Until
+  the transaction ends, other transactions can't open a table that it created or
+  renamed, or an index that it created (`DB_TABLE_NOT_FOUND`), but
+  `ib_table_get_id` and `ib_index_get_id` find the ids. In 1.0.6 others can open
+  them, and a rollback leaves the cache as it is.
 
   Adding a duplicate table fails with `DB_DUPLICATE_KEY` and leaves the cached
   table untouched.

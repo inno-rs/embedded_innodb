@@ -210,8 +210,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// indexes cannot be loaded, the table is removed from the cache and
     /// the error is returned (1.0.6 returns NULL), unless
     /// `force_recovery`. Errors loading the foreign keys are ignored, as
-    /// in 1.0.6, unless a page couldn't be read: the table would be used
-    /// without its constraints until it is loaded again.
+    /// in 1.0.6, if they say that a constraint is damaged
+    /// ([`Self::check_constraints`]).
     pub async fn load_table(
         &self,
         g: &DictMutexGuard,
@@ -248,18 +248,10 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         self.load_columns(g, &mut table).await?;
         let (table, loading) = self.sys.table_add_loading(g, table)?;
         match self.load_indexes(g, &table).await {
-            Ok(()) => match self.load_foreigns(g, name, true).await {
-                #[cfg(test)]
-                _ if is_planted(Plant::ConstraintsNotRead) => {}
-                Err(e @ DictErr::IoError) if !self.force_recovery => {
-                    return Err(e);
-                }
-                Err(e @ DictErr::IoError) => tracing::warn!(
-                    "table {} is used without its constraints: {e:?}",
-                    table.name
-                ),
-                _ => {}
-            },
+            Ok(()) => {
+                let r = self.load_foreigns(g, name, true).await;
+                self.check_constraints(&table.name, r)?;
+            }
             Err(e) if !self.force_recovery => return Err(e),
             Err(_) => {}
         }
@@ -397,23 +389,36 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
 
     /// Loads the cached tables `ids` again, after their rows in the system
     /// tables were undone. The new definitions, with their constraints,
-    /// appear all at once. A table without a row, or one that cannot be
-    /// loaded, is no longer cached.
-    pub async fn reload_tables(&self, g: &DictMutexGuard, ids: &[u64]) {
+    /// appear all at once. A table without a row, or with a damaged definition,
+    /// is no longer cached.
+    ///
+    /// If a definition can't be read, the cache stays as it is, and the caller
+    /// has to try again before it gives back its locks. Otherwise the other
+    /// table of a constraint would be used without it. With `force_recovery`
+    /// this is only a warning.
+    pub async fn reload_tables(
+        &self,
+        g: &DictMutexGuard,
+        ids: &[u64],
+    ) -> DictResult<()> {
         let (copy, others) = self.sys.copy_without(ids);
         let l = DictLoader { sys: &copy, ..*self };
         for &id in ids {
             if let Err(e) = l.table_get_on_id(g, id).await {
                 tracing::warn!("cannot load table {id} again: {e:?}");
+                if !e.is_damage() && !self.force_recovery {
+                    return Err(e);
+                }
             }
         }
-        // Constraints whose other table is gone stay with these. As in
-        // `load_table`, errors are ignored.
+        // Constraints whose other table is gone stay with these.
         for name in others {
-            let _ = l.load_foreigns(g, name.as_bytes(), true).await;
+            let r = l.load_foreigns(g, name.as_bytes(), true).await;
+            self.check_constraints(&name, r)?;
         }
         self.sys.publish(copy, ids);
         self.restore_file_names(ids).await;
+        Ok(())
     }
 
     /// [`DictFil::restore_file_names`] for the cached tables `ids`, whose
@@ -432,6 +437,29 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             return;
         }
         self.fil.restore_file_names(tables).await;
+    }
+
+    /// `r` is the result of [`Self::load_foreigns`] for `table`. A damaged
+    /// constraint, or one whose other table can't be loaded, is left out, as
+    /// in 1.0.6. Any other error is returned, or the table would be used
+    /// without its constraints; with `force_recovery` it is only a warning.
+    fn check_constraints(
+        &self,
+        table: &DictName,
+        r: DictResult<()>,
+    ) -> DictResult<()> {
+        match r {
+            Err(e) if !e.is_damage() => {
+                if !self.force_recovery {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    "table {table} is used without its constraints: {e:?}"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The spaces of all rows of SYS_TABLES and SYS_INDEXES, also of tables
@@ -587,8 +615,9 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// `dict_load_foreigns`: loads the foreign key constraints in which
     /// table `table_name` is the foreign or the referenced table, through
     /// SYS_FOREIGN.FOR_IND and REF_IND. Fails with `DB_ERROR` if there is
-    /// no SYS_FOREIGN. `check_charsets`: the charsets of the constraint
-    /// columns must match (see [`DictSys::foreign_add_to_cache`]).
+    /// no SYS_FOREIGN. A damaged constraint is left out, and its error is
+    /// returned at the end; 1.0.6 stops there. `check_charsets`: the charsets
+    /// of the constraint columns must match (see [`DictSys::foreign_add_to_cache`]).
     pub async fn load_foreigns(
         &self,
         g: &DictMutexGuard,
@@ -603,20 +632,42 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         if sys_foreign.is_comp() {
             return Err(DictErr::Corruption);
         }
+        let mut result = Ok(());
         for sec in sys_foreign.indexes.iter().skip(1) {
             let recs = self
-                .reader
-                .scan(&sys_foreign, sec, &SysKey::Eq(table_name.to_vec()))
+                .scan_foreign(
+                    &sys_foreign,
+                    sec,
+                    &SysKey::Eq(table_name.to_vec()),
+                )
                 .await?;
             for rec in &recs {
                 if rec.deleted {
                     continue;
                 }
                 let id = rec.field(1)?.to_vec();
-                self.load_foreign(g, &id, check_charsets).await?;
+                match self.load_foreign(g, &id, check_charsets).await {
+                    // The others are still needed.
+                    Err(e) if e.is_damage() => result = result.and(Err(e)),
+                    r => r?,
+                }
             }
         }
-        Ok(())
+        result
+    }
+
+    /// The records of SYS_FOREIGN or SYS_FOREIGN_COLS for `key`.
+    async fn scan_foreign(
+        &self,
+        table: &DictTable,
+        index: &DictIndex,
+        key: &SysKey,
+    ) -> DictResult<Vec<SysRec>> {
+        let r = self.reader.scan(table, index, key).await;
+        r.map_err(|e| match e {
+            DictErr::Corruption => DictErr::DamagedPage,
+            e => e,
+        })
     }
 
     /// `dict_load_foreign`: loads constraint `id` and adds it to the
@@ -629,8 +680,11 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     ) -> DictResult<()> {
         let sys_foreign = sys_table(self.sys, SYS_FOREIGN)?;
         let recs = self
-            .reader
-            .scan(&sys_foreign, clust(&sys_foreign)?, &SysKey::Eq(id.to_vec()))
+            .scan_foreign(
+                &sys_foreign,
+                clust(&sys_foreign)?,
+                &SysKey::Eq(id.to_vec()),
+            )
             .await?;
         let Some(rec) = recs.first() else { return Err(DictErr::Error) };
         if rec.deleted {
@@ -656,8 +710,11 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             .await?
             .ok_or(DictErr::Corruption)?;
         let recs = self
-            .reader
-            .scan(&sys_cols, clust(&sys_cols)?, &SysKey::Eq(id.to_vec()))
+            .scan_foreign(
+                &sys_cols,
+                clust(&sys_cols)?,
+                &SysKey::Eq(id.to_vec()),
+            )
             .await?;
         for i in 0..n_fields {
             let rec = recs.get(i).ok_or(DictErr::Corruption)?;

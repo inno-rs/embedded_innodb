@@ -70,7 +70,7 @@ pub trait TableLoader: Send + Sync {
         &'a self,
         g: &'a DictMutexGuard,
         ids: &'a [u64],
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>>;
 
     /// Deletes tablespace `space` of a table whose creation was undone.
     fn delete_space<'a>(

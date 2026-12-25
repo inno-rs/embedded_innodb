@@ -6,13 +6,15 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use rstest::rstest;
 
-use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
+use super::{
+    api0eng::srv_startup, api0lsn_tests::config_in, api0meet_tests as meet, *,
+};
 use crate::{
     btr::{
         btr0btr::btr_validate_index, btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
     },
-    buf::pool::api::BufferPool,
+    buf::pool::{GetMode, LatchMode, api::BufferPool},
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::{FilePages, PageLatch},
@@ -1012,6 +1014,158 @@ async fn failed_rollback(#[values(false, true)] dropped: bool) {
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(io.read_failed());
+}
+
+/// A DDL on the child table of a foreign key is rolled back, and the `n`-th
+/// read of the reload fails, or from there on all reads of SYS_FOREIGN. The
+/// parent never loses its constraint. If one read fails, the second try loads
+/// the child again; otherwise the transaction stays open until the next start.
+/// Both tables are open meanwhile. Returns whether a read failed.
+async fn undone_ddl_of_a_child(
+    files: &Path,
+    rename: bool,
+    lasting: bool,
+    n: u64,
+) -> bool {
+    let db = Db::on_copy(files, 64).await;
+    let e = &db.engine;
+    let srv = e.srv().unwrap().clone();
+    let open = [
+        e.open_table("db/p", None).await.unwrap(),
+        e.open_table("db/c", None).await.unwrap(),
+    ];
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    if rename {
+        trx.table_rename("db/c", "db/new").await.unwrap();
+    } else {
+        let mut s = trx.index_schema_create("new", "db/c").await.unwrap();
+        s.add_col("b", 0).unwrap();
+        trx.index_create(&s).await.unwrap();
+    }
+    srv.stack.pool.ensure_free(60).await.unwrap();
+    if lasting {
+        let t = srv.dict.table_check_if_in_cache(b"SYS_FOREIGN").unwrap();
+        db.io.fail_reads_of(Some(t.indexes[n as usize].page));
+    } else {
+        db.io.fail_read(n);
+    }
+    let r = trx.rollback().await;
+    // The second try runs in the background.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let failed = if lasting { r.is_err() } else { db.io.read_failed() };
+    db.io.fail_read(u64::MAX);
+    db.io.fail_reads_of(None);
+
+    let delete = async |db: &Db| {
+        let trx = db.begin().await;
+        let r = meet::delete(&db.engine, &trx, "db/p", 5).await;
+        trx.rollback().await.unwrap();
+        r.unwrap_err().code()
+    };
+    let error = delete(&db).await;
+    assert_eq!(error, DbErr::RowIsReferenced, "{n}");
+    if !lasting || !failed {
+        for name in ["db/p", "db/c"] {
+            let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
+            assert_eq!(t.shared.n_handles_opened(), 1, "{n}: {name}");
+            assert_eq!(t.indexes.len(), 2, "{n}: {name}");
+        }
+        assert!(e.table_get_id("db/new").await.is_err(), "{n}");
+    }
+    drop(open);
+    drop(srv);
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+    let db = Db::open(db.dir, 512).await;
+    assert_eq!(delete(&db).await, DbErr::RowIsReferenced, "{n}, restarted");
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+    failed
+}
+
+async fn undone_ddls_of_a_child(rename: bool, lasting: bool) {
+    let db = Db::open(tempfile::tempdir().unwrap(), 512).await;
+    let e = &db.engine;
+    for name in ["db/p", "db/c"] {
+        meet::create(e, name, false, 10).await;
+    }
+    meet::restrict(e, "db/c").await;
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+    let mut n_failed = 0;
+    // SYS_FOREIGN has three indexes.
+    for n in 0..if lasting { 3 } else { u64::MAX } {
+        if undone_ddl_of_a_child(db.dir.path(), rename, lasting, n).await {
+            n_failed += 1;
+        } else if !lasting {
+            break;
+        }
+    }
+    assert!(n_failed >= if lasting { 1 } else { 5 }, "{n_failed}");
+}
+
+/// The planted mistake only shows if the reads fail for longer: loading the
+/// parent loads the child once more. The undo of a RENAME reads SYS_FOREIGN
+/// itself, and fails before the reload.
+#[rstest]
+fn a_failed_reload_loses_no_constraint(
+    #[values(false, true)] rename: bool,
+    #[values(false, true)] lasting: bool,
+) {
+    let run = || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().start_paused(true).build().unwrap();
+        rt.block_on(undone_ddls_of_a_child(rename, lasting));
+    };
+    run();
+    if lasting && !rename {
+        plant(Some(Plant::EveryErrorIsDamage));
+        let r = std::panic::catch_unwind(run);
+        plant(None);
+        assert!(r.is_err());
+    }
+}
+
+/// The pool has no free frame while rollback, purge or a foreign key check
+/// needs a table that isn't in the cache. That isn't a missing table, also not
+/// with `force_recovery`, which leaves out damaged ones.
+async fn table_without_a_free_frame(force: u32) {
+    let db = Db::start(Db::files(&deep()).await, 64, CrashIo::new(), force);
+    let db = db.await;
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap().0;
+    srv.dict.table_remove_from_cache(id).unwrap();
+    let dict = srv.row_env().dict.unwrap();
+    let trx = srv.trx_sys.trx_allocate();
+    let (mut held, pool) = (Vec::new(), &srv.stack.pool);
+    // Nobody else uses these pages.
+    for page_no in 400.. {
+        let page = PageId { space_id: 0, page_no };
+        match pool.get(page, LatchMode::Shared, GetMode::Always).await {
+            Ok(p) => held.push(p),
+            Err(e) => {
+                assert_eq!(e, crate::innodb::innodb0types::DbErr::OutOfMemory);
+                break;
+            }
+        }
+    }
+    let undo = dict.table_of_undo(None, id).await;
+    let check = dict.table_get(&trx, b"db/t").await;
+    drop(held);
+    assert!(undo.is_err() && check.is_err(), "{undo:?}, {check:?}");
+    dict.table_of_undo(None, id).await.unwrap().unwrap();
+}
+
+#[rstest]
+fn a_full_pool_hides_no_table(#[values(0, 1)] force: u32) {
+    let run = || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().start_paused(true).build().unwrap();
+        rt.block_on(table_without_a_free_frame(force));
+    };
+    run();
+    plant(Some(Plant::EveryErrorIsDamage));
+    let r = std::panic::catch_unwind(run);
+    plant(None);
+    assert!(r.is_err());
 }
 
 /// The commit runs to its end. It waits for the rollback segment, which
@@ -2506,7 +2660,6 @@ enum Unread {
 /// pool, and lets its next read fail. Doesn't read the rows, for which it would
 /// need the undo log.
 async fn fail_next_read(db: &Db, page_no: u32) {
-    use crate::buf::pool::{BufferPool, GetMode, LatchMode};
     let srv = db.engine.srv().unwrap().clone();
     let page = PageId { space_id: 0, page_no };
     // Clean pages leave the pool first.

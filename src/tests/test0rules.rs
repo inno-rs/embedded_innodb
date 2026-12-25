@@ -330,8 +330,8 @@ pub enum Plant {
     UnreadableIsDropped,
     /// Lookups find a table whose indexes aren't loaded yet.
     HalfLoadedTableFound,
-    /// A table is used although its constraints couldn't be read.
-    ConstraintsNotRead,
+    /// The loader of table definitions takes every error for damage.
+    EveryErrorIsDamage,
     /// A table whose load is dropped stays in the cache.
     HalfLoadedTableStays,
     /// The log doesn't sync the first file while a checkpoint is written to
