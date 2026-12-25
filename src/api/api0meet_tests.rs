@@ -27,9 +27,11 @@ use crate::{
         },
         test0fsync::FsyncCounter,
         test0rules::{Plant, plant},
-        test0sim_ddl::nothing_left,
     },
 };
+
+#[cfg(target_os = "linux")]
+use crate::tests::test0sim_ddl::nothing_left;
 
 /// A row of a table of [`create`].
 pub(super) type Row = (u32, u32, usize);
@@ -2057,6 +2059,7 @@ fn the_engine_is_freed_without_its_runtime(
 /// index. It stayed in the definition of the table, with its root page in the
 /// old file, and that page was the root of the next index in the new file. So
 /// the rollback of the row (1, 2) removed the entry of the row (2, 1) there.
+#[cfg(target_os = "linux")]
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncate_forgets_dropped_indexes(
