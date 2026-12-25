@@ -98,4 +98,6 @@ When the free lists run dry, the space is extended: the file is enlarged (page b
 page below half an extent, then by one extent at a time, and by four from 32
 extents on), the size field
 in the header is bumped, and the new extents are initialised and put on
-`FSP_FREE` as the free limit advances.
+`FSP_FREE` as the free limit advances. The file takes the disk space for
+all of its pages when it grows, not when they are written, so a table that finds no
+space gets `DB_OUT_OF_FILE_SPACE` at once.

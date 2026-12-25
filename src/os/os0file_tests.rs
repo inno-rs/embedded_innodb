@@ -123,6 +123,22 @@ mod tests {
         assert_eq!(f.size().unwrap(), UNIV_PAGE_SIZE as u64);
     }
 
+    /// Also if a part of the file is there already.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_size_takes_the_space() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, path) = temp_file("space");
+        let f = OsFile::create(&path, CreateMode::OsFileCreate).unwrap();
+        for pages in [4, 5, 69] {
+            let size = (UNIV_PAGE_SIZE * pages) as u64;
+            f.set_size(size).unwrap();
+            let m = std::fs::metadata(&path).unwrap();
+            assert_eq!(m.len(), size);
+            assert!(m.blocks() * 512 >= size, "{} blocks", m.blocks());
+        }
+    }
+
     #[test]
     fn fsync_and_fdatasync_succeed() {
         let (_dir, path) = temp_file("sync");

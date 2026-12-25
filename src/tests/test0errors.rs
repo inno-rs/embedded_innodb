@@ -376,12 +376,12 @@ fn recovery_writes_pages_that_only_the_page_cache_has() {
     });
 }
 
-/// The disk has space for `n` more blocks of tables, for each `n` until all fits. The
-/// files have their length already, so only the write of a page finds out,
-/// and it can write a part of the page. The log goes on, no checkpoint passes
+/// The disk has space for `n` more blocks of tables, for each `n` until all
+/// fits. The file system can't reserve space for files, so only the write of a
+/// page finds out, and it can write a part of the page. The log goes on, no checkpoint passes
 /// the pages, and there can be space again, now or after a restart.
 fn fill_the_disk(doublewrite: bool) {
-    Machine::run_with_errors(|mut m| {
+    Machine::run_on_sparse_files(|mut m| {
         m.doublewrite = doublewrite;
         let m = if doublewrite { m } else { m.new_disk() };
         let mut rows = Rows::default();
@@ -438,6 +438,86 @@ fn the_disk_is_full() {
 #[test]
 fn the_disk_is_full_without_copies() {
     fill_the_disk(false);
+}
+
+/// A file that grows takes its space at once. So the statement finds out that
+/// the disk is full, and every page can be written. The file can have grown in
+/// part, and is used all the same, now or after a restart.
+#[test]
+fn a_statement_finds_no_space() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let mut id = 0;
+        for (i, n) in [0, 1, 3, 6, 50, 255, 300].into_iter().enumerate() {
+            m.live_until(i % 3 == 1, async |e| {
+                let e = e.unwrap();
+                m.disk.fill(".ibd", n);
+                let r = loop {
+                    id += 1;
+                    let r = rows.insert(&e, id).await;
+                    if r.is_err() {
+                        break r;
+                    }
+                };
+                assert_eq!(r.unwrap_err().code(), api::DbErr::OutOfFileSpace);
+                checkpoint(&e).await.unwrap();
+                rows.check(&e).await;
+                if i % 2 == 0 {
+                    m.disk.repair();
+                    for _ in 0..50 {
+                        id += 1;
+                        rows.insert(&e, id).await.unwrap();
+                    }
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                }
+            });
+            id += 1;
+            check_after(&m, &mut rows, id);
+        }
+    });
+}
+
+/// The same when a table is created. Nothing is left of it.
+#[test]
+fn a_new_table_finds_no_space() {
+    Machine::run_with_errors(|m| {
+        let create = async |e: &Engine| {
+            let trx = begin(e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let r = create_table(&trx, "db/new", SHARED[0].1).await;
+            match r {
+                Ok(_) => trx.commit().await,
+                Err(x) => trx.rollback().await.and(Err(x)),
+            }
+        };
+        m.live(async |e| {
+            for n in [0, 1, 5, 15] {
+                m.disk.fill(".ibd", n);
+                let r = create(&e).await;
+                assert_eq!(r.unwrap_err().code(), api::DbErr::OutOfFileSpace);
+            }
+            m.disk.repair();
+            create(&e).await.unwrap();
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+    });
+}
+
+/// The log files have their space from the start, so the log goes on when the
+/// disk is full.
+#[test]
+fn the_log_has_its_space() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        m.live(async |e| {
+            m.disk.fill("ib_logfile", 0);
+            for id in 0..300 {
+                rows.insert(&e, id).await.unwrap();
+            }
+            assert_eq!(m.disk.n_errors(), 0);
+        });
+        check_after(&m, &mut rows, 300);
+    });
 }
 
 /// No file can grow, and a rollback needs space before it merges pages. If it

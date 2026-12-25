@@ -95,7 +95,8 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     /// Size of the file in bytes.
     fn size(&self) -> IoFuture<'static, u64>;
 
-    /// Grow (zero-filled) or truncate the file to `size` bytes.
+    /// Grow (zero-filled) or truncate the file to `size` bytes. See
+    /// [`OsFile::set_size`] for the space of a file that grows.
     fn set_len(&self, size: u64) -> IoFuture<'static, ()>;
 
     /// Flush data and metadata to stable storage (`fsync`).

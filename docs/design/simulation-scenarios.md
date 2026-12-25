@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 66 | 9 | 0 | 0 | 21 | 66 |
+| Log | 96 | 67 | 9 | 0 | 0 | 20 | 66 |
 | Transactions | 114 | 95 | 1 | 1 | 0 | 17 | 71 |
 | Trees | 141 | 96 | 24 | 0 | 0 | 21 | 81 |
-| Tables | 143 | 101 | 6 | 0 | 0 | 36 | 90 |
+| Tables | 143 | 102 | 6 | 0 | 0 | 35 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **510** | **367** | **40** | **3** | **0** | **100** | **315** |
+| **Sum** | **510** | **369** | **40** | **3** | **0** | **98** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -113,6 +113,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A dropped read of a compressed page loses a block of the pool | trees X10 | #366 |
 | If the size of a file is unknown, an extension can cut it | trees J5 | #366 |
 | After the runtime that started the engine has ended, a reader waits for ever for a page | between N15 | #366 |
+| A full disk is noticed only when the pages are written, after the commit, and the log can die of it | tables B23, H16 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 | After a deletion, a compressed page promises the insert buffer more room than it has, and a buffered row can be lost | trees K11 | #483 |
