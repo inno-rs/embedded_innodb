@@ -2115,3 +2115,78 @@ async fn a_truncate_forgets_dropped_indexes(
     nothing_left(&e).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The engine takes a dropped index out of the cache while another transaction
+/// has dropped its table and not committed yet (tables A34). Purge still finds
+/// the table, or the deleted rows would stay for ever after the rollback. An
+/// open cursor still counts, too.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_index_of_a_table_that_is_being_dropped(
+    #[values(true, false)] own_file: bool,
+    #[values(true, false)] undone: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+    create(&e, "db/d", false, 300).await;
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id("db/d").await.unwrap().0;
+    let shared = srv.dict.table_get_on_id_in_cache(id).unwrap().shared.clone();
+    // Purge comes to the deleted rows only after the DROP TABLE.
+    let reader = begin(&e).await;
+    let mut c = e.open_table("db/d", Some(&reader)).await.unwrap();
+    c.first().await.unwrap();
+    let open = e.open_table("db/d", None).await.unwrap();
+    let trx = begin(&e).await;
+    for a in 0..100 {
+        delete(&e, &trx, "db/d", a).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    // As in `a_truncate_forgets_dropped_indexes`, the DROP TABLE comes before
+    // the background task.
+    let drops = begin(&e).await;
+    drops.schema_lock_exclusive().await.unwrap();
+    let by_b = index_id(&e, "db/d", "by_b").await;
+    drops.index_drop(by_b).await.unwrap();
+    drops.schema_unlock().await.unwrap();
+    let trx = begin(&e).await;
+    let (latch, ()) = tokio::join!(trx.schema_lock_exclusive(), async {
+        drops.commit().await.unwrap();
+    });
+    latch.unwrap();
+    trx.table_drop("db/d").await.unwrap();
+    let cached = || {
+        let t = srv.dict.table_get_on_id_in_cache(id);
+        t.map(|t| t.indexes.len())
+    };
+    assert_eq!(cached(), Some(2));
+    trx.schema_unlock().await.unwrap();
+    let forgotten = async {
+        while cached() == Some(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), forgotten).await.unwrap();
+    assert_eq!(cached(), Some(1), "the table is gone before the commit");
+
+    drop(c);
+    reader.commit().await.unwrap();
+    let mut purger = srv.row_env().purger();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    if undone {
+        trx.rollback().await.unwrap();
+        assert_eq!(rows(&e, "db/d").await.len(), 200);
+        let t = srv.dict.table_get_on_id_in_cache(id).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&t.shared, &shared),
+            "the cursor doesn't count"
+        );
+    } else {
+        trx.commit().await.unwrap();
+    }
+    drop(open);
+    nothing_left(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
