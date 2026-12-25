@@ -306,6 +306,48 @@ mod tests {
         b.commit().await.unwrap();
     }
 
+    /// Purge has not removed the index entry of a row that is gone. It doesn't
+    /// belong to the transaction that inserts a row with the same key.
+    #[rstest]
+    #[tokio::test]
+    async fn an_old_index_entry_is_not_of_a_new_row(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    ) {
+        let mut e = Env::new(format).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 1, Some(b"old"), None).await.unwrap();
+        a.commit().await.unwrap();
+        let a = begin().await.unwrap();
+        delete_mark(&e, &a, &t, 1).await;
+        a.commit().await.unwrap();
+        // The rollback removes the row, because purge needs it no more.
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 1, Some(b"new"), None).await.unwrap();
+        e.sys.purge_view_open();
+        a.rollback(&mut env.undoer()).await.unwrap();
+        let mut io = e.io.mtr().await.unwrap();
+        assert_eq!(keys(&mut io, t.clust()).await, []);
+        assert_eq!(scan(&mut io, &t.indexes[1]).await.len(), 1);
+        drop(io);
+
+        // `b` has locked the old entry.
+        let b = begin().await.unwrap();
+        insert(&env, &b, &t, 2, Some(b"old"), None).await.unwrap();
+        let c = begin().await.unwrap();
+        let (env2, t2, c2) = (env.clone(), t.clone(), c.clone());
+        let h = tokio::spawn(async move {
+            insert(&env2, &c2, &t2, 1, Some(b"old"), None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!h.is_finished());
+        b.commit().await.unwrap();
+        assert_eq!(h.await.unwrap(), Err(DbErr::DuplicateKey));
+        c.commit().await.unwrap();
+    }
+
     /// Delete-marks row `c1` of `t1` in the clustered and secondary
     /// indexes, as a delete does.
     async fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &RowTable, c1: u32) {

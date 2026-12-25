@@ -176,8 +176,11 @@ async fn impl_x_locked_by<IO: BtrIo + ?Sized>(
                 Err(e) => return Err(e),
             };
         let Some(prev) = prev else {
-            // A fresh insert by the active transaction.
-            return Ok(sys.trx_is_active(trx_id).then_some(trx_id));
+            // A fresh insert by the active transaction. An entry with a
+            // delete mark is of an older row with this key, which purge has
+            // still to remove. 1.0.6 overlooks that.
+            let modified = !rec_del && sys.trx_is_active(trx_id);
+            return Ok(modified.then_some(trx_id));
         };
         let vers_del = prev.is_deleted();
         let prev_trx_id = row_get_rec_trx_id(table, &prev)?;
