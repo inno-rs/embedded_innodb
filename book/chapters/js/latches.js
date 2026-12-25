@@ -31,14 +31,14 @@ function tree(s, { index } = {}) {
     [3, 5, 6].flatMap(p => ptrs(p).map(([key, kid], i) => {
       const [x, cw] = cell(p, i), y = SPOT[p][1], on = s.see === `${p}.${kid}`, id = `c${p}.${kid}`;
       return [
-        rect(id, x - cw / 2 + 3, y - 16, cw - 6, 32, on ? C.held : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
-        text(id + "t", x, y + 5, `from ${key}`, { size: 14, anchor: "middle", fill: on ? C.sheet : C.ink }),
+        rect(id, x - cw / 2 + 3, y - 16, cw - 6, 32, on ? C.amber : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
+        text(id + "t", x, y + 5, `from ${key}`, { size: 14, anchor: "middle", fill: C.ink }),
       ];
     })),
     Object.entries(rows).flatMap(([p, rs]) => rs.map((r, i) => {
       const [x, y, w] = SPOT[p], pw = (w - 12) / Math.max(rs.length, 3);
       return chip("r" + r, x - w / 2 + 6 + pw * (i + .5), y, r, { w: pw - 5, h: 30, size: 15,
-        fill: s.lit === r ? C.held : r === 35 || s.fresh === r ? C.amber : C.sheet, ink: s.lit === r ? C.sheet : C.ink, stroke: null, ...(r === 35 && { from: { y: y + 60, o: 0 } }) });
+        fill: s.lit === r || r === 35 || s.fresh === r ? C.amber : C.sheet, stroke: null, ...(r === 35 && { from: { y: y + 60, o: 0 } }) });
     })),
   ];
 }

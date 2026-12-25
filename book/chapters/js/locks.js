@@ -42,10 +42,10 @@ machine("gaps", {
 
     function draw(dur) {
       const left = a === "row" ? X(30) - 51 : X(20) + 47, right = a === "gap" ? X(30) - 47 : X(30) + 51;
-      const lock = (id, x) => padlock(id, x, LID + 37, { fill: C.lilac, open, from: { y: LID - 10 }, to: { y: LID } });
+      const lock = (id, x) => padlock(id, x, LID + 37, { fill: open ? C.dim : C.yellow, open, from: { y: LID - 10 }, to: { y: LID } });
       const at = r => LID - 17 - 31 * wait.filter(q => q.slot === r.slot).indexOf(r);
       const req = r => chip("q" + r.n, r.x, r === move ? r.y : at(r), r.s, {
-        w: 82, from: { x: -50, y: LANE }, to: r.key ? { y: Y, k: .6 } : { y: Y }, ease: r === move ? r.ease : "io", dur: r === move ? r.dur : undefined,
+        w: 82, from: { x: -50, y: LANE }, to: r.key ? { y: Y, k: .6 } : { y: Y }, fill: r === move ? C.yellow : C.dim, ease: r === move ? r.ease : "io", dur: r === move ? r.dur : undefined,
       });
       m.draw([
         // The rail that requests come in on.
@@ -221,12 +221,12 @@ machine("deadlock", {
         const a0 = AT[from] + .058, a1 = AT[from] + .25 - .058, id = from + "-" + to;
         if (how === "has") return [
           arc("h" + id, CX, CY, R, a0, a1, C.held, 11, { from: { a1: a0 }, to: { a1: a0 } }),
-          padlock("p" + id, px(a0 + .067), py(a0 + .067), { fill: C.lilac, k: 1.25, from: { k: .4 }, to: { k: .4 } }),
+          padlock("p" + id, px(a0 + .067), py(a0 + .067), { k: 1.25, from: { k: .4 }, to: { k: .4 } }),
         ];
         if (how === "waits") return [
-          arc("w" + id, CX, CY, R, a0, a1 - .012, C.yellow, 5, { dash: "9 8", from: { a1: a0 }, to: { a1: a0 } }),
-          shape("t" + id, px(a1), py(a1), "M-11 -9L6 0L-11 9Z", C.yellow, { rot: a1 * 360, delay: 450, from: { k: .2 }, dur: 250 }),
-          text("s" + id, px(a0 + .067, R - 28), py(a0 + .067, R - 28) + 4, "waits", { size: 13, fill: C.yellow, anchor: from === "A" ? "start" : "end" }),
+          arc("w" + id, CX, CY, R, a0, a1 - .012, C.dim, 5, { dash: "9 8", from: { a1: a0 }, to: { a1: a0 } }),
+          shape("t" + id, px(a1), py(a1), "M-11 -9L6 0L-11 9Z", C.dim, { rot: a1 * 360, delay: 450, from: { k: .2 }, dur: 250 }),
+          text("s" + id, px(a0 + .067, R - 28), py(a0 + .067, R - 28) + 4, "waits", { size: 13, fill: C.dim, anchor: from === "A" ? "start" : "end" }),
         ];
       };
       const who = t => group("who" + t, px(AT[t]), py(AT[t]), [

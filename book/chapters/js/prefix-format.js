@@ -38,7 +38,7 @@ story("end", {
       }),
       s.high && [rect("hk", highAt + 2, top + 4, w.high - 4, h - 8, s.mark ? C.sheet : C.yellow, { r: 4 }), text("ht", highAt + w.high / 2, top + 36, "high key", { size: 14, anchor: "middle", fill: C.ink }), label("hn", highAt + w.high / 2, top - 14, `${HIGH} bytes`, { size: 13, anchor: "middle", fill: C.lilac })],
       s.tail && [rect("tl", tailAt + 2, top + 4, w.tail - 4, h - 8, s.high ? C.sheet : C.yellow, { r: 4 }), text("tt", tailAt + w.tail / 2, top + 36, "tail", { size: 14, anchor: "middle", fill: C.ink }), label("tn", tailAt + w.tail / 2, top - 14, "40 bytes", { size: 13, anchor: "middle", fill: C.lilac })],
-      rect("tr", R - w.trailer + 2, top + 4, w.trailer - 4, h - 8, C.old, { r: 4 }), text("trt", R - w.trailer / 2, top + 36, "trailer", { size: 12, anchor: "middle", fill: C.ink }),
+      rect("tr", R - w.trailer + 2, top + 4, w.trailer - 4, h - 8, C.lilac, { r: 4 }), text("trt", R - w.trailer / 2, top + 36, "trailer", { size: 12, anchor: "middle", fill: C.ink }),
       label("trn", R - w.trailer / 2, top - 14, "8 bytes", { size: 13, anchor: "middle", fill: C.lilac }),
       mark("a", slotAtX(0), end - size, s.mark), s.high && mark("b", highAt, end), s.tail && mark("c", tailAt, TAIL), mark("d", R - w.trailer, 16376),
       s.tail && [
@@ -67,7 +67,7 @@ story("limit", {
   draw(s) {
     const header = ["00", "00", "00", "19", "FF", "E4"], key = flipped(NEXT_PAGE).map(hex2), page = ["00", "00", "00", "09"], B = 38, X = i => 180 + i * B;
     const row = (id, y, bs, col, o) => bs.map((b, i) => chip(id + i, X(i) + 16, y, b, { w: 34, h: 36, size: 14, ...col(i), ...o?.(i) }));
-    const paint = i => i < 6 ? { fill: C.old } : i < 10 ? { fill: s.head ? C.yellow : C.sheet } : { fill: s.back ? C.yellow : C.lilac };
+    const paint = i => i < 6 ? { fill: C.violet, ink: C.sheet } : i < 10 ? { fill: s.head ? C.yellow : C.sheet } : { fill: s.back ? C.yellow : C.lilac };
     const zeros = ["00", "00", "00", "01", "00", "00"];
     return [
       label("h0", X(3) - 2, 40, "header", { size: 13, anchor: "middle" }), label("h1", X(8) - 2, 40, "key", { size: 13, anchor: "middle" }), label("h2", X(12) - 2, 40, "page number", { size: 13, anchor: "middle" }),

@@ -23,21 +23,21 @@ story("access", {
     return [
       line("wire", CX, 216, CX, 284, { stroke: C.slot, sw: 5 }),
       memory("ram", 14, 98, 704, 118),
-      [3, 12, null, 31, 40].map((p, i) => p && sheet("p" + p, X(i), Y, { ...size, main: p, o: .45 })),
+      [3, 12, null, 31, 40].map((p, i) => p && sheet("p" + p, X(i), Y, { ...size, main: p, o: .6 })),
       s.page !== "in" && [
         sheet("free", CX, Y, { ...size, state: "ghost" }),
         text("name", CX, Y + (s.page ? 10 : 6), s.page ? "7" : "free", { size: s.page ? 28 : 18, fill: C.lilac, anchor: "middle" }),
       ],
       who.map(([k, , x]) => s[k] && line("l" + k, x, 54, CX + (x - CX) * .2, Y - 40,
-        { stroke: s[k] === "waits" ? C.edge : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
+        { stroke: s[k] === "waits" ? C.dim : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
       shelf("file", 216, 284, 300, 112, { on: busy, ...(busy && { at: CX }) }),
       label("fl", 228, 274, "data file"),
       sheet("d7", CX, DISK, { ...size, main: "7", state: s.dirty ? "old" : "clean", lit: busy }),
       s.page === "in" && sheet("p7", CX, Y, { ...size, main: "7", state: s.dirty ? "new" : "clean", from: { y: DISK, o: 1 } }),
       s.copied && sheet("copy", CX, DISK, { ...size, main: "7", state: "new", o: 0, from: { y: Y, o: 1 }, ease: "drop" }),
-      s.latch !== "none" && padlock("lock", CX + 32, Y + 17, { fill: s.latch === "shared" ? C.violet : C.held, k: 1.25, from: { y: Y - 20 } }),
+      s.latch !== "none" && padlock("lock", CX + 32, Y + 17, { fill: s.latch === "shared" ? C.lilac : C.yellow, k: 1.25, from: { y: Y - 20 } }),
       who.map(([k, name, x]) => s[k] && chip("c" + k, x, 38, `${name} ${s[k]}`,
-        { w: 104, h: 34, size: 16, fill: s[k] === "waits" ? C.board : s[k] === "writes" ? C.yellow : C.sheet, ink: s[k] === "waits" ? C.light : C.ink, from: { y: 0 }, to: { y: 0 } })),
+        { w: 104, h: 34, size: 16, fill: s[k] === "waits" ? C.dim : s[k] === "writes" ? C.yellow : C.sheet, from: { y: 0 }, to: { y: 0 } })),
       meter("fix", 47, 262, "fix count", s.fix, { size: 40 }),
       meter("latch", 562, 262, "latch", s.latch, { size: 28, alert: s.latch === "exclusive" }),
     ];
@@ -90,7 +90,7 @@ machine("lru", {
       const misses = past.filter(p => p.miss).length;
       const page = p => sheet("p" + p.page, X(p === look.gone ? LEN - 1 : list.indexOf(p)), p === look.gone ? Y + 84 : Y, {
         k: p === look.gone ? .6 : 1, w: 37, h: 52, main: p.page, size: p.page > 99 ? 13 : 17,
-        state: p.scan ? "new" : "clean", lit: look.lit === p, o: p.hot || p.scan || look.lit === p ? 1 : .45,
+        state: p.scan ? "new" : "clean", lit: look.lit === p, o: p.hot || p.scan || look.lit === p ? 1 : .6,
         via: look.hop === p ? [X(4), Y - 130] : null,
         from: { x: tile(p.page)[0], y: tile(p.page)[1], k: .25, o: 1 },
       });

@@ -136,7 +136,7 @@
   const LOOK = { "": [C.sheet, C.ink], new: [C.yellow, C.ink], gone: [C.slot, C.dim], lost: [C.slot, C.dim] };
   const piece = (id, x, y, [s, look], w, o = {}) => {
     const [fill, ink] = LOOK[look];
-    return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.edge }), ...o });
+    return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.edge, dash: "3 4" }), ...o });
   };
   /** A tree: its first page, and the leaves if it has rows. */
   const tree = (id, x, y, [name, look, empty]) => {

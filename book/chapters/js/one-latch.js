@@ -70,7 +70,7 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
     ];
   };
   const says = [
-    "Two trees, and the same thing has just happened in both. An insert, the amber crab, has found page 8 full. Three searches arrive. One wants page 7, one page 11, and one a row that is about to move from page 8 to page 9.",
+    "Two trees, and the same thing has just happened in both. An insert, the yellow crab, has found page 8 full. Three searches arrive. One wants page 7, one page 11, and one a row that is about to move from page 8 to page 9.",
     "Today, the insert starts again with the index latch, exclusively. Everybody else waits outside. In the new way, it takes the index latch shared and goes down the tree like a search.",
     "Today, it now latches everything that it could need: the root, the father, page 8, and both neighbours. In the new way, it holds one page at a time on its way, and so do the others.",
     "Today, it adds page 9, and the father gets the pointer. The searches are still outside. In the new way it has reached page 8, and that is the only page it holds.",

@@ -17,7 +17,7 @@
 
 <h2>Locking a row that isn't there</h2>
 <p>Suppose a transaction reads every row from 20 to 30, and later reads them again. Locking the rows it found doesn't stop someone from adding row 25 in between. So InnoDB can also lock the gap before a row.</p>
-<p>Choose what A locks, and send others against it. A request that bounces is <span class="k new">waiting</span>.</p>
+<p>Choose what A locks, and send others against it. A request that bounces is <span class="k wait">waiting</span>.</p>
 <figure id="gaps"></figure>
 <p>The surprise is usually the button that says "lock the gap". Two transactions can both lock the same gap, even exclusively, because a gap lock has only one purpose, which is to keep inserts out. Inserts don't wait for each other either, so rows 25 and 27 can go in at the same time.</p>
 <p>The machine takes added rows out again to make room for the next try. In a real page, the gap after the last row needs an owner too. That is one of the jobs of supremum, the record that sorts after every key.</p>

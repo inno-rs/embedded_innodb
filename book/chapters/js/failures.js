@@ -198,12 +198,6 @@
     ["when it starts", ["torn", "old", "hole", "file", "nolog", "ibd"]],
   ];
 
-  const cross = (id, x, y) => group(id, x, y, [
-    circle(id + ".c", 0, 0, 15, C.yellow, { stroke: C.well, sw: 3 }),
-    line(id + ".a", -5.5, -5.5, 5.5, 5.5, { stroke: C.ink, sw: 4 }),
-    line(id + ".b", 5.5, -5.5, -5.5, 5.5, { stroke: C.ink, sw: 4 }),
-  ], { k: 1, from: { k: 2.4, o: 0 }, ease: "out", delay: 350, dur: 500 });
-
   function draw(steps) {
     return (s, step) => {
       const now = steps[step].now || {}, off = !s.mem, lit = C.yellow;
@@ -223,7 +217,7 @@
         off && label("off", 292, 78, "nothing is in memory", { anchor: "middle" }),
         label("gl", 592, 34, "your program"),
         s.got === "" ? label("g0", 592, 62, "-", { size: 15 })
-          : s.got === "wait" ? text("gw", 592, 62, "waits", { size: 20 })
+          : s.got === "wait" ? text("gw", 592, 62, "waits", { size: 20, fill: C.dim })
           : pieces[0] === "nobody" ? pieces.map((p, i) => text("gn" + i, 592, 62 + i * 21, p, { size: 16, fill: C.dim }))
           : pieces.map((p, i) => text("g" + i + s.got, 592, 62 + i * 21, p, { size: good ? 20 : 15, fill: good ? C.light : lit })),
         label("el", 592, 302, "the engine"),

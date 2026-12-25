@@ -117,7 +117,7 @@
           line("pr", down ? px : cx, down ? PY + 46 : CY - 34, down ? cx : px, down ? CY - 60 : PY + 48, { stroke: C.yellow, sw: 2.5, head: true }),
           chip("pk", (px + cx) / 2 + 52, 182, `${key}?`, { w: 56, h: 28, size: 15, fill: C.yellow, ink: C.ink }),
         ],
-        s.bad && chip("bad", 366, 186, s.bad, { w: 250, h: 32, size: 15, fill: C.old, ink: C.ink }),
+        s.bad && [chip("bad", 366, 186, s.bad, { w: 250, h: 32, size: 15 }), cross("cross", 491, 170)],
       ];
     },
   });
@@ -157,7 +157,7 @@
       label("l1", 14, 28, "delete parent 10"),
       rect("box", 14, 44, 250, 130, C.slot, { r: 10 }),
       row("p", 66, 104, "10", "ghost"),
-      text("task", 114, 100, s.task, { size: 17, fill: s.task === "waits for b" ? C.yellow : C.light }),
+      text("task", 114, 100, s.task, { size: 17, fill: s.task === "waits for b" ? C.dim : C.light }),
       s.users > 0 && label("l1b", 114, 124, "needs table 7"),
       label("l2", 14, 214, "someone else"),
       rect("box2", 14, 230, 250, 86, C.slot, { r: 10 }),
@@ -165,10 +165,10 @@
         text("on", 34, 266, s.other, { size: 17, fill: C.light }),
         label("os", 34, 294, s.says),
       ], { from: { x: -40 } }),
-      s.task !== "committed" && s.task !== "done" && line("uses", 268, 108, 312, 108, { stroke: C.yellow, sw: 2.5, head: true }),
+      s.task !== "committed" && s.task !== "done" && line("uses", 268, 108, 312, 108, { ...(s.task === "waits for b" ? { stroke: C.dim, dash: "4 6" } : { stroke: C.yellow }), sw: 2.5, head: true }),
       !s.gone && group("tab", 0, 0, [
         rect("tb", 322, 44, 396, 272, C.board, { r: 10, stroke: C.edge, sw: 2 }),
-        chip("num" + s.no, 380, 80, `table ${s.no}`, { w: 84, h: 28, fill: C.held, ink: C.light }),
+        chip("num" + s.no, 380, 80, `table ${s.no}`, { w: 84, h: 28, fill: C.edge, ink: C.light }),
         text("name", 436, 86, s.name, { size: 20, fill: s.name === "kids" ? C.yellow : C.light }),
         s.no === 7 && row("ka", 400, 176, "a", "ghost", 80),
         s.b !== null && row("kb", 520, 176, "b", s.b, 80),

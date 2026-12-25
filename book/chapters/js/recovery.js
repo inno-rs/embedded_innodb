@@ -122,7 +122,7 @@
         shelf("file", 14, 342, 432, 122, { on: !!busy, ...(busy && { at: busy }) }),
         label("dw", 476, 332, "doublewrite"),
         shelf("copy", 460, 342, 110, 122, { on: step === 2, ...(step === 2 && { at: COPY }) }),
-        page("dc", COPY, DISK, 1, [120, 120], { o: s.fixed && step > 2 ? .5 : 1 }),
+        page("dc", COPY, DISK, 1, [120, 120], { o: s.fixed && step > 2 ? .7 : 1 }),
         page("d0", X(0), DISK, 0, [100, 90]),
         page("d2", X(2), DISK, 2, [100, 90]),
         page("d3", X(3), DISK, 3, [100, 90]),

@@ -15,7 +15,7 @@
 <p>The page belongs to the accounts table. This engine wrote it: 304 rows went in, in no particular order, and 4 of them were deleted again. The key is the id. The table is small enough for a single page, so this page is the root of its tree and a leaf at the same time.</p>
 
 <h2>The map</h2>
-<p>There are three views of the same page. The first shows all of it, with a small block for each row. The other two show the beginning and the end, where the fields are only a few bytes long, with the bytes written in hexadecimal. What you select turns <span class="k new">yellow</span>. If it points to something else in the page, that turns white.</p>
+<p>There are three views of the same page. The first shows all of it, with a small block for each row. The other two show the beginning and the end, where the fields are only a few bytes long, with the bytes written in hexadecimal. What you select turns <span class="k new">yellow</span>. If it points to something else in the page, that turns white, with a yellow frame.</p>
 <figure id="map"></figure>
 <p>The two headers, infimum and supremum take 120 bytes, and the trailer takes 8. All the rest is for rows and the directory. The rows grow from the top and the directory from the bottom, so neither needs a limit of its own.</p>
 <p>All numbers are stored with their largest part first. So the two bytes 00 38 are the number 56, and that is how many slots the directory has.</p>

@@ -22,7 +22,7 @@ story("lookup", {
     const HY = 128, AY = 248, FY = 370;
     const frames = { 9: 1, 2: 2, 11: 3, 7: 4, 4: 5, ...(s.loaded && { 5: 6 }) };
     const slots = [4, null, 9, s.loaded ? 5 : null, 2, null, 11, 7];
-    const dim = way => s.way && s.way !== way ? .35 : 1;
+    const dim = way => s.way && s.way !== way ? .8 : 1;
     const from = s.way === "hash" ? [SX(s.slot), HY + 24] : [EX(s.entry), AY + 22];
     return [
       label("lr", 14, 38, "wanted"),
@@ -32,7 +32,7 @@ story("lookup", {
       slots.map((p, i) => group("s" + i, SX(i), HY, [
         rect(`s${i}.r`, -40, -22, 80, 44, i === s.slot ? C.edge : C.slot, { r: 5, stroke: i === s.slot ? C.yellow : C.edge, sw: i === s.slot ? 3 : 1 }),
         p && [text(`s${i}.p`, -20, 6, p, { size: 17, anchor: "middle" }), line(`s${i}.l`, 0, -12, 0, 12, { stroke: C.edge, sw: 1 }),
-          text(`s${i}.f`, 20, 6, frames[p], { size: 17, anchor: "middle", fill: C.lilac })],
+          text(`s${i}.f`, 20, 6, frames[p], { size: 17, anchor: "middle", fill: i === s.slot ? C.light : C.lilac })],
       ], { o: dim("hash") })),
       slots.map((_, i) => label("sn" + i, SX(i), HY + 40, i, { anchor: "middle", o: dim("hash") })),
       label("la", 14, 212, "array: only the frame", { o: dim("array") }),

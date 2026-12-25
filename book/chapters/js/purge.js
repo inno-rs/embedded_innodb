@@ -104,8 +104,8 @@ machine("history", {
         rows.map((r, i) => r.gone
           ? sheet("g" + i, 69, ROW(i), { w: 86, h: 66, main: "gone", state: "ghost", size: 14 })
           : group("p" + i, 69, ROW(i), [
-            sheet(`p${i}s`, 0, 0, { w: 86, h: 66, top: r.del ? "deleted" : r.name, main: r.del ? r.name : r.val, state: r.fresh > 0 ? "new" : r.del ? "old" : "clean", size: 22 }),
-            r.del && line(`p${i}x`, -37, 15, r.name.length * 13.2 - 31, 15, { stroke: C.ink, sw: 2 }),
+            sheet(`p${i}s`, 0, 0, { w: 86, h: 66, top: r.del ? "deleted" : r.name, main: r.del ? r.name : r.val, state: r.fresh > 0 ? "new" : r.del ? "ghost" : "clean", size: 22 }),
+            r.del && line(`p${i}x`, -37, 15, r.name.length * 13.2 - 31, 15, { stroke: r.fresh > 0 ? C.ink : C.dim, sw: 2 }),
           ], { to: { k: .6 } })),
         meter("mu", 420, 34, "held for nobody", spare(), { size: 34 }),
         meter("mh", 592, 34, "history length", belt.length, { size: 34, alert: belt.length > 10 }),

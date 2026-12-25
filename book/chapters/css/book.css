@@ -17,14 +17,31 @@
 
 /* The palette: the only place with colours, apart from the code blocks. js/kit.js
    reads it from here (C), and a test in src/main.rs refuses any other colour.
-   Violet and yellow are complementary. All violets have the same hue. */
+   Violet and yellow are complementary. All violets have the same hue.
+
+   What the colours mean in the figures:
+     yellow   New, changed, or at work right now. A lock or latch that is held
+              exclusively. An error, with a cross or its name.
+     amber    The same as yellow, where the ground may be yellow: folds, a new
+              row on a latched page, the crab that changes something.
+     sheet    A page, a row or a byte as it is now, and text on dark parts.
+     mist     An empty place on a page.
+     lilac    At rest, or looked at already. A lock or latch that is shared.
+     old      An old version, or what is on the disk and out of date.
+     violet   The log, a thread that reads, and bytes that an encoding adds.
+     held     Taken or kept back: the cover of a lock, an unfinished page, a
+              version that nobody reads, an end mark.
+     dim      Somebody who waits, with a dashed line. A lock that is open. Labels.
+     edge, board, slot, well    Parts of the machine, and what is empty.
+   A dashed outline is something that isn't there: deleted, free, or not yet
+   made. For any other difference, use a shape or a word, not a colour. */
 :root {
   /* The machine, from the back to the front. */
   --well: #1f1138;
   --slot: #2c1a4d;
   --case: #301c55;
   --board: #432a72;
-  --edge: #7f5ebc;
+  --edge: #7d5cba;
   /* Violets, from dark to light. */
   --held: #5f2fb8;
   --violet: #7f4be4;
@@ -100,6 +117,7 @@ main li::marker { color: var(--old); }
 /* A term marked the way the figures draw it. */
 .k { color: var(--ink); padding: .1em .35em; border-radius: 4px; }
 .k.new { background: var(--yellow); }
+.k.wait { background: var(--dim); }
 .k.page { background: var(--mist); }
 .k.shared { background: var(--lilac); }
 .k.old { background: var(--old); }
@@ -148,7 +166,7 @@ thead th { border: 0; color: var(--soft); }
 /* The key encoder: a form, and the bytes it gives. */
 .keyform { color-scheme: dark; padding: 16px 16px 4px; font-size: .875rem; line-height: 1.3; color: var(--dim); }
 .keycol { display: grid; grid-template-columns: 268px 1fr 1fr; gap: 14px; padding-bottom: 14px; }
-.keycol.off .keyval { opacity: .3; }
+.keycol.off .keyval { opacity: .7; }
 .keytype, .keyval { display: grid; grid-template-columns: 1fr auto; gap: 6px 8px; align-items: center; align-content: start; }
 .keytype > :first-child, .keyval > :first-child { grid-column: 1 / -1; font-size: .75rem; }
 .keyform label { display: flex; gap: 6px; align-items: center; font-size: .75rem; white-space: nowrap; }
@@ -174,7 +192,7 @@ thead th { border: 0; color: var(--soft); }
 .keyout i.end { background: var(--held); color: var(--sheet); }
 .keyout i.restore { background: none; color: var(--lilac); border: 1px dashed var(--dim); animation: none; }
 .keyout i.diff { background: var(--yellow); color: var(--ink); }
-.keyout i.unread { opacity: .45; animation: none; }
+.keyout i.unread { color: var(--dim); background: var(--board); animation: none; }
 .keylegend { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .keylegend i { width: 16px; height: 16px; }
 .keylegend i:not(:first-child) { margin-left: 10px; }
@@ -199,7 +217,7 @@ thead th { border: 0; color: var(--soft); }
 .byte.dir { --bg: var(--old); --fg: var(--ink); }
 .byte.end { --bg: var(--well); --fg: var(--lilac); box-shadow: inset 0 0 0 1px var(--dim); }
 .byte.to { --bg: var(--sheet); --fg: var(--ink); stroke: var(--yellow); box-shadow: inset 0 0 0 2px var(--yellow); }
-.byte.free.to { --bg: var(--edge); }
+.byte.free.to { --bg: var(--edge); stroke: none; box-shadow: none; }
 .byte.on { --bg: var(--yellow); --fg: var(--ink); }
 .whole { display: grid; grid-template-columns: 7ch 1fr; }
 .whole svg { width: 100%; min-width: 0; height: 288px; cursor: pointer; }
