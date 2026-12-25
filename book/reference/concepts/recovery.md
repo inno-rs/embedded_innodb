@@ -49,8 +49,14 @@ resolve. Committed transactions' leftover undo goes to purge.
 After this, the database is open for business. Embedded InnoDB exposes
 `ib_cfg` options to control the recovery behaviour (for example
 `force_recovery` levels that skip phases on a badly damaged database). This port
-accepts every level but so far acts on two: any level keeps tables whose
-definition fails to load, and level 4 and up stop insert buffer merges.
+accepts every level but so far acts on three: any level keeps tables whose
+definition fails to load, level 4 and up stop insert buffer merges, and level 6
+starts even if the log at the last checkpoint is missing.
+
+Without level 6, such a start fails with `DB_CORRUPTION`. The log is always
+durable up to a checkpoint before the checkpoint is written, so if it is missing
+there, it was overwritten or damaged, and committed changes can be lost. 1.0.6
+prints an error and goes on with an empty log.
 
 ## What this means for the port
 

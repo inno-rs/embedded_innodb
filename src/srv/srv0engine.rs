@@ -684,6 +684,7 @@ impl Srv {
             use_checksums: cfg.checksums,
             recovery_memory: (cfg.buf_pool_size as usize).max(8 << 20),
             redo_log: cfg.redo_log,
+            force_recovery: cfg.force_recovery,
         };
         let (log, report) = {
             let store = if data.create_new_db {

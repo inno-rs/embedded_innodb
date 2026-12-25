@@ -31,6 +31,7 @@ mod tests {
             use_checksums: true,
             recovery_memory: 16 << 20,
             redo_log: true,
+            force_recovery: 0,
         }
     }
 
@@ -86,6 +87,57 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, DbErr::Error);
+    }
+
+    /// The log at the last checkpoint is gone. The start fails before it
+    /// changes a page, and 1.0.6's highest `force_recovery` skips the log.
+    #[tokio::test]
+    async fn missing_log_at_the_checkpoint_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let store = store();
+        let backend = default_backend();
+        let LogStartup::Created(log) =
+            srv_start_log(&*backend, &cfg, true, &store, (0, 0))
+                .await
+                .unwrap()
+        else {
+            panic!("expected a new log");
+        };
+        for byte in 0..100 {
+            log.append(&write(3, byte)).await.unwrap();
+        }
+        log.make_checkpoint_at(&NoPreflush, None, true).await.unwrap();
+        let checkpoint = log.last_checkpoint_lsn();
+        let end = log.append(&write(3, 0xAB)).await.unwrap();
+        log.flush_up_to(end).await.unwrap();
+        drop(log);
+        // As if the log had gone round: another block is where it was.
+        let path = &srv_log_file_paths(&cfg)[0];
+        let mut file = std::fs::read(path).unwrap();
+        let block = (checkpoint - LOG_START_LSN) as usize / 512 * 512;
+        file[LOG_FILE_HDR_SIZE + block..][..4].copy_from_slice(&[0, 0, 9, 9]);
+        std::fs::write(path, file).unwrap();
+
+        let before = store.page(0, 3).unwrap();
+        for level in [0, 5] {
+            cfg.force_recovery = level;
+            let r = srv_start_log_and_recover(
+                &*backend,
+                &cfg,
+                false,
+                &store,
+                (0, 0),
+            );
+            assert_eq!(r.await.unwrap_err(), DbErr::Corruption);
+        }
+        assert!(store.page(0, 3).unwrap() == before);
+        cfg.force_recovery = 6;
+        let (log, _) =
+            srv_start_log_and_recover(&*backend, &cfg, false, &store, (0, 0))
+                .await
+                .unwrap();
+        assert_eq!(log.get_lsn(), checkpoint);
     }
 
     /// The size of every new log file is durable before the log is used. A
