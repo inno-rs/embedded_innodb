@@ -1,5 +1,6 @@
-//! What page splits and the exclusive index latch cost when many threads
-//! insert (step 4 of issue #308; results in `docs/design/split-cost.md`).
+//! What page splits, page merges and the exclusive index latch cost when many
+//! threads insert or delete (step 4 of issue #308; results in
+//! `docs/design/split-cost.md`).
 //!
 //! This is the program for one run. `benches/split_cost/run.py` builds it,
 //! runs all configurations in turns and prints the tables:
@@ -13,12 +14,16 @@
 //! split_cost run  DIR ORDER ROW TABLES READS SECONDS THREADS...
 //! ```
 //!
-//! * `ORDER`: `random` or `rising`, the order of the keys.
+//! * `ORDER`: `random`, `rising` or `falling`, the order of the keys.
 //! * `ROW`: bytes of a row, the 8 bytes of the key included.
 //! * `TABLES`: 1 (all threads share one table), or a number of tables;
 //!   thread `i` then uses table `i` only.
 //! * `RSEGS`: rollback segments. With 1 all transactions share one.
-//! * `READS`: percentage of operations that read a row by its key.
+//! * `READS`: percentage of operations that read a row by its key. The others
+//!   insert one. With `delete`, every operation deletes a loaded row, in the
+//!   order in which they were inserted, until all are gone or the time is over.
+//!   Then the run waits for purge, which removes the rows and merges the pages,
+//!   and `purged_per_s` includes that time. Give it one thread count only.
 //!
 //! Two environment variables change what is loaded, and have to be the same
 //! for `load` and `run`:
@@ -42,7 +47,7 @@ use std::{
 };
 
 use innodb::api::{
-    ColAttr, ColType, Config, Cursor, Engine, ShutdownMode, SrchMode,
+    ColAttr, ColType, Config, Cursor, Engine, LckMode, ShutdownMode, SrchMode,
     TableSchema, TblFmt, Trx, TrxLevel, Tuple,
 };
 use rand::Rng;
@@ -51,15 +56,32 @@ use tokio::runtime::Handle;
 const MAX_LOADED_ROWS: u64 = 1_000_000;
 const WARM_UP: Duration = Duration::from_millis(150);
 
-// `counters.patch` replaces these two: the engine it patches counts waits.
+// `counters.patch` replaces these: the engine it patches counts waits.
 fn reset_counters() {}
 fn counters() -> Vec<(&'static str, u64)> {
     Vec::new()
 }
+fn background() -> Vec<(&'static str, u64)> {
+    Vec::new()
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    Random,
+    Rising,
+    Falling,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Read,
+    Insert,
+    Delete,
+}
 
 #[derive(Clone, Copy)]
 struct Workload {
-    rising: bool,
+    order: Order,
     row: usize,
     tables: usize,
     /// User bytes of the rows loaded before the measurement.
@@ -70,9 +92,13 @@ struct Workload {
 
 impl Workload {
     fn parse(a: &[String]) -> Self {
-        assert!(a[0] == "random" || a[0] == "rising", "order: {}", a[0]);
         Workload {
-            rising: a[0] == "rising",
+            order: match a[0].as_str() {
+                "random" => Order::Random,
+                "rising" => Order::Rising,
+                "falling" => Order::Falling,
+                o => panic!("order: {o}"),
+            },
             row: a[1].parse().unwrap(),
             tables: a[2].parse().unwrap(),
             loaded_bytes: std::env::var("SPLIT_COST_LOAD_MB")
@@ -96,8 +122,10 @@ impl Workload {
     /// The key of the `i`th row. The mixing (the finalizer of SplitMix64)
     /// is a bijection, so random keys are never inserted twice.
     fn key(&self, i: u64) -> u64 {
-        if self.rising {
-            return i;
+        match self.order {
+            Order::Rising => return i,
+            Order::Falling => return u64::MAX - i,
+            Order::Random => {}
         }
         let z = (i ^ (i >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -162,8 +190,8 @@ impl<'e> Session<'e> {
         }
     }
 
-    /// Runs `ops` (key, whether to insert it) in a transaction.
-    async fn transaction(&mut self, ops: impl Iterator<Item = (u64, bool)>) {
+    /// Runs `ops` (key, what to do with its row) in a transaction.
+    async fn transaction(&mut self, ops: impl Iterator<Item = (u64, Op)>) {
         let level = TrxLevel::RepeatableRead;
         let trx = Box::new(self.engine.trx_begin(level).await.unwrap());
         // SAFETY: `trx` outlives its use by the cursor: `reset` detaches it
@@ -173,14 +201,20 @@ impl<'e> Session<'e> {
         if let Some(c) = &mut self.index {
             c.attach_trx(t).unwrap();
         }
-        for (key, insert) in ops {
-            if insert {
+        for (key, op) in ops {
+            if op == Op::Insert {
                 self.row.write_u64(0, key).unwrap();
                 self.row.col_set_value(1, Some(&self.payload)).unwrap();
                 if self.index.is_some() {
                     self.row.write_u64(2, index_key(key)).unwrap();
                 }
                 self.cursor.insert_row(&self.row).await.unwrap();
+            } else if op == Op::Delete {
+                self.cursor.set_lock_mode(LckMode::X).await.unwrap();
+                self.key.write_u64(0, key).unwrap();
+                let m = self.cursor.moveto(&self.key, SrchMode::Ge).await;
+                assert_eq!(m.into_result().unwrap(), 0);
+                self.cursor.delete_row().await.unwrap();
             } else {
                 let (cursor, k) = match &mut self.index {
                     Some(c) => (c, index_key(key)),
@@ -254,7 +288,7 @@ fn load(rt: &Handle, engine: &Engine, w: Workload) {
                 let n = w.loaded();
                 for from in (0..n).step_by(1000) {
                     let rows = from..(from + 1000).min(n);
-                    s.transaction(rows.map(|i| (w.key(i), true))).await;
+                    s.transaction(rows.map(|i| (w.key(i), Op::Insert))).await;
                 }
             }
         })
@@ -275,7 +309,7 @@ fn warm_up(rt: &Handle, engine: &Engine, w: Workload) {
                     _ => (0, step / THREADS),
                 };
                 let rows = (from as u64..w.loaded()).step_by(step);
-                s.transaction(rows.map(|i| (w.key(i), false))).await;
+                s.transaction(rows.map(|i| (w.key(i), Op::Read))).await;
             }
         })
     });
@@ -302,9 +336,10 @@ struct Run<'a> {
     rt: &'a Handle,
     engine: &'a Engine,
     w: Workload,
-    reads: u32,
+    /// Percentage of reads. `None`: only deletes.
+    reads: Option<u32>,
     time: Duration,
-    /// Rows of each table so far.
+    /// The number of the next row of each table to insert or to delete.
     rows: &'a [AtomicU64],
 }
 
@@ -318,15 +353,16 @@ impl Run<'_> {
             let mut rng = rand::rng();
             ready.wait();
             let begin = Instant::now();
-            while begin.elapsed() < WARM_UP {
+            // Purge works on the first deletes, too: they all count.
+            while self.reads.is_some() && begin.elapsed() < WARM_UP {
                 self.step(&mut s, table, &mut rng, &mut Done::default());
             }
             let mut d = Done::default();
             reset_counters();
             let (wall, cpu) = (Instant::now(), thread_cpu_ns());
-            while wall.elapsed() < self.time {
-                self.step(&mut s, table, &mut rng, &mut d);
-            }
+            while wall.elapsed() < self.time
+                && self.step(&mut s, table, &mut rng, &mut d)
+            {}
             d.wall_ns = wall.elapsed().as_nanos() as u64;
             d.cpu_ns = thread_cpu_ns() - cpu;
             d.counters = counters();
@@ -334,27 +370,53 @@ impl Run<'_> {
         })
     }
 
+    /// Runs one operation. Returns `false` if there is no row to delete.
     fn step(
         &self,
         s: &mut Session<'_>,
         table: usize,
         rng: &mut impl Rng,
         d: &mut Done,
-    ) {
-        let insert = rng.random_range(0..100) >= self.reads;
-        let i = if insert {
-            self.rows[table].fetch_add(1, Relaxed)
-        } else {
-            // One of the loaded rows: a later one may not be there yet.
-            rng.random_range(0..self.w.loaded())
+    ) -> bool {
+        let op = match self.reads {
+            None => Op::Delete,
+            Some(n) if rng.random_range(0..100) < n => Op::Read,
+            Some(_) => Op::Insert,
         };
-        let op = (self.w.key(i), insert);
-        self.rt.block_on(s.transaction(std::iter::once(op)));
+        let i = match op {
+            // One of the loaded rows: a later one may not be there yet.
+            Op::Read => rng.random_range(0..self.w.loaded()),
+            _ => self.rows[table].fetch_add(1, Relaxed),
+        };
+        if op == Op::Delete && i >= self.w.loaded() {
+            return false;
+        }
+        let op_and_key = (self.w.key(i), op);
+        self.rt.block_on(s.transaction(std::iter::once(op_and_key)));
         d.ops += 1;
-        d.inserts += u64::from(insert);
+        d.inserts += u64::from(op == Op::Insert);
+        true
     }
 
-    fn report(&self, threads: usize, done: &[Done]) {
+    /// Waits until purge has removed all deleted rows.
+    fn wait_for_purge(&self) {
+        let sys = &self.engine.srv().unwrap().trx_sys;
+        let begin = Instant::now();
+        while sys.history_len() > 0 {
+            assert!(begin.elapsed() < Duration::from_secs(300), "no purge");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Measures with `threads` and prints the result.
+    fn report(&self, threads: usize) {
+        // These include the warm-up.
+        let (before, begin) = (background(), Instant::now());
+        let done = self.measure(threads);
+        if self.reads.is_none() {
+            self.wait_for_purge();
+        }
+        let elapsed = begin.elapsed();
         let sum = |f: fn(&Done) -> u64| done.iter().map(f).sum::<u64>();
         // Each thread's own rate: they stop at slightly different times.
         let per_s: f64 =
@@ -370,6 +432,13 @@ impl Run<'_> {
         for (i, (name, _)) in done[0].counters.iter().enumerate() {
             let n: u64 = done.iter().map(|d| d.counters[i].1).sum();
             print!(" {name}={n}");
+        }
+        for (i, (name, n)) in background().iter().enumerate() {
+            print!(" bg_{name}={}", n - before[i].1);
+        }
+        if self.reads.is_none() {
+            let ops = sum(|d| d.ops) as f64;
+            print!(" purged_per_s={:.0}", ops / elapsed.as_secs_f64());
         }
         println!();
     }
@@ -410,18 +479,19 @@ fn main() {
     }
     assert_eq!(args[0], "run");
     warm_up(rt.handle(), &engine, w);
-    let rows: Vec<_> =
-        (0..w.tables).map(|_| AtomicU64::new(w.loaded())).collect();
+    let reads = (args[5] != "delete").then(|| n(5) as u32);
+    let first = if reads.is_some() { w.loaded() } else { 0 };
+    let rows: Vec<_> = (0..w.tables).map(|_| AtomicU64::new(first)).collect();
     let run = Run {
         rt: rt.handle(),
         engine: &engine,
         w,
-        reads: n(5) as u32,
+        reads,
         time: Duration::from_secs_f64(args[6].parse().unwrap()),
         rows: &rows,
     };
     for threads in args[7..].iter().map(|t| t.parse().unwrap()) {
-        run.report(threads, &run.measure(threads));
+        run.report(threads);
     }
     // The files are thrown away: no orderly shutdown.
 }

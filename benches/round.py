@@ -21,9 +21,9 @@ right after each other, in random order, and the differences are taken within
 a round.
 
 "Before" and "after" are two commits that differ only in the change. They are
-built with the workload drivers of the working tree. Unless a table says "one
-thread per call", the thread that the C API starts for every call is switched
-off, because it would take most of the time.
+built with the workload drivers of the working tree. Older versions of the C API
+start a thread for every call. That is switched off, because it would take most
+of the time.
 """
 
 import argparse
@@ -49,6 +49,7 @@ sys.dont_write_bytecode = True
 import run as split_cost  # noqa: E402
 
 THREADS = [1, 2, 4, 8, 16, 32, 64]
+DELETE_THREADS = [1, 8, 32]
 DRIVERS = ["ycsb.c", "tpcc.c", "workload.h"]
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
@@ -59,23 +60,18 @@ HEADERS = ("page and log headers", "0089dc2", "a291ed7")
 UNDO_HEADERS = ("undo page headers", "7376322", "46aef3b")
 CALLS = ("finish dropped calls", "b3c4d3e", "8fae9f8")
 FSYNC = ("fsync longer files", "8fae9f8", "58f4678")
+READS = ("count running reads", "b44731a", "1af1780")
 
-# Settings that don't exist yet. Such a step is skipped until the file reads
-# the variable in release builds, so that it can't compare something with
-# itself. `do_step` looks for the name in the program again.
-# When the new split gets another name, change it here and in `step_split`.
-NEEDS = {
-    "prefixes": ("INNODB_PAGE_FORMAT", "src/api/api0eng.rs"),
-    "split": ("INNODB_PAGE_SPLIT", "src/api/api0eng.rs"),
-}
+OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
+NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
 
 
 class Variant:
     """A program and its environment, as one column of a table."""
 
-    def __init__(self, name, commit=None, env=None, per_call=False):
+    def __init__(self, name, commit=None, env=None, c106=False):
         self.name, self.commit, self.env = name, commit, env or {}
-        self.per_call = per_call
+        self.c106 = c106  # the original library
 
 
 class Point:
@@ -135,15 +131,24 @@ def step_prefixes(a):
         inserts("random inserts, 50 B", v, "random", 50, 0, t),
         inserts("rising inserts, 50 B", v, "rising", 50, 0, t),
         inserts("random inserts, 1 KB", v, "random", 1000, 0, t),
+        # The old split puts the new page on the right in the prefix format.
+        inserts("falling inserts, 50 B", v, "falling", 50, 0, t),
+        inserts("falling inserts, 1 KB", v, "falling", 1000, 0, t),
     ]
 
 
 def step_split(a):
     """4. The new page split (#308)"""
-    v = [Variant(s, env={"INNODB_PAGE_SPLIT": s}) for s in ("old", "new")]
-    return [inserts(f"{order} inserts, {size}", v, order, row, 0, THREADS)
-            for order in ("random", "rising")
-            for row, size in ((50, "50 B"), (1000, "1 KB"))]
+    v = [Variant("old", env=OLD_SPLIT), Variant("new", env=NEW_SPLIT)]
+    points = [inserts(f"{order} inserts, {size}", v, order, row, 0, THREADS)
+              for order in ("random", "rising", "falling")
+              for row, size in ((50, "50 B"), (1000, "1 KB"))]
+    # A run deletes all rows, so it is for one number of threads.
+    return points + [
+        Point("split_cost", f"{order} deletes, 50 B", v, [t],
+              [order, "50", "1", "delete"],
+              {"SPLIT_COST_LOAD_MB": str(a.delete_mb)}, f"delete-{order}")
+        for order in ("random", "rising") for t in DELETE_THREADS]
 
 
 def step_calls(a):
@@ -162,13 +167,28 @@ def step_fsync(a):
                   disk=True) for n in (0, 1)]
 
 
+def step_reads(a):
+    """Shutdown waits for reads (#338)"""
+    return [ycsb("c", t, pair(READS)) for t in THREADS]
+
+
+def step_capi(a):
+    """C interface (#430): ib_perf1 against 1.0.6"""
+    v = [Variant("1.0.6", c106=True), Variant("this engine")]
+    # It inserts 10 000 rows at a time.
+    return [Point("perf1", "ib_perf1", v, t,
+                  ["--threads", t, "--rows",
+                   max(a.perf1_rows // t, 10_000)])
+            for t in ((1, 8) if a.tiny else (1, 8, 32))]
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
-    fast = [Variant("without")]
-    asis = [Variant("as is", per_call=True)]
     points = []
-    for v, title, threads in ((fast, "", THREADS),
-                              (asis, "one thread per call: ", [1, 8, 64])):
+    for v, title, threads in (
+            ([Variant("default")], "", THREADS),
+            ([Variant("new", env=NEW_SPLIT)],
+             "prefix format and new split: ", [1, 8, 64])):
         points += [ycsb(w, t, v, title=title)
                    for w in "abcdef" for t in threads]
         points += [Point("tpcc", f"{title}TPC-C, tpmC", v, t, data="tpcc",
@@ -183,6 +203,8 @@ STEPS = {
     "split": step_split,
     "calls": step_calls,
     "fsync": step_fsync,
+    "reads": step_reads,
+    "capi": step_capi,
     "final": step_final,
 }
 
@@ -209,7 +231,7 @@ def copy_source(commit, dst):
             shutil.copy2(ROOT / f, dst / f)
 
 
-def build_drivers(a, commit, per_call):
+def build_drivers(a, commit):
     """The programs ycsb and tpcc, which are built once."""
     drivers = ROOT / "capi/ctest/c"
     # What the programs are made of: the commit, or the working tree.
@@ -219,23 +241,22 @@ def build_drivers(a, commit, per_call):
                                "Cargo.lock"))
     for f in DRIVERS:
         key.update((drivers / f).read_bytes())
-    kind = "per-call" if per_call else "fast"
-    name = f"{commit or 'head'}-{kind}-{key.hexdigest()[:12]}"
+    name = f"{commit or 'head'}-{key.hexdigest()[:12]}"
     out = a.out / "bin" / name
     if (out / "tpcc").exists():
         return out
     print(f"building {name}", flush=True)
-    src = a.out / "src" / f"{commit or 'head'}-{kind}"
+    src = a.out / "src" / (commit or "head")
     copy_source(commit, src)
     for f in DRIVERS:
         shutil.copy2(drivers / f, src / "capi/ctest/c" / f)
-    if not per_call:
-        state = src / "capi/abi/src/state.rs"
-        s = state.read_text()
+    state = src / "capi/abi/src/state.rs"
+    text = state.read_text()
+    if "BIG_STACK" in text:  # a thread for every call
         old = "if BIG_STACK.with(|b| b.get()) {"
-        if s.count(old) != 1:
+        if text.count(old) != 1:
             raise SystemExit(f"{commit}: `block_on` has changed: {state}")
-        state.write_text(s.replace(old, "if true || " + old[3:]))
+        state.write_text(text.replace(old, "if true || " + old[3:]))
     target = a.out / "target"
     subprocess.run(["cargo", "build", "--release", "-p", "innodb-capi-ctest",
                     "--bin", "ycsb", "--bin", "tpcc", "--target-dir", target],
@@ -246,32 +267,60 @@ def build_drivers(a, commit, per_call):
     return out
 
 
+def build_perf1(a):
+    """ib_perf1 with this engine, and with the original library."""
+    out = subprocess.run(
+        ["cargo", "build", "--release", "-p", "innodb-capi-ctest",
+         "--features", "c-oracle", "--bin", "refprogs", "--message-format",
+         "json", "--target-dir", a.out / "target"],
+        cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+    exe = c106 = None
+    for m in map(json.loads, out.splitlines()):
+        if m.get("executable") and m["target"]["name"] == "refprogs":
+            exe = Path(m["executable"])
+        elif (m["reason"] == "build-script-executed"
+              and "capi/ctest" in m["package_id"]):
+            c106 = Path(m["out_dir"]) / "oracle-progs/ib_perf1"
+    if not (exe and c106 and c106.exists()):
+        raise SystemExit("no ib_perf1 with the original library: git "
+                         "submodule update --init "
+                         "oracle/innodb-c/embedded_innodb")
+    return exe, c106
+
+
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
+        self.perf1 = None
 
     def get(self, point, v):
         if point.kind == "split_cost":
             if not self.split_cost:
                 self.split_cost = split_cost.build(ROOT, self.a.out / "target")
             return self.split_cost
-        key = (v.commit, v.per_call)
-        if key not in self.built:
-            self.built[key] = build_drivers(self.a, *key)
-        return self.built[key] / ("tpcc" if point.kind == "tpcc" else "ycsb")
+        if point.kind == "perf1":
+            self.perf1 = self.perf1 or build_perf1(self.a)
+            return self.perf1[v.c106]
+        if v.commit not in self.built:
+            self.built[v.commit] = build_drivers(self.a, v.commit)
+        return self.built[v.commit] / ("tpcc" if point.kind == "tpcc"
+                                       else "ycsb")
 
 
 # ---------------------------------------------------------------------
 # Running.
 
-def command(a, exe, cmd, threads, env):
-    # One hardware thread of each core, as long as that is enough.
+def cpus(threads):
+    """One hardware thread of each core, as long as that is enough."""
     n = os.cpu_count()
-    cpus = f"0-{n // 2 - 1}" if threads <= n // 2 else f"0-{n - 1}"
+    return f"0-{n // 2 - 1}" if threads <= n // 2 else f"0-{n - 1}"
+
+
+def command(a, exe, cmd, threads, env):
     env = {"WL_FLUSH_LOG_AT_COMMIT": "0", "WL_LOG_FILE_MB": "256",
            "WL_BUFFER_POOL_MB": "1024", "TPCC_LOAD_SCALE": str(a.tpcc_scale),
            "SPLIT_COST_LOAD_MB": str(a.load_mb)} | env
-    p = subprocess.run(["taskset", "-c", cpus, exe, *map(str, cmd)],
+    p = subprocess.run(["taskset", "-c", cpus(threads), exe, *map(str, cmd)],
                        env=os.environ | env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True, timeout=3600)
     if p.returncode != 0:
@@ -298,28 +347,77 @@ def load(a, exe, point, v, files):
     command(a, exe, cmd, 1, env)
 
 
+def perf1(exe, point, files):
+    """Runs ib_perf1 and returns rows per second for each of its parts.
+
+    The program itself only has whole seconds. It says when each part begins,
+    and each thread drops its tables after the last one, the join. The process
+    ends there: 1.0.6 takes five seconds to shut down."""
+    (files / "log").mkdir()
+    env = os.environ | {"REFPROG": "ib_perf1", "INNODB_LOG": "off"}
+    begin, dropped = {}, {}
+    with open(files / "out", "w+") as out:
+        p = subprocess.Popen(
+            ["taskset", "-c", cpus(point.threads), "stdbuf", "-oL", exe,
+             *map(str, point.args)], cwd=files, env=env, stdout=out,
+            stderr=subprocess.STDOUT)
+        try:
+            limit = time.time() + 600
+            while len(dropped) < point.threads:
+                ended, now = p.poll() is not None, time.time()
+                text = (files / "out").read_text(errors="replace")
+                for part in ("insert", "copy", "join"):
+                    if f"Start {part}" in text:
+                        begin.setdefault(part, now)
+                for t in range(point.threads if "join" in begin else 0):
+                    if not (files / f"test/T{2 * t}.ibd").exists():
+                        dropped.setdefault(t, now)
+                if (ended or now > limit) and len(dropped) < point.threads:
+                    raise RuntimeError(f"ib_perf1 didn't finish\n{text}")
+                time.sleep(0.005)
+        finally:
+            p.kill()
+            p.wait()
+    rows = point.threads * point.args[-1]
+    end = statistics.mean(dropped.values())
+    return [(point.threads, rows / (b - a), f", {part}") for part, a, b in (
+        ("insert", begin["insert"], begin["copy"]),
+        ("copy", begin["copy"], begin["join"]),
+        ("join", begin["join"], end))]
+
+
 def run(a, exe, point, v, files):
-    """Runs on `files`, and returns threads and operations per second."""
+    """Runs on `files`. Returns threads, operations per second, and what to
+    add to the name of the point."""
+    if point.kind == "perf1":
+        return perf1(exe, point, files)
     env = point.env | v.env | {"WL_DATA_DIR": str(files)}
     if point.kind == "split_cost":
         threads = random.sample(point.threads, len(point.threads))
-        out = command(a, exe, ["run", files, *point.args, a.seconds / 2,
+        # Deletes end when no row is left.
+        deletes = point.args[-1] == "delete"
+        out = command(a, exe, ["run", files, *point.args,
+                               120 if deletes else a.seconds / 2,
                                *threads], max(threads), env)
-        return [(int(m[1]), float(m[2])) for m in
-                re.finditer(r"RESULT threads=(\d+) per_s=(\d+)", out)]
+        results = [(int(m[1]), float(m[2]), "") for m in
+                   re.finditer(r"RESULT threads=(\d+) per_s=(\d+)", out)]
+        if deletes:
+            results.append((threads[0], number(r"purged_per_s=(\d+)", out),
+                            ", with purge"))
+        return results
     if point.kind == "load":
         out = command(a, exe, ["load", "--records", a.records], 1, env)
-        return [(1, number(r"load done in .*\((\d+) rows/sec", out))]
+        return [(1, number(r"load done in .*\((\d+) rows/sec", out), "")]
     if point.kind == "tpcc":
         out = command(a, exe, ["run", "--warehouses", a.warehouses,
                                "--threads", point.threads,
                                "--duration", 2 * a.seconds],
                       point.threads, env)
-        return [(point.threads, number(r"tpmC .*: ([\d.]+)", out))]
+        return [(point.threads, number(r"tpmC .*: ([\d.]+)", out), "")]
     out = command(a, exe, ["run", "--records", a.records, *point.args,
                            "--threads", point.threads, "--seconds", a.seconds,
                            "--warmup", a.warmup], point.threads, env)
-    return [(point.threads, number(r"throughput +: (\d+)", out))]
+    return [(point.threads, number(r"throughput +: (\d+)", out), "")]
 
 
 def measure(a, exe, point, v, files, where):
@@ -351,11 +449,7 @@ def do_step(a, name, programs, tmp, disk):
     points = STEPS[name](a)
     for p in points:
         for v in p.variants:
-            exe = Path(programs.get(p, v))
-    var = NEEDS.get(name, [None])[0]
-    if var and var.encode() not in exe.read_bytes() and not a.force:
-        print(f"skipped {name}: the program doesn't know {var}", flush=True)
-        return
+            programs.get(p, v)
     files = {}
     out = open(a.out / f"{name}.jsonl.new", "w")
     print(f"== {STEPS[name].__doc__}", flush=True)
@@ -375,14 +469,14 @@ def do_step(a, name, programs, tmp, disk):
                         start = files.get(key)
                         if not start:
                             start = tmp / f"{name}-{len(files)}"
-                            fast = Variant(old.name, old.commit, old.env)
-                            load(a, programs.get(p, fast), p, fast, start)
+                            load(a, programs.get(p, old), p, old, start)
                             files[key] = start
                     results, others = measure(
                         a, programs.get(p, v), p, v, start,
                         disk if p.disk else tmp)
-                    for threads, per_s in results:
-                        print(json.dumps(r | {"threads": threads,
+                    for threads, per_s, part in results:
+                        print(json.dumps(r | {"point": p.name + part,
+                                              "threads": threads,
                                               "per_s": per_s,
                                               "others": others}), file=out)
                 except (RuntimeError, subprocess.TimeoutExpired) as e:
@@ -398,8 +492,13 @@ def do_step(a, name, programs, tmp, disk):
         shutil.rmtree(f)
 
 
-def split_waits(a):
-    """The first half of step 2: what splits and segments cost, in detail."""
+# These steps begin with split_cost/run.py, which counts what the threads wait
+# for. The other steps only have the throughput.
+WAITS = ("segments", "split")
+
+
+def split_waits(a, compare):
+    """What splits and merges cost, in detail."""
     seconds, minutes, rounds = (0.5, 25, a.rounds)
     if a.tiny:
         seconds, rounds = 0.05, 1
@@ -407,26 +506,17 @@ def split_waits(a):
         [sys.executable, HERE / "split_cost/run.py", "--data", a.data,
          "--out", a.out / "target/split-cost", "--calm", str(a.calm),
          "--seconds", str(seconds), "--minutes", str(minutes),
-         "--rounds", str(rounds)],
+         "--rounds", str(rounds), "--compare", compare,
+         "--delete-mb", str(a.delete_mb)],
         env=os.environ | {"SPLIT_COST_LOAD_MB": str(a.load_mb)},
         stdout=subprocess.PIPE, text=True)
-    (a.out / "split_cost.txt").write_text(p.stdout)
+    (a.out / f"split_cost-{compare}.txt").write_text(p.stdout)
     if p.returncode != 0:
-        print("FAILED split_cost/run.py, see split_cost.txt", flush=True)
+        print(f"FAILED split_cost/run.py --compare {compare}", flush=True)
 
 
 # ---------------------------------------------------------------------
 # The plan and the report.
-
-def missing(name):
-    """The setting that a step needs and the engine doesn't have."""
-    var, file = NEEDS.get(name, (None, None))
-    if not var:
-        return None
-    # Without the lines that are only in test builds.
-    source = re.sub(r"#\[cfg\(test\)\]\n.*", "", (ROOT / file).read_text())
-    return None if f'"{var}"' in source else var
-
 
 def plan(a):
     total = 0
@@ -435,7 +525,11 @@ def plan(a):
         data, commits = set(), set()
         for p in points:
             n += len(p.variants)
-            if p.kind == "split_cost":
+            if p.kind == "split_cost" and p.args[-1] == "delete":
+                each = 6
+            elif p.kind == "perf1":
+                each = 11
+            elif p.kind == "split_cost":
                 each = 3 + len(p.threads) * (a.seconds / 2 + 0.2)
             elif p.kind == "tpcc":
                 each = 2 * a.seconds
@@ -445,19 +539,15 @@ def plan(a):
                 each = a.warmup + a.seconds
             t += len(p.variants) * (each + OVERHEAD)
             for v in p.variants:
-                commits.add((p.kind == "split_cost", v.commit, v.per_call))
+                commits.add((p.kind in ("split_cost", "perf1"), v.commit))
                 data.add((p.data, *v.env.values()))
         loads = sum(90 if d[0] == "tpcc" else 15 for d in data if d[0])
         t = t * a.rounds + loads + BUILD * len(commits)
-        if name == "segments" and not a.tiny:
+        if name in WAITS and not a.tiny:
             t += 25 * 60  # split_cost/run.py
-        note = ""
-        if missing(name) and not a.force:
-            note = f"; skipped, the engine has no {missing(name)}"
-        else:
-            total += t
+        total += t
         print(f"{name:9} {len(points):3} configurations, {n * a.rounds:4} "
-              f"runs, {t / 60:4.0f} min{note}")
+              f"runs, {t / 60:4.0f} min")
     print(f"together about {total / 3600:.1f} hours on a quiet machine")
 
 
@@ -473,9 +563,7 @@ def report(a):
         print(f"\n### {step.__doc__}\n")
         path = a.out / f"{name}.jsonl"
         if not path.exists():
-            var = missing(name)
-            print(f"Not measured: the engine has no `{var}` yet." if var
-                  else "Not measured.")
+            print("Not measured.")
             continue
         rs = [json.loads(line) for line in open(path)]
         ok = [r for r in rs if "failed" not in r]
@@ -485,9 +573,6 @@ def report(a):
         print(f"Median of {1 + max(r['round'] for r in rs)} rounds. Other "
               "programs used at most "
               f"{max(r['others'] for r in ok):.1f} CPUs.\n")
-        if missing(name):
-            print(f"**Both columns are the same engine**, because it has no "
-                  f"`{missing(name)}` yet.\n")
         points = sorted({r["point"] for r in ok})
         order = list(dict.fromkeys(
             v.name for p in step(a) for v in p.variants))
@@ -536,9 +621,9 @@ def report(a):
             if "failed" in r:
                 first = r["failed"].splitlines()[0]
                 print(f"\nFailed: {r['point']}, {r['variant']}: {first}")
-        if name == "segments" and (a.out / "split_cost.txt").exists():
-            print("\nWhat page splits cost with 1 and 64 segments is in "
-                  "`split_cost.txt`.")
+        if name in WAITS:
+            print("\nWhat the threads waited for is in "
+                  f"`split_cost-{name}.txt`.")
 
 
 def write_report(a):
@@ -577,18 +662,18 @@ def main():
                    help="only write the report again")
     p.add_argument("--tiny", action="store_true", help="a test of this "
                    "script on any machine: its numbers mean nothing")
-    p.add_argument("--force", action="store_true", help="run steps whose "
-                   "setting the engine doesn't have, as a test")
     a = p.parse_args()
     a.steps = [s for s in STEPS if s in a.steps.split(",")] \
         if set(a.steps.split(",")) <= STEPS.keys() else p.error(
             f"the steps are {', '.join(STEPS)}")
-    a.load_mb, a.tpcc_scale = 200, 1
+    a.load_mb, a.delete_mb, a.tpcc_scale = 200, 5, 1
+    a.perf1_rows = 640_000  # of all threads
     if a.tiny:
-        global THREADS
-        THREADS = [1, 64]
+        global THREADS, DELETE_THREADS
+        THREADS, DELETE_THREADS = [1, 64], [1, 32]
         a.rounds, a.seconds, a.warmup, a.records = 1, 1, 0, 2000
         a.warehouses, a.calm, a.load_mb, a.tpcc_scale = 1, 1000, 2, 0.01
+        a.delete_mb, a.perf1_rows = 1, 10_000
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
     if a.plan:
@@ -626,11 +711,8 @@ def main():
             for d in (a.data, a.disk or a.data)]
     with dirs[0] as tmp, dirs[1] as disk:
         for name in a.steps:
-            if missing(name) and not a.force:
-                print(f"skipped {name}: the engine has no {missing(name)}")
-                continue
-            if name == "segments":
-                split_waits(a)
+            if name in WAITS:
+                split_waits(a, name)
             do_step(a, name, programs, Path(tmp), Path(disk))
             write_report(a)
     print(f"done after {(time.time() - a.start) / 60:.0f} min")

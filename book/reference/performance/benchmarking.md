@@ -43,6 +43,9 @@ commits that it compares, repeats and alternates the runs, and writes the
 tables to `target/bench-round/report.md`. The results of all runs are beside it,
 one file for each step.
 
+The comparison of `ib_perf1` with 1.0.6 needs the sources of the original
+library: `git submodule update --init oracle/innodb-c/embedded_innodb`.
+
 ## Method
 
 - **Build profile.** State it in the entry. The engine and the drivers build
