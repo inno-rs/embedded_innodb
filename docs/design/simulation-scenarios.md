@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 44 | 13 | 1 | 37 | 65 |
-| Transactions | 114 | 79 | 4 | 1 | 30 | 71 |
+| Transactions | 114 | 80 | 4 | 1 | 29 | 71 |
 | Trees | 136 | 76 | 25 | 2 | 33 | 78 |
-| Tables | 141 | 67 | 8 | 0 | 66 | 88 |
+| Tables | 141 | 68 | 8 | 0 | 65 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **502** | **274** | **50** | **6** | **172** | **309** |
+| **Sum** | **502** | **276** | **50** | **6** | **170** | **309** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -70,6 +70,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A shutdown waits for ever if an idle transaction keeps the schema latch | tables D9 | #338 |
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
+| A statement with a failed read can be committed half done; a failed commit leaves its transaction open | transactions B11, tables F10 | #366 |
 | The purge task of an engine that is dropped without a shutdown never ends | tables D8 | #366 |
 | With `flush_log_at_trx_commit=0`, commits return Ok after the log has failed | log A8 | #366 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
