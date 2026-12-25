@@ -109,9 +109,9 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | F1 | **A mini-transaction that only holds latches is cancelled.** | All latches are released. | covered: `cancelled_mtr_releases_everything` | real threads | medium |
-| F2 | **An error or a cancellation after the first change.** After an error most callers commit what is there (`row0ins.rs:290`); after a cancellation `Drop for Mtr` (`mtr0mtr.rs:1191`) only writes a message in release builds. | Either no change stays in the frames, or the engine stops. | none: `dropping_modified_mtr_is_a_debug_error` only tests the assertion. See **X2**. Stays in #366 (dropped calls and failing disks) | P4 and cancellation; compare pool, disk and redo | high |
+| F2 | **An error or a cancellation after the first change.** After an error most callers commit what is there (`row0ins.rs:290`); after a cancellation `Drop for Mtr` (`mtr0mtr.rs:1191`) only writes a message in release builds. | Either no change stays in the frames, or the engine stops. | covered: `an_unlogged_change_stops_the_engine`. **Fixed:** the engine stops. See **X2** | P4 and cancellation; compare pool, disk and redo | high |
 | F3 | **The commit is cancelled while it waits for a full log buffer** (`append_with`, `log0log.rs:845`). | The group is appended with all its pages noted, or the engine stops. | none. See **X2**. Stays in #366 (dropped calls) | Shuttle (P1 and the log), or P4 with a slow log | high |
-| F4 | **The commit gets a log error** (`mtr0mtr.rs:1148`). The latches are released, and the frames have changes that no log covers. | No page with such a change is ever written. This relies on the log's sticky `failed` flag. | none. Stays in #366 (failing disks) | P4 | high |
+| F4 | **The commit gets a log error** (`mtr0mtr.rs:1148`). The latches are released, and the frames have changes that no log covers. | No page with such a change is ever written. This relies on the log's sticky `failed` flag. | covered: `an_unlogged_change_stops_the_engine`. **Fixed:** the engine stops. See **X2** | P4 | high |
 | F5 | **Kill or power failure between two groups.** | Recovery applies whole groups only. | covered: engine_crash; `row0pool_tests` `Lost`; Sim | Sim | high |
 | F6 | **A nested mtr commits before its outer one, and the crash comes between.** Free bits (`btr/btr0io.rs:441`), the ibuf bitmap (`ibuf0ibuf.rs:637`), the undo page. | Whatever the nested one says must be safe without the outer one: free bits are too low, never too high. | covered for the free bits and the bit for buffered entries: `a_crash_in_a_split_or_a_merge` lets the engine die after every 41st mini-transaction of inserts, deletes and purge, and compares the bits with the space of each leaf after recovery; `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges. The undo page is not tested | Sim+events (crash between the two groups) | high |
 | F7 | **`commit_to_savepoint` and somebody who waits for a page of the group** (`mtr0mtr.rs:1087`). | The older latches are kept and the page notes are right. | covered: `commit_to_savepoint_keeps_the_older_latches`, blob tests | — | high |
@@ -223,7 +223,9 @@ None of these was reproduced. I say for each how sure I am.
 
 The same detached write can also hit after its doublewrite block was reused (a torn page can't be restored then), and after `drop_space` thought that all writes had ended.
 
-**X2. An error or a cancellation in the middle of a changing mini-transaction leaves half a change (high; sure from the code).** Changes are made in the frames at once and nothing can take them back. Example, a split to the left:
+**X2. An error or a cancellation in the middle of a changing mini-transaction leaves half a change (high; sure from the code).** **Fixed** for a page that can't be read or gets no frame, for a dropped mini-transaction, and for a log that refuses the group. 1.0.6 ends the process then. Here the engine stops: nothing is written to a data file any more, and no mini-transaction gets a page or commits a change. The next start recovers from the log. If nothing was changed before the error, it stays an error of the statement. Not fixed: other errors in the middle of a change, such as no space for the new page of a split, or a damaged page that is found only by its content. What follows is the old behavior.
+
+Changes are made in the frames at once and nothing can take them back. Example, a split to the left:
 1. `btr_attach_half_pages` points the father's node pointer to the new page, which is still empty (`btr0btr.rs:1171-1181`).
 2. It then inserts the pointer to the old page (`:1195`). If the father is full, that is another split, which reads and allocates pages. On a non-leaf level it also latches the neighbours (`:1206`, `:1213`). One of these fails: an I/O error, or no free frame within 10 s, or the future is dropped.
 3. **After an error** the callers commit the mini-transaction and then return the error (`io.commit().await?; r?`, for example `row0ins.rs:290`, `row0updn.rs:292`, `row0undo.rs`). So the half split is logged, and recovery repeats it. **After a cancellation**, or where `?` leaves the function directly (the ibuf merge), `Mtr::drop` (`mtr0mtr.rs:1191`) writes a message in release builds and releases the latches. The change isn't logged, and the next mini-transaction that touches the page writes it out.
@@ -314,8 +316,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 62 | 19 | 2 | 83 |
+| covered | 64 | 19 | 2 | 85 |
 | by luck | 5 | 16 | 4 | 25 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 13 | 13 | 6 | 32 |
+| none | 11 | 13 | 6 | 30 |
 | Sum | 80 | 48 | 12 | 140 |

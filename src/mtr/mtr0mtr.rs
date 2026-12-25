@@ -363,6 +363,8 @@ pub struct MtrEnv {
     pub lock_sys: Option<LockSys>,
     /// The insert buffer, once it is started (`ibuf::Ibuf::start`).
     ibuf: parking_lot::RwLock<Option<Arc<dyn crate::ibuf::IbufHooks>>>,
+    /// See [`MtrEnv::stop`].
+    stopped: AtomicBool,
 }
 
 impl MtrEnv {
@@ -379,7 +381,31 @@ impl MtrEnv {
             index_latches: IndexLatches::default(),
             lock_sys,
             ibuf: parking_lot::RwLock::new(None),
+            stopped: AtomicBool::new(false),
         }
+    }
+
+    /// Frames in the pool have changes that will never be in the log, such as
+    /// half a page split after a failed read. Where 1.0.6 ends the process,
+    /// nothing is written to a data file any more, and no mini-transaction
+    /// gets a page or commits a change. The next start recovers from the log.
+    /// The caller still has the latches of these pages.
+    fn stop(&self, why: &str) {
+        self.fil.fail();
+        if !self.stopped.swap(true, Ordering::Release) {
+            tracing::error!(
+                "{why}: the database can't be used any more until the engine \
+                 is started again"
+            );
+        }
+    }
+
+    /// An error after [`MtrEnv::stop`].
+    fn check_not_stopped(&self) -> Result<(), DbErr> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(DbErr::IoError);
+        }
+        Ok(())
     }
 
     /// Installs (or with `None` removes) the insert buffer the B-tree
@@ -885,6 +911,24 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Slot(self.memo.len() - 1)
     }
 
+    /// Checks the result of a page access. If it failed after this mtr has
+    /// changed a page, half of a change is left, and the engine stops. Not if
+    /// the page is of a dropped tablespace: whoever meets those expects it.
+    fn accessed<T>(&self, r: Result<T, DbErr>) -> Result<T, DbErr> {
+        let Some(env) = self.env else { return r };
+        match r {
+            Ok(g) => env.check_not_stopped().map(|()| g),
+            Err(e) => {
+                if e != DbErr::TablespaceDeleted && self.has_modifications() {
+                    env.stop(&format!(
+                        "{e} in the middle of a mini-transaction"
+                    ));
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// The slot of `id` if this mtr holds it (`mtr_memo_contains`).
     pub fn slot_of(&self, id: PageId) -> Option<Slot> {
         self.find(id)
@@ -905,11 +949,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         self.reserve_room().await?;
-        let g = self
-            .pool
-            .get(id, LatchMode::Shared, GetMode::Always)
-            .await?
-            .ok_or(DbErr::Error)?;
+        let g = self.pool.get(id, LatchMode::Shared, GetMode::Always).await;
+        let g = self.accessed(g)?.ok_or(DbErr::Error)?;
         Ok(self.push(g))
     }
 
@@ -926,11 +967,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             };
         }
         self.reserve_room().await?;
-        let g = self
-            .pool
-            .get(id, LatchMode::Exclusive, GetMode::Always)
-            .await?
-            .ok_or(DbErr::Error)?;
+        let g = self.pool.get(id, LatchMode::Exclusive, GetMode::Always).await;
+        let g = self.accessed(g)?.ok_or(DbErr::Error)?;
         Ok(self.push(g))
     }
 
@@ -945,7 +983,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         {
             self.room = Some(self.log.try_log_room(bytes)?);
         }
-        let Some(g) = self.pool.try_get(id, latch) else {
+        let g = self.pool.try_get(id, latch);
+        let Some(g) = g.and_then(|g| self.accessed(Ok(g)).ok()) else {
             self.give_room_back();
             return None;
         };
@@ -962,11 +1001,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(Some(s));
         }
         self.reserve_room().await?;
-        Ok(self
-            .pool
-            .get(id, latch, GetMode::IfInPool)
-            .await?
-            .map(|g| self.push(g)))
+        let g = self.pool.get(id, latch, GetMode::IfInPool).await;
+        Ok(self.accessed(g)?.map(|g| self.push(g)))
     }
 
     /// `buf_page_create`: X-latch `id` without reading it (frame
@@ -1003,7 +1039,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         self.reserve_room().await?;
-        let mut g = self.pool.create(id).await?;
+        let g = self.pool.create(id).await;
+        let mut g = self.accessed(g)?;
         let mut st =
             PageState { zip_size: g.zip_size(), ..Default::default() };
         let (f, z) = g.page_and_zip_internal();
@@ -1294,15 +1331,21 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 }
             }
         });
-        let lsns = self.log.append_group(&group, note).await;
+        let lsns = match self.env.map(MtrEnv::check_not_stopped) {
+            Some(Err(e)) => {
+                drop(note);
+                Err(e)
+            }
+            _ => self.log.append_group(&group, note).await,
+        };
         match lsns {
             Ok(l) => Ok(Some(l)),
             Err(e) => {
-                // The log refused the group (it is full or failed): the
-                // frames hold changes no LSN covers. They must not be
-                // flushed; keep the latches out of reach by leaking them
-                // would deadlock, so release and report.
-                tracing::error!("mtr commit: log append failed: {e:?}");
+                // The log refused the group (it is full or failed), or this
+                // is half a change: the frames hold changes no LSN covers.
+                if let Some(env) = self.env {
+                    env.stop("changes of a mini-transaction are not logged");
+                }
                 for e in self.memo.iter_mut() {
                     if let MemoEntry::X { st, .. } = e {
                         st.modified = false;
@@ -1348,6 +1391,9 @@ impl<P: BufferPool, L: MtrLogSink> Drop for Mtr<'_, P, L> {
     fn drop(&mut self) {
         if self.has_modifications() {
             // Unlogged changes stay in the frames: the caller lost data.
+            if let Some(env) = self.env {
+                env.stop("a mini-transaction was dropped after a change");
+            }
             let ids: Vec<PageId> = self
                 .memo
                 .iter()

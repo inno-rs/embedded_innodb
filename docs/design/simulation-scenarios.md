@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 54 | 13 | 0 | 29 | 66 |
-| Transactions | 114 | 83 | 4 | 1 | 26 | 71 |
-| Trees | 140 | 83 | 25 | 0 | 32 | 80 |
-| Tables | 141 | 78 | 8 | 0 | 55 | 88 |
+| Log | 96 | 56 | 12 | 0 | 28 | 66 |
+| Transactions | 114 | 84 | 4 | 1 | 25 | 71 |
+| Trees | 140 | 85 | 25 | 0 | 30 | 80 |
+| Tables | 141 | 80 | 8 | 0 | 53 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **507** | **306** | **50** | **3** | **148** | **312** |
+| **Sum** | **507** | **313** | **49** | **3** | **142** | **312** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -70,6 +70,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A shutdown waits for ever if an idle transaction keeps the schema latch | tables D9 | #338 |
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
+| After an error in the middle of a mini-transaction, half of its change stays, in memory and in the log | trees X2, tables B15 | #366 |
 | A statement with a failed read can be committed half done; a failed commit leaves its transaction open | transactions B11, tables F10 | #366 |
 | The purge task of an engine that is dropped without a shutdown never ends | tables D8 | #366 |
 | With `flush_log_at_trx_commit=0`, commits return Ok after the log has failed | log A8 | #366 |

@@ -315,6 +315,19 @@ impl Db {
         assert!(counts.iter().all(|n| *n == counts[0]), "{counts:?} records");
     }
 
+    /// Commits `trx` after an operation with a failed read. If a page had been
+    /// changed before in the same mini-transaction, the engine has stopped.
+    /// Then this starts it again, and `trx` is undone. Returns whether it is
+    /// committed.
+    async fn commit_or_restart(self, trx: Trx) -> (Db, bool) {
+        if trx.commit().await.is_ok() {
+            return (self, true);
+        }
+        let r = self.engine.shutdown(ShutdownMode::Normal).await;
+        r.unwrap_err();
+        (Db::open(self.dir, 512).await, false)
+    }
+
     /// Everything that is wrong with the database, in which table `name`
     /// must be one of `allowed`.
     async fn check(
@@ -1322,8 +1335,10 @@ async fn failed_ddl_is_undone(#[case] what: &str) {
             break;
         }
         failed += r.is_err() as usize;
-        trx.commit().await.unwrap();
+        let (db, committed) = db.commit_or_restart(trx).await;
+        assert!(committed || r.is_err());
         let expected = match r {
+            _ if !committed => [Some(old.clone()), None],
             Ok(()) => after_ddl(what, &some),
             Err(_) => [Some(some), None],
         };
@@ -1850,7 +1865,7 @@ async fn start_with_a_damaged_undo_log(#[values(0, 1, 3, 6)] force: u32) {
 }
 
 /// The `n`-th read of a statement fails. The statement is then undone as a
-/// whole, and the transaction can be committed.
+/// whole, and the transaction can be committed, unless the engine stops.
 #[rstest]
 #[case(Stmt::Insert(999, (3, 999, 20_000, 1)))]
 #[case(Stmt::Insert(711, (3, 711, 100, 1)))]
@@ -1887,8 +1902,13 @@ async fn statement_with_a_failed_read(#[case] s: Stmt) {
         let failed = db.io.read_failed();
         db.io.fail_read(u64::MAX);
         drop(c);
-        trx.commit().await.unwrap();
-        let now = if r.is_ok() { s.apply(&some) } else { some };
+        let (db, committed) = db.commit_or_restart(trx).await;
+        assert!(committed || r.is_err());
+        let now = match r {
+            _ if !committed => old.clone(),
+            Ok(()) => s.apply(&some),
+            Err(_) => some,
+        };
         let bad = db.check("db/t", &[Some(now)], false).await;
         if !bad.is_empty() {
             found.push(format!("{n}: {r:?}: {bad:#?}"));
@@ -1901,19 +1921,35 @@ async fn statement_with_a_failed_read(#[case] s: Stmt) {
     assert!(found.is_empty(), "{} bad:\n{}", found.len(), found.join("\n"));
 }
 
-/// A commit can't read a page. Before the transaction is committed, that is
-/// the page of its undo log: the transaction is rolled back. Afterwards it is
-/// the page with the segments, to free the log of its inserts: the
-/// transaction is committed. It is never left open.
+/// The page that a commit can't read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unread {
+    /// The page of the log of the inserts, which it changes first.
+    Inserts,
+    /// The page of the log of the updates, which it changes next.
+    Updates,
+    /// The page with the segments, to free the log of the inserts after the
+    /// commit.
+    Segments,
+}
+
+/// A commit can't read a page. If it has changed nothing, the transaction is
+/// rolled back. If it has changed a page, the engine stops, and the next start
+/// rolls the transaction back. After the commit, only the log of the inserts
+/// can't be freed. The transaction is never left open.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn commit_with_a_failed_read(#[values(false, true)] committed: bool) {
+async fn commit_with_a_failed_read(
+    #[values(Unread::Inserts, Unread::Updates, Unread::Segments)]
+    unread: Unread,
+) {
     use crate::{
         buf::pool::{BufferPool, GetMode, LatchMode},
         fsp::fsp0types::FSEG_HDR_PAGE_NO,
         mach::mach0data::mach_read_from_4,
         trx::trx0undo::fseg_hdr,
     };
+    let committed = unread == Unread::Segments;
     let old = deep();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), setup.frames).await;
@@ -1928,7 +1964,11 @@ async fn commit_with_a_failed_read(#[values(false, true)] committed: bool) {
     };
     let srv = db.engine.srv().unwrap().clone();
     let logs = trx.itrx().unwrap().undo_logs().await;
-    let mut page_no = logs.insert_undo.as_ref().unwrap().hdr_page_no;
+    let undo = match unread {
+        Unread::Updates => &logs.update_undo,
+        _ => &logs.insert_undo,
+    };
+    let mut page_no = undo.as_ref().unwrap().hdr_page_no;
     drop(logs);
     if committed {
         let mut io = srv.io.mtr().await.unwrap();
@@ -1965,6 +2005,17 @@ async fn commit_with_a_failed_read(#[values(false, true)] committed: bool) {
     assert!(db.io.read_of_failed());
     assert_eq!(r.is_ok(), committed, "{r:?}");
     let now = if committed { new } else { old };
+    let reader = db.begin().await;
+    let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
+    assert_eq!(c.first().await.is_err(), unread == Unread::Updates);
+    drop(c);
+    reader.commit().await.unwrap();
+    let db = if unread == Unread::Updates {
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap_err();
+        Db::open(db.dir, 512).await
+    } else {
+        db
+    };
     let bad = db.check("db/t", &[Some(now)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -898,6 +898,11 @@ impl Fil {
         }
     }
 
+    /// Nothing is written to a data file any more, until the restart.
+    pub(crate) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
     /// An error once an fsync has failed.
     fn check_not_failed(&self) -> Result<(), DbErr> {
         if self.failed.load(Ordering::Acquire) {
