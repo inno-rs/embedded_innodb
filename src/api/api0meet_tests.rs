@@ -50,6 +50,17 @@ pub(super) async fn create(e: &Engine, name: &str, unique: bool, n: u32) {
     e.database_create("db").await.ok();
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema(name, unique)).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = begin(e).await;
+    for i in 0..n {
+        insert(e, &trx, name, (i, i, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+}
+
+/// The table of [`create`].
+pub(super) fn schema(name: &str, unique: bool) -> TableSchema {
     let mut s = TableSchema::new(name, TblFmt::Dynamic, 0).unwrap();
     s.add_u32_col("a").unwrap();
     s.add_u32_col("b").unwrap();
@@ -66,13 +77,7 @@ pub(super) async fn create(e: &Engine, name: &str, unique: bool, n: u32) {
             by_b.set_unique();
         }
     }
-    trx.table_create(&s).await.unwrap();
-    trx.commit().await.unwrap();
-    let trx = begin(e).await;
-    for i in 0..n {
-        insert(e, &trx, name, (i, i, 0)).await.unwrap();
-    }
-    trx.commit().await.unwrap();
+    s
 }
 
 fn fill(t: &mut Tuple, (a, b, len): Row) {

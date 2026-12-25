@@ -26,7 +26,10 @@ use crate::{
 
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::COUNTED_LATE, tests::test0shuttle::bug_is_planted,
+    api::api0shuttle_tests::{
+        COUNTED_LATE, LATCH_AFTER_MUTEX, UNCOMMITTED_SHOWN,
+    },
+    tests::test0shuttle::bug_is_planted,
 };
 
 /// `GEN_CLUST_INDEX`.
@@ -43,6 +46,10 @@ pub(crate) enum Lookup<'a> {
 /// created an index, is another one than `trx` and has not committed yet.
 /// Nobody else finds the table or the index then.
 pub(crate) fn is_hidden(srv: &Srv, trx: Option<&Trx>, ddl_trx: u64) -> bool {
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(UNCOMMITTED_SHOWN) {
+        return false;
+    }
     let own = trx.and_then(|t| t.trx.as_ref()).map(|t| t.id());
     ddl_trx != 0 && own != Some(ddl_trx) && srv.trx_sys.trx_is_active(ddl_trx)
 }
@@ -176,6 +183,10 @@ async fn load_low(
     g: &DictMutexGuard,
     key: Lookup<'_>,
 ) -> Result<Option<Arc<DictTable>>> {
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(LATCH_AFTER_MUTEX) {
+        drop(srv.dict.freeze_data_dictionary().await);
+    }
     let l = srv.loader();
     let r = match key {
         Lookup::Name(n) => l.table_get(g, n.as_bytes(), false).await,
