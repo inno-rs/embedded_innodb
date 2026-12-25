@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 40 | 15 | 2 | 38 | 65 |
 | Transactions | 114 | 70 | 11 | 1 | 32 | 71 |
-| Trees | 136 | 59 | 37 | 3 | 37 | 78 |
+| Trees | 136 | 60 | 37 | 2 | 37 | 78 |
 | Tables | 141 | 56 | 17 | 1 | 67 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **231** | **80** | **11** | **181** | **310** |
+| **Sum** | **503** | **232** | **80** | **10** | **181** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -74,7 +74,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
 | Many changes at once overwrite log that recovery needs | log B6 | #366 |
-| A merge that finds no free frame leaves committed rows out of an index | trees X4 | #366 |
+| A merge that finds no free frame leaves committed rows out of an index | trees X4 | #427 |
 | A statement that finds no free frame is not undone, and half of it can be committed | tables B19 | #427 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |

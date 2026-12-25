@@ -225,6 +225,25 @@ impl FlushCtx {
         core: &PoolCore,
         cands: &[DescId],
     ) -> Result<FlushReport, DbErr> {
+        self.write(core, cands, false).await
+    }
+
+    /// Writes the page in `b`, which the caller has latched X and keeps
+    /// latched. As [`Self::write_batch`] it must not be dropped.
+    pub async fn write_latched(
+        &self,
+        core: &PoolCore,
+        b: DescId,
+    ) -> Result<(), DbErr> {
+        self.write(core, &[b], true).await.map(|_| ())
+    }
+
+    async fn write(
+        &self,
+        core: &PoolCore,
+        cands: &[DescId],
+        latched: bool,
+    ) -> Result<FlushReport, DbErr> {
         let cands = &cands[..cands.len().min(super::dblwr::DBLWR_BLOCK_SIZE)];
         let mut report = FlushReport::default();
         let mut staging = vec![0u8; cands.len() * UNIV_PAGE_SIZE];
@@ -234,8 +253,9 @@ impl FlushCtx {
         // 1. Copy under a try-S latch; release S right after (D19).
         for &b in cands {
             let m = core.meta(b);
-            if core.try_lock(b, super::api::LatchMode::Shared)
-                != TryLock::Acquired
+            if !latched
+                && core.try_lock(b, super::api::LatchMode::Shared)
+                    != TryLock::Acquired
             {
                 report.pages_skipped += 1;
                 continue;
@@ -292,7 +312,9 @@ impl FlushCtx {
                     report.pages_skipped += 1;
                 }
             }
-            core.release(b, super::api::LatchMode::Shared);
+            if !latched {
+                core.release(b, super::api::LatchMode::Shared);
+            }
         }
         let n = guard.pages.len();
         if n == 0 {

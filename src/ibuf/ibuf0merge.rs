@@ -85,6 +85,32 @@ enum Applied {
     Skipped,
 }
 
+/// How a merge goes on after one of its mini-transactions.
+enum Step {
+    /// With the next page of the insert buffer.
+    Next,
+    /// It has to delete the entry at the cursor in a mini-transaction of its
+    /// own.
+    DeletePessimistic,
+    Done,
+}
+
+/// `reset_bit` in `ibuf_merge_or_delete_for_page`: nothing is buffered for
+/// `page` any more, and its free bits say what room it has now.
+async fn reset_bits(mtr: &mut IbufMtr<'_>, page: PageId) -> Result<(), DbErr> {
+    ibuf_bitmap_set_bits(mtr, page, IBUF_BITMAP_BUFFERED, 0).await?;
+    if mtr.slot_of(page).is_some() {
+        let old = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
+        // ibuf_index_page_calc_free(zip_size, block): the modification log
+        // room counts on a compressed page.
+        let new = ibuf_index_page_calc_free_page(mtr, page).await?;
+        if old != Some(new) {
+            ibuf_bitmap_set_bits(mtr, page, IBUF_BITMAP_FREE, new).await?;
+        }
+    }
+    Ok(())
+}
+
 impl Ibuf {
     /// `ibuf_merge_or_delete_for_page`: applies the entries buffered for
     /// `page` to it (`block`: the page, X-latched, just read) and deletes
@@ -92,9 +118,13 @@ impl Ibuf {
     /// (the page is being created for another use, or its tablespace is
     /// gone). With `update_bitmap`, clears the BUFFERED bit and sets the
     /// free bits of the merged page.
+    ///
+    /// If it fails, `block` is still there (unless the log has failed), with
+    /// a part of the entries. The others are still buffered, and the
+    /// BUFFERED bit is set. The free bits promise nothing meanwhile.
     pub async fn merge_or_delete_for_page(
         &self,
-        block: Option<PageWriteGuard<'static>>,
+        block: &mut Option<PageWriteGuard<'static>>,
         page: PageId,
         mut update_bitmap: bool,
     ) -> Result<(), DbErr> {
@@ -109,14 +139,13 @@ impl Ibuf {
             return Ok(());
         }
         let stack = self.stack()?;
-        let mut block = block;
         let mut pending = None;
         if update_bitmap {
             match self.pending_merges_inc(&stack, page.space_id) {
                 None => {
                     // The tablespace is being dropped: do not read its
                     // bitmap; just delete the entries.
-                    block = None;
+                    *block = None;
                     update_bitmap = false;
                 }
                 Some(p) => {
@@ -128,8 +157,17 @@ impl Ibuf {
                         IBUF_BITMAP_BUFFERED,
                     )
                     .await;
+                    // The entries leave the insert buffer before the free
+                    // bits are lowered at the end. If the merge fails in
+                    // between and the page leaves the pool, they would
+                    // promise room that is used.
+                    if matches!(bit, Ok(Some(1))) && block.is_some() {
+                        let free = IBUF_BITMAP_FREE;
+                        ibuf_bitmap_set_bits(&mut mtr, page, free, 0).await?;
+                    }
                     mtr.commit().await?;
                     if bit? != Some(1) {
+                        *block = None;
                         return Ok(());
                     }
                 }
@@ -144,12 +182,13 @@ impl Ibuf {
     async fn merge_or_delete_low<'s>(
         &self,
         stack: &'s PoolStack,
-        mut block: Option<PageWriteGuard<'s>>,
+        kept: &mut Option<PageWriteGuard<'static>>,
         page: PageId,
         update_bitmap: bool,
     ) -> Result<(), DbErr> {
         let search = ibuf_new_search_tuple_build(page.space_id, page.page_no);
         let mut corruption = false;
+        let mut block: Option<PageWriteGuard<'s>> = kept.take();
         if let Some(g) = &block {
             let b: &[u8] = g.as_ref();
             let ty = FilHeader::of(b).page_type.get();
@@ -173,117 +212,112 @@ impl Ibuf {
         }
         let mut n_inserts = 0u64;
         let mut volume = 0usize;
-        'outer: loop {
+        loop {
             let mut mtr = mtr_on(stack);
             if let Some(g) = block.take() {
                 mtr.adopt(PageGuard::Write(g));
             }
             let mut pcur = BtrPcur::new(&self.index);
-            let r = pcur
-                .open_on_user_rec(
-                    &mut mtr,
-                    &self.index,
-                    &search,
-                    PAGE_CUR_GE,
-                    BTR_MODIFY_LEAF,
-                )
-                .await;
+            let step = self.merge_step(
+                &mut mtr,
+                &mut pcur,
+                &search,
+                page,
+                corruption,
+                (&mut n_inserts, &mut volume),
+            );
+            let mut r = step.await;
+            if matches!(r, Ok(Step::Done)) && update_bitmap {
+                r = reset_bits(&mut mtr, page).await.map(|()| Step::Done);
+            }
+            if matches!(r, Ok(Step::Done)) {
+                mtr.commit().await?;
+                break;
+            }
+            // Also after an error: what was changed must be logged.
+            block = mtr.commit_keep(page).await?;
+            if matches!(r, Ok(Step::DeletePessimistic)) {
+                r = self
+                    .delete_rec_pessimistic(stack, &mut pcur, page.space_id)
+                    .await
+                    .map(|()| Step::Next);
+            }
             if let Err(e) = r {
-                block = mtr.commit_keep(page).await?;
-                drop(block);
+                *kept = block.and_then(PageWriteGuard::into_owned);
                 return Err(e);
             }
-            loop {
-                if !pcur.is_on_user_rec() {
-                    break;
-                }
-                let ip = frame(&mut mtr, pcur.page()).await?.to_vec();
-                let rec = IbufRec::new(&ip, pcur.rec())?;
-                if rec.space_page()? != (page.space_id, page.page_no) {
-                    if mtr.slot_of(page).is_some() {
-                        frame_mut(&mut mtr, page).await?.redo_zip(
-                            |p, z, r| {
-                                page_header_reset_last_insert_logged(p, z, r)
-                            },
-                        );
-                    }
-                    break;
-                }
-                if corruption {
-                    tracing::warn!(%page, "discarding a record from the insert buffer");
-                } else if mtr.slot_of(page).is_some() {
-                    let max_trx_id = page_get_max_trx_id(&ip);
-                    frame_mut(&mut mtr, page).await?.redo_zip(|p, z, r| {
-                        page_update_max_trx_id_zip(p, z, max_trx_id, r)
-                    });
-                    let (entry, dummy) = rec.build_entry()?;
-                    volume += rec_get_converted_size(&dummy, &entry, 0)?
-                        + page_dir_calc_reserved_space(
-                            frame(&mut mtr, page).await?,
-                            1,
-                        );
-                    if volume
-                        > 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE
-                    {
-                        tracing::error!(%page, volume, "buffered entries exceed the free space limit");
-                    }
-                    insert_to_index_page(&mut mtr, page, &entry, &dummy)
-                        .await?;
-                }
-                n_inserts += 1;
-                // ibuf_delete_rec.
-                if btr_cur_optimistic_delete(
-                    &mut mtr,
-                    &mut pcur.btr_cur,
-                    &self.index,
-                )
-                .await?
-                {
-                    if pcur.is_after_last_on_page() {
-                        block = mtr.commit_keep(page).await?;
-                        continue 'outer;
-                    }
-                    continue;
-                }
-                // A pessimistic delete: store the position, commit, and
-                // restore under the tree latch and ibuf_mutex.
-                pcur.store_position(&mut mtr, &self.index).await?;
-                block = mtr.commit_keep(page).await?;
-                self.delete_rec_pessimistic(stack, &mut pcur, page.space_id)
-                    .await?;
-                continue 'outer;
-            }
-            // reset_bit:
-            if update_bitmap {
-                ibuf_bitmap_set_bits(&mut mtr, page, IBUF_BITMAP_BUFFERED, 0)
-                    .await?;
-                if mtr.slot_of(page).is_some() {
-                    let old =
-                        ibuf_bitmap_get_bits(&mut mtr, page, IBUF_BITMAP_FREE)
-                            .await?;
-                    // ibuf_index_page_calc_free(zip_size, block): the
-                    // modification log room counts on a compressed page.
-                    let new =
-                        ibuf_index_page_calc_free_page(&mut mtr, page).await?;
-                    if old != Some(new) {
-                        ibuf_bitmap_set_bits(
-                            &mut mtr,
-                            page,
-                            IBUF_BITMAP_FREE,
-                            new,
-                        )
-                        .await?;
-                    }
-                }
-            }
-            mtr.commit().await?;
-            break;
         }
         let _g = self.mutex.lock().await;
         let mut d = self.data.lock();
         d.n_merges += 1;
         d.n_merged_recs += n_inserts;
         Ok(())
+    }
+
+    /// Merges the entries for `page` that are on one page of the insert
+    /// buffer, and deletes them there. `n_inserts` and `volume` count them.
+    async fn merge_step(
+        &self,
+        mtr: &mut IbufMtr<'_>,
+        pcur: &mut BtrPcur,
+        search: &DTuple,
+        page: PageId,
+        corruption: bool,
+        (n_inserts, volume): (&mut u64, &mut usize),
+    ) -> Result<Step, DbErr> {
+        pcur.open_on_user_rec(
+            mtr,
+            &self.index,
+            search,
+            PAGE_CUR_GE,
+            BTR_MODIFY_LEAF,
+        )
+        .await?;
+        loop {
+            if !pcur.is_on_user_rec() {
+                return Ok(Step::Done);
+            }
+            let ip = frame(mtr, pcur.page()).await?.to_vec();
+            let rec = IbufRec::new(&ip, pcur.rec())?;
+            if rec.space_page()? != (page.space_id, page.page_no) {
+                if mtr.slot_of(page).is_some() {
+                    frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
+                        page_header_reset_last_insert_logged(p, z, r)
+                    });
+                }
+                return Ok(Step::Done);
+            }
+            if corruption {
+                tracing::warn!(%page, "discarding a record from the insert buffer");
+            } else if mtr.slot_of(page).is_some() {
+                let max_trx_id = page_get_max_trx_id(&ip);
+                frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
+                    page_update_max_trx_id_zip(p, z, max_trx_id, r)
+                });
+                let (entry, dummy) = rec.build_entry()?;
+                *volume += rec_get_converted_size(&dummy, &entry, 0)?
+                    + page_dir_calc_reserved_space(frame(mtr, page).await?, 1);
+                if *volume > 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE
+                {
+                    tracing::error!(%page, volume, "buffered entries exceed the free space limit");
+                }
+                insert_to_index_page(mtr, page, &entry, &dummy).await?;
+            }
+            *n_inserts += 1;
+            // ibuf_delete_rec.
+            if btr_cur_optimistic_delete(mtr, &mut pcur.btr_cur, &self.index)
+                .await?
+            {
+                if pcur.is_after_last_on_page() {
+                    return Ok(Step::Next);
+                }
+                continue;
+            }
+            // A pessimistic delete: store the position, commit, and
+            // restore under the tree latch and ibuf_mutex.
+            pcur.store_position(mtr, &self.index).await?;
+            return Ok(Step::DeletePessimistic);
+        }
     }
 
     /// The pessimistic half of `ibuf_delete_rec`: restores `pcur` with
@@ -603,15 +637,18 @@ impl ReadHook for IbufReadHook {
     fn on_read(
         &self,
         page: PageWriteGuard<'static>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>> {
         let ibuf = self.0.clone();
         Box::pin(async move {
-            let Some(ibuf) = ibuf.upgrade() else { return };
+            let Some(ibuf) = ibuf.upgrade() else { return Ok(()) };
             let id = page.page_id();
-            if let Err(e) =
-                ibuf.merge_or_delete_for_page(Some(page), id, true).await
-            {
-                tracing::error!(%id, ?e, "insert buffer merge failed");
+            let mut block = Some(page);
+            let r = ibuf.merge_or_delete_for_page(&mut block, id, true).await;
+            let Err(e) = r else { return Ok(()) };
+            tracing::error!(%id, ?e, "insert buffer merge failed");
+            match block {
+                Some(page) => Err((page, e)),
+                None => Ok(()),
             }
         })
     }

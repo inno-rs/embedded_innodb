@@ -34,7 +34,9 @@
 //! has no thread affinity. Guards from `get` borrow the pool (`'p`); guards
 //! from `get_owned` are `'static` and keep the pool alive through an `Arc`.
 
-use std::{fmt, marker::PhantomData, ptr::NonNull, sync::Arc};
+use std::{
+    fmt, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull, sync::Arc,
+};
 
 use super::{
     api::LatchMode,
@@ -301,6 +303,32 @@ impl<'p> PageWriteGuard<'p> {
     pub(crate) fn bytes_mut_internal(&mut self) -> &mut [u8] {
         // SAFETY: a PageWriteGuard always holds X (from_raw asserts it).
         unsafe { self.raw.bytes_mut() }
+    }
+
+    /// The guard without its borrow of the pool, if it owns the pool
+    /// (`get_owned`, [`ReadHook`](super::core::ReadHook)).
+    pub(crate) fn into_owned(self) -> Option<PageWriteGuard<'static>> {
+        if !matches!(self.raw.pool, PoolRef::Owned(_)) {
+            return None;
+        }
+        // SAFETY: only the lifetime changes. `'p` bounds the borrow in
+        // `PoolRef::Borrowed`, and this is `PoolRef::Owned`, whose `Arc`
+        // keeps the word and the frame alive (U7).
+        Some(unsafe {
+            std::mem::transmute::<PageWriteGuard<'p>, PageWriteGuard<'static>>(
+                self,
+            )
+        })
+    }
+
+    /// Ends the guard, but not the latch: the caller holds it now.
+    pub(crate) fn into_latch(self) {
+        let this = ManuallyDrop::new(self);
+        let raw = &this.raw;
+        raw.core().debug_note_release(raw.desc, raw.held);
+        // SAFETY: `this` is never dropped, so this is the only drop of the
+        // field. The others have nothing to drop.
+        drop(unsafe { std::ptr::read(&raw.pool) });
     }
 
     /// Called by `note_modification`: the modification now has an LSN.

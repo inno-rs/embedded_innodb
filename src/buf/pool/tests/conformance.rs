@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Waker},
@@ -26,6 +26,8 @@ use crate::{
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
             PoolDeps, ShutdownFlush,
+            core::ReadHook,
+            guard::PageWriteGuard,
             runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
             wal::{LsnSource, WalFlush},
         },
@@ -587,6 +589,73 @@ pub(crate) async fn concurrent_waiters_on_failed_read<F: PoolFactory>() {
         assert_eq!(h.await.unwrap(), Err(DbErr::Corruption));
     }
     assert!(!p.peek(pid(30)));
+    F::quiescent(&p).await;
+}
+
+/// A read hook that fails twice. The second time it has changed the page.
+#[derive(Debug)]
+struct FailingHook<P> {
+    pool: Weak<P>,
+    n_calls: AtomicUsize,
+    lsns: (Lsn, Lsn),
+}
+
+impl<P: BufferPool + std::fmt::Debug + 'static> ReadHook for FailingHook<P> {
+    fn wants(&self, id: PageId) -> bool {
+        id == pid(30)
+    }
+
+    fn on_read(
+        &self,
+        mut g: PageWriteGuard<'static>,
+    ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>> {
+        let n = self.n_calls.fetch_add(1, Ordering::SeqCst);
+        let (pool, (s, e)) = (self.pool.clone(), self.lsns);
+        Box::pin(async move {
+            // The others are waiting for the page by then.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if n == 1 {
+                g.as_mut()[COUNTER + 7] = 1;
+                pool.upgrade().unwrap().note_modification(&mut g, s, e);
+            }
+            if n < 2 { Err((g, DbErr::OutOfMemory)) } else { Ok(()) }
+        })
+    }
+}
+
+/// If the read hook fails, the read fails, and nobody gets the page as it
+/// is. The next one reads it again, with what the hook had changed.
+pub(crate) async fn a_failed_read_hook_hides_the_page<F: PoolFactory>()
+where
+    F::P: std::fmt::Debug,
+{
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let hook = Arc::new(FailingHook {
+        pool: Arc::downgrade(&p),
+        n_calls: AtomicUsize::new(0),
+        lsns: env.lsn(),
+    });
+    p.set_read_hook(Some(hook.clone()));
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let p = p.clone();
+            tokio::spawn(async move {
+                let g = get(&*p, 30, LatchMode::Shared).await?;
+                Ok(counter(g.as_ref()))
+            })
+        })
+        .collect();
+    let mut found = Vec::new();
+    for h in hs {
+        found.push(h.await.unwrap());
+    }
+    let n_failed =
+        found.iter().filter(|r| **r == Err(DbErr::OutOfMemory)).count();
+    let n_right = found.iter().filter(|r| **r == Ok(1)).count();
+    assert_eq!((n_failed, n_right), (2, 6), "{found:?}");
+    assert_eq!(hook.n_calls.load(Ordering::SeqCst), 3);
+    p.set_read_hook(None);
     F::quiescent(&p).await;
 }
 
@@ -1340,6 +1409,7 @@ macro_rules! conformance_suite {
             owned_guard_moves_to_another_task,
             concurrent_misses_read_once,
             read_errors_never_panic,
+            a_failed_read_hook_hides_the_page,
             concurrent_waiters_on_failed_read,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
