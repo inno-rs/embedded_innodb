@@ -810,7 +810,8 @@ impl Engine {
     /// transaction. `DB_INVALID_INPUT` for an empty name. If a shutdown
     /// begins while this waits for another transaction, or for somebody to
     /// close a table, it ends with an error. The tables that it has dropped
-    /// by then are gone, as after a crash.
+    /// by then are gone, as after a crash. `DB_LOCK_WAIT_TIMEOUT` if another
+    /// transaction has changed tables and doesn't end.
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
@@ -823,6 +824,7 @@ impl Engine {
             db.push('/');
         }
         let t = trx.itrx()?.clone();
+        t.keep_ddl_lock(srv.row_env().lock_ddl().await?);
         let ops = SrvDdl::new(&srv, &t).await?;
         let give_up = || srv.trx_sys.closing();
         let r =

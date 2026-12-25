@@ -73,10 +73,15 @@ struct DictCache {
 /// * [`DictSys::lock_data_dictionary`] / [`DictSys::freeze_data_dictionary`]
 ///   take `dict_operation_lock` in X / S mode (an async RW latch); the X
 ///   form also enters the mutex, like `dict_lock_data_dictionary`.
+/// * [`DictSys::lock_ddl`] (not in 1.0.6) lets only one transaction at a
+///   time have uncommitted DDL. Two could wait for each other's rows in the
+///   system tables, while one of them holds the operation latch.
 ///
-/// Latch order: operation latch, then the dict mutex, then `cache`.
+/// Latch order: the DDL lock, the operation latch, then the dict mutex, then
+/// `cache`.
 pub struct DictSys {
     cache: Mutex<DictCache>,
+    ddl_lock: Arc<AsyncMutex<()>>,
     mutex: Arc<AsyncMutex<()>>,
     operation_lock: Arc<AsyncRwLock<()>>,
     /// `dict_sys->row_id`: the next row id for tables without a primary
@@ -99,6 +104,11 @@ pub struct DictMutexGuard {
     _guard: OwnedMutexGuard<()>,
 }
 
+/// The DDL lock ([`DictSys::lock_ddl`]), until the last clone is dropped. The
+/// X latch of a transaction has one, and the transaction another once it has
+/// changed something by DDL.
+pub type DdlLock = Arc<OwnedMutexGuard<()>>;
+
 /// What the rollback of a transaction needs of the dictionary latch that
 /// is held for it: the dictionary mutex, which is part of the X latch.
 pub type HeldDictMutex = Option<DictMutexGuard>;
@@ -109,8 +119,9 @@ pub enum DictLatch {
     /// `RW_S_LATCH`: `dict_freeze_data_dictionary`.
     Shared(OwnedRwLockReadGuard<()>, Arc<HeldDictMutex>),
     /// `RW_X_LATCH`: `dict_lock_data_dictionary` (the operation latch in X
-    /// mode and the dictionary mutex).
-    Exclusive(OwnedRwLockWriteGuard<()>, Arc<HeldDictMutex>),
+    /// mode and the dictionary mutex), and the DDL lock if it is held for a
+    /// transaction of the API.
+    Exclusive(OwnedRwLockWriteGuard<()>, Arc<HeldDictMutex>, Option<DdlLock>),
 }
 
 impl DictLatch {
@@ -122,16 +133,34 @@ impl DictLatch {
     /// The dictionary mutex guard of the X latch.
     pub fn mutex_guard(&self) -> Option<&DictMutexGuard> {
         match self {
-            DictLatch::Exclusive(_, m) | DictLatch::Shared(_, m) => {
+            DictLatch::Exclusive(_, m, _) | DictLatch::Shared(_, m) => {
                 (**m).as_ref()
             }
+        }
+    }
+
+    /// The X latch together with `lock`, which was taken before it.
+    pub fn with_ddl_lock(self, lock: DdlLock) -> Self {
+        match self {
+            DictLatch::Exclusive(x, m, _) => {
+                DictLatch::Exclusive(x, m, Some(lock))
+            }
+            s => s,
+        }
+    }
+
+    /// The DDL lock that came with the X latch.
+    pub fn ddl_lock(&self) -> Option<&DdlLock> {
+        match self {
+            DictLatch::Exclusive(_, _, l) => l.as_ref(),
+            DictLatch::Shared(..) => None,
         }
     }
 
     /// A reference that lives as long as the latch is held.
     pub fn held(&self) -> Weak<HeldDictMutex> {
         match self {
-            DictLatch::Exclusive(_, m) | DictLatch::Shared(_, m) => {
+            DictLatch::Exclusive(_, m, _) | DictLatch::Shared(_, m) => {
                 Arc::downgrade(m)
             }
         }
@@ -162,6 +191,7 @@ impl DictSys {
     pub fn new() -> Self {
         DictSys {
             cache: Mutex::new(DictCache::default()),
+            ddl_lock: Arc::new(AsyncMutex::new(())),
             mutex: Arc::new(AsyncMutex::new(())),
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
@@ -202,6 +232,21 @@ impl DictSys {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Waits until no other transaction has uncommitted DDL. Not to be called
+    /// with the operation latch held.
+    pub async fn lock_ddl(&self) -> DdlLock {
+        Arc::new(self.ddl_lock.clone().lock_owned().await)
+    }
+
+    /// [`Self::lock_ddl`], or `Interrupted` if the lock isn't free when
+    /// `give_up` ends.
+    pub async fn lock_ddl_or(
+        &self,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<DdlLock, DbErr> {
+        unless(give_up, self.lock_ddl()).await
+    }
+
     /// `dict_mutex_enter`.
     pub async fn mutex_enter(&self) -> DictMutexGuard {
         DictMutexGuard { _guard: self.mutex.clone().lock_owned().await }
@@ -212,7 +257,7 @@ impl DictSys {
     pub async fn lock_data_dictionary(&self) -> DictLatch {
         let x = self.operation_lock.clone().write_owned().await;
         let m = self.mutex_enter().await;
-        DictLatch::Exclusive(x, Arc::new(Some(m)))
+        DictLatch::Exclusive(x, Arc::new(Some(m)), None)
     }
 
     /// `dict_freeze_data_dictionary`: S-latches the operation latch.
@@ -231,7 +276,7 @@ impl DictSys {
         let x = unless(give_up, x).await?;
         // Nobody keeps the mutex alone.
         let m = self.mutex_enter().await;
-        Ok(DictLatch::Exclusive(x, Arc::new(Some(m))))
+        Ok(DictLatch::Exclusive(x, Arc::new(Some(m)), None))
     }
 
     /// [`Self::freeze_data_dictionary`], or `Interrupted` if the latch isn't

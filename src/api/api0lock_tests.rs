@@ -768,11 +768,14 @@ async fn a_dropped_lock_wait_keeps_the_schema_latch() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// The same for a DDL that waits for a row of the system tables. It keeps the
-/// latch, because it relies on the dictionary staying as it is.
-#[tokio::test]
-#[ignore = "a DDL keeps the schema latch while it waits, see between R6"]
-async fn the_schema_latch_is_free_while_a_ddl_waits() {
+/// Two transactions with DDL, of which the second needs a row of the system
+/// tables that the first has changed. It waits before it has the schema latch,
+/// so the first one can take the latch again (R6, N8).
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ddl_waits_for_another_one_without_the_schema_latch(
+    #[values(true, false)] commit: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), &[]).await;
     let owner = begin(&e).await;
@@ -784,16 +787,73 @@ async fn the_schema_latch_is_free_while_a_ddl_waits() {
         async move {
             let trx = begin(&e).await;
             trx.schema_lock_exclusive().await.unwrap();
-            let _ = trx.table_create(&schema("db/t")).await;
-            trx.rollback().await.unwrap();
+            let r = trx.table_create(&schema("db/t")).await;
+            trx.commit().await.unwrap();
+            r.map(drop).map_err(|e| e.code())
         }
     });
-    assert!(waits(&e, &other, 1).await);
+    let short = std::time::Duration::from_millis(200);
+    tokio::time::sleep(short).await;
+    assert!(!other.is_finished());
     let limit = std::time::Duration::from_secs(5);
     let latch = tokio::time::timeout(limit, owner.schema_lock_exclusive());
     latch.await.expect("the other one keeps the latch").unwrap();
+    owner.table_create(&schema("db/o")).await.unwrap();
+    owner.schema_unlock().await.unwrap();
+    tokio::time::sleep(short).await;
+    assert!(!other.is_finished());
+    if commit {
+        owner.commit().await.unwrap();
+        assert_eq!(other.await.unwrap(), Ok(()));
+    } else {
+        owner.rollback().await.unwrap();
+        assert_eq!(other.await.unwrap(), Err(DbErr::TableIsBeingUsed));
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction with DDL stays open. Others get an error after
+/// `lock_wait_timeout`: also one that had the schema latch, and gave it back
+/// while it waited for a lock on a table. Without DDL, nobody has to wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_the_ddl_of_another_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let idle = begin(&e).await;
+    idle.schema_lock_exclusive().await.unwrap();
+    idle.schema_unlock().await.unwrap();
+
+    let owner = begin(&e).await;
+    insert(&e, &owner, 20).await.unwrap();
+    let truncate = tokio::spawn({
+        let e = e.clone();
+        async move { e.table_truncate("db/t").await }
+    });
+    assert!(waits(&e, &truncate, 1).await);
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    idle.schema_lock_exclusive().await.unwrap();
+    idle.table_create(&schema("db/o")).await.unwrap();
+    idle.schema_unlock().await.unwrap();
+    // The TRUNCATE gets its lock, but not the DDL lock.
     owner.commit().await.unwrap();
-    other.await.unwrap();
+    let r = truncate.await.unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    assert_eq!(ids(&e).await, [10, 20]);
+
+    let other = begin(&e).await;
+    let r = other.schema_lock_exclusive().await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    assert!(!other.schema_lock_is_exclusive());
+    let r = e.database_drop("db").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    // It waits for nobody.
+    other.schema_lock_shared().await.unwrap();
+    other.schema_unlock().await.unwrap();
+    idle.rollback().await.unwrap();
+    other.schema_lock_exclusive().await.unwrap();
+    other.commit().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    assert!(ids(&e).await.is_empty());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

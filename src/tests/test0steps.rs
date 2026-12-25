@@ -1070,7 +1070,14 @@ fn a_shutdown_when_a_rollback_waits_for_the_latch(m: Machine) {
                 trx.table_rename(SHARED[1].0, "db/renamed").await.unwrap();
                 trx.schema_unlock().await.unwrap();
             }
-            let idle = idle_with_the_latch(&e).await;
+            // After a DDL nobody else gets the X latch.
+            let idle = if ddl {
+                let idle = begin(&e).await;
+                idle.schema_lock_shared().await.unwrap();
+                idle
+            } else {
+                idle_with_the_latch(&e).await
+            };
             drop(trx);
             tokio::time::sleep(Duration::from_secs(5)).await;
             stop_without_the_latch(&m, e, mode, idle).await;
@@ -1510,6 +1517,8 @@ fn a_shutdown_when_a_call_waits(m: Machine) {
             let mut now = no_rows();
             m.live(async |e| {
                 now = rows_with_history(&e).await;
+                let long = api::CfgValue::Ulint(100);
+                e.cfg_set("lock_wait_timeout", long).unwrap();
                 let open = e.open_table(SHARED[1].0, None).await.unwrap();
                 let idle = begin(&e).await;
                 if latch {

@@ -37,7 +37,7 @@ use std::sync::{
 };
 
 use crate::{
-    dict::dict0dict::HeldDictMutex,
+    dict::dict0dict::{DdlLock, HeldDictMutex},
     fsp::fsp0io::FspIo,
     innodb::innodb0types::{DbErr, Lsn, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
@@ -153,6 +153,8 @@ impl TrxUndoLogs {
     }
 }
 
+type WeakDdlLock = std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>;
+
 /// A transaction (`trx_t`).
 pub struct Trx {
     sys: Option<TrxSys>,
@@ -174,6 +176,11 @@ pub struct Trx {
     owner_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
     /// What tells whether that latch is held, wherever it is.
     schema_latch: Mutex<std::sync::Weak<HeldDictMutex>>,
+    /// The DDL lock that came with that latch.
+    latch_ddl_lock: Mutex<WeakDdlLock>,
+    /// The DDL lock, from the first change by DDL to the end of the
+    /// transaction.
+    ddl_lock: Mutex<Option<DdlLock>>,
     /// The operations that their caller has dropped.
     pub(crate) unfinished: Arc<crate::trx::trx0finish::Unfinished>,
 }
@@ -229,6 +236,8 @@ impl Trx {
             dict_latch: Mutex::new(None),
             owner_latch: Mutex::new(None),
             schema_latch: Mutex::new(std::sync::Weak::new()),
+            latch_ddl_lock: Mutex::new(std::sync::Weak::new()),
+            ddl_lock: Mutex::new(None),
             unfinished: Default::default(),
         }
     }
@@ -330,6 +339,8 @@ impl Trx {
     /// counts until it is dropped, also after [`Self::take_owner_latch`].
     pub fn set_owner_latch(&self, latch: crate::dict::dict0dict::DictLatch) {
         *self.schema_latch.lock() = latch.held();
+        *self.latch_ddl_lock.lock() =
+            latch.ddl_lock().map(Arc::downgrade).unwrap_or_default();
         *self.owner_latch.lock() = Some(latch);
     }
 
@@ -358,6 +369,17 @@ impl Trx {
     pub fn held_dict_latch(&self) -> Option<Arc<HeldDictMutex>> {
         let held = self.dict_latch.lock().as_ref().map(|l| l.held());
         held.unwrap_or_else(|| self.schema_latch.lock().clone()).upgrade()
+    }
+
+    /// The DDL lock, if the transaction has it, with the X latch or without.
+    pub fn ddl_lock(&self) -> Option<DdlLock> {
+        let own = self.ddl_lock.lock().clone();
+        own.or_else(|| self.latch_ddl_lock.lock().upgrade())
+    }
+
+    /// Keeps the DDL lock `lock` until the transaction ends.
+    pub fn keep_ddl_lock(&self, lock: DdlLock) {
+        *self.ddl_lock.lock() = Some(lock);
     }
 
     /// Notes that the transaction is about to change the definition of
@@ -396,8 +418,14 @@ impl Trx {
 
     /// `trx_set_dict_operation`: marks the transaction as a dictionary
     /// operation; with [`TrxDictOp::Table`], `table_id` is dropped if the
-    /// transaction is rolled back at recovery.
+    /// transaction is rolled back at recovery. The transaction then keeps the
+    /// DDL lock that it has with the X latch.
     pub fn set_dict_operation(&self, op: TrxDictOp, table_id: u64) {
+        if op != TrxDictOp::None
+            && let Some(lock) = self.ddl_lock()
+        {
+            self.keep_ddl_lock(lock);
+        }
         let mut i = self.inner.lock();
         i.dict_operation = op;
         i.table_id = table_id;
@@ -740,6 +768,9 @@ impl Trx {
             inner.ddl_tables.clear();
             sys.state().trx_list.remove(&id);
         }
+        // Not before the transaction is out of the list: until then its new
+        // tables are hidden.
+        *self.ddl_lock.lock() = None;
         // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
         // (0: nothing, the master task writes and flushes once a second;
         // 1: written and flushed up to the commit record; 2: only

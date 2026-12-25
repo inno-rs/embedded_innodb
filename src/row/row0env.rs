@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 
 use crate::{
     dict::{
-        dict0dict::{DictMutexGuard, DictSys},
+        dict0dict::{DdlLock, DictLatch, DictMutexGuard, DictSys},
         dict0mem::DictTable,
     },
     innodb::innodb0types::DbErr,
@@ -168,6 +168,10 @@ impl RowEnv {
     /// the caller has dropped the statement, or a shutdown begins, it doesn't
     /// wait (`Interrupted`).
     ///
+    /// The DDL lock goes and comes back with the X latch, unless `trx` has
+    /// uncommitted DDL. If another transaction keeps it for too long, that is
+    /// a `LockWaitTimeout`, and `trx` has no latch any more.
+    ///
     /// A DDL keeps the latch, unlike in 1.0.6: it has taken it out of the
     /// transaction, and relies on the dictionary staying as it is.
     pub async fn suspend(
@@ -186,7 +190,10 @@ impl RowEnv {
             // Never both: a transaction whose owner has the latch takes none.
             if let (Some(x), Some(d)) = (had.or(owner_had), &self.dict) {
                 let l = if x {
-                    d.sys.lock_data_dictionary().await
+                    match self.lock_dictionary(trx).await {
+                        Ok(l) => l,
+                        Err(e) => return r.and(Err(e)),
+                    }
                 } else {
                     d.sys.freeze_data_dictionary().await
                 };
@@ -204,6 +211,33 @@ impl RowEnv {
             // Without the latch: an idle transaction may keep it for ever.
             () = self.sys.closing() => Err(DbErr::Interrupted),
         }
+    }
+
+    /// The DDL lock. Waits at most `lock_wait_timeout` for a transaction with
+    /// uncommitted DDL to end (`LockWaitTimeout`), or until a shutdown
+    /// begins (`Interrupted`).
+    pub(crate) async fn lock_ddl(&self) -> Result<DdlLock, DbErr> {
+        let sys = &self.dict.as_ref().ok_or(DbErr::Error)?.sys;
+        let lock = sys.lock_ddl_or(self.sys.closing());
+        match self.lock_sys().lock_wait_timeout() {
+            Some(d) => tokio::time::timeout(d, lock)
+                .await
+                .map_err(|_| DbErr::LockWaitTimeout)?,
+            None => lock.await,
+        }
+    }
+
+    /// The X latch of the dictionary for `trx`, with the DDL lock.
+    pub(crate) async fn lock_dictionary(
+        &self,
+        trx: &Trx,
+    ) -> Result<DictLatch, DbErr> {
+        let d = self.dict.as_ref().ok_or(DbErr::Error)?;
+        let lock = match trx.ddl_lock() {
+            Some(l) => l,
+            None => self.lock_ddl().await?,
+        };
+        Ok(d.sys.lock_data_dictionary().await.with_ddl_lock(lock))
     }
 
     /// The lock system.

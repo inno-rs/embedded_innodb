@@ -483,6 +483,11 @@ impl Trx {
 
     /// `ib_schema_lock_exclusive`. `DB_SCHEMA_NOT_LOCKED` if the shared
     /// latch is held.
+    ///
+    /// Unlike in 1.0.6, a transaction that has created, changed or dropped a
+    /// table keeps others from doing so until it ends, also after
+    /// [`Self::schema_unlock`]. This waits for it, and fails with
+    /// `DB_LOCK_WAIT_TIMEOUT` if that takes longer than `lock_wait_timeout`.
     pub async fn schema_lock_exclusive(&self) -> Result<()> {
         self.require_writable()?;
         self.wait_unfinished().await;
@@ -491,9 +496,14 @@ impl Trx {
             SchemaLatch::Exclusive => Ok(()),
             SchemaLatch::None => {
                 let srv = self.engine.srv()?;
-                let l = srv.dict.lock_data_dictionary().await;
-                self.restore_latch(l);
-                Ok(())
+                let (t, env) = (self.itrx()?, srv.row_env());
+                match env.lock_dictionary(t).await {
+                    Ok(l) => {
+                        self.restore_latch(l);
+                        Ok(())
+                    }
+                    Err(e) => Err(env.handle_error(t, e, None).await.into()),
+                }
             }
         }
     }

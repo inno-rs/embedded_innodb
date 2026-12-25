@@ -3024,22 +3024,10 @@ async fn uncommitted_definitions_are_hidden_from_others() {
     }
     assert_eq!(by_id(id_n).await, Err(DbErr::TableNotFound));
     assert_eq!(by_id(id_a).await, Err(DbErr::TableNotFound));
-    // Others can't drop or rename them, and the names are taken.
+    // Nor can others drop or rename them, or take the names.
     let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-    ddl.schema_lock_exclusive().await.unwrap();
-    no_deadlock(async {
-        for name in ["db/n", "db/r"] {
-            let r = ddl.table_drop(name).await;
-            assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
-            let r = ddl.table_rename(name, "db/x").await;
-            assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
-            let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
-            s.add_u32_col("a").unwrap();
-            let r = ddl.table_create(&s).await;
-            assert_eq!(r.unwrap_err().code(), DbErr::TableIsBeingUsed);
-        }
-    })
-    .await;
+    let r = ddl.schema_lock_exclusive().await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
     ddl.rollback().await.unwrap();
     // The table can be read, but not with the new index.
     assert_eq!(seen(&e, "db/b").await, Ok(20));
