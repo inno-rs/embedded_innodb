@@ -64,7 +64,7 @@ use crate::{
     },
     rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
     tests::{
-        test0shuttle::{assert_bug_is_found, check_n},
+        test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
         test0shuttle_disk::{ShuttleRuntime, pause},
         test0utils::{kv_index_prefix, kv_rec_key, kv_tuple},
     },
@@ -634,7 +634,12 @@ fn finds(bug: &str, message: &str) {
 
 #[test]
 fn planted_missing_high_key_check_is_found() {
-    finds(NEVER_RIGHT, NOT_FOUND);
+    let test =
+        concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
+    // A writer can also put its row into the wrong page, and the next split
+    // of that page notices it.
+    let messages = [NOT_FOUND, "isn't below the high key"];
+    assert_bug_shows(test, NEVER_RIGHT, &messages);
 }
 
 #[test]

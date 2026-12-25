@@ -65,12 +65,18 @@ pub(crate) fn bug_is_planted(bug: &str) -> bool {
 /// it prints shows the bug again. `test` is the path of the test that has to
 /// fail, `message` a part of what it then prints.
 pub(crate) fn assert_bug_is_found(test: &str, bug: &str, message: &str) {
-    let printed = run_with_bug(test, bug, message, None);
+    assert_bug_shows(test, bug, &[message]);
+}
+
+/// The same for a bug that can show in several ways: `messages` has a part
+/// of what each prints.
+pub(crate) fn assert_bug_shows(test: &str, bug: &str, messages: &[&str]) {
+    let printed = run_with_bug(test, bug, messages, None);
     let (_, rest) = printed.split_once("failing schedule:\n\"\n").unwrap();
     let (schedule, _) = rest.split_once("\n\"\n").unwrap();
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(schedule.as_bytes()).unwrap();
-    run_with_bug(test, bug, message, Some(file.path()));
+    run_with_bug(test, bug, messages, Some(file.path()));
 }
 
 /// Runs `test` with the planted bug in a process of its own, and returns
@@ -78,7 +84,7 @@ pub(crate) fn assert_bug_is_found(test: &str, bug: &str, message: &str) {
 fn run_with_bug(
     test: &str,
     bug: &str,
-    message: &str,
+    messages: &[&str],
     replay: Option<&Path>,
 ) -> String {
     let (_crate, test) = test.split_once("::").unwrap();
@@ -93,6 +99,7 @@ fn run_with_bug(
     let out = cmd.output().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!out.status.success(), "the bug was not found:\n{stderr}");
-    assert!(stderr.contains(message), "{stderr}");
+    let shows = messages.iter().any(|m| stderr.contains(m));
+    assert!(shows, "{stderr}");
     stderr
 }
