@@ -72,7 +72,7 @@ below it.
 
 | Level | What it leaves out | Use it when |
 |---|---|---|
-| 1 | A damaged index or BLOB page is read as far as possible. Recovery passes over damaged pages and `.ibd` files that can't be read. While such a file can't be read, nothing is purged and no transaction is rolled back. Prepared transactions are rolled back. Tables can't be renamed. | a page of a table is damaged |
+| 1 | A damaged index or BLOB page is read as far as possible. If a record in the log is damaged, recovery ends before it. Recovery passes over damaged pages and `.ibd` files that can't be read. While such a file can't be read, nothing is purged and no transaction is rolled back. Prepared transactions are rolled back. Tables can't be renamed. | a page of a table, or a record in the log, is damaged |
 | 2 | Purge, insert buffer merges and dropping tables in the background, also at the shutdown | purge meets a damaged undo log |
 | 3 | The rollback of transactions that were open at the crash | the rollback fails |
 | 4 | The insert buffer. Secondary indexes lack the rows that are still buffered, so read by the clustered index. No changes are allowed. | the insert buffer is damaged |
@@ -126,6 +126,17 @@ Without level 6, a start fails with `DB_CORRUPTION` if the log at the last check
 is missing. The log is always durable up to a checkpoint before the checkpoint is
 written, so then it was overwritten or damaged, and committed changes can be lost.
 1.0.6 prints an error and goes on with an empty log.
+
+The same happens if a record behind the checkpoint makes no sense, although the checksum
+of its block is right. The engine would write its new log over the rest, and all changes
+behind the record would be gone. Nothing is changed in the log, so the start can be tried
+again. With `force_recovery` 1 or higher the engine goes on with all changes before the
+record. 1.0.6 always does that, with a warning.
+
+**A block whose checksum is wrong is not noticed.** It looks like a write that the crash
+cut short, and that is where the log ends after every power failure. So if a disk damages
+a block in the middle of the log, the start succeeds without the changes behind it, as in
+1.0.6.
 
 ## What this means for the port
 

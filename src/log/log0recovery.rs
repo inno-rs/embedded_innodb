@@ -937,6 +937,18 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
         return Err(DbErr::Corruption);
     }
 
+    // The engine would write over the log behind the record. 1.0.6 does, and
+    // advises to check the tables.
+    if recv.found_corrupt_log && !cfg.skip_damaged {
+        error!(
+            "the log is damaged at lsn {}, so committed changes behind it \
+             can be lost. Restore a backup, or start with \
+             force_recovery=1 to go on without them",
+            recv.recovered_lsn
+        );
+        return Err(DbErr::Corruption);
+    }
+
     // ref: recv_init_crash_recovery.
     if cp.lsn != cfg.max_flushed_lsn || cp.lsn != cfg.min_flushed_lsn {
         if cp.lsn < cfg.max_flushed_lsn {

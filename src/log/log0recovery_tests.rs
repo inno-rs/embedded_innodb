@@ -478,6 +478,41 @@ mod tests {
         db.assert_pages_recovered(&db.store);
     }
 
+    /// A record in the middle of the log makes no sense, although the checksum
+    /// of its block is right (log E8). The start is refused and leaves the
+    /// log as it is, so it can be tried again. If damage is skipped, all changes
+    /// before the record are there.
+    #[tokio::test]
+    async fn a_corrupt_record_is_not_the_end_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::create(dir.path(), 5, true).await;
+        db.run(50).await;
+        let good = db.log().get_lsn();
+        let pages = db.pages.clone();
+        db.log().append(&[0x7F]).await.unwrap();
+        let end = db.mtr(3).await;
+        db.log().flush_up_to(end).await.unwrap();
+        db.log = None;
+        db.pages = pages;
+        let log_files = || {
+            ["ib_logfile0", "ib_logfile1"]
+                .map(|f| std::fs::read(dir.path().join(f)).unwrap())
+        };
+        let before = log_files();
+        for _ in 0..2 {
+            let r = recover(dir.path(), &db.store, &cfg()).await;
+            assert_eq!(r.err(), Some(DbErr::Corruption));
+            assert!(log_files() == before);
+        }
+        let mut cfg = cfg();
+        cfg.skip_damaged = true;
+        let (_log, report) =
+            recover(dir.path(), &db.store, &cfg).await.unwrap();
+        assert!(report.found_corrupt_log);
+        assert_eq!(report.recovered_lsn, good);
+        db.assert_pages_recovered(&db.store);
+    }
+
     /// A killed process can leave log that is not durable. Recovery makes
     /// it so, in every file.
     #[tokio::test]
