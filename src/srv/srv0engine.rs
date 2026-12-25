@@ -1071,9 +1071,15 @@ impl Srv {
         }
 
         // Before anybody can create an index or truncate a table.
-        for trx in &recovered {
-            let tables = srv.dict.tables_lru();
-            trx.lock_tables_again(tables.iter().map(|t| t.id)).await?;
+        if !recovered.is_empty() {
+            let g = srv.dict.mutex_enter().await;
+            // Some of them may not be in the cache, because they couldn't be
+            // loaded.
+            let tables = srv.loader().table_ids(&g).await.map_err(dict_err)?;
+            drop(g);
+            for trx in &recovered {
+                trx.lock_tables_again(tables.iter().copied()).await?;
+            }
         }
 
         // 6. Background work.
