@@ -383,6 +383,10 @@ impl<'t> Cursor<'t> {
             l.cache_ix = index;
         }
         self.clear_prebuilt();
+        if let Some(trx) = self.trx {
+            // The index may have been created after the view was opened.
+            self.update_index_usable(trx);
+        }
         let l = self.live()?;
         l.pb.search_tuple = search_tuple;
         l.pb.row_cache = row_cache;
