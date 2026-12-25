@@ -1458,10 +1458,9 @@ pub async fn trx_undo_reuse_cached<IO: FspIo + ?Sized>(
         TrxUndoType::Insert => &mut rseg.insert_undo_cached,
         TrxUndoType::Update => &mut rseg.update_undo_cached,
     };
-    if cached.is_empty() {
+    let Some(undo) = cached.first() else {
         return Ok(None);
-    }
-    let mut undo = cached.remove(0);
+    };
     if undo.size != 1 || undo.id >= TRX_RSEG_N_SLOTS {
         return Err(DbErr::Corruption);
     }
@@ -1481,6 +1480,8 @@ pub async fn trx_undo_reuse_cached<IO: FspIo + ?Sized>(
         }
         offset
     };
+    // Not before the page is there: if it can't be read, the segment stays.
+    let mut undo = cached.remove(0);
     undo.init_for_reuse(trx_id, xid, offset);
     Ok(Some(undo))
 }

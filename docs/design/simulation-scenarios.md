@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 68 | 9 | 0 | 0 | 19 | 66 |
-| Transactions | 114 | 95 | 1 | 1 | 0 | 17 | 71 |
+| Transactions | 114 | 97 | 1 | 1 | 0 | 15 | 71 |
 | Trees | 141 | 108 | 16 | 0 | 2 | 15 | 81 |
 | Tables | 145 | 105 | 6 | 0 | 0 | 34 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **385** | **32** | **3** | **2** | **90** | **315** |
+| **Sum** | **512** | **387** | **32** | **3** | **2** | **88** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -126,6 +126,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A TRUNCATE through a cursor empties another table that got the name during the lock wait | tables A18 | #483 |
 | The tree of a dropped index is freed while a cursor is open, if another DDL was undone right after the commit | tables A4 | #483 |
 | A data file that is added to the system tablespace is never used | log F5, tables D4 | #483 |
+| After a failed read, a cached undo segment is lost until the next start | transactions T-C18 | #483 |
 
 ## What the missing tests need
 
