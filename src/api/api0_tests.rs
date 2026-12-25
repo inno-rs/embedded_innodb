@@ -2875,20 +2875,56 @@ async fn crash_with_ddl_and_buffered_inserts_keeps_the_index_whole() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// `db/t` with the number `a` and the text `b`, whose keys are stored in
+/// another way in each [`KeyFormat`].
+async fn create_table_with_text(e: &Engine, n: u32) {
+    e.database_create("db").await.ok();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_varchar_col("b", 20).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    s.add_index("by_b").unwrap().add_col("b", 0).unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..n {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        // The order of these is not that of their bytes.
+        let b = format!("{}{}", ["b", "B"][i as usize % 2], i % 13);
+        row.col_set_value(1, Some(b.as_bytes())).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
 /// `db/t` with 5000 rows and a committed one, whose entry of `by_b` is in the
 /// insert buffer, and one of a transaction that was open at the crash. Row 0 is
 /// deleted, but not purged, because a view is open. Returns the table's id.
-async fn crash_with_buffered_and_open_inserts(dir: &std::path::Path) -> u64 {
+async fn crash_with_buffered_and_open_inserts(
+    dir: &std::path::Path,
+    format: KeyFormat,
+) -> u64 {
     let insert = async |e: &Engine, trx: &Trx, a: u32| {
         let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
         c.lock(LckMode::Ix).await.unwrap();
         let mut row = c.clust_read_tuple_create();
         row.write_u32(0, a).unwrap();
-        row.write_u32(1, 6).unwrap();
+        row.col_set_value(1, Some(b"b6")).unwrap();
         c.insert_row(&row).await.unwrap();
     };
-    let e = Engine::startup(config_in(dir), None).await.unwrap();
-    create_filled_table(&e, 5000).await;
+    let e = start(config_in(dir), format).await.unwrap();
+    create_table_with_text(&e, 5000).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 
     // No page of the index is in the pool.
@@ -2915,13 +2951,53 @@ async fn crash_with_buffered_and_open_inserts(dir: &std::path::Path) -> u64 {
     id
 }
 
+/// *Between N16:* the key format is another one after a crash. The merge of the
+/// insert buffer, the rollback, purge and new rows go by the format of each
+/// index, and new tables get the new one.
+#[rstest]
+#[case(KeyFormat::Typed, KeyFormat::Normalized)]
+#[case(KeyFormat::Normalized, KeyFormat::Typed)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_key_format_after_a_crash(
+    #[case] old: KeyFormat,
+    #[case] new: KeyFormat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let id = crash_with_buffered_and_open_inserts(dir.path(), old).await;
+    for (format, n) in [(new, 5000), (old, 5001)] {
+        let e = start(config_in(dir.path()), format).await.unwrap();
+        let srv = e.srv().unwrap().clone();
+        srv.wait_for_recovered_rollback().await.unwrap();
+        assert_eq!(count_rows(&e, None).await, n);
+        assert_eq!(count_rows(&e, Some("by_b")).await, n);
+        let mut io = srv.io.mtr().await.unwrap();
+        for i in &srv.row_table(id).unwrap().indexes {
+            crate::btr::btr0btr::btr_validate_index(&mut io, &i.def)
+                .await
+                .unwrap();
+        }
+        io.commit().await.unwrap();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, 20_000 + n).unwrap();
+        row.col_set_value(1, Some(b"b6")).unwrap();
+        c.insert_row(&row).await.unwrap();
+        drop(c);
+        trx.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
 /// Recovery can open the file of a table, but then the engine can't. It must
 /// not take the table for a dropped one: that would delete its entries in the
 /// insert buffer, and skip the undo of its open transactions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_that_cannot_be_opened_is_not_a_dropped_table() {
     let dir = tempfile::tempdir().unwrap();
-    crash_with_buffered_and_open_inserts(dir.path()).await;
+    crash_with_buffered_and_open_inserts(dir.path(), KeyFormat::default())
+        .await;
     let io = CrashIo::new();
     io.fail_ibd_opens(1);
     let c = config_in(dir.path());
@@ -2945,7 +3021,9 @@ async fn a_file_that_cannot_be_opened_is_not_a_dropped_table() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
     let dir = tempfile::tempdir().unwrap();
-    let table_id = crash_with_buffered_and_open_inserts(dir.path()).await;
+    let table_id =
+        crash_with_buffered_and_open_inserts(dir.path(), KeyFormat::default())
+            .await;
     // First only recovery can open the file. Then its log is applied, and
     // it can't be opened at all.
     for n_opens in [1, 0] {

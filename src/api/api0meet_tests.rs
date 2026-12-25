@@ -1114,6 +1114,47 @@ async fn a_database_drop_waits_for_a_handle() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// `CREATE TABLE` in a database while `DROP DATABASE` waits for a handle
+/// (tables A26). It gets its turn after the drop, and then the directory is
+/// gone, so it fails. The name can be used once there is a database again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_is_created_in_a_database_that_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    for name in ["db/a", "db/b"] {
+        create(&e, name, false, 10).await;
+    }
+    let c = e.open_table("db/b", None).await.unwrap();
+    let e2 = e.clone();
+    let drops = tokio::spawn(async move { e2.database_drop("db").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let e2 = e.clone();
+    let creates = tokio::spawn(async move {
+        let trx = ddl(&e2).await;
+        let mut s = TableSchema::new("db/new", TblFmt::Dynamic, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        let r = trx.table_create(&s).await;
+        trx.rollback().await.unwrap();
+        r
+    });
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!drops.is_finished() && !creates.is_finished());
+    drop(c);
+    let limit = Duration::from_secs(20);
+    let r = tokio::time::timeout(limit, drops).await.expect("hangs");
+    r.unwrap().unwrap();
+    let r = tokio::time::timeout(limit, creates).await.expect("hangs");
+    assert_eq!(r.unwrap().unwrap_err(), DbErr::TablespaceDeleted);
+    create(&e, "db/new", false, 10).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start(dir.path()).await;
+    for name in ["db/a", "db/b"] {
+        assert!(e.table_get_id(name).await.is_err());
+    }
+    assert_eq!(rows(&e, "db/new").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A drop waits in the queue for an open handle, and its transaction is
 /// rolled back. As in 1.0.6, that doesn't stop it (tables B-4): see "What
 /// happens today" in `docs/design/transactional-ddl.md`. But the table is

@@ -1165,6 +1165,7 @@ pub(super) struct Machine {
     /// What happened on it so far.
     pub(super) events: Recorder,
     pub(super) special: Special,
+    pub(super) flush_method: &'static str,
     /// With a doublewrite buffer.
     pub(super) doublewrite: bool,
 }
@@ -1239,6 +1240,7 @@ impl Machine {
                 disk,
                 events: events.clone(),
                 special,
+                flush_method: "fsync",
                 doublewrite: true,
             };
             let _listening = m.events.listen();
@@ -1298,7 +1300,7 @@ impl Machine {
         let disk = self.disk.clone();
         Setup {
             mode: 1,
-            flush_method: "fsync",
+            flush_method: self.flush_method,
             disk,
             readers: false,
             shutdown: false,

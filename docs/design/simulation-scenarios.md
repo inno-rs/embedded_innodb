@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 77 | 6 | 0 | 0 | 13 | 66 |
-| Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
+| Log | 96 | 79 | 5 | 0 | 0 | 12 | 66 |
+| Transactions | 114 | 100 | 0 | 1 | 0 | 13 | 71 |
 | Trees | 141 | 125 | 0 | 0 | 16 | 0 | 81 |
-| Tables | 145 | 109 | 4 | 4 | 0 | 28 | 90 |
-| Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **419** | **10** | **7** | **16** | **60** | **315** |
+| Tables | 146 | 121 | 1 | 4 | 3 | 17 | 90 |
+| Between | 16 | 11 | 0 | 2 | 0 | 3 | 7 |
+| **Sum** | **513** | **436** | **6** | **7** | **19** | **45** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -153,9 +153,9 @@ Most gaps come from a few missing tools, so these come first:
 
 `src/tests/test0steps.rs` has the tests that stop the engine, or let it die, at a named step. These scenarios have events as their tool, but no such test:
 
-- **A crash during DDL, a start, or the creation of files** (tables C3, C8 to C10, C14; between N3; log D7, F1, F4, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
-- **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, A26, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
-- **A shutdown while calls run, and a second start** (transactions T-C16; tables B9, D11, D12, D20, G4). They are a task of their own.
+- **A crash during DDL, a start, or the creation of files** (tables C14; between N3; log D7, F4, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
+- **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
+- **A shutdown while calls run, and a second start** (transactions T-C16; tables D11, D12, D20, G4). They are a task of their own.
 - **A full log** (trees D14, log B4) has a rule in `src/tests/test0rules.rs` instead, which checks every run of the simulation. Pages that stay dirty because of I/O errors (trees D14) belong to #366.
 - **Large values** (trees I4). They belong to the tests of large values.
 - **Not worth a test of their own:**

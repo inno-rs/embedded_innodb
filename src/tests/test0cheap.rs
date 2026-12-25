@@ -8,6 +8,7 @@ use tokio::time::timeout;
 
 use super::{
     test0event::{ChangeUndone, TrxCommitted},
+    test0sim::Files,
     test0sim_engine::{Machine, Op, SHARED, begin, create_table, dml, scan},
 };
 use crate::api::{
@@ -275,9 +276,21 @@ async fn check_rows(e: &Engine, index: Option<&str>, n: u32, len: usize) {
 /// mini-transaction that is too large for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_smallest_log_buffer_is_large_enough() {
+    large_values(256 << 10).await;
+}
+
+/// *Log E11:* with a large log buffer too, a value of 3 MiB is not one large
+/// group of log records, but has a group for each page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_reads_what_a_large_log_buffer_writes() {
+    large_values(16 << 20).await;
+}
+
+/// Large values with this `log_buffer_size`, which recovery has to read.
+async fn large_values(log_buffer_size: u64) {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config_in(dir.path());
-    c.set_int("log_buffer_size", 256 << 10).unwrap();
+    c.set_int("log_buffer_size", log_buffer_size).unwrap();
     let e = Engine::startup(c.clone(), None).await.unwrap();
     let len = 3 << 20;
     create_rows(&e, 3, len).await;
@@ -376,6 +389,57 @@ fn a_failed_statement_and_another_of_the_same_transaction() {
     });
 }
 
+/// *Log F1, tables D1 to D3:* the power fails at each step while a database is
+/// created. The next start creates it again or refuses the files. It never
+/// takes half of a database for a whole one.
+#[test]
+fn the_power_fails_while_a_database_is_created() {
+    Machine::run(|m| {
+        let (mut refused, mut used) = (0, 0);
+        for n in (0..).step_by(10) {
+            let m = m.with_files(&Files::new());
+            m.disk.fail_after(n);
+            let mut created = false;
+            m.live_until(false, async |e| {
+                e.unwrap();
+                created = true;
+            });
+            let mut starts = false;
+            m.live_until(false, async |e| {
+                let Ok(e) = e else { return };
+                starts = true;
+                let tables = e.srv().unwrap().dict.tables_lru();
+                for name in ["SYS_FOREIGN", "SYS_FOREIGN_COLS"] {
+                    assert!(tables.iter().any(|t| t.name == name), "{n}");
+                }
+                make_tables(&e).await;
+                insert_row(&e, 1).await;
+            });
+            m.live_until(false, async |e| {
+                assert_eq!(e.is_ok(), starts, "{n}");
+                let Ok(e) = e else { return };
+                assert_eq!(ids(&e).await, [1]);
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            *(if starts { &mut used } else { &mut refused }) += 1;
+            if created {
+                break;
+            }
+        }
+        assert!(refused > 0 && used > 1, "{refused} refused, {used} used");
+    });
+}
+
+async fn make_tables(e: &Engine) {
+    e.database_create("db").await.unwrap();
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    for (name, fmt) in SHARED {
+        create_table(&trx, name, fmt).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+}
+
 async fn insert_row(e: &Engine, id: u32) {
     let trx = begin(e).await;
     insert(e, &trx, id).await.unwrap();
@@ -432,6 +496,92 @@ fn the_power_fails_while_a_data_file_is_added() {
                 }
             }
         }
+    });
+}
+
+/// *Log J3:* a commit is durable with each `flush_method`, except with
+/// `nosync`, where it survives only the end of the process.
+#[test]
+fn commits_with_each_flush_method() {
+    Machine::run(|m| {
+        for method in ["fsync", "O_DSYNC", "O_DIRECT", "littlesync", "nosync"]
+        {
+            let mut m = m.new_disk();
+            m.flush_method = method;
+            // A write that isn't synced can survive a power failure by luck.
+            for id in 1..15 {
+                m.live_until(method == "nosync", async |e| {
+                    let e = e.unwrap();
+                    assert_eq!(
+                        ids(&e).await.len(),
+                        id as usize - 1,
+                        "{method}"
+                    );
+                    insert_row(&e, id).await;
+                });
+            }
+        }
+    });
+}
+
+/// *Tables B-5 and B-9:* a table is dropped while a cursor has it open. The
+/// cursor closes, and before the background task drops the table, the engine
+/// shuts down, which drops it, or dies, and then the table is whole.
+#[test]
+fn a_queued_drop_and_the_end_of_the_engine() {
+    Machine::run(|m| {
+        for shut_down in [true, false] {
+            let m = m.new_disk();
+            let name = SHARED[0].0;
+            m.live(async |e| {
+                insert_row(&e, 1).await;
+                let c = e.open_table(name, None).await.unwrap();
+                let trx = begin(&e).await;
+                trx.schema_lock_exclusive().await.unwrap();
+                trx.table_drop(name).await.unwrap();
+                trx.commit().await.unwrap();
+                let srv = e.srv().unwrap().clone();
+                assert_eq!(srv.dict.background_drop_list().len(), 1);
+                drop(c);
+                if shut_down {
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                }
+            });
+            m.live(async |e| {
+                if shut_down {
+                    let r = e.open_table(name, None).await;
+                    assert_eq!(r.err().unwrap(), DbErr::TableNotFound);
+                } else {
+                    assert_eq!(ids(&e).await, [1]);
+                }
+            });
+        }
+    });
+}
+
+/// *Tables H19:* the file of a table can't be opened for a while. The
+/// statement fails, and later ones work, also those of the background tasks.
+#[test]
+fn a_file_cannot_be_opened_for_a_while() {
+    Machine::run_with_errors(|m| {
+        m.live(async |e| {
+            insert_row(&e, 1).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        m.live(async |e| {
+            m.disk.fail("open", "t_comp", 0, 3);
+            let trx = begin(&e).await;
+            let mut failed = 0;
+            while insert(&e, &trx, 2).await.is_err() {
+                failed += 1;
+                assert!(failed < 10, "it stays unusable");
+            }
+            assert!(failed > 0, "nothing failed");
+            trx.commit().await.unwrap();
+            assert_eq!(ids(&e).await, [1, 2]);
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        m.live(async |e| assert_eq!(ids(&e).await, [1, 2]));
     });
 }
 

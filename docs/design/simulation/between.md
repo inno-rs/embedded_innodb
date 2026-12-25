@@ -6,10 +6,10 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 
 | | high | medium | low | all |
 |---|---|---|---|---|
-| none | 1 | 3 | 2 | 6 |
+| none | 1 | 1 | 2 | 4 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 2 | 1 | 0 | 3 |
-| covered | 5 | 3 | 0 | 8 |
+| covered | 5 | 5 | 0 | 10 |
 | all | 8 | 7 | 2 | 17 |
 
 # New scenarios
@@ -46,9 +46,9 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 
 | Id | What meets what | Rule | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
-| N14 | **The operating system refuses to give back the memory of evicted pages** (VM pool). A failed `madvise` is only a warning, although the pool takes the memory as released and zeroed (`buf/pool/vm_ops.rs:300`, `:343`). A failed `mmap(MAP_FIXED)`, for example at the limit of mappings, panics (`:289`) while a whole batch of pages is latched in X (`buf/pool/vm.rs`, `evict`). | The pages are evicted or stay; no page is left in X; a page that is created again is zeroed. | none | unit test with a `VmOps` that fails | medium |
+| N14 | **The operating system refuses to give back the memory of evicted pages** (VM pool). A failed `madvise` is only a warning, although the pool takes the memory as released and zeroed (`buf/pool/vm_ops.rs:300`, `:343`). A failed `mmap(MAP_FIXED)`, for example at the limit of mappings, panics (`:289`) while a whole batch of pages is latched in X (`buf/pool/vm.rs`, `evict`). | The pages are evicted or stay; no page is left in X; a page that is created again is zeroed. | covered for `madvise`: `memory_that_is_not_given_back_does_no_harm`. The pages are evicted, and a page that is created again is zeroed. `mmap(MAP_FIXED)` is only used on Unix systems other than Linux, and has no test | unit test with a `VmOps` that fails | medium |
 | N15 | **The engine outlives the runtime that started it.** The pool keeps the handle of the runtime of its creation (`buf/pool/runtime.rs:36`, `srv0engine.rs:679`). If the program ends that runtime and uses the engine from another, spawned reads never run and `sleep` panics. *Log A14* and *trees B5* are the I/O that is under way at that moment. | An error, or it works. Nobody waits for ever for a page. | covered: `a_read_fails_without_its_runtime` in every pool, and `the_engine_outlives_its_runtime`. Reads fail with an I/O error. **Fixed** (#366): the page of a read that never ran stayed latched, and the next reader waited for ever | ordinary test with two runtimes | medium |
-| N16 | **The key format changes between a crash and the restart** (`INNODB_KEY_FORMAT`, `api0eng.rs:416`), with buffered inserts, undo records and unfinished DDL of tables in the old format. | The format of an index comes only from its definition: the merge (`ibuf/ibuf0rec.rs`, `RESTORE_FIELD`), rollback and purge treat old indexes as before. | none: the tests restart with the same format | Sim: draw the format anew at each start | medium |
+| N16 | **The key format changes between a crash and the restart** (`INNODB_KEY_FORMAT`, `api0eng.rs:416`), with buffered inserts, undo records and unfinished DDL of tables in the old format. | The format of an index comes only from its definition: the merge (`ibuf/ibuf0rec.rs`, `RESTORE_FIELD`), rollback and purge treat old indexes as before. | covered: `another_key_format_after_a_crash`, without unfinished DDL | Sim: draw the format anew at each start | medium |
 | N17 | **An mtr or an extension in a small tablespace fails after `fseg_alloc_free_page_low` has entered the page into the segment** (`fsp/fsp0fsp.rs`, `Ok(FILL_NULL)` after `set_frag_page`): "no space" is returned, but the fragment page belongs to the segment now. | After `OutOfFileSpace` the number of used pages is what it was. | none: it can't happen. `fsp_alloc_free_page` has already made the file long enough for a fragment page, or it returned no page, and nothing was entered. An extent is free only if the file has all of it | unit test with a space that can't grow, then `fsp_validate` | low |
 
 # Suspected bugs
