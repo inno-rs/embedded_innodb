@@ -1,7 +1,7 @@
 # DDL that can be rolled back
 
 Step 3 of [#346](https://github.com/inno-rs/embedded_innodb/issues/346). This is
-a design. Nothing of it is implemented yet.
+a design. [Steps](#steps) says how much of it is implemented.
 
 **The rule:** before its transaction commits, a DDL statement only adds things:
 rows, trees and files. It removes things only after the commit. Until then the
@@ -471,16 +471,16 @@ Each step can be merged alone and leaves the tests green.
 2. **Files:** a rename keeps the object of the space, so that a page write that is
    under way counts for the next sync. It never overwrites a file. Creating,
    renaming and deleting sync the directory.
-3. **Tree and `PAGE_NO`** in one mini-transaction.
+3. **Tree and `PAGE_NO`** in one mini-transaction. Done.
 4. **Rollback takes the dictionary latch** in shared mode for each record, or uses
-   the one its transaction holds.
+   the one its transaction holds. Done.
 5. **Recovery of DDL transactions** (after 1): mark existing undo logs, mark
    `index_create`, read the mark from both logs, load tables during the undo. This
-   fixes the surviving row, so it should come early.
+   fixes the surviving row, so it should come early. Done.
 6. **The cache after a rollback** (after 4 and 5): remember the touched tables, load
    them again, hide uncommitted tables from others, and release the latch after the
-   rollback.
-7. **The DDL lock** (after 6).
+   rollback. Done.
+7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
    task.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception

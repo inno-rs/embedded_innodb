@@ -36,6 +36,12 @@ creation of index trees, all done inside a transaction. That is why Embedded
 InnoDB requires a *schema lock* (`ib_schema_lock_exclusive`) and a transaction for
 `ib_table_create`, and why a crash mid-DDL is cleaned up by normal rollback.
 
+Only one transaction at a time can have such changes that aren't committed. The
+next one waits when it takes the schema lock, also if the first one has given the
+lock back (`ib_schema_unlock`), and gets `DB_LOCK_WAIT_TIMEOUT` after
+`lock_wait_timeout` seconds. In 1.0.6 it would go on, and both could then wait for
+each other.
+
 ## The in-memory cache
 
 The in-memory cache (`dict_sys`) maps table names and ids to table objects, which

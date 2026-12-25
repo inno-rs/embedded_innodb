@@ -400,6 +400,9 @@ impl Srv {
     /// goes on while the dictionary latch is free (else `Interrupted`).
     pub async fn drop_tables_in_background(&self) -> Result<usize, DbErr> {
         for id in self.dict.background_drop_list() {
+            // The DDL lock, too, or it would wait for the rows of a
+            // transaction that needs the latch to end.
+            let _ddl = self.dict.lock_ddl_or(self.trx_sys.closing()).await?;
             let give_up = self.trx_sys.closing();
             let latch = self.dict.lock_data_dictionary_or(give_up).await?;
             let g = latch.mutex_guard().expect("exclusive");
