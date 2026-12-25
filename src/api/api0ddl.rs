@@ -7,7 +7,7 @@ use tracing::warn;
 
 use super::{
     ColAttr, DbErr, Error, IndexSchema, Result, TableSchema, TblFmt,
-    api0trx::Trx,
+    api0trx::{TakenLatch, Trx},
 };
 use crate::{
     data::data0types::{DATA_CUSTOM_TYPE, DATA_NOT_NULL, DATA_UNSIGNED},
@@ -70,12 +70,10 @@ pub(crate) async fn lookup_any_table(
     let t = match cached {
         Some(t) => Some(t),
         None => {
-            let latch = trx.and_then(Trx::take_latch);
-            let r = load(srv, latch.as_ref(), key).await;
-            if let (Some(t), Some(l)) = (trx, latch) {
-                t.restore_latch(l);
-            }
-            let t = r?;
+            let taken = trx.map(Trx::take_latch);
+            let latch = taken.as_ref().and_then(TakenLatch::get);
+            let t = load(srv, latch, key).await?;
+            drop(taken);
             if let Some(t) = &t {
                 srv.refresh_row_table(t.id);
             }
@@ -104,19 +102,19 @@ pub(crate) async fn with_open_table<T>(
 ) -> Result<T> {
     if let Some(t) = trx {
         t.require_engine(srv)?;
+        t.wait_unfinished().await;
     }
     let mutex = match trx {
         Some(t) if t.schema_lock_is_exclusive() => None,
         _ => Some(srv.dict.mutex_enter().await),
     };
-    let latch = trx.and_then(Trx::take_latch);
+    let taken = trx.map(Trx::take_latch);
+    let latch = taken.as_ref().and_then(TakenLatch::get);
     let r = match &mutex {
         Some(g) => load_low(srv, g, key).await,
-        None => load(srv, latch.as_ref(), key).await,
+        None => load(srv, latch, key).await,
     };
-    if let (Some(t), Some(l)) = (trx, latch) {
-        t.restore_latch(l);
-    }
+    drop(taken);
     let t = r?
         .filter(|t| {
             if t.ibd_file_missing {

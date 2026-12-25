@@ -238,6 +238,21 @@ impl DictAdapters {
                 DbErr::Error => DictErr::Error,
                 e => e.into(),
             })?;
+        let r = self.init_space(id, name, flags).await;
+        if r.is_err() {
+            // Nobody else knows of the file.
+            let _ = self.delete_space(id).await;
+        }
+        r.map(|()| id)
+    }
+
+    /// The rest of [`Self::create_space`], once space `id` has its file.
+    async fn init_space(
+        &self,
+        id: SpaceId,
+        name: &str,
+        flags: u32,
+    ) -> DictResult<()> {
         self.pool_space_added(id).await?;
         let ty = if flags != 0 {
             MlogType::MLogFileCreate2
@@ -255,7 +270,7 @@ impl DictAdapters {
         .await;
         m.commit().await?;
         r?;
-        Ok(id)
+        Ok(())
     }
 
     /// `fil_delete_tablespace`: discards the pages of `space` from the
@@ -714,6 +729,10 @@ impl DictTrx for EngineDictTrx<'_> {
 
     fn note_ddl(&self, table_id: u64, hidden: bool) {
         self.trx.note_ddl(table_id, hidden);
+    }
+
+    fn note_new_space(&self, space: SpaceId) {
+        self.trx.note_new_space(space);
     }
 
     fn check_foreigns(&self) -> bool {

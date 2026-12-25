@@ -248,6 +248,9 @@ impl<'t> Cursor<'t> {
         // table handle (it is already held under the X schema latch), so
         // DDL in progress is not seen half done.
         let srv = self.srv()?;
+        if let Some(t) = self.trx {
+            t.wait_unfinished().await;
+        }
         let _mutex = match self.trx {
             Some(t) if t.schema_lock_is_exclusive() => None,
             _ => Some(srv.dict.mutex_enter().await),
@@ -824,9 +827,7 @@ impl<'t> Cursor<'t> {
     /// cursor and returns the new table id.
     pub async fn truncate(self) -> Result<TableId> {
         let trx = self.require_writable()?;
-        if !trx.schema_lock_is_exclusive() {
-            return Err(Error::new(DbErr::SchemaNotLocked));
-        }
+        trx.require_exclusive().await?;
         let Some(l) = &self.live else {
             return not_yet("ib_cursor_truncate: detached cursor");
         };
@@ -849,6 +850,7 @@ impl<'t> Cursor<'t> {
     pub async fn lock(&mut self, mode: LckMode) -> Result<()> {
         let trx = self.require_writable()?;
         self.live()?;
+        trx.ready().await?;
         trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await
     }
 

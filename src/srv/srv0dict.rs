@@ -17,13 +17,13 @@ use crate::{
     dict::{
         dict0adapt::{DictAdapters, EngineDictTrx},
         dict0boot::{FspDictHeader, SYS_INDEXES},
-        dict0crea::{BtrBtreeOps, DictDdl},
+        dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys},
         dict0load::{DictLoader, SysKey, SysTableReader},
         dict0mem::{DictTable, FIL_NULL},
         dict0rec::SysIndexesRow,
     },
-    innodb::innodb0types::DbErr,
+    innodb::innodb0types::{DbErr, SpaceId},
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
         row0env::TableLoader,
@@ -162,6 +162,10 @@ pub async fn build_index(
         }
     }
     for mut entry in entries {
+        if trx.is_abandoned() {
+            // The index is going to be undone.
+            return Err(DbErr::Interrupted.into());
+        }
         let mut io = srv.io.mtr().await?;
         let mut rtx = RowTrx::new(trx, &srv.trx_sys, &srv.lock_sys, rt);
         let r =
@@ -388,6 +392,16 @@ impl TableLoader for AdapterTableLoader {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             self.adapters.loader(&self.sys).reload_tables(g, ids).await
+        })
+    }
+
+    fn delete_space<'a>(
+        &'a self,
+        space: SpaceId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            // A DROP of the same transaction may have deleted it already.
+            let _ = self.adapters.delete_tablespace(space).await;
         })
     }
 }

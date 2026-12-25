@@ -160,10 +160,15 @@ rolls back to that point in the same way. The transaction goes on, unless the
 error was a deadlock, which ends it as today. So a commit can't make half a
 statement permanent.
 
+CREATE TABLE and CREATE INDEX do this (`Trx::undoable` in `api0trx.rs`, #366).
+When a rollback undoes a CREATE TABLE, it also deletes the file, so that the name
+is free again.
+
 ### Dropped futures
 
-A DDL statement, and the commit or rollback of a transaction with DDL, runs in a
-task of its own. The caller waits for that task.
+A DDL statement, and the commit or rollback of a transaction with DDL, owns its
+work and shares the dictionary latch with the transaction. The caller polls it
+directly. If the caller drops it, a task takes it over (`trx0finish.rs`).
 
 - If the caller drops the future of a **statement**, the task undoes the
   statement. The next call on the transaction waits until that is done.
@@ -172,8 +177,7 @@ task of its own. The caller waits for that task.
 The task needs a runtime even if the caller has none. The engine keeps a handle of
 the runtime it was started in.
 
-Row operations are not covered. A future that is dropped in the middle of a
-mini-transaction is a separate problem (#338).
+Row operations work in the same way (#363).
 
 ### Crash
 
@@ -482,7 +486,7 @@ Each step can be merged alone and leaves the tests green.
    rollback. Done.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
-   task.
+   task. Done for CREATE TABLE and CREATE INDEX (#366).
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
 10. **Temporary file names** for CREATE, and RENAME after the commit (after 2, 6 and 9,

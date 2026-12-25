@@ -12,7 +12,7 @@ use crate::{
         dict0dict::{DdlLock, DictLatch, DictMutexGuard, DictSys},
         dict0mem::DictTable,
     },
-    innodb::innodb0types::DbErr,
+    innodb::innodb0types::{DbErr, SpaceId},
     lock::{
         lock0lock::{LockSys, LockWait},
         lock0types::LockMode,
@@ -25,7 +25,11 @@ use crate::{
         row0undo::RowUndoer,
     },
     srv::PageSplit,
-    trx::{trx0sys::TrxSys, trx0trx::Trx, trx0types::TrxSavept},
+    trx::{
+        trx0sys::TrxSys,
+        trx0trx::Trx,
+        trx0types::{TrxSavept, TrxState},
+    },
 };
 
 /// `dict_table_get`: loads a table definition that is not in the
@@ -47,6 +51,12 @@ pub trait TableLoader: Send + Sync {
         &'a self,
         g: &'a DictMutexGuard,
         ids: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// Deletes tablespace `space` of a table whose creation was undone.
+    fn delete_space<'a>(
+        &'a self,
+        space: SpaceId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
@@ -366,10 +376,13 @@ impl RowEnv {
                 _ => Ok(()),
             },
         };
-        match r {
-            Ok(()) => err,
-            Err(e) => e,
+        let e = r.err().unwrap_or(err);
+        if trx.is_abandoned() && trx.state() == TrxState::NotStarted {
+            // The transaction has ended, and nobody has heard of it. The
+            // error can be one inside of a DDL statement.
+            trx.lock_inner().failure = Some((e.clone(), 0));
         }
+        e
     }
 
     /// Waits for a lock request kept by a failed attempt. `Ok` means the

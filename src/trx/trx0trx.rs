@@ -39,7 +39,7 @@ use std::sync::{
 use crate::{
     dict::dict0dict::{DdlLock, HeldDictMutex},
     fsp::fsp0io::FspIo,
-    innodb::innodb0types::{DbErr, Lsn, TrxId},
+    innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
     trx::{
         trx0purge::trx_purge_add_update_undo_to_history,
@@ -131,6 +131,8 @@ struct DdlTable {
     table_id: u64,
     /// Whether the change hides the table from other transactions.
     hidden: bool,
+    /// The tablespace that the change created, or 0.
+    new_space: SpaceId,
 }
 
 /// The undo logs of a transaction, behind its undo mutex
@@ -389,7 +391,23 @@ impl Trx {
     pub fn note_ddl(&self, table_id: u64, hidden: bool) {
         let mut i = self.inner.lock();
         let undo_no = i.undo_no;
-        i.ddl_tables.push(DdlTable { undo_no, table_id, hidden });
+        let new_space = 0;
+        i.ddl_tables.push(DdlTable { undo_no, table_id, hidden, new_space });
+    }
+
+    /// Notes that the change of the last [`Self::note_ddl`] has created
+    /// tablespace `space`, which a rollback deletes.
+    pub fn note_new_space(&self, space: SpaceId) {
+        if let Some(t) = self.inner.lock().ddl_tables.last_mut() {
+            t.new_space = space;
+        }
+    }
+
+    /// The tablespaces that the changes of [`Self::undone_ddl`] created.
+    pub fn undone_spaces(&self, undo_no: UndoNo) -> Vec<SpaceId> {
+        let i = self.inner.lock();
+        let undone = i.ddl_tables.iter().filter(|t| t.undo_no >= undo_no);
+        undone.map(|t| t.new_space).filter(|s| *s != 0).collect()
     }
 
     /// The tables whose definitions a rollback down to `undo_no` changed
