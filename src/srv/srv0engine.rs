@@ -423,15 +423,22 @@ async fn may_be_new(file: &dyn IoFile, i: usize) {
 }
 
 /// Whether the start that created the database was cut short, so that it has no
-/// data: a database gets page 0 and a checkpoint before anything else.
-async fn creation_was_cut(
+/// data: a database gets page 0 and a checkpoint before anything else. If it was
+/// ever shut down, only its log files are new, and the start that made them was
+/// cut short.
+pub(crate) async fn creation_was_cut(
     backend: &dyn IoBackend,
     data_file: PathBuf,
     log_file: PathBuf,
 ) -> Result<bool, OsError> {
     let mode = CreateMode::OsFileOpen;
-    if is_unused(&*backend.open(data_file, mode).await?).await? {
+    let data = backend.open(data_file, mode).await?;
+    if is_unused(&*data).await? {
         return Ok(true);
+    }
+    let page0 = data.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await?;
+    if FilHeader::of(&page0).file_flush_lsn.get() != 0 {
+        return Ok(false);
     }
     let log = backend.open(log_file, mode).await?;
     for offset in [LOG_CHECKPOINT_1, LOG_CHECKPOINT_2] {
