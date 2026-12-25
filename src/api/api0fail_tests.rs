@@ -232,6 +232,8 @@ enum Op {
     Drop(String),
     CreateIndex(String, &'static str),
     DropIndex(String, &'static str),
+    /// Commits the transaction, too.
+    Truncate(String),
 }
 
 async fn run_op(db: &Db, trx: &Trx, op: &Op) -> Result<()> {
@@ -250,9 +252,17 @@ async fn run_op(db: &Db, trx: &Trx, op: &Op) -> Result<()> {
             let dict = &db.engine.srv().unwrap().dict;
             let t = dict.table_check_if_in_cache(t.as_bytes()).unwrap();
             let i = i.as_bytes();
-            let i = t.indexes.iter().find(|x| x.name.as_bytes() == i);
+            // A dropped index of that name can still be there.
+            let i = t
+                .indexes
+                .iter()
+                .find(|x| x.name.as_bytes() == i && !x.to_be_dropped);
             let id = pack_index_id(t.id, i.unwrap().id)?;
             trx.index_drop(IndexId(id)).await
+        }
+        Op::Truncate(t) => {
+            let c = db.engine.open_table(t, Some(trx)).await?;
+            c.truncate().await.map(|_| ())
         }
     }
 }
@@ -280,6 +290,7 @@ fn apply(tabs: &mut Tabs, op: &Op) {
         Op::DropIndex(t, i) => {
             tabs.get_mut(t).unwrap().indexes.remove(i);
         }
+        Op::Truncate(t) => tabs.get_mut(t).unwrap().rows.clear(),
     }
 }
 
@@ -290,7 +301,7 @@ fn random_op(d: &mut Dice, tabs: &Tabs, next: &mut u32) -> Op {
         let tab = &tabs[&t];
         let i = SECS[d.roll(3) as usize];
         let other = NAMES[d.roll(6) as usize].to_owned();
-        match d.roll(7) {
+        match d.roll(8) {
             0 | 1 if tab.parent != Some(false) => {
                 *next += 1;
                 return Op::Insert(t, *next, value(*next, 1));
@@ -306,6 +317,7 @@ fn random_op(d: &mut Dice, tabs: &Tabs, next: &mut u32) -> Op {
             6 if tabs.len() > 1 && tab.parent != Some(true) => {
                 return Op::Drop(t);
             }
+            7 if tab.parent != Some(true) => return Op::Truncate(t),
             _ => {}
         }
     }
@@ -320,6 +332,7 @@ struct Counts {
     commits: u32,
     restarts: u32,
     dropped: u32,
+    truncates: u32,
 }
 
 /// Random transactions with DDL, in which single reads fail. A statement that
@@ -342,6 +355,9 @@ async fn random_ddl_and_failed_reads(
     for round in 0..12 {
         let mut now = tabs.clone();
         let mut saved: Option<Tabs> = None;
+        // The tables if a TRUNCATE has committed the transaction, although it
+        // was dropped or got an error.
+        let mut truncated: Option<Tabs> = None;
         let trx = db.begin(TrxLevel::RepeatableRead).await;
         trx.schema_lock_exclusive().await.unwrap();
         trace.push(format!("begin {round}"));
@@ -386,6 +402,12 @@ async fn random_ddl_and_failed_reads(
             // Every operation on a file is a point where the call can be
             // dropped.
             let ddl = !matches!(op, Op::Insert(..));
+            let truncate = matches!(op, Op::Truncate(_));
+            if truncate {
+                let mut t = now.clone();
+                apply(&mut t, &op);
+                truncated = Some(t);
+            }
             let r = if ddl && d.roll(5) == 0 {
                 let mut call = pin!(run_op(&db, &trx, &op));
                 let mut left = d.roll(60);
@@ -411,11 +433,14 @@ async fn random_ddl_and_failed_reads(
                 if r.is_err() && failed {
                     n.failed += 1;
                 }
+                if truncate {
+                    break;
+                }
                 continue;
             };
             let failed = db.io.read_failed();
             trace.push(format!("  {r:?} {failed}"));
-            match r {
+            match &r {
                 Ok(()) => apply(&mut now, &op),
                 Err(e) if !failed => {
                     // An earlier failure can have left something to undo.
@@ -424,6 +449,19 @@ async fn random_ddl_and_failed_reads(
                     }
                 }
                 Err(_) => n.failed += 1,
+            }
+            if truncate && r.is_ok() {
+                n.truncates += 1;
+                tabs = now.clone();
+                break;
+            }
+            if truncate && trx.state() != TrxState::Active {
+                // All of it is undone or committed.
+                now = tabs.clone();
+                break;
+            }
+            if truncate {
+                truncated = None;
             }
         }
         if d.roll(2) == 0 {
@@ -481,6 +519,12 @@ async fn random_ddl_and_failed_reads(
         let stopped = srv.fil.flush(0).await.is_err();
         drop(srv);
         n.stops += u32::from(stopped);
+        if !stopped
+            && let Some(t) = &truncated
+            && differs(&db, dir.path(), &tabs).await.is_some()
+        {
+            tabs = t.clone();
+        }
         if !stopped && let Some(e) = differs(&db, dir.path(), &tabs).await {
             let log = trace.0.join("\n");
             return Err(format!("{e}\n{log}"));
@@ -523,16 +567,18 @@ async fn random_ddl_and_failed_reads(
             db.io.suspend();
             let _ = db.recovered().await;
             if let Some(e) = differs(&db, dir.path(), &tabs).await {
-                match either.filter(|_| stopped) {
-                    Some(t)
-                        if differs(&db, dir.path(), &t).await.is_none() =>
+                let mut found = false;
+                for t in either.into_iter().chain(truncated) {
+                    if stopped
+                        && !found
+                        && differs(&db, dir.path(), &t).await.is_none()
                     {
-                        tabs = t
+                        (tabs, found) = (t, true);
                     }
-                    _ => {
-                        let log = trace.0.join("\n");
-                        return Err(format!("after a restart: {e}\n{log}"));
-                    }
+                }
+                if !found {
+                    let log = trace.0.join("\n");
+                    return Err(format!("after a restart: {e}\n{log}"));
                 }
             }
         }

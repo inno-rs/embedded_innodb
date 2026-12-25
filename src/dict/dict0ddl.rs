@@ -6,10 +6,11 @@
 //! procedures write.
 //!
 //! As in 1.0.6, freeing an index tree is not undoable: it writes
-//! `PAGE_NO = FIL_NULL` in place (`dict_drop_index_tree`). DROP INDEX
-//! therefore leaves the tree to [`DictDdl::free_dropped_index`], after the
-//! commit. DROP TABLE frees the trees at once, so rolling it back restores
-//! rows of a table that can no longer be loaded.
+//! `PAGE_NO = FIL_NULL` in place (`dict_drop_index_tree`). So the drops and
+//! TRUNCATE leave the trees and files to [`DictDdl::free_dropped_index`], after
+//! the commit.
+
+use std::sync::Arc;
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -30,13 +31,12 @@ use crate::{
             DictName, DictTable, FIL_NULL, TEMP_INDEX_PREFIX,
         },
         dict0rec::{
-            SysColumnsRow, SysForeignColsRow, SysForeignRow, SysIndexesRow,
-            SysRec, SysTablesRow,
+            SysCols, SysColumnsRow, SysFieldsRow, SysForeignColsRow,
+            SysForeignRow, SysIndexesRow, SysRec, SysTablesRow,
         },
     },
     innodb::innodb0types::SpaceId,
     trx::trx0types::TrxDictOp,
-    ut::ut0probe::probe,
 };
 
 /// The new id of constraint `id` when its table `old` is renamed `new`,
@@ -133,8 +133,7 @@ where
         let mut row = SysIndexesRow::from_rec(rec)?;
         self.delete_fields(trx, row.id).await?;
         row.table_id = DROPPED_INDEX_TABLE_ID;
-        let sc =
-            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
         let si = self.sys_table(SYS_INDEXES)?;
         let key = key_of(&si, rec);
         self.store.update(trx.id(), &si, &key, row.to_rec(sc)).await
@@ -202,6 +201,14 @@ where
         {
             return Err(DictErr::CannotDropConstraint);
         }
+        self.note_dropped_table(trx, &table);
+        self.drop_table_rows(g, trx, name).await?;
+        self.sys.table_set_dropped(table.id)
+    }
+
+    /// Notes that the transaction drops `table`, or replaces it by an empty
+    /// one.
+    fn note_dropped_table<T: DictTrx>(&self, trx: &T, table: &DictTable) {
         trx.note_ddl(table.id, false);
         // Only the clustered index of a file keeps a row. An index that this
         // transaction has dropped before has one of its own.
@@ -216,8 +223,24 @@ where
                 directory: None,
             });
         }
-        self.drop_table_rows(g, trx, name).await?;
-        self.sys.table_set_dropped(table.id)
+    }
+
+    /// Does what is needed with row `rec` of SYS_INDEXES when its table is
+    /// dropped, and deletes its rows of SYS_FIELDS.
+    async fn drop_index_row<T: DictTrx>(
+        &self,
+        trx: &T,
+        rec: &SysRec,
+    ) -> DictResult<()> {
+        let row = SysIndexesRow::from_rec(rec)?;
+        // A file goes with all its trees, together with the clustered one.
+        if row.space == 0 || row.type_ & DICT_CLUSTERED != 0 {
+            return self.leave_tree(trx, rec).await;
+        }
+        self.delete_fields(trx, row.id).await?;
+        let si = self.sys_table(SYS_INDEXES)?;
+        let key = key_of(&si, rec);
+        self.store.delete_mark(trx.id(), &si, &key).await.map(drop)
     }
 
     /// `DROP_TABLE_PROC`.
@@ -251,15 +274,7 @@ where
         let si = self.sys_table(SYS_INDEXES)?;
         let key = SysKey::Eq(table_id.to_be_bytes().to_vec());
         for rec in self.rows(&si, key.clone()).await? {
-            let row = SysIndexesRow::from_rec(&rec)?;
-            // A file goes with all its trees, together with the clustered one.
-            if row.space == 0 || row.type_ & DICT_CLUSTERED != 0 {
-                self.leave_tree(trx, &rec).await?;
-            } else {
-                self.delete_fields(trx, row.id).await?;
-                let key = key_of(&si, &rec);
-                self.store.delete_mark(trx.id(), &si, &key).await?;
-            }
+            self.drop_index_row(trx, &rec).await?;
         }
         let sc = self.sys_table(SYS_COLUMNS)?;
         self.delete_rows(trx, &sc, key).await?;
@@ -345,7 +360,8 @@ where
         let row = SysIndexesRow::from_rec(rec)?;
         if row.space != 0 && row.type_ & DICT_CLUSTERED != 0 {
             let space = row.space;
-            if self.fil.space_for_table_exists(space, &row.name, false).await?
+            // `true`: no search for a file, as in `drop_index_tree`.
+            if self.fil.space_for_table_exists(space, &row.name, true).await?
                 && !self.fil.delete_tablespace(space).await
             {
                 return Err(DictErr::Error);
@@ -465,8 +481,7 @@ where
         old: &[u8],
         new: &[u8],
     ) -> DictResult<()> {
-        let sc =
-            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
         // UPDATE SYS_TABLES SET NAME = :new WHERE NAME = :old
         let st = self.sys_table(SYS_TABLES)?;
         for rec in self.rows(&st, SysKey::Eq(old.to_vec())).await? {
@@ -545,156 +560,106 @@ where
         Ok(())
     }
 
-    /// `ddl_truncate_table`: new trees for every index (in a new
-    /// tablespace for a single-table tablespace), a new table id in
-    /// SYS_TABLES, SYS_COLUMNS and SYS_INDEXES, a commit, and the new id in
-    /// the cache.
+    /// `ddl_truncate_table`: gives table `name` new ids, for itself and its
+    /// indexes, and new empty trees, in a new tablespace if it has one of its
+    /// own. The old table stays in the cache without a name until its trees
+    /// are freed after the commit, as after a DROP. 1.0.6 empties the trees in
+    /// place, which a rollback or a crash can't undo, and commits here. Returns
+    /// the old table and the new one.
     pub async fn truncate_table<T: DictTrx>(
         &self,
         latch: &DictLatch,
         trx: &T,
         name: &[u8],
-    ) -> DictResult<()> {
+    ) -> DictResult<(Arc<DictTable>, Arc<DictTable>)> {
         let g = Self::x(latch)?;
-        let Some(table) = self.loader().table_get_low(g, name).await? else {
+        let Some(old) = self.loader().table_get_low(g, name).await? else {
             return Err(DictErr::TableNotFound);
         };
         if trx.check_foreigns()
-            && self.sys.table_referenced_by_other(&table, false).is_some()
+            && self.sys.table_referenced_by_other(&old, false).is_some()
         {
             return Err(DictErr::Error);
         }
-        if table.shared.n_foreign_key_checks_running() > 0 {
+        if old.shared.n_foreign_key_checks_running() > 0 {
             return Err(DictErr::Error);
         }
-        // Remove all locks except the table-level S and X locks.
-        self.fil.remove_all_locks_on_table(table.id, false);
-        // A dropped index has no root in the new trees, and its old one may
-        // become the root of another index. Its tree is freed separately.
-        self.sys.update_table(table.id, |t| {
-            t.indexes.retain(|i| !i.to_be_dropped);
-            Ok(())
-        })?;
-        let mut recreate_space: SpaceId = 0;
-        if table.space != 0 && table.dir_path_of_temp_table.is_none() {
-            match self.fil.recreate_tablespace(table.space, &table.name).await
-            {
-                Ok(Some(space)) => {
-                    recreate_space = space;
-                    self.sys.update_table(table.id, |t| {
-                        t.space = space;
-                        for i in &mut t.indexes {
-                            std::sync::Arc::make_mut(i).space = space;
-                        }
-                        Ok(())
-                    })?;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.sys.update_table(table.id, |t| {
-                        t.ibd_file_missing = true;
-                        Ok(())
-                    })?;
-                    return Err(DictErr::Error);
-                }
-            }
+        self.note_dropped_table(trx, &old);
+        let id = self.hdr.get_new_id(DictHdrId::Table).await?;
+        trx.note_ddl(id, true);
+        let mut space = 0;
+        if old.space != 0 {
+            space = self
+                .fil
+                .create_tablespace(&old.name, old.space_flags())
+                .await?;
+            trx.note_new_space(space);
         }
-        // dict_truncate_index_tree for each SYS_INDEXES row.
+        self.renumber_rows(trx, name, id, space).await?;
+        // The table of now, by the names of the indexes.
         let si = self.sys_table(SYS_INDEXES)?;
-        let key = SysKey::Eq(table.id.to_be_bytes().to_vec());
-        for rec in self.rows(&si, key.clone()).await? {
+        let sf = self.sys_table(SYS_FIELDS)?;
+        let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let key = SysKey::Eq(old.id.to_be_bytes().to_vec());
+        for rec in self.rows(&si, key).await? {
             let mut row = SysIndexesRow::from_rec(&rec)?;
-            let drop = recreate_space == 0 && row.page_no != FIL_NULL;
-            let space = if drop { row.space } else { recreate_space };
-            if space != 0
-                && !self
-                    .fil
-                    .space_for_table_exists(space, &table.name, false)
-                    .await?
-            {
-                continue;
-            }
-            if drop {
-                self.store.drop_index_tree(self.btr, &si, &row).await?;
-            } else {
-                self.store
-                    .write_index_page_no(&si, table.id, row.id, FIL_NULL)
-                    .await?;
-            }
-            if table.index_on_id(row.id).is_none() {
-                continue;
-            }
+            let key = SysKey::Eq(row.id.to_be_bytes().to_vec());
+            let fields = self.rows(&sf, key).await?;
+            self.drop_index_row(trx, &rec).await?;
+            row.table_id = id;
+            row.id = self.hdr.get_new_id(DictHdrId::Index).await?;
             row.space = space;
+            row.page_no = FIL_NULL;
+            self.store.insert(trx.id(), &si, row.to_rec(sc)).await?;
+            for f in &fields {
+                let mut f = SysFieldsRow::from_rec(f)?;
+                f.index_id = row.id;
+                self.store.insert(trx.id(), &sf, f.to_rec(sc)).await?;
+            }
             let root = self
                 .store
-                .create_index_tree(self.btr, &si, &row, table.is_comp())
+                .create_index_tree(self.btr, &si, &row, old.is_comp())
                 .await?;
-            self.sys.index_set_page(table.id, row.id, root)?;
-        }
-        let new_id = self.hdr.get_new_id(DictHdrId::Table).await?;
-        let space = self
-            .sys
-            .table_get_on_id_in_cache(table.id)
-            .map_or(table.space, |t| t.space);
-        match self.renumber_rows(trx, table.id, new_id, space).await {
-            Ok(()) => {
-                trx.commit().await?;
-                probe!(DdlCommitted {});
-                self.sys.table_change_id_in_cache(table.id, new_id)
-            }
-            Err(_) => {
-                trx.rollback().await?;
-                Err(DictErr::Error)
+            if root == FIL_NULL {
+                return Err(DictErr::OutOfFileSpace);
             }
         }
+        self.sys.table_set_dropped(old.id)?;
+        let new = self.loader().table_get_low(g, name).await?;
+        let new = new.ok_or(DictErr::Corruption)?;
+        self.sys.table_set_truncated(&old, new.id)?;
+        let new = self.sys.table_get_on_id_in_cache(new.id);
+        let new = new.ok_or(DictErr::Corruption)?;
+        new.shared.set_ddl_trx(trx.id());
+        Ok((old, new))
     }
 
-    /// `RENUMBER_TABLESPACE_PROC`.
+    /// `RENUMBER_TABLESPACE_PROC`: gives the rows of table `name` in
+    /// SYS_TABLES and SYS_COLUMNS the table id `id` and space `space`.
     async fn renumber_rows<T: DictTrx>(
         &self,
         trx: &T,
-        old_id: u64,
-        new_id: u64,
+        name: &[u8],
+        id: u64,
         space: SpaceId,
     ) -> DictResult<()> {
-        let sc =
-            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
         let st = self.sys_table(SYS_TABLES)?;
-        let id_ind = st.indexes.get(1).ok_or(DictErr::Corruption)?;
-        let old_key = old_id.to_be_bytes().to_vec();
-        let names: Vec<Vec<u8>> = self
-            .store
-            .scan(&st, id_ind, &SysKey::Eq(old_key.clone()))
-            .await?
-            .iter()
-            .filter(|r| !r.deleted)
-            .map(|r| r.field(1).map(<[u8]>::to_vec))
-            .collect::<DictResult<_>>()?;
-        for n in names {
-            for rec in self.rows(&st, SysKey::Eq(n)).await? {
-                let mut row = SysTablesRow::from_rec(&rec)?;
-                row.id = new_id;
-                row.space = space;
-                self.store
-                    .update(trx.id(), &st, &key_of(&st, &rec), row.to_rec(sc))
-                    .await?;
-            }
-        }
+        let rec = self.rows(&st, SysKey::Eq(name.to_vec())).await?.pop();
+        let rec = rec.ok_or(DictErr::Corruption)?;
+        let mut row = SysTablesRow::from_rec(&rec)?;
+        let old_key = SysKey::Eq(row.id.to_be_bytes().to_vec());
+        row.id = id;
+        row.space = space;
+        self.store
+            .update(trx.id(), &st, &key_of(&st, &rec), row.to_rec(sc))
+            .await?;
         let scol = self.sys_table(SYS_COLUMNS)?;
-        for rec in self.rows(&scol, SysKey::Eq(old_key.clone())).await? {
+        for rec in self.rows(&scol, old_key).await? {
             let mut row = SysColumnsRow::from_rec(&rec)?;
-            row.table_id = new_id;
+            row.table_id = id;
             self.store
                 .update(trx.id(), &scol, &key_of(&scol, &rec), row.to_rec(sc))
-                .await?;
-        }
-        let si = self.sys_table(SYS_INDEXES)?;
-        for rec in self.rows(&si, SysKey::Eq(old_key)).await? {
-            let mut row = SysIndexesRow::from_rec(&rec)?;
-            row.table_id = new_id;
-            row.space = space;
-            self.store
-                .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
                 .await?;
         }
         Ok(())

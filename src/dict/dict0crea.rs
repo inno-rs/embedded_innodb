@@ -276,15 +276,6 @@ pub trait DdlFil: DictFil {
         table: &DictName,
     ) -> impl Future<Output = bool> + Send;
 
-    /// TRUNCATE of a single-table tablespace: `fil_discard_tablespace`
-    /// and a new tablespace with the same flags. `None` if the space does
-    /// not exist (the trees are then truncated in place).
-    fn recreate_tablespace(
-        &self,
-        space: SpaceId,
-        name: &DictName,
-    ) -> impl Future<Output = DictResult<Option<SpaceId>>> + Send;
-
     /// `fil_mkdir` (`ib_database_create`).
     fn mkdir(&self, _db: &str) -> impl Future<Output = bool> + Send {
         async { true }
@@ -474,8 +465,7 @@ where
         trx.note_ddl(table.id, true);
         table.shared.set_ddl_trx(trx.id());
         if file_per_table {
-            let flags = table.flags & !(!0u32 << DICT_TF_BITS);
-            let flags = if flags == DICT_TF_COMPACT { 0 } else { flags };
+            let flags = table.space_flags();
             table.space =
                 self.fil.create_tablespace(&table.name, flags).await?;
             trx.note_new_space(table.space);

@@ -84,16 +84,19 @@
 <tr><td>RENAME TABLE</td><td>The old name. The file never had another.</td><td>The new name</td></tr>
 <tr><td>DROP INDEX</td><td>The index, whole</td><td>No index. The tree is freed soon after the start.</td></tr>
 <tr><td>DROP TABLE</td><td>The table, whole, whichever step the drop had reached</td><td>No table. Its trees or its file go soon after the start.</td></tr>
-<tr><td>TRUNCATE</td><td>Possibly a table that can't be opened</td><td>The empty table</td></tr>
+<tr><td>TRUNCATE</td><td>The table, whole</td><td>The empty table. The old trees or the old file go soon after the start.</td></tr>
 </table>
 </div>
 <p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. Whatever deletes something or renames a file always waits for it.</p>
 <p>The start also tidies up the files. If no table uses the tablespace of a <code>#ddl-</code> file, the file is deleted. If the crash came after the commit but before the file got its new name, the start gives it that name now. Until then the table isn't lost, because the engine recognises a file by the number of the tablespace in its first page, whatever the file is called.</p>
 <p>Sometimes the name is already taken by a file that belongs to no table, perhaps one that somebody has copied there. The engine doesn't touch that file. The table goes on with the file name it has, and each start tries again. InnoDB 1.0.6 finds a table only by its file name, so it couldn't open this one.</p>
 
-<h2>What is still to come</h2>
-<p>TRUNCATE still breaks the rule. It frees trees and deletes the file before the commit, as 1.0.6 does. It avoids the question of a rollback by committing itself, but a crash in the middle can still cost you the table.</p>
-<p>The plan is that TRUNCATE makes a new, empty table next to the old one and drops the old one like DROP TABLE. This isn't in the engine yet.</p>
+<h2>TRUNCATE</h2>
+<p>TRUNCATE could delete all rows one by one, but that would take long. It would be quicker to free the trees at once, as 1.0.6 does. But a crash in the middle can then cost you the table.</p>
+<p>So it is a CREATE and a DROP under one name. It makes a new, empty table next to the old one, with new numbers and, if the table has one, a new file. The old table gets a note under table 0, as with DROP TABLE. The commit swaps the two in one moment. Then the old file goes, and the new one gets its name.</p>
+<p>As in 1.0.6, TRUNCATE commits by itself. That includes everything your transaction has done before it. A rollback after a successful TRUNCATE has nothing left to undo.</p>
+<p>If it fails, the table still has all its rows, and your transaction is still open with its earlier changes. There is one exception: if the commit itself fails, all of the transaction is undone. If the machine crashes, you find either all the rows or an empty table.</p>
+<p>A cursor that is open on the table reads nothing more from its old place. Once you position it anew, it is on the new table. The space of the old one is freed when no cursor uses it any more.</p>
 
 <p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design, with the parts that are still planned, is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
 </main>

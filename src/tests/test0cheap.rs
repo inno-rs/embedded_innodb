@@ -926,11 +926,11 @@ fn the_power_fails_during_a_drop(database: bool) {
     });
 }
 
-/// *Tables C8 to C10:* the power fails at each step of a TRUNCATE. The table
-/// is whole or empty then, and can be used.
+/// *Tables C8 to C10:* the power fails at each step of a transaction with a new
+/// row and a TRUNCATE, which commits it. The table is empty then, or as before
+/// the transaction, and can be used.
 #[test]
-#[ignore = "known bug, #366: a TRUNCATE is not crash safe"]
-fn bug_the_power_fails_during_a_truncate() {
+fn the_power_fails_during_a_truncate() {
     Machine::run(|m| {
         let mut bad = Vec::new();
         for own_file in [true, false] {
@@ -951,7 +951,13 @@ fn bug_the_power_fails_during_a_truncate() {
                 let mut truncated = false;
                 m.live(async |e| {
                     m.disk.fail_after(n);
-                    e.table_truncate("db/x").await.unwrap();
+                    let trx = begin(&e).await;
+                    let op = Op::Put("db/x".into(), 9, (1, 0));
+                    dml(&e, &trx, &op, false).await.unwrap();
+                    trx.schema_lock_exclusive().await.unwrap();
+                    let x = e.open_table("db/x", Some(&trx)).await.unwrap();
+                    x.truncate().await.unwrap();
+                    trx.commit().await.unwrap();
                     truncated = true;
                 });
                 m.live_until(false, async |e| {
@@ -1140,18 +1146,102 @@ fn the_power_fails_during_a_drop_table() {
     });
 }
 
-/// *Log I8:* the pages of a dropped table have left the pool without being
-/// written, its file can't be deleted, and a checkpoint passes the log of these
-/// pages. After a power failure nobody uses the file, and it goes.
+/// *Log I10:* each operation on a file fails in its turn during a TRUNCATE,
+/// once or from then on. The table is whole after an error, unless that came
+/// after the commit, and else it is empty, in the running engine and at the next
+/// start.
 #[test]
-fn a_checkpoint_before_the_file_of_a_drop_is_deleted() {
+fn each_error_during_a_truncate() {
+    for (op, file) in [
+        ("write", "ib_logfile"),
+        ("fsync", "ib_logfile"),
+        ("write", "ibdata"),
+        ("write", ".ibd"),
+        ("fsync", ".ibd"),
+        ("open", ".ibd"),
+        ("set_len", ".ibd"),
+        ("delete", ".ibd"),
+        ("rename", ""),
+        ("sync_dir", ""),
+    ] {
+        for times in [1, u64::MAX] {
+            truncate_with_errors(op, file, times);
+        }
+    }
+}
+
+fn truncate_with_errors(op: &'static str, file: &'static str, times: u64) {
+    Machine::run_with_errors(|m| {
+        m.live(async |e| {
+            new_x(&e, true).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let files = m.disk.files();
+        for skip in 0.. {
+            let at = format!("{times} times {op} on {file} after {skip}");
+            let m = m.with_files(&files);
+            let (mut n_errors, mut done) = (0, false);
+            m.live(async |e| {
+                m.disk.fail(op, file, skip, times);
+                let r = e.table_truncate("db/x").await;
+                n_errors = m.disk.n_errors();
+                assert!(r.is_ok() || n_errors > 0, "{at}: {r:?}");
+                done = r.is_ok();
+                m.disk.repair();
+                // Without its log the engine has stopped.
+                if file != "ib_logfile" || n_errors == 0 {
+                    let want = if done { 0 } else { 1 };
+                    assert_eq!(n_rows_of_x(&e).await, Some(want), "{at}");
+                    put_x(&e, 2).await;
+                }
+            });
+            m.live(async |e| {
+                let n = n_rows_of_x(&e).await.unwrap();
+                match file {
+                    "ib_logfile" if n_errors > 0 => {
+                        assert!(n == 0 || n == 1 && !done, "{at}: {n}")
+                    }
+                    _ => assert_eq!(n, if done { 1 } else { 2 }, "{at}"),
+                }
+                put_x(&e, 3).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let temp = |f: &PathBuf| {
+                    let name = f.file_name().unwrap().to_str().unwrap();
+                    name.starts_with("#ddl")
+                };
+                assert!(!m.disk.files().keys().any(temp), "{at}");
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            if n_errors == 0 {
+                break;
+            }
+        }
+    });
+}
+
+/// *Log I8:* the pages of a dropped or truncated table have left the pool
+/// without being written, its file can't be deleted, and a checkpoint passes
+/// the log of these pages. After a power failure nobody uses the file, and it
+/// goes.
+#[test]
+fn a_checkpoint_before_the_file_of_a_table_is_deleted() {
+    checkpoint_before_the_deletion(true);
+    checkpoint_before_the_deletion(false);
+}
+
+fn checkpoint_before_the_deletion(drops: bool) {
+    let found = |n| (n > 0 || !drops).then_some(n);
     Machine::run_with_errors(|m| {
         let has_file =
             || m.disk.files().keys().any(|f| f.ends_with("db/x.ibd"));
         m.live(async |e| {
             new_x(&e, true).await;
             m.disk.fail("delete", "x.ibd", 0, 1);
-            drop_x(&e, true).await;
+            if drops {
+                drop_x(&e, true).await;
+            } else {
+                e.table_truncate("db/x").await.unwrap();
+            }
             assert_eq!(m.disk.n_errors(), 1);
             let srv = e.srv().unwrap();
             let pool = &srv.stack.pool;
@@ -1160,8 +1250,12 @@ fn a_checkpoint_before_the_file_of_a_drop_is_deleted() {
         });
         assert!(has_file());
         m.live(async |e| {
-            assert_eq!(n_rows_of_x(&e).await, None);
-            new_x(&e, true).await;
+            assert_eq!(n_rows_of_x(&e).await, found(0));
+            if drops {
+                new_x(&e, true).await;
+            } else {
+                put_x(&e, 1).await;
+            }
             put_x(&e, 2).await;
             assert_eq!(n_rows_of_x(&e).await, Some(2));
             e.shutdown(ShutdownMode::Normal).await.unwrap();

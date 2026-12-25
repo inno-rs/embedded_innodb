@@ -8,8 +8,8 @@ use rstest::rstest;
 
 use super::{
     api0meet_tests::{
-        begin, cascade, create, ddl, delete, delete_with, find, insert,
-        insert_with, rows, start, update, update_with, waits,
+        begin, cascade, create, ddl, delete, delete_with, find, index_id,
+        insert, insert_with, rows, start, update, update_with, waits,
     },
     *,
 };
@@ -1055,6 +1055,235 @@ async fn the_own_cursor_after_an_undone_drop(
     let n = if end == "commit" { 14 } else { 10 };
     assert_eq!(rows(&e, "db/t").await.len(), n);
     assert!(!e.srv().unwrap().dict.has_dropped_indexes());
+}
+
+/// A table is truncated twice while cursors have it open. What a cursor has
+/// open stays until the last one has gone on to the new table or is closed,
+/// also after a crash, and then the new file gets the name.
+#[rstest]
+#[tokio::test]
+async fn cursors_on_a_truncated_table(
+    #[values(true, false)] own: bool,
+    #[values(true, false)] crash: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let other = e.open_table("db/t", None).await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let n_rows = if own { 1 } else { 2 };
+    assert_eq!(n_left(&srv).await, 2 * n_rows);
+    assert_eq!(n_files(dir.path()), if own { 3 } else { 0 });
+    if crash {
+        drop(srv);
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        drop((c, other));
+        drop(trx);
+    } else {
+        assert_eq!(c.first().await.unwrap_err(), DbErr::EndOfIndex);
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert_eq!(n_left(&srv).await, n_rows);
+        drop(other);
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert_eq!(n_left(&srv).await, 0);
+        c.lock(LckMode::Ix).await.unwrap();
+        insert_with(&mut c, (1, 1, 0)).await.unwrap();
+        drop((c, srv));
+        trx.commit().await.unwrap();
+        assert_eq!(rows(&e, "db/t").await.len(), 1);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    let e = start_with(dir.path(), own).await;
+    all_freed(&e).await;
+    assert_eq!(rows(&e, "db/t").await.len(), !crash as usize);
+    assert_eq!(n_files(dir.path()), own as usize);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(dir.path().join("db/t.ibd").exists(), own);
+}
+
+/// A TRUNCATE without its commit, also of a table that others refer to.
+async fn truncate_low(e: &Engine, d: &Trx, name: &str) {
+    let trx = d.itrx().unwrap();
+    let mut ops = SrvDdl::new(e.srv().unwrap(), trx).await.unwrap();
+    ops.dtrx.check_foreigns = false;
+    let taken = d.take_latch();
+    let (ddl, latch) = (ops.ddl(), taken.get().unwrap());
+    let name = name.as_bytes();
+    ddl.truncate_table(latch, &ops.dtrx, name).await.unwrap();
+}
+
+/// A transaction changes a row, drops an index and truncates the table. Undone,
+/// all of it is back, with the tree of the index. Committed, all of it is gone,
+/// and a new index can have the name.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncate_after_an_index_drop(
+    #[values(true, false)] undone: bool,
+    #[values(true, false)] own: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    let before = rows(&e, "db/t").await;
+    let by_b = index_id(&e, "db/t", "by_b").await;
+    let d = ddl(&e).await;
+    update(&e, &d, "db/t", 3, (100, 100)).await.unwrap();
+    d.index_drop(by_b).await.unwrap();
+    if undone {
+        truncate_low(&e, &d, "db/t").await;
+        d.rollback().await.unwrap();
+    } else {
+        let t = e.open_table("db/t", Some(&d)).await.unwrap();
+        t.truncate().await.unwrap();
+        // There is nothing left to undo.
+        d.rollback().await.unwrap();
+    }
+    for _ in 0..2 {
+        all_freed(&e).await;
+        let want = if undone { &before[..] } else { &[] };
+        assert_eq!(rows(&e, "db/t").await, want);
+        let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t");
+        let there = t.unwrap().indexes.iter().any(|i| i.name == "by_b");
+        assert_eq!(there, undone);
+        assert_eq!(n_files(dir.path()), own as usize);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start_with(dir.path(), own).await;
+    }
+    if !undone {
+        let d = ddl(&e).await;
+        let mut s = d.index_schema_create("by_b", "db/t").await.unwrap();
+        s.add_col("b", 0).unwrap();
+        d.index_create(&s).await.unwrap();
+        d.commit().await.unwrap();
+    }
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (50, 50, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+    let n = if undone { 11 } else { 1 };
+    assert_eq!(rows(&e, "db/t").await.len(), n);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Parents without children are truncated with the check off, which is
+/// committed or undone. The constraint then links both tables of now in the
+/// cache, without a restart.
+#[rstest]
+#[tokio::test]
+async fn a_truncate_of_the_parents(#[values(true, false)] undone: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 0).await;
+    cascade(&e, "db/c").await;
+    let d = ddl(&e).await;
+    truncate_low(&e, &d, "db/p").await;
+    if undone {
+        d.rollback().await.unwrap();
+    } else {
+        d.commit().await.unwrap();
+    }
+    let trx = begin(&e).await;
+    if !undone {
+        let r = insert(&e, &trx, "db/c", (20, 5, 0)).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+        insert(&e, &trx, "db/p", (5, 5, 0)).await.unwrap();
+    }
+    insert(&e, &trx, "db/c", (20, 5, 0)).await.unwrap();
+    delete(&e, &trx, "db/p", 5).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/c").await, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table that refers to itself is truncated, and that is committed or undone.
+/// The constraint holds for the rows of now.
+#[rstest]
+#[tokio::test]
+async fn a_truncate_of_parents_and_children(
+    #[values(true, false)] undone: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    cascade(&e, "db/p").await;
+    let d = ddl(&e).await;
+    if undone {
+        truncate_low(&e, &d, "db/p").await;
+        d.rollback().await.unwrap();
+    } else {
+        let t = e.open_table("db/p", Some(&d)).await.unwrap();
+        t.truncate().await.unwrap();
+        d.commit().await.unwrap();
+    }
+    let trx = begin(&e).await;
+    let r = insert(&e, &trx, "db/p", (20, 5, 0)).await;
+    assert_eq!(r.is_ok(), undone);
+    if !undone {
+        assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+        insert(&e, &trx, "db/p", (5, 5, 0)).await.unwrap();
+        insert(&e, &trx, "db/p", (20, 5, 0)).await.unwrap();
+    }
+    // Its child goes with it.
+    delete(&e, &trx, "db/p", 5).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/p").await.len(), if undone { 9 } else { 0 });
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The constraint of a table holds after a TRUNCATE of the children, which is
+/// committed or undone.
+#[rstest]
+#[tokio::test]
+async fn a_foreign_key_after_a_truncate(#[values(true, false)] undone: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    if undone {
+        let d = ddl(&e).await;
+        truncate_low(&e, &d, "db/c").await;
+        d.rollback().await.unwrap();
+    } else {
+        e.table_truncate("db/c").await.unwrap();
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/c", (3, 3, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+    }
+    let n = rows(&e, "db/c").await.len();
+    assert_eq!(n, if undone { 10 } else { 1 });
+    let trx = begin(&e).await;
+    let r = insert(&e, &trx, "db/c", (50, 50, 0)).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+    delete(&e, &trx, "db/p", 3).await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/c").await.len(), n - 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table gets children while its TRUNCATE waits for a lock. They keep their
+/// parents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_comes_while_a_truncate_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/p", (50, 50, 0)).await.unwrap();
+    let other = e.clone();
+    let task = tokio::spawn(async move { other.table_truncate("db/p").await });
+    assert!(waits(&e, &task, 1).await);
+    cascade(&e, "db/c").await;
+    holder.commit().await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err().code(), DbErr::Error);
+    assert_eq!(rows(&e, "db/p").await.len(), 11);
+    assert_eq!(rows(&e, "db/c").await.len(), 10);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

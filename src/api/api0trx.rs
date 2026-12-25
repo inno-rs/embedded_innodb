@@ -48,6 +48,7 @@ use crate::{
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
+    ut::ut0probe::probe,
     ut::ut0sync::{AsyncMutexGuard, AtomicBool, Ordering},
 };
 
@@ -325,26 +326,6 @@ impl Trx {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
-        self.ddl(true, f).await
-    }
-
-    /// Runs the DDL statement `f`, which ends even if its caller drops it. The
-    /// caller has the turn.
-    ///
-    /// `undo` is the case of [`Self::undoable`]. A drop or a truncation frees
-    /// trees and deletes files at once, so that it can't be undone. If its
-    /// caller drops it, it is finished, except that it gives up waiting for a
-    /// lock. This is temporary: once the trees are freed after the commit
-    /// (#366, steps 5 to 8), these can be undone too.
-    async fn ddl<T, F>(
-        &self,
-        undo: bool,
-        f: impl FnOnce(Arc<Srv>, Shared) -> F + Send + 'static,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = Result<T>> + Send + 'static,
-    {
         self.ready().await?;
         let srv = self.engine.srv_to_change()?.clone();
         let t = self.itrx()?.clone();
@@ -359,28 +340,14 @@ impl Trx {
             if srv.trx_sys.check_open().is_err() {
                 return Ok(r);
             }
-            if undo {
-                let is_abandoned = t.is_abandoned();
-                #[cfg(all(test, innodb_shuttle))]
-                let is_abandoned =
-                    is_abandoned && !bug_is_planted(DROPPED_CALL_KEPT);
-                // Nobody gets the result of a dropped statement.
-                if r.is_err() || is_abandoned {
-                    let mut undo = srv.row_env().undoer();
-                    t.general_rollback(Some(savept), &mut undo).await?;
-                }
-            } else if let Err(e) = &r
-                && t.is_abandoned()
-                // It has given up waiting, or there is no such table.
-                && !matches!(
-                    e.code(),
-                    DbErr::Interrupted | DbErr::TableNotFound
-                )
-            {
-                tracing::error!("a dropped DDL statement failed: {e:?}");
-                // It may have stopped halfway, and nobody has heard of it.
-                let mut i = t.lock_inner();
-                i.failure.get_or_insert((innodb0types::DbErr::Error, 0));
+            let is_abandoned = t.is_abandoned();
+            #[cfg(all(test, innodb_shuttle))]
+            let is_abandoned =
+                is_abandoned && !bug_is_planted(DROPPED_CALL_KEPT);
+            // Nobody gets the result of a dropped statement.
+            if r.is_err() || is_abandoned {
+                let mut undo = srv.row_env().undoer();
+                t.general_rollback(Some(savept), &mut undo).await?;
             }
             Ok(r)
         };
@@ -537,10 +504,7 @@ impl Trx {
                 if dropped {
                     // Whatever `flush_log_at_trx_commit` says.
                     srv.log.flush_up_to(srv.log.get_lsn()).await?;
-                    // Else the background task tries again.
-                    if let Err(e) = srv.free_dropped_indexes(false).await {
-                        tracing::warn!("freeing a dropped index: {e:?}");
-                    }
+                    srv.try_to_free_dropped_indexes().await;
                 }
                 srv.name_files(&t).await?;
                 Ok(lsn)
@@ -666,8 +630,33 @@ impl Trx {
             Ok(OpenHandle::new(t.dict.shared.clone()))
         })
         .await?;
-        self.lock_table_wait(table_id.0, lock_mode(mode)).await?;
-        check_is_there(srv, table_id.0, &open.0)
+        self.lock_table_now(table_id.0, &open.0, lock_mode(mode)).await
+    }
+
+    /// Locks table `id`, or if it was truncated during the wait, the table
+    /// under its new id. `DB_TABLE_NOT_FOUND` if it is dropped.
+    pub(crate) async fn lock_table_now(
+        &self,
+        mut id: u64,
+        table: &TableShared,
+        mode: LockMode,
+    ) -> Result<()> {
+        let srv = self.engine.srv()?;
+        loop {
+            let r = self.lock_table_wait(id, mode).await;
+            if let Err(e) = &r
+                && e.code() != DbErr::TableNotFound
+            {
+                return r;
+            }
+            match table.truncated_id() {
+                Some(now) if now != id => id = now,
+                _ => {
+                    r?;
+                    return check_is_there(srv, id, table);
+                }
+            }
+        }
     }
 
     /// `ib_schema_lock_shared`: always succeeds in 1.0.6, even when the
@@ -802,7 +791,8 @@ impl Trx {
         }
     }
 
-    /// A transaction for [`keep_table_lock`].
+    /// A transaction that keeps the lock on a truncated table, which the
+    /// commit would free, until the old table is gone from the cache.
     async fn begin_keeper(&self) -> Result<Trx> {
         Trx::begin(self.engine.clone(), TrxLevel::ReadCommitted).await
     }
@@ -811,52 +801,81 @@ impl Trx {
     /// schema latch): X-locks the table, truncates it and commits; returns
     /// the table's new id. During the lock wait another table can get the
     /// name. With `same`, that is an error, else that one is truncated.
+    ///
+    /// If the TRUNCATE fails, it is undone. If its commit fails, so is the
+    /// whole transaction.
+    ///
+    /// The old trees or file are left to the caller, who may give up the latch
+    /// for that, or to the background task.
     pub(crate) async fn truncate_low(
         &self,
         table: Arc<DictTable>,
         same: bool,
     ) -> Result<TableId> {
-        self.ddl(false, async move |srv, trx| {
+        let truncated = self.undoable(async move |srv, trx| {
             let name = table.name.to_string();
             let table_id = trx.lock_table_ddl(&table, LockMode::X).await?;
             // Not `table`: during the lock wait it may have been replaced.
-            let shared = match srv.dict.table_get_on_id_in_cache(table_id) {
-                Some(t) => t.shared.clone(),
-                None => table.shared.clone(),
-            };
-            if same && !Arc::ptr_eq(&shared, &table.shared) {
+            let now = srv.dict.table_get_on_id_in_cache(table_id);
+            if same
+                && now.is_some_and(|t| !t.shared.is_same_table(&table.shared))
+            {
                 return Err(Error::new(DbErr::TableNotFound));
             }
             let keeper = trx.begin_keeper().await?;
-            let t = trx.itrx()?.clone();
-            let latch = t.take_owner_latch().ok_or(DbErr::SchemaNotLocked)?;
-            let (s, n) = (srv.clone(), name.clone());
-            let ddl = async move {
-                shared.set_truncate_lsn(u64::MAX);
-                let r = match SrvDdl::new(&s, &t).await {
-                    Ok(ops) => ops
-                        .ddl()
-                        .truncate_table(&latch, &ops.dtrx, n.as_bytes())
-                        .await
-                        .map_err(ddl_err),
-                    Err(e) => Err(e.into()),
-                };
-                // It has committed. The background task does the rest.
-                s.queue_dropped_indexes(&t, true);
-                let named = s.name_files(&t).await;
-                shared.set_truncate_lsn(s.current_lsn());
-                s.refresh_row_table(table_id);
-                t.set_owner_latch(latch);
-                r.and(named.map_err(Error::from))
-            };
-            keep_table_lock(&srv, trx.itrx()?, keeper, table_id, ddl).await?;
-            let new = lookup_table(&srv, Some(&trx), Lookup::Name(&name))
-                .await?
-                .ok_or(DbErr::TableNotFound)?;
+            let ops = SrvDdl::new(&srv, trx.itrx()?).await?;
+            trx.mark_ddl()?;
+            let taken = trx.take_latch();
+            let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+            let name = name.as_bytes();
+            let r = ops.ddl().truncate_table(latch, &ops.dtrx, name).await;
+            srv.refresh_row_table(table_id);
+            let (old, new) = r.map_err(ddl_err)?;
             srv.refresh_row_table(new.id);
-            Ok(TableId(new.id))
-        })
-        .await
+            Ok((keeper, old, new))
+        });
+        let (keeper, old, new) = truncated.await?;
+        // This follows without a wait, so if the caller drops the call, the
+        // table is either as before or truncated and committed.
+        let srv = self.engine.srv()?.clone();
+        let t = self.itrx()?.clone();
+        let to = keeper.itrx()?.clone();
+        let done = self
+            .itrx()?
+            .finish(async move {
+                srv.trx_sys.check_open()?;
+                // Who waits for the old table must not get it before it is
+                // gone from the cache.
+                let from = TrxId(t.id());
+                let locks = &srv.lock_sys;
+                locks.hand_over_table_locks(from, &trx_handle(&to), old.id);
+                let r = commit_or_undo(&srv, &t).await;
+                if r.is_ok() {
+                    probe!(DdlCommitted {});
+                    new.shared.set_truncate_lsn(srv.current_lsn());
+                    old.shared.set_truncated_id(new.id);
+                } else if t.state() == ITrxState::Active {
+                    // The handle lives on. If this fails, nothing can be
+                    // committed any more.
+                    t.rollback(&mut srv.row_env().undoer()).await.ok();
+                }
+                if t.state() == ITrxState::Active {
+                    let from = TrxId(to.id());
+                    locks.hand_over_table_locks(from, &trx_handle(&t), old.id);
+                }
+                srv.queue_dropped_indexes(&t, true);
+                to.commit().await?;
+                drop(keeper);
+                r?;
+                // Whatever `flush_log_at_trx_commit` says, before the file
+                // gets its name.
+                srv.log.flush_up_to(srv.log.get_lsn()).await?;
+                srv.wake_purge();
+                srv.name_files(&t).await?;
+                Ok(TableId(new.id))
+            })
+            .await;
+        Ok(done?)
     }
 
     /// `ib_table_create`: needs the exclusive schema latch
@@ -1109,7 +1128,7 @@ impl Trx {
 
     /// Marks the transaction as one with DDL, which recovery rolls back before
     /// it loads the dictionary. The mark of a CREATE TABLE stays.
-    fn mark_ddl(&self) -> Result<()> {
+    pub(super) fn mark_ddl(&self) -> Result<()> {
         let t = self.itrx()?;
         if t.lock_inner().dict_operation == TrxDictOp::None {
             t.set_dict_operation(TrxDictOp::Index, 0);
@@ -1481,32 +1500,6 @@ impl Drop for OpenHandle {
         }
         self.0.dec_handles();
     }
-}
-
-/// Runs `ddl`, which commits `trx` before it is done, and lets nobody else
-/// change rows of table `table_id` before it has ended: the S or X lock that
-/// `trx` has on the table goes to `keeper`, a transaction of its own. If the
-/// caller drops the future, `ddl` goes on.
-///
-/// The caller begins `keeper` before it takes the schema latch out of `trx`:
-/// that can fail, and `trx` must keep its latch then.
-async fn keep_table_lock<T: Send + 'static>(
-    srv: &Arc<Srv>,
-    trx: &Arc<ITrx>,
-    keeper: Trx,
-    table_id: u64,
-    ddl: impl Future<Output = Result<T>> + Send + 'static,
-) -> Result<T> {
-    let to = keeper.itrx()?.clone();
-    let from = TrxId(trx.id());
-    srv.lock_sys.hand_over_table_locks(from, &trx_handle(&to), table_id);
-    trx.finish(async move {
-        let r = ddl.await;
-        to.commit().await?;
-        drop(keeper);
-        Ok(r)
-    })
-    .await?
 }
 
 impl Drop for Trx {

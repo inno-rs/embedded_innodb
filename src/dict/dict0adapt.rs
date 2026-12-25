@@ -569,32 +569,6 @@ impl DdlFil for DictAdapters {
         self.fil.database_exists(&table.to_string()).await
     }
 
-    /// `ddl_truncate_table` for a single-table tablespace:
-    /// `fil_discard_tablespace`, then a new tablespace with the flags of
-    /// the old one.
-    async fn recreate_tablespace(
-        &self,
-        space: SpaceId,
-        name: &DictName,
-    ) -> DictResult<Option<SpaceId>> {
-        let flags = match self.fil.acquire(space).await {
-            Ok(s) => s.flags,
-            Err(DbErr::TablespaceDeleted) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        // delete_space deletes the buffered entries of the space
-        // (ibuf_delete_for_discarded_space).
-        if !self.delete_space(space).await? {
-            return Ok(None);
-        }
-        let name = std::str::from_utf8(name.as_bytes())
-            .map_err(|_| DictErr::Error)?;
-        let id = self.create_space(name, flags as u32).await?;
-        // The old file is gone, so its name is free.
-        self.rename_tablespace(id, name).await;
-        Ok(Some(id))
-    }
-
     async fn mkdir(&self, db: &str) -> bool {
         self.fil.mkdir(db).await
     }

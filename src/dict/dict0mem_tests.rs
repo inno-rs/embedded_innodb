@@ -364,23 +364,12 @@ mod tests {
         assert_eq!(t.id, 11);
         assert_eq!(t.indexes[0].table_name, "db/t3");
 
-        sys.table_change_id_in_cache(11, 40).unwrap();
-        assert!(sys.table_get_on_id_in_cache(11).is_none());
-        let t = sys.table_get_on_id_in_cache(40).unwrap();
-        assert_eq!(t.name, "db/t3");
-        assert_eq!(t.indexes[0].table_id, 40);
-        assert_eq!(sys.table_check_if_in_cache(b"db/t3").unwrap().id, 40);
-        assert_eq!(
-            sys.table_change_id_in_cache(40, 12).unwrap_err(),
-            DictErr::DuplicateKey
-        );
-
-        let removed = sys.table_remove_from_cache(40).unwrap();
+        let removed = sys.table_remove_from_cache(11).unwrap();
         assert_eq!(removed.name, "db/t3");
         assert!(sys.table_check_if_in_cache(b"db/t3").is_none());
         assert_eq!(sys.n_tables(), 1);
         assert_eq!(
-            sys.table_remove_from_cache(40).unwrap_err(),
+            sys.table_remove_from_cache(11).unwrap_err(),
             DictErr::TableNotFound
         );
         let lru: Vec<_> = sys.tables_lru().iter().map(|t| t.id).collect();
@@ -785,7 +774,7 @@ mod tests {
 
         #[test]
         fn cache_matches_model(ops in prop::collection::vec(
-            (0u8..4, 0u64..6, 0u8..6), 1..60))
+            (0u8..3, 0u64..6, 0u8..6), 1..60))
         {
             // Model: id -> name.
             let sys = DictSys::new();
@@ -806,7 +795,7 @@ mod tests {
                         let r = sys.table_remove_from_cache(id);
                         prop_assert_eq!(r.is_ok(), model.remove(&id).is_some());
                     }
-                    2 => {
+                    _ => {
                         let exists = model.contains_key(&id);
                         let taken = model.values().any(|v| *v == name);
                         let r = sys.table_rename_in_cache(id, name.as_bytes(), true);
@@ -817,18 +806,6 @@ mod tests {
                         } else {
                             prop_assert!(r.is_ok());
                             model.insert(id, name);
-                        }
-                    }
-                    _ => {
-                        let new_id = u64::from(n) + 10;
-                        let r = sys.table_change_id_in_cache(id, new_id);
-                        if model.contains_key(&new_id) {
-                            prop_assert!(r.is_err());
-                        } else if let Some(v) = model.remove(&id) {
-                            prop_assert!(r.is_ok());
-                            model.insert(new_id, v);
-                        } else {
-                            prop_assert!(r.is_err());
                         }
                     }
                 }

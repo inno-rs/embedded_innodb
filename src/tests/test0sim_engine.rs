@@ -1201,7 +1201,7 @@ impl Machine {
             seed_thread(1);
             let home = Path::new(HOME);
             let disk = match files {
-                Some(files) => Disk::with_files(home, files),
+                Some(files) => Disk::with_files(home, files, opts),
                 None => {
                     let opts = Options { no_hash: true, ..opts };
                     Disk::new(1, home, opts)
@@ -1257,7 +1257,8 @@ impl Machine {
 
     /// Another machine, on the same thread, with these `files`.
     pub(super) fn with_files(&self, files: &Files) -> Machine {
-        let disk = Disk::with_files(Path::new(HOME), files);
+        let opts = self.disk.options();
+        let disk = Disk::with_files(Path::new(HOME), files, opts);
         Machine { disk, ..self.clone() }
     }
 

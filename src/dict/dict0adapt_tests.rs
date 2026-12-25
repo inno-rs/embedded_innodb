@@ -452,7 +452,7 @@ mod tests {
     }
 
     /// Single-table tablespaces: create (file, registry, pool, header),
-    /// rename, reopen after a restart, recreate, delete.
+    /// rename, reopen after a restart, delete.
     #[tokio::test]
     async fn tablespace_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
@@ -490,12 +490,6 @@ mod tests {
             assert!(r.is_some());
             m.commit().await.unwrap();
         }
-        // Recreate: a new id and an empty space.
-        let s4 = db.ad.recreate_tablespace(s2, &n2).await.unwrap().unwrap();
-        assert!(s4 > s2);
-        assert!(!db.fil.space_exists_in_mem(s2));
-        assert_eq!(db.fil.space_get_by_id(s4).unwrap().flags, 0x21);
-        assert_eq!(db.ad.recreate_tablespace(s2, &n2).await.unwrap(), None);
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
@@ -507,8 +501,8 @@ mod tests {
         // After a restart the spaces are found again.
         let db = DiskDb::open(dir.path()).await;
         assert!(db.fil.space_exists_in_mem(s1));
-        assert!(db.fil.space_exists_in_mem(s4));
-        assert!(db.fil.max_assigned_space_id() >= s4);
+        assert!(db.fil.space_exists_in_mem(s2));
+        assert!(db.fil.max_assigned_space_id() >= s2);
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
         fsp_validate(&mut m, s1).await.unwrap();
@@ -524,26 +518,26 @@ mod tests {
         // A space not loaded at startup is opened on demand, if the id in
         // its file matches.
         let db = DiskDb::open(dir.path()).await;
-        assert!(db.fil.space_free(s4));
+        assert!(db.fil.space_free(s2));
         assert!(
-            !db.ad.space_for_table_exists(s4 + 1, &n2, false).await.unwrap()
+            !db.ad.space_for_table_exists(s2 + 1, &n2, false).await.unwrap()
         );
-        assert!(!db.ad.space_for_table_exists(s4, &n2, true).await.unwrap());
+        assert!(!db.ad.space_for_table_exists(s2, &n2, true).await.unwrap());
         // If the file is there but can't be opened, nobody knows.
         let path = dir.path().join("db/t2.ibd");
         let aside = dir.path().join("t2");
         std::fs::rename(&path, &aside).unwrap();
-        assert!(!db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());
+        assert!(!db.ad.space_for_table_exists(s2, &n2, false).await.unwrap());
         std::fs::create_dir(&path).unwrap();
-        let r = db.ad.space_for_table_exists(s4, &n2, false).await;
+        let r = db.ad.space_for_table_exists(s2, &n2, false).await;
         assert_eq!(r, Err(DictErr::IoError));
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&aside, &path).unwrap();
-        assert!(db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());
+        assert!(db.ad.space_for_table_exists(s2, &n2, false).await.unwrap());
         assert!(db.ad.space_for_table_exists(0, &n2, false).await.unwrap());
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
-        fsp_validate(&mut m, s4).await.unwrap();
+        fsp_validate(&mut m, s2).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         db.shutdown().await;
@@ -858,7 +852,10 @@ mod ddl_tests {
         // TRUNCATE t1 is refused: t3 references it.
         assert!(d.truncate_table(&latch, &trx, b"db/t1").await.is_err());
         // TRUNCATE t3: a new table id and a new tablespace.
-        d.truncate_table(&latch, &trx, b"db/t3").await.unwrap();
+        let (old, _) = d.truncate_table(&latch, &trx, b"db/t3").await.unwrap();
+        trx.commit().await.unwrap();
+        db.dict.table_remove_from_cache(old.id).unwrap();
+        d.free_dropped_index(&trx, old.indexes[0].id).await.unwrap();
         trx.commit().await.unwrap();
         // DROP t4r.
         d.drop_table(&latch, &trx, b"db/t4r", false).await.unwrap();

@@ -1011,6 +1011,13 @@ impl Engine {
         match r {
             Ok(id) => {
                 trx.release().await?;
+                // If the caller drops this, no index leaves the queue unfreed.
+                let s = srv.clone();
+                let free = async move {
+                    s.try_to_free_dropped_indexes().await;
+                    Ok(())
+                };
+                srv.trx_sys.finish(free).await?;
                 Ok(id)
             }
             Err(e) => {

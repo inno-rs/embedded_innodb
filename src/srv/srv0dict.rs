@@ -587,6 +587,14 @@ impl Srv {
         Ok(())
     }
 
+    /// [`Self::free_dropped_indexes`] without a wait. If something fails, the
+    /// background task tries again.
+    pub(crate) async fn try_to_free_dropped_indexes(&self) {
+        if let Err(e) = self.free_dropped_indexes(false).await {
+            tracing::warn!("freeing a dropped index: {e:?}");
+        }
+    }
+
     /// Frees the trees of the queued indexes that no cursor may use any more.
     /// The others stay in the queue. An index that is still in the dictionary
     /// cache leaves it first, which waits for the X dictionary latch; without
@@ -711,6 +719,11 @@ impl Srv {
             Ok(()) => trx.commit().await,
             Err(e) => Err(crate::srv::dict_err(e)),
         };
+        // Also after an error: the file may be gone, and the next try doesn't
+        // know its name any more.
+        if let Some(file) = file {
+            self.name_file_again(&file.name).await;
+        }
         if r.is_err() {
             // The next try has to wait until this one is undone.
             let (dict, i) = (self.dict.clone(), index.clone());
@@ -720,9 +733,6 @@ impl Srv {
             }
         }
         r?;
-        if let Some(file) = file {
-            self.name_file_again(&file.name).await;
-        }
         Ok(true)
     }
 

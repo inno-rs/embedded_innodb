@@ -444,7 +444,7 @@ the freeing of dropped tables themselves.
 | `purge_meets_a_load` | Purge removes the old versions of a table that isn't in the cache and that somebody else is loading | Purge finds the table before its indexes are loaded |
 | `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or its trees stay until it is closed | A handle is counted after the dictionary mutex is released |
 | `opens_meet_the_drop_of_a_queued_table` | Nobody finds a dropped table whose trees are freed in the background | |
-| `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | The cursor doesn't look whether the table was truncated |
+| `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | A cursor stays on the old trees, which are freed although it has the table open |
 | `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | |
 | `table_locks_meet_a_drop` | The trees of a dropped table stay while somebody waits for a lock on it | Whoever frees them doesn't see who waits |

@@ -633,8 +633,10 @@ mod tests {
                 .truncate_table(&latch, &trx, name.as_bytes())
                 .await
                 .unwrap();
+            assert!(env.sys.table_get_on_id_in_cache(t.id).unwrap().dropped);
+            trx.commit().await.unwrap();
+            env.finish_drop(&trx, &t).await;
             drop(latch);
-            assert!(env.sys.table_get_on_id_in_cache(t.id).is_none());
             let g = env.sys.mutex_enter().await;
             let n = env.sys.table_check_if_in_cache(name.as_bytes()).unwrap();
             assert_ne!(n.id, t.id);

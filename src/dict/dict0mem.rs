@@ -745,8 +745,8 @@ pub struct TableShared {
     stats: Mutex<TableStats>,
     /// See [`Self::truncate_lsn`].
     truncate_lsn: AtomicU64,
-    /// See [`Self::truncated_id`].
-    truncated_id: AtomicU64,
+    /// See [`Self::truncated_id`]. Shared by all versions of the table.
+    truncated_id: Arc<AtomicU64>,
     /// See [`Self::ddl_trx`].
     ddl_trx: AtomicU64,
     /// See [`Self::index_dropped`].
@@ -769,9 +769,9 @@ impl TableShared {
         assert!(prev > 0, "n_handles_opened underflow");
     }
 
-    /// The LSN after the last TRUNCATE in this run of the engine: the rows
-    /// of before are gone, so the table cannot be read as of an earlier
-    /// LSN. `u64::MAX` while a TRUNCATE is running.
+    /// The LSN after the last TRUNCATE in this run of the engine, which made
+    /// this version of the table: the rows of before are gone, so the table
+    /// cannot be read as of an earlier LSN.
     pub(crate) fn truncate_lsn(&self) -> u64 {
         self.truncate_lsn.load(Ordering::Acquire)
     }
@@ -781,13 +781,26 @@ impl TableShared {
     }
 
     /// The id that the last TRUNCATE in this run of the engine gave the
-    /// table, if there was one.
+    /// table, if there was one, also after this version of it.
     pub(crate) fn truncated_id(&self) -> Option<u64> {
         Some(self.truncated_id.load(Ordering::Acquire)).filter(|id| *id != 0)
     }
 
     pub(crate) fn set_truncated_id(&self, id: u64) {
         self.truncated_id.store(id, Ordering::Release);
+    }
+
+    /// What the version of the table after a TRUNCATE begins with. It counts
+    /// its own handles, because the trees of this one are freed when nobody
+    /// has it open any more.
+    pub(crate) fn truncated(&self) -> TableShared {
+        let truncated_id = self.truncated_id.clone();
+        TableShared { truncated_id, ..Default::default() }
+    }
+
+    /// Whether `other` is this table, before or after a TRUNCATE.
+    pub(crate) fn is_same_table(&self, other: &TableShared) -> bool {
+        Arc::ptr_eq(&self.truncated_id, &other.truncated_id)
     }
 
     /// The last transaction that created or renamed the table, or 0. Until
@@ -880,6 +893,14 @@ pub struct DictTable {
 }
 
 impl DictTable {
+    /// The flags of the tablespace of a table like this one.
+    pub(crate) fn space_flags(&self) -> u32 {
+        match self.flags & !(!0u32 << DICT_TF_BITS) {
+            DICT_TF_COMPACT => 0,
+            flags => flags,
+        }
+    }
+
     /// `dict_mem_table_create`: `n_cols` is the number of user columns;
     /// room for the system columns is reserved. Panics if `flags` has
     /// bits beyond `DICT_TF2_BITS` (`ut_a`).
