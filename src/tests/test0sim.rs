@@ -1165,7 +1165,11 @@ impl IoBackend for Disk {
             d.begin("delete", &path, 0).await?;
             let contents = d.0.st.lock().replaced.is_some();
             let contents = contents.then(|| fs::read(&path).ok()).flatten();
-            let r = fs::remove_file(&path)
+            // `turmoil-fs` would give what isn't durable, such as the length,
+            // to the next file of this name.
+            let r = fs::File::open(&path)
+                .and_then(|f| f.sync_all())
+                .and_then(|()| fs::remove_file(&path))
                 .map_err(|e| OsError::new("delete", &path, e));
             if r.is_ok() {
                 d.unlink_handles(&path);
@@ -1549,12 +1553,6 @@ impl Handle {
             let (size, full) = self.reserve(len, size);
             result = full;
             self.err("set_len", self.file.set_len(size))?;
-            if result.is_err() {
-                // The engine may delete the file now. `turmoil-fs` would give
-                // its length to the next file of this name, unless it is
-                // durable.
-                self.err("set_len", self.file.sync_all())?;
-            }
             let mut st = self.disk.0.st.lock();
             st.sizes.insert(self.path.clone(), size);
         }
