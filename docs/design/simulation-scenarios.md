@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 61 | 10 | 0 | 25 | 66 |
 | Transactions | 114 | 88 | 2 | 1 | 23 | 71 |
-| Trees | 141 | 88 | 25 | 0 | 28 | 81 |
-| Tables | 142 | 91 | 6 | 0 | 45 | 89 |
+| Trees | 141 | 89 | 25 | 0 | 27 | 81 |
+| Tables | 142 | 92 | 6 | 0 | 44 | 89 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **509** | **336** | **43** | **3** | **127** | **314** |
+| **Sum** | **509** | **338** | **43** | **3** | **125** | **314** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -73,6 +73,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
 | After a failed page write, the copies of torn pages in the doublewrite buffer can be overwritten | log C5 | #366 |
 | A page that was written in part because the disk was full stops every start | tables H15 | #366 |
+| If a half merged page can't be written, rows are missing in it | trees X4, tables H5 | #366 |
 | After an error in the middle of a mini-transaction, half of its change stays, in memory and in the log | trees X2, tables B15 | #366 |
 | A statement with a failed read can be committed half done; a failed commit leaves its transaction open | transactions B11, tables F10 | #366 |
 | The purge task of an engine that is dropped without a shutdown never ends | tables D8 | #366 |

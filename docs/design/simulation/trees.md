@@ -187,7 +187,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | K1 | **An entry is buffered while its page is read.** The insert looks at `peek` with the bitmap page in X (`ibuf0ibuf.rs:647`); the reader publishes the page, and then its hook reads the bit (`ibuf0merge.rs:119`). | Either the insert sees the page, or the merge sees the entry. | covered: `ibuf0shuttle_tests::inserts_meet_reads_of_their_leaves` and `…_of_prefix_leaves`. The planted mistakes leave out the look under the bitmap latch, and show the page before its entries are merged | **Shuttle (P3)** | high |
 | K2 | **The bitmap latch is released before the entry is in the tree** (`bm.commit()`, `ibuf0ibuf.rs:676`). A reader then sees the bit, and must wait for the ibuf leaf. | It finds the entry. Its search must end on a page that the insert holds. | covered: `ibuf0shuttle_tests::inserts_meet_reads_of_their_leaves`. The planted mistake holds nothing in the ibuf tree when it sets the bit | Shuttle (P3) | high |
 | K3 | **The insert only gets as far as the bit** (`Fail`, error, crash). | A set bit without an entry is harmless; an entry without a bit never happens. | covered for the crash: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges | Sim+events | high |
-| K4 | **The merge fails:** error or no frame when it reads the bitmap or the ibuf tree (`ibuf0merge.rs:119`, `:170`). The hook only writes a message (`:581`), and the page is there for everybody. | A page with buffered entries is never seen without them. | none. See **X4**. Stays in #366 (failing disks) | P4: fail the read of the bitmap page | high |
+| K4 | **The merge fails:** error or no frame when it reads the bitmap or the ibuf tree (`ibuf0merge.rs:119`, `:170`). The hook only writes a message (`:581`), and the page is there for everybody. | A page with buffered entries is never seen without them. | covered: *tables H5*. **Fixed**, see **X4** | P4: fail the read of the bitmap page | high |
 | K5 | **It fails after some entries were inserted** (`?` at `:214`, `:219`). | As F2. | none. Part of X2. Stays in #366 (failing disks) | P4 | high |
 | K6 | **Crash between inserting an entry and deleting it from the ibuf tree** (pessimistic path, `ibuf0merge.rs:235-236`). | Merging it again changes nothing. | covered: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges, and at least one entry is deleted on its own | Sim+events | high |
 | K7 | **Two merges of one page:** the background merge takes a resident page (`ibuf0ibuf.rs:862`) while the page is being read again. | Every entry is applied once. | covered: `ibuf0shuttle_tests::merges_meet_reads` and `…_of_prefix_leaves`, with an insert buffer of several pages. The planted mistake deletes the entries of a page that is in the pool, although the task that reads it is still merging them | Shuttle (P3) | high |
@@ -242,7 +242,7 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 3. P is read into frame 9, whose clock happens to be c. The clocks of a pool that mostly reads count evictions, so they are small and close together.
 4. `restore_position` answers `true` at once and uses the old offset, which is now another record or the middle of one. The comparison that would notice is a debug assertion.
 
-**X4. A failed merge makes buffered rows invisible (high; sure from the code).** **Fixed** (#427): the read fails, and the page leaves the pool. The entries that are not merged yet stay in the insert buffer for the next read. Only if the page or the log can't be written then does the page still stay as it is, which belongs to #366. What follows is the old behavior. It needed no failing disk: too few free frames were enough. `on_read` (`ibuf0merge.rs:570`) logs an error and lets the page go.
+**X4. A failed merge makes buffered rows invisible (high; sure from the code).** **Fixed** (#427): the read fails, and the page leaves the pool. The entries that are not merged yet stay in the insert buffer for the next read. If the page can't be written then, it stays in the pool, but nobody gets it (#366). What follows is the old behavior. It needed no failing disk: too few free frames were enough. `on_read` (`ibuf0merge.rs:570`) logs an error and lets the page go.
 1. Rows are buffered for leaf P, and P is read.
 2. Reading the bitmap page or an ibuf page fails, or there is no free frame within `alloc_wait`, because other tasks hold them. Several reads whose hooks all need a frame can cause this by themselves.
 3. P is resident without its buffered rows. Searches through that index don't find them, and nobody gets an error.
@@ -317,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 67 | 19 | 2 | 88 |
+| covered | 68 | 19 | 2 | 89 |
 | by luck | 5 | 16 | 4 | 25 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 9 | 13 | 6 | 28 |
+| none | 8 | 13 | 6 | 27 |
 | Sum | 81 | 48 | 12 | 141 |

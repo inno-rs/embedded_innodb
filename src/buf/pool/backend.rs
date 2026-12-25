@@ -50,7 +50,7 @@ use super::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
     },
     lru::old_ratio_for_pct,
-    meta::{DescId, F_BEING_WRITTEN, F_READ_IN},
+    meta::{DescId, F_BEING_WRITTEN, F_READ_IN, F_UNFINISHED},
     resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
@@ -544,6 +544,11 @@ impl<B: PoolBackend> Pool<B> {
     ) -> Result<Option<Place<'_>>, DbErr> {
         loop {
             if let Some(l) = self.latch_resident(id, latch).await {
+                let core = &self.base().core;
+                if core.meta(l.b).has_flag(F_UNFINISHED) {
+                    core.release_word(l.word, latch);
+                    return Err(DbErr::IoError);
+                }
                 return Ok(Some(l));
             }
             if mode == GetMode::IfInPool {
@@ -575,7 +580,7 @@ impl<B: PoolBackend> Pool<B> {
         if r != TryLock::Acquired {
             return None;
         }
-        if !self.holds(page, id) {
+        if !self.holds(page, id) || core.meta(page.b).has_flag(F_UNFINISHED) {
             core.release_word(page.word, latch);
             return None;
         }
@@ -766,6 +771,7 @@ impl<B: PoolBackend> Pool<B> {
                     // SAFETY: U3: X held on the page.
                     let block = unsafe { core.zip_take_block(page.b) };
                     self.base().install_zip(page.b, (zip_size, block));
+                    core.meta(page.b).clear_flag(F_UNFINISHED);
                     page
                 }
                 None => {
@@ -992,8 +998,8 @@ async fn read_in<B: PoolBackend>(
 
 /// The read hook has failed with the page in `b` (X held). What it has done
 /// already may be only here and in the log, so this writes the page, and then
-/// it can be discarded. If that fails too, the page stays, and is unlatched as
-/// it is; returns `false`.
+/// it can be discarded. If that fails too, the page stays, but nobody gets it
+/// ([`F_UNFINISHED`]): records may be missing in it. Returns `false`.
 async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     if base.core.meta(b).oldest() == 0 {
         return true;
@@ -1001,6 +1007,7 @@ async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     let r = base.flush.write_latched(&base.core, b).await;
     if let Err(e) = &r {
         error!(%id, "a page that was read in part can't be written: {e}");
+        base.core.meta(b).set_flag(F_UNFINISHED);
         base.core.release(b, LatchMode::Exclusive);
     }
     r.is_ok()
