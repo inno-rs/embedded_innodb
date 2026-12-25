@@ -634,7 +634,7 @@ impl Engine {
             startup.cfg.key_format = k;
         }
         let backend = backend.unwrap_or_else(default_backend);
-        let rt = tokio::runtime::Handle::try_current().ok();
+        let rt = crate::ut::ut0sync::Handle::try_current().ok();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut start = finish_uncounted(rt, async move {
             let srv = Srv::startup_with_backend(startup, backend).await?;

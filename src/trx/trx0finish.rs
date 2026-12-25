@@ -35,14 +35,9 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
-
-use tokio::{runtime::Handle, select, sync::Notify};
 
 use crate::{
     buf::pool::runtime::BoxFuture,
@@ -52,7 +47,10 @@ use crate::{
         trx0trx::Trx,
         trx0types::TrxState,
     },
-    ut::ut0sync::AsyncMutexGuard,
+    ut::ut0sync::{
+        AsyncMutexGuard, AtomicBool, AtomicUsize, Handle, Notify, Ordering,
+        select,
+    },
 };
 
 /// Counts operations, or the tasks that finish them.

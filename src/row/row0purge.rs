@@ -12,7 +12,9 @@
 use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::{PURGE_KEEPS_TABLE, PURGE_WITHOUT_LATCH},
+    api::api0shuttle_tests::{
+        DROPPED_NOT_PURGED, FORGOTTEN, PURGE_KEEPS_TABLE, PURGE_WITHOUT_LATCH,
+    },
     row::row0shuttle_tests,
     tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
@@ -246,6 +248,10 @@ impl Node<'_> {
         index: &RowIndex,
         entry: &DTuple,
     ) -> Result<(), DbErr> {
+        #[cfg(all(test, innodb_shuttle))]
+        if index.is_dropped() && bug_is_planted(DROPPED_NOT_PURGED) {
+            return Ok(());
+        }
         if self.remove_sec_low(io, sys, index, entry, BTR_MODIFY_LEAF).await?
             || self
                 .remove_sec_low(io, sys, index, entry, BTR_MODIFY_TREE)
@@ -473,6 +479,13 @@ impl RowPurger {
         #[cfg(all(test, innodb_shuttle))]
         let table = old.or(table);
         let Some(table) = table else { return Ok(()) };
+        #[cfg(all(test, innodb_shuttle))]
+        for index in table.secondaries().iter().filter(|i| i.is_dropped()) {
+            pause(300).await;
+            let dict = self.env.dict.as_ref().unwrap();
+            let cached = dict.sys.index_get_if_in_cache(index.dict.id);
+            assert!(cached.is_some(), "{FORGOTTEN}");
+        }
         probe!(PurgeHasTable { table: pars.table_id });
         let clust = table.clust();
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;

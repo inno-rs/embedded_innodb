@@ -32,7 +32,7 @@ use crate::{
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{RsegHint, TrxRseg, trx_rseg_header_create},
-    ut::ut0sync::{AsyncMutex, AsyncRwLock, Mutex, MutexGuard},
+    ut::ut0sync::{AsyncMutex, AsyncRwLock, Handle, Mutex, MutexGuard},
 };
 
 /// The tablespace where the transaction system is stored.
@@ -670,7 +670,7 @@ pub(crate) struct TrxSysShared {
     /// `flush_log_at_trx_commit`): how a commit or prepare writes the log.
     pub(crate) flush_log_at_trx_commit: std::sync::atomic::AtomicU64,
     /// The runtime of [`TrxSys::spawn`], and its tasks.
-    pub(crate) runtime: Option<tokio::runtime::Handle>,
+    pub(crate) runtime: Option<Handle>,
     pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Unfinished>,
     pub(crate) closing: crate::trx::trx0finish::Closing,
     /// `srv_force_recovery`.
@@ -813,7 +813,7 @@ impl TrxSys {
                 dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
                 purge_fails: std::sync::atomic::AtomicBool::new(false),
                 flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
-                runtime: tokio::runtime::Handle::try_current().ok(),
+                runtime: Handle::try_current().ok(),
                 unfinished: Default::default(),
                 closing: Default::default(),
                 force_recovery,
