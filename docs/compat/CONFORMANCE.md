@@ -384,7 +384,8 @@ loader reads the constraints from the C `ibdata1`:
 - the rows that `DictDdl::add_foreign_constraints` writes must equal the C
   records byte for byte.
 
-Known differences from 1.0.6 in the foreign key code:
+Known differences from 1.0.6 in the foreign key code (all others are in
+[API.md](API.md#11-differences-in-behaviour-from-106)):
 - In 1.0.6 embedded every column has `mbminlen = mbmaxlen = 0`
   (`ib_ucode_get_charset` returns NULL). So a cascaded update that has to pad
   a fixed-length CHAR value hits `ut_error` in `row_ins_cascade_calc_update_vec`

@@ -123,6 +123,9 @@ may be.
 - The rollback of a transaction that created a table also deletes the file of the
   table, so that the name can be used again.
 
+The complete list of differences is in
+[`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md#11-differences-in-behaviour-from-106).
+
 ## Before `ib_startup`
 
 Until an engine has started, calls that need one are delegated to
