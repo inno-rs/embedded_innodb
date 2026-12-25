@@ -577,3 +577,52 @@ async fn a_planted_mistake_is_found_by_random_ddl() {
     plant(None);
     assert!(!bad.is_empty());
 }
+
+/// One read fails in a CREATE DATABASE whose directory was still to be
+/// deleted. It leaves no transaction behind, and the next one works.
+#[tokio::test]
+async fn a_database_create_and_one_failed_read() {
+    let (files, _) = files_for_random_ddl().await;
+    let mut bad = Vec::new();
+    for n in 0..40 {
+        let dir = copy(files.path());
+        let db = start_with(dir.path(), 0, 64 << 14, true).await.unwrap();
+        let srv = db.engine.srv().unwrap().clone();
+        db.engine.database_create("x").await.unwrap();
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_create(&schema_of("x/t")).await.unwrap();
+        trx.commit().await.unwrap();
+        let c = db.engine.open_table("x/t", None).await.unwrap();
+        db.engine.database_drop("x").await.unwrap();
+        // The pages of the system tables leave the pool.
+        let other = db.begin(TrxLevel::RepeatableRead).await;
+        for id in 3000..6000 {
+            let v = value(id, 0);
+            db.insert_into("db/big", &other, id, &v).await.unwrap();
+        }
+        other.commit().await.unwrap();
+        db.io.fail_read(n);
+        let r = db.engine.database_create("x").await;
+        let failed = db.io.read_failed();
+        let mut open = true;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            open = !srv.trx_sys.trx_list().is_empty();
+            if !open {
+                break;
+            }
+        }
+        let again = db.engine.database_create("x").await;
+        println!("read {n} {failed}: {r:?}, open {open}, {again:?}");
+        if open || again.is_err() {
+            bad.push(n);
+        }
+        drop(c);
+        let _ = db.shutdown().await;
+        if !failed {
+            break;
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}

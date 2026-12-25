@@ -2102,3 +2102,97 @@ fn a_visitor_ends_the_transaction_of_its_visit() {
     // SAFETY: a valid flag.
     assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
 }
+
+/// A cursor moves to another transaction while a call with the first one runs:
+/// one of another thread that waits for a lock, or the visit from whose
+/// callback the cursor is moved. Its changes belong to the new transaction.
+#[test]
+fn a_cursor_moves_to_another_transaction_during_a_call() {
+    struct Move {
+        crsr: ib_crsr_t,
+        tpl: ib_tpl_t,
+        n: u32,
+        to: ib_trx_t,
+        done: Vec<ib_err_t>,
+    }
+    /// # Safety
+    ///
+    /// All handles are live.
+    unsafe fn move_cursor(m: &mut Move) {
+        // SAFETY: as documented.
+        unsafe {
+            m.done.push(ib_cursor_reset(m.crsr));
+            ib_cursor_attach_trx(m.crsr, m.to);
+            m.done.push(ib_cursor_lock(m.crsr, 1)); // IB_LOCK_IX
+            m.done.push(ib_tuple_write_u32(m.tpl, 0, m.n));
+            m.done.push(ib_cursor_insert_row(m.crsr, m.tpl));
+        }
+    }
+    unsafe extern "C" fn name(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _len: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes a `Move`.
+        unsafe {
+            let m = &mut *arg.cast::<Move>();
+            if m.done.is_empty() {
+                move_cursor(m);
+            }
+        }
+        0
+    }
+    let ms = std::time::Duration::from_millis;
+    let _serial = SERIAL.lock();
+    for visit in [false, true] {
+        for commit_first in [false, true] {
+            let _dir = start_with_table();
+            // SAFETY: valid arguments and live handles throughout.
+            unsafe {
+                let (first, crsr, tpl) = open_and_insert();
+                let mut old = 0;
+                assert_eq!(ib_tuple_read_u32(tpl, 0, &mut old), SUCCESS);
+                let to = ib_trx_begin(2);
+                let n = old + 1000;
+                let mut m = Move { crsr, tpl, n, to, done: vec![] };
+                if visit {
+                    // The cursor needs no latch, so the visit can go on.
+                    assert_eq!(ib_schema_lock_exclusive(first), SUCCESS);
+                    let arg = (&raw mut m).cast();
+                    let r = ib_schema_tables_iterate(first, Some(name), arg);
+                    assert_eq!(r, SUCCESS);
+                } else {
+                    let holder = ib_trx_begin(2);
+                    assert_eq!(ib_schema_lock_exclusive(holder), SUCCESS);
+                    let trx = Moved(first);
+                    let wait = std::thread::spawn(move || {
+                        ib_schema_lock_exclusive(trx.get())
+                    });
+                    std::thread::sleep(ms(200));
+                    assert!(!wait.is_finished());
+                    move_cursor(&mut m);
+                    assert!(!wait.is_finished());
+                    assert_eq!(ib_trx_commit(holder), SUCCESS);
+                    assert_eq!(wait.join().unwrap(), SUCCESS);
+                }
+                assert_eq!(m.done, [SUCCESS; 4]);
+                // The cursor stays usable when its first transaction ends.
+                if commit_first {
+                    assert_eq!(ib_trx_commit(first), SUCCESS);
+                    assert_eq!(ib_tuple_write_u32(tpl, 0, n + 1), SUCCESS);
+                    assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+                    assert_eq!(ib_cursor_close(crsr), SUCCESS);
+                    assert_eq!(ib_trx_rollback(to), SUCCESS);
+                    assert_eq!(all_rows(), [old]);
+                } else {
+                    assert_eq!(ib_trx_commit(to), SUCCESS);
+                    assert_eq!(ib_cursor_close(crsr), SUCCESS);
+                    assert_eq!(ib_trx_rollback(first), SUCCESS);
+                    assert_eq!(all_rows(), [n]);
+                }
+                ib_tuple_delete(tpl);
+                assert_eq!(ib_shutdown(0), SUCCESS);
+            }
+        }
+    }
+}
