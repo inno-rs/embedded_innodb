@@ -5,9 +5,11 @@
 use std::{path::PathBuf, time::Duration};
 
 use tokio::time::timeout;
+use tracing::Level;
 
 use super::{
     test0event::{ChangeUndone, CheckpointStarted, TrxCommitted},
+    test0logged::Logged,
     test0sim::Files,
     test0sim_engine::{
         Machine, Op, SHARED, begin, create_table, dml, read_all, scan,
@@ -949,37 +951,44 @@ fn the_power_fails_during_a_truncate() {
             for n in 0.. {
                 let m = m.with_files(&files);
                 let mut truncated = false;
-                m.live(async |e| {
-                    m.disk.fail_after(n);
-                    let trx = begin(&e).await;
-                    let op = Op::Put("db/x".into(), 9, (1, 0));
-                    dml(&e, &trx, &op, false).await.unwrap();
-                    trx.schema_lock_exclusive().await.unwrap();
-                    let x = e.open_table("db/x", Some(&trx)).await.unwrap();
-                    x.truncate().await.unwrap();
-                    trx.commit().await.unwrap();
-                    truncated = true;
+                let mut log = Logged::of(Level::WARN, || {
+                    m.live(async |e| {
+                        m.disk.fail_after(n);
+                        let trx = begin(&e).await;
+                        let op = Op::Put("db/x".into(), 9, (1, 0));
+                        dml(&e, &trx, &op, false).await.unwrap();
+                        trx.schema_lock_exclusive().await.unwrap();
+                        let x =
+                            e.open_table("db/x", Some(&trx)).await.unwrap();
+                        x.truncate().await.unwrap();
+                        trx.commit().await.unwrap();
+                        truncated = true;
+                    })
                 });
-                m.live_until(false, async |e| {
-                    let Ok(e) = e else {
-                        bad.push(format!("{own_file} {n}: no start"));
-                        return;
-                    };
-                    if let Err(e) = e.open_table("db/x", None).await {
-                        bad.push(format!("{own_file} {n}: {e}"));
-                        return;
-                    }
-                    let trx = begin(&e).await;
-                    let rows = scan(&e, &trx, "db/x", None).await;
-                    trx.commit().await.unwrap();
-                    match rows.len() {
-                        0 => empty += 1,
-                        1 => whole += 1,
-                        _ => bad.push(format!("{own_file} {n}: {rows:?}")),
-                    }
-                    put_x(&e, 2).await;
-                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                log += &Logged::of(Level::WARN, || {
+                    m.live_until(false, async |e| {
+                        let Ok(e) = e else {
+                            bad.push(format!("{own_file} {n}: no start"));
+                            return;
+                        };
+                        if let Err(e) = e.open_table("db/x", None).await {
+                            bad.push(format!("{own_file} {n}: {e}"));
+                            return;
+                        }
+                        let trx = begin(&e).await;
+                        let rows = scan(&e, &trx, "db/x", None).await;
+                        trx.commit().await.unwrap();
+                        match rows.len() {
+                            0 => empty += 1,
+                            1 => whole += 1,
+                            _ => bad.push(format!("{own_file} {n}: {rows:?}")),
+                        }
+                        put_x(&e, 2).await;
+                        e.shutdown(ShutdownMode::Normal).await.unwrap();
+                    })
                 });
+                // The new file waits for the name, and that is no fault.
+                assert!(!log.contains("has another name"), "{n}: {log}");
                 if truncated {
                     break;
                 }

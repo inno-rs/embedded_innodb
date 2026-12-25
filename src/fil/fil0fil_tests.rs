@@ -991,7 +991,7 @@ mod tests {
         let ended = rt.handle().clone();
         rt.shutdown_timeout(Duration::from_secs(60));
         let mut r = None;
-        let log = Logged::of(|| {
+        let log = Logged::of(tracing::Level::ERROR, || {
             r = Some(ended.block_on(async {
                 let read = fil.read(20, 3, 0, UNIV_PAGE_SIZE).await;
                 (read, fil.write_page(page, &page_of(2)).await)

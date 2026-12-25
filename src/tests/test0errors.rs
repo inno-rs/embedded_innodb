@@ -1011,7 +1011,7 @@ fn cut_a_creation(kill: bool) {
             m.live_until(kill, async |e| created = e.is_ok());
             let left = m.files();
             let mut works = false;
-            let log = Logged::of(|| {
+            let log = Logged::of(tracing::Level::ERROR, || {
                 m.live_until(true, async |e| works = e.is_ok());
             });
             assert!(works || !created, "step {n}: {log}");
@@ -1091,7 +1091,7 @@ fn a_failed_creation_keeps_older_files() {
     Machine::run_with_errors(|m| {
         m.remove("ibdata1");
         let old = m.files();
-        let log = Logged::of(|| {
+        let log = Logged::of(tracing::Level::ERROR, || {
             m.live_until(false, async |e| assert!(e.is_err()));
         });
         assert_eq!(m.files(), old);

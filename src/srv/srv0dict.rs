@@ -21,7 +21,7 @@ use crate::{
         dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
-        dict0load::{DictLoader, SysKey, SysTableReader},
+        dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
         dict0mem::{DICT_CLUSTERED, DictName, FIL_NULL},
         dict0rec::SysIndexesRow,
     },
@@ -485,6 +485,9 @@ impl Srv {
         for index in dropped {
             if latched {
                 self.forget_index(&index);
+            }
+            if index.space != 0 {
+                self.adapters.set_space_dropped(index.space);
             }
             self.dict.add_dropped_index(index);
         }

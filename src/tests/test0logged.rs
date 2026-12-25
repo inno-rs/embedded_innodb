@@ -3,8 +3,9 @@
 use std::{io::Write, sync::Arc};
 
 use parking_lot::Mutex;
+use tracing::Level;
 
-/// The errors that the engine logs on this thread.
+/// What the engine logs on this thread.
 #[derive(Clone, Default)]
 pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
 
@@ -19,11 +20,12 @@ impl Write for Logged {
 }
 
 impl Logged {
-    pub(crate) fn of(work: impl FnOnce()) -> String {
+    /// The messages of `level` and more serious ones during `work`.
+    pub(crate) fn of(level: Level, work: impl FnOnce()) -> String {
         let out = Logged::default();
         let w = out.clone();
         let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || w.clone())
             .finish();
