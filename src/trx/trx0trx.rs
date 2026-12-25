@@ -790,7 +790,9 @@ impl Trx {
         };
         let wrote = logs.any();
         let mut commit_lsn = None;
+        let mut half_committed = None;
         if wrote {
+            probe!(CommitBegins { has_pages: false });
             let rseg = sys
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
@@ -831,6 +833,7 @@ impl Trx {
                         m.page(space, first.page_no).await?;
                     }
                 }
+                probe!(locked, CommitBegins { has_pages: true });
                 if let Some(u) = logs.insert_undo.as_mut() {
                     trx_undo_set_state_at_finish(&mut m, &rseg, u).await?;
                 }
@@ -845,6 +848,10 @@ impl Trx {
                 Ok::<_, DbErr>(())
             }
             .await;
+            // From here on the log can say that the transaction is committed, and
+            // in memory it still seems active. If this panics between the two,
+            // neither a rollback nor another commit may follow.
+            half_committed = Some(sys.io().stop_on_panic("a commit panicked"));
             commit_lsn = m.commit_lsn().await?.map(|(_, end)| end);
             drop(room);
             r?;
@@ -910,6 +917,7 @@ impl Trx {
             inner.dropped_indexes.extend(dropped);
             sys.state().trx_list.remove(&id);
         }
+        drop(half_committed);
         // Not before the transaction is out of the list: until then its new
         // tables are hidden.
         *self.ddl_lock.lock() = None;

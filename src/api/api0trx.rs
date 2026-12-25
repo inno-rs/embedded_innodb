@@ -482,10 +482,11 @@ impl Trx {
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let latch = t.take_owner_latch();
         let engine = self.engine.clone();
-        let _committing =
-            Committing(Trx::new(engine.clone(), Some(t.clone())));
         t.clone()
             .finish(async move {
+                // In here, because the caller may drop this.
+                let _committing =
+                    Committing(Trx::new(engine.clone(), Some(t.clone())));
                 srv.trx_sys.check_open()?;
                 let started = t.state() != ITrxState::NotStarted;
                 #[cfg(all(test, innodb_shuttle))]

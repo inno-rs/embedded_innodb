@@ -8,21 +8,18 @@
 
 use std::{
     any::Any,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     future::poll_fn,
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
-    pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
 use parking_lot::Mutex;
 use rstest::rstest;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, task::Id, time::timeout};
 
 use super::{
     test0event::{
@@ -36,7 +33,7 @@ use super::{
     },
 };
 use crate::{
-    api::{self, Engine, Error, LckMode, ShutdownMode, Trx},
+    api::{self, Engine, Error, IndexId, LckMode, ShutdownMode, Trx},
     buf::pool::api::{BufferPool, GetMode, LatchMode},
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
@@ -65,9 +62,17 @@ async fn checkpoint(e: &Engine) -> Result<(), DbErr> {
 struct Rows {
     confirmed: BTreeSet<u32>,
     others: BTreeSet<u32>,
+    /// See [`Rows::next`].
+    last: u32,
 }
 
 impl Rows {
+    /// A new id.
+    fn next(&mut self) -> u32 {
+        self.last += 1;
+        self.last
+    }
+
     async fn insert(&mut self, e: &Engine, id: u32) -> Result<(), Error> {
         self.others.insert(id);
         insert(e, id).await?.commit().await?;
@@ -83,6 +88,9 @@ impl Rows {
         let mut found = Found::new();
         let names = SHARED.map(|(name, _)| name.to_owned());
         read_tables(e, names.into(), true, &mut found).await;
+        let mut tables = found.values().map(|(_, rows)| rows);
+        let first = tables.next().unwrap();
+        assert!(tables.all(|t| t == first), "half a transaction: {found:?}");
         for (name, (_, rows)) in found {
             let mut rows: BTreeSet<u32> = rows.into_keys().collect();
             let lost: Vec<_> = self.confirmed.difference(&rows).collect();
@@ -1158,140 +1166,345 @@ fn a_background_task_panics(
     });
 }
 
-/// Counts the events of the calls that it runs, and lets one call panic at the
-/// one with the number `at`. As in the C API, the program gets an error then.
-struct Panicking {
-    in_call: Arc<AtomicBool>,
-    n: Arc<AtomicUsize>,
-    at: usize,
+/// Where a call goes wrong.
+#[derive(Debug, Clone, Copy)]
+struct Bad {
+    /// It is dropped where it waits next after this event.
+    drop: Option<usize>,
+    /// It panics at this event, counted from the drop if there is one.
+    panic: usize,
 }
 
-impl Panicking {
-    fn new(m: &Machine, at: usize) -> Self {
-        let in_call = Arc::new(AtomicBool::new(false));
-        let n = Arc::new(AtomicUsize::new(0));
-        let (i, c) = (in_call.clone(), n.clone());
-        m.events.panic_at(move || {
-            i.load(Ordering::Relaxed)
-                && c.fetch_add(1, Ordering::Relaxed) == at
+#[derive(Default)]
+struct Counts {
+    /// A call is running, and wasn't dropped.
+    in_call: bool,
+    /// The tasks before the drop. The first new one finishes the call.
+    others: HashSet<Option<Id>>,
+    finisher: Option<Option<Id>>,
+    /// The program has reported an event after the drop, and the finisher
+    /// none.
+    goes_on: bool,
+    /// The events of the calls, and those after the drop.
+    events: usize,
+    after_drop: usize,
+    go_on: Option<oneshot::Sender<()>>,
+    dropped: bool,
+    panicked: bool,
+}
+
+/// Runs the calls of a program, and lets one go [`Bad`]. As in the C API, the
+/// program gets an error if it panics.
+struct Calls<'m> {
+    m: &'m Machine,
+    counts: Arc<Mutex<Counts>>,
+}
+
+impl<'m> Calls<'m> {
+    fn new(m: &'m Machine, bad: Bad) -> Self {
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        let c = counts.clone();
+        m.events.at_each(move || {
+            let mut c = c.lock();
+            let at = if c.dropped {
+                let task = tokio::task::try_id();
+                c.goes_on |= task.is_none() && c.finisher.is_none();
+                if c.goes_on || c.others.contains(&task) {
+                    return None;
+                }
+                if *c.finisher.get_or_insert(task) != task {
+                    return None;
+                }
+                c.after_drop += 1;
+                c.after_drop
+            } else if c.in_call && bad.drop.is_none() {
+                c.events += 1;
+                c.events
+            } else {
+                return None;
+            };
+            if at == bad.panic + 1 {
+                c.panicked = true;
+                drop(c);
+                panic!("a planned panic");
+            }
+            None
         });
-        Panicking { in_call, n, at }
+        if let Some(at) = bad.drop {
+            let c = counts.clone();
+            m.events.at_each(move || {
+                let mut c = c.lock();
+                if !c.in_call {
+                    return None;
+                }
+                c.events += 1;
+                (c.events > at).then(|| {
+                    let (go_on, wait) = oneshot::channel();
+                    c.go_on = Some(go_on);
+                    wait
+                })
+            });
+        }
+        Calls { m, counts }
     }
 
-    fn happened(&self) -> bool {
-        self.n.load(Ordering::Relaxed) > self.at
-    }
-
-    async fn call<T>(
+    /// `None` if the call was dropped.
+    async fn run<T>(
         &self,
         f: impl Future<Output = Result<T, Error>>,
-    ) -> Result<T, Error> {
-        let mut f = pin!(f);
+    ) -> Option<Result<T, Error>> {
+        let mut f = Some(Box::pin(f));
         poll_fn(|cx| {
-            self.in_call.store(true, Ordering::Relaxed);
-            let r = catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(cx)));
-            self.in_call.store(false, Ordering::Relaxed);
-            r.unwrap_or_else(|_| Err(DbErr::Error.into()).into())
+            self.counts.lock().in_call = true;
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                f.as_mut().unwrap().as_mut().poll(cx)
+            }));
+            let mut c = self.counts.lock();
+            c.in_call = false;
+            match r {
+                Ok(Poll::Ready(r)) => Poll::Ready(Some(r)),
+                Err(_) => Poll::Ready(Some(Err(DbErr::Error.into()))),
+                Ok(Poll::Pending) if c.go_on.is_some() => {
+                    let trace = self.m.events.trace();
+                    let n = trace.iter().count();
+                    c.others = (0..n).map(|i| trace.origin(i).1).collect();
+                    c.dropped = true;
+                    let go_on = c.go_on.take();
+                    drop(c);
+                    drop(f.take());
+                    drop(go_on);
+                    Poll::Ready(None)
+                }
+                Ok(Poll::Pending) => Poll::Pending,
+            }
         })
         .await
     }
 }
 
-/// A call panics, at each of its events in turn (tables G10). A program may
-/// still try to commit, but never commits half a statement. Later calls work
-/// or give an error, and none waits for ever. After a restart each transaction
-/// is whole.
-#[test]
-fn a_call_panics() {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Work {
+    Insert,
+    Update,
+    Delete,
+    CreateIndex,
+}
+
+impl Work {
+    /// Creating an index has about a hundred events, so not each gets its turn.
+    fn step(self) -> usize {
+        if self == Work::CreateIndex { 11 } else { 1 }
+    }
+
+    /// How many tables it changes.
+    fn n_tables(self) -> usize {
+        if self == Work::CreateIndex { 1 } else { SHARED.len() }
+    }
+
+    /// The statement for table number `k`.
+    async fn run(
+        self,
+        e: &Engine,
+        trx: &Trx,
+        k: usize,
+        id: u32,
+    ) -> Result<(), Error> {
+        let table = SHARED[k].0;
+        let row = |x| Op::Put(table.into(), id, (x, x));
+        match self {
+            Work::Insert => dml(e, trx, &row(u64::from(id)), false).await,
+            Work::Update => dml(e, trx, &row(u64::from(id) + 9), true).await,
+            Work::Delete => {
+                dml(e, trx, &Op::Del(table.into(), id), true).await
+            }
+            Work::CreateIndex => {
+                trx.schema_lock_exclusive().await?;
+                let mut i = trx.index_schema_create("by_v10", table).await?;
+                i.add_col("v", 10)?;
+                trx.index_create(&i).await.map(drop)
+            }
+        }
+    }
+}
+
+/// Drops the indexes that [`Work::CreateIndex`] has created.
+async fn drop_indexes(e: &Engine) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    for (table, _) in SHARED {
+        let id = e.table_get_id(table).await.unwrap().0;
+        let rt = e.srv().unwrap().adapters.row_env().table(id).unwrap();
+        for i in rt.indexes.iter().filter(|i| i.dict.name == "by_v10") {
+            trx.index_drop(IndexId(id << 32 | i.dict.id)).await.unwrap();
+        }
+    }
+    trx.commit().await.unwrap();
+}
+
+/// Does `work` in the tables and commits, and one of these calls goes
+/// `bad`. The program may still try to commit, but never commits half a
+/// statement. Later calls work or give an error, and none waits for ever.
+/// After a restart each transaction is whole.
+fn one_goes_bad(m: &Machine, rows: &mut Rows, work: Work, bad: Bad) -> Counts {
+    let id = rows.next();
+    let next = rows.next();
+    let mut counts = None;
+    m.live_until(bad.panic % 2 > 0, async |e| {
+        let e = e.unwrap();
+        match work {
+            Work::Insert => drop(rows.others.insert(id)),
+            Work::CreateIndex => drop_indexes(&e).await,
+            _ => rows.insert(&e, id).await.unwrap(),
+        }
+        let look = async |table| {
+            let trx = begin(&e).await;
+            let found = scan(&e, &trx, table, None).await;
+            assert_eq!(found, scan(&e, &trx, table, Some("by_v")).await);
+            let c = e.open_table(table, Some(&trx)).await.unwrap();
+            let index = c.open_index_using_name("by_v10").await.is_ok();
+            if index {
+                let by_v10 = scan(&e, &trx, table, Some("by_v10")).await;
+                assert_eq!(found, by_v10);
+            }
+            drop(c);
+            trx.commit().await.unwrap();
+            (found, index)
+        };
+        let before = [look(SHARED[0].0).await, look(SHARED[1].0).await];
+
+        let calls = Calls::new(m, bad);
+        let trx = begin(&e).await;
+        let mut done = Vec::new();
+        for k in 0..work.n_tables() {
+            let r = calls.run(work.run(&e, &trx, k, id)).await;
+            done.push(r.map(|r| r.is_ok()));
+        }
+        let failed = done.iter().any(|d| *d != Some(true));
+        let r = calls.run(trx.commit()).await;
+        if r.is_none() {
+            // The task that finishes it begins.
+            tokio::task::yield_now().await;
+        }
+        match r {
+            Some(Ok(())) if failed => {
+                for (k, done) in done.iter().enumerate() {
+                    let table = SHARED[k].0;
+                    let now = look(table).await;
+                    // One that was dropped is there or not.
+                    if let Some(done) = done {
+                        assert_eq!(now != before[k], *done, "{bad:?}");
+                    }
+                    if now.0.contains_key(&id) {
+                        let trx = begin(&e).await;
+                        let del = Op::Del(table.into(), id);
+                        dml(&e, &trx, &del, true).await.unwrap();
+                        trx.commit().await.unwrap();
+                    }
+                }
+                rows.others.remove(&id);
+                rows.confirmed.remove(&id);
+            }
+            Some(Ok(())) => {
+                rows.others.remove(&id);
+                match work {
+                    Work::Insert => drop(rows.confirmed.insert(id)),
+                    Work::Delete => drop(rows.confirmed.remove(&id)),
+                    _ => {}
+                }
+            }
+            // It was rolled back.
+            _ if failed => drop(rows.others.remove(&id)),
+            // Nobody knows.
+            _ if work == Work::Delete => {
+                rows.confirmed.remove(&id);
+                rows.others.insert(id);
+            }
+            _ => {}
+        }
+
+        println!("{work:?} {bad:?}: {done:?}, commit {r:?}");
+        let mut locked = false;
+        let later = async {
+            for (table, _) in SHARED {
+                let trx = begin(&e).await;
+                let mut c = e.open_table(table, Some(&trx)).await?;
+                let r = c.lock(LckMode::X).await;
+                let waited = api::DbErr::LockWaitTimeout;
+                locked |= r.is_err_and(|x| x.code() == waited);
+                drop(c);
+                trx.rollback().await?;
+            }
+            rows.insert(&e, next).await
+        };
+        let limit = Duration::from_secs(300);
+        let r = timeout(limit, later).await;
+        let r = r.unwrap_or_else(|_| panic!("{bad:?}: a call hangs"));
+        // Nobody would ever end the transaction before.
+        assert!(!locked || r.is_err(), "{bad:?}: its locks stay");
+        let c = std::mem::take(&mut *calls.counts.lock());
+        assert!(c.panicked || r.is_ok(), "{bad:?}: {r:?}");
+        let down = e.shutdown(ShutdownMode::Normal);
+        let r = timeout(limit, down).await;
+        let _ = r.unwrap_or_else(|_| panic!("{bad:?}: the shutdown hangs"));
+        counts = Some(c);
+    });
+    let id = rows.next();
+    check_after(m, rows, id);
+    counts.unwrap()
+}
+
+/// A call panics, at each of its events in turn (tables G10). After a panic in
+/// the middle of a commit, the transaction isn't rolled back.
+#[rstest]
+fn a_call_panics(
+    #[values(Work::Insert, Work::Update, Work::Delete, Work::CreateIndex)]
+    work: Work,
+) {
     Machine::run_with_errors(|m| {
         let mut rows = Rows::default();
-        let mut id = 0;
-        let (mut went_on, mut no_change) = (0, 0);
-        for at in 0.. {
-            let mut happened = false;
-            m.live_until(at % 2 > 0, async |e| {
-                let e = e.unwrap();
-                let p = Panicking::new(&m, at);
-                id += 1;
-                rows.others.insert(id);
-                let trx = begin(&e).await;
-                let mut done = Vec::new();
-                for (table, _) in SHARED {
-                    let row = (u64::from(id), u64::from(id));
-                    let put = Op::Put(table.into(), id, row);
-                    done.push(
-                        p.call(dml(&e, &trx, &put, false)).await.is_ok(),
-                    );
-                }
-                let failed = done.contains(&false);
-                assert_eq!(failed, p.happened());
-                let r = p.call(trx.commit()).await;
-                happened = p.happened();
-                match r {
-                    Ok(()) if failed => {
-                        // The statement had changed nothing.
-                        let trx = begin(&e).await;
-                        for ((table, _), done) in SHARED.iter().zip(done) {
-                            for index in [None, Some("by_v")] {
-                                let found = scan(&e, &trx, table, index).await;
-                                assert_eq!(found.contains_key(&id), done);
-                            }
-                            if done {
-                                let del = Op::Del((*table).into(), id);
-                                dml(&e, &trx, &del, true).await.unwrap();
-                            }
-                        }
-                        trx.commit().await.unwrap();
-                        rows.others.remove(&id);
-                        no_change += 1;
-                    }
-                    Ok(()) => {
-                        assert!(!happened, "event {at}");
-                        rows.others.remove(&id);
-                        rows.confirmed.insert(id);
-                    }
-                    Err(_) => {
-                        assert!(happened);
-                        if failed {
-                            rows.others.remove(&id);
-                        }
-                    }
-                }
-
-                // The same row and pages.
-                let later = async {
-                    let trx = begin(&e).await;
-                    let op = Op::Put(SHARED[0].0.into(), id, (0, 0));
-                    let r = dml(&e, &trx, &op, false).await;
-                    // Else nobody would ever end the transaction before.
-                    let locked = api::DbErr::LockWaitTimeout;
-                    assert!(!r.as_ref().is_err_and(|x| x.code() == locked));
-                    trx.rollback().await?;
-                    if failed {
-                        r?;
-                    }
-                    id += 1;
-                    rows.insert(&e, id).await
-                };
-                let r = tokio::time::timeout(Duration::from_secs(300), later);
-                let r = r.await.unwrap_or_else(|_| panic!("event {at} hangs"));
-                went_on += usize::from(happened && r.is_ok());
-                assert!(happened || r.is_ok());
-                let down = e.shutdown(ShutdownMode::Normal);
-                let r = tokio::time::timeout(Duration::from_secs(300), down);
-                let r = r.await.unwrap_or_else(|_| panic!("event {at} hangs"));
-                println!("event {at}: {r:?}");
-            });
-            id += 1;
-            check_after(&m, &mut rows, id);
-            if !happened {
-                println!(
-                    "{at} events; {went_on} times others went on, \
-                     {no_change} times the statement had changed nothing"
-                );
-                assert!(went_on > no_change);
+        for panic in (0..).step_by(work.step()) {
+            let bad = Bad { drop: None, panic };
+            if !one_goes_bad(&m, &mut rows, work, bad).panicked {
+                println!("{panic} events");
+                assert!(panic > 5);
                 break;
             }
         }
+    });
+}
+
+/// A call is dropped at each event in turn, and the task that finishes it
+/// panics at every second one of the later ones (tables G10). Creating an
+/// index is dropped at a few events only.
+#[rstest]
+fn a_dropped_call_panics(
+    #[values(Work::Insert, Work::Update, Work::Delete, Work::CreateIndex)]
+    work: Work,
+) {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let (mut n, mut at, mut turn) = (0, 0, 0);
+        loop {
+            let mut next = None;
+            for panic in (turn % 2..).step_by(2.max(work.step())) {
+                let bad = Bad { drop: Some(at), panic };
+                let c = one_goes_bad(&m, &mut rows, work, bad);
+                if c.dropped {
+                    next = Some(c.events);
+                }
+                if !c.panicked {
+                    break;
+                }
+                n += 1;
+            }
+            turn += 1;
+            match next {
+                Some(_) if work == Work::CreateIndex => at = 2 * at + 11,
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        println!("{n} panics after a drop at one of {at} events");
+        assert!(n > 5);
     });
 }

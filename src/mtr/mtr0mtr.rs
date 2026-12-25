@@ -395,7 +395,7 @@ impl MtrEnv {
     /// nothing is written to a data file any more, and no mini-transaction
     /// gets a page or commits a change. The next start recovers from the log.
     /// The caller still has the latches of these pages.
-    fn stop(&self, why: &str) {
+    pub(super) fn stop(&self, why: &str) {
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::GOES_ON) {
             return;
