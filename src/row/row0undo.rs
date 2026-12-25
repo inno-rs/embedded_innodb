@@ -42,8 +42,8 @@ use crate::{
         row0ext::{BtrExtern, RowExt},
         row0purge::remove_old_sec,
         row0row::{
-            row_build, row_build_index_entry, row_get_rec_roll_ptr,
-            row_get_rec_trx_id, row_search_index_entry,
+            mach_read_be, row_build, row_build_index_entry,
+            row_get_rec_roll_ptr, row_get_rec_trx_id, row_search_index_entry,
         },
         row0types::{
             RecCopy, RowIndex, RowTable, data_field, null_field, tuple_of,
@@ -653,6 +653,25 @@ impl RowUndoer {
         Ok(Some((self.env.row_table(&t), latch)))
     }
 
+    /// Takes the secondary index whose row of SYS_INDEXES has the key `r` out
+    /// of its cached table, before its tree is freed. If the rollback fails
+    /// before it loads the table again, purge would look into the tree.
+    fn forget_index(&self, r: &DTuple) {
+        #[cfg(test)]
+        if is_planted(Plant::UndoneIndexCached) {
+            return;
+        }
+        let Some(d) = &self.env.dict else { return };
+        let [table, index] = [0, 1].map(|n| mach_read_be(&r.fields[n].data));
+        let Some(t) = d.sys.table_get_on_id_in_cache(table) else { return };
+        if t.indexes.iter().skip(1).any(|i| i.id == index)
+            && d.sys.index_remove_from_cache(table, index).is_ok()
+            && let Some(t) = d.sys.table_get_on_id_in_cache(table)
+        {
+            self.env.row_table(&t);
+        }
+    }
+
     /// `row_undo_ins`.
     pub async fn undo_insert_rec(
         &self,
@@ -704,6 +723,7 @@ impl RowUndoer {
             // row_undo_ins_remove_clust_rec: drop the index tree of the
             // SYS_INDEXES row (in mini-transactions of its own). Not that of
             // a dropped index, which the table gets back.
+            self.forget_index(&r);
             crate::dict::dict0adapt::dict_drop_index_tree(io, &table, &r)
                 .await?;
         }
