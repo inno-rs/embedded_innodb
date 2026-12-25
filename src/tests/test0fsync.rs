@@ -23,6 +23,8 @@ struct State {
     dirs: Vec<PathBuf>,
     fail: Option<&'static str>,
     held: Option<&'static str>,
+    /// How many calls wait.
+    n_held: usize,
 }
 
 /// The counting backend. Clones share the counts.
@@ -62,7 +64,8 @@ impl FsyncCounter {
         std::mem::take(&mut self.0.lock().dirs)
     }
 
-    /// From now on, calls of the method `what` fail: `size` or `set_len`.
+    /// From now on, calls of the method `what` fail: `size`, `set_len` or
+    /// `fsync`.
     pub(crate) fn fail(&self, what: Option<&'static str>) {
         self.0.lock().fail = what;
     }
@@ -71,6 +74,11 @@ impl FsyncCounter {
     /// called again.
     pub(crate) fn hold(&self, what: Option<&'static str>) {
         self.0.lock().held = what;
+    }
+
+    /// How many calls wait now.
+    pub(crate) fn n_held(&self) -> usize {
+        self.0.lock().n_held
     }
 
     /// The flags the file named `name` was last opened with.
@@ -98,8 +106,12 @@ impl CountedFile {
     ) -> IoFuture<'static, T> {
         let st = self.st.clone();
         Box::pin(async move {
-            while st.lock().held == Some(what) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            if st.lock().held == Some(what) {
+                st.lock().n_held += 1;
+                while st.lock().held == Some(what) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                st.lock().n_held -= 1;
             }
             call.await
         })
@@ -175,7 +187,15 @@ impl IoFile for CountedFile {
             .fsyncs
             .entry(self.inner.path().to_path_buf())
             .or_default() += 1;
-        self.held("fsync", self.inner.fsync())
+        self.may_fail("fsync", || self.held("fsync", self.inner.fsync()))
+    }
+
+    fn try_lock(&self) -> IoFuture<'static, ()> {
+        self.inner.try_lock()
+    }
+
+    fn unlock(&self) -> IoFuture<'static, ()> {
+        self.inner.unlock()
     }
 }
 

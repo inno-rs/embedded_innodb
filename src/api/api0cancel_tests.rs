@@ -23,6 +23,7 @@ use crate::{
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
+        test0fsync::FsyncCounter,
         test0rules::{Plant, plant},
         test0utils::full_tests,
     },
@@ -1843,15 +1844,12 @@ async fn dropped_shutdown_is_finished() {
     }
 }
 
-/// A dropped start is finished and then shut down: no task runs on, and the
-/// next start works. The first one has to roll back a transaction.
-#[tokio::test(start_paused = true)]
-async fn dropped_startup_is_finished() {
-    let old = small();
-    let setup = Setup::new(&old, true).await;
+/// The files after a crash in a transaction. `db/t` has the rows of `old`.
+async fn crashed_in_a_transaction(old: &Table) -> tempfile::TempDir {
+    let setup = Setup::new(old, true).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
     let trx = db.begin().await;
-    run_all(&db, &trx, &many(), &old).await;
+    run_all(&db, &trx, &many(), old).await;
     let srv = db.engine.srv().unwrap().clone();
     srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
     drop(srv);
@@ -1859,6 +1857,15 @@ async fn dropped_startup_is_finished() {
     db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     drop(trx);
     no_tasks().await;
+    files
+}
+
+/// A dropped start is finished and then shut down: no task runs on, and the
+/// next start works. The first one has to roll back a transaction.
+#[tokio::test(start_paused = true)]
+async fn dropped_startup_is_finished() {
+    let old = small();
+    let files = crashed_in_a_transaction(&old).await;
     let step = if full_tests() { 1 } else { 7 };
     for n in (1..).step_by(step) {
         let dir = tempfile::tempdir().unwrap();
@@ -1889,6 +1896,50 @@ async fn dropped_startup_is_finished() {
             return;
         }
     }
+}
+
+/// A start is dropped in recovery, while a write or an fsync of it runs (log
+/// E7). Until it has ended, nobody can open the database.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_meets_a_dropped_one(
+    #[values("write", "fsync")] held: &'static str,
+) {
+    let old = small();
+    let files = crashed_in_a_transaction(&old).await;
+    let io = FsyncCounter::default();
+    io.hold(Some(held));
+    let start = Engine::startup_with_backend(
+        config_in(files.path()),
+        Some("Barracuda"),
+        None,
+        io.backend(),
+    );
+    let is_held = async {
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = start => panic!("the start has ended"),
+        () = is_held => {}
+    }
+    let start = || Engine::startup(config_in(files.path()), Some("Barracuda"));
+    assert_eq!(start().await.err().unwrap().code(), DbErr::Error);
+    io.hold(None);
+    let started = async {
+        loop {
+            if let Ok(e) = start().await {
+                break e;
+            }
+        }
+    };
+    let e = tokio::time::timeout(LIMIT, started).await.unwrap();
+    assert_eq!(io.n_held(), 0);
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    let db = Db::open(files, 512).await;
+    assert_eq!(db.table("db/t").await, Some(old));
+    db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
 }
 
 /// If a start fails, no task of it runs on.
