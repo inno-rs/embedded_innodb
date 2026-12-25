@@ -30,7 +30,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     ptr::NonNull,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -384,6 +387,23 @@ struct SignalOnDrop(Arc<Completion>);
 impl Drop for SignalOnDrop {
     fn drop(&mut self) {
         self.0.signal();
+    }
+}
+
+/// Counts a call as pending until it is dropped. For the status variables, so
+/// not Shuttle's atomics.
+pub(crate) struct Pending<'a>(&'a AtomicU64);
+
+impl<'a> Pending<'a> {
+    pub(crate) fn new(n: &'a AtomicU64) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

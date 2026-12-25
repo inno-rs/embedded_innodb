@@ -88,14 +88,36 @@ pub const STATUS_VARIABLES: [&str; 41] = [
 ];
 
 /// The value of status variable `name` (one of [`STATUS_VARIABLES`]).
-fn status_value(srv: &Srv, name: &str) -> i64 {
+pub(super) fn status_value(srv: &Srv, name: &str) -> i64 {
     let p = srv.stack.pool.stats();
     let st = &srv.stats;
     let ld =
         |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as i64;
+    let (fil, log) = (srv.stack.pool.fil(), srv.log.stats());
+    let locks = srv.lock_sys.row_waits();
     let page = UNIV_PAGE_SIZE as i64;
     let written = (p.pages_written + p.dblwr_writes) as i64;
     match name {
+        "read_req_pending" => ld(&fil.pending_reads),
+        "write_req_pending" => {
+            ld(&fil.pending_writes)
+                + ld(&log.pending_writes)
+                + ld(&log.pending_checkpoints)
+        }
+        "fsync_req_pending" => {
+            ld(&fil.pending_fsyncs) + ld(&log.pending_fsyncs)
+        }
+        "log_buffer_slot_waits" => ld(&log.waits),
+        "log_write_req_pending" => ld(&log.pending_writes),
+        "log_fsync_req_pending" => ld(&log.pending_fsyncs),
+        "lock_row_waits" => ld(&locks.count),
+        "lock_row_waiting" => ld(&locks.waiting),
+        // In milliseconds, as in 1.0.6, although the names say seconds.
+        "lock_total_wait_time_in_secs" => ld(&locks.total_us) / 1000,
+        "lock_wait_time_avg_in_secs" => {
+            ld(&locks.total_us) / 1000 / ld(&locks.count).max(1)
+        }
+        "lock_max_wait_time_in_secs" => ld(&locks.max_us) / 1000,
         "write_req_done" => written,
         "read_req_done" => p.reads as i64,
         "fsync_req_done" | "log_write_flush_count" | "log_fsync_req_done" => {
@@ -128,7 +150,7 @@ fn status_value(srv: &Srv, name: &str) -> i64 {
         "row_total_deleted" => ld(&st.rows_deleted),
         "page_size" => page,
         "have_atomic_builtins" => 1,
-        _ => 0,
+        _ => unreachable!("{name} is not in STATUS_VARIABLES"),
     }
 }
 
