@@ -113,7 +113,8 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   the row. After a crash the next start finds the row.
   Rolling back a CREATE frees the new trees (`row0uins`). After the rollback of
   a `TRX_DICT_OP_TABLE` transaction, recovery drops what is left of the table
-  (`cleanup_after_rollback`).
+  (`cleanup_after_rollback`). If the rollback has to be tried again, it gives the
+  dictionary latch back during the pause. The new tables stay hidden from others.
 
   The DDL code reaches the rest of the engine through these traits, which
   `DictAdapters` (below) implements unless another type is named:

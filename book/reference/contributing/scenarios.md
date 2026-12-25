@@ -261,9 +261,8 @@ session to another only where a statement waits: for the disk, a lock or its pau
 between two instructions is a matter for [Shuttle](testing.md#shuttle-tests). Shuttle can't run
 whole scenarios, because it must control every lock, timer and task:
 
-- Only the lock table and the transaction system take these from `src/ut/ut0sync.rs`. The
-  buffer pool, the log, the files and the dictionary use those of Tokio, `parking_lot` and
-  `std` directly.
+- Most of the engine takes these from `src/ut/ut0sync.rs`, but the start, the background
+  tasks and the file I/O use those of Tokio directly.
 - The engine needs a running Tokio runtime for its background tasks, its timers and its file
   I/O on other threads. In a Shuttle test there is none, so the start panics. If a test brings
   its own, Shuttle takes the first wait for one of its threads for a deadlock.

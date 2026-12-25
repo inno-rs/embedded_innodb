@@ -66,6 +66,10 @@ return, is in
   read, and end the transaction with a rollback. 1.0.6 ends the process instead.
 - **`DB_ERROR` from every call** means that the engine has stopped, because a change could
   neither be finished nor be taken back. The next start recovers from the log.
+- **A panic in a call** is a bug in the engine. In C it becomes `DB_ERROR`, and in Rust it goes on
+  into your code. The transaction can only be rolled back then, and a commit does that and
+  returns an error. If the panic came in the middle of a change to a page, or when a commit
+  was already in the log, the engine stops. The next start may find such a commit.
 - **An error halfway through TRUNCATE** can't be undone yet, because it frees pages and
   deletes files at once.
 

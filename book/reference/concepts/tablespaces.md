@@ -9,7 +9,10 @@ A **tablespace** is a logical, linearly addressed array of pages identified by a
 files (`ibdata1`, `ibdata2`, ...) concatenated end to end. A file that is added
 to the end of `data_file_path` belongs to it from the next start on. When
 `file_per_table` is enabled, each table gets its own single-file tablespace
-(`dbname/table.ibd`) with a non-zero space id.
+(`dbname/table.ibd`) with a non-zero space id. After a crash, new files get higher
+ids than all that the log names behind the last checkpoint, also those of dropped
+tables. Otherwise the next recovery could apply the changes of the old file to the
+new one.
 
 What counts is the space id in the first page, not the name of the file. A new
 file is called `dbname/#ddl-<space id>.ibd` and gets the name of its table only
