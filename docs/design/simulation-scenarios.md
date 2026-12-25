@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 71 | 6 | 0 | 0 | 19 | 66 |
 | Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
 | Trees | 141 | 110 | 14 | 0 | 2 | 15 | 81 |
-| Tables | 145 | 107 | 5 | 0 | 0 | 33 | 90 |
+| Tables | 145 | 108 | 4 | 0 | 0 | 33 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **396** | **25** | **3** | **2** | **86** | **315** |
+| **Sum** | **512** | **397** | **24** | **3** | **2** | **86** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -131,6 +131,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A data file that is added to the system tablespace is never used | log F5, tables D4 | #483 |
 | After a failed read, a cached undo segment is lost until the next start | transactions T-C18 | #483 |
 | A dropped `trx_begin_at_lsn` can leave a transaction that nobody ends | transactions T-R15 | #483 |
+| A read that meets the drop of its tablespace panics, and its frame stays latched | tables A10 | #483 |
 
 ## What the missing tests need
 

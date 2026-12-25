@@ -486,7 +486,7 @@ impl Fil {
     }
 
     /// `DbErr::TablespaceDeleted` if space `id` is being deleted.
-    fn check_not_deleting(&self, id: SpaceId) -> Result<(), DbErr> {
+    pub(crate) fn check_not_deleting(&self, id: SpaceId) -> Result<(), DbErr> {
         match self.space_get_by_id(id) {
             Some(s) if s.is_being_deleted.load(Ordering::SeqCst) => {
                 Err(DbErr::TablespaceDeleted)

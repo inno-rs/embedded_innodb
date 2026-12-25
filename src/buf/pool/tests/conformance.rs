@@ -1389,6 +1389,40 @@ pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// A tablespace is dropped while pages of it are read ahead (tables A10). None
+/// of them is left, and nothing of the pool is lost.
+pub(crate) async fn a_drop_meets_read_ahead<F: PoolFactory>() {
+    for _ in 0..200 {
+        let env = Env::with_pages(20);
+        let p = Arc::new(F::make(&env, cfg(512), env.deps()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|i| {
+                let (p, stop) = (p.clone(), stop.clone());
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        p.prefetch(&[pid(i), pid(i + 4), pid(i + 8)]);
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_micros(200)).await;
+        env.fil.start_delete(SPACE);
+        p.drop_space(SPACE).await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.await.unwrap();
+        }
+        let idle = tokio::time::timeout(Duration::from_secs(10), async {
+            F::quiescent(&p).await;
+        });
+        idle.await.expect("a read of the dropped space never ends");
+        assert!((0..12).all(|n| !p.peek(pid(n))));
+        assert_eq!(p.stats().pages_free, 512);
+    }
+}
+
 // ---------------------------------------------------------------------
 // Doublewrite
 // ---------------------------------------------------------------------
@@ -1940,6 +1974,7 @@ macro_rules! conformance_suite {
             no_flush_shutdown_discards,
             redirty_during_write_stays_dirty,
             drop_space_discards_pages,
+            a_drop_meets_read_ahead,
             doublewrite_area_and_restore,
             doublewrite_from_trx_sys_header,
             stress_counters_survive_eviction,
