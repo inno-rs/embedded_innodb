@@ -1,7 +1,15 @@
 //! Statements of one transaction that a program polls at the same time run
 //! one after the other (`trx::trx0finish`, transactions T-S12).
 
-use std::{future::Future, pin::pin, time::Duration};
+use std::{
+    future::Future,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 
 use rstest::rstest;
 use tokio::{join, time::timeout};
@@ -15,7 +23,7 @@ use super::{
 use crate::{
     lock::lock0types::LockMode,
     row::row0test::scan,
-    tests::test0event::{ChangeUndone, Recorder},
+    tests::test0event::{ChangeUndone, CommitBegins, Recorder},
 };
 
 /// Longer than any of these tests takes, but shorter than a lock wait.
@@ -495,5 +503,42 @@ async fn no_call_uses_a_transaction_that_has_ended() {
     timeout(LIMIT, c.lock(LckMode::X)).await.expect("a lock is left").unwrap();
     drop(c);
     other.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A commit is dropped while it waits for its rollback segment, and then the
+/// task that finishes it panics before anything is in the log (tables G10).
+/// Nobody else has the transaction any more, so that task rolls it back.
+#[tokio::test]
+async fn a_dropped_commit_that_panics_is_rolled_back() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    holder.rollback().await.unwrap();
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (80, 80, 0)).await.unwrap();
+    let srv = e.srv().unwrap();
+    let mut held = Vec::new();
+    for r in srv.trx_sys.rseg_ids() {
+        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
+    }
+    assert!(timeout(MOMENT, trx.commit()).await.is_err(), "it doesn't wait");
+    let panicked = Arc::new(AtomicBool::new(false));
+    let first = panicked.clone();
+    // The rollback ends with a commit, too.
+    let _pause = events.pause_at(move |c: &CommitBegins| {
+        assert!(!c.has_pages || first.swap(true, SeqCst), "on purpose");
+        false
+    });
+    drop(held);
+    tokio::time::sleep(MOMENT).await;
+    assert!(panicked.load(SeqCst));
+    let other = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&other)).await.unwrap();
+    timeout(LIMIT, c.lock(LckMode::X)).await.expect("a lock is left").unwrap();
+    drop(c);
+    other.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, first_rows());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

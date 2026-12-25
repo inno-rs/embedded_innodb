@@ -49,7 +49,6 @@ use crate::innodb::innodb0types::{Lsn, PageId};
 /// `has_pages` says whether it has read the pages that it changes.
 #[derive(Debug, Clone)]
 pub(crate) struct CommitBegins {
-    #[expect(dead_code, reason = "only printed")]
     pub(crate) has_pages: bool,
 }
 
