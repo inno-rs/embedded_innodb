@@ -13,7 +13,7 @@ use crate::{
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::{FilePages, PageLatch},
-    innodb::innodb0types::UNIV_PAGE_SIZE,
+    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     page::page0types::{PageWrite, set},
     row::row0test::scan,
     srv::Srv,
@@ -1559,6 +1559,126 @@ async fn start_with_a_damaged_undo_log(#[values(0, 1, 3, 6)] force: u32) {
     trx.table_drop("db/n").await.unwrap();
     trx.commit().await.unwrap();
     let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+}
+
+/// The `n`-th read of a statement fails. The statement is then undone as a
+/// whole, and the transaction can be committed.
+#[rstest]
+#[case(Stmt::Insert(999, (3, 999, 20_000, 1)))]
+#[case(Stmt::Insert(711, (3, 711, 100, 1)))]
+#[case(Stmt::Update(200, (3, 999, 20_000, 1)))]
+#[case(Stmt::Delete(200))]
+#[tokio::test(start_paused = true)]
+async fn statement_with_a_failed_read(#[case] s: Stmt) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let mut found = Vec::new();
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let trx = db.begin().await;
+        let some = run_all(&db, &trx, &FIRST, &old).await;
+        let e = &db.engine;
+        let mut c = match s {
+            Stmt::Insert(..) => {
+                let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+                c.lock(LckMode::Ix).await.unwrap();
+                c
+            }
+            Stmt::Update(id, _) | Stmt::Delete(id) => at(e, &trx, id).await,
+        };
+        let mut t = c.clust_read_tuple_create();
+        db.io.fail_read(n);
+        let r = match s {
+            Stmt::Insert(id, r) => {
+                write(&mut t, id, r);
+                c.insert_row(&t).await
+            }
+            Stmt::Update(_, r) => update(&mut c, r).await,
+            Stmt::Delete(_) => c.delete_row().await,
+        };
+        let failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        drop(c);
+        trx.commit().await.unwrap();
+        let now = if r.is_ok() { s.apply(&some) } else { some };
+        let bad = db.check("db/t", &[Some(now)], false).await;
+        if !bad.is_empty() {
+            found.push(format!("{n}: {r:?}: {bad:#?}"));
+        }
+        if !failed {
+            assert!(n > 0, "it reads nothing");
+            break;
+        }
+    }
+    assert!(found.is_empty(), "{} bad:\n{}", found.len(), found.join("\n"));
+}
+
+/// A commit can't read a page. Before the transaction is committed, that is
+/// the page of its undo log: the transaction is rolled back. Afterwards it is
+/// the page with the segments, to free the log of its inserts: the
+/// transaction is committed. It is never left open.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn commit_with_a_failed_read(#[values(false, true)] committed: bool) {
+    use crate::{
+        buf::pool::{BufferPool, GetMode, LatchMode},
+        fsp::fsp0types::FSEG_HDR_PAGE_NO,
+        mach::mach0data::mach_read_from_4,
+        trx::trx0undo::fseg_hdr,
+    };
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let trx = db.begin().await;
+    let new = if committed {
+        // More than one page of undo log, which is not kept for later.
+        let ids = (0..1500).map(|i| 20_000 + i);
+        let s: Vec<_> = ids.map(|i| Stmt::Insert(i, (i, i, 10, 1))).collect();
+        run_all(&db, &trx, &s, &old).await
+    } else {
+        run_all(&db, &trx, &FIRST, &old).await
+    };
+    let srv = db.engine.srv().unwrap().clone();
+    let logs = trx.itrx().unwrap().undo_logs().await;
+    let mut page_no = logs.insert_undo.as_ref().unwrap().hdr_page_no;
+    drop(logs);
+    if committed {
+        let mut io = srv.io.mtr().await.unwrap();
+        let at = fseg_hdr(page_no).off + FSEG_HDR_PAGE_NO;
+        let p = io.page(0, page_no).await.unwrap();
+        page_no = mach_read_from_4(&p[at..]);
+        io.commit().await.unwrap();
+    }
+    let page = PageId { space_id: 0, page_no };
+    // Clean pages leave the pool first.
+    let pool = &srv.stack.pool;
+    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+    // Reads the table until the page is not in the pool. Not its rows, for
+    // which it would need the undo log.
+    let len = db.dir.path().join("db/t.ibd").metadata().unwrap().len();
+    let space_id = srv.dict.tables_lru()[0].space;
+    assert_ne!(space_id, 0);
+    for page_no in (0..(len / UNIV_PAGE_SIZE as u64) as u32).cycle().take(5000)
+    {
+        if !pool.peek(page) {
+            break;
+        }
+        // The second time, the page becomes younger than `page`.
+        for _ in 0..2 {
+            let id = PageId { space_id, page_no };
+            let get = pool.get(id, LatchMode::Shared, GetMode::Always);
+            drop(get.await.unwrap());
+        }
+    }
+    assert!(!pool.peek(page), "{page} stays in the pool");
+    drop(srv);
+    db.io.fail_read_of(page_no);
+    let r = trx.commit().await;
+    assert!(db.io.read_of_failed());
+    assert_eq!(r.is_ok(), committed, "{r:?}");
+    let now = if committed { new } else { old };
+    let bad = db.check("db/t", &[Some(now)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 // ---------------------------------------------------------------------

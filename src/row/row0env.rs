@@ -352,28 +352,14 @@ impl RowEnv {
             DbErr::LockWaitTimeout if self.rollback_on_timeout => {
                 trx.general_rollback(None, &mut undo).await
             }
-            DbErr::LockWaitTimeout
-            | DbErr::DuplicateKey
-            | DbErr::ForeignDuplicateKey
-            | DbErr::RowIsReferenced
-            | DbErr::NoReferencedRow
-            | DbErr::CannotAddConstraint
-            | DbErr::TooBigRecord
-            | DbErr::TooManyConcurrentTrxs
-            | DbErr::OutOfFileSpace
-            | DbErr::OutOfMemory => match savept {
-                Some(s) => trx.general_rollback(Some(s), &mut undo).await,
-                None => Ok(()),
-            },
             DbErr::Deadlock | DbErr::LockTableFull => {
                 trx.general_rollback(None, &mut undo).await
             }
+            // Any other, also a failed read, for which 1.0.6 ends the
+            // process: half a statement must not be committed.
             _ => match savept {
-                // Nobody will hear of the error.
-                Some(s) if trx.is_abandoned() => {
-                    trx.general_rollback(Some(s), &mut undo).await
-                }
-                _ => Ok(()),
+                Some(s) => trx.general_rollback(Some(s), &mut undo).await,
+                None => Ok(()),
             },
         };
         let e = r.err().unwrap_or(err);

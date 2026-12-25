@@ -769,8 +769,16 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            trx_undo_insert_cleanup(&sys, &mut *rseg.lock().await, undo)
-                .await?;
+            let mut rseg = rseg.lock().await;
+            // The transaction is committed, whatever happens to its log. The
+            // next start frees it.
+            if let Err(e) =
+                trx_undo_insert_cleanup(&sys, &mut rseg, undo).await
+            {
+                tracing::error!(
+                    "freeing the undo log of transaction {id}: {e}"
+                );
+            }
         }
         logs.pages_undone = 0;
         drop(logs);

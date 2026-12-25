@@ -390,6 +390,14 @@ impl Trx {
                 }
                 let wrote = t.state() != ITrxState::NotStarted;
                 let r = t.commit_with_lsn().await;
+                // The handle is gone, so nobody else can end it. Not once it
+                // is committed, and only the log couldn't be written.
+                if r.is_err() && t.state() == ITrxState::Active {
+                    let mut undo = srv.row_env().undoer();
+                    if let Err(e) = t.rollback(&mut undo).await {
+                        tracing::error!("rollback after a commit: {e:?}");
+                    }
+                }
                 drop(latch);
                 let lsn = r?;
                 if wrote {
