@@ -1069,9 +1069,10 @@ async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
 
 /// `btr_copy_zblob_prefix`: inflates up to `len` bytes of the compressed
 /// BLOB whose chain starts at `page_no` (reference offset `offset`, that
-/// is `FIL_PAGE_NEXT`). As in 1.0.6, a page that cannot be read, has an
-/// unexpected type or does not inflate ends the copy with a message:
-/// fewer bytes are returned.
+/// is `FIL_PAGE_NEXT`). As in 1.0.6, a page that has an unexpected type or
+/// does not inflate ends the copy with a message: fewer bytes are returned.
+/// 1.0.6 does the same if a page cannot be read. Here that is an error, or
+/// the caller would take the short value for the whole one.
 ///
 /// The pages are read from their frames, which hold the same bytes as
 /// their compressed images (module docs).
@@ -1090,27 +1091,11 @@ async fn btr_copy_zblob_prefix<IO: BtrIo + ?Sized>(
     loop {
         let page = PageId { space_id, page_no };
         let held = io.page_latch(page).is_some();
-        if !held && let Err(e) = io.latch_page(page, PageLatch::S).await {
-            tracing::error!(
-                "Cannot load compressed BLOB page {page_no} space \
-                 {space_id}: {e:?}"
-            );
-            break;
+        if !held {
+            io.latch_page(page, PageLatch::S).await?;
         }
         let next_page_no = {
-            let p = match frame(io, page).await {
-                Ok(p) => &p[..zip_size],
-                Err(e) => {
-                    tracing::error!(
-                        "Cannot load compressed BLOB page {page_no} space \
-                         {space_id}: {e:?}"
-                    );
-                    if !held {
-                        io.release_page(page);
-                    }
-                    break;
-                }
-            };
+            let p = &frame(io, page).await?[..zip_size];
             zblob_inflate_page(
                 &mut stream,
                 p,
