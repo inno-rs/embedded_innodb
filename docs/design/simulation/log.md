@@ -73,6 +73,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Stays in #366 (failing disks).
 - What meets what: the disk is full or reports an error in `write_up_to_task`; others wait on `writer`; `failed` is set (1180).
 - Rule: no waiting or later commit gets Ok, nobody hangs, and after a restart the database holds exactly the acknowledged commits, plus possibly unacknowledged ones. A full disk is realistic here, because the log files are sparse (srv/srv0start.rs:107).
+- Now: `commits_fail_after_the_log` covers the commits after the error. With mode 0 they returned Ok, because they looked at nothing. **Fixed:** they give the error, as in the other modes. Those that wait at that moment, and the restart, have no test.
 
 ### A9. The checkpointer's fsync takes the error that belongs to the log writer
 - Coverage: none | Risk: high | Tool: Sim+err

@@ -17,6 +17,7 @@ mod tests {
         innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
         srv::{Srv, SrvConfig, SrvShutdown, SrvStartup},
         tests::test0crash::CrashIo,
+        trx::trx0rec::UndoField,
     };
 
     fn startup(dir: &Path) -> SrvStartup {
@@ -125,6 +126,36 @@ mod tests {
         assert!(!srv.created);
         assert!(srv.dict.table_check_if_in_cache(b"SYS_INDEXES").is_some());
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
+    }
+
+    /// After a failed write, the log is never written again, so a commit
+    /// can't become durable any more. It says so, whatever it would wait for.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn commits_fail_after_the_log(#[values(0, 1, 2)] mode: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let io = CrashIo::new();
+        let s = startup(dir.path());
+        let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+        srv.trx_sys.set_flush_log_at_trx_commit(mode);
+        let change = async || {
+            let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
+            let key = [UndoField::new(b"k")];
+            trx.report_insert(42, &key).await.unwrap();
+            trx
+        };
+        change().await.commit().await.unwrap();
+        let trx = change().await;
+        io.fail_log(true);
+        let log = &srv.log;
+        assert!(log.flush_up_to(log.get_lsn()).await.is_err());
+        io.fail_log(false);
+        assert_eq!(trx.commit().await, Err(DbErr::IoError));
+        assert_eq!(change().await.commit().await, Err(DbErr::IoError));
+        // One that has changed nothing loses nothing.
+        let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
+        trx.commit().await.unwrap();
+        assert!(srv.shutdown(SrvShutdown::Normal).await.is_err());
     }
 
     /// The missing rollback segments are created, in an old database too, and

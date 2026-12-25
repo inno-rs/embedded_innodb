@@ -114,6 +114,9 @@ has released its locks (`trx_commit_off_kernel`; a prepare does the same):
 | 2 | write (survives a process crash, not an OS crash) | write and fsync |
 | 0 | nothing (a process crash loses up to about a second of commits) | write and fsync |
 
+Once a write of the log has failed, nothing is written to it any more, and every
+later commit of a change returns the error, with 0 as well.
+
 The setting can be changed on a running engine (`ib_cfg_set`);
 `harness/tests/engine_durability.rs` kills a process after a commit under each
 mode and checks what recovery finds.

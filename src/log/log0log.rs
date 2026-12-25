@@ -945,6 +945,14 @@ impl Log {
             .map_err(|_| DbErr::Panic)?
     }
 
+    /// An error once a write has failed: nothing more becomes durable then.
+    pub fn check_not_failed(&self) -> Result<(), DbErr> {
+        if *self.shared.failed.lock() {
+            return Err(DbErr::IoError);
+        }
+        Ok(())
+    }
+
     /// Write a checkpoint at `oldest_modification` (the buffer pool's oldest
     /// dirty page LSN), or at the current LSN if there is none: the log is
     /// flushed up to that LSN, then the checkpoint block is written to the
