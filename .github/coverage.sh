@@ -4,6 +4,7 @@
 # repository, on Linux; more in book/reference/contributing/testing.md.
 #
 # The C oracle is not used. A process that a test kills leaves no counts.
+# Fails if a test fails, but only after the report.
 set -uo pipefail
 
 export CARGO_TARGET_DIR=${COVERAGE_DIR:-target/coverage}
@@ -11,7 +12,7 @@ out=$(mkdir -p "$CARGO_TARGET_DIR/report" && cd "$CARGO_TARGET_DIR/report" && pw
 jobs=${COVERAGE_JOBS:-$(nproc)}
 tools=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin
 [ -x "$tools/llvm-cov" ] || { echo "rustup component add llvm-tools"; exit 1; }
-packages=(-p inno-rs -p harness -p innodb-capi-abi -p innodb-capi-ctest)
+packages=(-p inno-rs -p book -p harness -p innodb-capi-abi -p innodb-capi-ctest)
 
 export RUSTFLAGS="-C instrument-coverage"
 # Build scripts and proc macros are instrumented too.
@@ -55,6 +56,11 @@ while read -r program; do objects+=(-object "$program"); done < <(
 "$tools/llvm-cov" export --instr-profile "$out/all.profdata" \
     --num-threads="$jobs" "${objects[@]:1}" -- src capi \
     >"$out/coverage.json" || exit 1
-python3 .github/coverage.py "$out/coverage.json" >"$out/gaps.txt" || exit 1
+python3 .github/coverage.py "$out/coverage.json" "$out/lcov.info" \
+    >"$out/gaps.txt" || exit 1
 sed '/^# /,$d' "$out/gaps.txt"
 echo "What no test reaches: $out/gaps.txt"
+if [ -s "$out/failed.log" ]; then
+    cat "$out/failed.log"
+    exit 1
+fi

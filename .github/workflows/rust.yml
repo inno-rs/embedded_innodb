@@ -164,29 +164,27 @@ jobs:
         cc -Wall -Werror -I capi/include capi/ctest/c/link_check.c -L target/debug -linnodb -o link_check_dynamic
         LD_LIBRARY_PATH=target/debug DYLD_LIBRARY_PATH=target/debug ./link_check_dynamic
 
+  # Runs the tests of `build` again and counts the code that they reach. The
+  # counters are those of the compiler: Tarpaulin stopped the tests at each
+  # line instead, and took several times as long as the tests alone.
   coverage:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@1.101.0
-    # Prebuilt binary: building tarpaulin from source (latest) fails on the
-    # pinned toolchain, and a binary does not depend on our toolchain.
-    - name: Install cargo-tarpaulin
-      uses: taiki-e/install-action@v2
       with:
-        tool: cargo-tarpaulin
-    - name: Generate code coverage
+        components: llvm-tools
+    - name: Run the tests and count
       env:
-        # These are slow when traced. The timeout below is for one test; the
-        # crash tests of the harness need more than two minutes.
+        # The job `power-failures` runs many more seeds. Here they would only
+        # reach the same code again.
         TURMOIL_SEEDS: "5"
-      # The C oracle crates need the git submodule; they are tested by
-      # oracle.yml instead. The models in spec/ have no engine code to cover.
-      run: cargo tarpaulin --verbose --workspace --exclude innodb-oracle --exclude innodb-oracle-sys --exclude spec --timeout 600 --out Xml
+      run: .github/coverage.sh
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         slug: RahulKushwaha/embedded_innodb
-        files: ./cobertura.xml
+        files: ./target/coverage/report/lcov.info
+        disable_search: true
         fail_ci_if_error: true
