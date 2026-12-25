@@ -54,6 +54,7 @@ use crate::{
         },
         page0types::{PageWrite, Unlogged, set},
     },
+    tests::test0cancel::{Cut, drop_at},
 };
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
@@ -63,6 +64,8 @@ pub(crate) struct Recorder {
     pub(crate) groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
     free_checks: AtomicUsize,
     refuses: AtomicBool,
+    /// No group finds room in the log buffer.
+    is_full: AtomicBool,
 }
 
 impl Recorder {
@@ -72,6 +75,7 @@ impl Recorder {
             groups: Mutex::default(),
             free_checks: AtomicUsize::new(0),
             refuses: AtomicBool::new(false),
+            is_full: AtomicBool::new(false),
         }
     }
 
@@ -88,6 +92,9 @@ impl MtrLogSink for Recorder {
     ) -> Result<(Lsn, Lsn), DbErr> {
         if self.refuses.load(Ordering::SeqCst) {
             return Err(DbErr::IoError);
+        }
+        if self.is_full.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         let mut groups = self.groups.lock();
         let (s, e) = if group.is_empty() {
@@ -700,6 +707,8 @@ enum Left {
     FailedRead,
     RefusedByTheLog,
     Dropped,
+    /// While the commit waits for room in the log buffer (trees F3).
+    DroppedInCommit,
 }
 
 /// After that, no page can be read, changed or written. A read that fails
@@ -707,7 +716,12 @@ enum Left {
 #[rstest::rstest]
 #[tokio::test]
 async fn an_unlogged_change_stops_the_engine(
-    #[values(Left::FailedRead, Left::RefusedByTheLog, Left::Dropped)]
+    #[values(
+        Left::FailedRead,
+        Left::RefusedByTheLog,
+        Left::Dropped,
+        Left::DroppedInCommit
+    )]
     left: Left,
 ) {
     let env = Env::new();
@@ -741,7 +755,13 @@ async fn an_unlogged_change_stops_the_engine(
             m.commit().await.unwrap_err();
             log.refuses.store(false, Ordering::SeqCst);
         }
-        Left::Dropped => {
+        Left::Dropped | Left::DroppedInCommit => {
+            if let Left::DroppedInCommit = left {
+                log.is_full.store(true, Ordering::SeqCst);
+                let cut = drop_at(m.commit(), 1).await;
+                assert!(matches!(cut, Cut::Dropped));
+                log.is_full.store(false, Ordering::SeqCst);
+            }
             let drop_it = std::panic::AssertUnwindSafe(|| drop(m));
             let r = std::panic::catch_unwind(drop_it);
             assert_eq!(r.is_err(), cfg!(debug_assertions));

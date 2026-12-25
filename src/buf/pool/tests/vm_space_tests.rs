@@ -281,3 +281,44 @@ fn reserve_is_lazy_and_release_drops_pages() {
     // SAFETY: mapped, unreferenced.
     assert_eq!(unsafe { *first.as_ptr().add(77) }, 0);
 }
+
+/// Four tasks extend a tablespace, and others look for its pages. Nobody
+/// sees a page at two addresses, and no segment is lost (trees E5).
+#[test]
+fn tasks_extend_one_tablespace() {
+    let a = AddressSpace::new(Arc::new(HeapMock), small(4, 8)).unwrap();
+    for _ in 0..500 {
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    for n in [1, 65, 193] {
+                        a.ensure(1, n).unwrap();
+                        assert!(a.covered_pages(1) >= n);
+                    }
+                });
+            }
+            for _ in 0..2 {
+                s.spawn(|| {
+                    start.wait();
+                    let mut seen = [None; 3];
+                    while seen.contains(&None) {
+                        for (page_no, seen) in
+                            [0, 64, 192].iter().zip(&mut seen)
+                        {
+                            let at = a.locate(pid(1, *page_no));
+                            let at = at.map(|at| at.frame.as_ptr() as usize);
+                            assert!(seen.is_none() || *seen == at);
+                            *seen = at;
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(a.stats().segments, 3);
+        // SAFETY: nothing is resident.
+        assert_eq!(unsafe { a.release_space(1) }, 3);
+        assert!(a.all_free());
+    }
+}

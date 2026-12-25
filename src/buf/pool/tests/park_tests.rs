@@ -3,9 +3,10 @@
 use std::{
     future::Future,
     pin::pin,
+    ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
@@ -15,7 +16,7 @@ use crate::buf::pool::{
     api::LatchMode::{self, Exclusive as X, Shared as S},
     core::PoolCore,
     park::Evicted,
-    word::LockState,
+    word::{LockState, PageWord, TryLock},
 };
 
 /// A core with `n` resident, unlocked frames.
@@ -245,4 +246,65 @@ async fn stress_with_random_cancellation() {
     .await
     .expect("deadlock: stress did not finish");
     assert_quiescent(&core);
+}
+
+/// Two descriptors of the vm pool exchange their pages all the time. Whoever
+/// latches one has the page that it describes then (trees C4).
+#[test]
+fn a_latch_is_that_of_the_page_of_its_descriptor() {
+    // SAFETY: the words live longer than the core, and nobody uses a frame.
+    let core = unsafe { PoolCore::new_external(2, 1) };
+    let words = [PageWord::new(), PageWord::new()];
+    let bind = |first: usize| {
+        for b in 0..2 {
+            let word = &words[(first + b) % 2];
+            assert!(word.claim());
+            // SAFETY: X is held on the word, and nobody uses the frame.
+            unsafe { core.bind(b as u32, word, NonNull::dangling()) };
+        }
+        core.release(0, X);
+        core.release(1, X);
+    };
+    bind(0);
+    let ended = AtomicBool::new(false);
+    let n_latched = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !ended.load(Ordering::Relaxed) {
+                    for b in 0..2 {
+                        if core.try_lock(b, S) == TryLock::Acquired {
+                            let state = core.word(b).load().state();
+                            let shared = matches!(state, LockState::Shared(_));
+                            // The other threads end, too.
+                            ended.fetch_or(!shared, Ordering::Relaxed);
+                            assert!(shared, "{state:?}");
+                            core.release(b, S);
+                            n_latched.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        let mut first = 0;
+        while n_latched.load(Ordering::Relaxed) < 200_000
+            && !ended.load(Ordering::Relaxed)
+        {
+            for b in 0..2 {
+                while core.try_lock(b, X) != TryLock::Acquired {
+                    if ended.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            }
+            for b in 0..2 {
+                let word = core.word(b);
+                core.unbind(b);
+                word.evict();
+            }
+            first = 1 - first;
+            bind(first);
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
 }
