@@ -3809,3 +3809,161 @@ async fn a_dropped_database_create() {
     })
     .await;
 }
+
+/// A CREATE TABLE fails at each of its reads or is dropped at each of its
+/// waits. The table is the missing parent of a constraint. While it is half
+/// created, others may meet it: a check of the foreign key, a DROP DATABASE and
+/// purge. Once it is undone, nothing of it is left in the cache, and it can be
+/// created, by the same transaction, too.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_create_table_is_undone_after_each_step(
+    #[values("half created", "failed", "dropped")] how: &str,
+    #[values(true, false)] own_file: bool,
+) {
+    let files = tempfile::tempdir().unwrap();
+    let e = meet::start(files.path()).await;
+    meet::create(&e, "db/p", false, 10).await;
+    meet::create(&e, "db/c", false, 0).await;
+    meet::cascade(&e, "db/c").await;
+    let d = meet::ddl(&e).await;
+    {
+        let srv = e.srv().unwrap().clone();
+        let mut ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
+        ops.dtrx.check_foreigns = false;
+        let taken = d.take_latch();
+        let latch = taken.get().unwrap();
+        let ddl = ops.ddl();
+        ddl.drop_table(latch, &ops.dtrx, b"db/p", false).await.unwrap();
+    }
+    d.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let not_found = Err(DbErr::TableNotFound);
+    let mut n = usize::from(how == "dropped");
+    loop {
+        let db = Db::on_copy(files.path(), 512).await;
+        let e = &db.engine;
+        e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+        let srv = e.srv().unwrap().clone();
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        let s = meet::schema("db/p", false);
+        let itrx = trx.itrx().unwrap().clone();
+        let gone = || {
+            let c = srv.dict.table_check_if_in_cache(b"db/p");
+            let id = itrx.lock_inner().table_id;
+            c.is_none()
+                && srv.dict.table_get_on_id_in_cache(id).is_none()
+                && srv.row_table(id).is_none()
+        };
+        let done = match how {
+            "half created" => {
+                db.io.fail_read(n as u64);
+                let r = api0trx::create_table_low(&srv, &trx, &s).await;
+                db.io.fail_read(u64::MAX);
+                trx.schema_unlock().await.unwrap();
+                srv.wake_purge();
+                let r2 = e.open_table("db/p", None).await.map(drop);
+                assert_eq!(r2.map_err(|e| e.code()), not_found);
+                let other = db.begin().await;
+                let r2 = meet::insert(e, &other, "db/c", (5, 5, 0)).await;
+                assert_eq!(r2.unwrap_err().code(), DbErr::NoReferencedRow);
+                other.rollback().await.unwrap();
+                let r2 = e.database_drop("db").await;
+                assert_eq!(r2.unwrap_err().code(), DbErr::LockWaitTimeout);
+                r.is_ok()
+            }
+            "failed" => {
+                db.io.fail_read(n as u64);
+                let r = trx.table_create(&s).await;
+                db.io.fail_read(u64::MAX);
+                r.is_ok()
+            }
+            _ => match drop_at(trx.table_create(&s), n).await {
+                Cut::Done(r) => {
+                    r.unwrap();
+                    true
+                }
+                Cut::Dropped => {
+                    trx.itrx().unwrap().wait_unfinished().await;
+                    false
+                }
+                Cut::Panicked(p) => panic!("{n}: {p}"),
+            },
+        };
+        let trx = if how == "half created" {
+            trx.rollback().await.unwrap();
+            assert!(gone(), "{how} {n}: it is still in the cache");
+            let trx = db.begin().await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_create(&s).await.unwrap();
+            trx
+        } else {
+            if !done {
+                assert!(gone(), "{how} {n}: it is still in the cache");
+                trx.table_create(&s).await.unwrap();
+            }
+            trx
+        };
+        trx.commit().await.unwrap();
+        let trx = db.begin().await;
+        meet::insert(e, &trx, "db/c", (5, 5, 0)).await.unwrap_err();
+        trx.rollback().await.unwrap();
+        let trx = db.begin().await;
+        meet::insert(e, &trx, "db/p", (5, 5, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+        assert_eq!(meet::rows(e, "db/p").await.len(), 1);
+        drop(srv);
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+        let left = std::fs::read_dir(db.dir.path().join("db")).unwrap();
+        let mut left: Vec<_> = left
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let new = if own_file { &["c.ibd", "p.ibd"][..] } else { &["c.ibd"] };
+        assert_eq!(left, new, "{how} {n}");
+        let e = meet::start(db.dir.path()).await;
+        assert_eq!(meet::rows(&e, "db/p").await.len(), 1);
+        // The constraint finds its new parent when it is loaded.
+        let trx = meet::begin(&e).await;
+        meet::insert(&e, &trx, "db/c", (5, 5, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        if done {
+            break;
+        }
+        n += 1;
+    }
+    assert!(n > 3, "{n}");
+}
+
+/// While a cursor opens the read view of a transaction, another thread ends
+/// the transaction, as a C program can. The view doesn't stay open.
+#[tokio::test]
+async fn no_read_view_is_opened_after_the_close() {
+    let files = tempfile::tempdir().unwrap();
+    let e = meet::start(files.path()).await;
+    let trx = meet::begin(&e).await;
+    let t = trx.itrx().unwrap().clone();
+    let (closed, is_closed) = std::sync::mpsc::channel();
+    let mut closer = None;
+    let ended = || {
+        // The handle is given away right after this check.
+        let t = t.clone();
+        closer = Some(std::thread::spawn(move || {
+            t.close_read_view();
+            closed.send(()).unwrap();
+        }));
+        let r = is_closed.recv_timeout(Duration::from_millis(200));
+        assert!(r.is_err(), "closed between the check and the view");
+        false
+    };
+    t.assign_read_view_unless(ended).unwrap();
+    closer.unwrap().join().unwrap();
+    assert!(t.read_view().is_none());
+    assert!(t.assign_read_view_unless(|| true).is_err());
+    assert!(t.read_view().is_none());
+    trx.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

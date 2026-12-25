@@ -355,9 +355,19 @@ impl Trx {
     /// READ COMMITTED, until [`Trx::close_read_view_for_read_committed`]).
     /// The transaction must be active.
     pub fn assign_read_view(&self) -> Result<Arc<ReadView>, DbErr> {
+        self.assign_read_view_unless(|| false)
+    }
+
+    /// [`Self::assign_read_view`], but an error if `ended` says that another
+    /// handle ends the transaction. That one closes the view later, under the
+    /// mutex that is held here, so no view is opened after it.
+    pub(crate) fn assign_read_view_unless(
+        &self,
+        ended: impl FnOnce() -> bool,
+    ) -> Result<Arc<ReadView>, DbErr> {
         let sys = self.sys_handle()?;
         let mut i = self.lock_inner();
-        if i.state != TrxState::Active {
+        if i.state != TrxState::Active || ended() {
             return Err(DbErr::Error);
         }
         if let Some(v) = &i.read_view {
