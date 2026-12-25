@@ -33,6 +33,7 @@ use crate::{
     buf::pool::BufferPool,
     fsp::{fsp0io::FspIo, fsp0sys::create_system_tablespace},
     ibuf::ibuf0shuttle_tests::in_a_run_of_its_own,
+    innodb::innodb0types::Lsn,
     lock::lock0lock::LockSys,
     log::{log0group::LogGroupGeometry, log0log::Log},
     mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
@@ -67,6 +68,7 @@ const LEN: usize = 3_000;
 const LARGE: usize = 20_000;
 
 const WRONG_ROWS: &str = "a table has the wrong rows";
+const WRONG_ERROR: &str = "a read as of a past LSN has the wrong error";
 const NOT_PURGED: &str = "an old version isn't purged";
 const NOT_KEPT: &str = "a table was dropped although somebody has it open";
 const TREE_FREED: &str = "a tree was freed although somebody may use it";
@@ -516,6 +518,56 @@ fn reads_meet_a_truncate() {
         let u = e.clone();
         let filled = spawn(async move { fill_u(&u).await });
         run_ddl(&e, Ddl::Truncate).await;
+        let in_u = filled.await.unwrap();
+        finish(tasks).await;
+        check_table(&e, Ddl::Truncate).await;
+        assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
+    });
+}
+
+/// Reads the table as of `lsn` through `by_b` a few times, while it is
+/// truncated. All rows of then, or the error that they are gone.
+async fn read_past_during_truncate(e: Engine, lsn: Lsn) {
+    for _ in 0..3 {
+        pause(1_500).await;
+        let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+        {
+            let c = e.open_table(T, Some(&past)).await.unwrap();
+            pause(500).await;
+            let mut c = c.open_index_using_name("by_b").await.unwrap();
+            c.set_cluster_access();
+            pause(500).await;
+            match read(&mut c).await {
+                Ok(rows) => assert_eq!(rows, old_rows(), "{WRONG_ROWS}"),
+                Err(e) => {
+                    assert_eq!(e, DbErr::MissingHistory, "{WRONG_ERROR}")
+                }
+            }
+        }
+        past.commit().await.unwrap();
+    }
+}
+
+/// The same for readers of a past LSN, who use a secondary index. The tree of
+/// the clustered index is freed before that one (tables A19).
+#[test]
+fn past_reads_meet_a_truncate() {
+    check(async |e| {
+        e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+        let lsn = e.current_lsn().unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            tasks.push(spawn(read_past_during_truncate(e.clone(), lsn)));
+        }
+        pause(3_000).await;
+        let u = e.clone();
+        let filled = spawn(async move { fill_u(&u).await });
+        run_ddl(&e, Ddl::Truncate).await;
+        // Whoever opens the table now finds the new one.
+        let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+        let r = read(&mut e.open_table(T, Some(&past)).await.unwrap()).await;
+        assert_eq!(r.unwrap_err(), DbErr::MissingHistory, "{WRONG_ERROR}");
+        past.commit().await.unwrap();
         let in_u = filled.await.unwrap();
         finish(tasks).await;
         check_table(&e, Ddl::Truncate).await;
@@ -1215,6 +1267,12 @@ fn planted_late_count_of_a_queued_table_is_found() {
 fn planted_read_of_a_truncated_table_is_found() {
     let test = concat!(module_path!(), "::reads_meet_a_truncate");
     assert_bug_is_found(test, TRUNCATE_OVERLOOKED, WRONG_ROWS);
+}
+
+#[test]
+fn planted_past_read_after_a_truncate_is_found() {
+    let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
+    assert_bug_is_found(test, TRUNCATE_OVERLOOKED, ANY_FAILURE);
 }
 
 #[test]

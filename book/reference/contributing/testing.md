@@ -431,6 +431,7 @@ the drop of queued tables themselves.
 | `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or it stays until it is closed | A handle is counted after the dictionary mutex is released |
 | `opens_meet_the_drop_of_a_queued_table` | The same for a table that waits for its drop in the background | The same |
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | The cursor doesn't look whether the table was truncated |
+| `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | The drop doesn't see that a foreign key check uses the table |
 | `table_locks_meet_a_drop` | A drop is put off while somebody waits for a lock on the table | The drop doesn't see who waits |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
