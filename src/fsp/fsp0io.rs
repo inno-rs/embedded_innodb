@@ -587,8 +587,10 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, DbErr> {
         let id = PageId { space_id: space, page_no };
+        let s = self.create(id).await?;
         // buf_page_create: delete the entries a dropped index may have
-        // left buffered for the page.
+        // left buffered for the page. The page is latched already, so nobody
+        // reads it and merges them meanwhile.
         if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
             let zip_size = self.pool().space_zip_size(space).unwrap_or(0);
             let bitmap =
@@ -599,7 +601,6 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             // Otherwise this mtr holds the bitmap page: fsp_fill_free_list
             // has just initialized it, so nothing is buffered for the page.
         }
-        let s = self.create(id).await?;
         // A scan of an old state may have stored its position on the page
         // before a truncate freed it.
         self.modify_clock_inc(s);
