@@ -37,7 +37,7 @@
 //! without an end ([`TrxSys::no_latch_any_more`]).
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -143,14 +143,25 @@ impl<T: Send + 'static> Future for Finish<T> {
         let this = &mut *self;
         // Taken out, so that nobody polls it again if it panics.
         let mut f = this.f.take().expect("polled after it has ended");
-        let half_done = HalfDone(this.trx.as_deref());
-        let r = f.as_mut().poll(cx);
-        std::mem::forget(half_done);
+        let r = poll_guarded(this.trx.as_deref(), &mut f, cx);
         if r.is_pending() {
             this.f = Some(f);
         }
         r
     }
+}
+
+/// Polls the operation `f` of `trx`. If it panics, [`Trx::failure`] is set
+/// before the caller unwinds.
+fn poll_guarded<T>(
+    trx: Option<&Trx>,
+    f: &mut BoxFuture<'static, T>,
+    cx: &mut Context<'_>,
+) -> Poll<T> {
+    let half_done = HalfDone(trx);
+    let r = f.as_mut().poll(cx);
+    std::mem::forget(half_done);
+    r
 }
 
 /// Dropped only if the operation panics: its statement can't be committed.
@@ -166,12 +177,15 @@ impl Drop for HalfDone<'_> {
 
 impl<T: Send + 'static> Drop for Finish<T> {
     fn drop(&mut self) {
-        let Some(f) = self.f.take() else { return };
+        let Some(mut f) = self.f.take() else { return };
         let trx = self.trx.take();
         let running = self.running.take();
         let abandoned = trx.as_ref().map(|t| t.unfinished.enter());
         spawn_on(self.rt.take(), async move {
-            if let Err(e) = f.await
+            // The next operation begins once `abandoned` is dropped, and must
+            // find the failure then, also after a panic.
+            let r = poll_fn(|cx| poll_guarded(trx.as_deref(), &mut f, cx));
+            if let Err(e) = r.await
                 && let Some(trx) = trx
                 && trx.state() == TrxState::NotStarted
             {

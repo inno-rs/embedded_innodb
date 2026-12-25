@@ -111,6 +111,19 @@ impl std::fmt::Debug for PageEnv {
     }
 }
 
+/// See [`PageEnv::stop_on_panic`].
+pub(crate) struct StopOnPanic<'a>(&'a PageEnv, &'static str);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let PageEnv::Pool(s) = self.0
+        {
+            s.env.stop(self.1);
+        }
+    }
+}
+
 impl PageEnv {
     /// In-memory pages.
     pub fn mem(b: MemBtr) -> Self {
@@ -162,6 +175,12 @@ impl PageEnv {
                 EnvMtr::Pool(Mtr::with_env(&s.pool, &s.log, &s.env))
             }
         })
+    }
+
+    /// Ends the use of the database until the next start ([`MtrEnv::stop`]) if
+    /// the caller panics before it has dropped the result.
+    pub(crate) fn stop_on_panic(&self, why: &'static str) -> StopOnPanic<'_> {
+        StopOnPanic(self, why)
     }
 
     /// The in-memory pages, if this is [`PageEnv::Mem`] (tests).

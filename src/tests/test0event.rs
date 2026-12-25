@@ -45,6 +45,14 @@ use crate::innodb::innodb0types::{Lsn, PageId};
 // ---------------------------------------------------------------------
 // What the engine reports.
 
+/// `Trx::commit` has something to write, but has changed nothing yet.
+/// `has_pages` says whether it has read the pages that it changes.
+#[derive(Debug, Clone)]
+pub(crate) struct CommitBegins {
+    #[expect(dead_code, reason = "only printed")]
+    pub(crate) has_pages: bool,
+}
+
 /// `Trx::commit` is done: the transaction may tell its client.
 #[derive(Debug, Clone)]
 pub(crate) struct TrxCommitted {
@@ -452,20 +460,14 @@ impl Recorder {
         Pause(told)
     }
 
-    /// Panics at the first event for which `is_it`, in the task that reports
-    /// it, with all that it has locked there.
-    pub(crate) fn panic_at(
+    /// Calls `f` at every event, in the task that reports it, with all that it
+    /// has locked there. So `f` can panic. If it returns a channel, the task
+    /// waits for that at its next `probe!(stop)`, and `f` isn't called again.
+    pub(crate) fn at_each(
         &self,
-        mut is_it: impl FnMut() -> bool + Send + 'static,
+        mut f: impl FnMut() -> Option<oneshot::Receiver<()>> + Send + 'static,
     ) {
-        let mut done = false;
-        self.0.lock().triggers.push(Box::new(move |_| {
-            if !done && is_it() {
-                done = true;
-                panic!("a planned panic");
-            }
-            None
-        }));
+        self.0.lock().triggers.push(Box::new(move |_| f()));
     }
 
     fn record(&self, event: impl Event) {
