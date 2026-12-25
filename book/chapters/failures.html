@@ -31,7 +31,7 @@
 <thead><tr><th>What failed</th><th>You get</th><th>What still works</th><th>What you do</th></tr></thead>
 <tbody>
 <tr><th>Syncing or writing a data file</th><td>Nothing at first. <code>DB_ERROR</code> when the log is full, and from the shutdown.</td><td>Reading and committing, until the log is full</td><td>Look at the disk. Start the engine again soon.</td></tr>
-<tr><th>Writing or syncing the log</th><td><code>DB_ERROR</code> from the commit, and from every commit after it</td><td>Reading</td><td>Start again, and look whether the last commit is there.</td></tr>
+<tr><th>Writing or syncing the log</th><td><code>DB_ERROR</code> from the commit, and from every commit after it, even if the transaction has only read</td><td>Reading. End those transactions with a rollback.</td><td>Start again, and look whether the last commit is there.</td></tr>
 <tr><th>The disk is full</th><td><code>DB_OUT_OF_FILE_SPACE</code> when a table has to grow</td><td>Everything that needs no new space. If changed pages find no space either, changes work until the log is full.</td><td>Make space. No restart is needed, unless the file system can't reserve space and it was the log that found none.</td></tr>
 <tr><th>Reading a page</th><td><code>DB_ERROR</code>, or <code>DB_CORRUPTION</code> if the page was read but is damaged</td><td>Everything. The statement is undone.</td><td>Try again, or roll back.</td></tr>
 <tr><th>Reading a page, halfway through a change of several pages</th><td><code>DB_ERROR</code> from every call</td><td>Nothing</td><td>Start the engine again.</td></tr>
@@ -63,6 +63,7 @@
     }
 }</code></pre>
 <p>There is an easy way to be able to look: write the number of the transfer into a table of its own, in the same transaction.</p>
+<p>After that, a transaction that has only read gets the error from its commit, too. It may have seen the rows of a commit that then failed, and nobody can promise that they are still there after the next start. If you only want to end it, roll it back.</p>
 
 <h2>A full disk is a special case</h2>
 <p>If the disk is full, nothing is broken. There can be space again in a minute. So the engine doesn't stop writing for good, as it does after other errors. It keeps the pages in memory and tries again later.</p>

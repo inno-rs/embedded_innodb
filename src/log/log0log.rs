@@ -88,8 +88,8 @@ use crate::{
     ut::{
         ut0probe::probe,
         ut0sync::{
-            AsyncMutex, Instant, JoinHandle, Mutex, Ordering, select, spawn,
-            timeout_at, watch,
+            AsyncMutex, AtomicBool, Instant, JoinHandle, Mutex, Ordering,
+            select, spawn, timeout_at, watch,
         },
     },
 };
@@ -738,7 +738,7 @@ struct Shared {
     /// Broadcasts `flushed_to_disk_lsn`.
     flushed_tx: watch::Sender<Lsn>,
     /// Set after a failed write; every later write fails.
-    failed: Mutex<bool>,
+    failed: AtomicBool,
     /// `srv_unix_file_flush_method`.
     flush_method: Mutex<FlushMethod>,
     /// See [`Log::keep_locked`].
@@ -793,7 +793,7 @@ impl Log {
                 writer: AsyncMutex::new(unsynced),
                 checkpointer: AsyncMutex::new(()),
                 flushed_tx,
-                failed: Mutex::new(false),
+                failed: AtomicBool::new(false),
                 flush_method: Mutex::new(FlushMethod::Fsync),
                 data_lock: Default::default(),
             }),
@@ -1044,7 +1044,7 @@ impl Log {
 
     /// An error once a write has failed: nothing more becomes durable then.
     pub fn check_not_failed(&self) -> Result<(), DbErr> {
-        if *self.shared.failed.lock() {
+        if self.shared.failed.load(Ordering::Acquire) {
             return Err(DbErr::IoError);
         }
         Ok(())
@@ -1081,7 +1081,7 @@ impl Log {
                 // error that says that log is lost, and the writer's own
                 // would then succeed.
                 let _writer = shared.writer.lock().await;
-                if *shared.failed.lock() {
+                if shared.failed.load(Ordering::Acquire) {
                     return Err(DbErr::IoError);
                 }
                 // An error of a dropped fsync could be about the log.
@@ -1374,11 +1374,11 @@ impl Log {
 }
 
 /// Sets [`Shared::failed`] when it is dropped.
-struct FailedIfDropped<'a>(&'a Mutex<bool>);
+struct FailedIfDropped<'a>(&'a AtomicBool);
 
 impl Drop for FailedIfDropped<'_> {
     fn drop(&mut self) {
-        *self.0.lock() = true;
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -1396,7 +1396,7 @@ impl Shared {
         flush: bool,
     ) -> Result<(), DbErr> {
         let mut unsynced = self.writer.lock().await;
-        if *self.failed.lock() {
+        if self.failed.load(Ordering::Acquire) {
             return Err(DbErr::IoError);
         }
         let ops = {
@@ -1411,7 +1411,7 @@ impl Shared {
                      Nothing more is written. Restart the database",
                     st.lsn, st.last_checkpoint_lsn
                 );
-                *self.failed.lock() = true;
+                self.failed.store(true, Ordering::Release);
                 return Err(DbErr::IoError);
             }
             st.prepare_write(flush)

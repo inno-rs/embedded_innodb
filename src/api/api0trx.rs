@@ -424,7 +424,8 @@ impl Trx {
 
     /// `ib_trx_commit`: commits (writing and flushing the log as
     /// `flush_log_at_trx_commit` says), releases the schema latch and
-    /// frees the handle.
+    /// frees the handle. Once the log has failed, this is an error even if
+    /// the transaction has only read: what it read may be lost.
     pub async fn commit(self) -> Result<()> {
         self.commit_with_lsn().await.map(|_| ())
     }
@@ -444,7 +445,7 @@ impl Trx {
         t.clone()
             .finish(async move {
                 srv.trx_sys.check_open()?;
-                let wrote = t.state() != ITrxState::NotStarted;
+                let started = t.state() != ITrxState::NotStarted;
                 #[cfg(all(test, innodb_shuttle))]
                 let is_ddl = t.ddl_lock().is_some();
                 let r = commit_or_undo(&srv, &t).await;
@@ -465,7 +466,12 @@ impl Trx {
                 let dropped = srv.queue_dropped_indexes(&t, latched);
                 drop(latch);
                 let lsn = r?;
-                if wrote {
+                if started && lsn.is_none() {
+                    // It may have read what is lost with the log. 0 only
+                    // asks whether the log has failed, and never waits.
+                    srv.io.commit_log_write(0).await?;
+                }
+                if started {
                     srv.commit_log_write().await?;
                     srv.wake_purge();
                 }

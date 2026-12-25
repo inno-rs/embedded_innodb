@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 85 | 5 | 2 | 1 | 3 | 66 |
 | Transactions | 114 | 100 | 0 | 1 | 0 | 13 | 71 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
-| Tables | 149 | 125 | 1 | 4 | 4 | 15 | 93 |
+| Tables | 149 | 126 | 1 | 4 | 4 | 14 | 93 |
 | Between | 16 | 12 | 0 | 2 | 0 | 2 | 7 |
-| **Sum** | **516** | **448** | **6** | **9** | **20** | **33** | **318** |
+| **Sum** | **516** | **449** | **6** | **9** | **20** | **32** | **318** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -139,6 +139,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Another index takes over during a foreign key check, and a child stays without a parent, or an insert fails | tables A28 | #483 |
 | A power failure during a TRUNCATE loses the table | tables C8 to C10, B11 | #366 |
 | A failed read during a drop in the background can leave the file of the table | tables B-7 | #366 |
+| A shutdown doesn't report a panic in the insert buffer's task or in the one that drops tables | tables E3 | #483 |
+| A transaction that has read rows of a lost commit commits with Ok | tables F13 | #483 |
 | A DROP whose file can't be deleted leaves a table that nobody can use | log I6 | #366 |
 | A power failure during a DROP DATABASE can leave a table that nobody can use | log I9 | #366 |
 

@@ -56,7 +56,9 @@ return, is in
   disk is full. Nobody sees its changes, and the next start rolls them back.
 - **A commit that fails** has rolled the transaction back, with one exception: if the log
   can't be written, nobody knows whether the commit is on the disk. The next start finds
-  all of the transaction or nothing. Every later commit fails, too.
+  all of the transaction or nothing. Every later commit fails, too, even that of a
+  transaction that has only read, because the rows that it saw may be lost. You can still
+  read, and end the transaction with a rollback. 1.0.6 ends the process instead.
 - **`DB_ERROR` from every call** means that the engine has stopped, because a change could
   neither be finished nor be taken back. The next start recovers from the log.
 - **DROP TABLE, DROP DATABASE and TRUNCATE** are an exception. An error halfway through can't
