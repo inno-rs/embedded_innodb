@@ -37,6 +37,7 @@ const CHAPTERS = [
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
+  ["failures.html", "When something fails", "What the engine does then, what you are told, and what is left to do"],
   ["simulation.html", "Testing by simulation", "Bad luck on purpose, and the same bad luck again"],
   ["sim-threads.html", "Every order of threads", "Shuttle decides who runs next", "sub"],
   ["sim-power.html", "When the power fails", "A disk that forgets what wasn't synced", "sub"],

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When something fails | InnoDB, page by page</title>
+<meta name="description" content="Full disks, failed syncs, torn pages and lost log files: what the engine does, which error you get, and what to do then.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>When something fails</h1>
+<p class="lead">Disks fill up, cables come loose, and files get lost. The engine can't prevent that. But it can stop before things get worse, and tell you what happened.</p>
+<p><a href="recovery.html">After the crash</a> was about the simplest accident: everything stops at once. This page is about the others, where a single read or write goes wrong and the program is still running, or where a file isn't what it should be when the engine starts.</p>
+<p>Choose a failure and watch what happens to the memory, the log and the files. On the right you see what your program is told.</p>
+<figure id="fail"></figure>
+
+<h2>Three answers</h2>
+<p>There are many failures, but only three answers. Which one it is depends on a single question: does the engine still know what is on the disk?</p>
+<ul>
+<li><strong>Only the statement fails.</strong> The engine knows exactly where it stands. It takes back what the statement had done, and the transaction goes on. This is the answer to a read that failed, a full disk, and a value that is too large.</li>
+<li><strong>The engine stops writing.</strong> It can't be sure any more what is on the disk, or half of a change is in memory. Everything it writes now could make things worse. The files stay as they are until you start it again, and recovery sorts it out with the log.</li>
+<li><strong>The engine doesn't start.</strong> Something that recovery needs isn't there. The engine could start all the same, and most of the data would look fine. But some would be missing, and nobody would know. So it refuses, and you decide.</li>
+</ul>
+<p>The original InnoDB 1.0.6 often ends the whole process where this engine stops writing. For a library that lives inside your program that is a bit much, because your program goes with it. And in a few cases it only prints a message and goes on, although data is missing.</p>
+
+<h2>All of them in one table</h2>
+<p>These are the names of the errors in C. In Rust, <code>DB_ERROR</code> is <code>DbErr::Error</code>, and so on. Apart from a full disk, an I/O error always comes back as <code>DB_ERROR</code>. The messages of the engine say which file it was.</p>
+<div class="table"><table style="min-width: 720px">
+<thead><tr><th>What failed</th><th>You get</th><th>What still works</th><th>What you do</th></tr></thead>
+<tbody>
+<tr><th>Syncing or writing a data file</th><td>Nothing at first. <code>DB_ERROR</code> when the log is full, and from the shutdown.</td><td>Reading and committing, until the log is full</td><td>Look at the disk. Start the engine again soon.</td></tr>
+<tr><th>Writing or syncing the log</th><td><code>DB_ERROR</code> from the commit, and from every commit after it</td><td>Reading</td><td>Start again, and look whether the last commit is there.</td></tr>
+<tr><th>The disk is full</th><td><code>DB_OUT_OF_FILE_SPACE</code> when a table has to grow</td><td>Everything that needs no new space</td><td>Make space. No restart is needed, unless it was the log that found no space.</td></tr>
+<tr><th>Reading a page</th><td><code>DB_ERROR</code>, or <code>DB_CORRUPTION</code> if the page was read but is damaged</td><td>Everything. The statement is undone.</td><td>Try again, or roll back.</td></tr>
+<tr><th>Reading a page, halfway through a change of several pages</th><td><code>DB_ERROR</code> from every call</td><td>Nothing</td><td>Start the engine again.</td></tr>
+<tr><th>The log is full</th><td>No error. The statement waits.</td><td>Everything, but slowly</td><td>Use larger log files if it happens often.</td></tr>
+<tr><th>A value larger than the log</th><td><code>DB_TOO_BIG_RECORD</code></td><td>Everything</td><td>Cut the value into pieces, or use larger log files.</td></tr>
+<tr><th>A call that nobody waits for</th><td>Nothing, you have left</td><td>Everything</td><td>Nothing. See below what becomes of the call.</td></tr>
+<tr><th>A torn page, with a good copy</th><td>No error</td><td>Everything</td><td>Nothing.</td></tr>
+<tr><th>A torn page, and the copy is missing or too old</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=1</code>.</td></tr>
+<tr><th>A part of the log is missing</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
+<tr><th>One of the log files is missing</th><td><code>DB_ERROR</code> from the start</td><td>-</td><td>Put the file back.</td></tr>
+<tr><th>A crash without a redo log</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
+<tr><th>The file of a table can't be opened</th><td><code>DB_ERROR</code> from the start</td><td>-</td><td>Repair the cause and start again. <code>force_recovery=1</code> gives this table up.</td></tr>
+</tbody></table></div>
+
+<h2>A sync that fails is not a slow sync</h2>
+<p>It sounds sensible to try again when something didn't work. For a sync, this is a trap. When you write to a file, the system first keeps the data in its own memory. The sync is the moment when it has to say whether everything arrived. If a write fails then, Linux reports it once, and after that it takes the data in its memory for clean. The next sync has nothing to do, so it succeeds. Reading the file gives the new data, too, because it comes from memory. Everything looks fine until the power goes.</p>
+<p>So after one failed sync, the engine treats all pages that it had written before as if they weren't there. It keeps them in memory, it keeps their log, and it writes no checkpoint that would say otherwise. After the restart, recovery doesn't trust its eyes either. It writes every page again that has changes in the log, even if the page in the file looks right.</p>
+
+<h2>An error from a commit is a “don't know”</h2>
+<p>Most errors mean that something didn't happen. If a commit can't write the log, it is different. A part of the log may have reached the disk before the error, and the end of the transaction may be in it. In that case, the next start finds a complete transaction and keeps it.</p>
+<p>The engine can't tell you which of the two it will be. It only promises that you get all of the transaction or nothing. So don't simply repeat a transfer of money after such an error. Start the engine again, and look first.</p>
+<pre><code class="language-rust">match trx.commit().await {
+    Ok(()) =&gt; println!("transferred"),
+    Err(e) =&gt; {
+        // Perhaps it is committed. Look after the next start.
+        eprintln!("transfer {id}: outcome unknown: {e}");
+        look_up_later.push(id);
+    }
+}</code></pre>
+<p>There is an easy way to be able to look: write the number of the transfer into a table of its own, in the same transaction.</p>
+
+<h2>A full disk is a special case</h2>
+<p>If the disk is full, nothing is broken. There can be space again in a minute. So the engine doesn't stop writing for good, as it does after other errors. It keeps the pages in memory and tries again later.</p>
+<p>The dangerous part is a page of which only the first half found space. The good copy in the doublewrite area has to stay until this page is written in full. And if it is a new page that never had good contents, recovery makes it from the log alone.</p>
+<p>If a rollback finds no space, it returns an error too, and the transaction stays open with its locks. Nobody sees its changes, and the next start rolls them back.</p>
+<p>The log files are meant to be the exception, because they have their full length from the start. But many file systems only take the space when something is written there for the first time. If the log finds no space then, this counts as a failed write of the log, and you have to start the engine again.</p>
+
+<h2>What becomes of a dropped call</h2>
+<p>In Rust, you can stop waiting for a call at any time by dropping its future. That happens more often than you may think, for example in every timeout. No change may stay half done then, and nobody is there to ask. So for each kind of call there is a rule:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Undone, or finished if it was nearly done</th><th>Finished in the background</th></tr></thead>
+<tbody>
+<tr><td>Inserts, updates and deletes; creating and renaming tables; creating and dropping indexes</td><td>Commit and rollback; dropping and truncating tables; dropping a database; trimming the history; the shutdown</td></tr>
+</tbody></table></div>
+<p>While a drop or a truncation still waits for a lock, or for somebody to close the table, it hasn't begun. If you drop the call then, it gives up. A start that is dropped is finished, and then the engine is shut down again.</p>
+
+<h2>Opening what is left</h2>
+<p>If the engine refuses to start, the best answer is a backup. If there is none, <code>force_recovery</code> lets you open the database without the step that fails. There are six levels, and each one leaves out more than the one before:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Level</th><th>What is left out</th></tr></thead>
+<tbody>
+<tr><th>1</th><td>Damaged pages and files that can't be read. You get the rows of all the others. The log of such a file is lost, so don't use this if the file only has the wrong permissions.</td></tr>
+<tr><th>2</th><td>Work in the background, such as <a href="purge.html">purge</a>.</td></tr>
+<tr><th>3</th><td>Rolling back transactions that were open at the crash.</td></tr>
+<tr><th>4</th><td>The insert buffer. From here on you can only read.</td></tr>
+<tr><th>5</th><td>The undo logs. You also see changes that were never committed.</td></tr>
+<tr><th>6</th><td>The redo log, and all recovery with it. The pages are read as they are.</td></tr>
+</tbody></table></div>
+<p>Copy the files first, and work with the copy. Begin with level 1 and go up until the engine starts. Then copy the rows to a new database. A database that needed this once shouldn't stay in use, because you don't know what else is damaged.</p>
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("data_home_dir", "/restore/copy/")?;
+config.set_int("force_recovery", 1)?;
+let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
+
+<h2>What the engine can't notice</h2>
+<p>Two things can go wrong without an error, and you should know them:</p>
+<ul>
+<li><strong>All log files are gone after a crash.</strong> If one is missing, the start is refused. If all are missing, the engine takes this for your wish to have new ones, for example with another size. After a normal shutdown that is fine. After a crash, everything that was only in the log is lost, and nobody tells you. So never delete log files that you didn't shut down before.</li>
+<li><strong>The log is damaged somewhere behind the checkpoint.</strong> The log simply ends at the first block that isn't right, because this is what the end looks like after every crash. If that block was damaged later, the commits behind it are missing.</li>
+</ul>
+<p>In 1.0.6 both are the same. A backup on another disk helps against both.</p>
+
+<h2>How we know it works</h2>
+<p>Nobody can unplug disks a thousand times a day, so the tests have a disk made of software. It lets the first read fail, then the second, then the third, until everything has failed once. It does the same with writes and syncs, and it can be full after any number of blocks. After each failure, the engine is started again, and all rows are compared with what was confirmed. <a href="sim-power.html">When the power fails</a> shows this disk.</p>
+<p>Some work is still open. If an error comes up in the middle of dropping or truncating a table, that statement can't be undone yet, because it deletes pages and files at once. The plan is to delete them only after the commit, as dropping an index does already.</p>
+
+<p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a>, <a href="api/errors.html">Errors</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference. What Linux does after a failed sync became widely known in 2018, when <a href="https://wiki.postgresql.org/wiki/Fsync_Errors">PostgreSQL found out</a> that it had trusted a second try. The figure simplifies a few things: the undo log isn't drawn, and a real log record says where a page changes and not what the balance is.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/failures.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -3,34 +3,6 @@
 "use strict";
 
 (() => {
-  /** A group that leaves in one piece: its parts don't fade before it does. */
-  const whole = g => {
-    const hold = k => { if (Array.isArray(k)) k.forEach(hold); else if (k) { k.to = { o: 1, dur: g.to.dur }; hold(k.kids); } };
-    hold(g.kids);
-    return g;
-  };
-
-  /** A sheet that was only half written: the upper half is new, the lower
-   *  half is old, and they don't line up. (x, y): centre, as for sheet(). */
-  function torn(id, x, y, { w = 86, h = 66, top = "", pos = "", end = "", main = "", size = 22, ...o } = {}) {
-    const a = w / 2, b = h / 2, n = 6, s = w / n;
-    const edge = i => `${a - i * s} ${i % 2 ? 6 : -2}`;
-    const cut = Array.from({ length: n + 1 }, (_, i) => edge(i));
-    return whole(group(id, x, y, [
-      group(id + ".lo", 10, 8, [
-        shape(id + ".lp", 0, 0, `M${cut.join("L")}V${b}H${a}Z`, C.old),
-        main !== "" && text(id + ".lm", 9 - a, b - 8, main, { size, fill: C.ink }),
-        text(id + ".le", a - 8, b - 8, end, { size: 12, fill: C.ink, anchor: "end" }),
-      ], { from: { x: 0, y: 0, o: 1 } }),
-      group(id + ".up", 0, 0, [
-        shape(id + ".hp", 0, 0, `M${cut.join("L")}V${-b}H${a - 12}L${a} ${12 - b}Z`, C.sheet),
-        shape(id + ".hf", 0, 0, `M${a - 12} ${-b}V${12 - b}H${a}Z`, C.lilac),
-        text(id + ".ht", 9 - a, 17 - b, top, { size: 12, fill: C.ink }),
-        text(id + ".hs", a - 14, 17 - b, pos, { size: 12, fill: C.held, anchor: "end" }),
-      ]),
-    ], { rot: 0, to: { y: y + 34, rot: 8, dur: 500 }, ...o }));
-  }
-
   // -------------------------------------------------------------- recover
 
   const NAMES = ["Ada", "Mira", "Ines", "Omar"], X = i => 72 + i * 106;
