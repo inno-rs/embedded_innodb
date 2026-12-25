@@ -451,6 +451,33 @@ fn insert_waits_for_next_key_lock_and_not_for_other_inserts() {
     granted(rec(&sys, &a, S | LOCK_REC_NOT_GAP, 4));
 }
 
+/// *Transactions T-L4:* two transactions have locked the same gap, and both
+/// insert into it. The second one finds the deadlock, and the first one
+/// inserts once it has ended.
+#[rstest::rstest]
+#[tokio::test]
+async fn two_inserts_into_a_gap_that_both_have_locked(
+    #[values(S, X, S | LOCK_GAP, X | LOCK_GAP)] a_has: TypeMode,
+    #[values(S | LOCK_GAP, X | LOCK_GAP)] b_has: TypeMode,
+) {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    ix(&sys, &a);
+    ix(&sys, &b);
+    granted(rec(&sys, &a, a_has, 4));
+    granted(rec(&sys, &b, b_has, 4));
+    let insert = |t| sys.rec_insert_check_and_lock(0, t, p(), 4, IDX);
+    let LockStatus::Waiting(wa) = insert(&a).unwrap().status else {
+        panic!("a must wait")
+    };
+    assert_eq!(insert(&b).err(), Some(DbErr::Deadlock));
+    valid(&sys);
+    sys.release(b.id());
+    assert_eq!(wa.wait().await, Ok(()));
+    assert!(insert(&a).unwrap().status.is_granted());
+    valid(&sys);
+}
+
 #[test]
 fn insert_does_not_wait_for_record_only_lock() {
     let sys = sys();
@@ -934,6 +961,27 @@ async fn lighter_waiting_trx_is_chosen_as_victim() {
     valid(&sys);
     sys.release(a.id());
     assert_eq!(wb.wait().await, Ok(()));
+    valid(&sys);
+}
+
+/// *Transactions T-L2:* the victim of a deadlock drops its wait before it
+/// hears of it. Its next wait is not taken for one of a victim.
+#[tokio::test]
+async fn a_victim_that_drops_its_wait_can_wait_again() {
+    let sys = sys();
+    let a = trx(1);
+    let b = trx_with(2, 100, IsolationLevel::RepeatableRead);
+    let c = trx(3);
+    granted(rec(&sys, &a, X, 3));
+    granted(rec(&sys, &b, X, 4));
+    granted(rec(&sys, &c, X, 5));
+    let wa = waiting(rec(&sys, &a, X, 4));
+    let _wb = waiting(rec(&sys, &b, X, 3));
+    drop(wa);
+    valid(&sys);
+    let wa = waiting(rec(&sys, &a, X, 5));
+    sys.release(c.id());
+    assert_eq!(wa.wait().await, Ok(()));
     valid(&sys);
 }
 

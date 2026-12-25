@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 5 | 7 | 1 | 13 |
-| by luck | 0 | 5 | 1 | 6 |
+| none | 5 | 6 | 1 | 12 |
+| by luck | 0 | 4 | 1 | 5 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 61 | 15 | 1 | 77 |
+| covered | 61 | 17 | 1 | 79 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -431,9 +431,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ## F. Creating the database and the log files
 
 ### F1. The power fails while the database is created
-- Coverage: none | Risk: medium | Tool: Sim+events
+- Coverage: covered | Risk: medium | Tool: Sim+events
 - What meets what: `open_or_create_data_files` (srv/srv0engine.rs:373), then the log files, then the system pages, then the first checkpoint.
-- Rule: the next start creates the database or continues, or it says clearly that the files must be deleted. Today, `ibdata1` without log files is refused as "not shut down cleanly", which is safe but final.
+- Rule: the next start creates the database or continues, or it says clearly that the files must be deleted.
+- Now: `the_power_fails_while_a_database_is_created` cuts the power at many steps. Without log files, `ibdata1` is refused as "not shut down cleanly", which is safe but final.
 
 ### F2. The new log files aren't durable
 - Coverage: covered | Risk: high | Tool: none needed
@@ -586,10 +587,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - **Fixed:** it stops (suspected bug 7). Before: `cancelled_mtr_releases_everything` cancels an mtr that has changed nothing, and `dropping_modified_mtr_is_a_debug_error` only shows the assertion.
 
 ### J3. `nosync`, `littlesync` and `O_DSYNC`
-- Coverage: by luck | Risk: medium | Tool: Sim
+- Coverage: covered | Risk: medium | Tool: Sim
 - What meets what: each value skips certain fsyncs.
 - Rule: with `O_DSYNC` and `littlesync` no commit is lost. With `nosync`, commits may be lost, but after a process kill nothing is.
-- Now: `flush_method_controls_log_fsyncs` counts fsyncs for all methods. Sim uses only `fsync` and `O_DSYNC`.
+- Now: `commits_with_each_flush_method`; `flush_method_controls_log_fsyncs` counts the fsyncs.
 
 ### J4. `O_DIRECT` and a file system that refuses it
 - Coverage: none | Risk: low | Tool: real threads

@@ -288,6 +288,58 @@ impl VmOps for BigPages {
     }
 }
 
+/// The operating system never takes memory back, as when `madvise` fails.
+#[derive(Debug)]
+struct KeepsMemory;
+
+impl VmOps for KeepsMemory {
+    fn name(&self) -> &'static str {
+        "keeps-memory"
+    }
+    fn reserve(&self, b: usize) -> Result<NonNull<u8>, VmError> {
+        HeapMock.reserve(b)
+    }
+    unsafe fn unreserve(&self, p: NonNull<u8>, b: usize) {
+        // SAFETY: forwarded contract.
+        unsafe { HeapMock.unreserve(p, b) }
+    }
+    unsafe fn release(&self, ranges: &[(NonNull<u8>, usize)]) -> usize {
+        ranges.len()
+    }
+    fn vm_page_size(&self) -> usize {
+        HeapMock.vm_page_size()
+    }
+    fn zeroes_on_release(&self) -> bool {
+        true
+    }
+}
+
+/// *Between N14:* the memory of evicted pages can't be given back. The pages
+/// are evicted all the same, come back from the disk, and are empty when they
+/// are created again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_that_is_not_given_back_does_no_harm() {
+    let env = Env::new();
+    let cfg = heap_cfg(BufPoolConfig::with_frames(16));
+    let p = VmPool::with_ops(cfg, env.deps(), Arc::new(KeepsMemory)).unwrap();
+    for _ in 0..2 {
+        for n in 1..60 {
+            let g = p.get(pid(n), LatchMode::Shared, GetMode::Always).await;
+            assert_eq!(payload(g.unwrap().unwrap().as_ref()), n ^ 0xA5A5_0000);
+        }
+    }
+    assert!(p.vm_stats().released_pages > 40, "nothing was evicted");
+    let page = |n| p.frame_addr(pid(n)).unwrap();
+    // SAFETY: a mapped frame of a live arena; the pool is idle.
+    let old = unsafe { page(1).add(PAYLOAD).read() };
+    assert_ne!(old, 0, "the memory was given back");
+    let g = p.create(pid(1)).await.unwrap();
+    let body = 38..UNIV_PAGE_SIZE;
+    assert!(g.as_ref()[body].iter().all(|b| *b == 0), "old contents");
+    drop(g);
+    vm_quiescent(&p).await;
+}
+
 #[tokio::test]
 async fn fallback_to_hash_pool() {
     let env = Env::new();
