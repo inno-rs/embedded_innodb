@@ -119,7 +119,7 @@ Common plumbing that is missing, in order of value:
 
 | # | Situation | Rule to check | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
-| E1 | **Purge task ends for good at its first error** (`trx0purge.rs:775`, `run_until_idle(..).await?`), and the record that failed is passed over. B14 | One failed read does not stop purge for the rest of the run | none (`row_purge_error_stops_the_batch` tests the batch, not the task) | sim+err | medium |
+| E1 | **Purge task ends for good at its first error** (`trx0purge.rs:775`, `run_until_idle(..).await?`), and the record that failed is passed over. B14 | One failed read does not stop purge for the rest of the run | covered: `background_task_tries_again_after_an_error` | sim+err | medium |
 | E2 | **Log task ends for good at its first error** (`log/log0log.rs:1240` loop): no write each second, no checkpoint. B14 | With `flush_log_at_trx_commit` 0 and 2 at most about a second is lost, also after a passing data file error | covered: `background_task_syncs_and_checkpoints`. The first checkpoints fail, and the task goes on | sim+err | high |
 | E3 | Panic in a background task (debug assertion, corrupt page) | Visible to the user; shutdown reports it | none | sim | medium |
 | E4 | Pool flusher retries a batch that always fails (`buf/pool/backend.rs:962`) | No busy loop; users get an error instead of waiting | none | sim+err | medium |
@@ -235,7 +235,7 @@ None of these was executed; "sure" is how sure I am from reading that the steps 
 * **B9 – A CREATE TABLE cut short blocks its name.** Sure: very; the sim branch says so in a comment. The same after a failed or rolled-back create. 1.0.6 does so too.
 * **B10 – A rename cut short or rolled back leaves the file with the new name.** Sure: very. Every later rename of the table fails. 1.0.6 does so too. **Confirmed and fixed** (#366): a rollback and the start give the file the name of its table again, and a rename no longer cares what the file is called.
 * **B13 – A fast shutdown waits for the whole purge.** Sure: high. Steps: a long history held by a reader, reader ends, `shutdown(NoIbufmergePurge)` at once.
-* **B14 – The purge task and the log task end for good at their first error.** Sure: very. Steps: one failed read during purge, or one failed page write during a checkpoint; from then on the history grows, or with `flush_log_at_trx_commit` 0 and 2 the log is no longer flushed each second. Nobody is told before the shutdown.
+* **B14 – The purge task and the log task end for good at their first error.** **Fixed** for both: they try again (#366 for purge). Sure: very. Steps: one failed read during purge, or one failed page write during a checkpoint; from then on the history grows, or with `flush_log_at_trx_commit` 0 and 2 the log is no longer flushed each second. Nobody is told before the shutdown.
 * **B16 – A dropped `commit()` or `rollback()` future leaves the transaction open for ever**, with its locks. **Fixed** (#353). Sure: high. Steps: `timeout(.., trx.rollback())` ends early; another transaction then waits for one of its rows until its timeout.
 * **B23 – A full disk is noticed too late.** Sure: high that the files are sparse; 1.0.6 writes zeros when it extends. Inserts succeed and commit, then page flushes fail with ENOSPC, checkpoints stop, and once the log is full everything waits or fails.
 

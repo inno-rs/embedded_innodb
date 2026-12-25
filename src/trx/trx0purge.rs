@@ -12,7 +12,7 @@
 //!
 //! Page writes are redo-logged through the mini-transaction, as in 1.0.6.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -233,6 +233,11 @@ enum Fetched {
 
 /// Pages a batch may handle (`purge_sys->handle_limit` increment).
 pub const PURGE_BATCH_PAGES: u64 = 20;
+
+/// How long the background purge waits after an error. The pause doubles with
+/// each error that follows, up to the maximum.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const MAX_PAUSE: Duration = Duration::from_secs(60);
 
 impl TrxPurge {
     /// `trx_purge_sys_create`: purge starts with a view that sees nothing
@@ -803,11 +808,13 @@ impl TrxPurge {
 
     /// Starts the background purge task: a full purge every `interval`,
     /// or at once when [`PurgeTask::wake`] is called, until
-    /// [`PurgeTask::shutdown`].
+    /// [`PurgeTask::shutdown`]. After an error it tries the same record again,
+    /// after a pause. If that never works, for example because a page is
+    /// damaged, the history from there on stays.
     pub fn spawn<R: RowPurge + 'static>(
         &self,
         mut row: R,
-        interval: std::time::Duration,
+        interval: Duration,
     ) -> PurgeTask {
         let notify = Arc::new(tokio::sync::Notify::new());
         let (tx, mut rx) = tokio::sync::watch::channel(false);
@@ -815,6 +822,8 @@ impl TrxPurge {
         let n = notify.clone();
         let handle = tokio::spawn(async move {
             probe!(EngineTaskRuns {});
+            // The pause after the last batch, if it failed.
+            let mut failed = None;
             loop {
                 // Or the engine was dropped without a shutdown.
                 if *rx.borrow() || rx.has_changed().is_err() {
@@ -824,8 +833,35 @@ impl TrxPurge {
                 if is_planted(Plant::PurgeNotStopped) {
                     purge.run_until_idle(&mut row).await?;
                 }
-                if purge.run_batch(&mut row).await? > 0 {
-                    continue;
+                match purge.run_batch(&mut row).await {
+                    // A shutdown came.
+                    Err(DbErr::Interrupted) => return Err(DbErr::Interrupted),
+                    Err(e) => {
+                        // Not each time: it may fail forever.
+                        if failed.is_none() {
+                            tracing::error!(
+                                "purge failed, and will try again: {e}"
+                            );
+                        }
+                        let pause = failed
+                            .map_or(FIRST_PAUSE, |p| MAX_PAUSE.min(2 * p));
+                        failed = Some(pause);
+                        purge.sys.set_purge_fails(true);
+                        tokio::select! {
+                            _ = rx.changed() => {}
+                            _ = tokio::time::sleep(pause) => {}
+                        }
+                        continue;
+                    }
+                    Ok(n) => {
+                        if failed.take().is_some() {
+                            tracing::info!("purge works again");
+                            purge.sys.set_purge_fails(false);
+                        }
+                        if n > 0 {
+                            continue;
+                        }
+                    }
                 }
                 tokio::select! {
                     _ = rx.changed() => {}

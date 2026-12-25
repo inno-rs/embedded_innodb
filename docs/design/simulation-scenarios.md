@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 47 | 13 | 1 | 34 | 65 |
-| Transactions | 114 | 81 | 4 | 1 | 28 | 71 |
+| Transactions | 114 | 82 | 4 | 1 | 27 | 71 |
 | Trees | 140 | 81 | 25 | 2 | 32 | 80 |
-| Tables | 141 | 72 | 8 | 0 | 61 | 88 |
+| Tables | 141 | 73 | 8 | 0 | 60 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **506** | **289** | **50** | **6** | **161** | **311** |
+| **Sum** | **506** | **291** | **50** | **6** | **159** | **311** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -76,6 +76,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
+| Purge ends for good at its first error, and passes that record over | transactions B8, tables B14 | #366 |
 | A dropped or failed purge batch stops the truncation of the history | transactions B9 | #366 |
 | After a failed read of an undo page, purge or a rollback removes an index entry that a reader needs | transactions B7 | #366 |
 | Many changes at once overwrite log that recovery needs | log B6 | #366 |
