@@ -81,7 +81,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D11 | **Crash between doublewrite fsync, home writes and home fsync.** | Every page is whole after the restore, and the checkpoint isn't newer than any lost page. | covered: `power_failures_at_moments` (`CopiesSynced`, `PagesWritten`, `PagesSynced`), and `finds_a_missing_fsync_of_the_doublewrite_buffer` | Sim+events | high |
 | D12 | **fsync fails for one of two batches on the same file** (`Fil::flush`, `fil/fil0fil.rs:803`). The kernel reports a failed write-back once per open file, so the other batch gets "ok". | After a failed fsync no page of that file may be marked clean until it was written again. | covered: `another_fsync_gets_the_error_of_a_page`. Fixed, see **X5** | P4 with the semantics of Linux | high |
 | D13 | **A home write fails with `ENOSPC`.** Files are extended with `set_len` (`fil0fil.rs:1018`), so they are sparse, and a full disk only shows up here, long after the commit. 1.0.6 writes zeros. | The page stays dirty, the checkpoint stands still, and the log isn't overwritten before the space is there again. | none. Stays in #366 (failing disks) | P4 | high |
-| D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on. Above the log capacity, `close` only prints an error (`log0log.rs:445`). | The log from the checkpoint on is never overwritten; writers wait or fail instead. | known bug for a page that stays latched: `bug_a_value_larger_than_the_log`. Pages that stay dirty because of I/O errors have no test. In all other work the rule `needed_log_stays` checks every write of the log in the simulation. See **X6** | Sim+events; P4 | high |
+| D14 | **Pages stay dirty for ever** (errors, or latched in X), and work goes on.  | The log from the checkpoint on is never overwritten; writers wait or fail instead. | covered for a page that stays latched: `the_power_fails_in_the_largest_value` and `others_write_while_the_largest_value_is_stored`. If somebody writes without room in the log, the log fails instead (`needed_log_is_not_overwritten`). Pages that stay dirty because of I/O errors have no test. In all other work the rule `needed_log_stays` checks every write of the log in the simulation. See **X6** | Sim+events; P4 | high |
 | D15 | **The margin loop with pages that can't be written.** `Preflush::flush_list` always says `true` (`preflush.rs:39`), and `checkpoint_margin` (`log0log.rs:1004`) goes round again. `preflush` (`backend.rs:1135`) sleeps 1 ms per round, so this is slow and not a busy loop. | The loop ends once the page is released; it doesn't wait for a page that its own task holds. | none | Shuttle (P1) or real threads | medium |
 | D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
@@ -161,7 +161,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | I6 | **It fails in the middle of a value** (`OutOfFileSpace` after k pages). | Rollback frees the k pages. | covered: the same test, with longer values | the same | high |
 | I7 | **A reader meets a value that is written or freed.** The reader has no latch on the row while it copies (`btr0blob.rs:939`). | A consistent read gets a whole value. Its read view must hold purge back. | covered: `readers_see_only_whole_values` (4 formats, real threads, values longer than the log buffer) | Shuttle (P2) for the rare orders | high |
 | I8 | **READ UNCOMMITTED meets a value that is being written.** | Documented: it may get a part of it. | none that must pass: `a_dirty_read_gets_whole_values` (harness `isolation.rs:190`) is ignored | — | medium |
-| I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change, and nothing checks the margin (`btr0blob.rs:512`). | The log since the checkpoint is never overwritten, or the insert is refused. | known bug: `bug_a_value_larger_than_the_log` (a value of 5 MB with 4 MB of log). See **X6** | Sim+events | high |
+| I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change. | The log since the checkpoint is never overwritten, or the insert is refused. | covered: `values_larger_than_the_log_are_refused` (one value, two that only fit alone, and an update), `the_log_of_a_large_value_is_known_before` compares the estimate with the log that is written, in all page formats. See **X6** | Sim+events | high |
 | I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | covered: `a_value_moves_to_another_key`, also for the rollback, purge and a crash at the end of the transaction. A crash between the steps stays in #366 | Sim with key changes of rows with values | high |
 | I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | covered: `views_and_locks_meet_values_that_are_being_stored`, with inserts and updates. The planted mistake is a locking read that overlooks who has the row | Shuttle (P2) | high |
 
@@ -253,9 +253,9 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 3. The process is killed before the next checkpoint. The checkpoint's LSN points into log that was overwritten.
 4. Recovery finds no valid log there: changes are lost or the database doesn't open.
 
-`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `a_large_value_loses_no_commits_silently` the power fails while the value is being stored. The next start is refused, because the log at the last checkpoint is missing (log E16). Before that rule it succeeded, but 100 rows that another transaction had committed were gone. The overwriting is not fixed (#366).
+**Fixed** (#366). With a value of 5 MB and a log of 4 MB, a power failure while the value was stored lost 100 rows that another transaction had committed. Now `RowEnv::check_values` adds up the log that the values of a row need, and refuses the row with `DB_TOO_BIG_RECORD` before anything is written, if the log has no room for them after a checkpoint of everything. That is nine tenths of the log files, less 192 KB: about 28 MB with the default log. A value that fits waits for this room before it latches the page of its row (`Mtr::need_room_for_values`).
 
-As far as I can tell, 1.0.6 has the same limit.
+As far as I can tell, 1.0.6 has the same limit, but only prints an error.
 
 Many merges (K16) did the same, and that is **fixed** (#338). The background log task checks the margin only once a second, and the merges did not wait for it. While one checkpoint took long, the merges of a shutdown wrote over needed log in a log of 2 MB. Now `Ibuf::contract_for_n_pages` waits for room in the log before each batch of up to 8 pages, where it holds no latches, and each page that is read for a merge reserves its own. `Ibuf::delete_for_discarded_space`, which a drop runs, had no check either, and now has one before each page of entries. In 1.0.6 the master thread checks once a second, and in its background loop it writes a checkpoint after each `PCT_IO(100)` pages.
 
@@ -314,8 +314,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 57 | 14 | 2 | 73 |
+| covered | 59 | 14 | 2 | 75 |
 | by luck | 5 | 18 | 4 | 27 |
-| known bug | 2 | 0 | 0 | 2 |
+| known bug | 0 | 0 | 0 | 0 |
 | none | 14 | 14 | 6 | 34 |
 | Sum | 78 | 46 | 12 | 136 |

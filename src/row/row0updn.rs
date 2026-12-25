@@ -19,7 +19,7 @@ use crate::{
             btr_cur_mark_dtuple_inherited_extern,
             btr_cur_mark_extern_inherited_fields,
             btr_cur_unmark_dtuple_extern_fields,
-            btr_store_big_rec_extern_fields,
+            btr_store_big_rec_extern_fields, need_room_for,
         },
         btr0btr::{frame_mut, page_ref},
         btr0cur::{
@@ -311,6 +311,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
         // The tests with Shuttle wait for others who see the row now.
         #[cfg(all(test, innodb_shuttle))]
         pause(100).await;
+        need_room_for(io, def, &big)?;
         let r = async {
             if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE).await? {
                 return Err(DbErr::Corruption);
@@ -734,6 +735,8 @@ pub async fn row_update_for_client(
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
+    let values = node.update.fields.iter().map(|f| &f.new_val);
+    env.check_values(&node.table, values)?;
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = UpdState::UpdateClustered;

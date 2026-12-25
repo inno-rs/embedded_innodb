@@ -51,7 +51,10 @@ use crate::{
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
-    log::log0recv::{MlogBody, MlogRecord},
+    log::{
+        log0recv::{MlogBody, MlogRecord},
+        log0types::{LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE},
+    },
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::{
         page0types::{PageWrite, set},
@@ -426,6 +429,68 @@ pub fn dtuple_convert_back_big_rec(entry: &mut DTuple, vector: BigRec) {
     }
 }
 
+const LOG_BLOCK_FRAME: u64 = (LOG_BLOCK_HDR_SIZE + LOG_BLOCK_TRL_SIZE) as u64;
+const LOG_BLOCK_DATA: u64 = LOG_BLOCK_SIZE as u64 - LOG_BLOCK_FRAME;
+
+/// The log of a BLOB page besides its data: the allocation, the page headers,
+/// and the reference in the record. That is about 100 bytes, and more if a
+/// new extent is needed.
+const BLOB_PAGE_LOG: u64 = 256;
+
+/// The most log that [`btr_store_big_rec_extern_fields`] writes for a value
+/// of these bytes, if the log has room for `max` bytes. The pages of the
+/// record stay latched until all of it is written, so no checkpoint can
+/// make room meanwhile.
+///
+/// In a compressed tablespace it depends on how well the value compresses.
+/// That is only tried out if the value may be too large otherwise.
+pub fn btr_blob_log_size(data: &[u8], zip_size: usize, max: u64) -> u64 {
+    let log_of = |stored: usize, per_page: usize| {
+        let pages = stored.div_ceil(per_page) as u64;
+        let bytes = stored as u64 + pages * BLOB_PAGE_LOG;
+        // Each log block has a header and a trailer.
+        bytes + bytes.div_ceil(LOG_BLOCK_DATA) * LOG_BLOCK_FRAME
+    };
+    if zip_size == 0 {
+        return log_of(data.len(), BLOB_PART_MAX);
+    }
+    // A page is logged as a whole.
+    let per_page = zip_size - FIL_PAGE_DATA;
+    let log_of =
+        |stored: usize| log_of(stored.next_multiple_of(per_page), per_page);
+    // zlib stores what it can't compress, with a few bytes for each block.
+    let size = log_of(data.len() + data.len() / 512 + 64);
+    if size <= max {
+        return size;
+    }
+    let mut stream = zblob_deflate_stream();
+    let mut page = vec![0; per_page];
+    while stream
+        .deflate(&data[stream.total_in()..], &mut page, Z_FINISH)
+        .status
+        == Z_OK
+    {}
+    log_of(stream.total_out())
+}
+
+/// Lets the next mini-transaction of `io` reserve room in the log for all of
+/// `big_rec` ([`BtrIo::need_room_for_values`]).
+pub fn need_room_for<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    big_rec: &BigRec,
+) -> Result<(), DbErr> {
+    let zip_size = io.space_zip_size(index.space)?;
+    let max = io.max_log_of_values();
+    let sizes = big_rec
+        .fields
+        .iter()
+        .map(|f| btr_blob_log_size(&f.data[..f.len], zip_size, max));
+    let bytes = sizes.sum();
+    io.need_room_for_values(bytes);
+    Ok(())
+}
+
 /// Allocates a BLOB page, but keeps the free extents back that rollback and
 /// purge may need. 1.0.6 takes the last free page, and then can't roll back
 /// the insert that failed.
@@ -458,6 +523,9 @@ async fn alloc_blob_page<IO: BtrIo + ?Sized>(
 /// sees the pages in between, but the caller's changes are committed with
 /// the first page. After a crash, the reference leads to every page that
 /// was allocated, and rollback frees them.
+///
+/// The caller has asked for room in the log ([`need_room_for`]) before it
+/// latched the page.
 pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,

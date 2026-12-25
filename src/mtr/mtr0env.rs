@@ -32,7 +32,9 @@ use crate::{
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
     mtr::{
-        mtr0mtr::{LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage},
+        mtr0mtr::{
+            LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage, max_log_of_values,
+        },
         mtr0types::MtrLogMode,
     },
 };
@@ -135,6 +137,15 @@ impl PageEnv {
         match self {
             PageEnv::Mem(_) => Ok(LogRoom::unlimited()),
             PageEnv::Pool(s) => s.room().await,
+        }
+    }
+
+    /// The most log that the large values of one row may need
+    /// ([`max_log_of_values`]).
+    pub fn max_log_of_values(&self) -> u64 {
+        match self {
+            PageEnv::Mem(_) => u64::MAX,
+            PageEnv::Pool(s) => max_log_of_values(&s.log),
         }
     }
 
@@ -397,6 +408,14 @@ impl BtrIo for EnvMtr<'_> {
         savepoint: usize,
     ) -> Result<(), DbErr> {
         each!(self, m => BtrIo::commit_to_savepoint(m, savepoint).await)
+    }
+
+    fn need_room_for_values(&mut self, bytes: u64) {
+        each!(self, m => BtrIo::need_room_for_values(m, bytes))
+    }
+
+    fn max_log_of_values(&self) -> u64 {
+        each_ref!(self, m => BtrIo::max_log_of_values(m))
     }
 
     fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {

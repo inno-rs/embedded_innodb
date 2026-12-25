@@ -75,6 +75,17 @@ pub trait BtrIo: FspIo {
         savepoint: usize,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
+    /// The next mini-transaction also reserves room in the log for `bytes`
+    /// of large values. No latches are held. In memory there is no log.
+    fn need_room_for_values(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+
+    /// The most log that the large values of one row may need.
+    fn max_log_of_values(&self) -> u64 {
+        u64::MAX
+    }
+
     /// The latch of `buf_page_optimistic_get`: latches `page` and returns
     /// `true` if that takes no waiting and no read, and if this
     /// mini-transaction doesn't hold the page already.
@@ -428,6 +439,14 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         savepoint: usize,
     ) -> Result<(), DbErr> {
         Mtr::commit_to_savepoint(self, savepoint).await
+    }
+
+    fn need_room_for_values(&mut self, bytes: u64) {
+        Mtr::need_room_for_values(self, bytes)
+    }
+
+    fn max_log_of_values(&self) -> u64 {
+        Mtr::max_log_of_values(self)
     }
 
     fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {

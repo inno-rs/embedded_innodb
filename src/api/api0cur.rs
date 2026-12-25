@@ -398,7 +398,9 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_insert_row`: inserts a row tuple.
     /// Errors include `DB_DATA_MISMATCH` (NULL in a NOT NULL column),
-    /// `DB_DUPLICATE_KEY` and lock errors.
+    /// `DB_DUPLICATE_KEY`, lock errors, and `DB_TOO_BIG_RECORD` if the large
+    /// values of the row need more than nine tenths of the redo log files,
+    /// less 192 KB. Then nothing is written.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
         let trx = self.require_writable()?;
         trx.ready().await?;
@@ -477,6 +479,8 @@ impl<'t> Cursor<'t> {
     /// columns that differ between `old` and `new` are set, and the others
     /// keep their current values. `DB_RECORD_NOT_FOUND` if the row is gone or
     /// has another key. (1.0.6 relies on the caller for the lock.)
+    /// `DB_TOO_BIG_RECORD` as in [`Self::insert_row`], for the columns that
+    /// are set.
     pub async fn update_row(
         &mut self,
         old: &Tuple,
