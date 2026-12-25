@@ -410,7 +410,8 @@ mod tests {
             }
             log
         });
-        first.shutdown_background();
+        // The call that is held never goes on.
+        first.shutdown_timeout(Duration::from_secs(60));
         io.hold(None);
         new_rt().block_on(async {
             let end = log.append(&group(1, 1, 200)).await.unwrap();

@@ -707,7 +707,7 @@ mod tests {
     }
 
     /// `srv_dml_needed_delay` as `trx_purge` computes it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dml_delay_follows_the_purge_lag() {
         let sys = sys().await;
         let purge = TrxPurge::new(&sys);
@@ -736,16 +736,16 @@ mod tests {
         let want = ((f64::from(hist as f32 / 2.0) - 0.5) * 10000.0) as u64;
         assert!(hist > 2);
         assert_eq!(sys.dml_needed_delay(), want);
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         sys.delay_dml_if_needed().await;
         assert!(t.elapsed() >= Duration::from_micros(want));
         // Under the limit again: no delay.
         sys.set_max_purge_lag(1000);
         purge.run_batch(&mut row).await.unwrap();
         assert_eq!(sys.dml_needed_delay(), 0);
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         sys.delay_dml_if_needed().await;
-        assert!(t.elapsed() < Duration::from_millis(5));
+        assert_eq!(t.elapsed(), Duration::ZERO);
     }
 
     /// The formula's edges: `ratio > 1` strictly, `(ratio - .5) * 10000`

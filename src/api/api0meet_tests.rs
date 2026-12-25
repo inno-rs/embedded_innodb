@@ -1906,7 +1906,8 @@ fn the_runtime_ends_in_a_log_write(
         }
         (e, commit)
     });
-    first.shutdown_background();
+    // Its tasks are gone then, and the call that is held never goes on.
+    first.shutdown_timeout(limit);
     io.hold(None);
     new_rt().block_on(async {
         assert!(commit.await.is_err(), "the commit was acknowledged");
@@ -1969,7 +1970,8 @@ fn the_runtime_ends_in_a_page_write(
         }
         e
     });
-    first.shutdown_background();
+    // Its tasks are gone then, and the call that is held never goes on.
+    first.shutdown_timeout(limit);
     io.hold(None);
     new_rt().block_on(async {
         let srv = e.srv().unwrap().clone();
