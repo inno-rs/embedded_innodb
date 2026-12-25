@@ -102,6 +102,39 @@ async fn files_get_their_names_after_the_commit(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The undo of a single statement leaves the names of the files alone if the
+/// table was created or renamed before it in the same transaction. After a
+/// crash no file is left that has the name of the new table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undone_statement_names_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 0).await;
+    let d = ddl(&e).await;
+    let id = create_n(&d).await.unwrap();
+    let new = format!("#ddl-{}.ibd", space(&e, &d, id));
+    d.table_rename("db/t", "db/m").await.unwrap();
+    d.savepoint_take(b"s").await.unwrap();
+    for name in ["db/n", "db/m"] {
+        let mut i = d.index_schema_create("again", name).await.unwrap();
+        i.add_col("a", 0).unwrap();
+        d.index_create(&i).await.unwrap();
+    }
+    d.savepoint_rollback(Some(b"s")).await.unwrap();
+    assert_eq!(files(dir.path()), [&*new, "t.ibd", "u.ibd"]);
+    // The commit of another one writes the log.
+    d.schema_unlock().await.unwrap();
+    let other = begin(&e).await;
+    insert(&e, &other, "db/u", (1, 1, 0)).await.unwrap();
+    other.commit().await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(d);
+    let e = start(dir.path()).await;
+    assert_eq!(files(dir.path()), ["t.ibd", "u.ibd"]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The start deletes a file whose name says that its table was never
 /// committed, unless a table has its space, for which the first page counts and
 /// not the name. Not with `force_recovery`, and no other files.

@@ -579,9 +579,9 @@ impl RowUndoer {
                 &own
             }
         };
-        let ids: Vec<u64> = undone.iter().map(|(id, _)| *id).collect();
         let old = |id| d.sys.table_get_on_id_in_cache(id);
-        let old: Vec<_> = ids.iter().filter_map(|id| old(*id)).collect();
+        let old: Vec<_> =
+            undone.iter().filter_map(|(id, _)| old(*id)).collect();
         if let Some(l) = &d.loader {
             // The rows of the tables that were created are gone already.
             for space in trx.undone_spaces(undo_no) {
@@ -592,11 +592,11 @@ impl RowUndoer {
                 l.delete_space(space).await;
             }
             #[cfg(test)]
-            let ids = match is_planted(Plant::DefinitionNotReloaded) {
+            let undone = match is_planted(Plant::DefinitionNotReloaded) {
                 true => Vec::new(),
-                false => ids,
+                false => undone.clone(),
             };
-            l.reload(g, &ids).await?;
+            l.reload(g, &undone).await?;
         }
         trx.forget_undone_ddl(undo_no);
         for t in old {

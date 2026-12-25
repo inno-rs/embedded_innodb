@@ -64,12 +64,12 @@ pub trait TableLoader: Send + Sync {
         id: u64,
     ) -> LoadFuture<'a>;
 
-    /// Loads the tables `ids` again, whose definitions a rollback undid
+    /// Loads the tables `undone` again, whose definitions a rollback undid
     /// (`DictLoader::reload_tables`).
     fn reload<'a>(
         &'a self,
         g: &'a DictMutexGuard,
-        ids: &'a [u64],
+        undone: &'a [(u64, bool)],
     ) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>>;
 
     /// Deletes tablespace `space` of a table whose creation was undone.
