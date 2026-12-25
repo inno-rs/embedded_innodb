@@ -458,13 +458,18 @@ async fn an_insert_buffer_over_its_size_stops_growing() {
     let keys: Vec<u32> =
         (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3).collect();
     ibuf.set_max_size(2);
-    let mut largest = 0;
+    let limit = 2 + IBUF_CONTRACT_DO_NOT_INSERT;
+    let (mut largest, mut refused) = (0, 0);
     for &k in &keys {
+        // At this size it takes nothing.
+        refused += usize::from(ibuf.data().size >= limit);
         sec_insert(&fx.stack, &index, k, 200, true).await;
         largest = largest.max(ibuf.data().size);
     }
-    // Beyond that it would take nothing.
-    assert!(largest < 2 + IBUF_CONTRACT_DO_NOT_INSERT, "{largest} pages");
+    // An insert just below the limit can still split a page.
+    assert!(largest <= limit, "{largest} pages");
+    // Without the merges by inserts, it reaches the limit again and again.
+    assert!(refused < 5, "{refused} entries came at the limit");
 
     let (rows, leaves) = scan(&fx.stack, &index).await;
     let inserts: Vec<_> = keys.iter().map(|&k| (k, 200)).collect();
