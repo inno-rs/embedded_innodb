@@ -86,8 +86,9 @@ pub(crate) const COUNTED_LATE: &str = "counted_late";
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor reads on although its table was truncated.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
-/// Whoever waits for a table lock doesn't count as a user of the table.
-pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
+/// Whoever waits for a table lock doesn't count as a user of the table, and the
+/// lock system doesn't look for the wait either.
+pub(crate) const WAIT_OVERLOOKED: &str = "wait_overlooked";
 /// The statements of a transaction don't wait for each other.
 pub(crate) const NO_TURNS: &str = "no_turns";
 /// Whoever opens a table waits for the dictionary mutex although his own
@@ -1305,7 +1306,7 @@ fn planted_past_read_after_a_truncate_is_found() {
 fn planted_drop_during_a_wait_is_found() {
     let test = concat!(module_path!(), "::table_locks_meet_a_drop");
     let message = "removing a waiting lock of a dropped table";
-    assert_bug_is_found(test, WAIT_UNCOUNTED, message);
+    assert_bug_is_found(test, WAIT_OVERLOOKED, message);
 }
 
 #[test]

@@ -27,7 +27,7 @@ use super::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS, WAIT_UNCOUNTED},
+    api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS, WAIT_OVERLOOKED},
     tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
 use crate::{
@@ -636,7 +636,12 @@ impl Trx {
                 lock_table_wait_low(&srv, &t, table_id, mode).await
             })
             .await
-            .map_err(Error::from)
+            .map_err(|e| match e {
+                innodb0types::DbErr::TablespaceDeleted => {
+                    Error::new(DbErr::TableNotFound)
+                }
+                e => e.into(),
+            })
     }
 
     /// `ib_table_lock`. Only `IB_LOCK_IS` and `IB_LOCK_IX` are allowed
@@ -1076,7 +1081,11 @@ impl Trx {
                             self.lock_table_wait(p.id, LockMode::S).await?;
                         }
                     }
-                    if locked.insert((t.id, LockMode::X)) {
+                    // It may be gone after a wait. The next round sees that.
+                    let now = self.lookup(&t.name.to_string()).await?;
+                    if now.is_some_and(|n| n.id == t.id)
+                        && locked.insert((t.id, LockMode::X))
+                    {
                         self.lock_table_wait(t.id, LockMode::X).await?;
                     }
                 }
@@ -1389,11 +1398,11 @@ async fn lock_table_wait_low(
     let _running = srv.trx_sys.begin_operation()?;
     t.start_if_not_started().await?;
     let handle = trx_handle(t);
-    // A DROP TABLE during the wait is put off, as for an open cursor.
-    let _open = srv
-        .dict
-        .table_get_on_id_in_cache(table_id)
-        .map(|t| OpenHandle::new(t.shared.clone()));
+    // The trees of a table that is dropped during the wait stay, as for an
+    // open cursor. Nobody waits for a table that is gone already.
+    let table = srv.dict.table_get_on_id_in_cache(table_id);
+    let table = table.ok_or(innodb0types::DbErr::TablespaceDeleted)?;
+    let _open = OpenHandle::new(table.shared.clone());
     let r = loop {
         match srv.lock_sys.lock_table(0, &handle, table_id, mode) {
             Ok(LockStatus::Granted) => break Ok(()),
@@ -1456,7 +1465,7 @@ struct OpenHandle(Arc<TableShared>);
 impl OpenHandle {
     fn new(table: Arc<TableShared>) -> Self {
         #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(WAIT_UNCOUNTED) {
+        if bug_is_planted(WAIT_OVERLOOKED) {
             return OpenHandle(table);
         }
         table.inc_handles();
@@ -1467,7 +1476,7 @@ impl OpenHandle {
 impl Drop for OpenHandle {
     fn drop(&mut self) {
         #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(WAIT_UNCOUNTED) {
+        if bug_is_planted(WAIT_OVERLOOKED) {
             return;
         }
         self.0.dec_handles();
