@@ -104,7 +104,9 @@ use crate::{
     page::page0types::{PageWrite, Unlogged, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
     srv::{
-        srv0conf::{PAGES_PER_MB, SrvConfig, buffer_pool_pages},
+        srv0conf::{
+            MIN_BUFFER_POOL_SIZE, PAGES_PER_MB, SrvConfig, buffer_pool_pages,
+        },
         srv0start::{SrvLogConfig, srv_start_log_and_recover},
     },
     trx::{
@@ -738,9 +740,12 @@ impl Srv {
         } else {
             DoubleWrite::from_trx_sys(&fil).await?.map(|d| d.blocks())
         };
-        let mut pcfg = BufPoolConfig::with_frames(
-            buffer_pool_pages(cfg.buf_pool_size).max(64),
-        );
+        let n_frames = buffer_pool_pages(cfg.buf_pool_size).max(64);
+        let mut pcfg = BufPoolConfig::with_frames(n_frames);
+        if let Some(max) = cfg.buf_pool_size_max {
+            pcfg.max_frames = buffer_pool_pages(max).max(n_frames);
+        }
+        pcfg.min_frames = buffer_pool_pages(MIN_BUFFER_POOL_SIZE);
         pcfg.use_checksums = cfg.checksums;
         pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);
         pcfg.lru_old_blocks_pct = cfg.lru_old_blocks_pct as usize;

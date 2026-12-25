@@ -394,6 +394,57 @@ check_reads_at_lsn(void)
 	return(0);
 }
 
+/* Starts the engine in dir again, with a buffer pool that can be resized. */
+static int
+check_buffer_pool_resize(const char* dir)
+{
+	const ib_u64_t	mb = 1024 * 1024;
+	ib_ulint_t	size = 0;
+	ib_i64_t	pages = 0;
+	ib_u64_t	min = 0;
+	ib_u64_t	max = 0;
+	ib_crsr_t	crsr;
+	ib_trx_t	trx;
+
+	CHECK_ERR(ib_init(), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("data_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("log_group_home_dir", dir), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_int("log_file_size", 4 * mb), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_text("buffer_pool_impl", "vmcache"), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_set_int("buffer_pool_size_max", 7 * mb), DB_SUCCESS);
+	/* The size is 8 MB. */
+	CHECK_ERR(ib_startup("Barracuda"), DB_INVALID_INPUT);
+	CHECK_ERR(ib_cfg_set_int("buffer_pool_size_max", 32 * mb), DB_SUCCESS);
+	CHECK_ERR(ib_startup("Barracuda"), DB_SUCCESS);
+
+	CHECK_ERR(ib_buffer_pool_limits(&min, &max), DB_SUCCESS);
+	CHECK(min == 5 * mb && max == 32 * mb);
+	CHECK_ERR(ib_buffer_pool_resize(max), DB_SUCCESS);
+	CHECK_ERR(ib_cfg_get("buffer_pool_size", &size), DB_SUCCESS);
+	CHECK(size == max);
+	CHECK_ERR(ib_status_get_i64("buffer_pool_total_pages", &pages),
+		  DB_SUCCESS);
+	CHECK(pages == 2048);
+	CHECK_ERR(ib_buffer_pool_resize(min), DB_SUCCESS);
+	CHECK_ERR(ib_buffer_pool_resize(min - 1), DB_INVALID_INPUT);
+	CHECK_ERR(ib_buffer_pool_resize(33 * mb), DB_INVALID_INPUT);
+	CHECK_ERR(ib_cfg_set_int("buffer_pool_size", max), DB_READONLY);
+	CHECK_ERR(ib_cfg_get("buffer_pool_size", &size), DB_SUCCESS);
+	CHECK(size == min);
+	CHECK_ERR(ib_status_get_i64("buffer_pool_total_pages", &pages),
+		  DB_SUCCESS);
+	CHECK(pages == 320);
+
+	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	CHECK_ERR(ib_cursor_open_table("test/lsn", trx, &crsr), DB_SUCCESS);
+	CHECK_ERR(ib_cursor_first(crsr), DB_SUCCESS);
+	CHECK_ERR(ib_cursor_close(crsr), DB_SUCCESS);
+	CHECK_ERR(ib_trx_commit(trx), DB_SUCCESS);
+	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
+
+	return(0);
+}
+
 int
 capi_c_smoke(const char* dir)
 {
@@ -466,6 +517,9 @@ capi_c_smoke(const char* dir)
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
 	CHECK_ERR(ib_buffer_pool_resize(8 * 1024 * 1024), DB_ERROR);
 	CHECK_ERR(ib_buffer_pool_limits(&min, &max), DB_ERROR);
+	if ((line = check_buffer_pool_resize(dir)) != 0) {
+		return(line);
+	}
 	/* No engine started: shutdown is DB_SUCCESS, as in 1.0.6. */
 	CHECK_ERR(ib_init(), DB_SUCCESS);
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);

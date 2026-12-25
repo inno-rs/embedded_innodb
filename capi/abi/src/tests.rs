@@ -11,7 +11,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use innodb::api::{Cursor, DbErr, Engine, TableId};
+use innodb::{
+    api::{Cursor, DbErr, Engine, TableId},
+    buf::pool::{BufferPool, GetMode, LatchMode, vm_bench::PageId},
+};
 use parking_lot::Mutex;
 
 use crate::{state, *};
@@ -437,6 +440,45 @@ fn config_lifecycle() {
 unsafe extern "C" {
     #[link_name = "free"]
     fn libc_free(p: *mut c_void);
+}
+
+/// `ib_buffer_pool_resize` while another one waits, and an `ib_shutdown`
+/// that ends that one.
+#[test]
+fn a_shrink_meets_other_calls() {
+    let _g = SERIAL.lock();
+    const MB: u64 = 1 << 20;
+    // SAFETY: it takes no pointers.
+    let resize = |bytes| unsafe { ib_buffer_pool_resize(bytes) };
+    let dir = tempfile::tempdir().unwrap();
+    let home = format!("{}/", dir.path().display());
+    let home = std::ffi::CString::new(home).unwrap();
+    // SAFETY: valid C strings.
+    unsafe {
+        assert_eq!(ib_init(), SUCCESS);
+        for var in [c"data_home_dir", c"log_group_home_dir"] {
+            assert_eq!(cfg_set(var.as_ptr(), home.as_ptr()), SUCCESS);
+        }
+        let kind = c"buffer_pool_impl".as_ptr();
+        assert_eq!(cfg_set(kind, c"vmcache".as_ptr()), SUCCESS);
+        assert_eq!(ib_startup(null()), SUCCESS);
+    }
+    // Pages that nobody else needs. Of the 512, 192 would have to go.
+    let stack = state::engine().srv().unwrap().stack.clone();
+    let mut held = Vec::new();
+    for page_no in 1000..1400 {
+        let id = PageId { space_id: 0, page_no };
+        let page = stack.pool.get(id, LatchMode::Shared, GetMode::Always);
+        held.push(state::block_on(page).unwrap().unwrap());
+    }
+    let shrink = std::thread::spawn(move || resize(5 * MB));
+    while resize(0) != code(DbErr::Fail) {
+        std::thread::yield_now();
+    }
+    // SAFETY: no pointers.
+    assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
+    assert_eq!(shrink.join().unwrap(), code(DbErr::Interrupted));
+    assert_eq!(resize(5 * MB), code(DbErr::Error));
 }
 
 /// A schema `test/t1 (c1 u32 PK, c2 varchar(10), c3 int8, c4 float)` with

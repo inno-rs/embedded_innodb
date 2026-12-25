@@ -8,7 +8,10 @@ use std::{
 };
 
 use super::*;
-use crate::{buf::pool::PoolImpl, innodb::innodb0types::DbErr as InnerErr};
+use crate::{
+    buf::pool::{BufferPool, GetMode, LatchMode, PoolImpl},
+    innodb::innodb0types::{DbErr as InnerErr, PageId},
+};
 use scripted::SCRIPTED;
 
 const MB: u64 = 1 << 20;
@@ -335,4 +338,142 @@ async fn not_supported() {
     for r in [resize, e.buffer_pool_limits().unwrap_err()] {
         assert_eq!((r.code(), r.resize_error()), (DbErr::Error, None));
     }
+}
+
+// ---------------------------------------------------------------------
+// The pool that can really be resized
+// ---------------------------------------------------------------------
+
+/// An engine with the vmcache pool of 8 MiB, which can have 32 MiB.
+async fn start_vm(dir: &std::path::Path) -> Engine {
+    let mut c = config_in(dir);
+    c.set_text("data_file_path", "ibdata1:32M:autoextend").unwrap();
+    c.set_int("buffer_pool_size_max", 32 * MB + PAGE - 1).unwrap();
+    c.set_text("buffer_pool_impl", "vmcache").unwrap();
+    Engine::startup(c, None).await.unwrap()
+}
+
+/// Inserts the rows `ids`, two or three to a page.
+async fn insert(e: &Engine, ids: std::ops::Range<u32>) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    for id in ids {
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, id).unwrap();
+        row.col_set_value(1, Some(&[id as u8; 6000])).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// The table has the rows `0..n`, unchanged.
+async fn check(e: &Engine, n: u32) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for id in 0..n {
+        c.read_row(&mut row).await.unwrap();
+        assert_eq!(row.read_u32(0).unwrap(), Some(id));
+        assert_eq!(row.col_get_value(1).unwrap(), Some(&[id as u8; 6000][..]));
+        assert_eq!(c.next().await.is_ok(), id + 1 < n);
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// Rows survive a growing and a shrinking pool, also the changed ones that
+/// have to be written for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vmcache_pool_grows_and_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_vm(dir.path()).await;
+    assert_eq!(e.buffer_pool_limits().unwrap(), 5 * MB..=32 * MB);
+    e.database_create("db").await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_varchar_col("v", 6000).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let data_pages = || e.status_get_i64("buffer_pool_data_pages").unwrap();
+    e.resize_buffer_pool(32 * MB).await.unwrap();
+    assert_eq!(sizes(&e), (CfgValue::Ulint(32 * MB), 2048, (1024, 2048)));
+    insert(&e, 0..2000).await;
+    assert!(data_pages() > 512, "it has no more pages than before");
+    e.resize_buffer_pool(5 * MB).await.unwrap();
+    assert_eq!(sizes(&e), (CfgValue::Ulint(5 * MB), 320, (160, 320)));
+    assert!(data_pages() <= 320);
+    check(&e, 2000).await;
+    insert(&e, 2000..2100).await;
+
+    for bytes in [5 * MB - 1, 33 * MB] {
+        let r = e.resize_buffer_pool(bytes).await.unwrap_err();
+        let range = ResizeError::OutOfRange { min: 320, max: 2048 };
+        assert_eq!(r.resize_error(), Some(&range));
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_vm(dir.path()).await;
+    check(&e, 2100).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Pages in use keep a shrink from ending: a dropped one, one that gives up,
+/// and one that a shutdown ends. Meanwhile there can't be another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shrink_of_the_vmcache_pool_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_vm(dir.path()).await;
+    let srv = e.srv().unwrap().clone();
+    // Pages that nobody else needs. Of the 512, 192 would have to go.
+    let mut held = Vec::new();
+    for page_no in 1000..1400 {
+        let id = PageId { space_id: 0, page_no };
+        let page = srv.stack.pool.get(id, LatchMode::Shared, GetMode::Always);
+        held.push(page.await.unwrap());
+    }
+    let before = sizes(&e);
+    {
+        let mut first = pin!(e.resize_buffer_pool(5 * MB));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        // This comes before the check of the size.
+        for bytes in [0, 5 * MB, 8 * MB, 16 * MB, u64::MAX] {
+            let r = e.resize_buffer_pool(bytes).await.unwrap_err();
+            assert_eq!(r.resize_error(), Some(&ResizeError::InProgress));
+        }
+        assert_eq!(sizes(&e), before);
+    }
+    assert_eq!(sizes(&e), before);
+    let r = e.resize_buffer_pool(5 * MB).await.unwrap_err();
+    assert_eq!(r, DbErr::LockWaitTimeout);
+    assert_eq!(r.resize_error(), Some(&ResizeError::Busy { missing: 80 }));
+    assert_eq!(sizes(&e), before);
+
+    let other = e.clone();
+    let shrink =
+        tokio::spawn(async move { other.resize_buffer_pool(5 * MB).await });
+    let in_progress = Some(&ResizeError::InProgress);
+    while e.resize_buffer_pool(0).await.unwrap_err().resize_error()
+        != in_progress
+    {
+        tokio::task::yield_now().await;
+    }
+    // The shrink would give up by itself after 10 seconds.
+    let limit = Duration::from_secs(8);
+    let shutdown = e.shutdown(ShutdownMode::Normal);
+    tokio::time::timeout(limit, shutdown).await.unwrap().unwrap();
+    let r = shrink.await.unwrap().unwrap_err();
+    assert_eq!(r.resize_error(), Some(&ResizeError::ShuttingDown));
+    assert_eq!(srv.stack.pool.stats().pages_total, 512);
+    drop(held);
 }
