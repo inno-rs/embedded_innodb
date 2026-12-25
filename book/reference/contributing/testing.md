@@ -539,7 +539,7 @@ A region is a piece of code that always runs as a whole, so an unused `return Er
 or `?` counts, even if its line ran. `report/gaps.txt` in the build directory has the
 table too, and below it the functions that no test calls, the branches that no test
 takes, and the errors that no test passes on. `report/failed.log` has the output of
-failed tests.
+failed tests, and `report/lcov.info` the counts of the lines, which CI uploads.
 
 Two things to know when reading the lists:
 

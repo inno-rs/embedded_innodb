@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reads the coverage that `llvm-cov export` wrote and prints a table by
-module, then the functions and the branches that no test reached. Test code
-doesn't count. See .github/coverage.sh."""
+module, then the functions and the branches that no test reached. Writes the
+counts of the lines to a second file, in the format of lcov. Test code doesn't
+count. See .github/coverage.sh."""
 import collections
 import json
 import os
@@ -61,6 +62,7 @@ for f in data["functions"]:
 
 # Lines, regions and functions: how many there are, and how many were reached.
 table = collections.defaultdict(lambda: [0] * 6)
+lcov = open(sys.argv[2], "w")
 for f in data["files"]:
     file = engine_file(f["filename"])
     if not file:
@@ -71,6 +73,7 @@ for f in data["files"]:
         by_line[s[0]].append(s)
     before = None
     row = table[module(file)]
+    print(f"SF:{file}", file=lcov)
     for line in range(1, len(ours)):
         here = by_line.get(line, [])
         entries = [s[2] for s in here if s[3] and s[4] and not s[5]]
@@ -78,7 +81,10 @@ for f in data["files"]:
         if counts and ours[line]:
             row[0] += 1
             row[1] += max(counts) > 0
+            print(f"DA:{line},{max(counts)}", file=lcov)
         before = here[-1] if here else before
+    print("end_of_record", file=lcov)
+lcov.close()
 for (file, _, _), regions in functions.items():
     row = table[module(file)]
     row[2] += len(regions)
