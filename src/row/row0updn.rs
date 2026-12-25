@@ -432,6 +432,7 @@ async fn clust_step<IO: BtrIo + ?Sized>(
                 rec,
             );
             let pref = page_ref(io, page).await?;
+            probe!(locked, ChangeLocksRow {});
             rt.modify_check_and_lock(
                 0,
                 def,

@@ -12,6 +12,7 @@ use super::{
     },
     *,
 };
+use crate::tests::test0event::{ChangeLocksRow, Recorder};
 
 /// A change of one column, or of the whole row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -432,5 +433,68 @@ async fn a_change_after_a_failed_one() {
     }
     want[5].2 = 30_002;
     assert_eq!(rows(&e, "db/t").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// With `rollback_on_timeout` a timeout rolls the whole transaction back, as
+/// that of a locking read does. It can start again, and use the same cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_timeout_ends_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    config.set_int("lock_wait_timeout", 1).unwrap();
+    config.set_bool_on("rollback_on_timeout").unwrap();
+    let e = Engine::startup(config, Some("Barracuda")).await.unwrap();
+    create(&e, "db/t", false, 10).await;
+    for change in [Change::B, Change::Delete] {
+        let first = begin(&e).await;
+        locked_change(&e, &first, 5, Change::B).await;
+        let second = begin(&e).await;
+        locked_change(&e, &second, 6, Change::B).await;
+        let mut c = e.open_table("db/t", Some(&second)).await.unwrap();
+        let old = read(&mut c, 5).await.unwrap();
+        let r = change.run(&mut c, &old, 2).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+        assert_eq!(second.state(), TrxState::NotStarted);
+        // Its lock on the other row is gone, too.
+        locked_change(&e, &first, 6, Change::Shrink).await;
+        first.rollback().await.unwrap();
+        second.start(TrxLevel::RepeatableRead).await.unwrap();
+        c.reset().await.unwrap();
+        c.attach_trx(&second).unwrap();
+        let old = read(&mut c, 5).await.unwrap();
+        change.run(&mut c, &old, 2).await.unwrap();
+        drop(c);
+        second.commit().await.unwrap();
+    }
+    let mut want: Vec<Row> = (0..10).map(|a| (a, a, 0)).collect();
+    want.remove(5);
+    assert_eq!(rows(&e, "db/t").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor that has X-locked its row changes it without another request.
+#[tokio::test]
+async fn a_change_asks_for_the_lock_only_without_one() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let n_asked = || events.trace().all::<ChangeLocksRow>().count();
+    let trx = begin(&e).await;
+    for a in [1, 2] {
+        locked_change(&e, &trx, a, Change::B).await;
+        locked_change(&e, &trx, a, Change::Delete).await;
+    }
+    assert_eq!(n_asked(), 0);
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    for (n, change) in [(1, Change::B), (2, Change::Delete)] {
+        let old = read(&mut c, 3).await.unwrap();
+        change.run(&mut c, &old, 2).await.unwrap();
+        assert_eq!(n_asked(), n);
+    }
+    drop(c);
+    trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
