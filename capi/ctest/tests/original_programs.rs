@@ -72,8 +72,9 @@ enum Norm {
     /// masked; the timing table is dropped.
     Perf,
     /// `ib_mt_stress`: 64 threads, random workload. Compared: the
-    /// program's own lines with numbers masked and duplicates collapsed;
-    /// the engine's deadlock reports are dropped.
+    /// program's own lines with numbers masked and duplicates collapsed,
+    /// and how many workers of each kind started, since their order is
+    /// chance; the engine's deadlock reports are dropped.
     Stress,
 }
 
@@ -421,11 +422,17 @@ fn normalize(norm: Norm, r: &Run) -> String {
             }
         }
         Norm::Stress => {
+            let mut workers = BTreeMap::<String, usize>::new();
             for l in r.stdout.lines().chain(program_lines(&r.stderr)) {
                 let m = mask_numbers(l.trim());
-                if !m.is_empty() && out.last() != Some(&m) {
+                if m.ends_with("worker up") {
+                    *workers.entry(m).or_default() += 1;
+                } else if !m.is_empty() && out.last() != Some(&m) {
                     out.push(m);
                 }
+            }
+            for (w, n) in workers {
+                out.push(format!("{n} x {w}"));
             }
         }
     }
@@ -607,6 +614,29 @@ fn engine_log_filter() {
                    done";
     assert_eq!(program_lines(monitor).collect::<Vec<_>>(), ["ok", "done"]);
     assert_eq!(mask_numbers("a 12 b3 x"), "a # b# x");
+}
+
+/// The threads of `ib_mt_stress` report in any order that they are up.
+#[test]
+fn stress_workers_start_in_any_order() {
+    let norm = |stdout: &str| {
+        let r = Run {
+            status: Status::Exit(0),
+            stdout: stdout.into(),
+            stderr: "initial insertions = 1902\nerr  freq\n".into(),
+        };
+        normalize(Norm::Stress, &r)
+    };
+    let c = norm("ins_worker up\nins_worker up\nupd_worker up\n");
+    let ours = norm("ins_worker up\nupd_worker up\nins_worker up\n");
+    assert_eq!(c, ours);
+    assert_eq!(
+        c,
+        "initial insertions = #\nerr  freq\n2 x ins_worker up\n\
+         1 x upd_worker up"
+    );
+    // A worker that never started still shows.
+    assert_ne!(c, norm("ins_worker up\nupd_worker up\n"));
 }
 
 macro_rules! programs {
