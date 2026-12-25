@@ -467,6 +467,8 @@ async fn an_insert_buffer_over_its_size_stops_growing() {
         refused += usize::from(ibuf.data().size >= limit);
         sec_insert(&fx.stack, &index, k, 200, true).await;
         largest = largest.max(ibuf.data().size);
+        // It doesn't wait for the merges that it has begun.
+        fx.stack.pool.wait_io_idle().await;
     }
     // An insert just below the limit can still split a page.
     assert!(largest <= limit, "{largest} pages");
@@ -482,7 +484,7 @@ async fn an_insert_buffer_over_its_size_stops_growing() {
 }
 
 /// The background merge follows a change of `io_capacity`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_higher_io_capacity_speeds_up_the_background() {
     let n = 9000;
     let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;

@@ -965,7 +965,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
-        first.shutdown_background();
+        // The call that is held never goes on.
+        first.shutdown_timeout(Duration::from_secs(60));
         io.hold(None);
         new_rt().block_on(async {
             assert_eq!(fil.flush(20).await, Err(DbErr::IoError));
@@ -988,7 +989,7 @@ mod tests {
             fil.write_page(page, &page_of(1)).await.unwrap();
         });
         let ended = rt.handle().clone();
-        rt.shutdown_background();
+        rt.shutdown_timeout(Duration::from_secs(60));
         let mut r = None;
         let log = Logged::of(|| {
             r = Some(ended.block_on(async {

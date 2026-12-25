@@ -179,10 +179,12 @@ fn start_with(
     special: Special,
 ) -> Result<(Lsn, Found), String> {
     let mut now = Err("no end".to_owned());
+    let mut stack = None;
     let run = AssertUnwindSafe(|| {
         Machine::run_with(Some(files), special, |m| {
             let events = m.events.clone();
             m.look(async |e| {
+                stack = Some(e.srv().unwrap().stack.clone());
                 let trace = events.trace();
                 let up_to = trace.all::<LogRecovered>().last().unwrap().up_to;
                 now = recovered(e).await.map(|found| (up_to, found));
@@ -191,10 +193,20 @@ fn start_with(
     });
     match catch_unwind(run) {
         Ok(()) => now,
-        Err(e) => Err(match e.downcast::<String>() {
-            Ok(text) => *text,
-            Err(_) => "a check failed".into(),
-        }),
+        Err(e) => {
+            let text = match e.downcast::<String>() {
+                Ok(text) => *text,
+                Err(_) => "a check failed".into(),
+            };
+            // A task in the background can be the first that meets a damaged
+            // page in the middle of a change. Others only get an `IoError`.
+            Err(match stack {
+                Some(s) if s.env.has_stopped() => {
+                    format!("the engine has stopped: {text}")
+                }
+                _ => text,
+            })
+        }
     }
 }
 
@@ -314,6 +326,7 @@ fn power_failures_in_splits_and_merges(pages: (PageFormat, PageSplit)) {
         "level list",
         "differ",
         "free space",
+        "the engine has stopped",
     ];
     is_found(run_one(Some(Plant::PageBeforeLog), 16), &why);
 }
