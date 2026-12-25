@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 42 | 13 | 2 | 38 | 65 |
-| Transactions | 114 | 77 | 4 | 1 | 32 | 71 |
+| Transactions | 114 | 78 | 4 | 1 | 31 | 71 |
 | Trees | 136 | 73 | 27 | 2 | 34 | 78 |
 | Tables | 141 | 64 | 8 | 2 | 67 | 88 |
 | Between | 17 | 7 | 0 | 3 | 7 | 8 |
-| **Sum** | **503** | **263** | **52** | **10** | **178** | **310** |
+| **Sum** | **503** | **264** | **52** | **10** | **177** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -73,6 +73,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
+| After a failed read of an undo page, purge or a rollback removes an index entry that a reader needs | transactions B7 | #366 |
 | Many changes at once overwrite log that recovery needs | log B6 | #366 |
 | A merge that finds no free frame leaves committed rows out of an index | trees X4 | #427 |
 | A statement that finds no free frame is not undone, and half of it can be committed | tables B19 | #427 |

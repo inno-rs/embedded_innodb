@@ -95,6 +95,19 @@ impl VersionBuilder for ClustVersions<'_> {
     }
 }
 
+/// The version before `rec`, or `None` if there is none or purge may have
+/// removed its undo record: then nobody needs it any more.
+async fn prev_version(
+    sys: &TrxSys,
+    builder: &mut ClustVersions<'_>,
+    rec: &RecCopy,
+) -> Result<Option<RecCopy>, DbErr> {
+    match trx_undo_prev_version_build(sys, builder, rec).await {
+        Err(DbErr::MissingHistory) => Ok(None),
+        r => r,
+    }
+}
+
 /// `row_get_clust_rec`: the clustered index record of the secondary
 /// index record `rec`, if it exists, and the cursor of the search. It
 /// stays latched in the current mini-transaction, also if nothing is found.
@@ -167,15 +180,8 @@ async fn impl_x_locked_by<IO: BtrIo + ?Sized>(
     let mut builder = ClustVersions { table };
     let mut version = clust_rec;
     loop {
-        let prev =
-            match trx_undo_prev_version_build(sys, &mut builder, &version)
-                .await
-            {
-                Ok(p) => p,
-                Err(DbErr::MissingHistory) => None,
-                Err(e) => return Err(e),
-            };
-        let Some(prev) = prev else {
+        let Some(prev) = prev_version(sys, &mut builder, &version).await?
+        else {
             // A fresh insert by the active transaction. An entry with a
             // delete mark is of an older row with this key, which purge has
             // still to remove. 1.0.6 overlooks that.
@@ -262,11 +268,12 @@ pub async fn row_vers_old_has_index_entry<IO: BtrIo + ?Sized>(
     let mut builder = ClustVersions { table };
     let mut version = rec.clone();
     loop {
-        // Any error ends the version chain (the reference returns FALSE).
-        let prev = trx_undo_prev_version_build(sys, &mut builder, &version)
-            .await
-            .unwrap_or_default();
-        let Some(prev) = prev else { return Ok(false) };
+        // In 1.0.6 any error ends the version chain (it returns FALSE). But
+        // a version that can't be read may need the entry.
+        let Some(prev) = prev_version(sys, &mut builder, &version).await?
+        else {
+            return Ok(false);
+        };
         if vers_needs_entry(table, index, ientry, &prev, &mut ext).await? {
             return Ok(true);
         }

@@ -18,6 +18,7 @@ mod tests {
                 BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_rec_field_ref_offset,
             },
             btr0btr::btr_get_size,
+            btr0io::PageLatch,
         },
         buf::pool::PoolImpl,
         data::data0types::{
@@ -28,7 +29,8 @@ mod tests {
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_SHIFT, DICT_UNIQUE, DictTable,
         },
         fil::fil0types::FILL_NULL,
-        innodb::innodb0types::DbErr,
+        fut::fut0fut::FilePages,
+        innodb::innodb0types::{DbErr, PageId},
         lock::lock0trx::IsolationLevel,
         mtr::mtr0env::PageEnv,
         row::{
@@ -196,6 +198,19 @@ mod tests {
         prefixes.sort();
         assert_eq!(e.keys(&t.indexes[2]).await, prefixes);
         out
+    }
+
+    /// Fills a pool of 48 frames with other pages twice, so that those of the
+    /// test leave it.
+    async fn empty_pool(e: &Env) {
+        let mut io = e.io.mtr().await.unwrap();
+        for first in [1000, 1100] {
+            for page_no in first..first + 44 {
+                let page = PageId { space_id: SPACE, page_no };
+                io.latch_page(page, PageLatch::S).await.unwrap();
+            }
+            io.commit().await.unwrap();
+        }
     }
 
     /// The first page and the length in the reference of row `c1`, if the
@@ -419,6 +434,96 @@ mod tests {
             }
         }
         assert!(n_failed > 3, "only {n_failed} rollbacks failed");
+    }
+
+    /// Purge or a rollback can't read the undo page that tells whether an
+    /// old index entry is still needed. It must fail and keep the entry, or
+    /// an older view misses the row without an error.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_read_of_undo_keeps_the_entry(
+        #[values(false, true)] rollback: bool,
+    ) {
+        let io = CrashIo::new();
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut e =
+            Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(Format::Dynamic.flags()).await);
+        opts.frames = 48;
+        opts.backend = Some(io.backend());
+        let (e, ..) = Env::open(e.shutdown().await, opts).await.unwrap();
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let change = async |trx: &Arc<Trx>, c1, old: &[u8], new: &[u8]| {
+            update(&e, &env, trx, &t, c1, old, new).await;
+        };
+        let trx = begin().await.unwrap();
+        insert(&env, &trx, &t, 1, b"a").await;
+        insert(&env, &trx, &t, 3, b"0").await;
+        trx.commit().await.unwrap();
+
+        let mut n_failed = 0;
+        for n in 0.. {
+            // With a change from the start, its undo log is on another page
+            // than those of the others.
+            let last = begin().await.unwrap();
+            change(&last, 3, b"0", b"1").await;
+            let mut view = begin().await.unwrap();
+            let mut seen = keys_by_c3(&env, &view, &t).await;
+            for (old, new) in [(b"a", b"b"), (b"b", b"a")] {
+                let trx = begin().await.unwrap();
+                let trx = if rollback && old == b"b" { &last } else { &trx };
+                change(trx, 1, old, new).await;
+                if !Arc::ptr_eq(trx, &last) {
+                    trx.commit().await.unwrap();
+                }
+            }
+            if !rollback {
+                // It sees both changes, so purge may look at them.
+                view.commit().await.unwrap();
+                view = begin().await.unwrap();
+                seen = keys_by_c3(&env, &view, &t).await;
+                change(&last, 1, b"a", b"c").await;
+                last.commit().await.unwrap();
+            }
+            assert_eq!(seen.len(), 2);
+            empty_pool(&e).await;
+
+            io.fail_read(n);
+            let r = if rollback {
+                last.rollback(&mut env.undoer()).await
+            } else {
+                let purge = TrxPurge::new(&e.sys);
+                purge.run_until_idle(&mut env.purger()).await
+            };
+            let failed = io.read_failed();
+            io.fail_read(u64::MAX);
+            assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
+            assert_eq!(r.is_err(), failed, "{n}: {r:?}");
+            if failed && rollback {
+                last.rollback(&mut env.undoer()).await.unwrap();
+                assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
+            }
+            view.commit().await.unwrap();
+
+            let trx = begin().await.unwrap();
+            if rollback {
+                change(&trx, 1, b"b", b"a").await;
+            } else {
+                change(&trx, 1, b"c", b"a").await;
+                change(&trx, 3, b"1", b"0").await;
+            }
+            trx.commit().await.unwrap();
+            let purge = TrxPurge::new(&e.sys);
+            purge.run_until_idle(&mut env.purger()).await.unwrap();
+            e.validate(&t).await;
+            if !failed {
+                break;
+            }
+            n_failed += 1;
+        }
+        println!("{n_failed} reads failed");
+        assert!(n_failed > 3, "only {n_failed} reads failed");
     }
 
     /// The tablespace is full. The rollback of the statement finds a
