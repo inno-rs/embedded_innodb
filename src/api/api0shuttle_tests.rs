@@ -36,12 +36,14 @@ use crate::{
     log::{log0group::LogGroupGeometry, log0log::Log},
     mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
     page::page0types::PageWrite,
+    row::row0test::scan,
     srv::Srv,
     tests::{
         test0shuttle::{assert_bug_is_found, check_n},
         test0shuttle_disk::{ShuttleDisk, disk_env, memory_env, pause},
     },
     trx::trx0sys::trx_sys_create_rsegs,
+    ut::ut0sync::select,
 };
 
 const SCHEDULES: usize = 50;
@@ -65,6 +67,10 @@ const LARGE: usize = 20_000;
 
 const WRONG_ROWS: &str = "a table has the wrong rows";
 const NOT_KEPT: &str = "a table was dropped although somebody has it open";
+const TREE_FREED: &str = "a tree was freed although somebody may use it";
+const NOT_UNDONE: &str = "a DDL was not undone, or not done";
+pub(crate) const FORGOTTEN: &str = "a dropped index is gone during purge";
+const WRONG_ENTRIES: &str = "an index has the wrong entries";
 
 /// Purge has the table, but not the dictionary latch.
 pub(crate) const PURGE_WITHOUT_LATCH: &str = "purge_without_latch";
@@ -81,6 +87,14 @@ pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
 /// The statements of a transaction don't wait for each other.
 pub(crate) const NO_TURNS: &str = "no_turns";
+/// The tree of a dropped index is freed while cursors on the table are open.
+pub(crate) const CURSORS_OVERLOOKED: &str = "cursors_overlooked";
+/// A dropped index leaves the cache while purge works on it.
+pub(crate) const FORGOTTEN_WITHOUT_LATCH: &str = "forgotten_without_latch";
+/// A DDL whose caller has dropped the call isn't undone.
+pub(crate) const DROPPED_CALL_KEPT: &str = "dropped_call_kept";
+/// Purge leaves the entries of a dropped index alone.
+pub(crate) const DROPPED_NOT_PURGED: &str = "dropped_not_purged";
 
 /// The pages of a new database.
 type NewDb = Vec<(u32, Arc<[u8]>)>;
@@ -616,6 +630,284 @@ fn statements_of_a_transaction_take_turns() {
 }
 
 // -------------------------------------------------------------------
+// DROP INDEX, whose tree is freed after the commit.
+// -------------------------------------------------------------------
+
+/// How the transaction of a DROP INDEX ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Commit,
+    /// Others get the dictionary latch before the commit.
+    UnlatchedCommit,
+    Rollback,
+    /// Only the DROP INDEX is undone.
+    Savepoint,
+    /// The caller drops the call, which undoes it, and commits.
+    CallDropped,
+}
+
+const ENDS: [End; 5] = [
+    End::Commit,
+    End::UnlatchedCommit,
+    End::Rollback,
+    End::Savepoint,
+    End::CallDropped,
+];
+
+/// The dropped indexes whose trees are still there.
+async fn dropped_indexes(e: &Engine) -> Vec<u64> {
+    let srv = e.srv().unwrap();
+    let g = srv.dict.mutex_enter().await;
+    let left = srv.loader().dropped_indexes(&g).await.unwrap();
+    left.iter().map(|i| i.id).collect()
+}
+
+/// Whether index `id` is there, dropped or not. A DDL has the mutex, so the
+/// cache and the system tables agree.
+async fn is_there(e: &Engine, id: u64) -> bool {
+    let srv = e.srv().unwrap();
+    let g = srv.dict.mutex_enter().await;
+    let left = srv.loader().dropped_indexes(&g).await.unwrap();
+    let cached = srv.dict.index_find_on_id(id);
+    left.iter().any(|i| i.id == id)
+        || cached.is_some_and(|(_, i)| !i.to_be_dropped)
+}
+
+/// Changes row 1, drops the index `by_b` and changes row 1 again. Returns `b`
+/// of that row after the end of the transaction, and whether the index is gone.
+async fn drop_index(e: &Engine, end: End) -> (u32, bool) {
+    const OLD: (u32, bool) = (101, false);
+    let id = index_id(e, "by_b").await;
+    let trx = begin(e).await;
+    if is_refused(update(e, &trx, T, 1, (1, 201)).await) {
+        trx.release().await.unwrap();
+        return OLD;
+    }
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    let dropped = select! {
+        biased;
+        r = trx.index_drop(id) => Some(r),
+        () = pause(300), if end == End::CallDropped => None,
+    };
+    let is_undone = dropped.is_none();
+    if dropped.is_some_and(is_refused) {
+        trx.release().await.unwrap();
+        return OLD;
+    }
+    if end != End::Commit {
+        trx.schema_unlock().await.unwrap();
+    }
+    if is_refused(update(e, &trx, T, 1, (1, 301)).await) {
+        trx.release().await.unwrap();
+        return OLD;
+    }
+    pause(500).await;
+    match end {
+        End::Rollback => {
+            trx.rollback().await.unwrap();
+            return OLD;
+        }
+        End::Savepoint => {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            trx.commit().await.unwrap();
+            return (201, false);
+        }
+        _ => trx.commit().await.unwrap(),
+    }
+    (301, !is_undone)
+}
+
+/// Changes the other rows, and undoes some of it. Returns the committed rows.
+async fn change_rows(e: Engine) -> Vec<Row> {
+    let mut rows = old_rows();
+    for row in &mut rows[1..] {
+        let trx = begin(&e).await;
+        let refused =
+            is_refused(update(&e, &trx, T, row.0, (row.0, row.1 + 100)).await);
+        pause(300).await;
+        if refused || thread_rng().gen_bool(0.5) {
+            trx.release().await.unwrap();
+        } else {
+            trx.commit().await.unwrap();
+            row.1 += 100;
+        }
+    }
+    rows.split_off(1)
+}
+
+/// Reads the table through the index `by_b` a few times. The tree stays there
+/// as long as the cursor is open.
+async fn read_by_b(e: Engine, id: u64) {
+    for _ in 0..3 {
+        pause(1_000).await;
+        let trx = begin(&e).await;
+        {
+            let c = e.open_table(T, Some(&trx)).await.unwrap();
+            let Ok(mut c) = c.open_index_using_name("by_b").await else {
+                break;
+            };
+            c.set_cluster_access();
+            pause(500).await;
+            match read(&mut c).await {
+                Ok(mut rows) => {
+                    rows.sort();
+                    for r in &mut rows {
+                        r.1 = r.0 + 100;
+                    }
+                    assert_eq!(rows, old_rows(), "{WRONG_ROWS}");
+                }
+                Err(e) => assert_eq!(e, DbErr::TableNotFound, "{WRONG_ROWS}"),
+            }
+            pause(500).await;
+            assert!(is_there(&e, id).await, "{TREE_FREED}");
+        }
+        trx.commit().await.unwrap();
+    }
+}
+
+/// The background task that frees the trees of dropped indexes.
+async fn free_dropped(e: Engine) {
+    for _ in 0..4 {
+        pause(1_000).await;
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
+    }
+}
+
+/// Another DDL works on the table, and may be undone.
+async fn create_index(e: Engine) {
+    pause(3_000).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut index = trx.index_schema_create("new", T).await.unwrap();
+    index.add_col("b", 0).unwrap();
+    let refused = is_refused(trx.index_create(&index).await.map(drop));
+    drop(index);
+    if refused || thread_rng().gen_bool(0.5) {
+        trx.release().await.unwrap();
+    } else {
+        trx.commit().await.unwrap();
+    }
+}
+
+/// After the end of a DROP INDEX: the trees that nobody needs are freed, and
+/// every index has the rows of the table and nothing else.
+async fn check_index_drop(
+    e: &Engine,
+    is_gone: bool,
+    want: &[Row],
+    in_u: &[Row],
+) {
+    let srv = e.srv().unwrap();
+    srv.free_dropped_indexes(true).await.unwrap();
+    assert!(!srv.dict.has_dropped_indexes());
+    assert!(dropped_indexes(e).await.is_empty());
+    let by_b = e.index_get_id(T, "by_b").await;
+    assert_eq!(by_b.is_err(), is_gone, "{NOT_UNDONE}");
+    assert_eq!(rows(e, T).await, want, "{WRONG_ROWS}");
+    assert_eq!(rows(e, U).await, in_u, "{WRONG_ROWS}");
+    purge(e.clone()).await;
+    let id = e.table_get_id(T).await.unwrap().0;
+    let mut m = srv.io.mtr().await.unwrap();
+    for i in &srv.row_table(id).unwrap().indexes {
+        let n = scan(&mut m, i).await.len();
+        assert_eq!(n, want.len(), "{WRONG_ENTRIES}");
+    }
+    m.commit().await.unwrap();
+}
+
+/// Purge removes the entries of an index whose drop is not committed yet, in
+/// case it is undone. If not, the tree is freed meanwhile, and another table
+/// gets its pages.
+#[test]
+fn purge_meets_an_index_drop() {
+    check(async |e| {
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.index_drop(index_id(&e, "by_b").await).await.unwrap();
+        trx.schema_unlock().await.unwrap();
+        let purge = spawn(purge(e.clone()));
+        pause(3_000).await;
+        let is_gone = thread_rng().gen_bool(0.7);
+        if is_gone {
+            trx.commit().await.unwrap();
+        } else {
+            trx.rollback().await.unwrap();
+        }
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
+        let in_u = fill_u(&e).await;
+        purge.await.unwrap();
+        check_index_drop(&e, is_gone, &old_rows(), &in_u).await;
+    });
+}
+
+/// An index is dropped, for good or not, while purge removes its entries,
+/// others read it and change rows, one more index is created, and the
+/// background task frees the tree. Another table gets its pages. In the end
+/// every index has the rows of the table and nothing else.
+#[test]
+fn others_meet_an_index_drop() {
+    check(async |e| {
+        let end = ENDS[thread_rng().gen_range(0..ENDS.len())];
+        let id = index_id(&e, "by_b").await.0 & 0xFFFF_FFFF;
+        let changes = spawn(change_rows(e.clone()));
+        let mut tasks = vec![
+            spawn(purge(e.clone())),
+            spawn(read_by_b(e.clone(), id)),
+            spawn(free_dropped(e.clone())),
+        ];
+        if thread_rng().gen_bool(0.5) {
+            tasks.push(spawn(create_index(e.clone())));
+        }
+        pause(2_000).await;
+        let (b, is_gone) = drop_index(&e, end).await;
+        let in_u = fill_u(&e).await;
+        purge(e.clone()).await;
+        let mut want = changes.await.unwrap();
+        finish(tasks).await;
+
+        want.insert(0, (1, b, LEN));
+        check_index_drop(&e, is_gone, &want, &in_u).await;
+    });
+}
+
+/// An index is dropped while a cursor on the table is open. As soon as that is
+/// committed, another transaction creates an index and undoes it, which loads
+/// the table again without the dropped one. Its tree still waits for the
+/// cursor.
+#[test]
+fn an_undone_ddl_meets_an_index_drop() {
+    check(async |e| {
+        let id = index_id(&e, "by_b").await;
+        let c = e.open_table(T, None).await.unwrap();
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.index_drop(id).await.unwrap();
+        let other = e.clone();
+        let undone = spawn(async move {
+            let trx = begin(&other).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let mut index = trx.index_schema_create("new", T).await.unwrap();
+            index.add_col("b", 0).unwrap();
+            trx.index_create(&index).await.unwrap();
+            drop(index);
+            trx.rollback().await.unwrap();
+        });
+        trx.schema_unlock().await.unwrap();
+        trx.commit().await.unwrap();
+        undone.await.unwrap();
+        let srv = e.srv().unwrap();
+        srv.free_dropped_indexes(true).await.unwrap();
+        let id = id.0 & 0xFFFF_FFFF;
+        assert!(is_there(&e, id).await, "{TREE_FREED}");
+        drop(c);
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert!(!is_there(&e, id).await);
+        assert_eq!(rows(&e, T).await, old_rows(), "{WRONG_ROWS}");
+    });
+}
+
+// -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
@@ -671,4 +963,28 @@ fn planted_statements_at_the_same_time_are_found() {
     let test =
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
     assert_bug_is_found(test, NO_TURNS, WRONG_ROWS);
+}
+
+#[test]
+fn planted_free_of_a_tree_in_use_is_found() {
+    let test = concat!(module_path!(), "::an_undone_ddl_meets_an_index_drop");
+    assert_bug_is_found(test, CURSORS_OVERLOOKED, TREE_FREED);
+}
+
+#[test]
+fn planted_free_of_a_tree_during_purge_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_an_index_drop");
+    assert_bug_is_found(test, FORGOTTEN_WITHOUT_LATCH, FORGOTTEN);
+}
+
+#[test]
+fn planted_effect_of_a_dropped_call_is_found() {
+    let test = concat!(module_path!(), "::others_meet_an_index_drop");
+    assert_bug_is_found(test, DROPPED_CALL_KEPT, NOT_UNDONE);
+}
+
+#[test]
+fn planted_entries_of_a_dropped_index_are_found() {
+    let test = concat!(module_path!(), "::purge_meets_an_index_drop");
+    assert_bug_is_found(test, DROPPED_NOT_PURGED, WRONG_ENTRIES);
 }

@@ -425,6 +425,9 @@ the drop of queued tables themselves.
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | The drop doesn't see that a foreign key check uses the table |
 | `table_locks_meet_a_drop` | A drop is put off while somebody waits for a lock on the table | The drop doesn't see who waits |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
+| `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |
+| `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |
+| `an_undone_ddl_meets_an_index_drop` | The tree of a dropped index stays while a cursor on the table is open, also if another DDL loads the table again | The open cursors are not looked at |
 
 Not covered:
 

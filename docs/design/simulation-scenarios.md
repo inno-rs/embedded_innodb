@@ -120,6 +120,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A rename during a foreign key check leaves child rows without a parent | transactions T-S15 | #483 |
 | A drop overlooks somebody who begins to wait for a table lock, and the engine panics | transactions T-L12 | #483 |
 | A TRUNCATE through a cursor empties another table that got the name during the lock wait | tables A18 | #483 |
+| The tree of a dropped index is freed while a cursor is open, if another DDL was undone right after the commit | tables A4 | #483 |
 
 ## What the missing tests need
 

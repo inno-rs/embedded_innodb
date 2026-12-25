@@ -25,8 +25,8 @@ use super::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::{NO_TURNS, WAIT_UNCOUNTED},
-    tests::test0shuttle::bug_is_planted,
+    api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS, WAIT_UNCOUNTED},
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
 use crate::{
     dict::{
@@ -316,8 +316,12 @@ impl Trx {
                 return Ok(r);
             }
             if undo {
+                let is_abandoned = t.is_abandoned();
+                #[cfg(all(test, innodb_shuttle))]
+                let is_abandoned =
+                    is_abandoned && !bug_is_planted(DROPPED_CALL_KEPT);
                 // Nobody gets the result of a dropped statement.
-                if r.is_err() || t.is_abandoned() {
+                if r.is_err() || is_abandoned {
                     let mut undo = srv.row_env().undoer();
                     t.general_rollback(Some(savept), &mut undo).await?;
                 }
@@ -452,7 +456,14 @@ impl Trx {
             .finish(async move {
                 srv.trx_sys.check_open()?;
                 let wrote = t.state() != ITrxState::NotStarted;
+                #[cfg(all(test, innodb_shuttle))]
+                let is_ddl = t.ddl_lock().is_some();
                 let r = commit_or_undo(&srv, &t).await;
+                // Others may begin a DDL now.
+                #[cfg(all(test, innodb_shuttle))]
+                if is_ddl {
+                    pause(1_000).await;
+                }
                 let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
                 let dropped = srv.queue_dropped_indexes(&t, latched);
                 drop(latch);

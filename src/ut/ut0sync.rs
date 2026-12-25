@@ -5,11 +5,12 @@
 //! A build with `RUSTFLAGS="--cfg innodb_shuttle"` takes Shuttle's versions
 //! instead, which only work inside a Shuttle test (`tests::test0shuttle`).
 //! These parts use this module: the lock table (`lock::lock0lock`), the
-//! transaction system (`trx::{trx0sys, trx0rseg, trx0trx, trx0purge}`), the log
-//! (`log::log0log`), the index latches (`mtr::mtr0mtr`), the insert buffer
-//! (`ibuf::ibuf0ibuf`), the dictionary (`dict::{dict0dict, dict0mem,
-//! dict0adapt}`), the tables of the row layer (`row::row0env`), and the buffer
-//! pool (`buf::pool`) with its page latches, flush list and doublewrite buffer.
+//! transaction system (`trx::{trx0sys, trx0rseg, trx0trx, trx0purge,
+//! trx0finish}`), the log (`log::log0log`), the index latches
+//! (`mtr::mtr0mtr`), the insert buffer (`ibuf::ibuf0ibuf`), the dictionary
+//! (`dict::{dict0dict, dict0mem, dict0adapt}`), the tables of the row layer
+//! (`row::row0env`), and the buffer pool (`buf::pool`) with its page latches,
+//! flush list and doublewrite buffer.
 //! Of the pools only `HashPool` can run under Shuttle: the others keep their
 //! atomics in memory of their own.
 
@@ -28,6 +29,7 @@ pub(crate) use shuttle::sync::atomic::{
 pub(crate) use shuttle_parking_lot::{Mutex, MutexGuard, RwLock};
 #[cfg(innodb_shuttle)]
 pub(crate) use shuttle_tokio::{
+    runtime::Handle,
     select, spawn,
     sync::{
         Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
@@ -39,6 +41,7 @@ pub(crate) use shuttle_tokio::{
 };
 #[cfg(not(innodb_shuttle))]
 pub(crate) use tokio::{
+    runtime::Handle,
     select, spawn,
     sync::{
         Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
