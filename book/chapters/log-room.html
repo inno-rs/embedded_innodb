@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room in the log | InnoDB, page by page</title>
+<meta name="description" content="Why it isn't enough to look whether the redo log has room, and how every writer reserves its own.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Room in the log</h1>
+<p class="lead">The log is a ring, and at some point the end reaches the beginning again. If it runs over log that is still needed, a crash can't be repaired any more. So nobody may write before it is certain that there is room.</p>
+<p><a href="redo.html">Log first</a> showed the ring with one writer after the other. That is the easy case. This page is about many writers at once, and about writers with very large values.</p>
+
+<h2>Looking isn't enough</h2>
+<p>The violet part of the ring describes changes that aren't in the data files yet. After a crash, recovery starts at the last <span class="k page">checkpoint</span> and reads all of it. When the oldest changed page is written to the data file, the checkpoint can move on, and the log behind it becomes free.</p>
+<p>The original InnoDB 1.0.6 looks before each change: is there enough room? Then it goes on. Set the writers to “only look”, add thirty or forty of them, and make the page writer slow.</p>
+<figure id="room"></figure>
+<p>Nobody did anything wrong. Each writer looked, and there was enough room for it. But between the look and the write it had to wait for a latch, and in that time others looked at the same free room. As soon as the latches are free, all of them write.</p>
+<p>The authors knew this, and kept a margin for ten writers. With ten it works. With forty it is a matter of luck. This engine looked in the same way at first. Then we wrote a test in which 200 inserts wait for the same page and go on together. With a log of two files of 1 MB, they overwrote what recovery needs.</p>
+<p>You don't notice it when it happens, because the engine needs the log only after a crash. 1.0.6 prints a line and goes on.</p>
+
+<h2>Reserve first</h2>
+<p>In this engine, a writer doesn't look. It <span class="k new">reserves</span>. There is one number for all the room that is promised to somebody, and each writer adds its own part before it goes on. It may pass only if everything still fits in front of the dashed line: what is written, what is promised to others, and its own part.</p>
+<ul>
+<li>A <a href="redo.html#mtr">mini-transaction</a> reserves 64 KB when it takes its first latch. That is enough for a change that splits a leaf and the pages above it. Most changes need far less.</li>
+<li>When it gives its last latch back, it has written its log, and gives the rest of its room back too.</li>
+<li>If there is no room, it waits in a queue. Nobody overtakes, or a writer that needs much could wait for ever.</li>
+<li>Who waits also helps. It writes the oldest pages and then the checkpoint itself.</li>
+</ul>
+<p>In the normal case this costs a few operations on shared numbers, and no lock:</p>
+<pre><code class="language-rust">// Promise it first, and look afterwards.
+let reserved = self.reserved.fetch_add(bytes, Ordering::SeqCst);
+let lsn = self.lsn.load(Ordering::SeqCst);
+let needed = lsn.saturating_add(reserved + bytes);
+let missing = needed.saturating_sub(self.end());
+if missing == 0 {
+    Ok(LogRoom(Some((self.clone(), bytes))))
+} else {
+    self.reserved.fetch_sub(bytes, Ordering::SeqCst);
+    Err(missing)
+}</code></pre>
+<p>The order matters. If two writers want the last free room, both have added their part before either of them looks. So it can't happen that both of them pass. The room is given back when the <code>LogRoom</code> is dropped, so no error on the way can forget it.</p>
+<p>A tenth of the log and another 128 KB always stay free. And there is one more net below all this. If some code should ever write without room, the log looks before it overwrites anything. Then it stops with an error, and what recovery needs is still there.</p>
+
+<h2>Wait with empty hands</h2>
+<p>There is a rule about when to wait. It looks like a detail, and it decides whether the engine stands still.</p>
+<figure id="wait"></figure>
+<p>So there are two kinds of writers. Those that wait for room hold no latch, and nobody has to wait for them. Those that hold a latch have their room, and never wait for more. The second kind always gets to the end, so there will be room for the first.</p>
+
+<h2>A large value needs a lot at once</h2>
+<p>A value that is too long for the page of its row goes to pages of its own. The row stays latched until the last of them is stored, because nobody may see a row with half a value. The row was changed first, so its log is at the beginning. As long as the latch is held, the checkpoint can't pass that place, and the log of the whole value has to fit into the ring.</p>
+<p>64 KB is not enough for that. So the engine adds up the log for all large values of the row, with 256 bytes for each page in addition, and reserves all of it before it latches the row. Try 1 MB in the figure above. The value waits until the ring is nearly empty, and the others wait behind it.</p>
+<p>A value of 3 MB doesn't fit even into an empty ring of 2 MB. Waiting wouldn't help, so the statement fails at once:</p>
+<pre><code class="language-rust">match cursor.insert_row(&amp;row).await {
+    Err(e) if e.code() == DbErr::TooBigRecord =&gt; {
+        // Nothing was written. The transaction can go on.
+        eprintln!("cut the value into pieces, or use a larger log");
+    }
+    result =&gt; result?,
+}</code></pre>
+<p>What counts is the sum over the row: if the log has room for 3.2 MB, one value of 3 MB fits, but two of 2 MB don't. In a compressed table the compressed size counts. The same error also comes for a row that is too long for its page, whatever the size of the log.</p>
+<p>1.0.6 prints an error in this case and stores the value all the same. This engine did so too, until we tried it with a value of 5 MB, a log of 4 MB and a power failure. Rows were gone that other transactions had committed.</p>
+
+<h2>How large should the log be?</h2>
+<p>Two settings decide, and both can only be set before the start:</p>
+<pre><code class="language-rust">config.set_int("log_file_size", 64 &lt;&lt; 20)?;   // default: 16 MB
+config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
+<p>This follows from them:</p>
+<div class="table"><table>
+<thead><tr><th>Log files</th><th>Largest value in a row</th><th>Writers with room at once</th><th>Pages are written early from</th></tr></thead>
+<tbody>
+<tr><td>2 of 1 MB</td><td>1.5 MB</td><td>26</td><td>0.8 MB of log</td></tr>
+<tr><td>2 of 16 MB (default)</td><td>27 MB</td><td>458</td><td>22 MB of log</td></tr>
+<tr><td>2 of 64 MB</td><td>109 MB</td><td>1,841</td><td>90 MB of log</td></tr>
+<tr><td>4 of 256 MB</td><td>878 MB</td><td>14,743</td><td>725 MB of log</td></tr>
+</tbody></table></div>
+<p>The second column is the sum of all large values of one row in a table that isn't compressed, and the third is an upper limit, with a log that has just had a checkpoint.</p>
+<p>Three questions help you to choose:</p>
+<ul>
+<li><b>What is your largest row?</b> It must fit, with some room to spare. A value that nearly fills the log makes everybody else wait.</li>
+<li><b>How often is a page changed again?</b> With a large log it can stay in memory for longer, and many changes cost only one write. With a small log the same page is written again and again.</li>
+<li><b>How long may a start take after a crash?</b> Recovery reads the log since the last checkpoint. The more there may be, the longer it can take.</li>
+</ul>
+<p>To change the size later, shut the engine down normally, delete the old log files, and start it with the new setting. It creates new files then. Never do this after a crash, because the old files may hold the only copy of what you have committed.</p>
+
+<h2>If it did happen</h2>
+<p>A database may come from an older engine, or a disk may have damaged the log. If recovery doesn't find the log at the last checkpoint, it refuses to start with <code>DB_CORRUPTION</code>, before it has touched a data file. 1.0.6 takes such a log for empty. It starts, and the rows that were only in the log are missing without a word.</p>
+
+<p class="more">For the code, see <a href="https://github.com/inno-rs/embedded_innodb/blob/main/src/log/log0room.rs"><code>src/log/log0room.rs</code></a>, and <a href="architecture/mtr-log.html">Mini-transactions and log</a> in the reference. The figure uses the real limits for its small log, but its writers write much more than usual, or you would have to wait for a long time.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/log-room.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
