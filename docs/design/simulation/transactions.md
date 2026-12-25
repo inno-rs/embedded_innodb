@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 77 covered, 4 by luck, 32 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 78 covered, 4 by luck, 31 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -91,13 +91,15 @@ No race is needed. The book knows it for the gap after the last row (`harness/te
 
 ### B7. A read error during purge or rollback counts as "nobody needs this entry"
 
+**Fixed** (#366): the error is returned, so the rollback can be repeated, and purge keeps the entry (`a_failed_read_of_undo_keeps_the_entry`). An undo record that purge may have removed is still no error. That purge doesn't try again is B8. What follows is the old behavior.
+
 `row_vers_old_has_index_entry` (`row/row0vers.rs:258-263`) uses `.unwrap_or_default()`, so any error ends the version chain. The comment there says that 1.0.6 does the same, but I know of no read error that 1.0.6 would return at this place.
 
 1. Row 1 goes from the secondary key `a` to `b` (T1), then back to `a` (T2). R opens its view and sees `a`. Then the row goes from `a` to `c` (T3), which delete-marks the entry `a`.
 2. R lets purge go as far as T1. Purge handles T1's undo record and asks whether any version still needs the entry `a`. The version of T2 does. To find it, purge reads the undo record of T3, and this read fails once.
 3. The answer is "no", and the entry `a` is removed. R doesn't find the row through this index any more.
 
-A rollback asks the same question in `del_mark_or_remove_sec`, and gets the same wrong answer. *Sure: high for the code, medium for the whole way, because the undo page must be out of the pool and the error must pass.*
+A rollback asks the same question in `del_mark_or_remove_sec`, and gets the same wrong answer. *Sure: a test showed it.*
 
 ### B8. Purge ends for good at its first error
 
@@ -313,7 +315,7 @@ Reads skip such an entry, so no result is wrong. But it takes room until the row
 |---|---|---|---|---|---|
 | T-P1 | Purge reads a delete-marked row, and a new transaction inserts the same key over it before purge latches the leaf (`row0purge.rs:87`, check of the roll pointer). | The new row stays, in all indexes. | covered between the mini-transactions of purge: `others_change_what_purge_removes` stops purge before it handles a row and after each of its changes, and somebody inserts the row again. It finds a purge that removes the new row. | Shuttle-row | high |
 | T-P2 | Purge checks that no version needs a secondary entry (`remove_sec_low`, 143) while a transaction updates the row back to that key, or a rollback restores it. | The entry is there if a version needs it. | covered between the mini-transactions of purge: `others_change_what_purge_removes` stops purge before it handles a row and after each of its changes, and somebody brings the old key back, by an update or a rollback. It finds a purge that removes the entry. | Shuttle-row | high |
-| T-P3 | A read error in that check. | The entry stays, and purge tries again. [B7] | none. Stays in #366 (failing disks) | Sim with read errors on undo pages | high |
+| T-P3 | A read error in that check. | The entry stays, and the error is returned. That purge tries again is T-P9. [B7] | covered: `a_failed_read_of_undo_keeps_the_entry`, for purge and for a rollback | failed reads with a small pool | high |
 | T-P4 | A rollback restores a delete-marked row, purge removes it, another transaction inserts the key, and the rollback goes on (`row0undo.rs:606-643`). | The rollback removes only what it restored. [B12] | covered: `a_rollback_does_not_remove_the_row_of_somebody_else`, and the same for a recovered transaction. | Shuttle-row with three tasks | high |
 | T-P5 | Purge and a rollback of another transaction work on entries of the same secondary page. | No entry is removed twice, and none is forgotten. | covered between the mini-transactions of purge: `others_change_what_purge_removes` stops purge before it handles a row and after each of its changes, and somebody rolls back a change of the same row. | Shuttle-row | high |
 | T-P6 | A commit adds to the history (`trx0purge.rs:53`) while purge truncates its end (556) in the same segment. | The list and `history_len` agree. | covered: `views_meet_purge` runs commits against purge under schedules. It notices a length below zero, but compares the list and the length nowhere. | Shuttle-trx, plus a check at the end | high |
