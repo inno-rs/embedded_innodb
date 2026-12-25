@@ -21,13 +21,17 @@ use tracing::warn;
 
 use crate::{
     fil::fil0types::FilHeader,
-    fsp::fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_ID},
+    fsp::{
+        fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_FLAGS, FSP_SPACE_ID},
+        fsp0types::{fsp_flags_get_zip_size, fsp_page_size},
+    },
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     mach::mach0data::mach_read_from_4,
     os::{
         os0file::CreateMode,
         os0io::{IoBackend, IoFile, find_ibd_files},
     },
+    page::page0zip::PAGE_ZIP_MIN_SIZE,
 };
 
 /// A database page.
@@ -282,8 +286,16 @@ impl PageStore for MemPageStore {
 #[derive(Debug, Clone)]
 struct SpaceFile {
     file: Arc<dyn IoFile>,
-    /// Size in pages.
+    /// Size in pages of the tablespace.
     n_pages: u32,
+}
+
+/// A tablespace.
+#[derive(Debug)]
+struct FileSpace {
+    /// Compressed page size, 0 if not compressed.
+    zip_size: usize,
+    files: Vec<SpaceFile>,
 }
 
 /// A [`PageStore`] over data files: the system tablespace (one or more
@@ -291,7 +303,7 @@ struct SpaceFile {
 /// (one `.ibd` file each).
 #[derive(Debug, Default)]
 pub struct FilePageStore {
-    spaces: Mutex<BTreeMap<u32, Vec<SpaceFile>>>,
+    spaces: Mutex<BTreeMap<u32, FileSpace>>,
 }
 
 impl FilePageStore {
@@ -300,25 +312,28 @@ impl FilePageStore {
         Self::default()
     }
 
-    /// Add tablespace `space` made of `files`, in order. Each file's size
-    /// is read from the file.
+    /// Add tablespace `space` made of `files`, in order, with the
+    /// compressed page size `zip_size` (0 if it is not compressed). Each
+    /// file's size is read from the file.
     pub async fn add_space(
         &self,
         space: u32,
+        zip_size: usize,
         files: Vec<Arc<dyn IoFile>>,
     ) -> Result<(), DbErr> {
+        let page_size = fsp_page_size(zip_size) as u64;
         let mut v = Vec::new();
         for file in files {
-            let n_pages = (file.size().await? / UNIV_PAGE_SIZE as u64) as u32;
+            let n_pages = (file.size().await? / page_size) as u32;
             v.push(SpaceFile { file, n_pages });
         }
-        self.spaces.lock().insert(space, v);
+        self.spaces.lock().insert(space, FileSpace { zip_size, files: v });
         Ok(())
     }
 
     /// Open the system tablespace files `system_files` (names relative to
     /// `data_dir`) and every other `*.ibd` file (`find_ibd_files`),
-    /// whose space id is read from its FSP header.
+    /// whose space id and compressed page size are read from its FSP header.
     ///
     /// ref: fil/fil0fil.c `fil_load_single_table_tablespaces`,
     /// `fil_load_single_table_tablespace`.
@@ -348,7 +363,7 @@ impl FilePageStore {
                     .await?,
             );
         }
-        store.add_space(0, sys).await?;
+        store.add_space(0, 0, sys).await?;
         for path in find_ibd_files(backend, data_dir, skip_unreadable)
             .await
             .map_err(|_| DbErr::IoError)?
@@ -362,26 +377,45 @@ impl FilePageStore {
                     }
                     r => r?,
                 };
-            if file.size().await? < UNIV_PAGE_SIZE as u64 {
+            let size = file.size().await?;
+            if size < PAGE_ZIP_MIN_SIZE as u64 {
                 warn!(
                     "{} is too small to be a tablespace; ignored",
                     path.display()
                 );
                 continue;
             }
-            let page =
-                match file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await {
-                    Err(e) if skip_unreadable => {
-                        warn!("the log of an unreadable file is lost: {e}");
-                        continue;
-                    }
-                    r => r?,
-                };
+            let page = match file
+                .read_exact_at(vec![0; PAGE_ZIP_MIN_SIZE], 0)
+                .await
+            {
+                Err(e) if skip_unreadable => {
+                    warn!("the log of an unreadable file is lost: {e}");
+                    continue;
+                }
+                r => r?,
+            };
             let space =
                 mach_read_from_4(&page[FSP_HEADER_OFFSET + FSP_SPACE_ID..]);
             if space == 0 || space == u32::MAX {
                 warn!(
                     "{} has an invalid space id {space}; ignored",
+                    path.display()
+                );
+                continue;
+            }
+            let flags =
+                mach_read_from_4(&page[FSP_HEADER_OFFSET + FSP_SPACE_FLAGS..]);
+            let Ok(zip_size) = fsp_flags_get_zip_size(flags) else {
+                warn!(
+                    "{} has invalid flags {flags:#x}; ignored",
+                    path.display()
+                );
+                continue;
+            };
+            if size < fsp_page_size(zip_size) as u64 {
+                warn!(
+                    "{} is too small to be a tablespace; ignored",
                     path.display()
                 );
                 continue;
@@ -393,7 +427,7 @@ impl FilePageStore {
                 );
                 continue;
             }
-            store.add_space(space, vec![file]).await?;
+            store.add_space(space, zip_size, vec![file]).await?;
         }
         Ok(store)
     }
@@ -416,8 +450,10 @@ impl FilePageStore {
     ///
     /// ref: fil/fil0fil.c `fil_read_flushed_lsn_and_arch_log_no`.
     pub async fn system_flushed_lsn_range(&self) -> Result<(Lsn, Lsn), DbErr> {
-        let files: Vec<_> =
-            self.spaces.lock().get(&0).cloned().unwrap_or_default();
+        let files = match self.spaces.lock().get(&0) {
+            Some(s) => s.files.clone(),
+            None => Vec::new(),
+        };
         let (mut min, mut max) = (Lsn::MAX, 0);
         for f in files {
             let page =
@@ -432,22 +468,24 @@ impl FilePageStore {
         Ok((min, max))
     }
 
-    /// The file and offset of a page; past the end, the last file (which
-    /// grows).
+    /// The file, offset and size of a page; past the end, the last file
+    /// (which grows).
     fn locate(
         &self,
         space: u32,
         page_no: u32,
-    ) -> Option<(Arc<dyn IoFile>, u64, bool)> {
+    ) -> Option<(Arc<dyn IoFile>, u64, usize, bool)> {
         let spaces = self.spaces.lock();
-        let files = spaces.get(&space)?;
+        let FileSpace { zip_size, files } = spaces.get(&space)?;
+        let page_size = fsp_page_size(*zip_size);
         let mut first = 0u32;
         for (i, f) in files.iter().enumerate() {
             if page_no < first + f.n_pages || i + 1 == files.len() {
                 let in_file = page_no - first;
                 return Some((
                     f.file.clone(),
-                    u64::from(in_file) * UNIV_PAGE_SIZE as u64,
+                    u64::from(in_file) * page_size as u64,
+                    page_size,
                     in_file >= f.n_pages,
                 ));
             }
@@ -463,7 +501,12 @@ impl PageStore for FilePageStore {
     }
 
     fn space_size(&self, space: u32) -> Option<u32> {
-        Some(self.spaces.lock().get(&space)?.iter().map(|f| f.n_pages).sum())
+        let spaces = self.spaces.lock();
+        Some(spaces.get(&space)?.files.iter().map(|f| f.n_pages).sum())
+    }
+
+    fn zip_size(&self, space: u32) -> usize {
+        self.spaces.lock().get(&space).map_or(0, |s| s.zip_size)
     }
 
     fn read_page(
@@ -473,13 +516,13 @@ impl PageStore for FilePageStore {
     ) -> impl Future<Output = Result<PageBuf, DbErr>> + Send {
         let loc = self.locate(space, page_no);
         async move {
-            let (file, offset, beyond) =
+            let (file, offset, page_size, beyond) =
                 loc.ok_or(DbErr::TablespaceDeleted)?;
             if beyond {
                 return Ok(page_buf_zeroed());
             }
-            let v =
-                file.read_exact_at(vec![0; UNIV_PAGE_SIZE], offset).await?;
+            let mut v = file.read_exact_at(vec![0; page_size], offset).await?;
+            v.resize(UNIV_PAGE_SIZE, 0);
             Ok(v.into_boxed_slice().try_into().expect("page size"))
         }
     }
@@ -491,17 +534,18 @@ impl PageStore for FilePageStore {
         page: &[u8; UNIV_PAGE_SIZE],
     ) -> impl Future<Output = Result<(), DbErr>> + Send {
         let loc = self.locate(space, page_no);
-        let bytes = page.to_vec();
+        let mut bytes = page.to_vec();
         async move {
-            let (file, offset, beyond) =
+            let (file, offset, page_size, beyond) =
                 loc.ok_or(DbErr::TablespaceDeleted)?;
+            bytes.truncate(page_size);
             file.write_all_at(bytes, offset).await?;
             if beyond {
                 let mut spaces = self.spaces.lock();
                 if let Some(last) =
-                    spaces.get_mut(&space).and_then(|v| v.last_mut())
+                    spaces.get_mut(&space).and_then(|s| s.files.last_mut())
                 {
-                    let n = (offset / UNIV_PAGE_SIZE as u64) as u32 + 1;
+                    let n = (offset / page_size as u64) as u32 + 1;
                     last.n_pages = last.n_pages.max(n);
                 }
             }
@@ -514,7 +558,7 @@ impl PageStore for FilePageStore {
             .spaces
             .lock()
             .values()
-            .flat_map(|v| v.iter().map(|f| f.file.clone()))
+            .flat_map(|s| s.files.iter().map(|f| f.file.clone()))
             .collect();
         async move {
             for f in files {

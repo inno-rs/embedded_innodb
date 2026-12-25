@@ -25,6 +25,7 @@ use crate::{
     fil::fil0types::{
         FIL_PAGE_END_LSN_OLD_CHKSUM, FIL_PAGE_NEXT, FIL_PAGE_PREV,
     },
+    fsp::{fsp0fsp::fsp_header_init_fields, fsp0types::DICT_TF_ZSSIZE_SHIFT},
     innodb::innodb0types::{DbErr, Lsn, TrxId, UNIV_PAGE_SIZE},
     log::{
         log0apply::{
@@ -38,7 +39,7 @@ use crate::{
             recv_recovery_from_checkpoint_start,
         },
         log0recv::{MlogBody, MlogRecord, encode_mtr_group},
-        log0store::{MemPageStore, PageStore},
+        log0store::{FilePageStore, MemPageStore, PageStore, page_buf_zeroed},
     },
     mtr::mtr0types::MlogType,
     os::os0io::default_backend,
@@ -49,7 +50,9 @@ use crate::{
             page_set_index_id_zip, page_set_max_trx_id_zip,
             page_zip_reorganize,
         },
-        page0zip::{PageZipDes, page_zip_calc_checksum},
+        page0zip::{
+            PageZipDes, page_zip_calc_checksum, page_zip_size_to_ssize,
+        },
         page0zip_tests::{Kind, pred, rec_key},
     },
     rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
@@ -392,14 +395,14 @@ impl Db {
 
 async fn recover(
     dir: &Path,
-    store: &MemPageStore,
+    store: &impl PageStore,
 ) -> Result<(Log, RecoveryReport), DbErr> {
     recover_with(dir, store, false).await
 }
 
 async fn recover_with(
     dir: &Path,
-    store: &MemPageStore,
+    store: &impl PageStore,
     skip_damaged: bool,
 ) -> Result<(Log, RecoveryReport), DbErr> {
     let files = LogFiles::open(&*default_backend(), dir, 2).await?;
@@ -410,9 +413,10 @@ async fn recover_with(
     recovery.finish(store).await
 }
 
-async fn crash_and_recover(zip_size: usize, seed: u64) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut db = Db::create(dir.path(), seed, zip_size).await;
+/// A database that has worked for a while and then crashed, and the end of
+/// its log.
+async fn crashed(dir: &Path, zip_size: usize, seed: u64) -> (Db, Lsn) {
+    let mut db = Db::create(dir, seed, zip_size).await;
     db.create_page(FSP_PAGE, None).await;
     let kinds = [
         Kind::Clust,
@@ -443,6 +447,12 @@ async fn crash_and_recover(zip_size: usize, seed: u64) {
     let durable = db.log().get_lsn();
     db.log().flush_up_to(durable).await.unwrap();
     db.log = None;
+    (db, durable)
+}
+
+async fn crash_and_recover(zip_size: usize, seed: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, durable) = crashed(dir.path(), zip_size, seed).await;
     let (log, report) = recover(dir.path(), &db.store).await.unwrap();
     assert!(report.needed_recovery);
     assert_eq!(report.recovered_lsn, durable);
@@ -501,4 +511,46 @@ async fn recovers_compressed_pages_after_a_crash() {
     {
         crash_and_recover(zip_size, i as u64).await;
     }
+}
+
+/// The same with files, as a start of the engine recovers them (log E12). The
+/// size of the pages is in the first one.
+#[rstest]
+#[tokio::test]
+async fn recovers_the_file_of_a_compressed_table(
+    #[values(1024, 2048, 4096, 8192, 16384)] zip_size: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, durable) = crashed(dir.path(), zip_size, 1).await;
+    // The workload leaves page 0 alone.
+    db.pages.remove(&0);
+    let mut bytes = vec![0; zip_size];
+    let ssize = page_zip_size_to_ssize(zip_size).unwrap();
+    let flags = u32::from(ssize) << DICT_TF_ZSSIZE_SHIFT;
+    fsp_header_init_fields(&mut bytes, SPACE, flags);
+    for page_no in 1..N_PAGES {
+        let page = db.store.page(SPACE, page_no).unwrap();
+        bytes.extend(&page[..zip_size]);
+    }
+    let ibd = dir.path().join("db/t.ibd");
+    std::fs::create_dir(dir.path().join("db")).unwrap();
+    std::fs::write(&ibd, &bytes).unwrap();
+    let system = vec![0; 8 * UNIV_PAGE_SIZE];
+    std::fs::write(dir.path().join("ibdata1"), system).unwrap();
+
+    let open = FilePageStore::open_dir_default(dir.path(), &["ibdata1"]);
+    let store = open.await.unwrap();
+    assert_eq!(store.space_size(SPACE), Some(N_PAGES));
+    let (_log, report) = recover(dir.path(), &store).await.unwrap();
+    assert_eq!(report.recovered_lsn, durable);
+
+    let recovered = std::fs::read(&ibd).unwrap();
+    assert_eq!(recovered.len(), bytes.len());
+    assert_eq!(recovered[..zip_size], bytes[..zip_size]);
+    for (page_no, image) in recovered.chunks(zip_size).enumerate() {
+        let mut page = page_buf_zeroed();
+        page[..zip_size].copy_from_slice(image);
+        db.store.put_page(SPACE, page_no as u32, &page[..]);
+    }
+    db.assert_recovered();
 }
