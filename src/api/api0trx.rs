@@ -17,7 +17,7 @@ use super::{
     api0ddl::{
         Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, is_hidden,
         lookup_any_table, lookup_table, new_index_format, pack_index_id,
-        table_format, table_proto,
+        table_format, table_proto, with_open_table,
     },
     api0eng::EngineInner,
     api0sch::normalize_table_name,
@@ -531,12 +531,12 @@ impl Trx {
         }
         self.ready().await?;
         let srv = self.engine.srv()?;
-        if lookup_table(srv, Some(self), Lookup::Id(table_id.0))
-            .await?
-            .is_none()
-        {
-            return Err(Error::new(DbErr::TableNotFound));
-        }
+        // Counted in one step with the lookup, so that a DROP doesn't miss it.
+        let key = Lookup::Id(table_id.0);
+        let _open = with_open_table(srv, Some(self), key, |t| {
+            Ok(OpenHandle::new(t.dict.shared.clone()))
+        })
+        .await?;
         self.lock_table_wait(table_id.0, lock_mode(mode)).await
     }
 
