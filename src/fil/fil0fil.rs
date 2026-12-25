@@ -231,6 +231,8 @@ pub struct Fil {
     /// them, and their copies in the doublewrite buffer stay. After a
     /// restart, recovery writes them again.
     failed: Arc<AtomicBool>,
+    /// See [`Fil::keep_locked`].
+    data_lock: std::sync::OnceLock<Arc<dyn IoFile>>,
     /// `fil_system->max_n_open`: before a file of a single-table
     /// tablespace is opened while this many files are open, the least
     /// recently used closable file is closed
@@ -282,6 +284,7 @@ impl Fil {
             backend,
             modification_counter: AtomicU64::new(0),
             failed: Arc::default(),
+            data_lock: Default::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
             pending_reads: AtomicU64::new(0),
@@ -908,6 +911,13 @@ impl Fil {
         } else {
             Err(DbErr::Error)
         }
+    }
+
+    /// Keeps `file`, and so its lock, as long as anybody can write a data
+    /// file. The tasks of an engine that is dropped without a shutdown finish
+    /// what they do, and no other engine may open the database before.
+    pub(crate) fn keep_locked(&self, file: Arc<dyn IoFile>) {
+        let _ = self.data_lock.set(file);
     }
 
     /// Nothing is written to a data file any more, until the restart.
