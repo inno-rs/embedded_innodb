@@ -1446,10 +1446,11 @@ async fn database_drop_dropped_in_its_wait() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A DROP TABLE that is dropped, and then fails halfway, has freed some of
+/// A DROP TABLE or TRUNCATE that is dropped, and then fails halfway, has freed some of
 /// the trees. A commit doesn't make that permanent, but gives an error.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn dropped_drop_fails() {
+async fn dropped_drop_fails(#[values(false, true)] truncate: bool) {
     let old = small();
     let setup = Setup::new(&old, false).await;
     let mut failed = 0;
@@ -1459,8 +1460,15 @@ async fn dropped_drop_fails() {
         trx.schema_lock_exclusive().await.unwrap();
         let pool = &db.engine.srv().unwrap().stack.pool;
         pool.ensure_free(setup.frames as usize - 4).await.unwrap();
-        db.io.fail_read(n);
-        assert_eq!(drop_at(trx.table_drop("db/t"), 1).await, Cut::Dropped);
+        if truncate {
+            let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+            db.io.fail_read(n);
+            assert_eq!(drop_at(c.truncate(), 1).await, Cut::Dropped);
+        } else {
+            db.io.fail_read(n);
+            let f = trx.table_drop("db/t");
+            assert_eq!(drop_at(f, 1).await, Cut::Dropped);
+        }
         let r = trx.commit().await;
         if !db.io.read_failed() {
             r.unwrap();
@@ -1470,7 +1478,8 @@ async fn dropped_drop_fails() {
             // It failed before it changed anything, or it went on.
             Ok(()) => {
                 let t = db.table("db/t").await;
-                assert!(t.is_none_or(|t| t == old), "read {n}");
+                let done = |t: &Table| truncate && t.rows.is_empty();
+                assert!(t.is_none_or(|t| t == old || done(&t)), "read {n}");
             }
             Err(e) => {
                 assert_eq!(e.code(), DbErr::Error);
