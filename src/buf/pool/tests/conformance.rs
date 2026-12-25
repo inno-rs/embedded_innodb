@@ -47,6 +47,7 @@ use crate::{
             IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
         },
     },
+    tests::test0event::{NoFrameFound, Recorder},
 };
 
 /// Data space used by the tests.
@@ -821,28 +822,26 @@ pub(crate) async fn cancelled_latch_wait_wakes_a_waiter<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
-/// The only page that isn't held is released just when another task finds no
-/// frame and begins to wait (trees C8).
+/// The only page that isn't held is released just when another task has found
+/// no frame and is about to wait (trees C8).
 pub(crate) async fn release_meets_a_new_waiter<F: PoolFactory>() {
     let env = Env::new();
-    let p = Arc::new(pool_without_timers::<F>(&env));
-    for i in 0..5_000u32 {
-        let mut held = Vec::new();
-        for n in 0..4 {
-            held.push(get(&*p, n, LatchMode::Shared).await.unwrap());
-        }
-        let p2 = p.clone();
-        let read = tokio::spawn(async move {
-            drop(get(&*p2, 50, LatchMode::Shared).await.unwrap());
-        });
-        for _ in 0..i % 1_000 {
-            std::hint::spin_loop();
-        }
-        held.pop();
-        let r = tokio::time::timeout(Duration::from_secs(10), read).await;
-        r.expect("nobody woke the waiter").unwrap();
+    let p = pool_without_timers::<F>(&env);
+    let mut held = Vec::new();
+    for n in 0..4 {
+        held.push(get(&p, n, LatchMode::Shared).await.unwrap());
     }
-    assert!(p.stats().waited_for_free > 0);
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let about_to_wait = events.pause_at(|_: &NoFrameFound| true);
+    let read = get(&p, 50, LatchMode::Shared);
+    let read = tokio::time::timeout(Duration::from_secs(10), read);
+    let (r, ()) = tokio::join!(read, async {
+        let _stopped = about_to_wait.reached().await;
+        held.pop();
+    });
+    drop(r.expect("nobody woke the waiter").unwrap());
+    drop(held);
     F::quiescent(&p).await;
 }
 
