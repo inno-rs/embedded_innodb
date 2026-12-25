@@ -189,7 +189,9 @@ async fn wraps() {
         let t = t.clone();
         tasks.push(spawn(async move {
             for _ in 0..4 {
-                let end = t.append(700).await;
+                // They reserve no room in the log, so all of them must fit
+                // into it even if the checkpoints come late.
+                let end = t.append(600).await;
                 t.log.commit_flush_up_to(end).await.unwrap();
                 assert!(t.disk.synced_log() >= end);
             }
