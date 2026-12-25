@@ -1149,11 +1149,16 @@ fn loads_meet_ddl() {
                 }));
             }
             pause(500).await;
-            // No DROP INDEX: the foreign key needs the index.
-            let ddls = [Ddl::Rename, Ddl::CreateIndex];
-            let ddl = ddls[thread_rng().gen_range(0..2)];
-            // It can wait in a circle with the insert and the delete.
-            while is_refused(try_ddl(&e, ddl).await) {}
+            let ddls = [Ddl::Rename, Ddl::CreateIndex, Ddl::DropIndex];
+            let ddl = ddls[thread_rng().gen_range(0..3)];
+            if ddl == Ddl::DropIndex {
+                // The foreign key needs the index.
+                let r = try_ddl(&e, ddl).await.unwrap_err();
+                assert_eq!(r.code(), DbErr::CannotDropConstraint);
+            } else {
+                // It can wait in a circle with the insert and the delete.
+                while is_refused(try_ddl(&e, ddl).await) {}
+            }
             let in_u = fill_u(&e).await;
             finish(tasks).await;
             let pool = &e.srv().unwrap().stack.pool;
