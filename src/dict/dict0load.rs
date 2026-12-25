@@ -396,14 +396,19 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// has to try again before it gives back its locks. Otherwise the other
     /// table of a constraint would be used without it. With `force_recovery`
     /// this is only a warning.
+    ///
+    /// Of each table, `undone` has the id and whether the transaction has
+    /// created or renamed it before, which it can still undo. The file of such
+    /// a table keeps its name until the commit.
     pub async fn reload_tables(
         &self,
         g: &DictMutexGuard,
-        ids: &[u64],
+        undone: &[(u64, bool)],
     ) -> DictResult<()> {
-        let (copy, others) = self.sys.copy_without(ids);
+        let ids: Vec<u64> = undone.iter().map(|(id, _)| *id).collect();
+        let (copy, others) = self.sys.copy_without(&ids);
         let l = DictLoader { sys: &copy, ..*self };
-        for &id in ids {
+        for &id in &ids {
             if let Err(e) = l.table_get_on_id(g, id).await {
                 tracing::warn!("cannot load table {id} again: {e:?}");
                 if !e.is_damage() && !self.force_recovery {
@@ -416,8 +421,10 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             let r = l.load_foreigns(g, name.as_bytes(), true).await;
             self.check_constraints(&name, r)?;
         }
-        self.sys.publish(copy, ids);
-        self.restore_file_names(ids).await;
+        self.sys.publish(copy, &ids);
+        let committed = undone.iter().filter(|(_, hidden)| !hidden);
+        let committed: Vec<u64> = committed.map(|(id, _)| *id).collect();
+        self.restore_file_names(&committed).await;
         Ok(())
     }
 

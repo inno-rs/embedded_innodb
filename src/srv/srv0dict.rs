@@ -434,13 +434,13 @@ impl TableLoader for AdapterTableLoader {
     fn reload<'a>(
         &'a self,
         g: &'a DictMutexGuard,
-        ids: &'a [u64],
+        undone: &'a [(u64, bool)],
     ) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>> {
         Box::pin(async move {
             let mut l = self.adapters.loader(&self.sys);
             // As for a cursor ([`Srv::loader`]).
             l.force_recovery = self.force_recovery;
-            l.reload_tables(g, ids).await.map_err(crate::srv::dict_err)
+            l.reload_tables(g, undone).await.map_err(crate::srv::dict_err)
         })
     }
 
