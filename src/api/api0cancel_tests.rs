@@ -661,10 +661,6 @@ fn scattered() -> Vec<Stmt> {
 const FIRST: [Stmt; 2] =
     [Stmt::Insert(1, (1, 1, 10, 1)), Stmt::Update(2, (2, 2, 10, 2))];
 
-// ---------------------------------------------------------------------
-// What works
-// ---------------------------------------------------------------------
-
 /// A statement that is dropped while it reads or writes a page is done or
 /// undone as a whole, in all indexes, and the transaction can be ended
 /// either way.
@@ -1362,11 +1358,127 @@ async fn name_after_an_undone_create(#[values(false, true)] fail: bool) {
     .await;
 }
 
+/// A dropped DROP or TRUNCATE is finished: once it has begun, nobody can undo
+/// it. (#366, steps 5 to 8, will change that.)
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_drop_is_finished(
+    #[values("table", "index", "truncate", "database")] what: &str,
+    #[values(false, true)] crash: bool,
+) {
+    let old = small();
+    let setup = Setup::new(&old, crash).await;
+    sweep(&setup, 5, async |db, knife| {
+        let e = &db.engine;
+        let trx = db.begin().await;
+        let r = match what {
+            "table" => {
+                trx.schema_lock_exclusive().await.unwrap();
+                knife.run(trx.table_drop("db/t")).await
+            }
+            "index" => {
+                trx.schema_lock_exclusive().await.unwrap();
+                let id = e.index_get_id("db/t", "by_v").await.unwrap();
+                knife.run(trx.index_drop(id)).await
+            }
+            "truncate" => {
+                let f = e.table_truncate("db/t");
+                knife.run(f).await.map(|r| r.map(drop))
+            }
+            _ => knife.run(e.database_drop("db")).await,
+        };
+        r.unwrap_or(Ok(())).unwrap();
+        trx.commit().await.unwrap();
+        let new = match what {
+            "table" | "database" => None,
+            "index" => {
+                let mut less = old.clone();
+                less.indexes.pop();
+                Some(less)
+            }
+            _ => {
+                // A read as of now finds the table (tables F5).
+                e.srv().unwrap().trx_sys.shared.unfinished.wait().await;
+                let now = e.current_lsn().unwrap();
+                let past = e.trx_begin_at_lsn(now).await.unwrap();
+                let mut c = e.open_table("db/t", Some(&past)).await.unwrap();
+                let r = c.first().await;
+                let r = r.map_err(|e| e.code());
+                assert_ne!(r, Err(DbErr::MissingHistory));
+                Some(table([].into_iter()))
+            }
+        };
+        vec![if knife.n == 0 { Some(old.clone()) } else { new }]
+    })
+    .await;
+}
+
+/// `database_drop` waits for a cursor. If it is dropped then, the tables
+/// before that one are gone and the others are whole. A shutdown doesn't
+/// wait for the cursor.
+#[tokio::test(start_paused = true)]
+async fn database_drop_dropped_in_its_wait() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let e = &db.engine;
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/a")).await.unwrap();
+    trx.commit().await.unwrap();
+    let cursor = e.open_table("db/t", None).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let r = tokio::time::timeout(limit, e.database_drop("db")).await;
+    assert!(r.is_err());
+    let sys = &e.srv().unwrap().trx_sys;
+    tokio::time::timeout(LIMIT, sys.shared.unfinished.wait()).await.unwrap();
+    drop(cursor);
+    assert_eq!(db.table("db/a").await, None);
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A DROP TABLE that is dropped, and then fails halfway, has freed some of
+/// the trees. A commit doesn't make that permanent, but gives an error.
+#[tokio::test(start_paused = true)]
+async fn dropped_drop_fails() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let mut failed = 0;
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let pool = &db.engine.srv().unwrap().stack.pool;
+        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
+        db.io.fail_read(n);
+        assert_eq!(drop_at(trx.table_drop("db/t"), 1).await, Cut::Dropped);
+        let r = trx.commit().await;
+        if !db.io.read_failed() {
+            r.unwrap();
+            break;
+        }
+        match r {
+            // It failed before it changed anything, or it went on.
+            Ok(()) => {
+                let t = db.table("db/t").await;
+                assert!(t.is_none_or(|t| t == old), "read {n}");
+            }
+            Err(e) => {
+                assert_eq!(e.code(), DbErr::Error);
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed > 0);
+}
+
 /// DDL waits for the row lock of another transaction, or for its schema
 /// latch. A table lock gives up the schema latch while it waits.
 #[rstest]
 #[case("table lock")]
 #[case("index")]
+#[case("drop index")]
 #[case("truncate")]
 #[case("latch")]
 #[tokio::test(start_paused = true)]
@@ -1388,13 +1500,16 @@ async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
         }
         let t2 = db.begin().await;
         match what {
-            "index" | "table lock" => {
+            "index" | "drop index" | "table lock" => {
                 t2.schema_lock_exclusive().await.unwrap();
-                let r = if what == "index" {
-                    knife.run(ddl(&t2, what)).await
-                } else {
-                    let id = db.engine.table_get_id("db/t").await.unwrap();
-                    knife.run(t2.table_lock(id, LckMode::Is)).await
+                let id = db.engine.table_get_id("db/t").await.unwrap();
+                let by_v = db.engine.index_get_id("db/t", "by_v").await;
+                let r = match what {
+                    "index" => knife.run(ddl(&t2, what)).await,
+                    "drop index" => {
+                        knife.run(t2.index_drop(by_v.unwrap())).await
+                    }
+                    _ => knife.run(t2.table_lock(id, LckMode::Is)).await,
                 };
                 if let Some(r) = r {
                     assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
@@ -1714,62 +1829,4 @@ async fn commit_with_a_failed_read(#[values(false, true)] committed: bool) {
     let now = if committed { new } else { old };
     let bad = db.check("db/t", &[Some(now)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
-}
-
-// ---------------------------------------------------------------------
-// What doesn't. A fix has to make these pass.
-// ---------------------------------------------------------------------
-
-/// The transaction of a dropped DDL can be committed (that of `truncate`
-/// is rolled back). Bad are 7 of 10 drop points for `drop` and 14 of 17 (15
-/// with a crash) for `truncate`, whose rows are lost, and the table is gone
-/// or damaged.
-#[rstest]
-#[case("drop")]
-#[case("truncate")]
-#[ignore = "a dropped DDL can be committed half done and destroys the table"]
-#[tokio::test(start_paused = true)]
-async fn bug_dropped_ddl(
-    #[case] what: &str,
-    #[values(false, true)] crash: bool,
-) {
-    let old = small();
-    let mut setup = Setup::new(&old, crash).await;
-    if what == "create" {
-        setup.name = "db/n";
-    }
-    let empty = table(std::iter::empty());
-    let mut more = old.clone();
-    more.indexes.push("by_v_k".into());
-    sweep(&setup, 2, async |db, knife| {
-        let trx = db.begin().await;
-        if what != "truncate" {
-            trx.schema_lock_exclusive().await.unwrap();
-        }
-        let r = match what {
-            "create" => {
-                let s = schema("db/n");
-                knife.run(trx.table_create(&s)).await.map(|r| r.map(drop))
-            }
-            "index" => {
-                let s = by_v_k(&trx).await;
-                knife.run(trx.index_create(&s)).await.map(|r| r.map(drop))
-            }
-            "drop" => knife.run(trx.table_drop("db/t")).await,
-            _ => {
-                let f = db.engine.table_truncate("db/t");
-                knife.run(f).await.map(|r| r.map(drop))
-            }
-        };
-        r.unwrap_or(Ok(())).unwrap();
-        trx.commit().await.unwrap();
-        let (old, new) = match what {
-            "create" => (None, Some(empty.clone())),
-            "index" => (Some(old.clone()), Some(more.clone())),
-            "drop" => (Some(old.clone()), None),
-            _ => (Some(old.clone()), Some(empty.clone())),
-        };
-        if knife.completed { vec![new] } else { vec![old, new] }
-    })
-    .await;
 }
