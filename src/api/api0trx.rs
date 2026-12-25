@@ -18,7 +18,7 @@ use super::{
     api0ddl::{
         Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, is_hidden,
         lookup_any_table, lookup_table, new_index_format, pack_index_id,
-        table_format, table_proto, with_open_table_low,
+        table_format, table_proto, with_open_table_in_turn,
     },
     api0eng::EngineInner,
     api0sch::{is_ddl_name, normalize_table_name},
@@ -249,19 +249,6 @@ impl Trx {
         let turn = self.turn().await?;
         self.ready().await?;
         Ok(turn)
-    }
-
-    /// [`Self::turn`] if the transaction has the schema latch, which a running
-    /// statement may have taken out. Else this only waits for a statement
-    /// that its caller has dropped.
-    pub(crate) async fn turn_with_latch(
-        &self,
-    ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
-        if self.trx.as_ref().is_some_and(|t| t.holds_dict_latch()) {
-            return self.turn().await;
-        }
-        self.wait_unfinished().await;
-        Ok(None)
     }
 
     pub(crate) async fn wait_unfinished(&self) {
@@ -596,7 +583,7 @@ impl Trx {
         let srv = self.engine.srv()?;
         // Counted in one step with the lookup, so that a DROP doesn't miss it.
         let key = Lookup::Id(table_id.0);
-        let _open = with_open_table_low(srv, Some(self), key, |t| {
+        let _open = with_open_table_in_turn(srv, self, key, |t| {
             Ok(OpenHandle::new(t.dict.shared.clone()))
         })
         .await?;

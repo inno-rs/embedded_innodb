@@ -30,7 +30,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
     SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
-    api0ddl::{enter_mutex, is_hidden},
+    api0ddl::{enter_dict, is_hidden},
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -248,14 +248,7 @@ impl<'t> Cursor<'t> {
         // table handle (it is already held under the X schema latch), so
         // DDL in progress is not seen half done.
         let srv = self.srv()?;
-        let _turn = match self.trx {
-            Some(t) => t.turn_with_latch().await?,
-            None => None,
-        };
-        let _mutex = match self.trx {
-            Some(t) if t.schema_lock_is_exclusive() => None,
-            _ => Some(enter_mutex(&srv).await?),
-        };
+        let _entered = enter_dict(&srv, self.trx).await?;
         // The open cursor keeps the table in the cache (its handle count),
         // so it is normally there; if not, the cursor's view is used.
         let rt = srv

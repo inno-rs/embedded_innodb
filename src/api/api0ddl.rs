@@ -22,12 +22,13 @@ use crate::{
     rem::rem0types::DICT_NORMALIZED,
     row::row0types::RowTable,
     srv::{KeyFormat, Srv},
+    ut::ut0sync::{AsyncMutexGuard, select},
 };
 
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     api::api0shuttle_tests::{
-        COUNTED_LATE, LATCH_AFTER_MUTEX, UNCOMMITTED_SHOWN,
+        COUNTED_LATE, LATCH_AFTER_MUTEX, LATCH_OVERLOOKED, UNCOMMITTED_SHOWN,
     },
     tests::test0shuttle::bug_is_planted,
 };
@@ -107,23 +108,8 @@ pub(crate) async fn lookup_any_table(
 /// tablespace with the old table id, or before its trees exist. The mutex
 /// is the one of `trx`'s X latch when it holds it.
 ///
-/// If another statement of `trx` runs and has that latch, this waits for it,
-/// or it would wait for a latch that stays with `trx`.
+/// This isn't a statement, so it doesn't wait for one ([`enter_dict`]).
 pub(crate) async fn with_open_table<T>(
-    srv: &Srv,
-    trx: Option<&Trx>,
-    key: Lookup<'_>,
-    open: impl FnOnce(Arc<RowTable>) -> Result<T>,
-) -> Result<T> {
-    let _turn = match trx {
-        Some(t) => t.turn_with_latch().await?,
-        None => None,
-    };
-    with_open_table_low(srv, trx, key, open).await
-}
-
-/// [`with_open_table`] as a part of a statement.
-pub(crate) async fn with_open_table_low<T>(
     srv: &Srv,
     trx: Option<&Trx>,
     key: Lookup<'_>,
@@ -132,17 +118,78 @@ pub(crate) async fn with_open_table_low<T>(
     if let Some(t) = trx {
         t.require_engine(srv)?;
     }
-    let mutex = match trx {
-        Some(t) if t.schema_lock_is_exclusive() => None,
-        _ => Some(enter_mutex(srv).await?),
+    let (_turn, mutex) = enter_dict(srv, trx).await?;
+    open_table_low(srv, trx, mutex, key, open).await
+}
+
+/// The dictionary mutex for a call that opens a table, or `None` if `trx` has
+/// it with the X schema latch. A running statement may use that latch, so then
+/// this waits for its turn as well.
+///
+/// Another statement of `trx` can get the latch while this waits for the mutex.
+/// Then the mutex stays with `trx`, and this doesn't wait for it any more.
+pub(crate) async fn enter_dict<'t>(
+    srv: &Srv,
+    trx: Option<&'t Trx>,
+) -> Result<(Option<AsyncMutexGuard<'t, ()>>, Option<DictMutexGuard>)> {
+    let Some(trx) = trx else {
+        return Ok((None, Some(enter_mutex(srv).await?)));
     };
-    let taken = trx.map(Trx::take_latch);
-    let latch = taken.as_ref().and_then(TakenLatch::get);
+    let t = trx.itrx()?;
+    if !t.has_dict_mutex() {
+        trx.wait_unfinished().await;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(LATCH_OVERLOOKED) && !t.has_dict_mutex() {
+            return Ok((None, Some(enter_mutex(srv).await?)));
+        }
+        select! {
+            biased;
+            () = t.latched() => {}
+            m = enter_mutex(srv) => return Ok((None, Some(m?))),
+        }
+    }
+    let turn = trx.turn().await?;
+    Ok((turn, mutex_in_turn(srv, trx).await?))
+}
+
+/// [`enter_dict`] for a statement of `trx`, which has the turn.
+async fn mutex_in_turn(
+    srv: &Srv,
+    trx: &Trx,
+) -> Result<Option<DictMutexGuard>> {
+    match trx.schema_lock_is_exclusive() {
+        true => Ok(None),
+        false => Ok(Some(enter_mutex(srv).await?)),
+    }
+}
+
+/// [`with_open_table`] as a part of a statement of `trx`.
+pub(crate) async fn with_open_table_in_turn<T>(
+    srv: &Srv,
+    trx: &Trx,
+    key: Lookup<'_>,
+    open: impl FnOnce(Arc<RowTable>) -> Result<T>,
+) -> Result<T> {
+    trx.require_engine(srv)?;
+    let mutex = mutex_in_turn(srv, trx).await?;
+    open_table_low(srv, Some(trx), mutex, key, open).await
+}
+
+async fn open_table_low<T>(
+    srv: &Srv,
+    trx: Option<&Trx>,
+    mutex: Option<DictMutexGuard>,
+    key: Lookup<'_>,
+    open: impl FnOnce(Arc<RowTable>) -> Result<T>,
+) -> Result<T> {
     let r = match &mutex {
+        // The latch, if there is one, stays where other statements find it.
         Some(g) => load_low(srv, g, key).await,
-        None => load(srv, latch, key).await,
+        None => {
+            let taken = trx.map(Trx::take_latch);
+            load(srv, taken.as_ref().and_then(TakenLatch::get), key).await
+        }
     };
-    drop(taken);
     let t = r?
         .filter(|t| {
             if t.ibd_file_missing {
@@ -164,7 +211,7 @@ pub(crate) async fn with_open_table_low<T>(
 
 /// The dictionary mutex, or `DB_INTERRUPTED` if a shutdown begins: an idle
 /// transaction may keep the schema latch for ever.
-pub(crate) async fn enter_mutex(srv: &Srv) -> Result<DictMutexGuard> {
+async fn enter_mutex(srv: &Srv) -> Result<DictMutexGuard> {
     Ok(srv.dict.mutex_enter_or(srv.trx_sys.closing()).await?)
 }
 
