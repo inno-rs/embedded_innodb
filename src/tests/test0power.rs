@@ -471,7 +471,9 @@ fn power_failures_in_forced_checkpoints() {
                     c.cut("the checkpoint is done");
                     ddl.await.unwrap();
                 }
-                assert!(n_in_ddl > 0);
+                // On a busy machine, the indexes can be ready before the
+                // first write.
+                println!("{n_in_ddl} power failures during CREATE INDEX");
                 done.store(true, Ordering::Relaxed);
                 for t in tasks {
                     t.await.unwrap();

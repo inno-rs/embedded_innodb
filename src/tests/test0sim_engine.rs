@@ -1677,10 +1677,22 @@ mod tests {
         seeds: impl Iterator<Item = u64>,
         why: &str,
     ) {
+        let seeds: Vec<_> = seeds.take(300).collect();
+        let find = |seed: &u64| {
+            let out = run_with_hash(*seed, opts).err()?;
+            reason(&out).contains(why).then_some((*seed, out))
+        };
+        // Which seeds find it changes with the order of the I/O, and for some
+        // mistakes it is one in fifty.
         let (seed, out) = seeds
-            .take(20)
-            .filter_map(|seed| Some((seed, run_with_hash(seed, opts).err()?)))
-            .find(|(_, out)| reason(out).contains(why))
+            .chunks(8)
+            .find_map(|seeds| {
+                std::thread::scope(|s| {
+                    let runs = seeds.iter().map(|seed| s.spawn(|| find(seed)));
+                    let runs: Vec<_> = runs.collect();
+                    runs.into_iter().filter_map(|r| r.join().unwrap()).next()
+                })
+            })
             .expect("not found");
         println!("seed {seed}: {}", reason(&out));
     }
