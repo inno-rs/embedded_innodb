@@ -445,7 +445,7 @@ mod tests {
         for page in files(&out, "html").unwrap() {
             let text = fs::read_to_string(out.join(&page)).unwrap();
             for block in text.split("<pre").skip(1) {
-                let known = ["rust", "sh", "text"].iter().any(|l| {
+                let known = ["rust", "c", "sh", "text"].iter().any(|l| {
                     block.starts_with(&format!("><code class=\"language-{l}"))
                 });
                 if !known {

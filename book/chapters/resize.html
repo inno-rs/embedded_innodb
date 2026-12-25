@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Growing and shrinking | InnoDB, page by page</title>
+<meta name="description" content="How the buffer pool changes its size while the engine runs, what a shrink waits for, and what a pool promises.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Growing and shrinking</h1>
+<p class="lead">How much memory should the buffer pool have? Whoever starts the engine has to guess. This page is about correcting the guess later, while everybody goes on working.</p>
+<p>There are good reasons to do so. The data grows, and one day the busy pages don't fit any more. Or the program shares its machine with others, and they need memory at night that the pool needs by day. Starting again with another size works too, but then nobody is served for a while, and the new pool is empty. Every page has to be read from the disk again.</p>
+<p>Making a pool larger is easy. The hard part is making it smaller, because the memory that shall go is full of pages.</p>
+
+<h2>How MySQL does it</h2>
+<p>MySQL can change the size since version 5.7. Its pool is made of <strong>chunks</strong>, large pieces of memory of 128 MiB each unless you choose another size. To grow, it adds chunks. To shrink, it has to give some back, and a chunk can only be given back when it is empty.</p>
+<figure id="chunks"></figure>
+<p>That is why MySQL has to move pages. It isn't enough that enough frames are free somewhere. They have to be free <em>in the last chunks</em>, and pages that are still wanted may be there. Pages in use can't be moved, so one long reader in the wrong place holds everything up. And at the end, when the chunks are added or removed, all others have to wait.</p>
+
+<h2>The idea here</h2>
+<p>This engine has a pool that never puts pages into a common block of frames. It is <a href="vmcache.html">vmcache</a>, where every page of a file has an address of its own. The system puts memory behind an address when something is written there, and takes it back page by page.</p>
+<p>So there is nothing to empty, and it makes no difference which pages leave. What limits the pool is only a count. For each page in memory it needs a <strong>descriptor</strong>, a small record that says which page it is and whether it has changed. Without a free descriptor, no page can come in.</p>
+<p>From this follows the whole design:</p>
+<ul>
+<li><strong>Reserve for the maximum.</strong> The addresses are there anyway, and the descriptors for the largest size are made at the start. One takes about 100 bytes, and a page 16 KiB.</li>
+<li><strong>Pay only for what is used.</strong> A descriptor without a page costs no page memory.</li>
+<li><strong>Any page may go.</strong> To shrink, the pool evicts as it always does. It only keeps the descriptors that become free, and takes them out of use when it has enough.</li>
+</ul>
+<figure id="resize"></figure>
+<p>The price is that you have to name the maximum when the engine starts. The pool can never get larger than that.</p>
+
+<h2>What a shrink waits for</h2>
+<p>Growing is done at once. A shrink may take a while, for two reasons:</p>
+<ul>
+<li><strong>Changed pages.</strong> A <span class="k new">changed page</span> has to be written to the file before it may leave. If you take away half of a large pool, that can be a lot of writing. So pages without changes go first.</li>
+<li><strong>Pages in use.</strong> Somebody who reads or changes a page holds it for that time, and it stays where it is. The shrink passes it by and takes another one. It only has to wait when there is no other.</li>
+</ul>
+<p>Try both. The requests go on all the time. Let somebody hold 6 pages, and then ask for a pool of 4.</p>
+<figure id="try"></figure>
+<p>The pool doesn't wait forever. If it gets nowhere for ten seconds, it gives up, and it has its old size again. The figure isn't that patient. But a shrink that is slow and still gets on doesn't give up.</p>
+<p>The others need room meanwhile. So each place that becomes free goes in turns to the shrink and to those who wait for one. And if somebody has found no place for ten seconds, the shrink has to give one back.</p>
+
+<h2>The five rules</h2>
+<p>Every kind of pool has the same two methods, <code>resize_limits</code> and <code>resize</code>. This is what they promise, whatever the pool looks like inside.</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Rule</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><th>1. All or nothing</th><td>After success the pool has exactly the size you asked for, and the memory of the pages that a shrink removed is back with the system. After an error it has its old size. The same is true if you stop waiting and drop the call.</td></tr>
+<tr><th>2. “Not supported” is about the kind of pool</th><td>A pool with a fixed size says so at once, always, and for every size, even the one it has. A pool that names its limits never says it.</td></tr>
+<tr><th>3. Checks come first</th><td>The other reasons to refuse are checked in a fixed order, before anything changes. Asking for the current size succeeds at once.</td></tr>
+<tr><th>4. The others hardly notice</th><td>Pages that somebody holds stay valid. No page moves, and no committed change is lost. Whoever needs a free place may wait for it, but not longer than in any full pool. The size that the pool reports changes once, at the end.</td></tr>
+<tr><th>5. Come with empty hands</th><td>Don't hold a page while you wait for a shrink. You could be waiting for yourself.</td></tr>
+</tbody></table></div>
+
+<h2>When the answer is no</h2>
+<p>These are the errors, in the order in which the pool checks for them. The last two can only come up on the way.</p>
+<div class="table"><table>
+<thead><tr><th>Answer</th><th>In C</th><th>Why</th><th>What you can do</th></tr></thead>
+<tbody>
+<tr><th><code>NotSupported</code></th><td><code>DB_UNSUPPORTED</code></td><td>This kind of pool has a fixed size.</td><td>Choose another pool when you start the engine.</td></tr>
+<tr><th><code>ShuttingDown</code></th><td><code>DB_INTERRUPTED</code></td><td>The engine is being shut down.</td><td>Nothing, it is too late.</td></tr>
+<tr><th><code>InProgress</code></th><td><code>DB_FAIL</code></td><td>Another change of the size is running.</td><td>Wait for that one, and ask again.</td></tr>
+<tr><th><code>OutOfRange</code></th><td><code>DB_INVALID_INPUT</code></td><td>The size is too small or too large.</td><td>Ask for the limits, and take a size within them.</td></tr>
+<tr><th><code>Busy</code></th><td><code>DB_LOCK_WAIT_TIMEOUT</code></td><td>Too many pages stayed in use, and for ten seconds nothing moved on. In Rust the answer says how many pages are missing.</td><td>Let go of pages, and ask again. Or ask for less.</td></tr>
+<tr><th><code>Write</code></th><td>The code of the failed write</td><td>A changed page could not be written to the file.</td><td>Look at that error. It comes from writing the page, not from the pool.</td></tr>
+</tbody></table></div>
+
+<h2>Which pools can do it</h2>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Pool</th><th>Another size</th><th>Why</th></tr></thead>
+<tbody>
+<tr><th><a href="vmcache.html">vmcache</a></th><td><strong>Yes</strong></td><td>Memory comes and goes page by page.</td></tr>
+<tr><th><a href="hash.html">Hash table</a></th><td>No</td><td>All frames are one block of memory, as large as the pool was at the start.</td></tr>
+<tr><th><a href="array.html">Array translation</a></th><td>No</td><td>The same.</td></tr>
+<tr><th>A pool from outside</th><td>If it wants to</td><td>It says no until it has methods of its own.</td></tr>
+</tbody></table></div>
+<p>The hash table is what you get unless you choose something else. So with the default settings the answer is <code>NotSupported</code>. This doesn't mean that something went wrong, or that you should try again later. This kind of pool has the size it was started with.</p>
+<p>Remember also that vmcache needs help from the operating system. Where it can't run, the engine falls back to the hash table, and then the answer is no as well.</p>
+
+<h2>Trying it</h2>
+<p>Two settings have to be there before the engine starts: the kind of pool, and the largest size it may ever have. Without a maximum, the pool can only shrink, and grow back to its first size. Sizes are in bytes.</p>
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("buffer_pool_impl", "vmcache")?;
+config.set_int("buffer_pool_size", 64 &lt;&lt; 20)?;       // 64 MiB
+config.set_int("buffer_pool_size_max", 1 &lt;&lt; 30)?;    // 1 GiB
+let engine = Engine::startup(config, Some("Barracuda")).await?;
+
+// The day begins.
+engine.resize_buffer_pool(1 &lt;&lt; 30).await?;
+
+// The night begins.
+if let Err(e) = engine.resize_buffer_pool(64 &lt;&lt; 20).await {
+    match e.resize_error() {
+        Some(ResizeError::Busy { missing }) =&gt; {
+            println!("{missing} more pages had to go, try again later");
+        }
+        _ =&gt; return Err(e),
+    }
+}</code></pre>
+<p>The same in C:</p>
+<pre><code class="language-c">/* Before ib_startup(). */
+err = ib_cfg_set_text("buffer_pool_impl", "vmcache");
+err = ib_cfg_set_int("buffer_pool_size", 64 * 1024 * 1024);
+err = ib_cfg_set_int("buffer_pool_size_max", 1024 * 1024 * 1024);
+
+/* While the engine runs. */
+err = ib_buffer_pool_resize(1024 * 1024 * 1024);
+if (err == DB_UNSUPPORTED) {
+    /* This kind of pool has a fixed size. */
+}</code></pre>
+<p>If you want to know the limits first, ask <code>buffer_pool_limits</code>, or <code>ib_buffer_pool_limits</code> in C. There is a smallest size too, because one piece of work may need several pages at the same time. A part of a page at the end doesn't count, so the pool may be a little smaller than the number you give.</p>
+<p>A shutdown doesn't wait for a change of the size. The call ends with <code>ShuttingDown</code> instead.</p>
+
+<h2>A pool of your own</h2>
+<p>You can write a buffer pool in another crate and plug it into the engine. The two methods have a default that returns <code>NotSupported</code>, so a pool that doesn't care needs no code for them.</p>
+<p>If yours can change its size, write both. The engine passes the calls on to it like to its own pools. For a pool with a fixed size, this is all there is:</p>
+<pre><code class="language-rust">// The defaults in `trait BufferPool`.
+fn resize_limits(&amp;self) -&gt; Result&lt;RangeInclusive&lt;usize&gt;, ResizeError&gt; {
+    Err(ResizeError::NotSupported)
+}
+
+fn resize(
+    &amp;self,
+    _n_pages: usize,
+) -&gt; impl Future&lt;Output = Result&lt;(), ResizeError&gt;&gt; + Send + '_ {
+    ready(Err(ResizeError::NotSupported))
+}</code></pre>
+<p>Sizes are in pages here. A size is within the limits or it isn't, and the pool doesn't round it.</p>
+
+<p class="more">MySQL describes <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-buffer-pool-resize.html">its way</a> in the manual, and the code is in <a href="https://github.com/mysql/mysql-server/blob/8.4/storage/innobase/buf/buf0buf.cc"><code>buf0buf.cc</code></a>. MariaDB has <a href="https://jira.mariadb.org/browse/MDEV-29445">given up chunks</a> since, and reserves one range of addresses for a maximum too. In this engine, the contract is in <code>src/buf/pool/api.rs</code> and growing and shrinking in <code>src/buf/pool/resize.rs</code>. If the system refuses to take memory back, for example because it is locked, the engine writes a warning to the log, and the change of the size still succeeds. The calls in C are described in <a href="api/c-abi.html#the-size-of-the-buffer-pool">the reference</a>, and how you plug in another pool <a href="architecture/buf-design.html#a-pool-is-put-together-from-parts">under the design of the pools</a>. The figures have room for a few pages only. In a real pool, the smallest size is larger.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/resize.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
