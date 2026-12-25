@@ -440,6 +440,7 @@ impl Trx {
         let srv = self.engine.srv()?.clone();
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let latch = t.take_owner_latch();
+        let engine = self.engine.clone();
         t.clone()
             .finish(async move {
                 srv.trx_sys.check_open()?;
@@ -451,6 +452,14 @@ impl Trx {
                 #[cfg(all(test, innodb_shuttle))]
                 if is_ddl {
                     pause(1_000).await;
+                }
+                if r.is_err() && t.state() == ITrxState::Active {
+                    // The drop of a handle rolls back in the background.
+                    if let Some(latch) = latch {
+                        t.set_owner_latch(latch);
+                    }
+                    drop(Trx { engine, trx: Some(t) });
+                    return r;
                 }
                 let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
                 let dropped = srv.queue_dropped_indexes(&t, latched);
@@ -1163,13 +1172,15 @@ fn visit(table: &DictTable, v: &mut dyn SchemaVisitor) -> ControlFlow<()> {
 
 /// Commits `t`, or rolls it back if that fails: its handle is gone, or will be,
 /// so nobody else can end it. Not once it is committed, and only the log
-/// couldn't be written.
+/// couldn't be written. Without a free frame, the rollback would have to wait
+/// for one, too, and is left to the drop of the handle.
 pub(crate) async fn commit_or_undo(
     srv: &Srv,
     t: &ITrx,
 ) -> std::result::Result<Option<Lsn>, innodb0types::DbErr> {
     let r = t.commit_with_lsn().await;
-    if r.is_err() && t.state() == ITrxState::Active {
+    let no_frame = matches!(r, Err(innodb0types::DbErr::OutOfMemory));
+    if r.is_err() && !no_frame && t.state() == ITrxState::Active {
         let mut undo = srv.row_env().undoer();
         if let Err(e) = t.rollback(&mut undo).await {
             tracing::error!("rollback after a commit: {e:?}");
