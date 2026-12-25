@@ -41,7 +41,7 @@ use crate::{
         btr0types::BTR_SEARCH_LEAF,
     },
     data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
-    lock::lock0types::LockMode,
+    lock::{lock0trx::IsolationLevel, lock0types::LockMode},
     row::{
         row0ins::{InsNode, row_insert_for_client},
         row0sel::{
@@ -52,10 +52,11 @@ use crate::{
             RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-        row0vers::pcur_user_rec,
+        row0vers::{pcur_user_rec, row_get_clust_rec},
     },
     srv::Srv,
     trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
+    ut::ut0probe::probe,
 };
 
 /// The storage side of a cursor on a table of the engine.
@@ -655,6 +656,12 @@ impl<'t> Cursor<'t> {
     /// of another index (a clustered row tuple read through a secondary
     /// cursor without cluster access, a secondary row tuple with cluster
     /// access); here the record is decoded with its own index.
+    ///
+    /// READ UNCOMMITTED searches a row with long columns in other pages again,
+    /// and returns it as it is now: all columns are from one version, which
+    /// can be newer than the one that the search found. If the row is gone,
+    /// that is `DB_RECORD_NOT_FOUND`. 1.0.6 can return the value of another
+    /// row then. The position of the cursor stays the same.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         let trx = self.require_trx()?;
         trx.ready().await?;
@@ -699,7 +706,13 @@ impl<'t> Cursor<'t> {
             // is as it is now: it may be delete-marked since. 1.0.6 does
             // not find the row then; a read as of a past LSN has to.
             Some((rec, ix)) if past || !rec.is_deleted() => {
-                let r = read_tuple(&srv, &rt, ix, &rec, row).await;
+                // Nothing keeps the long columns of the copy: a rollback may
+                // have freed their pages, and another value got them.
+                let dirty = !past
+                    && rec.any_ext()
+                    && trx.itrx()?.isolation_level()
+                        == IsolationLevel::ReadUncommitted;
+                let r = read_tuple(&srv, &rt, ix, &rec, dirty, row).await;
                 self.check_read(&srv, trx)?;
                 r
             }
@@ -1155,20 +1168,35 @@ async fn read_at(
 /// `ib_read_tuple`: copies the fields of `rec` (a record of index `ix`)
 /// into `tuple`, fetching externally stored columns. A row tuple is
 /// filled by column number, a key tuple by field position; a field with
-/// no place in the tuple is skipped.
+/// no place in the tuple is skipped. With `again`, the row is searched again
+/// and read as it is now, with its page latched until all is read.
 async fn read_tuple(
     srv: &Srv,
     rt: &RowTable,
     ix: usize,
-    rec: &RecCopy,
+    mut rec: &RecCopy,
+    again: bool,
     tuple: &mut Tuple,
 ) -> Result<()> {
     let ri = &rt.indexes[ix];
+    let mut reading = None;
+    let mut ext_io = None;
+    let now;
+    if again {
+        reading = Some(srv.trx_sys.begin_read()?);
+        let io = ext_io.insert(srv.io.mtr().await?);
+        let found =
+            row_get_clust_rec(io, rt, ri, rec, BTR_SEARCH_LEAF).await?;
+        now = found
+            .0
+            .filter(|r| !r.is_deleted())
+            .ok_or(Error::new(DbErr::RecordNotFound))?;
+        probe!(DirtyReadAgain {});
+        rec = &now;
+    }
     let by_col = tuple.kind() == TupleKind::Row;
     let n = rec.n_fields().min(ri.dict.fields.len());
     let values = ri.values(rec)?;
-    let mut reading = None;
-    let mut ext_io = None;
     for i in 0..n {
         let dst = if by_col { ri.col_no(i) } else { i };
         if dst >= tuple.n_cols() {

@@ -225,6 +225,10 @@ pub(crate) struct NextIndex {
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeLocksRow;
 
+/// A dirty read has found its row again and is about to read the long columns.
+#[derive(Debug, Clone)]
+pub(crate) struct DirtyReadAgain;
+
 /// Purge has found the table of an undo log record.
 #[derive(Debug, Clone)]
 pub(crate) struct PurgeHasTable {
