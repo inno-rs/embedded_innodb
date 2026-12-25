@@ -65,6 +65,10 @@ and it keeps its locks until the next start.
 
 ## Opening a damaged database
 
+If the directory of a database or the file of a table can't be read, the engine doesn't
+start, and its log names the directory or file. Otherwise recovery would take the tables
+in it for dropped ones and skip their log. A file that isn't there does count as dropped.
+
 The variable `force_recovery` leaves out steps that a damaged file makes
 impossible, so that the rest of the data can be read and saved. Use the lowest
 level that opens the database, on a copy of the files. Each level includes those

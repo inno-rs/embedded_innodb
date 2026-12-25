@@ -496,4 +496,30 @@ mod tests {
             assert!(text.contains("creating the system tablespace"));
         }
     }
+
+    /// The log says which file keeps the engine from starting. One that isn't
+    /// there is no reason, as in 1.0.6. (A directory can't be opened as a
+    /// file, not even by root.)
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || Srv::startup(startup(dir.path()));
+        let srv = start().await.unwrap();
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        let file = dir.path().join("db/t.ibd");
+        std::fs::create_dir_all(&file).unwrap();
+        let out = Captured::default();
+        let w = out.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || w.clone())
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        assert_eq!(start().await.err(), Some(DbErr::IoError));
+        let name = file.display().to_string();
+        assert!(out.text().contains(&name), "{}", out.text());
+        std::fs::remove_dir(&file).unwrap();
+        let srv = start().await.unwrap();
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+    }
 }
