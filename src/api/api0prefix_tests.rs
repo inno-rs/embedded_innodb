@@ -82,13 +82,18 @@ async fn start_prefix(dir: &Path) -> Engine {
 /// `CREATE TABLE <name> (id INT UNSIGNED NOT NULL PRIMARY KEY,
 /// k VARBINARY(4000) NOT NULL, b BLOB)`.
 fn schema(name: &str, format: TblFmt) -> TableSchema {
+    schema_by(name, format, "id")
+}
+
+/// [`schema`] with the primary key `key`.
+fn schema_by(name: &str, format: TblFmt, key: &str) -> TableSchema {
     let mut s = TableSchema::new(name, format, 0).unwrap();
     s.add_col("id", ColType::Int, ColAttr::UNSIGNED | ColAttr::NOT_NULL, 0, 4)
         .unwrap();
     s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 4000).unwrap();
     s.add_blob_col("b").unwrap();
     let mut pk = s.add_index("PRIMARY").unwrap();
-    pk.add_col("id", 0).unwrap();
+    pk.add_col(key, 0).unwrap();
     pk.set_clustered();
     s
 }
@@ -439,15 +444,7 @@ async fn limit_for_keys(#[values(true, false)] prefix: bool) {
     let mut s = schema("db/t", TblFmt::Dynamic);
     s.add_index("dummy").unwrap().add_col("k", 10).unwrap();
     create(&e, &s).await.unwrap();
-    let mut s = TableSchema::new("db/k", TblFmt::Dynamic, 0).unwrap();
-    s.add_col("id", ColType::Int, ColAttr::UNSIGNED | ColAttr::NOT_NULL, 0, 4)
-        .unwrap();
-    s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 4000).unwrap();
-    s.add_blob_col("b").unwrap();
-    let mut pk = s.add_index("PRIMARY").unwrap();
-    pk.add_col("k", 0).unwrap();
-    pk.set_clustered();
-    create(&e, &s).await.unwrap();
+    create(&e, &schema_by("db/k", TblFmt::Dynamic, "k")).await.unwrap();
 
     // 5 bytes of header, 1 for the NULL bit of `b`, 2 for the length, the
     // value with 2 bytes at its end, and 4 for the page number.
@@ -847,6 +844,43 @@ async fn limit_for_rows(
     }
     for t in tables {
         types(&e, t).await;
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The longest rows and the longest keys in one tree: a leaf has room for two
+/// such rows and a high key, whatever the order of the inserts.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn longest_rows_and_keys_fit_together(
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+) {
+    const ROWS: u32 = 211;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), split).await;
+    // As in `limit_for_keys`.
+    let longest = PREFIX_MAX_NODE_PTR_SIZE - 5 - 1 - 2 - 2 - 4;
+    for (table, step) in [("db/up", 1), ("db/down", ROWS - 1), ("db/mix", 83)]
+    {
+        create(&e, &schema_by(table, TblFmt::Dynamic, "k")).await.unwrap();
+        for i in 1..=ROWS {
+            let id = i * step % ROWS;
+            let k = vec![id as u8 + 1; if id % 3 == 0 { 9 } else { longest }];
+            // The header, the NULL bit, the length and the end of the key,
+            // the system columns, `id` and the length of `b`.
+            let others = 5 + 1 + 2 + k.len() + 2 + 13 + 4 + 2;
+            // Short keys have a length of one byte.
+            let others = others - usize::from(k.len() < 100);
+            insert(&e, table, id, &k, PREFIX_MAX_REC_SIZE - others)
+                .await
+                .unwrap();
+            if i == 1 {
+                let fits = (PREFIX_MAX_REC_SIZE, false);
+                assert_eq!(first_row(&e, table).await, fits);
+            }
+        }
+        types(&e, table).await;
+        check_ids(&e, table, 0..ROWS).await;
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
