@@ -48,6 +48,8 @@ use std::{
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::pool::{
         BufferPool, GetMode, LatchMode, PageGuard, PageReadGuard,
@@ -391,6 +393,10 @@ impl MtrEnv {
     /// gets a page or commits a change. The next start recovers from the log.
     /// The caller still has the latches of these pages.
     fn stop(&self, why: &str) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::GOES_ON) {
+            return;
+        }
         self.fil.fail();
         if !self.stopped.swap(true, Ordering::Release) {
             tracing::error!(

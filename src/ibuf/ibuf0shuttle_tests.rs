@@ -9,7 +9,7 @@
 //! rows that were inserted: a lost entry shows nowhere else.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex as StdMutex},
 };
 
@@ -24,7 +24,9 @@ use shuttle_tokio::task::{JoinHandle, spawn};
 use crate::{
     btr::{
         btr0blob::RbCtx,
-        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root, frame},
+        btr0btr::{
+            btr_create_index, btr_free_but_not_root, btr_free_root, frame,
+        },
         btr0cur::{
             BtrCur, btr_cur_optimistic_delete, btr_cur_pessimistic_delete,
             btr_cur_search_to_nth_level,
@@ -40,15 +42,19 @@ use crate::{
     dict::dict0mem::{
         DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictTable,
     },
+    fil::fil0types::{FilHeader, FilPageType},
     fsp::{
         fsp0fsp::{fsp_header_init, fsp_validate},
         fsp0sys::ibuf_tree_create,
+        fsp0types::FSP_IBUF_BITMAP_OFFSET,
     },
     ibuf::{
         Ibuf,
-        ibuf0ibuf_tests::{SP, ibuf_contents, insert_entry, sec_index},
+        ibuf0bitmap::ibuf_index_page_calc_free,
+        ibuf0ibuf_tests::{SP, bits, ibuf_contents, insert_entry, sec_index},
         ibuf0merge_tests::{check_merged, scan},
         ibuf0types::*,
+        ibuf0zip_tests::check_merged_zip,
     },
     innodb::innodb0types::{DbErr, PageId, SpaceId},
     lock::{
@@ -59,7 +65,10 @@ use crate::{
         mtr0env::{PageEnv, PoolStack},
         mtr0mtr::set_redo_verify,
     },
-    page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_user_rec},
+    page::{
+        page0cur::PAGE_CUR_LE,
+        page0page::{page_is_leaf, page_rec_is_user_rec},
+    },
     rem::{
         rem0rec::{rec_get_nth_field, rec_get_offsets},
         rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
@@ -78,6 +87,7 @@ use crate::{
     },
     srv::PageSplit,
     tests::{
+        test0pool::zip_space_flags,
         test0shuttle::{assert_bug_shows, check_n},
         test0shuttle_disk::{ShuttleDisk, disk_env, pause},
         test0utils::kv_tuple,
@@ -109,6 +119,7 @@ const WRONG_ROWS: &str = "the index has the wrong rows";
 const NOT_REPEATED: &str = "locked rows have changed";
 const UNCOMMITTED: &str = "a locked row isn't committed";
 const ENTRIES_LEFT: &str = "entries of a dropped tablespace are left";
+const TOO_MUCH: &str = "the free bits promise too much";
 /// How a lost entry shows.
 const LOST: [&str; 3] = [NOT_THERE, WRONG_ROWS, "is lost: no room"];
 
@@ -145,6 +156,19 @@ pub(crate) const MERGE_IN_INSERT: &str = "merge_in_insert";
 /// Inserts don't keep enough free pages for the insert buffer.
 pub(crate) const FREE_LIST_EMPTY: &str = "free_list_empty";
 
+/// A page whose merge has failed can be used as it is.
+pub(crate) const FAILURE_HIDDEN: &str = "failure_hidden";
+/// A page whose merge has failed leaves the pool with the entries that it has
+/// got already.
+pub(crate) const HALF_MERGE_LOST: &str = "half_merge_lost";
+/// The engine goes on after a read has failed in the middle of a change.
+pub(crate) const GOES_ON: &str = "goes_on";
+/// During a merge, the free bits still promise the room of before.
+pub(crate) const BITS_KEPT: &str = "bits_kept";
+/// After a merge, the free bits promise room that a compressed page doesn't
+/// have.
+pub(crate) const ZIP_IS_EMPTY: &str = "zip_is_empty";
+
 type Rows = BTreeMap<u32, usize>;
 /// The pages of a file that were written.
 type Pages = Vec<(u32, Arc<[u8]>)>;
@@ -162,6 +186,8 @@ struct Kind {
     buffered_len: usize,
     /// The tablespace of the index that is dropped.
     other: SpaceId,
+    /// Of compressed pages, or 0.
+    zip_size: usize,
 }
 
 const KIND: Kind = Kind {
@@ -171,7 +197,11 @@ const KIND: Kind = Kind {
     buffered: 12,
     buffered_len: 900,
     other: SP,
+    zip_size: 0,
 };
+
+/// Compressed pages.
+const ZIP: Kind = Kind { zip_size: 8 << 10, row_len: 2_850, ..KIND };
 
 /// Every leaf has room for one more row. So most of these are buffered, and
 /// the insert buffer has about 20 pages on three levels.
@@ -185,12 +215,15 @@ const LARGE_IBUF: Kind = Kind {
 
 /// The files of a new database.
 struct NewDb {
-    files: Vec<(SpaceId, Pages)>,
+    /// The numbers of the tablespaces and the sizes of their compressed pages,
+    /// and what is in them.
+    files: Vec<(SpaceId, usize, Pages)>,
     indexes: [IndexDef; 2],
     rows: [Rows; 2],
 }
 
 struct Db {
+    disk: ShuttleDisk,
     stack: Arc<PoolStack>,
     ibuf: Arc<Ibuf>,
     index: IndexDef,
@@ -262,13 +295,15 @@ async fn create_db(kind: Kind) -> NewDb {
     let disk = new_disk();
     let mut spaces = vec![0, SP, kind.other];
     spaces.dedup();
+    let zip_size = |space| if space == 0 { 0 } else { kind.zip_size };
     for &space in &spaces {
-        disk.format(space, PAGES, std::iter::empty());
+        disk.format_zip(space, PAGES, zip_size(space), std::iter::empty());
     }
     let stack = new_stack(&disk, spaces.iter().copied(), 256);
     for &space in &spaces {
+        let flags = zip_space_flags(zip_size(space)) as u32;
         let mut m = stack.mtr().await.unwrap();
-        fsp_header_init(&mut m, space, PAGES, 0).await.unwrap();
+        fsp_header_init(&mut m, space, PAGES, flags).await.unwrap();
         m.commit().await.unwrap();
     }
     let mut m = stack.mtr().await.unwrap();
@@ -284,8 +319,8 @@ async fn create_db(kind: Kind) -> NewDb {
     let mut rows = [Rows::new(), Rows::new()];
     for (index, rows) in indexes.iter_mut().zip(&mut rows) {
         let mut m = stack.mtr().await.unwrap();
-        let (space, id) = (index.space, index.id);
-        let root = btr_create(&mut m, index.type_, space, id, true).await;
+        let (type_, space) = (index.type_, index.space);
+        let root = btr_create_index(&mut m, type_, space, index).await;
         index.page = root.unwrap().unwrap();
         m.commit().await.unwrap();
         for i in 0..kind.rows {
@@ -311,7 +346,8 @@ async fn create_db(kind: Kind) -> NewDb {
     ibuf.uninstall();
     stack.pool.flush_all().await.unwrap();
     stack.pool.wait_io_idle().await;
-    let files = spaces.iter().map(|&s| (s, disk.new_image(s))).collect();
+    let file = |&space| (space, zip_size(space), disk.new_image(space));
+    let files = spaces.iter().map(file).collect();
     NewDb { files, indexes, rows }
 }
 
@@ -332,14 +368,15 @@ impl Db {
     async fn new(new: &NewDb) -> Arc<Self> {
         set_redo_verify(false);
         let disk = new_disk();
-        for (space, pages) in &new.files {
-            disk.format(*space, PAGES, pages.iter().cloned());
+        for (space, zip_size, pages) in &new.files {
+            let pages = pages.iter().cloned();
+            disk.format_zip(*space, PAGES, *zip_size, pages);
         }
         let stack = new_stack(&disk, new.files.iter().map(|f| f.0), FRAMES);
         let ibuf = start(&stack).await;
         let [index, other] = new.indexes.clone();
         let rows = StdMutex::new(new.rows[0].clone());
-        Arc::new(Db { stack, ibuf, index, other, rows })
+        Arc::new(Db { disk, stack, ibuf, index, other, rows })
     }
 
     async fn insert(&self, k: u32, len: usize) {
@@ -384,7 +421,7 @@ impl Db {
     }
 
     /// Reads one of the rows from `near` on whose insert has ended.
-    async fn read(&self, near: u32) {
+    async fn read(&self, near: u32) -> Result<(), DbErr> {
         let row = {
             let rows = self.rows.lock().unwrap();
             let rows: Vec<_> = rows.range(near..near + 5 * STEP).collect();
@@ -394,11 +431,11 @@ impl Db {
         let entry = entry(&self.index, row.0, row.1);
         let mut m = self.stack.mtr().await.unwrap();
         let mut pcur = BtrPcur::new(&self.index);
-        pcur.open(&mut m, &self.index, &entry, PAGE_CUR_LE, BTR_SEARCH_LEAF)
-            .await
-            .unwrap();
+        let r = pcur
+            .open(&mut m, &self.index, &entry, PAGE_CUR_LE, BTR_SEARCH_LEAF)
+            .await;
         let mut found = None;
-        if page_rec_is_user_rec(pcur.rec()) {
+        if r.is_ok() && page_rec_is_user_rec(pcur.rec()) {
             let p = frame(&mut m, pcur.page()).await.unwrap();
             let rec = pcur.rec();
             let offsets =
@@ -407,10 +444,12 @@ impl Db {
             found = Some(u32::from_be_bytes(key.try_into().unwrap()));
         }
         m.commit().await.unwrap();
+        r?;
         // It may have been deleted meanwhile.
         if self.rows.lock().unwrap().contains_key(&row.0) {
             assert_eq!(found, Some(row.0), "{NOT_THERE}");
         }
+        Ok(())
     }
 
     /// The rows of the index, and its leaves.
@@ -428,6 +467,40 @@ impl Db {
         leaves
     }
 
+    /// Whether a failed read has stopped the engine. No read fails any more.
+    async fn is_stopped(&self) -> bool {
+        self.stack.pool.wait_io_idle().await;
+        let mut m = self.stack.mtr().await.unwrap();
+        let root = PageId { space_id: SP, page_no: self.index.page };
+        let r = m.get_s(root).await.map(drop);
+        m.commit().await.unwrap();
+        r.is_err()
+    }
+
+    /// Nobody gets a row from a stopped engine, and nothing stays latched.
+    async fn check_stopped(&self, near: u32) {
+        for _ in 0..4 {
+            assert_eq!(self.read(near).await, Err(DbErr::IoError));
+        }
+        self.stack.pool.debug_check_quiescent();
+    }
+
+    /// No leaf on the disk has less room than its free bits promise, also if
+    /// its merge has failed.
+    async fn check_promises(&self) {
+        evict(&self.stack, FRAMES).await;
+        for (page_no, p) in self.disk.new_image(SP) {
+            let index = FilHeader::of(&p[..]).page_type.get()
+                == FilPageType::Index as u16;
+            if index && page_is_leaf(&p) {
+                let page = PageId { space_id: SP, page_no };
+                let bits = bits(&self.stack, page, IBUF_BITMAP_FREE).await;
+                let free = ibuf_index_page_calc_free(&p);
+                assert!(bits <= free, "{TOO_MUCH}: {page}: {bits} > {free}");
+            }
+        }
+    }
+
     /// Waits for `tasks`. Then all rows are in the index, those that are
     /// still buffered, too, and nothing is left over.
     async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
@@ -435,9 +508,13 @@ impl Db {
             t.await.unwrap();
         }
         self.stack.pool.wait_io_idle().await;
+        self.disk.fail_reads(|_| false);
         // The pages as they are in the pool, or as they are read.
         if thread_rng().gen_bool(0.5) {
-            evict(&self.stack, FRAMES).await;
+            // Some frames can stay with the blocks of compressed pages.
+            let compressed = self.ibuf.space_zip_size(SP) != 0;
+            let n = if compressed { FRAMES - 8 } else { FRAMES };
+            evict(&self.stack, n).await;
         }
         self.check_rows().await;
         while self.ibuf.contract(true).await.unwrap() > 0 {}
@@ -445,7 +522,13 @@ impl Db {
         let left = ibuf_contents(&self.stack, &self.ibuf).await.0;
         assert_eq!(left, [], "entries are left in the insert buffer");
         let leaves = self.check_rows().await;
-        check_merged(&self.stack, &self.ibuf, &self.index, &leaves).await;
+        let (stack, ibuf, index) = (&self.stack, &self.ibuf, &self.index);
+        if ibuf.space_zip_size(SP) == 0 {
+            check_merged(stack, ibuf, index, &leaves).await;
+        } else {
+            let none = HashSet::new();
+            check_merged_zip(stack, ibuf, index, &leaves, &none).await;
+        }
         for space in [0, SP] {
             let mut m = self.stack.mtr().await.unwrap();
             fsp_validate(&mut m, space).await.unwrap();
@@ -460,7 +543,10 @@ impl Db {
         for _ in 0..6 {
             pause(50).await;
             let n = thread_rng().gen_range(FRAMES / 2..FRAMES - 8);
-            self.stack.pool.ensure_free(n).await.unwrap();
+            match self.stack.pool.ensure_free(n).await {
+                Ok(_) | Err(DbErr::IoError) => {}
+                Err(e) => panic!("{e:?}"),
+            }
         }
     }
 
@@ -469,7 +555,7 @@ impl Db {
         for _ in 0..3 {
             pause(100).await;
             match self.ibuf.contract(true).await {
-                Ok(_) | Err(DbErr::TablespaceDeleted) => {}
+                Ok(_) | Err(DbErr::TablespaceDeleted | DbErr::IoError) => {}
                 Err(e) => panic!("{e:?}"),
             }
         }
@@ -479,7 +565,10 @@ impl Db {
     async fn reads(self: Arc<Self>, near: u32) {
         for _ in 0..4 {
             pause(50).await;
-            self.read(near).await;
+            match self.read(near).await {
+                Ok(()) | Err(DbErr::IoError) => {}
+                Err(e) => panic!("{e:?}"),
+            }
         }
     }
 
@@ -555,7 +644,11 @@ impl Db {
 // -------------------------------------------------------------------
 
 fn inserts_meet_reads(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, rows: 24, buffered: 0, ..KIND });
+    inserts_meet(Kind { prefix_pages, rows: 24, buffered: 0, ..KIND });
+}
+
+fn inserts_meet(kind: Kind) {
+    let new = new_db(kind);
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -604,12 +697,19 @@ fn a_page_is_visible_before_the_merge() {
     assert_bug_shows(test, MERGED_TOO_LATE, &LOST);
 }
 
+/// The same with compressed pages, where a merge also has to fit into the
+/// compressed image.
+#[test]
+fn inserts_meet_reads_of_compressed_leaves() {
+    inserts_meet(Kind { rows: 24, buffered: 0, ..ZIP });
+}
+
 // -------------------------------------------------------------------
 // Several merges of the same pages.
 // -------------------------------------------------------------------
 
-fn merges_meet(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, ..KIND });
+fn merges_meet(kind: Kind) {
+    let new = new_db(kind);
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -630,12 +730,17 @@ fn merges_meet(prefix_pages: bool) {
 /// time. The insert buffer has several pages, so it becomes smaller meanwhile.
 #[test]
 fn merges_meet_reads() {
-    merges_meet(false);
+    merges_meet(KIND);
 }
 
 #[test]
 fn merges_meet_reads_of_prefix_leaves() {
-    merges_meet(true);
+    merges_meet(Kind { prefix_pages: true, ..KIND });
+}
+
+#[test]
+fn merges_meet_reads_of_compressed_leaves() {
+    merges_meet(ZIP);
 }
 
 #[test]
@@ -644,6 +749,13 @@ fn entries_are_deleted_during_a_merge() {
     // A merge can't find the entry again that it wants to delete.
     let shows = [NOT_THERE, WRONG_ROWS, "Corruption"];
     assert_bug_shows(test, IN_POOL_IS_MERGED, &shows);
+}
+
+#[test]
+fn compressed_leaves_promise_too_much() {
+    let test =
+        concat!(module_path!(), "::merges_meet_reads_of_compressed_leaves");
+    assert_bug_shows(test, ZIP_IS_EMPTY, &["bits 3 > free"]);
 }
 
 // -------------------------------------------------------------------
@@ -805,6 +917,134 @@ fn the_free_list_becomes_empty() {
     let test =
         concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
     assert_bug_shows(test, FREE_LIST_EMPTY, &["Corruption"]);
+}
+
+// -------------------------------------------------------------------
+// Reads fail.
+// -------------------------------------------------------------------
+
+fn reads_fail(also_in_tree_changes: bool) {
+    let new = new_db(LARGE_IBUF);
+    check_n(SCHEDULES / 2, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let ibuf = Arc::downgrade(&db.ibuf);
+            db.disk.fail_reads(move |_| {
+                // Whoever changes the tree of the insert buffer has the mutex.
+                let ibuf = ibuf.upgrade().unwrap();
+                let tree_changes = ibuf.mutex.try_lock().is_err();
+                (also_in_tree_changes || !tree_changes)
+                    && thread_rng().gen_bool(0.1)
+            });
+            let near = thread_rng().gen_range(0..180) * STEP;
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().contract()));
+                tasks.push(spawn(db.clone().reads(near)));
+            }
+            tasks.push(spawn(db.clone().evict()));
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.disk.fail_reads(|_| false);
+            if db.is_stopped().await {
+                db.check_stopped(near).await;
+                return;
+            }
+            db.check_promises().await;
+            let mut tasks = Vec::new();
+            for id in 0..2 {
+                tasks.push(spawn(db.clone().inserts(near, id)));
+            }
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// Reads of all pages fail now and then, also in the middle of a merge.
+/// Whoever reads a leaf gets an error or all its rows. Then the disk is well
+/// again, and the insert buffer takes more entries for the same leaves. If a
+/// read failed after the first change of a mini-transaction, the engine has
+/// stopped.
+#[test]
+fn reads_fail_during_merges() {
+    reads_fail(false);
+}
+
+/// Reads also fail while pages of the insert buffer are merged. That would
+/// leave half a change and a damaged tree, so the engine stops.
+#[test]
+fn a_failed_read_in_a_tree_change_stops_the_engine() {
+    reads_fail(true);
+}
+
+#[test]
+fn the_engine_goes_on_with_half_a_change() {
+    let test = concat!(
+        module_path!(),
+        "::a_failed_read_in_a_tree_change_stops_the_engine"
+    );
+    let damaged = [
+        "Corruption",
+        "btr_page_get_next(m) == page.page_no",
+        NOT_THERE,
+        WRONG_ROWS,
+    ];
+    assert_bug_shows(test, GOES_ON, &damaged);
+}
+
+#[test]
+fn a_failed_merge_is_hidden() {
+    let test = concat!(module_path!(), "::reads_fail_during_merges");
+    assert_bug_shows(test, FAILURE_HIDDEN, &LOST);
+}
+
+#[test]
+fn a_page_that_was_merged_in_part_is_not_written() {
+    let test = concat!(module_path!(), "::reads_fail_during_merges");
+    assert_bug_shows(test, HALF_MERGE_LOST, &LOST);
+}
+
+#[test]
+fn a_page_that_was_merged_in_part_promises_too_much() {
+    let test = concat!(module_path!(), "::reads_fail_during_merges");
+    assert_bug_shows(test, BITS_KEPT, &[TOO_MUCH]);
+}
+
+/// The full insert buffer has entries of a table that can't be read well.
+/// Inserts into another one don't fail for that.
+#[test]
+fn inserts_meet_the_entries_of_a_damaged_table() {
+    let new = new_db(Kind { other: DROPPED, ..LARGE_IBUF });
+    check_n(SCHEDULES / 2, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            db.ibuf.set_max_size(db.ibuf.data().size - 12);
+            db.disk.fail_reads(|page| {
+                // Without its bitmap page, a merge would stop the engine.
+                let bitmap = page.page_no == FSP_IBUF_BITMAP_OFFSET;
+                let damaged = page.space_id == DROPPED && !bitmap;
+                damaged && thread_rng().gen_bool(0.5)
+            });
+            let near = thread_rng().gen_range(0..180) * STEP;
+            let mut tasks = Vec::new();
+            for id in 0..3 {
+                tasks.push(spawn(db.clone().inserts(near, id)));
+            }
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+#[test]
+fn an_insert_fails_with_a_damaged_table() {
+    let test = concat!(
+        module_path!(),
+        "::inserts_meet_the_entries_of_a_damaged_table"
+    );
+    assert_bug_shows(test, INSERT_FAILS, &["an insert fails: IoError"]);
 }
 
 // -------------------------------------------------------------------

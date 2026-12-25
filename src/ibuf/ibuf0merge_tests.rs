@@ -13,6 +13,7 @@ use std::{
 };
 
 use proptest::prelude::*;
+use tokio::time::timeout;
 
 use crate::{
     btr::{
@@ -645,6 +646,30 @@ async fn entries_stay_if_the_tablespace_cannot_be_opened() {
     let left = entries().await;
     assert!(left.len() < buffered && left.iter().all(|e| e.0 != page));
     ibuf.uninstall();
+}
+
+/// A drop that was cancelled while it waited for a merge can be repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_drop_is_repeated() {
+    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let ibuf = started(&fx).await;
+    let keys = (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1);
+    let c = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await.len();
+    assert!(c > 0);
+    let merge = ibuf.pending_merges_inc(SP).unwrap();
+    let wait = Duration::from_millis(50);
+    timeout(wait, ibuf.drop_space(SP)).await.unwrap_err();
+    // No other merge begins, and nothing is deleted under this one.
+    assert!(ibuf.pending_merges_inc(SP).is_none());
+    assert_eq!(ibuf_contents(&fx.stack, &ibuf).await.0.len(), c);
+    timeout(wait, ibuf.drop_space(SP)).await.unwrap_err();
+    drop(merge);
+    ibuf.drop_space(SP).await.unwrap();
+    assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
+    assert!(ibuf.pending_merges_inc(SP).is_some());
+    check_sizes(&fx.stack, &ibuf).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

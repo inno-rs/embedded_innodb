@@ -79,8 +79,8 @@ use crate::{
 use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode},
     ibuf::ibuf0shuttle_tests::{
-        DELETED_TWICE, DROP_DOESNT_WAIT, DROP_STOPS_EARLY, MERGED_TOO_LATE,
-        TRX_ID_LOST,
+        BITS_KEPT, DELETED_TWICE, DROP_DOESNT_WAIT, DROP_STOPS_EARLY,
+        FAILURE_HIDDEN, MERGED_TOO_LATE, TRX_ID_LOST, ZIP_IS_EMPTY,
     },
     innodb::innodb0types::TrxId,
     tests::test0shuttle::bug_is_planted,
@@ -115,6 +115,11 @@ async fn reset_bits(mtr: &mut IbufMtr<'_>, page: PageId) -> Result<(), DbErr> {
         // ibuf_index_page_calc_free(zip_size, block): the modification log
         // room counts on a compressed page.
         let new = ibuf_index_page_calc_free_page(mtr, page).await?;
+        #[cfg(all(test, innodb_shuttle))]
+        let compressed = mtr.space_zip_size(page.space_id)? != 0;
+        #[cfg(all(test, innodb_shuttle))]
+        let new =
+            if compressed && bug_is_planted(ZIP_IS_EMPTY) { 3 } else { new };
         if old != Some(new) {
             ibuf_bitmap_set_bits(mtr, page, IBUF_BITMAP_FREE, new).await?;
         }
@@ -185,7 +190,10 @@ impl Ibuf {
                     // bits are lowered at the end. If the merge fails in
                     // between and the page leaves the pool, they would
                     // promise room that is used.
-                    if matches!(bit, Ok(Some(1))) && block.is_some() {
+                    let lower = block.is_some();
+                    #[cfg(all(test, innodb_shuttle))]
+                    let lower = lower && !bug_is_planted(BITS_KEPT);
+                    if matches!(bit, Ok(Some(1))) && lower {
                         let free = IBUF_BITMAP_FREE;
                         ibuf_bitmap_set_bits(&mut mtr, page, free, 0).await?;
                     }
@@ -487,7 +495,10 @@ impl Ibuf {
     /// `fil_inc_pending_ibuf_merges`: `None` if the tablespace is being
     /// dropped; otherwise a token that keeps a merge counted until
     /// dropped.
-    fn pending_merges_inc(&self, space: SpaceId) -> Option<PendingMerge<'_>> {
+    pub(super) fn pending_merges_inc(
+        &self,
+        space: SpaceId,
+    ) -> Option<PendingMerge<'_>> {
         let mut m = self.pending.lock();
         if m.dropping.contains(&space) {
             return None;
@@ -525,7 +536,7 @@ pub(crate) struct PendingMerges {
     dropping: std::collections::HashSet<SpaceId>,
 }
 
-struct PendingMerge<'a> {
+pub(super) struct PendingMerge<'a> {
     ibuf: &'a Ibuf,
     space: SpaceId,
 }
@@ -701,6 +712,10 @@ impl ReadHook for IbufReadHook {
             let r = ibuf.merge_or_delete_for_page(&mut block, id, true).await;
             let Err(e) = r else { return Ok(()) };
             tracing::error!(%id, ?e, "insert buffer merge failed");
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(FAILURE_HIDDEN) {
+                return Ok(());
+            }
             match block {
                 Some(page) => Err((page, e)),
                 None => Ok(()),
