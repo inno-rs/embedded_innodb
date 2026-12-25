@@ -1168,3 +1168,35 @@ async fn a_lost_commit_without_a_redo_log_is_noticed() {
     let r = start_with(dir.path(), 0, POOL, true).await;
     assert_eq!(r.err().unwrap().code(), DbErr::Corruption);
 }
+
+/// After a failed write of the log, transactions with changes can't be
+/// committed. But their rollback works and says so, because it doesn't have to
+/// be durable. A deadlock is still reported as one.
+#[rstest]
+#[tokio::test]
+async fn a_rollback_after_a_failed_log(#[values(false, true)] deadlock: bool) {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let [a, b, other] = [
+        db.begin(TrxLevel::RepeatableRead).await,
+        db.begin(TrxLevel::RepeatableRead).await,
+        db.begin(TrxLevel::RepeatableRead).await,
+    ];
+    db.update(&a, 5, &value(5, 1)).await.unwrap();
+    db.update(&b, 6, &value(6, 1)).await.unwrap();
+    db.update(&other, 7, &value(7, 1)).await.unwrap();
+    db.io.fail_log(true);
+    other.commit().await.unwrap_err();
+    if deadlock {
+        let (v5, v6) = (value(5, 2), value(6, 2));
+        let r = tokio::join!(db.update(&a, 6, &v6), db.update(&b, 5, &v5));
+        let mut codes = [r.0, r.1].map(|r| r.err().map(|e| e.code()));
+        codes.sort_by_key(|c| c.is_some());
+        assert_eq!(codes, [None, Some(DbErr::Deadlock)]);
+    }
+    a.rollback().await.unwrap();
+    b.rollback().await.unwrap();
+    let srv = db.engine.srv().unwrap();
+    assert!(srv.trx_sys.trx_list().is_empty());
+    assert_eq!(srv.lock_sys.n_locks(), 0);
+}

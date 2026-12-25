@@ -259,7 +259,15 @@ impl Trx {
             }
             self.undo_down_to(limit, row).await?;
             row.finish(self).await?;
-            if savept.is_none() { self.commit().await } else { Ok(()) }
+            if savept.is_some() {
+                return Ok(());
+            }
+            match self.commit().await {
+                // Only the write of the log has failed, which a rollback
+                // doesn't need: after a crash, the next start does it again.
+                Err(_) if self.state() == TrxState::NotStarted => Ok(()),
+                r => r,
+            }
         }
         .await;
         let mut i = self.lock_inner();
