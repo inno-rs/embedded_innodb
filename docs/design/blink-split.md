@@ -364,9 +364,16 @@ is a mini-transaction of its own, and looks at the pages again.
 
 - Only pages that are empty or together at most three quarters full are merged. Otherwise
   the next insert splits them again.
+- Not every delete from a small leaf tries a merge. A try costs a search and up to four
+  exclusive latches, and with that limit most of them were in vain: two neighbours that
+  shrink evenly fit together only when each fills 3/8 of a page. So a delete tries if less
+  than 3/8 are left and it has begun another sixteenth of the page, or if the leaf is empty
+  now (`btr_merge_worth_trying`). In random deletes of 50-byte rows, purge then tried 340
+  times instead of 9,009 to free the same 140 pages. With large rows it saves less. In between, the tree has a few percent more pages, 18 %
+  in the worst case measured. Deletes under the exclusive index latch do the same.
 - After a merge, the same is done for `F`.
 - If a crash comes between the delete and the merge, the leaf stays small or empty until
-  the next delete on it, or until a neighbour is merged with it.
+  a later delete on it tries again, or until a neighbour is merged with it.
 
 Two ideas aren't implemented, because only benchmarks can tell whether they are worth it:
 

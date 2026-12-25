@@ -38,7 +38,7 @@ use crate::{
             page_ref,
         },
         btr0io::{BtrIo, PageLatch},
-        btr0merge::btr_merge_if_useful,
+        btr0merge::{btr_merge_if_useful, btr_merge_worth_trying},
         btr0types::*,
     },
     data::data0types::{
@@ -1505,13 +1505,17 @@ pub async fn btr_cur_compress_recommendation<IO: BtrIo + ?Sized>(
     Ok(false)
 }
 
-/// `btr_cur_can_delete_without_compress`.
+/// `btr_cur_can_delete_without_compress`. In the prefix format, not every
+/// delete from a small page tries to merge it ([`btr_merge_worth_trying`]).
 fn btr_cur_can_delete_without_compress(
     p: &[u8],
     rec_size: usize,
     index: &IndexDef,
     page_no: u32,
 ) -> bool {
+    if page_has_prefixes(p) {
+        return index.page == page_no || !btr_merge_worth_trying(p, rec_size);
+    }
     if page_get_data_size(p).wrapping_sub(rec_size)
         < BTR_CUR_PAGE_COMPRESS_LIMIT
         || (btr_page_get_next(p) == FILL_NULL

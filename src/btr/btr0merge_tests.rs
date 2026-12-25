@@ -18,7 +18,7 @@ use crate::{
             tree_delete, tree_delete_in_steps, tree_insert, tree_update,
             validate,
         },
-        btr0cur::BtrCur,
+        btr0cur::{BtrCur, btr_cur_delete_on_leaf},
         btr0io::{BtrIo, MemBtr, PageLatch},
         btr0merge::{btr_merge_if_useful, btr_merge_in_steps},
         btr0pcur::{BtrPcur, RelPos},
@@ -393,4 +393,44 @@ fn a_stored_position_outlives_its_page(#[values(false, true)] in_steps: bool) {
     let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
     assert_eq!(kv_rec_key(p, &index, pcur.rec()), low + 2);
     block(io.commit()).unwrap();
+}
+
+/// Deletes rarely try a merge in vain, and still the tree doesn't keep many more
+/// leaves than its rows need.
+#[rstest]
+fn few_merges_are_tried_in_vain(#[values(false, true)] in_steps: bool) {
+    const ROWS: u32 = 6000;
+    let (mut io, index) = new_prefix_tree(false, 1024);
+    let io = &mut io;
+    for k in 0..ROWS {
+        tree_insert(io, &index, k, val(k, 60).as_deref()).unwrap();
+    }
+    let full = leaf_pages(io, &index).len();
+    let mut keys: Vec<u32> = (0..ROWS).collect();
+    keys.shuffle(&mut ChaCha8Rng::seed_from_u64(1));
+    let mut tries = 0;
+    for (i, k) in (1..).zip(keys) {
+        let mut cur = BtrCur::for_index(&index);
+        assert!(position(io, &index, k, BTR_MODIFY_LEAF, &mut cur));
+        let done = btr_cur_delete_on_leaf(io, &mut cur, &index, in_steps);
+        let done = block(done).unwrap();
+        block(io.commit()).unwrap();
+        if let Some(key) = cur.merge.take() {
+            tries += 1;
+            block(btr_merge_in_steps(io, &index, &key)).unwrap();
+        } else if !done {
+            tries += 1;
+            assert!(tree_delete(io, &index, k).unwrap());
+        }
+        if i % (ROWS / 10) == 0 {
+            // As many leaves as if each was half full, and a few more.
+            let leaves = leaf_pages(io, &index).len();
+            let needed = full * (ROWS - i) as usize / ROWS as usize;
+            assert!(leaves <= 2 * needed + 3, "{leaves} {needed} after {i}");
+        }
+    }
+    validate(io, &index);
+    // Two for each leaf that goes, and a few more. It would be 1800 if every
+    // delete from a leaf that is less than half full tried.
+    assert!(tries < 3 * full, "{tries} tries for {full} leaves");
 }
