@@ -7,6 +7,8 @@
 //! applies an update undo record to it (`row_upd_rec_in_place`, or a
 //! rebuild when the sizes or the external storage change).
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     innodb::innodb0types::DbErr,
     read::read0read::{ReadView, ReadViewType},
@@ -122,9 +124,12 @@ pub async fn row_vers_build_for_consistent_read<V: VersionBuilder>(
                 return Ok(Some(version));
             }
         }
-        let Some(prev) =
-            trx_undo_prev_version_build(sys, builder, &version).await?
-        else {
+        let prev = trx_undo_prev_version_build(sys, builder, &version).await;
+        #[cfg(test)]
+        if prev.is_err() && is_planted(Plant::UnreadableVersionSkipped) {
+            return Ok(None);
+        }
+        let Some(prev) = prev? else {
             return Ok(None);
         };
         trx_id = builder.trx_id(&prev);
