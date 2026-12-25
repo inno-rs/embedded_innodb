@@ -511,16 +511,16 @@ impl Srv {
         trx: &Trx,
         latched: bool,
     ) -> bool {
-        let ids = trx.take_dropped_indexes();
-        for &id in &ids {
-            let table = self.dict.index_find_on_id(id).map(|(t, _)| t);
-            let table = table.map(|t| t.shared.clone());
-            self.dict.add_dropped_index(DroppedIndex { id, table });
+        let dropped = trx.take_dropped_indexes();
+        let any = !dropped.is_empty();
+        for index in dropped {
+            let id = index.id;
+            self.dict.add_dropped_index(index);
             if latched {
                 self.forget_index(id);
             }
         }
-        !ids.is_empty()
+        any
     }
 
     /// Takes index `id` out of the dictionary cache and the row layer. The

@@ -71,7 +71,7 @@ use crate::{
             SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
         },
         dict0crea::{BtrBtreeOps, BtreeOps, DdlFil, DictTrx, SysTableWriter},
-        dict0dict::DictSys,
+        dict0dict::{DictSys, DroppedIndex},
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
         dict0mem::{
@@ -754,8 +754,8 @@ impl DictTrx for EngineDictTrx<'_> {
         self.trx.note_new_space(space);
     }
 
-    fn note_dropped_index(&self, index_id: u64) {
-        self.trx.note_dropped_index(index_id);
+    fn note_dropped_index(&self, index: DroppedIndex) {
+        self.trx.note_dropped_index(index);
     }
 
     fn check_foreigns(&self) -> bool {
