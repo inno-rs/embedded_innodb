@@ -61,15 +61,15 @@ DELETES = [
 SPLIT_WAITS = ["index_s", "index_x", "page_upper"]
 
 
-def build(src, target):
-    cmd = ["cargo", "bench", "--bench", "split_cost", "--no-run", "-j", "12",
+def build(src, target, bench="split_cost"):
+    cmd = ["cargo", "bench", "--bench", bench, "--no-run", "-j", "12",
            "--message-format", "json", "--target-dir", target]
     out = subprocess.run(cmd, cwd=src, check=True, stdout=subprocess.PIPE)
     for line in out.stdout.splitlines():
         m = json.loads(line)
-        if m.get("executable") and m["target"]["name"] == "split_cost":
+        if m.get("executable") and m["target"]["name"] == bench:
             return m["executable"]
-    raise SystemExit("cargo built no split_cost")
+    raise SystemExit(f"cargo built no {bench}")
 
 
 def build_with_counters():

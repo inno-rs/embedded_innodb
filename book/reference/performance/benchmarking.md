@@ -37,8 +37,9 @@ python3 benches/round.py --disk DIR --plan   # what would run, and how long
 python3 benches/round.py --disk DIR
 ```
 
-`DIR` is on a real disk and is only used to measure `fsync`. Everything else is
-in `/dev/shm`, or in the directory given with `--data`. The script builds the
+`DIR` is on a real disk and is only used where `fsync` matters: for longer
+files, many tablespaces and recovery after a crash. Everything else is in
+`/dev/shm`, or in the directory given with `--data`. The script builds the
 commits that it compares, repeats and alternates the runs, and writes the
 tables to `target/bench-round/report.md`. The results of all runs are beside it,
 one file for each step.

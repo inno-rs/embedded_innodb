@@ -51,9 +51,26 @@ import run as split_cost  # noqa: E402
 THREADS = [1, 2, 4, 8, 16, 32, 64]
 DELETE_THREADS = [1, 8, 32]
 DRIVERS = ["ycsb.c", "tpcc.c", "workload.h"]
+# The kinds of points that benches/operations.rs runs.
+OPERATIONS = ("resize", "tables", "recovery")
+# Steps that measure times and memory, and what the report says about them.
+MEASURES = {
+    "resize": "The operations are those that ran during a part of the time, "
+              "and the 99th percentile and the longest are of these. A few "
+              "operations have no percentile worth the name.",
+    "tables": "`_s` are seconds and `_mb` MB of resident memory, with a "
+              "buffer pool of 256 MB.",
+    "recovery": "Milliseconds: more is slower. The difference is the median "
+                "of the differences within a round.",
+}
+# These need a real disk.
+ON_DISK = ("fsync", "tables", "recovery")
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
 BUILD = 120
+# Seconds to create a table, and to start with it later: a rough value from a
+# busy machine.
+PER_TABLE = 0.008
 
 # The commits to compare: name, before, after.
 HEADERS = ("page and log headers", "0089dc2", "a291ed7")
@@ -61,6 +78,7 @@ UNDO_HEADERS = ("undo page headers", "7376322", "46aef3b")
 CALLS = ("finish dropped calls", "b3c4d3e", "8fae9f8")
 FSYNC = ("fsync longer files", "8fae9f8", "58f4678")
 READS = ("count running reads", "b44731a", "1af1780")
+RECOVERY = ("recovery writes again", "c025f44c", "2cde6c04")
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
 NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
@@ -78,7 +96,8 @@ class Point:
     """One configuration, which each of the `variants` runs."""
 
     def __init__(self, kind, name, variants, threads, args=(), env=None,
-                 data=None, disk=False):
+                 data=None, disk=False, rounds=1000):
+        self.rounds = rounds  # at most
         self.kind, self.name, self.variants = kind, name, variants
         self.threads = threads  # a number, or a list for split_cost
         self.args, self.env, self.disk = list(args), env or {}, disk
@@ -182,6 +201,30 @@ def step_capi(a):
             for t in ((1, 8) if a.tiny else (1, 8, 32))]
 
 
+def step_resize(a):
+    """Buffer pool resize (#371)"""
+    small, *large = (8, 16, 32) if a.tiny else (512, 1024, 2048, 4096)
+    # The rows fill the largest pool.
+    return [Point("resize", "resize", [Variant("default")], 8,
+                  [large[-1], 8, a.seconds, small, *large], data="resize")]
+
+
+def step_tables(a):
+    """Many tablespaces (#486)"""
+    # Until recovery opens fewer files, `ulimit -n` has to be larger than n.
+    return [Point("tables", f"{n} tables", [Variant("default")], 1, [n],
+                  disk=True, rounds=2) for n in a.tables]
+
+
+def step_recovery(a):
+    """Recovery after a crash (#366)"""
+    mb, logs, small = (32, (8,), 8) if a.tiny else (512, (64, 256, 1024), 32)
+    return [Point("recovery", f"{log} MB of log, {what} pages written",
+                  pair(RECOVERY), 1, [mb, log, pool],
+                  data=f"crash-{log}-{pool}", disk=True)
+            for log in logs for pool, what in ((small, "most"), (2048, "no"))]
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -205,6 +248,9 @@ STEPS = {
     "fsync": step_fsync,
     "reads": step_reads,
     "capi": step_capi,
+    "resize": step_resize,
+    "tables": step_tables,
+    "recovery": step_recovery,
     "final": step_final,
 }
 
@@ -267,6 +313,25 @@ def build_drivers(a, commit):
     return out
 
 
+def build_operations(a, commit):
+    """The program operations. An older version gets it from here."""
+    if not commit:
+        return split_cost.build(ROOT, a.out / "target", "operations")
+    program = HERE / "operations.rs"
+    key = hashlib.sha256(program.read_bytes()).hexdigest()[:12]
+    out = a.out / "bin" / f"operations-{commit}-{key}"
+    if not out.exists():
+        src = a.out / "src" / commit
+        copy_source(commit, src)
+        shutil.copy2(program, src / "benches")
+        with open(src / "Cargo.toml", "a") as f:
+            f.write('\n[[bench]]\nname = "operations"\nharness = false\n')
+        exe = split_cost.build(src, a.out / "target", "operations")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(exe, out)
+    return out
+
+
 def build_perf1(a):
     """ib_perf1 with this engine, and with the original library."""
     out = subprocess.run(
@@ -291,7 +356,7 @@ def build_perf1(a):
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
-        self.perf1 = None
+        self.perf1, self.operations = None, {}
 
     def get(self, point, v):
         if point.kind == "split_cost":
@@ -301,6 +366,10 @@ class Programs:
         if point.kind == "perf1":
             self.perf1 = self.perf1 or build_perf1(self.a)
             return self.perf1[v.c106]
+        if point.kind in OPERATIONS:
+            if v.commit not in self.operations:
+                self.operations[v.commit] = build_operations(self.a, v.commit)
+            return self.operations[v.commit]
         if v.commit not in self.built:
             self.built[v.commit] = build_drivers(self.a, v.commit)
         return self.built[v.commit] / ("tpcc" if point.kind == "tpcc"
@@ -316,13 +385,14 @@ def cpus(threads):
     return f"0-{n // 2 - 1}" if threads <= n // 2 else f"0-{n - 1}"
 
 
-def command(a, exe, cmd, threads, env):
+def command(a, exe, cmd, threads, env, timeout=3600):
     env = {"WL_FLUSH_LOG_AT_COMMIT": "0", "WL_LOG_FILE_MB": "256",
            "WL_BUFFER_POOL_MB": "1024", "TPCC_LOAD_SCALE": str(a.tpcc_scale),
            "SPLIT_COST_LOAD_MB": str(a.load_mb)} | env
     p = subprocess.run(["taskset", "-c", cpus(threads), exe, *map(str, cmd)],
                        env=os.environ | env, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, text=True, timeout=3600)
+                       stderr=subprocess.STDOUT, text=True,
+                       timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(f"{cmd}: exit {p.returncode}\n{p.stdout[-2000:]}")
     return p.stdout
@@ -340,6 +410,10 @@ def load(a, exe, point, v, files):
     if point.kind == "split_cost":
         order, row, tables, _ = point.args
         cmd = ["load", files, order, row, tables, 64]
+    elif point.kind == "resize":
+        cmd = ["load", files, point.args[0]]
+    elif point.kind == "recovery":
+        cmd = ["crash", files, *point.args]
     elif point.kind == "tpcc":
         cmd = ["load", "--warehouses", a.warehouses]
     else:
@@ -388,7 +462,8 @@ def perf1(exe, point, files):
 
 def run(a, exe, point, v, files):
     """Runs on `files`. Returns threads, operations per second, and what to
-    add to the name of the point."""
+    add to the name of the point. The steps in MEASURES have the name of a
+    number and the number instead."""
     if point.kind == "perf1":
         return perf1(exe, point, files)
     env = point.env | v.env | {"WL_DATA_DIR": str(files)}
@@ -405,6 +480,19 @@ def run(a, exe, point, v, files):
             results.append((threads[0], number(r"purged_per_s=(\d+)", out),
                             ", with purge"))
         return results
+    if point.kind in OPERATIONS:
+        args, limit = point.args, 3600
+        if point.kind == "tables":
+            cmds = ["create", "open"]
+            limit = max(limit, *args)  # a million take hours
+        elif point.kind == "recovery":
+            cmds, args = ["recover"], args[1:2]
+        else:
+            cmds = ["resize"]
+        out = "".join(command(a, exe, [c, files, *args], point.threads, env,
+                              limit) for c in cmds)
+        return [(m[1], float(m[2]), m[3] and f": {m[3]}") for m in
+                re.finditer(r"^RESULT (\S+) (\S+) ?(.*)$", out, re.M)]
     if point.kind == "load":
         out = command(a, exe, ["load", "--records", a.records], 1, env)
         return [(1, number(r"load done in .*\((\d+) rows/sec", out), "")]
@@ -456,6 +544,8 @@ def do_step(a, name, programs, tmp, disk):
     for round_ in range(a.rounds):
         random.shuffle(points)
         for p in points:
+            if round_ >= p.rounds:
+                continue
             for v in random.sample(p.variants, len(p.variants)):
                 r = {"step": name, "point": p.name, "variant": v.name,
                      "commit": v.commit or a.head, "round": round_}
@@ -524,7 +614,8 @@ def plan(a):
         points, n, t = STEPS[name](a), 0, 0
         data, commits = set(), set()
         for p in points:
-            n += len(p.variants)
+            rounds = min(a.rounds, p.rounds)
+            n += len(p.variants) * rounds
             if p.kind == "split_cost" and p.args[-1] == "delete":
                 each = 6
             elif p.kind == "perf1":
@@ -533,20 +624,28 @@ def plan(a):
                 each = 3 + len(p.threads) * (a.seconds / 2 + 0.2)
             elif p.kind == "tpcc":
                 each = 2 * a.seconds
+            elif p.kind == "resize":
+                each = 40 + 6 * a.seconds
+            elif p.kind == "tables":
+                each = PER_TABLE * p.args[0]
+            elif p.kind == "recovery":
+                each = 3 + p.args[1] / 50
             elif p.kind == "load":
                 each = a.records / 20_000
             else:
                 each = a.warmup + a.seconds
-            t += len(p.variants) * (each + OVERHEAD)
+            t += len(p.variants) * (each + OVERHEAD) * rounds
             for v in p.variants:
-                commits.add((p.kind in ("split_cost", "perf1"), v.commit))
+                commits.add((p.kind in ("split_cost", "perf1", *OPERATIONS),
+                             v.commit))
                 data.add((p.data, *v.env.values()))
-        loads = sum(90 if d[0] == "tpcc" else 15 for d in data if d[0])
-        t = t * a.rounds + loads + BUILD * len(commits)
+        loads = sum(90 if d[0] in ("tpcc", "resize") else 15
+                    for d in data if d[0])
+        t += loads + BUILD * len(commits)
         if name in WAITS and not a.tiny:
             t += 25 * 60  # split_cost/run.py
         total += t
-        print(f"{name:9} {len(points):3} configurations, {n * a.rounds:4} "
+        print(f"{name:9} {len(points):3} configurations, {n:4} "
               f"runs, {t / 60:4.0f} min")
     print(f"together about {total / 3600:.1f} hours on a quiet machine")
 
@@ -583,10 +682,15 @@ def report(a):
                     == (point, variant, threads)}
 
         def num(x):
+            if x < 100 and name in MEASURES:
+                return f"{x:.3g}"
             return f"{x:,.0f}".replace(",", " ")
 
-        threads = sorted({r["threads"] for r in ok})
-        if name == "final":
+        # The numbers in MEASURES stay in the order of the program.
+        threads = list(dict.fromkeys(r["threads"] for r in ok))
+        if name not in MEASURES:
+            threads.sort()
+        if name == "final" or len(order) == 1:
             rows = []
             for p in points:
                 row = [p]
@@ -594,13 +698,15 @@ def report(a):
                     v = [x for o in order for x in get(p, o, t).values()]
                     row.append(num(statistics.median(v)) if v else "")
                 rows.append(row)
-            print("Operations per second by the number of threads. TPC-C: "
-                  "new orders per minute.\n")
+            print(MEASURES.get(name, "Operations per second by the number of "
+                               "threads. TPC-C: new orders per minute.")
+                  + "\n")
             k.table(["Workload", *map(str, threads)], rows)
         else:
             old, new = order
-            print("Operations per second. The difference is the median of "
-                  "the differences within a round.\n")
+            print(MEASURES.get(name, "Operations per second. The difference "
+                               "is the median of the differences within a "
+                               "round.") + "\n")
             rows = []
             for p in points:
                 for t in threads:
@@ -614,7 +720,9 @@ def report(a):
                             num(statistics.median(y.values())),
                             f"**{f(statistics.median(d))}**",
                             f"{f(min(d))} to {f(max(d))}"])
-            k.table(["Workload", "Threads", old, new, "Difference", "Range"],
+            k.table(["Workload",
+                     "Measure" if name in MEASURES else "Threads",
+                     old, new, "Difference", "Range"],
                     [[str(c).replace("-", "−") if i > 3 else c
                       for i, c in enumerate(r)] for r in rows])
         for r in rs:
@@ -646,8 +754,9 @@ def main():
                    help="which steps to run, separated by commas")
     p.add_argument("--data", default="/dev/shm",
                    help="directory for data and log, on tmpfs or on a disk")
-    p.add_argument("--disk", help="directory on a real disk for the step "
-                   "fsync, because an fsync costs nothing on tmpfs")
+    p.add_argument("--disk", help="directory on a real disk for the steps "
+                   f"{', '.join(ON_DISK)}, because an fsync costs nothing on "
+                   "tmpfs")
     p.add_argument("--out", type=Path, default=ROOT / "target/bench-round")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--seconds", type=int, default=5,
@@ -656,6 +765,9 @@ def main():
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--records", type=int, default=200_000)
     p.add_argument("--warehouses", type=int, default=8)
+    p.add_argument("--tables", default="1000,10000,100000",
+                   help="how many tables the step tables creates, separated "
+                   "by commas. A million need 64 GB on the disk")
     p.add_argument("--calm", type=float, default=2)
     p.add_argument("--plan", action="store_true", help="run nothing")
     p.add_argument("--report", action="store_true",
@@ -674,15 +786,17 @@ def main():
         a.rounds, a.seconds, a.warmup, a.records = 1, 1, 0, 2000
         a.warehouses, a.calm, a.load_mb, a.tpcc_scale = 1, 1000, 2, 0.01
         a.delete_mb, a.perf1_rows = 1, 10_000
+        a.tables = "200"
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
+    a.tables = [int(n) for n in a.tables.split(",")]
     if a.plan:
         return plan(a)
     a.out = a.out.resolve()
     if a.report:
         return write_report(a)
-    if "fsync" in a.steps and not a.disk:
-        p.error("the step fsync needs --disk")
+    if set(ON_DISK) & set(a.steps) and not a.disk:
+        p.error(f"the steps {', '.join(ON_DISK)} need --disk")
     a.out.mkdir(parents=True, exist_ok=True)
     a.head = git("rev-parse", "--short", "HEAD").decode().strip()
     dirty = git("status", "--porcelain", "-uno").decode().strip()
