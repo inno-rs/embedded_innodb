@@ -483,11 +483,10 @@ impl Srv {
         let dropped = trx.take_dropped_indexes();
         let any = !dropped.is_empty();
         for index in dropped {
-            let id = index.id;
-            self.dict.add_dropped_index(index);
             if latched {
-                self.forget_index(id);
+                self.forget_index(&index);
             }
+            self.dict.add_dropped_index(index);
         }
         any
     }
@@ -544,16 +543,18 @@ impl Srv {
         Ok(())
     }
 
-    /// Takes index `id`, or the whole table if that is dropped, out of the
+    /// Takes `index`, or the whole table if that is dropped, out of the
     /// dictionary cache and the row layer. The caller holds the X dictionary
     /// latch.
-    fn forget_index(&self, id: u64) {
-        if let Some((t, _)) = self.dict.index_find_on_id(id) {
-            if t.dropped {
+    fn forget_index(&self, index: &DroppedIndex) {
+        if let Some((t, _)) = self.dict.index_find_on_id(index.id) {
+            // Not `t.dropped`: that drop may be a later one, which can still
+            // be undone. Without the table, purge would skip its records.
+            if index.table_id != 0 {
                 self.forget_table(t.id);
                 return;
             }
-            self.dict.index_remove_from_cache(t.id, id).ok();
+            self.dict.index_remove_from_cache(t.id, index.id).ok();
             self.refresh_row_table(t.id);
         }
     }
@@ -674,11 +675,11 @@ impl Srv {
             if crate::tests::test0shuttle::bug_is_planted(
                 crate::api::api0shuttle_tests::FORGOTTEN_WITHOUT_LATCH,
             ) {
-                self.forget_index(index.id);
+                self.forget_index(index);
             }
             let give_up = self.trx_sys.closing();
             let _latch = self.dict.lock_data_dictionary_or(give_up).await?;
-            self.forget_index(index.id);
+            self.forget_index(index);
         }
         // Nobody can begin to use the index any more. A DROP INDEX had the
         // table lock, so that nobody has locks on its records.
