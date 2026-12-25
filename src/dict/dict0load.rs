@@ -230,6 +230,11 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         if row.name.as_bytes() != name {
             return Ok(None);
         }
+        // Another transaction has dropped or renamed the table, and its
+        // rollback is not finished: its rows may be back only in part.
+        if self.sys.table_being_loaded(g, row.id).is_some() {
+            return Ok(None);
+        }
         // "has unknown type": not loadable.
         let Some(flags) = row.table_flags() else { return Ok(None) };
         let mut table = DictTable::new(

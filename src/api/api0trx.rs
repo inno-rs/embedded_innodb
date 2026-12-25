@@ -1415,7 +1415,7 @@ async fn lock_table_wait_low(
 /// `ib_table_create` after the checks: the table, then its clustered
 /// index (the declared one or `GEN_CLUST_INDEX`) under an X lock, then
 /// the secondary indexes. Returns the table id.
-async fn create_table_low(
+pub(super) async fn create_table_low(
     srv: &Srv,
     trx: &Trx,
     schema: &TableSchema,
@@ -1501,7 +1501,7 @@ impl Drop for Trx {
         if *self.handed_over.get_mut() {
             return;
         }
-        // Kept until the rollback is done, as in `release`.
+        // Kept for the first try of the rollback, as in `release`.
         let latch = t.take_owner_latch();
         if t.state() == ITrxState::NotStarted && !t.is_abandoned() {
             return;
@@ -1511,11 +1511,11 @@ impl Drop for Trx {
         let Ok(_running) = srv.trx_sys.begin_operation() else { return };
         srv.trx_sys.clone().spawn(async move {
             t.wait_unfinished().await;
-            // An error is logged.
-            let _ = t.rollback_until_done(|| srv.row_env().undoer()).await;
-            drop(latch);
             // A dropped operation may have had the latch.
-            t.take_owner_latch();
+            let latch = latch.or_else(|| t.take_owner_latch());
+            let undoer = || srv.row_env().undoer();
+            // An error is logged.
+            let _ = t.rollback_until_done(latch, undoer).await;
         });
     }
 }
