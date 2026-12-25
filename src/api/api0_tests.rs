@@ -2863,6 +2863,7 @@ async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
         io.fail_ibd_opens(n_opens);
         let mut c = config_in(dir.path());
         c.set("force_recovery", CfgValue::Ulint(1)).unwrap();
+        c.set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
         let e = Engine::startup_with_backend(c, None, None, io.backend())
             .await
             .unwrap();
@@ -2876,8 +2877,9 @@ async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
         );
         let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
         trx.schema_lock_exclusive().await.unwrap();
-        // Even a drop deletes nothing before it is committed.
-        trx.table_drop("db/t").await.unwrap();
+        // Nor can the table be dropped.
+        let r = trx.table_drop("db/t").await;
+        assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
         trx.rollback().await.unwrap();
         // The background merge and purge get their turn.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;

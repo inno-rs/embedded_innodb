@@ -607,7 +607,7 @@ mod tests {
         );
         assert!(env.sys.table_get_on_id_in_cache(p.id).is_some());
         let trx = env.trx(0x412);
-        ddl.drop_database(&latch, &trx, b"db/").await.unwrap();
+        ddl.drop_database(&latch, &trx, b"db/", |_| false).await.unwrap();
         trx.commit().await.unwrap();
         assert!(env.rows(SYS_FOREIGN).await.is_empty());
         assert!(env.rows(SYS_FOREIGN_COLS).await.is_empty());
@@ -620,7 +620,9 @@ mod tests {
         assert_eq!(names, ["SYS_FOREIGN", "SYS_FOREIGN_COLS", "other/t"]);
         env.validate(0).await;
         assert_eq!(
-            ddl.drop_database(&latch, &trx, b"db").await.unwrap_err(),
+            ddl.drop_database(&latch, &trx, b"db", |_| false)
+                .await
+                .unwrap_err(),
             DictErr::InvalidInput
         );
     }

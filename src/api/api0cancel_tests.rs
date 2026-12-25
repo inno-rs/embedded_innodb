@@ -46,7 +46,8 @@ use crate::{
         test0utils::full_tests,
     },
     trx::{
-        trx0sys::TrxSysState, trx0types::TrxState as ITrxState,
+        trx0sys::TrxSysState,
+        trx0types::{TrxDictOp, TrxState as ITrxState},
         trx0undo::undo_page,
     },
 };
@@ -3510,6 +3511,56 @@ async fn start_with_a_damaged_undo_log_and_an_unreadable_table() {
     let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
 }
 
+/// A read of the definition of `db/n` fails. That is no damage: neither the
+/// clean-up after a crash of an older version nor a DROP removes the table.
+/// Then it is damaged, and a transaction from before the crash still has a lock
+/// on it, so that it can't be dropped either.
+#[tokio::test(start_paused = true)]
+async fn a_drop_of_an_unreadable_table() {
+    let (dir, page_no, columns) = crash_with_a_long_undo_log(&deep()).await;
+    damage(dir.path(), page_no);
+    remove_copies(dir.path(), columns);
+    let io = CrashIo::new();
+    io.fail_reads_of(Some(columns));
+    let db = Db::start(dir, 512, io, 0).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let drops = async || {
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let r = trx.table_drop("db/n").await;
+        trx.rollback().await.unwrap();
+        r.unwrap_err().code()
+    };
+    let id = {
+        let g = srv.dict.mutex_enter().await;
+        *srv.loader().table_ids(&g).await.unwrap().iter().max().unwrap()
+    };
+    assert_eq!(drops().await, DbErr::Error);
+    db.io.fail_reads_of(None);
+    // Only one read fails.
+    db.io.fail_read_of(columns);
+    assert_eq!(drops().await, DbErr::Error);
+    db.io.fail_read_of(columns);
+    let t = srv.trx_sys.trx_allocate();
+    let latch = srv.dict.lock_data_dictionary().await;
+    let ops = SrvDdl::new(&srv, &t).await.unwrap();
+    ops.ddl()
+        .cleanup_after_rollback(&latch, &ops.dtrx, TrxDictOp::Table, id)
+        .await
+        .unwrap_err();
+    assert!(db.io.read_of_failed());
+    drop((ops, latch));
+    t.commit().await.unwrap();
+
+    assert_eq!(db.engine.table_get_id("db/n").await.unwrap().0, id);
+    api0drop_tests::damage(&db.engine, "db/n", "no column", &["db/n"]).await;
+    assert_eq!(drops().await, DbErr::TableIsBeingUsed);
+    let r = db.engine.table_get_id("db/n").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::Corruption);
+    drop(srv);
+    let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+}
+
 /// The `n`-th read of a statement fails. The statement is then undone as a
 /// whole, and the transaction can be committed, unless the engine stops.
 #[rstest]
@@ -4208,4 +4259,114 @@ async fn no_read_view_is_opened_after_the_close() {
     assert!(t.read_view().is_none());
     trx.rollback().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The DROP of a damaged table fails at each read, or is dropped at each wait,
+/// or the engine crashes there. Then the table is there as it was, and can be
+/// dropped again. The other table is never touched.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_drop_of_a_damaged_table_stops(
+    #[values("failed", "dropped", "crash")] how: &str,
+    #[values(true, false)] own: bool,
+    #[values(true, false)] database: bool,
+) {
+    let files = {
+        let dir = tempfile::tempdir().unwrap();
+        let e = meet::start(dir.path()).await;
+        e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+        meet::create(&e, "db/t", false, 10).await;
+        meet::create(&e, "db/u", false, 20).await;
+        e.database_create("db2").await.unwrap();
+        api0drop_tests::damage(&e, "db/t", "no column", &["db/t"]).await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        dir
+    };
+    let gone = async |e: &Engine, name: &str| {
+        e.table_get_id(name).await.map_err(|e| e.code())
+            == Err(DbErr::TableNotFound)
+    };
+    let mut n = usize::from(how != "failed");
+    loop {
+        let mut db = Db::on_copy(files.path(), 512).await;
+        let before = api0drop_tests::system_rows(&db.engine).await;
+        let srv = db.engine.srv().unwrap().clone();
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        let trx = db.begin().await;
+        if !database {
+            trx.schema_lock_exclusive().await.unwrap();
+        }
+        let e = db.engine.clone();
+        let call = async {
+            match database {
+                true => e.database_drop("db").await,
+                false => trx.table_drop("db/t").await,
+            }
+        };
+        let done = if how == "failed" {
+            db.io.fail_read(n as u64);
+            let r = call.await;
+            db.io.fail_read(u64::MAX);
+            r.is_ok()
+        } else {
+            match drop_at(call, n).await {
+                Cut::Done(r) => {
+                    r.unwrap();
+                    true
+                }
+                Cut::Dropped => false,
+                Cut::Panicked(p) => panic!("{n}: {p}"),
+            }
+        };
+        if how == "crash" && !done {
+            drop(srv);
+            let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+            drop((trx, e));
+            db = Db::open(db.dir, 512).await;
+        } else {
+            srv.trx_sys.shared.unfinished.wait().await;
+            trx.commit().await.unwrap();
+            drop((srv, e));
+        }
+        let e = &db.engine;
+        // A DROP DATABASE commits, so it can have ended although nobody waited.
+        let ended = done || database && gone(e, "db/t").await;
+        assert_eq!(gone(e, "db/t").await, ended, "{n}");
+        assert_eq!(gone(e, "db/u").await, database && ended, "{n}");
+        if !ended {
+            let now = api0drop_tests::system_rows(e).await;
+            assert_eq!(now, before, "{n}");
+            assert_eq!(meet::rows(e, "db/u").await.len(), 20);
+            if database {
+                e.database_drop("db").await.unwrap();
+            } else {
+                let trx = db.begin().await;
+                trx.schema_lock_exclusive().await.unwrap();
+                trx.table_drop("db/t").await.unwrap();
+                trx.commit().await.unwrap();
+            }
+        }
+        let srv = e.srv().unwrap().clone();
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert!(!srv.dict.has_dropped_indexes(), "{n}");
+        drop(srv);
+        e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+        meet::create(e, "db/t", false, 3).await;
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+        let e = meet::start(db.dir.path()).await;
+        assert_eq!(meet::rows(&e, "db/t").await.len(), 3);
+        if !database {
+            assert_eq!(meet::rows(&e, "db/u").await.len(), 20);
+        }
+        let n_files = std::fs::read_dir(db.dir.path().join("db"));
+        let n_files = n_files.map_or(0, |d| d.count());
+        let want = if own { 2 - usize::from(database) } else { 0 };
+        assert_eq!(n_files, want, "{n}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        if done {
+            break;
+        }
+        n += 1;
+    }
+    assert!(n > 3);
 }

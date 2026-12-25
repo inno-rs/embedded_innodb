@@ -1003,8 +1003,9 @@ impl Trx {
         let name = normalize_table_name(name).into_owned();
         self.undoable(async move |srv, trx| {
             trx.lock_to_drop(&srv, &name, false).await?;
-            let key = Lookup::Name(&name);
-            let table = lookup_any_table(&srv, Some(&trx), key).await?;
+            // It is cached now, unless its definition is damaged.
+            let name = name.as_bytes();
+            let table = srv.dict.table_check_if_in_cache(name);
             if let Some(t) = &table
                 && is_hidden(&srv, Some(&trx), t.shared.ddl_trx())
             {
@@ -1014,8 +1015,10 @@ impl Trx {
             trx.mark_ddl()?;
             let taken = trx.take_latch();
             let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
-            let name = name.as_bytes();
-            let r = ops.ddl().drop_table(latch, &ops.dtrx, name, false).await;
+            let (ddl, locked) = (ops.ddl(), trx.locked_by_others(&srv)?);
+            let r = ddl
+                .drop_any_table(latch, &ops.dtrx, name, false, locked)
+                .await;
             if let Some(t) = table {
                 srv.refresh_row_table(t.id);
             }
@@ -1035,7 +1038,8 @@ impl Trx {
             let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
             let db = db.as_bytes();
             let ddl = ops.ddl();
-            let mut r = ddl.drop_database(latch, &ops.dtrx, db).await;
+            let locked = trx.locked_by_others(&srv)?;
+            let mut r = ddl.drop_database(latch, &ops.dtrx, db, locked).await;
             if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
                 r = ddl.drop_directory(&ops.dtrx, db).await;
             }
@@ -1072,7 +1076,7 @@ impl Trx {
                 false => vec![DictName::from(name.as_bytes())],
             };
             for name in names {
-                if let Some(t) = self.lookup(&name.to_string()).await? {
+                if let Some(t) = self.lookup_to_drop(srv, &name).await? {
                     let f = srv.dict.table_foreigns(&t).0.into_iter();
                     let parents = f.map(|f| f.referenced_table_name);
                     let parents: Vec<_> =
@@ -1094,14 +1098,14 @@ impl Trx {
                 }
                 for (t, parents) in now {
                     for p in parents.iter().filter(|&p| !dropped.contains(p)) {
-                        if let Some(p) = self.lookup(&p.to_string()).await?
+                        if let Some(p) = self.lookup_to_drop(srv, p).await?
                             && locked.insert((p.id, LockMode::S))
                         {
                             self.lock_table_wait(p.id, LockMode::S).await?;
                         }
                     }
                     // It may be gone after a wait. The next round sees that.
-                    let now = self.lookup(&t.name.to_string()).await?;
+                    let now = self.lookup_to_drop(srv, &t.name).await?;
                     if now.is_some_and(|n| n.id == t.id)
                         && locked.insert((t.id, LockMode::X))
                     {
@@ -1114,6 +1118,36 @@ impl Trx {
                 return Ok(());
             }
         }
+    }
+
+    /// [`Self::lookup`] for a DROP: also finds a table whose file is missing.
+    /// `None` for one with a damaged definition, which nobody can use.
+    async fn lookup_to_drop(
+        &self,
+        srv: &Srv,
+        name: &DictName,
+    ) -> Result<Option<Arc<DictTable>>> {
+        let taken = self.take_latch();
+        let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+        let g = latch.mutex_guard().ok_or(DbErr::SchemaNotLocked)?;
+        let t = match srv.loader().table_get_low(g, name.as_bytes()).await {
+            Err(e) if e.is_damage() => None,
+            r => r.map_err(ddl_err)?,
+        };
+        if let Some(t) = &t {
+            srv.refresh_row_table(t.id);
+        }
+        Ok(t.filter(|t| {
+            !t.dropped && !is_hidden(srv, Some(self), t.shared.ddl_trx())
+        }))
+    }
+
+    /// Whether another transaction has a lock on a table.
+    fn locked_by_others(&self, srv: &Srv) -> Result<impl Fn(u64) -> bool> {
+        let (own, locks) = (self.itrx()?.id(), srv.lock_sys.clone());
+        Ok(move |table_id| {
+            locks.table_locks(table_id).iter().any(|l| l.trx_id.0 != own)
+        })
     }
 
     /// The names of the tables of a database, whose name `db` ends in `/`.

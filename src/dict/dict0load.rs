@@ -91,6 +91,11 @@ pub trait DictFil: Send + Sync {
         temporary: bool,
     ) -> impl Future<Output = DictResult<bool>> + Send;
 
+    /// The name of the table for which the file of `space` is named.
+    fn table_name_of_file(&self, _space: SpaceId) -> Option<DictName> {
+        None
+    }
+
     /// Gives the file of each space the name of its table (space id and
     /// name), if it has another one: after the commit of a CREATE TABLE or
     /// RENAME, or if an older version undid a rename. If a file that belongs

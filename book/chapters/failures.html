@@ -46,6 +46,7 @@
 <tr><th>Creating the database</th><td>The error from the start</td><td>-</td><td>Repair the cause and start again. The start has deleted its new files. If the power failed or the process was killed, the files can still be there, and the next start names those that you should delete.</td></tr>
 <tr><th>A crash <a href="no-log.html">without a redo log</a></th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
 <tr><th>The file of a table, or a directory next to the data files, can't be opened</th><td><code>DB_ERROR</code> from the start</td><td>-</td><td>Repair the cause and start again. <code>force_recovery=1</code> gives up what can't be read.</td></tr>
+<tr><th>The definition of a table is damaged</th><td><code>DB_CORRUPTION</code> or another error when you open the table</td><td>All other tables</td><td>Restore a backup, or drop the table to use its name again. That works if no other table refers to it. Its pages in the system tablespace stay in use for good, because they could belong to another table. The engine never drops it by itself.</td></tr>
 </tbody></table></div>
 
 <h2>A sync that fails is not a slow sync</h2>
