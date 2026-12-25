@@ -19,9 +19,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 20 | 17 | 1 | 38 |
-| by luck | 8 | 6 | 1 | 15 |
+| by luck | 6 | 6 | 1 | 13 |
 | known bug | 2 | 0 | 0 | 2 |
-| covered | 35 | 4 | 1 | 40 |
+| covered | 37 | 4 | 1 | 42 |
 | Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
@@ -57,10 +57,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `log0log::shuttle_tests::log_wraps_during_checkpoints` lets both happen in many schedules and checks what is durable, but no planted mistake shows that it would notice a wrong fsync.
 
 ### A6. The last, partly filled block is rewritten and the rewrite is torn or lost
-- Coverage: by luck | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
 - What meets what: commit 1 is durable in block B; commit 2 rewrites B with more data; the power fails during that write.
 - Rule: commit 1 survives. This assumes that a 512-byte sector is written atomically. That holds for real disks, but not with 4 KiB physical sectors that do read-modify-write.
-- Now: `torn_log_block_ends_the_log` damages a full block by hand, and `row0pool_tests::crash_matrix` never tears within a sector. Sim should have a switch for 4 KiB sectors.
+- Now: `a_torn_write_of_the_last_log_block` puts any part of the sectors of such a write on the disk, for two sizes of the second commit. Commit 1 is there, and commit 2 only with all of its sectors. Sectors of 4 KiB are not simulated.
 
 ### A7. A commit written without an fsync, then an fsync of only the next file
 - Coverage: covered | Risk: high | Tool: Sim
@@ -465,10 +465,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the files are stamped clean only when nothing can change any more, or the next start recovers.
 
 ### G5. Shutdown without a flush, then a crash or a normal start
-- Coverage: by luck | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
 - What meets what: `NoBufpoolFlush` flushes the log only.
 - Rule: the next start recovers everything.
-- Now: `srv0engine_tests::crash_shutdown_recovers` does it with no user data and no power failure.
+- Now: `a_shutdown_without_a_flush`, with a power failure and with a normal start, after commits that were not durable before the shutdown.
 
 ## H. The mode without a log
 

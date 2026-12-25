@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 75 covered, 6 by luck, 32 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 76 covered, 5 by luck, 32 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -324,7 +324,7 @@ Reads skip such an entry, so no result is wrong. But it takes room until the row
 | T-P11 | A trim by a caller meets the background task (`run_lock`, 660). | They take turns, and none waits forever. | covered: `views_meet_retention_and_trim`; `concurrent_past_reads_match_the_model` with the real task. | exists | medium |
 | T-P12 | The crash comes after purge removed the records, before the history was truncated. | The second purge finds nothing to do and removes nothing new. | covered: `purge_resumes_after_restart` with a fake row layer, and the BLOB tests run each record twice with real rows. In a real crash: `power_failures_at_moments` (`Purge`). | Sim | high |
 | T-P13 | The crash comes between two pages of a BLOB that purge frees (`free_extern_from_undo`, 275). | Each page is freed once, and the reference in the undo record moves with it. | covered: `a_crash_in_large_values` | Sim, with larger BLOBs | high |
-| T-P14 | A purged BLOB page is used again for another value, and purge repeats the old free after a crash. | The new value is not touched. | by luck, as above. | Sim | high |
+| T-P14 | A purged BLOB page is used again for another value, and purge repeats the old free after a crash. | The new value is not touched. | covered: `a_purge_after_a_crash_spares_new_values` | Sim | high |
 | T-P15 | The undo segment is freed in one mini-transaction (`free_segment`, 618), with a log of many pages. | The mini-transaction fits into the log, and a crash leaves all or nothing. | covered for four logs of about 60 KB: `large_logs_are_freed_in_batches`. For very large ones: none. #327 had this kind of bug with BLOBs. | ordinary test: one transaction with 100 MB of undo log | medium |
 | T-P16 | Purge works on a table that is dropped, truncated or altered. | Purge skips it, and never writes to a freed or reused page. | by luck: `purge_waits_for_ddl` runs `TRUNCATE` 20 times right after a commit that wakes purge. `purge_after_truncate` tests one order. | Shuttle-row for the latch order | high |
 | T-P17 | The table object that purge finds by id is an old one (`RowEnv::tables`) after an index was added. | Purge knows all indexes. | covered: `purge_knows_a_new_index` | ordinary test | high |
