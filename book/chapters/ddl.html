@@ -50,7 +50,7 @@
 <p>From then on nobody finds the table by its name. But somebody may have opened it before. What a cursor from that time can still do depends on whether it only reads:</p>
 <div class="table">
 <table>
-<tr><th>The cursor of</th><th>Reads without a lock</th><th>Changes a row or locks one</th></tr>
+<tr><th>The cursor of</th><th>Reads without a lock</th><th>Changes a row, or locks one or the table</th></tr>
 <tr><td>Someone else, before the commit</td><td>Goes on</td><td>Waits. After a rollback it goes on, and after the commit it gets <code>DB_TABLE_NOT_FOUND</code>.</td></tr>
 <tr><td>Someone else, after the commit</td><td>Goes on until it is closed</td><td>Gets <code>DB_TABLE_NOT_FOUND</code></td></tr>
 <tr><td>The transaction that drops the table</td><td>Goes on</td><td>Gets <code>DB_TABLE_NOT_FOUND</code>, unless it rolls back to a savepoint before the drop</td></tr>
@@ -60,7 +60,7 @@
 <p>The name is free at once for the transaction itself, and for everyone else after the commit. If somebody creates a new table with that name while the old file is still there, the new file can't have its proper name yet. It keeps its <code>#ddl-</code> name until the old file is gone, and the table works all the same.</p>
 
 <h2>Who cleans up</h2>
-<p>If the transaction still holds the latch on the definitions when it commits, and nobody uses the table, the commit deletes the file itself. Otherwise the background task does it, once the last cursor is closed.</p>
+<p>If the transaction still holds the latch on the definitions when it commits, and nobody uses the table, the commit deletes the file itself. Otherwise the background task does it, once the last cursor is closed and nobody is waiting for a lock on the table any more.</p>
 <p>The file goes first and the note after it. In the other order, a crash between the two would leave a file that nothing in the system tables mentions. This way the worst case is a note without a file, and the next start simply deletes that. If a file can't be deleted, its note stays, and the next start tries again.</p>
 <p>DROP DATABASE drops all its tables like this, in a single transaction that commits by itself. It leaves one more note, for the directory. The directory goes after the last file, unless there is something else in it.</p>
 
