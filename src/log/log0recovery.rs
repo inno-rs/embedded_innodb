@@ -286,6 +286,8 @@ pub struct RecvSys {
     skip_damaged: bool,
     /// `recv_needed_recovery`.
     needed_recovery: bool,
+    /// [`RecoveryReport::max_space_id`].
+    max_space_id: u32,
     /// Hashed records per `(space, page)`, in log order.
     addrs: BTreeMap<(u32, u32), Vec<RecvRecord>>,
     /// Approximate memory used by `addrs`.
@@ -309,6 +311,7 @@ impl RecvSys {
             found_corrupt_log: false,
             skip_damaged: false,
             needed_recovery: false,
+            max_space_id: 0,
             addrs: BTreeMap::new(),
             heap_size: 0,
             n_pages_applied: 0,
@@ -503,6 +506,7 @@ impl RecvSys {
                 }
                 self.recovered_offset += len;
                 self.recovered_lsn = new_recovered_lsn;
+                self.max_space_id = self.max_space_id.max(rec.space);
                 match rec.ty {
                     MlogType::MLogDummyRecord => {}
                     // In crash recovery file operations are not replayed.
@@ -548,6 +552,7 @@ impl RecvSys {
                 }
                 for (rec, len) in recs {
                     let old_lsn = self.recovered_lsn;
+                    self.max_space_id = self.max_space_id.max(rec.space);
                     self.recovered_offset += len;
                     self.recovered_lsn =
                         recv_calc_lsn_on_data_add(old_lsn, len as u64);
@@ -785,6 +790,11 @@ pub struct RecoveryReport {
     pub n_pages_applied: usize,
     /// Number of apply batches.
     pub n_batches: usize,
+    /// The highest tablespace id in the log since the checkpoint. A new file
+    /// must get a higher one, also if the tablespace is gone: until the next
+    /// checkpoint, recovery would apply these records to the new file. (1.0.6
+    /// doesn't look at them.)
+    pub max_space_id: u32,
 }
 
 impl Recovery {
@@ -818,6 +828,7 @@ impl Recovery {
             found_corrupt_log: self.recv_sys.found_corrupt_log,
             n_pages_applied: self.recv_sys.n_pages_applied,
             n_batches: self.recv_sys.n_batches,
+            max_space_id: self.recv_sys.max_space_id,
         };
         probe!(PagesRecovered { up_to: report.recovered_lsn });
         Ok((self.log, report))

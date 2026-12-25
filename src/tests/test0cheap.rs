@@ -7,7 +7,7 @@ use std::{path::PathBuf, time::Duration};
 use tokio::time::timeout;
 
 use super::{
-    test0event::{ChangeUndone, TrxCommitted},
+    test0event::{ChangeUndone, CheckpointStarted, TrxCommitted},
     test0sim::Files,
     test0sim_engine::{
         Machine, Op, SHARED, begin, create_table, dml, read_all, scan,
@@ -1168,6 +1168,52 @@ fn a_checkpoint_before_the_file_of_a_drop_is_deleted() {
         });
         m.live(async |e| assert_eq!(n_rows_of_x(&e).await, Some(2)));
         assert!(has_file());
+    });
+}
+
+/// *Tables C15:* the table with the highest space id is dropped, and after a
+/// power failure a new table is created. The power fails again before the
+/// first checkpoint, so the log has changes of both files.
+#[test]
+fn a_space_id_in_the_log_is_not_used_again() {
+    async fn create_x(e: &Engine) -> u32 {
+        let trx = begin(e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        create_table(&trx, "db/x", TblFmt::Compact).await.unwrap();
+        trx.commit().await.unwrap();
+        e.srv().unwrap().dict.table_check_if_in_cache(b"db/x").unwrap().space
+    }
+    Machine::run(|m| {
+        let mut old = 0;
+        m.live(async |e| {
+            old = create_x(&e).await;
+            put_x(&e, 1).await;
+            let srv = e.srv().unwrap();
+            let pool = &srv.stack.pool;
+            srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+            // Recovery applies this to the page that the checkpoint wrote.
+            put_x(&e, 2).await;
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_drop("db/x").await.unwrap();
+            trx.commit().await.unwrap();
+            // Until the file is deleted, the system tables name the id.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let files = m.disk.file_names();
+            assert!(!files.iter().any(|f| f.ends_with("db/x.ibd")));
+        });
+        let checkpoint = m.events.pause_at(|_: &CheckpointStarted| true);
+        m.live(async |e| {
+            assert_eq!(create_x(&e).await, old + 1);
+            put_x(&e, 3).await;
+        });
+        drop(checkpoint);
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            let rows = scan(&e, &trx, "db/x", None).await;
+            trx.commit().await.unwrap();
+            assert_eq!(rows.into_keys().collect::<Vec<_>>(), [3]);
+        });
     });
 }
 

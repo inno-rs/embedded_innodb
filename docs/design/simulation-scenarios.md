@@ -144,6 +144,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A transaction that has read rows of a lost commit commits with Ok | tables F13 | #483 |
 | A DROP whose file can't be deleted leaves a table that nobody can use | log I6 | #366 |
 | A power failure during a DROP DATABASE can leave a table that nobody can use | log I9 | #366 |
+| After two crashes, recovery applies the log of a dropped table to a new one with the same space id, and the engine can't start any more | tables C15 | #366 |
 
 ## What the missing tests need
 

@@ -940,6 +940,9 @@ impl Srv {
         if let Some(lock) = &data.lock {
             fil.keep_locked(lock.clone());
         }
+        if let Some(r) = &report {
+            fil.set_max_space_id_if_bigger(r.max_space_id);
+        }
         let sys_name = data.files[0].0.display().to_string();
         if !fil.space_create(&sys_name, 0, 0, FilType::FilTablespace) {
             return Err(DbErr::Error);
