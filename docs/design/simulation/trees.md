@@ -174,7 +174,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | J2 | **Latch order: page 0 against the insert buffer's mutexes and its root** (`ibuf0ibuf.rs:355`, `:428`; `fsp0fsp.rs:1421`). A segment operation in space 0 frees ibuf pages before it takes page 0, but only if this mtr doesn't have it. | No circle between page 0, `pess_mutex`, `mutex`, root and bitmap. | by luck: `free_list_grows_and_excess_is_freed` is one task | Shuttle (P3) | medium |
 | J3 | **The file grows, and then the crash comes before the header's new size is logged** (`fsp0fsp.rs:1202`, `:1265`). | The size in the header is ≤ the size of the file, and the rest is used later. | by luck: Sim, engine_crash | Sim+events | medium |
 | J4 | **The header's new size survives and the longer file doesn't.** | Recovery makes the file longer, or the growth is durable first. | covered since the fix: `extended_file_is_fsynced`, and Sim | Sim | high |
-| J5 | **`set_len` fails** (`fil0fil.rs:1018`). An error of `file.size()` also leads to `set_len`. | `OutOfFileSpace`, nothing changed, and the file is never made shorter. | none | P4 | medium |
+| J5 | **`set_len` fails** (`fil0fil.rs:1018`). An error of `file.size()` also leads to `set_len`. | `OutOfFileSpace`, nothing changed, and the file is never made shorter. | covered: `a_failed_extension_changes_nothing`. Fixed: an error of `size` fails the extension | P4 | medium |
 | J6 | **Reservations of several tasks against the free extents** (`fsp0fsp.rs:2171`, `mtr0mtr.rs:334`). | With r extents reserved no other task takes the last r. | none: `reserve_free_extents_counts_margins` is one task | Shuttle (P2) | medium |
 | J7 | **Crash between the steps that free a segment** (`fseg_free_step`, `fsp0fsp.rs:2394`). | It goes on; `inode not found` is accepted, a page is never freed twice. | by luck: engine_crash, Sim | Sim+events | medium |
 | J8 | **A page is freed and allocated again, with an old image on disk, buffered inserts or a reader on its way.** | The new page never shows old bytes or old buffered rows. | covered: `ibuf0shuttle_tests::pages_are_used_again_during_merges` for the entries, with the background merge as the reader; `pool::shuttle_tests::a_created_page_is_not_read` for the old bytes | Shuttle (P3); Sim | high |
@@ -317,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 68 | 21 | 3 | 92 |
+| covered | 68 | 22 | 3 | 93 |
 | by luck | 5 | 16 | 3 | 24 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 8 | 11 | 6 | 25 |
+| none | 8 | 10 | 6 | 24 |
 | Sum | 81 | 48 | 12 | 141 |

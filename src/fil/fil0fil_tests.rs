@@ -562,6 +562,37 @@ mod tests {
         assert_eq!(io.dir_syncs(), [home]);
     }
 
+    /// If the size of a file can't be read or changed, an extension changes
+    /// nothing. The file is longer than its space, and must not get shorter.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_extension_changes_nothing(
+        #[values(("size", 10), ("set_len", 30))] (call, pages): (
+            &'static str,
+            usize,
+        ),
+    ) {
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        let id =
+            fil.create_new_single_table_space(20, "ext", 0, 4).await.unwrap();
+        let path = fil.make_ibd_filename("ext");
+        let len = || std::fs::metadata(&path).unwrap().len();
+        let long = 20 * UNIV_PAGE_SIZE as u64;
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(long).unwrap();
+        // Opens the file, which asks for its size too.
+        assert!(fil.extend_space_to_desired_size(0, id, 5).await);
+        io.fail(Some(call));
+        assert!(!fil.extend_space_to_desired_size(0, id, pages).await);
+        assert_eq!((len(), fil.space_get_size(id).await), (long, 5));
+        io.fail(None);
+        assert!(fil.extend_space_to_desired_size(0, id, pages).await);
+        let now = long.max((pages * UNIV_PAGE_SIZE) as u64);
+        assert_eq!((len(), fil.space_get_size(id).await), (now, pages));
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_io_on_one_space(fil: TestFil) {
