@@ -1084,6 +1084,8 @@ impl Log {
                 if *shared.failed.lock() {
                     return Err(DbErr::IoError);
                 }
+                // An error of a dropped fsync could be about the log.
+                let unfinished = FailedIfDropped(&shared.failed);
                 let result = async {
                     {
                         let n = &shared.stats.pending_checkpoints;
@@ -1104,9 +1106,9 @@ impl Log {
                 };
                 if let Err(e) = result.await {
                     error!("writing a checkpoint failed: {e}");
-                    *shared.failed.lock() = true;
                     return Err(e);
                 }
+                std::mem::forget(unfinished);
             }
             shared.state.lock().complete_checkpoint();
             probe!(CheckpointDone {
@@ -1372,6 +1374,15 @@ impl Log {
     }
 }
 
+/// Sets [`Shared::failed`] when it is dropped.
+struct FailedIfDropped<'a>(&'a Mutex<bool>);
+
+impl Drop for FailedIfDropped<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = true;
+    }
+}
+
 impl Shared {
     fn write_detached(&self, _lsn: Lsn, flush: bool) {
         let mut st = self.state.lock();
@@ -1406,6 +1417,8 @@ impl Shared {
             }
             st.prepare_write(flush)
         };
+        // The write can't be done again if the runtime ends and drops this.
+        let unfinished = FailedIfDropped(&self.failed);
         let files = self.files.as_ref().expect("log with files");
         let result = async {
             for op in ops {
@@ -1438,7 +1451,6 @@ impl Shared {
         if let Err(e) = result {
             // The reference treats a failed log write as fatal.
             error!("redo log write failed: {e}");
-            *self.failed.lock() = true;
             return Err(e);
         }
         let flushed = {
@@ -1446,6 +1458,7 @@ impl Shared {
             st.complete_write(flush);
             st.flushed_to_disk_lsn
         };
+        std::mem::forget(unfinished);
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::LOST_WAKE_UP) {
             let _ = self.flushed_tx.send(flushed);

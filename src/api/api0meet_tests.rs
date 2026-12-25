@@ -1924,3 +1924,54 @@ fn the_engine_outlives_its_runtime() {
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
 }
+
+/// The runtime ends while a commit waits for a write or an fsync of the log
+/// (log A14). That commit is not acknowledged. Later ones work, or say that the
+/// log can't be written any more. The next start has all that were
+/// acknowledged.
+#[rstest]
+fn the_runtime_ends_in_a_log_write(
+    #[values("write", "fsync")] held: &'static str,
+) {
+    let limit = Duration::from_secs(60);
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let io = FsyncCounter::default();
+    let first = new_rt();
+    let (e, commit) = first.block_on(async {
+        let e = Engine::startup_with_backend(
+            config_in(dir.path()),
+            Some("Barracuda"),
+            None,
+            io.backend(),
+        );
+        let e = e.await.unwrap();
+        create(&e, "db/t", false, 10).await;
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/t", (10, 10, 0)).await.unwrap();
+        io.hold(Some(held));
+        let commit = tokio::spawn(trx.commit());
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        (e, commit)
+    });
+    first.shutdown_background();
+    io.hold(None);
+    new_rt().block_on(async {
+        assert!(commit.await.is_err(), "the commit was acknowledged");
+        let next = async {
+            let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
+            insert(&e, &trx, "db/t", (11, 11, 0)).await?;
+            trx.commit().await
+        };
+        let r = tokio::time::timeout(limit, next).await;
+        let r = r.expect("a commit waits for ever").map_err(|e| e.code());
+        assert!(matches!(r, Ok(()) | Err(DbErr::Error)), "{r:?}");
+        drop(e);
+        let e = tokio::time::timeout(limit, start(dir.path())).await.unwrap();
+        let n = rows(&e, "db/t").await.len();
+        assert!(n >= 10 + usize::from(r.is_ok()), "{n}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+}
