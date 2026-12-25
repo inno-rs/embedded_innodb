@@ -1508,7 +1508,7 @@ async fn database_drop_fails_to_commit() {
     assert!(!db.dir.path().join("db/t.ibd").exists());
     drop(srv);
     let end = db.engine.shutdown(ShutdownMode::Normal);
-    tokio::time::timeout(LIMIT, end).await.unwrap().unwrap_err();
+    tokio::time::timeout(LIMIT, end).await.unwrap().unwrap();
     let db = Db::open(db.dir, 512).await;
     let empty = table(std::iter::empty());
     assert_eq!(db.table("other/a").await, Some(empty));
@@ -2135,61 +2135,25 @@ enum Unread {
     Inserts,
     /// The page of the log of the updates, which it changes next.
     Updates,
+    /// The header of the rollback segment, for the history list.
+    Header,
+    /// The page of the log that is first in the history list.
+    History,
     /// The page with the segments, to free the log of the inserts after the
     /// commit.
     Segments,
 }
 
-/// A commit can't read a page. If it has changed nothing, the transaction is
-/// rolled back. If it has changed a page, the engine stops, and the next start
-/// rolls the transaction back. After the commit, only the log of the inserts
-/// can't be freed. The transaction is never left open.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn commit_with_a_failed_read(
-    #[values(Unread::Inserts, Unread::Updates, Unread::Segments)]
-    unread: Unread,
-) {
-    use crate::{
-        buf::pool::{BufferPool, GetMode, LatchMode},
-        fsp::fsp0types::FSEG_HDR_PAGE_NO,
-        mach::mach0data::mach_read_from_4,
-        trx::trx0undo::fseg_hdr,
-    };
-    let committed = unread == Unread::Segments;
-    let old = deep();
-    let setup = Setup::new(&old, false).await;
-    let db = Db::on_copy(setup.files.path(), setup.frames).await;
-    let trx = db.begin().await;
-    let new = if committed {
-        // More than one page of undo log, which is not kept for later.
-        let ids = (0..1500).map(|i| 20_000 + i);
-        let s: Vec<_> = ids.map(|i| Stmt::Insert(i, (i, i, 10, 1))).collect();
-        run_all(&db, &trx, &s, &old).await
-    } else {
-        run_all(&db, &trx, &FIRST, &old).await
-    };
+/// Reads `db/t` until page `page_no` of the system tablespace is not in the
+/// pool, and lets its next read fail. Doesn't read the rows, for which it would
+/// need the undo log.
+async fn fail_next_read(db: &Db, page_no: u32) {
+    use crate::buf::pool::{BufferPool, GetMode, LatchMode};
     let srv = db.engine.srv().unwrap().clone();
-    let logs = trx.itrx().unwrap().undo_logs().await;
-    let undo = match unread {
-        Unread::Updates => &logs.update_undo,
-        _ => &logs.insert_undo,
-    };
-    let mut page_no = undo.as_ref().unwrap().hdr_page_no;
-    drop(logs);
-    if committed {
-        let mut io = srv.io.mtr().await.unwrap();
-        let at = fseg_hdr(page_no).off + FSEG_HDR_PAGE_NO;
-        let p = io.page(0, page_no).await.unwrap();
-        page_no = mach_read_from_4(&p[at..]);
-        io.commit().await.unwrap();
-    }
     let page = PageId { space_id: 0, page_no };
     // Clean pages leave the pool first.
     let pool = &srv.stack.pool;
     srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
-    // Reads the table until the page is not in the pool. Not its rows, for
-    // which it would need the undo log.
     let len = db.dir.path().join("db/t.ibd").metadata().unwrap().len();
     let space_id = srv.dict.tables_lru()[0].space;
     assert_ne!(space_id, 0);
@@ -2206,23 +2170,133 @@ async fn commit_with_a_failed_read(
         }
     }
     assert!(!pool.peek(page), "{page} stays in the pool");
-    drop(srv);
     db.io.fail_read_of(page_no);
+}
+
+/// A commit can't read a page. It gets all of them before it changes one, so
+/// the engine goes on, and the transaction is rolled back. After the commit,
+/// only the log of the inserts can't be freed. The transaction is never left
+/// open.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn commit_with_a_failed_read(
+    #[values(
+        Unread::Inserts,
+        Unread::Updates,
+        Unread::Header,
+        Unread::History,
+        Unread::Segments
+    )]
+    unread: Unread,
+) {
+    use crate::{
+        fsp::fsp0types::FSEG_HDR_PAGE_NO, mach::mach0data::mach_read_from_4,
+        trx::trx0undo::fseg_hdr,
+    };
+    let committed = unread == Unread::Segments;
+    let mut old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    // Keeps purge away.
+    let view = db.begin().await;
+    let mut c = db.engine.open_table("db/t", Some(&view)).await.unwrap();
+    c.first().await.unwrap();
+    drop(c);
+    let trx = db.begin().await;
+    let mut new = if committed {
+        // More than one page of undo log, which is not kept for later.
+        let ids = (0..1500).map(|i| 20_000 + i);
+        let s: Vec<_> = ids.map(|i| Stmt::Insert(i, (i, i, 10, 1))).collect();
+        run_all(&db, &trx, &s, &old).await
+    } else {
+        run_all(&db, &trx, &FIRST, &old).await
+    };
+    let srv = db.engine.srv().unwrap().clone();
+    let logs = trx.itrx().unwrap().undo_logs().await;
+    let undo = match unread {
+        Unread::Inserts | Unread::Segments => &logs.insert_undo,
+        _ => &logs.update_undo,
+    };
+    let undo = undo.as_ref().unwrap();
+    let (rseg_id, mut page_no) = (undo.rseg_id, undo.hdr_page_no);
+    drop(logs);
+    match unread {
+        Unread::Inserts | Unread::Updates => {}
+        Unread::Header => {
+            page_no = srv.trx_sys.rseg(rseg_id).unwrap().lock().await.page_no;
+        }
+        Unread::History => {
+            // Somebody else commits in the same rollback segment.
+            for id in (300..).step_by(2) {
+                let other = db.begin().await;
+                let s = [Stmt::Update(id, (id, id, 10, 3))];
+                old = run_all(&db, &other, &s, &old).await;
+                new = s[0].apply(&new);
+                let logs = other.itrx().unwrap().undo_logs().await;
+                let undo = logs.update_undo.as_ref().unwrap();
+                let at = (undo.rseg_id, undo.hdr_page_no);
+                drop(logs);
+                other.commit().await.unwrap();
+                if at.0 == rseg_id {
+                    assert_ne!(at.1, page_no);
+                    page_no = at.1;
+                    break;
+                }
+            }
+        }
+        Unread::Segments => {
+            let mut io = srv.io.mtr().await.unwrap();
+            let at = fseg_hdr(page_no).off + FSEG_HDR_PAGE_NO;
+            let p = io.page(0, page_no).await.unwrap();
+            page_no = mach_read_from_4(&p[at..]);
+            io.commit().await.unwrap();
+        }
+    }
+    drop(srv);
+    fail_next_read(&db, page_no).await;
     let r = trx.commit().await;
     assert!(db.io.read_of_failed());
     assert_eq!(r.is_ok(), committed, "{r:?}");
+    view.commit().await.unwrap();
     let now = if committed { new } else { old };
-    let reader = db.begin().await;
-    let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
-    assert_eq!(c.first().await.is_err(), unread == Unread::Updates);
-    drop(c);
-    reader.commit().await.unwrap();
-    let db = if unread == Unread::Updates {
-        db.engine.shutdown(ShutdownMode::Normal).await.unwrap_err();
-        Db::open(db.dir, 512).await
-    } else {
-        db
-    };
     let bad = db.check("db/t", &[Some(now)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A prepare can't read the page of an undo log. Then neither log is prepared,
+/// and the prepare can be repeated (T-A5).
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn prepare_with_a_failed_read(#[values(true, false)] inserts: bool) {
+    use crate::trx::{
+        trx0types::TrxState,
+        trx0undo::{TrxUndoState, Xid},
+    };
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let trx = db.begin().await;
+    let itrx = trx.itrx().unwrap().clone();
+    itrx.set_support_xa(true);
+    let new = run_all(&db, &trx, &FIRST, &old).await;
+    let states = async || {
+        let logs = itrx.undo_logs().await;
+        let logs = [&logs.insert_undo, &logs.update_undo];
+        logs.map(|u| {
+            let u = u.as_ref().unwrap();
+            (u.hdr_page_no, u.state)
+        })
+    };
+    let before = states().await;
+    fail_next_read(&db, before[usize::from(!inserts)].0).await;
+    itrx.prepare(Xid::default()).await.unwrap_err();
+    assert!(db.io.read_of_failed());
+    assert_eq!(itrx.state(), TrxState::Active);
+    assert_eq!(states().await, before);
+    itrx.prepare(Xid::default()).await.unwrap();
+    assert_eq!(states().await.map(|s| s.1), [TrxUndoState::Prepared; 2]);
+    drop(itrx);
+    trx.commit().await.unwrap();
+    let bad = db.check("db/t", &[Some(new)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }
