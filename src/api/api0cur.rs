@@ -357,9 +357,10 @@ impl<'t> Cursor<'t> {
             }
             rt.dict.shared.dec_handles();
         };
-        let index = &l.rt.indexes[self.index].dict.name;
+        // Another index can have got the name since then.
+        let index = &l.rt.indexes[self.index].dict;
         let Some(index) =
-            rt.indexes.iter().position(|i| i.dict.name == *index)
+            rt.indexes.iter().position(|i| i.dict.is_defined_as(index))
         else {
             rt.dict.shared.dec_handles();
             return Err(Error::new(DbErr::TableNotFound));
@@ -718,30 +719,47 @@ impl<'t> Cursor<'t> {
             _ => trx.statement().await?,
         };
         let srv = self.srv()?;
-        let moved = self.follow_truncate()?;
+        let not_found = |e: &_| {
+            use crate::innodb::innodb0types::DbErr;
+            matches!(e, DbErr::RecordNotFound | DbErr::EndOfIndex)
+        };
+        let r = loop {
+            let moved = self.follow_truncate()?;
+            if let Err(e) = self.check_read(&srv, trx) {
+                self.clear_prebuilt();
+                return Err(e);
+            }
+            // After the check, or a scan as of a past LSN would seem to end
+            // here.
+            if moved && dir != CurOp::MoveTo {
+                self.clear_prebuilt();
+                return Err(Error::new(DbErr::RecordNotFound));
+            }
+            let reading = srv.trx_sys.begin_read()?;
+            self.locked_by = None;
+            let l = self.live()?;
+            let r = row_search_for_client(
+                &srv.row_env(),
+                trx.itrx()?,
+                &mut l.pb,
+                mode,
+                match_mode,
+                dir,
+            )
+            .await;
+            drop(reading);
+            // If it has waited for its table lock behind a TRUNCATE, neither
+            // the lock nor the row is of the table of now.
+            let now = l.rt.dict.shared.truncated_id();
+            if l.pb.select_lock_type == LockMode::None
+                || now.is_none_or(|id| id == l.rt.dict.id)
+                || r.as_ref().is_err_and(|e| !not_found(e))
+            {
+                break r;
+            }
+        };
         let index = self.index;
-        if let Err(e) = self.check_read(&srv, trx) {
-            self.clear_prebuilt();
-            return Err(e);
-        }
-        // After the check, or a scan as of a past LSN would seem to end here.
-        if moved && dir != CurOp::MoveTo {
-            self.clear_prebuilt();
-            return Err(Error::new(DbErr::RecordNotFound));
-        }
-        let reading = srv.trx_sys.begin_read()?;
-        self.locked_by = None;
         let l = self.live()?;
-        let r = row_search_for_client(
-            &srv.row_env(),
-            trx.itrx()?,
-            &mut l.pb,
-            mode,
-            match_mode,
-            dir,
-        )
-        .await;
-        drop(reading);
         l.cache_ix = if index != 0 && l.pb.need_to_access_clustered {
             0
         } else {
@@ -753,11 +771,7 @@ impl<'t> Cursor<'t> {
             return Err(e);
         }
         if let Err(e) = r {
-            if !matches!(
-                e,
-                crate::innodb::innodb0types::DbErr::RecordNotFound
-                    | crate::innodb::innodb0types::DbErr::EndOfIndex
-            ) {
+            if !not_found(&e) {
                 // The cursor is left unpositioned after a failed search.
                 self.clear_prebuilt();
             }
