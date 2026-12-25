@@ -2035,3 +2035,61 @@ fn the_runtime_ends_in_a_page_write(
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
 }
+
+/// The runtime ends while a transaction is open, so nothing rolls it back
+/// (between N18). Once the engine is dropped, the same process can open the
+/// database again, and that start does it.
+#[rstest]
+fn the_engine_is_freed_without_its_runtime(
+    #[values("insert", "wait", "cursor", "ddl")] what: &'static str,
+) {
+    let limit = Duration::from_secs(60);
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let first = new_rt();
+    let (e, trx) = first.block_on(async {
+        let e = start(dir.path()).await;
+        create(&e, "db/t", false, 10).await;
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/t", (10, 10, 0)).await.unwrap();
+        (e, trx)
+    });
+    let mut cursor = None;
+    first.block_on(async {
+        match what {
+            "wait" => {
+                let other = e.clone();
+                let task = tokio::spawn(async move {
+                    let trx = begin(&other).await;
+                    insert(&other, &trx, "db/t", (11, 11, 0)).await?;
+                    insert(&other, &trx, "db/t", (10, 11, 0)).await
+                });
+                assert!(waits(&e, &task, 1).await);
+            }
+            "cursor" => {
+                let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+                c.set_lock_mode(LckMode::X).await.unwrap();
+                c.first().await.unwrap();
+                cursor = Some(c);
+            }
+            "ddl" => {
+                trx.schema_lock_exclusive().await.unwrap();
+                trx.table_create(&schema("db/new", false)).await.unwrap();
+            }
+            _ => {}
+        }
+    });
+    let srv = std::sync::Arc::downgrade(e.srv().unwrap());
+    let log = std::sync::Arc::downgrade(&e.srv().unwrap().log);
+    first.shutdown_timeout(limit);
+    drop(cursor);
+    drop(trx);
+    drop(e);
+    assert_eq!((srv.strong_count(), log.strong_count()), (0, 0));
+    new_rt().block_on(async {
+        let e = tokio::time::timeout(limit, start(dir.path())).await.unwrap();
+        assert_eq!(rows(&e, "db/t").await.len(), 10);
+        assert!(e.open_table("db/new", None).await.is_err());
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+}

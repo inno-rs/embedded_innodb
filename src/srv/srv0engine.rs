@@ -391,6 +391,12 @@ pub struct Srv {
     shutting_down: tokio::sync::Mutex<()>,
 }
 
+impl Drop for Srv {
+    fn drop(&mut self) {
+        self.lock_sys.forget_trxs();
+    }
+}
+
 impl std::fmt::Debug for Srv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Srv").field("data_home", &self.cfg.data_home).finish()
