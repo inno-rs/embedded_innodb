@@ -77,13 +77,14 @@ pub trait SysTableReader: Send + Sync {
 /// [`crate::dict::dict0adapt::DictAdapters`] implements it over the
 /// tablespace registry.
 pub trait DictFil: Send + Sync {
-    /// Whether space `space` of table `name` exists or could be opened.
+    /// Whether space `space` of table `name` exists or could be opened. An
+    /// error if that is not known, because its file could not be read.
     fn space_for_table_exists(
         &self,
         space: SpaceId,
         name: &DictName,
         temporary: bool,
-    ) -> impl Future<Output = bool> + Send;
+    ) -> impl Future<Output = DictResult<bool>> + Send;
 
     /// Gives the file of each space the name of its table (space id and
     /// name), if a rename that was rolled back or that a crash cut short has
@@ -108,8 +109,8 @@ impl DictFil for AssumeSpacesExist {
         _space: SpaceId,
         _name: &DictName,
         _temporary: bool,
-    ) -> bool {
-        true
+    ) -> DictResult<bool> {
+        Ok(true)
     }
 }
 
@@ -235,10 +236,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         if row.space != 0 {
             let temporary =
                 (flags >> DICT_TF2_SHIFT) & DICT_TF2_TEMPORARY != 0;
-            table.ibd_file_missing = !self
-                .fil
-                .space_for_table_exists(row.space, &table.name, temporary)
-                .await;
+            table.ibd_file_missing =
+                !self.space_exists(row.space, &table.name, temporary).await?;
         }
         self.load_columns(g, &mut table).await?;
         let table = self.sys.table_add_to_cache(table)?;
@@ -253,6 +252,20 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             Err(_) => {}
         }
         Ok(self.sys.table_get_on_id_in_cache(table.id))
+    }
+
+    /// [`DictFil::space_for_table_exists`]. With `force_recovery`, a table
+    /// whose file can't be read is loaded like one without a file.
+    async fn space_exists(
+        &self,
+        space: SpaceId,
+        name: &DictName,
+        temporary: bool,
+    ) -> DictResult<bool> {
+        match self.fil.space_for_table_exists(space, name, temporary).await {
+            Err(_) if self.force_recovery => Ok(false),
+            r => r,
+        }
     }
 
     /// `dict_load_columns`.
@@ -468,11 +481,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             // MIX_LEN holds DICT_TF2 only for COMPACT rows.
             let temporary = row.n_cols & 0x8000_0000 != 0
                 && row.mix_len & DICT_TF2_TEMPORARY != 0;
-            if self
-                .fil
-                .space_for_table_exists(row.space, &row.name, temporary)
-                .await
-            {
+            if self.space_exists(row.space, &row.name, temporary).await? {
                 found.push((row.space, row.name));
             } else if !temporary {
                 missing.push(row.name);

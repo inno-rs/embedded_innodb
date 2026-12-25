@@ -691,6 +691,7 @@ pub(crate) async fn a_waiter_leaves_a_page_that_is_gone<F: PoolFactory>() {
     drop(holder);
     p.drop_space(SPACE).await.unwrap();
     // `VmPool` gives the memory of the dropped space to the next one.
+    assert!(env.fil.space_create("s", SPACE + 1, 0, FilType::FilTablespace));
     p.space_added(SPACE + 1, SPACE_PAGES).unwrap();
     let other = PageId { space_id: SPACE + 1, page_no: 1 };
     let other = p.create(other).await.unwrap();

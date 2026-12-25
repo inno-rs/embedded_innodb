@@ -48,7 +48,7 @@ use super::{
     api::{BufPoolConfig, LatchMode},
     backend::{Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
     buddy::BuddyBlock,
-    core::{Counters, PoolCore},
+    core::PoolCore,
     evict::{Clock, Evictor, MidpointLru},
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
     vm_ops::{VmError, VmOps, coalesce},
@@ -172,16 +172,11 @@ impl<E: Evictor> Pool<VmBackend<E>> {
 
 impl<E: Evictor> VmBackend<E> {
     /// Addresses of `id`, growing the space's segments on demand (a miss
-    /// or create on a page beyond the reserved range). The space must
-    /// exist in `fil`.
+    /// or create on a page beyond the reserved range). The caller has
+    /// acquired the space.
     fn locate_or_grow(&self, id: PageId) -> Result<PageAddr<'_>, DbErr> {
         if let Some(a) = self.space.locate(id) {
             return Ok(a);
-        }
-        if self.base.flush.fil.space_get_by_id(id.space_id).is_none() {
-            // Counted like the failed read HashPool performs here.
-            Counters::inc(&self.base.core.counters.read_errors);
-            return Err(DbErr::TablespaceDeleted);
         }
         self.space.ensure(id.space_id, u64::from(id.page_no) + 1)?;
         Ok(self.space.locate(id).expect("segment just ensured"))

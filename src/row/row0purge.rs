@@ -416,6 +416,13 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
 impl RowPurger {
     /// `row_purge` for one undo record.
     pub async fn purge_rec(&self, rec: &PurgeRec) -> Result<(), DbErr> {
+        if let Some(stack) = self.env.io.pool_stack()
+            && stack.env.fil.files_unread()
+        {
+            // The record can be of a table that only can't be read now. The
+            // next start purges it.
+            return Err(DbErr::Interrupted);
+        }
         let pars = &rec.pars;
         let rec_type = pars.rec_type;
         let updated_extern = pars.updated_extern;

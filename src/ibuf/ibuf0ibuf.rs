@@ -700,7 +700,7 @@ impl Ibuf {
                     1,
                 )
                 > ibuf_index_page_calc_free_from_bits_low(
-                    self.space_zip_size(page.space_id),
+                    bm.space_zip_size(page.space_id)?,
                     bits,
                 )
             {
@@ -913,11 +913,16 @@ impl Ibuf {
         let stack = self.stack()?;
         let mut live = Vec::with_capacity(pages.len());
         for &p in pages {
-            if stack.env.fil.space_get_by_id(p.space_id).is_none() {
+            let space = stack.env.fil.acquire(p.space_id).await;
+            if matches!(space, Err(DbErr::TablespaceDeleted)) {
                 // buf_read_ibuf_merge_pages: the tablespace was deleted;
                 // remove the page's entries.
                 self.merge_or_delete_for_page(&mut None, p, false).await?;
-            } else if sync && self.merges_allowed() && stack.pool.peek(p) {
+                continue;
+            }
+            // After any other error the entries stay.
+            space?;
+            if sync && self.merges_allowed() && stack.pool.peek(p) {
                 // Resident already (1.0.6 skips it; the entries would
                 // wait for its next read): merge now. Only without
                 // latches, which the synchronous contraction holds.
@@ -1224,7 +1229,9 @@ pub(crate) async fn read_seg_used<IO: FilePages + ?Sized>(
 }
 
 impl Ibuf {
-    /// The compressed page size of `space` (0: uncompressed or unknown).
+    /// The compressed page size of `space`, 0 if it is uncompressed or not
+    /// loaded. Then [`ibuf_page_never_buffered`] can say no by mistake, but
+    /// never yes.
     pub(crate) fn space_zip_size(&self, space: SpaceId) -> usize {
         self.stack
             .upgrade()

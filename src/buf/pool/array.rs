@@ -54,7 +54,7 @@ use super::{
     api::{BufPoolConfig, LatchMode},
     backend::{Fix, Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
     buddy::BuddyBlock,
-    core::{Counters, PoolCore},
+    core::PoolCore,
     evict::{Clock, Evictor, MidpointLru},
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
     sync::{AtomicU32, fence},
@@ -352,15 +352,10 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
         }
     }
 
-    /// Room for the entry of `id`, whose space must exist.
+    /// Room for the entry of `id`.
     fn prepare(&self, id: PageId) -> Result<(), DbErr> {
         if self.entries.get(id).is_some() {
             return Ok(());
-        }
-        if self.base.flush.fil.space_get_by_id(id.space_id).is_none() {
-            // Counted like the failed read HashPool performs here.
-            Counters::inc(&self.base.core.counters.read_errors);
-            return Err(DbErr::TablespaceDeleted);
         }
         self.entries.ensure(id.space_id, u64::from(id.page_no) + 1)
     }

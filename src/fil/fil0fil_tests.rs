@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(len, (200 * zip_size).max(4 * UNIV_PAGE_SIZE) as u64);
         // Reopen: the size is the file's bytes in compressed pages.
         assert!(fil.space_free(id));
-        assert!(fil.open_single_table_tablespace(id, "zt").await);
+        assert!(fil.open_single_table_tablespace(id, "zt").await.unwrap());
         assert_eq!(fil.space_zip_size(id), Some(zip_size));
         assert_eq!(fil.space_get_size(id).await as u64, len / zip_size as u64);
         assert_eq!(fil.read(id, 3, 0, zip_size).await.unwrap(), b);
@@ -493,6 +493,27 @@ mod tests {
         assert!(fil.extend_space_to_desired_size(0, id, 5).await);
         assert_eq!(fil.space_get_size(id).await, 10);
         assert!(!fil.extend_space_to_desired_size(0, 999, 5).await);
+    }
+
+    /// Only a space that isn't there is `TablespaceDeleted`.
+    #[rstest]
+    #[tokio::test]
+    async fn dropped_and_failed_are_different(fil: TestFil) {
+        let gone = Some(DbErr::TablespaceDeleted);
+        assert_eq!(fil.acquire(20).await.err(), gone);
+        assert!(fil.loaded(20).is_none());
+        // Of unknown size, so the file has to be opened. A directory can't.
+        let path = fil.make_ibd_filename("t");
+        assert!(fil.space_create(&path, 20, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&path, 0, 20, false));
+        assert_eq!(fil.acquire(20).await.err(), gone);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(fil.acquire(20).await.err(), Some(DbErr::IoError));
+        let r = fil.open_single_table_tablespace(21, "t").await;
+        assert_eq!(r, Err(DbErr::IoError));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, vec![0; 3 * UNIV_PAGE_SIZE]).unwrap();
+        assert_eq!(fil.acquire(20).await.unwrap().size_in_pages(), 3);
     }
 
     /// The new size is durable before anyone sees it: a log record with it

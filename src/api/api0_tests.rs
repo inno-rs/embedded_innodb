@@ -13,7 +13,7 @@ use super::{
 use crate::{
     buf::pool::api::PoolImpl,
     srv::{KeyFormat, PageFormat},
-    tests::test0utils::key_formats,
+    tests::{test0crash::CrashIo, test0utils::key_formats},
 };
 
 #[test]
@@ -2616,6 +2616,122 @@ async fn crash_with_ddl_and_buffered_inserts_keeps_the_index_whole() {
     let e = restart(dir.path()).await;
     assert_eq!(count_rows(&e, None).await, 5001);
     assert_eq!(count_rows(&e, Some("by_b")).await, 5001);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `db/t` with 5000 rows and a committed one, whose entry of `by_b` is in the
+/// insert buffer, and one of a transaction that was open at the crash. Row 0 is
+/// deleted, but not purged, because a view is open. Returns the table's id.
+async fn crash_with_buffered_and_open_inserts(dir: &std::path::Path) -> u64 {
+    let insert = async |e: &Engine, trx: &Trx, a: u32| {
+        let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, a).unwrap();
+        row.write_u32(1, 6).unwrap();
+        c.insert_row(&row).await.unwrap();
+    };
+    let e = Engine::startup(config_in(dir), None).await.unwrap();
+    create_filled_table(&e, 5000).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    // No page of the index is in the pool.
+    let e = restart(dir).await;
+    let view = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&view)).await.unwrap();
+    c.first().await.unwrap();
+    drop(c);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    c.delete_row().await.unwrap();
+    drop(c);
+    insert(&e, &trx, 10_000).await;
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    insert(&e, &trx, 10_001).await;
+    assert!(!e.srv().unwrap().ibuf.data().empty, "nothing was buffered");
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop((trx, view));
+    id
+}
+
+/// Recovery can open the file of a table, but then the engine can't. It must
+/// not take the table for a dropped one: that would delete its entries in the
+/// insert buffer, and skip the undo of its open transactions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_be_opened_is_not_a_dropped_table() {
+    let dir = tempfile::tempdir().unwrap();
+    crash_with_buffered_and_open_inserts(dir.path()).await;
+    let io = CrashIo::new();
+    io.fail_ibd_opens(1);
+    let (c, pool) = (config_in(dir.path()), PoolImpl::Hash);
+    let r = Engine::startup_with_backend(c, None, pool, io.backend()).await;
+    let code = r.as_ref().err().map(|e| e.code());
+    if let Ok(e) = r {
+        // Whatever it takes for dropped is lost now.
+        e.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+
+    let e = restart(dir.path()).await;
+    let n = (count_rows(&e, None).await, count_rows(&e, Some("by_b")).await);
+    assert_eq!(n, (5000, 5000));
+    assert_eq!(code, Some(DbErr::Error));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// With `force_recovery` the engine starts without the file, but keeps the
+/// entries in the insert buffer and the undo records for the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_id = crash_with_buffered_and_open_inserts(dir.path()).await;
+    // First only recovery can open the file. Then its log is applied, and
+    // it can't be opened at all.
+    for n_opens in [1, 0] {
+        let io = CrashIo::new();
+        io.fail_ibd_opens(n_opens);
+        let mut c = config_in(dir.path());
+        c.set("force_recovery", CfgValue::Ulint(1)).unwrap();
+        let pool = PoolImpl::Hash;
+        let e = Engine::startup_with_backend(c, None, pool, io.backend())
+            .await
+            .unwrap();
+        // The transaction that is not rolled back keeps its lock, so no
+        // index can be created without the rows it has changed.
+        let locks = e.srv().unwrap().lock_sys.table_locks(table_id);
+        assert_eq!(locks.len(), 1);
+        assert_eq!(
+            e.open_table("db/t", None).await.err().map(|e| e.code()),
+            Some(DbErr::TableNotFound)
+        );
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        assert!(trx.table_drop("db/t").await.is_err());
+        trx.rollback().await.unwrap();
+        // The background merge and purge get their turn.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+
+    let e = restart(dir.path()).await;
+    let n = (count_rows(&e, None).await, count_rows(&e, Some("by_b")).await);
+    assert_eq!(n, (5000, 5000));
+    let srv = e.srv().unwrap().clone();
+    let mut purger = srv.row_env().purger();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    let rt = srv.row_table(e.table_get_id("db/t").await.unwrap().0).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    for index in &rt.indexes {
+        let recs = crate::row::row0test::scan(&mut io, index).await;
+        assert_eq!(recs.len(), 5000, "not purged");
+    }
+    drop(io);
+    drop((purger, srv));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

@@ -140,23 +140,28 @@ impl Ibuf {
     ) -> Result<(), DbErr> {
         if self.force_recovery() >= RECOVERY_NO_IBUF_MERGE
             || trx_sys_hdr_page(page.space_id, page.page_no)
-            || ibuf_page_never_buffered(
-                page.space_id,
-                self.space_zip_size(page.space_id),
-                page.page_no,
-            )
         {
             return Ok(());
         }
         let stack = self.stack()?;
+        // A failure says nothing about the entries: they stay.
+        let space = match stack.env.fil.acquire(page.space_id).await {
+            Ok(s) => Some(s),
+            Err(DbErr::TablespaceDeleted) => None,
+            Err(e) => return Err(e),
+        };
+        let zip_size = space.as_ref().map_or(0, |s| s.zip_size());
+        if ibuf_page_never_buffered(page.space_id, zip_size, page.page_no) {
+            return Ok(());
+        }
         let mut pending = None;
         if update_bitmap {
-            match self.pending_merges_inc(&stack, page.space_id) {
+            match space.and_then(|s| self.pending_merges_inc(s.id)) {
                 None => {
-                    // The tablespace is being dropped, which deletes its
-                    // entries. 1.0.6 deletes them here, too. But then one
-                    // of the two can miss an entry that it wants to delete,
-                    // and take that for a corruption.
+                    // The tablespace is gone or being dropped, and the drop
+                    // deletes its entries. 1.0.6 deletes them here, too. But
+                    // then one of the two can miss an entry that it wants to
+                    // delete, and take that for a corruption.
                     *block = None;
                     #[cfg(all(test, innodb_shuttle))]
                     if bug_is_planted(DELETED_TWICE) {
@@ -360,11 +365,12 @@ impl Ibuf {
                 .restore_position(&mut mtr, &self.index, BTR_MODIFY_TREE)
                 .await?
             {
-                if stack.env.fil.space_get_by_id(space).is_none() {
+                match stack.env.fil.acquire(space).await {
                     // The tablespace was dropped; another thread may have
                     // deleted the entry.
-                    return Ok(());
-                }
+                    Err(DbErr::TablespaceDeleted) => return Ok(()),
+                    r => r?,
+                };
                 tracing::error!(space, "ibuf cursor restoration fails");
                 return Err(DbErr::Corruption);
             }
@@ -477,15 +483,10 @@ impl Ibuf {
         r
     }
 
-    /// `fil_inc_pending_ibuf_merges`: `None` if the tablespace is gone or
-    /// being dropped; otherwise a token that keeps a merge counted until
+    /// `fil_inc_pending_ibuf_merges`: `None` if the tablespace is being
+    /// dropped; otherwise a token that keeps a merge counted until
     /// dropped.
-    fn pending_merges_inc(
-        &self,
-        stack: &PoolStack,
-        space: SpaceId,
-    ) -> Option<PendingMerge<'_>> {
-        stack.env.fil.space_get_by_id(space)?;
+    fn pending_merges_inc(&self, space: SpaceId) -> Option<PendingMerge<'_>> {
         let mut m = self.pending.lock();
         if m.dropping.contains(&space) {
             return None;

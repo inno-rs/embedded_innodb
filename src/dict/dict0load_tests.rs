@@ -19,7 +19,7 @@ mod tests {
                 dict_boot,
             },
             dict0dict::DictSys,
-            dict0err::DictErr,
+            dict0err::{DictErr, DictResult},
             dict0load::{AssumeSpacesExist, DictFil, DictLoader},
             dict0mem::*,
             dict0rec::*,
@@ -326,8 +326,8 @@ mod tests {
             _: SpaceId,
             _: &DictName,
             _: bool,
-        ) -> bool {
-            false
+        ) -> DictResult<bool> {
+            Ok(false)
         }
     }
 

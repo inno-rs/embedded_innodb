@@ -63,7 +63,10 @@ use crate::tests::test0rules::{Plant, is_planted};
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::buf0checksum::buf_page_check,
-    fil::{fil0fil::Fil, fil0types::FilHeader},
+    fil::{
+        fil0fil::{Fil, FilSpace},
+        fil0types::FilHeader,
+    },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     os::os0io::RawBuf,
     page::page0types::{PageWrite, Unlogged, set},
@@ -267,10 +270,15 @@ impl PoolBase {
         self.free_zip_block(old);
     }
 
-    /// The compressed page size of `id`'s space (0: uncompressed, or the
-    /// space is unknown and the read will fail).
-    fn zip_size_of(&self, id: PageId) -> usize {
-        self.flush.fil.space_zip_size(id.space_id).unwrap_or(0)
+    /// The space of a page that is about to come into the pool. An error
+    /// counts as a failed read.
+    async fn acquire_space(
+        &self,
+        space: SpaceId,
+    ) -> Result<Arc<FilSpace>, DbErr> {
+        self.flush.fil.acquire(space).await.inspect_err(|_| {
+            Counters::inc(&self.core.counters.read_errors);
+        })
     }
 
     /// The pages of `space` in the pool.
@@ -378,7 +386,7 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
     // ---- pages coming and going ----
 
     /// Before `id` is first read or created: whatever has to exist for
-    /// [`publish`](Self::publish).
+    /// [`publish`](Self::publish). The caller knows that its space exists.
     fn prepare(&self, _id: PageId) -> Result<(), DbErr> {
         Ok(())
     }
@@ -450,7 +458,7 @@ impl<B: PoolBackend> super::rea::ReadAheadPool for B {
     }
 
     fn space_size(&self, space: u32) -> Option<(u32, usize)> {
-        let s = self.base().flush.fil.space_get_by_id(space)?;
+        let s = self.base().flush.fil.loaded(space)?;
         Some((s.size_in_pages() as u32, s.zip_size()))
     }
 
@@ -622,8 +630,9 @@ impl<B: PoolBackend> Pool<B> {
         id: PageId,
         latch: LatchMode,
     ) -> Result<Option<Place<'_>>, DbErr> {
+        let space = self.base().acquire_space(id.space_id).await?;
         self.inner.prepare(id)?;
-        let (b, zip) = self.alloc(id).await?;
+        let (b, zip) = self.alloc(space.zip_size()).await?;
         let Some(Found { page, pin }) = self.inner.publish(id, b, zip, true)
         else {
             return Ok(None);
@@ -651,13 +660,12 @@ impl<B: PoolBackend> Pool<B> {
         self.base().rt.spawn(Box::pin(task));
     }
 
-    /// A free descriptor for `id` and, in a compressed space, the block
-    /// for its image. Evicts (and flushes) if nothing is free.
+    /// A free descriptor and, in a compressed space (`zip_size` not 0), the
+    /// block for the image. Evicts (and flushes) if nothing is free.
     async fn alloc(
         &self,
-        id: PageId,
+        zip_size: usize,
     ) -> Result<(DescId, (usize, Option<BuddyBlock>)), DbErr> {
-        let zip_size = self.base().zip_size_of(id);
         let block = self.zip_block(zip_size).await?;
         match self.alloc_desc().await {
             Ok(b) => Ok((b, (zip_size, block))),
@@ -741,6 +749,8 @@ impl<B: PoolBackend> Pool<B> {
     async fn create_page(&self, id: PageId) -> Result<Place<'_>, DbErr> {
         debug_assert!(holds_no_pool_lock());
         let core = &self.base().core;
+        let zip_size =
+            self.base().acquire_space(id.space_id).await?.zip_size();
         loop {
             self.inner.prepare(id)?;
             let resident = self.latch_resident(id, LatchMode::Exclusive).await;
@@ -750,12 +760,11 @@ impl<B: PoolBackend> Pool<B> {
                 Some(page) => {
                     // SAFETY: U3: X held on the page.
                     let block = unsafe { core.zip_take_block(page.b) };
-                    let zip_size = self.base().zip_size_of(id);
                     self.base().install_zip(page.b, (zip_size, block));
                     page
                 }
                 None => {
-                    let (b, zip) = self.alloc(id).await?;
+                    let (b, zip) = self.alloc(zip_size).await?;
                     let Some(new) = self.inner.publish(id, b, zip, false)
                     else {
                         continue;
@@ -797,10 +806,16 @@ impl<B: PoolBackend> Pool<B> {
         let core = &self.base().core;
         let mut started = 0;
         for &id in ids {
-            if self.inner.prepare(id).is_err() || self.inner.peek(id) {
+            if self.inner.peek(id) {
                 continue;
             }
-            let zip_size = self.base().zip_size_of(id);
+            let Some(space) = self.base().flush.fil.loaded(id.space_id) else {
+                continue;
+            };
+            if self.inner.prepare(id).is_err() {
+                continue;
+            }
+            let zip_size = space.zip_size();
             let block = if zip_size == 0 {
                 None
             } else if let Some(z) = core.buddy_try_alloc(zip_size) {

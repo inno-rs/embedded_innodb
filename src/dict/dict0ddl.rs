@@ -85,7 +85,7 @@ where
             && !self
                 .fil
                 .space_for_table_exists(row.space, &row.name, false)
-                .await
+                .await?
         {
             return Ok(());
         }
@@ -191,7 +191,10 @@ where
             return Err(DictErr::Error);
         }
         if space > 0
-            && self.fil.space_for_table_exists(space, &table.name, false).await
+            && self
+                .fil
+                .space_for_table_exists(space, &table.name, false)
+                .await?
             && !self.fil.delete_tablespace(space).await
         {
             return Err(DictErr::Error);
@@ -486,7 +489,7 @@ where
                 && !self
                     .fil
                     .space_for_table_exists(space, &table.name, false)
-                    .await
+                    .await?
             {
                 continue;
             }
@@ -743,7 +746,7 @@ where
             && self
                 .fil
                 .space_for_table_exists(row.space, &row.name, false)
-                .await
+                .await?
         {
             self.fil.delete_tablespace(row.space).await;
         }

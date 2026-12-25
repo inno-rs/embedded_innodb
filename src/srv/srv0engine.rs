@@ -96,7 +96,7 @@ use crate::{
         mtr0mtr::{LogSink, MtrEnv},
     },
     os::{
-        os0file::{CreateMode, OsErrorKind},
+        os0file::{CreateMode, OsError, OsErrorKind},
         os0io::{
             FlaggedBackend, IoBackend, IoFile, default_backend, find_ibd_files,
         },
@@ -572,28 +572,58 @@ async fn open_or_create_data_files(
 
 /// The `.ibd` files directly under the subdirectories of `data_dir`, with
 /// their space ids (`fil_load_single_table_tablespaces`).
+///
+/// A file that can't be read is an error, as in 1.0.6. The engine would take
+/// its tablespace for a dropped one, and throw away the buffered entries and
+/// the undo records. With `force` it is left out, and the second result is
+/// `true`: see [`Fil::set_files_unread`].
 async fn find_single_table_spaces(
     backend: &dyn IoBackend,
     data_dir: &std::path::Path,
-) -> Vec<(PathBuf, SpaceId, u32, usize)> {
-    let paths =
-        find_ibd_files(backend, data_dir, true).await.unwrap_or_default();
+    new_db: bool,
+    force: bool,
+) -> Result<(Vec<(PathBuf, SpaceId, u32, usize)>, bool), DbErr> {
+    let mut unread = false;
+    let mut failed = |e: OsError| {
+        if force {
+            warn!("going on without some tablespace: {e}");
+            unread = true;
+            return Ok(());
+        }
+        error!("cannot look for tablespaces: {e}");
+        Err(DbErr::IoError)
+    };
+    let paths = find_ibd_files(backend, data_dir, new_db).await;
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(e) => {
+            failed(e)?;
+            find_ibd_files(backend, data_dir, true).await?
+        }
+    };
     let mut out = Vec::new();
     for p in paths {
-        let Ok(file) = backend.open(p.clone(), CreateMode::OsFileOpen).await
-        else {
-            continue;
+        let read = async {
+            let file = backend.open(p.clone(), CreateMode::OsFileOpen).await?;
+            let bytes = file.size().await?;
+            let len = PAGE_ZIP_MIN_SIZE.min(bytes as usize);
+            let page = file.read_exact_at(vec![0u8; len], 0).await?;
+            Ok((bytes, page))
+        };
+        let (bytes, page) = match read.await {
+            Ok(r) => r,
+            Err(e) => {
+                failed(e)?;
+                continue;
+            }
         };
         // The space id and flags are in the first bytes of page 0, which
         // is only zip_size bytes in a compressed space (a new 1K or 2K one
         // is smaller than UNIV_PAGE_SIZE).
-        let bytes = file.size().await.unwrap_or(0);
-        let Ok(page) =
-            file.read_exact_at(vec![0u8; PAGE_ZIP_MIN_SIZE], 0).await
-        else {
+        if page.len() < PAGE_ZIP_MIN_SIZE {
             warn!("{} is too small to be a tablespace; ignored", p.display());
             continue;
-        };
+        }
         let space = mach_read_from_4(&page[FSP_SPACE_ID_OFFSET..]);
         if space == 0 || space == u32::MAX {
             warn!("{} has an invalid space id {space}; ignored", p.display());
@@ -609,7 +639,7 @@ async fn find_single_table_spaces(
         let pages = (bytes / fsp_page_size(zip_size) as u64) as usize;
         out.push((p, space, flags, pages));
     }
-    out
+    Ok((out, unread))
 }
 
 impl Srv {
@@ -665,7 +695,13 @@ impl Srv {
                     .iter()
                     .map(|f| f.name.as_str())
                     .collect();
-                FilePageStore::open_dir(&*backend, &data_dir, &names).await?
+                FilePageStore::open_dir_or_skip(
+                    &*backend,
+                    &data_dir,
+                    &names,
+                    cfg.force_recovery > 0,
+                )
+                .await?
             };
             let r = srv_start_log_and_recover(
                 &*log_backend,
@@ -712,9 +748,21 @@ impl Srv {
             sys_size += size;
         }
         let mut ibd_spaces = Vec::new();
-        for (path, space, flags, pages) in
-            find_single_table_spaces(&*backend, &data_dir).await
-        {
+        let (found, files_unread) = find_single_table_spaces(
+            &*backend,
+            &data_dir,
+            data.create_new_db,
+            cfg.force_recovery > 0,
+        )
+        .await?;
+        if files_unread {
+            warn!(
+                "until all files can be read, nothing is purged and no \
+                 recovered transaction is rolled back"
+            );
+            fil.set_files_unread();
+        }
+        for (path, space, flags, pages) in found {
             let p = path.display().to_string();
             if fil.space_get_by_id(space).is_some() {
                 warn!(
@@ -911,7 +959,14 @@ impl Srv {
         // recv_recovery_from_checkpoint_finish:
         // trx_rollback_or_clean_recovered(FALSE), the dictionary
         // transactions first, synchronously.
-        let recovered = srv.rollback_recovered_dict_trxs(recovered).await?;
+        // Not if a file could not be read: the undo of its table would be
+        // skipped. The next start does it. Until then all recovered
+        // transactions keep their table locks.
+        let recovered = if files_unread {
+            recovered
+        } else {
+            srv.rollback_recovered_dict_trxs(recovered).await?
+        };
         // The tables, for the rollback of recovered transactions and purge.
         srv.load_dictionary().await?;
         // recv_recovery_rollback_active: the hook, then the temporary
@@ -922,7 +977,9 @@ impl Srv {
             if let Some(hook) = s.pre_rollback_hook {
                 hook();
             }
-            srv.drop_all_temp_indexes_and_tables().await?;
+            if !files_unread {
+                srv.drop_all_temp_indexes_and_tables().await?;
+            }
         }
 
         // Before anybody can create an index or truncate a table.
@@ -932,7 +989,7 @@ impl Srv {
         }
 
         // 6. Background work.
-        let rollback = if recovered.is_empty() {
+        let rollback = if recovered.is_empty() || files_unread {
             None
         } else {
             info!(
@@ -1331,8 +1388,9 @@ impl Srv {
             if let Some(b) = t.ibuf.take() {
                 b.stop().await;
             }
-            // srv_fast_shutdown 0 merges the whole insert buffer.
-            if mode == SrvShutdown::Normal {
+            // srv_fast_shutdown 0 merges the whole insert buffer. Entries
+            // for a file that can't be read have to stay.
+            if mode == SrvShutdown::Normal && !self.fil.files_unread() {
                 note(
                     self.ibuf
                         .shutdown_merge(cfg_io_capacity(self))
