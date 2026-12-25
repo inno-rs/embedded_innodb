@@ -623,7 +623,8 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | `force_recovery=6` | Writes no file and leaves the log as it is | Starts a new log over the old one |
 | `force_recovery` with a new database | Is ignored | |
 | The file of a table can't be opened | The start gives `DB_ERROR` | Ends the process |
-| The directory of a database can't be read | The start gives `DB_ERROR`, and the log of the engine names the directory | Goes on without its tables |
+| The directory of a database can't be read | The start gives `DB_ERROR`, because there can be tables in it, and the log of the engine names the directory. `lost+found` is left out. | Goes on without its tables |
+| A start fails while it creates the database | It deletes its new files. If the process or the power ended, the next start names the files to delete. | The files stay, and the next start fails |
 | Files of tables that can't be read, with `force_recovery` | As in 1.0.6, the start goes on without them. But nothing is purged or rolled back until a start can read all files. | Takes these tables for dropped |
 | Database files that another engine has open | The start gives `DB_ERROR`. This engine and 1.0.6 don't see each other's locks. | Gives an error, too |
 

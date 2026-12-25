@@ -23,7 +23,7 @@ The most common ones for API users:
 | `DB_SUCCESS` | the call succeeded |
 | `DB_ERROR` | generic failure, and every I/O error except a full disk |
 | `DB_OUT_OF_MEMORY` | allocation failed |
-| `DB_OUT_OF_FILE_SPACE` | the disk is full, or a tablespace could not be extended |
+| `DB_OUT_OF_FILE_SPACE` | the disk is full, or a tablespace could not be extended. No restart is needed once there is space. |
 | `DB_LOCK_WAIT` | internal: the thread must wait for a lock |
 | `DB_DEADLOCK` | the transaction was chosen as a deadlock victim and rolled back |
 | `DB_LOCK_WAIT_TIMEOUT` | a lock wait exceeded the configured timeout |
@@ -50,6 +50,8 @@ return, is in
   is rolled back, and the transaction can go on. `DB_DEADLOCK` rolls back the whole
   transaction, and so does `DB_LOCK_WAIT_TIMEOUT` if `rollback_on_timeout` is set, which is
   the default.
+- **A rollback that fails** leaves the transaction open with its locks, for example because the
+  disk is full. Nobody sees its changes, and the next start rolls them back.
 - **A commit that fails** has rolled the transaction back, with one exception: if the log
   can't be written, nobody knows whether the commit is on the disk. The next start finds
   all of the transaction or nothing. Every later commit fails, too.
