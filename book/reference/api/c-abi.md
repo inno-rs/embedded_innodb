@@ -101,6 +101,13 @@ may be.
 - Configuration calls made before `ib_init` or after `ib_shutdown` return
   `DB_ERROR` (1.0.6 crashes). `ib_shutdown` without a started engine returns
   `DB_SUCCESS`, as in 1.0.6.
+- Unlike in 1.0.6, `ib_cursor_update_row` and `ib_cursor_delete_row` lock the
+  row if the cursor has read it without an X lock. So they can wait, and return
+  `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`. An update sets only the columns that
+  differ between the old and the new tuple; the others keep the values that the
+  row has by then. If the row is gone or has another key, the result is
+  `DB_RECORD_NOT_FOUND`. 1.0.6 leaves the lock to the caller, and without it
+  overwrites changes that aren't committed.
 - Unlike in 1.0.6, a table that isn't committed yet can only be opened with the
   transaction that created or renamed it. A program that creates a table and
   opens it before the commit must pass its transaction to

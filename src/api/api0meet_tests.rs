@@ -19,22 +19,22 @@ use crate::{
 };
 
 /// A row of a table of [`create`].
-type Row = (u32, u32, usize);
+pub(super) type Row = (u32, u32, usize);
 
-async fn start(dir: &std::path::Path) -> Engine {
+pub(super) async fn start(dir: &std::path::Path) -> Engine {
     let e = Engine::startup(config_in(dir), Some("Barracuda")).await.unwrap();
     e.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
     e
 }
 
-async fn begin(e: &Engine) -> Trx {
+pub(super) async fn begin(e: &Engine) -> Trx {
     e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
 }
 
 /// `CREATE TABLE <name> (a INT UNSIGNED PRIMARY KEY, b INT UNSIGNED,
 /// v BLOB, KEY by_b (b))` with the rows (i, i, 0) for each i below `n`.
 /// `unique`: whether `by_b` is.
-async fn create(e: &Engine, name: &str, unique: bool, n: u32) {
+pub(super) async fn create(e: &Engine, name: &str, unique: bool, n: u32) {
     e.database_create("db").await.ok();
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
@@ -69,7 +69,12 @@ fn fill(t: &mut Tuple, (a, b, len): Row) {
     t.col_set_value(2, Some(&vec![a as u8; len])).unwrap();
 }
 
-async fn insert(e: &Engine, trx: &Trx, name: &str, row: Row) -> Result<()> {
+pub(super) async fn insert(
+    e: &Engine,
+    trx: &Trx,
+    name: &str,
+    row: Row,
+) -> Result<()> {
     insert_with(&mut e.open_table(name, Some(trx)).await?, row).await
 }
 
@@ -81,7 +86,7 @@ async fn insert_with(c: &mut Cursor<'_>, row: Row) -> Result<()> {
 }
 
 /// Positions `c` on the row with the key `a`, and locks it.
-async fn find(c: &mut Cursor<'_>, a: u32) -> Result<()> {
+pub(super) async fn find(c: &mut Cursor<'_>, a: u32) -> Result<()> {
     c.lock(LckMode::Ix).await?;
     c.set_lock_mode(LckMode::X).await?;
     let mut key = c.clust_search_tuple_create();
@@ -111,7 +116,7 @@ async fn delete_with(c: &mut Cursor<'_>, a: u32) -> Result<()> {
     c.delete_row().await
 }
 
-fn row_of(t: &Tuple) -> Row {
+pub(super) fn row_of(t: &Tuple) -> Row {
     let (a, b) =
         (t.read_u32(0).unwrap().unwrap(), t.read_u32(1).unwrap().unwrap());
     (a, b, t.col_get_value(2).unwrap().map_or(0, <[u8]>::len))
@@ -119,7 +124,7 @@ fn row_of(t: &Tuple) -> Row {
 
 /// The rows for a new transaction. The trees and the tablespace are valid,
 /// and every index has the same rows.
-async fn rows(e: &Engine, name: &str) -> Vec<Row> {
+pub(super) async fn rows(e: &Engine, name: &str) -> Vec<Row> {
     let srv = e.srv().unwrap();
     let id = e.table_get_id(name).await.unwrap().0;
     let table = srv.adapters.row_env().table(id).unwrap();
@@ -159,7 +164,11 @@ async fn rows(e: &Engine, name: &str) -> Vec<Row> {
 
 /// Whether `task` waits for a lock, as number `n` of those who do. Else it
 /// has ended.
-async fn waits<T>(e: &Engine, task: &JoinHandle<T>, n: usize) -> bool {
+pub(super) async fn waits<T>(
+    e: &Engine,
+    task: &JoinHandle<T>,
+    n: usize,
+) -> bool {
     let locks = &e.srv().unwrap().lock_sys;
     while !task.is_finished() {
         if locks.n_suspended() == n {

@@ -41,6 +41,7 @@ use crate::{
         btr0types::BTR_SEARCH_LEAF,
     },
     data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
+    lock::lock0types::LockMode,
     row::{
         row0ins::{InsNode, row_insert_for_client},
         row0sel::{
@@ -54,7 +55,7 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     srv::Srv,
-    trx::trx0trx::Trx as ITrx,
+    trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
 };
 
 /// The storage side of a cursor on a table of the engine.
@@ -81,6 +82,9 @@ pub struct Cursor<'t> {
     pub(crate) positioned: bool,
     /// Whether the last transaction attached reads as of a past LSN.
     past: bool,
+    /// The transaction whose last search with this cursor has found a row
+    /// and X-locked it.
+    locked_by: Option<u64>,
     /// `None` for a detached cursor (no storage).
     pub(crate) live: Option<Live>,
 }
@@ -147,6 +151,7 @@ impl<'t> Cursor<'t> {
             simple_select: false,
             positioned: false,
             past: trx.is_some_and(|t| t.as_of_lsn().is_some()),
+            locked_by: None,
             live: None,
         }
     }
@@ -449,8 +454,26 @@ impl<'t> Cursor<'t> {
         }
     }
 
+    /// The node that changes the row the cursor is on, which it X-locks if
+    /// the cursor hasn't.
+    fn change_node(&mut self, trx: &ITrx) -> Result<UpdNode> {
+        let pcur = self.clust_pcur()?;
+        let locked = self.locked_by == Some(trx.id())
+            && trx.state() == ITrxState::Active;
+        let mut node = UpdNode::new(self.live()?.rt.clone());
+        node.has_clust_rec_x_lock = locked;
+        node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
+        Ok(node)
+    }
+
     /// `ib_cursor_update_row`: updates the row the cursor is on from `old`
     /// to `new`. `DB_ERROR` on a secondary index without cluster access.
+    ///
+    /// If the cursor has read the row without an X lock, this takes it, and
+    /// may wait. Others may have changed the row since it was read: only the
+    /// columns that differ between `old` and `new` are set, and the others
+    /// keep their current values. `DB_RECORD_NOT_FOUND` if the row is gone or
+    /// has another key. (1.0.6 relies on the caller for the lock.)
     pub async fn update_row(
         &mut self,
         old: &Tuple,
@@ -458,7 +481,7 @@ impl<'t> Cursor<'t> {
     ) -> Result<()> {
         let trx = self.require_writable()?;
         trx.ready().await?;
-        let pcur = self.clust_pcur()?;
+        self.require_clustered_access()?;
         let rt = self.live()?.rt.clone();
         if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
             return Err(Error::new(DbErr::DataMismatch));
@@ -477,9 +500,8 @@ impl<'t> Cursor<'t> {
             nw.fields[i] = field_of(&rt, i, v);
             o.fields[i] = field_of(&rt, i, old.col_get_value(i)?);
         }
-        let mut node = UpdNode::new(rt.clone());
+        let mut node = self.change_node(trx.itrx()?)?;
         node.update = row_upd_calc_diff(&rt, &o, &nw);
-        node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
         let srv = self.srv()?;
         srv.trx_sys.delay_dml_if_needed().await;
         update_or_delete(&srv, trx.itrx()?, node)
@@ -490,7 +512,8 @@ impl<'t> Cursor<'t> {
     }
 
     /// `ib_cursor_delete_row`: delete-marks the row the cursor is on.
-    /// `DB_RECORD_NOT_FOUND` if not positioned.
+    /// `DB_RECORD_NOT_FOUND` if not positioned. Locks the row as
+    /// [`Self::update_row`] does.
     pub async fn delete_row(&mut self) -> Result<()> {
         let trx = self.require_writable()?;
         trx.ready().await?;
@@ -514,9 +537,8 @@ impl<'t> Cursor<'t> {
         if deleted {
             return Err(Error::new(DbErr::RecordNotFound));
         }
-        let mut node = UpdNode::new(rt);
+        let mut node = self.change_node(trx.itrx()?)?;
         node.is_delete = true;
-        node.set_position(&pcur).map_err(|_| DbErr::RecordNotFound)?;
         srv.trx_sys.delay_dml_if_needed().await;
         update_or_delete(&srv, trx.itrx()?, node)
             .await
@@ -617,6 +639,7 @@ impl<'t> Cursor<'t> {
             return Err(e);
         }
         let reading = srv.trx_sys.begin_read()?;
+        self.locked_by = None;
         let l = self.live()?;
         let r = row_search_for_client(
             &srv.row_env(),
@@ -648,6 +671,9 @@ impl<'t> Cursor<'t> {
                 self.clear_prebuilt();
             }
             return Err(self.op_err(&srv, e));
+        }
+        if self.live()?.pb.select_lock_type == LockMode::X {
+            self.locked_by = Some(trx.itrx()?.id());
         }
         srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
         Ok(result)
