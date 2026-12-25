@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 74 | 6 | 0 | 0 | 16 | 66 |
+| Log | 96 | 77 | 6 | 0 | 0 | 13 | 66 |
 | Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
 | Trees | 141 | 125 | 0 | 0 | 16 | 0 | 81 |
 | Tables | 145 | 109 | 4 | 0 | 0 | 32 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **416** | **10** | **3** | **16** | **67** | **315** |
+| **Sum** | **512** | **419** | **10** | **3** | **16** | **64** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use std::{ops::Deref, sync::Arc};
+    use std::{ops::Deref, sync::Arc, time::Duration};
 
     use rstest::{fixture, rstest};
 
@@ -873,6 +873,59 @@ mod tests {
             assert_eq!(p[0], 9);
         }
         assert!(fil.n_open() <= 10, "{} open", fil.n_open());
+    }
+
+    /// Many tasks need more files than may be open, and all open ones have
+    /// writes that are not synced (log D6). None waits for ever. If the fsync
+    /// fails that lets files be closed, no later fsync succeeds.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_tasks_need_files_beyond_the_limit(
+        #[values(false, true)] fsync_fails: bool,
+    ) {
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Arc::new(Fil::with_backend(10, config, io.backend()));
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let name = format!("t{i}");
+            let id = fil.create_new_single_table_space(100 + i, &name, 0, 4);
+            ids.push(id.await.unwrap());
+        }
+        let write = async |id| {
+            let page = PageId { space_id: id, page_no: 3 };
+            fil.write_page(page, &page_of(id as u8)).await
+        };
+        for id in &ids[..10] {
+            write(*id).await.unwrap();
+        }
+        if fsync_fails {
+            io.fail(Some("fsync"));
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in ids.clone() {
+            let fil = fil.clone();
+            tasks.spawn(async move {
+                let page = PageId { space_id: id, page_no: 3 };
+                for _ in 0..3 {
+                    // Nothing is written any more after a failed fsync.
+                    let r = fil.write_page(page, &page_of(id as u8)).await;
+                    assert!(r.is_ok() || fsync_fails);
+                    fil.read_page(page, &mut page_of(0)).await.unwrap();
+                }
+            });
+        }
+        let end = Duration::from_secs(60);
+        let all = tokio::time::timeout(end, tasks.join_all()).await;
+        all.expect("a task waits for ever");
+        io.fail(None);
+        for id in ids {
+            assert_eq!(fil.flush(id).await.is_err(), fsync_fails);
+            let mut page = page_of(0);
+            let at = PageId { space_id: id, page_no: 3 };
+            fil.read_page(at, &mut page).await.unwrap();
+            assert!(fsync_fails || page[0] == id as u8);
+        }
     }
 
     #[rstest]

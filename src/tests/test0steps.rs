@@ -2990,6 +2990,65 @@ fn a_crash_between_the_stamps_of_two_files() {
     assert!(n_differ > 0);
 }
 
+/// The log files are removed after a shutdown, for example to change their
+/// size, and the power fails or the process ends at each step while a start makes
+/// new ones (log F4). The next start has all rows and keeps new ones, or
+/// it is refused until somebody removes the files again.
+#[test]
+fn a_crash_while_log_files_are_made_anew() {
+    let mut files = Files::new();
+    let mut old = no_rows();
+    Machine::run(|m| {
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..100, 1000), false).await;
+            old = w.now;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        files = m.disk.files();
+    });
+    let remove_log = |files: &mut Files| {
+        files.retain(|f, _| !f.to_str().unwrap().contains("ib_logfile"));
+    };
+    remove_log(&mut files);
+    // Starts with new rows, and dies. Returns whether it started.
+    let starts = |m: &Machine| {
+        let mut now = None;
+        m.live_until(false, async |e| {
+            let Ok(e) = e else { return };
+            let mut w = Work::new(e, old.clone());
+            w.check().await;
+            w.run(&put(200..230, 2000), false).await;
+            now = Some(w.now);
+        });
+        let Some(now) = now else { return false };
+        m.live(async |e| Work::new(e, now).check().await);
+        true
+    };
+    for kill in [false, true] {
+        let (mut n_refused, mut n_started) = (0, 0);
+        for n in 0.. {
+            Machine::run_on(Some(&files), |m| {
+                m.disk.fail_after(n);
+                m.live_until(kill, async |_| panic!("the start has ended"));
+                if starts(&m) {
+                    n_started += 1;
+                    return;
+                }
+                (n_refused, n_started) = (n_refused + 1, 0);
+                let mut files = m.disk.files();
+                remove_log(&mut files);
+                Machine::run_on(Some(&files), |m| assert!(starts(&m)));
+            });
+            // Both checkpoints are written soon after the last refusal.
+            if n_refused > 0 && n_started == 10 {
+                break;
+            }
+        }
+        assert!(n_refused > 5, "only {n_refused}");
+    }
+}
+
 /// A commit writes the last block of the log again, with more in it, and the
 /// blocks after it, and the power fails. Any of the sectors can be on the disk
 /// or not (log A6).

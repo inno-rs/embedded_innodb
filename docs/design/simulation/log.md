@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 7 | 8 | 1 | 16 |
+| none | 5 | 7 | 1 | 13 |
 | by luck | 0 | 5 | 1 | 6 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 59 | 14 | 1 | 74 |
+| covered | 61 | 15 | 1 | 77 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -302,9 +302,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: both use one handle and `n_open` counts it once.
 
 ### D6. Many tasks need files beyond the limit
-- Coverage: none | Risk: medium | Tool: Shuttle or real threads
-- What meets what: `prepare_for_open` (532) sleeps and syncs all tablespaces while pages are latched. An fsync error there is only logged (557-561), so a later caller doesn't learn of it.
+- Coverage: covered | Risk: medium | Tool: real threads
+- What meets what: `prepare_for_open` sleeps and syncs all tablespaces while pages are latched. It only logs an fsync error.
 - Rule: no hang, and an fsync error isn't lost.
+- Now: `many_tasks_need_files_beyond_the_limit`. After two rounds a file is opened beyond the limit, and since a failed fsync is remembered, all later ones fail, too. The planted mistakes are a loop without an end, and an error that is forgotten.
 
 ### D7. A power failure during the creation of an `.ibd` file
 - Coverage: by luck | Risk: medium | Tool: Sim+events
@@ -368,10 +369,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `each_open_in_a_start_fails`, `each_fsync_in_a_start_fails`, `reads_in_a_start_fail` and `writes_in_a_start_fail`. The start fails, or it goes on without what failed, such as a read ahead, and the next one has everything.
 
 ### E7. The start is cancelled during recovery
-- Coverage: none | Risk: high | Tool: Sim+cancel
-- Stays in #366 (dropped calls and recovery).
+- Coverage: covered | Risk: high | Tool: an ordinary test
 - What meets what: the future of `Srv::startup` is dropped by a timeout, and the application starts the engine again while the last blocking write is still running.
 - Rule: the second start isn't disturbed by the first one's write.
+- Now: `a_start_meets_a_dropped_one`. A dropped start goes on in a task and holds the lock of the first data file, so another start is refused until it has ended. The test fails if the lock is not taken. `dropped_startup_is_finished` drops the start at each of its steps.
 
 ### E8. A corrupt record in the middle of the log
 - Coverage: covered | Risk: high | Tool: an ordinary test that plants the record
@@ -446,11 +447,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `srv0start_tests::missing_or_mis_sized_log_files_are_refused`, and `a_refused_start_creates_no_log_file` starts twice. **Fixed:** the check ran after the missing file was created, so the next start saw a full set of files.
 
 ### F4. The power fails while log files are recreated
-- Coverage: none | Risk: high | Tool: Sim+events
-- Stays in #366 (recovery).
-- What meets what: `Log::reset_logs` (log0log.rs:746) writes two checkpoints with new numbers; either of them can be missing afterwards.
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: `Log::reset_logs` writes two checkpoints with new numbers; either of them can be missing afterwards.
 - Rule: the next start uses the new checkpoint or is refused.
-- Now: `recreated_log_files_start_at_the_flushed_lsn` has no crash.
+- Now: `a_crash_while_log_files_are_made_anew`, with a power failure or a kill at each step. If the start is refused, it works again when somebody has removed the new files. The planted mistake is a log that begins at the first LSN and not where the pages are.
 
 ### F5. The power fails while a data file is added to the system tablespace
 - Coverage: covered | Risk: medium | Tool: Sim+events
@@ -528,7 +528,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I2. TRUNCATE is cut short
 - Coverage: none | Risk: high | Tool: Sim+events
-- Stays in #366 (recovery).
+- Tested with steps 7 and 8 of #366, which replace this code.
 - See suspected bug 9.
 
 ### I3. RENAME of a table with its own file is cut short
@@ -558,7 +558,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
 - Coverage: none | Risk: high | Tool: Sim+events
-- Stays in #366 (recovery).
+- Tested with steps 7 and 8 of #366, which replace this code.
 - What meets what: `drop_space` empties the flush list; the background checkpoint moves on; the power fails before the unlink. The file still exists with old pages, and the log that would repair them is behind the checkpoint.
 - Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
 
@@ -569,7 +569,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I10. The transaction of a finished file operation fails to commit
 - Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
+- Tested with steps 6 to 8 of #366, which replace this code.
 - What meets what: the file is deleted, renamed or recreated, and then the commit or a later step gets an I/O error (dict0ddl.rs:515-523).
 - Rule: the dictionary in memory, the dictionary on disk and the files agree.
 
