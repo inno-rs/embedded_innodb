@@ -784,6 +784,32 @@ ib_err_t ib_history_set_retention(ib_u64_t log_bytes) UNIV_NO_IGNORE;
 nothing that an open transaction needs. */
 ib_err_t ib_history_trim(ib_u64_t lsn) UNIV_NO_IGNORE;
 
+/* ----------------------------------------------------------------------
+ * Extensions, not in 1.0.6: the size of the buffer pool. It can change
+ * while the engine runs if the variable buffer_pool_impl is "vmcache", up
+ * to buffer_pool_size_max. Both are set before ib_startup().
+ * ------------------------------------------------------------------- */
+
+/* Makes the buffer pool bytes large. A part of a page (16 KiB) at the end
+doesn't count, as with buffer_pool_size, which is bytes afterwards. After an
+error the pool has its old size:
+DB_UNSUPPORTED		this kind of pool has a fixed size
+DB_ERROR		no engine is started: before the end of ib_startup(), or
+			after ib_shutdown() has begun
+DB_INTERRUPTED		ib_shutdown() has begun during the call
+DB_FAIL			another resize is running
+DB_INVALID_INPUT	bytes is not within ib_buffer_pool_limits()
+DB_LOCK_WAIT_TIMEOUT	too many pages stayed in use
+others			a changed page could not be written; an I/O error is
+			DB_ERROR, too */
+ib_err_t ib_buffer_pool_resize(ib_u64_t bytes) UNIV_NO_IGNORE;
+
+/* The sizes in bytes that ib_buffer_pool_resize() accepts. DB_UNSUPPORTED,
+DB_ERROR and DB_INTERRUPTED as above. */
+ib_err_t ib_buffer_pool_limits(
+	ib_u64_t*	min,
+	ib_u64_t*	max) UNIV_NO_IGNORE;
+
 #ifdef __cplusplus
 }
 #endif

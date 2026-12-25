@@ -236,6 +236,27 @@ Five functions that 1.0.6 does not have, for reads as of a past LSN ([design](..
 | `ib_err_t ib_history_set_retention(ib_u64_t log_bytes)` | Keeps the history of the last `log_bytes` bytes of log; 0 (default) none, `IB_HISTORY_KEEP_ALL` all until a trim. |
 | `ib_err_t ib_history_trim(ib_u64_t lsn)` | Removes the history that only reads before `lsn` need. |
 
+Two more are for the size of the buffer pool while the engine runs ([#371](https://github.com/inno-rs/embedded_innodb/issues/371)).
+
+| C signature | Semantics |
+|---|---|
+| `ib_err_t ib_buffer_pool_resize(ib_u64_t bytes)` | Makes the buffer pool `bytes` large. Rust: `Engine::resize_buffer_pool`. |
+| `ib_err_t ib_buffer_pool_limits(ib_u64_t* min, ib_u64_t* max)` | The sizes in bytes that `ib_buffer_pool_resize` accepts: from 5 MiB to `buffer_pool_size_max`, in whole pages. A pool can have a higher lower limit. Rust: `Engine::buffer_pool_limits`. |
+
+* Bytes are rounded as with `buffer_pool_size` at the start: a part of a page (16 KiB) at the end doesn't count.
+* After a resize, `ib_cfg_get` gives the new `buffer_pool_size`, as it was passed. `ib_cfg_set` of it after the start is still `DB_READONLY`. The status variables `buffer_pool_current_size` and `buffer_pool_total_pages` give the size in pages.
+* After any error the pool has its old size. In Rust, `Error::resize_error` gives the reason. A dropped Rust future changes nothing.
+
+| Code | `ResizeError` | Meaning |
+|---|---|---|
+| `DB_UNSUPPORTED` | `NotSupported` | This kind of pool has a fixed size. Only `vmcache` (the variable `buffer_pool_impl`) can be resized. |
+| `DB_ERROR` | none | No engine is started: before the end of `ib_startup`, or after the beginning of `ib_shutdown`. Most other calls return `DB_UNSUPPORTED` then. |
+| `DB_INTERRUPTED` | `ShuttingDown` | A shutdown has begun while the call was running. The shutdown doesn't wait for it. In Rust, every call after that gets it, too. |
+| `DB_FAIL` | `InProgress` | Another resize is running. |
+| `DB_INVALID_INPUT` | `OutOfRange` | The size is not within the limits. |
+| `DB_LOCK_WAIT_TIMEOUT` | `Busy` | Too many pages stayed in use. |
+| the code of the write, such as `DB_ERROR` or `DB_OUT_OF_FILE_SPACE` | `Write` | A changed page could not be written. |
+
 ---
 
 ## 7. Types, enums and constants (C ABI values)
@@ -406,13 +427,24 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | use_sys_malloc | IBOOL | yes | — | FALSE | missing |
 | version | TEXT | **RO** (set gives `DB_READONLY`) | — | `"1.0.6.6750"` | missing |
 
-One more variable is an extension and not in 1.0.6. `ib_cfg_get_all` doesn't list it.
+Three more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
 
 | Name | Type | Settable after startup | Validation | Default |
 |---|---|---|---|---|
 | page_format | TEXT | RO-after | `plain` or `prefix`, else `DB_INVALID_INPUT` | `"plain"` |
+| buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
+| buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 
-It is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
+`buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
+`hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
+environment overrides the variable at startup, and a wrong value there lets `ib_startup` fail
+with `DB_INVALID_INPUT`.
+
+`buffer_pool_size_max` is the size up to which `ib_buffer_pool_resize` can let the pool grow. If
+it is smaller than `buffer_pool_size`, `ib_startup` fails with `DB_INVALID_INPUT` and a message in
+the log. It only matters for a pool that can be resized. It stays when the size changes.
+
+`page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 
 * `prefix` is ignored for typed keys (`INNODB_KEY_FORMAT=typed`), and for `REDUNDANT` and
   compressed tables. Existing indexes keep their format, and both kinds work with both

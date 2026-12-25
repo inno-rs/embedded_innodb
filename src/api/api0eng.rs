@@ -15,14 +15,15 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    buf::pool::{Eviction, PoolImpl, api::BufferPool},
+    buf::pool::{Eviction, api::BufferPool},
     dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, default_backend},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, PageFormat, PageSplit, Srv,
         SrvConfig, SrvShutdown, SrvStartup,
-        srv0conf::DEFAULT_ROLLBACK_SEGMENTS, srv0dict::SrvDdl,
+        srv0conf::{DEFAULT_ROLLBACK_SEGMENTS, buffer_pool_pages},
+        srv0dict::SrvDdl,
     },
     trx::trx0sys::TRX_SYS_MAX_RSEGS,
 };
@@ -31,11 +32,12 @@ use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
     HistoryRetention, IndexId, LckMode, Result, ShutdownMode, TableId,
     TableSchema, TblFmt, Trx, TrxLevel,
-    api0cfg::{FILE_FORMATS, file_format_id},
+    api0cfg::{FILE_FORMATS, file_format_id, pool_impl},
     api0ddl::{
         Lookup, col_attr, ddl_err, is_hidden, lookup_any_table, lookup_table,
         pack_index_id, table_format, with_open_table,
     },
+    api0err::pool_bytes,
     api0sch::{normalize_table_name, table_name_check, table_schema_check},
 };
 
@@ -372,6 +374,16 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         .map_err(|_| bad("data_file_path"))?;
     let flush_method = FlushMethod::parse(&text(c, "flush_method")?)
         .ok_or_else(|| bad("flush_method"))?;
+    let (size, max) =
+        (int(c, "buffer_pool_size")?, int(c, "buffer_pool_size_max")?);
+    if max < size {
+        let what = format!(
+            "buffer_pool_size_max ({max}) is smaller than buffer_pool_size \
+             ({size})"
+        );
+        tracing::error!("{what}");
+        return Err(Error::with_context(DbErr::InvalidInput, what));
+    }
     let cfg = SrvConfig {
         data_home: text(c, "data_home_dir")?,
         data_files,
@@ -381,7 +393,11 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         n_log_files: int(c, "log_files_in_group")?,
         log_file_size: int(c, "log_file_size")?,
         log_buffer_size: int(c, "log_buffer_size")? as usize,
-        buf_pool_size: int(c, "buffer_pool_size")?,
+        buf_pool_size: size,
+        // Tests change the size later, so an unset maximum has to stay so.
+        buf_pool_size_max: (c.get_raw("buffer_pool_size_max")?
+            != CfgValue::Ulint(0))
+        .then_some(max),
         doublewrite: boolean(c, "doublewrite")?,
         checksums: boolean(c, "checksums")?,
         force_recovery: int(c, "force_recovery")? as u32,
@@ -390,12 +406,8 @@ pub(super) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         flush_method,
         open_files: int(c, "open_files")? as usize,
         max_dirty_pages_pct: int(c, "max_dirty_pages_pct")? as usize,
-        pool_impl: match std::env::var("INNODB_POOL_IMPL").as_deref() {
-            Ok("hash") => PoolImpl::Hash,
-            Ok("vm") | Ok("vmcache") => PoolImpl::VmCache,
-            Ok("array") => PoolImpl::Array,
-            _ => PoolImpl::Auto,
-        },
+        pool_impl: pool_impl(&text(c, "buffer_pool_impl")?)
+            .ok_or_else(|| bad("buffer_pool_impl"))?,
         pool_eviction: match std::env::var("INNODB_POOL_EVICTION").as_deref() {
             Ok("lru") => Eviction::Lru,
             Ok("clock") => Eviction::Clock,
@@ -476,7 +488,7 @@ impl Engine {
     }
 
     /// [`Engine::startup`] with a given buffer pool implementation
-    /// (otherwise `INNODB_POOL_IMPL` or the default). For tests.
+    /// (otherwise that of `buffer_pool_impl`). For tests.
     #[doc(hidden)]
     pub async fn startup_with_pool(
         config: Config,
@@ -560,9 +572,12 @@ impl Engine {
             .set_text("file_format", file_format.unwrap_or(FILE_FORMATS[0]))?;
         let format = file_format_id(&text(&config, "file_format")?)
             .expect("checked when set");
-        // For tests and benchmarks. It is stronger than the setting.
+        // For tests and benchmarks. They are stronger than the settings.
         if let Ok(s) = std::env::var("INNODB_PAGE_FORMAT") {
             config.set_text("page_format", &s)?;
+        }
+        if let Ok(s) = std::env::var("INNODB_POOL_IMPL") {
+            config.set_text("buffer_pool_impl", &s)?;
         }
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
@@ -720,6 +735,64 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The sizes in bytes that [`Self::resize_buffer_pool`] accepts: from
+    /// 5 MiB, the smallest `buffer_pool_size`, to `buffer_pool_size_max`, in
+    /// whole pages. A pool can have a higher lower limit. The errors are
+    /// `DB_UNSUPPORTED`, `DB_INTERRUPTED` and `DB_ERROR`, as there. An
+    /// extension, not in 1.0.6.
+    pub fn buffer_pool_limits(&self) -> Result<RangeInclusive<u64>> {
+        let (min, max) = self.pool_srv()?.buffer_pool_limits()?.into_inner();
+        Ok(pool_bytes(min)..=pool_bytes(max))
+    }
+
+    /// Makes the buffer pool `bytes` large while the engine runs. As with
+    /// `buffer_pool_size` at the start, a part of a page (16 KiB) at the end
+    /// doesn't count. Afterwards `buffer_pool_size` is `bytes`. An extension,
+    /// not in 1.0.6.
+    ///
+    /// Only the pool `vmcache` (`buffer_pool_impl`) can do it. A shrink waits
+    /// until enough pages have left the pool. After any error, and if the
+    /// future is dropped, the pool has its old size. [`Error::resize_error`]
+    /// gives the reason:
+    ///
+    /// | Code | [`ResizeError`] | Meaning |
+    /// |---|---|---|
+    /// | `DB_UNSUPPORTED` | `NotSupported` | This kind of pool has a fixed size. |
+    /// | `DB_ERROR` | none | The engine isn't started. |
+    /// | `DB_INTERRUPTED` | `ShuttingDown` | A shutdown has begun. It doesn't wait for the resize. |
+    /// | `DB_FAIL` | `InProgress` | Another resize is running. |
+    /// | `DB_INVALID_INPUT` | `OutOfRange` | `bytes` is not within [`Self::buffer_pool_limits`]. |
+    /// | `DB_LOCK_WAIT_TIMEOUT` | `Busy` | Too many pages stayed in use. |
+    /// | the code of the write | `Write` | A changed page could not be written. |
+    ///
+    /// [`ResizeError`]: super::ResizeError
+    pub async fn resize_buffer_pool(&self, bytes: u64) -> Result<()> {
+        let srv = self.pool_srv()?;
+        let pages = buffer_pool_pages(bytes);
+        srv.resize_buffer_pool(pages).await?;
+        // Another resize may have ended since. With the lock, the last one
+        // to get here sees the final size.
+        let mut config = self.inner.config.lock();
+        let now = srv.stack.pool.stats().pages_total;
+        srv.ibuf.pool_resized(now);
+        if now == pages {
+            config.set_resized(bytes);
+        }
+        Ok(())
+    }
+
+    /// The engine whose pool is resized, also after its shutdown.
+    fn pool_srv(&self) -> Result<&Arc<Srv>> {
+        match &self.inner.srv {
+            Some(srv) => Ok(srv),
+            // Not DB_UNSUPPORTED as elsewhere: that is for the kind of pool.
+            None => Err(Error::with_context(
+                DbErr::Error,
+                "no buffer pool: the engine is not started",
+            )),
+        }
     }
 
     /// `ib_trx_begin`: starts a transaction at the given isolation level.

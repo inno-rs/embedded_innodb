@@ -141,6 +141,9 @@
 //! [`Engine::current_lsn`], [`Engine::readable_lsns`],
 //! [`Engine::set_history_retention`], [`Engine::trim_history`],
 //! [`Trx::commit_with_lsn`], [`Trx::as_of_lsn`].
+//!
+//! And for the size of the buffer pool: [`Engine::resize_buffer_pool`],
+//! [`Engine::buffer_pool_limits`], [`Error::resize_error`].
 
 mod api0cfg;
 mod api0cur;
@@ -170,6 +173,8 @@ mod api0lsn_tests;
 pub(crate) mod api0meet_tests;
 #[cfg(test)]
 mod api0prefix_tests;
+#[cfg(test)]
+mod api0resize_tests;
 
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
@@ -185,4 +190,4 @@ pub use api0tpl::{Tuple, TupleKind};
 pub use api0trx::{SchemaVisitor, Trx};
 pub use api0types::*;
 
-pub use crate::trx::trx0purge::HistoryRetention;
+pub use crate::{buf::pool::ResizeError, trx::trx0purge::HistoryRetention};

@@ -71,7 +71,9 @@
 //! `ib_shutdown`), calls that need an engine are delegated to
 //! [`innodb::api::Engine::detached`], an engine with no storage: they
 //! validate their arguments exactly as the Rust API does and then return
-//! `DB_UNSUPPORTED`. (1.0.6 leaves such calls undefined.)
+//! `DB_UNSUPPORTED`. (1.0.6 leaves such calls undefined.) Only the two calls for
+//! the size of the buffer pool return `DB_ERROR`, because `DB_UNSUPPORTED` says
+//! there that the kind of pool has a fixed size.
 //!
 //! # Differences from 1.0.6
 //!

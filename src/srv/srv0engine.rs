@@ -30,6 +30,7 @@
 //! adapters of the dictionary ([`super::srv0dict`]).
 
 use std::{
+    ops::RangeInclusive,
     path::PathBuf,
     sync::{
         Arc,
@@ -60,7 +61,7 @@ use tracing::{error, info, warn};
 use crate::{
     buf::buf0checksum::buf_page_is_corrupted,
     buf::pool::{
-        BufPool, BufPoolConfig, PoolDeps,
+        BufPool, BufPoolConfig, PoolDeps, ResizeError,
         api::{BufferPool, ShutdownFlush},
         dblwr::{DblwrArea, DoubleWrite},
         runtime::TokioRuntime,
@@ -103,7 +104,7 @@ use crate::{
     page::page0types::{PageWrite, Unlogged, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
     srv::{
-        srv0conf::{PAGES_PER_MB, SrvConfig},
+        srv0conf::{PAGES_PER_MB, SrvConfig, buffer_pool_pages},
         srv0start::{SrvLogConfig, srv_start_log_and_recover},
     },
     trx::{
@@ -738,7 +739,7 @@ impl Srv {
             DoubleWrite::from_trx_sys(&fil).await?.map(|d| d.blocks())
         };
         let mut pcfg = BufPoolConfig::with_frames(
-            (cfg.buf_pool_size / UNIV_PAGE_SIZE as u64).max(64) as usize,
+            buffer_pool_pages(cfg.buf_pool_size).max(64),
         );
         pcfg.use_checksums = cfg.checksums;
         pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);
@@ -1215,6 +1216,33 @@ impl Srv {
         let mut purger = self.row.purger();
         purger.background = false;
         self.purge.trim_below_lsn(&mut purger, lsn).await
+    }
+
+    /// The sizes in pages that [`Srv::resize_buffer_pool`] accepts.
+    pub fn buffer_pool_limits(
+        &self,
+    ) -> Result<RangeInclusive<usize>, ResizeError> {
+        let limits = self.stack.pool.resize_limits()?;
+        if self.trx_sys.check_open().is_err() {
+            return Err(ResizeError::ShuttingDown);
+        }
+        Ok(limits)
+    }
+
+    /// [`BufferPool::resize`] that ends with [`ResizeError::ShuttingDown`]
+    /// when a shutdown begins. The shutdown doesn't wait for it, so it may be
+    /// dropped, polled or kept meanwhile.
+    pub async fn resize_buffer_pool(
+        &self,
+        n_pages: usize,
+    ) -> Result<(), ResizeError> {
+        // The pool itself checks the rest, in the order of its contract.
+        self.buffer_pool_limits()?;
+        tokio::select! {
+            biased;
+            _ = self.trx_sys.closing() => Err(ResizeError::ShuttingDown),
+            r = self.stack.pool.resize(n_pages) => r,
+        }
     }
 
     /// Whether [`Srv::shutdown`] has begun.

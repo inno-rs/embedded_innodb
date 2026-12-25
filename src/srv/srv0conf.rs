@@ -15,6 +15,15 @@ use crate::{
 /// Pages per MiB.
 pub const PAGES_PER_MB: u32 = (1024 * 1024 / UNIV_PAGE_SIZE) as u32;
 
+/// The smallest `buffer_pool_size` in bytes.
+pub const MIN_BUFFER_POOL_SIZE: u64 = 5 << 20;
+
+/// The pages of a buffer pool of `bytes` bytes, at the start and when it is
+/// resized. A part of a page at the end doesn't count.
+pub fn buffer_pool_pages(bytes: u64) -> usize {
+    (bytes / UNIV_PAGE_SIZE as u64) as usize
+}
+
 /// One file of the system tablespace (`srv_data_file_names[i]`,
 /// `srv_data_file_sizes[i]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +203,10 @@ pub struct SrvConfig {
     pub log_buffer_size: usize,
     /// `srv_buf_pool_size` in bytes.
     pub buf_pool_size: u64,
+    /// Extension (not in 1.0.6): the size in bytes up to which the buffer
+    /// pool can grow. `None` is `buf_pool_size`. The variable
+    /// `buffer_pool_size_max` in the C/Rust API path.
+    pub buf_pool_size_max: Option<u64>,
     /// `srv_use_doublewrite_buf`.
     pub doublewrite: bool,
     /// `srv_use_checksums`.
@@ -359,6 +372,7 @@ impl SrvConfig {
             log_file_size: 16 << 20,
             log_buffer_size: 384 << 10,
             buf_pool_size: 8 << 20,
+            buf_pool_size_max: None,
             doublewrite: true,
             checksums: true,
             force_recovery: 0,

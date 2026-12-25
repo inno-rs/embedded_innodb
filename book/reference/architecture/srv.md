@@ -60,8 +60,10 @@ of 1.0.6.
 
 ## Page format
 
-`page_format`, `plain` by default or `prefix`, is the page format of new indexes. It is
-the one extension that is an `ib_cfg` variable, but `ib_cfg_get_all` doesn't list it.
+`page_format`, `plain` by default or `prefix`, is the page format of new indexes. Like
+`buffer_pool_impl` and `buffer_pool_size_max` (see
+[the size of the buffer pool](../api/c-abi.md#the-size-of-the-buffer-pool)) it is an
+extension that is an `ib_cfg` variable, but `ib_cfg_get_all` doesn't list it.
 `INNODB_PAGE_FORMAT` in the environment overrides it, for tests and benchmarks. Existing
 indexes keep their format. The first index in the prefix format raises the file format
 number of the database to 2, and from then on 1.0.6 and older versions of this engine
