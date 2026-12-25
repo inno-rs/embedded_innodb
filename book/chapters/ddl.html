@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Changing tables | InnoDB, page by page</title>
+<meta name="description" content="What CREATE TABLE, CREATE INDEX, RENAME, DROP INDEX, DROP TABLE and TRUNCATE do step by step, and what a commit, a rollback or a crash leaves behind.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Changing tables</h1>
+<p class="lead">Creating a table, dropping an index and renaming are transactions too. You can roll most of them back, although some of what they touch can't come back once it is gone.</p>
+<p>Choose a statement and go through it step by step. Then end it with a commit, a rollback or a crash. What belongs to the open transaction is <span class="k new">yellow</span>, and a hollow one is marked as deleted.</p>
+
+<figure id="change"></figure>
+
+<h2>A table is in four places</h2>
+<ul>
+<li>The <strong>system tables</strong> say what exists. They are ordinary tables in the system tablespace. <code>SYS_TABLES</code> has a row for each table, <code>SYS_COLUMNS</code> one for each column, <code>SYS_INDEXES</code> one for each index with the number of its first page, and <code>SYS_FIELDS</code> one for each column of an index.</li>
+<li>The <strong>trees</strong> hold the rows and the index entries.</li>
+<li>The <strong>file</strong> holds the trees. With <code>file_per_table</code>, each table has its own <code>.ibd</code> file. Without it, the trees are in the system tablespace, and the figure would have no file.</li>
+<li>The <strong>definition in memory</strong> is a copy of what the system tables say, so that not every statement has to look there.</li>
+</ul>
+<p>A statement has to change all four, but only the first is easy to undo. The rows of the system tables have <a href="undo-log.html">undo records</a> like any others. The other three need care.</p>
+
+<h2>Why a rollback is hard</h2>
+<p>Undo records describe rows, not trees or files. If a tree is freed, its pages can go to another table a moment later, and no undo record could bring them back. A deleted file doesn't come back either.</p>
+<p>So there is one simple rule. <strong>Before the commit, only add. Take away after it.</strong> A new tree may be made early, because a rollback can free it. An old tree has to wait until nobody can ask for it any more.</p>
+<p>CREATE TABLE and CREATE INDEX always worked like this. When a rollback takes out the row of an index in <code>SYS_INDEXES</code>, it frees the tree as well. RENAME adds and removes nothing. It only has to put the old name back on the file.</p>
+
+<h2>How DROP INDEX waits</h2>
+<p>InnoDB 1.0.6 freed the tree within the statement and then committed at once. This engine doesn't free anything at first. It gives the row in <code>SYS_INDEXES</code> another table number, 0, which no table has. Now the row is a note that says: the tree that starts at this page is to be freed.</p>
+<p>The note is part of the transaction. A rollback moves the row back, and the index is whole. A commit makes the note permanent, and then the tree can go, as soon as two conditions are met:</p>
+<ul>
+<li>The commit is safely in the log, whatever <code>flush_log_at_trx_commit</code> says. Otherwise a power failure could undo the drop after the tree is gone.</li>
+<li>No cursor is open on the table, and no foreign key check is using it. One of them may be standing in the middle of the tree.</li>
+</ul>
+<p>If a cursor is still open, a background task looks again every second. In the figure, somebody has one open when you commit, so the tree stays until you close it. The cursor itself can't read the index any more. It gets <code>DB_TABLE_NOT_FOUND</code>.</p>
+<p>The tree is freed and the note deleted in a small transaction of its own. If the process dies before that, the next start finds the note and leaves it to the same task.</p>
+
+<h2>Nobody sees half a change</h2>
+<p>While a statement is running, it holds a latch on all the definitions, and nobody can open a table. But a transaction can give the latch back and stay open. What do the others find then?</p>
+<p>They don't find a table that was created or renamed, nor an index that was created. They get <code>DB_TABLE_NOT_FOUND</code> until the transaction has committed. Otherwise they could put rows into a table that a rollback then takes away. For a renamed table this holds for the old name as well as the new one.</p>
+<p>A new index has one more limit. It is built from the rows as they are now, without their <a href="versions.html">old versions</a>. A reader whose view is older than the index could miss rows in it, so it gets <code>DB_MISSING_HISTORY</code> there. It can still use the other indexes.</p>
+
+<h2>One at a time</h2>
+<p>Only one transaction at a time can have changes to tables that aren't committed. For this there is the <strong>DDL lock</strong>, named after the statements that define data. A transaction takes it together with the latch, in <code>schema_lock_exclusive</code>. Once it has changed something, it keeps the lock until it ends, even if it gives back the latch.</p>
+<p>Without this lock two transactions could get stuck. The first has changed a row in a system table and given back the latch. The second takes the latch and waits for that row. Now the first one needs the latch again, and each waits for the other. With the DDL lock, the second waits right at the beginning, when it holds nothing. If that takes longer than <code>lock_wait_timeout</code>, it gets an error.</p>
+<p>Changing rows is not affected. For that, there are the locks on the table. CREATE INDEX lets others read but not write, and so does DROP INDEX.</p>
+
+<h2>What a crash leaves</h2>
+<p>A crash before the commit is like a rollback that happens at the next start. The log is applied first. Then changes to tables are undone, before anyone can open one, and only after that the unfinished changes to rows. <a href="recovery.html">After the crash</a> shows the whole order.</p>
+<div class="table">
+<table>
+<tr><th>Statement</th><th>Crash before the commit</th><th>Crash after it</th></tr>
+<tr><td>CREATE TABLE</td><td>No table. Its file stays behind.</td><td>The new table</td></tr>
+<tr><td>CREATE INDEX</td><td>No index, and its tree is freed</td><td>The new index</td></tr>
+<tr><td>RENAME TABLE</td><td>The old name, also for the file</td><td>The new name</td></tr>
+<tr><td>DROP INDEX</td><td>The index, whole</td><td>No index. The tree is freed soon after the start.</td></tr>
+<tr><td>DROP TABLE</td><td>Once trees are freed, the start finishes the drop</td><td>No table</td></tr>
+<tr><td>TRUNCATE</td><td>Possibly a table that can't be opened</td><td>The empty table</td></tr>
+</table>
+</div>
+<p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. DROP INDEX always waits for it.</p>
+<p>The file that CREATE TABLE leaves behind is harmless but annoying. The engine never overwrites a file, so the table can't be created again until somebody deletes it.</p>
+
+<h2>What is still to come</h2>
+<p>DROP TABLE and TRUNCATE still break the rule. They free trees and delete files before the commit, as 1.0.6 does. Roll back a DROP TABLE in the figure, and you get a table that nobody can open. TRUNCATE avoids the question by committing itself, but a crash in the middle can still cost you the table.</p>
+<p>If a cursor is open on the table, DROP TABLE puts it on a list, and the background task drops it later. That list is only in memory. A rollback doesn't take the table off it, and after a crash the list is empty and the table is still there.</p>
+<p>The plan is to make both work like DROP INDEX. DROP TABLE will leave notes under table number 0 and delete the file only after the commit. TRUNCATE will make a new, empty table next to the old one and drop the old one afterwards. New files will start with a temporary name, so the next start can tell which ones to delete. None of this is in the engine yet.</p>
+
+<p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design, with the parts that are still planned, is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/ddl.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
